@@ -26,7 +26,41 @@ pub(super) struct Table {
     entries: Vec<Entry>,
     next_sequence: u64,
     slots: Vec<u16>,
-    payload: usize,
+    // Total payload cannot exceed the combined 4 MiB storage quota. Keep
+    // the two conservative flags inside the existing allocation.
+    payload: u32,
+    sparse: bool,
+    mixed_values: bool,
+}
+
+const _: () = {
+    #[allow(dead_code)]
+    struct PreviousTable { entries: Vec<Entry>, sequence: u64, slots: Vec<u16>, payload: usize }
+    assert!(std::mem::size_of::<Table>() == std::mem::size_of::<PreviousTable>());
+    assert!(super::MAX_STRING_STORAGE_BYTES < u32::MAX as usize);
+};
+
+// A dense index is 0..=65535, so all significand bits are in the upper
+// word. Check the exact key without invoking a software floating conversion.
+#[inline]
+fn index_key(key: &Value, position: usize) -> bool {
+    let Value::Number(n) = key else { return false };
+    dense_index(n.to_bits()) == Some(position)
+}
+
+#[inline]
+fn dense_index(bits: u64) -> Option<usize> {
+    if bits as u32 != 0 { return None; }
+    let high = (bits >> 32) as u32;
+    if high & 0x7fff_ffff == 0 { return Some(0); }
+    // Keeping the sign bit rejects negatives too. Compare the returned
+    // index with its exact significand to reject fractional keys.
+    let exponent = (high >> 20).wrapping_sub(1023);
+    if exponent > 15 { return None; }
+    let significand = (high & 0xfffff) | (1 << 20);
+    let shift = 20 - exponent;
+    let index = significand >> shift;
+    (index << shift == significand).then_some(index as usize)
 }
 
 // SameValueZero spans numeric representations. A rounded float is only a
@@ -98,12 +132,14 @@ impl Table {
         std::mem::size_of::<Self>()
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self.slots.capacity() * std::mem::size_of::<u16>()
-            + self.payload
+            + self.payload as usize
     }
     pub fn clear_storage(&mut self) {
         self.entries = Vec::new();
         self.slots = Vec::new();
         self.payload = 0;
+        self.sparse = false;
+        self.mixed_values = false;
     }
     fn find(&self, key: &Value) -> Option<usize> {
         if let Value::Number(number) = key {
@@ -113,6 +149,9 @@ impl Table {
     }
     fn find_number(&self, key: f64) -> Option<usize> {
         let bits = key.to_bits();
+        if !self.sparse {
+            return dense_index(bits).filter(|&index| index < self.entries.len());
+        }
         self.probe(
             |mask| bucket(number_hash(bits), mask),
             |stored| match stored {
@@ -190,7 +229,12 @@ impl Table {
             }
         }
         let entry = self.entries.remove(index);
-        self.payload -= entry.key.string_bytes() + entry.value.string_bytes();
+        self.payload -= (entry.key.string_bytes() + entry.value.string_bytes()) as u32;
+        self.sparse |= index != self.entries.len();
+        if self.entries.is_empty() {
+            self.sparse = false;
+            self.mixed_values = false;
+        }
     }
     fn position(&self, state: &Iterator) -> usize {
         // While no entry has been removed, sequence and position coincide.
@@ -374,6 +418,26 @@ pub(super) fn lookup_number<const OP: usize>(receiver: &Value, key: f64) -> Resu
     Ok(project_lookup::<OP>(&table, table.find_number(key)))
 }
 
+/// Borrow only a dense table of consecutive Number keys. A Map.get also
+/// requires every value to be a Number. Never transmute Value or assume a
+/// Rust field offset. Form the address inside the full entries allocation
+/// from a live Number payload and export the actual target stride.
+pub(super) fn dense_window(receiver: &Value, selector: usize) -> Option<(*const u8, u32, u32)> {
+    let owner = match (selector, receiver) {
+        (161 | 163, Value::Map(owner)) | (169, Value::Set(owner)) => owner,
+        _ => return None,
+    };
+    let table = owner.borrow();
+    if table.sparse { return None; }
+    let len = table.entries.len() as u32;
+    if selector != 161 { return Some((std::ptr::null(), len, 0)); }
+    if table.mixed_values { return None; }
+    let Value::Number(value) = &table.entries.first()?.value else { return None };
+    let base = table.entries.as_ptr().cast::<u8>();
+    let offset = std::ptr::from_ref(value).addr() - base.addr();
+    Some((base.wrapping_add(offset), len, std::mem::size_of::<Entry>() as u32))
+}
+
 #[inline]
 fn project_lookup<const OP: usize>(table: &Table, found: Option<usize>) -> Value {
     if OP == 161 {
@@ -426,6 +490,37 @@ pub(super) fn scalar_cursor<const OP: usize>(source: &Value) -> Option<Value> {
     Some(result)
 }
 
+/// Preflight the exact projections before changing any cursor state. A miss
+/// (including exhaustion) leaves the complete normal step to the caller.
+#[inline]
+pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
+    let Value::Iterator(cursor) = source else { return None };
+    let mut state = cursor.borrow_mut();
+    let (table, value_first, set) = match (&state.source, state.mode, pair) {
+        (Some(Value::Map(t)), mode @ (1 | 2), false) => (t, mode == 2, false),
+        (Some(Value::Set(t)), 0..=2, false) => (t, false, true),
+        (Some(Value::Map(t)), 0 | 3, true) => (t, false, false),
+        (Some(Value::Set(t)), 3, true) => (t, false, true),
+        _ => return None,
+    };
+    let table = table.borrow();
+    let i = table.position(&state);
+    let entry = table.entries.get(i)?;
+    let Value::Number(first) = (if value_first { &entry.value } else { &entry.key }) else { return None };
+    let second = if pair && !set {
+        let Value::Number(v) = &entry.value else { return None };
+        *v
+    } else {
+        *first
+    };
+    let result = (*first, second);
+    let sequence = entry.sequence + 1;
+    drop(table);
+    state.index = i + 1;
+    state.next_sequence = sequence;
+    Some(result)
+}
+
 impl values::Registry {
     fn new_table(&mut self, is_set: bool, other: usize) -> Result<Value> {
         self.room(std::mem::size_of::<Table>(), other)?;
@@ -446,7 +541,8 @@ impl values::Registry {
         other: usize,
     ) -> Result<()> {
         let current = table.borrow();
-        if let Some(index) = current.find(key) {
+        let appending = !current.sparse && index_key(key, current.entries.len());
+        if let Some(index) = if appending { None } else { current.find(key) } {
             let previous = current.entries[index].value.string_bytes();
             let bytes = value.string_bytes();
             self.check_growth(bytes.saturating_sub(previous), other)?;
@@ -456,7 +552,8 @@ impl values::Registry {
             drop(current);
             let mut table = table.borrow_mut();
             table.entries[index].value = project(value);
-            table.payload = table.payload - previous + bytes;
+            table.payload = table.payload - previous as u32 + bytes as u32;
+            table.mixed_values |= !matches!(value, Value::Number(_));
             return Ok(());
         }
         let payload = key.string_bytes() + value.string_bytes();
@@ -506,7 +603,9 @@ impl values::Registry {
         if slots > old_slots && table.slots.try_reserve_exact(slots - old_slots).is_err() {
             slots = 0;
         }
-        table.payload += payload;
+        table.payload += payload as u32;
+        table.sparse = !appending;
+        table.mixed_values |= !matches!(value, Value::Number(_));
         let sequence = table.next_sequence;
         table.next_sequence += 1;
         table.entries.push(Entry {
@@ -956,6 +1055,8 @@ impl values::Registry {
                 table.entries.clear();
                 table.slots.fill(0);
                 table.payload = 0;
+                table.sparse = false;
+                table.mixed_values = false;
                 Ok(Value::Undefined)
             }
             166 | 172 => {
@@ -1074,6 +1175,61 @@ mod tests {
         let value = run(registry, 1, &[result.clone(), text("value")]);
         let done = run(registry, 1, &[result, text("done")]) == Value::Bool(true);
         (value, done)
+    }
+
+    #[test]
+    fn numeric_cursor_observes_alias_clear_and_does_not_consume_nonnumeric_values() {
+        let mut registry = values::Registry::default();
+        let map = run(&mut registry, 160, &[]);
+        let alias = map.clone();
+        run(&mut registry, 162, &[map.clone(), number(1.), number(3.)]);
+        run(&mut registry, 162, &[map.clone(), number(2.), number(5.)]);
+        let cursor = run(&mut registry, 173, &[map, number(2.)]);
+        assert_eq!(cursor_numbers(&cursor, false).unwrap().0, 3.);
+        run(&mut registry, 165, std::slice::from_ref(&alias));
+        run(&mut registry, 162, &[alias.clone(), number(1.), Value::Undefined]);
+        run(&mut registry, 162, &[alias, number(2.), number(-0.)]);
+        assert_eq!(cursor_numbers(&cursor, false), None);
+        assert_eq!(next(&mut registry, &cursor), (Value::Undefined, false));
+        assert_eq!(cursor_numbers(&cursor, false).unwrap().0.to_bits(), (-0.0f64).to_bits());
+        assert_eq!(next(&mut registry, &cursor), (Value::Undefined, true));
+    }
+
+    #[test]
+    fn numeric_windows_require_exact_order_and_values() {
+        for i in 0..MAX_ENTRIES {
+            assert!(index_key(&number(i as f64), i));
+            assert!(!index_key(&number(i as f64 + 0.25), i));
+        }
+        assert!(index_key(&number(-0.0), 0));
+        assert!(!index_key(&number(f64::NAN), 0));
+        for n in [-1., 1. + f64::EPSILON, 65536., f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(dense_index(n.to_bits()), None);
+        }
+        let mut registry = values::Registry::default();
+        let m = run(&mut registry, 160, &[]);
+        let sequence = [2.0, -0.0, f64::from_bits(0x7ff8_0000_0000_0001), -3.25];
+        for (index, n) in sequence.iter().enumerate() {
+            run(&mut registry, 162, &[m.clone(), number(index as f64), number(*n)]);
+        }
+        let (base, len, stride) = dense_window(&m, 161).unwrap();
+        assert_eq!(len, sequence.len() as u32);
+        for (index, n) in sequence.iter().enumerate() {
+            // SAFETY: the owner is live and not mutated while reading this window.
+            let bits = unsafe { base.add(index * stride as usize).cast::<f64>().read() }.to_bits();
+            assert_eq!(bits, n.to_bits());
+        }
+        assert!(dense_window(&m, 169).is_none());
+        run(&mut registry, 162, &[m.clone(), number(2.0), Value::Undefined]);
+        assert!(dense_window(&m, 161).is_none());
+        assert_eq!(dense_window(&m, 163).unwrap().1, 4);
+        run(&mut registry, 164, &[m.clone(), number(1.0)]);
+        assert!(dense_window(&m, 163).is_none());
+        run(&mut registry, 165, std::slice::from_ref(&m));
+        run(&mut registry, 162, &[m.clone(), number(-0.0), number(-0.0)]);
+        assert_eq!(dense_window(&m, 161).unwrap().1, 1);
+        run(&mut registry, 162, &[m.clone(), number(1.5), number(2.0)]);
+        assert!(dense_window(&m, 163).is_none());
     }
 
     #[test]

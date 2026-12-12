@@ -15,6 +15,18 @@ function switchTable(cases) {
 		texts.some(t => !t.isWellFormed() || Buffer.byteLength(t) > 127)) return;
 	const keys = texts.map(t => Buffer.from(t));
 	const maxLength = Math.max(...keys.map(key => key.length));
+	const table = (kind, used, probe, weight) => {
+		const header = [kind, used.length, probe, weight, keys.length], payload = [];
+		let offset = 0;
+		for (const id of used) {
+			if (!id) { header.push(0, 0, 0, 0); continue; }
+			const length = keys[id - 1].length;
+			header.push(id, offset & 127, offset >> 7, length);
+			payload.push(texts[id - 1]);
+			offset += length;
+		}
+		return String.fromCharCode(...header) + payload.join('');
+	};
 	for (let slots = 4; slots <= Math.min(64, 4 * keys.length); slots *= 2) {
 		if (slots < keys.length) continue;
 		const used = new Uint8Array(slots);
@@ -27,16 +39,28 @@ function switchTable(cases) {
 					if (used[slot]) continue weights;
 					used[slot] = i + 1;
 				}
-				const header = [1, slots, probe, weight, keys.length], payload = [];
-				let offset = 0;
-				for (const id of used) {
-					if (!id) { header.push(0, 0, 0, 0); continue; }
-					const length = keys[id - 1].length;
-					header.push(id, offset & 127, offset >> 7, length);
-					payload.push(texts[id - 1]);
-					offset += length;
+				return table(1, used, probe, weight);
+			}
+		}
+	}
+	// Equal-length product codes such as aa/ab/ba/bb have no unique byte
+	// projection. Every SilicTS string already carries this UTF-8 fingerprint.
+	// Search for two shifts at build time, preserving exact key verification.
+	const hashes = keys.map(key => key.reduce((hash, byte) => Math.imul(hash ^ byte, 16777619), 2166136261) >>> 0);
+	if (new Set(hashes).size !== hashes.length) return;
+	for (let slots = 4; slots <= Math.min(64, 4 * keys.length); slots *= 2) {
+		if (slots < keys.length) continue;
+		const used = new Uint8Array(slots);
+		for (let fold = 1; fold < 32; fold++) {
+			shifts: for (let shift = 0; shift <= 32 - Math.log2(slots); shift++) {
+				used.fill(0);
+				for (let i = 0; i < hashes.length; i++) {
+					const hash = hashes[i];
+					const slot = ((hash ^ (hash >>> fold)) >>> shift) & (slots - 1);
+					if (used[slot]) continue shifts;
+					used[slot] = i + 1;
 				}
-				return String.fromCharCode(...header) + payload.join('');
+				return table(2, used, fold, shift);
 			}
 		}
 	}

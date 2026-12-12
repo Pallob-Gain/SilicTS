@@ -210,11 +210,34 @@ function primitiveToken(kind, token, value) {
 	}
 }
 
+// Follow lexical const bindings, never an asserted literal type. Object
+// reads need the module pass's exact read-site proof (no escapes, getters
+// or writers). A module binding may still be in its temporal dead zone.
+// The caller evaluates the original expression before constructing a value.
+function constantJsonText(compiler, node) {
+	for (let depth = 0; depth <= 32; depth++) {
+		if (ts.isStringLiteralLike(node)) return node.text;
+		const property = compiler.modulePropertyReads?.get(node);
+		if (typeof property === 'string') return property;
+		if (ts.isParenthesizedExpression(node)) {
+			node = node.expression;
+			continue;
+		}
+		if (!ts.isIdentifier(node)) return;
+		const symbol = compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
+		if (!decl || symbol.declarations?.length !== 1 || !ts.isVariableDeclaration(decl) ||
+			!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent) ||
+			!(decl.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(decl.parent.parent) ||
+			decl.getSourceFile() !== node.getSourceFile() || decl.end > node.pos) return;
+		node = decl.initializer;
+	}
+}
+
 export function literalJsonRecord(compiler, call, nodes) {
-	const input = call.arguments[0];
-	if (compiler.packageVersion !== 38 || call.arguments.length !== 1 || !ts.isStringLiteralLike(input) ||
+	if (compiler.packageVersion !== 38 || call.arguments.length !== 1 ||
 		call.questionDotToken || call.expression.questionDotToken) return;
-	const text = input.text;
+	const text = constantJsonText(compiler, call.arguments[0]);
+	if (text === undefined) return;
 	// A 4 KiB input, one container and at most 16 members are strictly
 	// inside every relevant input, depth, decoded value and key budget.
 	if (text[0] !== '{' || text.length > 4096 || !text.isWellFormed() || Buffer.byteLength(text) > 4096) return;

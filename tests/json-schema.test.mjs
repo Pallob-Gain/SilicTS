@@ -78,11 +78,41 @@ test('invalid JSON, duplicate keys, extra fields and uncertain primitive convers
 		const g = JSON.parse<{x: f32}>('{"x":0.1}');
 		const h = JSON.parse<{x: number}>('{"x":1,"other":2}');
 		const i = JSON.parse<{x: boolean}>('{"x":0}');
-		const input = '{"x":1}';
+		let input = '{"x":1}';
 		const j = JSON.parse<{x: number}>(input);
 		const k = JSON.parse(input);
 	`);
 	assert.deepEqual(calls.map(([op]) => op), [129,129,129,209,209,209,209,209,209,209,129]);
+});
+
+test('immutable text aliases preserve fresh records without treating mutable producers as constants', () => {
+	const { binary, sourceMap } = compileSourceArtifact(`
+		interface Device {id:number;name:string;on:boolean}
+		const table={text:'{"id":7,"name":"lamp","on":true}'};
+		function known(){const text=table.text; const copy=text; return JSON.parse<Device>(copy);}
+		function raw(){const x='{"n":1}'; return JSON.parse(x);}
+		const moving={text:'{"n":1}'};
+		const saved=moving;
+		function aliased(){return JSON.parse<{n:number}>(moving.text);}
+		saved.text='{"n":2}';
+		let content='{"n":3}';
+		function variable(){const x=content; return JSON.parse(x);}
+		function shadowed(content:string){const x=content;return JSON.parse(x);}
+		function bad(){const broken='{"n":2,"n":3}'; return JSON.parse<{n:number}>(broken);}
+		console.log(known(),raw(),aliased(),variable(),shadowed('null'),bad());
+	`, { fileName: 'schema.ts', packageVersion: 38 });
+	for (const [name, opcode] of Object.entries({ known: 0, raw: 0, aliased: 209, variable: 129, shadowed: 129, bad: 209 })) {
+		const start = instructionOffset(binary, sourceMap.functions.find(f => f.name === name).id);
+		const offsets = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => start + 8 * i);
+		assert.equal(offsets.filter(i => binary[i] === OP.STRUCT_NEW).length, opcode ? 0 : 1, name);
+		const calls = offsets.filter(i => binary[i] === OP.VALUE_OP).map(i => binary.readUInt16LE(i + 2));
+		assert.deepEqual(calls, opcode ? [opcode] : [], name);
+	}
+	assert.throws(() => compile(`
+		console.log(run());
+		const input='{"n":1}';
+		function run(){return JSON.parse<{n:number}>(input);}
+	`), /before initialization/);
 });
 
 test('flat mixed records select slot actions and larger objects carry UTF-8 sorted dispatch', () => {

@@ -180,6 +180,8 @@ extern "C" {
     fn uvm_watchdog_feed() -> i32;
     fn uvm_watchdog_stop() -> i32;
     fn uvm_owner_initialize();
+    fn uvm_owner_checkpoint_due() -> i32;
+    fn uvm_owner_record_rest();
     /// Sleep until notified or for at most `microseconds`; see uvm_owner_events.h.
     fn uvm_owner_sleep(microseconds: u32);
     #[cfg(feature = "threading")]
@@ -358,7 +360,6 @@ fn drain_tx(device: &mut Device) -> Result<(), String> {
     }
     Ok(())
 }
-const ASYNC_CHECKPOINT_INTERVAL_US: f64 = 10_000.0;
 /// Console commands, and the control a reset, dispose or reboot command
 /// cancels running execution with. Production firmware has none.
 #[cfg(feature = "console-input")]
@@ -368,11 +369,10 @@ type ConsoleInput = ();
 struct Hardware(
     Rc<RefCell<Device>>,
     ConsoleInput,
-    f64, // Last completed OS cooperation, using the hardware monotonic clock.
 );
 impl Hardware {
     fn new(device: Rc<RefCell<Device>>, console: ConsoleInput) -> Self {
-        Self(device, console, unsafe { uvm_monotonic_us() })
+        Self(device, console)
     }
 }
 impl PlatformHardware for Hardware {
@@ -842,14 +842,14 @@ impl PlatformHardware for Hardware {
             console.borrow_mut().poll(control)?;
         }
         unsafe { uvm_scheduler_yield() };
-        self.2 = unsafe { uvm_monotonic_us() };
+        unsafe { uvm_owner_record_rest() };
         Ok(())
     }
     fn async_checkpoint(&mut self) -> Result<(), String> {
         // Called only between completed async jobs. This permits the RTOS idle
         // task to run without preempting synchronous JS or dispatching another
         // JS callback/native completion. Explicit watchdog feeding is separate.
-        if unsafe { uvm_monotonic_us() } - self.2 >= ASYNC_CHECKPOINT_INTERVAL_US {
+        if unsafe { uvm_owner_checkpoint_due() } != 0 {
             self.scheduler_yield()?;
         }
         Ok(())

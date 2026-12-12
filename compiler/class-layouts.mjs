@@ -1,9 +1,11 @@
 // SilicTS ordered constructor plans for native scalar fields. Project license not selected.
 import ts from 'typescript';
+import { fitsRecordBody } from './records.mjs';
 
 const K = ts.SyntaxKind;
 const has = (node, kind) => node.modifiers?.some(modifier => modifier.kind === kind);
-const literal = node => ts.isNumericLiteral(node) || node.kind === K.TrueKeyword || node.kind === K.FalseKeyword ||
+const literal = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) ||
+	node.kind === K.TrueKeyword || node.kind === K.FalseKeyword ||
 	ts.isPrefixUnaryExpression(node) && (node.operator === K.MinusToken || node.operator === K.PlusToken) &&
 	ts.isNumericLiteral(node.operand);
 
@@ -38,11 +40,13 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		const add = (name, expression) => {
 			if (!ts.isIdentifier(name) || !validKey(name.text) || keys.has(name.text)) return false;
 			const type = checker.getTypeAtLocation(name);
-			const kind = kindOf(type);
+			// A copied string or object is an ordinary managed Value. Keep it
+			// outside the scalar words and retain the caller's exact identity.
+			const kind = kindOf(type) || (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object) ? 13 : 0);
 			if (!kind) return false;
 			const field = { key: name.text, kind };
 			if (literal(expression)) {
-				if (scalar(expression) !== kind) return false;
+				if (ts.isStringLiteralLike(expression) ? kind !== 13 : scalar(expression) !== kind) return false;
 				field.initializer = expression;
 			} else {
 				const parameter = ctor?.parameters[params.length];
@@ -117,6 +121,6 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			fields.push([key, kind]);
 			inputs.push(value);
 		}
-		return { fields, inputs };
+		if (fitsRecordBody(fields)) return { fields, inputs };
 	};
 }

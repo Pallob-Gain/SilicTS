@@ -100,7 +100,7 @@ pub struct Function {
     pub(crate) verified_tags: Vec<Option<u8>>,
     pub(crate) suspensions: Vec<aot::SuspendMask>,
     pub(crate) releases: Vec<aot::SuspendMask>,
-    pub(crate) clock_import: Option<usize>,
+    pub(crate) bindings: crate::bindings::Bindings,
     pub captures: usize,
     pub is_async: bool,
     pub is_generator: bool,
@@ -148,7 +148,7 @@ impl Function {
             return None;
         }
         match op {
-            Operation::Value { opcode: 35, b, c: 0, .. } if self.clock_import == Some(b) => Some("clock_us"),
+            Operation::Value { opcode: 35, b, c: 0, .. } if self.bindings.clock == Some(b) => Some("clock_us"),
             Operation::Value { opcode: 49, b: 0, c: 0, .. } => Some("clock_us"),
             Operation::Value { opcode: 48, b: 0, c: 0, .. } => Some("wall_time_ms"),
             _ => None,
@@ -167,15 +167,34 @@ pub struct Program {
 }
 
 impl Program {
-    /// Keep a suffix of the caller's registers as the callee's parameter
-    /// prefix. There is no data pointer across growth of the frame arena.
-    /// All edges, including unwinding, must leave every argument intact.
+    /// A single read of one parameter, with no other effects. The emitted
+    /// bridge retains the caller's inputs through the result publication.
+    pub(crate) fn reference_result(&self, caller: &Function, target: usize, args: usize) -> Option<usize> {
+        let callee = &self.functions[target];
+        let [Block { operation: Operation::Return { register }, .. }] = callee.blocks.as_slice() else {
+            return None;
+        };
+        (*register < callee.arity && callee.releases.is_empty()
+            && self.call_window(caller, target, args) & aot::BORROW_SUFFIX != 0).then_some(*register)
+    }
+
+    /// Lend a read-only argument window across a synchronous call. A
+    /// suffix overlaps the parameter prefix, while other windows move
+    /// temporarily. Neither keeps a pointer across frame arena growth.
+    /// Every edge must preserve all inputs, including a thrown exception.
     pub(crate) fn call_window(&self, caller: &Function, target: usize, args: usize) -> usize {
         let count = args >> 16;
         if self.abi_version != aot::TYPED_ABI_VERSION
             || count == 0 || count > uvm_runtime::MAX_CALL_ARGUMENTS
-            || (args & 0xffff) + count != caller.registers || caller.verified_tags.is_empty()
+            || (args & 0xffff) + count > caller.registers || caller.verified_tags.is_empty()
         {
+            return args;
+        }
+        let first = args & 0xffff;
+        if first + count != caller.registers
+            && (first..first + count).all(|r| matches!(caller.verified_tags.get(r), Some(Some(1 | 2 | 4..=15))))
+        {
+            // A pure scalar copy has no root traffic to eliminate.
             return args;
         }
         let callee = &self.functions[target];
@@ -189,8 +208,11 @@ impl Program {
         for block in &callee.blocks {
             if block.catch.is_some_and(|c| c.register < count)
                 || crate::values::writes(block.operation).into_iter().flatten().any(|r| r < count)
-                || matches!(block.operation, Operation::Return { register } if register < count)
-                || matches!(block.operation, Operation::Value { opcode: 3, b, c, .. } if b < count && c != 0)
+                // The last-leaf/string hints are optional transfers. The
+                // machine copies on escape from a borrowed parameter.
+                // MOVE_OWNED changes the logical charge, so never elide it.
+                || matches!(block.operation, Operation::Value { opcode: 3, b, c, .. }
+                    if b < count && !matches!(c, 0 | aot::MOVE_LAST_STRING | aot::MOVE_LAST_LEAF))
             {
                 return args;
             }
@@ -272,7 +294,7 @@ impl Program {
         };
         program.abi_version = aot::TYPED_ABI_VERSION;
         program.fingerprint = fingerprint;
-        let clock_import = package.aot_clock_import();
+        let bindings = crate::bindings::Bindings::verified(package);
         let positions = field_positions(&program.constants);
         // Only an immutable, fully verified package can supply presence facts.
         // Never trust source assertions, speculative scalar kinds or edited IR.
@@ -283,7 +305,7 @@ impl Program {
             function.verified_tags = (0..function.registers)
                 .map(|reg| package.aot_register_tag(id, reg))
                 .collect();
-            function.clock_import = clock_import;
+            function.bindings = bindings.clone();
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
@@ -430,7 +452,7 @@ impl Program {
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
                 releases: Vec::new(),
-                clock_import: None,
+                bindings: Default::default(),
                 captures: function.captures,
                 is_async: function.is_async,
                     is_generator: function.is_generator,

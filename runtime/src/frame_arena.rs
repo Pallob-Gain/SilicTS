@@ -10,12 +10,21 @@ pub(super) struct Registers {
     base: usize,
 }
 
-// At most 32 frames of 256 registers. Two indices fit the same space
-// as the old base pointer on Xtensa. Neither borrows a Vec address.
+// At most 32 frames of 256 registers. Saved offsets and a u16 result
+// register keep SuspendedFrame the same size on Xtensa.
 #[derive(Clone, Copy)]
 pub(super) struct Caller {
     start: u16,
     end: u16,
+    first: u8,
+    borrowed: u8,
+}
+
+impl Caller {
+    #[inline]
+    pub(super) fn borrows(self, slot: usize) -> bool {
+        slot < self.borrowed as usize
+    }
 }
 
 impl From<Vec<Option<Value>>> for Registers {
@@ -46,12 +55,29 @@ impl Registers {
     pub(super) fn enter(&mut self, args: std::ops::Range<usize>, size: usize, borrow: bool) -> Result<Caller> {
         let end = self.slots.len();
         debug_assert!(end <= crate::MAX_CALL_DEPTH * 256);
-        let caller = Caller { start: self.base as u16, end: end as u16 };
+        let caller = Caller {
+            start: self.base as u16,
+            end: end as u16,
+            first: args.start as u8,
+            borrowed: if borrow { args.len() as u8 } else { 0 },
+        };
         let overlap = if borrow && args.end == self.len() { args.len() } else { 0 };
         let next = end - overlap;
         self.slots.try_reserve_exact(size - overlap).map_err(|_| "call frame allocation failed")?;
         if overlap == 0 {
-            self.slots.extend_from_within(self.base + args.start..self.base + args.end);
+            let source = self.base + args.start..self.base + args.end;
+            if borrow {
+                // Non-suffix arguments have other live caller slots after
+                // them. Lend the actual roots until leave(), with no retain,
+                // release or borrowed address across possible arena growth.
+                // Reservation above is the last fallible step.
+                for index in source {
+                    let value = self.slots[index].take();
+                    self.slots.push(value);
+                }
+            } else {
+                self.slots.extend_from_within(source);
+            }
         }
         self.slots.resize_with(next + size, || None);
         self.base = next;
@@ -61,6 +87,14 @@ impl Registers {
     /// Drop every local before writing the result into the restored caller.
     /// The backing allocation remains available to all subsequent calls.
     pub(super) fn leave(&mut self, caller: Caller) {
+        if caller.borrowed != 0 && self.base == caller.end as usize {
+            let first = caller.start as usize + caller.first as usize;
+            for index in 0..caller.borrowed as usize {
+                debug_assert!(self.slots[first + index].is_none());
+                debug_assert!(self.slots[self.base + index].is_some());
+                self.slots[first + index] = self.slots[self.base + index].take();
+            }
+        }
         self.slots.truncate(caller.end as usize);
         self.base = caller.start as usize;
     }
@@ -87,6 +121,30 @@ mod tests {
             panic!("interrupt nested calls");
         }));
         assert!(result.is_err());
+        assert_eq!(std::rc::Rc::strong_count(&root), 1);
+    }
+
+    #[test]
+    fn middle_window_lends_roots_through_nested_borrow_and_failure() {
+        let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
+        let mut regs = Registers::from(vec![Some(Value::Bool(false)), Some(Value::Cell(root.clone())),
+            Some(Value::Number(17.)), Some(Value::Bool(true))]);
+        assert!(regs.enter(1..3, usize::MAX, true).is_err());
+        assert!(regs[1].is_some());
+        let outer = regs.enter(1..3, 4, true).unwrap();
+        assert!(outer.borrows(1));
+        assert!(!outer.borrows(2));
+        let nested = regs.enter(0..1, 256, true).unwrap();
+        assert_eq!(std::rc::Rc::strong_count(&root), 2);
+        assert!(matches!(&regs[0], Some(Value::Cell(c)) if std::rc::Rc::ptr_eq(c, &root)));
+        regs.leave(nested);
+        assert_eq!(regs[1], Some(Value::Number(17.)));
+        regs.leave(outer);
+        assert_eq!(regs[0], Some(Value::Bool(false)));
+        assert!(matches!(&regs[1], Some(Value::Cell(c)) if std::rc::Rc::ptr_eq(c, &root)));
+        assert_eq!(regs[2], Some(Value::Number(17.)));
+        assert_eq!(regs[3], Some(Value::Bool(true)));
+        drop(regs);
         assert_eq!(std::rc::Rc::strong_count(&root), 1);
     }
 

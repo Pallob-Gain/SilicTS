@@ -32,8 +32,12 @@ test('compiled C++ ABI2 preserves exact values, f32 bits, reset and checked argu
 	assert.doesNotMatch(wrapper,/static_cast<double>/);
 	const entry=path.join(directory,'main.ts');
 	const input=path.join(directory,'main.uvm');
-	fs.writeFileSync(input,compileSource(fs.readFileSync(entry,'utf8'),{fileName:entry,target:'desktop'}));
-	const built=await buildAot({input,output:path.join(directory,process.platform==='win32'?'native.exe':'native'),clang,projectRoot:directory},{quiet:true});
+	fs.writeFileSync(input,compileSource(fs.readFileSync(entry,'utf8'),{fileName:entry,target:'desktop',packageVersion:38}));
+	const emitIr=path.join(directory,'native.ll');
+	const built=await buildAot({input,emitIr,output:path.join(directory,process.platform==='win32'?'native.exe':'native'),clang,projectRoot:directory},{quiet:true});
+	const ir=fs.readFileSync(emitIr,'utf8');
+	assert.match(ir,/call i32 @uvm_aot_abi2_\d+\(/);
+	assert.doesNotMatch(ir,/call i32 @uvm_aot_native_call\(/);
 	const result=spawnSync(built.output,[],{encoding:'latin1',windowsHide:true,input:'reset\nquit\n',timeout:15000});
 	assert.equal(result.status,0,result.stderr);
 	const snapshots=decodeOutput(result.stdout);

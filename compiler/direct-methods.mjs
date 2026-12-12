@@ -1,6 +1,6 @@
 // SilicTS exact-instance method analysis. Project license not selected.
 import ts from 'typescript';
-import { receiverChoice } from './class-choices.mjs';
+import { assignedReceiver, receiverChoice, receiverOrigins } from './class-choices.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
@@ -16,7 +16,7 @@ function substitutesObject(node) {
 // actual arguments only for private module helpers whose every reference is
 // a direct call. Callback use (including object shorthand) opens the set.
 function closedInputs(compiler) {
-	const callers = new Map(), written = new Set();
+	const callers = new Map(), written = new Set(), stores = new Map();
 	for (const fn of compiler.graph.functions) {
 		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.length && !fn.asteriskToken &&
 			fn.parameters.length && fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
@@ -38,14 +38,20 @@ function closedInputs(compiler) {
 				if (ts.isParameter(decl) || ts.isVariableDeclaration(decl) || ts.isClassDeclaration(decl)) {
 					let target = node;
 					while (wrapper(target.parent)) target = target.parent;
-					if (ts.isAssignmentTarget(target)) written.add(decl);
+					if (ts.isAssignmentTarget(target)) {
+						written.add(decl);
+						if (ts.isVariableDeclaration(decl)) {
+							if (!stores.has(decl)) stores.set(decl, []);
+							stores.get(decl).push(target);
+						}
+					}
 				}
 			}
 		}
 		ts.forEachChild(node, visit);
 	}
 	for (const file of compiler.graph.files) visit(file);
-	return { callers, written };
+	return { callers, written, stores };
 }
 
 const wrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
@@ -201,27 +207,51 @@ export function directMethodSites(compiler, records, numberProducer) {
 	// independent of the parameter type or a narrowing inside the helper.
 	const parameters = new Map();
 	function parameterChoice(access, key) {
-		const selector = declaration(access.expression);
+		let selector = declaration(access.expression);
+		// A const alias in this activation preserves the original selector.
+		// A second activation cannot use the caller's local tag.
+		const owner = ts.findAncestor(access, ts.isFunctionLike);
+		for (let depth = 0; depth < 32 && selector && ts.isVariableDeclaration(selector); depth++) {
+			if (!ts.isVariableDeclarationList(selector.parent) || !(selector.parent.flags & ts.NodeFlags.Const) ||
+				!selector.initializer || !ts.isIdentifier(selector.name) || inputs.written.has(selector) ||
+				selector.end > access.pos || ts.findAncestor(selector, ts.isFunctionLike) !== owner) return;
+			selector = declaration(selector.initializer);
+		}
 		if (!selector || !ts.isParameter(selector) || inputs.written.has(selector)) return;
 		const fn = selector.parent, calls = inputs.callers.get(fn);
-		if (!calls || calls.length < 2 || fn.parameters.length >= 32 ||
-			ts.findAncestor(access, ts.isFunctionLike) !== fn) return;
+		if (!calls?.length || fn.parameters.length >= 32 || owner !== fn) return;
 		if (!parameters.has(selector)) {
 			parameters.set(selector, undefined);
-			const index = fn.parameters.indexOf(selector), tag = new Map(), table = [];
+			const index = fn.parameters.indexOf(selector), tag = new Map(), table = [], fixed = [];
 			for (const call of calls) {
-				const members = origin(call.arguments[index]);
+				const arg = call.arguments[index], members = origin(arg);
 				if (!members) return;
+				const source = choices.get(members)?.length > 1 && receiverOrigins(call, arg, choiceFacts);
+				if (!source) {
+					fixed.push([call, members]);
+					continue;
+				}
+				// Use the arm order established at the first dynamic call.
+				// The selector is produced once, alongside the actual object.
+				// Do not re-read a condition after argument side effects.
+				if (!table.length) table.push(...source.arms);
+				if (source.arms.length !== table.length) return;
+				const reverse = table.length === 2 && table[0] === source.arms[1] && table[1] === source.arms[0];
+				if (!reverse && !source.arms.every((slot, i) => table[i] === slot)) return;
+				tag.set(call, { selector: source.selector, reverse });
+			}
+			for (const [call, members] of fixed) {
 				let ordinal = table.indexOf(members);
 				if (ordinal < 0) {
-					if (table.length >= 8) return;
+					if (fixed.length !== calls.length || table.length >= 8) return;
 					ordinal = table.push(members) - 1;
 				}
 				tag.set(call, ordinal);
 			}
 			if (table.length < 2) return;
 			// Two alternatives use a single JUMP_FALSE, where true is arm 0.
-			if (table.length === 2) for (const [call, index] of tag) tag.set(call, index === 0);
+			if (table.length === 2) for (const [call, index] of tag)
+				if (typeof index === 'number') tag.set(call, index === 0);
 			parameters.set(selector, { table, tag });
 		}
 		const plan = parameters.get(selector);
@@ -249,6 +279,18 @@ export function directMethodSites(compiler, records, numberProducer) {
 	// Numeric indices on arrays cannot overwrite ordinary member names.
 	const written = new Set(), branches = new Map();
 	const choiceFacts = { origin, declaration, written: inputs.written };
+	const assignments = new Map();
+	function assignedChoice(access, key) {
+		const selector = declaration(access.expression);
+		if (!selector || !inputs.stores.has(selector) || selector.end > access.pos) return;
+		if (!assignments.has(selector)) assignments.set(selector,
+			assignedReceiver(selector, inputs.stores.get(selector), compiler, origin));
+		const plan = assignments.get(selector);
+		if (!plan || ts.findAncestor(access, ts.isFunctionLike) !== plan.owner) return;
+		const arms = plan.variants.map(members => members.get(key));
+		if (arms.every(Boolean) && new Set(arms).size > 1)
+			return { selector, arms, key, stores: plan.stores };
+	}
 	let arbitraryKeys = false, numericKeys = false;
 	function writeKey(key) {
 		// A selector's declared literal type can disagree with its value
@@ -273,8 +315,9 @@ export function directMethodSites(compiler, records, numberProducer) {
 			// through unknown views still invalidate the key for everyone.
 			const assigning = ts.isAssignmentTarget(target);
 			const call = node.parent;
-			const choice = !member && members && !base && !ts.isDeleteExpression(target.parent) &&
-				(receiverChoice(node, node.expression, name, choiceFacts) ?? parameterChoice(node, name));
+			const choice = !member && name && !base && !ts.isOptionalChain(node) && !ts.isDeleteExpression(target.parent) &&
+				(members ? receiverChoice(node, node.expression, name, choiceFacts) ?? parameterChoice(node, name)
+					: assignedChoice(node, name));
 			const accessors = choice && choice.arms.every(s => s.get && (!assigning || s.set));
 			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
 				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&

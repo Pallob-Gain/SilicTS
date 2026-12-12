@@ -24,7 +24,7 @@ struct SuspendedFrame {
     function: usize,
     base: frame_arena::Caller,
     register_strings: usize,
-    destination: usize,
+    destination: u16,
 }
 
 pub(super) struct Machine<'a> {
@@ -169,6 +169,11 @@ impl Machine<'_> {
             .metrics
             .instructions
             .saturating_add(u64::from(executed));
+        self.check_control()
+    }
+
+    #[inline]
+    fn check_control(&mut self) -> i32 {
         #[cfg(feature = "threading")]
         if let Some(error) = self.native.threading.fatal() {
             return self.trap(error);
@@ -342,8 +347,20 @@ impl Machine<'_> {
         }
     }
 
+    #[inline]
+    fn borrowed_parameter(&self, id: usize) -> bool {
+        self.suspended.last().is_some_and(|frame| frame.base.borrows(id))
+    }
+
     pub(super) fn return_value(&mut self, register_id: usize) -> i32 {
-        match self.registers.get_mut(register_id).and_then(Option::take) {
+        // A return is an ownership boundary. The caller still owns a
+        // borrowed input, so only this escaping result needs a retain.
+        let result = if self.borrowed_parameter(register_id) {
+            self.registers[register_id].clone()
+        } else {
+            self.registers.get_mut(register_id).and_then(Option::take)
+        };
+        match result {
             Some(value) => {
                 self.returned = Some(value);
                 OK
@@ -376,7 +393,7 @@ impl Machine<'_> {
     }
 
     pub(super) fn prepare_call(&mut self, callee: usize, destination: usize, window: usize) -> i32 {
-        // Moving between frames on this Machine only clones existing roots.
+        // Moving between frames only lends or clones existing roots.
         // Retained allocations cannot grow until a callee operation invalidates
         // the bound; dropping a frame can only make this upper bound looser.
         match self.push_frame(callee, destination, window) {
@@ -385,12 +402,12 @@ impl Machine<'_> {
         }
     }
 
-    fn push_frame(&mut self, callee: usize, destination: usize, window: usize) -> Result<()> {
+    fn checked_arguments(&mut self, callee: usize, destination: usize, window: usize)
+        -> Result<(std::ops::Range<usize>, usize)> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err("call stack depth exceeds 32 frames".into());
         }
-        let borrow = window & aot::BORROW_SUFFIX != 0;
-        let range = arguments(window & !aot::BORROW_SUFFIX, self.registers.len()).ok_or("invalid call arguments")?;
+        let range = arguments(window, self.registers.len()).ok_or("invalid call arguments")?;
         let target = self.functions.get(callee).ok_or("invalid call target")?;
         if destination >= self.registers.len() || range.len() > target.registers {
             return Err("invalid call arguments".into());
@@ -416,6 +433,44 @@ impl Machine<'_> {
                 }
             }
         }
+        Ok((range, argument_strings))
+    }
+
+    /// The compiler proved a single RETURN of one positional parameter.
+    /// No callee instruction can mutate or suspend its input window. Keep
+    /// its logical quota, call-depth and cancellation checks even though no
+    /// physical frame is required. Only the escaping result gets an owner.
+    pub(super) fn forward_ref(&mut self, callee: usize, destination: usize, window: usize, parameter: usize) -> i32 {
+        let (args, _) = match self.checked_arguments(callee, destination, window) {
+            Ok(input) => input,
+            Err(error) => return self.trap(error),
+        };
+        if parameter >= args.len() || self.budget != 0 {
+            return self.trap("invalid native reference projection");
+        }
+        #[cfg(feature = "profiling")]
+        self.native.profiler.enter(callee, false, self.call_depth() as usize + 1);
+        self.set_failure(callee, 0);
+        let status = self.check_control();
+        #[cfg(feature = "profiling")]
+        self.native.profiler.leave();
+        if status != OK {
+            return status;
+        }
+        self.account(1);
+        let source = args.start + parameter;
+        let value = self.registers[source].as_ref().expect("checked call input").clone();
+        if let Err(error) = self.assign(destination, value) {
+            return self.trap(error);
+        }
+        self.reclaim_position();
+        OK
+    }
+
+    fn push_frame(&mut self, callee: usize, destination: usize, window: usize) -> Result<()> {
+        let borrow = window & aot::BORROW_SUFFIX != 0;
+        let (range, argument_strings) = self.checked_arguments(callee, destination, window & !aot::BORROW_SUFFIX)?;
+        let target = &self.functions[callee];
         // Reserve both halves before switching frames. Once enter succeeds
         // the caller descriptor must be installed without another allocation.
         self.suspended.try_reserve(1).map_err(|_| "call frame allocation failed")?;
@@ -424,7 +479,7 @@ impl Machine<'_> {
             function: self.function_id,
             base,
             register_strings: self.register_strings,
-            destination,
+            destination: destination as u16,
         });
         self.suspended_strings += self.register_strings;
         self.register_strings = argument_strings;
@@ -474,7 +529,7 @@ impl Machine<'_> {
                 let Some(value) = self.returned.take() else {
                     return self.trap("native function returned without a value");
                 };
-                match self.assign(caller.destination, value) {
+                match self.assign(caller.destination as usize, value) {
                     Ok(()) => {
                         self.reclaim_position();
                         OK
@@ -650,6 +705,28 @@ impl Machine<'_> {
         Some(list.window())
     }
 
+    // ABI2 receives a borrowed window containing exactly its verified inputs.
+    // Keep opcode 35's collection, thread, quota and trap order on this path.
+    #[inline(always)]
+    pub(super) fn exact_call<const N: usize, const BUFFERS: usize>(
+        &mut self, destination: usize, first: usize, entry: native::ExactBinding,
+    ) -> i32 {
+        if self.native.collect_cycles_if_needed() { self.retained_storage = None; }
+        #[cfg(feature = "threading")]
+        if self.native.threading.worker() {
+            return self.trap("native binding is not transferable to an application worker thread");
+        }
+        self.retained_storage = None;
+        let Some(args) = self.registers.get(first..first.saturating_add(N)) else {
+            return self.trap("invalid native call arguments");
+        };
+        let result = native::exact::direct::<N, BUFFERS>(entry, args, &mut self.native.external_states);
+        match result.and_then(|value| self.assign(destination, value)) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     // Keep the native call's collection point and commit exactly once. A
     // clock read has no arguments, captures, retained payload or async work.
     pub(super) fn read_clock<const WALL: bool>(&mut self, destination: usize, out: &mut f64) -> i32 {
@@ -699,6 +776,12 @@ impl Machine<'_> {
     // Numeric array writes need no temporary key or argument window. As with
     // VALUE_OP/SET, only an existing scalar slot can bypass the growth check.
     fn sequence_set(&mut self, a: usize, b: usize, c: usize) -> Result<()> {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        let c = if c & aot::ARRAY_MOVE_SOURCE as usize != 0 {
+            let source = c & !(aot::ARRAY_MOVE_SOURCE as usize);
+            if self.store_fresh_record(a, b, source) { return Ok(()); }
+            source
+        } else { c };
         let target = register(&self.registers, a)?;
         let index = register(&self.registers, b)?;
         let value = register(&self.registers, c)?;
@@ -715,11 +798,32 @@ impl Machine<'_> {
         self.native.values.sequence_set(target, index, value, other)
     }
 
+    // Transfer the only temporary owner into an existing slot. Validate
+    // everything before consuming it. Growth, holes outside the array,
+    // wrong receivers and pressure use the original checked sequence path.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    fn store_fresh_record(&mut self, a: usize, b: usize, source: usize) -> bool {
+        let Some(index) = self.registers.get(b).and_then(Option::as_ref)
+            .and_then(values::numeric_array_index) else { return false };
+        let Ok([Some(Value::Array(array)), value]) = self.registers.get_disjoint_mut([a, source]) else {
+            return false;
+        };
+        if !matches!(value, Some(Value::Heap(_))) { return false; }
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES {
+            return false;
+        }
+        let mut array = array.borrow_mut();
+        let Some(slot) = array.items.get_mut(index) else { return false };
+        *slot = value.take();
+        true
+    }
+
     // No user code, call, yield or safepoint between allocation and the
     // fixed emitter's stores. The old destination stays live through quota
     // checks, exactly as it does for the interpreter's STRUCT_NEW.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    pub(super) fn alloc_scalar(&mut self, dst: usize, layout_id: usize) -> Result<*mut u8> {
+    pub(super) fn alloc_scalar(&mut self, dst: usize, layout_id: usize, batch: bool) -> Result<*mut u8> {
         let Some(Value::RecordLayout(layout)) = self.constants.get(layout_id) else {
             return Err(typed::panic::typed_violation());
         };
@@ -736,7 +840,7 @@ impl Machine<'_> {
             self.retained_storage = None;
             active + self.native.non_value_storage_bytes()
         };
-        let record = self.native.values.reserve_native_struct(layout, other)?;
+        let record = self.native.values.reserve_native_struct(layout, other, batch)?;
         let address = record.init_address();
         self.assign(dst, Value::Heap(record))?;
         Ok(address)
@@ -777,7 +881,9 @@ impl Machine<'_> {
                 // Primitive payloads are canonical (unused high bits zero).
                 // Modify just the low bytes, with native byte order, leaving
                 // the upper bytes and the discriminant unchanged.
-                let bits = std::ptr::from_mut(&mut value.bits).cast::<u8>();
+                // Form a raw pointer directly. MCU slots guarantee word
+                // alignment, which need not be Rust's full u64 alignment.
+                let bits = (&raw mut value.bits).cast::<u8>();
                 #[cfg(target_endian = "big")]
                 let bits = bits.wrapping_add(8 - primitives::width(kind)? as usize / 8);
                 Some(bits)
@@ -933,6 +1039,43 @@ impl Machine<'_> {
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn dense_window(&self, source: usize, selector: usize) -> Option<(*const u8, u32, u32)> {
+        collections::dense_window(self.registers.get(source)?.as_ref()?, selector)
+    }
+
+    /// A successful projection leaves only native arithmetic and an
+    /// in-place Number store. No allocation, charged data or reference
+    /// may be skipped. A refusal does not advance the iterator.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn cursor_numbers(
+        &mut self, slots: u32, mut scratch: u64, values: &mut [f64; 3],
+    ) -> Option<*mut f64> {
+        let source = slots as u8 as usize;
+        let input = (slots >> 8) as u8 as usize;
+        let output = (slots >> 16) as u8 as usize;
+        let pair = slots >> 24 != 0;
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
+        let Value::Number(acc) = self.registers.get(input)?.as_ref()? else { return None };
+        if !matches!(self.registers.get(output)?, Some(Value::Number(_))) { return None; }
+        let count = scratch as u8;
+        for _ in 0..count {
+            scratch >>= 8;
+            if !matches!(self.registers.get(scratch as u8 as usize)?,
+                None | Some(Value::Number(_) | Value::Bool(_) | Value::Null | Value::Undefined))
+            { return None; }
+        }
+        let (first, second) = collections::cursor_numbers(self.registers.get(source)?.as_ref()?, pair)?;
+        *values = [first, second, *acc];
+        let Some(Value::Number(slot)) = self.registers[output].as_mut() else { unreachable!() };
+        Some(std::ptr::from_mut(slot))
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     #[inline]
     pub(super) fn number_lookup<const OP: usize>(
         &mut self, dst: usize, source: usize, key: f64, tag: u32, out: &mut u64,
@@ -1062,9 +1205,24 @@ impl Machine<'_> {
         let Value::JsonSchema(schema) = register(&self.registers, schema)? else {
             return Err("JSON decoding requires a verified schema".into());
         };
-        self.retained_storage = None;
-        let mut other = *self.live_strings + self.register_strings + self.suspended_strings
-            + self.native.non_value_storage_bytes();
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        // On a verified flat parse, bound the entire synchronous transaction
+        // once. Include the maximum SyntaxError text on failure. Keep the
+        // exact path near pressure, for nested data, and for decode results.
+        let reserve = match input {
+            Value::String(text) if op == 209 => schema.flat_growth(text.len()),
+            _ => None,
+        };
+        let mut other = if let Some(growth) = reserve.filter(|growth| {
+            let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+            active + bound + growth + MAX_STRING_BYTES < MAX_STRING_STORAGE_BYTES * 3 / 4
+        }) {
+            self.retained_storage = self.retained_storage.map(|bytes| bytes + growth);
+            0
+        } else {
+            self.retained_storage = None;
+            active + self.native.non_value_storage_bytes()
+        };
         let registry = &mut self.native.values;
         // Borrow only the selected view for this synchronous decode. No
         // staging String, callbacks or mutations of the source backing. Drop
@@ -1082,6 +1240,7 @@ impl Machine<'_> {
         let decoded = match result {
             Ok(value) if op == 209 => return self.assign(destination, value).map(|()| OK),
             Err(error) => {
+                self.retained_storage = None;
                 if let Some(fatal) = error.fatal {
                     return Err(fatal);
                 }
@@ -1444,7 +1603,8 @@ impl Machine<'_> {
                 // An opaque slot may contain a handle, closure or cycle root.
                 // Only transfer leaf storage. Views retain their backing, and
                 // the verifier keeps this destination alive through frame exit.
-                if c == aot::MOVE_LAST_LEAF && a != b {
+                let can_transfer = || a != b && !self.suspended.last().is_some_and(|f| f.base.borrows(b));
+                if c == aot::MOVE_LAST_LEAF && can_transfer() {
                     match source {
                         Value::String(_) | Value::Buffer(_) | Value::ArrayBuffer(_)
                         | Value::ByteView(_) | Value::Date(_) => return self.transfer_value(a, b),
@@ -1460,7 +1620,7 @@ impl Machine<'_> {
                 // Strings are immutable. An identical string already in the
                 // destination has the same verified tag and live-byte charge.
                 if let Value::String(text) = source {
-                    if c == aot::MOVE_LAST_STRING && a != b {
+                    if c == aot::MOVE_LAST_STRING && can_transfer() {
                         return self.transfer_value(a, b);
                     }
                     if matches!(registers[a].as_ref(), Some(Value::String(old)) if old == text) {
@@ -2342,6 +2502,72 @@ mod accounting_tests {
     }
 
     #[test]
+    fn borrowed_argument_escapes_keep_aliases_and_restore_after_traps() {
+        let mut child = function(vec![instruction(16, 1, 0, 0)], 3);
+        child.arity = 2;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 16), child];
+        for first in [1, 14] {
+            for hint in [aot::MOVE_LAST_LEAF, aot::MOVE_LAST_STRING] {
+                let mut native = NativeState::default();
+                with_function(&mut native, &[], &[], &functions, |m| {
+                    let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+                    let held = Value::String("held".into());
+                    m.assign(first, Value::Cell(root.clone())).unwrap();
+                    m.assign(first + 1, held.clone()).unwrap();
+                    let window = aot::BORROW_SUFFIX | (2 << 16) | first;
+                    m.push_frame(1, 0, window).unwrap();
+                    assert_eq!(Rc::strong_count(&root), 2);
+                    assert_eq!(m.perform::<3>(2, 1, hint), OK);
+                    assert_eq!(m.registers[1].as_ref(), Some(&held));
+                    assert_eq!(m.register_strings, 8);
+                    assert_eq!(m.return_value(0), OK);
+                    assert_eq!(m.finish_call(OK), OK);
+                    assert_eq!(Rc::strong_count(&root), 3);
+                    assert_eq!(m.registers[first + 1].as_ref(), Some(&held));
+                    m.push_frame(1, first, window).unwrap();
+                    assert_eq!(m.return_value(1), OK);
+                    assert_eq!(m.finish_call(OK), OK);
+                    assert_eq!(Rc::strong_count(&root), 2);
+                    assert_eq!(m.registers[first].as_ref(), Some(&held));
+                    assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 16;
+                    m.push_frame(1, first, window).unwrap();
+                    assert_eq!(m.perform::<3>(2, 1, hint), TRAP);
+                    assert_eq!(m.finish_call(TRAP), TRAP);
+                    assert_eq!(m.registers[first + 1].as_ref(), Some(&held));
+                    assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn borrowed_projection_preserves_argument_budget_depth_and_caller_position() {
+        let mut child = function(vec![instruction(16, 1, 0, 0)], 2);
+        child.arity = 2;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 16), child];
+        for (room, depth, expected) in [(16, 0, OK), (15, 0, TRAP), (16, MAX_CALL_DEPTH - 1, TRAP)] {
+            let mut native = NativeState::default();
+            with_function(&mut native, &[], &[], &functions, |m| {
+                m.assign(1, Value::String("left".into())).unwrap();
+                m.assign(2, Value::String("held".into())).unwrap();
+                m.base_depth = depth;
+                *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - room;
+                m.set_failure(0, 3);
+                assert_eq!(m.forward_ref(1, 1, (2 << 16) | 1, 1), expected);
+                assert_eq!(m.failure_function(), 0);
+                assert_eq!(m.failure_pc(), if expected == OK { 0 } else { 3 });
+                assert_eq!(m.metrics.instructions, u64::from(expected == OK));
+                let result = if expected == OK { "held" } else { "left" };
+                assert_eq!(m.registers[1], Some(Value::String(result.into())));
+                assert_eq!(m.registers[2], Some(Value::String("held".into())));
+                assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+                assert!(m.suspended.is_empty());
+            });
+        }
+    }
+
+    #[test]
     fn borrowed_argument_charge_and_caller_survive_an_exception() {
         let mut child = function(vec![instruction(16, 2, 0, 0)], 3);
         child.arity = 2;
@@ -2458,6 +2684,43 @@ mod accounting_tests {
         drop(trial);
         assert!(empty.new_struct(layout, &Value::Null, &fields, available + 1).is_err());
         empty.new_struct(layout, &Value::Null, &fields, available).unwrap();
+    }
+
+    #[test]
+    fn numeric_cursor_preflights_lifetimes_quota_and_exhaustion_before_committing() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            m.value_operation(0, 160, 0).unwrap();
+            m.assign(1, Value::Number(4.0)).unwrap();
+            m.assign(2, Value::Number(9.0)).unwrap();
+            m.value_operation(3, 162, 3 << 16).unwrap();
+            m.assign(1, Value::Number(3.0)).unwrap();
+            m.value_operation(3, 173, 2 << 16).unwrap();
+            let slots = 3 | (2 << 8) | (2 << 16) | (1 << 24);
+            let scratch = 1 | (4 << 8);
+            let mut numbers = [0.; 3];
+            m.assign(4, Value::String("held".into())).unwrap();
+            assert!(m.cursor_numbers(slots, scratch, &mut numbers).is_none());
+            assert_eq!(m.register_strings, 4);
+            m.assign(4, Value::Null).unwrap();
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            *m.live_strings = room + 1;
+            assert!(m.cursor_numbers(slots, scratch, &mut numbers).is_none());
+            *m.live_strings = room;
+            let result = m.cursor_numbers(slots, scratch, &mut numbers).unwrap();
+            assert_eq!(numbers, [4., 9., 9.]);
+            // SAFETY: the live register slot has neither moved nor been
+            // observed since the successful projection.
+            unsafe { result.write(numbers[2] + numbers[0] * numbers[1]); }
+            assert_eq!(m.registers[2], Some(Value::Number(45.)));
+            assert!(m.cursor_numbers(slots, scratch, &mut numbers).is_none());
+            m.read_collection::<215>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(false)));
+            m.read_collection::<216>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Undefined));
+            m.read_collection::<215>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(true)));
+        });
     }
 
     #[test]

@@ -76,6 +76,17 @@ export class IteratorLanguage {
 		// return always fulfills with an object and a real boolean done flag.
 		// Other bodies keep result checks, including getters and thenables.
 		const steps = [];
+		const result = (expression, guard) => {
+			while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+			if (!ts.isObjectLiteralExpression(expression)) return false;
+			const fields = expression.properties;
+			if (fields.length !== 2 || !fields.every(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name))) return false;
+			const done = fields.find(p => p.name.text === 'done')?.initializer;
+			const value = fields.find(p => p.name.text === 'value')?.initializer;
+			if (!done || !value || ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(done.kind)) return false;
+			steps.push({ guard, done: done.kind === ts.SyntaxKind.TrueKeyword, value });
+			return true;
+		};
 		const plainResult = next.body.statements.length > 0 && next.body.statements.every((statement, i, all) => {
 			let guard;
 			if (i !== all.length - 1) {
@@ -84,14 +95,14 @@ export class IteratorLanguage {
 				statement = statement.thenStatement;
 				if (ts.isBlock(statement) && statement.statements.length === 1) statement = statement.statements[0];
 			}
-			if (!ts.isReturnStatement(statement) || !statement.expression || !ts.isObjectLiteralExpression(statement.expression)) return false;
-			const fields = statement.expression.properties;
-			if (fields.length !== 2 || !fields.every(p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name))) return false;
-			const done = fields.find(p => p.name.text === 'done')?.initializer;
-			const value = fields.find(p => p.name.text === 'value')?.initializer;
-			if (!done || !value || ![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(done.kind)) return false;
-			steps.push({ guard, done: done.kind === ts.SyntaxKind.TrueKeyword, value });
-			return true;
+			if (!ts.isReturnStatement(statement) || !statement.expression) return false;
+			let expression = statement.expression;
+			while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+			// A final conditional is equivalent to a guarded return followed
+			// by an unconditional one. Only the selected value may run.
+			if (!guard && ts.isConditionalExpression(expression))
+				return result(expression.whenTrue, expression.condition) && result(expression.whenFalse);
+			return result(expression, guard);
 		});
 		return { plainResult, source, block, steps };
 	}
@@ -249,8 +260,30 @@ export class IteratorLanguage {
             const close=fn.emit(OP.JUMP_FALSE,done),finished=fn.emit(OP.JUMP);fn.patch(close);this.close(fn,{...record,awaiting:false},{kind:fn.loadConstant(1,node)},node);fn.patch(finished);fn.emit(OP.THROW,error);fn.patch(success);
         }else fn.emit(OP.AWAIT,unwrapped,pending);return {done,value:unwrapped};
 	}
+	// A built-in synchronous cursor cannot expose its IteratorResult. Read
+	// value AND done before suspending (another job may advance an alias).
+	// AsyncFromSync still takes two jobs: unwrap the value, then resume the
+	// consumer. Preserve the second turn on rejection as well as completion.
+	awaitCursor(fn, record, node) {
+		const step = this.compiler.collectionLanguage.cursor(fn, record.iterator, node);
+		const value = fn.register(node), error = fn.register(node);
+		const handler = fn.beginHandler(node, error);
+		fn.emit(OP.AWAIT, value, step.value);
+		handler.end = fn.instructions.length;
+		fn.tryDepth--;
+		const fulfilled = fn.emit(OP.JUMP);
+		handler.catchPC = fn.instructions.length;
+		fn.emit(OP.AWAIT, fn.register(node), step.done);
+		fn.emit(OP.THROW, error);
+		fn.patch(fulfilled);
+		const done = fn.register(node);
+		fn.emit(OP.AWAIT, done, step.done);
+		return { value, done };
+	}
 	next(fn,record,node,sent,readDone=true) {
 		const collection=this.compiler.collectionLanguage;
+		if(record.builtin && record.awaiting && this.compiler.packageVersion===38)
+			return this.awaitCursor(fn,record,node);
 		if(record.builtin){const step=collection.next(fn,record.iterator,node);return record.awaiting?{result:step.result,...this.unwrapSync(fn,step.result,node)}:step;}
 		const result=fn.register(node),builtin=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,0,node));
 		fn.emit(OP.MOVE,result,collection.op(fn,174,[record.iterator],node));const customDone=fn.emit(OP.JUMP);fn.patch(builtin);

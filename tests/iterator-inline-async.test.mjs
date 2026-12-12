@@ -10,13 +10,14 @@ import { OP } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
+import { cases as labelledLoops } from './labelled-async-loops-fixtures.mjs';
 
 const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
-async function check(t, source) {
+async function check(t, source, functionName = 'consume') {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts', packageVersion: 38 });
-	const { id } = sourceMap.functions.find(fn => fn.name === 'consume');
+	const { id } = sourceMap.functions.find(fn => fn.name === functionName);
 	const base = instructionOffset(binary, id);
 	const ops = Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => binary[base + pc * 8]);
 
@@ -130,6 +131,60 @@ console.log('end');
 	assert.ok(ops.includes(OP.POLL));
 	for (const op of [OP.CELL, OP.CELL_GET, OP.CELL_SET, OP.CLOSURE, OP.PROMISE_NEW, OP.PROMISE_RESOLVE,
 		OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET, OP.VALUE_OP]) assert.ok(!ops.includes(op), 'unexpected opcode ' + op);
+});
+
+test('a conditional private iterator keeps its done flag and accumulator native on ready turns',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function consume() {
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, undefined>> {
+				return index < 512 ? { done: false, value: index++ } : { done: true, value: undefined };
+			} };
+		}
+	};
+	let total = 0;
+	for await (const n of stream) total += n;
+	console.log(total, index);
+}
+const task = consume();
+console.log('started');
+await task;
+console.log('finished');
+`, ['started', '130816 512', 'finished'], ir => {
+	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 2\)/.exec(ir);
+	assert.ok(probe, 'expected an effect-free ready checkpoint');
+	assert.match(ir, /%scalar_\d+ = add i32 /);
+	assert.doesNotMatch(ir, /%restore_\d+_roundtrip/);
+	const [, pc, flag] = probe;
+	const spill = ir.indexOf('spill_' + pc + ':', probe.index);
+	assert.ok(spill > probe.index);
+	assert.ok(ir.indexOf('%flushed_status_' + pc + '_' + flag + ' =', spill) > spill);
+}));
+
+test('async-from-sync snapshots both cursor fields before an alias can exhaust it', async t => {
+	const ops = await check(t, `
+async function consume() {
+	const cursor = [Promise.resolve(8)].values();
+	async function advance() {
+		await 0;
+		console.log('alias', cursor.next().done);
+	}
+	const job = advance();
+	for await (const n of cursor) console.log('value', n);
+	await job;
+	for await (const n of [1, undefined, 3]) console.log('array', n);
+	for await (const n of new Uint8Array([4, 5])) console.log('byte', n);
+}
+await consume();
+`);
+	assert.ok(!ops.includes(OP.PROMISE_OP), 'private cursors need no forwarding reaction');
+});
+
+test('typed async-from-sync cursor preserves both jobs on close, rejection and exhaustion', async t => {
+	const fixture = labelledLoops.find(c => c.name.startsWith('async-from-sync next'));
+	await check(t, fixture.source, 'normal');
 });
 
 test('async iterator snapshots each value before reactions and shares live captures, including the final step', async t => {

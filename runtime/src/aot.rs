@@ -758,6 +758,17 @@ impl Package {
         }
     }
 
+    /// Host-only binding selection. Generated Rust resolves these descriptors
+    /// again at compile time against the linked registry, never the host stubs.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_exact_imports(&self) -> impl Iterator<Item = (usize, &'static crate::native::Binding)> + '_ {
+        self.native_imports.iter().enumerate().filter_map(|(id, import)| match import {
+            crate::native::Import::External(binding)
+                if matches!(binding.invoke, crate::native::Invoke::V2(_)) => Some((id, *binding)),
+            _ => None,
+        })
+    }
+
     /// Resolve the SDK clock by its verified native binding. User functions
     /// with similar source names have no effect on this choice.
     #[cfg(not(target_os = "espidf"))]
@@ -1534,8 +1545,9 @@ pub unsafe extern "C" fn uvm_aot_catch(ctx: *mut Context, register: u32) -> i32 
     machine(ctx).catch_value(register as usize)
 }
 
-/// Host-emitted ABI 9 hint only. Never a package operand. The callee
-/// cannot assign, transfer, release or return a borrowed argument slot.
+/// Host-emitted ABI 9 hint only. Never a package operand. Borrow the
+/// argument roots through a synchronous call. A suffix overlaps in
+/// place, a middle window is restored before return or unwind.
 pub const BORROW_SUFFIX: usize = 1 << 31;
 
 /// Prepare bounded managed parameters before a direct native function call.
@@ -1549,6 +1561,17 @@ pub unsafe extern "C" fn uvm_aot_prepare_call(
     window: u32,
 ) -> i32 {
     machine(ctx).prepare_call(callee as usize, destination as usize, window as usize)
+}
+
+/// Return a verified parameter directly, preserving the logical call.
+/// # Safety
+/// The callee's only instruction is RETURN parameter. All arguments have
+/// been materialized by the caller and the native budget is unlimited.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_forward_ref(
+    ctx: *mut Context, callee: u32, destination: u32, window: u32, parameter: u32,
+) -> i32 {
+    machine(ctx).forward_ref(callee as usize, destination as usize, window as usize, parameter as usize)
 }
 
 /// Try a compiler-proven property helper without allocating a managed frame.
@@ -1824,6 +1847,16 @@ operation!(uvm_aot_buffer_text, 32);
 operation!(uvm_aot_gpio_handle, 34);
 operation!(uvm_aot_native_call, 35);
 
+/// # Safety
+/// The generated shim must use the entry, argument count and number of buffer
+/// parameters selected for this verified call. The context contract applies.
+#[inline(always)]
+pub unsafe fn invoke_exact<const N: usize, const BUFFERS: usize>(
+    ctx: *mut Context, destination: u32, first: u32, entry: crate::native::ExactBinding,
+) -> i32 {
+    unsafe { machine(ctx) }.exact_call::<N, BUFFERS>(destination as usize, first as usize, entry)
+}
+
 /// Resume only at a verified saved continuation boundary.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_resume_pc(ctx: *mut Context) -> u32 {
@@ -1838,6 +1871,10 @@ operation!(uvm_aot_async_call, 41);
 /// Private fixed-code operand. A decline must leave the continuation untouched:
 /// the caller still has native locals to spill before the ordinary c=0 await.
 pub const AWAIT_READY_ONLY: usize = 1;
+/// The verified operand is scalar, its result dead, and every path from
+/// this continuation back to its await is pure scalar work. Spill the
+/// operand as well as the other native locals if the owner declines.
+pub const AWAIT_READY_DISCARD: usize = 2;
 operation!(uvm_aot_await, 42);
 operation!(uvm_aot_promise_new, 43);
 operation!(uvm_aot_promise_resolve, 44);
@@ -1918,6 +1955,37 @@ number_lookup!(uvm_aot_map_get_number, 161);
 number_lookup!(uvm_aot_map_has_number, 163);
 number_lookup!(uvm_aot_set_has_number, 169);
 
+/// Snapshot the native shape after the first successful numeric lookup.
+/// u32::MAX in the length field declines. Only MAP_GET returns a payload.
+/// # Safety
+/// The caller owns two writable u32s disjoint from ctx. Until the loop
+/// exits, compiled code keeps the receiver rooted, cannot change the table,
+/// and performs no callbacks or suspensions. Reads must be in bounds.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_dense_window(
+    ctx: *mut Context, source: u32, selector: u32, info: *mut u32,
+) -> *const u8 {
+    let (base, length, stride) = machine(ctx).dense_window(source as usize, selector as usize)
+        .unwrap_or((std::ptr::null(), u32::MAX, 0));
+    info.write(length);
+    info.add(1).write(stride);
+    base
+}
+
+/// Borrow a live accumulator for one compiler-proven arithmetic expression.
+/// # Safety
+/// `ctx` must be active. `values` points to three disjoint writable doubles.
+/// On success, write one double to the result before any other call using
+/// this context. Register IDs and dead scratch slots are verified by AOT.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_cursor_numbers(
+    ctx: *mut Context, slots: u32, scratch: u64, values: *mut [f64; 3],
+) -> *mut f64 {
+    machine(ctx).cursor_numbers(slots, scratch, &mut *values).unwrap_or(std::ptr::null_mut())
+}
+
 operation!(uvm_aot_invoke_array, 56);
 operation!(uvm_aot_invoke_method, 57);
 operation!(uvm_aot_invoke_method_array, 58);
@@ -1928,6 +1996,11 @@ operation!(uvm_aot_tag_test, 68);
 // BOX uses uvm_aot_move. The representation change is a host-side fact.
 operation!(uvm_aot_unbox, 70);
 operation!(uvm_aot_struct_new, 72);
+
+/// Fixed-only allocation hint. Does not change the layout or object lifetime.
+pub const ARRAY_CONSTRUCTION: u32 = 1 << 16;
+/// A fixed SEQ_SET whose freshly constructed source dies at the next PC.
+pub const ARRAY_MOVE_SOURCE: u32 = 1 << 16;
 
 /// Allocate the backing words for a compiler-proven sealed scalar record.
 /// Null signifies a trap at STRUCT_NEW. The owner frame retains the record.
@@ -1941,7 +2014,7 @@ pub unsafe extern "C" fn uvm_aot_alloc_scalar(
     ctx: *mut Context, dst: u32, layout: u32,
 ) -> *mut u8 {
     let owner = machine(ctx);
-    match owner.alloc_scalar(dst as usize, layout as usize) {
+    match owner.alloc_scalar((dst & !ARRAY_CONSTRUCTION) as usize, layout as usize, dst & ARRAY_CONSTRUCTION != 0) {
         Ok(address) => address,
         Err(message) => {
             owner.scalar_trap(message);

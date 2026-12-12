@@ -150,7 +150,7 @@ fn handler(function: &Function, pc: usize) -> Option<CatchTarget> {
         .filter(|catch| exceptional(block.operation) && catch.block < function.blocks.len())
 }
 
-fn successors(function: &Function, pc: usize, mut visit: impl FnMut(usize)) {
+pub(crate) fn successors(function: &Function, pc: usize, mut visit: impl FnMut(usize)) {
     let count = function.blocks.len();
     let mut add = |next: usize| {
         if next < count {

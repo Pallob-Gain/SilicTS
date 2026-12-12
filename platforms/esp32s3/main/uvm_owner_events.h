@@ -17,6 +17,9 @@ void uvm_owner_notify_from_isr(BaseType_t *woken);
  * gives lower-priority tasks, IDLE and its watchdog reset one tick and
  * returns, so a stream of ready work or notifications cannot starve them. */
 void uvm_owner_sleep(uint32_t microseconds);
+/* Owner task only. Account for both timer sleeps and explicit yields. */
+int32_t uvm_owner_checkpoint_due(void);
+void uvm_owner_record_rest(void);
 #ifdef __cplusplus
 }
 #endif

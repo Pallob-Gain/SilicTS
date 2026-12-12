@@ -217,7 +217,7 @@ mod tests {
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
                 releases: Vec::new(),
-                clock_import: None,
+                bindings: Default::default(),
                 captures: 0,
                 is_async: false,
 

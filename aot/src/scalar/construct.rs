@@ -18,6 +18,7 @@ struct Store {
 pub(super) struct Constructors {
     sites: BTreeMap<usize, Vec<Store>>,
     markers: BTreeSet<usize>,
+    array_sites: BTreeSet<usize>,
 }
 
 impl Constructors {
@@ -65,6 +66,7 @@ impl Constructors {
             }
             if let V {
                 opcode: 72,
+                a: dst,
                 b: layout,
                 c,
                 ..
@@ -122,6 +124,10 @@ impl Constructors {
                     if private(base) {
                         result.markers.insert(marker);
                     }
+                    if join.get(pc + 1) == Some(&false) && matches!(f.blocks.get(pc + 1).map(|b| b.operation),
+                        Some(V { opcode: 82, c, .. }) if c == dst) {
+                        result.array_sites.insert(pc);
+                    }
                     result.sites.insert(pc, stores);
                 }
             }
@@ -130,6 +136,14 @@ impl Constructors {
             }
         }
         result
+    }
+
+    pub(super) fn store_source(&self, f: &Function, pc: usize, r: usize) -> usize {
+        if pc > 0 && self.array_sites.contains(&(pc - 1)) && f.releases_at(pc + 1).any(|row| {
+            r.checked_sub(row.first as usize).is_some_and(|bit| bit < 32 && row.dead & (1 << bit) != 0)
+        }) {
+            r | uvm_runtime::aot::ARRAY_MOVE_SOURCE as usize
+        } else { r }
     }
 
     pub(super) fn temporary(&self, pc: usize, register: usize) -> bool {
@@ -154,6 +168,9 @@ impl Constructors {
         let Some(fields) = self.sites.get(&pc) else {
             return false;
         };
+        let dst = if self.array_sites.contains(&pc) {
+            dst | uvm_runtime::aot::ARRAY_CONSTRUCTION as usize
+        } else { dst };
         writeln!(
             out,
             "  %object_{pc} = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 {dst}, i32 {layout})

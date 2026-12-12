@@ -8,8 +8,8 @@
 // slot. Instructions are never added, removed or reordered, so program
 // counters, handler ranges and source maps are unchanged.
 //
-// Only values the LLVM AOT compiler always keeps as dynamic VM values share
-// registers. Its scalar analyses (native kinds, unsigned ranges, nonzero
+// Dynamic VM values and private copies of a proven Number reducer may share
+// registers, in separate classes. Scalar analyses (native kinds, unsigned ranges, nonzero
 // divisors, dead-temporary pruning) summarize each register over the whole
 // function, so a shared register must not join the facts of two different
 // values. Every other value keeps a register of its own and is only
@@ -345,6 +345,21 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	// native producer in AOT. Do not reuse its physical slot for an
 	// unrelated object read, which would invalidate the scalar proof.
 	let grouped = false;
+	// A split accumulator and its incoming/outgoing copies have one exact
+	// Number representation. Reuse private, non-overlapping transfer slots
+	// only within this class, never the loop counter or the lookup result.
+	if (splitReads && reps && fn.lookupSum !== undefined) {
+		const defs = new Uint32Array(registers);
+		for (const ins of code) for (const register of writes(ins)) defs[register]++;
+		for (const [op, a, b] of code) {
+			if (op !== OP.MOVE || a !== fn.lookupSum && b !== fn.lookupSum) continue;
+			const copy = a === fn.lookupSum ? b : a;
+			if (copy >= arity && copy !== fn.lookupSum && reps[copy] === REP.NUMBER && defs[copy] === 1) {
+				shared[copy] = 5;
+				grouped = true;
+			}
+		}
+	}
 	if (splitReads && reps) for (let pc = 0; pc + 1 < code.length; pc++) {
 		const [op, value, selector] = code[pc];
 		if (op !== OP.VALUE_OP || !shared[value]) continue;
@@ -533,6 +548,57 @@ function preferCallSuffix(fn, info, readers) {
 	for(const handler of info.handlers.get(fn.id)??[])handler.catchRegister=map[handler.catchRegister];
 }
 
+// A reducer may use one mutable binding for a numeric pass and later for
+// an opaque iterator result. Give the proved numeric prefix its own slot.
+// Only a complete reset that no control-flow edge can cross divides the
+// lifetimes. This preserves all PCs, the checked lookup and all effects.
+function splitLookupSum(fn, compiler, info, baseline) {
+	const code = fn.instructions, arity = info.arity.get(fn.id) ?? 0;
+	if (fn.async || fn.generator || fn.fixedRegisters || info.handlers.has(fn.id) ||
+		fn.registers >= MAX_VIRTUAL_REGISTERS) return;
+	const lookup = code.findIndex(([op, , key]) => op === OP.VALUE_OP && (key === 161 || key === 163 || key === 169));
+	if (lookup < 0 || !code.every(([op]) => KNOWN.has(op))) return;
+	const reps = registerRepresentations(fn, compiler.constants, arity, []);
+	const edges = new Int32Array(code.length + 1);
+	const inWindow = new Set();
+	for (const [pc, [op, , , c]] of code.entries()) {
+		if (op === OP.JUMP || op === OP.JUMP_FALSE) {
+			edges[Math.min(pc, c) + 1]++;
+			edges[Math.max(pc, c) + 1]--;
+		}
+		if (WINDOWS.has(op)) {
+			for (let i = 0; i < (c >>> 16); i++) inWindow.add((c & 0xffff) + i);
+		}
+	}
+	const cuts = [], reducers = new Set(), copies = new Map();
+	for (let pc = 0, crossing = 0; pc < code.length; pc++) {
+		crossing += edges[pc];
+		const [op, dest, input] = code[pc];
+		if (op !== OP.MOVE) continue;
+		copies.set(dest, input);
+		if (pc <= lookup || dest < arity || inWindow.has(dest) || reps[dest] !== REP.DYN) continue;
+		// Only spend a slot on an actual self-addition after a lookup. The
+		// representation proof below still covers every write in the prefix.
+		const [prev, sum, left] = code[pc - 1];
+		if (prev === OP.ADD && sum === input && (left === dest || copies.get(left) === dest)) {
+			reducers.add(dest);
+		} else if (!crossing && reducers.has(dest) && reps[input] === REP.NUMBER) {
+			cuts.push([pc, dest]);
+		}
+	}
+	// Bound compiler work independently of the number of resets. Prefer a
+	// long numeric prefix and keep the original allocation on slot pressure.
+	for (const [pc, dest] of cuts.slice(-12).reverse()) {
+		const map = Int32Array.from({ length: fn.registers }, (_, i) => i);
+		map[dest] = fn.registers;
+		const instructions = code.map((ins, at) => at < pc ? rename(ins, map) : ins);
+		const split = { ...fn, registers: fn.registers + 1, lookupSum: fn.registers, instructions };
+		if (registerRepresentations(split, compiler.constants, arity, [])[fn.registers] !== REP.NUMBER) continue;
+		const plan = allocateFunction(split, compiler, info) ?? { ...split, handlers: [] };
+		if (plan.registers <= Math.min(MAX_REGISTERS, baseline + 8)) return plan;
+	}
+}
+
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = compiler.packageVersion === 38;
 	const info = enabled || typed ? information(compiler) : undefined;
@@ -548,7 +614,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 				if (needed[value]) fn.readChecks.set(pc, rep);
 			}
 		}
-		const result = enabled ? allocateFunction(fn, compiler, info) : undefined;
+		let result = enabled ? allocateFunction(fn, compiler, info) : undefined;
+		if (typed && enabled) result = splitLookupSum(fn, compiler, info, result?.registers ?? fn.registers) ?? result;
 		if (report) console.error(`registers ${compiler.constants[fn.name]}: ${fn.registers} virtual, ${result?.registers ?? fn.registers} allocated`);
 		if (result) {
 			fn.virtualRegisters = fn.registers;

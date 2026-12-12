@@ -2,11 +2,23 @@
 use super::{Result, Value};
 use std::cmp::Ordering;
 
+// ESP32-S3 uses two word accesses for a 64-bit payload. Word alignment
+// lets the tag and kind precede those words in a 16-byte Value. The LLVM
+// scalar-field lease promises at most four-byte alignment for this slot.
+// BigInt has its own 8-aligned payload, so packing here buys nothing there.
+#[cfg_attr(all(target_os = "espidf", not(feature = "bigint")), repr(C, packed(4)))]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Primitive {
     pub kind: u8,
     pub bits: u64,
 }
+
+#[cfg(all(target_os = "espidf", not(feature = "bigint")))]
+const _: () = {
+    assert!(std::mem::offset_of!(Primitive, bits) == 4);
+    assert!(std::mem::size_of::<Value>() == 16);
+    assert!(std::mem::size_of::<Option<Value>>() == 16);
+};
 
 pub(super) fn width(kind: u8) -> Option<u32> {
     match kind {

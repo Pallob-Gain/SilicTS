@@ -157,7 +157,7 @@ fn gc_keeps_suspended_await_frames_and_timer_callbacks_rooted() {
         destination: 0,
         ready_order: 0,
         registered_order: 1,
-        waiting,
+        waiting: Some(waiting),
         completion,
     });
     let callback = native

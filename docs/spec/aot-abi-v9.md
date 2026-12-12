@@ -451,9 +451,31 @@ at stable indices while the vector grows. Returning or unwinding drops the
 callee's slots. A nested async invocation or generator runs with its own
 storage. Only the root of that machine can suspend.
 
+## Fixed native call sites
+
+Code generated from a verified import can call a dedicated
+`uvm_aot_abi2_<id>` shim. The registration resolves the exact library, name,
+version, argument types and result type at build time. The argument count
+and the number of buffer borrows are constants. The shim receives the
+frame, destination and start register. Widths, buffer alias checks, error
+routing and the lifetime of each borrow follow the ordinary binding ABI.
+No entry is inferred from an import number alone.
+
+A fixed scalar allocation immediately followed by an array store can set
+bit 16 of the allocation destination (`ARRAY_CONSTRUCTION`). With block
+reuse enabled, up to four sealed bodies share one backing allocation.
+Each has its own identity, references and quota charge. The first word of
+each slot holds its alias count. A store may set bit 16 on its source
+(`ARRAY_MOVE_SOURCE`) only when that temporary is released at the following
+PC. The checked store validates the array, index, source and budget before
+taking ownership. A failed guard leaves the original operands available.
+Neither hint is part of a package operand.
+
 ## Suspended frame storage
 
-The first await returns to the caller. During an owner turn the current
+An ordinary async call returns to its caller at the first await. A timer
+callback already executing as the owner can consume its first ready
+checkpoint if no other job is ahead of it. During an owner turn the current
 frame may continue across an immediately ready scalar or a fulfilled
 zero-charge value if no earlier Promise job is ready. Every continuation
 consumes a job from the same turn limit, cooperates with the host and
@@ -468,6 +490,15 @@ settlement or job count change. The slow edge spills the other live locals
 before calling the ordinary await. The instruction is charged once and a
 trap is terminal. The package still requires `c = 0`. The operand is always
 available even if it dies on both continuation edges.
+
+With `c = AWAIT_READY_DISCARD`, the operand is a verified scalar, the
+destination is dead, and the repeated path to the same await consists of
+pure scalar work. No slot needs to hold the discarded result on success.
+A decline spills the operand along with the other live locals before the
+ordinary await. This proof never skips job accounting or Promise ordering.
+An async iterator adapted from a synchronous iterator still observes both
+checkpoints. The compiler may omit a release only for a slot proven empty
+on every incoming path.
 
 The executor applies the [release masks](package-v38.md#releases-at-suspension)
 after securing the awaited promise or yielded value. The remaining frame

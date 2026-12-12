@@ -20,6 +20,18 @@ static SemaphoreHandle_t owner_signal;
 static esp_timer_handle_t owner_timer;
 static TickType_t rested;
 
+/* An async turn can contain many ready continuations. Use the same sleep
+ * history as the outer loop, so an idle timer wakeup does not immediately
+ * incur another tick delay. Unsigned subtraction handles tick wraparound. */
+int32_t uvm_owner_checkpoint_due(void) {
+    const TickType_t interval = pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1;
+    return (TickType_t)(xTaskGetTickCount() - rested) >= interval;
+}
+
+void uvm_owner_record_rest(void) {
+    rested = xTaskGetTickCount();
+}
+
 static void owner_deadline(void *unused) {
     (void)unused;
     xSemaphoreGive(owner_signal);

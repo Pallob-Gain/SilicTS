@@ -21,10 +21,9 @@ impl Machine<'_> {
 		self.native.values.put_data(object, "done", Value::Bool(done), other)?;
 		Ok(result)
 	}
-	fn generator_run(&mut self,owner:Rc<std::cell::RefCell<generator_state::Generator>>,registers:Vec<Option<Value>>,resume:usize)->std::result::Result<(i32,Value),ExecutionError>{
+	fn generator_run(&mut self,owner:Rc<std::cell::RefCell<generator_state::Generator>>,registers:Vec<Option<Value>>,strings:usize,resume:usize)->std::result::Result<(i32,Value),ExecutionError>{
 		if self.base_depth+self.suspended.len()+1>=MAX_CALL_DEPTH{owner.borrow_mut().clear();return Err("call stack depth exceeds 32 frames".into());}
 		let function=owner.borrow().function;
-		let strings=registers.iter().flatten().map(Value::string_bytes).sum();
 		self.retained_storage=None;
 		let mut child=Machine{
 			assets:self.assets,functions:self.functions,imports:self.imports,constants:self.constants,states:self.states,changed:self.changed,
@@ -63,7 +62,8 @@ impl Machine<'_> {
 				inputs[values.len().min(target.arity)..].fill(Some(Value::Undefined));
 			}
 		}
-		let(status,_)=self.generator_run(owner.clone(),registers,0)?;
+		let strings=inputs.iter().flatten().map(Value::string_bytes).sum();
+		let(status,_)=self.generator_run(owner.clone(),registers,strings,0)?;
 		if status!=aot::YIELDED||owner.borrow().phase!=generator_state::Phase::Start{owner.borrow_mut().clear();return Err("generator initialization did not reach its start boundary".into());}
 		Ok(Value::Generator(owner))
 	}
@@ -76,16 +76,18 @@ impl Machine<'_> {
 			generator.clear();drop(generator);return if kind==2{Err(ExecutionError::Thrown(value))}else{Ok(GeneratorStep::Done(if kind==1{value}else{Value::Undefined}))};
 		}
 		if kind>2{return Err("invalid generator resume kind".into());}
-		let mut registers = match std::mem::take(&mut generator.registers).restore() {
+		let saved = std::mem::take(&mut generator.registers);
+		let restored = if generator.phase == Phase::Yield {
+			saved.resume(&mut [(generator.destination, value), (generator.kind_destination, Value::Number(kind as f64))])
+		} else {
+			saved.resume(&mut [])
+		};
+		let (registers, strings) = match restored {
 			Ok(slots) => slots,
 			Err(error) => { generator.clear(); return Err(error.into()); }
 		};
-		if generator.phase==Phase::Yield{
-			let destination=generator.destination;let kind_destination=generator.kind_destination;
-			registers[destination]=Some(value);registers[kind_destination]=Some(Value::Number(kind as f64));
-		}
 		let resume=generator.pc;generator.phase=Phase::Executing;drop(generator);
-		let(status,result)=self.generator_run(owner.clone(),registers,resume)?;
+		let(status,result)=self.generator_run(owner.clone(),registers,strings,resume)?;
 		if status==aot::YIELDED{let raw=owner.borrow().yielded_raw;let value=owner.borrow_mut().yielded.take().ok_or("generator yielded without a value")?;if raw{Ok(GeneratorStep::Delegated(value))}else{Ok(GeneratorStep::Yield(value))}}
 		else{owner.borrow_mut().clear();Ok(GeneratorStep::Done(result))}
 	}
@@ -144,7 +146,7 @@ impl Machine<'_> {
 					// Only pack the initial suspension. Yield loops reuse the allocation.
 					let mut registers = self.registers.suspend();
 					self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
-					generator.registers = async_state::SavedRegisters::save(registers, OPCODE == 62);
+					generator.registers = async_state::SavedRegisters::suspend(registers, OPCODE == 62, self.register_strings);
 					self.register_strings=0;
 					Ok(None)
 				}

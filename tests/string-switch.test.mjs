@@ -73,6 +73,14 @@ test('literal string selector compares UTF-8, NUL, and empty keys exactly', () =
 	38, true, ['1 2 3 4 -1']);
 });
 
+test('cached UTF-8 fingerprints select cases without a unique byte and reject nonmembers', () => {
+	check([
+		'function code(s:string){switch(s){case "aa":return 1;case "ab":return 2;case "ba":return 3;case "bb":return 4;}return 0;}',
+		'console.log(code("aa"),code("ab"),code("ba"),code("bb"),code("ac"),code("ca"),code(""));',
+		'function join(a:string,b:string){return a+b;} console.log(code(join("b","a")),code(join("c","a")));',
+	].join('\n'), 38, true, ['1 2 3 4 0 0 0','3 0']);
+});
+
 test('duplicates, mixed keys, and effectful test expressions keep ordered comparisons', () => {
 	check([
 		'let count=0; function test(){ count++;return "b"; }',

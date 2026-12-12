@@ -8,6 +8,8 @@ mod scaling;
 mod construct;
 mod flow;
 mod lookup;
+mod cursor;
+mod refs;
 
 use crate::ir::{Function, Operation, Program};
 use crate::primitive;
@@ -1446,7 +1448,7 @@ pub(crate) struct Analysis {
     resumes: Vec<usize>,
     suspends: bool,
     dirty_at: Vec<Vec<usize>>,
-    ready_awaits: Vec<bool>,
+    ready_awaits: Vec<usize>,
     property_reads: Vec<bool>,
     buffer_reads: Vec<bool>,
     /// Native parameters of recognized default-parameter prologues; their
@@ -1459,20 +1461,55 @@ pub(crate) struct Analysis {
 /// On a loop back edge a scalar await can often resume without changing
 /// frames. Restrict the probe to typed, non-catching sites. Other awaits
 /// retain the single normal bridge and its exact exceptional spill set.
-fn ready_awaits(function: &Function) -> Vec<bool> {
+fn ready_awaits(function: &Function, pure: &[bool]) -> Vec<usize> {
     if !function.is_async || function.suspensions.is_empty() || function.verified_tags.is_empty() {
         return Vec::new();
     }
-    let mut sites = vec![false; function.blocks.len()];
+    let mut sites = vec![0; function.blocks.len()];
     let mut first = function.blocks.len();
     for block in function.blocks.iter().rev() {
         match block.operation {
             Operation::Jump { target } | Operation::Branch { when_false: target, .. }
                 if target < block.pc => first = first.min(target),
             Operation::Value { opcode: 42, b, .. } if first <= block.pc && block.catch.is_none()
-                && verified_kind(function, b).is_some_and(Kind::native) => sites[block.pc] = true,
+                && verified_kind(function, b).is_some_and(Kind::native) => sites[block.pc] = uvm_runtime::aot::AWAIT_READY_ONLY,
             _ => {}
         }
+    }
+    if !sites.iter().any(|&mode| mode != 0) { return sites; }
+    let Some(live) = crate::values::NativeUses::all(function) else { return sites };
+    // Bound whole-function work even for generated programs with many awaits.
+    let mut visits = 1_000_000usize;
+    let mut seen = vec![[usize::MAX; 2]; function.blocks.len()];
+    for (pc, mode) in sites.iter_mut().enumerate() {
+        if *mode == 0 || visits == 0 || pc + 1 == function.blocks.len() { continue; }
+        let Operation::Value { a, .. } = function.blocks[pc].operation else { continue };
+        if live.needs(pc + 1, a) { continue; }
+        // Starting at the continuation, track clean and effectful paths
+        // separately. A call or store on a loop exit is fine, but even a
+        // single such path back (including via a handler) disallows reuse.
+        let mut todo = vec![(pc + 1, false)];
+        let mut returns = false;
+        while let Some((at, mut effect)) = todo.pop() {
+            if at == pc {
+                returns = !effect;
+                if effect { break; }
+                continue;
+            }
+            let stamp = &mut seen[at][usize::from(effect)];
+            if *stamp == pc { continue; }
+            if visits == 0 { returns = false; break; }
+            visits -= 1;
+            *stamp = pc;
+            let block = &function.blocks[at];
+            effect |= !pure[at] || matches!(block.operation, Operation::Call { .. })
+                || function.releases_at(at).next().is_some();
+            if let Some(handler) = block.catch {
+                if handler.block < function.blocks.len() { todo.push((handler.block, true)); }
+            }
+            crate::values::successors(function, at, |next| todo.push((next, effect)));
+        }
+        if returns { *mode = uvm_runtime::aot::AWAIT_READY_DISCARD; }
     }
     sites
 }
@@ -1497,7 +1534,7 @@ fn dirty_flow(
     function: &Function,
     pure: &[bool],
     deferred: &[bool],
-    ready: &[bool],
+    ready: &[usize],
 ) -> Vec<Vec<usize>> {
     let count = function.blocks.len();
     let mut incoming = vec![vec![false; function.registers]; count];
@@ -1511,13 +1548,15 @@ fn dirty_flow(
         let block = &function.blocks[pc];
         let mut outgoing = if pure[pc] {
             incoming[pc].clone()
-        } else if ready.get(pc) == Some(&true) {
+        } else if ready.get(pc).is_some_and(|&mode| mode != 0) {
             // On success the native slots and dirty flags survive. A real
             // suspension spills them, then reentry starts with clean flags.
             let Operation::Value { a, b, .. } = block.operation else { unreachable!() };
             let mut live = incoming[pc].clone();
             live[a] = false;
-            live[b] = false; // operand published before the probe
+            // The discard probe never reads its scalar operand. It can
+            // still be live on the continuation (e.g. a loop's done flag).
+            if ready[pc] == uvm_runtime::aot::AWAIT_READY_ONLY { live[b] = false; }
             let masks = &function.suspensions;
             let start = masks.partition_point(|mask| (mask.pc as usize) < pc);
             for mask in masks[start..].iter().take_while(|mask| mask.pc as usize == pc) {
@@ -2167,7 +2206,7 @@ impl Analysis {
         if !pure.iter().any(|value| *value) {
             return None;
         }
-        let ready_awaits = ready_awaits(function);
+        let ready_awaits = ready_awaits(function, &pure);
         let mut dirty_at = dirty_flow(function, &pure, &property_reads, &ready_awaits);
         prune_dead_scalar_temporaries(function, &kinds, &pure, &property_reads, &mut dirty_at);
         // UVM38 verification computes the union of the success and exceptional
@@ -2480,36 +2519,6 @@ fn fast_status(out: &mut String, status: &str, suffix: &str, next: &str) {
     writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}\nfail_{suffix}:\n  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
 }
 
-/// Fast-path counterpart of `throw_status`: application throws still branch to
-/// compiled catch blocks; unhandled statuses (including suspension) use `%exit`.
-fn fast_throw_status(
-    out: &mut String,
-    pc: usize,
-    status: &str,
-    catch: Option<crate::ir::CatchTarget>,
-    next: Option<&str>,
-) {
-    let dispatch = format!("exception_{pc}");
-    if let Some(next) = next {
-        writeln!(out, "  %call_ok_{pc} = icmp eq i32 %{status}, 0\n  br i1 %call_ok_{pc}, label %{next}, label %{dispatch}\n{dispatch}:").unwrap();
-    }
-    if let Some(catch) = catch {
-        writeln!(out, "  %thrown_{pc} = icmp eq i32 %{status}, 1\n  br i1 %thrown_{pc}, label %catch_{pc}, label %unhandled_{pc}\ncatch_{pc}:\n  %caught_{pc} = call i32 @uvm_aot_catch(ptr %ctx, i32 {})", catch.register).unwrap();
-        fast_status(
-            out,
-            &format!("caught_{pc}"),
-            &format!("catch_{pc}"),
-            &format!("pc_{}", catch.block),
-        );
-        writeln!(out, "unhandled_{pc}:").unwrap();
-    }
-    writeln!(
-        out,
-        "  store i32 %{status}, ptr %exit_status\n  br label %exit"
-    )
-    .unwrap();
-}
-
 fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
     out.push_str("  ; silicts-internal\n");
     for &register in registers {
@@ -2738,10 +2747,16 @@ fn unpack_slot(out: &mut String, slot: &str, destination: usize, kind: Kind, lab
     }
     writeln!(out, "  %{label}_bits_ptr = getelementptr i64, ptr %input_bits, i32 {slot}\n  %{label}_input = load i64, ptr %{label}_bits_ptr").unwrap();
     if kind == Kind::UInt32 {
-        // Only a verified whole-function range proof can select this path.
-        // The saved representation must also fit before LLVM's fptoui.
         writeln!(out, "  %{label}_value = bitcast i64 %{label}_input to double").unwrap();
-        unpack_unsigned(out, destination, label, failure.unwrap_or("primitive_reload_trap"));
+        if let Some(failure) = failure {
+            unpack_unsigned(out, destination, label, failure);
+        } else {
+            // The fixed emitter owns every spill. Whole-function unsigned
+            // proofs exclude parameters, catch bindings and await results.
+            // Sparse inactive slots are zero. No dynamic source can inject
+            // a fraction, negative zero, NaN or an out-of-range value here.
+            writeln!(out, "  %{label}_integer = fptoui double %{label}_value to i32\n  store i32 %{label}_integer, ptr %r{destination}").unwrap();
+        }
     } else {
         store_bits(out, destination, kind, &format!("%{label}_input"), label);
     }
@@ -3067,6 +3082,7 @@ pub(crate) fn emit(
     let mut body = String::new();
     let out_final = out;
     let out = &mut body;
+    let mut unwind = crate::Unwind::<true>::default();
     let single = verified_fixed && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let sites = check_sites(function, analysis, kernels);
@@ -3132,6 +3148,12 @@ pub(crate) fn emit(
         seq::Loops::default()
     };
     byte_loops.entry(out);
+    let staged = if single {
+        refs::Staged::plan(program, function, analysis)
+    } else {
+        refs::Staged::default()
+    };
+    staged.entry(out);
     let has_scalar_calls =
         function.blocks.iter().enumerate().any(|(pc, block)| {
             analysis.pure[pc] && matches!(block.operation, Operation::Call { .. })
@@ -3202,6 +3224,12 @@ pub(crate) fn emit(
             && produces(analysis.kinds[a])
     };
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
+    let dense_lookups = lookup::Dense::plan(program, function, analysis, &number_keys);
+    dense_lookups.entry(out);
+    let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
+    if !cursor_steps.is_empty() {
+        out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
+    }
     // Index, property and call results are consumed immediately. All three
     // can use the same scratch slot, even on the slow path through a getter.
     let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
@@ -3420,6 +3448,7 @@ pub(crate) fn emit(
             writeln!(out, "  ; silicts-pc {start}\n  store i32 {start}, ptr %position_pc\n  %read_pending_{start} = load i32, ptr %pending\n  %read_charged_{start} = add i32 %read_pending_{start}, 1\n  store i32 %read_charged_{start}, ptr %pending\n  %read_error_{start} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag})\n  store i32 %read_error_{start}, ptr %exit_status\n  br label %exit").unwrap();
         }
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
+        dense_lookups.reset(out, start);
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold);
         }
@@ -3590,24 +3619,25 @@ pub(crate) fn emit(
             _ => None,
         };
         let direct_input = direct_store.or_else(|| number_keys.get(&pc).copied());
-        if single && analysis.ready_awaits.get(pc) == Some(&true)
-            && analysis.dirty_at[pc].len() >= 2
+        let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
+        let discard = await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD;
+        if single && await_mode != 0 && (discard || analysis.dirty_at[pc].len() >= 2)
         {
             let Operation::Value { a, b, .. } = function.blocks[pc].operation else { unreachable!() };
             let dirty = &analysis.dirty_at[pc];
-            if dirty.contains(&b) {
+            if !discard && dirty.contains(&b) {
                 flush(out, &analysis.kinds, &[b], pc);
             }
             // Charge once, even on cancellation. A decline hasn't enqueued a
             // job or changed scheduler order, so only that edge may retry.
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
-            writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", uvm_runtime::aot::AWAIT_READY_ONLY).unwrap();
+            writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
             let next = format!("pc_{}", pc + 1);
             let ready = format!("ready_{pc}");
             fast_status(out, &ready, &ready, &next);
             writeln!(out, "spill_{pc}:").unwrap();
-            let others: Vec<_> = dirty.iter().copied().filter(|&reg| reg != b).collect();
+            let others: Vec<_> = dirty.iter().copied().filter(|&reg| discard || reg != b).collect();
             flush(out, &analysis.kinds, &others, pc);
             let status = format!("await_slow_{pc}");
             writeln!(out, "  %{} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 0)", status).unwrap();
@@ -3620,6 +3650,9 @@ pub(crate) fn emit(
             flush(out, &analysis.kinds, &dirty, pc);
         } else {
             flush(out, &analysis.kinds, &analysis.dirty_at[pc], pc);
+        }
+        if let Some(step) = cursor_steps.get(&pc) {
+            step.emit(out, pc);
         }
         writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
@@ -3751,15 +3784,18 @@ pub(crate) fn emit(
                     };
                     let tag = requested(analysis.kinds[a]);
                     if let Some(&key) = number_keys.get(&pc) {
-                        lookup::emit(out, pc, a, b, key, analysis.kinds[key], tag);
+                        lookup::emit(out, pc, a, b, key, analysis.kinds[key], tag, &dense_lookups);
                     } else {
                         writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     }
                     producer_status(out, pc, "value", opcode != 60, optional);
                 } else {
                     let (name, b, c) = crate::native_operation(
-                        program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION, opcode, b, c,
+                        function, program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION, opcode, b, c,
                     ).unwrap();
+                    let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
+                    staged.skip_repeat(out, pc, &next);
+                    dense_lookups.reuse_receiver(out, pc, &next);
                     writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
                 }
                 if opcode == 60 && analysis.kinds[a].native() {
@@ -3787,7 +3823,7 @@ pub(crate) fn emit(
                         scalar_reload_after_effect(out, id, pc, a, analysis, &next, "buffer", delivered, join(), next_site);
                     }
                 } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) || (opcode == 55 && b == 209) {
-                    fast_throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
+                    unwind.status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else {
                     fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
                 }
@@ -3798,9 +3834,16 @@ pub(crate) fn emit(
             Operation::Return { register } => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {register}, i32 %charged_{pc})\n  ret i32 %return_{pc}").unwrap(),
             Operation::Throw { register } => {
                 writeln!(out, "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})").unwrap();
-                fast_throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
+                unwind.status(out, pc, &format!("throw_{pc}"), block.catch, None);
             }
             Operation::Call { target, destination, arguments } => {
+                if single && !analysis.kinds[destination].native() {
+                    if let Some(parameter) = program.reference_result(function, target, arguments) {
+                        writeln!(out, "  %forward_{pc} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {parameter})").unwrap();
+                        fast_status(out, &format!("forward_{pc}"), &format!("forward_{pc}"), &next);
+                        continue;
+                    }
+                }
                 if analysis.property_reads[pc] {
                     if optional {
                         out.push_str("  store i32 0, ptr %optional_status\n");
@@ -3826,7 +3869,7 @@ pub(crate) fn emit(
                 } else {
                     format!("return_reload_{pc}")
                 };
-                fast_throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(if kind.native() { &reload } else { &next }));
+                unwind.status(out, pc, &format!("finish_{pc}"), block.catch, Some(if kind.native() { &reload } else { &next }));
                 if analysis.property_reads[pc] {
                     scalar_reload_after_effect(out, id, pc, destination, analysis, &next, "property", produces(kind), join(), next_site);
                 } else if kind.native() {
@@ -3853,6 +3896,7 @@ pub(crate) fn emit(
             Operation::Jump { .. } | Operation::Poll | Operation::ProvenUnwrap => unreachable!(),
         }
     }
+    unwind.emit(out, fast_status);
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
     writeln!(
@@ -3891,7 +3935,7 @@ mod tests {
             verified_tags: Vec::new(),
             suspensions: Vec::new(),
             releases: Vec::new(),
-            clock_import: None,
+            bindings: Default::default(),
             captures: 0,
             is_async: false,
             is_generator: false,
@@ -4766,7 +4810,7 @@ mod tests {
         let unbound = emit(&program);
         assert_eq!(unbound.matches("call i32 @uvm_aot_clock_us(").count(), 1);
         assert!(unbound.contains("call i32 @uvm_aot_native_call("));
-        program.functions[0].clock_import = Some(7);
+        program.functions[0].bindings.clock = Some(7);
         for ir in [emit(&program), fast_body(&program)] {
             assert_eq!(ir.matches("call i32 @uvm_aot_wall_time_ms(").count(), 2);
             assert_eq!(ir.matches("call i32 @uvm_aot_clock_us(").count(), 2);
@@ -4832,6 +4876,64 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_loop_staging_requires_stable_input_and_unchanged_root() {
+        let mut p = guard_program(vec![
+            Operation::Poll,
+            op(3, 2, 0, 0),
+            op(0, 3, 3, 0),
+            Operation::Call { target: 1, destination: 4, arguments: (2 << 16) | 2 },
+            Operation::Branch { register: 1, when_false: 0 },
+            Operation::Return { register: 4 },
+        ], 5, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(3), Some(2), Some(3), Some(3), Some(3)];
+        let mut reader = function(vec![Operation::Return { register: 1 }], 2);
+        reader.arity = 2;
+        reader.verified_tags = vec![Some(3); 2];
+        p.functions.push(reader);
+        let fast = fast_body(&p);
+        assert!(fast.contains("br i1 %already_1, label %pc_2, label %stage_1"), "{fast}");
+        assert!(fast.contains("br i1 %already_2, label %pc_3, label %stage_2"), "{fast}");
+        // Overwriting an input, including via a handler, invalidates reuse.
+        for register in [0, 2] {
+            let mut changed = p.clone();
+            changed.functions[0].blocks[3].operation = Operation::Call {
+                target: 1, destination: register, arguments: (2 << 16) | 2,
+            };
+            assert!(!fast_body(&changed).contains("%already_1"));
+        }
+        p.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 0, first: 0, dead: 1 << 2 });
+        let staged = refs::Staged::plan(&p, &p.functions[0], &Analysis::plain(&p.functions[0]));
+        let mut code = String::new();
+        staged.entry(&mut code);
+        assert!(!code.contains("%staged_1"));
+    }
+
+    #[test]
+    fn borrowed_reference_projection_retains_strict_budget_and_real_effects() {
+        let mut p = guard_program(vec![
+            Operation::Call { target: 1, destination: 2, arguments: 2 << 16 },
+            Operation::Return { register: 2 },
+        ], 3, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(3); 3];
+        let mut reader = function(vec![Operation::Return { register: 1 }], 2);
+        reader.arity = 2;
+        reader.verified_tags = vec![Some(3); 2];
+        p.functions.push(reader);
+        let fast = fast_body(&p);
+        assert!(fast.contains("call i32 @uvm_aot_forward_ref(ptr %ctx, i32 1, i32 2, i32 131072, i32 1)"), "{fast}");
+        assert!(!fast.contains("call i32 @uvm_aot_prepare_call("));
+        let dual = crate::emit_llvm(&p, "x86_64-pc-windows-msvc").unwrap();
+        assert!(dual.contains("call i32 @uvm_aot_prepare_call("));
+        p.functions[1].is_async = true;
+        assert_eq!(p.reference_result(&p.functions[0], 1, 2 << 16), None);
+        p.functions[1].is_async = false;
+        p.functions[1].blocks[0].operation = Operation::Throw { register: 1 };
+        assert!(!fast_body(&p).contains("call i32 @uvm_aot_forward_ref("));
+    }
+
+    #[test]
     fn a_borrowed_call_suffix_survives_both_return_and_unwind() {
         use uvm_runtime::aot::{BORROW_SUFFIX, MOVE_OWNED, SuspendMask, TYPED_ABI_VERSION};
         let args = (1 << 16) | 1;
@@ -4844,8 +4946,14 @@ mod tests {
         program.functions.push(reader.clone());
         let check = |p: &Program| p.call_window(&p.functions[0], 1, args);
         assert_eq!(check(&program), args | BORROW_SUFFIX);
+        assert_eq!(program.call_window(&program.functions[0], 1, 1 << 16), (1 << 16) | BORROW_SUFFIX);
+        program.functions[0].verified_tags[0] = Some(1);
         assert_eq!(program.call_window(&program.functions[0], 1, 1 << 16), 1 << 16);
-        for op in [op(3, 1, 0, MOVE_OWNED), op(0, 0, 1, 0), Operation::Return { register: 0 }] {
+        for op in [op(3, 1, 0, uvm_runtime::aot::MOVE_LAST_LEAF), Operation::Return { register: 0 }] {
+            program.functions[1].blocks[0].operation = op;
+            assert_eq!(check(&program), args | BORROW_SUFFIX);
+        }
+        for op in [op(3, 1, 0, MOVE_OWNED), op(0, 0, 1, 0)] {
             program.functions[1].blocks[0].operation = op;
             assert_eq!(check(&program), args);
         }
@@ -4953,11 +5061,21 @@ mod tests {
         f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 2, first: 0, dead: 4 });
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         let probe = fixed.find("%ready_2 = call i32 @uvm_aot_await").unwrap();
-        assert!(fixed.find("%flushed_status_2_0").unwrap() < probe);
+        assert!(fixed[probe..].starts_with("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 2)"));
         let decline = fixed.find("spill_2:").unwrap();
+        assert!(fixed.find("%flushed_status_2_0").unwrap() > decline);
         assert!(fixed.find("%flushed_status_2_1").unwrap() > decline);
         assert!(fixed.contains("%flushed_status_5_1"));
         assert!(fixed.contains("%await_slow_2 = call i32 @uvm_aot_await"));
+        let mut used = program.functions[0].clone();
+        used.blocks[5].operation = Operation::Return { register: 2 };
+        assert_eq!(ready_awaits(&used, &[true; 6])[2], uvm_runtime::aot::AWAIT_READY_ONLY);
+        let mut pure = [true; 6];
+        pure[1] = false;
+        assert_eq!(ready_awaits(&program.functions[0], &pure)[2], uvm_runtime::aot::AWAIT_READY_ONLY);
+        pure[1] = true;
+        pure[5] = false; // Effects on the exit path do not poison the loop.
+        assert_eq!(ready_awaits(&program.functions[0], &pure)[2], uvm_runtime::aot::AWAIT_READY_DISCARD);
         program.functions[0].blocks[2].catch = Some(CatchTarget { block: 5, register: 2 });
         let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(!caught.contains("%ready_2 = call i32 @uvm_aot_await"));
@@ -5028,6 +5146,11 @@ mod tests {
         f.verified_tags = vec![Some(2), Some(1), None, Some(1)];
         let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(ir.contains("%restore_1_integer = fptoui"));
+        assert!(ir.contains("%restore_1_roundtrip"));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(ir.contains("%restore_1_integer = fptoui"));
+        assert!(!ir.contains("%restore_1_roundtrip"));
         assert!(!ir.contains("@uvm_aot_fn_0_strict("));
         assert!(!ir.contains("restore_entry:\n  store i32 "));
         // A catch assignment is an independent source of values.

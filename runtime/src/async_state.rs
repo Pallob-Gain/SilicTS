@@ -317,7 +317,9 @@ impl SavedSlot {
 
 #[derive(Debug)]
 pub(super) enum SavedRegisters {
-    Dense(Box<[Option<Value>]>),
+    // Store immutable direct payload bytes in the existing header padding.
+    // u16::MAX means rescan. Managed pointees have their own registry charge.
+    Dense(Box<[Option<Value>]>, u16),
     Sparse { len: u16, slots: Box<[SavedSlot]> },
 }
 
@@ -329,17 +331,32 @@ const _: () = assert!(
 
 impl Default for SavedRegisters {
     fn default() -> Self {
-        Self::Dense(Box::default())
+        Self::Dense(Box::default(), 0)
     }
 }
 
 impl SavedRegisters {
-    pub fn save(mut registers: Vec<Option<Value>>, may_pack: bool) -> Self {
+    #[cfg(test)]
+    pub fn save(registers: Vec<Option<Value>>, may_pack: bool) -> Self {
+        Self::suspend(registers, may_pack, usize::MAX)
+    }
+
+    fn dense(registers: Vec<Option<Value>>, upper: usize) -> Self {
+        // Dead slots and moved arguments may have reduced the charge. Only
+        // zero is exact without inspecting the slots surviving suspension.
+        let bytes = if upper == 0 { 0 } else {
+            registers.iter().flatten().map(Value::string_bytes).sum::<usize>()
+        };
+        debug_assert!(bytes <= upper);
+        Self::Dense(registers.into_boxed_slice(), bytes.try_into().unwrap_or(u16::MAX))
+    }
+
+    pub fn suspend(mut registers: Vec<Option<Value>>, may_pack: bool, upper: usize) -> Self {
         // Active await/generator frames are allocated at their exact length.
         // Keep that allocation for short frames and hot immediate resumptions.
         let len = registers.len();
-        if !may_pack || !(32..=256).contains(&len) {
-            return Self::Dense(registers.into_boxed_slice());
+        if !may_pack || !(16..=256).contains(&len) {
+            return Self::dense(registers, upper);
         }
         // Stop as soon as retained slot bytes cannot halve. Count before
         // moving any roots, so even a failed reservation reuses the dense frame.
@@ -352,14 +369,14 @@ impl SavedRegisters {
             if tag != SavedSlot::HOLE {
                 count += 1;
                 if count > limit {
-                    return Self::Dense(registers.into_boxed_slice());
+                    return Self::dense(registers, upper);
                 }
             }
             offset += n;
         }
         let mut slots = Vec::new();
         if slots.try_reserve_exact(count).is_err() {
-            return Self::Dense(registers.into_boxed_slice());
+            return Self::dense(registers, upper);
         }
         let mut offset = 0;
         while offset < len {
@@ -381,7 +398,7 @@ impl SavedRegisters {
 
     pub fn restore(self) -> Result<Vec<Option<Value>>> {
         let (len, slots) = match self {
-            Self::Dense(registers) => return Ok(registers.into_vec()),
+            Self::Dense(registers, _) => return Ok(registers.into_vec()),
             Self::Sparse { len, slots } => (len as usize, slots),
         };
         let mut registers = Vec::new();
@@ -395,11 +412,32 @@ impl SavedRegisters {
         Ok(registers)
     }
 
+    pub fn direct_bytes(&self) -> usize {
+        match self {
+            Self::Dense(_, bytes) if *bytes != u16::MAX => *bytes as usize,
+            _ => self.ordinary_values().map(Value::string_bytes).sum(),
+        }
+    }
+
+    // Account for the actual resumed slots, including an old payload
+    // overwritten by a catch register or the sent value of a generator.
+    pub fn resume(self, writes: &mut [(usize, Value)]) -> Result<(Vec<Option<Value>>, usize)> {
+        let mut bytes = self.direct_bytes();
+        let mut registers = self.restore()?;
+        for (index, value) in writes {
+            bytes -= registers[*index].as_ref().map_or(0, Value::string_bytes);
+            bytes += value.string_bytes();
+            registers[*index] = Some(std::mem::replace(value, Value::Undefined));
+        }
+        debug_assert_eq!(bytes, registers.iter().flatten().map(Value::string_bytes).sum::<usize>());
+        Ok((registers, bytes))
+    }
+
     // Only ordinary slots can carry direct charges. Each packed reference
     // points at a separately registered node, preserving its original charge.
     pub fn ordinary_values(&self) -> impl Iterator<Item = &Value> {
         let (dense, sparse): (&[_], &[_]) = match self {
-            Self::Dense(registers) => (registers, &[]),
+            Self::Dense(registers, _) => (registers, &[]),
             Self::Sparse { slots, .. } => (&[], slots),
         };
         dense
@@ -425,7 +463,7 @@ impl SavedRegisters {
             };
         }
         match self {
-            Self::Dense(slots) => {
+            Self::Dense(slots, _) => {
                 for value in slots.iter().flatten() { visit(value)?; }
             }
             Self::Sparse { slots, .. } => {
@@ -456,7 +494,9 @@ pub(super) struct Task {
     pub destination: usize,
     pub ready_order: u64,
     pub registered_order: u64,
-    pub waiting: Rc<RefCell<Promise>>,
+    // None is a private, ready scalar already held in its resume slot. It
+    // occupies one logical Promise slot until dequeue, without another Rc.
+    pub waiting: Option<Rc<RefCell<Promise>>>,
     pub completion: Rc<RefCell<Promise>>,
 }
 #[derive(Debug)]
@@ -511,20 +551,26 @@ pub(super) struct Scheduler {
     pub(super) gc_requested: std::cell::Cell<bool>,
     gc_checked_bytes: std::cell::Cell<usize>,
     gc_checked_allocations: std::cell::Cell<u64>,
-    /// The last exact storage_bytes() with the clock and allocation count it
-    /// saw. Settling a promise and queueing a task or reaction advance the
-    /// clock; creating a cell, closure or promise counts an allocation; a cell
-    /// store that grows calls forget_storage_bound. Every other change only
-    /// shrinks the payload, so a matching figure remains an upper bound.
+    /// The last storage scan, plus known direct growth from queued awaits.
+    /// Settlements and reactions advance the clock. New cells, closures and
+    /// promises count allocations. Growing cell stores explicitly invalidate.
     storage_bound: std::cell::Cell<Option<(usize, u64, u64)>>,
     pub tasks: VecDeque<Task>,
     pub timers: Vec<Timer>,
+    // The owner's running timer holds the callback through its synchronous
+    // prefix, just like the ordinary invoke path. No per-task storage.
+    pub timer_root: Option<Rc<Callable>>,
     pub reactions: VecDeque<Reaction>,
     pub promises: Vec<Rc<RefCell<Promise>>>,
     pub cells: Vec<Weak<RefCell<Value>>>,
     pub closures: Vec<Weak<Callable>>,
     next_timer: u64,
     clock: Rc<std::cell::Cell<u64>>,
+    // The last checkpoint consumed in place with no other runnable job.
+    // A settlement, adoption step or enqueued waiter advances the clock.
+    idle_through: u64,
+    // True only after a pure scalar loop step pruned no registry entries.
+    discard_stable: bool,
     pub depth: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
     pub frame_time: f64,
@@ -544,6 +590,7 @@ impl Scheduler {
     // registry owner, no weak observers, and a fulfilled scalar guarantee
     // that no identity or managed edge can escape into the new promise.
     fn reclaim_promises(&mut self, reuse: bool) -> Option<Rc<RefCell<Promise>>> {
+        self.discard_stable = false;
         let mut spare = None;
         self.promises.retain(|p| {
             if Rc::strong_count(p) != 1 {
@@ -572,13 +619,30 @@ impl Scheduler {
             .set(Some((bytes, self.clock.get(), self.allocations)));
         bytes
     }
-    /// An upper bound on storage_bytes() without a scan while nothing that can
-    /// grow the payload happened since the last exact figure.
+    fn cached_storage_bound(&self) -> Option<usize> {
+        let (bytes, clock, allocations) = self.storage_bound.get()?;
+        (clock != u64::MAX && allocations != u64::MAX
+            && clock == self.clock.get() && allocations == self.allocations).then_some(bytes)
+    }
+
+    // No user code may run between this capture and enqueue_await. The only
+    // new payloads are a private settled wrapper and the saved register roots.
+    // An existing Promise contributes zero here (its registry owns its charge).
+    pub fn await_bound(&self, input: &Value) -> Option<usize> {
+        self.cached_storage_bound().map(|bytes| bytes.saturating_add(input.string_bytes()))
+    }
+
+    pub fn enqueue_await(&mut self, task: Task, bound: Option<usize>) {
+        if let Some(previous) = bound {
+            let bytes = previous.saturating_add(task.registers.direct_bytes());
+            self.storage_bound.set(Some((bytes, self.clock.get(), self.allocations)));
+        }
+        self.tasks.push_back(task);
+    }
+
     pub fn storage_bound(&self) -> usize {
-        match self.storage_bound.get() {
-            Some((bytes, clock, allocations))
-                if clock == self.clock.get() && allocations == self.allocations =>
-            {
+        match self.cached_storage_bound() {
+            Some(bytes) => {
                 debug_assert!(bytes >= self.scan_storage_bytes(), "async storage grew without a clock, allocation or forget");
                 bytes
             }
@@ -626,11 +690,7 @@ impl Scheduler {
             };
         }
         for task in &self.tasks {
-            bytes += task
-                .registers
-                .ordinary_values()
-                .map(Value::string_bytes)
-                .sum::<usize>();
+            bytes += task.registers.direct_bytes();
         }
         for reaction in &self.reactions {
             match &reaction.action {
@@ -685,11 +745,22 @@ impl Scheduler {
         }
     }
 
+    fn require_promise_slot(&self) -> Result<()> {
+        // Only inspect queued tasks close to the limit. Deriving the count
+        // from the queue also handles cancellation, teardown and direct clears.
+        let live = self.promises.len();
+        if live + self.tasks.len() >= MAX_ASYNC
+            && live + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
+        {
+            Err("live promise limit exceeded (256)".into())
+        } else {
+            Ok(())
+        }
+    }
+
     fn register_promise(&mut self, state: PromiseState) -> Result<Rc<RefCell<Promise>>> {
         let spare = self.reclaim_promises(true);
-        if self.promises.len() >= MAX_ASYNC {
-            return Err("live promise limit exceeded (256)".into());
-        }
+        self.require_promise_slot()?;
         // Preserve the pending-then-settle order and the logical allocation
         // counter used for quota invalidation and GC, even when reusing storage.
         let order = if matches!(state, PromiseState::Pending { .. }) {
@@ -711,24 +782,71 @@ impl Scheduler {
 
     // An await registered now would follow every already runnable Promise job.
     // Timers and new host completions cannot interrupt this microtask checkpoint.
-    pub fn has_ready_microtask(&self) -> bool {
-        self.tasks.iter().any(|task| ready_order(task).is_some())
-            || self.reaction_job().is_some()
-            || self.adoption_job().is_some()
+    fn idle_checkpoint(&self) -> bool {
+        let now = self.clock.get();
+        now != 0 && now != u64::MAX && now == self.idle_through
     }
 
-    // The temporary Promise of a bare scalar await has no observable identity
-    // or payload charge. Keep the quota, ordering and GC accounting identical
-    // to creating it, settling it and immediately consuming the only waiter.
-    pub fn consume_scalar_await(&mut self) -> Result<()> {
-        self.prune_promises();
-        if self.promises.len() >= MAX_ASYNC {
-            return Err("live promise limit exceeded (256)".into());
+    pub fn has_ready_microtask(&self) -> bool {
+        if self.idle_checkpoint() {
+            return false;
         }
-        self.next_order();
-        self.next_order();
+        self.tasks.iter().any(|task| ready_order(task).is_some())
+            || self.reactions.iter().any(|r| r.ready_order != 0 || r.waiting.borrow().ready())
+            || self.promises.iter().any(|p| match &p.borrow().state {
+                PromiseState::Adopt { next, forwarding, .. } => !forwarding || next.borrow().ready(),
+                _ => false,
+            })
+    }
+
+    // Called only for a fulfilled Promise or a bare scalar. Remember an empty
+    // checkpoint only after successful consumption. A decline must not mutate
+    // the registry or mark a promise handled before spilling the native frame.
+    pub fn consume_ready_await(&mut self, waiting: Option<&RefCell<Promise>>) -> Result<bool> {
+        if self.has_ready_microtask() {
+            return Ok(false);
+        }
+        if let Some(waiting) = waiting {
+            self.register_wait(waiting);
+        } else {
+            self.register_scalar_wait()?;
+        }
+        self.idle_through = self.clock.get();
+        self.discard_stable = false;
+        Ok(true)
+    }
+
+    // Only the same verified pure continuation can repeat this operation.
+    // A previous prune must have released nothing: dropping a late entry
+    // can make an earlier one collectible on the following pass.
+    pub fn consume_repeated_discard(&mut self) -> Result<bool> {
+        if self.discard_stable && self.idle_checkpoint() {
+            self.idle_through = self.advance_scalar_wait()?;
+            return Ok(true);
+        }
+        let before = self.promises.len();
+        let consumed = self.consume_ready_await(None)?;
+        self.discard_stable = consumed && self.promises.len() == before;
+        Ok(consumed)
+    }
+
+    pub fn forget_discard_proof(&mut self) {
+        self.discard_stable = false;
+    }
+
+    // The scalar's temporary Promise has no identity or payload charge.
+    // Still release unreachable roots and count its settlement and wait.
+    pub fn register_scalar_wait(&mut self) -> Result<u64> {
+        self.prune_promises();
+        self.advance_scalar_wait()
+    }
+
+    fn advance_scalar_wait(&mut self) -> Result<u64> {
+        self.require_promise_slot()?;
+        let registered = self.clock.get().saturating_add(2);
+        self.clock.set(registered);
         self.allocations = self.allocations.saturating_add(1);
-        Ok(())
+        Ok(registered)
     }
 
     pub fn register_wait(&self, waiting: &RefCell<Promise>) -> (u64, u64) {
@@ -818,28 +936,16 @@ impl Scheduler {
         any
     }
     pub fn ready(&self) -> bool {
-        if self.adoption_job().is_some() || self.reaction_job().is_some() {
-            return true;
-        }
-        self.tasks
-            .iter()
-            .any(|t| t.waiting.borrow().ready())
+        self.has_ready_microtask()
             || self
                 .timers
                 .iter()
                 .any(|t| if t.frame { t.frame_due } else { t.deadline <= Instant::now() })
     }
     pub fn pending(&self) -> bool {
-        if self.adoption_job().is_some() || self.reaction_job().is_some() {
-            return true;
-        }
         // Frames come only from a display host; waiting for one does not
         // keep a headless host alive.
-        self.timers.iter().any(|t| !t.frame || t.frame_due)
-            || self
-                .tasks
-                .iter()
-                .any(|t| t.waiting.borrow().ready())
+        self.has_ready_microtask() || self.timers.iter().any(|t| !t.frame || t.frame_due)
     }
     pub fn adoption_job(&self) -> Option<(usize, (u64, u64))> {
         self.promises
@@ -1017,7 +1123,7 @@ pub(super) fn ready_order(task: &Task) -> Option<(u64, u64)> {
     if task.ready_order != 0 {
         return Some((task.ready_order, task.registered_order));
     }
-    let promise = task.waiting.borrow();
+    let promise = task.waiting.as_ref()?.borrow();
     promise.ready().then_some((promise.order, task.registered_order))
 }
 // uVM async scheduler regression tests.
@@ -1127,7 +1233,7 @@ mod tests {
                     assert_eq!(std::mem::size_of_val(slots.as_ref()), retained);
                     assert!(2 * retained <= dense_bytes);
                 }
-                SavedRegisters::Dense(_) => assert!(2 * retained > dense_bytes),
+                SavedRegisters::Dense(..) => assert!(2 * retained > dense_bytes),
             }
             assert_eq!(saved.restore().unwrap(), registers);
             let ptr = registers.as_ptr();
@@ -1140,7 +1246,7 @@ mod tests {
     #[test]
     fn frames_reuse_dense_storage_and_bound_sparse_payloads() {
         for (registers, may_pack) in [
-            (vec![None; 31], true),
+            (vec![None; 15], true),
             (vec![None; 96], false),
             (vec![Some(Value::Null); 256], true),
             // Adjacent scalar widths match, but losing the tags would be unsafe.
@@ -1152,7 +1258,7 @@ mod tests {
         ] {
             let ptr = registers.as_ptr();
             let saved = SavedRegisters::save(registers, may_pack);
-            assert!(matches!(&saved, SavedRegisters::Dense(_)));
+            assert!(matches!(&saved, SavedRegisters::Dense(..)));
             let restored = saved.restore().unwrap();
             assert_eq!(restored.as_ptr(), ptr);
         }
@@ -1314,7 +1420,7 @@ mod tests {
             destination: 0,
             ready_order: 0,
             registered_order: 0,
-            waiting: waiting.clone(),
+            waiting: Some(waiting.clone()),
             completion: completion.clone(),
         });
         s.reaction(
@@ -1706,6 +1812,34 @@ mod tests {
     }
 
     #[test]
+    fn queued_scalars_consume_promise_capacity_until_resume_or_disposal() {
+        let mut s = Scheduler::default();
+        let mut keep = (0..MAX_ASYNC - 1).map(|_| s.promise().unwrap()).collect::<Vec<_>>();
+        let order = s.register_scalar_wait().unwrap();
+        s.tasks.push_back(Task {
+            function: 0, registers: SavedRegisters::save(vec![Some(Value::Bool(true))], false),
+            pc: 1, await_pc: 0, destination: 0, registered_order: order, ready_order: order,
+            waiting: None, completion: keep[0].clone(),
+        });
+        assert_eq!(order, 2);
+        assert_eq!(ready_order(&s.tasks[0]), Some((order, order)));
+        assert!(s.has_ready_microtask());
+        assert!(s.promise().unwrap_err().contains("live promise limit"));
+        assert!(s.register_scalar_wait().unwrap_err().contains("live promise limit"));
+        assert!(s.settled_promise(Value::Bool(false), false).is_err());
+        let same = s.settled_promise(Value::Promise(keep[1].clone()), false).unwrap();
+        assert!(Rc::ptr_eq(&same, &keep[1]));
+        assert_eq!(s.clock.get(), order);
+        assert_eq!(s.allocations, MAX_ASYNC as u64);
+        keep.pop();
+        let next = s.promise().unwrap();
+        assert!(s.promise().is_err());
+        s.tasks.pop_front();
+        assert!(s.promise().is_ok());
+        assert!(!next.borrow().ready());
+    }
+
+    #[test]
     fn full_registry_preserves_direct_resolution_and_rejects_new_jobs_before_ticking() {
         let mut s = Scheduler::default();
         let mut live = (0..MAX_ASYNC)
@@ -1797,7 +1931,7 @@ mod tests {
             destination: 0,
             ready_order: 0,
             registered_order: 0,
-            waiting,
+            waiting: Some(waiting),
             completion: completion.clone(),
         };
         let ta = task(a.clone());
@@ -1821,7 +1955,7 @@ mod tests {
             destination: 0,
             ready_order: 0,
             registered_order: 0,
-            waiting: later.clone(),
+            waiting: Some(later.clone()),
             completion: completion.clone(),
         };
         settle(&later, Value::Null, false);
@@ -1833,10 +1967,119 @@ mod tests {
             destination: 0,
             ready_order: s.next_order(),
             registered_order: 0,
-            waiting: early,
+            waiting: Some(early),
             completion,
         };
         assert!(ready_order(&a) < ready_order(&b));
+    }
+
+    #[test]
+    fn resume_charges_overwrites_and_oversized_or_dead_payloads() {
+        for size in [1, 65534, 65535, 65536] {
+            for may_pack in [false, true] {
+                let mut registers = vec![None; 24];
+                registers[2] = Some(Value::String("x".repeat(size).into()));
+                registers[15] = Some(Value::String("gone".into()));
+                let saved = SavedRegisters::suspend(registers, may_pack, size + 99);
+                assert_eq!(saved.direct_bytes(), size + 4);
+                assert_eq!(matches!(saved, SavedRegisters::Sparse { .. }), may_pack);
+                let (_, bytes) = saved.resume(&mut [
+                    (2, Value::String("first".into())),
+                    (2, Value::String("second".into())),
+                    (15, Value::Number(7.0)),
+                ]).unwrap();
+                assert_eq!(bytes, 6);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_discards_prune_transitive_drops_and_recheck_after_collection() {
+        let mut s = Scheduler::default();
+        let earlier = s.promise().unwrap();
+        let later = s.settled_promise(Value::Promise(earlier), true).unwrap();
+        later.borrow_mut().mark_handled();
+        drop(later);
+        assert!(s.consume_repeated_discard().unwrap());
+        assert_eq!(s.promises.len(), 1);
+        assert!(!s.discard_stable);
+        assert!(s.consume_repeated_discard().unwrap());
+        assert!(s.promises.is_empty());
+        let live = s.promise().unwrap();
+        assert!(s.consume_repeated_discard().unwrap());
+        assert!(s.discard_stable);
+        let before = (s.allocations, s.clock.get());
+        assert!(s.consume_repeated_discard().unwrap());
+        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        drop(live);
+        s.forget_discard_proof();
+        assert!(s.consume_repeated_discard().unwrap());
+        assert!(s.promises.is_empty());
+    }
+
+    #[test]
+    fn enqueue_transfers_only_a_current_bound_and_charges_wrapper_and_live_roots() {
+        let mut s = Scheduler::default();
+        let cell = s.cell(Value::String("before".into())).unwrap();
+        let completion = s.promise().unwrap();
+        assert_eq!(s.storage_bytes(), 6);
+        let Value::Cell(cell) = &cell else { unreachable!() };
+        *cell.borrow_mut() = Value::Null;
+        let input = Value::String("wrapper".into());
+        let bound = s.await_bound(&input);
+        let waiting = s.settled_promise(input, false).unwrap();
+        let (registered_order, ready_order) = s.register_wait(&waiting);
+        s.enqueue_await(Task {
+            function: 0, pc: 1, await_pc: 0, destination: 0,
+            registers: SavedRegisters::save(vec![Some(Value::String("saved".into()))], false),
+            ready_order, registered_order, waiting: Some(waiting), completion: completion.clone(),
+        }, bound);
+        assert_eq!(s.storage_bound(), 6 + 7 + 5); // Kept the old conservative charge.
+        assert_eq!(s.storage_bytes(), 7 + 5);
+        settle(&completion, Value::String("new".into()), false);
+        assert!(s.await_bound(&Value::Null).is_none());
+        assert_eq!(s.storage_bound(), 7 + 5 + 3);
+        s.forget_storage_bound();
+        assert!(s.await_bound(&Value::Undefined).is_none());
+    }
+
+    #[test]
+    fn an_empty_microtask_checkpoint_expires_when_new_work_becomes_ready() {
+        let mut s = Scheduler::default();
+        let waiting = s.promise().unwrap();
+        let pending = s.promise().unwrap();
+        let completion = s.promise().unwrap();
+        s.reaction(waiting.clone(), ReactionAction::Finally {
+            callback: Value::Undefined, completion: completion.clone(),
+        }).unwrap();
+        let before = s.clock.get();
+        for _ in 0..8 {
+            assert!(s.consume_ready_await(None).unwrap());
+        }
+        assert_eq!(s.clock.get(), before + 16);
+        assert!(!s.pending());
+        settle(&waiting, Value::Number(2.0), false);
+        let ready = s.clock.get();
+        assert!(s.ready() && s.pending());
+        assert!(!s.consume_ready_await(Some(&waiting)).unwrap());
+        assert_eq!(s.clock.get(), ready);
+        s.reactions.clear();
+        assert!(s.consume_ready_await(Some(&waiting)).unwrap());
+        settle(&completion, Value::Promise(pending.clone()), false);
+        assert!(!s.consume_ready_await(None).unwrap());
+        s.run_adoption(s.adoption_job().unwrap().0);
+        assert!(s.consume_ready_await(None).unwrap());
+        settle(&pending, Value::Null, false);
+        assert!(s.has_ready_microtask());
+        s.run_adoption(s.adoption_job().unwrap().0);
+        assert!(s.consume_ready_await(None).unwrap());
+        s.clock.set(u64::MAX);
+        assert!(s.consume_ready_await(None).unwrap());
+        let target = s.promise().unwrap();
+        s.reaction(waiting, ReactionAction::Finally {
+            callback: Value::Undefined, completion: target,
+        }).unwrap();
+        assert!(s.has_ready_microtask());
     }
 
     #[test]

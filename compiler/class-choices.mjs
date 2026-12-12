@@ -7,7 +7,7 @@ const bare = node => ts.isParenthesizedExpression(node) ? bare(node.expression) 
 // A receiver's original condition is evaluated exactly once. Carry the chosen
 // arm in an ordinary typed local, never in a JS-visible property. The tag is
 // local to this activation. An escape to another function cannot read it.
-export function receiverChoice(access, value, key, { origin, declaration, written }) {
+export function receiverOrigins(access, value, { origin, declaration, written }) {
 	const scope = ts.findAncestor(access, ts.isFunctionLike);
 	let constructor = false;
 	for (let depth = 0; depth <= 32; depth++) {
@@ -33,12 +33,54 @@ export function receiverChoice(access, value, key, { origin, declaration, writte
 		if (arms.length >= 8) return false;
 		const inner = bare(node);
 		if (ts.isConditionalExpression(inner)) return add(inner.whenTrue) && add(inner.whenFalse);
-		const slot = origin(node, constructor)?.get(key);
-		if (!slot) return false;
-		arms.push(slot);
+		const members = origin(node, constructor);
+		if (!members) return false;
+		arms.push(members);
 		return true;
 	}
-	if (add(value) && new Set(arms).size > 1) return { selector: value, arms, key };
+	if (add(value) && new Set(arms).size > 1) return { selector: value, arms };
+}
+
+export function receiverChoice(access, value, key, facts) {
+	const choice = receiverOrigins(access, value, facts);
+	if (!choice) return;
+	const arms = choice.arms.map(members => members.get(key));
+	if (arms.every(Boolean) && new Set(arms).size > 1) return { selector: choice.selector, arms, key };
+}
+
+// A local let with a finite set of complete assignments can change its
+// virtual target. Update a private selector after each successful store,
+// never by re-evaluating the RHS or by changing the object's properties.
+export function assignedReceiver(decl, writes, compiler, origin) {
+	if (!writes?.length || writes.length > 16 || !ts.isVariableDeclaration(decl) ||
+		!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent) ||
+		!(decl.parent.flags & ts.NodeFlags.Let) || !ts.isVariableStatement(decl.parent.parent) ||
+		!ts.isBlock(decl.parent.parent.parent) || ts.findAncestor(decl, ts.isTryStatement) ||
+		compiler.asyncLanguage.captured.has(compiler.resolveSymbol(decl.name))) return;
+	const owner = ts.findAncestor(decl, ts.isFunctionLike);
+	if (!owner || owner.asteriskToken || owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+	const stores = new Map(), variants = [];
+	function add(node, value) {
+		const members = origin(value);
+		if (!members) return false;
+		let index = variants.indexOf(members);
+		if (index < 0) {
+			if (variants.length >= 8) return false;
+			index = variants.push(members) - 1;
+		}
+		stores.set(node, index);
+		return true;
+	}
+	if (!add(decl, decl.initializer)) return;
+	for (const id of writes) {
+		const assignment = id.parent;
+		if (!ts.isIdentifier(id) || !ts.isBinaryExpression(assignment) || assignment.left !== id ||
+			assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken || !ts.isExpressionStatement(assignment.parent) ||
+			id.pos < decl.end || ts.findAncestor(id, ts.isFunctionLike) !== owner ||
+			ts.findAncestor(id, ts.isTryStatement) || !add(id, assignment.right)) return;
+	}
+	if (variants.length === 2) for (const [node, index] of stores) stores.set(node, index === 0);
+	return { owner, stores, variants };
 }
 
 // Emit the original receiver expression, also keeping the selected arm

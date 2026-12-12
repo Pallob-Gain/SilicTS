@@ -4,8 +4,8 @@ use super::{hardware::Hardware, NativeState, Reader, Result, Value, MAX_STRING_B
 use std::ffi::c_void;
 use std::rc::Rc;
 #[path = "native_exact.rs"]
-mod exact;
-pub use exact::{AbiValueV2, CallV2};
+pub(crate) mod exact;
+pub use exact::{AbiValueV2, CallV2, ExactBinding};
 
 /// Stable native-library ABI. Library code is trusted linked code; application
 /// values never contain pointers and cannot create native capabilities.

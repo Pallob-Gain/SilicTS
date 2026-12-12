@@ -104,50 +104,52 @@ fn symbol(program: &Program, operation: Operation, state: &[Option<Symbol>]) -> 
     }
 }
 
-fn merge(slot: &mut Option<Vec<Option<Symbol>>>, state: &[Option<Symbol>]) {
+fn merge(slot: &mut Option<Vec<Option<Symbol>>>, state: &[Option<Symbol>]) -> bool {
     if let Some(previous) = slot {
+        let mut changed = false;
         for (old, new) in previous.iter_mut().zip(state) {
-            if old != new {
+            if old.is_some() && old != new {
                 *old = None;
+                changed = true;
             }
         }
+        changed
     } else {
         *slot = Some(state.to_vec());
+        true
     }
 }
 
-/// Propagate constants through an acyclic prefix. Earlier loops or exceptional
-/// entries deliberately prevent this optional induction optimization.
-fn prefix(program: &Program, function: &Function, end: usize) -> Option<Vec<Option<Symbol>>> {
+// A previous loop can widen its own counter without tainting a later
+// independent counter. Keep every predecessor, including earlier back edges,
+// and use the converged incoming state for each preheader assignment.
+type PrefixStates = Vec<Option<Vec<Option<Symbol>>>>;
+fn prefix(program: &Program, function: &Function, end: usize) -> Option<PrefixStates> {
     let mut inputs = vec![None; end + 1];
     inputs[0] = Some(vec![None; function.registers]);
-    for pc in 0..end {
-        let Some(mut state) = inputs[pc].take() else {
-            continue;
-        };
+    let mut work = std::collections::VecDeque::from([0]);
+    let mut queued = vec![false; end + 1];
+    let mut fuel = (end + 1) * 8;
+    while let Some(pc) = work.pop_front() {
+        fuel = fuel.checked_sub(1)?;
+        queued[pc] = false;
+        if pc == end { continue; }
+        let mut state = inputs[pc].clone()?;
         let block = &function.blocks[pc];
-        if block.catch.is_some() {
-            return None;
+        if block.catch.is_some() { return None; }
+        let [first, second] = crate::values::writes(block.operation);
+        if let Some(reg) = first {
+            state[reg] = symbol(program, block.operation, &state);
         }
-        if let Some(register) = destination(block.operation) {
-            state[register] = symbol(program, block.operation, &state);
-        }
-        let successors: Vec<usize> = match block.operation {
-            Operation::Return { .. } | Operation::Throw { .. } | Operation::Panic { .. } => Vec::new(),
-            Operation::Jump { target } => vec![target],
-            Operation::Branch { when_false, .. } => vec![pc + 1, when_false],
-            _ => vec![pc + 1],
-        };
-        for target in successors {
-            if target <= pc {
-                return None;
+        if let Some(reg) = second { state[reg] = None; }
+        crate::values::successors(function, pc, |target| {
+            if target <= end && merge(&mut inputs[target], &state) && !queued[target] {
+                queued[target] = true;
+                work.push_back(target);
             }
-            if target <= end {
-                merge(&mut inputs[target], &state);
-            }
-        }
+        });
     }
-    inputs[end].take()
+    Some(inputs)
 }
 
 fn loop_ranges(
@@ -159,7 +161,8 @@ fn loop_ranges(
     if start == 0 || end <= start {
         return None;
     }
-    let initial = prefix(program, function, start)?;
+    let inputs_before = prefix(program, function, start)?;
+    let initial = inputs_before[start].as_ref()?;
     // Every external entry must pass through the checked loop header.
     for block in &function.blocks {
         if (start..=end).contains(&block.pc) {
@@ -181,7 +184,9 @@ fn loop_ranges(
     }
     let mut written = vec![false; function.registers];
     for block in &function.blocks[start..=end] {
-        if let Some(register) = destination(block.operation) {
+        let [first, second] = crate::values::writes(block.operation);
+        if second.is_some() { return None; }
+        if let Some(register) = first {
             written[register] = true;
         }
     }
@@ -332,18 +337,19 @@ fn loop_ranges(
         // An induction variable must not be reassigned after this loop. Earlier
         // constant assignments are included so its whole-function storage fits.
         for block in &function.blocks {
-            if (start..=end).contains(&block.pc) || destination(block.operation) != Some(register) {
+            if (start..=end).contains(&block.pc)
+                || !crate::values::writes(block.operation).contains(&Some(register)) {
                 continue;
             }
             if block.pc >= start {
                 valid = false;
                 break;
             }
-            let Some(before) = prefix(program, function, block.pc) else {
+            let Some(before) = inputs_before[block.pc].as_ref() else {
                 valid = false;
                 break;
             };
-            if let Some(Symbol::Constant(value)) = symbol(program, block.operation, &before) {
+            if let Some(Symbol::Constant(value)) = symbol(program, block.operation, before) {
                 low = low.min(i128::from(value));
                 high = high.max(i128::from(value));
             } else {
@@ -384,6 +390,116 @@ fn numeric_range(opcode: u8, left: Range, right: Range) -> Range {
     }
 }
 
+// Exact trace of a bounded scalar loop with private async state. A done flag
+// commonly joins two paths at AWAIT, so a single affine exit test cannot
+// describe it. Trace only integer/boolean facts. Never execute application
+// code or specialize on the value delivered by an await. Code size and
+// runtime trip counts are unchanged.
+#[derive(Clone, Copy)]
+enum Fact {
+    Word(u32),
+    Flag(bool),
+    Opaque,
+}
+
+fn fact(program: &Program, op: Operation, state: &[Fact]) -> Fact {
+    use Fact::*;
+    let Operation::Value { opcode, b, c, .. } = op else { return Opaque };
+    match opcode {
+        0 => match program.constants.get(b) {
+            Some(Constant::Bool(x)) => Flag(*x),
+            _ => unsigned_literal(program, b).map_or(Opaque, Word),
+        },
+        3 => state[b],
+        4..=6 | 9..=11 => {
+            let (Word(x), Word(y)) = (state[b], state[c]) else { return Opaque };
+            match opcode {
+                4 => x.checked_add(y).map_or(Opaque, Word),
+                5 => x.checked_sub(y).map_or(Opaque, Word),
+                6 => x.checked_mul(y).map_or(Opaque, Word),
+                9 => Flag(x == y),
+                10 => Flag(x < y),
+                _ => Flag(x <= y),
+            }
+        }
+        12 => match state[b] { Flag(x) => Flag(!x), _ => Opaque },
+        _ => Opaque,
+    }
+}
+
+fn await_ranges(
+    program: &Program, function: &Function, start: usize, end: usize, fuel: &mut usize,
+) -> Option<Vec<Range>> {
+    use Fact::*;
+    if !function.is_async || function.is_generator || function.verified_tags.is_empty()
+        || *fuel == 0 || start == 0 || end <= start
+        || !function.blocks[start..end].iter().any(|b| matches!(b.operation, Operation::Value { opcode: 42, .. }))
+    {
+        return None;
+    }
+    // Start with no facts at the last join before the loop. Reject side
+    // entries, exception handlers and outer loops which could re-enter.
+    let mut entry = 0;
+    for block in &function.blocks {
+        if block.catch.is_some() { return None; }
+        if block.pc == end { continue; }
+        let target = match block.operation {
+            Operation::Jump { target } | Operation::Branch { when_false: target, .. } => target,
+            _ => continue,
+        };
+        if block.pc < start {
+            if (start..=end).contains(&target) { return None; }
+            if target < start { entry = entry.max(target); }
+            entry = entry.max(block.pc + 1);
+        } else if block.pc > end {
+            if target <= end { return None; }
+        } else if target <= block.pc {
+            return None;
+        }
+    }
+    let mut state = vec![Opaque; function.registers];
+    let mut ranges = vec![Range::Bottom; function.registers];
+    for block in &function.blocks {
+        let writes = crate::values::writes(block.operation);
+        if writes[1].is_some() { return None; }
+        if !(entry..=end).contains(&block.pc) {
+            if let Some(reg) = writes[0] { ranges[reg] = Range::Unknown; }
+        }
+    }
+    let mut pc = entry;
+    while pc <= end {
+        *fuel = fuel.checked_sub(1)?;
+        let op = function.blocks[pc].operation;
+        if pc >= start && !matches!(op, Operation::Value { opcode: 0 | 3..=6 | 9..=12 | 42, .. }
+            | Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. }) {
+            return None;
+        }
+        if let Some(reg) = destination(op) {
+            state[reg] = fact(program, op, &state);
+            ranges[reg] = ranges[reg].join(match state[reg] {
+                Word(value) => Range::Known(value, value),
+                _ => Range::Unknown,
+            });
+        }
+        pc = match op {
+            Operation::Jump { target } => target,
+            Operation::Branch { register, when_false } => match state[register] {
+                Flag(true) => pc + 1,
+                Flag(false) => when_false,
+                _ => return None,
+            },
+            Operation::Return { .. } | Operation::Panic { .. } | Operation::Throw { .. } => return None,
+            _ => pc + 1,
+        };
+    }
+    for (reg, range) in ranges.iter_mut().enumerate() {
+        if reg < function.arity || !matches!(range, Range::Known(..)) {
+            *range = Range::Bottom;
+        }
+    }
+    Some(ranges)
+}
+
 pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<bool> {
     // Bound optional optimization work independently of package validity. Large
     // or complex functions keep the fully correct binary64 native lowering.
@@ -391,10 +507,13 @@ pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<
         return vec![false; function.registers];
     }
     let mut fixed = vec![Range::Bottom; function.registers];
+    let mut fuel = 131_072usize;
     for block in &function.blocks {
         if let Operation::Jump { target } = block.operation {
             if target < block.pc {
-                if let Some(ranges) = loop_ranges(program, function, target, block.pc) {
+                if let Some(ranges) = await_ranges(program, function, target, block.pc, &mut fuel)
+                    .or_else(|| loop_ranges(program, function, target, block.pc))
+                {
                     for (fixed, range) in fixed.iter_mut().zip(ranges) {
                         *fixed = fixed.join(range);
                     }
@@ -494,7 +613,7 @@ mod tests {
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
                 releases: Vec::new(),
-                clock_import: None,
+                bindings: Default::default(),
                 captures: 0,
                 is_async: false,
 
@@ -514,6 +633,55 @@ mod tests {
                     .collect(),
             }],
         }
+    }
+
+    #[test]
+    fn trace_tracks_private_accumulators_and_keeps_await_results_opaque() {
+        let mut program = bounded_loop();
+        let function = &mut program.functions[0];
+        function.is_async = true;
+        function.verified_tags = vec![None; 6];
+        function.blocks[6].operation = value(4, 0, 0, 1); // triangular sum
+        function.blocks.insert(8, Block { pc: 8, operation: value(42, 5, 4, 0), catch: None });
+        function.blocks[5].operation = Operation::Branch { register: 4, when_false: 10 };
+        for (pc, b) in function.blocks.iter_mut().enumerate() { b.pc = pc; }
+        let trace = |p: &Program, fuel: &mut usize| await_ranges(p, &p.functions[0], 4, 9, fuel);
+        let ranges = trace(&program, &mut 256).unwrap();
+        assert_eq!(ranges[0], Range::Known(0, 45));
+        assert_eq!(ranges[1], Range::Known(0, 10));
+        assert_eq!(ranges[5], Range::Bottom);
+        assert!(trace(&program, &mut 8).is_none());
+        program.constants[1] = Constant::Number(100_000.0);
+        assert_eq!(trace(&program, &mut 700_000).unwrap()[0], Range::Bottom);
+        program.constants[1] = Constant::Number(10.0);
+        program.functions[0].blocks[8].operation = value(42, 1, 4, 0);
+        assert!(trace(&program, &mut 256).is_none());
+        program.functions[0].blocks[8].operation = value(42, 5, 4, 0);
+        program.functions[0].blocks[10].operation = Operation::Jump { target: 4 };
+        assert!(trace(&program, &mut 256).is_none());
+    }
+
+    #[test]
+    fn previous_loop_widens_its_own_counter_only() {
+        let mut p = bounded_loop();
+        let f = &mut p.functions[0];
+        f.blocks.splice(0..0, [
+            Block { pc: 0, operation: value(0, 5, 0, 0), catch: None },
+            Block { pc: 1, operation: value(0, 3, 2, 0), catch: None },
+            Block { pc: 2, operation: value(4, 5, 5, 3), catch: None },
+            Block { pc: 3, operation: value(10, 4, 5, 3), catch: None },
+            Block { pc: 4, operation: Operation::Branch { register: 4, when_false: 2 }, catch: None },
+        ]);
+        for (pc, b) in f.blocks.iter_mut().enumerate() { b.pc = pc; }
+        f.blocks[10].operation = Operation::Branch { register: 4, when_false: 14 };
+        f.blocks[13].operation = Operation::Jump { target: 9 };
+        let f = &p.functions[0];
+        let facts = prefix(&p, f, 9).unwrap();
+        assert_eq!(facts[9].as_ref().unwrap()[5], None);
+        // The affine proof includes a conservative post-increment at exit.
+        assert_eq!(loop_ranges(&p, f, 9, 13).unwrap()[1], Range::Known(0, 11));
+        p.functions[0].blocks[6].operation = value(3, 1, 5, 0);
+        assert!(loop_ranges(&p, &p.functions[0], 9, 13).is_none());
     }
 
     #[test]

@@ -97,12 +97,109 @@ const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
     (units, hash)
 }
 const HEADER: usize = 8;
+// Long JSON payloads are often only read, compared or forwarded. Keep the
+// immutable UTF-8 and its cached metadata in one allocation. Only the first
+// eight bytes are ever mutated. The high bit of the unit count marks a
+// pending hash; zero is a legitimate FNV fingerprint.
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+mod json_text {
+    use super::{hash_byte, Rc, HEADER};
+    use std::cell::Cell;
+
+    pub(super) const PREFIX: usize = 64;
+
+    // Xtensa decomposes an unaligned u32 into four byte loads and shifts.
+    // Peel up to three bytes once. Stop before a whole word that might
+    // contain a delimiter, escape, control byte or non-ASCII lead. The main
+    // scanner handles that word at the original byte offset.
+    #[inline(never)]
+    pub(super) fn plain_run(bytes: &[u8]) -> usize {
+        // SAFETY: only complete naturally aligned groups inside this
+        // immutable byte slice are read. Every bit pattern is a valid u32.
+        let (prefix, words, _) = unsafe { bytes.align_to::<u32>() };
+        let mut len = 0;
+        for &byte in prefix {
+            if !(32..128).contains(&byte) || byte == b'"' || byte == b'\\' {
+                return len;
+            }
+            len += 1;
+        }
+        for &word in words {
+            if (word | word.wrapping_sub(0x2020_2020)
+                | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
+                | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101)) & 0x8080_8080 != 0
+            {
+                break;
+            }
+            len += 4;
+        }
+        len
+    }
+
+    #[derive(Clone)]
+    pub(super) struct Text(Rc<[Cell<u8>]>);
+
+    impl Text {
+        pub(super) fn new(text: &str, units: u32, prefix_hash: u32) -> Self {
+            debug_assert!(text.len() >= PREFIX && units < 1 << 31);
+            let mut data = Rc::<[Cell<u8>]>::new_uninit_slice(HEADER + text.len());
+            let (header, body) = Rc::get_mut(&mut data).unwrap().split_at_mut(HEADER);
+            let metadata = (u64::from(prefix_hash) << 32) | u64::from(units) | (1 << 31);
+            for (slot, byte) in header.iter_mut().zip(metadata.to_le_bytes()) {
+                slot.write(Cell::new(byte));
+            }
+            // SAFETY: Cell<u8> is transparent. This fills all remaining
+            // bytes in a fresh, unshared allocation from valid UTF-8.
+            unsafe {
+                std::ptr::copy_nonoverlapping(text.as_ptr(), body.as_mut_ptr().cast(), text.len());
+                Self(data.assume_init())
+            }
+        }
+
+        pub(super) fn text(&self) -> &str {
+            let bytes = &self.0[HEADER..];
+            // SAFETY: new() copies valid UTF-8. This private type never
+            // writes any payload byte or exposes a handle to its cells.
+            // The hash cache occupies only the disjoint header.
+            unsafe {
+                let data = std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len());
+                std::str::from_utf8_unchecked(data)
+            }
+        }
+
+        fn word(bytes: &[Cell<u8>]) -> u32 {
+            u32::from_le_bytes(bytes.first_chunk::<4>().unwrap().each_ref().map(Cell::get))
+        }
+
+        pub(super) fn units(&self) -> usize {
+            (Self::word(&self.0) & 0x7fff_ffff) as usize
+        }
+
+        pub(super) fn fingerprint(&self) -> u32 {
+            let header = &self.0[..HEADER];
+            if header[3].get() & 0x80 == 0 {
+                return Self::word(&header[4..]);
+            }
+            // PREFIX is a byte offset, not necessarily a UTF-8 boundary.
+            let initial = Self::word(&header[4..]);
+            let hash = self.text().as_bytes()[PREFIX..].iter().copied().fold(initial, hash_byte);
+            for (slot, byte) in header[4..].iter().zip(hash.to_le_bytes()) {
+                slot.set(byte);
+            }
+            header[3].set(header[3].get() & 0x7f);
+            hash
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Storage {
     Fixed(&'static FixedString),
     // One allocation with the Rc counters, UTF-16 length, hash and UTF-8.
     // Private so only build() can establish the immutable UTF-8 invariant.
     Shared(Rc<[u8]>),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    Json(json_text::Text),
 }
 
 #[derive(Clone)]
@@ -115,7 +212,7 @@ impl Str {
     pub(crate) fn as_fixed(&self) -> Option<&'static FixedString> {
         match &self.0 {
             Storage::Fixed(literal) => Some(*literal),
-            Storage::Shared(_) => None,
+            _ => None,
         }
     }
     fn build(left: &str, right: &str, units: u32, hash: u32) -> Self {
@@ -157,40 +254,64 @@ impl Str {
         let start = *pos + 1;
         let mut hash = SEED;
         let rest = &text.as_bytes()[start..];
-        let mut bytes = &rest[..rest.len().min(limit.saturating_add(1))];
-        // Most network text is plain ASCII. Check four bytes together and
-        // keep the FNV updates in byte order. No alignment or endian assumptions.
-        // A high bit, byte below space, quote or backslash stops at the start
-        // of its group. The scalar tail handles Unicode and exact offsets.
-        let mut consumed = 0;
+        let length = rest.len().min(limit.saturating_add(1));
+        let mut bytes = &rest[..length];
+        // Input is valid UTF-8. JSON delimiters are always ASCII and a
+        // multi-byte code point may straddle two groups. Count UTF-16 units
+        // by leading bytes, independent of alignment, endian or boundaries.
+        const HI: u32 = 0x8080_8080;
+        let mut units = 0u32;
         while let Some(chunk) = bytes.first_chunk::<4>() {
             let word = u32::from_ne_bytes(*chunk);
-            if (word
-                | word.wrapping_sub(0x2020_2020)
+            if (word.wrapping_sub(0x2020_2020)
                 | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
                 | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101))
-                & 0x8080_8080 != 0
+                & !word & HI != 0
             {
                 break;
             }
-            // Explicit pairs avoid a second byte loop on size-optimized Xtensa.
-            hash = hash_byte(hash_byte(hash, chunk[0]), chunk[1]);
-            hash = hash_byte(hash_byte(hash, chunk[2]), chunk[3]);
-            consumed += 4;
+            units += if word & HI == 0 {
+                4
+            } else {
+                // Each lane contributes 0 (10xxxxxx continuation), 1
+                // (ASCII or BMP lead), or 2 (1111xxxx astral lead).
+                let first = (!word | (word << 1)) & HI;
+                let pair = word & (word << 1);
+                let astral = pair & (pair << 2) & HI;
+                let counts = (first >> 7) + (astral >> 7);
+                counts.wrapping_mul(0x0101_0101) >> 24
+            };
+            // Hash short labels during the scan. Payloads longer than the
+            // prefix resume hashing there only when actually used as keys.
+            if length - bytes.len() < json_text::PREFIX {
+                hash = hash_byte(hash_byte(hash, chunk[0]), chunk[1]);
+                hash = hash_byte(hash_byte(hash, chunk[2]), chunk[3]);
+                if length - bytes.len() + 4 == json_text::PREFIX && bytes.len() >= 20 {
+                    let skipped = json_text::plain_run(&bytes[4..]);
+                    units += skipped as u32;
+                    bytes = &bytes[4 + skipped..];
+                    continue;
+                }
+            }
             bytes = &bytes[4..];
         }
-        let mut units = consumed as u32;
+        let consumed = length - bytes.len();
         for (i, &b) in bytes.iter().enumerate() {
             match b {
                 b'"' => {
                     let end = start + consumed + i;
                     *pos = end + 1;
+                    if consumed >= json_text::PREFIX {
+                        return Some(Self(Storage::Json(json_text::Text::new(&text[start..end], units, hash))));
+                    }
                     return Some(Self::build(&text[start..end], "", units, hash));
                 }
                 0..=31 | b'\\' => return None,
                 _ => {
                     units += ((b & 0xc0) != 0x80) as u32 + (b >= 0xf0) as u32;
-                    hash = hash_byte(hash, b);
+                    if consumed < json_text::PREFIX {
+                        hash = hash_byte(hash, b);
+                    }
                 }
             }
         }
@@ -211,7 +332,7 @@ impl Str {
     pub(crate) fn into_name(self) -> std::borrow::Cow<'static, str> {
         match &self.0 {
             Storage::Fixed(value) => std::borrow::Cow::Borrowed(value.text),
-            Storage::Shared(_) => std::borrow::Cow::Owned(self.to_string()),
+            _ => std::borrow::Cow::Owned(self.to_string()),
         }
     }
 
@@ -221,6 +342,8 @@ impl Str {
             // SAFETY: only build() constructs Shared, by concatenating two
             // valid UTF-8 slices after the header. No mutable access escapes.
             Storage::Shared(s) => unsafe { std::str::from_utf8_unchecked(&s[HEADER..]) },
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Json(s) => s.text(),
         }
     }
     /// The shared allocation includes the metric header. Computing the
@@ -230,18 +353,24 @@ impl Str {
         match &self.0 {
             Storage::Fixed(s) => s.text.len(),
             Storage::Shared(s) => s.len() - HEADER,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Json(s) => s.text().len(),
         }
     }
     pub(crate) fn utf16_len(&self) -> usize {
         match &self.0 {
             Storage::Fixed(s) => s.units as usize,
             Storage::Shared(s) => u32::from_ne_bytes(s[..4].try_into().unwrap()) as usize,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Json(s) => s.units(),
         }
     }
     pub(crate) fn fingerprint(&self) -> u32 {
         match &self.0 {
             Storage::Fixed(s) => s.hash,
             Storage::Shared(s) => u32::from_ne_bytes(s[4..HEADER].try_into().unwrap()),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Json(s) => s.fingerprint(),
         }
     }
 }
@@ -289,9 +418,13 @@ impl fmt::Display for Str {
 }
 impl PartialEq for Str {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len()
-            && (self.as_ptr() == other.as_ptr()
-                || self.fingerprint() == other.fingerprint() && self.as_str() == other.as_str())
+        if self.byte_len() != other.byte_len() { return false; }
+        if self.as_ptr() == other.as_ptr() { return true; }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+        if matches!(self.0, Storage::Json(_)) || matches!(other.0, Storage::Json(_)) {
+            return self.as_str() == other.as_str();
+        }
+        self.fingerprint() == other.fingerprint() && self.as_str() == other.as_str()
     }
 }
 impl Eq for Str {}
@@ -342,7 +475,7 @@ mod tests {
 
     #[test]
     fn json_ascii_groups_respect_every_delimiter_lane_and_byte_limit() {
-        for offset in 0..8 {
+        for offset in (0..8).chain(80..88) {
             let prefix = "b".repeat(offset);
             for b in 0..=127u8 {
                 let body = format!("{prefix}{}xyz😃", char::from(b));
@@ -365,6 +498,82 @@ mod tests {
                     assert_eq!(pos, 1);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn json_word_scan_preserves_unicode_lanes_and_limits() {
+        for offset in 0..4 {
+            for prefix in ["é", "中", "🎵", "aé🎵中"] {
+                let body = format!("{}{}{}", "x".repeat(offset), prefix.repeat(23), "ab".repeat(50));
+                let expected = Str::from(body.as_str());
+                for ending in ["\"", "\\", "\n", "\0"] {
+                    let input = format!("  \"{body}{ending}é🎵\"");
+                    let mut pos = 2;
+                    let value = Str::json_string(&input, &mut pos, input.len());
+                    if ending == "\"" {
+                        let text = value.unwrap();
+                        assert_eq!(text, expected);
+                        assert_eq!(text.fingerprint(), expected.fingerprint());
+                        assert_eq!(text.utf16_len(), body.encode_utf16().count());
+                        assert_eq!(pos, body.len() + 4);
+                    } else {
+                        assert!(value.is_none());
+                        assert_eq!(pos, 2);
+                    }
+                    for limit in [offset + 1, offset + 3, body.len() - 1] {
+                        pos = 2;
+                        assert!(Str::json_string(&input, &mut pos, limit).is_none());
+                        assert_eq!(pos, 2);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_json_hash_matches_every_prefix_boundary_and_real_zero() {
+        for len in 58..72 {
+            for end in ["", "ab", "é", "中", "🎵", "🎵hello"] {
+                let body = "a".repeat(len) + end;
+                let input = format!("\"{body}\"");
+                let text = Str::json_string(&input, &mut 0, body.len()).unwrap();
+                let copy = text.clone();
+                let borrowed = text.as_str();
+                let reference = Str::from(body.as_str());
+                assert_eq!(text.byte_len(), body.len());
+                assert_eq!(text.utf16_len(), body.encode_utf16().count());
+                assert_eq!(text, reference);
+                assert_eq!(copy.fingerprint(), reference.fingerprint());
+                assert_eq!(text.fingerprint(), reference.fingerprint());
+                assert_eq!(borrowed, copy.as_str());
+                assert_eq!(text.utf16_len(), reference.utf16_len());
+                assert_eq!(text.append("!"), reference.append("!"));
+            }
+        }
+        let input = format!("\"{}GZSnQ\"", "a".repeat(64));
+        let zero = Str::json_string(&input, &mut 0, input.len()).unwrap();
+        assert_eq!(zero.fingerprint(), 0);
+        assert_eq!(zero.clone().fingerprint(), 0);
+        assert_eq!(zero.utf16_len(), 69);
+    }
+
+    #[test]
+    fn json_payload_scan_cost() {
+        let Some(iterations) = std::env::var("UVM_JSON_BENCH_ITERATIONS").ok()
+            .and_then(|v| v.parse::<usize>().ok()) else { return };
+        for (case, body) in [
+            ("ascii", "a".repeat(1024)),
+            ("mixed", "é".to_owned() + &"b".repeat(1022)),
+            ("utf8", "aé🎵z".repeat(128)),
+        ] {
+            let input = format!("\"{body}\"");
+            let started = std::time::Instant::now();
+            for _ in 0..iterations.clamp(1, 500_000) {
+                let value = Str::json_string(std::hint::black_box(&input), &mut 0, body.len()).unwrap();
+                std::hint::black_box(value);
+            }
+            eprintln!("{case}: {} ns/scan", started.elapsed().as_nanos() / iterations.clamp(1, 500_000) as u128);
         }
     }
 

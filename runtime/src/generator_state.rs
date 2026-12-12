@@ -21,7 +21,7 @@ pub(super) struct Generator {
 impl Generator {
 	pub fn storage_bytes(&self)->usize {
 		std::mem::size_of::<Self>()+self.register_capacity*std::mem::size_of::<Option<Value>>()
-			+self.registers.ordinary_values().map(Value::string_bytes).sum::<usize>()
+			+self.registers.direct_bytes()
 			+self.yielded.as_ref().map_or(0,Value::string_bytes)
 	}
 	pub fn clear(&mut self){self.phase=Phase::Completed;self.registers=SavedRegisters::default();self.register_capacity=0;self.yielded=None;}

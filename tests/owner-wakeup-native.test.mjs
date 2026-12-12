@@ -120,6 +120,15 @@ int main(void) {
     for (unsigned n = 0; n < 19; n++) { ticks++; uvm_owner_sleep(0); }
     assert(!delayed); ticks++; uvm_owner_sleep(0); assert(delayed == 1 && rested == ticks);
 
+    /* Async turns share actual rest with the sleeping owner. Handles wrap. */
+    ticks = UINT32_MAX - 4; uvm_owner_record_rest();
+    ticks += 9; assert(!uvm_owner_checkpoint_due());
+    ticks++; assert(uvm_owner_checkpoint_due());
+    uvm_owner_notify(); uvm_owner_sleep(0); assert(uvm_owner_checkpoint_due());
+    uvm_owner_sleep(2000); assert(!uvm_owner_checkpoint_due());
+    ticks += 10; assert(uvm_owner_checkpoint_due());
+    uvm_owner_record_rest(); assert(!uvm_owner_checkpoint_due());
+
     /* Without the timer, deadlines round up to whole ticks. */
     owner_timer = NULL; starts = 0;
     uvm_owner_sleep(2500); assert(!starts && last_timeout == 3);

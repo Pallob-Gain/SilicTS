@@ -461,6 +461,20 @@ impl Schema {
         self.storage
     }
 
+    // The loader verifies a wholly scalar action list, at most 64
+    // required keys, no optional children or base64 backings. Unknown keys
+    // are skipped or rejected, duplicate names fail before insertion, and
+    // unescaping UTF-8 can only shorten a string. The same bound covers
+    // the slower out-of-order and escaped-key paths and incomplete objects.
+    pub(crate) fn flat_growth(&self, input: usize) -> Option<usize> {
+        let Node::Object(object) = self.nodes.last()? else { return None };
+        let plan = object.direct.as_ref()?;
+        if !matches!(object.fields.first()?.action,
+            Action::Number | Action::Text | Action::Primitive | Action::Bool)
+        { return None; }
+        Some(crate::values::flat_json_charge(object.fields.len(), plan.key_bytes + input.min(MAX_DECODED)))
+    }
+
     pub(crate) fn has_base64(&self) -> bool {
         self.nodes.iter().any(|node| matches!(node, Node::Base64))
     }
@@ -714,6 +728,28 @@ impl<'a> Cursor<'a> {
         self.pos = end + 1;
         // The validated schema already owns this key. Avoid slicing UTF-8
         // and checking its boundaries again for every field of every input.
+        Some(())
+    }
+
+    // Verified flat actions only admit keys with no required escapes.
+    // The common compact spelling checks both quotes and the colon with
+    // one bounds check. Preserve the whitespace-tolerant ordered path.
+    #[inline]
+    fn flat_key(&mut self, field: &Field) -> Option<()> {
+        let end = self.pos + field.key.len() + 3;
+        if let Some([b'"', name @ .., b'"', b':']) = self.text.as_bytes().get(self.pos..end) {
+            if name != field.key.as_bytes() {
+                return None;
+            }
+            self.pos = end;
+        } else {
+            self.ordered_key(field)?;
+            self.space();
+            if !self.eat(b':') {
+                return None;
+            }
+        }
+        self.space();
         Some(())
     }
 
@@ -1246,7 +1282,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         let mut bytes = self.bytes;
         let mut cursor = self.cursor;
         cursor.space();
-        cursor.ordered_key(&fields[0])?;
+        cursor.flat_key(&fields[0])?;
         let mut slots = self.registry.json_slots(fields.len());
         for (i, field) in fields.iter().enumerate() {
             if i != 0 {
@@ -1254,13 +1290,8 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                     return None;
                 }
                 cursor.space();
-                cursor.ordered_key(field)?;
+                cursor.flat_key(field)?;
             }
-            cursor.space();
-            if !cursor.eat(b':') {
-                return None;
-            }
-            cursor.space();
             let at = cursor.pos;
             let value = match field.action {
                 Action::Text => {
@@ -1822,6 +1853,30 @@ mod tests {
     }
 
     #[test]
+    fn flat_growth_bounds_retained_bytes_across_ordered_and_fallback_paths() {
+        let planned = device_schema(true);
+        assert!(device_schema(false).flat_growth(80).is_none());
+        assert!(schema(&[&[2]]).flat_growth(80).is_none());
+        let mut registry = Registry::default();
+        let mut buffers = crate::buffers::Registry::default();
+        let mut owners = Vec::new();
+        for input in [
+            r#"{"x":1,"y":"😃","z":false}"#,
+            r#"{"z":true,"x":42,"y":"hello"}"#,
+            r#"{"x":0,"\u0079":"\uD83D\uDE03","z":true}"#,
+            r#"{"x":1,"y":"a","z":true,"skip":[{"a":0}]}"#,
+        ] {
+            let initial = registry.storage_bytes();
+            let bound = planned.flat_growth(input.len()).unwrap();
+            owners.push(planned.decode(input, &mut registry, &mut buffers, &mut 0).unwrap());
+            let actual = registry.storage_bytes() - initial;
+            assert!(actual > 0 && actual <= bound, "{actual} / {bound} for {input}");
+        }
+        drop(owners);
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[test]
     fn flat_slots_preserve_identity_owner_charge_and_input_validation() {
         use crate::object_shapes::Properties;
         use std::rc::Rc;
@@ -1877,6 +1932,40 @@ mod tests {
                 };
                 assert_eq!(result(&planned, &mut a), result(&plain, &mut b), "{text} {other}");
             }
+        }
+    }
+
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
+    fn flat_reuse_parses_fresh_values_with_other_live_owners() {
+        let schema = device_schema(true);
+        let inputs = [r#"{"x":7,"y":"lamp","z":true}"#, r#"{"x":8,"y":"desk","z":false}"#];
+        let iterations = std::env::var("UVM_JSON_BENCH_ITERATIONS").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(16).clamp(2, 500_000);
+        for count in [0, 192] {
+            let mut registry = Registry::default();
+            let mut buffers = crate::buffers::Registry::default();
+            let roots: Vec<_> = (0..count).map(|_| registry.new_object(None, 0).unwrap()).collect();
+            let initial = registry.storage_bytes();
+            let mut previous = None;
+            let started = std::time::Instant::now();
+            for i in 0..iterations {
+                let text = std::hint::black_box(inputs[i % 2]);
+                let value = schema.decode(text, &mut registry, &mut buffers, &mut 0).unwrap();
+                if i < 2 {
+                    assert_eq!(field(&value, "y"), Value::String(if i == 0 { "lamp" } else { "desk" }.into()));
+                }
+                let Value::Object(owner) = value else { panic!() };
+                let address = std::rc::Rc::as_ptr(&owner);
+                assert_eq!(*previous.get_or_insert(address), address);
+                registry.recycle_json(owner);
+            }
+            let elapsed = started.elapsed();
+            if iterations > 16 {
+                eprintln!("flat JSON with {count} other owners: {} ns/parse", elapsed.as_nanos() / iterations as u128);
+            }
+            assert_eq!(registry.storage_bytes(), initial);
+            assert_eq!(registry.container_slots(), roots.len());
         }
     }
 

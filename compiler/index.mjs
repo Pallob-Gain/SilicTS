@@ -925,11 +925,8 @@ class BootstrapCompiler extends Compiler {
 		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
 		const args = this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
-		for (const dispatch of callee.parameterDispatch ?? []) {
-			const tag = dispatch.tag.get(node);
-			if (tag === undefined) this.fail(node, 'Missing closed receiver selector for direct call');
-			args.push(fn.loadConstant(tag, node));
-		}
+		for (const dispatch of callee.parameterDispatch ?? [])
+			args.push(this.classes.argumentSelector(fn, dispatch, node));
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
 		return fn.inlineArithmetic(callee, declaration, args, node) ??
 			fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
@@ -1818,7 +1815,11 @@ class FunctionCompiler {
 		if(reference) {reference.set(value);return;}
 		if (ts.isIdentifier(node)) {
 			const local = this.local(node);
-			if (local && local.mutable) { this.emit(local.cell ? OP.CELL_SET : OP.MOVE, local.register, value); return; }
+			if (local && local.mutable) {
+				this.emit(local.cell ? OP.CELL_SET : OP.MOVE, local.register, value);
+				this.compiler.classes?.storeReceiverTag(this, node);
+				return;
+			}
 		}
 		this.fail(node, 'Assignment requires a mutable local variable or state.value');
 	}
@@ -2004,6 +2005,7 @@ class FunctionCompiler {
 		if (local?.cell) { this.emit(OP.CELL_SET, local.register, value); return; }
 		const register = this.register(declaration); this.emit(OP.MOVE, register, value);
 		this.bind(declaration.name, { register, mutable: !constant });
+		if (!constant) this.compiler.classes?.storeReceiverTag(this, declaration);
 	}
 	variables(list) {
 		if (!(list.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) this.fail(list, 'Use let or const for local variables');

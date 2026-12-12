@@ -1,0 +1,34 @@
+// SilicTS numeric lookup register proofs. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { OP } from '../compiler/opcodes.mjs';
+import { allocateRegisters } from '../compiler/registers.mjs';
+import { registerRepresentations, REP } from '../compiler/types.mjs';
+
+// As in "if (m.has(1)) total++; total = 0; total = 'x'; return total".
+// Observe the accumulator's representation before the reset, independently
+// of physical register numbering or how the backend lowers it.
+function prefixRep(edit) {
+	const constants = [0, 1, 'x'];
+	const fn = { id: 0, registers: 11, instructions: [
+		[OP.VALUE_OP, 0, 160, 0], [OP.CONST, 1, 0, 0], [OP.MOVE, 2, 1, 0],
+		[OP.MOVE, 3, 0, 0], [OP.CONST, 4, 1, 0], [OP.VALUE_OP, 5, 163, (2 << 16) | 3],
+		[OP.UNBOX, 5, 5, REP.BOOL], [OP.JUMP_FALSE, 5, 0, 12],
+		[OP.MOVE, 6, 2, 0], [OP.CONST, 7, 1, 0], [OP.ADD, 8, 6, 7], [OP.MOVE, 2, 8, 0],
+		[OP.CONST, 9, 0, 0], [OP.MOVE, 2, 9, 0],
+		[OP.CONST, 10, 2, 0], [OP.MOVE, 2, 10, 0], [OP.RETURN, 2, 0, 0],
+	] };
+	edit?.(fn.instructions);
+	allocateRegisters({ packageVersion: 38, functions: [fn], handlers: [], constants },
+		{ enabled: true, report: false });
+	return registerRepresentations(fn, constants, 0, [])[fn.instructions[2][1]];
+}
+
+test('numeric lookup reducers split only at an unavoidable complete reset', () => {
+	assert.equal(prefixRep(), REP.NUMBER);
+	assert.equal(prefixRep(code => { code[7][3] = 16; }), REP.DYN, 'bypass reset');
+	assert.equal(prefixRep(code => { code.splice(16, 0, [OP.JUMP_FALSE, 5, 0, 8]); }), REP.DYN, 'back edge');
+	assert.equal(prefixRep(code => { code[8][2] = 1; }), REP.DYN, 'unrelated addition');
+	assert.equal(prefixRep(code => { code.splice(12, 0, [OP.VALUE_OP, 5, 163, (2 << 16) | 2]); }),
+		REP.DYN, 'argument window');
+});

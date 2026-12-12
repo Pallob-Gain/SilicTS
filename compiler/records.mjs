@@ -1,9 +1,26 @@
 // SilicTS packed record layout hints. Project license not selected.
 import ts from 'typescript';
+// Mirrors FixedField::place. Managed fields carry a root ordinal and do
+// not consume numeric bytes. Never emit an unsupported mixed body even
+// when a constructor adds fields after an inherited prefix.
+export function fitsRecordBody(fields, minimumScalars = 1) {
+	let numeric = 0, roots = 0;
+	for (const [, kind] of fields) {
+		if (kind === 13) {
+			if (++roots > 2) return false;
+			continue;
+		}
+		const width = [0,1,1,2,2,4,4,8,8,4,8,8,1][kind];
+		if (!width) return false;
+		numeric = ((numeric + width - 1) & -width) + width;
+	}
+	return !roots || (fields.length - roots >= minimumScalars && numeric <= 32);
+}
+
 export function recordLayout(compiler, node, allowMixed = false) {
 	if (!node.properties.length || node.properties.length > 64) return;
 	const fields = [], keys = new Set();
-	let bytes = 0, numeric = 0, roots = 0;
+	let bytes = 0;
 	for (const field of node.properties) {
 		if (!ts.isPropertyAssignment(field) && !ts.isShorthandPropertyAssignment(field)) return;
 		if (!ts.isIdentifier(field.name) && !ts.isStringLiteral(field.name) && !ts.isNumericLiteral(field.name)) return;
@@ -18,17 +35,13 @@ export function recordLayout(compiler, node, allowMixed = false) {
 		if (!kind) {
 			// Escaping records keep non-numeric payloads in separately
 			// traced Value slots. Never infer a scalar from an assertion.
-			if (!allowMixed || ++roots > 2 || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return;
+			if (!allowMixed || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return;
 			fields.push([key, 13]);
-		} else {
-			const width = [0,1,1,2,2,4,4,8,8,4,8,8,1][kind];
-			numeric = ((numeric + width - 1) & -width) + width;
-			fields.push([key, kind]);
-		}
+		} else fields.push([key, kind]);
 	}
 	// Keep small mixed payloads in a single allocation. Other objects
 	// retain ordinary shapes and the existing checked field paths.
-	if (roots && (fields.length - roots < 2 || numeric > 32)) return;
+	if (!fitsRecordBody(fields, 2)) return;
 	return reserveLayout(compiler, fields, bytes);
 }
 

@@ -1,5 +1,5 @@
 // SilicTS native numeric collection keys. Project license not selected.
-use super::{verified_kind, writes, Analysis, BTreeMap, Function, Kind, Operation};
+use super::{verified_kind, writes, Analysis, BTreeMap, Constant, Function, Kind, Operation, Program};
 use std::fmt::Write;
 
 /// Only suppress a spill for an isolated argument temporary. A numeric
@@ -55,15 +55,184 @@ pub(super) fn plan(
     keys
 }
 
+/// Only borrow a table in a single-entry, non-suspending counted loop.
+/// Its first lookup performs the ordinary checked operation and establishes
+/// an uncharged scalar destination. No caller-supplied type or name is used
+/// as evidence that the runtime table has a dense numeric representation.
+#[derive(Default)]
+pub(super) struct Dense {
+    sites: BTreeMap<usize, usize>,
+    exits: BTreeMap<usize, usize>,
+}
+
+impl Dense {
+    pub(super) fn plan(
+        p: &Program, f: &Function, analysis: &Analysis, keys: &BTreeMap<usize, usize>,
+    ) -> Self {
+        let mut plan = Self::default();
+        if !f.handlers.is_empty() || keys.is_empty() || f.blocks.iter().any(|b| b.catch.is_some()) {
+            return plan;
+        }
+        // Limit both host proof work and the number of live native windows.
+        for (&pc, &key) in keys.iter().take(8) {
+            if let Some(exit) = prove(p, f, analysis, pc, key) {
+                plan.sites.insert(pc, exit);
+                plan.exits.insert(exit, pc);
+            }
+        }
+        plan
+    }
+
+    pub(super) fn entry(&self, out: &mut String) {
+        for pc in self.sites.keys() {
+            writeln!(out, "  %shape_{pc} = alloca [2 x i32], align 4
+  %dense_len_{pc} = alloca i32
+  %dense_pos_{pc} = alloca i32
+  %dense_data_{pc} = alloca ptr
+  store i32 -2, ptr %dense_len_{pc}").unwrap();
+        }
+    }
+
+    pub(super) fn reset(&self, out: &mut String, start: usize) {
+        if let Some(pc) = self.exits.get(&start) {
+            writeln!(out, "  store i32 -2, ptr %dense_len_{pc}").unwrap();
+        }
+    }
+
+    pub(super) fn reuse_receiver(&self, out: &mut String, pc: usize, next: &str) {
+        let site = pc + 2;
+        if self.sites.contains_key(&site) {
+            // The source and this checked argument root are unchanged for
+            // every back edge. The first iteration retains the staged root.
+            writeln!(out, "  %staged_extent_{pc} = load i32, ptr %dense_len_{site}
+  %needs_receiver_{pc} = icmp eq i32 %staged_extent_{pc}, -2
+  br i1 %needs_receiver_{pc}, label %copy_receiver_{pc}, label %{next}
+copy_receiver_{pc}:").unwrap();
+        }
+    }
+}
+
+fn prove(p: &Program, f: &Function, analysis: &Analysis, pc: usize, key: usize) -> Option<usize> {
+    use Operation::{Branch, Jump, Value as V};
+    let code = &f.blocks;
+    let op = |i: usize| code[i].operation;
+    let V { opcode: 55, a: dst, b: selector, .. } = op(pc) else { return None };
+    let V { opcode: 3, a, b: counter, c: 0 } = op(pc - 1) else { return None };
+    let V { opcode: 3, a: receiver, b: source, c: 0 } = op(pc.checked_sub(2)?) else { return None };
+    if a != key || receiver + 1 != key || counter == receiver || source == receiver
+        || dst < f.arity || [source, receiver, counter].contains(&dst)
+        || verified_kind(f, counter) != Some(Kind::Number) { return None; }
+    let end = code.iter().skip(pc + 1).take(64)
+        .find(|b| matches!(b.operation, Jump { target } if target <= pc))?.pc;
+    let Jump { target: start } = op(end) else { return None };
+    if start < 2 || start >= pc - 2 || end < pc + 7 || end - start > 96
+        || !matches!(op(start), Operation::Poll) { return None; }
+    let exit = end + 1;
+    if analysis.groups.binary_search_by_key(&exit, |g| g.0).is_err() { return None; }
+    // Exactly one lookup at 0, 1, ... per pass, with no skipped iteration.
+    let V { opcode: 0, a: init, b: zero, .. } = op(start - 2) else { return None };
+    let V { opcode: 3, a: tmp, b, c: 0 } = op(end - 4) else { return None };
+    let V { opcode: 0, a: step, b: one, .. } = op(end - 3) else { return None };
+    let V { opcode: 4, a: next, b: lhs, c: rhs } = op(end - 2) else { return None };
+    if op(start - 1) != (V { opcode: 3, a: counter, b: init, c: 0 })
+        || p.constants.get(zero) != Some(&Constant::Number(0.0))
+        || p.constants.get(one) != Some(&Constant::Number(1.0))
+        || b != counter || step == tmp || lhs != tmp || rhs != step
+        || op(end - 1) != (V { opcode: 3, a: counter, b: next, c: 0 })
+    { return None; }
+    // The raw result has no managed consumers. Retaining the first checked
+    // number/bool in its slot preserves both lifetime and logical storage.
+    if selector == 161 {
+        if !analysis.optional_reads.get(&pc).is_some_and(|read| read.source == dst && read.tag == 1) {
+            return None;
+        }
+    } else if !analysis.read_checks.contains_key(&(pc + 1))
+        || !matches!(op(pc + 2), Branch { register, .. } if register == dst)
+    { return None; }
+    if f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize))) { return None; }
+    for block in code {
+        let at = block.pc;
+        let inside = (start..=end).contains(&at);
+        if let Jump { target } | Branch { when_false: target, .. } = block.operation {
+            if !inside {
+                if (start - 1..=end).contains(&target) { return None; }
+            } else if at != end && target != exit
+                && (target <= at || target > end - 4 || at < pc && target > pc - 2)
+            { return None; }
+        }
+        let mut reads_dst = false;
+        crate::values::reads(block.operation, |r| reads_dst |= r == dst);
+        if reads_dst && !analysis.pure[at] { return None; }
+        if !inside { continue; }
+        if at != pc && at != pc - 2 && !analysis.pure[at] { return None; }
+        // No calls, callback entry, suspension, or acquisition of a second
+        // mutable view while the native table storage is borrowed.
+        if matches!(block.operation, Operation::Call { .. } | Operation::Throw { .. }) { return None; }
+        for reg in writes(block.operation).into_iter().flatten() {
+            if reg == source || reg == receiver && at != pc - 2 || reg == counter && at != end - 1
+                || reg == dst && at != pc && at != pc + 1 { return None; }
+        }
+    }
+    Some(exit)
+}
+
 pub(super) fn emit(
-    out: &mut String, pc: usize, dst: usize, selector: usize, key: usize, kind: Kind, tag: u32,
+    out: &mut String, pc: usize, dst: usize, selector: usize, key: usize, kind: Kind, tag: u32, dense: &Dense,
 ) {
     let name = crate::direct_value_name(selector).unwrap();
     let receiver = key - 1;
+    let window = dense.sites.contains_key(&pc);
+    if window {
+        writeln!(out, "  %extent_{pc} = load i32, ptr %dense_len_{pc}
+  %general_{pc} = icmp slt i32 %extent_{pc}, 0
+  br i1 %general_{pc}, label %probe_{pc}, label %dense_{pc}
+probe_{pc}:").unwrap();
+    }
     if kind == Kind::UInt32 {
         writeln!(out, "  %lookup_u32_{pc} = load i32, ptr %r{key}\n  %lookup_key_{pc} = uitofp i32 %lookup_u32_{pc} to double").unwrap();
     } else {
         writeln!(out, "  %lookup_key_{pc} = load double, ptr %r{key}").unwrap();
     }
-    writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}_number(ptr %ctx, i32 {dst}, i32 {receiver}, double %lookup_key_{pc}, i32 {tag}, ptr %produced_bits)").unwrap();
+    let status = if window { "probe_status" } else { "producer" };
+    writeln!(out, "  %{status}_{pc} = call i32 @uvm_aot_{name}_number(ptr %ctx, i32 {dst}, i32 {receiver}, double %lookup_key_{pc}, i32 {tag}, ptr %produced_bits)").unwrap();
+    if !window { return; }
+    // -2 starts a new loop. -1 permanently declines this pass. Only an
+    // actual successful first read can pin storage; traps are never replayed.
+    writeln!(out, "  %first_{pc} = icmp eq i32 %extent_{pc}, -2
+  %exact_first_{pc} = icmp eq i32 %probe_status_{pc}, 0
+  %pin_{pc} = and i1 %first_{pc}, %exact_first_{pc}
+  store i32 -1, ptr %dense_len_{pc}
+  br i1 %pin_{pc}, label %pin_table_{pc}, label %lookup_done_{pc}
+pin_table_{pc}:
+  %base_{pc} = call ptr @uvm_aot_dense_window(ptr %ctx, i32 {receiver}, i32 {selector}, ptr %shape_{pc})
+  %n_{pc} = load i32, ptr %shape_{pc}
+  store i32 %n_{pc}, ptr %dense_len_{pc}
+  store ptr %base_{pc}, ptr %dense_data_{pc}
+  store i32 1, ptr %dense_pos_{pc}
+  br label %lookup_done_{pc}
+dense_{pc}:
+  %pos_{pc} = load i32, ptr %dense_pos_{pc}
+  %hit_{pc} = icmp ult i32 %pos_{pc}, %extent_{pc}
+  %step_{pc} = zext i1 %hit_{pc} to i32
+  %advance_{pc} = add i32 %pos_{pc}, %step_{pc}
+  store i32 %advance_{pc}, ptr %dense_pos_{pc}").unwrap();
+    let extra = if selector == 161 {
+        writeln!(out, "  br i1 %hit_{pc}, label %dense_number_{pc}, label %lookup_done_{pc}
+dense_number_{pc}:
+  %stride_ptr_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
+  %stride_{pc} = load i32, ptr %stride_ptr_{pc}
+  %offset_{pc} = mul i32 %pos_{pc}, %stride_{pc}
+  %table_data_{pc} = load ptr, ptr %dense_data_{pc}
+  %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}
+  %payload_{pc} = load i64, ptr %address_{pc}, align 4
+  store i64 %payload_{pc}, ptr %produced_bits
+  br label %lookup_done_{pc}").unwrap();
+        format!("[{}, %dense_{pc}], [0, %dense_number_{pc}]", uvm_runtime::aot::SCALAR_NULLISH)
+    } else {
+        writeln!(out, "  %present_{pc} = zext i1 %hit_{pc} to i64
+  store i64 %present_{pc}, ptr %produced_bits
+  br label %lookup_done_{pc}").unwrap();
+        format!("[0, %dense_{pc}]")
+    };
+    writeln!(out, "lookup_done_{pc}:\n  %producer_{pc} = phi i32 [%probe_status_{pc}, %probe_{pc}], [0, %pin_table_{pc}], {extra}").unwrap();
 }

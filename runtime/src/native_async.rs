@@ -841,7 +841,7 @@ mod tests {
             destination: 2,
             ready_order: 0,
             registered_order,
-            waiting,
+            waiting: Some(waiting),
             completion,
         });
     }

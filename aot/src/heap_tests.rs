@@ -21,7 +21,7 @@ fn fixture(ops: &[Operation]) -> Function {
         verified_tags: vec![None, Some(2), Some(1), None, None],
         suspensions: Vec::new(),
         releases: Vec::new(),
-        clock_import: None,
+        bindings: Default::default(),
         captures: 0,
         is_async: false,
         is_generator: false,

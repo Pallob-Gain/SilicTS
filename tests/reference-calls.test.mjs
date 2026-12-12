@@ -1,0 +1,58 @@
+// SilicTS direct reference calls. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compareTyped } from './typed-executors.mjs';
+
+test('native reference windows keep identity through aliases, retries and unwind', async t => {
+	await compareTyped(t, `
+		function select(first: string, chosen: string, last: string) { return chosen; }
+		function repeat(first: string, chosen: string, last: string) {
+			let result = '';
+			for (let i = 0; i < 8; i++) result = select(first, chosen, last);
+			return result;
+		}
+		function update(values: number[], fail: boolean) {
+			values[0] = values[0] + 1;
+			if (fail) throw new Error('again');
+			return values;
+		}
+		const data = [1];
+		for (let i = 0; i < 3; i++) {
+			try {
+				update(data, i === 1);
+				update(data, i === 2);
+			} catch (error) { console.log('retry'); }
+		}
+		console.log(repeat('left', 'second', 'right'), data[0]);
+	`, ['retry', 'retry', 'second 6'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_catch\(/g)?.length, 1);
+		assert.match(ir, /call i32 @uvm_aot_forward_ref\(/);
+		assert.match(ir, /br i1 %already_\d+, label %pc_\d+, label %stage_\d+/);
+	});
+});
+
+test('native typed JSON stages invariant inputs without caching results or changed strings', async t => {
+	await compareTyped(t, `
+		interface Sample { count: number }
+		function read(source: string) {
+			let result = 0;
+			for (let i = 0; i < 5; i++) {
+				const sample = JSON.parse<Sample>(source);
+				result += sample.count;
+				sample.count = 99;
+			}
+			return result;
+		}
+		function change(source: string) {
+			let result = 0;
+			for (let i = 0; i < 3; i++) {
+				result += JSON.parse<Sample>(source).count;
+				source = '{"count":4}';
+			}
+			return result;
+		}
+		console.log(read('{"count":3}'), read('{"count":2}'), change('{"count":1}'));
+	`, ['15 10 9'], ir => {
+		assert.match(ir, /br i1 %already_\d+, label %pc_\d+, label %stage_\d+/);
+	});
+});

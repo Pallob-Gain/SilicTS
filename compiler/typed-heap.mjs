@@ -329,6 +329,10 @@ export function typedHeapSites(compiler, classes) {
 		// layout. Keep the original reference in its own rooted register,
 		// only for a plain literal with no replacement of that slot.
 		const literal = instances[0], refs = new Map();
+		// Managed class fields have a known own data descriptor but no
+		// scalar proof. They must never become FIELD_GET/SET or raw words.
+		const managed = new Set(), managedSites = [];
+		for (const [key, kind] of constructors.get(literal) ?? []) if (kind === 13) managed.add(key);
 		if (ts.isObjectLiteralExpression(literal) && own.size <= 8) {
 			for (const field of literal.properties) {
 				if (own.get(field.name.text) || !ts.isPropertyAssignment(field)) continue;
@@ -391,13 +395,17 @@ export function typedHeapSites(compiler, classes) {
 					ts.isTaggedTemplateExpression(parent) && parent.tag === property) return;
 				const kind = own.get(key);
 				if (!kind) {
+					const managedField = managed.has(key);
 					const ref = refs.get(key);
-					if (ref && !chainRead(access) && !ts.isAssignmentTarget(property)) {
+					if ((managedField || ref && !ts.isAssignmentTarget(property)) && !chainRead(access)) {
 						const type = checker.getTypeAtLocation(target), field = checker.getPropertyOfType(type, key);
 						if (!type.isUnion() && compiler.libraryLanguage.object(type) && !compiler.libraryLanguage.array(type) &&
 							field && !(field.flags & ts.SymbolFlags.Optional)) {
 							const actual = checker.getTypeOfSymbolAtLocation(field, field.valueDeclaration ?? access);
-							if (actual.flags & (ref === 'text' ? ts.TypeFlags.StringLike : ts.TypeFlags.Object))
+							if (managedField) {
+								if (!kindOf(actual) && actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))
+									managedSites.push([access, { key }]);
+							} else if (actual.flags & (ref === 'text' ? ts.TypeFlags.StringLike : ts.TypeFlags.Object))
 								localReads.push([access, { key }]);
 						}
 					}
@@ -429,22 +437,27 @@ export function typedHeapSites(compiler, classes) {
 		const references = uses.get(compiler.resolveSymbol(root.name)) ?? [];
 		// Scalar replacement requires a single activation. Shared instances
 		// retain an actual layout and pass their reference to proven consumers.
-		if (!startupSuspends && exact && !observesPrototype && instances.length === 1 &&
-			own.size <= 8 && sites.some(([site]) => ts.isAssignmentTarget(outer(site))) &&
+		// A mixed constructor can use ordinary rooted registers as long
+		// as every actual use is accounted for. The managed fields stay
+		// in their original slots, even when a later assignment replaces one.
+		const mixedClass = managed.size && [...own].every(([key, kind]) => kind || managed.has(key));
+		const directSites = mixedClass ? [...sites, ...managedSites] : sites;
+		if (!startupSuspends && (exact || mixedClass) && !observesPrototype && instances.length === 1 &&
+			own.size <= 8 && directSites.some(([site]) => ts.isAssignmentTarget(outer(site))) &&
 			root.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(root.parent.parent) &&
 			ts.isSourceFile(root.parent.parent.parent)) {
 			if (compiler.asyncLanguage.captured.has(compiler.resolveSymbol(root.name))) {
-				if (ts.isNewExpression(instances[0])) sharedInstances.set(root, { node: instances[0], pending, sites });
-			} else if (pending.length === 1 && references.length === sites.length &&
-				sites.every(([access]) => access.getSourceFile() === root.getSourceFile() && access.pos >= root.end &&
+				if (ts.isNewExpression(literal)) sharedInstances.set(root, { node: literal, pending, directSites, managedSites, mixedClass });
+			} else if (pending.length === 1 && references.length === directSites.length &&
+				directSites.every(([access]) => access.getSourceFile() === root.getSourceFile() && access.pos >= root.end &&
 				ts.isIdentifier(access.expression) && !ts.findAncestor(access, parent =>
 					ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isTryStatement(parent))))
-				moduleFields.set(root, { node: instances[0], keys: [...own.keys()], sites });
+				moduleFields.set(root, { node: instances[0], keys: [...own.keys()], sites: directSites });
 		}
-		const localSites = localReads.length ? [...sites, ...localReads] : sites;
+		const localSites = localReads.length ? [...directSites, ...localReads] : directSites;
 		// All recorded reads and writes must be accounted for. Never add
 		// reference slots to the scalar-only heap fallback.
-		if ((exact || localReads.length && [...own].every(([key, kind]) => kind || refs.has(key))) &&
+		if ((exact || mixedClass || localReads.length && [...own].every(([key, kind]) => kind || refs.has(key))) &&
 			!observesPrototype && instances.length === 1 && pending.length === 1 &&
 			own.size <= 8 && references.length && references.length === localSites.length + projected.length &&
 			root.parent.flags & ts.NodeFlags.Const && ts.isVariableStatement(root.parent.parent) &&
@@ -613,11 +626,13 @@ export function typedHeapSites(compiler, classes) {
 		...eraseDataClasses(compiler, classUses, constructors, closed) };
 	heap.moduleReceivers = new Map();
 	heap.moduleAliases = new Map();
-	for (const [root, { node, pending, sites }] of sharedInstances) {
-		if (!heap.layouts.has(node) || !sealed.has(node)) continue;
-		const consumers = moduleConsumers(compiler, root, pending, sites, uses);
+	heap.managedFields = new Map();
+	for (const [root, { node, pending, directSites, managedSites, mixedClass }] of sharedInstances) {
+		if (!heap.layouts.has(node) || !sealed.has(node) && !mixedClass) continue;
+		const consumers = moduleConsumers(compiler, root, pending, directSites, uses);
 		if (!consumers) continue;
 		const symbol = compiler.resolveSymbol(root.name);
+		for (const [site, field] of managedSites) heap.managedFields.set(site, field);
 		copiedCaptures.add(symbol);
 		for (const alias of pending.slice(1)) heap.moduleAliases.set(alias, symbol);
 		for (const fn of consumers) {

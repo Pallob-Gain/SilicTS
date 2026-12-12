@@ -4,7 +4,7 @@ Use [main.ts](main.ts) for the existing adaptive microbenchmarks. Use [extended.
 
 ## Reproduce the speed build
 
-Run these commands from the repository root with the [firmware toolchain](../../README.md) installed. Substitute `main.ts` and a distinct output name for the adaptive suite.
+Run these commands from the repository root with the [firmware toolchain](../../README.md) installed. For the adaptive suite, substitute `main.ts` and a distinct output name. Use `async.ts` for the timer and iteration measurements.
 
 ```sh
 node tools/silicts.mjs build examples/benchmark/extended.ts --target ES3C28P -o out/extended.uvm
@@ -26,6 +26,7 @@ Capture the USB console at 115200 baud. Each line contains `BENCH <round> <case>
 - `map-keys-next` consumes `keys.next().value`. The compiler can remove the wrapper when only its value is read. A stored iterator result must still have independent identity.
 - `class-local-read` sums fields of a local instance. `class-escaping-store` creates 256 distinct instances and stores them in a prefilled array. It checks the sum and identity after timing. Use this case to evaluate actual heap construction.
 - The JSON cases build the input outside the timed region. Payload sizes are UTF-8 bytes. Each parse must produce a fresh value. The generator and asynchronous iterator cases include exhaustion and verify the accumulated sum.
+- [async.ts](async.ts) measures three separate costs in one timer callback. `async-first-us` is the time to exhaust an empty stream. `async-short-us` and `async-steady-us` report microseconds per value for 16 and 512 values. Both include the last completion await. Each round verifies the counts and sums, then waits 60 ms before the next timer. Discard the startup round and compare the same rounds on each build. The extended suite runs its async case after substantial CPU work, which can include a scheduler yield. Use the separate figures when investigating that difference.
 - Most adaptive cases subtract an empty loop. Add the corresponding `empty-loop` back when comparing very small values. A negative adjusted value means the compiled loops had different costs. The adaptive `class-allocation` example only observes the final point, and `map-get` uses an invariant key.
 - `round-ms` is elapsed milliseconds. The adaptive suite changes batch sizes. Compare individual cases across builds.
 

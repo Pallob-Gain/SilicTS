@@ -173,7 +173,7 @@ mod tests {
                 verified_tags: vec![Some(1), Some(2), Some(1), None],
                 suspensions: Vec::new(),
                 releases: Vec::new(),
-                clock_import: None,
+                bindings: Default::default(),
                 captures: 0,
                 is_async: operations.iter().any(|op| matches!(op, Operation::Value { opcode: 42, .. })),
                 is_generator: false,

@@ -8,11 +8,13 @@ const NO_MATCH: u8 = u8::MAX;
 // Bounds-check the header and selected record, even for hand-crafted packages.
 // Other records are never read. A forged ordinal cannot redirect control outside
 // the statically checked branch tree.
-fn lookup(input: &str, table: &[u8]) -> Result<u8> {
-    let &[1, slots @ (4 | 8 | 16 | 32 | 64), probe, weight, count @ 4..=32, ..] = table else {
+fn lookup(input: &super::text::Str, table: &[u8]) -> Result<u8> {
+    let &[mode @ (1 | 2), slots @ (4 | 8 | 16 | 32 | 64), probe, weight, count @ 4..=32, ..] = table else {
         return Err(INVALID.into());
     };
-    if count > slots || probe > 126 || weight >= slots {
+    if count > slots || (mode == 1 && (probe > 126 || weight >= slots))
+        || (mode == 2 && (!(1..32).contains(&probe) || weight >= 32))
+    {
         return Err(INVALID.into());
     }
     let start = 5 + usize::from(slots) * 4;
@@ -24,8 +26,14 @@ fn lookup(input: &str, table: &[u8]) -> Result<u8> {
         return Ok(NO_MATCH);
     }
 
-    let byte = input.as_bytes().get(probe as usize).copied().unwrap_or(0);
-    let slot = (byte as usize + input.len() * weight as usize) & (slots as usize - 1);
+    let projected = if mode == 1 {
+        let byte = input.as_bytes().get(probe as usize).copied().unwrap_or(0);
+        byte as usize + input.len() * weight as usize
+    } else {
+        let hash = input.fingerprint();
+        ((hash ^ (hash >> probe)) >> weight) as usize
+    };
+    let slot = projected & (slots as usize - 1);
     let pos = 5 + slot * 4;
     let id = table[pos];
     let lo = table[pos + 1];
@@ -48,10 +56,10 @@ fn lookup(input: &str, table: &[u8]) -> Result<u8> {
 }
 
 pub(super) fn select(input: &Value, index: &Value, constants: &[Value]) -> Result<Value> {
-    let Value::Primitive(Primitive { kind: 3, bits }) = index else {
+    let &Value::Primitive(Primitive { kind: 3, bits }) = index else {
         return Err(INVALID.into());
     };
-    let id = u16::try_from(*bits).map_err(|_| INVALID)?;
+    let id = u16::try_from(bits).map_err(|_| INVALID)?;
     let Some(Value::String(table)) = constants.get(id as usize) else {
         return Err(INVALID.into());
     };
@@ -77,10 +85,10 @@ mod tests {
     #[test]
     fn exact_bytes_decide_even_when_slot_and_length_collide() {
         for (index, input) in ["a", "b", "c", "d"].into_iter().enumerate() {
-            assert_eq!(lookup(input, TABLE).unwrap() as usize, index);
+            assert_eq!(lookup(&input.into(), TABLE).unwrap() as usize, index);
         }
         for input in ["e", "ab", "", "\u{00e9}", &"a".repeat(128)] {
-            assert_eq!(lookup(input, TABLE).unwrap(), NO_MATCH);
+            assert_eq!(lookup(&input.into(), TABLE).unwrap(), NO_MATCH);
         }
         let index = Value::Primitive(Primitive { kind: 3, bits: 0 });
         let table = Value::String(String::from_utf8(TABLE.to_vec()).unwrap().into());
@@ -95,10 +103,12 @@ mod tests {
         assert!(!super::super::valid_value_operation(211, 1));
         assert!(super::super::valid_value_operation(211, 2));
         for len in 0..TABLE.len() {
-            assert!(lookup("c", &TABLE[..len]).is_err());
+            assert!(lookup(&"c".into(), &TABLE[..len]).is_err());
         }
         for (offset, value) in [
             (0, 0),
+            (0, 2), // zero fold
+            (0, 3),
             (1, 3),
             (2, 127),
             (3, 4),
@@ -110,7 +120,7 @@ mod tests {
         ] {
             let mut invalid = TABLE.to_vec();
             invalid[offset] = value;
-            assert!(lookup("a", &invalid).is_err(), "{offset}");
+            assert!(lookup(&"a".into(), &invalid).is_err(), "{offset}");
         }
         let input = Value::String("a".into());
         let id = Value::Primitive(Primitive { kind: 3, bits: 0 });

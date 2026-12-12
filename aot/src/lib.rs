@@ -2,6 +2,7 @@
 //! Compile verified uVM functions into LLVM functions and explicit control flow.
 //! Dynamic value operations use shared runtime services through the AOT ABI;
 //! generated code never fetches bytecode or enters an opcode dispatch loop.
+mod bindings;
 mod heap;
 mod integer;
 pub mod ir;
@@ -114,7 +115,12 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
     })
 }
 
-fn native_operation(typed: bool, opcode: u8, b: usize, c: usize) -> Option<(&'static str, usize, usize)> {
+fn native_operation(function: &ir::Function, typed: bool, opcode: u8, b: usize, c: usize) -> Option<(&str, usize, usize)> {
+    if typed && opcode == 35 {
+        if let Some(name) = function.bindings.direct(b, c) {
+            return Some((name, c & 0xffff, 0));
+        }
+    }
     if typed && opcode == 55 {
         if let Some(name) = direct_value_name(b) {
             let source = c & 0xffff;
@@ -197,28 +203,35 @@ fn check_status(out: &mut String, status: &str, suffix: &str, next: &str) {
     writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}\nfail_{suffix}:\n  ret i32 %{status}").unwrap();
 }
 
-fn throw_status(
-    out: &mut String,
-    pc: usize,
-    status: &str,
-    catch: Option<CatchTarget>,
-    next: Option<&str>,
-) {
-    let dispatch = format!("exception_{pc}");
-    if let Some(next) = next {
-        writeln!(out, "  %call_ok_{pc} = icmp eq i32 %{status}, 0\n  br i1 %call_ok_{pc}, label %{next}, label %{dispatch}\n{dispatch}:").unwrap();
+/// Calls finish restoring their own frame before taking this edge. All
+/// throws to the same handler can then share one payload transfer and
+/// cleanup, while preserving the throwing PC and each path's pending count.
+#[derive(Default)]
+struct Unwind<const DEFERRED: bool>(std::collections::BTreeSet<(usize, usize)>);
+
+impl<const DEFERRED: bool> Unwind<DEFERRED> {
+    fn status(&mut self, out: &mut String, pc: usize, status: &str, catch: Option<CatchTarget>, next: Option<&str>) {
+        if let Some(next) = next {
+            writeln!(out, "  %call_ok_{pc} = icmp eq i32 %{status}, 0\n  br i1 %call_ok_{pc}, label %{next}, label %exception_{pc}\nexception_{pc}:").unwrap();
+        }
+        if let Some(CatchTarget { block, register }) = catch {
+            self.0.insert((block, register));
+            writeln!(out, "  %thrown_{pc} = icmp eq i32 %{status}, 1\n  br i1 %thrown_{pc}, label %catch_{block}_{register}, label %unhandled_{pc}\nunhandled_{pc}:").unwrap();
+        }
+        if DEFERRED {
+            writeln!(out, "  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
+        } else {
+            writeln!(out, "  ret i32 %{status}").unwrap();
+        }
     }
-    if let Some(catch) = catch {
-        writeln!(out, "  %thrown_{pc} = icmp eq i32 %{status}, 1\n  br i1 %thrown_{pc}, label %catch_{pc}, label %unhandled_{pc}\ncatch_{pc}:\n  %caught_{pc} = call i32 @uvm_aot_catch(ptr %ctx, i32 {})", catch.register).unwrap();
-        check_status(
-            out,
-            &format!("caught_{pc}"),
-            &format!("catch_{pc}"),
-            &format!("pc_{}", catch.block),
-        );
-        writeln!(out, "unhandled_{pc}:\n  ret i32 %{status}").unwrap();
-    } else {
-        writeln!(out, "  ret i32 %{status}").unwrap();
+
+    fn emit(self, out: &mut String, check: fn(&mut String, &str, &str, &str)) {
+        for (block, register) in self.0 {
+            let label = format!("catch_{block}_{register}");
+            let result = format!("caught_{block}_{register}");
+            writeln!(out, "{label}:\n  ; silicts-internal\n  %{result} = call i32 @uvm_aot_catch(ptr %ctx, i32 {register})").unwrap();
+            check(out, &result, &label, &format!("pc_{block}"));
+        }
     }
 }
 
@@ -278,6 +291,71 @@ fn emit_with_size_limit(
 #[cfg(test)]
 mod size_tests {
     use super::*;
+    use uvm_runtime::aot::SuspendMask;
+
+    fn suspension_fixture(ops: &[Operation], generator: bool) -> ir::Function {
+        let mut f = ir::Function {
+            name: "physical suspension".into(), registers: 96, arity: 1,
+            verified_tags: Vec::new(), suspensions: Vec::new(), releases: Vec::new(),
+            bindings: Default::default(), captures: 0, is_async: !generator,
+            is_generator: generator, receives_this: false, rest_index: None,
+            modern_values: true, handlers: Vec::new(), blocks: Vec::new(),
+        };
+        for (pc, &operation) in ops.iter().enumerate() {
+            f.blocks.push(ir::Block { pc, operation, catch: None });
+            if matches!(operation, Operation::Value { opcode: 42 | 62 | 63, .. }) {
+                for first in [0, 32, 64] {
+                    // Only the argument r0 stays live through each boundary.
+                    let dead = if first == 0 { !1 } else { u32::MAX };
+                    f.suspensions.push(SuspendMask { pc: pc as u16, first, dead });
+                }
+            }
+        }
+        f
+    }
+
+    #[test]
+    fn physical_suspensions_include_backedges_and_exceptional_writes() {
+        use Operation::*;
+        let mut f = suspension_fixture(&[
+            Value { opcode: 0, a: 33, b: 0, c: 0 },
+            Value { opcode: 42, a: 2, b: 0, c: 0 },
+            KnownTagTest { destination: 63, result: true },
+            Jump { target: 5 },
+            KnownTagTest { destination: 1, result: false },
+            Value { opcode: 42, a: 90, b: 0, c: 0 },
+            Branch { register: 0, when_false: 9 },
+            Call { target: 1, destination: 35, arguments: 0 },
+            Jump { target: 5 },
+            Return { register: 0 },
+        ], false);
+        f.blocks[1].catch = Some(CatchTarget { block: 4, register: 95 });
+        let original = f.suspensions.clone();
+        assert_eq!(physical_suspensions(&f), [
+            SuspendMask { pc: 1, first: 32, dead: 1 << 1 },
+            SuspendMask { pc: 5, first: 0, dead: 1 << 1 | 1 << 2 },
+            SuspendMask { pc: 5, first: 32, dead: 1 << 1 | 1 << 3 | 1 << 31 },
+            SuspendMask { pc: 5, first: 64, dead: 1 << 26 | 1 << 31 },
+        ]);
+        assert_eq!(f.suspensions, original);
+    }
+
+    #[test]
+    fn physical_suspensions_forget_cleared_slots_and_keep_both_yield_writes() {
+        use Operation::*;
+        let f = suspension_fixture(&[
+            Value { opcode: 62, a: 0, b: 0, c: 0 },
+            Value { opcode: 0, a: 1, b: 0, c: 0 },
+            Value { opcode: 63, a: 31, b: 0, c: 39 },
+            Value { opcode: 63, a: 43, b: 0, c: 71 },
+            Return { register: 0 },
+        ], true);
+        assert_eq!(physical_suspensions(&f), [
+            SuspendMask { pc: 2, first: 0, dead: 1 << 1 },
+            SuspendMask { pc: 3, first: 0, dead: 1 << 31 },
+            SuspendMask { pc: 3, first: 32, dead: 1 << 7 },
+        ]);
+    }
 
     #[test]
     fn optional_native_expansion_falls_back_without_increasing_module_limit() {
@@ -292,7 +370,7 @@ mod size_tests {
                 verified_tags: Vec::new(),
                 suspensions: Vec::new(),
                 releases: Vec::new(),
-                clock_import: None,
+                bindings: Default::default(),
                 captures: 0,
                 is_async: false,
                 is_generator: false,
@@ -418,6 +496,7 @@ fn emit_llvm_inner(
     }
     if typed_transfers(program, dispatch) {
         if typed {
+            out.push_str("declare i32 @uvm_aot_forward_ref(ptr, i32, i32, i32, i32)\n");
             for clock in clock_bindings(program) {
                 writeln!(out, "declare i32 @uvm_aot_{clock}(ptr, i32, ptr)").unwrap();
             }
@@ -434,6 +513,13 @@ fn emit_llvm_inner(
             out.push_str("declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\n");
         }
         out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+    }
+    bindings::declarations(&mut out, program);
+    if typed_operations(program).any(|op| matches!(op, "map_get" | "map_has" | "set_has")) {
+        out.push_str("declare ptr @uvm_aot_dense_window(ptr, i32, i32, ptr)\n");
+    }
+    if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
+        out.push_str("declare ptr @uvm_aot_cursor_numbers(ptr, i32, i64, ptr)\n");
     }
     primitive::declarations(&mut out);
     let operations = (0..=64).filter_map(operation_name).chain(typed_operations(program));
@@ -583,6 +669,7 @@ fn emit_strict(
     typed: Option<&Program>,
 ) -> Result<(), String> {
     let program = typed;
+    let mut unwind = Unwind::<false>::default();
     let typed = typed.map(|p| budgeted::Islands::new(p, function));
     let attributes = if typed.is_some() { "strictfp " } else { "" };
     writeln!(out, "\ndefine {definition}(ptr %ctx) {attributes}{{\nentry:").unwrap();
@@ -619,7 +706,7 @@ fn emit_strict(
             Operation::Value { opcode, a, b, c } => {
                 // Keep the selector for exception routing. Direct native
                 // operands are source registers, including for JSON.parse<T>.
-                let (name, source, second) = native_operation(typed.is_some(), opcode, b, c)
+                let (name, source, second) = native_operation(function, typed.is_some(), opcode, b, c)
                     .ok_or("control opcode in AOT value operation")?;
                 writeln!(
                     out,
@@ -630,7 +717,7 @@ fn emit_strict(
                     // Application throws use the same catch/finally edge as
                     // ordinary calls. Suspension status 3 returns intact to
                     // the scheduler and never enters an exception handler.
-                    throw_status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
+                    unwind.status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else {
                     check_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
                 }
@@ -661,7 +748,7 @@ fn emit_strict(
                     "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})"
                 )
                 .unwrap();
-                throw_status(out, pc, &format!("throw_{pc}"), block.catch, None);
+                unwind.status(out, pc, &format!("throw_{pc}"), block.catch, None);
             }
             Operation::Call {
                 target,
@@ -680,13 +767,14 @@ fn emit_strict(
                     &format!("call_{pc}"),
                 );
                 writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
-                throw_status(out, pc, &format!("finish_{pc}"), block.catch, Some(&next));
+                unwind.status(out, pc, &format!("finish_{pc}"), block.catch, Some(&next));
             }
         }
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
         }
     }
+    unwind.emit(out, check_status);
     // The verifier prohibits reachable fallthrough. Retaining an explicit
     // terminator also makes unreachable trailing bytecode well-formed IR.
     out.push_str("invalid_resume:\n  ret i32 2\ninvalid_fallthrough:\n  unreachable\n}\n");
@@ -822,6 +910,72 @@ pub fn emit_fixed_registration_with_registries(
     )
 }
 
+/// A logical dead set includes future locals. Only emit physical clears for
+/// slots that may contain a value on entry to the suspension. Keep the full
+/// verifier masks in IR for native spill/restore analysis and the same package
+/// identity. This pass can only remove writes of None to already empty slots.
+fn physical_suspensions(function: &ir::Function) -> Vec<uvm_runtime::aot::SuspendMask> {
+    let mut rows = function.suspensions.clone();
+    if rows.is_empty() || rows.iter().any(|row| row.pc as usize >= function.blocks.len()) {
+        return rows;
+    }
+    // The verified entry frame contains exactly the arguments, including
+    // captures, the receiver and any packed rest argument. Conservatively
+    // ignore ownership moves and early releases: they can only empty slots.
+    type Slots = [u32; 8];
+    let mark = |slots: &mut Slots, reg: usize| slots[reg / 32] |= 1 << (reg % 32);
+    let mut entry = vec![[0; 8]; function.blocks.len()];
+    for reg in 0..function.arity {
+        mark(&mut entry[0], reg);
+    }
+    let mut queued = vec![true; entry.len()];
+    let mut work = std::collections::VecDeque::from_iter(0..entry.len());
+    let mut visits = 1_000_000usize;
+    while let Some(pc) = work.pop_front() {
+        // Abandon the optional reduction, never publish a partial proof.
+        if visits == 0 { return rows; }
+        visits -= 1;
+        queued[pc] = false;
+        let block = &function.blocks[pc];
+        let before = entry[pc];
+        let mut after = before;
+        if matches!(block.operation, Operation::Value { opcode: 42 | 62 | 63, .. }) {
+            let first = rows.partition_point(|row| (row.pc as usize) < pc);
+            for row in rows[first..].iter().take_while(|row| row.pc as usize == pc) {
+                after[row.first as usize / 32] &= !row.dead;
+            }
+        }
+        // A successful resume writes its destination(s) after the clear.
+        for reg in values::writes(block.operation).into_iter().flatten() {
+            mark(&mut after, reg);
+        }
+        let mut merge = |next: usize, incoming: Slots| {
+            let old = entry[next];
+            let joined = std::array::from_fn(|i| old[i] | incoming[i]);
+            if joined != old {
+                entry[next] = joined;
+                if !queued[next] {
+                    queued[next] = true;
+                    work.push_back(next);
+                }
+            }
+        };
+        values::successors(function, pc, |next| merge(next, after));
+        if let Some(catch) = block.catch {
+            // A failed call or rejected await can preserve old destinations.
+            // Conservatively keep all prior slots and add the catch write.
+            let mut exceptional = before;
+            mark(&mut exceptional, catch.register);
+            merge(catch.block, exceptional);
+        }
+    }
+    rows.retain_mut(|row| {
+        row.dead &= entry[row.pc as usize][row.first as usize / 32];
+        row.dead != 0
+    });
+    rows
+}
+
 /// Emit original exception records plus maximal protected PC segments. Native
 /// synchronous throws branch directly to their compiled catch blocks; only an
 /// asynchronous rejection consults this sparse flash table. The stripped image
@@ -899,7 +1053,7 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
             writeln!(out, "            uvm_runtime::aot::FixedCatch {{ start: {start}, end: {end}, handler: {handler} }},").unwrap();
         }
         out.push_str("        ], suspensions: &[\n");
-        for row in &function.suspensions {
+        for row in physical_suspensions(function) {
             writeln!(out, "            uvm_runtime::aot::SuspendMask {{ pc: {}, first: {}, dead: {} }},",
                 row.pc, row.first, row.dead).unwrap();
         }
@@ -1005,6 +1159,7 @@ fn emit_registration_impl(
     if program.functions.iter().any(|f| !f.releases.is_empty()) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) = uvm_runtime::aot::uvm_aot_release;\n");
     }
+    bindings::registration(&mut out, program, registry_module.is_some())?;
     let typed_features = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
         for clock in clock_bindings(program) {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, *mut f64) -> i32 = uvm_runtime::aot::uvm_aot_{clock};").unwrap();
@@ -1042,12 +1197,21 @@ fn emit_registration_impl(
         String::new()
     };
     if typed_transfers(program, dispatch) {
+        if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_forward_ref;\n");
+        }
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_scalars;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, i32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_finish_call_scalar;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *const u8, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_slots;\n");
         for name in ["seq_get_scalar", "seq_at_scalar", "buffer_get_scalar", "primitive_scalar"] {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
         }
+    }
+    if typed_operations(program).any(|op| matches!(op, "map_get" | "map_has" | "set_has")) {
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_dense_window;\n");
+    }
+    if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut [f64; 3]) -> *mut f64 = uvm_runtime::aot::uvm_aot_cursor_numbers;\n");
     }
     for name in typed_operations(program) {
         writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();

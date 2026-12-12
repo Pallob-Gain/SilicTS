@@ -814,6 +814,9 @@ export class LibraryLanguage {
 		if (fn.fixedRegisters || fn.pure) return;
 		const plan = literalJsonRecord(this.compiler, node, nodes);
 		if (!plan) return;
+		// Preserve a captured const's initialization check, even in a
+		// hoisted function called before its module declaration executes.
+		if (!ts.isStringLiteralLike(node.arguments[0])) fn.expression(node.arguments[0]);
 		// Only the descriptor and immutable scalar constants are shared.
 		// Each evaluation allocates a fresh ordinary, non-sealed record.
 		const prototype = fn.loadConstant(null, node);

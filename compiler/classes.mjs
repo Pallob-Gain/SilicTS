@@ -80,10 +80,21 @@ export class ClassLanguage {
 			this.directSites = this.compiler.typedHeap.methodSites;
 			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
 			this.selectors = new Map();
+			this.receiverStores = new Map();
 			const register = choice => {
 				const plans = this.selectors.get(choice.selector) ?? [];
 				plans.push(choice);
 				this.selectors.set(choice.selector, plans);
+				if (choice.stores) for (const [node, tag] of choice.stores)
+					this.receiverStores.set(node, { selector: choice.selector, tag });
+				// The caller can evaluate a local alias before the callee is
+				// compiled. Preserve its actual branch until argument binding.
+				if (choice.tag) for (const source of choice.tag.values()) {
+					if (typeof source !== 'object') continue;
+					const list = this.selectors.get(source.selector) ?? [];
+					if (!list.some(plan => plan.required)) list.push({ arms: choice.arms, required: true });
+					this.selectors.set(source.selector, list);
+				}
 				for (const slot of choice.arms)
 					this.directOwners.add((slot.method ?? slot.get).parent);
 			};
@@ -909,6 +920,29 @@ export class ClassLanguage {
 		}
 		if (slots.length) return slots;
 	}
+	argumentSelector(fn, dispatch, node) {
+		const tag = dispatch.tag.get(node);
+		if (tag === undefined) fn.fail(node, 'Missing closed receiver selector for direct call');
+		if (typeof tag !== 'object') return fn.loadConstant(tag, node);
+		const value = fn.receiverTags?.get(tag.selector);
+		if (value === undefined) fn.fail(node, 'Missing branch selector for direct call');
+		if (!tag.reverse) return value;
+		const inverse = fn.register(node);
+		fn.emit(OP.NOT, inverse, value, 0, node);
+		return inverse;
+	}
+	storeReceiverTag(fn, node) {
+		const store = this.receiverStores?.get(node);
+		if (!store || fn.fixedRegisters) return;
+		const { selector, tag } = store;
+		if (node === selector) {
+			if (!this.selectors.get(selector).some(plan =>
+				this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get'))) return;
+			(fn.receiverTags ??= new Map()).set(selector, fn.register(node));
+		}
+		const slot = fn.receiverTags?.get(selector);
+		if (slot !== undefined) fn.emit(OP.CONST, slot, this.compiler.constant(tag, node), 0, node);
+	}
 	choiceTargets(choice, slot) {
 		if (!choice) return;
 		const targets = choice.arms.map(arm => this.directTargets.get(arm[slot]));
@@ -917,7 +951,7 @@ export class ClassLanguage {
 	expression(fn, node) {
 		const plans = this.selectors?.get(node);
 		if (plans && !fn.fixedRegisters && plans.some(plan =>
-			this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')))
+			plan.required || this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')))
 			return emitReceiverChoice(fn, node, plans[0].arms.length);
 		if (node.kind === ts.SyntaxKind.ThisKeyword) {
 			if (fn.thisRegister === undefined) fn.fail(node, 'this requires a method or function receiver');
@@ -1056,6 +1090,24 @@ export class ClassLanguage {
 	}
 	reference(fn, node) {
 		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
+		const managed = this.compiler.typedHeap?.managedFields.get(node);
+		if (managed && !fn.fixedRegisters) {
+			// Only closed constructor copies qualify. There is no accessor to
+			// resolve, but the owner still accounts for and roots the Value.
+			const local = fn.local(node.expression);
+			const object = local && !local.cell && !local.mutable && !fn.expressionValues?.has(node.expression)
+				? local.register : fn.expression(node.expression);
+			const key = { constant: managed.key };
+			return {
+				object,
+				get: () => {
+					const value = this.windowOp(fn, VALUE.GET, [object, key], node);
+					fn.checkScalarRead(node, value, this.compiler.checker.getTypeAtLocation(node.expression));
+					return value;
+				},
+				set: value => this.windowOp(fn, VALUE.SET, [object, key, value], node),
+			};
+		}
 		const accessor = this.accessorReference(fn, node);
 		if (accessor) return accessor;
 		if (ts.isPropertyAccessExpression(node) && ts.isPrivateIdentifier(node.name)) {

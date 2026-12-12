@@ -143,6 +143,11 @@ struct LegacyObjectCharge {
     private: Vec<(Rc<RefCell<Object>>, Value)>,
 }
 const OBJECT_BYTES: usize = std::mem::size_of::<LegacyObjectCharge>();
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+pub(super) fn flat_json_charge(fields: usize, text_and_keys: usize) -> usize {
+    OBJECT_BYTES + 3 * VALUE_BYTES * fields + text_and_keys
+}
 #[derive(Debug, Default)]
 pub(super) struct Array {
     pub items: Vec<Option<Value>>,
@@ -898,10 +903,10 @@ impl Registry {
     pub(super) fn recycle_json(&mut self, mut object: Rc<RefCell<Object>>) {
         if self.json_spare.is_some()
             || Rc::strong_count(&object) != 1 || Rc::weak_count(&object) != 1
-            || self.objects.last().is_none_or(|weak| weak.as_ptr() != Rc::as_ptr(&object))
         { return; }
-        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-        if self.scalar_tail != 0 { return; }
+        let tracked = self.tracked_objects();
+        if tracked.last().is_none_or(|weak| weak.as_ptr() != Rc::as_ptr(&object)) { return; }
+        let index = tracked.len() - 1;
         {
             let Ok(header) = object.try_borrow() else { return };
             let Properties::Shaped { slots, .. } = &header.properties else { return };
@@ -911,7 +916,9 @@ impl Registry {
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
             if header.symbols.is_some() { return; }
         }
-        self.objects.pop();
+        // Inverse of register_object: if there is a scalar-only suffix,
+        // move its final leaf into the vacated slot, retaining its length.
+        self.objects.swap_remove(index);
         let Some(header) = Rc::get_mut(&mut object) else { return };
         let data = std::mem::take(header.get_mut());
         if let Properties::Shaped { mut slots, .. } = data.properties {
@@ -940,15 +947,27 @@ impl Registry {
         let properties = Properties::Shaped { shape, slots };
         let charge = 3 * VALUE_BYTES * properties.len() + text_and_keys;
         debug_assert_eq!(properties.storage_bytes(), charge);
-        self.room(OBJECT_BYTES + charge, other)?;
         #[cfg(feature = "reuse-json-block")]
         if let Some((mut header, _)) = self.json_spare.take() {
             if let Some(value) = Rc::get_mut(&mut header) {
+                // Recycling removed one tracked weak slot. Reuse it without
+                // walking every unrelated live owner on each parse. Near
+                // pressure, prune first so the GC and quota decision is exact.
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+                let threshold = super::gc::CONTAINER_PRESSURE - 1;
+                #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+                let threshold = MAX_CONTAINERS;
+                if self.container_slots() < threshold {
+                    self.check_growth(OBJECT_BYTES + charge, other)?;
+                } else {
+                    self.room(OBJECT_BYTES + charge, other)?;
+                }
                 value.get_mut().properties = properties;
                 self.register_object(&header);
                 return Ok(Value::Object(header));
             }
         }
+        self.room(OBJECT_BYTES + charge, other)?;
         Ok(self.publish_object(properties, None))
     }
 
@@ -961,10 +980,10 @@ impl Registry {
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn reserve_native_struct(
-        &mut self, layout: &super::record_layout::LayoutRef, other: usize,
+        &mut self, layout: &super::record_layout::LayoutRef, other: usize, batch: bool,
     ) -> Result<super::typed::heap::ObjRef> {
         self.reserve_struct_quota(layout, other)?;
-        Ok(self.heap.reserve(layout))
+        Ok(self.heap.reserve_for(layout, batch))
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -3167,7 +3186,7 @@ mod tests {
         let cost = OBJECT_BYTES + 9 * VALUE_BYTES + 8 + 4;
         let quota = MAX_STRING_STORAGE_BYTES - cost;
         assert!(r.new_struct(&layout, &Value::Undefined, &init, 0).is_err());
-        assert!(r.reserve_native_struct(&layout, 0).is_err());
+        assert!(r.reserve_native_struct(&layout, 0, false).is_err());
         assert!(r.new_struct(&layout, &Value::Null, &init, quota + 1).is_err());
         assert_eq!(r.storage_bytes(), 0);
         let value = r.new_struct(&layout, &Value::Null, &init, quota).unwrap();
@@ -4210,6 +4229,32 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
+    fn json_spare_preserves_scalar_partition_and_checks_container_pressure() {
+        let mut registry = Registry::default();
+        let layout = crate::record_layout::LayoutRef::new(
+            crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap(),
+        );
+        let leaves = [registry.new_record(layout.clone(), 0).unwrap(), registry.new_record(layout, 0).unwrap()];
+        let sample = r#"{"x":1,"y":"on"}"#;
+        let Value::Object(owner) = registry.parse_json(sample, 0).unwrap() else { unreachable!() };
+        let address = Rc::as_ptr(&owner);
+        registry.recycle_json(owner);
+        assert_eq!(registry.scalar_tail, leaves.len());
+        assert!(registry.tracked_objects().is_empty());
+        assert_eq!(registry.objects.len(), leaves.len());
+        assert!(registry.objects.iter().all(|slot| slot.upgrade().unwrap().borrow().scalar_leaf()));
+        let Value::Object(next) = registry.parse_json(sample, 0).unwrap() else { unreachable!() };
+        assert_eq!(Rc::as_ptr(&next), address);
+        assert_eq!(registry.tracked_objects().len(), 1);
+        registry.recycle_json(next);
+        let mut roots = json_live_heap(&mut registry, MAX_CONTAINERS - leaves.len());
+        assert!(registry.parse_json(sample, 0).unwrap_err().contains("limit exceeded"));
+        roots.pop();
+        assert!(registry.parse_json(sample, 0).is_ok());
     }
 
     #[cfg(feature = "reuse-json-block")]
