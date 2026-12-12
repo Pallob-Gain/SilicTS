@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { readSourceMap, sourceLocation, packageHash } from './aot-debug.mjs';
 
-// host-v1 is emitted only for fatal typed traps (runtime/src/typed/panic.rs).
+// host-v1 is emitted only for fatal typed and execution traps (runtime/src/typed/panic.rs).
 // Preserve the runtime's decimal spelling, including i64/u64 and negative zero.
 function typedPanic(prefix) {
 	const header = 'console.error: RuntimeError: ';
@@ -17,6 +17,17 @@ function typedPanic(prefix) {
 		case 'P2': return 'panic: reached unreachable code';
 		case 'P3': return 'panic: missing required key';
 		case 'P4': return 'panic: typed violation';
+		case 'C1': return 'optimized native checkpoints require an unlimited instruction budget';
+		case 'C2': return 'native checkpoint exceeds 256 instructions';
+		case 'C3': return 'instruction pointer out of bounds';
+		case 'C4': return 'invalid native reference projection';
+		case 'C5': return 'native catch without an application exception';
+		case 'C6': return 'native return without a caller';
+		case 'C7': return 'native function returned without a value';
+		case 'C8': return 'invalid native function status';
+		case 'C9': return 'invalid native import';
+		case 'C10': return 'invalid native call arguments';
+		case 'C11': return 'invalid native execution completion';
 	}
 	const payload = /^P([56]) (-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|inf|NaN)) (\d+)$/.exec(code);
 	if (!payload) return;
@@ -67,7 +78,8 @@ export async function debugFirmware(args) {
 		const trace = (await bounded(resolve(options['--trace']), 4 * 1024 * 1024)).toString('utf8');
 		for (const line of trace.split(/\r?\n/)) {
 			for (const match of line.matchAll(/\([^()]*? in ([^,]+), pc (\d+)\)/g)) {
-				const panic = manifest.debug?.panicSites === 'host-v1' ? typedPanic(line.slice(0, match.index)) : undefined;
+				const panic = manifest.debug?.panicSites === 'host-v1' && match.index + match[0].length === line.length
+					? typedPanic(line.slice(0, match.index)) : undefined;
 				location(match[1], match[2], panic);
 			}
 			if (/Backtrace:/i.test(line)) for (const match of line.matchAll(/(0x[0-9a-fA-F]+):0x[0-9a-fA-F]+/g)) addresses.push(match[1]);

@@ -128,11 +128,10 @@ impl Machine<'_> {
     /// including its RETURN, then return like `return_value`.
     pub(super) fn return_counted(&mut self, register_id: usize, executed: u32) -> i32 {
         if self.budget != 0 {
-            return self
-                .trap("optimized native checkpoints require an unlimited instruction budget");
+            return self.trap(typed::panic::CHECKPOINT_BUDGET);
         }
         if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
-            return self.trap("native checkpoint exceeds 256 instructions");
+            return self.trap(typed::panic::CHECKPOINT_SIZE);
         }
         self.account(executed);
         self.return_value(register_id)
@@ -152,15 +151,14 @@ impl Machine<'_> {
     pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
         self.set_failure(self.function_id, pc);
         if self.budget != 0 {
-            return self
-                .trap("optimized native checkpoints require an unlimited instruction budget");
+            return self.trap(typed::panic::CHECKPOINT_BUDGET);
         }
         if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
-            return self.trap("native checkpoint exceeds 256 instructions");
+            return self.trap(typed::panic::CHECKPOINT_SIZE);
         }
         if function != self.function_id || pc >= self.functions[self.function_id].instruction_count
         {
-            return self.trap("instruction pointer out of bounds");
+            return self.trap(typed::panic::BAD_PC);
         }
         // This is retrospective accounting: these pure operations have already
         // completed. The next operation/effect must not begin after a failed
@@ -276,7 +274,7 @@ impl Machine<'_> {
         // or interpreting an opcode on the native execution path.
         if function != self.function_id || pc >= self.functions[self.function_id].instruction_count
         {
-            return self.trap("instruction pointer out of bounds");
+            return self.trap(typed::panic::BAD_PC);
         }
         self.metrics.instructions = self.metrics.instructions.saturating_add(1);
         OK
@@ -390,7 +388,7 @@ impl Machine<'_> {
 
     pub(super) fn catch_value(&mut self, register_id: usize) -> i32 {
         let Some(ExecutionError::Thrown(value)) = self.error.take() else {
-            return self.trap("native catch without an application exception");
+            return self.trap(typed::panic::UNEXPECTED_CATCH);
         };
         match self.assign(register_id, value) {
             Ok(()) => {
@@ -458,7 +456,7 @@ impl Machine<'_> {
             Err(error) => return self.trap(error),
         };
         if depth > 7 || parameter >= args.len() || self.budget != 0 {
-            return self.trap("invalid native reference projection");
+            return self.trap(typed::panic::BAD_PROJECTION);
         }
         #[cfg(feature = "profiling")]
         self.native.profiler.enter(callee, false, self.call_depth() as usize + 1);
@@ -539,7 +537,7 @@ impl Machine<'_> {
 
     pub(super) fn finish_call(&mut self, status: i32) -> i32 {
         let Some(caller) = self.suspended.pop() else {
-            return self.trap("native return without a caller");
+            return self.trap(typed::panic::UNEXPECTED_RETURN);
         };
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
@@ -550,7 +548,7 @@ impl Machine<'_> {
         match status {
             OK => {
                 let Some(value) = self.returned.take() else {
-                    return self.trap("native function returned without a value");
+                    return self.trap(typed::panic::NO_RESULT);
                 };
                 match self.assign(caller.destination as usize, value) {
                     Ok(()) => {
@@ -562,7 +560,7 @@ impl Machine<'_> {
             }
             THROWN if matches!(self.error, Some(ExecutionError::Thrown(_))) => THROWN,
             TRAP if matches!(self.error, Some(ExecutionError::Trap(_))) => TRAP,
-            _ => self.trap("invalid native function status"),
+            _ => self.trap(typed::panic::CALL_STATUS),
         }
     }
 
@@ -595,7 +593,7 @@ impl Machine<'_> {
             }
             if OPCODE == 35 {
                 let Some(import) = self.imports.get(b).copied() else {
-                    return self.trap("invalid native import");
+                    return self.trap(typed::panic::BAD_IMPORT);
                 };
                 if let native::Import::Thread(operation) = import {
                     self.retained_storage = None;
@@ -741,7 +739,7 @@ impl Machine<'_> {
         }
         self.retained_storage = None;
         let Some(args) = self.registers.get(first..first.saturating_add(N)) else {
-            return self.trap("invalid native call arguments");
+            return self.trap(typed::panic::BAD_ARGUMENTS);
         };
         let result = native::exact::direct::<N, BUFFERS>(entry, args, &mut self.native.external_states);
         match result.and_then(|value| self.assign(destination, value)) {
@@ -2438,7 +2436,7 @@ pub(super) fn execute_bound(
         error: machine
             .error
             .take()
-            .unwrap_or_else(|| ExecutionError::Trap("invalid native execution completion".into())),
+            .unwrap_or_else(|| ExecutionError::Trap(typed::panic::BAD_COMPLETION.into())),
         function: functions[machine.failure_function()].name.to_string(),
         pc: machine.failure_pc(),
     })

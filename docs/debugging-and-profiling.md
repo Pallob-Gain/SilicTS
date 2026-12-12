@@ -45,7 +45,7 @@ Sidecars are build artifacts, not signed attestations; do not edit them manually
 ## Compact typed panic messages
 
 Fixed AOT builds default to `--panic-sites device`, which prints readable errors
-over serial. To keep six fatal typed trap descriptions on the host, use
+over serial. To keep fatal trap descriptions on the host, use
 `--panic-sites host` and save the console output.
 
 ```powershell
@@ -57,9 +57,14 @@ For example, `P5 8.0 4` expands to `panic: index 8.0 outside sequence of length 
 The decoder reads `debug.panicSites` from the matching firmware manifest and
 looks up the original function and PC. Without a source map it can still
 expand the message and report the raw location. The setting covers unwrap,
-unreachable, missing key, type violation, indexing and array length traps.
-It leaves application exceptions, console logs, Rust panics and simulator
-diagnostics unchanged.
+unreachable, missing key, type violation, indexing and array length traps
+(`P1`–`P6`). It also covers fatal checkpoint, PC, projection, catch,
+return, import, argument and completion failures (`C1`–`C11`).
+For example, `C4` expands to `invalid native reference projection`.
+The firmware leaves application exceptions, console logs, Rust panics and
+simulator diagnostics unchanged. When decoding a capture, the host expands
+only complete diagnostic lines. A log that reproduces a full diagnostic
+verbatim is indistinguishable from the original.
 
 ## Optional function timing
 

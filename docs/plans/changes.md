@@ -1840,3 +1840,19 @@ were 1,118 → 103 µs to finish an empty stream, 322.125 → 5.063 µs per
 value for 16 items and 314.227 → 2.750 µs per value for 512. Regular
 await and scheduler paths remain for actual pending work. The result
 applies specifically to private scalar iterator state.
+
+### S5 · compact fatal diagnostics
+
+The existing `--panic-sites host` switch can replace eleven more fatal
+execution messages with C1–C11 at build time. No new checks on successful
+calls. The ordinary device configuration still prints full diagnostics.
+The offline decoder requires a marked manifest and an exact fatal line.
+Tests compare all eleven entries with the Rust definitions and check
+ordinary suffixes, unknown codes, source PCs and unmarked captures.
+
+The ES3C28P private iterator probe, with the same package and idle
+acknowledgement in both variants, measured 593,664 bytes in device mode
+and 593,392 bytes in host mode. Static internal RAM was 76,359 bytes in
+both. Device / host medians were 112 / 115 µs for the empty stream,
+5.188 / 5.000 µs per value for 16 values and 2.748 / 2.742 µs for 512.
+These figures compare diagnostic settings only. Keep host mode opt-in.

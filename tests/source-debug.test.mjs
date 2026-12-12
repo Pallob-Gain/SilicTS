@@ -1,7 +1,7 @@
 // SilicTS source map and native DWARF checks. No project license selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { packageHash, validateSourceMap, sourceLocation, annotateLlvm, readSourceMap } from '../tools/aot-debug.mjs';
@@ -62,6 +62,23 @@ test('host panic sites expand only marked fatal diagnostics at their exact PC', 
 	const decoded = await debug();
 	for (const [, message] of messages) assert.ok(decoded.includes('panic: ' + message));
 	assert.equal(decoded.match(/sum \[function 0, pc 2\]\n.*file.ts:2:2/g)?.length, messages.length);
+	const source = readFileSync(new URL('../runtime/src/typed/panic.rs', import.meta.url), 'utf8');
+	const traps = [...source.matchAll(/diagnostic!\("C(\d+)", "([^"]+)"\)/g)];
+	assert.equal(new Set(traps.map(t => t[1])).size, 11);
+	for (const [, id, message] of traps) {
+		writeFileSync(trace, 'console.error: RuntimeError: C' + id + ' (startup in sum, pc 2)');
+		const expanded = await debug();
+		assert.ok(expanded.includes(message), expanded);
+		assert.match(expanded, /sum \[function 0, pc 2\]\n.*file.ts:2:2/);
+	}
+	for (const code of ['C1', 'P2']) {
+		writeFileSync(trace, 'console.error: RuntimeError: ' + code + ' (startup in sum, pc 2) ordinary log');
+		assert.doesNotMatch(await debug(), /checkpoint|panic:/);
+	}
+	for (const prefix of ['Error: C1', 'RuntimeError: C1 2', 'RuntimeError: C01', 'RuntimeError: C111']) {
+		writeFileSync(trace, 'console.error: ' + prefix + ' (startup in sum, pc 2)');
+		assert.doesNotMatch(await debug(), /checkpoint|native|instruction pointer/);
+	}
 	writeFileSync(trace, 'console.error: RuntimeError: P2 (startup in sum, pc 1)');
 	assert.match(await debug(), /unreachable code\s+sum, pc 1: compiler-generated/);
 	for (const prefix of ['Error: P1', 'ThrownValue: P2', 'RuntimeError: P5 not-a-number 1', 'RuntimeError: P7']) {
@@ -69,6 +86,8 @@ test('host panic sites expand only marked fatal diagnostics at their exact PC', 
 		assert.doesNotMatch(await debug(), /panic:/);
 	}
 	writeFileSync(file, JSON.stringify({ packageSha256: packageHash(binary) }));
+	writeFileSync(trace, 'console.error: RuntimeError: C4 (startup in sum, pc 2)');
+	assert.doesNotMatch(await debug(), /invalid native reference projection/);
 	writeFileSync(trace, 'console.error: RuntimeError: P3 (startup in sum, pc 2)');
 	assert.doesNotMatch(await debug(), /panic:/);
 });
