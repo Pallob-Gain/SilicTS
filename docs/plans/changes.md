@@ -1794,3 +1794,11 @@ map, filter and reduce loop. Preserve numeric conversion boundaries and
 reuse source and index aliases only when the original slot is proven.
 The [packed callback tests](../../tests/packed-blocks.test.mjs) compare
 overlapping subviews, observable writes and 64-bit results across executors.
+
+### S2d · separated overrides
+
+Walk the reachable family across intermediate classes before discarding
+an overwritten definition. Keep construction effects, intermediate
+observations, direct base construction and sibling key order. The
+[inheritance tests](../../tests/inherited-fields.test.mjs) passed, including
+LLVM execution of a deep family and negative cases for other branches.

@@ -123,6 +123,60 @@ test('inherited field initialization and observation agree across executors', as
 	], () => {});
 });
 
+const separated = `
+	class Reader {
+		static key='HIDDEN_STATIC';
+		prefix='prefix';
+		first='HIDDEN_FIRST';
+		second='HIDDEN_SECOND';
+		read() { return this.prefix+this.first+this.second; }
+	}
+	class Indirect extends Reader {
+		scratch='UNREAD';
+	}
+	class A1 extends Indirect {
+		static override key='one';
+		override first='A';
+		override second='1';
+	}
+	class B2 extends Indirect {
+		static override key='two';
+		override first='B';
+		override second='2';
+	}
+	console.log(A1.key,new A1().read(),B2.key,new B2().read());
+`;
+
+test('ordered replacement groups survive intermediate classes without retaining obsolete values', async t => {
+	const { binary } = build(separated);
+	const control = build(separated, false);
+	for (const value of ['HIDDEN_STATIC','HIDDEN_FIRST','HIDDEN_SECOND','UNREAD']) {
+		assert.ok(control.binary.includes(value), value);
+		assert.ok(!binary.includes(value), value);
+	}
+	await compareTyped(t, separated, ['one prefixA1 two prefixB2'], () => {});
+});
+
+test('intermediate reads and direct construction independently preserve inherited values', () => {
+	const statics = build(separated + 'console.log(Indirect.key);').binary;
+	assert.ok(statics.includes('HIDDEN_STATIC'));
+	assert.ok(!statics.includes('HIDDEN_FIRST'));
+	const instances = build(separated + 'console.log(new Indirect().read());').binary;
+	assert.ok(instances.includes('HIDDEN_FIRST') && instances.includes('HIDDEN_SECOND'));
+	assert.ok(!instances.includes('HIDDEN_STATIC'));
+});
+
+test('conflicting key order on one branch cancels grouped pruning for every shared ancestor', () => {
+	for (const source of [
+		separated.replace("override first='B';\n\t\toverride second='2';", "override second='2'; override first='B';"),
+		separated + 'console.log(new B2().scratch);',
+	]) {
+		const { binary } = build(source);
+		assert.ok(binary.includes('HIDDEN_FIRST') && binary.includes('HIDDEN_SECOND'));
+		assert.ok(!binary.includes('HIDDEN_STATIC'));
+	}
+});
+
 const levels = `
 	class Root {
 		static key = 'hidden_root_static';

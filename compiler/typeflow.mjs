@@ -781,6 +781,9 @@ class TypeFlow {
 		const visit = (current, entry) => {
 			for (const method of entry.methods) { this.markMember(method, 'get', current); this.memberInfo(method, current); this.add(result, this.value(KIND.FUNCTION, method)); }
 			for (const getter of entry.getters) { this.markMember(getter, 'get', current); const info = this.memberInfo(getter, current); this.reach(info); this.recordCall(ctx, undefined, getter); this.flow(info.ret, result); }
+			// A read through a class with no own field observes the nearest
+			// inherited static value even when its children all replace it.
+			for (const member of entry.fields) this.directFieldReads.add(member);
 			for (const member of [...entry.auto, ...entry.fields]) { this.markMember(member, 'get', current); this.flow(this.field(name), result); }
 			if (current.decorated) this.flow(this.unknown, result);
 		};
@@ -1556,6 +1559,7 @@ class TypeFlow {
 			if (!cls.defined || cls.decorated) continue;
 			for (const member of cls.node.members) if (this.deadMember(cls, member, instantiated)) unusedMembers.add(member);
 		}
+		this.preserveFieldOrder(unusedMembers);
 		const sources = new Set(this.graph.files);
 		const topClasses = new Set();
 		for (const source of sources) for (const statement of source.statements)
@@ -1603,7 +1607,8 @@ class TypeFlow {
 		// Each derived class has exactly one verified parent. A cycle or a
 		// missing, aliased or untracked base invalidates the whole proof.
 		const closed = roots === 1 && layouts.size === family.size;
-		for (const owner of family) this.literalLayouts.set(owner, closed ? layouts.get(owner) : undefined);
+		const separated = new Set();
+		for (const owner of family) this.literalLayouts.set(owner, closed ? { ...layouts.get(owner), separated } : undefined);
 		return this.literalLayouts.get(cls);
 	}
 	literalLayout(owner) {
@@ -1630,25 +1635,45 @@ class TypeFlow {
 		}
 		return fields;
 	}
-	// A lookup on a subclass conservatively marks every ancestor. An
-	// overwritten field can disappear at any depth, but only if each direct
-	// child overwrites it before it can be observed.
+	// Follow every branch to its first replacement. An intermediate class
+	// with no override may still be instantiated or read as a constructor.
 	shadowedField(cls, member) {
 		if (this.directFieldReads.has(member) || this.prototypesChanged || !cls.children.size ||
 			!ts.isIdentifier(member.name) || ['name', 'prototype', '__proto__'].includes(member.name.text)) return false;
 		const base = this.literalHierarchy(cls);
 		if (!base) return false;
-		const statics = isStatic(member);
-		// Instances share one own-property table across super(). Elide only
-		// consecutive definitions, so no key can move in enumeration order.
-		if (!statics && (base.instance.at(-1) !== member ||
-			[...cls.instThis.values].some(v => v.kind !== KIND.INSTANCE || v.node === cls.node))) return false;
-		for (const child of cls.children) {
-			const derived = this.literalLayouts.get(child);
-			if (statics ? !derived.statics.some(field => field.name.text === member.name.text)
-				: derived.instance[0]?.name.text !== member.name.text) return false;
+		const statics = isStatic(member), queue = [cls];
+		let consecutive = base.instance.at(-1) === member;
+		for (const owner of queue) {
+			if (!owner.children.size || !statics &&
+				[...owner.instThis.values].some(v => v.kind !== KIND.INSTANCE || v.node === owner.node)) return false;
+			for (const child of owner.children) {
+				const derived = this.literalLayouts.get(child);
+				const fields = statics ? derived.statics : derived.instance;
+				const index = fields.findIndex(field => field.name.text === member.name.text);
+				if (index < 0) queue.push(child);
+				if (index !== 0) consecutive = false;
+			}
 		}
+		if (!statics && !consecutive) base.separated.add(member);
 		return true;
+	}
+	// Instance keys are inserted on their first definition, even when the
+	// last definition supplies their values. Check all proposed removals
+	// together, since two fields can move as a group. One conflicting
+	// branch cancels the extra removals throughout this closed hierarchy.
+	preserveFieldOrder(unused) {
+		for (const [owner, layout] of this.literalLayouts) {
+			if (!layout?.separated.size ||
+				![...owner.instThis.values].some(v => v.kind === KIND.INSTANCE && v.node === owner.node)) continue;
+			const fields = [...this.chain(owner)].reverse().flatMap(cls => this.literalLayouts.get(cls).instance);
+			const keys = new Set(fields.filter(field => !unused.has(field)).map(field => field.name.text));
+			const order = [...new Set(fields.map(field => field.name.text))].filter(key => keys.has(key));
+			if ([...keys].some((key, index) => key !== order[index])) {
+				for (const field of layout.separated) unused.delete(field);
+				layout.separated.clear();
+			}
+		}
 	}
 	deadMember(cls, member, instantiated) {
 		if (ts.isClassStaticBlockDeclaration(member) || ts.isSemicolonClassElement(member) || ts.isIndexSignatureDeclaration(member)) return false;
