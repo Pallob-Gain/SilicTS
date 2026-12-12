@@ -856,3 +856,84 @@ heap, PSRAM, stack use or audio underruns.
 The isolated async image grew by 0.6%. The two larger images shrank.
 The results cover the benchmark firmware only. The Music, Widgets and
 live-service memory and latency figures need separate workload tests.
+
+## Compiler reachability and numeric loops
+
+The next ES3C28P run used the same speed profile, 240 MHz CPU, 32 KiB
+instruction cache and USB console. The baseline is the previous section's
+current build. These are medians from rounds 2–26, including loop cost.
+This comparison covers multiple compiler and link changes together.
+These three benchmark images predate the subsequent large escaped-string
+optimization measured below.
+
+| Case | Previous µs | New µs |
+|---|---:|---:|
+| Async first response | 116.000 | 106.000 |
+| Async short stream, per value | 5.750 | 5.125 |
+| Async steady stream, per value | 2.760 | 2.742 |
+| Synchronous generator, per value | 0.641 | 0.328 |
+| Local class field read | 0.531 | 0.449 |
+| Escaping class store | 9.879 | 9.723 |
+| Map lookup, 256 entries | 1.188 | 1.143 |
+| Map iteration, 256 entries | 3.391 | 3.180 |
+| Set iteration, 256 entries | 3.086 | 2.906 |
+| Typed JSON, 1,024 bytes | 48.766 | 48.375 |
+| Adaptive class allocation | 0.650 | 0.650 |
+| Adaptive method call | 0.716 | 0.716 |
+| Adaptive string switch | 0.771 | 0.788 |
+
+The median adaptive round took 1,494.907 ms, down from 1,495.773 ms.
+The extended round took 104.993 ms, down from 108.939 ms. After the
+CPU-heavy part of that workload, the 16-value async case increased from
+73.750 to 83.438 µs per value, then measured 75.125 µs on a second run
+of the same firmware. A scheduler yield affects the whole batch. The first
+run exceeded the 3% regression threshold. The repeat was within 1.9%.
+The separate isolated workload above measures first response and warmed
+throughput without that preceding load. Keep tracking the post-load case.
+
+| Application | Previous bytes | New bytes | Saved bytes |
+|---|---:|---:|---:|
+| Adaptive | 898,304 | 810,432 | 87,872 |
+| Extended | 851,488 | 737,920 | 113,568 |
+| Isolated async | 668,064 | 594,496 | 73,568 |
+
+Static internal RAM fell from 87,475 to 76,271 bytes for each image.
+These applications have no external assets. The figures exclude dynamic
+heap, PSRAM and task stacks. See the [linked inheritance checks](../firmware-size-audit.md#checking-reachability-in-the-linked-image)
+for the separate controlled class comparisons and the [typed decoder results](changes.md#s2b--reordered-telemetry-and-short-decimals)
+for retained records and different input orders.
+
+### Large escaped telemetry in PSRAM
+
+The [memory probe](../../tests/fixtures/typed-json-benchmark/psram/README.md)
+checked both ends of each borrowed input on the same ES3C28P. It used the
+same 4,247-byte package for both firmware builds. The large request had
+18,664 ASCII bytes including a 13,824-byte decoded sample field. Each run
+retained and mutated a previous result and checked the exact 64-bit ID.
+The table uses the median of three warmed batches, with four parses per
+batch. Time and heap were measured in separate loops.
+
+| Input and measure | Original decoder | Direct decode |
+|---|---:|---:|
+| 131 B, internal DRAM, µs per decode | 94.25 | 90.00 |
+| 131 B, additional internal heap (B) | 224 | 224 |
+| 18,664 B, PSRAM, µs per decode | 5,351.25 | 2,436.50 |
+| 18,664 B, additional internal heap (B) | 34,712 | 14,224 |
+| Probe application flash (B) | 791,920 | 792,816 |
+| Probe static internal RAM (B) | 88,163 | 88,163 |
+
+The large sample took 54.5% less time and the measured internal heap
+increase fell by 20,488 bytes. Flash grew by 896 bytes in this diagnostic
+application. The large input was already in PSRAM before the measurement
+window. No additional PSRAM allocation was observed during either batch.
+Regional heap low-water marks can include other activity and their minima
+can occur at different times. The comparison covers the same payload across
+builds. Payload size and content differ between the two memory regions.
+
+The [small telemetry fixture](../../tests/fixtures/typed-json-benchmark/README.md)
+also ran again with the same 3,738-byte package. Medians of three warmed
+batches of 64 decodes each moved from 39.984 to 39.844 µs in schema order,
+78.875 to 78.781 µs with reordered fields and 54.109 to 54.109 µs for
+escaped text. Treat these differences as timing noise. Flash in this
+smaller image grew from 662,928 to 663,872 bytes. Static internal RAM
+remained at 76,711 bytes.

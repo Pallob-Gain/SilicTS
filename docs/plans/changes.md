@@ -1704,3 +1704,31 @@ Additional internal heap fell from 34,712 to 14,224 bytes. The diagnostic
 image grew by 896 bytes with unchanged static RAM. The 131-byte internal
 request took 90.00 µs, down from 94.25 µs, with the same 224-byte heap
 increase. See [measurements and limits](es3c28p-typed-checks.md#large-escaped-telemetry-in-psram).
+
+### Integrated verification on dev
+
+The single final-stage `npm test` passed type-checking, builds and 1,071
+Rust tests. Three system audio tests were ignored. Node passed 1,795 of
+1,797 tests. The command exited with two outdated code-generation
+expectations. The async iterator case now emits eight awaits and the
+current-index map case qualifies for direct code. The corrected files
+passed all 76 tests together, including observable behavior and fallback
+checks. There was no second full run.
+
+Supplemental checks covered 120 AOT tests, 58 focused Rust JSON and text
+tests and 11 pruning tests with actual linked images. The 42 public-template
+examples compiled through LLVM to Xtensa objects at `-O2` with 1,415
+functions. Their packages remained byte-identical after the final
+inheritance and disabled-branch changes.
+
+On the ES3C28P, the [three-level class fixture](../firmware-size-audit.md#checking-reachability-in-the-linked-image)
+kept both overrides, inherited accessors and super calls. Removing three
+forwarding bodies saved 1,744 bytes with unchanged static RAM. The
+[device measurements](es3c28p-typed-checks.md#compiler-reachability-and-numeric-loops)
+include the variable latency of async work after a CPU-heavy loop and the
+flash cost of the large-string optimization. The Display image was restored
+on COM46. Console events verified increment, reset and brightness from
+100% to 80% and back. No physical touch was required for that check.
+
+The [roadmap](roadmap.md#remaining-work-from-s2a-to-s5) separates verified
+coverage from remaining proof and measurement work.

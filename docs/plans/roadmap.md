@@ -29,42 +29,35 @@ The original December 11 snapshot used `448b9fda5` as its base. References to wo
 
 ## Remaining work from S2a to S5
 
-The December 12 milestone on `dev` reaches S5 for selected programs.
-The remaining items below are required follow-up work. Earlier dates,
-worktrees, proposed flags, estimates and rollback instructions describe
-the original design. Use [NEXT.md](NEXT.md) for the active checkout,
-[changes.md](changes.md#native-performance-follow-up) for the tested
-implementation and [the ES3C28P report](es3c28p-typed-checks.md#native-performance-follow-up)
-for measured baselines. A working build can still take a managed path.
+The December 12 implementation on `dev` covers each stage for the cases
+listed below. It makes decisions at compile time when the program proves
+them. A dynamically selected receiver, a callback root or a possible side
+effect can still require code that one particular run never executes.
+[Current checkout](NEXT.md) · [change log](changes.md#s3a--borrowed-selections)
+· [device measurements](es3c28p-typed-checks.md#compiler-reachability-and-numeric-loops)
+· [linked class audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image).
 
-| Stage | What to do next | How to tell it is complete |
+| Stage | Implemented and checked | Remaining scope and acceptance criteria |
 |---|---|---|
-| S2a · classes and objects | Extend fixed layouts to persistent module instances and more mixtures of scalars and references. Emit dispatch tables for override sets that cannot be reduced to one target. | Inspect generated code for fixed offsets and direct or indexed calls. Exercise inherited initializers, overrides, object identity, getter effects and retained instances with [class plans](../../tests/class-native-plans.test.mjs) and [array storage](../../tests/retained-layout-aot.test.mjs). |
-| S2b · typed JSON | Measure realistic request bodies and retained results, including PSRAM-backed input. Compare ordered fields, reordered fields and escaped strings. Keep validation at the input boundary. | Verify schema, exact integer, error offset and memory pressure behavior with [schema tests](../../tests/json-schema.test.mjs) and [native decoding](../../tests/json-aot.test.mjs). Record decode latency and peak memory separately from I/O. |
-| S2c · sequences and collections | Extend native callbacks and iteration to more aliases, observable results and resizing cases. Determine where a resize invalidates a borrowed span. | Verify order, snapshot length, mutation, exhaustion, subview bounds and identity. Inspect [cursor projections](../../tests/collection-projections-aot.test.mjs), [dense lookups](../../tests/collection-dense-aot.test.mjs) and [stack operations](../../tests/number-list-pair-aot.test.mjs). |
-| S2d · firmware dependencies | Narrow the remaining property, prototype and conversion dependencies by operation. Audit linked symbols across representative firmware, including a field-only program and a dynamic-property program. | [Feature checks](../../tests/firmware-features.test.mjs) and the firmware verifier must reject unused helpers. Confirm required prototype and dynamic behavior remains available. Include the full example link and smoke matrix when authorized. |
-| S3a · calls and references | Keep verified references in SSA across calls. Prove more borrowed parameters and results. Track the last required owner on normal, return, throw and panic edges and update stack estimates. | Inspect generated IR for removed register operations. Compare [reference calls](../../tests/reference-calls.test.mjs), [quota parity](../../tests/quota-parity.test.mjs) and [stack estimates](../../tests/thread-stacks.test.mjs) across executors. Measure full-depth stack use and allocations on hardware. |
-| S3b · closures and bindings | Extend native capture layouts to mutable cells and typed event callbacks. Separate synchronous borrows from callback state that must outlive the caller. | Check [ABI2 imports](../../tests/native-direct-abi.test.mjs), callback mutation, exceptions, nested callbacks, reset and disposal. Measure a real widget event and verify its handler runs once. |
-| S4 · async and generators | Extend typed continuations to more custom protocols and escaping results. Keep actual suspension, failure, cleanup and queued jobs observable. | Compare [private async steps](../../tests/iterator-inline-async.test.mjs) and [general iterators](../../tests/iterator-generators-aot.test.mjs). Verify queued reactions, iterator close and cancellation. Report first response, warmed throughput and scheduler delay separately. |
-| S5 · memory and flash | Evaluate broader owner-local pools, stack placement for more proven local records, composite flash constants, string-enum promotion and additional host-decoded panic sites. | Measure time first, then peak internal RAM, PSRAM and stack, then application plus assets. Check memory pressure, reset and [source diagnostics](../../tests/source-debug.test.mjs) with matching metadata. Reject changes that save space by slowing execution. |
+| S2a · classes and objects | Persistent module receivers, mixed records, shared base initializers and direct dispatch for up to eight proven receiver layouts. Callers reuse the same mapping even with different argument orders. | Broaden mixed layouts and mutable aliases only under a stable identity proof. Compare larger dispatch tables with direct branches. Preserve getter effects, construction order and retained identities in [class tests](../../tests/class-native-plans.test.mjs). |
+| S2b · typed JSON | Flat required records can accept up to 16 fields in any order. Schema order retains a shared shape. Both parsers reject signed Unicode escapes. Large escaped ASCII fields decode into a single exact allocation. The memory probe verified DRAM and PSRAM input placement separately from timings. The [telemetry benchmark](../../tests/fixtures/typed-json-benchmark/README.md) checks retained results, escapes and an exact 64-bit ID. | Extend the [PSRAM memory probe](es3c28p-typed-checks.md#large-escaped-telemetry-in-psram) to additional nested and multilingual payloads. Keep schema checks, [error offsets](../../tests/json-schema.test.mjs), wire order and rejection behavior for larger, nested or optional shapes. |
+| S2c · sequences and collections | Pure callbacks use indices and snapshot length. Private iterator steps snapshot fields. Bounded sums keep a native integer across loops only with proof for every write. Native projections include division, remainder and negation. | Extend [cursor projections](../../tests/collection-projections-aot.test.mjs) to more aliases. Keep identity when a result escapes and invalidate any borrowed span before a resize. Test overlapping subviews and callback mutation. |
+| S2d · firmware dependencies | Whole-program liveness includes closures, disabled branches and multilevel inheritance. The final pass removes functions and constants orphaned by inlining and loop fusion. Verified operations and selected hardware control linked helpers and I/O bridges. [Linked tests](../../tests/firmware-pruning.test.mjs) cover live and unused code and data. | Keep observable initializers, open dynamic lookups and unknown native dependencies. Prove more overwrites when definitions are separated, preserving observable key order. Compare linked symbols for mixed applications and test remaining hardware configurations. |
+| S3a · calls and references | Single-test leaf calls can select an argument slot in SSA. A dead owner can transfer on success. The [stack planner](../../tests/thread-stacks.test.mjs) follows actual call edges. | Generalize [reference ownership](../../tests/reference-calls.test.mjs) across joins, mutation and failure edges. Check quota and panic parity, then measure stack and allocations at full depth. |
+| S3b · closures and bindings | Direct [ABI2 calls](../../tests/native-direct-abi.test.mjs), native captures, borrowed synchronous mutable cells and reusable callback storage. | Prove lifetimes for more typed event callbacks and nested captures. Exercise throws, reset, disposal and reentry. Escaping callbacks require their own storage. |
+| S4 · async and generators | Private iterator state and known factories can avoid redundant lookup. Observable getters and awaited close stay ordered. | Extend [typed continuations](../../tests/iterator-inline-async.test.mjs) to more custom and escaping protocols. Preserve identity, cancellation, queued reactions and error precedence. Compare first response, steady throughput and scheduler delay separately. |
+| S5 · memory and flash | Immutable signed 64-bit BigInt constants join the flash pool. Other work includes local reuse, grouped scalar records, static tables, string dispatch and host source diagnostics. | Compare larger composite pools, stack-resident records, string-enum promotion and additional host-decoded panic sites. Require time, peak memory and flash evidence before enabling each optimization. |
 
 ### Suggested next implementation
 
-Start with S3a since reference lifetimes also constrain S2a, S3b and S4.
-Use [call-window proofs](../../aot/src/ir.rs) and
-[reference staging](../../aot/src/scalar/refs.rs) as the starting point.
-Choose a synchronous borrow whose lifetime ends before the next mutation
-or suspension. Prove it from the verified program and test one success
-and one rejected case. Keep the current selective release policy until a
-replacement passes the [hardware gates](#gate-rules). Releasing every
-temporary previously slowed unrelated loops.
-
-During review, the raw JSON decoder's use of `u16::from_str_radix`
-also surfaced a pre-existing boundary case. The invalid JSON string
-`"\u+041"` can pass as a signed hex escape. Add a rejection test for
-both decoding paths and require exactly four hex digits in
-[the raw parser](../../runtime/src/values.rs) and its UTF-16 reference test.
-The typed decoder already validates individual digits.
+Extend [reference staging](../../aot/src/scalar/refs.rs) to multi-branch
+borrowed returns. Start with a non-escaping argument that outlives all
+branches. Show which owner is live at each join and on each throw edge.
+Compare the emitted calls and stack report with the current two-way
+selection. Test a rejected case with mutation or suspension and verify
+that the owner stays live. Retain selective release until measurements pass
+the [hardware gates](#gate-rules). Releasing every temporary previously
+slowed unrelated loops.
 
 Track the [cycle collector](#7-hybrid-cycle-collection) separately.
 Preserve deterministic releases and prove acyclic programs can omit it.
@@ -114,11 +107,11 @@ The S2a–S5 timings compare the [December 12 benchmark images](es3c28p-typed-ch
 | 6.2 | S1a: sound rules as compile errors | integrated | main checkout | soundness (enabler) |
 | 6.3 | S1b: UVM38 skeleton, panics, Option, verifier, checked mode | register proofs and checked operations in current builds | main checkout | enabler |
 | 6.4 | S1c: one guard-free native body per function | Implemented for current UVM38 builds | main checkout | VA application −350,784 B on the same package |
-| 6.5 | S2a · typed heap and classes | Selected layouts and dispatch targets | main checkout | Retained construction 15.063 → 9.879 µs |
-| 6.6 | S2b · typed JSON | Schema decoding implemented, live workloads pending | main checkout | Typed 1 KiB parse 88.734 → 48.766 µs |
+| 6.5 | S2a · typed heap and classes | Persistent receivers and shared layout selectors | main checkout | Retained construction 15.063 → 9.879 µs |
+| 6.6 | S2b · typed JSON | Ordered, reordered and escaped telemetry verified | main checkout | Typed 1 KiB parse 88.734 → 48.766 µs |
 | 6.7 | S2c · sequences and collections | Selected loops and numeric keys | main checkout | Varying-key Map lookup at 256 entries 7.492 → 1.188 µs |
-| 6.8 | S2d · firmware pruning | Verified exclusions, link audit pending | main checkout | Field-only builds can omit the packed allocator |
-| 6.9 | S3a · native calls and references | Partial, next priority | main checkout | Proven borrow windows, shared unwind and staged arguments |
+| 6.8 | S2d · firmware pruning | Class, inheritance and I/O fixtures verified | main checkout | Field-only builds can omit the packed allocator |
+| 6.9 | S3a · native calls and references | Conditional returns and ownership transfer | main checkout | Proven borrow windows, shared unwind and staged arguments |
 | 6.10 | S3b · closures and native shims | Selected captures, events and signatures | main checkout | Direct ABI2 shims and reusable synchronous callback storage |
 | 6.11 | S4 · typed async and generators | Private paths and compact frames | main checkout | Warmed 512-value stream 3.859 → 2.760 µs/value |
 | 6.12 | S5 · measured refinements | Selected pools and static tables | main checkout | Extended benchmark application −19,664 bytes, isolated async +3,952 bytes |
