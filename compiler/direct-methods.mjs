@@ -441,10 +441,11 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	const expanded = new Map(), wrappers = new Map();
 	for (const [access, slot] of sites) {
 		if (!slot.method || access.expression.kind === ts.SyntaxKind.SuperKeyword) continue;
-		const next = forwardedThisSlot(compiler, slot.method, access.parent);
-		if (!next || mayWrite(next.key)) continue;
 		const members = origin(access.expression);
 		if (members?.get(slot.method.name.text) !== slot) continue;
+		const chain = forwardedThisChain(compiler, slot.method, access.parent, members, mayWrite);
+		if (!chain) continue;
+		const { next, wrappers: path } = chain;
 		const shared = members.get(next.key);
 		if (shared) {
 			if (next.accepts(shared)) {
@@ -456,12 +457,11 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		// One direct target costs no extra branch. For a polymorphic slot,
 		// limit expansion across the whole wrapper, including ID-based trees
 		// which do not go through the local selector budget.
-		const count = expanded.get(slot.method) ?? 0;
-		if (count >= 2) continue;
+		if (path.some(method => (expanded.get(method) ?? 0) >= 2)) continue;
 		const choice = choose(access, next.key, members, assignedChoice(access, next.key));
 		if (!choice || new Set(choice.arms).size > 4 || !choice.arms.every(next.accepts)) continue;
 		if (choice.thresholds && choice.arms.filter((arm, i, all) => arm !== all[i - 1]).length > 8) continue;
-		expanded.set(slot.method, count + 1);
+		for (const method of path) expanded.set(method, (expanded.get(method) ?? 0) + 1);
 		wrappers.set(access, slot.method);
 		sites.delete(access);
 		branches.set(access, choice);
@@ -511,6 +511,26 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	}
 	compiler.methodForwarders = forwarders;
 	return sites;
+}
+
+// Each step must agree across the entire receiver set. At the first
+// split, dispatch that slot, even when one branch forwards another call.
+// No wrapper bodies are cloned. Charge a split to every skipped wrapper.
+function forwardedThisChain(compiler, method, site, members, mayWrite) {
+	const wrappers = [];
+	let next;
+	while (wrappers.length < 8) {
+		const step = forwardedThisSlot(compiler, method, site);
+		if (!step || mayWrite(step.key)) break;
+		const shared = members.get(step.key);
+		if (shared && !step.accepts(shared)) break;
+		wrappers.push(method);
+		next = step;
+		if (!shared) break;
+		method = shared.method;
+		if (wrappers.includes(method)) return;
+	}
+	if (next) return { next, wrappers };
 }
 
 // An inherited wrapper may still invoke an override on its actual receiver.

@@ -98,8 +98,11 @@ console.log(channel.read(3)); // 6
 Here `Remote` inherits `read` from `Channel` and `convert` from `Scaled`.
 SilicTS can call `Scaled.convert` directly on the original receiver.
 A single return that forwards each parameter in order qualifies when the
-input and output contracts agree. Additional work, reordered arguments and
-mutable callable fields keep their original behavior. A captured override
+input and output contracts agree. The compiler follows up to eight such
+methods on the same receiver. The first slot with multiple implementations
+selects the actual override. A cycle keeps its original call. Additional
+work, reordered arguments and mutable callable fields keep their original
+behavior. A captured override
 can keep the outer direct call and use the closure inside it.
 
 For multiple possible targets, the compiler limits expansion to two sites

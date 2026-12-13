@@ -145,3 +145,47 @@ test('UVM38 field loops preserve zero trips, exact bits, observable mutations an
 		assert.match(ir, /%field_value_\d+ = load double, ptr %source_/, 'read back the stored value on later iterations');
 	});
 });
+
+test('nested inherited reads and scalar calls share only stable fields', async t => {
+	await compareTyped(t, `
+		class Sensor { constructor(public gain: number) {} }
+		class Probe extends Sensor {}
+		const sensor = new Probe(3);
+		function scale(value: number) { return value * 2; }
+		function sample(rounds: number, size: number) {
+			const device = sensor;
+			let total = 0;
+			for (let i = 0; i < rounds; i++) {
+				for (let j = 0; j < size; j++) total += scale(device.gain);
+			}
+			return total;
+		}
+		console.log(sample(0, 3), sample(4, 0), sample(2, 3));
+		sensor.gain = 5;
+		console.log(sample(2, 3));
+	`, ['0 0 36', '60'], ir => {
+		assert.match(ir, /%seen_field_\d+ = load i1/);
+	});
+});
+
+test('an outer receiver assignment invalidates a nested read even with a pure scalar callee', async t => {
+	await compareTyped(t, `
+		class Sensor { constructor(public gain: number) {} }
+		class Probe extends Sensor {}
+		const sensor = new Probe(5);
+		const other = new Probe(8);
+		function scale(value: number) { return value * 2; }
+		function changing(rounds: number) {
+			let device = sensor;
+			let total = 0;
+			for (let i = 0; i < rounds; i++) {
+				for (let j = 0; j < 2; j++) total += scale(device.gain);
+				device = other;
+			}
+			return total;
+		}
+		console.log(changing(2));
+	`, ['52'], ir => {
+		assert.doesNotMatch(ir, /%seen_field_\d+ = load i1/);
+	});
+});

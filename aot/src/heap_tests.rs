@@ -60,7 +60,7 @@ fn analyze(f: &Function) -> Loops {
             )
         })
         .collect();
-    Loops::analyze(f, &pure, |_, _, _, _| true)
+    Loops::analyze(f, &pure, |_| false, |_, _, _, _| true)
 }
 
 fn plan(ops: &[Operation]) -> Loops {
@@ -315,6 +315,28 @@ fn native_stores_preserve_field_width_and_use_the_managed_path_for_mixed_inputs(
     let ir = emit(Constant::Number(0.5), None, 10);
     assert!(!ir.contains("call ptr @uvm_aot_scalar_field_slot("));
     assert!(ir.contains("call i32 @uvm_aot_field_set("));
+}
+
+#[test]
+fn nested_access_requires_a_stable_outer_region_and_frame_free_calls() {
+    let call = Operation::Call { target: 3, destination: 4, arguments: 0 };
+    for (field, expected) in [(READ, Access::ReuseRead), (WRITE, Access::ScalarStore)] {
+        let mut f = fixture(&[
+            INIT, Operation::Poll, field, Operation::Branch { register: FLAG, when_false: 1 },
+            call, Operation::Jump { target: 1 },
+        ]);
+        let mut pure = [true, true, false, true, true, true];
+        let select = |f: &Function, pure: &[bool], kernel| {
+            Loops::analyze(f, pure, |target| kernel && target == 3, |_, _, _, _| true).at(2)
+        };
+        assert_eq!(select(&f, &pure, true), Some(expected));
+        assert_eq!(select(&f, &pure, false), None);
+        pure[4] = false;
+        assert_eq!(select(&f, &pure, true), None);
+        pure[4] = true;
+        f.blocks[4].operation = value(3, 0, 3, 0);
+        assert_eq!(select(&f, &pure, true), None);
+    }
 }
 
 #[test]

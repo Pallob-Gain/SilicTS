@@ -1,7 +1,7 @@
 // SilicTS typed field loops. Project license not selected.
 //! A loop can reuse invariant reads or write one scalar field directly.
 //! The first executed access checks each field at its own PC. Cache lifetime
-//! is limited to one invocation. Calls, suspension and handlers are barriers.
+//! is limited to one invocation. Managed calls, suspension and handlers are barriers.
 //! A writable slot lease excludes every other heap operation in the loop.
 use crate::ir::{Function, Operation};
 use crate::values::{reads, writes};
@@ -22,6 +22,7 @@ impl Loops {
     pub(crate) fn analyze(
         function: &Function,
         pure: &[bool],
+        native_call: impl Fn(usize) -> bool,
         native_pair: impl Fn(usize, usize, usize, usize) -> bool,
     ) -> Self {
         let mut result = Self::default();
@@ -32,9 +33,9 @@ impl Loops {
         {
             return result;
         }
-        // Every way to revisit the access crosses a backward edge. Exclude
-        // overlapping ranges, including an outer loop which might replace
-        // the receiver between executions of an otherwise pure inner loop.
+        // Every way to revisit the access crosses a backward edge. Prove
+        // the union of overlapping ranges, including an enclosing loop
+        // that may replace a receiver between two inner invocations.
         let mut edges = Vec::new();
         let mut store_sources = vec![false; function.registers];
         let mut managed_reads = vec![false; function.registers];
@@ -75,19 +76,18 @@ impl Loops {
             }
         }
         edges.sort_unstable();
-        let mut previous_end = None;
-        for (index, &(start, end)) in edges.iter().enumerate() {
-            let overlaps = previous_end.is_some_and(|last| start <= last)
-                || edges.get(index + 1).is_some_and(|&(next, _)| next <= end);
-            previous_end = Some(previous_end.unwrap_or(0).max(end));
-            if overlaps {
-                continue;
+        let mut edges = edges.into_iter().peekable();
+        while let Some((start, mut end)) = edges.next() {
+            while let Some((_, next)) = edges.next_if(|&(lo, _)| lo <= end) {
+                end = end.max(next);
             }
             let region = &function.blocks[start..=end];
-            if region
-                .iter()
-                .any(|block| matches!(block.operation, Operation::Call { .. }))
-            {
+            // Only a proven scalar kernel that cannot enter a managed
+            // frame, including on its deepest path, can cross a lease.
+            if region.iter().any(|block| match block.operation {
+                Operation::Call { target, .. } => !pure[block.pc] || !native_call(target),
+                _ => false,
+            }) {
                 continue;
             }
             let mut effects = region.iter().filter(|block| !pure[block.pc]);

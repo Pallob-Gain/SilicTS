@@ -2644,3 +2644,18 @@ native and budgeted execution, including exception state, changing source
 strings, exact words above 2^53 and boolean conditions. The ES3C28P
 [combined control](es3c28p-typed-checks.md#native-accumulators-across-typed-reads)
 verified all outputs and restored Display.
+
+### Nested field access and inherited forwarding
+
+The field planner joins overlapping loop intervals and checks the whole
+region for mutations. It can reuse fields across a native-only scalar call
+when the deepest route fits the caller's verified depth bound. A changed
+outer receiver, a managed fallback or an interfering operation still
+prevents reuse. The compiler follows up to eight transparent `this` calls
+and stops at the first differing override. A split counts against each
+wrapper's expansion limit. Cycles keep their original entry.
+
+The eleven Rust field tests, three field execution cases and seven focused
+class checks passed. Separate programs exercise a stable receiver and a
+replacement after each inner loop. The compiler also selected an override
+in the middle of a chain and preserved argument side effects.

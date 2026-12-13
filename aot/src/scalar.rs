@@ -3363,10 +3363,13 @@ pub(crate) fn emit(
         || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || saved_scalars[reg].is_some());
     let literal = |reg: usize| matches!(saved_scalars[reg], Some(SavedScalar::Constant(_)));
     writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
+    let fits_depth = |kernel: &Kernel| single && function.bindings.depth_bound
+        .is_some_and(|bound| bound + kernel.depth <= uvm_runtime::MAX_CALL_DEPTH);
     let field_loops = if single && !mixed_reads && function.blocks.iter().any(|block|
         matches!(block.operation, Operation::Value { opcode: 73 | 74, .. }))
     {
-        crate::heap::Loops::analyze(function, &analysis.pure, |pc, dst, src, operand| {
+        let native_call = |target: usize| kernels[target].as_ref().is_some_and(fits_depth);
+        crate::heap::Loops::analyze(function, &analysis.pure, native_call, |pc, dst, src, operand| {
             let expected = field_kind(operand);
             needs_copy(pc, dst) && analysis.kinds[dst] == expected
                 && (analysis.kinds[src] == expected
@@ -3398,8 +3401,6 @@ pub(crate) fn emit(
     staged.entry(out);
     // Bound expansion across repeated call sites as well as per projection.
     let mut alias_budget = 256;
-    let fits_depth = |kernel: &Kernel| single && function.bindings.depth_bound
-        .is_some_and(|bound| bound + kernel.depth <= uvm_runtime::MAX_CALL_DEPTH);
     let needs_depth = function.blocks.iter().enumerate().any(|(pc, block)| {
         analysis.pure[pc] && matches!(block.operation,
             Operation::Call { target, .. } if !fits_depth(kernels[target].as_ref().unwrap()))

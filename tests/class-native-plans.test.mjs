@@ -1203,3 +1203,44 @@ test('a captured inner method keeps the direct outer call, while native referenc
 	assert.deepEqual(targets('use').filter(n => n.endsWith('_select')).sort(), ['Last_select', 'Selector_select']);
 	await compareTyped(t, source, ['6 5 6', '9', 'false true 2 3'], () => {});
 });
+
+test('forwarding chains resolve the first actual split and preserve an intermediate override', async t => {
+	const source = `
+		class Reading {
+			read(x:number) { return this.transform(x); }
+			transform(x:number) { return this.convert(x); }
+			convert(x:number) { return this.finish(x); }
+			finish(x:number) { return x + 1; }
+		}
+		class Sensor extends Reading {}
+		class Scaled extends Sensor { override finish(x:number) { return x * 3; } }
+		class Remote extends Scaled {}
+		class Offset extends Scaled {
+			override transform(x:number) { return this.convert(x) + 10; }
+		}
+		function deep(ch:Reading, x:number) { const result = ch.read(x); return result; }
+		function middle(ch:Reading, x:number) { const result = ch.read(x); return result; }
+		function exact(ch:Reading, x:number) { const result = ch.read(x); return result; }
+		let calls = 0;
+		const r = new Remote();
+		console.log(deep(new Sensor(), 5), deep(r, 5), exact(r, ++calls), calls);
+		console.log(middle(new Offset(), 5), middle(r, 5));
+	`;
+	const { targets } = inspect(source);
+	assert.deepEqual(targets('exact'), ['Scaled_finish']);
+	assert.deepEqual(targets('deep').sort(), ['Reading_finish', 'Scaled_finish']);
+	assert.deepEqual(targets('middle').sort(), ['Offset_transform', 'Reading_transform']);
+	await compareTyped(t, source, ['6 15 3 1', '25 15'], () => {});
+});
+
+test('cyclic forwarding preserves the outer entry and never recurses in the compiler', () => {
+	const { targets } = inspect(`
+		class Recursive {
+			read(x:number):number { return this.next(x); }
+			next(x:number):number { return this.read(x); }
+		}
+		function use(ch:Recursive, x:number) { const result = ch.read(x); return result; }
+		console.log(use(new Recursive(), 1));
+	`);
+	assert.deepEqual(targets('use'), ['Recursive_read']);
+});
