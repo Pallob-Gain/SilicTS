@@ -194,12 +194,20 @@ fn prefix(program: &Program, function: &Function, end: usize) -> Option<PrefixSt
     Some(inputs)
 }
 
-fn loop_ranges(
+pub(crate) fn loop_iterations(program: &Program, function: &Function, start: usize, end: usize) -> Option<usize> {
+    analyze_loop(program, function, start, end).map(|(_, count)| count)
+}
+
+fn loop_ranges(program: &Program, function: &Function, start: usize, end: usize) -> Option<Vec<Range>> {
+    analyze_loop(program, function, start, end).map(|(ranges, _)| ranges)
+}
+
+fn analyze_loop(
     program: &Program,
     function: &Function,
     start: usize,
     end: usize,
-) -> Option<Vec<Range>> {
+) -> Option<(Vec<Range>, usize)> {
     if start == 0 || end <= start {
         return None;
     }
@@ -408,7 +416,7 @@ fn loop_ranges(
     if !matches!(result[variable], Range::Known(_, _)) {
         return None;
     }
-    Some(result)
+    Some((result, iterations as usize))
 }
 
 // Normalized Number bitwise operations take register inputs. All except

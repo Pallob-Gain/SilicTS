@@ -73,6 +73,65 @@ impl Program {
         args | (selected << CALL_OWNER_SHIFT)
     }
 
+    /// Possible input owners on every successful return. A callee may
+    /// mutate the referent, throw, or call other functions. Only a verified
+    /// input loan or a chain of single-definition copies can carry identity.
+    /// Zero means there is no proof, including when any return is unknown.
+    pub(crate) fn returned_inputs(&self, caller: &Function, target: usize, args: usize) -> u32 {
+        let Some(f) = self.functions.get(target) else { return 0 };
+        let count = args >> 16;
+        if !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) || count > f.registers
+            || f.blocks.len() > 64 || f.releases.len() > 64
+        {
+            return 0;
+        }
+        let window = self.call_window(caller, target, args);
+        let loans = if window & BORROW_SUFFIX != 0 {
+            u32::MAX >> (32 - count)
+        } else {
+            ((window & aot::CALL_OWNER_MASK) >> CALL_OWNER_SHIFT) as u32
+        };
+        if loans == 0 { return 0; }
+
+        // A verified local read has a reaching definition. If there is
+        // only one writer in the entire function it must be that writer,
+        // even at a join. Never follow a released slot or a catch binding.
+        let mut defined = vec![false; f.registers];
+        let mut blocked = vec![false; f.registers];
+        for row in &f.releases {
+            let mut mask = row.dead;
+            while mask != 0 {
+                blocked[row.first as usize + mask.trailing_zeros() as usize] = true;
+                mask &= mask - 1;
+            }
+        }
+        for block in &f.blocks {
+            if let Some(catch) = block.catch { blocked[catch.register] = true; }
+            for slot in writes(block.operation).into_iter().flatten() {
+                blocked[slot] |= defined[slot];
+                defined[slot] = true;
+            }
+        }
+        let mut origin = vec![0; f.registers];
+        for (slot, root) in origin.iter_mut().take(count).enumerate() {
+            *root = loans & (1 << slot);
+        }
+        let mut returned = 0;
+        for block in &f.blocks {
+            match block.operation {
+                Operation::Value { opcode: 3, a, b, .. } if a >= count && !blocked[a] => {
+                    origin[a] = origin[b];
+                }
+                Operation::Return { register } => {
+                    if origin[register] == 0 { return 0; }
+                    returned |= origin[register];
+                }
+                _ => {}
+            }
+        }
+        returned
+    }
+
     /// The caller can supply a returned argument's owner after the callee
     /// has finished. The normal successor must already retire the source.
     /// The exceptional edge never consumes an input, even if it is dead.

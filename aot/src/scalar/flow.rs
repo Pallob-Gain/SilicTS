@@ -1,4 +1,4 @@
-// SilicTS direct scalar calls with forward branches. Project license not selected.
+// SilicTS direct scalar calls with bounded control flow. Project license not selected.
 //! Prove definition dominance and exact result types on every path before
 //! removing the callee frame. A variable cost propagates through the call DAG.
 use super::{emit_kernel_call, emit_scalar, pure, Function, Kernel, Kind, Operation, Program};
@@ -10,6 +10,43 @@ pub(super) struct Bounds {
     pub instructions: usize,
     pub depth: usize,
     pub branching: bool,
+}
+
+// Reuse the integer pass's exact induction proof, including rounding,
+// alternate entries and every write to the counter. One backwards edge
+// is enough for a counted leaf. Never expand the loop in the output.
+fn bounded_work(
+    program: &Program,
+    f: &Function,
+    kernels: &[Option<Kernel>],
+    head: usize,
+    back: usize,
+) -> Option<usize> {
+    if !matches!(f.blocks[head].operation, Operation::Poll) { return None; }
+    let turns = crate::integer::loop_iterations(program, f, head, back)?;
+    if turns > MAX_SCALAR_KERNEL_INSTRUCTIONS { return None; }
+    // The final, false test is a separate traversal. Start at the returns
+    // and propagate the most expensive path in reverse order. Each pass
+    // permits one more trip through the backedge, including nested calls.
+    let mut cost = vec![None::<usize>; f.blocks.len() + 1];
+    for _ in 0..=turns {
+        for b in f.blocks.iter().rev() {
+            let next = cost[b.pc + 1];
+            let rest = match b.operation {
+                Operation::Return { .. } => Some(0),
+                Operation::Jump { target } => cost[target],
+                Operation::Branch { when_false, .. } => cost[when_false].max(next),
+                Operation::Call { target, .. } => {
+                    let work = kernels[target].as_ref()?.instructions;
+                    next.map(|n| n + work)
+                }
+                _ => next,
+            };
+            cost[b.pc] = rest.map(|n| n + 1);
+        }
+        if cost[0]? > MAX_SCALAR_KERNEL_INSTRUCTIONS { return None; }
+    }
+    cost[0]
 }
 
 pub(super) fn check(
@@ -31,6 +68,7 @@ pub(super) fn check(
     args[..f.arity].fill(true);
     incoming[0] = Some(args);
     let mut result = None;
+    let mut backedge = None;
     for b in &f.blocks {
         let pc = b.pc;
         let mut defined = incoming[pc].take()?;
@@ -69,7 +107,13 @@ pub(super) fn check(
             }
             Operation::Jump { target } => {
                 bounds.branching = true;
-                forward(target)?;
+                if target < pc {
+                    // The first iteration already proved every read defined.
+                    // No scalar instruction can uninitialize a register.
+                    if backedge.replace((target, pc)).is_some() { return None; }
+                } else {
+                    forward(target)?;
+                }
             }
             Operation::Branch {
                 register,
@@ -103,6 +147,10 @@ pub(super) fn check(
             } if pure(b.operation, kinds, program, nonzero) => forward(pc + 1)?,
             _ => return None,
         }
+    }
+    if let Some((head, back)) = backedge {
+        let maximum = bounded_work(program, f, kernels, head, back)?;
+        bounds.instructions = bounds.instructions.max(maximum);
     }
     result.map(|_| bounds)
 }

@@ -176,6 +176,11 @@ impl Kernel {
         if !self.branching {
             return Some(uvm_runtime::aot::SCALAR_KERNEL_VERSION);
         }
+        // Leaf adapters encode exactly one pass over their instructions.
+        // Keep a larger bounded loop cost private to direct native calls.
+        if self.depth == 1 && self.instructions != self.return_pc + 1 {
+            return None;
+        }
         let single_return = !function.blocks[..self.return_pc].iter()
             .any(|block| matches!(block.operation, Operation::Return { .. }));
         single_return.then_some(uvm_runtime::aot::SCALAR_COUNTED_KERNEL_VERSION)
@@ -4796,6 +4801,80 @@ mod tests {
     }
 
     #[test]
+    fn bounded_scalar_loop_charges_backedges_and_final_false_test() {
+        // i = 1, while (i < 2) { x += i; ++i; }
+        let mut p = guard_program(vec![
+            constant(1), op(0, 2, 4, 0), constant(3),
+            Operation::Poll, op(10, 4, 1, 2), Operation::Branch { register: 4, when_false: 9 },
+            op(4, 0, 0, 1), op(4, 1, 1, 3), Operation::Jump { target: 3 },
+            Operation::Return { register: 0 },
+        ], 5, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(1), Some(1), Some(1), Some(1), Some(2)];
+        let proof = kernels(&p);
+        let k = proof[0].as_ref().unwrap();
+        assert!(k.branching);
+        assert_eq!(k.instructions, 3 + 6 + 3 + 1);
+        assert_eq!(k.adapter_version(&p.functions[0]), None);
+        let mut ir = String::new();
+        emit_kernels(&mut ir, &p, &proof, true, usize::MAX).unwrap();
+        assert!(ir.contains("br label %flow3"));
+        assert!(ir.contains("store i32 %total9, ptr %pending"));
+        p.constants[4] = Constant::Number(21.0);
+        assert_eq!(kernels(&p)[0].as_ref().unwrap().instructions, 127);
+        p.constants[4] = Constant::Number(22.0);
+        assert!(kernels(&p)[0].is_none());
+        p.constants[4] = Constant::Number(2.0);
+        for bad in [op(3, 1, 0, 0), op(5, 1, 1, 3), op(3, 1, 1, 0)] {
+            p.functions[0].blocks[7].operation = bad;
+            assert!(kernels(&p)[0].is_none());
+        }
+        p.functions[0].blocks[7].operation = op(4, 1, 1, 3);
+        p.functions[0].blocks[1].operation = op(3, 2, 0, 0);
+        assert!(kernels(&p)[0].is_none());
+    }
+
+    #[test]
+    fn bounded_scalar_loop_proves_offset_inclusive_step_and_branching_child() {
+        let mut p = guard_program(vec![
+            Operation::Branch { register: 0, when_false: 3 },
+            op(13, 2, 1, 0),
+            Operation::Jump { target: 4 },
+            op(3, 2, 1, 0),
+            Operation::Return { register: 2 },
+        ], 3, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(2), Some(1), Some(1)];
+        // i = 1, while (i + 1 <= bound) { x = branch(b, x); i += 2; }
+        p.constants.push(Constant::Number(18.0));
+        let mut parent = function(vec![
+            constant(2), constant(3), op(0, 4, 4, 0), op(0, 5, 6, 0),
+            Operation::Poll, op(4, 6, 2, 3), op(11, 7, 6, 5),
+            Operation::Branch { register: 7, when_false: 11 },
+            call(0, 1, 0, 2), op(4, 2, 2, 4), Operation::Jump { target: 4 },
+            Operation::Return { register: 1 },
+        ], 8);
+        parent.arity = 2;
+        parent.verified_tags = vec![Some(2), Some(1), Some(1), Some(1), Some(1), Some(1), Some(1), Some(2)];
+        p.functions.push(parent);
+        let proof = kernels(&p);
+        let k = proof[1].as_ref().unwrap();
+        assert_eq!((k.instructions, k.depth), (4 + 9 * (7 + 5) + 4 + 1, 2));
+        let mut ir = String::new();
+        emit_kernels(&mut ir, &p, &proof, true, usize::MAX).unwrap();
+        let body = ir.split("@uvm_aot_scalar_kernel_1(").nth(1).unwrap().split("\n}").next().unwrap();
+        assert!(body.contains("ptr %pending)"));
+        assert!(body.contains("call double @uvm_aot_scalar_kernel_0("));
+        // Charge the child through its own counter, not a second time.
+        assert!(body.contains("%cost10 = add i32 %prev10, 3"));
+        p.constants[6] = Constant::Number(20.0);
+        assert!(kernels(&p)[1].is_none());
+        p.constants[6] = Constant::Number(1.0);
+        // The zero-trip path remains bounded by the static body size.
+        assert_eq!(kernels(&p)[1].as_ref().unwrap().instructions, 17);
+    }
+
+    #[test]
     fn nested_forward_calls_require_initialized_arguments_and_bound_the_entire_dag() {
         let mut p = guard_program(
             vec![op(13, 1, 0, 0), Operation::Return { register: 1 }],
@@ -5388,6 +5467,75 @@ mod tests {
             let mut other = p.clone();
             other.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 6, first: 0, dead: 1 << root });
             assert!(!plan(&other).redundant(6));
+        }
+    }
+
+    #[test]
+    fn borrowed_copies_follow_only_successful_calls_with_one_result_identity() {
+        use uvm_runtime::aot::{SuspendMask, TYPED_ABI_VERSION};
+        let mut p = guard_program(vec![
+            op(3, 3, 0, 0), op(3, 4, 0, 0), op(3, 5, 0, 0), op(3, 6, 2, 0),
+            Operation::Call { target: 1, destination: 7, arguments: (3 << 16) | 4 },
+            op(3, 3, 7, 0),
+            Operation::Return { register: 3 },
+        ], 8, 3);
+        p.abi_version = TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![None, None, Some(2), None, None, None, Some(2), None];
+        let mut callee = function(vec![
+            op(3, 3, 0, 0),
+            Operation::Branch { register: 2, when_false: 3 },
+            Operation::Return { register: 3 },
+            Operation::Return { register: 1 },
+        ], 4);
+        callee.arity = 3;
+        callee.verified_tags = vec![None, None, Some(2), None];
+        p.functions.push(callee);
+        let plan = |p: &Program| {
+            let f = &p.functions[0];
+            refs::Staged::plan(p, f, &Analysis::plain(f))
+        };
+        let facts = plan(&p);
+        assert!(!facts.redundant(4)); // selector, effects and charge still run
+        assert!(facts.redundant(5)); // either returned owner agrees with r3
+        let mut other = p.clone();
+        other.functions[0].blocks[2].operation = op(3, 5, 1, 0);
+        assert!(!plan(&other).redundant(5)); // two possible inputs
+        let mut other = p.clone();
+        other.functions[0].blocks[4].catch = Some(CatchTarget { block: 5, register: 7 });
+        assert!(!plan(&other).redundant(5)); // no result on unwind
+        let mut other = p.clone();
+        other.functions[0].releases.push(SuspendMask { pc: 5, first: 0, dead: 1 << 3 });
+        assert!(!plan(&other).redundant(5));
+        let mut other = p.clone();
+        other.functions[1].blocks[1].catch = Some(CatchTarget { block: 2, register: 3 });
+        assert!(!plan(&other).redundant(5)); // a caught error can replace the local
+        let mut other = p.clone();
+        other.functions[1].blocks[1].operation = op(0, 3, 3, 0);
+        assert!(!plan(&other).redundant(5)); // mutable local
+        let mut other = p.clone();
+        other.functions[1].is_async = true;
+        assert!(!plan(&other).redundant(5));
+    }
+
+    #[test]
+    fn borrowed_copies_keep_consuming_moves_and_relabel_only_live_survivors() {
+        use uvm_runtime::aot::{MOVE_LAST_LEAF, MOVE_LAST_STRING, MOVE_OWNED, TYPED_ABI_VERSION};
+        for hint in [MOVE_LAST_LEAF, MOVE_LAST_STRING, MOVE_OWNED] {
+            let mut p = guard_program(vec![
+                op(3, 2, 0, 0), op(3, 3, 0, hint), op(3, 2, 3, 0),
+                op(0, 4, 3, 0), op(3, 5, 4, hint), op(0, 5, 3, 0), op(0, 4, 3, 0),
+                Operation::Return { register: 2 },
+            ], 6, 2);
+            p.abi_version = TYPED_ABI_VERSION;
+            let tag = (hint == MOVE_LAST_STRING).then_some(3);
+            p.functions[0].verified_tags = vec![tag; 6];
+            let f = &p.functions[0];
+            let facts = refs::Staged::plan(&p, f, &Analysis::plain(f));
+            for pc in [0, 1, 3, 4, 6] {
+                assert!(!facts.redundant(pc), "hint {hint}, pc {pc}");
+            }
+            assert!(facts.redundant(2)); // the original r0 may now be empty
+            assert!(facts.redundant(5)); // the new owner retains the pool identity
         }
     }
 

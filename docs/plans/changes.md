@@ -2798,3 +2798,7 @@ The saved frame stores its last slot index and a direct-byte count in the origin
 ### Linked firmware reachability
 
 Trace direct and address-taken symbols from fixed registration and scalar adapters. Reject leaked bodies, cycles and class or record helpers used only from dead functions, allowing folded addresses and removed bodies. Fifteen focused checks passed. On the ES3C28P the field fixture retained four out of four reachable function bodies and Display retained nine out of nine. This check does not identify anonymous data.
+
+### Native calls through bounded control flow
+
+Reuse the integer proof to bound one backedge. Charge the executed path, including nested calls and the final failed test. Keep the existing 128-instruction and depth limits. The return-identity pass reuses only live owners after a successful result and preserves all transfer and catch behavior. All 169 AOT unit tests passed, followed by two targeted loop tests including the new nested case. AddressSanitizer checked five generated loads over 22 starts. The Rust runtime was not instrumented.

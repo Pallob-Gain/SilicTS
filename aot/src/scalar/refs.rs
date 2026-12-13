@@ -211,6 +211,26 @@ fn available_copies(
     if !copies.iter().flatten().any(|&(slot, _)| writes_at[slot].len() > 1) {
         return BTreeSet::new();
     }
+    // These operations always execute. Only their successful result can
+    // prove a later plain MOVE or literal load unnecessary. Mixed returns
+    // require every possible loan to name the same owner at this call.
+    let transfers: Vec<_> = f.blocks.iter().map(|block| {
+        if analysis.pure[block.pc] { return None; }
+        let (slot, first, mask) = match block.operation {
+            Operation::Value { opcode: 3, a, b, c } if c != 0 && a != b => (a, b, 1),
+            Operation::Call { target, destination, arguments } => {
+                (destination, arguments & 0xffff, p.returned_inputs(f, target, arguments))
+            }
+            _ => return None,
+        };
+        if mask == 0 || analysis.kinds[slot].native() { return None; }
+        let mut remaining = mask;
+        while remaining != 0 {
+            if analysis.kinds[first + remaining.trailing_zeros() as usize].native() { return None; }
+            remaining &= remaining - 1;
+        }
+        Some((slot, first, mask))
+    }).collect();
     let mut before = vec![Vec::new(); n];
     let mut kill = vec![Vec::new(); n];
     for reg in 0..f.registers {
@@ -223,7 +243,8 @@ fn available_copies(
     let mut budget = 4_194_304usize;
     let mut redundant = BTreeSet::new();
     while let Some(pc) = work.pop_front() {
-        let cost = f.registers * (1 + before[pc].len() + kill[pc].len());
+        let cost = f.registers * (1 + before[pc].len() + kill[pc].len()
+            + usize::from(transfers[pc].is_some()));
         if cost > budget { return BTreeSet::new(); }
         budget -= cost;
         let mut labels = entry[pc].as_ref().unwrap().clone();
@@ -234,6 +255,23 @@ fn available_copies(
         if let Some((slot, id)) = copies[pc] {
             if labels[slot] == source(&labels, id) { redundant.insert(pc); }
         }
+        let result = transfers[pc].and_then(|(slot, first, mut mask)| {
+            let owner = labels[first + mask.trailing_zeros() as usize];
+            while mask != 0 {
+                if labels[first + mask.trailing_zeros() as usize] != owner { return None; }
+                mask &= mask - 1;
+            }
+            // A transfer may retire the representative itself. Keep only
+            // an independent survivor or an immutable pool identity, never
+            // a stale equivalence with the consumed slot.
+            let survivor = if kill[pc].contains(&owner) {
+                labels.iter().enumerate().find_map(|(r, &label)|
+                    (label == owner && !kill[pc].contains(&r)).then_some(r))?
+            } else {
+                owner
+            };
+            Some((slot, survivor))
+        });
         for &slot in &kill[pc] { detach(&mut labels, slot); }
         let mut merge = |next: usize, facts: &[usize]| {
             if let Some(old) = &mut entry[next] {
@@ -245,7 +283,7 @@ fn available_copies(
         };
         // Never propagate the new destination to an exceptional edge.
         if let Some(catch) = f.blocks[pc].catch { merge(catch.block, &labels); }
-        if let Some((slot, id)) = copies[pc] { labels[slot] = source(&labels, id); }
+        if let Some((slot, id)) = copies[pc].or(result) { labels[slot] = source(&labels, id); }
         successors(f, pc, |next| merge(next, &labels));
     }
     redundant

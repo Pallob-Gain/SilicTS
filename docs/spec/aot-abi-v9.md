@@ -215,6 +215,14 @@ The proof applies to verified synchronous functions. It skips projected cursor
 scratch space and abandons the entire optimization if the analysis exceeds
 its work or memory budget. No alias table survives into the firmware.
 
+After a successful call the result can inherit a loan's identity if every
+return traces through single-definition copies to borrowed parameters and
+all possible parameters designate the same owner. The proof checks up to
+64 blocks and 64 release rows. A consuming move needs a surviving owner
+or an immutable constant to establish a subsequent redundant copy.
+The call and any consuming move still execute. No result fact reaches a
+handler on the failure edge.
+
 ## Projecting a borrowed return
 
 `uvm_aot_forward_ref` can return an original argument without a callee
@@ -350,6 +358,16 @@ and every operation must be nontrapping. The compiler rejects recursion and
 bounds the expanded call graph at 8 levels and 128 instructions. Each
 executed block contributes its actual cost, including the path taken inside a
 nested call. Checkpoint placement reserves the conservative upper bound.
+A direct kernel can contain one backedge to a poll if the integer pass
+proves every entry, the positive step and the exact stopping point. Every
+intermediate used in that proof must remain an exactly representable integer.
+A reverse pass over the branches and nested calls counts the most expensive
+path for each iteration, including the last false test. Both the body and
+the worst execution must fit the limit. The output retains a loop and the
+block counter charges the path actually taken. Unknown bounds, repeated
+backedges, rounding risks and excessive work retain the regular checkpoints.
+A leaf whose work bound exceeds its static length stays private to direct calls.
+
 The version 2 callback adapter keeps its fixed instruction cost. A branchy
 kernel with a single return PC can use a version 3 adapter. It starts a
 private work counter at zero and returns the executed cost in
@@ -456,6 +474,8 @@ A private one-argument wrapper that returns a scalar field of
 `JSON.parse<T>(text)` can emit the same projection directly at up to two
 loop call sites. The compiler keeps the source location of the parse,
 the scalar consumer check and full validation of discarded fields.
+Up to four unannotated local constants can split a property chain if every
+declaration belongs to that path and the final read is the selected leaf.
 Optional chains, computed keys with effects and wider return contracts
 keep the wrapper. A result that escapes as an object still has identity.
 
@@ -725,6 +745,12 @@ and Promise delivery preserve the logical parent depth without allocating
 startup registers. Spread arguments and rest arrays retain their separate
 materialization and quota checks.
 
+A successful synchronous owner event or UI binding may recycle its
+register and caller vectors. The owner stores at most one empty pair
+with at most 2 KiB of capacity. Slots release their roots before the pair
+becomes available. Startup, async and generator entries do not use the
+spare. Disposal and reset drop it.
+
 ## Xtensa arithmetic and retained frames
 
 In numeric loops on Xtensa, a binary64 multiply or divide by an adjacent
@@ -872,6 +898,12 @@ frame for an already-ready await, a later generator yield or any case
 where sparse storage would save less than half the slot bytes. A failed
 reservation also keeps the dense frame. Failure to allocate the restored
 register vector is a runtime trap.
+
+The sparse header stores the inclusive last register index in one byte.
+It caches direct payload bytes during packing in the same space as the
+dense byte count. Counts of 65,535 bytes or more request an exact scan.
+Root lanes retain their independent charges. Resume subtracts the old
+charge before accounting for each overwritten slot.
 
 Sparse storage omits uninitialized slots, records runs of explicit
 `undefined` and groups adjacent canonical scalars of one tag into 8-, 16-,
