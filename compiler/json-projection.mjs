@@ -68,6 +68,18 @@ export function jsonProjection(compiler, call, nodes) {
 		else scalar = false;
 		return true;
 	}
+	// Object binding reads only the named fields. Keep defaults and nested
+	// bindings on the record path so evaluation order and presence survive.
+	function selectPattern(pattern) {
+		if (!pattern.elements.length) return false;
+		for (const item of pattern.elements) {
+			const key = item.propertyName ?? item.name;
+			if (item.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return false;
+			const direct = pattern.elements.length === 1 && ts.isIdentifier(item.name) && !item.initializer;
+			if (!select({ key: key.text, access: item, direct })) return false;
+		}
+		return true;
+	}
 	function result() {
 		needed.dataSites = dataSites;
 		if (scalar && needed.size === 1) needed.sites = sites;
@@ -75,7 +87,10 @@ export function jsonProjection(compiler, call, nodes) {
 	}
 
 	let scalar = true;
-	if (ts.isExpressionStatement(outer(call).parent)) return needed;
+	const expr = outer(call), parent = expr.parent;
+	if (ts.isExpressionStatement(parent)) return needed;
+	if (ts.isVariableDeclaration(parent) && parent.initializer === expr && ts.isObjectBindingPattern(parent.name))
+		return selectPattern(parent.name) ? result() : undefined;
 	const immediate = read(call);
 	if (immediate) return select(immediate) ? result() : undefined;
 
@@ -111,6 +126,10 @@ export function jsonProjection(compiler, call, nodes) {
 		for (const id of uses.get(binding) ?? []) {
 			if (id.pos < source.end || owner(id) !== fn) return;
 			const use = id.parent;
+			if (ts.isVariableDeclaration(use) && use.initializer === id && ts.isObjectBindingPattern(use.name)) {
+				if (!selectPattern(use.name)) return;
+				continue;
+			}
 			if (ts.isVariableDeclaration(use) && use.initializer === id && (source.parent.flags & ts.NodeFlags.Const)) {
 				const alias = local(compiler, use);
 				if (!alias || !(use.parent.flags & ts.NodeFlags.Const) || family.has(alias)) return;

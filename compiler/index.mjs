@@ -1632,7 +1632,8 @@ class FunctionCompiler {
 		} else {
 			const arg = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 			if (arg && !ts.isStringLiteralLike(arg) && !ts.isNumericLiteral(arg)) return;
-			const field = checker.getPropertyOfType(owner, arg ? arg.text : node.name.text);
+			const key = ts.isBindingElement(node) ? node.propertyName ?? node.name : arg ?? node.name;
+			const field = checker.getPropertyOfType(owner, key.text);
 			const decl = field?.valueDeclaration;
 			if (!decl || field.flags & ts.SymbolFlags.Optional ||
 				!(ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl) ||

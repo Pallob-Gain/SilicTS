@@ -142,7 +142,10 @@ order. The low bit of byte zero selects field zero. Unused high bits are zero.
   returns that value directly. Each proven read uses the scalar result.
 
 The [compiler proof](../../compiler/json-projection.mjs) follows local
-bindings and immutable aliases. An escape, dynamic access, mutation,
+bindings and immutable aliases. Object destructuring selects the named
+root fields. A single required scalar without a binding default can use
+version 3 even when renamed. Rest and computed keys never qualify.
+An escape, dynamic access, mutation,
 enumeration, capture or unproved alias requires full decoding. A retained
 nested value keeps its complete representation. Result-form and HTTP
 decoders use version 1. The firmware builder includes `json-projection` only

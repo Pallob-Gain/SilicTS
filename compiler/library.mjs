@@ -752,7 +752,14 @@ export class LibraryLanguage {
 			this.compiler.collectionLanguage.protocol.destructure(fn,value,name,(next,rest)=>{for(const item of name.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}let member=item.dotDotDotToken?rest(item):next(item);if(item.initializer)member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));this.bindPattern(fn,item.name,member,constant,item);}});return;
 		}
 		const object=ts.isObjectBindingPattern(name);
-		if(object)this.requireObject(fn,value,name);
+		// A scalar projection has already validated the whole input and
+		// returned the required value. Bind it without a second lookup.
+		if (object && fn.jsonScalarSites?.has(name.elements[0])) {
+			const item = name.elements[0];
+			return this.bindPattern(fn, item.name, value, constant, item);
+		}
+		const projected = object && fn.jsonDataSites?.has(name.elements[0]);
+		if (object && !projected) this.requireObject(fn, value, name);
 		// Indexed reads and slice preserve the fast path for arrays and tuples.
 		// Other built-ins must consume one iterator, including elisions and rest.
 		// In particular a string iterator advances by Unicode code point.
@@ -776,7 +783,7 @@ export class LibraryLanguage {
 			} else {
 				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
 				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],item,false)],item);
-				member=this.get(fn,value,key,item);
+				member = projected ? this.op(fn, VALUE.GET, [value, key], item) : this.get(fn, value, key, item);
 			}
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);

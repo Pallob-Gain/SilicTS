@@ -2343,3 +2343,17 @@ A forward-only alias graph now carries the maximum temporary copy count at each 
 Private constant views can retain their backing across direct calls without repeatedly reading a cell. A numeric seeded reduction snapshots length, pins on first read and preserves ordered accumulator width. Explicit packed transforms into new storage retain independent source and output checks. An immediate overwrite on loop exit can reclaim the discarded store result without preventing direct stores.
 
 The 14 module-owner cases, fixed storage comparisons, typed maps, seeded reductions and the fatal shorter-output check passed. The interpreter and native executors agreed on the failing PC. The [device benchmark](es3c28p-typed-checks.md#packed-loops-with-yields-outside-the-timer) excludes waits. Per 128 elements, mapping took 190.35 µs, the explicit transform 234.75 µs, reduction 68.30 µs and manual sum 80.60 µs. Static RAM stayed flat and application flash grew by 544 bytes versus the intermediate control.
+
+### S2b · Destructured JSON fields
+
+Named object bindings share the root selection proof with ordinary reads. A
+single required scalar can bind directly, even through a rename. Nested
+patterns and binding defaults keep the selected fields in a record. Rest
+and computed keys never qualify. The strict checker still requires proof
+of an ordinary data object before it permits rest.
+
+All 10 projection and selective JSON checks passed. The tests inspect
+the emitted masks, scalar type checks and lookup elimination, then compare
+the interpreter, fixed LLVM and budgeted LLVM for aliases, exact integers,
+default evaluation order and rejection of malformed discarded fields.
+No package or device decoder change was required.

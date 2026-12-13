@@ -174,16 +174,23 @@ The ID stays exact above the safe integer range of an ordinary number. Integer f
 
 `JSON.parse<Reading>(text)` returns the record directly and throws a catchable `SyntaxError` on decode failure. A recoverable result carries one of `syntax`, `missing`, `kind`, `range`, `duplicate`, `variant` or `limit`, a path and a zero-based UTF-8 byte offset. Diagnostic paths are bounded. Application resource failures remain terminal.
 
-When only one field is needed, write the access directly.
+Read a field directly or destructure the fields you need.
 
 ```ts
 function temperature(text: string): f32 {
     return JSON.parse<Reading>(text).temperature;
 }
+
+function logReading(text: string) {
+    const { id, temperature: degrees } = JSON.parse<Reading>(text);
+    console.log(id, degrees);
+}
 ```
 
 The compiler can return the scalar directly or keep a subset of fields from
-a local parse. Unused fields still have to match the schema. A malformed
+a local parse. Renaming a field keeps its original JSON key. A binding
+default runs only after the whole input passes validation. Unused fields
+still have to match the schema. A malformed
 `id`, a duplicate declared key or trailing garbage still throws. Observing
 the whole object through enumeration, mutation, a callback or serialization
 keeps the full result. [Selective parsing](spec/package-v38.md#selective-typed-parsing)

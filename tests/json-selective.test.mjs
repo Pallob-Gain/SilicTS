@@ -2,6 +2,26 @@
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
 
+test('destructuring validates siblings before defaults and retains exact scalar aliases', async t => {
+	await compareTyped(t, `
+		interface Packet { id:u64; label?:string; child:{x:number}; ok:boolean }
+		function fallback() { console.log('default'); return 'untitled'; }
+		function read(text:string) {
+			try {
+				const {label: name = fallback(), child:{x}} = JSON.parse<Packet>(text);
+				const p = JSON.parse<Packet>(text);
+				const {id: word} = p;
+				const {ok} = JSON.parse<Packet>(text);
+				console.log(name, x, word, p.id, ok);
+			} catch (e) { console.log('rejected'); }
+		}
+		read('{"id":9007199254740993,"ok":true,"child":{"x":3}}');
+		read('{"child":{"x":5},"label":"live","id":1,"ok":false}');
+		read('{"id":7,"child":{"x":4},"ok":0}');
+	`, ['default', 'untitled 3 9007199254740993 9007199254740993 true',
+		'live 5 1 1 false', 'rejected'], () => {});
+});
+
 test('projected fields survive native aliases and throw on malformed siblings', async t => {
 	await compareTyped(t, `
 		interface Sample { id: u64; label: string; data: number[]; valid: boolean }

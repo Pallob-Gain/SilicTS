@@ -33,6 +33,7 @@ const unsafe = [
 	'const a = p; consume(a);', 'const a = p; a.id++;', 'const a = p; return () => a.id;',
 	'const a = p; return {a};', 'const a = p; return a === p;', 'return () => p.id;',
 	'return p.id + p.child.id + p.items[0] + p.label;',
+	'const {id, ...rest} = p; return rest;', 'const {[text]: chosen} = p; return chosen;',
 ];
 for (const [i, use] of unsafe.entries())
 	inputs['unsafe' + i] = 'const p = JSON.parse<Packet>(text); consume(p.id); ' + use;
@@ -69,6 +70,30 @@ function inspect() {
 	}
 	return plans;
 }
+
+test('direct and aliased object bindings select the source keys and elide scalar lookups', () => {
+	const { schemas, code } = emitted(`
+		interface Packet { id:number; label?:string; flag:boolean; extra:string }
+		function renamed(s:string) { const {id: extra} = (JSON.parse<Packet>(s)); return extra + 1; }
+		function viaLocal(s:string) { const p = JSON.parse<Packet>(s); const {id} = p; return id + p.id; }
+		function subset(s:string) {
+			const p = JSON.parse<Packet>(s);
+			const a = p;
+			const {label: name = 'none'} = a;
+			return p.flag ? name : '';
+		}
+		let s = '{}';
+		renamed(s); viaLocal(s); subset(s);
+	`);
+	assert.deepEqual(schemas.map(s => [s[0], s.at(-1)]).sort(), [[2, 6], [3, 1]]);
+	for (const name of ['renamed', 'viaLocal']) {
+		const body = code(name);
+		assert.deepEqual(body.filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209], name);
+		assert.ok(!body.some(i => i.op === OP.CALL || i.op === OP.FIELD_GET), name);
+		assert.equal(body.filter(i => i.op === OP.UNBOX).length, 1, name);
+	}
+	assert.equal(code('subset').filter(i => i.op === OP.VALUE_OP && i.b === 1).length, 2);
+});
 
 const plans = inspect();
 test('direct scalar reads preserve exact sites through immutable aliases and shadowing', () => {
