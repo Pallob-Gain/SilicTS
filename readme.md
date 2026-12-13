@@ -1,4 +1,7 @@
-# SilicTS
+<h1 align="center">
+  <img src="docs/assets/silicts.svg" alt="" width="88" height="88"><br>
+  SilicTS
+</h1>
 
 **SilicTS compiles TypeScript and TSX into native machine code for embedded systems.**
 Write a sensor driver, a touchscreen interface or a web server in TypeScript.

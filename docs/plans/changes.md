@@ -2128,6 +2128,6 @@ example and measurements remain specific to the hardware used.
 
 ### SilicTS project logo
 
-The GitHub [README](../../README.md) now uses [the SilicTS mark](../assets/silicts.svg).
+The GitHub [README](../../readme.md) now uses [the SilicTS mark](../assets/silicts.svg).
 Its SVG matches the Wi-Fi Server favicon byte for byte. The example keeps its
 own public asset so serving it needs no paths outside the example.
