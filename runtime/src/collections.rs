@@ -117,10 +117,7 @@ fn slot(key: &Value, mask: usize) -> usize {
         Value::ArrayBuffer(b) => Rc::as_ptr(b) as usize as u32,
         Value::Callable(c) => Rc::as_ptr(c) as usize as u32,
         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-        Value::BigInt(super::bigint::BigInt::Small(value)) => *value as u32,
-        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-        Value::BigInt(super::bigint::BigInt::Large(value)) => value.iter_u32_digits()
-            .fold(0_u32, |a, digit| a.rotate_left(7) ^ digit),
+        Value::BigInt(value) => value.hash_word(),
         // Rare key kinds share a probe chain. Never hash mutable contents.
         _ => 0,
     };
@@ -1361,6 +1358,45 @@ mod tests {
         assert_eq!(scalar_cursor::<214>(&keys), Some(Value::Undefined));
         assert_eq!(registry.cursor::<215>(&keys, 0).unwrap(), Value::Bool(true));
     }
+    #[test]
+    fn indexed_bigint_keys_match_across_fixed_and_owner_local_storage() {
+        use crate::bigint::{BigInt, MAX_BYTES};
+        static WIRE: &[u8] = &{
+            let mut bytes = [0xff; MAX_BYTES + 3];
+            bytes[0] = 1;
+            bytes[1] = 0;
+            bytes[2] = 2;
+            bytes
+        };
+        static WIDE: &[&[u8]] = &[WIRE];
+        let fixed = BigInt::linked(WIRE, WIDE, &mut 0);
+        let owned = BigInt::from_bytes(1, &WIRE[3..]).unwrap();
+        assert_eq!(fixed.bits(), 4096);
+        assert!(fixed.sub(&BigInt::from_i64(1)).is_err());
+        let adjacent = Value::BigInt(owned.add(&BigInt::from_i64(1)).unwrap());
+        let (fixed, owned) = (Value::BigInt(fixed), Value::BigInt(owned));
+        let mut registry = values::Registry::default();
+        let m = run(&mut registry, 160, &[]);
+        let s = run(&mut registry, 167, &[]);
+        for i in 0..32 {
+            let key = number(i as f64);
+            registry.table_set(map(&m).unwrap(), &key, &key, 0).unwrap();
+            registry.table_set(set(&s).unwrap(), &key, &Value::Undefined, 0).unwrap();
+        }
+        let table = map(&m).unwrap();
+        registry.table_set(table, &fixed, &number(1.), 0).unwrap();
+        registry.table_set(set(&s).unwrap(), &owned, &Value::Undefined, 0).unwrap();
+        assert!(!table.borrow().slots.is_empty() && !set(&s).unwrap().borrow().slots.is_empty());
+        assert_eq!(lookup::<161>(&m, &owned).unwrap(), number(1.));
+        assert_eq!(lookup::<169>(&s, &fixed).unwrap(), Value::Bool(true));
+        assert_eq!(lookup::<161>(&m, &adjacent).unwrap(), Value::Undefined);
+        assert_eq!(lookup::<169>(&s, &adjacent).unwrap(), Value::Bool(false));
+        let charge = registry.storage_bytes();
+        registry.table_set(table, &owned, &number(2.), 0).unwrap();
+        assert_eq!(lookup::<161>(&m, &fixed).unwrap(), number(2.));
+        assert_eq!(registry.storage_bytes(), charge);
+    }
+
     #[test]
     fn indexed_keys_share_numeric_hashes_but_keep_exact_equality_and_identity() {
         let mut registry = values::Registry::default();

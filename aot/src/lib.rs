@@ -358,18 +358,29 @@ mod size_tests {
     }
 
     #[test]
-    fn fixed_bigint_pool_requires_every_entry_to_be_owner_independent() {
+    fn fixed_bigint_pool_links_only_wide_magnitudes_in_image_order() {
         use uvm_runtime::aot::Constant;
         let big = |value: i128| Constant::BigInt(value.to_string());
         let min = i64::MIN as i128;
         let max = i64::MAX as i128;
-        let pool = [Constant::Null, big(min), big(0), big(max), Constant::JsonSchema(vec![1, 0, 1, 0, 2])];
-        assert!(pool.iter().all(flash_constant));
-        for excluded in [
-            big(min - 1), big(max + 1), big(1 << 64),
-        ] {
-            assert!(!pool.iter().chain([&excluded]).all(flash_constant));
-        }
+        let mut tables = String::new();
+        let small = [big(min), big(0), big(max)];
+        assert!(!emit_fixed_bigints(&mut tables, &small, &[]).unwrap());
+        assert!(tables.is_empty());
+        let mut image = vec![0; 16];
+        image.extend([
+            4, 0,
+            6, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128,
+            6, 1, 8, 0, 1, 0, 0, 0, 0, 0, 0, 128,
+            0,
+            6, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let pool = [big(min), big(min - 1), Constant::Null, big(1 << 64)];
+        assert!(emit_fixed_bigints(&mut tables, &pool, &image).unwrap());
+        assert_eq!(tables.matches("FIXED_IMAGE.split_at(").count(), 2);
+        assert!(tables.contains("split_at(31).1.split_at(11)"));
+        assert!(tables.contains("split_at(44).1.split_at(12)"));
+        assert!(emit_fixed_bigints(&mut tables, &pool[..2], &image).is_err());
     }
 
     fn suspension_fixture(ops: &[Operation], generator: bool) -> ir::Function {
@@ -1307,18 +1318,34 @@ enum Registration<'a> {
     Firmware(&'a [u8]),
 }
 
-// All entries in a flash pool must be immutable across owners. Verified
-// BigInts are decimal here. Match the runtime's exact Small(i64) boundary
-// without rounding through f64. Wider values contain an owner-local Rc.
-fn flash_constant(value: &uvm_runtime::aot::Constant) -> bool {
-    use uvm_runtime::aot::Constant;
-    match value {
-        Constant::BigInt(decimal) => decimal.parse::<i64>().is_ok(),
-        Constant::Null | Constant::Number(_) | Constant::Bool(_) | Constant::String(_)
-        | Constant::Undefined | Constant::Primitive { .. } | Constant::Symbol(_)
-        | Constant::RecordLayout(..) | Constant::RegExp(_) => true,
-        Constant::JsonSchema(_) => true,
+// The fixed image already contains canonical sign/length/magnitude records.
+// Only values outside signed 64 bits need a static slice descriptor.
+fn emit_fixed_bigints(
+    out: &mut String,
+    constants: &[uvm_runtime::aot::Constant],
+    image: &[u8],
+) -> Result<bool, String> {
+    use uvm_runtime::aot::{Constant, FixedString};
+    let bigints = constants.iter().filter_map(|value| match value {
+        Constant::BigInt(decimal) => Some(decimal),
+        _ => None,
+    });
+    if !bigints.clone().any(|decimal| decimal.parse::<i64>().is_err()) {
+        return Ok(false);
     }
+    let mut spans = FixedString::image_spans(image, 6)?.into_iter();
+    out.push_str("static FIXED_BIGINTS: &[&[u8]] = &[\n");
+    for decimal in bigints {
+        let (start, len) = spans.next().ok_or("missing fixed BigInt")?;
+        if decimal.parse::<i64>().is_err() {
+            writeln!(out, "    FIXED_IMAGE.split_at({}).1.split_at({}).0,", start - 3, len + 3).unwrap();
+        }
+    }
+    if spans.next().is_some() {
+        return Err("unexpected fixed BigInt".into());
+    }
+    out.push_str("];\n");
+    Ok(true)
 }
 
 fn emit_registration_impl(
@@ -1457,9 +1484,7 @@ fn emit_registration_impl(
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, f64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_number;").unwrap();
         }
     }
-    let flash_pool = fixed.is_some()
-        && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-        && program.constants.iter().all(flash_constant);
+    let flash_pool = fixed.is_some() && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
     let json_plans = fixed.is_some() && program.constants.iter()
         .any(|entry| matches!(entry, uvm_runtime::aot::Constant::JsonSchema(_)));
     if let Some(image) = fixed {
@@ -1478,7 +1503,10 @@ fn emit_registration_impl(
             out.push_str("];\n");
         }
         emit_fixed_image(&mut out, package_path, image);
-        if flash_pool && json_plans {
+        if flash_pool && emit_fixed_bigints(&mut out, &program.constants, image)? {
+            let schemas = if json_plans { "FIXED_JSON" } else { "&[]" };
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::with_bigints(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, {schemas}, FIXED_BIGINTS);", program.constants.len()).unwrap();
+        } else if flash_pool && json_plans {
             writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_plans(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, FIXED_JSON);", program.constants.len()).unwrap();
         } else if flash_pool {
             writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns);", program.constants.len()).unwrap();

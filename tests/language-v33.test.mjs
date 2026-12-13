@@ -2,13 +2,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,readFileSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {compileSource} from '../compiler/index.mjs';
 import {root} from './thread-fixtures.mjs';
 import {firmwareComponents,firmwareFeatures,firmwareCycleCollector} from '../tools/firmware-features.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
-const emitter=join(root,'target','debug',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
+const debug = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug');
+const emitter=join(debug,process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 mkdirSync(join(root,'out'),{recursive:true});
 const directory=mkdtempSync(join(root,'out','language-v33-'));
 let sequence=0;
@@ -77,14 +78,15 @@ test('UVM38 collector proof distinguishes plain telemetry from cyclic collection
 	assert.equal(firmwareCycleCollector(lowering, cyclic, []), 'retained');
 });
 
-test('fixed UVM38 pools use small BigInts without changing feature pruning', () => {
+test('fixed UVM38 pools link BigInts through 4096 bits without changing feature pruning', () => {
 	const headless = firmwareFeatures({ application: { display: null, touch: null } });
-	for (const [args, linked, expected] of [
-		['17', true, []],
-		['0n, 9223372036854775807n', true, ['bigint']],
-		['0n, 9223372036854775808n', false, ['bigint']],
-		['1n, /a/.test("a")', true, ['bigint', 'regexp']],
-		['9223372036854775808n, /a/.test("a")', false, ['bigint', 'regexp']],
+	for (const [args, wide, expected] of [
+		['17', false, []],
+		['0n, 9223372036854775807n', false, ['bigint']],
+		['0n, 9223372036854775808n', true, ['bigint']],
+		['1n, /a/.test("a")', false, ['bigint', 'regexp']],
+		['9223372036854775808n, /a/.test("a")', true, ['bigint', 'regexp']],
+		[`0x${'f'.repeat(1024)}n, 3n, 18446744073709551616n`, true, ['bigint']],
 	]) {
 		const name = join(directory, String(sequence++));
 		const binary = compileSource(`console.log(${args});`, {
@@ -99,9 +101,11 @@ test('fixed UVM38 pools use small BigInts without changing feature pruning', () 
 		assert.deepEqual(firmwareComponents(headless, { languageFeatures, valueOperations }).cargoFeatures, expected, args);
 		const registration = readFileSync(name + '.rs', 'utf8');
 		assert.equal(registration.includes('FixedRegExp::new('), args.includes('/a/'), args);
-		assert.equal(registration.includes('static FIXED_CONSTANTS:'), linked, args);
-		assert.equal(registration.includes('Package::from_fixed_aot_with_constants('), linked, args);
-		assert.equal(registration.includes('Package::from_fixed_aot_execution_with_registries('), !linked, args);
+		assert.equal(registration.includes('static FIXED_BIGINTS:'), wide, args);
+		assert.match(registration, /static FIXED_CONSTANTS:/, args);
+		assert.match(registration, /Package::from_fixed_aot_with_constants\(/, args);
+		assert.doesNotMatch(registration, /Package::from_fixed_aot_execution_with_registries\(/, args);
+		if (wide) checkRegistration(name);
 	}
 });
 
@@ -112,7 +116,7 @@ test('dynamic numeric updates honor ECMAScript whitespace without selecting BigI
 	assert.throws(()=>compileSource("let value:any='4';value++;",{fileName:join(directory,'invalid.ts')}),/any is not supported/);
 	const id=sequence++,input=join(directory,`${id}.uvm`);
 	writeFileSync(input,compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop'}));
-	const executable=join(root,'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
+	const executable=join(debug,process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 	const result=spawnSync(executable,[input],{cwd:root,windowsHide:true,encoding:'latin1',input:'quit\n',timeout:10000});
 	assert.equal(result.status,0,result.stderr);
 	const replies=decodeOutput(result.stdout);
@@ -147,14 +151,17 @@ test('fixed typed JSON registrations link field plans for both projection and co
 	assert.match(registration, /S::field\(S::text\(FIXED_IMAGE/);
 	assert.match(registration, /FixedLayout::new\(FIELDS\)/);
 	assert.doesNotMatch(registration, /uniqueKey/);
-	// Type-check the actual generated initializers, including borrowed arrays
-	// and nested packed layouts. A source match cannot detect const Drop errors.
-	const debug = join(root, 'target', 'debug');
+	checkRegistration(name);
+});
+
+// Compile the actual borrowed slices and nested layouts. Source inspection
+// alone cannot detect const evaluation or Drop errors.
+function checkRegistration(name) {
 	const compiled = spawnSync(process.env.RUSTC ?? 'rustc', [
-		'--edition=2021', '--crate-type=lib', '--crate-name', 'silicts_json_registration', '--emit=metadata',
+		'--edition=2021', '--crate-type=lib', '--crate-name', 'silicts_fixed_registration', '--emit=metadata',
 		'--extern', 'uvm_runtime=' + join(debug, 'libuvm_runtime.rlib'), '-L', 'dependency=' + join(debug, 'deps'),
 		name + '.rs', '-o', name + '.rmeta',
 	], {cwd:root, windowsHide:true, encoding:'utf8', timeout:60000});
 	assert.ifError(compiled.error);
 	assert.equal(compiled.status, 0, compiled.stderr);
-});
+}

@@ -3170,3 +3170,12 @@ storage when it already exists. The combined limit remains 2 KiB. A
 timer-only image does not acquire an event buffer for this path. All
 11 selected runtime checks passed, including reuse across three frames,
 quota failure, thrown errors and release.
+
+### Fixed BigInt magnitudes
+
+S5 keeps signed 64-bit literals inline. Larger values through 4,096 bits
+can reference their canonical bytes in flash. This lets the rest of the
+pool keep its fixed layout and allows Map and Set to compare and hash a
+borrowed integer directly. Formatting and arithmetic may still need
+temporary storage. Twelve focused Rust checks, the emitter test and two
+registration cases passed.

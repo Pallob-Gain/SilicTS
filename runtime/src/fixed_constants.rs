@@ -16,7 +16,7 @@ pub struct FixedConstants<const N: usize> {
 // pattern programs (never Instance or lastIndex), or LayoutRef::Fixed over immutable
 // FixedLayout tables. LinkedSchema stores only an immutable plan and
 // a slot index. Mutable decoder caches are allocated by attach() per owner.
-// BigInt is limited to Small(i64), never Large(Rc<_>).
+// BigInt is either Small(i64) or a shared immutable slice of image bytes.
 // The constructor never creates an Rc, RefCell
 // or any other owner-local value. No API can mutate or replace a slot. The
 // normal Value type, including strings allocated by the owner, stays !Sync.
@@ -86,6 +86,19 @@ impl<const N: usize> FixedConstants<N> {
         patterns: &'static [super::aot::FixedRegExp],
         schemas: &'static [super::aot::FixedJsonSchema],
     ) -> Self {
+        Self::with_bigints(bytes, strings, layouts, patterns, schemas, &[])
+    }
+
+    /// Only BigInts outside i64 need a slice descriptor in the registration.
+    /// Each slice starts at the sign byte in the original immutable image.
+    pub const fn with_bigints(
+        bytes: &'static [u8],
+        strings: &'static [FixedString],
+        layouts: &'static [FixedLayout],
+        patterns: &'static [super::aot::FixedRegExp],
+        schemas: &'static [super::aot::FixedJsonSchema],
+        bigints: &'static [&'static [u8]],
+    ) -> Self {
         const fn read(bytes: &[u8], at: &mut usize, width: usize) -> u64 {
             let mut bits = 0;
             let mut shift = 0;
@@ -101,6 +114,10 @@ impl<const N: usize> FixedConstants<N> {
         let mut values = [const { Value::Null }; N];
         let mut string_bytes = 0;
         let mut next_string = 0;
+        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
+        let mut next_bigint = 0;
+        #[cfg(all(target_os = "espidf", not(feature = "bigint")))]
+        let next_bigint = 0;
         #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
         let mut next_schema = 0;
         #[cfg(all(target_os = "espidf", not(feature = "json-decode")))]
@@ -135,18 +152,17 @@ impl<const N: usize> FixedConstants<N> {
                 }),
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 6 => {
-                    // Canonical sign and little-endian magnitude, including
-                    // the one extra negative magnitude allowed by i64::MIN.
-                    let sign = read(bytes, &mut at, 1);
+                    use super::bigint::BigInt;
+                    let start = at;
+                    at += 1;
                     let len = read(bytes, &mut at, 2) as usize;
-                    assert!(sign <= 1 && len <= 8);
-                    let magnitude = read(bytes, &mut at, len);
-                    assert!(if len == 0 { sign == 0 } else { bytes[at - 1] != 0 });
-                    assert!(magnitude <= i64::MAX as u64 + sign);
-                    let value = magnitude as i64;
-                    Value::BigInt(super::bigint::BigInt::Small(
-                        if sign == 1 { value.wrapping_neg() } else { value }
-                    ))
+                    let wire = bytes.split_at(start).1.split_at(3 + len).0;
+                    at += len;
+                    let value = BigInt::linked(wire, bigints, &mut next_bigint);
+                    if let BigInt::Fixed(v) = &value {
+                        string_bytes += v.storage_bytes();
+                    }
+                    Value::BigInt(value)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                 7 => {
@@ -184,6 +200,7 @@ impl<const N: usize> FixedConstants<N> {
         }
         assert!(next_string == strings.len() && next_layout == layouts.len() && next_pattern == patterns.len());
         assert!(next_schema == schemas.len());
+        assert!(next_bigint == bigints.len());
         Self { values, schemas, bytes: at - 16, string_bytes }
     }
 
@@ -226,7 +243,56 @@ mod tests {
     }
 
     #[test]
-    fn linked_bigints_reject_overflow_and_noncanonical_images() {
+    fn linked_wide_bigints_match_checked_values_and_keep_logical_charges() {
+        use crate::bigint::BigInt;
+        static IMAGE: &[u8] = &[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            5, 0,
+            6, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128,
+            6, 1, 8, 0, 1, 0, 0, 0, 0, 0, 0, 128,
+            6, 0, 9, 0, 255, 2, 1, 0, 0, 0, 0, 0, 1,
+            6, 1, 1, 0, 7,
+            2, 1, 42,
+        ];
+        static WIDE: &[&[u8]] = &[
+            IMAGE.split_at(19).1.split_at(11).0,
+            IMAGE.split_at(31).1.split_at(11).0,
+            IMAGE.split_at(43).1.split_at(12).0,
+        ];
+        static POOL: FixedConstants<5> =
+            FixedConstants::with_bigints(IMAGE, &[], &[], &[], &[], WIDE);
+        let linked = POOL.linked();
+        let mut charge = 0;
+        let expected = [1i128 << 63, -(1i128 << 63) - 1, (1i128 << 64) + 0x102ff, -7];
+        for (i, n) in expected.into_iter().enumerate() {
+            let Value::BigInt(value) = &linked.values[i] else { panic!() };
+            let owned = BigInt::from_i128(n);
+            assert_eq!(matches!(value, BigInt::Fixed(_)), i < 3);
+            assert_eq!(value, &owned);
+            assert_eq!(owned.hash_word(), value.hash_word());
+            assert_eq!(owned.owned_bytes(), value.owned_bytes());
+            assert_eq!(owned.storage_bytes(), value.storage_bytes());
+            assert_eq!(owned.to_number(), value.to_number());
+            assert_eq!(value.display(), n.to_string());
+            charge += owned.storage_bytes();
+            for (j, m) in expected.into_iter().enumerate() {
+                let Value::BigInt(other) = &linked.values[j] else { panic!() };
+                assert_eq!(value.compare(other), n.cmp(&m));
+                assert_eq!(owned.compare(other), n.cmp(&m));
+                assert_eq!(value.add(other).unwrap(), BigInt::from_i128(n + m));
+            }
+        }
+        assert_eq!(linked.bytes, IMAGE.len() - 17);
+        assert_eq!(linked.string_bytes, charge);
+        assert_eq!(linked.values[4], Value::Bool(true));
+        static WRONG: &[&[u8]] = &[WIDE[1], WIDE[0], WIDE[2]];
+        assert!(std::panic::catch_unwind(|| {
+            FixedConstants::<5>::with_bigints(IMAGE, &[], &[], &[], &[], WRONG)
+        }).is_err());
+    }
+
+    #[test]
+    fn linked_bigints_reject_missing_descriptors_and_noncanonical_images() {
         macro_rules! reject {
             ($($wire:expr),+) => {{
                 static IMAGE: &[u8] = &[

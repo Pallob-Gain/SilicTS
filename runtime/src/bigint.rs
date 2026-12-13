@@ -18,6 +18,45 @@ pub(super) enum BigInt {
     Small(i64),
     // Canonical: every value representable by i64 uses Small.
     Large(Rc<Integer>),
+    Fixed(FixedMagnitude),
+}
+
+// A thin pointer to an immutable slice descriptor keeps the existing Value
+// width on both hosts and firmware. The bytes are the sign, two-byte length
+// and little-endian magnitude already present in the verified fixed image.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FixedMagnitude(&'static &'static [u8]);
+
+impl FixedMagnitude {
+    fn negative(self) -> bool {
+        self.0[0] != 0
+    }
+    fn bytes(self) -> &'static [u8] {
+        &self.0[3..]
+    }
+    const fn bits(self) -> u64 {
+        let wire = self.0;
+        ((wire.len() - 3) * 8 - wire[wire.len() - 1].leading_zeros() as usize) as u64
+    }
+    fn digits(self) -> impl DoubleEndedIterator<Item = u32> {
+        self.bytes().chunks(4).map(|chunk| {
+            let mut word = [0; 4];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u32::from_le_bytes(word)
+        })
+    }
+    pub(super) const fn storage_bytes(self) -> usize {
+        large_charge(self.bits())
+    }
+}
+
+// Preserve the checked loader's logical quota even for flash-backed values.
+// num-bigint 0.4.6 can retain 4*len+3 limbs after cancellation. Round to
+// 64-bit limbs and add a limb before multiplying to cover division slack.
+const fn large_charge(bits: u64) -> usize {
+    std::mem::size_of::<Integer>()
+        + 2 * std::mem::size_of::<usize>()
+        + 4 * (((bits as usize + 63) / 64) * 8 + 8)
 }
 
 impl PartialEq for BigInt {
@@ -52,6 +91,10 @@ impl BigInt {
         match self {
             Self::Small(v) => Cow::Owned(Integer::from(*v)),
             Self::Large(v) => Cow::Borrowed(v),
+            Self::Fixed(v) => Cow::Owned(Integer::from_bytes_le(
+                if v.negative() { Sign::Minus } else { Sign::Plus },
+                v.bytes(),
+            )),
         }
     }
     pub(super) fn from_bytes(sign: u8, bytes: &[u8]) -> Result<Self> {
@@ -67,7 +110,44 @@ impl BigInt {
             bytes,
         ))
     }
+    // Evaluated when rustc builds the registration. Only magnitudes outside
+    // i64 need a descriptor. Check the complete slice against its image slot.
+    pub(super) const fn linked(
+        wire: &'static [u8],
+        wide: &'static [&'static [u8]],
+        next: &mut usize,
+    ) -> Self {
+        let sign = wire[0];
+        let len = wire.len() - 3;
+        assert!(len == u16::from_le_bytes([wire[1], wire[2]]) as usize);
+        assert!(sign <= 1 && len <= MAX_BYTES);
+        assert!(if len == 0 { sign == 0 } else { wire[len + 2] != 0 });
+        if len <= 8 {
+            let mut magnitude = 0u64;
+            let mut i = 0;
+            while i < len {
+                magnitude |= (wire[3 + i] as u64) << (8 * i);
+                i += 1;
+            }
+            if magnitude <= i64::MAX as u64 + sign as u64 {
+                let value = magnitude as i64;
+                return Self::Small(if sign == 1 { value.wrapping_neg() } else { value });
+            }
+        }
+        let entry = &wide[*next];
+        assert!(entry.len() == wire.len());
+        let mut i = 0;
+        while i < wire.len() {
+            assert!(entry[i] == wire[i]);
+            i += 1;
+        }
+        *next += 1;
+        Self::Fixed(FixedMagnitude(entry))
+    }
     pub(super) fn owned_bytes(&self) -> (u8, Vec<u8>) {
+        if let Self::Fixed(v) = self {
+            return (v.negative() as u8, v.bytes().to_vec());
+        }
         let (sign, bytes) = self.integer().to_bytes_le();
         if self.is_zero() {
             (0, Vec::new())
@@ -78,22 +158,15 @@ impl BigInt {
     pub(super) fn storage_bytes(&self) -> usize {
         match self {
             Self::Small(_) => 0,
-            // num-bigint 0.4.6 normalizes with len < capacity/4, retaining
-            // capacities up to 4*len+3 limbs after cancellation. Round to
-            // 64-bit limbs (also conservative on its 32-bit digit backend),
-            // then include an extra limb before multiplying to cover the
-            // integer-division slack. Do not shrink/clone on the hot path.
-            Self::Large(v) => {
-                std::mem::size_of::<Integer>()
-                    + 2 * std::mem::size_of::<usize>()
-                    + 4 * (((v.bits() as usize + 63) / 64) * 8 + 8)
-            }
+            Self::Large(v) => large_charge(v.bits()),
+            Self::Fixed(v) => v.storage_bytes(),
         }
     }
     pub(super) fn bits(&self) -> u64 {
         match self {
             Self::Small(v) => (64 - v.unsigned_abs().leading_zeros()) as u64,
             Self::Large(v) => v.bits(),
+            Self::Fixed(v) => v.bits(),
         }
     }
     pub(super) fn is_zero(&self) -> bool {
@@ -103,12 +176,14 @@ impl BigInt {
         match self {
             Self::Small(v) => *v < 0,
             Self::Large(v) => v.sign() == Sign::Minus,
+            Self::Fixed(v) => v.negative(),
         }
     }
     fn odd(&self) -> bool {
         match self {
             Self::Small(v) => v & 1 != 0,
             Self::Large(v) => v.bit(0),
+            Self::Fixed(v) => v.bytes()[0] & 1 != 0,
         }
     }
     pub(super) fn parse(text: &str) -> Result<Self> {
@@ -167,7 +242,7 @@ impl BigInt {
     pub(super) fn to_number(&self) -> f64 {
         match self {
             Self::Small(v) => *v as f64,
-            Self::Large(v) => v.to_f64().unwrap_or(if self.negative() {
+            Self::Large(_) | Self::Fixed(_) => self.integer().to_f64().unwrap_or(if self.negative() {
                 f64::NEG_INFINITY
             } else {
                 f64::INFINITY
@@ -188,23 +263,45 @@ impl BigInt {
         }
         Ok(self.integer().to_str_radix(radix))
     }
+    pub(super) fn hash_word(&self) -> u32 {
+        let mix = |a: u32, digit| a.rotate_left(7) ^ digit;
+        match self {
+            Self::Small(v) => *v as u32,
+            Self::Large(v) => v.iter_u32_digits().fold(0, mix),
+            Self::Fixed(v) => v.digits().fold(0, mix),
+        }
+    }
     pub(super) fn compare(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Small(a), Self::Small(b)) => a.cmp(b),
             (Self::Large(a), Self::Large(b)) => a.cmp(b),
-            (Self::Large(_), Self::Small(_)) => {
+            (_, Self::Small(_)) => {
                 if self.negative() {
                     Ordering::Less
                 } else {
                     Ordering::Greater
                 }
             }
-            (Self::Small(_), Self::Large(_)) => {
+            (Self::Small(_), _) => {
                 if other.negative() {
                     Ordering::Greater
                 } else {
                     Ordering::Less
                 }
+            }
+            // Hashing and comparison can read little-endian digits directly,
+            // including mixed flash/owned Map and Set probes.
+            (Self::Large(_), Self::Fixed(_)) => other.compare(self).reverse(),
+            (Self::Fixed(a), _) => {
+                if a.negative() != other.negative() {
+                    return if a.negative() { Ordering::Less } else { Ordering::Greater };
+                }
+                let order = a.bits().cmp(&other.bits()).then_with(|| match other {
+                    Self::Large(b) => a.digits().rev().cmp(b.iter_u32_digits().rev()),
+                    Self::Fixed(b) => a.bytes().iter().rev().cmp(b.bytes().iter().rev()),
+                    Self::Small(_) => unreachable!(),
+                });
+                if a.negative() { order.reverse() } else { order }
             }
         }
     }
@@ -321,7 +418,7 @@ impl BigInt {
         let left = left != rhs.negative();
         let amount = match rhs {
             Self::Small(v) => v.unsigned_abs(),
-            Self::Large(_) => u64::MAX,
+            Self::Large(_) | Self::Fixed(_) => u64::MAX,
         };
         if !left && amount >= self.bits() {
             return Ok(Self::Small(if self.negative() { -1 } else { 0 }));
