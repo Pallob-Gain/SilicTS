@@ -23,6 +23,17 @@ struct Totals {
     spare: std::cell::RefCell<super::reuse::Blocks<Rc<[Cell<u64>]>>>,
 }
 
+impl Totals {
+    #[inline]
+    fn words(&self, count: usize) -> Rc<[Cell<u64>]> {
+        #[cfg(feature = "reuse-scalar-block")]
+        if let Some(block) = self.spare.borrow_mut().take(count + 1) {
+            return block;
+        }
+        (0..count).map(|_| Cell::new(0)).collect()
+    }
+}
+
 #[derive(Debug)]
 struct Descriptor {
     layout: LayoutRef,
@@ -63,24 +74,38 @@ impl Batch {
         }
     }
 
+    // Check both limits before allocating any descriptors for a new layout.
+    fn page(totals: &Totals, size: usize) -> Option<Rc<[Cell<u64>]>> {
+        let slack = (GROUP - 1) * size;
+        if totals.unused.get() + slack > 1024
+            || totals.reserved_slack.get() + slack > MAX_SLACK
+        {
+            return None;
+        }
+        let words = totals.words(GROUP * size / 8);
+        totals.reserved_slack.set(totals.reserved_slack.get() + slack);
+        totals.unused.set(totals.unused.get() + GROUP * size);
+        Some(words)
+    }
+
     fn take(&mut self, size: usize) -> Option<ObjRef> {
+        if self.next < GROUP {
+            if let Some(page) = self.current.upgrade() {
+                return Some(self.publish(size, page));
+            }
+        }
+        let page = Self::page(&self.slots[0].totals, size)?;
+        Some(self.start(size, page))
+    }
+
+    fn start(&mut self, size: usize, page: Rc<[Cell<u64>]>) -> ObjRef {
+        self.current = Rc::downgrade(&page);
+        self.next = 0;
+        self.publish(size, page)
+    }
+
+    fn publish(&mut self, size: usize, words: Rc<[Cell<u64>]>) -> ObjRef {
         let totals = &self.slots[0].totals;
-        let words = if let Some(page) = (self.next < GROUP).then(|| self.current.upgrade()).flatten() {
-            page
-        } else {
-            // Stop grouping when long-lived aliases pin too many unused
-            // bytes. The ordinary one-object path remains available.
-            let slack = (GROUP - 1) * size;
-            if totals.unused.get() + slack > 1024
-                || totals.reserved_slack.get() + slack > MAX_SLACK
-            { return None; }
-            totals.reserved_slack.set(totals.reserved_slack.get() + slack);
-            let page: Rc<[Cell<u64>]> = (0..GROUP * size / 8).map(|_| Cell::new(0)).collect();
-            self.current = Rc::downgrade(&page);
-            self.next = 0;
-            totals.unused.set(totals.unused.get() + GROUP * size);
-            page
-        };
         let descriptor = self.slots[self.next].clone();
         self.next += 1;
         if self.next == GROUP {
@@ -91,7 +116,7 @@ impl Batch {
         totals.unused.set(totals.unused.get() - size);
         totals.live.set(totals.live.get() + 1);
         totals.bytes.set(totals.bytes.get() + size);
-        Some(ObjRef { words, descriptor })
+        ObjRef { words, descriptor }
     }
 }
 
@@ -186,16 +211,13 @@ impl Heap {
         let count = layout.byte_len() / 8;
         #[cfg(feature = "reuse-scalar-block")]
         if start_batch && count <= 6 && totals.live.get() >= GROUP {
-            let batch = self.2.insert(Box::new(Batch::new(descriptor)));
-            if let Some(value) = batch.take(charge(layout)) {
-                return value;
+            let size = charge(layout);
+            if let Some(page) = Batch::page(totals, size) {
+                let batch = self.2.insert(Box::new(Batch::new(descriptor)));
+                return batch.start(size, page);
             }
         }
-        let fresh = || (0..count).map(|_| Cell::new(0)).collect();
-        #[cfg(feature = "reuse-scalar-block")]
-        let words = totals.spare.borrow_mut().take(count + 1).unwrap_or_else(fresh);
-        #[cfg(not(feature = "reuse-scalar-block"))]
-        let words = fresh();
+        let words = totals.words(count);
         // All observable fields are initialized below, even after a layout
         // change. Padding is never copied to a caller or used for equality.
         totals.bytes.set(totals.bytes.get() + charge(layout));
@@ -232,6 +254,12 @@ impl Drop for ObjRef {
                 if Rc::strong_count(&self.words) == 1 {
                     totals.unused.set(unused - GROUP * size);
                     totals.reserved_slack.set(totals.reserved_slack.get() - (GROUP - 1) * size);
+                    // A partial page still has a weak allocation cursor. A
+                    // cached strong reference would let it publish another
+                    // slot in a block now owned by an unrelated record.
+                    if Rc::weak_count(&self.words) == 0 && self.words.len() < super::reuse::MAX_WORDS {
+                        totals.spare.borrow_mut().put_clone(&self.words);
+                    }
                 } else {
                     totals.unused.set(unused);
                 }
@@ -469,11 +497,81 @@ mod tests {
         let mut all: Vec<_> = (0..512).map(|_| heap.reserve_for(&point, true)).collect();
         assert!(owner.reserved_slack.get() <= MAX_SLACK);
         assert_eq!(all.last().unwrap().base(), 0);
+        // A different layout cannot start another page under pressure.
+        // Keep the existing descriptors so they can be reused after release.
+        let slots = heap.2.as_ref().unwrap().slots[0].clone();
+        let standalone = heap.reserve_for(&wide, true);
+        assert_eq!(standalone.base(), 0);
+        assert!(Rc::ptr_eq(&heap.2.as_ref().unwrap().slots[0], &slots));
+        drop(standalone);
         all.retain(|v| v.base() == 1);
         assert!(owner.unused.get() <= MAX_SLACK);
         assert_eq!(owner.unused.get(), all.len() * (GROUP - 1) * 32);
         drop(all);
         assert_eq!((owner.reserved_slack.get(), owner.unused.get()), (0, 0));
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn grouped_pages_share_the_exact_size_pool_after_the_last_alias_drops() {
+        let mut heap = Heap::default();
+        let point = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
+        let owner = warm[0].descriptor.totals.clone();
+        let count = GROUP * charge(&point) / 8;
+        let wide = LayoutRef::new(
+            Layout::new((0..count).map(|i| (i.to_string(), 11)).collect()).unwrap(),
+        );
+        let values = vec![Some(Value::Number(-1.0)); count];
+        let mut ptr = None;
+        for _ in 0..64 {
+            let page: Vec<_> = (0..GROUP).map(|_| heap.reserve_for(&point, true)).collect();
+            let address = page[0].words.as_ptr();
+            assert_eq!(*ptr.get_or_insert(address), address);
+            assert_eq!(owner.spare.borrow().retained(), 0);
+            for (i, slot) in page.iter().enumerate() {
+                assert_eq!(slot.base(), 1 + i * 2);
+                slot.access("x", 11, Some((i as f64).to_bits())).unwrap();
+            }
+            let alias = page[1].clone();
+            drop(page);
+            assert_eq!(owner.spare.borrow().retained(), 0);
+            assert_eq!(alias.access("x", 11, None).unwrap(), Value::Number(1.0));
+            assert_eq!(heap.live(), GROUP + 1);
+            drop(alias);
+            assert_eq!(owner.spare.borrow().retained(), count + 1);
+            assert_eq!((owner.unused.get(), owner.reserved_slack.get()), (0, 0));
+
+            // Every slot count in the next page starts out as nonzero
+            // number bits. Publishing a slot must initialize its count.
+            let body = heap.allocate(&wide, &values).unwrap();
+            assert_eq!(body.words.as_ptr(), address);
+            assert!(body.words.iter().all(|w| w.get() == (-1.0f64).to_bits()));
+            assert_eq!(heap.bytes(), GROUP * charge(&point) + charge(&wide));
+            drop(body);
+            assert_eq!(owner.spare.borrow().retained(), count + 1);
+        }
+        drop(warm);
+        assert_eq!((heap.live(), heap.bytes()), (0, 0));
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn partial_pages_cannot_be_revived_by_the_spare_pool() {
+        let mut heap = Heap::default();
+        let point = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
+        let owner = warm[0].descriptor.totals.clone();
+        let partial = heap.reserve_for(&point, true);
+        assert_eq!(partial.base(), 1);
+        drop(partial);
+        assert_eq!(owner.spare.borrow().retained(), 0);
+        assert!(heap.2.as_ref().unwrap().current.upgrade().is_none());
+        assert_eq!((owner.unused.get(), owner.reserved_slack.get()), (0, 0));
+        let next = heap.reserve_for(&point, true);
+        assert_eq!(next.base(), 1);
+        drop((next, warm));
+        assert_eq!((heap.live(), heap.bytes()), (0, 0));
     }
 
     #[cfg(feature = "reuse-scalar-block")]

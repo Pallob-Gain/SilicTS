@@ -3112,3 +3112,7 @@ Keep catch assignment on its own edge. A local throw copies its original owner a
 ### JSON exponents
 
 Adjust the decimal scale before rounding for common signed exponents. Fall back on overflow, malformed tokens and inexact binary32 numerators for fractions. A projected floating array can skip conversion only after proving the decimal remains finite at its declared width. The 42 typed decode tests include signed zero, exact bits, delimiters, range and syntax errors.
+
+### Scalar page retirement
+
+A fully retired four-slot page can serve another page or an equal-sized scalar body. A weak cursor or a live alias excludes reuse. Check both slack limits before allocating new descriptors. The 256-byte spare limit is unchanged. Fifteen focused tests passed with reuse enabled and six with defaults. The alternating layout test checks addresses, initialized slot counts and zero quota totals after release.
