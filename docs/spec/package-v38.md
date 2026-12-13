@@ -127,16 +127,29 @@ exactly once. The runtime checks the next expected wire key first. With at
 least eight fields it can binary-search out-of-order names. JSON property
 enumeration still follows input order.
 
-A general plan uses action 0 for required and 1 for optional fields. A flat
-plan uses only 2 for `number`, 3 for `string`, 4 for a primitive numeric
-kind and 5 for `boolean`. Each action must agree with its child node.
-A flat plan has up to 64 scalar fields and includes a string or at least
-one optional field. Keys must need no JSON escaping. The compiler sets bit
-7 of an action from 2 through 5 for an optional field. The verifier rejects
-this bit on general actions 0 and 1, mixed action families and mismatched
-child tags. All-required numeric records retain
-packed layout eligibility. Both encodings use the same number of bytes as
-tag 6.
+A general plan uses the entire action byte, 0 for required and 1 for optional.
+A flat plan has 1–64 scalar fields and includes a string or at least one
+optional field. Its keys must need no JSON escaping. Flat actions use these
+bits in the existing byte.
+
+| Bits | Meaning |
+| --- | --- |
+| 0–2 | Leaf kind, 2 for `number`, 3 for `string`, 4 for a primitive numeric kind or 5 for `boolean` |
+| 3–6 | Lookahead count from 0 to 15. Zero disables lookahead. |
+| 7 | Optional when set, required when clear |
+
+For a required `number`, a nonzero count gives the number of **following**
+consecutive required `number` fields to decode as one run with this field.
+For any optional field at index `i`, a nonzero count `n` points to the
+next required field at `i + n`. All fields from `i` through `i + n - 1`
+must be optional. The decoder can skip them only when the incoming key
+matches the target. It checks every key in a numeric run as well.
+
+The loader rejects lookahead outside the object or on any other required
+kind, invalid runs or skips, mixed general and flat actions, and leaf kinds
+that disagree with their child nodes. All-required numeric records remain
+eligible for packed layouts. Both encodings use the same number of bytes
+as tag 6.
 
 For an exact flat match the decoder builds the final value slots and charges
 the full logical record once. A bounded permutation and 64-bit presence

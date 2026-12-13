@@ -7,6 +7,7 @@ use crate::{
     Value,
 };
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::mem::{size_of, size_of_val};
 
 const MAX_INPUT: usize = 65536;
@@ -43,11 +44,37 @@ struct Field {
     key: Cow<'static, str>,
     child: u8,
     ordinal: u8,
-    optional: bool,
+    flags: u8,
     action: Action,
 }
 
 impl Field {
+    fn optional(&self) -> bool {
+        self.flags & 0x80 != 0
+    }
+
+    fn lookahead(&self) -> usize {
+        usize::from((self.flags >> 3) & 15)
+    }
+
+    // Only the compiler's flat plans may jump over optional fields or
+    // specialize a run of required numbers. Bound the slice once at load.
+    fn check_plan(fields: &[Self]) -> crate::Result<()> {
+        for (i, field) in fields.iter().enumerate() {
+            let n = field.lookahead();
+            if n == 0 { continue; }
+            let tail = fields.get(i + 1..=i + n).ok_or(INVALID)?;
+            let valid = if field.optional() {
+                !tail[n - 1].optional() && tail[..n - 1].iter().all(Self::optional)
+            } else {
+                field.action == Action::Number
+                    && tail.iter().all(|next| !next.optional() && next.action == Action::Number)
+            };
+            if !valid { return Err(INVALID.into()); }
+        }
+        Ok(())
+    }
+
     fn lookup(fields: &[Self], key: &str) -> Option<usize> {
         if fields.len() < 8 || matches!(fields[0].action, Action::Plain | Action::Escaped) {
             return fields.iter().position(|f| f.key == key);
@@ -59,9 +86,22 @@ impl Field {
     }
 }
 
+// Remember at most one alternate key order. The shape cache itself uses
+// weak references scoped to the registry. Never retain source bytes, values
+// or object identities between inputs.
+#[derive(Debug)]
+struct Alternate {
+    shape: crate::object_shapes::SchemaShape,
+    indices: [u8; MAX_DIRECT],
+    key_bytes: u16,
+    len: u8,
+    prefix: u8,
+}
+
 #[derive(Debug, Default)]
 struct Direct {
     shape: crate::object_shapes::SchemaShape,
+    alternate: Option<Box<RefCell<Alternate>>>,
     // All counts fit within the existing word. The entire wire schema
     // is at most 65,536 bytes and a direct plan has at most 64 keys.
     key_bytes: u16,
@@ -214,12 +254,12 @@ impl<'a> Reader<'a> {
                 for _ in 0..count {
                     let key = self.string(MAX_KEY)?;
                     let plain = !key.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\'));
-                    let (child, ordinal, optional, action) = if tag == 6 {
+                    let (child, ordinal, flags, action) = if tag == 6 {
                         if fields.iter().any(|f| f.key == key) {
                             return Err(INVALID.into());
                         }
                         let action = if plain { Action::Plain } else { Action::Escaped };
-                        (self.child()? as u8, 0, self.flag()?, action)
+                        (self.child()? as u8, 0, u8::from(self.flag()?) << 7, action)
                     } else {
                         // A prior child always fits in eight bits. The second
                         // byte stores a compiler-selected field permutation.
@@ -227,7 +267,7 @@ impl<'a> Reader<'a> {
                         self.checked_child(child.into())?;
                         let ordinal = self.byte()?;
                         let encoded = self.byte()?;
-                        let op = encoded & 0x7f;
+                        let op = encoded & 7;
                         if encoded != op && op < 2 { return Err(INVALID.into()); }
                         let action = match (op, plain, &nodes[child as usize]) {
                             (0 | 1, true, _) => Action::Indexed,
@@ -239,9 +279,9 @@ impl<'a> Reader<'a> {
                             _ => return Err(INVALID.into()),
                         };
                         leaves += usize::from(op >= 2);
-                        (child, ordinal, op == 1 || encoded != op, action)
+                        (child, ordinal, if op == 1 { 0x80 } else { encoded & 0xf8 }, action)
                     };
-                    fields.push(Field { key, child, ordinal, optional, action });
+                    fields.push(Field { key, child, ordinal, flags, action });
                 }
                 if tag == 15 {
                     let mut previous = None;
@@ -257,14 +297,17 @@ impl<'a> Reader<'a> {
                 }
                 if leaves != 0
                     && (leaves != count || count > MAX_DIRECT
-                        || !fields.iter().any(|f| f.optional || f.action == Action::Text))
+                        || !fields.iter().any(|f| f.optional() || f.action == Action::Text))
                 {
                     return Err(INVALID.into());
                 }
-                let required = fields.iter().take_while(|f| !f.optional).count();
+                if leaves != 0 {
+                    Field::check_plan(&fields)?;
+                }
+                let required = fields.iter().take_while(|f| !f.optional()).count();
                 let direct = if tag == 15 && (1..=MAX_DIRECT).contains(&count)
                     && (leaves != 0 || required >= 2 || required == count)
-                    && fields.iter().any(|f| f.optional || !matches!(nodes[f.child as usize],
+                    && fields.iter().any(|f| f.optional() || !matches!(nodes[f.child as usize],
                         Node::Bool | Node::Number | Node::Primitive(_)
                         | Node::Literal(Literal::Bool(_) | Literal::Number(_))))
                 {
@@ -273,7 +316,15 @@ impl<'a> Reader<'a> {
                     Some(Box::new(Direct {
                         key_bytes: u16::try_from(key_bytes).map_err(|_| INVALID)?,
                         required_prefix: required as u8,
-                        required_count: fields.iter().filter(|f| !f.optional).count() as u8,
+                        required_count: fields.iter().filter(|f| !f.optional()).count() as u8,
+                        alternate: (leaves >= 8).then(|| {
+                            self.storage += size_of::<RefCell<Alternate>>();
+                            Box::new(RefCell::new(Alternate {
+                                shape: Default::default(),
+                                indices: [0; MAX_DIRECT],
+                                key_bytes: 0, len: 0, prefix: 0,
+                            }))
+                        }),
                         ..Direct::default()
                     }))
                 } else {
@@ -290,7 +341,7 @@ impl<'a> Reader<'a> {
                         && count <= MAX_FIELDS
                         && fields
                             .iter()
-                            .all(|f| !f.optional && nodes[f.child as usize].packed_kind().is_some())
+                            .all(|f| !f.optional() && nodes[f.child as usize].packed_kind().is_some())
                     {
                         let kinds = fields
                             .iter()
@@ -354,7 +405,7 @@ fn discriminator<'a>(nodes: &'a [Node], object: &Object, key: &str) -> Option<&'
     let field = object
         .fields
         .iter()
-        .find(|f| !f.optional && &*f.key == key)?;
+        .find(|f| !f.optional() && &*f.key == key)?;
     if let Node::Literal(lit) = &nodes[field.child as usize] {
         Some(lit)
     } else {
@@ -474,7 +525,7 @@ impl Schema {
     }
 
     // The loader verifies a wholly scalar action list, at most 64
-    // required keys, no optional children or base64 backings. Unknown keys
+    // scalar keys, no nested children or base64 backings. Unknown keys
     // are skipped or rejected, duplicate names fail before insertion, and
     // unescaping UTF-8 can only shorten a string. The same bound covers
     // the slower out-of-order and escaped-key paths and incomplete objects.
@@ -653,6 +704,14 @@ impl Token<'_> {
     }
 }
 
+// In a replay the validated permutation proves distinctness. Build a
+// presence mask only if a key diverges from that permutation.
+struct KeyOrder {
+    indices: [u8; MAX_DIRECT],
+    seen: u64,
+    replay: u8,
+}
+
 #[derive(Clone, Copy)]
 struct Cursor<'a> {
     text: &'a str,
@@ -793,22 +852,54 @@ impl<'a> Cursor<'a> {
     // objects or a second scan. Only mismatches pay for lookup and seen bits.
     #[inline(never)]
     fn reordered_key<'s>(
-        &mut self, fields: &'s [Field], i: usize, order: &mut Option<(u64, [u8; MAX_DIRECT])>,
+        &mut self, fields: &'s [Field], i: usize, plan: &Direct, order: &mut Option<KeyOrder>,
     ) -> Option<&'s Field> {
         debug_assert!(i < fields.len() && fields.len() <= MAX_DIRECT);
-        let (seen, indices) = order.get_or_insert_with(|| {
+        let start = self.pos;
+        let first = order.is_none();
+        if first {
+            if let Some(alternate) = &plan.alternate {
+                let saved = alternate.borrow();
+                if i == usize::from(saved.prefix) && i < usize::from(saved.len) {
+                    let field = &fields[usize::from(saved.indices[i])];
+                    if self.flat_key(field).is_some() {
+                        *order = Some(KeyOrder { indices: saved.indices, seen: 0, replay: saved.len });
+                        return Some(field);
+                    }
+                    self.pos = start;
+                }
+            }
+        }
+        let order = order.get_or_insert_with(|| {
             let mut indices = [0; MAX_DIRECT];
             for (j, index) in indices[..i].iter_mut().enumerate() {
                 *index = j as u8;
             }
-            ((1u64 << i) - 1, indices)
+            KeyOrder { indices, seen: (1u64 << i) - 1, replay: 0 }
         });
-        // An omitted optional usually leaves the rest in schema order.
-        // Resume matching sequential keys after the first mismatch.
-        let start = self.pos;
-        let next = if i == 0 { 0 } else { usize::from(indices[i - 1]) + 1 };
-        let position = if next != i && fields.get(next).and_then(|f| self.flat_key(f)).is_some() {
-            next
+        if order.replay != 0 {
+            for &index in &order.indices[..i] {
+                order.seen |= 1u64 << index;
+            }
+            order.replay = 0;
+        }
+        // Resume sequentially after omissions. A skip hint points only to
+        // the next required field and never substitutes for a key match.
+        let next = if i == 0 { 0 } else { usize::from(order.indices[i - 1]) + 1 };
+        let mut matched = None;
+        if let Some(field) = fields.get(next) {
+            if !first && self.flat_key(field).is_some() {
+                matched = Some(next);
+            } else if field.optional() && field.lookahead() != 0 {
+                self.pos = start;
+                let required = next + field.lookahead();
+                if self.flat_key(&fields[required]).is_some() {
+                    matched = Some(required);
+                }
+            }
+        }
+        let position = if let Some(index) = matched {
+            index
         } else {
             self.pos = start;
             let key = self.quoted(Some(MAX_KEY)).ok()?;
@@ -819,10 +910,20 @@ impl<'a> Cursor<'a> {
             position
         };
         let bit = 1u64 << position;
-        if *seen & bit != 0 { return None; }
-        *seen |= bit;
-        indices[i] = position as u8;
+        if order.seen & bit != 0 { return None; }
+        order.seen |= bit;
+        order.indices[i] = position as u8;
         Some(&fields[position])
+    }
+
+    #[inline]
+    fn flat_number(&mut self) -> Option<Value> {
+        let at = self.pos;
+        if let Some(n) = self.short_number() {
+            Some(Value::Number(n))
+        } else {
+            numeric(self.number().ok()?, &Node::Number, at).ok()
+        }
     }
 
     fn owned_text(&mut self, limit: usize) -> Decoded<crate::Str> {
@@ -1055,46 +1156,151 @@ impl<'a> Cursor<'a> {
         }
         Ok(&self.text[start..self.pos])
     }
-    // Nine decimal digits fit in a machine word on the MCU and convert to
-    // binary64 exactly. Other spellings, including malformed prefixes, go
-    // through number() for the same rounding and syntax error positions.
-    fn short_number(&mut self) -> Option<f64> {
+    // A group of up to nine digits always fits in a u32. On a 32-bit
+    // MCU this avoids a wide multiply at every byte, even for a u64 ID.
+    #[inline]
+    fn digit_group(bytes: &[u8], start: usize) -> (u32, usize) {
+        let mut end = start;
+        let mut n = 0u32;
+        while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
+            if end - start == 9 {
+                break;
+            }
+            n = n * 10 + u32::from(digit - b'0');
+            end += 1;
+        }
+        (n, end)
+    }
+
+    #[inline]
+    fn first_group(&self) -> Option<(u32, usize, bool)> {
         let bytes = self.text.as_bytes();
         let negative = bytes.get(self.pos) == Some(&b'-');
         let start = self.pos + usize::from(negative);
-        let mut end = start;
-        let mut magnitude = 0u32;
-        while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
-            if end - start == 9 {
-                return None;
-            }
-            magnitude = magnitude * 10 + u32::from(digit - b'0');
-            end += 1;
-        }
-        if end == start
-            || (end - start > 1 && bytes[start] == b'0')
-        {
+        let (n, end) = Self::digit_group(bytes, start);
+        if end == start || (end - start > 1 && bytes[start] == b'0') {
             return None;
         }
-        // Up to nine total digits fit in u32. Both operands are exact
-        // doubles, so one IEEE division gives the correctly rounded value.
-        // Keep exponent forms and longer fractions on the general path.
-        let mut divisor = 1u32;
+        Some((n, end, negative))
+    }
+
+    // Keep the cursor unchanged until the entire shortcut succeeds. Long
+    // decimals and exponents still use the general grammar and conversion.
+    #[inline]
+    fn short_decimal(&self) -> Option<(u32, u32, usize, bool)> {
+        let bytes = self.text.as_bytes();
+        let (mut magnitude, mut end, negative) = self.first_group()?;
+        let mut places = 0;
         if bytes.get(end) == Some(&b'.') {
             end += 1;
+            let start = self.pos + usize::from(negative);
             while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
-                if end - start >= 10 { return None; }
+                if end - start >= 10 {
+                    return None;
+                }
                 magnitude = magnitude * 10 + u32::from(digit - b'0');
-                divisor *= 10;
                 end += 1;
+                places += 1;
             }
-            if divisor == 1 { return None; }
+            if places == 0 {
+                return None;
+            }
         }
-        if matches!(bytes.get(end), Some(b'e' | b'E')) { return None; }
+        if matches!(bytes.get(end), Some(b'0'..=b'9' | b'e' | b'E')) {
+            return None;
+        }
+        Some((magnitude, places, end, negative))
+    }
+
+    fn short_number(&mut self) -> Option<f64> {
+        let (mut n, places, end, negative) = self.short_decimal()?;
         self.pos = end;
-        let mut n = f64::from(magnitude);
-        if divisor != 1 { n /= f64::from(divisor); }
-        Some(if negative { -n } else { n })
+        if places != 0 {
+            // n / 10^p is dyadic exactly when 5^p divides n. For these
+            // inputs an exponent adjustment replaces software double division.
+            let odd = [1, 5, 25, 125, 625, 3125, 15625, 78125, 390625][places as usize];
+            let q = n / odd;
+            if q * odd != n {
+                // Both operands are exact. Divide once for correct rounding.
+                let value = f64::from(n) / f64::from(odd << places);
+                return Some(if negative { -value } else { value });
+            }
+            n = q;
+        }
+        // Up to 30 significant bits and at most eight fractional places.
+        // Normalize in one machine word, including the sign of JSON -0.
+        let sign = u32::from(negative) << 31;
+        let bits = if n == 0 {
+            u64::from(sign) << 32
+        } else {
+            let shift = n.leading_zeros();
+            let normalized = n << shift;
+            let exponent = 1023 + 31 - shift - places;
+            let high = sign | (exponent << 20) | ((normalized & 0x7fff_ffff) >> 11);
+            (u64::from(high) << 32) | u64::from(normalized << 21)
+        };
+        Some(f64::from_bits(bits))
+    }
+
+    // An integer token has at most two complete groups plus two digits.
+    // Overflow, fractions and malformed input return to number() so syntax
+    // errors still precede range errors and retain their original offsets.
+    fn primitive_number(&mut self, kind: u8) -> Option<Primitive> {
+        const POW10: [u32; 10] = [
+            1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+        ];
+        if kind == 10 {
+            return Some(Primitive { kind, bits: self.short_number()?.to_bits() });
+        }
+        if kind == 9 {
+            let (n, places, end, negative) = self.short_decimal()?;
+            // Dividing a rounded significand can double-round the result.
+            // All admitted divisors fit exactly in binary32.
+            if places != 0 && n > 1 << 24 {
+                return None;
+            }
+            let mut value = n as f32;
+            if places != 0 {
+                value /= POW10[places as usize] as f32;
+            }
+            self.pos = end;
+            let bits = (if negative { -value } else { value }).to_bits();
+            return Some(Primitive { kind, bits: u64::from(bits) });
+        }
+        let (first, mut end, negative) = self.first_group()?;
+        let bytes = self.text.as_bytes();
+        let mut n = u64::from(first);
+        if matches!(bytes.get(end), Some(b'0'..=b'9')) {
+            let (second, next) = Self::digit_group(bytes, end);
+            n = n * u64::from(POW10[next - end]) + u64::from(second);
+            end = next;
+            if let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
+                // Even nineteen nines fit in u64.
+                n = n * 10 + u64::from(digit - b'0');
+                end += 1;
+                if let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
+                    n = n.checked_mul(10)?.checked_add(u64::from(digit - b'0'))?;
+                    end += 1;
+                }
+            }
+        }
+        if matches!(bytes.get(end), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+            return None;
+        }
+        let mask = u64::MAX >> (64 - primitives::width(kind)?);
+        let bits = if kind & 1 == 1 {
+            if negative || n > mask {
+                return None;
+            }
+            n
+        } else {
+            if n > (mask >> 1) + u64::from(negative) {
+                return None;
+            }
+            if negative { n.wrapping_neg() & mask } else { n }
+        };
+        self.pos = end;
+        Some(Primitive { kind, bits })
     }
 
     fn token(&mut self, limit: Option<usize>) -> Decoded<Token<'a>> {
@@ -1271,6 +1477,10 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             if let Some(n) = self.cursor.short_number() {
                 return Ok(Value::Number(n));
             }
+        } else if let Node::Primitive(kind) = node {
+            if let Some(value) = self.cursor.primitive_number(*kind) {
+                return Ok(Value::Primitive(value));
+            }
         }
         numeric(self.cursor.number()?, node, at)
     }
@@ -1443,24 +1653,30 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         if self.values < required { return None; }
         let mut bytes = self.bytes;
         let mut cursor = self.cursor;
-        let mut order = None;
+        let mut order: Option<KeyOrder> = None;
         // Avoid retaining a large vector when most fields may be absent.
         let capacity = fields.len().min(required * 2 + 1);
         let mut slots = self.registry.json_slots(capacity);
-        for (i, field) in fields.iter().enumerate() {
+        while slots.len() < fields.len() {
+            let i = slots.len();
             if i != 0 && !cursor.eat(b',') {
                 if i < required { return None; }
                 break;
             }
             cursor.space();
             let key_start = cursor.pos;
-            let field = if order.is_none() && cursor.flat_key(field).is_some() {
+            let expected = match &order {
+                None => Some(&fields[i]),
+                Some(o) if i < usize::from(o.replay) => Some(&fields[usize::from(o.indices[i])]),
+                _ => None,
+            };
+            let field = if let Some(field) = expected.filter(|f| cursor.flat_key(f).is_some()) {
                 field
             } else {
                 // A whitespace-tolerant match can consume the quote before a
                 // malformed colon. Retry from the original opening byte.
                 cursor.pos = key_start;
-                cursor.reordered_key(fields, i, &mut order)?
+                cursor.reordered_key(fields, i, plan, &mut order)?
             };
             let at = cursor.pos;
             let value = match field.action {
@@ -1480,21 +1696,36 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                     }
                     _ => return None,
                 },
-                Action::Number => {
-                    if let Some(n) = cursor.short_number() {
-                        Value::Number(n)
-                    } else {
-                        numeric(cursor.number().ok()?, &Node::Number, at).ok()?
-                    }
-                }
+                Action::Number => cursor.flat_number()?,
                 Action::Primitive => {
-                    let node = &self.schema.nodes[field.child as usize];
-                    numeric(cursor.number().ok()?, node, at).ok()?
+                    let node @ Node::Primitive(kind) = &self.schema.nodes[field.child as usize] else {
+                        return None;
+                    };
+                    if let Some(value) = cursor.primitive_number(*kind) {
+                        Value::Primitive(value)
+                    } else {
+                        numeric(cursor.number().ok()?, node, at).ok()?
+                    }
                 }
                 _ => return None,
             };
             slots.push(value);
             cursor.space();
+            // Only required numbers may have a non-optional hint. Consume
+            // the verified run directly until a key breaks declaration order.
+            if field.flags != 0 && !field.optional() && order.is_none() {
+                for next in &fields[i + 1..=i + field.lookahead()] {
+                    let before = cursor;
+                    if !cursor.eat(b',') { return None; }
+                    cursor.space();
+                    if cursor.flat_key(next).is_none() {
+                        cursor = before;
+                        break;
+                    }
+                    slots.push(cursor.flat_number()?);
+                    cursor.space();
+                }
+            }
         }
         if !cursor.eat(b'}') {
             return None;
@@ -1504,23 +1735,42 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         let shape = if order.is_none() && slots.len() == fields.len() {
             self.registry.schema_shape(&plan.shape, fields.iter().map(|f| f.key.as_ref()))?
         } else {
-            // Uniqueness plus the required count proves that every omitted
-            // field is optional. Only actual keys contribute storage.
-            let wire = (0..slots.len()).map(|i| {
-                let index = order.as_ref().map_or(i, |(_, indices)| usize::from(indices[i]));
-                &fields[index]
-            });
-            if slots.len() != fields.len() {
-                let mut present = 0;
-                key_bytes = 0;
-                for f in wire.clone() {
-                    present += usize::from(!f.optional);
-                    key_bytes += f.key.len();
+            let index = |i: usize| order.as_ref().map_or(i, |o| usize::from(o.indices[i]));
+            let count = slots.len();
+            let wire = (0..count).map(|i| &fields[index(i)]);
+            let mut saved = plan.alternate.as_deref().map(RefCell::borrow_mut);
+            let hit = saved.as_ref().is_some_and(|s| count == usize::from(s.len)
+                && order.as_ref().map_or(s.prefix == s.len, |o| o.replay == s.len));
+            if !hit {
+                // Uniqueness plus the required count proves that every omitted
+                // field is optional. Charge only keys that are actually present.
+                if count < fields.len() {
+                    let mut present = 0;
+                    key_bytes = 0;
+                    for f in wire.clone() {
+                        present += usize::from(!f.optional());
+                        key_bytes += f.key.len();
+                    }
+                    if present != required { return None; }
                 }
-                if present != required { return None; }
+                if let Some(s) = &mut saved {
+                    s.shape = Default::default();
+                    s.key_bytes = key_bytes as u16;
+                    s.len = count as u8;
+                    s.prefix = (0..count).take_while(|&i| index(i) == i).count() as u8;
+                    for i in 0..count {
+                        s.indices[i] = index(i) as u8;
+                    }
+                }
             }
-            // Never install a subset or permutation in the full-order cache.
-            self.registry.schema_shape(&Default::default(), wire.map(|f| f.key.as_ref()))?
+            let uncached = Default::default();
+            let cache = if let Some(s) = &saved {
+                key_bytes = usize::from(s.key_bytes);
+                &s.shape
+            } else {
+                &uncached
+            };
+            self.registry.schema_shape(cache, wire.map(|f| f.key.as_ref()))?
         };
         let text_and_keys = key_bytes + (self.bytes - bytes);
         self.bytes = bytes;
@@ -1589,7 +1839,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 if let crate::object_shapes::Properties::Shaped { slots, .. } =
                     &mut object.borrow_mut().properties
                 {
-                    let required = fields.iter().take_while(|f| !f.optional).count();
+                    let required = fields.iter().take_while(|f| !f.optional()).count();
                     slots.reserve_exact(required);
                 }
             }
@@ -1676,7 +1926,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         }
         if let Some(fields) = fields {
             for (i, field) in fields.iter().enumerate() {
-                if !field.optional && seen[i / 64] & (1 << (i % 64)) == 0 {
+                if !field.optional() && seen[i / 64] & (1 << (i % 64)) == 0 {
                     return Err(error("missing", self.cursor.pos - 1).field(&field.key));
                 }
             }
@@ -2053,6 +2303,74 @@ mod tests {
             bytes[at + relative] = replacement;
             assert!(Schema::parse(&bytes).is_err(), "{bytes:?}");
         }
+    }
+
+    #[test]
+    fn numeric_runs_and_cached_orders_check_every_key_and_optional_boundary() {
+        // a, b?, c?, d, e, f, g, h?. The b/c hints skip to d, which
+        // starts a run of four required numeric fields.
+        let flags = [2, 146, 138, 26, 2, 2, 2, 130];
+        let mut object = vec![15, 8, 0];
+        for (i, flag) in flags.into_iter().enumerate() {
+            object.extend_from_slice(&[1, 0, b'a' + i as u8, 0, i as u8, flag]);
+        }
+        let s = schema(&[&[2], &object]);
+        for (i, malformed) in [
+            (0, 10),  // numeric run crosses an optional
+            (1, 138), // skip ends on another optional
+            (2, 146), // skip crosses a required key
+            (3, 42),  // run exceeds the schema
+            (3, 8),   // metadata on a general action
+            (7, 138), // skip exceeds the schema
+        ] {
+            let mut wire = s.bytes().to_vec();
+            wire[5 + 3 + i * 6 + 5] = malformed;
+            assert!(Schema::parse(&wire).is_err());
+        }
+        let Node::Object(node) = s.nodes.last().unwrap() else { panic!() };
+        let plan = node.direct.as_deref().unwrap();
+        let input = |keys: &str, base: usize| {
+            let fields = keys.chars().enumerate().map(|(i, c)| format!(r#""{c}":{}"#, i + base))
+                .collect::<Vec<_>>();
+            format!("{{{}}}", fields.join(","))
+        };
+        let mut registry = Registry::default();
+        let mut held = Vec::new();
+        for (base, keys) in [
+            "abcdefgh", "adefg", "adefg", "adegf", "abcdefgh", "abcdefg",
+            "gfeda", "gfeda", "gfedah", "gfeda", "gfeadc", "acdefg", "acdefg",
+        ].into_iter().enumerate() {
+            let text = input(keys, base);
+            let mut decoder = Decoder {
+                cursor: Cursor { text: &text, pos: 1 }, schema: &s, registry: &mut registry,
+                buffers: &mut crate::buffers::Registry::default(), other: 0, dynamic: false,
+                values: keys.len(), bytes: MAX_DECODED,
+            };
+            let value = decoder.flat_object(&node.fields, plan).unwrap().unwrap();
+            assert_eq!(decoder.values, 0);
+            assert_eq!(decoder.cursor.pos, text.len());
+            if keys != "abcdefgh" {
+                let alt = plan.alternate.as_ref().unwrap().borrow();
+                assert_eq!(usize::from(alt.len), keys.len());
+                assert!(alt.indices[..keys.len()].iter().copied().eq(keys.bytes().map(|b| b - b'a')));
+            }
+            held.push((keys, value));
+        }
+        for (base, (keys, value)) in held.iter().enumerate() {
+            let Value::Object(obj) = value else { panic!() };
+            for (i, c) in keys.chars().enumerate() {
+                let key = c.to_string();
+                assert_eq!(obj.borrow().properties.find(&key), Some(i));
+                assert_eq!(field(value, &key), Value::Number((i + base) as f64));
+            }
+        }
+        // Changing a previously cached suffix must reconstruct the seen
+        // bits. The old shape cannot hide duplicates or supply missing keys.
+        for (keys, code) in [("acdefa", "duplicate"), ("acdef", "missing"), ("acdefgg", "duplicate")] {
+            let error = parse(&s, &input(keys, 0)).unwrap_err();
+            assert_eq!(error.code, code);
+        }
+        parse(&s, &input("acdefg", 0)).unwrap();
     }
 
     #[test]
@@ -2659,6 +2977,86 @@ mod tests {
         assert_eq!(e.code, "syntax");
         assert!(e.path.len() <= 128 && e.path.ends_with("..."));
         assert_eq!(e.offset, long.find('?').unwrap());
+    }
+
+    #[test]
+    fn integer_groups_match_signed_and_unsigned_wire_ranges() {
+        for kind in 1..=8 {
+            let node = Node::Primitive(kind);
+            let width = primitives::width(kind).unwrap();
+            let max = (1i128 << (width - u32::from(kind & 1 == 0))) - 1;
+            let min = if kind & 1 == 0 { -max - 1 } else { 0 };
+            for value in [
+                min - 1, min, min + 1, -1, 0, 1, 999_999_999, 1_000_000_001,
+                9_007_199_254_740_993, 999_999_999_999_999_999, 1_000_000_000_000_000_000,
+                9_999_999_999_999_999_999, 10_000_000_000_000_000_001, max - 1, max, max + 1,
+            ] {
+                let input = format!("[{value}]");
+                let mut c = Cursor { text: &input, pos: 1 };
+                let fast = c.primitive_number(kind);
+                match numeric(&input[1..input.len() - 1], &node, 1) {
+                    Ok(Value::Primitive(expected)) => {
+                        let actual = fast.unwrap();
+                        assert_eq!((actual.kind, actual.bits), (kind, expected.bits), "{input}");
+                        assert_eq!(c.pos, input.len() - 1);
+                    }
+                    Err(_) => {
+                        assert!(fast.is_none(), "{input}");
+                        assert_eq!(c.pos, 1);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let s = schema(&[&[4, 7]]);
+        for (text, code, at) in [
+            ("-0", "range", 0),
+            ("1e0", "range", 0),
+            ("1.0", "range", 0),
+            ("18446744073709551616", "range", 0),
+            ("123456789012345678901", "range", 0),
+            ("18446744073709551616e+", "syntax", 22),
+            ("-01", "syntax", 2),
+        ] {
+            let err = parse(&s, text).unwrap_err();
+            assert_eq!((err.code, err.offset), (code, at), "{text}");
+        }
+    }
+
+    #[test]
+    fn short_float_leaves_match_wire_rounding_at_every_decimal_scale() {
+        let mut seed = 17u32;
+        for places in 0..=8 {
+            for i in 0..320 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Include powers of two, exact dyadics and general decimal fractions.
+                let n = match i {
+                    0 => 0,
+                    1..=30 => 1 << (i - 1),
+                    31..=33 => (1 << 24) + i - 32,
+                    34..=63 => i * 5u32.pow(places),
+                    _ => seed % 1_000_000_000,
+                };
+                let mut literal = format!("{n:0width$}", width = places as usize + 1);
+                if places != 0 {
+                    literal.insert(literal.len() - places as usize, '.');
+                }
+                for sign in ["", "-"] {
+                    let text = format!("{sign}{literal}");
+                    let mut c = Cursor { text: &text, pos: 0 };
+                    assert_eq!(c.short_number().unwrap().to_bits(), text.parse::<f64>().unwrap().to_bits());
+                    assert_eq!(c.pos, text.len());
+                    c.pos = 0;
+                    if let Some(v) = c.primitive_number(9) {
+                        assert_eq!(v.bits, u64::from(text.parse::<f32>().unwrap().to_bits()), "{text}");
+                        assert_eq!(c.pos, text.len());
+                    } else {
+                        assert!(places != 0 && n > 1 << 24);
+                        assert_eq!(c.pos, 0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

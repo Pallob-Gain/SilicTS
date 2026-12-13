@@ -291,10 +291,15 @@ enum Storage {
     Shared(Rc<[u8]>),
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     Json(json_text::Text),
+    // Six UTF-8 bytes, two lengths and the hash fit beside the discriminant
+    // inside the existing three-word Str on a 32-bit target.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    Inline { bytes: [u8; 6], lengths: u8, hash: [u8; 4] },
 }
 
 #[derive(Clone)]
 pub(crate) struct Str(Storage);
+const _: () = assert!(std::mem::size_of::<Str>() <= 3 * std::mem::size_of::<usize>());
 impl Str {
     pub(crate) const fn fixed(value: &'static FixedString) -> Self {
         Self(Storage::Fixed(value))
@@ -395,6 +400,15 @@ impl Str {
                     if consumed >= json_text::PREFIX {
                         return Some(Self(Storage::Json(json_text::Text::new(&text[start..end], units, hash))));
                     }
+                    if end - start <= 6 {
+                        // The scan reached a real closing quote, so the entire
+                        // payload is valid UTF-8. No substring of a code point.
+                        let mut bytes = [0; 6];
+                        let len = end - start;
+                        bytes[..len].copy_from_slice(&text.as_bytes()[start..end]);
+                        let lengths = len as u8 | ((units as u8) << 4);
+                        return Some(Self(Storage::Inline { bytes, lengths, hash: hash.to_ne_bytes() }));
+                    }
                     return Some(Self::build(&text[start..end], "", units, hash));
                 }
                 0..=31 | b'\\' => return None,
@@ -450,6 +464,12 @@ impl Str {
             Storage::Shared(s) => unsafe { std::str::from_utf8_unchecked(&s[HEADER..]) },
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
             Storage::Json(s) => s.text(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Inline { bytes, lengths, .. } => {
+                // SAFETY: json_string copies a complete UTF-8 payload and
+                // stores its byte length in the low nibble. Both are immutable.
+                unsafe { std::str::from_utf8_unchecked(&bytes[..usize::from(lengths & 15)]) }
+            },
         }
     }
     /// The shared allocation includes the metric header. Computing the
@@ -461,6 +481,8 @@ impl Str {
             Storage::Shared(s) => s.len() - HEADER,
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
             Storage::Json(s) => s.text().len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Inline { lengths, .. } => usize::from(lengths & 15),
         }
     }
     pub(crate) fn utf16_len(&self) -> usize {
@@ -469,6 +491,8 @@ impl Str {
             Storage::Shared(s) => u32::from_ne_bytes(s[..4].try_into().unwrap()) as usize,
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
             Storage::Json(s) => s.units(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Inline { lengths, .. } => usize::from(lengths >> 4),
         }
     }
     pub(crate) fn fingerprint(&self) -> u32 {
@@ -477,6 +501,8 @@ impl Str {
             Storage::Shared(s) => u32::from_ne_bytes(s[4..HEADER].try_into().unwrap()),
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
             Storage::Json(s) => s.fingerprint(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+            Storage::Inline { hash, .. } => u32::from_ne_bytes(*hash),
         }
     }
 }
@@ -612,6 +638,10 @@ mod tests {
             let input = format!("  \"{text}\",");
             let mut pos = 2;
             let actual = Str::json_string(&input, &mut pos, text.len()).unwrap();
+            assert_eq!(matches!(actual.0, Storage::Inline { .. }), text.len() <= 6);
+            let copy = actual.clone();
+            drop(input);
+            assert_eq!(copy.append("!"), format!("{text}!"));
             let expected = Str::from(text);
             assert_eq!(actual, expected);
             assert_eq!(actual.utf16_len(), expected.utf16_len());

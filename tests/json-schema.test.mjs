@@ -139,7 +139,27 @@ test('flat mixed records select slot actions and larger objects carry UTF-8 sort
 		i += 3;
 	}
 	assert.deepEqual(ordinals, [3, 1, 5, 7, 0, 6, 4, 2]);
-	assert.deepEqual(actions, [130, 5, 2, 2, 2, 2, 5, 2]);
+	assert.deepEqual(actions, [130 | (1 << 3), 5, 2 | (3 << 3), 2, 2, 2, 5, 2]);
+});
+
+test('flat plans bound numeric runs and skip optional groups using only spare action bits', () => {
+	const required = Array.from({length: 19}, (_, i) => 'n' + i + ': number').join(';');
+	const {schemas: [plan]} = inspect(`
+		interface Frame { id: boolean; a?: number; b?: boolean; ${required}; note?: number }
+		const value = JSON.parse<Frame>('{}');
+	`);
+	const actions = [];
+	assert.deepEqual(plan.slice(6, 9), [15, 23, 0]);
+	for (let i = 9; i < plan.length;) {
+		i += 2 + plan[i] + (plan[i + 1] << 8);
+		actions.push(plan[i + 2]);
+		i += 3;
+	}
+	assert.deepEqual(actions, [
+		5, 130 | (2 << 3), 133 | (1 << 3),
+		2 | (15 << 3), ...Array(15).fill(2), 2 | (2 << 3), 2, 2,
+		130,
+	]);
 });
 
 test('nested required fields carry one ordered plan while pure numeric records stay packed', () => {

@@ -300,12 +300,29 @@ function planObject(fields, nodes) {
 	if (!flat && !direct && fields.length < 8) return;
 	const order = fields.map(({ key }, index) => ({ index, bytes: Buffer.from(key) }))
 		.sort((a, b) => Buffer.compare(a.bytes, b.bytes));
-	return fields.map(({ key, id, optional }, i) => ({
+	// Use the four spare bits of a flat action for bounded lookahead.
+	// Skip absent optionals only after matching the actual required key.
+	// Decode runs of required numbers with one action dispatch per run.
+	const plans = fields.map(({ key, id, optional }, i) => ({
 		key, id, ordinal: order[i].index,
-		// Compile every leaf action here. Its high bit marks an optional
-		// field, so a record with missing keys needs no extra schema bytes.
 		action: flat ? (nodes[id].tag === N.BOOL ? 5 : nodes[id].tag) | (optional ? 0x80 : 0) : Number(optional),
 	}));
+	if (flat && fields.length >= 8) {
+		for (let i = 0; i < fields.length; i++) {
+			const optional = fields[i].optional;
+			if (!optional && plans[i].action !== N.NUMBER) continue;
+			let end = i + 1;
+			if (optional) {
+				while (end < fields.length && fields[end].optional) end++;
+				if (end < fields.length && end - i <= 15) plans[i].action |= (end - i) << 3;
+			} else {
+				while (end < fields.length && end - i < 16 && plans[end].action === N.NUMBER) end++;
+				plans[i].action |= (end - i - 1) << 3;
+				i = end - 1;
+			}
+		}
+	}
+	return plans;
 }
 
 // Child IDs precede their parent. The final node is the root.

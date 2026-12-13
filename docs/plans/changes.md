@@ -2143,3 +2143,19 @@ binary64 rounding. No interpreter operation is needed in the proven kernel.
 The [conversion probe](../../tests/native-cast-calls.test.mjs) compared
 the interpreter, fixed AOT and budgeted AOT and inspected their native call
 signatures. The Rust range test covers all 64 pairs of integer types.
+
+### Compiled JSON runs and inline telemetry text
+
+New [UVM38 field actions](../spec/package-v38.md#compiled-field-plans) describe
+runs of required numbers and skips across absent optional keys. Each eligible
+plan can remember one alternate permutation. Matching checks keys and decodes
+fresh values. The decoder checks exact integer ranges, skips software division
+for exact short binary fractions and avoids a heap allocation for plain labels
+up to six bytes without growing the three-word string handle.
+
+Focused schema, text and decoder tests passed. On ES3C28P the 22-field
+[telemetry probe](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
+moved from 112.563 to 81.547 µs per full record, from 153.172 to 76.781 µs
+with four keys omitted and from 196.266 to 76.578 µs in reversed order.
+Application flash grew by 10,176 bytes. Linker RAM stayed at 76,711 bytes.
+The bounded permutation cache uses runtime memory, excluded from that RAM figure.

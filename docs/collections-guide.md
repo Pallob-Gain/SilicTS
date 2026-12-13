@@ -155,6 +155,24 @@ The ID stays exact above the safe integer range of an ordinary number. Integer f
 
 Concrete schemas support nested data objects, arrays, tuples, string-keyed records, scalar literals, distinguishable unions and discriminated objects. A late discriminator needs lookahead. Recursive application schemas, class constructors and accessors are unsupported. The compiler rejects unresolved generic arguments. The typed decoder accepts at most 65,536 input bytes, 16 levels, 256 materialized values and 16 KiB of decoded string data. Dynamic `JsonValue` roots use the smaller limits below.
 
+For eligible flat records with 8–64 fields, the [compiled field plan](spec/package-v38.md#compiled-field-plans)
+groups consecutive required `number` fields and identifies optional fields
+that can be skipped together. The decoder caches one alternate key order
+alongside the declared order. It checks every incoming key, preserves input
+order and returns fresh values even when successive messages share a layout.
+
+The decoder reads fixed-width integers in groups of up to nine digits and
+checks their range without converting through floating point. Short decimals
+use a direct conversion when it preserves rounding and signed zero. Longer
+decimals, exponents and fractions that could round twice use the general
+parser for the requested precision.
+
+Plain JSON strings of up to six UTF-8 bytes, including short Unicode labels,
+fit inside the existing string handle. This avoids a separate allocation per
+label and keeps the hash and UTF-16 length available. Resource accounting
+still charges the decoded bytes. Longer and escaped strings keep their
+existing storage paths.
+
 ## Recoverable JSON input
 
 The SDK module `@silicts/json` provides `tryParse(text)`. The legacy `@uvm/json` alias resolves to the same module. It returns `{ ok, value, error }`, allowing a future request handler to reject malformed data and keep serving requests.
