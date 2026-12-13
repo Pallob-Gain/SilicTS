@@ -2317,3 +2317,9 @@ An unobserved Base64 field can now validate padding, escapes and decoded byte li
 A closed factory can supply a private module owner when every use follows initialization. Eligible repeated calls pass bounded immutable view references in the existing argument window. Numeric field copies depend on the safety of every source write, including later writes in callbacks. An unsafe write propagates through the dependency graph. Replaced views, alternate returns, escaping owners and oversized calls retain ordinary access.
 
 All 12 module-owner checks passed. The [muted Music comparison](es3c28p-typed-checks.md#private-factory-views-during-music-playback) measured a 28.9% reduction in median drawing time with unchanged minimum free internal RAM and main stack during playback.
+
+### S2c · Direct typed map loops
+
+Prove the length snapshot, independent source and fresh output for simple inlined typed and packed array mappers. Use native views for the loop with checked conversion fallback. Mutating, guarded or ambiguous callbacks retain ordinary lowering. The paired benchmark now converts its explicit length to the constructor's numeric type.
+
+The [native comparison](../../tests/view-map-aot.test.mjs) matched all nine outputs and 1,071 instructions before and after reset. The packed block tests passed. ES3C28P produced matching results for map and the explicit loop, including repeated allocations. The yield-inclusive timings are scheduler-sensitive.

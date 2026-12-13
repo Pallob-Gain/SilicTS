@@ -35,6 +35,129 @@ fn eligible(function: &Function) -> bool {
         })
 }
 
+// Typed-array map lowering uses a length snapshot, a fresh same-kind view
+// and private read/write argument windows. Prove the loop from bytecode:
+// annotations alone prove neither the view kind nor the absence of aliases.
+struct ViewMap {
+    length: usize,
+    length_copy: usize,
+    index: usize,
+    more: usize,
+    read: usize,
+    store: usize,
+    input: usize,
+    output: usize,
+    item: usize,
+    read_op: usize,
+    write_op: usize,
+}
+
+impl ViewMap {
+    fn recognize(program: &Program, f: &Function, head: usize, end: usize) -> Option<Self> {
+        use Operation::Value as V;
+        // eligible() has excluded handlers, catch edges and resumable
+        // functions. Reject internal entries and non-scalar callbacks below.
+        if head < 7 || end < head + 13 || end - head > 48 { return None; }
+        let op = |pc: usize| f.blocks[pc].operation;
+        let read = head + 5;
+        let store = end - 2;
+        let V { opcode: 54, a: length, b: 3, c: args } = op(head - 7) else { return None };
+        let source = args & 0xffff;
+        let V { opcode: 0, a: zero, b: z, .. } = op(head - 6) else { return None };
+        let V { opcode: 0, a: one, b: step, .. } = op(head - 5) else { return None };
+        let V { opcode: 3, a: index, b: seed, c: 0 } = op(head - 4) else { return None };
+        let V { opcode: 3, a: init, b: from, c: 0 } = op(head - 3) else { return None };
+        let V { opcode: 3, a: length_copy, b: count, c: 0 } = op(head - 2) else { return None };
+        let V { opcode: 54, a: result, b: 34, c: alloc } = op(head - 1) else { return None };
+        let V { opcode: 10, a: more, b: lhs, c: rhs } = op(head + 1) else { return None };
+        let V { opcode: 54, a: item, b: read_op @ (36 | 38..=46), c: get } = op(read) else { return None };
+        let V { opcode: 54, a: ignored, b: write_op @ (37 | 47..=55 | 57), c: put } = op(store) else { return None };
+        let input = get & 0xffff;
+        let output = put & 0xffff;
+        let copy = |pc, dest, src| matches!(op(pc), V { opcode: 3, a, b, c: 0 } if a == dest && b == src);
+        if args >> 16 != 1 || crate::integer::unsigned_literal(program, z) != Some(0)
+            || crate::integer::unsigned_literal(program, step) != Some(1)
+            || seed != zero || from != source || count != length || length_copy != init + 1
+            || alloc != ((2 << 16) | init) || lhs != index || rhs != length || get >> 16 != 2 || put >> 16 != 3
+            || !matches!(op(head), Operation::Poll)
+            || !matches!(op(head + 2), Operation::Branch { register, when_false } if register == more && when_false == end + 1)
+            || !copy(read - 2, input, source) || !copy(read - 1, input + 1, index)
+            || !matches!(op(read + 1), Operation::ProvenUnwrap)
+            || !copy(store - 3, output, result) || !copy(store - 2, output + 1, index)
+            || !matches!(op(store - 1), V { opcode: 3, a, c: 0, .. } if a == output + 2)
+            || !matches!(op(end - 1), V { opcode: 4, a, b, c } if a == index && b == index && c == one)
+            || !matches!(op(end), Operation::Jump { target } if target == head)
+            || !f.blocks[read + 2..store - 3].iter().all(|b|
+                matches!(super::bitwise::decode(b.operation), V { opcode: 0 | 3..=8 | 13 | 60 | 90..=96, .. }))
+        { return None; }
+
+        // Nothing can enter partway, replace a receiver, observe the ignored
+        // store result or read a private slot through a managed operation.
+        let slots = [(length, head - 7), (zero, head - 6), (one, head - 5), (index, head - 4),
+            (init, head - 3), (length_copy, head - 2), (result, head - 1), (more, head + 1),
+            (input, read - 2), (input + 1, read - 1), (item, read), (output, store - 3),
+            (output + 1, store - 2), (output + 2, store - 1), (ignored, store)];
+        for (i, &(r, _)) in slots.iter().enumerate() {
+            if r < f.arity || r == source || slots[..i].iter().any(|&(s, _)| r == s) { return None; }
+        }
+        for block in &f.blocks {
+            let pc = block.pc;
+            if pc != end && target(block.operation).is_some_and(|t| (head - 6..=end).contains(&t) || pc > end && t <= end) {
+                return None;
+            }
+            for r in writes(block.operation).into_iter().flatten() {
+                if r == source && (head - 7..=end).contains(&pc)
+                    || slots.iter().any(|&(s, def)| r == s && pc != def && !(r == index && pc == end - 1))
+                { return None; }
+            }
+            let mut invalid = false;
+            reads(block.operation, |r| {
+                invalid |= r == ignored || (r == input || r == input + 1) && pc != read
+                    || (output..=output + 2).contains(&r) && pc != store
+                    || (r == init || r == length_copy) && pc != head - 1
+                    || (r == index || r == item || r == more) && !(head..=end).contains(&pc)
+                    || r == length && pc != head - 2 && !(head..=end).contains(&pc)
+                    || r == result && pc <= end && pc != store - 3;
+            });
+            if invalid { return None; }
+        }
+        Some(Self { length, length_copy, index, more, read, store, input, output, item, read_op, write_op })
+    }
+
+    fn windows(&self, a: &Analysis) -> Option<[Read; 2]> {
+        let Self { length, index, read, store, input, output, item, read_op, write_op, .. } = *self;
+        let value = output + 2;
+        let &(checked, tag) = a.read_checks.get(&(read + 1))?;
+        let kind = a.kinds[value];
+        if !a.buffer_reads[read] || checked != item || a.kinds[item] != super::rep_kind(tag)
+            || [length, index, input + 1, output + 1].iter().any(|&r| a.kinds[r] != Kind::UInt32)
+            || (read - 5..=store + 2).any(|pc| !a.pure[pc] && ![read - 2, read, store - 3, store].contains(&pc))
+            || !a.dirty_at[read - 2].is_empty()
+            || a.dirty_at[read].iter().any(|&r| r != input + 1)
+            || !a.dirty_at[store - 3].is_empty()
+            || a.dirty_at[store].iter().any(|&r| r != output + 1 && r != value)
+        { return None; }
+        let (mode, view) = match (read_op, write_op, a.kinds[item], kind) {
+            (36, 37, Kind::Primitive(t), Kind::Primitive(u)) if t == u =>
+                (Mode::Packed(t), 10 + usize::from(t)),
+            (36, 48 | 49, Kind::Number, Kind::Number | Kind::UInt32) =>
+                (Mode::Numeric(write_op - 47), write_op - 47),
+            (36, 57, Kind::Number, Kind::Number | Kind::UInt32) => (Mode::Byte, 10),
+            (38..=46, 47..=55, Kind::Number, Kind::Number | Kind::UInt32) if read_op + 9 == write_op =>
+                (Mode::Numeric(read_op - 38), write_op - 47),
+            _ => return None,
+        };
+        // The first checked operation pins its own independent, fixed-size
+        // view. Each side retains its own cold path, including conversions.
+        let access = |pc, receiver, destination, mode, copy| Read {
+            pc, pair: None, length: None, copy: Some(copy), receiver, destination,
+            index: receiver + 1, index_type: "i32", bounded: true, mode,
+        };
+        Some([access(read, input, item, mode, read - 2),
+            access(store, output, value, Mode::ViewStore(view, kind), store - 3)])
+    }
+}
+
 // The general unsigned proof intentionally ignores nested loops. A canonical
 // inner for-loop resets its private counter before every entry, so we can
 // prove that counter locally without knowing anything about the outer bound.
@@ -75,6 +198,18 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
         let end = block.pc;
         if head >= end {
             continue;
+        }
+        if let Some(map) = ViewMap::recognize(program, function, head, end) {
+            // The counter starts at zero and increments by one only when
+            // below a successful u32 snapshot. Do not narrow the mapped value.
+            let indices = [map.index, map.input + 1, map.output + 1];
+            if indices.iter().all(|&r| kinds[r].numeric()) {
+                for r in indices { kinds[r] = Kind::UInt32; }
+                kinds[map.length] = Kind::UInt32;
+                kinds[map.length_copy] = Kind::UInt32;
+                kinds[map.more] = Kind::Bool;
+                continue;
+            }
         }
         // Dense loops seed a private counter with zero and advance once.
         // Map and reduce snapshot the length and increment after the callback.
@@ -814,6 +949,14 @@ impl Loops {
                 .any(|b| matches!(b.operation, Operation::Call { .. }))
             {
                 continue;
+            }
+            if result.indexed.len() + result.fixed.len() <= 2 {
+                if let Some(map) = ViewMap::recognize(program, function, start, end) {
+                    if let Some(pair) = map.windows(analysis) {
+                        result.indexed.extend(pair);
+                        continue;
+                    }
+                }
             }
             let effects: Vec<_> = region.iter().filter(|b| !analysis.pure[b.pc]).collect();
             if let Some(store) = effects.last().and_then(|b| Read::indexed_store(function, analysis, start, end, b.pc)) {

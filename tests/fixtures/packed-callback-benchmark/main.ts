@@ -8,7 +8,7 @@ function mapped():f32 {
 }
 function looped():f32 {
  const length=u32(input.length);
- const output=new PackedArray<f32>(length);
+ const output=new PackedArray<f32>(Number(length));
  for(let i:u32=u32(0);i<length;i++)output[i]=input[i]*f32(2);
  return output[127];
 }
