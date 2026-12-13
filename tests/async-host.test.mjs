@@ -21,9 +21,9 @@ after(() => {
 	}
 });
 
-function compile(source) {
+function compile(source, packageVersion) {
 	const input = join(directory, `${sequence++}.uvm`);
-	writeFileSync(input, compileSource(source, { fileName: join(directory, 'main.ts') }));
+	writeFileSync(input, compileSource(source, { fileName: join(directory, 'main.ts'), packageVersion }));
 	return input;
 }
 function snapshots(stdout) {
@@ -52,9 +52,9 @@ test('headless EOF keeps an interval alive until its callback clears it', () => 
 	assert.deepEqual(decodeOutput(result.stdout).flatMap(reply => reply.logs), ['1', '2', '3']);
 });
 
-async function recover(command) {
-	const input = compile(`console.log('started');
-		await new Promise<void>(resolve=>setTimeout(resolve,100));console.log('finished');`);
+async function recover(command, source) {
+	const input = compile(source ?? `console.log('started');
+		await new Promise<void>(resolve=>setTimeout(resolve,100));console.log('finished');`, source ? 38 : undefined);
 	const child = spawn(runtime, [input], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 	let buffer = '', stderr = '', closing;
 	const replies = [];
@@ -92,6 +92,38 @@ async function recover(command) {
 test('reset drops suspended work from the previous mount', async () => {
 	const replies = await recover('reset');
 	assert.deepEqual(replies.flatMap(reply => reply.logs), ['started', 'started', 'finished']);
+});
+
+test('reset and disposal isolate live callback cells across private async iterator suspension', async () => {
+	const source = `
+		async function work(start:number) {
+			let total = 0;
+			const add = (v:number) => { total += v; return total; };
+			const steps = {
+				[Symbol.asyncIterator]() {
+					let i = start;
+					return { async next():Promise<IterationResult<number>> {
+						if (i === 4) return {done:true};
+						return {value:i++ & 3};
+					} };
+				}
+			};
+			console.log('open');
+			for await (const value of steps) {
+				if (value === 2) await new Promise<void>(resolve => setTimeout(() => {
+					total += 10;
+					resolve();
+				}, 100));
+				add(value);
+			}
+			console.log('finished', total);
+		}
+		await work(1);`;
+	const reset = await recover('reset', source);
+	assert.deepEqual(reset.flatMap(f => f.logs), ['open', 'open', 'finished 16']);
+	const disposed = await recover('dispose', source);
+	assert.deepEqual(disposed.flatMap(f => f.logs), ['open']);
+	assert.equal(disposed.at(-1).disposed, true);
 });
 
 test('dispose cancels pending timers and Promise continuations', async () => {

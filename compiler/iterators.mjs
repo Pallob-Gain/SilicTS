@@ -151,6 +151,14 @@ export class IteratorLanguage {
 		const local = (id, write = false) => {
 			if (!ts.isIdentifier(id)) return false;
 			const symbol = this.compiler.resolveSymbol(id), decl = symbol?.valueDeclaration;
+			// A required numeric argument already belongs to this async
+			// activation. Keep a live cell if another callback can change it.
+			if (decl && ts.isParameter(decl) && decl.parent === owner && ts.isIdentifier(decl.name) &&
+				decl.type?.kind === ts.SyntaxKind.NumberKeyword && !decl.questionToken &&
+				!decl.initializer && !decl.dotDotDotToken) {
+				captures.add(symbol);
+				return true;
+			}
 			if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
 				!ts.isVariableStatement(decl.parent.parent) ||
 				(!factoryLocals.has(symbol) && (decl.parent.parent.parent !== block ||
@@ -168,9 +176,13 @@ export class IteratorLanguage {
 			if (ts.isParenthesizedExpression(expr)) return number(expr.expression);
 			if (ts.isNumericLiteral(expr)) return true;
 			if (ts.isIdentifier(expr)) return local(expr);
+			if (ts.isPrefixUnaryExpression(expr) && [k.TildeToken, k.PlusToken, k.MinusToken].includes(expr.operator))
+				return number(expr.operand);
 			if (ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr))
 				return [k.PlusPlusToken, k.MinusMinusToken].includes(expr.operator) && local(expr.operand, true);
-			return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken].includes(expr.operatorToken.kind) &&
+			return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken,
+				k.AmpersandToken, k.BarToken, k.CaretToken, k.LessThanLessThanToken,
+				k.GreaterThanGreaterThanToken, k.GreaterThanGreaterThanGreaterThanToken].includes(expr.operatorToken.kind) &&
 				number(expr.left) && number(expr.right);
 		};
 		// Every factory local is initialized once at loop entry. Register
@@ -209,7 +221,8 @@ export class IteratorLanguage {
 				const inside = nested || ts.isFunctionLike(child) || ts.isClassLike(child);
 				return ts.forEachChild(child, item => elsewhere(item, inside));
 			};
-			if (!elsewhere(block)) this.compiler.asyncLanguage.captured.delete(symbol);
+			const scope = ts.isParameter(symbol.valueDeclaration) ? owner : block;
+			if (!ts.forEachChild(scope, child => elsewhere(child))) this.compiler.asyncLanguage.captured.delete(symbol);
 		}
 	}
 	inlineAsyncLoop(fn, node, { steps, setup }) {

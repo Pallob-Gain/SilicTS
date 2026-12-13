@@ -10,6 +10,26 @@ import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const source = `
+async function maskSteps(start:number, stop:number, mask:number) {
+	const job = Promise.resolve(0).then(() => { mask = 1; });
+	const values = {
+		[Symbol.asyncIterator]() {
+			let i = start;
+			return {
+				async next(): Promise<IterationResult<number>> {
+					if (i >= stop) return { done: true };
+					return { value: i++ & mask };
+				}
+			};
+		}
+	};
+	let total = 0;
+	const add = (x:number) => { total += x; return total; };
+	for await (const x of values) add(x);
+	await job;
+	console.log('masked', total, mask);
+}
+await maskSteps(2, 6, 7);
 async function collect() {
 	let seed = 1;
 	const source = {
@@ -164,6 +184,9 @@ test('private factory state and projected ranges omit iterator allocation only f
 			return collection ? binary[p] === OP.VALUE_OP && binary.readUInt16LE(p + 2) : binary[p];
 		});
 	};
+	const masks = ops('maskSteps');
+	assert.equal(masks.filter(op => op === OP.CLOSURE).length, 1, 'only the queued mutation needs a closure');
+	assert.ok(!masks.includes(OP.INVOKE_METHOD) && !masks.includes(OP.STRUCT_NEW));
 	const snapshots = ops('snapshots', true);
 	assert.equal(snapshots.filter(n => n === COLLECTION.CURSOR_NEXT).length, 1);
 	assert.equal(snapshots.filter(n => n === COLLECTION.CURSOR_DONE).length, 1);

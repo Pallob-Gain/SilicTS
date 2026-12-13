@@ -2052,3 +2052,11 @@ on success and catch edges, including retries. Roots must remain stable
 on every path back to the call. The first copies, polls, callee reads,
 throws and mutations retain their original execution order. The focused
 shared-owner tests passed on interpreter and both LLVM execution paths.
+
+### S4 · parameterized async iteration
+
+A private iterator may now read numeric owner parameters and use masks
+and shifts. The yielded value is still captured before the Promise turn.
+Other closures see the live binding. Retained and effectful protocols
+continue to perform ordinary lookups. The new reset and disposal test
+exercises a suspended iterator with an independently scheduled mutation.
