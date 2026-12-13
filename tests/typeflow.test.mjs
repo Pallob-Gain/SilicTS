@@ -367,6 +367,38 @@ test('pruned packages run accessors, inheritance and statics like the unpruned o
 	`);
 });
 
+test('short-circuited flags prune dormant diagnostic dependencies and preserve evaluated calls', () => {
+	const source = `
+		const trace = false;
+		const checks = ['SKIPPED_TABLE'];
+		class Diagnostics {
+			test() { console.log(checks[0]); return true; }
+			report() { console.log('SKIPPED_REPORT'); }
+		}
+		function diagnose() { return new Diagnostics().test(); }
+		function effect() { console.log('observed'); return true; }
+		if (trace && diagnose()) new Diagnostics().report();
+		if (!trace || diagnose()) console.log('live'); else new Diagnostics().report();
+		if (!(true && (!trace || diagnose()))) new Diagnostics().report();
+		if (effect() && false) console.log('never');
+		if (effect() || true) console.log('after');
+		if (!trace && effect()) console.log('rhs');
+	`;
+	const { artifact, classes } = analyze(source, { packageVersion: 38 });
+	const control = analyze(source, { packageVersion: 38, prune: false }).artifact;
+	includes(classes, ['Diagnostics']);
+	for (const marker of ['SKIPPED_TABLE', 'SKIPPED_REPORT']) {
+		assert.ok(control.binary.includes(marker), marker);
+		assert.ok(!artifact.binary.includes(marker), marker);
+	}
+	assert.ok(artifact.binary.length < control.binary.length);
+	if (fs.existsSync(runtime)) {
+		const expected = ['live', 'observed', 'observed', 'after', 'observed', 'rhs'];
+		assert.deepEqual(run(artifact.binary), expected);
+		assert.deepEqual(run(control.binary), expected);
+	}
+});
+
 test('--no-prune keeps every class and member', () => {
 	const source = `class A { used() { return 1; } unused() { return 2; } } class B { never() {} } console.log(new A().used());`;
 	const pruned = analyze(source), kept = analyze(source, { prune: false });

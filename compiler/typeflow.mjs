@@ -950,23 +950,39 @@ class TypeFlow {
 	// Only a Boolean value established by syntax is a build-time switch.
 	// A const flag must have executed earlier in this very statement list.
 	// Crossing into a function could instead observe its temporal dead zone.
-	selectBranch(node) {
-		let input = node.expression, negate = false;
+	branchBoolean(input, statement, depth = 0) {
+		if (depth >= 32) return;
+		let negate = false;
 		while (ts.isParenthesizedExpression(input) ||
 			ts.isPrefixUnaryExpression(input) && input.operator === ts.SyntaxKind.ExclamationToken) {
 			if (ts.isParenthesizedExpression(input)) input = input.expression;
 			else { negate = !negate; input = input.operand; }
 		}
+		// Short-circuit in evaluation order. Even an absorbing right operand
+		// cannot erase a read, call or throw on an unknown left path.
+		if (ts.isBinaryExpression(input)) {
+			const op = input.operatorToken.kind;
+			if (op !== ts.SyntaxKind.AmpersandAmpersandToken && op !== ts.SyntaxKind.BarBarToken) return;
+			const left = this.branchBoolean(input.left, statement, depth + 1);
+			if (left === undefined) return;
+			const shortCircuit = op === ts.SyntaxKind.AmpersandAmpersandToken ? !left : left;
+			const value = shortCircuit ? left : this.branchBoolean(input.right, statement, depth + 1);
+			return value === undefined ? undefined : value !== negate;
+		}
 		if (ts.isIdentifier(input)) {
 			const declaration = this.symbolOf(input)?.valueDeclaration;
 			if (!declaration || !this.inertValues.has(declaration) || !declaration.initializer ||
 				!ts.isVariableStatement(declaration.parent.parent) ||
-				declaration.parent.parent.parent !== node.parent || declaration.end > node.pos) return;
+				declaration.parent.parent.parent !== statement.parent || declaration.end > statement.pos) return;
 			input = declaration.initializer;
 			while (ts.isParenthesizedExpression(input)) input = input.expression;
 		}
 		if (![ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword].includes(input.kind)) return;
-		return (input.kind === ts.SyntaxKind.TrueKeyword) !== negate ? node.thenStatement : node.elseStatement ?? null;
+		return (input.kind === ts.SyntaxKind.TrueKeyword) !== negate;
+	}
+	selectBranch(node) {
+		const value = this.branchBoolean(node.expression, node);
+		if (value !== undefined) return value ? node.thenStatement : node.elseStatement ?? null;
 	}
 	// Statements.
 	statement(node, ctx) {

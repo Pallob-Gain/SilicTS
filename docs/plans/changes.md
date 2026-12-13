@@ -3120,3 +3120,7 @@ A fully retired four-slot page can serve another page or an equal-sized scalar b
 ### Synchronous captures
 
 Inline proven private counter increments and decrements with prefix and postfix semantics. Share the body of larger zero-argument arrows and pass initialized enclosing cells to direct synchronous calls. The per-iteration regression retains one escaping reader and two direct calls, down from three closures. Sixteen local arrow and three heap tests passed.
+
+### Dependency pruning for compound flags
+
+Interpret Boolean constants in evaluation order when selecting a build-time branch. Preserve every possibly evaluated unknown operand and all required side effects. The ES3C28P fixture went from 8 functions in 2,762 package bytes to 2 in 990 bytes. Both interpreter outputs matched and six related pruning checks passed. Linked size is a separate measurement.
