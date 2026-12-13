@@ -146,6 +146,22 @@ function cost(arms, slot) {
 	return 4 * edges + new Set(targets).size;
 }
 
+// At most 8 KiB of 8-byte branch/call instructions per dispatch family.
+const MAX_DISPATCH_INSTRUCTIONS = 1024;
+const dispatchCost = arms => cost(arms, 'method') + cost(arms, 'get') + cost(arms, 'set');
+
+// Class-ID trees use the existing prototype tags and bypass selector
+// installation. The sorted IDs identify the same concrete family across
+// factories and aliases, even if the sites call different virtual slots.
+export function reserveClassDispatch(budgets, choice) {
+	if (!choice.thresholds) return true;
+	const family = choice.thresholds.join(',');
+	const next = (budgets.get(family) ?? 0) + dispatchCost(choice.arms);
+	if (next > MAX_DISPATCH_INSTRUCTIONS) return false;
+	budgets.set(family, next);
+	return true;
+}
+
 function installFamily(compiler, family, encodings) {
 	const rows = [...new Set(family.flatMap(plan => plan.table))];
 	if (rows.length > MAX_RECEIVER_TABLES) return false;
@@ -163,11 +179,10 @@ function installFamily(compiler, family, encodings) {
 			arms[i] ??= prior;
 			prior = arms[i];
 		}
-		instructions += cost(arms, 'method') + cost(arms, 'get') + cost(arms, 'set');
+		instructions += dispatchCost(arms);
 		if (typeof site.key === 'function')
 			instructions += 1 + 8 * arms.filter((arm, i) => arm.match && !arms[i - 1]?.match).length;
-		// At most 8 KiB of 8-byte branch/call instructions per connected family.
-		if (instructions > 1024) return false;
+		if (instructions > MAX_DISPATCH_INSTRUCTIONS) return false;
 		site.arms = arms;
 	}
 	for (const { sources } of family) if (sources) {

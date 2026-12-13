@@ -182,8 +182,12 @@ floats and multiplies them. The caller can omit the allocation. There is
 no JSON conversion, property lookup or managed call frame in that calculation.
 
 For a pure helper, distinct fields occupy distinct parameter slots. Repeat
-reads reuse the same slot. Up to eight scalar inputs can cross a rewritten
-signature, including ordinary parameters. The compiler evaluates the
+reads reuse the same slot. Nested conditions and early returns work when
+every path returns a pure expression. An assignment in even one branch
+keeps the shared object. Reads and writes can still use fixed offsets when
+every source field belongs to the same verified group and has the right
+width. Up to eight scalar inputs can cross a rewritten signature, including
+ordinary parameters. The compiler evaluates the
 receivers and other arguments in source order and reads fields after
 argument effects. A helper that can write a field keeps the original object
 when callers can observe the write.

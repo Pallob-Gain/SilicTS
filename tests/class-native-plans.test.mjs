@@ -1244,3 +1244,52 @@ test('cyclic forwarding preserves the outer entry and never recurses in the comp
 	`);
 	assert.deepEqual(targets('use'), ['Recursive_read']);
 });
+
+test('private record arguments stay scalar across early returns, relays and shadowed locals', async t => {
+	const source = `
+		interface Pair { x: number; y: number }
+		function pick(p: Pair, mode: number) {
+			if (mode < 0) return p.x;
+			const a = p.y;
+			if (mode === 0) {
+				const a = p.x;
+				return a + p.y;
+			} else {
+				if (mode === 1) return a * 2;
+				return p.x - a;
+			}
+		}
+		function relay(p: Pair, mode: number) {
+			if (mode === 4) return p.y;
+			return pick(p, mode);
+		}
+		function read(mode: number) {
+			const pair = { y: 5, x: 2 };
+			return relay(pair, mode);
+		}
+		console.log(read(-1), read(0), read(1), read(2), read(4));
+	`;
+	const { body } = inspect(source);
+	for (const name of ['pick', 'relay', 'read']) {
+		assert.ok(!body(name).some(i => [OP.FIELD_GET, OP.STRUCT_NEW].includes(i.op)), name);
+		if (name !== 'pick') assert.equal(body(name).find(i => i.op === OP.CALL)?.argc, 3, name);
+	}
+	await compareTyped(t, source, ['2 7 10 -3 5'], () => {});
+});
+
+test('a write in the cold branch keeps the shared argument and its identity', async t => {
+	const source = `
+		interface Pair { x: number; y: number }
+		function read(p: Pair, write: boolean) {
+			if (!write) return p.x;
+			p.x = p.y;
+			return p.x;
+		}
+		const pair = { x: 2, y: 5 };
+		console.log(read(pair, false), read(pair, true), pair.x);
+	`;
+	const { body } = inspect(source);
+	assert.ok(body('read').some(i => i.op === OP.FIELD_SET));
+	assert.deepEqual(body('startup').filter(i => i.op === OP.CALL).map(i => i.argc), [2, 2]);
+	await compareTyped(t, source, ['2 5 5'], () => {});
+});

@@ -2659,3 +2659,9 @@ The eleven Rust field tests, three field execution cases and seven focused
 class checks passed. Separate programs exercise a stable receiver and a
 replacement after each inner loop. The compiler also selected an override
 in the middle of a chain and preserved argument side effects.
+
+### Private records and repeated virtual calls
+
+Read-only argument groups now pass scalar fields through nested conditional exits and private relays. Shadowed locals keep their own bindings. A cold write preserves object identity, with fixed loads and stores when the source and destination share a proven layout. A cumulative budget bounds class-ID branch expansion across ordinary calls and forwarded methods.
+
+The class planner, dispatch budget, typed heap and inherited field suites passed 128 checks. The new execution fixtures agree in the interpreter, fixed native code and budgeted native code.

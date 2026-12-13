@@ -42,14 +42,15 @@ export function argumentLayouts(compiler, state) {
 
 	// Verify the scalar sources of stores, including values supplied to a
 	// private helper. Enter a pessimistic fact before following recursive edges.
-	function producer(expr, depth = 0) {
+	function producer(expr, depth = 0, ownReads) {
 		if (depth > 64) return 0;
 		const node = inner(expr), known = scalar(node);
 		if (known) return known;
+		if (ownReads?.has(node)) return ownReads.get(node);
 		if (ts.isBinaryExpression(node) && [K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken,
 			K.PercentToken, K.AmpersandToken, K.BarToken, K.CaretToken].includes(node.operatorToken.kind)) {
-			const kind = producer(node.left, depth + 1);
-			if (kind && kind !== BOOL && producer(node.right, depth + 1) === kind &&
+			const kind = producer(node.left, depth + 1, ownReads);
+			if (kind && kind !== BOOL && producer(node.right, depth + 1, ownReads) === kind &&
 				kindOf(checker.getTypeAtLocation(node)) === kind) return kind;
 		}
 		if (!ts.isIdentifier(node)) return 0;
@@ -70,7 +71,7 @@ export function argumentLayouts(compiler, state) {
 	const formalSites = new Map(), allocations = new Map(), caches = new Map();
 	const deferred = [], memberUses = new Map();
 	function prove(first) {
-		const queue = new Set([first]), origins = new Map(), reads = [], edges = [];
+		const queue = new Set([first]), origins = new Map(), reads = [], edges = [], stores = [];
 		let identity = false, observesPrototype = false;
 		function source(input) {
 			const node = inner(input);
@@ -166,8 +167,12 @@ export function argumentLayouts(compiler, state) {
 			const managed = !kind && !!(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object));
 			if (write) {
 				const store = assignment(context) && context.left === access;
-				if (kind ? !state.stableWrite(access, kind) && !(store && producer(context.right) === kind)
-					: !managed || !store) return false;
+				if (!kind) {
+					if (!managed || !store) return false;
+				} else if (!state.stableWrite(access, kind)) {
+					if (!store) return false;
+					stores.push({ value: context.right, kind });
+				}
 			}
 			reads.push({ decl, use, key, kind, write, managed });
 			return true;
@@ -216,6 +221,13 @@ export function argumentLayouts(compiler, state) {
 		for (const { key, kind, member } of reads) {
 			if (member) continue;
 			for (const own of origins.values()) if (own.get(key) !== kind) return;
+		}
+		// A scalar store can depend on another field of this alias group.
+		// Check all initial layouts and every store before publishing any
+		// offsets. A property of an unrelated receiver is never evidence.
+		if (stores.length) {
+			const ownReads = new Map(scalars.filter(r => !r.write).map(r => [r.use, r.kind]));
+			if (stores.some(s => producer(s.value, 0, ownReads) !== s.kind)) return;
 		}
 		for (const { use, key, kind } of scalars) fields.set(use, { key, kind });
 		for (const { use, key, managed } of reads) if (managed) managedFields.set(use, { key });
@@ -420,16 +432,34 @@ function scalarSignature(compiler, fn, formalSites, kindOf, childPlan) {
 		if (ts.isConditionalExpression(node)) return pure(node.condition) && pure(node.whenTrue) && pure(node.whenFalse);
 		return false;
 	}
-	const last = fn.body.statements.at(-1);
-	if (!last || !ts.isReturnStatement(last) || !last.expression) return;
-	for (const statement of fn.body.statements) {
-		if (statement === last) break;
+	// A field snapshot remains valid on either arm of a pure guard. Prove
+	// every exit, without evaluating an untaken expression or moving work
+	// out of its branch. Bindings use TS symbols, including shadowed names.
+	const fallsThrough = 1, returns = 2;
+	function flow(statement) {
+		if (ts.isBlock(statement)) {
+			let state = fallsThrough;
+			for (const child of statement.statements) {
+				if (state !== fallsThrough) return;
+				state = flow(child);
+			}
+			return state;
+		}
+		if (ts.isIfStatement(statement)) {
+			if (!pure(statement.expression)) return;
+			const yes = flow(statement.thenStatement);
+			const no = statement.elseStatement ? flow(statement.elseStatement) : fallsThrough;
+			if (yes && no) return yes === returns && no === returns ? returns : fallsThrough;
+			return;
+		}
+		if (ts.isReturnStatement(statement)) return statement.expression && pure(statement.expression) ? returns : undefined;
 		if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) return;
 		for (const d of statement.declarationList.declarations) {
 			if (aliases.has(d)) continue;
 			if (!ts.isIdentifier(d.name) || !d.initializer || !pure(d.initializer)) return;
 			locals.add(compiler.resolveSymbol(d.name));
 		}
+		return fallsThrough;
 	}
-	if (pure(last.expression)) return { params, arity, aliases, forwarded, members };
+	if (flow(fn.body) === returns) return { params, arity, aliases, forwarded, members };
 }

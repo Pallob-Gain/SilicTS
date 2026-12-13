@@ -2,7 +2,7 @@
 import ts from 'typescript';
 import { closedCalls } from './closed-calls.mjs';
 import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
-import { parameterChoices } from './receiver-tables.mjs';
+import { parameterChoices, reserveClassDispatch } from './receiver-tables.mjs';
 import { classTags } from './class-tags.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
@@ -432,8 +432,9 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	for (const [access, slot] of sites) {
 		if (mayWrite((slot.method ?? slot.get ?? slot.set).name.text)) sites.delete(access);
 	}
-	for (const [access, { key }] of branches) {
-		if (mayWrite(key)) branches.delete(access);
+	const budgets = new Map();
+	for (const [access, choice] of branches) {
+		if (mayWrite(choice.key) || !reserveClassDispatch(budgets, choice)) branches.delete(access);
 	}
 	// Resolve this.inner(...) on the actual class set, not the class
 	// declaring the wrapper. A lexical super call can have a more-derived
@@ -461,6 +462,7 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		const choice = choose(access, next.key, members, assignedChoice(access, next.key));
 		if (!choice || new Set(choice.arms).size > 4 || !choice.arms.every(next.accepts)) continue;
 		if (choice.thresholds && choice.arms.filter((arm, i, all) => arm !== all[i - 1]).length > 8) continue;
+		if (!reserveClassDispatch(budgets, choice)) continue;
 		for (const method of path) expanded.set(method, (expanded.get(method) ?? 0) + 1);
 		wrappers.set(access, slot.method);
 		sites.delete(access);
