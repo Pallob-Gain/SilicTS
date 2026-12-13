@@ -3046,3 +3046,17 @@ All 16 focused tests passed. The [nine new cases](../../tests/retained-helpers.t
 compare both package variants through startup and reset. The first
 mixed-class case fell from 4,523 to 1,504 package bytes. Linked flash
 also depends on the selected runtime and inlining.
+
+### S2c ordered numeric keys
+
+A dense numeric map or set already has an index in its entries. Keep it
+slot-free, use binary search after a middle deletion and build a hash
+index on the next insertion if space permits. Clearing releases the
+index. Primitive comparisons remain exact, including negative zero and
+wide integers. The 23 collection tests passed, including live iteration,
+clear, promotion and an exact-fit insertion near the memory limit.
+
+The first 25-round ES3C28P run with the queue code gates reduced the
+median per insertion at 256 keys from 17.348 to 16.156 µs for Map and
+14.176 to 13.016 µs for Set compared with the shared-pool image. The
+eight-key iterator still cost 10.25 µs per key against 9.75 µs.

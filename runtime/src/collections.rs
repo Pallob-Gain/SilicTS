@@ -17,9 +17,18 @@ struct Entry {
 
 // Probe directly into dense, insertion-ordered storage. Slot 0 means "try
 // the first entry, then miss", so even the 65,536th index fits in a u16.
-// A new table starts indexing at eight entries when the budget allows.
+// Dense keys serve as their own index. Other tables start indexing at
+// eight entries when the budget allows.
 const INDEX_AT: usize = 8;
 const _: () = assert!(MAX_ENTRIES - 1 <= u16::MAX as usize);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KeyOrder {
+    #[default]
+    Dense,  // Canonical Number(0), Number(1), ... in insertion order.
+    Sorted, // A deletion punched a hole. Preserve order without allocating.
+    Other,
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Table {
@@ -27,9 +36,9 @@ pub(super) struct Table {
     next_sequence: u64,
     slots: Vec<u16>,
     // Total payload cannot exceed the combined 4 MiB storage quota. Keep
-    // the two conservative flags inside the existing allocation.
+    // the two conservative classifications inside the existing allocation.
     payload: u32,
-    sparse: bool,
+    order: KeyOrder,
     mixed_values: bool,
 }
 
@@ -138,19 +147,37 @@ impl Table {
         self.entries = Vec::new();
         self.slots = Vec::new();
         self.payload = 0;
-        self.sparse = false;
+        self.order = KeyOrder::Dense;
         self.mixed_values = false;
     }
     fn find(&self, key: &Value) -> Option<usize> {
         if let Value::Number(number) = key {
             return self.find_number(*number);
         }
+        if self.order != KeyOrder::Other {
+            // Only primitives can also equal a number here. Every possible
+            // stored key (0..=65535) is exactly representable in binary64.
+            return match key {
+                Value::Primitive(p) => self.find_number(p.float()),
+                _ => None,
+            };
+        }
         self.probe(|mask| slot(key, mask), |stored| same_value_zero(stored, key))
     }
     fn find_number(&self, key: f64) -> Option<usize> {
         let bits = key.to_bits();
-        if !self.sparse {
-            return dense_index(bits).filter(|&index| index < self.entries.len());
+        if self.order != KeyOrder::Other {
+            let index = dense_index(bits)?;
+            if self.order == KeyOrder::Dense {
+                return (index < self.entries.len()).then_some(index);
+            }
+            // Canonical nonnegative integers in this range sort by high
+            // word. A hole must never turn a lookup into a full scan.
+            let high = ((bits & MAGNITUDE) >> 32) as u32;
+            return self.entries.binary_search_by_key(&high, |entry| match &entry.key {
+                Value::Number(n) => (n.to_bits() >> 32) as u32,
+                _ => unreachable!(),
+            }).ok();
         }
         self.probe(
             |mask| bucket(number_hash(bits), mask),
@@ -230,10 +257,11 @@ impl Table {
         }
         let entry = self.entries.remove(index);
         self.payload -= (entry.key.string_bytes() + entry.value.string_bytes()) as u32;
-        self.sparse |= index != self.entries.len();
         if self.entries.is_empty() {
-            self.sparse = false;
+            self.order = KeyOrder::Dense;
             self.mixed_values = false;
+        } else if self.order == KeyOrder::Dense && index != self.entries.len() {
+            self.order = KeyOrder::Sorted;
         }
     }
     fn position(&self, state: &Iterator) -> usize {
@@ -428,7 +456,7 @@ pub(super) fn dense_window(receiver: &Value, selector: usize) -> Option<(*const 
         _ => return None,
     };
     let table = owner.borrow();
-    if table.sparse { return None; }
+    if table.order != KeyOrder::Dense { return None; }
     let len = table.entries.len() as u32;
     if selector != 161 { return Some((std::ptr::null(), len, 0)); }
     if table.mixed_values { return None; }
@@ -541,7 +569,7 @@ impl values::Registry {
         other: usize,
     ) -> Result<()> {
         let current = table.borrow();
-        let appending = !current.sparse && index_key(key, current.entries.len());
+        let appending = current.order == KeyOrder::Dense && index_key(key, current.entries.len());
         if let Some(index) = if appending { None } else { current.find(key) } {
             let previous = current.entries[index].value.string_bytes();
             let bytes = value.string_bytes();
@@ -577,7 +605,7 @@ impl values::Registry {
         };
         // Keep index load at most 2/3, leaving a terminating slot.
         let old_slots = current.slots.len();
-        let mut slots = if len >= INDEX_AT && 3 * len > 2 * old_slots {
+        let mut slots = if !appending && len >= INDEX_AT && 3 * len > 2 * old_slots {
             (len + len / 2).next_power_of_two()
         } else {
             old_slots
@@ -604,7 +632,7 @@ impl values::Registry {
             slots = 0;
         }
         table.payload += payload as u32;
-        table.sparse = !appending;
+        if !appending { table.order = KeyOrder::Other; }
         table.mixed_values |= !matches!(value, Value::Number(_));
         let sequence = table.next_sequence;
         table.next_sequence += 1;
@@ -1053,9 +1081,9 @@ impl values::Registry {
                 };
                 let mut table = table.borrow_mut();
                 table.entries.clear();
-                table.slots.fill(0);
+                table.slots = Vec::new();
                 table.payload = 0;
-                table.sparse = false;
+                table.order = KeyOrder::Dense;
                 table.mixed_values = false;
                 Ok(Value::Undefined)
             }
@@ -1324,13 +1352,14 @@ mod tests {
         for i in 0..256 {
             registry.table_set(table, &number(i as f64), &number(i as f64), 0).unwrap();
         }
-        assert!(table.borrow().slots.len() >= 256);
+        assert!(table.borrow().slots.is_empty());
         let primitive = |kind, bits| Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
         for i in 0..256 {
             assert_eq!(lookup::<161>(&owner, &primitive(1, i)).unwrap(), number(i as f64));
         }
         assert_eq!(lookup::<161>(&owner, &primitive(9, (-0.0f32).to_bits() as u64)).unwrap(), number(0.0));
         registry.table_set(table, &number(f64::NAN), &text("nan"), 0).unwrap();
+        assert!(table.borrow().slots.len() >= 256);
         assert_eq!(lookup::<161>(&owner, &primitive(9, f32::NAN.to_bits() as u64)).unwrap(), text("nan"));
         let even = primitive(7, 1 << 53);
         let odd = primitive(7, (1 << 53) + 1);
@@ -1464,6 +1493,42 @@ mod tests {
     }
 
     #[test]
+    fn dense_tables_need_no_slots_and_promote_safely_after_deletion() {
+        let mut registry = values::Registry::default();
+        let owner = run(&mut registry, 160, &[]);
+        let table = map(&owner).unwrap();
+        for _ in 0..2 {
+            for i in 0..256 {
+                registry.table_set(table, &number(i as f64), &number(i as f64), 0).unwrap();
+            }
+            assert!(table.borrow().slots.is_empty());
+            let it = run(&mut registry, 173, &[owner.clone(), number(3.)]);
+            assert_eq!(registry.cursor::<216>(&it, 0).unwrap(), number(0.));
+            for i in [255, 1, 123, 254] {
+                assert_eq!(run(&mut registry, 164, &[owner.clone(), number(i as f64)]), Value::Bool(true));
+            }
+            assert_eq!(table.borrow().order, KeyOrder::Sorted);
+            assert!(table.borrow().slots.is_empty());
+            assert_eq!(table.borrow().find_number(-0.), Some(0));
+            assert_eq!(table.borrow().find_number(123.), None);
+            assert_eq!(table.borrow().find_number(124.), Some(122));
+            assert_eq!(table.borrow().find_number(124.5), None);
+            assert_eq!(table.borrow().find(&text("2")), None);
+            let key = Value::Primitive(super::super::primitives::Primitive::new(1, 124).unwrap());
+            registry.table_set(table, &key, &number(8.), 0).unwrap();
+            assert_eq!(table.borrow().order, KeyOrder::Sorted);
+            assert_eq!(lookup::<161>(&owner, &number(124.)).unwrap(), number(8.));
+            registry.table_set(table, &number(1.), &number(9.), 0).unwrap();
+            assert_eq!(table.borrow().order, KeyOrder::Other);
+            assert!(!table.borrow().slots.is_empty());
+            assert_eq!(table.borrow().find_number(1.), Some(252));
+            assert_eq!(registry.cursor::<216>(&it, 0).unwrap(), number(2.));
+            run(&mut registry, 165, &[owner.clone()]);
+            assert!(table.borrow().slots.is_empty());
+        }
+    }
+
+    #[test]
     fn optional_index_cannot_reject_an_exact_fit_and_quota_failure_does_not_mutate() {
         let mut registry = values::Registry::default();
         let owner = run(&mut registry, 167, &[]);
@@ -1474,13 +1539,13 @@ mod tests {
         // Entry eight fits in the charged spare, but no room remains for an index.
         assert_eq!(table.borrow().entries.capacity(), INDEX_AT);
         let other = super::super::MAX_STRING_STORAGE_BYTES - registry.storage_bytes();
-        registry.table_set(table, &number(7.), &Value::Undefined, other).unwrap();
+        registry.table_set(table, &number(9.), &Value::Undefined, other).unwrap();
         assert!(table.borrow().slots.is_empty());
         assert!(registry.table_set(table, &number(8.), &Value::Undefined, other).is_err());
         assert_eq!(table.borrow().entries.len(), INDEX_AT);
         registry.table_set(table, &number(8.), &Value::Undefined, 0).unwrap();
         assert!(!table.borrow().slots.is_empty());
-        for i in 0..9 {
+        for i in (0..7).chain([9, 8]) {
             assert_eq!(lookup::<169>(&owner, &number(i as f64)).unwrap(), Value::Bool(true));
         }
     }
