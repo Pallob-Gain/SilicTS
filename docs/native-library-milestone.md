@@ -163,7 +163,12 @@ The paired constructor measurements also differ, but their source construction p
 
 ### Packed callbacks and optimized manual loops
 
-The [callback fixture](../tests/fixtures/packed-callback-benchmark/main.ts) uses the same 128-element `PackedArray<f32>` input for each path. Manual loops use explicit `u32` indices and cache length once. Each timed batch performs 20 calls with `scheduler.yield()` after each call; both mapping paths allocate an output buffer. The table uses warm-run medians from rounds 1-3 of four rounds.
+The original [callback fixture](../tests/fixtures/packed-callback-benchmark/main.ts)
+used a 128-element `PackedArray<f32>` and explicit `u32` loop indices.
+The historical timings below included a scheduler yield after each of
+20 calls. Both mapping paths allocated an output buffer. The table uses
+the median of rounds 1–3 after a warm-up. The [revised measurement](plans/es3c28p-typed-checks.md#packed-loops-with-yields-outside-the-timer)
+times each call before yielding, so the two tables use different intervals.
 
 | Operation | Callback median, microseconds | Manual-loop median, microseconds | Change |
 | --- | ---: | ---: | --- |

@@ -2337,3 +2337,9 @@ The [receiver fixture](../../tests/fixtures/firmware-exact-receivers.ts) uses bo
 ### S3a · Reference joins and string quotas
 
 A forward-only alias graph now carries the maximum temporary copy count at each join. This avoids charging both branches in the same call. The compiler shares its storage proof with argument staging, so verified null and undefined bindings need no string quota retry. A dynamic value still requires the conservative check. Nine focused Rust tests passed, including the merged bound, sentinel-only paths and missing proof cases. This change targets avoidable fallback near quota. No isolated timing improvement was measured.
+
+### S2c · Seeded reductions and explicit packed transforms
+
+Private constant views can retain their backing across direct calls without repeatedly reading a cell. A numeric seeded reduction snapshots length, pins on first read and preserves ordered accumulator width. Explicit packed transforms into new storage retain independent source and output checks. An immediate overwrite on loop exit can reclaim the discarded store result without preventing direct stores.
+
+The 14 module-owner cases, fixed storage comparisons, typed maps, seeded reductions and the fatal shorter-output check passed. The interpreter and native executors agreed on the failing PC. The [device benchmark](es3c28p-typed-checks.md#packed-loops-with-yields-outside-the-timer) excludes waits. Per 128 elements, mapping took 190.35 µs, the explicit transform 234.75 µs, reduction 68.30 µs and manual sum 80.60 µs. Static RAM stayed flat and application flash grew by 544 bytes versus the intermediate control.

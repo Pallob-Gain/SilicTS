@@ -159,7 +159,15 @@ export class BufferLanguage {
 		if (kind === 9 || kind === 11 || node.questionDotToken || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
 		if (kind === 12) this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node);
 		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
-		const ref = [fn.expression(node.expression), fn.expression(node.argumentExpression)];
+		// A fixed unsigned index is already scalar. Keep an immutable packed
+		// receiver in its original slot until the argument window is formed,
+		// so the native loop can prove it is invariant. Mutable bindings still
+		// need a snapshot before the index or right-hand side runs.
+		const local = kind === 12 && this.compiler.packageVersion === 38 &&
+			ts.isIdentifier(node.expression) && ts.isIdentifier(node.argumentExpression) &&
+			this.compiler.primitiveLanguage.kind(node.argumentExpression) === 5 && fn.local(node.expression);
+		const direct = local && !local.cell && !local.mutable && local.register !== undefined;
+		const ref = [direct ? local.register : fn.expression(node.expression), fn.expression(node.argumentExpression)];
 		ref.viewKind = kind;
 		return ref;
 	}

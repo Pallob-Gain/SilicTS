@@ -14,17 +14,34 @@ function looped():f32 {
 }
 function reduced():f32{return input.reduce((total,value)=>total+value,f32(0));}
 function summed():f32{const length=u32(input.length);let sum=f32(0);for(let i:u32=u32(0);i<length;i++)sum=sum+input[i];return sum;}
-function round(index:number){
- let a=f32(0),b=f32(0),c=f32(0),d=f32(0);
- const start=timer.getMicroseconds();
- for(let i=0;i<20;i++){a=a+mapped();scheduler.yield();}
- const t1=timer.getMicroseconds();
- for(let i=0;i<20;i++){b=b+looped();scheduler.yield();}
- const t2=timer.getMicroseconds();
- for(let i=0;i<20;i++){c=c+reduced();scheduler.yield();}
- const t3=timer.getMicroseconds();
- for(let i=0;i<20;i++){d=d+summed();scheduler.yield();}
- console.log('packed-callback-probe',index,'map-us',t1-start,'loop-us',t2-t1,'reduce-us',t3-t2,'sum-us',timer.getMicroseconds()-t3,'checksums',a,b,c,d);
+// Time only the work. A yield can wait for the next scheduler tick,
+// which would quantize the whole batch at millisecond boundaries.
+function round(index:number) {
+	let a=f32(0), b=f32(0), c=f32(0), d=f32(0);
+	let mapUs=0, loopUs=0, reduceUs=0, sumUs=0;
+	for (let i=0; i<20; i++) {
+		const t0=timer.getMicroseconds();
+		a=a+mapped();
+		mapUs+=timer.getMicroseconds()-t0;
+		scheduler.yield();
+
+		const t1=timer.getMicroseconds();
+		b=b+looped();
+		loopUs+=timer.getMicroseconds()-t1;
+		scheduler.yield();
+
+		const t2=timer.getMicroseconds();
+		c=c+reduced();
+		reduceUs+=timer.getMicroseconds()-t2;
+		scheduler.yield();
+
+		const t3=timer.getMicroseconds();
+		d=d+summed();
+		sumUs+=timer.getMicroseconds()-t3;
+		scheduler.yield();
+	}
+	console.log('packed-callback-probe',index,'map-us',mapUs,'loop-us',loopUs,'reduce-us',reduceUs,
+		'sum-us',sumUs,'checksums',a,b,c,d);
 }
-for(let i=0;i<4;i++)round(i);
+for(let i=0;i<6;i++)round(i);
 console.log('packed-callback-probe-complete');

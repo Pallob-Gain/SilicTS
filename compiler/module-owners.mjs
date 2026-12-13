@@ -202,6 +202,24 @@ function smallView(compiler, node, depth = 0) {
 	}
 }
 
+// A private const binding can pass the view itself through the ordinary
+// argument window. The element storage stays live and shared. A closure
+// created before initialization must instead see the later cell update.
+export function shareConstViews(compiler, roots, uses, chainRead, outer, shareOwner) {
+	for (const root of roots) {
+		const statement = root.parent.parent;
+		if (!(root.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(statement) ||
+			!ts.isSourceFile(statement.parent) || statement.modifiers?.length ||
+			!ts.isNewExpression(root.initializer)) continue;
+		const symbol = compiler.resolveSymbol(root.name), reads = uses.get(symbol);
+		if (!compiler.asyncLanguage.captured.has(symbol) || symbol.declarations?.length !== 1 ||
+			!reads?.length || !smallView(compiler, root.initializer) ||
+			reads.some(id => ts.isAssignmentTarget(outer(id)))) continue;
+		const direct = moduleConsumers(compiler, root, reads, uses, chainRead);
+		if (direct?.size) shareOwner(symbol, direct);
+	}
+}
+
 // An immutable binding to a mutable typed array may be copied. Mutations of
 // the elements remain visible everywhere. Never snapshot a replaceable view.
 export function stableModuleViews(compiler, root, literal, sites, outer, views) {

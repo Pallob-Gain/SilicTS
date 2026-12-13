@@ -1380,3 +1380,65 @@ seen in the control. The array contents stay mutable across yields. The
 compiler passes the view owners through regular argument slots. No
 pointer into a movable backing survives a yield. The measurements do
 not establish audible quality, radio reliability or underrun counts.
+
+## Packed loops with yields outside the timer
+
+Run the [packed benchmark](../../tests/fixtures/packed-callback-benchmark/main.ts)
+on ES3C28P with USB console, speed profile and 240 MHz. Each timed interval
+covers a call and its checksum addition. A scheduler yield follows the second
+timestamp. The benchmark interleaves the four operations, sums 20 intervals
+per round and uses the median of rounds 1–5 after discarding round 0. Each
+call processes 128 `f32` values. Both mapping operations allocate a fresh
+output. All six rounds in both builds reported 635, 635, 20,320 and 20,320.
+
+| Operation | Intermediate batch (µs) | Final batch (µs) | Final time per call (µs) |
+| --- | ---: | ---: | ---: |
+| Packed map | 36,215 | 3,807 | 190.35 |
+| Explicit transform | 31,840 | 4,695 | 234.75 |
+| Seeded reduction | 1,356 | 1,366 | 68.30 |
+| Explicit sum | 12,126 | 1,612 | 80.60 |
+
+The intermediate build already used native seeded reduction. It missed
+the map optimization because register allocation reused the discarded
+store slot after the loop. The other two loops still moved the invariant
+receiver before constructing each operand window. These are development
+controls with identical timer placement, not a comparison with a published
+version. The 0.7% difference in reduction time is within measurement noise.
+The final IR contains four packed load windows and two direct float stores.
+A separate native test checks the exact failing PC when a write goes past
+a shorter output.
+
+The application grew from 646,512 to 647,056 bytes (+544 B). Static
+internal RAM remained 76,711 bytes. Neither image used external assets.
+The run does not measure peak heap. The older yield-inclusive numbers in
+the [native library notes](../native-library-milestone.md#packed-callbacks-and-optimized-manual-loops)
+use different timing boundaries.
+
+## Ready scalar awaits and conditional callbacks
+
+For the separate async check, append this code to the packed fixture with
+`timer` imported from `@silicts/system`. The original run used the earlier
+yield-inclusive packed fixture from `16481b883`. Its packed timings are
+excluded from the comparison above.
+
+```ts
+async function consumeReady() {
+	let total = 0;
+	for (let i = 0; i < 256; i++) total += await i;
+	return total;
+}
+const values = [-3,0,4,9];
+const adjust = (x:number) => x < 3 ? x * 2 : x + 3;
+console.log('callback',values.map(adjust).join(','));
+for(let run=0;run<6;run++){
+	const tick = timer.getMicroseconds();
+	const count = await consumeReady();
+	console.log('ready-await',run,count,timer.getMicroseconds()-tick);
+}
+```
+
+The mapped values were `-6,0,7,12` and all six async calls returned 32,640.
+The first batch took 6,650 µs. The following five took 1,521, 1,345, 2,728,
+1,454 and 1,332 µs. The median was 1,454 µs including the outer async
+call and its continuation. This measures immediate scalar results only.
+A suspended I/O operation or an async iterator may have different costs.

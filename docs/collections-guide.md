@@ -89,6 +89,27 @@ both optimizations and still allocates the mapped list.
 See the [list tests](../tests/number-lists.test.mjs), [native comparisons](../tests/number-lists-aot.test.mjs)
 and [package operations](spec/package-v38.md#dense-number-lists) for details.
 
+## Packed and typed array loops
+
+For a simple numeric `map`, SilicTS snapshots the input length and allocates
+a distinct result. For a `reduce` with an explicit seed, the native loop
+preserves left-to-right order and accumulator width. The first checked access
+confirms the view kind, offset and length. A matching fixed view permits direct
+loads and stores on later iterations. An empty reduction returns its seed.
+
+```ts
+const samples = new PackedArray<f32>(128);
+const doubled = samples.map(x => x * 2);
+const total = samples.reduce((acc, x) => acc + x, f32(0));
+```
+
+A private `const` binding can refer to the same mutable backing store across
+direct calls. A handwritten `u32` transform into a fresh packed array can
+keep both views in the loop with independent bounds checks. Replacement,
+an early capture, an ambiguous alias or an effectful callback can require
+ordinary checked operations. See the [map and transform cases](../tests/view-map-aot.test.mjs)
+and [reduction cases](../tests/view-reduce-aot.test.mjs).
+
 ## Map and Set
 
 A numeric or boolean `map.get(key) ?? literal` can feed native arithmetic

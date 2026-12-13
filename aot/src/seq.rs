@@ -35,6 +35,14 @@ fn eligible(function: &Function) -> bool {
         })
 }
 
+// The allocator can reuse a discarded store result for the output binding.
+// Both analyses prove a single loop exit. This overwrite therefore kills
+// the discarded value on both the empty and nonempty path.
+fn binds_result(f: &Function, end: usize, ignored: usize, result: usize) -> bool {
+    f.blocks.get(end + 1).is_some_and(|block| matches!(block.operation,
+        Operation::Value { opcode: 3, a, b, .. } if a == ignored && b == result))
+}
+
 // Typed-array map lowering uses a length snapshot, a fresh same-kind view
 // and private read/write argument windows. Prove the loop from bytecode:
 // annotations alone prove neither the view kind nor the absence of aliases.
@@ -91,6 +99,7 @@ impl ViewMap {
                 matches!(super::bitwise::decode(b.operation), V { opcode: 0 | 3..=8 | 13 | 60 | 90..=96, .. }))
         { return None; }
 
+        let rebound = binds_result(f, end, ignored, result);
         // Nothing can enter partway, replace a receiver, observe the ignored
         // store result or read a private slot through a managed operation.
         let slots = [(length, head - 7), (zero, head - 6), (one, head - 5), (index, head - 4),
@@ -106,13 +115,15 @@ impl ViewMap {
                 return None;
             }
             for r in writes(block.operation).into_iter().flatten() {
+                if rebound && pc == end + 1 && r == ignored { continue; }
                 if r == source && (head - 7..=end).contains(&pc)
                     || slots.iter().any(|&(s, def)| r == s && pc != def && !(r == index && pc == end - 1))
                 { return None; }
             }
             let mut invalid = false;
             reads(block.operation, |r| {
-                invalid |= r == ignored || (r == input || r == input + 1) && pc != read
+                invalid |= r == ignored && (!rebound || pc <= end)
+                    || (r == input || r == input + 1) && pc != read
                     || (output..=output + 2).contains(&r) && pc != store
                     || (r == init || r == length_copy) && pc != head - 1
                     || (r == index || r == item || r == more) && !(head..=end).contains(&pc)
@@ -156,6 +167,67 @@ impl ViewMap {
         Some([access(read, input, item, mode, read - 2),
             access(store, output, value, Mode::ViewStore(view, kind), store - 3)])
     }
+}
+
+// An explicit seed permits a single straight-line reduction body. Keep the
+// seed and accumulator at their inferred widths. Only the snapshot, its
+// private counter and the index copy are proven unsigned by this pattern.
+fn view_reduction(program: &Program, f: &Function, head: usize, end: usize) -> Option<[usize; 4]> {
+    use Operation::Value as V;
+    if head < 5 || end < head + 9 || end - head > 48 { return None; }
+    let op = |pc: usize| f.blocks[pc].operation;
+    let V { opcode: 54, a: length, b: 3, c: args } = op(head - 5) else { return None };
+    let source = args & 0xffff;
+    let V { opcode: 0, a: zero, b: z, .. } = op(head - 4) else { return None };
+    let V { opcode: 0, a: one, b: step, .. } = op(head - 3) else { return None };
+    let V { opcode: 3, a: index, b: init, c: 0 } = op(head - 2) else { return None };
+    let V { opcode: 3, a: sum, .. } = op(head - 1) else { return None };
+    let V { opcode: 10, a: more, b: lhs, c: rhs } = op(head + 1) else { return None };
+    let V { opcode: 54, a: item, b: 36 | 38..=46, c: get } = op(head + 5) else { return None };
+    let input = get & 0xffff;
+    let offset = input + 1;
+    if args >> 16 != 1 || get >> 16 != 2 || init != zero || lhs != index || rhs != length
+        || crate::integer::unsigned_literal(program, z) != Some(0)
+        || crate::integer::unsigned_literal(program, step) != Some(1)
+        || !matches!(op(head), Operation::Poll)
+        || !matches!(op(head + 2), Operation::Branch { register, when_false } if register == more && when_false == end + 1)
+        || !matches!(op(head + 3), V { opcode: 3, a, b, c: 0 } if a == input && b == source)
+        || !matches!(op(head + 4), V { opcode: 3, a, b, c: 0 } if a == offset && b == index)
+        || !matches!(op(head + 6), Operation::ProvenUnwrap)
+        || !f.blocks[head + 7..end - 2].iter().all(|b|
+            matches!(super::bitwise::decode(b.operation), V { opcode: 0 | 3..=8 | 13 | 60 | 90..=96, .. }))
+        || !matches!(op(end - 2), V { opcode: 3, a, .. } if a == sum)
+        || !matches!(op(end - 1), V { opcode: 4, a, b, c } if a == index && b == index && c == one)
+        || !matches!(op(end), Operation::Jump { target } if target == head)
+    { return None; }
+
+    // No alternative entry can bypass the checked length or the comparison.
+    // The read window is selected separately, only after scalar analysis
+    // has proved all callback operations pure and the assertion exact.
+    let slots = [(length, head - 5), (zero, head - 4), (one, head - 3), (index, head - 2),
+        (sum, head - 1), (more, head + 1), (input, head + 3), (offset, head + 4), (item, head + 5)];
+    for (i, &(r, _)) in slots.iter().enumerate() {
+        if r < f.arity || r == source || slots[..i].iter().any(|&(s, _)| r == s) { return None; }
+    }
+    for block in &f.blocks {
+        let pc = block.pc;
+        if pc != end && target(block.operation).is_some_and(|t| (head - 4..=end).contains(&t) || pc > end && t <= end) {
+            return None;
+        }
+        for r in writes(block.operation).into_iter().flatten() {
+            if r == source && (head - 5..=end).contains(&pc)
+                || slots.iter().any(|&(s, def)| r == s && pc != def
+                    && !(r == index && pc == end - 1 || r == sum && pc == end - 2))
+            { return None; }
+        }
+        let mut invalid = false;
+        reads(block.operation, |r| {
+            invalid |= (r == input || r == offset) && pc != head + 5
+                || [length, index, more, item].contains(&r) && !(head..=end).contains(&pc);
+        });
+        if invalid { return None; }
+    }
+    Some([length, index, offset, more])
 }
 
 // The general unsigned proof intentionally ignores nested loops. A canonical
@@ -208,6 +280,13 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
                 kinds[map.length] = Kind::UInt32;
                 kinds[map.length_copy] = Kind::UInt32;
                 kinds[map.more] = Kind::Bool;
+                continue;
+            }
+        }
+        if let Some([length, index, offset, more]) = view_reduction(program, function, head, end) {
+            if kinds[index].numeric() && kinds[offset].numeric() {
+                for r in [length, index, offset] { kinds[r] = Kind::UInt32; }
+                kinds[more] = Kind::Bool;
                 continue;
             }
         }
@@ -959,6 +1038,16 @@ impl Loops {
                 }
             }
             let effects: Vec<_> = region.iter().filter(|b| !analysis.pure[b.pc]).collect();
+            if let [src, read, dst, store] = effects.as_slice() {
+                if result.indexed.len() + result.fixed.len() <= 2
+                    && src.pc + 2 == read.pc && dst.pc + 3 == store.pc
+                {
+                    if let Some(pair) = Read::packed_transform(function, analysis, start, end, read.pc, store.pc) {
+                        result.indexed.extend(pair);
+                        continue;
+                    }
+                }
+            }
             if let Some(store) = effects.last().and_then(|b| Read::indexed_store(function, analysis, start, end, b.pc)) {
                 result.indexed.push(store);
                 continue;
@@ -1168,6 +1257,10 @@ impl Loops {
                 }
                 Some(length.pc)
             } else {
+                // The checked, immovable view is the same one whose length
+                // gates every read. The first iteration must still acquire it.
+                bounded = analysis.kinds[index] == Kind::UInt32
+                    && view_reduction(program, function, start, end).is_some();
                 None
             };
             // Dedicated operand slots and a native-only result. The hot path
@@ -1335,6 +1428,85 @@ fn dense_callback(body: &[crate::ir::Block], analysis: &Analysis) -> bool {
 }
 
 impl Read {
+    // One read and one write with explicit unsigned indices. The two
+    // indices and lengths can differ, so each window keeps its own bounds
+    // test. Only pin a fresh numeric-length output, never a borrowed subview.
+    fn packed_transform(
+        f: &Function, a: &Analysis, start: usize, end: usize, read: usize, store: usize,
+    ) -> Option<[Self; 2]> {
+        use Operation::Value as V;
+        if read < start + 3 || store < read + 5 || store >= end { return None; }
+        let op = |i: usize| f.blocks[i].operation;
+        let V { opcode: 54, a: item, b: 36, c: get } = op(read) else { return None };
+        let V { opcode: 54, a: ignored, b: 37, c: put } = op(store) else { return None };
+        if get >> 16 != 2 || put >> 16 != 3 { return None; }
+        let input = get & 0xffff;
+        let output = put & 0xffff;
+        let V { opcode: 3, a: src, b: source, c: 0 } = op(read - 2) else { return None };
+        let V { opcode: 3, a: dst, b: result, c: 0 } = op(store - 3) else { return None };
+        let &(checked, tag) = a.read_checks.get(&(read + 1))?;
+        let Kind::Primitive(element) = a.kinds[item] else { return None };
+        let value = output + 2;
+        let Kind::Primitive(written) = a.kinds[value] else { return None };
+        if src != input || dst != output
+            || checked != item || !a.buffer_reads[read] || a.kinds[item] != super::rep_kind(tag)
+            || source >= f.arity || result < f.arity
+            || !matches!(op(read + 1), Operation::ProvenUnwrap)
+            || !matches!(op(end), Operation::Jump { target } if target == start)
+            || !a.dirty_at[read - 2].is_empty() || !a.dirty_at[store - 3].is_empty()
+            || a.dirty_at[read].iter().any(|&r| r != input + 1)
+            || a.dirty_at[store].iter().any(|&r| r != output + 1 && r != value)
+        { return None; }
+
+        // A straight-line preheader constructs the result from a numeric
+        // length. An ArrayBuffer constructor could alias the source.
+        let last = |reg, before| (0..before).rev().find(|&i| writes(op(i)).contains(&Some(reg)));
+        let mut alloc = last(result, start)?;
+        if let V { opcode: 3, b, .. } = op(alloc) { alloc = last(b, alloc)?; }
+        let V { opcode: 54, b: 31, c, .. } = op(alloc) else { return None };
+        if c >> 16 != 4 { return None; }
+        let mut length = last((c & 0xffff) + 1, alloc)?;
+        if let V { opcode: 3, b, .. } = op(length) { length = last(b, length)?; }
+        if !matches!(op(length), V { opcode: 55, b: 35, .. } | V { opcode: 0, .. }) { return None; }
+
+        let slots = [(input, read - 2), (input + 1, read - 1), (item, read),
+            (output, store - 3), (output + 1, store - 2), (value, store - 1)];
+        for (index, &(r, pc)) in slots.iter().enumerate() {
+            if r < f.arity || r == result || r == ignored || slots[..index].iter().any(|&(s, _)| r == s)
+                || !writes(op(pc)).contains(&Some(r)) { return None; }
+        }
+        let rebound = binds_result(f, end, ignored, result);
+        for i in [input + 1, output + 1] {
+            if a.kinds[i] != Kind::Primitive(5) { return None; }
+        }
+        for block in &f.blocks {
+            let pc = block.pc;
+            if let Some(to) = target(block.operation) {
+                let exit = (start..read - 2).contains(&pc) && to == end + 1
+                    && matches!(block.operation, Operation::Branch { .. });
+                if pc != end && !exit && (pc <= end || to <= end) { return None; }
+            }
+            for r in writes(block.operation).into_iter().flatten() {
+                if r == source || r == result && (start..=end).contains(&pc)
+                    || slots.iter().any(|&(s, def)| r == s && pc != def) { return None; }
+            }
+            let mut invalid = false;
+            reads(block.operation, |r| {
+                invalid |= r == ignored && pc >= start && (!rebound || pc <= end)
+                    || (r == input || r == input + 1) && pc != read
+                    || (output..=value).contains(&r) && pc != store
+                    || r == item && (!(read + 1..store).contains(&pc) || !a.pure[pc]);
+            });
+            if invalid { return None; }
+        }
+        let access = |pc, receiver, destination, mode, copy| Read {
+            pc, pair: None, length: None, copy: Some(copy), receiver, destination,
+            index: receiver + 1, index_type: "i32", bounded: false, mode,
+        };
+        Some([access(read, input, item, Mode::Packed(element), read - 2),
+            access(store, output, value, Mode::ViewStore(10 + usize::from(written), a.kinds[value]), store - 3)])
+    }
+
     // A reduce over a closed number list has one checked access. The seed
     // precedes the snapshot. No jump may re-enter with a different owner,
     // and neither the update nor the callback can resize or release it.

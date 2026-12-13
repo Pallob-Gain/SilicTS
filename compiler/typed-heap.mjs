@@ -7,7 +7,7 @@ import { projectClasses } from './scalar-classes.mjs';
 import { constructorPlans } from './class-layouts.mjs';
 import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
 import { retainedClasses } from './retained-classes.mjs';
-import { moduleFactoryLiteral, moduleOwner, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
+import { moduleFactoryLiteral, moduleOwner, shareConstViews, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
 import { directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 
@@ -736,6 +736,7 @@ export function typedHeapSites(compiler, classes) {
 			else copiedCaptures.add(local);
 		}
 	}
+	shareConstViews(compiler, roots, uses, chainRead, outer, shareOwner);
 	planModuleViews(compiler, heap, uses, views);
 	heap.projections = projectClasses(compiler, heap, {
 		classUses, uses, scalar, kindOf, stableWrite, inert, keyOf, chainRead, outer,

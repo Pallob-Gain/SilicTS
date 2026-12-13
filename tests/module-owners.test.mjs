@@ -257,3 +257,43 @@ test('projecting views never overflows the direct call argument window', t => {
 	assert.equal(has(OP.VALUE_OP, 'sum').filter(i => i.kind === VALUE.GET).length, 2);
 	assert.equal(has(OP.VALUE_OP, 'call').filter(i => i.kind === VALUE.GET).length, 0);
 });
+
+test('private constant views pass a live backing through nested direct calls and reset', t => {
+	const has = check(t, `
+		const samples = new PackedArray<f32>(4);
+		const bytes = new Uint8Array([2, 3]);
+		function total() {
+			let sum = f32(0);
+			for (let i=0; i<samples.length; i++) sum = sum + samples[i];
+			return sum;
+		}
+		function run() {
+			samples[1] = f32(bytes[0]);
+			return total();
+		}
+		console.log(run());
+		const other = new Uint8Array(bytes.buffer);
+		other[0] = 11;
+		samples[2] = f32(5);
+		console.log(run());
+	`, ['2', '16']);
+	assert.equal(has(OP.CELL_GET).length, 0);
+	assert.equal(has(OP.CELL).length, 0);
+	assert.ok(has(OP.CALL, 'run').length);
+});
+
+test('replaceable, late and oversized views keep shared capture cells', t => {
+	const has = check(t, `
+		let live = new Uint8Array([2]);
+		const large = new Uint8Array(257);
+		function initial() { return () => late[0]; }
+		const get = initial();
+		const late = new Uint8Array([7]);
+		function read() { return live[0] + large[0] + late[0]; }
+		console.log(get(), read());
+		live = new Uint8Array([8]);
+		large[0] = 1;
+		console.log(read());
+	`, ['7 9', '16']);
+	assert.equal(has(OP.CELL_GET,'read').length, 3);
+});

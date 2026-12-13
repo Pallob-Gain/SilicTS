@@ -505,6 +505,22 @@ reuse one checked immutable source window. The proof requires the same
 snapshot, private monotonic index and absence of resize, calls and other
 effects. The seed remains the result when the loop makes no trips.
 
+For typed views and packed arrays the fixed-size backing permits separate
+windows. A simple `map` allocates a fresh matching view and uses the same
+zero-based, strictly bounded index for both sites. The discarded store
+result can become the result binding only when a dominating overwrite at
+the unique exit precedes every later read. A seeded `reduce` can narrow
+its private counter and snapshot without changing accumulator width or
+operation order. An empty input returns the seed without pinning memory.
+
+An explicit `u32` transform with one packed read and one packed write
+can use the same window machinery. This proof requires an invariant input
+argument and a separate result constructed from a numeric length. It
+excludes subview destinations that could overlap. Each side keeps its own
+unsigned comparison against the acquired extent. On failure the operation
+uses the original checked site, including its instruction PC. See the
+[transform checks](../../tests/view-map-aot.test.mjs).
+
 A private counter can use `i32` when it starts at zero, advances by exactly
 one and has a strict upper bound within `u32`. The proof rejects alternate
 entries into the update and initialization sequence. A read-only traversal

@@ -7,18 +7,24 @@ import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
-function check(executable, args, expected) {
+function check(executable, args, expected, trap) {
 	const result = spawnSync(executable, args, { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
 	assert.ifError(result.error);
 	const frames = decodeOutput(result.stdout);
-	assert.equal(result.status, 0, result.stderr || JSON.stringify(frames[0]?.failure));
+	assert.equal(result.status, trap ? 1 : 0, result.stderr || JSON.stringify(frames[0]?.failure));
+	if (trap) {
+		assert.ok(frames[0]?.faulted && frames[0].disposed);
+		assert.deepEqual(frames[0].logs, expected);
+		assert.equal(frames[0].failure.message, trap);
+		return frames[0].failure;
+	}
 	// Settled async continuations may emit another frame after startup and reset.
 	assert.ok(frames.length >= 2);
 	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
 	assert.deepEqual(frames.flatMap(frame => frame.logs), [...expected, ...expected]);
 }
 
-export async function compareTyped(t, fixture, expected, inspect) {
+export async function compareTyped(t, fixture, expected, inspect, trap) {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
@@ -32,9 +38,9 @@ export async function compareTyped(t, fixture, expected, inspect) {
 	await writeFile(input, compileSource(fixture, { fileName: 'fixture.ts', packageVersion: 38 }));
 	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
-	check(app.runtime, [input], expected);
-	check(output, [], expected);
+	const failure = check(app.runtime, [input], expected, trap);
+	assert.deepEqual(check(output, [], expected, trap), failure);
 	inspect(await readFile(emitIr, 'utf8'));
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
-	check(output, ['--budget', '100000'], expected);
+	assert.deepEqual(check(output, ['--budget', '100000'], expected, trap), failure);
 }
