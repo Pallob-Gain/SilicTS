@@ -241,6 +241,31 @@ export function firmwareIoSelection(lowering, description, nativeLibraries) {
 	};
 }
 
+// A checked UVM38 description covers every code body, even callbacks
+// retained only through a native registration. Await and adoption jobs
+// still run when timer and explicit reaction producers are absent.
+export function firmwareOwnerJobs(lowering, description) {
+	const jobs = description?.ownerJobs;
+	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+		typeof jobs?.timers !== 'boolean' || typeof jobs?.reactions !== 'boolean') return;
+	return { timers: jobs.timers, reactions: jobs.reactions };
+}
+
+export function validateFirmwareOwnerJobs(manifest, description, symbols) {
+	const jobs = firmwareOwnerJobs(manifest.mode === 'aot' ? manifest : undefined, description);
+	if (!jobs || manifest.ownerJobs?.timers !== jobs.timers || manifest.ownerJobs?.reactions !== jobs.reactions)
+		throw new Error('Owner callback selection disagrees with the verified package');
+	for (const [enabled, group, methods] of [
+		[jobs.timers, 'timer', /\b(?:enter_timer_root|add_timer|uvm_aot_set_timer)\b/],
+		[jobs.reactions, 'reaction', /\b(?:run_reaction|promise_operation|reaction_job|uvm_aot_promise_op)\b/],
+	]) {
+		if (enabled) continue;
+		if (typeof symbols !== 'string' || symbols.split('\n').some(line =>
+			/^\s*[0-9a-fA-F]+\s+[TtWw]\s+.*(?:uvm_runtime::(?:execution|async_state)::|uvm_aot_)/.test(line) &&
+			methods.test(line))) throw new Error('Unused ' + group + ' jobs linked into fixed firmware');
+	}
+}
+
 // Only widget events, bindings, GPIO interrupts and serial receive handlers
 // can re-enter execute_bound with scratch storage. Startup runs once and
 // timers and promise reactions use poll. Check both serial IDs, including 0.

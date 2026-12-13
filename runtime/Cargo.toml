@@ -83,6 +83,8 @@ fixed-no-collections = ["fixed-aot"]
 # Only selected from host-verified scalar-v1 fixed packages on ESP-IDF.
 fixed-no-cycle-collector = ["fixed-aot"]
 fixed-no-entry-scratch = ["fixed-aot"]
+fixed-no-timer-jobs = ["fixed-aot"]
+fixed-no-reactions = ["fixed-aot"]
 
 [dependencies]
 num-bigint = { version = "=0.4.6", optional = true }

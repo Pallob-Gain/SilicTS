@@ -940,8 +940,7 @@ impl NativeState {
             promise.borrow_mut().clear();
         }
         self.asynchronous.tasks.clear();
-        self.asynchronous.timers.clear();
-        self.asynchronous.reactions.clear();
+        self.asynchronous.clear_jobs();
         self.asynchronous.promises.clear();
         self.asynchronous.cells.clear();
         self.asynchronous.closures.clear();

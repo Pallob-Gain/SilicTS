@@ -835,6 +835,14 @@ impl Package {
         }
         #[cfg(not(target_os = "espidf"))]
         {
+            // Only these opcodes create timer/frame and Promise reaction
+            // jobs. An await or an adoption alone uses neither queue.
+            if matches!(self.identity, aot::Identity::Checked(_, true)) {
+                let uses = |code| self.functions.iter().any(|function| {
+                    function.code.iter().any(|op| op.opcode == code)
+                });
+                let _ = write!(output, ",\"ownerJobs\":{{\"timers\":{},\"reactions\":{}}}", uses(46), uses(59));
+            }
             let direct = self.aot_direct_only();
             if direct.contains(&true) {
                 output.push_str(",\"directCallsOnly\":[");

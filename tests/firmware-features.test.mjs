@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, validateFirmwareEntryScratch, validateFirmwareFixedValueSymbols, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareFixedValueSymbols, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -16,6 +16,29 @@ test('wide mixed storage is optional and requires a verified packed layout', () 
 	assert.ok(!selected('packed-records', 'wide-records').includes('rooted-fields'));
 	assert.deepEqual(selected('packed-records', 'rooted-fields'), ['packed-records', 'rooted-fields']);
 	assert.throws(() => selected('rooted-fields'), /verified packed layout/);
+});
+
+test('fixed owners select timers and explicit reactions independently of awaits', () => {
+	const mode = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	for (const timers of [false, true]) for (const reactions of [false, true]) {
+		const ownerJobs = { timers, reactions };
+		const pkg = { asyncCheckpoints: true, ownerJobs };
+		const manifest = { ...mode, ownerJobs };
+		assert.deepEqual(firmwareOwnerJobs(mode, pkg), ownerJobs);
+		validateFirmwareOwnerJobs(manifest, pkg, '40370010 T uvm_aot_await');
+		for (const [keep, symbol] of [[timers,'uvm_aot_set_timer'],[reactions,'uvm_aot_promise_op'],
+			[timers,'<uvm_runtime::execution::Machine>::enter_timer_root'],
+			[reactions,'<uvm_runtime::async_state::Scheduler>::reaction_job']]) {
+			const check = () => validateFirmwareOwnerJobs(manifest, pkg, '40370240 t ' + symbol);
+			if (keep) check();
+			else assert.throws(check, /Unused .* jobs linked/);
+		}
+		assert.throws(() => validateFirmwareOwnerJobs({ ...mode, ownerJobs: { timers: !timers, reactions } }, pkg, ''), /selection/);
+		assert.equal(firmwareOwnerJobs(undefined, pkg), undefined);
+		assert.equal(firmwareOwnerJobs({ ...mode, legacyLowering: true }, pkg), undefined);
+	}
+	assert.equal(firmwareOwnerJobs(mode, {}), undefined);
+	assert.equal(firmwareOwnerJobs(mode, { ownerJobs: { timers: false } }), undefined);
 });
 
 test('fixed builds keep synchronous entry storage only with a possible event or binding', () => {

@@ -1372,6 +1372,18 @@ fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
 }
 
 #[test]
+fn checked_owner_job_selection_scans_nested_bodies_separately_from_await() {
+    let mut package = Package::from_bytes(&typed_package()).unwrap();
+    assert!(package.description_json().contains("\"ownerJobs\":{\"timers\":false,\"reactions\":false}"));
+    for (opcode, timers, reactions) in [(42, false, false), (46, true, false), (47, false, false), (59, false, true)] {
+        package.functions.push(crate::tests::function(vec![crate::tests::instruction(opcode, 0, 0, 0)], 1));
+        let jobs = format!("\"ownerJobs\":{{\"timers\":{timers},\"reactions\":{reactions}}}");
+        assert!(package.description_json().contains(&jobs));
+        package.functions.pop();
+    }
+}
+
+#[test]
 fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
     let mut bytes = typed_package();
     let end = typed_constant_end(&bytes);

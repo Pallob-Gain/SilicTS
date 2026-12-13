@@ -703,9 +703,82 @@ impl Machine<'_> {
             }
         }
     }
+    // Poll creates a fresh machine with no register owner for a timer,
+    // frame or Promise reaction. A synchronous compiled callback can run
+    // directly there. Keep the logical outer frame for depth and profiling.
+    // The callable itself stays rooted through the last application effect.
+    fn invoke_job(
+        &mut self, callable: Value, args: &mut [Value], spare: &mut Vec<Option<Value>>,
+    ) -> std::result::Result<Value, ExecutionError> {
+        debug_assert!(self.registers.is_empty() && self.suspended.is_empty()
+            && self.base_depth == 0 && self.completion.is_none());
+        let mut values = CallbackArgs::Event(args);
+        if let Value::Callable(root) = &callable {
+            if let async_state::Callable::Function { function, captures } = &**root {
+                let target = &self.functions[*function];
+                if self.compiled.is_some() && self.budget == 0 && !target.is_async
+                    && !target.is_generator && target.rest_index.is_none()
+                {
+                    if target.modern_values && values.len() + captures.len()
+                        + usize::from(target.receives_this) > MAX_CALL_ARGUMENTS
+                    {
+                        return Err("call arguments and captures exceed 32".into());
+                    }
+                    let receiver = (target.modern_values && target.receives_this).then_some(Value::Undefined);
+                    if receiver.is_none() {
+                        if let Some(result) = self.try_scalar_inputs(*function, captures, &values) {
+                            return result;
+                        }
+                    }
+                    debug_assert!(spare.is_empty());
+                    spare.reserve_exact(target.registers);
+                    spare.resize_with(target.registers, || None);
+                    self.register_strings = Self::fill_call_registers(target, &[], spare,
+                        captures, receiver, &mut values);
+                    let owner = (self.function_id, self.failure);
+                    self.registers = std::mem::take(spare).into();
+                    self.base_depth = 1;
+                    self.turn_jobs = 0;
+                    self.function_id = *function;
+                    self.set_failure(*function, 0);
+                    self.native.asynchronous.depth += 1;
+                    let status = self.run_current();
+                    self.native.asynchronous.depth -= 1;
+                    self.base_depth = 0;
+                    if status == OK {
+                        // Follow-on work (e.g. registering a finally reaction)
+                        // belongs to the poll owner, not the completed callback.
+                        (self.function_id, self.failure) = owner;
+                        let result = self.returned.take().unwrap_or(Value::Null);
+                        // No register roots may survive into the next job.
+                        // Cache only a small, cleared allocation in this poll.
+                        let slots = std::mem::take(&mut self.registers).into_empty();
+                        if slots.capacity() <= 2048 / std::mem::size_of::<Option<Value>>() {
+                            *spare = slots;
+                        }
+                        self.register_strings = 0;
+                        return Ok(result);
+                    }
+                    if status != TRAP {
+                        // The original outer invocation reports uncaught
+                        // throws at its own entry. Traps keep the callee PC.
+                        self.set_failure(0, 0);
+                    }
+                    self.registers = Registers::default();
+                    self.suspended.clear();
+                    self.register_strings = 0;
+                    return Err(self.error.take().unwrap_or_else(||
+                        "synchronous function attempted to suspend".into()));
+                }
+            }
+        }
+        self.invoke_inputs(callable, Value::Undefined, values)
+    }
+
     // A timer callback has no application caller to return to. Its result
     // Promise is ignored by the host. Start it directly on the poll owner,
     // retaining the logical caller and callback until the first checkpoint.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     fn enter_timer_root(
         &mut self, root: &Rc<async_state::Callable>, arguments: &mut Option<Value>,
     ) -> Result<bool> {
@@ -741,6 +814,7 @@ impl Machine<'_> {
     // Only a direct owner timer enters with a caller depth. Ordinary calls
     // never inherit turn_jobs. The callback must be gone before the next GC,
     // cancellation check, or application code in a resumed microtask.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     fn leave_timer_root(&mut self) {
         debug_assert_eq!(self.base_depth, 1);
         debug_assert!(self.native.asynchronous.timer_root.is_some());
@@ -842,6 +916,7 @@ impl Machine<'_> {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         if self.base_depth != 0 {
             self.leave_timer_root();
         }
@@ -1117,6 +1192,7 @@ impl Machine<'_> {
             44 | 45 => Value::Promise(
                 self.native.asynchronous.settled_promise(get(b)?, OPCODE == 45)?,
             ),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
             46 => {
                 let callback = get(b)?;
                 if c >> 16 == 2 {
@@ -1133,11 +1209,11 @@ impl Machine<'_> {
                 if matches!(value, Value::Null | Value::Undefined) {
                     return Ok(None);
                 }
-                let id = value.number()?;
-                self.native
-                    .asynchronous
-                    .timers
-                    .retain(|timer| timer.id as f64 != id);
+                // Cancellation still evaluates and validates its argument
+                // when the application never registers a timer.
+                let _id = value.number()?;
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+                self.native.asynchronous.timers.retain(|timer| timer.id as f64 != _id);
                 return Ok(None);
             }
             48 => Value::Number(self.native.wall_time_ms()?),
@@ -1167,6 +1243,7 @@ impl Machine<'_> {
                 Value::Number(date::parse(&s))
             }
             53 => Value::Number(date::utc(&args(c)?)?),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
             59 => self.promise_operation(b, c)?,
             _ => return Err("invalid async operation".into()),
         };
@@ -1445,6 +1522,108 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
 
 #[cfg(test)]
 #[test]
+fn synchronous_owner_jobs_share_only_empty_storage_and_keep_order_depth_and_results() {
+    use crate::tests::{function, instruction};
+    use crate::async_state::{Callable, ReactionAction, Settlement};
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<(usize, usize, usize, u32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut f = function(vec![instruction(16, 2, 0, 0)], 6);
+    f.modern_values = true;
+    f.receives_this = true;
+    f.captures = 1;
+    f.arity = 3;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let m = &mut *ctx.cast::<Machine<'_>>();
+        let Some(Value::Number(which)) = m.registers[0] else { return TRAP };
+        let clean = m.registers[3..].iter().all(Option::is_none)
+            && matches!(m.registers[1], Some(Value::Undefined))
+            && m.native.asynchronous.depth == 1 && m.turn_jobs == 0;
+        SEEN.with(|seen| seen.borrow_mut().push((
+            which as usize, m.registers.as_ptr() as usize, m.register_strings, m.call_depth(), clean,
+        )));
+        // Ensure that the next callback cannot see this internal root.
+        m.registers[4] = Some(Value::String("discard".into()));
+        if which == 2.0 { uvm_aot_throw(ctx, 2) } else { uvm_aot_return(ctx, 2) }
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let scheduler = &mut native.asynchronous;
+    let mut promises = Vec::new();
+    for i in 0..4 {
+        let callback = scheduler.callable(Callable::Function {
+            function: 0, captures: vec![Value::Number(i as f64)],
+        }).unwrap();
+        if i == 3 {
+            scheduler.animation_frame(callback).unwrap();
+            scheduler.begin_frame(42.);
+        } else {
+            let waiting = scheduler.settled_promise(Value::String("ok".into()), false).unwrap();
+            let completion = scheduler.promise().unwrap();
+            if i == 2 { completion.borrow_mut().mark_handled(); }
+            scheduler.reaction(waiting, ReactionAction::Then {
+                fulfilled: callback, rejected: Value::Undefined, completion: completion.clone(),
+            }).unwrap();
+            promises.push(completion);
+        }
+    }
+    poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0, &mut native, Some(&abi)).unwrap();
+    for (index, promise) in promises.iter().enumerate() {
+        match async_state::settlement(promise) {
+            Settlement::Fulfilled(Value::String(v)) if index != 2 => assert_eq!(v.as_str(), "ok"),
+            Settlement::Rejected(Value::String(v)) if index == 2 => assert_eq!(v.as_str(), "ok"),
+            _ => panic!("unexpected owner job outcome"),
+        }
+    }
+    let seen = SEEN.with(|v| v.take());
+    assert_eq!(seen.len(), 4);
+    for (i, &(which, _, strings, depth, clean)) in seen.iter().enumerate() {
+        assert_eq!((which, strings, depth, clean), (i, if i == 3 { 0 } else { 2 }, 2, true));
+    }
+    assert_eq!(seen[0].1, seen[1].1);
+    assert_eq!(seen[1].1, seen[2].1);
+    assert_eq!(native.asynchronous.depth, 0);
+    assert!(native.asynchronous.closures.iter().all(|c| c.strong_count() == 0));
+}
+
+#[cfg(test)]
+#[test]
+fn finally_quota_failure_after_a_successful_job_keeps_the_owner_position() {
+    use crate::tests::{function, instruction};
+    use crate::async_state::{Callable, ReactionAction};
+    let mut package = crate::tests::fixture();
+    let f = function(vec![instruction(16, 0, 0, 0)], 1);
+    let mut callback = function(vec![instruction(16, 0, 0, 0)], 1);
+    callback.name = "completed_callback".into();
+    callback.captures = 1;
+    callback.arity = 1;
+    callback.modern_values = true;
+    package.functions = vec![f, callback];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        crate::aot::uvm_aot_return(ctx, 0)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry, entry]) };
+    let mut native = NativeState::default();
+    let scheduler = &mut native.asynchronous;
+    let callback = scheduler.callable(Callable::Function {
+        function: 1, captures: vec![Value::Number(4.)],
+    }).unwrap();
+    let waiting = scheduler.settled_promise(Value::Null, false).unwrap();
+    let completion = scheduler.promise().unwrap();
+    scheduler.reaction(waiting.clone(), ReactionAction::Finally { callback, completion }).unwrap();
+    // Root the full quota, including the input which the reaction consumes.
+    let _keep = (2..async_state::MAX_ASYNC).map(|_| scheduler.promise().unwrap()).collect::<Vec<_>>();
+    let err = poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0, &mut native, Some(&abi)).unwrap_err();
+    assert!(matches!(err.error, ExecutionError::Trap(ref message) if message.contains("live promise limit")));
+    assert_eq!((err.function.as_str(), err.pc), ("test", 0));
+    assert_eq!(native.asynchronous.depth, 0);
+}
+
+#[cfg(test)]
+#[test]
 fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume() {
     use crate::tests::{function, instruction};
     let mut f = function(vec![instruction(42, 3, 0, 0), instruction(16, 0, 0, 0)], 4);
@@ -1584,6 +1763,8 @@ pub(super) fn poll(
     };
     // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
     let mut ran_timer = false;
+    // The poll owns no spare beyond this microtask checkpoint.
+    let mut job_slots = Vec::new();
     const TURN_LIMIT: u16 = 1024;
     let mut remaining = TURN_LIMIT;
     while remaining != 0 {
@@ -1598,7 +1779,10 @@ pub(super) fn poll(
             .enumerate()
             .filter_map(|(i, t)| async_state::ready_order(t).map(|order| (i, order)))
             .min_by_key(|(_, order)| *order);
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         let ready_reaction = native.asynchronous.reaction_job();
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
+        let ready_reaction: Option<(usize, (u64, u64))> = None;
         if let Some((index, key)) = native.asynchronous.adoption_job() {
             if ready_task.is_none_or(|(_, task_key)| key < task_key)
                 && ready_reaction.is_none_or(|(_, reaction_key)| key < reaction_key)
@@ -1610,6 +1794,7 @@ pub(super) fn poll(
                 continue;
             }
         }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         if let Some((index, key)) = ready_reaction {
             if ready_task.is_none_or(|(_, task_key)| key < task_key) {
                 let reaction = native.asynchronous.reactions.remove(index).unwrap();
@@ -1643,7 +1828,7 @@ pub(super) fn poll(
                     #[cfg(any(not(target_os="espidf"),feature="generators"))]
                     generator:None,
                 };
-                machine.run_reaction(reaction).map_err(|error| {
+                machine.run_reaction(reaction, &mut job_slots).map_err(|error| {
                     fail(error, machine.failure_function(), machine.failure_pc())
                 })?;
                 if *machine.live_strings + machine.native.retained_storage_bytes()
@@ -1655,7 +1840,7 @@ pub(super) fn poll(
             }
         }
         let task_index = ready_task.map(|(i, _)| i);
-        let (function, registers, strings, pc, completion, mut callback) = if let Some(index) = task_index {
+        let (function, registers, strings, pc, completion, callback) = if let Some(index) = task_index {
             let mut task = native.asynchronous.tasks.remove(index).unwrap();
             let mut write = match task.waiting.as_ref().map(async_state::settlement) {
                 None => None,
@@ -1688,41 +1873,8 @@ pub(super) fn poll(
             if let Some(value) = native.asynchronous.rejected() {
                 return Err(fail(ExecutionError::Thrown(value), 0, 0));
             }
-            // A frame's callbacks all run in this poll, in request order, each
-            // followed by its microtask checkpoint, before the host renders.
-            let frame = native
-                .asynchronous
-                .timers
-                .iter()
-                .position(|t| t.frame_due);
-            let (callback, arguments) = if let Some(index) = frame {
-                let timer = native.asynchronous.timers.remove(index);
-                (timer.callback, Some(Value::Number(native.asynchronous.frame_time)))
-            } else {
-                if ran_timer {
-                    break;
-                }
-                ran_timer = true;
-                // A timer is a new task: return after its following microtask checkpoint.
-                let now = std::time::Instant::now();
-                let Some(index) = native
-                    .asynchronous
-                    .timers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| !t.frame && t.deadline <= now)
-                    .min_by_key(|(_, t)| (t.deadline, t.id))
-                    .map(|(i, _)| i)
-                else {
-                    break;
-                };
-                let callback = native.asynchronous.timers[index].callback.clone();
-                if let Some(interval) = native.asynchronous.timers[index].interval {
-                    native.asynchronous.timers[index].deadline = now + interval
-                } else {
-                    native.asynchronous.timers.remove(index);
-                }
-                (callback, None)
+            let Some((callback, arguments)) = native.asynchronous.take_timer(&mut ran_timer) else {
+                break;
             };
             // Queued events have no caller registers. Retain the existing
             // logical owner frame for depth, diagnostics and async ordering.
@@ -1764,17 +1916,16 @@ pub(super) fn poll(
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             generator: None,
         };
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        let mut callback = callback;
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         if let Some((Value::Callable(root), arguments)) = &mut callback {
             if machine.enter_timer_root(root, arguments).map_err(|error| fail(error.into(), 0, 0))? {
                 callback = None;
             }
         }
         if let Some((callback, mut arguments)) = callback {
-            if let Err(error) = machine.invoke_inputs(
-                callback,
-                Value::Undefined,
-                CallbackArgs::Event(arguments.as_mut_slice()),
-            ) {
+            if let Err(error) = machine.invoke_job(callback, arguments.as_mut_slice(), &mut job_slots) {
                 return Err(fail(
                     error,
                     machine.failure_function(),
@@ -1783,6 +1934,7 @@ pub(super) fn poll(
             }
         } else {
             let status = machine.run_current();
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
             if machine.base_depth != 0 {
                 machine.leave_timer_root();
             }

@@ -46,6 +46,8 @@ fixed-no-math = ["fixed-aot", "uvm-runtime/fixed-no-math"]
 fixed-no-collections = ["fixed-aot", "uvm-runtime/fixed-no-collections"]
 fixed-no-cycle-collector = ["fixed-aot", "uvm-runtime/fixed-no-cycle-collector"]
 fixed-no-entry-scratch = ["fixed-aot", "uvm-runtime/fixed-no-entry-scratch"]
+fixed-no-timer-jobs = ["fixed-aot", "uvm-runtime/fixed-no-timer-jobs"]
+fixed-no-reactions = ["fixed-aot", "uvm-runtime/fixed-no-reactions"]
 gui = ["dep:uvm-lvgl", "uvm-runtime/native-widgets"]
 canvas2d = ["gui", "uvm-runtime/canvas2d"]
 # Console command input (reset, dispose, reboot and diagnostics). Only test and

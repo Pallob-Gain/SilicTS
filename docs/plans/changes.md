@@ -3060,3 +3060,23 @@ The first 25-round ES3C28P run with the queue code gates reduced the
 median per insertion at 256 keys from 17.348 to 16.156 µs for Map and
 14.176 to 13.016 µs for Set compared with the shared-pool image. The
 eight-key iterator still cost 10.25 µs per key against 9.75 µs.
+
+### S2d, S3b and S4 owner jobs
+
+The host scans all surviving UVM38 functions for the instructions that
+create timers, frame callbacks and explicit Promise reactions. A verified
+fixed image can omit either queue independently, including its fields,
+cleanup and scheduling. Await and adoption retain their own state. A
+cancellation still evaluates and validates the ID. The linker audit
+checks selected symbols and the recorded choices.
+
+Synchronous timer, frame and reaction callbacks can enter the poll
+owner directly. Reuse up to 2 KiB of cleared registers within the same
+turn. Preserve arguments, captures, logical depth and trap sites.
+A successful callback restores the owner's position before registering
+the next Promise. The 32 focused scheduler tests include a full Promise
+registry during finally. The 31 feature tests cover both selections.
+
+On ES3C28P, the worker image without either queue fell from 881,840 to
+867,760 app bytes. Static internal RAM stayed at 77,179 bytes. These are
+linked values. The scheduler itself lives in runtime storage.

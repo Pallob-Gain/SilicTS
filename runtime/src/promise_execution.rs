@@ -1,4 +1,5 @@
 // SilicTS bounded Promise reactions shared by bytecode and LLVM. No project license selected.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 impl Machine<'_> {
     fn aggregate_error(values: Value) -> Value {
         Value::Error(Rc::new(ErrorValue {
@@ -97,6 +98,7 @@ impl Machine<'_> {
     fn run_reaction(
         &mut self,
         reaction: async_state::Reaction,
+        spare: &mut Vec<Option<Value>>,
     ) -> std::result::Result<(), ExecutionError> {
         use async_state::{ReactionAction, Settlement};
         let (value, rejected) = match async_state::settlement(&reaction.waiting) {
@@ -114,7 +116,7 @@ impl Machine<'_> {
                 if !matches!(callback, Value::Callable(_)) {
                     async_state::settle(&completion, value, rejected);
                 } else {
-                    match self.invoke_inputs(callback, Value::Undefined, CallbackArgs::Event(&mut [value])) {
+                    match self.invoke_job(callback, &mut [value], spare) {
                         Ok(result) => async_state::settle(&completion, result, false),
                         Err(ExecutionError::Thrown(error)) => {
                             async_state::settle(&completion, error, true)
@@ -130,7 +132,7 @@ impl Machine<'_> {
                 if !matches!(callback, Value::Callable(_)) {
                     async_state::settle(&completion, value, rejected);
                 } else {
-                    match self.invoke_values(callback, Vec::new()) {
+                    match self.invoke_job(callback, &mut [], spare) {
                         Ok(result) => {
                             // PromiseResolve(result).then(valueThunk/thrower) is adopted by
                             // the outer reaction; these are distinct JS microtasks.

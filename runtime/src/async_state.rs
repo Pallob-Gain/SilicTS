@@ -3,8 +3,11 @@ use super::{Result, Value};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+use std::time::Duration;
 pub(super) const MAX_ASYNC: usize = 256;
+
 #[derive(Debug)]
 pub(super) enum Callable {
     #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
@@ -513,6 +516,7 @@ pub(super) struct Task {
     pub waiting: Option<Rc<RefCell<Promise>>>,
     pub completion: Rc<RefCell<Promise>>,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
 #[derive(Debug)]
 pub(super) struct Timer {
     pub id: u64,
@@ -524,6 +528,7 @@ pub(super) struct Timer {
     pub frame: bool,
     pub frame_due: bool,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 #[derive(Debug)]
 pub(super) struct Aggregate {
     pub kind: usize,
@@ -531,6 +536,7 @@ pub(super) struct Aggregate {
     pub values: Value,
     pub completion: Rc<RefCell<Promise>>,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 #[derive(Debug)]
 pub(super) enum ReactionAction {
     Then {
@@ -552,6 +558,7 @@ pub(super) enum ReactionAction {
         index: usize,
     },
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 #[derive(Debug)]
 pub(super) struct Reaction {
     pub waiting: Rc<RefCell<Promise>>,
@@ -570,14 +577,20 @@ pub(super) struct Scheduler {
     /// promises count allocations. Growing cell stores explicitly invalidate.
     storage_bound: std::cell::Cell<Option<(usize, u64, u64)>>,
     pub tasks: VecDeque<Task>,
+    // Only verified fixed images may remove the fields and code for a
+    // queue. AWAIT and adoption always retain their own state.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     pub timers: Vec<Timer>,
     // The owner's running timer holds the callback through its synchronous
     // prefix, just like the ordinary invoke path. No per-task storage.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     pub timer_root: Option<Rc<Callable>>,
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub reactions: VecDeque<Reaction>,
     pub promises: Vec<Rc<RefCell<Promise>>>,
     pub cells: Vec<Weak<RefCell<Value>>>,
     pub closures: Vec<Weak<Callable>>,
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     next_timer: u64,
     clock: Rc<std::cell::Cell<u64>>,
     // The last checkpoint consumed in place with no other runnable job.
@@ -587,6 +600,7 @@ pub(super) struct Scheduler {
     discard_stable: bool,
     pub depth: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     pub frame_time: f64,
 }
 impl Scheduler {
@@ -684,7 +698,7 @@ impl Scheduler {
             && self.promises.is_empty()
             && self.cells.is_empty()
             && self.closures.is_empty()
-            && self.reactions.is_empty()
+            && !self.has_reactions()
         {
             return 0;
         }
@@ -719,6 +733,7 @@ impl Scheduler {
         for task in &self.tasks {
             bytes += task.registers.direct_bytes();
         }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         for reaction in &self.reactions {
             match &reaction.action {
                 ReactionAction::Then {
@@ -814,12 +829,26 @@ impl Scheduler {
         now != 0 && now != u64::MAX && now == self.idle_through
     }
 
+    fn has_reactions(&self) -> bool {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        { !self.reactions.is_empty() }
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
+        { false }
+    }
+
+    fn has_ready_reaction(&self) -> bool {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        { self.reactions.iter().any(|r| r.ready_order != 0 || r.waiting.borrow().ready()) }
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
+        { false }
+    }
+
     pub fn has_ready_microtask(&self) -> bool {
         if self.idle_checkpoint() {
             return false;
         }
         self.tasks.iter().any(|task| ready_order(task).is_some())
-            || self.reactions.iter().any(|r| r.ready_order != 0 || r.waiting.borrow().ready())
+            || self.has_ready_reaction()
             || self.promises.iter().any(|p| match &p.borrow().state {
                 PromiseState::Adopt { next, forwarding, .. } => !forwarding || next.borrow().ready(),
                 _ => false,
@@ -902,6 +931,27 @@ impl Scheduler {
         self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Cell(c))
     }
+    pub fn clear_jobs(&mut self) {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        self.timers.clear();
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        self.reactions.clear();
+    }
+}
+
+#[cfg(all(target_os = "espidf", feature = "fixed-no-timer-jobs"))]
+impl Scheduler {
+    pub fn frames_requested(&self) -> bool { false }
+    pub fn next_deadline(&self) -> Option<Instant> { None }
+    pub fn frame_pending(&self) -> bool { false }
+    pub fn begin_frame(&mut self, _time_ms: f64) -> bool { false }
+    pub fn ready(&self) -> bool { self.has_ready_microtask() }
+    pub fn pending(&self) -> bool { self.has_ready_microtask() }
+    pub fn take_timer(&mut self, _ran_timer: &mut bool) -> Option<(Value, Option<Value>)> { None }
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+impl Scheduler {
     pub fn timer(&mut self, callback: Value, delay: f64, repeat: bool) -> Result<Value> {
         self.add_timer(callback, delay, repeat, false)
     }
@@ -964,9 +1014,7 @@ impl Scheduler {
     }
     pub fn ready(&self) -> bool {
         self.has_ready_microtask()
-            || self
-                .timers
-                .iter()
+            || self.timers.iter()
                 .any(|t| if t.frame { t.frame_due } else { t.deadline <= Instant::now() })
     }
     pub fn pending(&self) -> bool {
@@ -974,6 +1022,29 @@ impl Scheduler {
         // keep a headless host alive.
         self.has_ready_microtask() || self.timers.iter().any(|t| !t.frame || t.frame_due)
     }
+    // Drain a frame in request order, separated by microtask checkpoints.
+    // Only one non-frame timeout starts a new task in each poll.
+    pub fn take_timer(&mut self, ran_timer: &mut bool) -> Option<(Value, Option<Value>)> {
+        if let Some(index) = self.timers.iter().position(|t| t.frame_due) {
+            return Some((self.timers.remove(index).callback, Some(Value::Number(self.frame_time))));
+        }
+        if *ran_timer { return None; }
+        *ran_timer = true;
+        let now = Instant::now();
+        let index = self.timers.iter().enumerate()
+            .filter(|(_, t)| !t.frame && t.deadline <= now)
+            .min_by_key(|(_, t)| (t.deadline, t.id))?.0;
+        let callback = if let Some(interval) = self.timers[index].interval {
+            self.timers[index].deadline = now + interval;
+            self.timers[index].callback.clone()
+        } else {
+            self.timers.remove(index).callback
+        };
+        Some((callback, None))
+    }
+}
+
+impl Scheduler {
     pub fn adoption_job(&self) -> Option<(usize, (u64, u64))> {
         self.promises
             .iter()
@@ -995,6 +1066,7 @@ impl Scheduler {
             })
             .min_by_key(|(_, key)| *key)
     }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub fn reaction(
         &mut self,
         waiting: Rc<RefCell<Promise>>,
@@ -1012,6 +1084,7 @@ impl Scheduler {
         });
         Ok(())
     }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub fn reaction_job(&self) -> Option<(usize, (u64, u64))> {
         self.reactions
             .iter()
@@ -1141,8 +1214,7 @@ impl Drop for Scheduler {
             p.borrow_mut().clear();
         }
         self.tasks.clear();
-        self.timers.clear();
-        self.reactions.clear();
+        self.clear_jobs();
     }
 }
 
