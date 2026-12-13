@@ -1348,6 +1348,40 @@ fn gc_data_proof_checks_every_stored_owner_across_function_boundaries() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_closure_proof_requires_immutable_edges_and_sync_targets() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::{Dyn, Number};
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None, Some(0)]);
+    let mut outer = function(vec![
+        op(37, 0, 65535, 0), op(36, 1, 1, 1 << 16),
+        op(40, 2, 1, 0), op(16, 2, 0, 0),
+    ], 3);
+    outer.register_reps = Some(Box::new([Dyn, Dyn, Dyn]));
+    let mut inner = function(vec![
+        op(49, 1, 0, 0), op(39, 0, 1, 0), op(38, 2, 0, 0), op(16, 2, 0, 0),
+    ], 3);
+    inner.arity = 1;
+    inner.captures = 1;
+    inner.register_reps = Some(Box::new([Dyn, Number, Dyn]));
+    p.functions = vec![outer, inner];
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+    p.functions[1].code[1] = op(39, 0, 0, 0); // a cell edge back to itself
+    assert!(!p.acyclic_collector_proof());
+    p.functions[1].code[1] = op(39, 0, 1, 0);
+    p.functions[0].code[2] = op(39, 0, 1, 0); // captures owner of the new closure
+    assert!(!p.acyclic_collector_proof());
+    p.functions[0].code[2] = op(40, 2, 1, 0);
+    p.functions[0].code[1] = op(36, 1, 1, 0); // missing capture
+    assert!(!p.acyclic_collector_proof());
+    p.functions[0].code[1] = op(36, 1, 1, 1 << 16);
+    p.functions[1].is_async = true;
+    assert!(!p.acyclic_collector_proof());
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_scalar_proof_startup_completion_retires_without_graph_collection() {
     let mut p = crate::tests_v3::serial_package();
     p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);

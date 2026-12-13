@@ -29,6 +29,29 @@ test('verified constant dependencies select BigInt and RegExp without unrelated 
 });
 
 
+test('synchronous captured inputs can omit graph collection but self-capturing cells cannot', () => {
+	const describe = source => inspect(source, { packageVersion: 38, target: 'ES3C28P' });
+	const safe = describe(`
+		function scale(factor:number) { return (x:number) => x * factor; }
+		const twice = scale(2);
+		console.log(twice(3), twice(5));
+	`);
+	const cycle = describe(`
+		function loop() {
+			let again: () => number = () => 0;
+			again = () => again();
+			return again;
+		}
+		const recurse = loop();
+		console.log(typeof recurse);
+	`);
+	const lowering = {aotAbiVersion: 9, legacyLowering: false};
+	assert.equal(safe.collectorProof?.kind, 'acyclic-data-v1');
+	assert.equal(firmwareCycleCollector(lowering, safe, []), 'omitted-acyclic-v1');
+	assert.equal(cycle.collectorProof, undefined);
+	assert.equal(firmwareCycleCollector(lowering, cycle, []), 'retained');
+});
+
 test('UVM38 collector proof distinguishes plain telemetry from cyclic collection entries', () => {
 	const inspectTyped = source => inspect(source, { packageVersion: 38, target: 'ES3C28P' });
 	const telemetry = inspectTyped(`

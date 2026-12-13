@@ -28,8 +28,12 @@ have an independently verified scalar source. This includes both the
 key and value of a Map. One unresolved store anywhere in the program
 prevents this proof. The compiler cannot combine a function that creates
 an ordinary array with the more permissive dense-list-only store rule.
-Closures, user promises, external bindings and widget or peripheral
-callbacks keep collection enabled.
+Synchronous closures can capture older values in a fresh vector.
+New cells can likewise hold earlier values. Every later cell write must
+store a verified scalar. Assigning a function to a cell it captures keeps
+collection enabled. The verifier also rejects a closure over the startup
+function, mismatched captures, generators, user promises, external
+bindings and widget or peripheral callbacks.
 
 The desktop skips collection for an owner with this proof. Fixed ABI v9
 firmware can report `omitted-acyclic-v1` in `firmware.json`. The builder

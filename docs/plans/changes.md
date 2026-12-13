@@ -2877,3 +2877,13 @@ host diagnostics now cover 32 execution failures and six typed traps.
 The extended COM46 control passed the 3% comparison after the cursor change.
 Display kept the cache and passed console tap, reset and slider checks.
 The original Display image was restored. See the board checks for the costs.
+
+### Synchronous capture proof for fixed firmware
+
+The acyclic data proof checks every cell write and every closure target.
+Self-capturing assignments and unproved edges retain collection. All 41
+focused Rust tests and 35 package and feature tests passed. A two-call
+multiplier produced `6 10` in the interpreter. Its verified ES3C28P image
+used 520,864 application bytes and 76,239 static internal RAM bytes.
+The image excluded both the collector and the callback cache. This was
+a link check only.

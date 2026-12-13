@@ -66,7 +66,7 @@ impl super::Package {
             // and no await, adoption, or user promise is possible here. A
             // scalar return is retired by Scheduler::prune_promises alone.
             if (f.is_async && Some(id) != self.startup)
-                || f.is_generator || f.receives_this || f.captures != 0
+                || f.is_generator || f.receives_this || (Some(id) == self.startup && f.captures != 0)
                 || f.rest_index.is_some() || f.fixed.is_some()
                 || f.code.is_empty() || f.code.len() != f.instruction_count {
                 return None;
@@ -74,7 +74,7 @@ impl super::Package {
             // The two proofs cover whole programs. Mixing the rules at
             // individual sites would allow an arbitrary write into an array
             // constructed in a different function.
-            simple = simple && f.code.iter().all(|op| match op.opcode {
+            simple = simple && f.captures == 0 && f.code.iter().all(|op| match op.opcode {
                 // Scalar core, logging, direct verified calls, clocks,
                 // primitive operations, checkpoints and typed boundaries.
                 0..=18 | 30..=33 | 35 | 48..=49 | 60 | 65..=70 => true,
@@ -88,7 +88,7 @@ impl super::Package {
                 74 => (op.c >> 16) & 255 != 13,
                 _ => false,
             });
-            data = data && f.code.iter().all(|op| acyclic_data_instruction(f, op));
+            data = data && f.code.iter().all(|op| acyclic_data_instruction(self, f, op));
             if !simple && !data { return None; }
         }
         Some(if simple { "acyclic-v1" } else { "acyclic-data-v1" })
@@ -99,7 +99,9 @@ impl super::Package {
 // A subsequent write must remove an edge or store a verified scalar. This
 // excludes even a single unproved map key, array append or object write.
 #[cfg(not(target_os = "espidf"))]
-fn acyclic_data_instruction(f: &super::Function, op: &super::Instruction) -> bool {
+fn acyclic_data_instruction(
+    package: &super::Package, f: &super::Function, op: &super::Instruction,
+) -> bool {
     use super::typed::Rep;
     let Some(slots) = f.register_reps.as_deref().filter(|r| r.len() == f.registers) else {
         return false;
@@ -109,6 +111,18 @@ fn acyclic_data_instruction(f: &super::Function, op: &super::Instruction) -> boo
         .is_some_and(|range| range.len() >= skip && range.skip(skip).all(leaf));
     match op.opcode {
         0..=18 | 23..=28 | 30..=33 | 35 | 48..=53 | 60 | 65..=70 => true,
+        // A closure snapshots existing owners in a fresh immutable capture
+        // vector. A new cell can likewise point only backwards. Exclude
+        // even one dynamic cell write anywhere, including a self-capturing
+        // function assigned after declaration. No promise, timer, bound
+        // method, external callable or generator can enter this program.
+        36 => package.functions.get(op.b).is_some_and(|target| {
+            Some(op.b) != package.startup && !target.is_async && !target.is_generator
+                && super::arguments(op.c, f.registers)
+                    .is_some_and(|args| args.len() == target.captures)
+        }),
+        37 | 38 | 40 => true,
+        39 => leaf(op.b),
         54 => matches!(op.b, 0..=55 | 57),
         55 => match op.b {
             // set, push/unshift, splice and map/set insertion. Map keys
