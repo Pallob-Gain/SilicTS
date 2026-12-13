@@ -232,6 +232,7 @@ fn command_line(reader: &mut impl BufRead) -> io::Result<Option<Result<String, &
 struct Options {
     budget: u64,
     unchecked_types: bool,
+    typed_debug: bool,
     inspect: bool,
     iterations: Option<usize>,
     warmup: usize,
@@ -242,6 +243,7 @@ struct Options {
 fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, String> {
     let mut budget = DEFAULT_BUDGET;
     let mut unchecked_types = false;
+    let mut typed_debug = false;
     let mut inspect = false;
     let mut iterations = None;
     let mut warmup = 10;
@@ -253,7 +255,9 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
         if !seen.insert(option.to_owned()) {
             return Err("unexpected or duplicate command-line option".into());
         }
-        if option == "--inspect" {
+        if option == "--typed-debug" {
+            typed_debug = true;
+        } else if option == "--inspect" {
             inspect = true;
         } else if option == "--unchecked-types" {
             unchecked_types = true;
@@ -311,7 +315,11 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
     if inspect && unchecked_types {
         return Err("--unchecked-types requires interpreter execution".into());
     }
+    if typed_debug && (inspect || iterations.is_some()) {
+        return Err("--typed-debug cannot be combined with --inspect or --benchmark".into());
+    }
     Ok(Options {
+        typed_debug,
         budget,
         unchecked_types,
         inspect,
@@ -325,7 +333,7 @@ fn options(mut arguments: impl Iterator<Item = OsString>) -> Result<Options, Str
 fn run_file(load_natives: Option<NativeRegistryLoader>) -> Result<bool, String> {
     let mut arguments = std::env::args_os().skip(1);
     let package_path = arguments.next().ok_or(
-        "usage: uvm-runtime PACKAGE [--budget N] [--unchecked-types] [--inspect] [--benchmark N] [--native-registry PATH]",
+        "usage: uvm-runtime PACKAGE [--budget N] [--unchecked-types] [--typed-debug] [--inspect] [--benchmark N] [--native-registry PATH]",
     )?;
     let options = options(arguments)?;
     // Native libraries load before the package so its imports resolve against
@@ -467,6 +475,9 @@ fn execute(
                 continue;
             }
         };
+        let check = (options.typed_debug && line.as_ref().is_ok_and(|command|
+            matches!(command.trim(), "reset" | "dispose")))
+            .then(|| runtime.host_disposal_probe());
         if let Some(control) = control {
             runtime.set_execution_control(control);
         }
@@ -477,10 +488,17 @@ fn execute(
             },
             Err(error) => protocol::error_frame(&error),
         };
+        if let Some(check) = check { check()?; }
         output.write_all(&reply).map_err(|error| error.to_string())?;
         output.flush().map_err(|error| error.to_string())?;
     }
-    Ok(runtime.is_faulted())
+    let faulted = runtime.is_faulted();
+    if options.typed_debug {
+        let check = runtime.host_disposal_probe();
+        drop(runtime);
+        check()?;
+    }
+    Ok(faulted)
 }
 
 fn finish(result: Result<bool, String>) {

@@ -2821,7 +2821,7 @@ Use two direct awaits for the value and the consumer on a successful synchronous
 
 ### Five implementations behind an inherited interface method
 
-A transparent inherited method with five inner overrides used to enter the shared outer method and repeat the inner lookup. Pool the same eight possible target calls across the two eligible sites per wrapper, preserving the ID run and family limits. One-, two- and five-implementation tests exercise direct selectors, a grandchild and a factory returning a base interface. A second large site still calls the shared wrapper and selects the same override. Twelve class cases and the family-budget gate passed, including checked and linked execution. The five-way selector fixture grew from 5,466 to 5,718 package bytes. That is a package comparison, not linked flash.
+A transparent inherited method with five inner overrides used to enter the shared outer method and repeat the inner lookup. Pool the same eight possible target calls across the two eligible sites per wrapper, preserving the ID run and family limits. One-, two- and five-implementation tests exercise direct selectors, a grandchild and a factory returning a base interface. A second large site still calls the shared wrapper and selects the same override. Twelve class cases and the family-budget gate passed, including checked and linked execution. The five-way selector fixture grew from 5,466 to 5,718 package bytes. This comparison measures package bytes. Linked flash can differ after inlining and section collection.
 
 ### S4 resume coverage after constant reconstruction
 
@@ -3124,3 +3124,9 @@ Inline proven private counter increments and decrements with prefix and postfix 
 ### Dependency pruning for compound flags
 
 Interpret Boolean constants in evaluation order when selecting a build-time branch. Preserve every possibly evaluated unknown operand and all required side effects. The ES3C28P fixture went from 8 functions in 2,762 package bytes to 2 in 990 bytes. Both interpreter outputs matched and six related pruning checks passed. Linked size is a separate measurement.
+
+### Typed owner disposal checks
+
+The [headless host audit](../debugging-and-profiling.md#checking-release-on-the-host) checks registered weak owners and typed allocation counts without extending their lifetime. The negative test holds an array, scalar record and numeric list past teardown and checks that releasing them clears the report. The flag is host-only.
+
+The focused Rust check and 20 Node cases passed. The interpreter and LLVM executable each completed the combined worker, callback and async fixture across reset, dispose, reset and quit. Eleven offline examples passed repeated teardown. A separate host binding of the native numbers example retained all six exports and the exact integer and signed-zero results.

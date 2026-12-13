@@ -109,6 +109,9 @@ test("UVM38 profiling skips repeat checks only after verifying the package", t =
 		[["build", source, "--package-version", "37"], /Package version must be 38/],
 		[["build", source, "--package-version", "38", "--package-version", "38"], /Duplicate option/],
 		[["run", file, "--package-version", "38"], /only supported by build/],
+		[["run", file, "--typed-debug"], /requires --headless/],
+		[["build", source, "--typed-debug"], /only supported by run/],
+		[["run", file, "--typed-debug", "--typed-debug"], /Duplicate option/],
 		[["build", source, "--unchecked-types"], /only supported by run/],
 		[["run", file, "--unchecked-types", "--unchecked-types"], /Duplicate option/],
 	]) {
@@ -130,13 +133,16 @@ test("UVM38 profiling skips repeat checks only after verifying the package", t =
 	assert.equal(profile.status, 0, profile.stderr);
 	assert.deepEqual(JSON.parse(checked.stdout).logs, ["42"]);
 	assert.equal(profile.stdout, checked.stdout);
+	const audited = run("--typed-debug");
+	assert.equal(audited.status, 0, audited.stderr);
+	assert.equal(audited.stdout, checked.stdout);
 
 	// A valid CRC and a valid but false register claim must still fail to load.
 	const bytes = readFileSync(file);
 	const first = packageSections(bytes).types + 8;
 	bytes.writeUInt16LE(bytes.readUInt16LE(first) === REP.BOOL ? REP.STRING : REP.BOOL, first);
 	writeFileSync(file, withChecksum(bytes));
-	for (const result of [run(), run("--unchecked-types")]) {
+	for (const result of [run(), run("--unchecked-types"), run("--typed-debug")]) {
 		assert.equal(result.status, 1);
 		assert.match(result.stderr, /register representation mismatch/);
 	}

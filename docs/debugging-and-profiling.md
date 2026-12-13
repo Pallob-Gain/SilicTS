@@ -67,6 +67,35 @@ simulator diagnostics unchanged. When decoding a capture, the host expands
 only complete diagnostic lines. A log that reproduces a full diagnostic
 verbatim is indistinguishable from the original.
 
+## Checking release on the host
+
+Use `--typed-debug` to check that a headless run releases the previous
+application's owners on `reset`, `dispose` and normal exit (`quit` or EOF).
+For example, after building the Classes package, run
+
+```sh
+node tools/silicts.mjs run out/classes.uvm --headless --typed-debug
+```
+
+To send commands interactively, use
+`target/debug/uvm-runtime out/classes.uvm --typed-debug` or rebuild the
+native host executable with the current emitter and runtime and run
+`./out/classes.exe --typed-debug`. Try a sequence of `reset`, `dispose`,
+`reset` and `quit`, each on a separate line. A surviving owner makes
+the host exit with an error. The CLI requires an explicit `--headless`.
+The host rejects combining this check with `--inspect` or `--benchmark`.
+
+The probe keeps weak references and allocation counters. It checks
+registered objects, arrays, maps, sets, iterators, RegExp plans, cells,
+closures and promises, plus scalar record and numeric list counts and
+their charged bytes. The probe runs only on the host. Enabling it
+leaves firmware and the package format unchanged.
+
+The check covers the owners visible at the teardown boundary. It can miss
+allocations lost earlier, including during failed startup. It does not
+audit every worker heap, buffer backing store, native library allocation
+or Rust allocator block. A crash can bypass teardown.
+
 ## Optional function timing
 
 ```powershell

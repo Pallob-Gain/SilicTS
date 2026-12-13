@@ -18,6 +18,28 @@ fn cycle(native: &mut NativeState) -> Weak<RefCell<values::Array>> {
         .push(Some(Value::Array(array.clone())));
     Rc::downgrade(&array)
 }
+#[test]
+#[cfg(not(target_os = "espidf"))]
+fn typed_disposal_probe_detects_an_owner_past_registry_reset() {
+    let mut native = NativeState::default();
+    let cycle = cycle(&mut native);
+    let saved = array(&mut native);
+    let layout = crate::record_layout::LayoutRef::new(
+        crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap(),
+    );
+    let record = native.values.new_struct(&layout, &Value::Undefined, &[Some(Value::Number(5.0))], 0).unwrap();
+    let list = native.values.operation(212, &[&Value::Number(2.0)], 0).unwrap();
+    let check = native.values.disposal_probe();
+    native.release_managed_values();
+    assert!(cycle.upgrade().is_none());
+    let error = check().unwrap_err();
+    assert!(error.contains("1 registered containers"), "{error}");
+    assert!(error.contains("1 scalar records"), "{error}");
+    assert!(error.contains("1 numeric lists"), "{error}");
+    drop((saved, record, list));
+    check().unwrap();
+}
+
 fn collect(native: &mut NativeState) -> CollectionStats {
     let stats = native.collect_cycles();
     assert!(!stats.deferred, "{stats:?}");

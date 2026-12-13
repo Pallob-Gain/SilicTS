@@ -142,6 +142,13 @@ pub(crate) fn charge(layout: &Layout) -> usize {
 }
 
 impl Heap {
+    // Keep the accounting counter alive, never the application storage.
+    #[cfg(not(target_os = "espidf"))]
+    pub(crate) fn disposal_probe(&self) -> impl Fn() -> (usize, usize) + 'static {
+        let owner = self.0.as_ref().map(|d| d.totals.clone());
+        move || owner.as_ref().map_or((0, 0), |c| (c.live.get(), c.bytes.get()))
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.0.as_ref().map_or(0, |d| d.totals.bytes.get())
     }

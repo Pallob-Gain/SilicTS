@@ -31,7 +31,7 @@ function help() {
   node tools/silicts.mjs debug FIRMWARE_DIRECTORY --trace SERIAL_LOG
                          [--function ID_OR_NAME --pc PC] [0xADDRESS ...]
   node tools/silicts.mjs run PACKAGE.uvm [--headless | --gui] [--click WIDGET_ID ...]
-                         [--budget INSTRUCTIONS] [--unchecked-types] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
+                         [--budget INSTRUCTIONS] [--unchecked-types] [--typed-debug] [--runtime EXECUTABLE] [--simulator EXECUTABLE]
                          [--hardware esp32s3|desktop] [--display WIDTHxHEIGHT]
                          [--asset-cache-mib 1..64]
                          [--audio system|silent] [--audio-input DEVICE] [--audio-output DEVICE]
@@ -41,11 +41,12 @@ function help() {
 build compiles a main.ts entry and imported TSX to typed UVM${CURRENT_PACKAGE_VERSION}. The target defaults to desktop.
 Unused classes and members are removed when whole-program type flow proves them unreachable.
 --package-version can pin the current format. Rebuild older packages from source.
+--typed-debug checks retained owner counts after disposal in --headless mode.
 --unchecked-types skips interpreter register checks for profiling. Package verification always runs.
 --no-prune retains classes, members and module values for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
 AOT uses ABI v9. For comparisons, --legacy-lowering uses ABI v8 on the same verified package.
-Native executables accept --inspect, --budget N, and --benchmark N [--command "click ID"].
+Native executables accept --inspect, --typed-debug, --budget N, and --benchmark N [--command "click ID"].
 Execution has no instruction cap by default; --budget opts into a finite per-command limit.
 firmware links ESP-IDF firmware for the package's board; --target, if supplied, must match it.
 Firmware --console defaults to uart (UART0, 115200 baud); usb selects native USB Serial/JTAG.
@@ -168,6 +169,11 @@ function parse(argv) {
 		else if (arg === "--gui") options.gui = true;
 		else if (arg === "--smoke-test") options.smoke = true;
 		else if (arg === "--no-prune") options.noPrune = true;
+		else if (arg === "--typed-debug") {
+			if (command !== "run") throw new Error("--typed-debug is only supported by run");
+			if (options.typedDebug) throw new Error("Duplicate option: --typed-debug");
+			options.typedDebug = true;
+		}
 		else if (arg === "--unchecked-types") {
 			if (command !== "run") throw new Error("--unchecked-types is only supported by run");
 			if (options.uncheckedTypes) throw new Error("Duplicate option: --unchecked-types");
@@ -203,6 +209,7 @@ function parse(argv) {
 	if (options.headless && options.simulator) throw new Error("--simulator requires the graphical simulator; it cannot be combined with --headless");
 	if (options.headless && options.serial.length) throw new Error("--serial requires the graphical simulator; it cannot be combined with --headless");
 	if (options.gui && options.headless) throw new Error("Use either --gui or --headless");
+	if (options.typedDebug && !options.headless) throw new Error("--typed-debug requires --headless");
 	if (options.clicks.length && !options.headless) throw new Error("--click requires --headless");
 	if (options.headless && options.smoke) throw new Error("Use either --headless or --smoke-test");
 	if (options.headless && (options.hardware || options.display)) throw new Error("Hardware and display options require the graphical simulator");
@@ -425,6 +432,7 @@ async function main() {
 	if (options.headless || (withoutDisplay && !options.gui)) {
 		const args = [options.input, ...(options.budget ? ["--budget", String(options.budget)] : []), ...nativeArgs];
 		if (options.uncheckedTypes) args.push("--unchecked-types");
+		if (options.typedDebug) args.push("--typed-debug");
 		await runHeadless(executable, args, options.clicks);
 		return;
 	}

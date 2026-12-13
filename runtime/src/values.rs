@@ -887,6 +887,32 @@ impl Registry {
             Ok(())
         }
     }
+    #[cfg(not(target_os = "espidf"))]
+    pub(super) fn disposal_probe(&self) -> impl Fn() -> Result<()> + 'static {
+        let records = self.heap.disposal_probe();
+        let lists = self.lists.disposal_probe();
+        let objects = self.objects.clone();
+        let arrays = self.arrays.clone();
+        let tables = self.tables.clone();
+        let iterators = self.iterators.clone();
+        let patterns = self.regexps.clone();
+        let replacements = self.regexp_plans.clone();
+        move || {
+            fn live<T>(entries: &[Weak<T>]) -> usize {
+                entries.iter().filter(|entry| entry.strong_count() != 0).count()
+            }
+            let (rows, row_bytes) = records();
+            let (vectors, list_bytes) = lists();
+            let containers = live(&objects) + live(&arrays) + live(&tables)
+                + live(&iterators) + live(&patterns) + live(&replacements);
+            if (rows, row_bytes, vectors, list_bytes, containers) != (0, 0, 0, 0, 0) {
+                return Err(format!("typed disposal retained {rows} scalar records ({row_bytes} B), \
+                    {vectors} numeric lists ({list_bytes} B), {containers} registered containers"));
+            }
+            Ok(())
+        }
+    }
+
     pub(super) fn object_count(&self) -> usize {
         let count = self.objects.len();
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]

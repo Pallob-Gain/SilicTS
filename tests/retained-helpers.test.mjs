@@ -23,7 +23,7 @@ async function compare(t, source, expected) {
 			fileName: 'retained-helpers.ts', packageVersion,
 		});
 		await writeFile(input, binary);
-		const run = spawnSync(runtime, [input], { input: 'reset\nquit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
+		const run = spawnSync(runtime, [input, '--typed-debug'], { input: 'reset\nquit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
 		assert.ifError(run.error);
 		assert.equal(run.status, 0, run.stderr);
 		const frames = decodeOutput(run.stdout);

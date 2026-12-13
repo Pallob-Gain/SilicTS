@@ -167,6 +167,27 @@ impl Runtime {
         self.reset();
     }
 
+    /// Snapshot weak identities and counters before reset or final disposal.
+    /// Invoke the returned check after the old owner has been released.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn host_disposal_probe(&self) -> impl FnOnce() -> Result<(), String> + 'static {
+        let containers = self.native.values.disposal_probe();
+        let tasks = &self.native.asynchronous;
+        let closures = tasks.closures.clone();
+        let cells = tasks.cells.clone();
+        let promises: Vec<_> = tasks.promises.iter().map(std::rc::Rc::downgrade).collect();
+        move || {
+            containers()?;
+            let callbacks = closures.iter().filter(|c| c.strong_count() > 0).count();
+            let cells = cells.iter().filter(|c| c.strong_count() > 0).count();
+            let promises = promises.iter().filter(|p| p.strong_count() > 0).count();
+            if callbacks + cells + promises != 0 {
+                return Err(format!("typed disposal retained {callbacks} callbacks, {cells} cells, {promises} promises"));
+            }
+            Ok(())
+        }
+    }
+
     /// Release the application and clear any failure, as the `dispose`
     /// command does, without the text command parser.
     pub fn host_dispose(&mut self) {

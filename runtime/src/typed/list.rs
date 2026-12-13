@@ -32,6 +32,13 @@ struct Counter {
 pub(crate) struct Lists(Option<Rc<Counter>>);
 
 impl Lists {
+    // Keep the accounting counter alive, never the application storage.
+    #[cfg(not(target_os = "espidf"))]
+    pub(crate) fn disposal_probe(&self) -> impl Fn() -> (usize, usize) + 'static {
+        let owner = self.0.clone();
+        move || owner.as_ref().map_or((0, 0), |c| (c.live.get(), c.bytes.get()))
+    }
+
     pub(crate) fn live(&self) -> usize {
         self.0.as_ref().map_or(0, |c| c.live.get())
     }
