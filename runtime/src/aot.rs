@@ -1750,6 +1750,11 @@ pub const CALL_OWNER_SHIFT: usize = 24;
 pub const CALL_OWNER_BITS: usize = 7;
 pub const CALL_OWNER_MASK: usize = ((1 << CALL_OWNER_BITS) - 1) << CALL_OWNER_SHIFT;
 
+/// For prepare_call only. When a partial loan can transfer every lent
+/// argument on a normal return, reuse its loan mask as the take mask.
+/// Projected calls use this bit separately for FORWARD_CHAIN.
+pub const CALL_TAKE_MIXED: usize = 1 << 23;
+
 /// Private fixed-call proof. The base fits in one byte, count in six bits.
 /// When present, bits 8..15 mark the arguments still requiring a storage
 /// scan. Never interpret these bits in a package or a generic API window.

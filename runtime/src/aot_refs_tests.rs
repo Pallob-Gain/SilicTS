@@ -13,6 +13,7 @@ fn with_frames(test: impl FnOnce(&mut Machine<'_>)) {
 const ARGS: usize = 3 << 16;
 const MIXED: usize = ARGS | (0b101 << aot::CALL_OWNER_SHIFT);
 const TAKE: usize = ARGS | aot::BORROW_SUFFIX | (0b100 << aot::CALL_OWNER_SHIFT);
+const TAKE_MIXED: usize = MIXED | aot::CALL_TAKE_MIXED;
 
 #[test]
 fn mixed_loans_keep_exact_owners_through_nested_return_throw_and_trap() {
@@ -85,6 +86,38 @@ fn borrowed_return_takes_only_the_selected_owner_without_a_transient_retain() {
 }
 
 #[test]
+fn mixed_take_only_moves_the_returned_loan_and_restores_both_on_unwind() {
+    let sparse = TAKE_MIXED | aot::CALL_STORAGE_PROOF | (0b101 << aot::CALL_STORAGE_SHIFT);
+    for status in [OK, THROWN, TRAP] {
+        let root = Rc::<[u8]>::from(&b"abc"[..]);
+        with_frames(|m| {
+            m.assign(0, Value::String("left".into())).unwrap();
+            m.assign(1, Value::Bool(false)).unwrap();
+            m.assign(2, Value::Buffer(root.clone())).unwrap();
+            m.push_frame(1, 3, sparse).unwrap();
+            assert_eq!((m.register_strings, m.suspended_strings), (7, 7));
+            assert_eq!(Rc::strong_count(&root), 2);
+            m.assign(1, Value::Bool(true)).unwrap();
+            let result = match status {
+                OK => m.return_value(2),
+                THROWN => m.throw_value(2 | aot::THROW_ESCAPE),
+                _ => m.trap("interrupted"),
+            };
+            assert_eq!(m.finish_call(result), status);
+            assert_eq!(m.registers[0], Some(Value::String("left".into())));
+            assert_eq!(m.registers[1], Some(Value::Bool(false)));
+            assert_eq!((m.register_strings, m.suspended_strings), (7, 0));
+            assert_eq!(m.registers[2].is_none(), status == OK);
+            assert_eq!(m.registers[3].is_some(), status == OK);
+            let slot = if status == OK { 3 } else { 2 };
+            assert!(matches!(&m.registers[slot], Some(Value::Buffer(b)) if Rc::ptr_eq(b, &root)));
+            assert_eq!(Rc::strong_count(&root), if status == THROWN { 3 } else { 2 });
+        });
+        assert_eq!(Rc::strong_count(&root), 1);
+    }
+}
+
+#[test]
 fn borrowed_returns_keep_scalar_bits_and_restore_inputs_on_quota_failure() {
     with_frames(|m| {
         for slot in 0..3 { m.assign(slot, Value::Number(-0.0)).unwrap(); }
@@ -93,12 +126,15 @@ fn borrowed_returns_keep_scalar_bits_and_restore_inputs_on_quota_failure() {
         let mut bits = 0;
         assert_eq!(m.finish_call_scalar(OK, 11, &mut bits), OK);
         assert_eq!(bits, (-0.0f64).to_bits());
-
+    });
+    let check = |window| with_frames(|m| {
+        m.assign(0, Value::Null).unwrap();
+        m.assign(1, Value::Null).unwrap();
         m.assign(2, Value::String("held".into())).unwrap();
         m.assign(3, Value::String("x".into())).unwrap();
         let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
         *m.live_strings = room - 9;
-        m.push_frame(1, 3, TAKE).unwrap();
+        m.push_frame(1, 3, window).unwrap();
         // The callee's side effects have grown retained storage since entry.
         *m.live_strings += 2;
         m.set_failure(1, 0);
@@ -110,6 +146,8 @@ fn borrowed_returns_keep_scalar_bits_and_restore_inputs_on_quota_failure() {
         assert_eq!((m.register_strings, m.suspended_strings), (5, 0));
         assert!(m.suspended.is_empty());
     });
+    check(TAKE);
+    check(TAKE_MIXED);
 }
 
 #[test]
@@ -117,7 +155,10 @@ fn sparse_window_validation_precedes_ownership_changes() {
     with_frames(|m| {
         for slot in 0..3 { m.assign(slot, Value::String("abc".into())).unwrap(); }
         let bad = ARGS | (8 << aot::CALL_OWNER_SHIFT);
-        for window in [bad, bad | aot::BORROW_SUFFIX] {
+        for window in [
+            bad, bad | aot::BORROW_SUFFIX, bad | aot::CALL_TAKE_MIXED,
+            ARGS | aot::CALL_TAKE_MIXED, TAKE | aot::CALL_TAKE_MIXED,
+        ] {
             assert!(m.push_frame(1, 3, window).is_err());
             assert!(m.suspended.is_empty());
             assert_eq!(m.register_strings, 9);
@@ -179,12 +220,12 @@ fn same_owner_move_skips_a_retain_but_distinct_equal_cells_still_replace() {
 
 #[test]
 fn nested_transfer_cannot_consume_an_ancestor_loan() {
-    with_frames(|m| {
+    let check = |window| with_frames(|m| {
         m.assign(0, Value::Number(1.)).unwrap();
         m.assign(1, Value::Bool(true)).unwrap();
         m.assign(2, Value::String("hello".into())).unwrap();
         m.push_frame(1, 3, MIXED).unwrap();
-        m.push_frame(1, 3, TAKE).unwrap();
+        m.push_frame(1, 3, window).unwrap();
         assert_eq!(m.return_value(2), OK);
         assert_eq!(m.finish_call(OK), OK);
         assert_eq!(m.registers[2], m.registers[3]);
@@ -195,4 +236,6 @@ fn nested_transfer_cannot_consume_an_ancestor_loan() {
         assert_eq!(m.register_strings, 10);
         assert!(m.suspended.is_empty());
     });
+    check(TAKE);
+    check(TAKE_MIXED);
 }

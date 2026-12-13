@@ -151,8 +151,12 @@ among the first seven arguments. Unselected arguments are copied.
 With bit 31 set the whole window is lent, and those seven bits instead
 identify returned owners the caller can transfer after success. A transfer
 needs the same destination or a release on the normal successor. It cannot
-consume an ancestor's loan. A partial window clears its mask on entry so it
-cannot grant transfer rights. A throw that escapes the frame can transfer
+consume an ancestor's loan. With partial loans the mask grants transfer
+only when prepare-call bit 23 is set. This requires every selected input
+to be dead on the normal successor and distinct from the destination.
+Otherwise all partial loans are restored without consuming their owners.
+Bit 23 is invalid with bit 31 or an empty loan mask. This encoding is
+private to prepare-call. A throw that escapes the frame can transfer
 its own source with operand bit 31. Local catches and lent sources retain
 their owners. Both normal and exceptional exits restore borrowed slots.
 

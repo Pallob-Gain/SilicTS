@@ -2620,3 +2620,13 @@ reference identity and mutations, a captured target and the expansion
 limit. Strict type checking passed. All three measured packages matched
 their device inputs byte for byte. None exercises this new shortcut, so
 there is no separate device timing claim for the shortcut.
+
+### Mixed synchronous calls and returned owners
+
+A partial read-only argument window can transfer a returned owner when every
+lent input retires on the normal successor. The compiler reuses the loan
+mask and one private prepare-call bit. An overlapping destination, a live
+input or a loan from an ancestor prevents consumption. No frame storage or
+package changes are needed. The four AOT and nine runtime reference tests
+passed, including mixed transfers, quota failure, ancestor loans, two mask
+words and exception unwinding.

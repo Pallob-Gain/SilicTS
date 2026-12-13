@@ -156,7 +156,7 @@ impl Function {
     /// logical storage scan, including untyped buffers and BigInts.
     pub(crate) fn storage_window(&self, window: usize) -> usize {
         let first = window & 0xffff;
-        let count = (window >> 16) & 0xff;
+        let count = ((window & !aot::CALL_TAKE_MIXED) >> 16) & 0xff;
         if first > 255 || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) {
             return window;
         }

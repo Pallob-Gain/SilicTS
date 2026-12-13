@@ -80,7 +80,8 @@ impl Program {
         &self, caller: &Function, target: usize, args: usize, pc: usize, destination: usize,
     ) -> usize {
         let window = self.call_window(caller, target, args);
-        if window & BORROW_SUFFIX == 0 { return window; }
+        let loans = (window & aot::CALL_OWNER_MASK) >> CALL_OWNER_SHIFT;
+        if window & BORROW_SUFFIX == 0 && loans == 0 { return window; }
         let first = args & 0xffff;
         let mut take = 0;
         for row in caller.releases_at(pc + 1) {
@@ -92,7 +93,15 @@ impl Program {
                 }
             }
         }
-        window | (take << CALL_OWNER_SHIFT)
+        if window & BORROW_SUFFIX != 0 {
+            window | (take << CALL_OWNER_SHIFT)
+        } else if loans & !take == 0 {
+            // A mixed window already uses the mask to select read-only
+            // slots. Reuse it only when every loan dies on success.
+            window | aot::CALL_TAKE_MIXED
+        } else {
+            window
+        }
     }
 }
 
@@ -171,6 +180,29 @@ mod tests {
         p.functions[1].is_async = false;
         p.abi_version = aot::ABI_VERSION;
         assert_eq!(plan(&p), args);
+    }
+
+    #[test]
+    fn mixed_take_requires_every_loan_to_die_on_the_normal_edge() {
+        let mut p = fixture(3);
+        let args = (3 << 16) | 31;
+        // Mutable scalar between two read-only references, crossing mask words.
+        p.functions[1].blocks[0].operation = KnownTagTest { destination: 1, result: true };
+        p.functions[0].verified_tags[32] = Some(1);
+        let mixed = args | (0b101 << CALL_OWNER_SHIFT);
+        let plan = |p: &Program, destination| p.prepared_window(&p.functions[0], 1, args, 0, destination);
+        p.functions[0].releases = vec![
+            SuspendMask { pc: 1, first: 0, dead: 1 << 31 },
+            SuspendMask { pc: 2, first: 32, dead: 2 },
+        ];
+        assert_eq!(plan(&p, 0), mixed);
+        p.functions[0].releases[1].pc = 1;
+        assert_eq!(plan(&p, 33), mixed);
+        assert_eq!(plan(&p, 31), mixed);
+        let take = mixed | aot::CALL_TAKE_MIXED;
+        assert_eq!(plan(&p, 0), take);
+        assert_eq!(p.functions[0].storage_window(take),
+            take | aot::CALL_STORAGE_PROOF | (0b101 << aot::CALL_STORAGE_SHIFT));
     }
 
     #[test]

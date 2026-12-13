@@ -672,9 +672,10 @@ impl Machine<'_> {
     fn push_frame(&mut self, callee: usize, destination: usize, window: usize) -> Result<()> {
         let borrow = window & aot::BORROW_SUFFIX != 0;
         let owners = (window & aot::CALL_OWNER_MASK) >> aot::CALL_OWNER_SHIFT;
-        let raw = window & !(aot::BORROW_SUFFIX | aot::CALL_OWNER_MASK);
+        let take_mixed = window & aot::CALL_TAKE_MIXED != 0;
+        let raw = window & !(aot::BORROW_SUFFIX | aot::CALL_OWNER_MASK | aot::CALL_TAKE_MIXED);
         let (range, argument_strings) = self.checked_arguments(callee, destination, raw)?;
-        if owners >> range.len().min(aot::CALL_OWNER_BITS) != 0 {
+        if owners >> range.len().min(aot::CALL_OWNER_BITS) != 0 || (take_mixed && (borrow || owners == 0)) {
             return Err("invalid call arguments".into());
         }
         let target = &self.functions[callee];
@@ -688,7 +689,7 @@ impl Machine<'_> {
             base,
             register_strings: self.register_strings,
             destination: destination as u8,
-            owner: if borrow { owners as u8 } else { 0 },
+            owner: if borrow || take_mixed { owners as u8 } else { 0 },
         });
         self.suspended_strings += self.register_strings;
         self.register_strings = argument_strings;
