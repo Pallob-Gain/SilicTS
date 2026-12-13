@@ -2794,3 +2794,7 @@ Typed arrays and Buffer can share a checked current-index read in a numeric map,
 ### Sparse frame byte accounting
 
 The saved frame stores its last slot index and a direct-byte count in the original header. The pack pass measures only ordinary roots, and skips holes without decoding scalar tags. Counts above the compact range use the full rescan. The maximum index, aliases, overwritten inputs, boundary cases and host cancellation passed 27 scheduler and 33 native async tests.
+
+### Linked firmware reachability
+
+Trace direct and address-taken symbols from fixed registration and scalar adapters. Reject leaked bodies, cycles and class or record helpers used only from dead functions, allowing folded addresses and removed bodies. Fifteen focused checks passed. On the ES3C28P the field fixture retained four out of four reachable function bodies and Display retained nine out of nine. This check does not identify anonymous data.

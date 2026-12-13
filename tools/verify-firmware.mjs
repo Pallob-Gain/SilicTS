@@ -38,6 +38,62 @@ function run(file,args,env) {
 	return result.stdout;
 }
 function check(value,message){if(!value)throw new Error(message);}
+// The fixed table is the root set, including every indirect event entry.
+// A direct-only placeholder does not keep its IR body alive. Calling that
+// body from a discarded chain or a recursive cycle is insufficient too.
+// This check supplements the existing ABI and registration validation.
+export function validateLinkedAotReachability(llvm, registration, symbols) {
+	const roots = new Set();
+	for (const [, name] of registration.matchAll(/^ {8}(uvm_aot_fn_\d+),[ \t]*\r?$/gm)) roots.add(name);
+	const registeredBodies = roots.size;
+	for (const [, name] of registration.matchAll(/\binvoke:[ \t]*(uvm_aot_scalar_adapter_\d+)\b/g)) roots.add(name);
+
+	// Follow symbol references, including address-taken callbacks. Generated
+	// declarations, debug metadata, quoted data and comments are not uses.
+	// Conservatively root global initializers outside function bodies.
+	const definitions = new Map();
+	let owner;
+	for (const line of llvm.split('\n')) {
+		if (/^\}/.test(line)) { owner = undefined; continue; }
+		if (!line.includes('@') || /^[ \t]*(?:;|!|declare\b)/.test(line)) continue;
+		const code = line.replace(/"[^"]*"|;.*/g, '');
+		const header = /^define\b[^@]*@([\w.$-]+)\(/.exec(code);
+		if (header) {
+			owner = new Set();
+			definitions.set(header[1], owner);
+		}
+		for (const [, name] of code.matchAll(/@([\w.$-]+)/g)) {
+			if (name !== header?.[1]) (owner ?? roots).add(name);
+		}
+	}
+	const reachable = new Set(roots);
+	for (const name of reachable)
+		for (const callee of definitions.get(name) ?? []) reachable.add(callee);
+
+	// Check only the emitted application and entry points exclusively used
+	// by its class and record lowering. Other runtime helpers can have their
+	// own Rust callers. Inlining and elimination can remove a demanded symbol.
+	const body = /^uvm_aot_fn_\d+$/;
+	const scalar = /^uvm_aot_scalar_(?:kernel|adapter)_\d+$/;
+	const record = /^uvm_aot_(?:class_id|class_tag|alloc_scalar|struct_new|field_get|field_set|field_get_scalar|scalar_field_slot|try_scalar_field|try_property_call|try_property_scalar)$/;
+	const liveAddresses = new Set(), extra = [];
+	let linkedBodies = 0;
+	for (const [, address, name] of symbols.matchAll(/^[ \t]*([\da-fA-F]+)[ \t]+[TtWw][ \t]+(uvm_aot_\w+)[ \t]*\r?$/gm)) {
+		const at = Number.parseInt(address, 16);
+		const generated = body.test(name) || scalar.test(name);
+		if (body.test(name)) linkedBodies++;
+		if (reachable.has(name) && (!generated || definitions.has(name))) liveAddresses.add(at);
+		else if (generated || record.test(name)) extra.push({ name, at });
+	}
+	for (const { name, at } of extra) {
+		// A folded symbol at a live entry address occupies no extra body.
+		if (at && liveAddresses.has(at)) continue;
+		throw new Error('Fixed AOT retained an unreachable linked symbol ' + name);
+	}
+	const reachableBodies = [...definitions.keys()].filter(name => body.test(name) && reachable.has(name)).length;
+	return { registeredBodies, reachableBodies, linkedBodies, foldedAliases: extra.length };
+}
+
 export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
@@ -142,17 +198,18 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.runtimeExecution!==undefined)validateFirmwareRuntimeExecution(manifest.runtimeExecution,manifest.mode,symbols);
 	// Builds before fast-only fixed firmware keep their dual-dispatch native code.
 	const {nativeDispatch,aotAbiVersion,legacyLowering}=manifest;
-	let aotHelpers;
+	let aotHelpers,aotReachability;
 	if(nativeDispatch!==undefined||aotAbiVersion!==undefined||legacyLowering!==undefined||
 		(manifest.mode==='aot'&&packageBytes.readUInt16LE(4)===38)) {
 		check(manifest.mode==='aot'&&nativeDispatch==='fast-only','Invalid firmware AOT dispatch metadata');
 		const llvm=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8');
+		const registration=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8');
 		aotHelpers=firmwareAotHelpers(llvm,symbols);
 		validateFirmwareNativeDispatch(nativeDispatch,manifest.mode,{
 			symbols,packageVersion:packageBytes.readUInt16LE(4),aotAbiVersion,legacyLowering,llvm,
-			directCallsOnly:description?.directCallsOnly,
-			registration:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8'),
+			directCallsOnly:description?.directCallsOnly,registration,
 		});
+		if(aotAbiVersion===9)aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
 	}
 	if(manifest.cycleCollector!==undefined)validateFirmwareCycleCollector(manifest,description,symbols);
 	if(manifest.nativeData!==undefined)validateFirmwareNativeData(manifest,description,symbols);
@@ -238,7 +295,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,audioDecoders,videoDecoder,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,audioDecoders,videoDecoder,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {
