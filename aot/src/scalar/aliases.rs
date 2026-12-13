@@ -398,7 +398,9 @@ struct Read {
     field: Option<u8>,
 }
 
-// Every leaf returns an owner or consumes it at the same checked read.
+// A terminal region must reach the same checked read on every path.
+// A projection in the caller can instead choose the exact read PC and
+// descriptor, or retry the original wrapper before any logical entry.
 // For a read, cost includes the read but not the subsequent RETURN.
 struct Arm {
     slot: String,
@@ -406,6 +408,7 @@ struct Arm {
     pc: String,
     cost: String,
     copies: usize,
+    guard: Option<String>,
     read: Option<Read>,
 }
 
@@ -479,7 +482,17 @@ struct Continuation<'a> {
 }
 
 impl Continuation<'_> {
-    fn arm(&mut self, mut roots: Vec<Option<Root>>, mut pc: usize, mut cost: usize) -> Option<Arm> {
+    fn arm(&mut self, roots: Vec<Option<Root>>, pc: usize, cost: usize) -> Option<Arm> {
+        let mark = self.ir.len();
+        let arm = self.walk(roots, pc, cost)
+            .filter(|arm| self.caller.is_none() || arm.read.is_some());
+        // Discard partial predicate code on a cold arm. Keep its branch
+        // budget spent so failed paths cannot cause exponential expansion.
+        if arm.is_none() { self.ir.truncate(mark); }
+        arm
+    }
+
+    fn walk(&mut self, mut roots: Vec<Option<Root>>, mut pc: usize, mut cost: usize) -> Option<Arm> {
         let mut copies = 0;
         loop {
             cost += 1;
@@ -511,15 +524,53 @@ impl Continuation<'_> {
                         (suffix, predicate, true)
                     };
                     self.branches += 1;
-                    let yes = self.arm(roots.clone(), pc + 1, cost)?;
-                    let no = self.arm(roots, when_false, cost)?;
-                    if yes.read != no.read { return None; }
+                    let yes = self.arm(roots.clone(), pc + 1, cost);
+                    let no = self.arm(roots, when_false, cost);
+                    match (&yes, &no) {
+                        (Some(left), Some(right)) if left.read != right.read => {
+                            // Only the caller's checked ABI accepts a dynamic
+                            // read PC. The result is published to the caller,
+                            // so the two wrapper-local destinations may differ.
+                            self.caller.as_ref()?;
+                            let (a, b) = (left.read?, right.read?);
+                            if a.name != b.name || a.field != b.field { return None; }
+                        }
+                        (None, None) => return None,
+                        (None, _) | (_, None) if self.caller.is_none() => return None,
+                        _ => {}
+                    }
                     if native {
                         writeln!(self.ir, "  %joined_flag{suffix} = load i1, ptr %r{source}").unwrap();
                     } else {
                         writeln!(self.ir, "  %joined_bool{suffix} = call i32 @uvm_aot_condition(ptr %ctx, i32 {source})
   %joined_flag{suffix} = icmp eq i32 %joined_bool{suffix}, 1").unwrap();
                     }
+                    // Before a caller-side projection, predicates are pure
+                    // reads of verified inputs. A cold edge must retry the
+                    // entire call, never just a suffix of a virtual frame.
+                    let enabled = |arm: &Option<Arm>| match arm {
+                        None => "false".to_owned(),
+                        Some(arm) => arm.guard.clone().unwrap_or_else(|| "true".to_owned()),
+                    };
+                    let guard = if yes.as_ref().is_some_and(|a| a.guard.is_none())
+                        && no.as_ref().is_some_and(|a| a.guard.is_none())
+                    {
+                        None
+                    } else {
+                        let guard = format!("%joined_hot{suffix}");
+                        writeln!(self.ir, "  {guard} = select i1 %joined_flag{suffix}, i1 {}, i1 {}",
+                            enabled(&yes), enabled(&no)).unwrap();
+                        Some(guard)
+                    };
+                    let (yes, no) = match (yes, no) {
+                        (Some(yes), Some(no)) => (yes, no),
+                        (yes, no) => {
+                            let mut arm = yes.or(no)?;
+                            arm.copies += copies;
+                            arm.guard = guard;
+                            return Some(arm);
+                        }
+                    };
                     let mut pick = |name, left: String, right: String| {
                         if left == right { return left; }
                         let selected = format!("%joined_{name}{suffix}");
@@ -532,6 +583,7 @@ impl Continuation<'_> {
                         pc: pick("pc", yes.pc, no.pc),
                         cost: pick("cost", yes.cost, no.cost),
                         copies: copies + yes.copies.max(no.copies),
+                        guard,
                         read: yes.read,
                     });
                 }
@@ -543,7 +595,7 @@ impl Continuation<'_> {
                     }
                     return Some(Arm {
                         slot: owner(register)?, rhs: String::new(), pc: pc.to_string(),
-                        cost: cost.to_string(), copies, read: None,
+                        cost: cost.to_string(), copies, guard: None, read: None,
                     });
                 }
                 Operation::Value { opcode, a, b, c } if a >= self.f.arity => {
@@ -561,6 +613,7 @@ impl Continuation<'_> {
                     }
                     return Some(Arm {
                         slot: owner(b)?, rhs, pc: pc.to_string(), cost: cost.to_string(), copies,
+                        guard: None,
                         read: Some(Read {
                             pc, name: crate::operation_name(opcode)?, result: a,
                             field: (opcode == 73).then_some((c >> 16) as u8),
@@ -662,7 +715,8 @@ pub(super) fn read_call(
         f, analysis, last, branches: 0, ir: String::new(),
     };
     let exit = continuation.arm(roots, start, start)?;
-    let Read { pc: read, name, field, .. } = exit.read?;
+    let Read { name, field, .. } = exit.read?;
+    let read = &exit.pc;
     let kind = *analysis.kinds.get(destination)?;
     // Reuse the normal scalar call's return join. Its slow edge checks the
     // requested tag. The projected edge must prove that very same tag.
@@ -712,9 +766,25 @@ pub(super) fn read_call(
         (target, aot::DIRECT_READ_PC, exit.copies, exit.cost)
     };
     if copies > u8::MAX as usize { return None; }
-    let window = caller.storage_window(arguments) | (copies << aot::FORWARD_PREFIX_SHIFT);
+    let base = caller.storage_window(arguments);
+    let window = if call == aot::DIRECT_READ_PC && read.starts_with('%') && copies > 0 {
+        // A short arm may read before the longest arm's copy count. Each
+        // preceding instruction holds at most one new owner. Both bounds
+        // therefore apply on the selected path, including at quota.
+        writeln!(ir, "  %read_short_{pc} = icmp ult i32 {read}, {copies}
+  %read_copies_{pc} = select i1 %read_short_{pc}, i32 {read}, i32 {copies}
+  %read_prefix_{pc} = shl i32 %read_copies_{pc}, {}
+  %read_window_{pc} = or i32 %read_prefix_{pc}, {base}", aot::FORWARD_PREFIX_SHIFT).unwrap();
+        format!("%read_window_{pc}")
+    } else {
+        (base | (copies << aot::FORWARD_PREFIX_SHIFT)).to_string()
+    };
     *budget = remaining;
     out.push_str(&ir);
+    if let Some(guard) = exit.guard {
+        writeln!(out, "  br i1 {guard}, label %{name}_hot_{pc}, label %{name}_slow_{pc}
+{name}_hot_{pc}:").unwrap();
+    }
     let status = format!("{name}_call_{pc}");
     writeln!(out, "  %{status} = call i32 @uvm_aot_try_{name}_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {window}, i32 {selector}, i32 {call}, i32 {}, i32 {read}, i32 {work}{extra})
   %{name}_retry_{pc} = icmp eq i32 %{status}, {}

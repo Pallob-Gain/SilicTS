@@ -330,6 +330,45 @@ test('direct reads borrow caller roots across joins and keep effectful calls on 
 	});
 });
 
+test('separate borrowed read exits preserve the selected PC, field, work and cold effects', async t => {
+	await compareTyped(t, `
+		interface Entry { x: number; y: number }
+		function pick(f: boolean, a: Entry, b: Entry) { if (f) return b; return a; }
+		function nested(f: boolean, a: Entry, b: Entry) {
+			const selected = pick(f, a, b);
+			if (f) return selected.x;
+			return a.y;
+		}
+		function size(f: boolean, a: string, b: string) {
+			if (f) return a.length;
+			const copy = b;
+			return copy.length;
+		}
+		function observed(f: boolean, g: boolean, a: string, b: string) {
+			if (f) {
+				if (g) return a.length;
+				console.log('cold');
+				return b.length;
+			}
+			return b.length;
+		}
+		const a: Entry = { x: 12, y: 34 };
+		const b: Entry = { y: 78, x: 56 };
+		const strings = ['hi', 'a🚀'];
+		for (let i = 0; i < 4; i++) {
+			const f = (i & 1) === 0, g = (i & 2) === 0;
+			console.log(nested(f, a, b), size(f, strings[0], strings[1]),
+				observed(f, g, strings[0], strings[1]));
+			b.x = b.x + 1;
+		}
+	`, ['56 2 2', '34 3 3', 'cold', '58 2 3', '34 3 3'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_try_field_call\([^\n]+i32 %joined_pc_call_(\d+)_0, i32 %wrapper_work_\1, i32 %joined_rhs_call_\1_0,/);
+		assert.match(ir, /call i32 @uvm_aot_try_length_call\([^\n]+i32 %joined_pc_call_(\d+)_0, i32 %joined_cost_call_\1_0\)/);
+		assert.match(ir, /%joined_hot_call_(\d+)_0 = select i1 %joined_flag_call_\1_0, i1 %joined_hot_call_\1_1, i1 true/);
+		assert.match(ir, /br i1 %joined_hot_call_(\d+)_0, label %length_hot_\1, label %length_slow_\1/);
+	});
+});
+
 test('nested length calls select caller roots and leave effectful wrappers on real frames', async t => {
 	await compareTyped(t, `
 		function select(x: boolean, a: string, b: string) { if (x) return a; return b; }

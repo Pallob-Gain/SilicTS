@@ -2854,3 +2854,13 @@ consumer limits. Mutable aliases, nested repeated use, captures, try
 blocks and suspension retain ordinary ownership. Checks cover mutation,
 alias identity, startup and reset, UTF-16 lengths, interpreter execution
 and fixed and portable native results.
+
+### S3a caller-side projections at separate returns
+
+A wrapper with several terminal length reads or compatible scalar field
+reads can select the source, descriptor, PC and executed work in SSA.
+The register window uses a copy bound valid for the selected PC. A cold
+arm retries the original wrapper before any effects or virtual entry.
+The existing checked call ABI and expansion limits apply. Three focused
+comparisons, including mutation and shared suffixes, passed against the
+interpreter, fixed execution and the portable budgeted binary.
