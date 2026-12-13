@@ -29,7 +29,7 @@ The original December 11 snapshot used `448b9fda5` as its base. References to wo
 
 ## Remaining work from S2a to S5
 
-The December 12 ownership and specialization pass on `dev` extends all
+The ownership, numeric inference and specialization passes on `dev` extend all
 eight stages below. The compiler and AOT pass specialize only uses they
 can prove. A dynamic receiver, callable reference or observable effect
 can require code that one particular run never reaches. The final linked
@@ -41,27 +41,25 @@ image is the acceptance check for removal of unused firmware code and data.
 
 | Stage | Implemented and checked | What still needs evidence or a stronger proof |
 |---|---|---|
-| S2a · classes and objects | Field registers survive stable local alias chains. Mutable locals group complete inherited tables. [Twelve concrete receivers](../../tests/fixtures/receiver-families.ts) used three selector values. Distinct overrides keep dispatch. | More than eight genuinely distinct tables retain ordinary dispatch for varying members. Compare table-driven dispatch with branches before lifting that limit. Preserve identity for escaping records and side effects for [accessors and constructors](../../tests/class-native-plans.test.mjs). |
-| S2b · typed JSON | Schema plans share a required prefix even with trailing optional fields. Escaped text can decode directly into its final allocation. [The memory probe](../../tests/fixtures/typed-json-benchmark/psram/README.md) includes nested multilingual input, exact 64-bit data and independent retained results. | Preserve wire order and exact [failure positions](../../tests/json-schema.test.mjs) when broadening the flat, reordered path beyond 16 fields. Measure optional fields interleaved with required keys on real payloads. |
-| S2c · sequences and collections | Private cursor steps snapshot fields across aliases. Verified numeric steps can skip the two setup copies when all paths agree on the same cursor. Pure [packed callback blocks](../../tests/packed-blocks.test.mjs) can use up to three local constants, including source and index aliases. | Keep escaped result identity and mutation order. Prove invalidation before any new borrowed span can cross resizing, reentry or a callback that writes through an overlapping subview. |
-| S2d · firmware dependencies | Whole-program liveness and post-lowering pruning cover functions, constant data, inheritance and overrides separated by intermediate declarations. Direct-only call slots no longer keep specialized bodies alive. [Linked checks](../../tests/firmware-pruning.test.mjs) inspect package, LLVM, ELF and binary. | Keep observable initializers, open dynamic lookups and unknown native dependencies. Extend linked marker tests to more mixed SDK and board configurations. |
-| S3a · calls and references | [Read-only decision trees and shared tails](../../tests/reference-calls.test.mjs) can select an argument slot in SSA without a callee frame. Transfer is conditional on successful publication. The selected path keeps its logical charge and PC. | The [32-frame check](../../tests/fixtures/reference-depth.ts) covers a synchronous shared tail. Additional joins with mutable values, exceptions and back edges need separate ownership proofs. |
-| S3b · closures and bindings | Direct ABI2 shims, synchronous borrowed cells and reusable callback storage now include [small local callbacks](../../tests/local-arrows.test.mjs) in nested blocks and event handlers. | A callback retained across turns needs its own lifetime. Extend reentry, disposal and reset checks before borrowing across additional event boundaries. |
-| S4 · async and generators | [Private iterator factories and counted generators](../../tests/iterator-private-state.test.mjs) can keep state in the consumer while preserving Promise turns, cleanup and queued mutations. The compiler removes redundant writes across effects using suspension masks. A pinned ESP32 owner can wake as soon as its idle task runs. | Escaping protocols, observable accessors and arbitrary cancellation still need the full protocol. Measure live I/O with the device owner present. |
-| S5 · memory and flash | Private switch choices can use ordinals, immutable loop selectors can reuse dispatch, and direct const-enum labels can use string tables. [Opt-in host diagnostics](../debugging-and-profiling.md#compact-typed-panic-messages) include fatal native call and checkpoint errors. | Measure any larger pools against the current bounded reuse budget. Require lifetime and stack bounds before allocating larger records on the stack. Keep dynamic, owner-specific values out of immutable flash tables. |
+| S2a · classes and objects | Stable local aliases retain field registers. A selector covers up to sixteen distinct tables, sharing one evaluated argument window. [Twelve distinct overrides](../../tests/fixtures/receiver-distinct.ts) took 24.874 µs per call on ES3C28P. | Larger sets can still share one inherited target. Varying targets above the limit use checked dispatch. Escaping objects retain identity. General mixed layouts and persistent module storage still need ownership proofs. |
+| S2b · typed JSON | Required, optional and reordered flat fields use explicit leaf actions, a bounded 64-key permutation and exact storage for escaped strings. [Mixed payload](../../tests/fixtures/typed-json-benchmark/mixed/main.ts) covers optional fields among required keys and retained results. | Larger or nested records keep general decoding. A mismatch replays the checked decoder for exact errors. Live service measurements still need the device owner. |
+| S2c · sequences and collections | Stable cursor aliases can avoid setup copies. Dense numeric callbacks use native masks and shifts. [Single-use packed mappers](../../tests/packed-blocks.test.mjs) can share argument registers with up to three computed locals and bounded aliases. | Escape, reentry, mutation and overlapping writes still prevent borrowing across callbacks. Continue invalidating any span that can move. |
+| S2d · firmware dependencies | Direct-only registration, post-lowering pruning and inherited override selection have linked marker checks. [Mixed SDK test](../../tests/firmware-pruning.test.mjs) retains GPIO and excludes inactive GUI, network, audio and filesystem imports. | Preserve effectful initializers, open dynamic lookup, indirect event targets and unknown native dependencies. Check markers for each new driver family. |
+| S3a · calls and references | Shared tails have exact per-edge charges. [Repeated calls](../../tests/fixtures/reference-shared-benchmark.ts) can stage two argument roots from one owner after last-use checks on return and exception paths. | Other joins and changing roots need their own liveness proof. General reference SSA and unrestricted borrowing remain open. |
+| S3b · closures and bindings | Selected ABI2 signatures use direct shims. Numeric helpers in methods, nested events and async activations can reuse local slots. [Reset and disposal](../../tests/async-host.test.mjs) exercise separate live callback cells. | Retained callbacks keep their own lifetime. Arbitrary native reentry, mutable shared captures and general event entry points retain managed boundaries. |
+| S4 · async and generators | Private async factories can use required owner parameters, masks and shifts, retaining a live binding across queued mutations. Counted ranges, suspension masks and idle wakeups remain enabled. | Escaping protocols, observable accessors and arbitrary cancellation keep full protocol handling. Live Voice Assistant and Echo Bot tests require the owner. |
+| S5 · memory and flash | Private string choices reuse an ordinal across reordered or partially overlapping switches. Mixed record and list sizes reuse compatible blocks within the existing two-slot cap. Immutable tables and opt-in host panic symbols remain available. | Larger pools and stack records still require evidence of lifetime, stack bounds, throughput and memory. Dynamic values remain owner-local. |
 
 ### Suggested next implementation
 
-Extend [reference staging](../../aot/src/scalar/refs.rs) to more inputs
-that share an owner. Start with two arguments referring to the same
-record and a callee that reads one before returning the other. Prove
-the exact last consumer and preserve owners through an exceptional
-exit. Keep ordinary dispatch for writes that can replace an alias.
-Compare with the [reference probe](../../tests/fixtures/reference-ownership-benchmark.ts),
-the [shared-tail probe](../../tests/fixtures/reference-join-benchmark.ts)
-and the [stack planner](../../tests/thread-stacks.test.mjs). Use the
-[hardware gates](#gate-rules) before enabling a new case. Releasing
-every temporary previously slowed unrelated loops.
+Use the [shared-owner probe](../../tests/fixtures/reference-shared-benchmark.ts)
+and [dispatch fixture](../../tests/fixtures/receiver-distinct.ts) as controls
+for removing the remaining managed entry boundaries at known targets.
+Keep the callee's observable throws, mutations, checkpoints and instruction
+charges. Require the [stack planner](../../tests/thread-stacks.test.mjs)
+and [hardware gates](#gate-rules) before expanding inline budgets.
+Use the [mixed JSON fixture](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
+to compare ordered, missing and reversed keys separately.
 
 Track the [cycle collector](#7-hybrid-cycle-collection) separately.
 Preserve deterministic releases and prove acyclic programs can omit it.
@@ -1066,7 +1064,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.9 S3a: native calling convention, SSA references, Rule L
 
-**Status** — Private scalar calls support nested forward branches with exact executed-path accounting up to 8 levels and 128 expanded instructions. The compiler places candidate argument windows at the frame end and independently proves [read-only borrowing](../spec/aot-abi-v9.md#borrowing-a-synchronous-argument-window). Both executors apply [allocation-owner releases](../spec/package-v38.md#reference-lifetimes). Releasing every temporary regressed performance on the ES3C28P. Fixed code can stage stable reference arguments at first use, forward eligible borrowed results, select slots through acyclic shared tails and share unwind paths. General reference SSA and unrestricted borrowing remain open.
+**Status** — Private scalar calls support nested forward branches with exact executed-path accounting up to 8 levels and 128 expanded instructions. The compiler places candidate argument windows at the frame end and independently proves [read-only borrowing](../spec/aot-abi-v9.md#borrowing-a-synchronous-argument-window). Both executors apply [allocation-owner releases](../spec/package-v38.md#reference-lifetimes). Releasing every temporary regressed performance on the ES3C28P. Fixed code can stage stable reference arguments at first use, forward eligible borrowed results, select slots through acyclic shared tails and share unwind paths. A same-owner pair can be staged across verified catch retries. General reference SSA and unrestricted borrowing remain open.
 
 **Goal:** native references live in SSA registers, with inline retain and release, +0 borrowed parameters, `fastcc` typed calls, and string constants as flash addresses.
 
@@ -1136,7 +1134,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.11 S4: typed async and generator frames
 
-**Status** — Sparse resumable frames pack scalars at their verified widths. Small settlements stay inline. Eligible counted generators lower to loops, and proven private async iteration skips redundant protocol work while retaining a real await. A resumed owner can reuse its frame when no Promise job is ahead of it. Verified scalar loops defer spills until suspension or a managed consumer. Every suspension must either release the slot or retain its verified writeback. The ESP32 owner can resume after a pinned-core idle acknowledgement. Directly awaited scalar resolutions, eligible timer callbacks and private conditional iterator steps can avoid allocation. Actual promise turns, capacity checks and async-from-sync ordering remain observable. General protocols, escaping results and unproved continuations retain managed state.
+**Status** — Sparse resumable frames pack scalars at their verified widths. Small settlements stay inline. Eligible counted generators lower to loops, and proven private async iteration skips redundant protocol work while retaining a real await. A resumed owner can reuse its frame when no Promise job is ahead of it. Verified scalar loops defer spills until suspension or a managed consumer. Every suspension must either release the slot or retain its verified writeback. The ESP32 owner can resume after a pinned-core idle acknowledgement. Directly awaited scalar resolutions, eligible timer callbacks and private conditional iterator steps can avoid allocation. Private numeric factories may use owner parameters and bit masks. Actual promise turns, capacity checks and async-from-sync ordering remain observable. General protocols, escaping results and unproved continuations retain managed state.
 
 **Win (est.):**
 - no boxing on resume (77-117 registers in the VA's `open`, `reply` and `talk`);
@@ -1163,7 +1161,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.12 S5: measured refinements
 
-**Status** — The speed profile reuses bounded scalar and numeric list blocks and an eligible JSON record. Fixed firmware borrows immutable registration tables, strings, layouts and suspension masks. Pools containing only scalar literals, linked strings, symbols and record descriptors are built at compile time. Two same-sized scalar blocks may share the existing 256-byte reuse budget. [Board measurements](es3c28p-typed-checks.md) cover the actual costs. The speed profile can group four scalar records per backing allocation with a bounded allowance for holes. Non-BigInt ESP-IDF builds pack exact numeric payloads on four-byte boundaries. Literal switches support a second collision-free projection and lazy loop-invariant dispatch. Private literal choices can now dispatch as ordinals. [Host panic symbols](../debugging-and-profiling.md) are optional for six typed traps and eleven fatal execution diagnostics. General pooling and larger composite constant tables require separate lifetime and performance evidence.
+**Status** — The speed profile reuses bounded scalar and numeric list blocks and an eligible JSON record. Fixed firmware borrows immutable registration tables, strings, layouts and suspension masks. Pools containing only scalar literals, linked strings, symbols and record descriptors are built at compile time. Two same-sized scalar blocks may share the existing 256-byte reuse budget. [Board measurements](es3c28p-typed-checks.md) cover the actual costs. The speed profile can group four scalar records per backing allocation with a bounded allowance for holes. Non-BigInt ESP-IDF builds pack exact numeric payloads on four-byte boundaries. Literal switches support a second collision-free projection and lazy loop-invariant dispatch. Private literal choices can dispatch as ordinals across switches with different labels and ordering. [Host panic symbols](../debugging-and-profiling.md) are optional for six typed traps and eleven fatal execution diagnostics. General pooling and larger composite constant tables require separate lifetime and performance evidence.
 
 | Refinement | Win (est.) |
 |---|---|

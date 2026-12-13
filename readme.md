@@ -1,58 +1,97 @@
 # SilicTS
 
-A TypeScript/TSX platform for embedded applications, with native compilation and desktop simulation.
+**SilicTS compiles TypeScript and TSX into native machine code for the ESP32-S3.**
+Write a sensor driver, a touchscreen interface or a web server in TypeScript.
+The default firmware build uses LLVM ahead-of-time compilation, so the chip
+executes your application directly without a JavaScript engine or bytecode interpreter.
 
-**Current milestone: an experimental compiler, Rust runtime, LLVM AOT backend, LVGL simulator, and ESP32-S3 reference firmware.** Compile an application to a `.uvm` binary package and test its state, event handlers, and widget updates on your computer without a microcontroller. The AOT path compiles verified packages into machine code for desktop executables or reference firmware. Native-library bindings connect supported C/C++ APIs to application modules.
+**Our goal is to match the speed of hand-written C++ or Rust on the same hardware.**
+We prioritize execution speed, then RAM use, then flash size. SilicTS is experimental
+and supports a [strict subset of TypeScript](docs/feature-status.md).
 
-Applications can start from `main.ts` or `index.ts`, import local TypeScript/TSX modules, call ordinary named helpers, and opt into a display. The GPIO SDK includes executable TypeScript functions that compile into the same package. Hardware and display modules own their static setup definitions, and UART bindings describe native methods and callbacks. Build-time targets validate declared buses, GPIOs, and UARTs. The Rust desktop host executes startup, helpers, and callbacks, simulates GPIO input/output, and exchanges UART bytes through desktop transports, including applications with no UI.
-
-The long-term design is in [docs/vision.md](docs/vision.md). Reference firmware implements GPIO and edge callbacks, ADC, LEDC/PWM, MCPWM, PCNT, RMT, UART, and an SPI ST7789 display. The Hosyond profile adds an ILI9341 display and FT6336G single-contact touch. The [GPIO workbench guide](docs/gpios-guide.md) describes the supported peripheral subset. Electrical validation, measurements on a chosen board, and production deployment remain separate work.
-
-For a richer interface, try the [Smart Hub showcase](docs/smart-hub-guide.md): five retained screens with warm rounded cards, bundled artwork, charging progress, home controls, energy summaries, and climate settings. The counter below remains the smallest starting example.
-
-The [documentation index](docs/README.md) links the implementation contracts and guides. Start with the [application guide](docs/application-guide.md) for `main.ts`, optional displays, GPIO, target selection, and migration from direct TSX builds. The [modules guide](docs/modules-guide.md) covers reusable functions, executable GPIO SDK code, module-owned resource definitions, and native bindings. The [assets guide](docs/assets-guide.md) covers PNG imports, embedded/external storage, and bounded image caching. The [serial guide](docs/serial-guide.md) covers UART code and serial monitors using Windows COM pairs or Linux PTY devices.
-
-Library foundations now include `switch`, `for...of`, `for...in`, bounded Map/Set, built-in iterators and recoverable JSON parsing; see the [collections guide](docs/collections-guide.md) and [collections example](examples/collections/main.ts). Trusted native completions support the [networking SDK](docs/networking-guide.md): Wi-Fi, TCP sockets, HTTP routing, and [HTML SSR](docs/ssr-guide.md). The [Wi-Fi dashboard](examples/wifi-server/README.md) renders JSX on the ESP32 for each request and streams packaged raw resources. Try `npm run sim:wifi-server`, then open `http://127.0.0.1:8080/`. Async resumes on its runtime owner thread; it does not create an application thread.
-
-Language support also includes labelled `break`/`continue`, `for await...of` over supported built-in iterables, [exact bounded BigInt](docs/bigint-guide.md), and [build-time regular expressions](docs/regexp-guide.md). Regex matching runs natively on the MCU; pattern compilation stays in the build tools. These are documented subsets; custom async iterators and generator functions remain pending.
-
-The separate [`@silicts/thread` SDK](docs/thread-guide.md) provides real desktop threads and ESP32 FreeRTOS tasks, worker-local async, synchronized `Shared<T>` values, mutexes and bounded messaging. Try `npm run sim:thread`, or `npm run build:thread` to build the [thread example](examples/thread/README.md) for the Hosyond ESP32-S3. Firmware worker stack sizes are calculated by the builder; applications do not specify them.
+[Build firmware](#set-up-the-firmware-toolchain) · [Run the simulator](#quick-start) · [Device benchmarks](#performance-on-the-esp32-s3) · [Documentation](docs/README.md)
 
 ## Compilation and execution
 
-The [filesystem SDK](docs/filesystem-guide.md) provides Promise-based file operations over board-defined flash, SD-card and eMMC drives. The [persistent storage example](examples/filesystem/README.md) shows mounting, bounded binary I/O and a saved run counter. Filesystem firmware support is selected independently of display and networking; mounting never formats storage automatically.
-
-Track supported language features and remaining work in the [feature implementation tracker](docs/feature-status.md), with separate implemented, partial, and not-yet-implemented statuses.
-
-Reusable source libraries now support objects/arrays, generic functions, imported initialization, classes with inheritance/private members/accessors, and modern TypeScript decorators. Start with `npm run sim:libraries` or `npm run sim:classes`, then read the [source-library guide](docs/libraries-guide.md), [class guide](docs/classes-guide.md), and [SPI/I2C driver guide](docs/bus-libraries-guide.md). These features compile through the shared interpreter/LLVM path; they do not provide full npm or JavaScript compatibility.
-
-SilicTS is the platform name. **uVM** remains the name of the intermediate bytecode format and its interpreter, and compiled packages keep the **`.uvm`** extension.
-
-Custom boards use JSON references and native drivers are selected during the build. See the [board and driver guide](docs/board-and-driver-guide.md) to create a board, install a driver, and build firmware without adding board-specific compiler code. The firmware retains static native transfers and includes only application-selected drivers.
+The compiler checks your source against the selected board and produces a typed
+`.uvm` package. You can run that package on your computer or compile it to
+firmware for the board.
 
 ```mermaid
 flowchart TD
-	Source["TypeScript / TSX"] --> Compiler["SilicTS compiler"]
-	Board["Selected board JSON + driver packages"] --> Compiler
-	Compiler --> Package["app.uvm"]
-	Package --> Interpreter["uVM interpreter"]
-	Interpreter --> Simulator["Desktop simulator"]
-	Package --> AOT["LLVM AOT compiler"]
-	AOT --> Native["Native executable / firmware"]
-	Drivers["Selected native driver implementations"] --> Native
+    Source["TypeScript / TSX"] --> Compiler["SilicTS compiler"]
+    Board["Board JSON + driver definitions"] --> Compiler
+    Compiler --> Package["app.uvm"]
+    Package --> AOT["LLVM ahead-of-time compiler"]
+    AOT --> Code["Native machine code"]
+    Code --> Link["ESP-IDF linker"]
+    Drivers["Selected native drivers + runtime support"] --> Link
+    Link --> Firmware["firmware.bin · ESP32-S3"]
+    Package --> Interpreter["uVM interpreter"]
+    Interpreter --> Simulator["Desktop simulator"]
 ```
 
-Both execution paths validate the `.uvm` package before use. The simulator executes its bytecode; the AOT path translates it through LLVM IR into machine code linked with runtime and platform support. The interpreter also supports headless execution and optional interpreter-based firmware.
+For example, after [installing the toolchain](#set-up-the-firmware-toolchain),
+build the [ESP32-S3 benchmark](examples/benchmark/README.md) for the ES3C28P board.
 
-Use `node tools/silicts.mjs` for the CLI, `@silicts/*` for SDK imports, and `@silicts-libs/*` for generated native-library modules. Existing `node tools/uvm.mjs` commands, `@uvm/*` imports, and `@uvm-libs/*` modules remain supported aliases. The rename preserves the `.uvm` extension, package magic and versions, native binding identities, Rust crate names, `UVM_*` environment variables, and the `uvm-esp32s3-reference` target identifier.
+```sh
+node tools/silicts.mjs build examples/benchmark/extended.ts --target ES3C28P -o out/extended.uvm
+node tools/silicts.mjs firmware out/extended.uvm -o out/extended-device --performance-profile speed --console usb --setup
+```
 
-The CLI implementation lives in `tools/silicts.mjs`. `tools/uvm.mjs` is a small compatibility wrapper that imports it, so both commands use the same implementation.
+The application binary is `out/extended-device/firmware.bin`. Keep the full
+directory for [uploading](#build-reference-firmware-and-bind-native-libraries).
+Building alone leaves the board unchanged.
 
-Start with [desktop simulator setup](#quick-start) or [firmware toolchain setup](#set-up-the-firmware-toolchain), depending on where you want to run the application.
+## Performance on the ESP32-S3
+
+SilicTS moves work to the compiler wherever it can prove the result is safe.
+For example, when a loop index is a known integer, LLVM can emit a native
+bitwise AND for `i & 1`. When the compiler can identify one method implementation
+across all possible receivers, it can call that method directly. Code that
+depends on a runtime value retains the checks it needs.
+
+These measurements compare **two SilicTS builds** on an ES3C28P using the
+speed profile. Each row shows the median time per operation, including loop
+overhead, before and after the named optimization. C++ and Rust parity remains
+a goal to measure separately for each workload.
+
+| Workload | Optimization | Before | After |
+| --- | --- | ---: | ---: |
+| [Local callback counter](docs/plans/es3c28p-typed-checks.md#native-bitwise-operations-in-calls) | Native bit masks with callback inlining | 10.780 µs | 0.142 µs |
+| [Method call with 12 possible overrides](docs/plans/es3c28p-typed-checks.md#class-dispatch-optional-json-and-shared-arguments) | Compiler-generated target selection | 75.984 µs | 24.874 µs |
+| [Parse a complete 22-field JSON record](docs/plans/es3c28p-typed-checks.md#class-dispatch-optional-json-and-shared-arguments) | Field decoding planned at build time | 209.938 µs | 112.563 µs |
+
+Static internal RAM was unchanged in these comparisons. The callback firmware
+shrank by 6,672 bytes, the method benchmark grew by 752 bytes and the JSON
+firmware stayed the same size. See the [measurement notes](docs/plans/es3c28p-typed-checks.md#native-bitwise-operations-in-calls)
+for the controls, sample counts and limitations. Use the simulator to check
+behavior and the target board to measure speed.
+
+## What you can build
+
+| Application | Start here |
+| --- | --- |
+| Sensors and motor controls | [GPIO, interrupts, ADC, PWM and pulse counting](docs/gpios-guide.md) · [SPI and I²C drivers](docs/bus-libraries-guide.md) · [UART](docs/serial-guide.md) |
+| Touchscreen interfaces | [Widgets](examples/widgets/README.md) · [Smart Hub](docs/smart-hub-guide.md) · [Images and fonts](docs/assets-guide.md) |
+| Audio applications | [I²S microphone and speaker](examples/audio/README.md) · [Music player](examples/music/README.md) |
+| Connected devices | [Networking](docs/networking-guide.md) · [Wi-Fi dashboard](examples/wifi-server/README.md) · [Server-rendered JSX](docs/ssr-guide.md) |
+| Data logging | [Flash, SD card and eMMC](docs/filesystem-guide.md) · [Persistent storage example](examples/filesystem/README.md) |
+| Concurrent work | [Async I/O](docs/async-guide.md) · [FreeRTOS threads and shared data](docs/thread-guide.md) |
+
+Start with the [application guide](docs/application-guide.md) or
+[define your own board](docs/board-and-driver-guide.md). The firmware builder
+selects native drivers and subsystems from the compiled application. See
+[firmware feature selection](docs/firmware-features.md) for how to check what
+the linker included.
 
 ## Quick start
 
-Requirements: Node.js 22+, Rust 1.95+ with Cargo and the host's native linker, GTK 4.8+ development/runtime libraries, pkg-config, a C compiler, and a working native graphics environment. The simulator is a Rust GTK4 application; LVGL renders its application display, and Cairo blits that framebuffer. Python is used for dependency setup, not simulator execution. Windows GTK libraries must match the Rust toolchain (MSVC or GNU), and GTK DLLs must be available at launch. The compiler pins TypeScript 5.9.3 and pngjs 7.0.0. Desktop graphics and serial dependencies belong to the simulator crate; the portable runtime's optional native-widgets feature uses serde_json for bounded descriptor/input parsing. Headless firmware disables that feature. See the [native simulator setup guide](platforms/desktop-rust/README.md#build-and-run).
+To run the desktop simulator, install Node.js 22+, Rust 1.95+ with Cargo,
+the host's native linker, GTK 4.8+ development and runtime libraries,
+pkg-config, a C compiler and Python for setup. On Windows, match the GTK
+libraries to the Rust toolchain (MSVC or GNU) and make the GTK DLLs
+available at launch. See the [native simulator setup guide](platforms/desktop-rust/README.md#build-and-run).
 
 From the repository root:
 
@@ -60,7 +99,7 @@ From the repository root:
 npm install
 python platforms/lvgl/setup.py
 npm run build:counter
-npm run sim
+npm run sim:counter
 ```
 
 On Windows PowerShell, use `npm.cmd` in place of `npm` if the system execution policy blocks `npm.ps1`. No execution-policy change is needed.
@@ -69,7 +108,7 @@ Open this repository folder in VS Code. The root `tsconfig.json` includes SDK so
 
 The simulator opens a native window. Increase, Decrease, and Reset invoke bytecode handlers in the Rust process. The two dependent text widgets update without rebuilding the widget tree. The Runtime, GPIO, Wiring, and Serial inspector tabs show execution state, simulated pin levels, compiled wiring, and UART connections. Application logs appear in the always-visible **Console** pane at the bottom; drag its divider to resize it. The counter records `Counter application started` there on startup. The simulator's reset control remounts the entire application. Close the window to release its in-process VM and serial workers.
 
-The counter builds for `uvm-esp32s3-reference` and demonstrates explicit custom display wiring: its entry opens SPI2 using target pin aliases, selects the ST7789 driver, and connects a 320×240 display. The [Hosyond example](examples/display/README.md) demonstrates board-default display and touch setup. The simulator uses the counter's compiled configuration and displays the fixed build target. Display controls let you explicitly preview another size; Apply resizes the display and Rotate swaps dimensions. Changing the preview preserves application state and widgets. Legacy UVM1 packages retain the selectable preview-only hardware controls.
+The counter builds for `uvm-esp32s3-reference` and demonstrates explicit custom display wiring: its entry opens SPI2 using target pin aliases, selects the ST7789 driver, and connects a 320×240 display. The [Hosyond example](examples/display/README.md) demonstrates board-default display and touch setup. The simulator uses the counter's compiled configuration and displays the fixed build target. Display controls let you explicitly preview another size; Apply resizes the display and Rotate swaps dimensions. Changing the preview preserves application state and widgets.
 
 Display presets include 240×240, 320×240, 480×320, 480×480, 800×480, and 1024×600. Custom dimensions range from 1 to 4096 per axis. Hardware profiles identify declared resources; the desktop host simulates GPIO levels but does not emulate CPU, memory, electrical peripherals, or device timing. The RGB565 buffer estimate is `width × height × 2` bytes for one full buffer, not total application memory.
 
@@ -103,15 +142,13 @@ and FT6336G. Explicit driver and bus configuration remain available. Use
 touch in new packages. Simulator mouse input, and console touch injection in the
 simulator or `--test-mode` firmware, still work.
 
-Optional `rotation` selects 0, 90, 180, or 270 clockwise degrees; touch coordinates
-follow automatically. Width/height describe the final logical viewport. Panel
-mounting and color settings come from board defaults. New bootstrap GUI builds
-use UVM17 for orientation and touch; Slider and `setBrightness` select UVM18. Native controls
-from `@silicts/widgets` select UVM19. Older packages
-retain their original behavior. The physical FT6336G driver supplies single-contact
-button and slider input at 240×320 or 320×240; gestures and multi-touch remain unsupported. See the
-[display and touch guide](docs/display-touch-guide.md) for explicit wiring,
-compatibility, and the [Hosyond example](examples/display/README.md).
+Optional `rotation` selects 0, 90, 180 or 270 clockwise degrees. Touch
+coordinates follow automatically. Width and height describe the final logical
+viewport. Panel mounting and color settings come from board defaults. The
+physical FT6336G driver supports single-contact button and slider input at
+240×320 or 320×240. See the [display and touch guide](docs/display-touch-guide.md)
+for explicit wiring and the [ES3C28P example](examples/display/README.md)
+for board defaults.
 
 ## ES3C28P microphone and speaker
 
@@ -143,7 +180,7 @@ node tools/aot-probe.mjs
 node tools/benchmark-aot.mjs
 ```
 
-On Linux, use an executable path without `.exe`. Select Clang through `--clang PATH` or `UVM_CLANG`. Generated LLVM functions use native calls, branches and proven scalar arithmetic while preserving value management, exception behavior, GPIO/UART operations, and explicit limits. Unlimited native execution uses bounded cancellation/watchdog checkpoints; explicit instruction budgets retain exact per-instruction checks. The native executable exposes the command-line JSON protocol; it does not open a simulator window. The GTK simulator continues interpreting `.uvm`, and its execution path is unchanged by native firmware optimization.
+On Linux, use an executable path without `.exe`. Select Clang through `--clang PATH` or `UVM_CLANG`. Generated LLVM functions use native calls, branches and proven scalar arithmetic while preserving value management, exception behavior, GPIO/UART operations, and explicit limits. Unlimited native execution uses bounded cancellation/watchdog checkpoints; explicit instruction budgets retain exact per-instruction checks. The native executable uses the [binary host protocol](docs/spec/host-protocol-v1.md) for headless execution. The GTK simulator continues interpreting `.uvm`, and its execution path is unchanged by native firmware optimization.
 
 The [AOT guide](docs/aot-guide.md) explains toolchain setup, native execution, comparison tests, and benchmarks. Desktop benchmark results do not measure microcontroller performance.
 
@@ -343,28 +380,37 @@ cargo test --workspace
 
 ## Implemented language boundary
 
-UVM2 supports a `.ts` or `.tsx` entry with static named SDK/local imports, literal hardware configuration, top-level resource setup, scalar startup computation, bounded loops, logging, and GPIO reads/writes. UVM3 adds UART byte reads/writes and readable callbacks. UVM4 supports explicit throw/catch/finally, restricted Error values, and error-level logging; finally lowers to its existing instructions and handlers. UVM5 adds PNG default imports and static Image widgets. UVM6 adds retained View visibility, numeric Progress ring/bar widgets, and static border/font styling. UVM7 adds `serial.onData(buffer => { ... })` and immutable byte buffers with length, indexing, UTF-8/hex conversion, and direct writes. UVM8 adds external image manifests; native file loading and image caching are lazy for both storage modes. UVM9 adds ordinary helper calls, opaque GPIO handle values, and versioned native binding imports. `render(Component, { display })` selects one imported or local component and a display with optional attached touch input. A `.tsx` entry can keep its component and GPIO handles in the same file, as the peripheral example does. The component supports scalar state, a static View/Text/Button/Image/Progress tree, typed property bindings, and event handlers. Supported scalar operations include numeric arithmetic, comparisons, boolean conditions, and state assignments. Event handlers capture state cells by stable IDs. Unsupported syntax is diagnosed at compilation.
+SilicTS checks a [strict TypeScript subset](docs/sound-types.md) before
+generating code. An explicit `number` uses binary64. If inference finds both
+integer and fractional alternatives for an untyped numeric binding, annotate
+it. Use [fixed-width numeric types](docs/numeric-types.md) such as `u8`, `i32`
+and `f32` when width, wraparound or rounding matters.
 
-This is a restricted TypeScript/TSX language. Source modules support named/default imports and exports, namespace member access, dependency-ordered initialization, generic/overloaded functions, default/optional/rest parameters, and supported destructuring. Only reachable helpers enter the package. Calls accept supported scalars, objects/arrays, class instances, closures, Promises, Error values, binary memory, and opaque native handles. Limits are 32 argument/capture slots including receivers and 32 active frames including generated helpers. Pure scalar helpers can run in bindings; mutable collection access, indirect calls, hardware access, logging, state writes, and exception effects cannot. SDK resource setup and native bindings remain module-owned. See the [library guide](docs/libraries-guide.md) for the exact supported APIs and compatibility limits.
+- **Language and libraries.** See [modules](docs/modules-guide.md),
+  [source libraries](docs/libraries-guide.md), [classes and inheritance](docs/classes-guide.md),
+  [collections and iterators](docs/collections-guide.md), [bounded BigInt](docs/bigint-guide.md)
+  and [build-time regular expressions](docs/regexp-guide.md). The
+  [feature tracker](docs/feature-status.md) lists supported APIs and restrictions.
+- **Application entry.** Build the `.ts` or `.tsx` entry that sets up hardware.
+  Call `render(App, { display })` for a GUI. The compiler expands the component
+  tree at build time. Components mount once and reactive bindings track the
+  state they read. Headless applications can omit the display entirely.
+- **Execution.** Async callbacks resume on their owner thread. Use
+  [`@silicts/thread`](docs/thread-guide.md) for separate workers. The builder
+  calculates their stack sizes. See [execution and watchdogs](docs/system-guide.md)
+  and [memory limits](docs/memory-stability.md).
+- **Build format.** `silicts build` produces a typed [UVM38 package](docs/spec/package-v38.md).
+  The host verifies the package and generates [ABI v9 native code](docs/spec/aot-abi-v9.md)
+  for the default firmware build. The type proof table stays on the host.
+  Rebuild older packages from source.
 
-Classic `for`/`while` loops support unlabelled `break` and `continue`, including applicable `finally` cleanup. Applications have no default instruction cap; `--budget N` opts into a finite limit for testing. `@silicts/system` adds optional `scheduler.yield()` and `watchdog.start({ timeoutMs })` with opaque `feed()`/`stop()` handles. ESP-IDF automatic task monitoring remains active until the application starts its watchdog; stop/reset/disposal restore the default policy. The GTK simulator executes applications on a cancellable worker, keeping Stop/Reset responsive even in an infinite loop. Application callbacks remain serialized. See [execution and watchdogs](docs/system-guide.md) and [examples/system/main.ts](examples/system/main.ts).
-
-Async functions, Promise executors, closures, timers, and Date use the shared scheduler; UVM13 adds Promise chaining and array combinators. See the [async guide](docs/async-guide.md). Named child components with state/static scalar props expand at compile time; dynamic widget trees remain unsupported. UVM11 adds fixed ArrayBuffers, nine numeric typed arrays, DataView, and mutable Buffer operations. UVM12 adds GPIO edge callbacks, ADC1, LEDC/PWM, MCPWM, PCNT, and RMT TX. SPI/I2C libraries can perform bounded transfers through existing handles. Hardware resource setup and callback registration remain entry-level operations; handle conditions do not detect physical availability. UVM13 adds distinct undefined, bounded objects/arrays, classes, accessors, private slots, modern decorators, and core string/Math/JSON operations. Reference counting reclaims acyclic values; a bounded owner-thread collector also reclaims unreachable managed cycles. See [memory stability](docs/memory-stability.md) for retained roots, deferred graphs and quotas. Import cycles, dynamic imports, general Node/browser APIs, full reflection, Error subclasses, and non-scalar reactive state remain unsupported. See the [feature tracker](docs/feature-status.md) for the maintained list.
-
-Build the application entry that calls `render(App, { display })` for a GUI. An exported `App` component belongs in an imported module. Headless applications use the same build command without a display.
-
-`silicts build` produces a typed [UVM38 package](docs/spec/package-v38.md) for both the simulator and native firmware. Rebuild older packages from source. The builder verifies the types on the host and generates [ABI v9 native code](docs/spec/aot-abi-v9.md) with one fixed body per registered function. The proof table stays out of the firmware.
-
-Signals use live values. Components mount once; binding functions record state reads and replace their dependencies on reevaluation. Event writes are batched before dependent bindings run. This is not React's state snapshot model.
+Use `node tools/silicts.mjs` for the CLI, `@silicts/*` for SDK imports and
+`@silicts-libs/*` for generated native-library modules. `tools/uvm.mjs` remains
+a CLI alias. See the [project vision](docs/vision.md) for the longer-term design.
 
 ## Architecture and organization
 
-```text
-main.ts + imports + target -> TypeScript frontend -> startup instructions + resource/UI metadata
-           -> .uvm package -> Rust verifier / VM / reactive state
-                          -> shared LVGL renderer / GTK preview or ESP-IDF display
-                          -> LLVM AOT -> native desktop executable or ESP-IDF firmware
-```
+The [compilation diagram](#compilation-and-execution) shows how the compiler, simulator and firmware builder fit together.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -404,7 +450,7 @@ Generated packages and firmware outputs live in ignored `out/`; Rust build outpu
 
 The loader checks versions, checksum, byte lengths, references, instruction encodings, exception-handler ranges, control flow, and register initialization. Runtime operations check value types and apply instruction and resource limits. This experimental interpreter is not a security-audited sandbox. CRC detects corruption and does not authenticate application packages. Signing, atomic device activation/rollback, configurable embedded heap allocation, and production scheduling remain future work.
 
-The shared Rust/LVGL renderer supports the documented layout/style vocabulary in the GTK4 simulator and reference firmware. The desktop uses a full framebuffer; firmware flushes bounded RGB565 strips to ST7789. Image residency remains bounded and lazy. Native libraries execute trusted compiled code outside the VM's instruction budget; adapters must have bounded synchronous behavior and cannot be treated as sandboxed third-party code.
+The shared Rust/LVGL renderer supports the documented layout/style vocabulary in the GTK4 simulator and reference firmware. The desktop uses a full framebuffer; firmware flushes bounded RGB565 strips through the selected display driver. Image residency remains bounded and lazy. Native libraries execute trusted compiled code outside the VM's instruction budget; adapters must have bounded synchronous behavior and cannot be treated as sandboxed third-party code.
 
 ## Provenance and licensing
 

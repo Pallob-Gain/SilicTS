@@ -9,7 +9,7 @@ Continue through the final roadmap stage and its verification unless the user as
 ## Current work on dev
 
 The published `dev` checkpoint for this pass is `2ab92118e`. Follow
-the local history through `2aad6b305` for the compiler, emitter and
+the local history through `e29a5060c` for the compiler, emitter and
 firmware changes. Start with the [S2a through S5 status](roadmap.md#remaining-work-from-s2a-to-s5),
 [change log](changes.md#native-ownership-and-specialization-follow-up)
 and [ES3C28P checks](es3c28p-typed-checks.md#ownership-and-specialization).
@@ -22,19 +22,21 @@ control. For symbol removal use the [linked class and inheritance audit](../firm
 The tracked tests and reports contain the reproduction steps. Keep raw
 captures, machine-specific workflow output and private configuration local.
 
-- S2a and S2b cover stable aliases, grouped inherited targets and accessors,
-  fixed layouts, required JSON prefixes, exact escaped text storage and
-  nested Unicode data in PSRAM. Test separately with retained results.
+- S2a and S2b include sixteen distinct method tables and up to 64
+  optional or required flat JSON fields. Use matching compiler and
+  runtime builds for the high-bit optional leaf actions. Compare the
+  twelve-override and interleaved JSON fixtures with their controls.
 - S2c and S2d cover typed packed callbacks, stable manual cursor windows,
   three-level overrides and direct-only registrations. Preserve insertion
   order, aliases and indirect entries, including timers and board events.
 - S3a and S3b cover shared reference tails, exact per-edge charges and
-  nested callbacks. The [next proof](roadmap.md#suggested-next-implementation)
-  concerns arguments that share an owner and remain live on exceptional exits.
-- S4 covers iterator factories with private state, scalar writebacks at
+  nested callbacks. The shared-owner loop proof includes return
+  and catch edges. The [next proof](roadmap.md#suggested-next-implementation)
+  concerns remaining managed boundaries at known targets.
+- S4 covers private iterator factories with live parameters, scalar writebacks at
   suspension and idle service after CPU-intensive work. Measure first
   response and sustained throughput separately from post-load delays.
-- S5 covers literal switch choices, immutable tables, bounded reuse and
+- S5 covers reordered switch choices, immutable tables, bounded reuse and
   optional host panic symbols. [Muted Music](es3c28p-typed-checks.md#music-playback-memory)
   documents an earlier playback check. Keep linker RAM separate from peak
   heap and stack measurements.

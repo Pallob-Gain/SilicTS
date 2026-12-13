@@ -2078,3 +2078,14 @@ view after the callback receives its value. The inliner now checks
 scalar operands before reusing a current-element read. Both literal
 and named callbacks see the updated bytes in the simulator and both
 LLVM executions. Direct source and index aliases still share registers.
+
+### Native firmware overview and S2a–S5 measurements
+
+The [main README](../../readme.md) shows the default LLVM firmware path,
+the separate desktop interpreter and the ES3C28P speed build. The C++ and
+Rust speed target is distinct from the measured SilicTS comparisons.
+Checked the local links and npm script names, including the corrected
+`sim:counter` command. See [device measurements](es3c28p-typed-checks.md#class-dispatch-optional-json-and-shared-arguments)
+for class dispatch, typed JSON, shared arguments and linked feature selection.
+The [roadmap](roadmap.md#remaining-work-from-s2a-to-s5) records the proof
+limits and open device work for each stage.

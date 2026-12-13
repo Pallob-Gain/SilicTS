@@ -1143,3 +1143,46 @@ and loop optimization. It does not measure the latency of a standalone
 AND instruction or of a callback that escapes. The full-width conversion
 for general binary64 inputs is tested separately in
 [the executor comparisons](../../tests/bitwise-native-aot.test.mjs).
+
+### Class dispatch, optional JSON and shared arguments
+
+The following probes used the ES3C28P speed profile, 32 KiB instruction
+cache and USB console. Each result uses one capture per image. Times
+include the surrounding loop. Static internal RAM is the linker's
+allocation and excludes runtime heap and stack peaks.
+
+| Workload | Control µs/op | Updated µs/op | Application bytes, control → updated | Static internal RAM |
+|---|---:|---:|---:|---:|
+| Twelve distinct overrides | 75.984 | 24.874 | 592,496 → 593,248 | 76,271 |
+| Complete JSON record | 209.938 | 112.563 | 689,040 → 689,040 | 76,711 |
+| Four optional keys absent | 225.359 | 153.172 | 689,040 → 689,040 | 76,711 |
+| Remaining keys reversed | 227.063 | 196.266 | 689,040 → 689,040 | 76,711 |
+
+The [receiver fixture](../../tests/fixtures/receiver-distinct.ts) runs 64
+calls on each of twelve concrete receivers per round. Use the median
+of rounds 2–13 divided by 768. Every checksum passed. The control uses
+the former eight-table cutoff. The new selector shares the evaluated
+argument window across the possible static targets. This removes dynamic
+method lookup. Entering a selected body can still require a managed frame.
+
+The [JSON fixture](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
+uses 22 fields, including an exact u64, and checks wire order, missing
+keys, value identity and retained results. Both builds used the same
+decoder. The control used general field actions and the new compiler
+encoded leaf actions with optional bits. Each package was 6,993 bytes.
+Use the median of rounds 1–3 divided by 64. The reversed input exercises
+lookup and shape creation and remains the slowest case.
+
+The [shared-owner fixture](../../tests/fixtures/reference-shared-benchmark.ts)
+measured 17.754 µs/call over rounds 2–12 with 1,024 calls per round.
+Each round included one throw. The catch count and owner state matched
+in all 13 rounds. This is a standalone measurement without a paired
+device control. The application used 585,360 bytes and 76,271 bytes of
+static internal RAM.
+
+For the [mixed dependency audit](../../tests/fixtures/firmware-mixed.ts),
+build the fixture with target ES3C28P. Set `SILICTS_MIXED_FIRMWARE` to its
+firmware directory and run `node --test --test-name-pattern=mixed tests/firmware-pruning.test.mjs`.
+The package shrank from 23,366 to 2,435 bytes with pruning. The linked
+checks confirmed the two live markers and GPIO selection. The unused
+class markers and GUI, networking, audio and filesystem features were absent.
