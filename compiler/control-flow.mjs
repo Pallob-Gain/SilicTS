@@ -4,10 +4,19 @@ import { COLLECTION } from './collections.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
-// Only literal text or a direct const-enum member has no runtime key lookup.
-function caseText(compiler, node) {
+// Fold only inert string leaves. Check each operand independently so a
+// malformed surrogate pair cannot be hidden by concatenating its halves.
+function caseText(compiler, node, depth = 0) {
 	while (ts.isParenthesizedExpression(node)) node = node.expression;
 	if (ts.isStringLiteralLike(node)) return node.text;
+	if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+		if (depth === 16) return;
+		const left = caseText(compiler, node.left, depth + 1);
+		if (!shortKey(left)) return;
+		const right = caseText(compiler, node.right, depth + 1);
+		if (shortKey(right)) return left + right;
+		return;
+	}
 	if (!(ts.isPropertyAccessExpression(node) ||
 		ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) ||
 		node.questionDotToken || !ts.isIdentifier(node.expression)) return;
@@ -20,10 +29,41 @@ function shortKey(text) {
 	return typeof text === 'string' && text.isWellFormed() && Buffer.byteLength(text) <= 127;
 }
 
-function switchKeys(compiler, cases) {
-	if (cases.length < 4 || cases.length > 32) return;
+function switchKeys(compiler, cases, minimum = 4) {
+	if (cases.length < minimum || cases.length > 32) return;
 	const keys = cases.map(c => caseText(compiler, c.expression));
 	if (keys.every(shortKey) && new Set(keys).size === keys.length) return keys;
+}
+
+function choiceLeaves(compiler, init) {
+	while (ts.isParenthesizedExpression(init)) init = init.expression;
+	if (!ts.isConditionalExpression(init)) return;
+	const leaves = new Map();
+	const collect = node => {
+		if (ts.isParenthesizedExpression(node)) return collect(node.expression);
+		if (ts.isConditionalExpression(node)) return collect(node.whenTrue) && collect(node.whenFalse);
+		const text = caseText(compiler, node);
+		if (leaves.size >= 32 || !shortKey(text)) return false;
+		leaves.set(node, text);
+		return true;
+	};
+	if (collect(init)) return leaves;
+}
+
+// A local choice stores its ordinal and rejoins. An inline choice jumps
+// straight to the clause at each leaf, without needing a value or join.
+function emitChoice(fn, init, direct, leaf) {
+	const emit = node => {
+		if (ts.isParenthesizedExpression(node)) return emit(node.expression);
+		if (!ts.isConditionalExpression(node)) return leaf(node);
+		const other = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));
+		emit(node.whenTrue);
+		const done = direct ? undefined : fn.emit(OP.JUMP);
+		fn.patch(other);
+		emit(node.whenFalse);
+		if (!direct) fn.patch(done);
+	};
+	emit(init);
 }
 
 // Require every occurrence to be a direct, later switch read in this
@@ -152,53 +192,50 @@ export class ControlFlowLanguage {
 	// including on paths where no switch is reached. No string table is needed.
 	bindStringChoice(fn, decl) {
 		const init = decl.initializer;
-		if (!ts.isConditionalExpression(init) || this.compiler.packageVersion !== 38 ||
-			!this.compiler.sdk || fn.pure || fn.async || fn.generator || fn.fixedRegisters ||
+		if ((!ts.isConditionalExpression(init) && !ts.isParenthesizedExpression(init)) ||
+			this.compiler.packageVersion !== 38 || !this.compiler.sdk || fn.pure ||
+			fn.async || fn.generator || fn.fixedRegisters ||
 			!ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent) ||
 			fn.local(decl.name) || ts.findAncestor(decl, ts.isTryStatement)) return;
-		const leaves = new Map();
-		const collect = node => {
-			if (ts.isParenthesizedExpression(node)) return collect(node.expression);
-			if (ts.isConditionalExpression(node)) return collect(node.whenTrue) && collect(node.whenFalse);
-			const text = caseText(this.compiler, node);
-			if (leaves.size >= 32 || !shortKey(text)) return false;
-			leaves.set(node, text);
-			return true;
-		};
-		if (!collect(init)) return;
+		const leaves = choiceLeaves(this.compiler, init);
+		if (!leaves) return;
 		const uses = switchUses(this.compiler, decl);
 		if (!uses) return;
 		const switches = new Map();
 		for (const use of uses) {
 			const clauses = use.caseBlock.clauses.filter(ts.isCaseClause);
-			const labels = switchKeys(this.compiler, clauses);
+			const labels = switchKeys(this.compiler, clauses, 2);
 			if (!labels) return;
 			switches.set(use, new Map(labels.map((key, i) => [key, clauses[i]])));
 		}
-		const keys = [...new Set(leaves.values())].filter(key => [...switches.values()].some(map => map.has(key)));
+		const choices = new Set(leaves.values());
+		const keys = [...choices].filter(key => [...switches.values()].some(map => map.has(key)));
 		// Bound the emitted decision tree by the size of each original switch.
 		if ([...switches.values()].some(map => keys.length > map.size)) return;
 		const index = fn.register(decl);
-		const emit = node => {
-			if (ts.isParenthesizedExpression(node)) return emit(node.expression);
-			if (ts.isConditionalExpression(node)) {
-				const other = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));
-				emit(node.whenTrue);
-				const done = fn.emit(OP.JUMP);
-				fn.patch(other);
-				emit(node.whenFalse);
-				fn.patch(done);
-			} else {
-				const id = keys.indexOf(leaves.get(node));
-				fn.emit(OP.CONST, index, this.compiler.constant({ primitive: 1, bits: String(id < 0 ? keys.length : id) }, node));
-			}
-		};
-		emit(init);
+		emitChoice(fn, init, false, node => {
+			const id = keys.indexOf(leaves.get(node));
+			fn.emit(OP.CONST, index, this.compiler.constant({ primitive: 1, bits: String(id < 0 ? keys.length : id) }, node));
+		});
 		fn.stringChoices ??= new Map();
 		for (const [use, labels] of switches) {
-			fn.stringChoices.set(use, { index, cases: keys.map(key => labels.get(key)) });
+			// If all possible choices were assigned a real ordinal, the
+			// comparison against a separate miss sentinel is redundant.
+			fn.stringChoices.set(use, { index, cases: keys.map(key => labels.get(key)), hasMiss: keys.length < choices.size });
 		}
 		return true;
+	}
+	inlineStringChoice(fn, node, cases) {
+		if (this.compiler.packageVersion !== 38 || !this.compiler.sdk || fn.pure ||
+			fn.async || fn.generator || fn.fixedRegisters) return;
+		const leaves = choiceLeaves(this.compiler, node.expression);
+		if (!leaves) return;
+		// A direct branch would skip switch-scope setup. Leave declarations
+		// to normal lowering, including hoisted closures and captured cells.
+		if (node.caseBlock.clauses.some(c => c.statements.some(s =>
+			ts.isVariableStatement(s) || ts.isDeclarationStatement(s)))) return;
+		const keys = switchKeys(this.compiler, cases, 2);
+		if (keys) return { leaves, labels: new Map(keys.map((key, i) => [key, cases[i]])) };
 	}
 	// Cache a literal dispatch target for an immutable local captured outside
 	// the loop. Compute it at first use, so zero-trip loops and continues
@@ -250,7 +287,7 @@ export class ControlFlowLanguage {
 		}
 		return this.ordinalDispatch(fn, node, cases, targets, index);
 	}
-	ordinalDispatch(fn, node, cases, targets, index) {
+	ordinalDispatch(fn, node, cases, targets, index, hasMiss = true) {
 		const dispatch = (start, end) => {
 			if (end - start === 1) {
 				const jump = fn.emit(OP.JUMP);
@@ -266,24 +303,29 @@ export class ControlFlowLanguage {
 			fn.patch(upper);
 			return dispatch(mid, end);
 		};
-		return dispatch(0, cases.length + 1);
+		return dispatch(0, cases.length + (hasMiss ? 1 : 0));
 	}
 	switch(fn,node){
 		const planned = fn.loops.at(-1)?.switchRead;
 		const cache = planned?.node === node ? planned : undefined;
 		const reuse = cache && fn.emit(OP.JUMP_FALSE, cache.pending);
-		const promoted = fn.stringChoices?.get(node);
-		const discriminant = promoted === undefined ? fn.expression(node.expression) : undefined;
 		const clauses = node.caseBlock.clauses, targets = [];
-		fn.scopes.push(new Map());
-		this.compiler.asyncLanguage.prepareScope(fn,clauses.flatMap(clause=>[...clause.statements]));
 		const defaultClause = clauses.find(ts.isDefaultClause);
 		const cases = clauses.filter(ts.isCaseClause);
+		const promoted = fn.stringChoices?.get(node) ?? this.inlineStringChoice(fn, node, cases);
+		const discriminant = promoted === undefined ? fn.expression(node.expression) : undefined;
+		fn.scopes.push(new Map());
+		this.compiler.asyncLanguage.prepareScope(fn,clauses.flatMap(clause=>[...clause.statements]));
 		const table = cache?.table ?? (promoted === undefined && this.compiler.packageVersion === 38 && this.compiler.sdk
 			? switchTable(this.compiler, cases) : undefined);
 		let otherwise;
-		if (promoted !== undefined) {
-			otherwise = this.ordinalDispatch(fn, node, promoted.cases, targets, promoted.index);
+		if (promoted?.leaves) {
+			emitChoice(fn, node.expression, true, leaf => {
+				const clause = promoted.labels.get(promoted.leaves.get(leaf)) ?? defaultClause;
+				targets.push({ clause, jump: fn.emit(OP.JUMP) });
+			});
+		} else if (promoted !== undefined) {
+			otherwise = this.ordinalDispatch(fn, node, promoted.cases, targets, promoted.index, promoted.hasMiss);
 			// An ordinal matched only by a different switch selects this
 			// switch's default (or the exit). Keep source-order fallthrough.
 			for (const target of targets) target.clause ??= defaultClause;
@@ -300,12 +342,12 @@ export class ControlFlowLanguage {
 		const scope={kind:'switch',finalizerDepth:fn.finalizers.length,breaks:[]};fn.loops.push(scope);
 		for(const clause of clauses){
 			for(const target of targets)if(target.clause===clause)fn.patch(target.jump);
-			if(clause===defaultClause)fn.patch(otherwise);
+			if(clause===defaultClause && otherwise!==undefined)fn.patch(otherwise);
 			for(const statement of clause.statements)fn.statement(statement);
 		}
 		fn.loops.pop();
 		if (!defaultClause) {
-			fn.patch(otherwise);
+			if (otherwise !== undefined) fn.patch(otherwise);
 			for (const target of targets) if (!target.clause) fn.patch(target.jump);
 		}
 		for (const exit of scope.breaks) fn.patch(exit);

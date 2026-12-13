@@ -3005,3 +3005,15 @@ participate until convergence. Resumable frames stay separate.
 All 20 focused Rust tests passed. A generated conditional allocation
 kept the transfer and its later required release, dropping only the
 redundant release immediately after the join.
+
+### S2c and S5 string choices
+
+Inline conditional strings can branch directly to switch clauses. A
+reused private choice can now use an ordinal with as few as two labels.
+Only an exhaustive choice may omit the final miss comparison. Literal
+concatenations must be well-formed and below the key limit. Effectful
+case expressions keep source order and the general implementation.
+
+The [new switch tests](../../tests/string-choice-branches.test.mjs)
+and 11 earlier switch tests passed. The first fixture's package fell
+from 2,550 to 2,012 bytes. Linked firmware sizes require a separate check.
