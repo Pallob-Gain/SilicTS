@@ -105,7 +105,7 @@ export class ClassLanguage {
 			const register = choice => {
 				if (choice.disabled) return;
 				if (choice.thresholds) {
-					for (const slot of choice.arms) this.directOwners.add((slot.method ?? slot.get).parent);
+					for (const slot of choice.arms) this.directOwners.add((slot.method ?? slot.get ?? slot.set).parent);
 					return;
 				}
 				const plans = this.selectors.get(choice.selector) ?? [];
@@ -116,7 +116,7 @@ export class ClassLanguage {
 				if (choice.tag) registerSources(choice.tag);
 				if (typeof choice.key === 'function') return;
 				for (const slot of choice.arms)
-					this.directOwners.add((slot.method ?? slot.get).parent);
+					this.directOwners.add((slot.method ?? slot.get ?? slot.set).parent);
 			};
 			for (const choice of this.compiler.methodChoices?.values() ?? []) register(choice);
 			for (const { choice } of this.compiler.classGuards?.values() ?? []) if (choice) register(choice);
@@ -1000,7 +1000,7 @@ export class ClassLanguage {
 		for (const selector of declaration.parameters) {
 			if (slots.length + declaration.parameters.length >= 32) break;
 			const choice = this.selectors.get(selector)?.find(plan => plan.tag &&
-				(typeof plan.key === 'function' || this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')));
+				(plan.fieldDispatch || typeof plan.key === 'function' || this.availableChoice(plan)));
 			const tag = choice?.tag ?? this.compiler.receiverRelays.get(selector);
 			if (tag) slots.push({ selector, tag });
 		}
@@ -1033,11 +1033,14 @@ export class ClassLanguage {
 		const { selector, tag } = store;
 		if (node === selector) {
 			if (!this.compiler.receiverRelays.has(selector) && !this.selectors.get(selector).some(plan =>
-				typeof plan.key === 'function' || this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get'))) return;
+				typeof plan.key === 'function' || this.availableChoice(plan))) return;
 			(fn.receiverTags ??= new Map()).set(selector, fn.register(node));
 		}
 		const slot = fn.receiverTags?.get(selector);
 		if (slot !== undefined) fn.emit(OP.CONST, slot, this.compiler.constant(tag, node), 0, node);
+	}
+	availableChoice(plan) {
+		return this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get') || this.choiceTargets(plan, 'set');
 	}
 	choiceTargets(choice, slot) {
 		if (!choice || choice.disabled) return;
@@ -1047,7 +1050,7 @@ export class ClassLanguage {
 	expression(fn, node) {
 		const plans = this.selectors?.get(node);
 		if (plans && !fn.fixedRegisters && plans.some(plan =>
-			plan.required || typeof plan.key === 'function' || this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')))
+			plan.required || typeof plan.key === 'function' || this.availableChoice(plan)))
 			return emitReceiverChoice(fn, node, plans);
 		if (node.kind === ts.SyntaxKind.ThisKeyword) {
 			if (fn.thisRegister === undefined) fn.fail(node, 'this requires a method or function receiver');
@@ -1139,8 +1142,8 @@ export class ClassLanguage {
 	}
 	choiceReference(fn, node, choice) {
 		const getters = this.choiceTargets(choice, 'get');
-		if (!getters || fn.fixedRegisters || fn.expressionValues?.size) return;
 		const setters = this.choiceTargets(choice, 'set');
+		if ((!getters && !setters) || fn.fixedRegisters || fn.expressionValues?.size) return;
 		this.lib.use(fn, node);
 		const object = this.taggedReceiver(fn, node.expression);
 		const tag = choice.thresholds ? this.classTag(fn, node.expression, object, node) : fn.receiverTags?.get(choice.selector);
@@ -1148,7 +1151,7 @@ export class ClassLanguage {
 		return {
 			object,
 			get: () => {
-				if (tag === undefined) return this.lib.readMember(fn, node, type, object, fn.loadConstant(choice.key, node));
+				if (!getters || tag === undefined) return this.lib.readMember(fn, node, type, object, fn.loadConstant(choice.key, node));
 				const value = dispatchChoice(fn, node, tag, getters, object, [], choice.thresholds);
 				fn.checkScalarRead(node, value, type);
 				return value;
@@ -1160,14 +1163,28 @@ export class ClassLanguage {
 			},
 		};
 	}
+	// Reindex the formulae after the table planner has coalesced classes
+	// and reordered rows. An unavailable selector uses the original ID tree.
+	fieldDispatch(fn, site, source, object, plan) {
+		const { selector } = plan;
+		if (selector && !selector.disabled && selector.tag && fn.receiverTags?.has(selector.selector)) {
+			const arms = selector.arms.map(slot => plan.arms[plan.bodies.indexOf(slot[plan.part])]);
+			if (arms.every(Boolean)) return { arms, tag: fn.receiverTags.get(selector.selector) };
+		}
+		const tag = plan.thresholds && this.classTag(fn, source, object, site);
+		return { arms: plan.arms, thresholds: plan.thresholds, tag };
+	}
 	// Evaluate a receiver, selector and arguments exactly once. Load common
 	// fields after argument evaluation and arm-specific fields on demand.
-	fieldMethod(fn, site, access, { arms, thresholds }) {
+	fieldMethod(fn, site, access, plan) {
 		this.lib.use(fn, site);
 		const source = access.expression;
 		const receiver = this.taggedReceiver(fn, source);
-		const tag = thresholds && this.classTag(fn, source, receiver, site);
-		const values = arms[0].args.map(arg => fn.expression(arg));
+		const dispatch = this.fieldDispatch(fn, site, source, receiver, plan);
+		const values = plan.arms[0].args.map(arg => fn.expression(arg));
+		return this.applyFieldMethod(fn, site, dispatch, receiver, values);
+	}
+	applyFieldMethod(fn, site, { arms, thresholds, tag }, receiver, values) {
 		const shared = new Map();
 		const read = ([key, kind]) => {
 			if (shared.has(key)) return shared.get(key);
@@ -1177,11 +1194,19 @@ export class ClassLanguage {
 		};
 		for (const field of arms[0].keys)
 			if (arms.every(arm => arm.keys.some(([key]) => key === field[0]))) shared.set(field[0], read(field));
-		const apply = arm => emitReceiver(fn, site, { ...arm, slots: arm.keys.map(read) }, values);
-		if (!thresholds) return apply(arms[0]);
-		return dispatchBranches(fn, site, tag, arms, thresholds, (arm, result) => {
-			fn.emit(OP.MOVE, result, apply(arm), 0, site);
-		});
+		const write = ([key, kind], value) =>
+			fn.emit(OP.FIELD_SET, value, receiver, (kind << 16) | this.compiler.constant(key, site), site);
+		const common = arms[0].store;
+		const oneStore = common && arms.every(arm => arm.store?.[0] === common[0] && arm.store[1] === common[1]);
+		const apply = arm => {
+			const value = emitReceiver(fn, site, { ...arm, slots: arm.keys.map(read) }, values);
+			if (!oneStore && arm.store) write(arm.store, value);
+			return value;
+		};
+		const result = tag === undefined ? apply(arms[0]) : dispatchBranches(fn, site, tag, arms, thresholds,
+			(arm, out) => fn.emit(OP.MOVE, out, apply(arm), 0, site));
+		if (oneStore) write(common, result);
+		return result;
 	}
 	accessorReference(fn, node) {
 		const choice = this.compiler.methodChoices?.get(node);
@@ -1218,8 +1243,24 @@ export class ClassLanguage {
 	reference(fn, node) {
 		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
 		const scalar = fn.scalarMethods?.get(node);
+		if (scalar?.setter) return { set: value => {
+			emitReceiver(fn, node, scalar, [value]);
+			return value;
+		} };
 		if (scalar) return { get: () => emitReceiver(fn, node, scalar) };
 		const method = this.compiler.typedHeap?.fieldMethods.get(node);
+		if (method?.arms[0].setter) {
+			// Snapshot the receiver before evaluating the assignment. The
+			// setter consumes that result once, even if its field also occurs
+			// on the RHS. The assignment itself produces the original RHS.
+			this.lib.use(fn, node);
+			const object = this.taggedReceiver(fn, node.expression);
+			const dispatch = this.fieldDispatch(fn, node, node.expression, object, method);
+			return { object, set: value => {
+				this.applyFieldMethod(fn, node, dispatch, object, [value]);
+				return value;
+			} };
+		}
 		if (method) return { get: () => this.fieldMethod(fn, node, node, method) };
 		const managed = this.compiler.typedHeap?.managedFields.get(node);
 		if (managed && !fn.fixedRegisters && !fn.recordSlots?.has(node)) {

@@ -396,7 +396,9 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 			const call = node.parent;
 			const choice = !member && name && !base && !ts.isOptionalChain(node) && !ts.isDeleteExpression(target.parent) &&
 				choose(node, name, members, assigned);
-			const accessors = choice && choice.arms.every(s => s.get && (!assigning || s.set));
+			const store = assigning && ts.isBinaryExpression(target.parent) && target.parent.left === target &&
+				target.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+			const accessors = choice && choice.arms.every(s => store ? s.set : s.get && (!assigning || s.set));
 			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
 				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&
 				choice.arms.every(s => s.method?.parameters.length === call.arguments.length))
@@ -470,6 +472,13 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	}
 	compiler.receiverWrappers = wrappers;
 	compiler.methodChoices = branches;
+	// A private parameter normally carries a caller-selected ordinal.
+	// Keep an independent ID plan for tiny field operations in case the
+	// final argument window or dispatch budget cannot carry that ordinal.
+	for (const [access, choice] of branches) {
+		if (choice.sources && choice.arms.length <= 8)
+			choice.byId = tags.virtual(origin(access.expression), choice.key);
+	}
 	tags.publish(compiler, branches);
 
 	// Resolve a pure forwarding adapter separately at each caller. When a

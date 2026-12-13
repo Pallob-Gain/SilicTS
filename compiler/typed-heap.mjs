@@ -614,7 +614,7 @@ export function typedHeapSites(compiler, classes) {
 	const brands = new Map(), classIds = new Map();
 	for (const plans of [compiler.classGuards, compiler.methodChoices])
 		for (const plan of plans?.values() ?? [])
-			for (const row of plan.rows ?? []) classIds.set(row.record.node, row.id);
+			for (const row of plan.rows ?? plan.byId?.rows ?? []) classIds.set(row.record.node, row.id);
 	function markBranded(instances, origins) {
 		const ids = [];
 		for (const node of instances) {
@@ -760,7 +760,7 @@ export function typedHeapSites(compiler, classes) {
 	// Include fully projected locals in family liveness. Only an ordinary
 	// uncaptured local in a top-level synchronous function is guaranteed to
 	// use promoteRecord. Other owners may need the original class binding.
-	const receivers = scalarReceivers(compiler, { layouts: closed, localRecords, methodSites }, roots, uses,
+	const receivers = scalarReceivers(compiler, { localRecords, methodSites }, roots, uses,
 		{ scalar, kindOf, chainRead, planFor, outer, asserted });
 	const projected = new Set();
 	for (const [root, plan] of receivers) {

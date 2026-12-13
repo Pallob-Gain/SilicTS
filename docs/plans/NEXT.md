@@ -14,7 +14,7 @@ literal lengths, typed JSON projections and ready scalar frames.
 The class probe checks three receiver types and both forms of a call.
 Subsequent changes place class IDs in closed scalar and mixed layouts,
 compare them as integers and project field reads through selector wrappers.
-Guarded scalar locals can disappear after reassignment. The combined
+Guarded scalar locals can disappear after reassignment or a proven single-field update. Setter and method projections preserve aliases across different overrides. The combined
 [factory and layout probe](es3c28p-typed-checks.md#mixed-class-layouts-and-factories)
 links for ES3C28P. The earlier timings predate those changes.
 Read the [stage table](roadmap.md#remaining-work-from-s2a-to-s5) for

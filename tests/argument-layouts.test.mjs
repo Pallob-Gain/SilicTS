@@ -204,7 +204,7 @@ test('a late read-only mixed owner folds across aliases without folding an obser
 		console.log(read(), change(), read());`;
 	const app = compile(source);
 	assert.ok(!instructions(app, 'read').some(i => native(i.op) || i.op === OP.CELL_GET));
-	assert.ok(instructions(app, 'change').some(i => i.op === OP.VALUE_OP)); // mutable text retains a traced slot
+	assert.deepEqual(instructions(app, 'change').filter(i => native(i.op)).map(i => i.op), [OP.FIELD_SET, OP.FIELD_GET]); // mutable text retains a traced slot
 	await compareTyped(t, source, ['before','lamp:7 changed lamp:7'], () => {});
 });
 

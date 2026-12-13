@@ -150,14 +150,18 @@ export function argumentLayouts(compiler, state) {
 			if (!key || use.expression !== target || chainRead(use)) return false;
 			const access = outer(use), context = access.parent;
 			const method = state.methodSites.get(use);
-			const choice = compiler.methodChoices?.get(use);
-			if ((method || choice?.thresholds) && access === use && decl && ts.isIdentifier(use.expression) &&
-				!ts.isAssignmentTarget(access)) {
+			const selector = compiler.methodChoices?.get(use);
+			const choice = selector?.byId ?? selector;
+			if ((method || choice?.thresholds) && access === use && decl && ts.isIdentifier(use.expression)) {
+				const setter = ts.isAssignmentTarget(access);
+				if (setter && (!assignment(context) || context.left !== access)) return false;
 				const call = ts.isCallExpression(context) && context.expression === access;
 				if (call && (ts.isOptionalChain(context) || context.typeArguments)) return false;
-				const bodies = (choice?.thresholds ? choice.arms : [method]).map(slot => call ? slot.method : slot.get);
+				const part = setter ? 'set' : call ? 'method' : 'get';
+				const bodies = (choice?.thresholds ? choice.arms : [method]).map(slot => slot[part]);
 				if (bodies.some(body => !body || (memberUses.get(body) ?? 0) >= 2)) return false;
-				reads.push({ decl, use, member: bodies[0], bodies, thresholds: choice?.thresholds, site: call ? context : use });
+				reads.push({ decl, use, member: bodies[0], setter, part, bodies, thresholds: choice?.thresholds,
+					selector: selector?.byId && selector, site: call ? context : use });
 				return true;
 			}
 			if (asserted(context) || ts.isDeleteExpression(context) ||
@@ -218,19 +222,25 @@ export function argumentLayouts(compiler, state) {
 		// its own offsets. Only share the proven key and physical kind.
 		const members = reads.filter(r => r.member);
 		const dispatch = members.some(r => r.thresholds) || members.length && observesPrototype;
-		if (dispatch && (!closedTests || members.length > 2 || members.some(r => r.bodies.length > 8 ||
-			new Set(r.bodies).size > 3 || !direct(owner(r.use))))) return;
-		for (const r of members) {
+		const inputs = new Map(reads.filter(r => !r.member && !r.write && r.kind).map(r => [r.use, r.kind]));
+		// Prove getter results before inspecting a setter's RHS. This is a
+		// compile-time dependency order only. Emission keeps the source order.
+		for (const r of members.slice().sort((a, b) => Number(a.setter) - Number(b.setter))) {
 			const plans = new Map();
 			for (const body of new Set(r.bodies)) {
-				const plan = memberOperands(compiler, r.site, body, origins, value => producer(value), kindOf);
+				const plan = memberOperands(compiler, r.site, body, origins, value => producer(value, 0, inputs), kindOf);
 				if (!plan) return;
 				plans.set(body, plan);
 			}
 			r.computed = plans.get(r.member);
 			r.kind = r.computed.kind;
 			r.arms = r.bodies.map(body => plans.get(body));
+			if (r.arms.some(plan => plan.store)) r.write = true;
+			if (!r.write) inputs.set(r.site, r.kind);
 		}
+		const expand = dispatch || members.some(r => r.write);
+		if (expand && (!closedTests || members.length > 3 || members.some(r => r.bodies.length > 8 ||
+			new Set(r.bodies).size > 3 || !direct(owner(r.use))))) return;
 		const scalars = reads.filter(r => r.kind && !r.member);
 		for (const { key, kind, member } of reads) {
 			if (member) continue;
@@ -251,14 +261,22 @@ export function argumentLayouts(compiler, state) {
 			for (const node of origins.keys()) if (ts.isObjectLiteralExpression(node)) state.sharedRecords.add(node);
 		}
 		const markClassLayouts = () => state.markBranded(origins.keys(), origins);
-		if (dispatch) {
-			// Every possible implementation is a small, pure scalar formula.
-			// Keep the receiver for identity and writes. Commit only once the
-			// entire alias component has exact producers for all scalar inputs.
-			if (!markClassLayouts()) return;
-			for (const { site, bodies, arms, thresholds } of members) {
+		if (expand) {
+			// Every target is a scalar formula with at most one final own-field
+			// write. Never pass a snapshot in place of a mutable receiver.
+			if (dispatch) {
+				if (!markClassLayouts()) return;
+			} else for (const [node, own] of origins) {
+				if (constructors.has(node)) closed.add(node);
+				if ([...own.values()].every(Boolean)) sealed.add(node);
+			}
+			for (const { site, bodies, arms, thresholds, selector, part } of members) {
 				for (const body of new Set(bodies)) memberUses.set(body, (memberUses.get(body) ?? 0) + 1);
-				fieldMethods.set(site, { arms, thresholds });
+				if (selector) {
+					selector.fieldDispatch = true;
+					for (const row of selector.byId.rows) row.record.classTag = row.id;
+				}
+				fieldMethods.set(site, { arms, thresholds, selector, part, bodies });
 			}
 			return;
 		}

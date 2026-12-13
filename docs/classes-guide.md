@@ -96,6 +96,19 @@ or a write can invalidate the proof. A mutable constructor on the right of
 `instanceof` keeps its runtime prototype test. An interface or cast alone
 cannot establish an object's class.
 
+### Updating an inherited field
+
+A small setter such as `set value(n: number) { this.x = n * 2; }` or a
+method such as `step() { return ++this.x; }` can update an own numeric
+slot directly. The compiler checks each implementation separately. If
+one override updates `x` and another updates `y`, only the selected field
+changes. A shared receiver keeps one backing object. A local whose
+identity cannot be observed can keep the same state in registers.
+
+A postfix return, a call that can reenter the program, or an unproved
+accessor keeps the original evaluation order through the call path.
+See the [dispatch tests](../tests/class-native-plans.test.mjs).
+
 ### Calling an override through `this`
 
 ```ts

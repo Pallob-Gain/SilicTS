@@ -156,11 +156,82 @@ test('factory results retain their most-derived slot with or without a class gua
 	for (const name of ['useTag', 'inspectTag']) {
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD ||
 			i.op === OP.VALUE_OP && i.b === VALUE.IS_PROTOTYPE));
-		assert.deepEqual(targets(name).filter(n => n.endsWith('_read')).sort(), ['BaseTag_read', 'LeafTag_read']);
+		assert.deepEqual(targets(name), name === 'useTag' ? ['makeTag'] : []);
+		assert.equal(body(name).filter(i => i.op === OP.FIELD_SET).length, name === 'useTag' ? 1 : 0);
 	}
 	await compareTyped(t, taggedFactories, ['14 1024 1568 44', '3 104 156 31'], ir => {
 		assert.match(ir, /%class_key_\d+ = call i32 @uvm_aot_class_id\(ptr %ctx, i32 \d+\)/);
 		assert.doesNotMatch(ir, /fptoui double %class_number_/);
+	});
+});
+
+test('numeric setters and mutating methods update the same owner through inherited aliases', async t => {
+	const source = `
+		class Meter {
+			constructor(public n:number) {}
+			set value(v:number) { this.n = v + 1; }
+			get value(){ return this.n * 2; }
+			add(d:number){ this.n += d; return this.n; }
+		}
+		class Offset extends Meter {
+			override set value(v:number) { this.n = v * 3; }
+			override get value(){ return this.n + 10; }
+			override add(d:number){this.n -= d; return this.n;}
+		}
+		class Next extends Offset {}
+		class Other extends Meter {}
+		function make(i:number):Meter{
+			if (i===1) return new Offset(6);
+			if (i===2) return new Next(7);
+			return new Other(8);
+		}
+		function edit(a:Meter,v:number){
+			const alias=a;
+			a.value = v;
+			const before=alias.value;
+			const last=a.add(2);
+			return before+last+alias.n+(a instanceof Next?100:0);
+		}
+		console.log(edit(make(0),4),edit(make(1),4),edit(make(2),4));
+	`;
+	const { body, functions, targets } = inspect(source);
+	assert.ok(!functions.some(f => /_definition|_constructor/.test(f.name)));
+	assert.deepEqual(targets('edit'), []);
+	assert.equal(body('edit').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.equal(body('edit').filter(i => i.op === OP.FIELD_SET).length, 2);
+	await compareTyped(t, source, ['24 42 142'], ir => {
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_invoke_method\(/);
+	});
+});
+
+test('mutating overrides keep different fields, postfix values and observable effects', async t => {
+	const source = `
+		class A {
+			constructor(public x:number, public y:number) {}
+			set n(v:number) { this.x = v; }
+			step() { return ++this.x; }
+			before() { return this.x++; }
+		}
+		class B extends A {
+			override set n(v:number) { this.y = v; }
+			override step() { return --this.y; }
+			override before() { console.log('effect');return this.y++; }
+		}
+		function update(a:A,v:number) {
+			a.n=v;
+			const result=a.step();
+			return result * 100 + a.x * 10 + a.y;
+		}
+		function opaque(a:A) { return a.before()*100 + a.x*10 + a.y; }
+		console.log(update(new B(3,4),7),update(new A(3,4),7));
+		console.log(opaque(new A(3,4)),opaque(new B(3,4)));
+	`;
+	const { body, targets } = inspect(source);
+	assert.deepEqual(targets('update'), []);
+	assert.equal(body('update').filter(i => i.op === OP.FIELD_SET).length, 4);
+	assert.ok(targets('opaque').length || body('opaque').some(i => i.op === OP.INVOKE_METHOD));
+	await compareTyped(t, source, ['636 884', 'effect', '344 435'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_field_set\(/);
 	});
 });
 
@@ -491,7 +562,9 @@ console.log(twice(false),twice(true));
 
 test('closed overrides use direct calls after dynamic arguments and local receiver stores', () => {
 	const { body, targets } = inspect(dispatch);
-	assert.deepEqual(targets('run'), ['Base_apply','Child_apply']);
+	assert.deepEqual(targets('run'), []);
+	assert.ok(body('run').some(i => i.op === OP.FIELD_GET));
+	assert.ok(body('run').some(i => i.op === OP.ADD));
 	assert.deepEqual(body('invoke').filter(i => i.op === OP.CALL).map(i => i.argc), [3,3]);
 	assert.deepEqual(targets('apply'), ['Step_run','Twice_run','Minus_run']);
 	assert.deepEqual(targets('twice'), Array(3).fill(['Block_count','Other_count']).flat());
@@ -660,10 +733,11 @@ test('stable aliases share local field registers and inherited calls use their c
 	assert.ok(body('shared').some(i => i.op === OP.ADD));
 	assert.ok(!body('shared').some(i => i.op === OP.INVOKE_METHOD));
 	assert.equal(body('shared').filter(i => i.op === OP.JUMP_FALSE).length, 1);
-	for (const fn of ['stable','aliasOfArg']) {
-		assert.deepEqual(targets(fn), ['BaseOp_read','OtherOp_read']);
-		assert.ok(!body(fn).some(i => i.op === OP.INVOKE_METHOD));
-	}
+	assert.deepEqual(targets('stable'), ['BaseOp_read','OtherOp_read']);
+	assert.deepEqual(targets('aliasOfArg'), []);
+	assert.ok(body('aliasOfArg').some(i => i.op === OP.FIELD_GET));
+	assert.ok(body('aliasOfArg').some(i => i.op === OP.MUL));
+	for (const fn of ['stable','aliasOfArg']) assert.ok(!body(fn).some(i => i.op === OP.INVOKE_METHOD));
 	assert.ok(body('replacedTarget').some(i => i.op === OP.INVOKE_METHOD));
 });
 
@@ -1105,11 +1179,14 @@ console.log(new DerivedChannel(9).read(2));
 test('an inherited pass-through selects the actual inner override, including a grandchild and a lexical super caller', async t => {
 	const { body, targets } = inspect(inheritedThis);
 	for (const name of ['throughFactory', 'viaBase']) {
-		assert.deepEqual(targets(name).filter(n => /_(read|convert)$/.test(n)).sort(), ['Channel_convert','Scaled_convert']);
+		assert.deepEqual(targets(name).filter(n => /_(read|convert)$/.test(n)).sort(),
+			name === 'throughFactory' ? ['Channel_convert','Scaled_convert'] : []);
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	}
 	assert.ok(body('throughFactory').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
 	assert.ok(!body('viaBase').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.ok(body('viaBase').some(i => i.op === OP.FIELD_GET));
+	assert.ok(body('viaBase').some(i => i.op === OP.MUL));
 	assert.deepEqual(targets('oneTarget'), ['Scaled_convert']);
 	await compareTyped(t, inheritedThis, ['10 18 21', 'true', '7 13 24', '8'], () => {});
 });
@@ -1490,4 +1567,50 @@ test('a top-level effect allows late family erasure only when every caller runs 
 	assert.ok(!functions.some(f => /_definition|_constructor/.test(f.name)));
 	const early = inspect('console.log(make(1).n);\n' + scalarSlots);
 	assert.ok(early.functions.some(f => /_definition/.test(f.name)));
+});
+
+test('local setters and mutating overrides keep active field projections coherent without allocating', async t => {
+	const source = `
+		class Meter {
+			constructor(public n:number) {}
+			set value(v:number) { this.n = v + 1; }
+			get value(){ return this.n * 2; }
+			add(d:number){ this.n += d; return this.n; }
+		}
+		class Offset extends Meter {
+			override set value(v:number) { this.n = v * 3; }
+			override get value(){ return this.n + 10; }
+			override add(d:number){this.n -= d; return this.n;}
+		}
+		class Next extends Offset {}
+		class Other extends Meter {}
+
+		function calc(on:boolean){
+			const x:Meter = on ? new Next(4) : new Other(7);
+			x.value=5;
+			let total=0;
+			for (let i=0;i<4;i++) total+=x.add(2);
+			return total + x.value + x.n + (x instanceof Offset ? 100 : 0);
+		}
+		console.log(calc(true),calc(false));
+		class First {
+			constructor(public x:number, public y:number) {}
+			step(){ return ++this.x; }
+		}
+		class Second extends First { override step(){return ++this.y;} }
+		function keep(on:boolean){
+			const p: First = on ? new First(2,5) : new Second(3,7);
+			return p.step()*100 + p.x*10 + p.y;
+		}
+		console.log(keep(true),keep(false));
+	`;
+	const { body, functions } = inspect(source);
+	assert.deepEqual(functions.map(f => f.name).sort(), ['calc', 'keep', 'startup']);
+	for (const name of ['calc', 'keep']) {
+		assert.ok(!body(name).some(i => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW, OP.CALL,
+			OP.INVOKE_METHOD, OP.INVOKE, OP.VALUE_OP, OP.CELL_GET].includes(i.op)));
+	}
+	await compareTyped(t, source, ['164 86', '335 838'], ir => {
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_(invoke_method|struct_new|field_set|field_get|class_id)\(/);
+	});
 });
