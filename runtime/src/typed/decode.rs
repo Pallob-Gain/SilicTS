@@ -1170,16 +1170,13 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn digits(&mut self) -> Decoded<()> {
+    #[inline]
+    fn digits(&mut self) -> bool {
         let start = self.pos;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
             self.pos += 1;
         }
-        if start == self.pos {
-            Err(error("syntax", start))
-        } else {
-            Ok(())
-        }
+        start != self.pos
     }
     fn number(&mut self) -> Decoded<&'a str> {
         let start = self.pos;
@@ -1187,25 +1184,26 @@ impl<'a> Cursor<'a> {
         Ok(&self.text[start..self.pos])
     }
 
+    // Keep the scanner shared between retained values and projected runs.
+    // On failure pos names the first invalid byte, including a leading zero.
     #[inline]
-    fn scan_number(&mut self) -> Decoded<bool> {
+    fn mantissa(&mut self) -> bool {
         self.eat(b'-');
         if self.eat(b'0') {
-            if matches!(self.peek(), Some(b'0'..=b'9')) {
-                return Err(error("syntax", self.pos));
-            }
-        } else {
-            self.digits()?;
-        }
-        if self.eat(b'.') {
-            self.digits()?;
-        }
+            if matches!(self.peek(), Some(b'0'..=b'9')) { return false; }
+        } else if !self.digits() { return false; }
+        !self.eat(b'.') || self.digits()
+    }
+
+    #[inline]
+    fn scan_number(&mut self) -> Decoded<bool> {
+        if !self.mantissa() { return Err(error("syntax", self.pos)); }
         let exponent = self.eat(b'e') || self.eat(b'E');
         if exponent {
             if !self.eat(b'-') {
                 self.eat(b'+');
             }
-            self.digits()?;
+            if !self.digits() { return Err(error("syntax", self.pos)); }
         }
         Ok(exponent)
     }
@@ -2648,6 +2646,13 @@ mod tests {
         for bad in [
             r#"{"b":[-0,3.4028236e38],"c":[],"a":"ok"}"#,
             r#"{"b":[false],"c":[],"a":"ok"}"#,
+            r#"{"b":[0,1,2,-03],"c":[],"a":"x"}"#,
+            r#"{"b":[0,1,2,3.],"c":[],"a":"x"}"#,
+            r#"{"b":[1,2,3,],"c":[],"a":"x"}"#,
+            r#"{"b":[1,2,3,4X],"c":[],"a":"x"}"#,
+            r#"{"b":[0,1,2,-],"c":[],"a":"x"}"#,
+            r#"{"b":[0,1,2, 200e102],"c":[],"a":"x"}"#,
+            &format!(r#"{{"b":[{}0],"c":[],"a":"ok"}}"#, "1,".repeat(MAX_ITEMS)),
             r#"{"b":[1],"c":[0,1e309],"a":"ok"}"#,
             r#"{"b":[],"c":[1.2e+],"a":"ok"}"#,
             &format!(r#"{{"b":[{}],"c":[],"a":"ok"}}"#, "9".repeat(39)),

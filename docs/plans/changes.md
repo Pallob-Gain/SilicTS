@@ -2774,3 +2774,7 @@ A verified image without thread or private-field operations drops each object's 
 ### Bounded host event storage
 
 Successful synchronous callbacks and binding entries may return cleared registers and caller storage to one owner-local spare of at most 2 KiB. Suspended or failed calls do not publish active frames. Reset and disposal release the spare. Focused tests cover reuse, ownership, lifecycle and the capacity limit.
+
+### Required scalar through nested aliases
+
+Direct child bindings can collapse to a required scalar. A hot private decoder can inline a chain of up to four immutable bindings only when the return site is the exact selected leaf. Validation still covers unselected fields. Number runs in discarded subtrees reuse the validated mantissa prefix. The focused Rust decoder tests, 49 combined checks and 16 projection tests passed. The first device run with alias projection measured 813.5 µs per eight validated messages, before expanding private wrappers.

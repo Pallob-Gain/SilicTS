@@ -195,6 +195,27 @@ pub(super) fn flat_growth(object: &Object, input: usize) -> Option<usize> {
 }
 
 impl Cursor<'_> {
+    // Commit only complete, bounded decimal tokens. Keep the comma before
+    // any exceptional token for the ordinary decoder, including its item
+    // index, quota and exact-width conversion. No error object per number.
+    #[inline]
+    fn decimal_run(&mut self, limit: usize, narrow: bool) -> usize {
+        let mut scan = *self;
+        let mut count = 0;
+        let max = if narrow { 38 } else { 308 };
+        while count < limit {
+            let start = scan.pos;
+            if !scan.mantissa() || scan.pos - start > max { break; }
+            let next = scan.peek();
+            if !matches!(next, Some(b',' | b']')) { break; }
+            self.pos = scan.pos;
+            count += 1;
+            if next != Some(b',') { break; }
+            scan.pos += 1;
+        }
+        count
+    }
+
     #[inline]
     fn skip_finite(&mut self, narrow: bool) -> Decoded<()> {
         let start = self.pos;
@@ -346,6 +367,10 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             _ => None,
         };
         let mut count = 0;
+        if let Some(narrow) = numeric {
+            count = self.cursor.decimal_run(self.values.min(MAX_ITEMS), narrow);
+            self.values -= count;
+        }
         loop {
             self.cursor.space();
             if self.cursor.eat(b']') {

@@ -232,18 +232,22 @@ test('nested required scalar paths bypass every intermediate property and inspec
 			return p.meta.sensor.id + alias["meta"].sensor["id"];
 		}
 		function direct(text:string) { return JSON.parse<Message>(text).meta.sensor.id + 1; }
+		function child(text:string) { const meta = JSON.parse<Message>(text).meta; return meta.sensor.id; }
+		function deep(text:string) { const x = JSON.parse<Message>(text).meta.sensor; return x.id + x.id; }
 		function pair(text:string) { const p=JSON.parse<Message>(text); return p.meta.sensor.id+p.id.length; }
 		function destructure(text:string) { const { meta:{sensor:{id}} } = JSON.parse<Message>(text); return id; }
 		let input='{}';
-		scalar(input); direct(input); pair(input); destructure(input);
+		scalar(input); direct(input); child(input); deep(input); pair(input); destructure(input);
 	`);
 	assert.deepEqual(schemas.map(s => [s[0], s[4], ...s.subarray(-3)]).sort(), [
 		[4, 44, 1, 1, 2], [4, 44, 1, 1, 3], [5, 44, 1, 1, 2],
 	]);
-	for (const name of ['scalar','direct']) {
+	for (const name of ['scalar','direct','child','deep']) {
 		const body = code(name);
 		assert.deepEqual(body.filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
-		assert.equal(body.filter(i => i.op === OP.UNBOX).length, 1);
+		assert.ok(!body.some(i => i.op === OP.CALL || i.op === OP.FIELD_GET));
+		// Only the three arithmetic consumers require a scalar check.
+		assert.equal(body.filter(i => i.op === OP.UNBOX).length, name === 'child' ? 0 : 1);
 	}
 });
 
@@ -397,4 +401,32 @@ test('hot scalar decoder calls retain the complete schema and a bounded inline b
 	assert.deepEqual(parseLines, [3, 3]);
 	assert.equal(body.filter(i => i.op === OP.CALL).length, 1);
 	assert.equal(code('extract').filter(i => i.op === OP.VALUE_OP && i.b === 209).length, 1);
+});
+test('hot scalar decoders follow only complete immutable chains and keep other statements', () => {
+	const { schemas, code, sourceMap } = emitted(`
+		interface Packet { event: { reading: number }; tag: string }
+		function extract(text: string) {
+			const p = JSON.parse<Packet>(text);
+			const event = p["event"];
+			const alias = event;
+			return alias.reading;
+		}
+		function noisy(s: string) {
+			const p = JSON.parse<Packet>(s);
+			const unused = s.length;
+			return p.event.reading;
+		}
+		const inputs = ['{"event":{"reading":5},"tag":"a"}','{"tag":"b","event":{"reading":9}}'];
+		let sum = 0;
+		for (let i = 0; i < 4; ++i) {
+			sum += extract(inputs[i & 1]);
+			sum += noisy(inputs[0]);
+		}
+		console.log(sum);
+	`);
+	assert.equal(schemas[0][0], 5);
+	assert.equal(sourceMap.functions.some(f => f.name === 'extract'), false);
+	assert.equal(sourceMap.functions.some(f => f.name === 'noisy'), true);
+	assert.equal(code('startup').filter(i => i.op === OP.VALUE_OP && i.b === 209).length, 1);
+	assert.equal(code('startup').filter(i => i.op === OP.CALL).length, 1);
 });

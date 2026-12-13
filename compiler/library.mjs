@@ -931,16 +931,34 @@ export class LibraryLanguage {
 		if (this.compiler.packageVersion !== 38 || !fn.loops.length || fn.fixedRegisters || fn.pure ||
 			callee.receivesThis || callee.async || callee.generator || (callee.inlineSites ?? 0) >= 2 ||
 			!ts.isFunctionDeclaration(declaration) || declaration.modifiers?.length || declaration.typeParameters ||
-			declaration.body?.statements.length !== 1 || declaration.parameters.length !== 1 || args.length !== 1) return;
-		const [param] = declaration.parameters, [stmt] = declaration.body.statements;
+			!declaration.body || declaration.parameters.length !== 1 || args.length !== 1) return;
+		const [param] = declaration.parameters, statements = declaration.body.statements;
+		const stmt = statements.at(-1);
 		if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken ||
-			!ts.isReturnStatement(stmt) || !stmt.expression) return;
-		let parse = stmt.expression;
-		while (ts.isPropertyAccessExpression(parse) || ts.isElementAccessExpression(parse)) {
-			if (ts.isOptionalChain(parse) || (ts.isElementAccessExpression(parse) && !ts.isStringLiteral(parse.argumentExpression))) return;
-			parse = parse.expression;
+			!stmt || !ts.isReturnStatement(stmt) || !stmt.expression || statements.length > 5) return;
+		// Follow a straight chain of immutable aliases back to one parse.
+		// Require every intervening statement to be part of the same path.
+		const base = expression => {
+			while (ts.isPropertyAccessExpression(expression) || ts.isElementAccessExpression(expression)) {
+				if (ts.isOptionalChain(expression) ||
+					(ts.isElementAccessExpression(expression) && !ts.isStringLiteral(expression.argumentExpression))) return;
+				expression = expression.expression;
+			}
+			return expression;
+		};
+		let parse = base(stmt.expression);
+		if (!parse || parse === stmt.expression) return;
+		for (let i = statements.length - 2; i >= 0; i--) {
+			const s = statements[i];
+			if (!ts.isIdentifier(parse) || !ts.isVariableStatement(s) || s.modifiers?.length ||
+				!(s.declarationList.flags & ts.NodeFlags.Const) || s.declarationList.declarations.length !== 1) return;
+			const d = s.declarationList.declarations[0];
+			if (!ts.isIdentifier(d.name) || d.type || !d.initializer ||
+				this.compiler.resolveSymbol(parse)?.valueDeclaration !== d) return;
+			parse = base(d.initializer);
+			if (!parse) return;
 		}
-		if (parse === stmt.expression || !typedParse(this.compiler, parse) || !ts.isIdentifier(parse.arguments[0]) ||
+		if (!typedParse(this.compiler, parse) || !ts.isIdentifier(parse.arguments[0]) ||
 			this.compiler.resolveSymbol(parse.arguments[0])?.valueDeclaration !== param) return;
 		const checker = this.compiler.checker, leaf = checker.getTypeAtLocation(stmt.expression);
 		if (checker.getTypeAtLocation(param.name).flags !== ts.TypeFlags.String ||

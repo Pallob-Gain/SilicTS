@@ -121,15 +121,27 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 	if (ts.isVariableDeclaration(parent) && parent.initializer === expr && ts.isObjectBindingPattern(parent.name))
 		return selectPattern(parent.name) ? result() : undefined;
 	const immediate = read(call);
-	if (immediate) return select(immediate) ? result() : undefined;
-
-	const context = call.parent;
-	let decl;
-	if (ts.isVariableDeclaration(context) && context.initializer === call) decl = context;
-	else if (replacement(context) && context.right === call) decl = compiler.resolveSymbol(context.left)?.valueDeclaration;
+	// A parse can initialize the first alias at any required child,
+	// e.g. const head = JSON.parse<Packet>(s).header. Keep the whole
+	// child if the binding escapes or the path has an optional access.
+	let decl, prefix = [];
+	if (immediate) {
+		const target = outer(immediate.path.at(-1).access);
+		const next = target.parent;
+		if (!immediate.plain || immediate.path.length >= 16 || !ts.isVariableDeclaration(next) ||
+			next.initializer !== target || next.type || !(next.parent.flags & ts.NodeFlags.Const) ||
+			!local(compiler, next) || !aliasable(immediate.path))
+			return select(immediate) ? result() : undefined;
+		decl = next;
+		prefix = immediate.path;
+	} else {
+		const context = call.parent;
+		if (ts.isVariableDeclaration(context) && context.initializer === call) decl = context;
+		else if (replacement(context) && context.right === call) decl = compiler.resolveSymbol(context.left)?.valueDeclaration;
+		if (!decl?.initializer || !typedParse(compiler, decl.initializer)) return;
+	}
 	const symbol = local(compiler, decl);
-	if (!symbol || !decl.initializer || !typedParse(compiler, decl.initializer) ||
-		!(decl.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) return;
+	if (!symbol || !(decl.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) return;
 	const block = decl.parent.parent.parent;
 	const owner = node => ts.findAncestor(node, part => ts.isFunctionLike(part) || ts.isClassLike(part));
 	const fn = owner(block);
@@ -166,7 +178,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		}
 		return true;
 	}
-	const family = new Map([[symbol, []]]);
+	const family = new Map([[symbol, prefix]]);
 	for (const [binding, prefix] of family) {
 		const source = binding.valueDeclaration;
 		// An escape of a child needs its complete subtree. The parent can
