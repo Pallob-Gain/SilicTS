@@ -29,10 +29,17 @@ function inlineBody(compiler, literal, reduce) {
 	const same = (node, i) => ts.isIdentifier(node) && aliases.get(compiler.resolveSymbol(node)) === i;
 	// Keep longer blocks outlined to bound the cost of expanding a loop.
 	let remaining = locals.length ? 32 : Infinity;
+	// A numeric-looking comparison can reenter application code through
+	// valueOf/toString. Reusing source[i] after that call would return the
+	// value from before the hook, even if it wrote through a different view.
+	const scalarType = type => type.isUnion() ? type.types.every(scalarType) :
+		!!(type.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike |
+			ts.TypeFlags.BigIntLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) || !!numeric.typeKind(type);
 	function simple(node) {
 		if (--remaining < 0) return false;
 		if (ts.isParenthesizedExpression(node)) return simple(node.expression);
-		if (ts.isIdentifier(node) || ts.isNumericLiteral(node) || [K.TrueKeyword, K.FalseKeyword].includes(node.kind)) return true;
+		if (ts.isIdentifier(node)) return scalarType(compiler.checker.getTypeAtLocation(node));
+		if (ts.isNumericLiteral(node) || [K.TrueKeyword, K.FalseKeyword].includes(node.kind)) return true;
 		if (ts.isPrefixUnaryExpression(node)) return [K.PlusToken, K.MinusToken, K.ExclamationToken, K.TildeToken].includes(node.operator) && simple(node.operand);
 		if (ts.isConditionalExpression(node)) return [node.condition, node.whenTrue, node.whenFalse].every(simple);
 		if (ts.isBinaryExpression(node)) {
@@ -58,11 +65,10 @@ function inlineBody(compiler, literal, reduce) {
 	const bindings = [];
 	let computed = 0;
 	for (const decl of locals) {
-		if (!simple(decl.initializer)) return;
 		const parameter = !decl.type && ts.isIdentifier(decl.initializer)
 			? aliases.get(compiler.resolveSymbol(decl.initializer)) : undefined;
 		if (parameter !== undefined) aliases.set(compiler.resolveSymbol(decl.name), parameter);
-		else if (++computed > 3) return;
+		else if (++computed > 3 || !simple(decl.initializer)) return;
 		bindings.push({ decl, parameter });
 	}
 	if (simple(body)) return { body, reads, bindings };

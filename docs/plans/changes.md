@@ -2070,3 +2070,11 @@ fits before evicting an older compatible one. The same two slots and
 256-byte limit remain. In the 64-batch 4/28/24-word release probe each
 pool needed 66 fresh blocks, down from 129. This measures allocation
 counts. It is not an MCU latency measurement.
+
+### S2c review · reentrant conversions
+
+A valueOf hook in a loose comparison can write through an overlapping
+view after the callback receives its value. The inliner now checks
+scalar operands before reusing a current-element read. Both literal
+and named callbacks see the updated bytes in the simulator and both
+LLVM executions. Direct source and index aliases still share registers.

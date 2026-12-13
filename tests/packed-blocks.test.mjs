@@ -50,6 +50,16 @@ const escaping = `
 		console.log(values.map(double).join(','),box.double(3));
 	}
 	retain();`;
+const coercion = `
+	function throughHook(input:Uint8Array, hook:number | {valueOf():number}) {
+		const mapper = (v:number, i:number, source:Uint8Array) => hook == 1 ? source[i] : v;
+		const named = input.map(mapper);
+		const literal = input.map((v,i,source) => hook != 0 ? source[i] : v);
+		console.log(named[0], literal[0], input[0]);
+	}
+	const bytes = new Uint8Array([7]);
+	const overlap = bytes.subarray(0,1);
+	throughHook(bytes, { valueOf():number { overlap[0] += 1; return 1; } });`;
 const mutable = `
 	function change() {
 		const input = new Uint8Array([1,2,3,4]);
@@ -68,10 +78,11 @@ test('packed map/filter/reduce inline short pure blocks and retain interfering w
 		.sourceMap.functions.map(f => f.name);
 	assert.deepEqual(names(pure), ['startup', 'combine']);
 	assert.deepEqual(names(named), ['startup', 'single']);
+	assert.ok(names(coercion).filter(name => name.startsWith('callback_')).length >= 2);
 	assert.ok(names(escaping).some(name => name.startsWith('callback_')));
 	assert.ok(names(mutable).some(name => name.startsWith('callback_')));
 });
 
 test('overlapping subviews, current-index reads and exact 64-bit outputs agree in all executors', async t => {
-	await compareTyped(t, pure + named + escaping + mutable, ['5,7,9 7,9 26 90,1,2,3,91','9007199254740994,0','5,7,9 26','2,4 6','1,3,5 1,3,5,7'], () => {});
+	await compareTyped(t, pure + named + escaping + coercion + mutable, ['5,7,9 7,9 26 90,1,2,3,91','9007199254740994,0','5,7,9 26','2,4 6','8 9 9','1,3,5 1,3,5,7'], () => {});
 });
