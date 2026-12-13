@@ -21,6 +21,15 @@ function availableIn(origin, declaration, owner) {
 	return false;
 }
 
+// Forward the cell itself only after its binding has been initialized
+// in this activation. Loop headers and deferred scopes remain indirect.
+export function localArrowCell(origin, declaration, owner) {
+	if (!origin?.name || !ts.isIdentifier(origin.name)) return false;
+	if (ts.isParameter(origin)) return origin.parent === owner;
+	return ts.isVariableDeclaration(origin) && !!origin.initializer &&
+		!!(origin.parent.flags & ts.NodeFlags.Let) && availableIn(origin, declaration, owner);
+}
+
 // Substitute only a small numeric expression or one outermost write. Each
 // capture still reads the caller's live binding, including shared cells. The
 // cost limit keeps repeated call sites from duplicating a larger callback.
@@ -80,20 +89,25 @@ function inlineOf(compiler, declaration, calls, owner) {
 			--budget >= 0 && numeric(node.left) && numeric(node.right);
 	}
 	while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+	let written;
 	if (ts.isBinaryExpression(expression) && updates.has(expression.operatorToken.kind)) {
-		const { left, right } = expression;
-		if (!ts.isIdentifier(left) || !capture(left, true)) return;
+		written = expression.left;
 		budget--;
-		if (!numeric(right)) return;
-		// For an ordinary number binding the write and immediate reread
-		// have the same value. No conversion or user code can intervene.
-		if (returned) {
-			if (compiler.resolveSymbol(returned) !== compiler.resolveSymbol(left)) return;
-			captures.push(returned);
-		}
+		if (!numeric(expression.right)) return;
+	} else if ((ts.isPrefixUnaryExpression(expression) || ts.isPostfixUnaryExpression(expression)) &&
+		(expression.operator === ts.SyntaxKind.PlusPlusToken || expression.operator === ts.SyntaxKind.MinusMinusToken)) {
+		written = expression.operand;
 	} else if (returned || discarded || !numeric(expression)) return;
+	if (written && (!ts.isIdentifier(written) || !capture(written, true))) return;
+	if (returned) {
+		if (compiler.resolveSymbol(returned) !== compiler.resolveSymbol(written)) return;
+		captures.push(returned);
+	}
+	// A postfix expression yields the old value. A separate return reads
+	// the updated binding, as do the assignment and prefix forms already.
+	const reread = ts.isPostfixUnaryExpression(expression) && returned;
 	if ((captures.length || parameters.size) && new Set(argumentsUsed.values()).size === parameters.size)
-		return { expression, captures, argumentsUsed };
+		return { expression, captures, argumentsUsed, reread };
 }
 
 // Gather same-block, inferred const aliases before inspecting references.
@@ -159,10 +173,10 @@ export function localArrow(compiler, declaration) {
 	// proven local scalar operations there, never manufacture a new capture
 	// prefix across an enclosing callback or a TSX component boundary.
 	const inline = inlineOf(compiler, declaration, calls, owner);
-	if (!inline && (!arrow.parameters.length || owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+	if (!inline && (owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
 		!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
 		owner.parent.languageVariant === ts.LanguageVariant.JSX)) return;
-	return { arrow, inline, aliases };
+	return { arrow, inline, aliases, owner };
 }
 
 export function callLocalArrow(fn, node, local) {
@@ -185,6 +199,8 @@ export function callLocalArrow(fn, node, local) {
 	const saved = fn.expressionValues;
 	fn.expressionValues = new Map(saved);
 	for (const [read, index] of local.inline.argumentsUsed) fn.expressionValues.set(read, values[index]);
-	try { return fn.expression(local.inline.expression); }
-	finally { fn.expressionValues = saved; }
+	try {
+		const value = fn.expression(local.inline.expression);
+		return local.inline.reread ? fn.expression(local.inline.reread) : value;
+	} finally { fn.expressionValues = saved; }
 }

@@ -2,7 +2,7 @@
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
-import { localArrow, callLocalArrow } from './local-arrows.mjs';
+import { localArrow, localArrowCell, callLocalArrow } from './local-arrows.mjs';
 import { namedPackedCallback } from './packed-callbacks.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
@@ -259,21 +259,13 @@ export class AsyncLanguage {
 			// same prefix position a closure would use. Never snapshot its
 			// contents: argument evaluation, nested calls and throws can expose
 			// updates through a second closure. Keep future bindings indirect.
-			const block = declaration.parent.parent.parent;
 			for (const symbol of callee.captureSymbols) {
 				const local = fn.localSymbol(symbol);
 				if (local?.register === undefined) return false;
 				if (this.compiler.typedHeap?.copiedCaptures.has(symbol)) {
 					if (local.cell || local.mutable) return false;
-				} else {
-					const origin = symbol.valueDeclaration;
-					if (!local.cell || !local.mutable || !origin?.name || !ts.isIdentifier(origin.name)) return false;
-					if (ts.isVariableDeclaration(origin)) {
-						if (!origin.initializer || !(origin.parent.flags & ts.NodeFlags.Let) ||
-							!ts.isVariableStatement(origin.parent.parent) || origin.parent.parent.parent !== block ||
-							origin.end > declaration.pos) return false;
-					} else if (!ts.isParameter(origin) || origin.parent !== block.parent) return false;
-				}
+				} else if (!local.cell || !local.mutable ||
+					!localArrowCell(symbol.valueDeclaration, declaration, plan.owner)) return false;
 				prefix.push(local.register);
 			}
 			callee.captureCount = 0;

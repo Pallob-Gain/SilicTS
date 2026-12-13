@@ -245,6 +245,46 @@ test('block-local numeric updates and nested event activations reuse their own l
 	await check(t, binary, '66 9 15 0');
 });
 
+test('private increments preserve prefix, postfix and the live result of a following return', async t => {
+	const { binary, body } = compile(`
+		function work(n: number) {
+			let counter = n;
+			const next = () => counter++;
+			const before = () => --n;
+			const bump = () => { counter++; return counter; };
+			const discard = (): void => { n--; };
+			const first = next();
+			{ let counter = 100; discard(); return first * 100 + before() * 10 + bump() + counter; }
+		}
+		console.log(work(5));`);
+	assert.ok(!body('work').some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE, OP.CALL].includes(i.op)));
+	await check(t, binary, '637');
+});
+
+test('block-local direct calls share live outer cells with retained per-iteration readers', async t => {
+	const { binary, body } = compile(`
+		function run(step: number) {
+			let n = 1;
+			const readers: (() => number)[] = [];
+			for (let i = 0; i < 2; ++i) {
+				let current = i;
+				readers.push(() => current);
+				{
+					const add = (v: number) => { current += v; n += current * step; };
+					const take = () => { ++current; return n + current; };
+					add(++step);
+					n = take();
+				}
+			}
+			return n * 100 + readers[0]() * 10 + readers[1]();
+		}
+		console.log(run(2));`);
+	const code = body('run');
+	assert.equal(code.filter(i => i.op === OP.CLOSURE).length, 1);
+	assert.deepEqual(code.filter(i => i.op === OP.CALL).map(i => i.c >>> 16), [4, 2]);
+	await check(t, binary, '4046');
+});
+
 test('method-local helpers can read and update captures without allocating a closure', async t => {
 	const { binary, functions } = compile(`
 		class Counter {

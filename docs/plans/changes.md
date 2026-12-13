@@ -3116,3 +3116,7 @@ Adjust the decimal scale before rounding for common signed exponents. Fall back 
 ### Scalar page retirement
 
 A fully retired four-slot page can serve another page or an equal-sized scalar body. A weak cursor or a live alias excludes reuse. Check both slack limits before allocating new descriptors. The 256-byte spare limit is unchanged. Fifteen focused tests passed with reuse enabled and six with defaults. The alternating layout test checks addresses, initialized slot counts and zero quota totals after release.
+
+### Synchronous captures
+
+Inline proven private counter increments and decrements with prefix and postfix semantics. Share the body of larger zero-argument arrows and pass initialized enclosing cells to direct synchronous calls. The per-iteration regression retains one escaping reader and two direct calls, down from three closures. Sixteen local arrow and three heap tests passed.
