@@ -296,6 +296,63 @@ mod size_tests {
     use uvm_runtime::aot::SuspendMask;
 
     #[test]
+    fn fixed_layouts_share_exact_prefixes_and_linked_names_but_keep_class_ids() {
+        use uvm_runtime::aot::{Constant, FixedField, FixedLayout};
+        let base = vec![("é".to_owned(), 1), ("root".to_owned(), 13)];
+        let mut extended = base.clone();
+        extended.push(("rate".into(), 11));
+        let mut distinct = base.clone();
+        distinct[0].1 = 2; // Same name and width, different signedness.
+        let constants = [
+            Constant::RecordLayout(base.clone(), 8), Constant::Null,
+            Constant::RecordLayout(extended, 11), Constant::RecordLayout(base, 0),
+            Constant::RecordLayout(distinct, 9),
+        ];
+        let mut tables = String::new();
+        let entries = emit_fixed_layout_tables(&mut tables, &constants, b"x\xc3\xa9!", &[(1, 2)]).unwrap();
+        assert_eq!(tables.matches("static FIXED_FIELDS_").count(), 2);
+        assert_eq!(tables.matches("FixedField::new(").count(), 5);
+        assert_eq!(tables.matches("fixed_field_name(1, 2)").count(), 2);
+        assert!(!tables.contains('é'));
+        assert!(tables.contains(r#"FixedField::new("rate", 11, 8)"#));
+        assert_eq!(entries.lines().map(str::trim).collect::<Vec<_>>(), [
+            "uvm_runtime::aot::FixedLayout::with_class(FIXED_FIELDS_2.split_at(2).0, 8),",
+            "uvm_runtime::aot::FixedLayout::with_class(&FIXED_FIELDS_2, 11),",
+            "uvm_runtime::aot::FixedLayout::new(FIXED_FIELDS_2.split_at(2).0),",
+            "uvm_runtime::aot::FixedLayout::with_class(&FIXED_FIELDS_1, 9),",
+        ]);
+
+        // Compile the generated form with const-stable operations. Neither
+        // UTF-8 validation nor taking the shorter prefix runs at startup.
+        const IMAGE: &[u8] = b"x\xc3\xa9!";
+        static FIELDS: [FixedField; 3] = [
+            FixedField::new(match core::str::from_utf8(IMAGE.split_at(1).1.split_at(2).0) {
+                Ok(name) => name, Err(_) => panic!("bad field"),
+            }, 1, 0),
+            FixedField::new("root", 13, 0), FixedField::new("rate", 11, 8),
+        ];
+        static DESCRIPTORS: [FixedLayout; 2] = [
+            FixedLayout::with_class(FIELDS.split_at(2).0, 8),
+            FixedLayout::with_class(&FIELDS, 11),
+        ];
+        assert_eq!(DESCRIPTORS.len(), 2);
+    }
+
+    #[test]
+    fn fixed_layout_tables_omit_unused_helpers_and_recheck_shared_prefixes() {
+        use uvm_runtime::aot::Constant;
+        let mut tables = String::new();
+        assert!(emit_fixed_layout_tables(&mut tables, &[Constant::Null], &[], &[]).unwrap().is_empty());
+        assert!(tables.is_empty());
+        let full = Constant::RecordLayout(vec![("name".into(), 13), ("x".into(), 11)], 1);
+        let prefix = Constant::RecordLayout(vec![("name".into(), 13)], 2);
+        emit_fixed_layout_tables(&mut tables, std::slice::from_ref(&full), b"x1", &[(0, 2)]).unwrap();
+        assert!(!tables.contains("fixed_field_name"));
+        assert!(tables.contains(r#"FixedField::new("x", 11, 0)"#));
+        assert!(emit_fixed_layout_tables(&mut tables, &[prefix, full], &[], &[]).is_err());
+    }
+
+    #[test]
     fn fixed_bigint_pool_requires_every_entry_to_be_owner_independent() {
         use uvm_runtime::aot::Constant;
         let big = |value: i128| Constant::BigInt(value.to_string());
@@ -1022,11 +1079,98 @@ fn physical_suspensions(function: &ir::Function) -> Vec<uvm_runtime::aot::Suspen
     rows
 }
 
+// Ordered fields determine all offsets, independently of the class ID
+// and any subsequent fields. In reverse lexicographic order each prefix
+// immediately follows its extensions, so one maximal table can serve both
+// identical layouts and base classes. The layout descriptors themselves
+// stay in constant order and always have separate class identities.
+fn emit_fixed_layout_tables(
+    out: &mut String,
+    constants: &[uvm_runtime::aot::Constant],
+    image: &[u8],
+    spans: &[(usize, usize)],
+) -> Result<String, String> {
+    use std::collections::BTreeMap;
+    use uvm_runtime::aot::{Constant, FixedLayout};
+
+    let layouts: Vec<_> = constants.iter().filter_map(|constant| match constant {
+        Constant::RecordLayout(fields, class_id) => Some((fields.as_slice(), *class_id)),
+        _ => None,
+    }).collect();
+    if layouts.is_empty() { return Ok(String::new()); }
+
+    // Match complete verified UTF-8 strings, never hashes or substrings.
+    // A field name also used as a literal can borrow those same flash bytes.
+    let mut names = BTreeMap::new();
+    for &(start, len) in spans {
+        let name = image.get(start..).and_then(|tail| tail.get(..len))
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .ok_or("invalid fixed field name span")?;
+        names.entry(name).or_insert((start, len));
+    }
+    let mut keys: Vec<_> = layouts.iter().map(|&(fields, _)| fields).collect();
+    keys.sort_unstable_by(|a, b| b.cmp(a));
+    keys.dedup();
+    let mut tables = BTreeMap::new();
+    let mut owner: &[(String, u8)] = &[];
+    let mut table = 0;
+    let mut linked_names = false;
+    for fields in keys {
+        // Validate every distinct layout, even a prefix that will share
+        // a longer table. A prefix containing only roots is not a layout.
+        let offsets = FixedLayout::offsets(fields)?;
+        if !owner.starts_with(fields) {
+            owner = fields;
+            table += 1;
+            writeln!(out, "static FIXED_FIELDS_{table}: [uvm_runtime::aot::FixedField; {}] = [", fields.len()).unwrap();
+            for ((name, kind), offset) in fields.iter().zip(offsets) {
+                if let Some((start, len)) = names.get(name.as_str()) {
+                    linked_names = true;
+                    writeln!(out, "    uvm_runtime::aot::FixedField::new(fixed_field_name({start}, {len}), {kind}, {offset}),").unwrap();
+                } else {
+                    writeln!(out, "    uvm_runtime::aot::FixedField::new({name:?}, {kind}, {offset}),").unwrap();
+                }
+            }
+            out.push_str("];\n");
+        }
+        tables.insert(fields, (table, owner.len()));
+    }
+    if linked_names {
+        // split_at and from_utf8 are const-stable, as in FixedString::from_image.
+        out.push_str(r#"const fn fixed_field_name(start: usize, len: usize) -> &'static str {
+    let (_, tail) = FIXED_IMAGE.split_at(start);
+    let (bytes, _) = tail.split_at(len);
+    match core::str::from_utf8(bytes) {
+        Ok(name) => name,
+        Err(_) => panic!("invalid linked field name"),
+    }
+}
+"#);
+    }
+    let mut entries = String::new();
+    for (fields, id) in layouts {
+        let (table, width) = tables[fields];
+        let slice = if fields.len() == width {
+            format!("&FIXED_FIELDS_{table}")
+        } else {
+            format!("FIXED_FIELDS_{table}.split_at({}).0", fields.len())
+        };
+        if id == 0 {
+            writeln!(entries, "        uvm_runtime::aot::FixedLayout::new({slice}),").unwrap();
+        } else {
+            writeln!(entries, "        uvm_runtime::aot::FixedLayout::with_class({slice}, {id}),").unwrap();
+        }
+    }
+    Ok(entries)
+}
+
 /// Emit original exception records plus maximal protected PC segments. Native
 /// synchronous throws branch directly to their compiled catch blocks; only an
 /// asynchronous rejection consults this sparse flash table. The stripped image
 /// omits the package's own exception records, so these are the only copy.
 fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Result<(), String> {
+    let spans = uvm_runtime::aot::FixedString::spans(image)?;
+    let layouts = emit_fixed_layout_tables(out, &program.constants, image, &spans)?;
     // Both sides are build-time constants: a mismatched runtime fails to compile.
     writeln!(
         out,
@@ -1106,24 +1250,11 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
         out.push_str("        ] },\n");
     }
     out.push_str("    ],\n    strings: &[\n");
-    for (start, len) in uvm_runtime::aot::FixedString::spans(image)? {
+    for (start, len) in spans {
         writeln!(out, "        uvm_runtime::aot::FixedString::from_image(FIXED_IMAGE, {start}, {len}),").unwrap();
     }
     out.push_str("    ],\n    layouts: &[\n");
-    for constant in &program.constants {
-        if let uvm_runtime::aot::Constant::RecordLayout(fields, class_id) = constant {
-            let offsets = uvm_runtime::aot::FixedLayout::offsets(fields)?;
-            out.push_str("        { static FIELDS: &[uvm_runtime::aot::FixedField] = &[\n");
-            for ((name, kind), offset) in fields.iter().zip(offsets) {
-                writeln!(out, "            uvm_runtime::aot::FixedField::new({name:?}, {kind}, {offset}),").unwrap();
-            }
-            if *class_id == 0 {
-                out.push_str("        ]; uvm_runtime::aot::FixedLayout::new(FIELDS) },\n");
-            } else {
-                writeln!(out, "        ]; uvm_runtime::aot::FixedLayout::with_class(FIELDS, {class_id}) }},").unwrap();
-            }
-        }
-    }
+    out.push_str(&layouts);
     out.push_str("    ],\n};\n");
     // Check the linked rows against this function's verified register count
     // while compiling the firmware. No metadata scan on the MCU.

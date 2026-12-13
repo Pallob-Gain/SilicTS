@@ -2758,3 +2758,7 @@ Extend projection masks to 256 fields, preserving the compact 64-field plan. Ord
 ### Mixed borrowed and transferred arguments
 
 Account for the actual roots of a terminal selector even when its physical return names a local. Preserve unrelated loans and let an overlapping destination keep its owner. Six AOT ownership tests and two targeted runtime transfer tests passed.
+
+### Read-only fixed layout tables
+
+Use compatible field prefixes across the fixed descriptor tables and refer to linked string constants for eligible field names. Keep the descriptor ID and class ID unique. The generator tests check compile-time construction, width mismatches, namespace separation and omission when no layout is selected. Two focused tests passed.
