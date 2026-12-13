@@ -2131,3 +2131,15 @@ example and measurements remain specific to the hardware used.
 The GitHub [README](../../readme.md) now uses [the SilicTS mark](../assets/silicts.svg).
 Its SVG matches the Wi-Fi Server favicon byte for byte. The example keeps its
 own public asset so serving it needs no paths outside the example.
+
+### Native numeric calls across widths
+
+The typed AOT pass now proves integer widening, floating conversions and
+explicit `Number` conversions from verified operands. LLVM can keep the
+values in typed function signatures. Checked conversions retain their original
+fault path. A 64-bit integer going to f32 keeps the specified intermediate
+binary64 rounding. No interpreter operation is needed in the proven kernel.
+
+The [conversion probe](../../tests/native-cast-calls.test.mjs) compared
+the interpreter, fixed AOT and budgeted AOT and inspected their native call
+signatures. The Rust range test covers all 64 pairs of integer types.

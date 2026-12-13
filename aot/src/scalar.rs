@@ -7,6 +7,7 @@ mod seq;
 mod scaling;
 pub(crate) mod bitwise;
 mod construct;
+mod conversion;
 mod flow;
 mod lookup;
 mod cursor;
@@ -1006,14 +1007,28 @@ fn requirements(
                     }
                     Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
                     Operation::Value { opcode: 13 | 93, b, .. } => require(b, Kind::Number, &mut need),
+                    Operation::Value { opcode: 55, b: 35, c, .. }
+                        if c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
+                    {
+                        let input = c & 0xffff;
+                        if let Some(kind) = verified_kind(function, input).filter(|k| k.native()) {
+                            require(input, kind, &mut need);
+                        }
+                    }
                     Operation::Value {
                         opcode: 60, b, c, ..
                     } => {
                         let (kind, operation, right) = primitive::decode(c);
-                        // Conversion accepts other kinds; its input must not be
-                        // specialized under an assumption that changes that behavior.
-                        if operation != 0 || conversion_guards
-                            || verified_kind(function, b) == Some(Kind::Primitive(kind))
+                        // A conversion's destination is not evidence of its input
+                        // kind. Prefer the verified source kind to an identity guard.
+                        let source = verified_kind(function, b);
+                        if let Some(input) = source.filter(|&k| {
+                            operation == 0 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+                                && conversion::total(k, Kind::Primitive(kind))
+                        }) {
+                            require(b, input, &mut need);
+                        } else if operation != 0 || conversion_guards
+                            || source == Some(Kind::Primitive(kind))
                         {
                             require(b, Kind::Primitive(kind), &mut need);
                             if !primitive::unary(operation) {
@@ -1228,6 +1243,14 @@ fn infer_values(
                         // Number. The managed operation still checks its input.
                         54 if b == 26 && c >> 16 == 4 && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => Kind::Number,
+                        // A direct Number conversion needs a native input.
+                        // Revoke the result as soon as any input becomes dynamic.
+                        55 if b == 35 && c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
+                            match kinds[c & 0xffff] {
+                                Kind::Bottom => Kind::Bottom,
+                                kind if conversion::total(kind, Kind::Number) => Kind::Number,
+                                _ => Kind::Dynamic,
+                            },
                         55 if b == 213 && c >> 16 == 2 && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                             && verified_kind(function, a) == Some(Kind::Number) => Kind::Number,
@@ -1362,6 +1385,10 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
         Operation::Value {
             opcode: 12, a, b, ..
         } => kinds[a] == Kind::Bool && kinds[b] == Kind::Bool,
+        Operation::Value { opcode: 55, a, b: 35, c } => {
+            program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
+                && kinds[a] == Kind::Number && conversion::total(kinds[c & 0xffff], Kind::Number)
+        }
         Operation::Value {
             opcode: 60,
             a,
@@ -1370,6 +1397,9 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
         } => {
             let (kind, operation, right) = primitive::decode(c);
             let input = Kind::Primitive(kind);
+            if operation == 0 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+                return kinds[a] == input && conversion::total(kinds[b], input);
+            }
             kinds[b] == input
                 && kinds[a] == if primitive::comparison(operation) { Kind::Bool } else { input }
                 && (primitive::unary(operation) || kinds[right] == input)
@@ -2615,9 +2645,14 @@ fn emit_scalar(
             _ => unreachable!(),
         }
     } else {
+        // Number(value) uses a one-argument window. Primitive casts
+        // encode the source register directly.
+        let b = if opcode == 55 { c & 0xffff } else { b };
         let left_type = kinds[b].llvm();
         writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
-        if opcode == 60 {
+        if opcode == 55 || (opcode == 60 && primitive::decode(c).1 == 0) {
+            conversion::emit(out, kinds[b], kinds[a], pc)
+        } else if opcode == 60 {
             let (kind, operation, right) = primitive::decode(c);
             if !primitive::unary(operation) {
                 writeln!(
