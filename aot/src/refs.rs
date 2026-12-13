@@ -4,6 +4,84 @@ use crate::values::writes;
 use uvm_runtime::aot::{self, BORROW_SUFFIX, CALL_OWNER_BITS, CALL_OWNER_SHIFT};
 
 impl Function {
+    /// The straight-line pass already fused unconditional transfers.
+    /// At a join the source can still hold a different owner on a path
+    /// that skipped the move. Only drop its clear if every path is empty.
+    pub(crate) fn fuse_join_transfers(&mut self) {
+        let n = self.blocks.len();
+        if self.releases.is_empty() || self.verified_tags.is_empty()
+            || self.is_async || self.is_generator || !self.suspensions.is_empty()
+            || self.registers > 256 || n == 0 || n > 65_536
+        {
+            return;
+        }
+        type Slots = [u32; 8];
+        let blocks = &self.blocks;
+        let transferred = |row: &aot::SuspendMask| {
+            let pc = row.pc as usize;
+            if pc == 0 || pc >= n { return 0; }
+            if let Operation::Value { opcode: 3, a, b, c: aot::MOVE_OWNED } = blocks[pc - 1].operation {
+                if a != b && b / 32 == row.first as usize / 32 { return row.dead & (1 << (b % 32)); }
+            }
+            0
+        };
+        // Only track lanes with surviving MOVE_OWNED source clears.
+        let mut tracked = [0; 8];
+        for row in &self.releases {
+            if row.first % 32 != 0 || row.pc as usize >= n { return; }
+            tracked[row.first as usize / 32] |= transferred(row);
+        }
+        if tracked == [0; 8] { return; }
+        let mark = |slots: &mut Slots, reg: usize| {
+            slots[reg / 32] |= tracked[reg / 32] & (1 << (reg % 32));
+        };
+        let mut entry = vec![[0; 8]; n];
+        for reg in 0..self.arity { mark(&mut entry[0], reg); }
+        // Visit every block once, then only edges adding possible owners.
+        // Keep all remaining clears if convergence exceeds the host bound.
+        let mut queued = vec![true; n];
+        let mut work = std::collections::VecDeque::from_iter(0..n);
+        let mut budget = 1_000_000usize;
+        while let Some(pc) = work.pop_front() {
+            if budget == 0 { return; }
+            budget -= 1;
+            queued[pc] = false;
+            let block = &blocks[pc];
+            let mut slots = entry[pc];
+            for row in self.releases_at(pc) {
+                slots[row.first as usize / 32] &= !row.dead;
+            }
+            let mut merge = |next: usize, incoming: Slots| {
+                let prior = entry[next];
+                let joined = std::array::from_fn(|i| prior[i] | incoming[i]);
+                if joined != prior {
+                    entry[next] = joined;
+                    if !queued[next] { queued[next] = true; work.push_back(next); }
+                }
+            };
+            // A failed operation preserves its inputs and can retain the
+            // old destination. The handler installs the exception first.
+            if let Some(catch) = block.catch {
+                if catch.block >= n { return; }
+                let mut caught = slots;
+                mark(&mut caught, catch.register);
+                merge(catch.block, caught);
+            }
+            // A last-use hint may copy instead. A call may also restore a
+            // loan. Only an unconditional move empties its source for sure.
+            if let Operation::Value { opcode: 3, a, b, c: aot::MOVE_OWNED } = block.operation {
+                if a != b { slots[b / 32] &= !(1 << (b % 32)); }
+            }
+            for reg in writes(block.operation).into_iter().flatten() { mark(&mut slots, reg); }
+            crate::values::successors(self, pc, |next| merge(next, slots));
+        }
+        self.releases.retain_mut(|row| {
+            let occupied = entry[row.pc as usize][row.first as usize / 32];
+            row.dead &= !transferred(row) | occupied;
+            row.dead != 0
+        });
+    }
+
     pub(crate) fn throw_operand(&self, pc: usize, register: usize) -> usize {
         if self.verified_tags.is_empty() || self.blocks[pc].catch.is_some() {
             register
@@ -640,6 +718,102 @@ mod tests {
         assert!(trace.blocks <= 64 * limit); // sibling paths spend the same budget
         p.functions[3].blocks = blocks(&[Return { register: 0 }]);
         assert_eq!(result(&p), 1); // repeated calls in a smaller diamond are not recursion
+    }
+
+    fn owned(a: usize, b: usize) -> Operation {
+        Value { opcode: 3, a, b, c: aot::MOVE_OWNED }
+    }
+
+    #[test]
+    fn transfer_join_prunes_only_an_empty_source_in_both_emitters() {
+        let mut p = fixture(2);
+        let f = &mut p.functions[0];
+        f.arity = 2;
+        f.verified_tags[0] = Some(2);
+        f.blocks = blocks(&[
+            Branch { register: 0, when_false: 3 }, copy(32, 1), owned(33, 32),
+            Return { register: 1 },
+        ]);
+        f.releases.push(SuspendMask { pc: 3, first: 32, dead: 3 });
+        f.fuse_join_transfers();
+        assert_eq!(f.releases[0].dead, 2); // r33 can still own the result
+        let triple = "x86_64-pc-windows-msvc";
+        for (ir, count) in [
+            (crate::emit_fixed_llvm(&p, triple).unwrap(), 1),
+            (crate::emit_llvm(&p, triple).unwrap(), 2),
+        ] {
+            assert_eq!(ir.matches("call void @uvm_aot_release(ptr %ctx, i32 32, i32 2)").count(), count);
+            assert_eq!(ir.matches("call i32 @uvm_aot_move(ptr %ctx, i32 33, i32 32, i32 3)").count(), count);
+        }
+        let f = &mut p.functions[0];
+        f.releases[0].dead = 1;
+        f.fuse_join_transfers();
+        assert!(f.releases.is_empty());
+        let ir = crate::emit_fixed_llvm(&p, triple).unwrap();
+        assert!(!ir.contains("call void @uvm_aot_release("));
+    }
+
+    #[test]
+    fn transfer_join_checks_both_arms_and_late_loop_predecessors() {
+        let mut p = fixture(2);
+        let f = &mut p.functions[1];
+        f.blocks = blocks(&[
+            copy(2, 1), Branch { register: 0, when_false: 4 },
+            owned(3, 2), Jump { target: 5 }, owned(4, 2), Return { register: 1 },
+        ]);
+        let required = |f: &Function| {
+            let mut f = f.clone();
+            f.releases.push(SuspendMask { pc: 5, first: 0, dead: 1 << 2 });
+            f.fuse_join_transfers();
+            !f.releases.is_empty()
+        };
+        assert!(!required(f)); // either arm transfers the same source
+        for op in [Poll, copy(3, 2), Value { opcode: 3, a: 3, b: 2, c: aot::MOVE_LAST_LEAF }] {
+            f.blocks[2].operation = op;
+            assert!(required(f)); // hints can copy, leaving an owner behind
+        }
+        f.blocks = blocks(&[
+            Branch { register: 0, when_false: 5 }, Poll, Poll, copy(2, 1), owned(4, 2),
+            Branch { register: 0, when_false: 8 }, copy(2, 1), Jump { target: 0 },
+            Return { register: 1 },
+        ]);
+        assert!(required(f)); // first pass sees no owner, a later pass can
+        f.blocks[6].operation = Poll;
+        assert!(!required(f));
+        f.is_async = true;
+        assert!(required(f));
+        f.is_async = false;
+        f.is_generator = true;
+        assert!(required(f));
+        f.is_generator = false;
+        f.suspensions.push(SuspendMask { pc: 2, first: 0, dead: 1 });
+        assert!(required(f));
+    }
+
+    #[test]
+    fn transfer_join_preserves_unwind_sources_and_catch_bindings() {
+        let mut p = fixture(2);
+        let f = &mut p.functions[1];
+        f.blocks = blocks(&[
+            Poll, Call { target: 0, destination: 2, arguments: 0 },
+            owned(3, 2), Return { register: 1 },
+        ]);
+        let required = |f: &Function| {
+            let mut f = f.clone();
+            f.releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 2 });
+            f.fuse_join_transfers();
+            !f.releases.is_empty()
+        };
+        f.blocks[1].catch = Some(CatchTarget { block: 3, register: 4 });
+        assert!(!required(f)); // no old destination on the exceptional path
+        f.blocks[0].operation = copy(2, 1);
+        assert!(required(f)); // the failed call preserves the old destination
+        f.blocks[0].operation = Poll;
+        f.blocks[1].catch = Some(CatchTarget { block: 3, register: 2 });
+        assert!(required(f)); // the exception itself is live in r2
+        f.blocks[1].catch = None;
+        f.blocks[2].catch = Some(CatchTarget { block: 3, register: 4 });
+        assert!(required(f)); // a transfer clears only on its normal edge
     }
 
     #[test]

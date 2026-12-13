@@ -2993,3 +2993,15 @@ probe. The board returned to Display. The generated registration compiled
 against the runtime, the focused loader and worker tests passed, and the
 linked-image checks passed for the worker, integration and benchmark
 images. Corrected RegExp storage accounting includes linked patterns.
+
+### S3a branch joins after ownership transfers
+
+The host now solves a bounded dataflow problem for the source slots of
+unconditional moves. A clear at a branch target disappears only when
+every incoming path leaves that slot empty. The old destination survives
+a failed call, exception bindings introduce new owners and backedges
+participate until convergence. Resumable frames stay separate.
+
+All 20 focused Rust tests passed. A generated conditional allocation
+kept the transfer and its later required release, dropping only the
+redundant release immediately after the join.

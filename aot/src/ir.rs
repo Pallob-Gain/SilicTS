@@ -138,6 +138,7 @@ impl Function {
             }
             row.dead != 0
         });
+        self.fuse_join_transfers();
     }
 
     pub(crate) fn releases_at(&self, pc: usize) -> impl Iterator<Item = &aot::SuspendMask> {
