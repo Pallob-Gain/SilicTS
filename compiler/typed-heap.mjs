@@ -628,7 +628,10 @@ export function typedHeapSites(compiler, classes) {
 		const kind = scalar(node);
 		return kind > 0 && kind <= NUMBER;
 	};
-	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer);
+	const retained = constructors.size && retainedClasses(compiler, roots, {
+		constructors, inner, outer, asserted, keyOf, chainRead, kindOf, stableWrite, shape, uses, fields, closed, sealed,
+	});
+	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer, retained?.receivers);
 	// Receiver-table budgeting runs later. Even a planned selector can
 	// still fall back to observing the class ID. Take the preorder IDs
 	// from the proof itself and validate every possible allocation.
@@ -669,10 +672,7 @@ export function typedHeapSites(compiler, classes) {
 			moduleReceivers.get(fn).add(symbol);
 		}
 	}
-	if (constructors.size) retainedClasses(compiler, roots, {
-		constructors, managedFields, shareOwner,
-		inner, outer, asserted, keyOf, chainRead, kindOf, stableWrite, shape, uses, fields, closed, sealed,
-	});
+	if (retained) retained.finish({ managedFields, shareOwner, methodSites, fieldMethods, markBranded, scalar });
 	// Only unobservable storage may lose Array's holes and named properties.
 	// All aliases must retain the same plain number element type. A cast,
 	// opaque callback, spread, export or use by a reflective API cancels the whole
@@ -791,7 +791,8 @@ export function typedHeapSites(compiler, classes) {
 			!(root.parent.flags & ts.NodeFlags.BlockScoped)) continue;
 		for (const node of plan.stores.values()) projected.add(node);
 	}
-	const heap = { scalarReceivers: receivers, signatures, caches, fieldMethods, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
+	const heap = { retainedLoops: retained?.loops, taggedItems: retained?.tagged,
+		scalarReceivers: receivers, signatures, caches, fieldMethods, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
 		...eraseDataClasses(compiler, classUses, constructors, closed, classes, brands, projected) };
 	heap.temporarySites = temporarySites(compiler, roots, uses, startupSuspends);
 	heap.repeatedOwners = repeatedOwners(compiler, uses);

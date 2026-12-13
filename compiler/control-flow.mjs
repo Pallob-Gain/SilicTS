@@ -390,6 +390,7 @@ export class ControlFlowLanguage {
 		// A synchronous for-of over a value typed as an array indexes it when it
 		// is one at run time (arrayLoop); every other source keeps the iterator.
 		const indexed=!isIn&&!awaiting&&this.compiler.libraryLanguage.array(type);
+		const retained = indexed && this.compiler.typedHeap?.retainedLoops?.has(node);
 		fn.scopes.push(new Map());
 		const source=fn.expression(node.expression);
 		let record,start,value,exits,tail,indexing,pair;
@@ -399,7 +400,7 @@ export class ControlFlowLanguage {
 			({ record, start, value, exits } = range);
 		} else if (privateAsync) {
 			({ record, start, value, exits } = protocol.privateAsyncLoop(fn, node, source, privateAsync));
-		} else if (indexed && this.compiler.typedHeap?.listLoops.has(node)) {
+		} else if (retained || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
 			// length after every body, including push, pop and truncation.
@@ -412,7 +413,7 @@ export class ControlFlowLanguage {
 			fn.emit(OP.LT, more, index, length);
 			exits = [fn.emit(OP.JUMP_FALSE, more)];
 			fn.emit(OP.SEQ_GET, value, source, index);
-			fn.emit(OP.UNBOX, value, value, REP.NUMBER, node);
+			if (!retained) fn.emit(OP.UNBOX, value, value, REP.NUMBER, node);
 			fn.emit(OP.ADD, index, index, one);
 		} else if (!isIn && this.plainGenerator(fn, node, source)) {
 			protocol.use(fn, node);
@@ -456,7 +457,15 @@ export class ControlFlowLanguage {
 					declaration.name.elements.forEach((item,index)=>{
 						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
 					});
-				}else this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
+				} else {
+					this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
+					if (retained && !fn.fixedRegisters && this.compiler.typedHeap.taggedItems.has(declaration)) {
+						// The element can change on every trip. Within one trip
+						// its ID is immutable across setters and field writes.
+						const item = fn.local(declaration.name);
+						if (item && !item.cell) item.classTag = this.compiler.classes.classTag(fn, declaration.name, item.register, declaration);
+					}
+				}
 			}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))this.compiler.libraryLanguage.assignPattern(fn,initializer,value);
 			else fn.writeTarget(initializer,value);
 			fn.statement(node.statement);

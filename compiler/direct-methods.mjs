@@ -92,7 +92,7 @@ export function factoryExits(body) {
 // Strict checking seals declared methods. It does not make a Base annotation
 // an exact class, or a callable data field immutable. Derive the actual target
 // from construction, never from an asserted type or a method signature.
-export function directMethodSites(compiler, records, numericKeyProducer) {
+export function directMethodSites(compiler, records, numericKeyProducer, retained) {
 	const sites = new Map(), layouts = new Map(), origins = new Map();
 	if (!records.size) return sites;
 	const inputs = closedInputs(compiler);
@@ -200,7 +200,17 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		cache.set(value, undefined);
 		const trace = expr => origin(expr, constructor, depth + 1);
 		let members;
-		if (!constructor && ts.isNewExpression(value)) {
+		const elements = !constructor && retained?.get(value);
+		if (elements) {
+			// The checked load can return any stored sibling. Merge actual
+			// constructor layouts once for all indexes and iteration bindings.
+			if (!origins.has(elements)) {
+				let group = trace(elements[0]);
+				for (let i = 1; group && i < elements.length; i++) group = common(group, trace(elements[i]));
+				origins.set(elements, group);
+			}
+			members = origins.get(elements);
+		} else if (!constructor && ts.isNewExpression(value)) {
 			members = origin(value.expression, true, depth + 1);
 		} else if (ts.isIdentifier(value)) {
 			const binding = declaration(value);

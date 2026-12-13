@@ -2924,3 +2924,15 @@ an available destination. It preserves the logical limits, registry
 order and a real microtask turn. The targeted runs passed 43 async and
 51 owner and typed-runtime cases. The combined ES3C28P check exercised
 managed awaits with dispatch and captures.
+
+### Inherited dispatch from retained arrays
+
+S2a and S2c use the actual receiver ID for proven related record
+layouts. The element retains its identity through getters, setters,
+overrides and descendant checks. The loop reloads the array length
+and current receiver after mutation. Dispatch expansion has a shared
+budget. Invalid or cyclic proofs keep ordinary evaluation.
+
+Six compiler and three native cases passed. The combined check on
+ES3C28P and both host paths produced `119 3 next true true` after
+array growth, replacement and inherited dispatch.
