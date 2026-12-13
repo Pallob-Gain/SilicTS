@@ -15,13 +15,24 @@ export function pruneLoweredProgram(program) {
 		...program.application.gpios.map(pin => [pin, 'onChange']),
 	];
 	const live = new Set([program.startup]);
+	const imports = new Set();
 	for (const [entry, field] of callbacks) if (entry[field] != null) live.add(entry[field]);
 	// Set iterators visit appended entries, including recursively reachable closures.
 	for (const id of live) {
-		for (const [op, , target] of program.functions[id].instructions)
+		for (const [op, , target] of program.functions[id].instructions) {
 			if (functionOperand.has(op)) live.add(target);
+			else if (op === OP.NATIVE_CALL) imports.add(target);
+		}
 	}
-	if (live.size === program.functions.length) return;
+	if (live.size === program.functions.length && imports.size === program.nativeImports.length) {
+		// Lowering can replace a literal (implicit returns, widget placeholders)
+		// without eliminating its function. Leave intact pools in their original order.
+		const used = new Uint8Array(program.constants.length);
+		const mark = index => { used[index] = 1; return index; };
+		relocateConstants(program, mark, (table, operand) => { mark(table); return mark(operand); });
+		if (used.includes(0)) rebuildConstants(program);
+		return;
+	}
 
 	const functions = program.functions.filter(fn => live.has(fn.id));
 	const ids = new Map(functions.map((fn, id) => [fn.id, id]));
@@ -32,15 +43,12 @@ export function pruneLoweredProgram(program) {
 	program.handlers = program.handlers.filter(entry => live.has(entry.function));
 	for (const entry of program.handlers) entry.function = ids.get(entry.function);
 	const positions = new Map();
-	const imports = new Set();
 	for (const fn of functions) {
 		const source = program.sourceMap.positions.get(fn.id);
 		fn.id = ids.get(fn.id);
 		if (source) positions.set(fn.id, source);
-		for (const ins of fn.instructions) {
+		for (const ins of fn.instructions)
 			if (functionOperand.has(ins[0])) ins[2] = ids.get(ins[2]);
-			else if (ins[0] === OP.NATIVE_CALL) imports.add(ins[2]);
-		}
 	}
 	program.sourceMap.positions = positions;
 	program.functions = functions;
@@ -68,6 +76,10 @@ function rebuildConstants(program) {
 		if (!ids.has(index)) ids.set(index, program.constant(old[index]));
 		return ids.get(index);
 	};
+	relocateConstants(program, relocate, table => program.constant({ primitive: 3, bits: String(relocate(table)) }));
+}
+
+function relocateConstants(program, relocate, tableOperand) {
 	for (const state of program.states) {
 		state.name = relocate(state.name);
 		state.initial = relocate(state.initial);
@@ -78,7 +90,7 @@ function rebuildConstants(program) {
 		for (const ins of fn.instructions) {
 			const table = program.switchTableLoads?.get(ins);
 			if (table !== undefined) {
-				ins[2] = program.constant({ primitive: 3, bits: String(relocate(table)) });
+				ins[2] = tableOperand(table, ins[2]);
 			} else if (ins[0] === OP.CONST || ins[0] === OP.STRUCT_NEW) {
 				ins[2] = relocate(ins[2]);
 			} else if (ins[0] === OP.FIELD_GET || ins[0] === OP.FIELD_SET) {

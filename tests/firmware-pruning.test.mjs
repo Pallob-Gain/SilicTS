@@ -19,6 +19,18 @@ function checkBytes(bytes, label, source = fixture) {
 	}
 }
 
+test('constant pruning removes replaced implicit returns even with every function live', () => {
+	const source = `
+		function identity(value:string) { return value; }
+		const values = [identity('hello')];
+	`;
+	const result = artifact(source);
+	const control = artifact(source, { prune: false });
+	assert.deepEqual(result.sourceMap.functions, control.sourceMap.functions);
+	assert.ok(result.binary.readUInt16LE(16) < control.binary.readUInt16LE(16));
+	assert.ok(result.binary.length < control.binary.length);
+});
+
 test('private key arguments retain only the reachable inherited and overridden methods', () => {
 	const source = `
 		class Base {

@@ -2392,3 +2392,13 @@ mutating a key, or encountering open inputs prevents that pruning.
 Focused checks compared package markers with pruning disabled and exercised
 both factory outcomes, a thrown exit and an actual override in the interpreter
 and fixed and budgeted LLVM builds.
+
+### S5 · Remove orphaned constants and native imports
+
+The UVM38 reachability pass now checks imports and constants independently
+of whether any functions disappeared. It marks the original switch table
+and its generated operand separately. A complete pool keeps its indices.
+For example, replacing the implicit null return with undefined no longer
+leaves null in the package when nothing else uses it. The regression fixture
+keeps both source functions and removes one constant. This is a package
+size check. Device flash savings depend on the final link.
