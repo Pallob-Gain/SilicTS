@@ -381,7 +381,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 					console.log('after',joined,value);
 				}
 				async function rejection():Promise<number>{
-					let value=0.25;
+					let value:number=0.25;
 					try{value+=2;await Promise.reject(new Error('rejected'));value=100;}
 					catch(error){value*=3;console.log(error.message,value);await Promise.resolve();value+=0.5;}
 					finally{await Promise.resolve();value+=1;console.log('finalized',value);}

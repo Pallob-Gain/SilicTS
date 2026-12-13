@@ -2089,3 +2089,14 @@ Checked the local links and npm script names, including the corrected
 for class dispatch, typed JSON, shared arguments and linked feature selection.
 The [roadmap](roadmap.md#remaining-work-from-s2a-to-s5) records the proof
 limits and open device work for each stage.
+
+### Integrated numeric and local callback fixtures
+
+The state tuple test deliberately indexes with an integer and a fraction.
+The rejection fixture assigns both 0.25 and 100 to the same local. Both now
+declare `number`, preserving the original runtime checks under diagnostic
+98016. The two targeted tuple tests and all 14 native numeric tests passed.
+
+The local arrow tests use observer aliases to keep a closure visible after
+a captured write. They also check two inline additions for the single-use
+sum and three direct calls for the reused sum. All eight cases passed.

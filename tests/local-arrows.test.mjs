@@ -86,7 +86,9 @@ test('local arrows keep other closure observers and the checked argument boundar
 			let total = 2;
 			const multiply = (x: number) => total *= x;
 			const read = () => total;
-			return multiply(5) + read();
+			// Keep a callable observer alive even when direct zero-argument reads inline.
+			const observe = read;
+			return multiply(5) + observe();
 		}
 		console.log(shared());`);
 	const code = body('shared');
@@ -124,18 +126,26 @@ test('multi-argument numeric arrows use live captures and preserve argument eval
 			const sum = (a:number, b:number, c:number) => a + b + c;
 			return sum(1,2,3);
 		}
+		function reused() {
+			const sum = (a:number, b:number, c:number) => a + b + c;
+			return sum(1,2,3) + sum(4,5,6) + sum(7,8,9);
+		}
 		function escaped() {
 			let x = 3;
 			const f = (a:number,b:number) => a * b + x;
 			const obj = { f };
 			return f(2,3) + obj.f(1,2);
 		}
-		console.log(combine(2), accumulate(), direct(), escaped());`);
-	for (const name of ['combine', 'accumulate', 'direct'])
+		console.log(combine(2), accumulate(), direct(), reused(), escaped());`);
+	for (const name of ['combine', 'accumulate', 'direct', 'reused'])
 		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
-	assert.ok(body('direct').some(i => i.op === OP.CALL));
+	assert.ok(!body('direct').some(i => i.op === OP.CALL));
+	assert.equal(body('direct').filter(i => i.op === OP.ADD).length, 2);
+	const calls = body('reused').filter(i => i.op === OP.CALL);
+	assert.equal(calls.length, 3);
+	assert.ok(calls.every(i => (i.c >>> 16) === 3));
 	assert.ok(body('escaped').some(i => i.op === OP.CLOSURE));
-	await check(t, binary, '40 6 6 14');
+	await check(t, binary, '40 6 6 45 14');
 });
 
 test('reused local arrows lift immutable scalars and forward live cells to one callable body', async t => {
@@ -182,7 +192,8 @@ test('direct cell prefixes preserve argument mutations, secondary observers and 
 	const { binary, body } = compile(`
 		function owner(scale: number) {
 			let total = 1;
-			const observe = () => total + scale;
+			const read = () => total + scale;
+			const observe = read;
 			const add = (x: number) => {
 				total += x * scale;
 				if (x < 0) throw new Error('negative');

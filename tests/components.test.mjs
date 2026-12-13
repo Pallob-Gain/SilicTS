@@ -161,7 +161,7 @@ const indexedTuples = `import {View,Text,Button,state,stateTuple} from '@uvm/ui'
 		const read = rows[pick(3)].value;
 		rows[pick(0)].value = 'n' + touched.value;
 		let caught = '';
-		let index = ROWS;
+		let index: number = ROWS;
 		try { rows[index].value = 'x'; } catch (error) { if (error instanceof Error) caught += error.message; }
 		index = index / 8;
 		try { caught += rows[index].value; } catch (error) { if (error instanceof Error) caught += '|' + error.message; }
