@@ -5,6 +5,7 @@ use std::fmt::Write;
 // Native projection of one successful step, never the whole loop. The
 // checked body is still reachable for arbitrary keys, exhausted cursors,
 // mixed values and charged temporaries. Each step observes current storage.
+#[derive(Clone)]
 pub(super) struct Projection {
     slots: u32,
     scratch: u64,
@@ -29,12 +30,86 @@ pub(super) fn plan(
             live = NativeUses::all(f);
             if live.is_none() { return steps; }
         }
-        if let Some(step) = prove(f, analysis, sites, live.as_ref().unwrap(), block.pc) {
+        let uses = live.as_ref().unwrap();
+        if let Some(step) = prove(f, analysis, sites, uses, block.pc) {
+            // A first iteration may overwrite a managed scratch slot. In
+            // that case perform the real copies and keep the ordinary
+            // projection available. Limit the extra path to a single op.
+            if steps.len() < 7 && step.arithmetic.len() == 1 {
+                let mut earlier = step.clone();
+                if let Some(start) = prefix(f, analysis, sites, uses, block.pc, &mut earlier) {
+                    steps.insert(start, earlier);
+                }
+            }
             steps.insert(block.pc, step);
             if steps.len() == 8 { break; }
         }
     }
     steps
+}
+
+// A manual next() often copies the running total and then the iterator
+// into a call window. The copied total is private scratch. The iterator
+// can stay in the window if every incoming edge already holds that exact
+// object. Reuse the existing numeric preflight, including its quota check.
+fn prefix(
+    f: &Function, analysis: &Analysis, sites: &[Option<usize>], live: &NativeUses,
+    pc: usize, step: &mut Projection,
+) -> Option<usize> {
+    use Operation::Value as V;
+    let begin = pc.checked_sub(2)?;
+    let V { opcode: 3, a: tmp, b: acc, c: 0 } = f.blocks[begin].operation else { return None };
+    let V { opcode: 3, a: window, b: owner, c: 0 } = f.blocks[pc-1].operation else { return None };
+    let count = step.scratch as u8;
+    if window != step.slots as u8 as usize || tmp != (step.slots >> 8) as u8 as usize
+        || acc != (step.slots >> 16) as u8 as usize || tmp < f.arity || count >= 7
+        || tmp == acc || owner == window || [tmp, acc].iter().any(|r| [window, owner].contains(r))
+        || [tmp, acc, window, owner].iter().any(|&r| analysis.kinds[r] != Kind::Dynamic)
+        || live.needs(step.end, tmp) || analysis.pure[begin] || analysis.pure[pc-1]
+        || (pc-1..=pc).any(|i| !analysis.dirty_at[i].is_empty() || f.releases_at(i).next().is_some())
+    { return None; }
+    let start = analysis.groups.binary_search_by_key(&begin, |g| g.0).ok()?;
+    let end = analysis.groups.binary_search_by_key(&pc, |g| g.0).ok()?;
+    if sites[start+1..=end].iter().any(Option::is_some) || !same_window(f, begin, window, owner) {
+        return None;
+    }
+    step.slots = (step.slots & !0xff00) | ((acc as u32) << 8);
+    step.scratch = ((step.scratch & !0xff) << 8) | ((tmp as u64) << 8) | u64::from(count + 1);
+    step.cost += 2;
+    Some(begin)
+}
+
+// Search backwards for an entry path without a plain copy. A loop may
+// carry the equality, but cannot establish it by cycling. A release,
+// consuming use or competing write invalidates the proof.
+fn same_window(f: &Function, start: usize, window: usize, owner: usize) -> bool {
+    let mut parents = vec![Vec::new(); f.blocks.len()];
+    for block in &f.blocks {
+        crate::values::successors(f, block.pc, |next| parents[next].push(block.pc));
+    }
+    let mut seen = vec![false; f.blocks.len()];
+    let mut work = vec![start];
+    while let Some(at) = work.pop() {
+        if seen[at] { continue; }
+        seen[at] = true;
+        if at == 0 || parents[at].is_empty() || f.releases_at(at).next().is_some() { return false; }
+        for &pc in &parents[at] {
+            let op = f.blocks[pc].operation;
+            if let Operation::Value { opcode: 3, a, b, c: 0 } = op {
+                if (a, b) == (window, owner) || (a, b) == (owner, window) { continue; }
+            }
+            if crate::values::writes(op).iter().flatten().any(|&r| r == window || r == owner) {
+                return false;
+            }
+            if !matches!(op, Operation::Value { opcode: 55, b: 214..=217, .. }) {
+                let mut read = false;
+                crate::values::reads(op, |r| read |= r == window || r == owner);
+                if read { return false; }
+            }
+            work.push(pc);
+        }
+    }
+    true
 }
 
 fn prove(f: &Function, analysis: &Analysis, sites: &[Option<usize>], live: &NativeUses, pc: usize) -> Option<Projection> {

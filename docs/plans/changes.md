@@ -1930,3 +1930,20 @@ went from 62 to 17 static number write sites in the fixed LLVM. On the
 ES3C28P the first response took 97 µs and a stream of 16 took 4.563 µs
 per item. Keeping the old writes at every other effect had taken 5.313 µs
 per item in the intermediate build. No reduction in Promise checkpoints.
+
+### S2c · stable public iterator windows
+
+A backward check proves the argument slot and owner already hold the
+same cursor on every incoming path. A one-operation numeric step can
+skip copying the iterator and current sum. The preflight checks the old
+sum temporary before any advance. A failed preflight still executes the
+real copies and can then use the original numeric step. Retaining that
+second chance fixed an 8-key slowdown when the first iteration overwrote
+a managed value. The emitter limits both paths together to eight sites.
+
+The [projection tests](../../tests/collection-projections-aot.test.mjs)
+cover replacement partway through a loop, insertion order after mutation,
+value defaults and exhaustion. The final linked ES3C28P benchmark measured
+9.250, 3.781 and 3.191 µs per key at 8, 64 and 256 keys, respectively.
+The earlier revision took 10.625, 5.594 and 5.148 µs. The main benchmark
+emitted identical LLVM before and after this final change.

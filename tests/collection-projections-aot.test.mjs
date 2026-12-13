@@ -20,6 +20,17 @@ test('cursor arithmetic preserves projection order, mutation, nullish defaults a
 		for (let i = 0; i < 4; i++) sum += keys.next().value ?? 7;
 		console.log(sum, keys.next().done);
 	}
+	function replaceCursor() {
+		const table = new Map<number, number>();
+		table.set(2, 10); table.set(3, 20); table.set(5, 30);
+		let it = table.keys();
+		let total = 0;
+		for (let i = 0; i < 4; i++) {
+			if (i === 2) it = table.values();
+			total += it.next().value ?? 0;
+		}
+		console.log(total, it.next().value);
+	}
 	function changes() {
 		const table = new Map<number, number>();
 		table.set(1, 3); table.set(2, 5); table.set(3, 9);
@@ -48,10 +59,14 @@ test('cursor arithmetic preserves projection order, mutation, nullish defaults a
 		return result;
 	}
 	totals();
+	replaceCursor();
 	changes();
 	console.log(text());
-	`, ['-4', '54 true', '68', '78 2 true', 'onetwo'], ir => {
+	`, ['-4', '54 true', '35 30', '68', '78 2 true', 'onetwo'], ir => {
 		assert.match(ir, /call ptr @uvm_aot_cursor_numbers\(/);
+		// The ordinary fallback starts with the saved sum MOVE. A successful
+		// numeric projection skips the MOVE and the cursor window copy.
+		assert.match(ir, /ordinary_step_(\d+):[^:]*%value_\1 = call i32 @uvm_aot_move\(/);
 		assert.match(ir, /fsub double %item_\d+_0, %item_\d+_1/);
 		assert.match(ir, /fmul double %item_\d+_0, %item_\d+_1/);
 		assert.match(ir, /fadd double %item_\d+_2, %item_\d+_0/);

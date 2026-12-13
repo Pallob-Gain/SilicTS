@@ -310,6 +310,15 @@ one numeric step and perform arithmetic locally. A failed projection has
 not advanced the cursor. Mutations between steps retain insertion order,
 and exhaustion still uses the ordinary completion path.
 
+For a single arithmetic operation the compiler can also forward the
+running total and reuse a cursor already in its argument slot. Every
+incoming path must establish the same non-consuming copy without an
+intervening write or release. The skipped sum temporary must be dead
+afterwards and pass the numeric scratch check. A failed preflight runs
+the copies and retains the ordinary numeric projection. This handles a
+first iteration that must release a previously managed temporary.
+Both paths charge the original number of instructions.
+
 ## Native clock reads
 
 For the verified zero-argument `uvm.clock.microseconds` binding, the
