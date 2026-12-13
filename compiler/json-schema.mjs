@@ -288,8 +288,9 @@ export function literalJsonRecord(compiler, call, nodes) {
 // exceeds 256 nodes. Compare UTF-8 bytes, matching Rust str order even for
 // non-BMP names. An unknown key is never accepted on a hash alone.
 function planObject(fields, nodes) {
-	const flat = fields.length <= 64 && fields.some(f => nodes[f.id].tag === N.STRING) &&
-		fields.every(({ key, id, optional }) => !optional && !/[\x00-\x1f"\\]/u.test(key) &&
+	const optionalLeaf = fields.some(f => f.optional);
+	const flat = fields.length <= 64 && (optionalLeaf || fields.some(f => nodes[f.id].tag === N.STRING)) &&
+		fields.every(({ key, id }) => !/[\x00-\x1f"\\]/u.test(key) &&
 			[N.NUMBER, N.STRING, N.BOOL, N.PRIMITIVE].includes(nodes[id].tag));
 	// Install the verified required prefix as one shape. Missing optional
 	// fields never acquire slots. All-required numeric records stay packed.
@@ -301,9 +302,9 @@ function planObject(fields, nodes) {
 		.sort((a, b) => Buffer.compare(a.bytes, b.bytes));
 	return fields.map(({ key, id, optional }, i) => ({
 		key, id, ordinal: order[i].index,
-		// 0 / 1 = general required / optional. Flat records consist solely
-		// of required leaves with an explicit action for every slot.
-		action: flat ? nodes[id].tag === N.BOOL ? 5 : nodes[id].tag : Number(optional),
+		// Compile every leaf action here. Its high bit marks an optional
+		// field, so a record with missing keys needs no extra schema bytes.
+		action: flat ? (nodes[id].tag === N.BOOL ? 5 : nodes[id].tag) | (optional ? 0x80 : 0) : Number(optional),
 	}));
 }
 

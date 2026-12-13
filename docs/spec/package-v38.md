@@ -130,13 +130,20 @@ enumeration still follows input order.
 A general plan uses action 0 for required and 1 for optional fields. A flat
 plan uses only 2 for `number`, 3 for `string`, 4 for a primitive numeric
 kind and 5 for `boolean`. Each action must agree with its child node.
-Flat plans contain up to 64 required fields, including at least one string,
-with keys that need no JSON escaping. Scalar-only objects retain packed
-layout eligibility. Both encodings use the same number of bytes as tag 6.
+A flat plan has up to 64 scalar fields and includes a string or at least
+one optional field. Keys must need no JSON escaping. The compiler sets bit
+7 of an action from 2 through 5 for an optional field. The verifier rejects
+this bit on general actions 0 and 1, mixed action families and mismatched
+child tags. All-required numeric records retain
+packed layout eligibility. Both encodings use the same number of bytes as
+tag 6.
 
 For an exact flat match the decoder builds the final value slots and charges
-the full logical record once. It shares immutable key metadata within one
-registry. An incomplete match leaves the decoder input and budgets untouched
+the full logical record once. A bounded permutation and 64-bit presence
+mask preserve wire order for reordered inputs. An omitted optional key
+occupies no slot and consumes no value or key charge. Only a complete
+schema-order match populates the flat plan's shared shape cache. An
+incomplete match leaves the decoder input and budgets untouched
 for the ordinary validation path. Untyped input can reuse the last flat key
 sequence only after validating every key and scalar again.
 

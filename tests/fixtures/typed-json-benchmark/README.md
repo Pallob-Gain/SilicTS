@@ -24,3 +24,20 @@ This measures in-memory decoding and makes no assumption about PSRAM placement.
 To check actual placement and additional heap use for larger inputs, run the
 [ES3C28P memory probe](psram/README.md). Its native bindings are isolated
 in a separate test project.
+
+## Interleaved optional fields
+
+Use [mixed/main.ts](mixed/main.ts) as the input in the same build commands
+with a separate output name. The synthetic sensor payload contains 22
+fields, including four optional keys interspersed with required ones.
+Each round sends a new sequence number. The full case supplies every key.
+The partial case omits the four optional values and the permuted case
+reverses the 18 remaining keys.
+
+Expect twelve `MIXED_JSON` lines and a final `MIXED_JSON_DONE`. Each line
+gives the round, scenario and elapsed microseconds for 64 decodes. Use
+the median of rounds 1–3 divided by 64 for each scenario. The checks
+outside the timer verify all decoded values, the exact 64-bit ID,
+absence of omitted keys, wire order and independence of retained records.
+Build the fixture with each compiler and its matching runtime. Optional
+scalar actions use bit 7 of the tag 15 action byte.

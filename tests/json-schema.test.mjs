@@ -40,10 +40,10 @@ test('typed JSON emits two-argument operations, sharing strip schemas and preser
 	`);
 	assert.deepEqual(calls, [[209, 2], [210, 2], [210, 2], [129, 1]]);
 	assert.deepEqual(schemas, [0, 1].map(mode => [
-		1, mode, 4, 0, 4, 7, 3, 1, 6, 3, 0,
-		1, 0, 105, 0, 0, 0,
-		1, 0, 118, 1, 0, 1,
-		6, 0, ...Buffer.from('active'), 2, 0, 0,
+		1, mode, 4, 0, 4, 7, 3, 1, 15, 3, 0,
+		1, 0, 105, 0, 2, 4,
+		1, 0, 118, 1, 0, 131,
+		6, 0, ...Buffer.from('active'), 2, 1, 5,
 	]));
 });
 
@@ -139,7 +139,7 @@ test('flat mixed records select slot actions and larger objects carry UTF-8 sort
 		i += 3;
 	}
 	assert.deepEqual(ordinals, [3, 1, 5, 7, 0, 6, 4, 2]);
-	assert.deepEqual(actions, [1, 0, 0, 0, 0, 0, 0, 0]);
+	assert.deepEqual(actions, [130, 5, 2, 2, 2, 2, 5, 2]);
 });
 
 test('nested required fields carry one ordered plan while pure numeric records stay packed', () => {
@@ -155,15 +155,19 @@ test('nested required fields carry one ordered plan while pure numeric records s
 });
 
 test('nested optional records plan only a stable required prefix', () => {
-	const {schemas: [nested, early]} = inspect(`
+	const {schemas: [nested, early, flat]} = inspect(`
 		type Event = { x: string; y: number[]; z?: number };
 		const event = JSON.parse<Event>('{}');
-		const other = JSON.parse<{ x: number; y?: string; z: number }>('{}');
+		const other = JSON.parse<{ x: number; y?: string[]; z: number }>('{}');
+		const flat = JSON.parse<{ x: number; y?: string; z: number }>('{}');
 	`);
 	assert.deepEqual(nested.slice(-21), [
 		15, 3, 0, 1, 0, 120, 0, 0, 0, 1, 0, 121, 2, 1, 0, 1, 0, 122, 1, 2, 1,
 	]);
 	assert.equal(early.at(-21), 6);
+	assert.deepEqual(flat.slice(-21), [
+		15, 3, 0, 1, 0, 120, 0, 0, 2, 1, 0, 121, 1, 1, 131, 1, 0, 122, 0, 2, 2,
+	]);
 });
 
 test('Base64 requires the canonical SDK type and a distinct string token', () => {

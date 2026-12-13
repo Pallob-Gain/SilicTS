@@ -16,6 +16,7 @@ const MAX_ITEMS: usize = 256;
 const MAX_DECODED: usize = 16384;
 const MAX_KEY: usize = 4096;
 const MAX_NODES: usize = 256;
+const MAX_DIRECT: usize = 64;
 const INVALID: &str = "invalid typed JSON schema";
 
 #[derive(Debug)]
@@ -61,10 +62,11 @@ impl Field {
 #[derive(Debug, Default)]
 struct Direct {
     shape: crate::object_shapes::SchemaShape,
-    // Both counts fit within the existing word. The entire wire schema
+    // All counts fit within the existing word. The entire wire schema
     // is at most 65,536 bytes and a direct plan has at most 64 keys.
     key_bytes: u16,
     required_prefix: u8,
+    required_count: u8,
 }
 
 #[derive(Debug)]
@@ -224,7 +226,9 @@ impl<'a> Reader<'a> {
                         let child = self.byte()?;
                         self.checked_child(child.into())?;
                         let ordinal = self.byte()?;
-                        let op = self.byte()?;
+                        let encoded = self.byte()?;
+                        let op = encoded & 0x7f;
+                        if encoded != op && op < 2 { return Err(INVALID.into()); }
                         let action = match (op, plain, &nodes[child as usize]) {
                             (0 | 1, true, _) => Action::Indexed,
                             (0 | 1, false, _) => Action::IndexedEscaped,
@@ -235,7 +239,7 @@ impl<'a> Reader<'a> {
                             _ => return Err(INVALID.into()),
                         };
                         leaves += usize::from(op >= 2);
-                        (child, ordinal, op == 1, action)
+                        (child, ordinal, op == 1 || encoded != op, action)
                     };
                     fields.push(Field { key, child, ordinal, optional, action });
                 }
@@ -252,13 +256,14 @@ impl<'a> Reader<'a> {
                     }
                 }
                 if leaves != 0
-                    && (leaves != count || count > 64 || !fields.iter().any(|f| f.action == Action::Text))
+                    && (leaves != count || count > MAX_DIRECT
+                        || !fields.iter().any(|f| f.optional || f.action == Action::Text))
                 {
                     return Err(INVALID.into());
                 }
                 let required = fields.iter().take_while(|f| !f.optional).count();
-                let direct = if tag == 15 && (1..=64).contains(&count)
-                    && (required >= 2 || required == count)
+                let direct = if tag == 15 && (1..=MAX_DIRECT).contains(&count)
+                    && (leaves != 0 || required >= 2 || required == count)
                     && fields.iter().any(|f| f.optional || !matches!(nodes[f.child as usize],
                         Node::Bool | Node::Number | Node::Primitive(_)
                         | Node::Literal(Literal::Bool(_) | Literal::Number(_))))
@@ -268,6 +273,7 @@ impl<'a> Reader<'a> {
                     Some(Box::new(Direct {
                         key_bytes: u16::try_from(key_bytes).map_err(|_| INVALID)?,
                         required_prefix: required as u8,
+                        required_count: fields.iter().filter(|f| !f.optional).count() as u8,
                         ..Direct::default()
                     }))
                 } else {
@@ -787,21 +793,35 @@ impl<'a> Cursor<'a> {
     // objects or a second scan. Only mismatches pay for lookup and seen bits.
     #[inline(never)]
     fn reordered_key<'s>(
-        &mut self, fields: &'s [Field], i: usize, order: &mut Option<(u32, [u8; 16])>,
+        &mut self, fields: &'s [Field], i: usize, order: &mut Option<(u64, [u8; MAX_DIRECT])>,
     ) -> Option<&'s Field> {
-        if fields.len() > 16 { return None; }
+        debug_assert!(i < fields.len() && fields.len() <= MAX_DIRECT);
         let (seen, indices) = order.get_or_insert_with(|| {
-            ((1u32 << i) - 1, std::array::from_fn(|index| index as u8))
+            let mut indices = [0; MAX_DIRECT];
+            for (j, index) in indices[..i].iter_mut().enumerate() {
+                *index = j as u8;
+            }
+            ((1u64 << i) - 1, indices)
         });
-        let key = self.quoted(Some(MAX_KEY)).ok()?;
-        let position = Field::lookup(fields, &key)?;
-        let bit = 1u32 << position;
+        // An omitted optional usually leaves the rest in schema order.
+        // Resume matching sequential keys after the first mismatch.
+        let start = self.pos;
+        let next = if i == 0 { 0 } else { usize::from(indices[i - 1]) + 1 };
+        let position = if next != i && fields.get(next).and_then(|f| self.flat_key(f)).is_some() {
+            next
+        } else {
+            self.pos = start;
+            let key = self.quoted(Some(MAX_KEY)).ok()?;
+            let position = Field::lookup(fields, &key)?;
+            self.space();
+            if !self.eat(b':') { return None; }
+            self.space();
+            position
+        };
+        let bit = 1u64 << position;
         if *seen & bit != 0 { return None; }
         *seen |= bit;
         indices[i] = position as u8;
-        self.space();
-        if !self.eat(b':') { return None; }
-        self.space();
         Some(&fields[position])
     }
 
@@ -1413,19 +1433,24 @@ impl<'a, 's> Decoder<'a, 's, '_> {
     // state, value budget, or input position. The ordinary decoder then owns
     // the original input, including all quota and syntax error precedence.
     // The slot vector moves directly into the returned object on success.
+    #[inline(never)] // Keep the order scratch out of recursive object frames.
     fn flat_object(
         &mut self,
         fields: &[Field],
         plan: &Direct,
     ) -> Option<Decoded<Value>> {
-        let values = self.values.checked_sub(fields.len())?;
+        let required = usize::from(plan.required_count);
+        if self.values < required { return None; }
         let mut bytes = self.bytes;
         let mut cursor = self.cursor;
         let mut order = None;
-        let mut slots = self.registry.json_slots(fields.len());
+        // Avoid retaining a large vector when most fields may be absent.
+        let capacity = fields.len().min(required * 2 + 1);
+        let mut slots = self.registry.json_slots(capacity);
         for (i, field) in fields.iter().enumerate() {
             if i != 0 && !cursor.eat(b',') {
-                return None;
+                if i < required { return None; }
+                break;
             }
             cursor.space();
             let key_start = cursor.pos;
@@ -1474,14 +1499,30 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         if !cursor.eat(b'}') {
             return None;
         }
-        let shape = if let Some((_, indices)) = order {
-            // Never install a different wire order in the schema-order cache.
-            let keys = indices[..fields.len()].iter().map(|&i| fields[i as usize].key.as_ref());
-            self.registry.schema_shape(&Default::default(), keys)?
-        } else {
+        let values = self.values.checked_sub(slots.len())?;
+        let mut key_bytes = usize::from(plan.key_bytes);
+        let shape = if order.is_none() && slots.len() == fields.len() {
             self.registry.schema_shape(&plan.shape, fields.iter().map(|f| f.key.as_ref()))?
+        } else {
+            // Uniqueness plus the required count proves that every omitted
+            // field is optional. Only actual keys contribute storage.
+            let wire = (0..slots.len()).map(|i| {
+                let index = order.as_ref().map_or(i, |(_, indices)| usize::from(indices[i]));
+                &fields[index]
+            });
+            if slots.len() != fields.len() {
+                let mut present = 0;
+                key_bytes = 0;
+                for f in wire.clone() {
+                    present += usize::from(!f.optional);
+                    key_bytes += f.key.len();
+                }
+                if present != required { return None; }
+            }
+            // Never install a subset or permutation in the full-order cache.
+            self.registry.schema_shape(&Default::default(), wire.map(|f| f.key.as_ref()))?
         };
-        let text_and_keys = usize::from(plan.key_bytes) + (self.bytes - bytes);
+        let text_and_keys = key_bytes + (self.bytes - bytes);
         self.bytes = bytes;
         self.values = values;
         self.cursor = cursor;
@@ -1496,13 +1537,18 @@ impl<'a, 's> Decoder<'a, 's, '_> {
     ) -> Decoded<Value> {
         let (fields, direct) = match node {
             Node::Object(obj) => {
-                let direct = obj.direct.as_deref();
+                let mut direct = obj.direct.as_deref();
                 if let Some(plan) = direct {
-                    if first.is_none() && matches!(obj.fields[0].action,
-                        Action::Number | Action::Text | Action::Primitive | Action::Bool)
-                    {
-                        if let Some(result) = self.flat_object(&obj.fields, plan) {
-                            return result;
+                    if matches!(obj.fields[0].action, Action::Number | Action::Text | Action::Primitive | Action::Bool) {
+                        if first.is_none() {
+                            if let Some(result) = self.flat_object(&obj.fields, plan) {
+                                return result;
+                            }
+                        }
+                        // The flat cache belongs to the complete shape. Never
+                        // let a fallback install its shorter required prefix.
+                        if usize::from(plan.required_prefix) < obj.fields.len() {
+                            direct = None;
                         }
                     }
                 }
@@ -1994,6 +2040,9 @@ mod tests {
             (4, 1), // duplicated ordinal
             (4, 3), // out of range
             (5, 0), // partial flat layout
+            (5, 128), // high bit is reserved for explicit leaf actions
+            (5, 129),
+            (5, 131), // optional text action on number
             (5, 3), // number misread as text
             (5, 255),
             (8, b'x'), // duplicate name
@@ -2003,6 +2052,82 @@ mod tests {
             let mut bytes = s.bytes().to_vec();
             bytes[at + relative] = replacement;
             assert!(Schema::parse(&bytes).is_err(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn wide_flat_slots_keep_the_wire_permutation_and_error_boundaries() {
+        let make = |planned: bool, optional: bool| {
+            let mut object = vec![if planned { 15 } else { 6 }, 64, 0];
+            for i in 0..64u8 {
+                object.extend_from_slice(&[3, 0]);
+                object.extend_from_slice(format!("f{i:02}").as_bytes());
+                let child = u8::from(i == 7);
+                let flag = u8::from(optional && i % 4 == 1);
+                let action = if planned { (2 + child) | (flag << 7) } else { flag };
+                object.extend_from_slice(&[child, if planned { i } else { 0 }, action]);
+            }
+            schema(&[&[2], &[3], &object])
+        };
+        let input = |indices: Vec<u8>| {
+            let pairs = indices.into_iter().map(|i| {
+                if i == 7 { r#""f07":"\u6771""#.to_owned() } else { format!(r#""f{i:02}":{i}"#) }
+            }).collect::<Vec<_>>();
+            format!("{{{}}}", pairs.join(","))
+        };
+        let ordered = input((0..64).collect());
+        let reversed = input((0..64).rev().collect());
+        let escaped = reversed.replace("f63", "\\u006663");
+        let tail = input((0..62).chain([63, 62]).collect());
+        let sparse = input((0..64).filter(|i| i % 4 != 1).collect());
+        let sparse_rev = input((0..64).rev().filter(|i| i % 4 != 1).collect());
+        let duplicate = input((0..62).chain([63, 63]).collect());
+        let missing = input((0..63).collect());
+        let wrong = reversed.replace("\"f32\":32", "\"f32\":false");
+        let malformed = tail.replace("\"f62\":62", "\"f62\" 62");
+        let unknown = ordered.replace('}', ",\"extra\":[7]}");
+        let observe = |schema: &Schema, registry: &mut Registry, text: &str, other| {
+            let result = schema.decode(text, registry, &mut crate::buffers::Registry::default(), &mut { other });
+            result.map(|v| (registry.operation(128, &[&v], 0).unwrap(), registry.storage_bytes()))
+                .map_err(|e| (e.code, e.path, e.offset, e.fatal))
+        };
+        for optional in [false, true] {
+            let planned = make(true, optional);
+            let plain = make(false, optional);
+            let Node::Object(object) = planned.nodes.last().unwrap() else { panic!() };
+            let plan = object.direct.as_deref().unwrap();
+            let mut a = Registry::default();
+            let mut b = Registry::default();
+            // Check the fast path itself. A decoder that always fell back
+            // would also pass the external parity checks below.
+            let mut held = Vec::new();
+            for text in [&reversed, &ordered, &tail, &escaped, &sparse, &sparse_rev] {
+                let partial = text == &sparse || text == &sparse_rev;
+                if partial && !optional { continue; }
+                let count = if partial { 48 } else { 64 };
+                let mut decoder = Decoder {
+                    cursor: Cursor { text, pos: 1 }, schema: &planned, registry: &mut a,
+                    buffers: &mut crate::buffers::Registry::default(), other: 0, dynamic: false,
+                    values: count, bytes: MAX_DECODED,
+                };
+                let value = decoder.flat_object(&object.fields, plan).unwrap().unwrap();
+                assert_eq!(decoder.values, 0);
+                assert_eq!(decoder.cursor.pos, text.len());
+                assert_eq!(field(&value, "f63"), Value::Number(63.0));
+                held.push(value);
+            }
+            drop(held);
+            assert_eq!(a.storage_bytes(), 0);
+            let (_, charge) = observe(&plain, &mut b, if optional { &sparse } else { &ordered }, 0).unwrap();
+            let quota = crate::MAX_STRING_STORAGE_BYTES - charge;
+            for text in [&unknown, &ordered, &sparse, &reversed, &sparse_rev, &tail, &escaped,
+                &duplicate, &missing, &malformed, &wrong, &ordered]
+            {
+                for other in [0, quota, quota + 1] {
+                    assert_eq!(observe(&planned, &mut a, text, other), observe(&plain, &mut b, text, other),
+                        "optional={optional} other={other} {text}");
+                }
+            }
         }
     }
 

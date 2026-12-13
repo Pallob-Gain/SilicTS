@@ -2017,3 +2017,13 @@ including the 17th-table fallback, mixed receivers, accessors and reset.
 On ES3C28P the twelve-implementation fixture improved from 75.984 to
 24.874 µs/call. Application bytes went from 592,496 to 593,248 and
 static internal RAM stayed at 76,271 bytes.
+
+### S2b · planned optional fields and wide JSON
+
+The compiler puts the optional flag in bit 7 of each verified scalar
+action for flat records up to 64 keys. General and nested schemas retain
+their existing field plans. Reordered flat input uses a bounded mask
+and wire permutation outside recursive frames. Missing keys occupy no
+slot. Full schema order alone qualifies for shape caching. The new
+22-field mixed fixture also checks retained values and the exact u64 ID.
+All 27 targeted decoder tests and 16 schema tests passed.
