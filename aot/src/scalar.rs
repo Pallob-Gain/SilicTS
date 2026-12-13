@@ -5305,6 +5305,33 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_named_result_charges_only_successful_tail_copies() {
+        let mut p = guard_program(vec![
+            op(3, 2, 1, 0), op(3, 3, 0, 0),
+            Operation::Call { target: 1, destination: 4, arguments: (2 << 16) | 2 },
+            op(3, 5, 4, 0), op(3, 6, 5, 0),
+            Operation::Return { register: 6 },
+        ], 7, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.verified_tags = vec![Some(3); 7];
+        let mut target = function(vec![Operation::Return { register: 0 }], 2);
+        target.arity = 2;
+        target.verified_tags = vec![Some(3); 2];
+        p.functions.push(target);
+        let window = (5usize << uvm_runtime::aot::FORWARD_PREFIX_SHIFT) | (2 << 16);
+        let fast = fast_body(&p);
+        assert!(fast.contains(&format!("%terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 1, i32 6, i32 {window}, i32 1)")), "{fast}");
+        assert!(fast.contains("%terminal_count = add i32 %counted_0, 2"));
+        assert!(fast.contains("br i1 %ok_terminal_status, label %terminal_forwarded, label %fail_terminal_status"));
+        assert!(fast.contains("%terminal_total = add i32 %terminal_count, 2\n  store i32 %terminal_total, ptr %pending\n  br label %pc_5"));
+        for other in [op(3, 6, 2, 0), op(3, 0, 5, 0), Operation::Poll] {
+            p.functions[0].blocks[4].operation = other;
+            assert!(!fast_body(&p).contains("%terminal_status"));
+        }
+    }
+
+    #[test]
     fn borrowed_argument_chain_invalidates_only_when_a_copy_runs() {
         let mut p = guard_program(vec![
             Operation::Poll,

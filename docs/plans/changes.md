@@ -2357,3 +2357,16 @@ the emitted masks, scalar type checks and lookup elimination, then compare
 the interpreter, fixed LLVM and budgeted LLVM for aliases, exact integers,
 default evaluation order and rejection of malformed discarded fields.
 No package or device decoder change was required.
+
+### S3a · Named return aliases
+
+A verified chain of local result copies now publishes to the final return
+slot. In the string fixture the fast path skips four staging copies and
+two result copies. The original instructions remain available near storage
+or depth limits. The compiler accounts for each possible copy before entry
+and charges post-call instructions only on success. Logging a value before
+return still uses the original continuation.
+
+Ten Rust ownership tests and both focused reference-call checks passed,
+including fixed and budgeted LLVM comparison with the interpreter. The
+copy count is from generated LLVM. No device speedup is inferred.

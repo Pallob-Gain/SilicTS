@@ -205,13 +205,18 @@ and 64 alias joins each, with a 256-instruction expansion budget per caller.
 | 19–24 | Upper bound on extra copies that could own string bytes |
 
 Normally the caller materializes its argument window. A wrapper consisting
-of parameter copies, a forwarding call and its immediate return can pass
-the original parameter window instead. Resolve reordered and duplicate
-arguments to their original indices. In this case only, bits 24–31 of the
-window hold the number of skipped copies plus the logical callee arity
+of parameter copies, a forwarding call and a return can pass the original
+parameter window instead. Resolve reordered and duplicate arguments to
+their original indices. A return through a chain of local copies qualifies
+when each copy reads the previous result and writes a managed local.
+Publish directly into the final return slot. Charge post-call copies only
+on success. Any intervening check, side effect, branch, checkpoint or
+release excludes this optimization.
+
+In this case only, bits 24–31 of the window hold the total number of
+skipped copies before and after the call plus the logical callee arity
 minus one. The physical window already accounts for one copy. Suppress
 transfers and preserve the original charge for each skipped instruction.
-An intermediate checkpoint or release excludes this optimization.
 
 Check call depth and argument quota before entry. For possible temporary
 string owners, bound each copy by the total string bytes in the physical

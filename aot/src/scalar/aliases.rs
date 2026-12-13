@@ -340,8 +340,8 @@ pub(super) fn project(
 }
 
 /// Prove a terminal region of parameter aliases followed by a forwarding
-/// call and a direct return. No transient owner can be observed after the
-/// call. Use the original parameter window even for reordered, duplicated
+/// call and a return through zero or more local aliases. No transient
+/// owner escapes. Use the original window even for reordered, duplicated
 /// or overwritten aliases. Every virtual copy still counts towards quota.
 pub(super) fn terminal(
     out: &mut String,
@@ -367,7 +367,13 @@ pub(super) fn terminal(
     {
         return None;
     }
-    let call = f.blocks.len() - 2;
+    let last = f.blocks.len() - 1;
+    let call = f.blocks[..last].iter().position(|block| matches!(block.operation, Operation::Call { .. }))?;
+    // PC zero must start a separate copy prefix. A call there has its
+    // own projection and retry labels.
+    if call == 0 {
+        return None;
+    }
     let Operation::Call {
         target,
         destination,
@@ -376,12 +382,24 @@ pub(super) fn terminal(
     else {
         return None;
     };
-    let Operation::Return { register } = f.blocks[call + 1].operation else {
+    let Operation::Return { register } = f.blocks[last].operation else {
         return None;
     };
+    // A named local between the call and return is often two MOVEs.
+    // Require one unbroken chain. Never skip a check or a second use.
+    let mut result = destination;
+    for block in &f.blocks[call + 1..last] {
+        let Operation::Value { opcode: 3, a, b, .. } = block.operation else {
+            return None;
+        };
+        if b != result || a < f.arity || analysis.kinds[a].native() {
+            return None;
+        }
+        result = a;
+    }
     let first = arguments & 0xffff;
     let count = arguments >> 16;
-    if register != destination
+    if register != result
         || destination < f.arity
         || analysis.kinds[destination].native()
         || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count)
@@ -426,24 +444,31 @@ pub(super) fn terminal(
         )?
         .0
     };
-    let window =
-        f.storage_window((f.arity << 16) | ((call + count - 1) << aot::FORWARD_PREFIX_SHIFT));
+    // Reserve the post-call copies too. The result is one of the input
+    // roots, so each such copy costs at most one original window.
+    let tail = last - call - 1;
+    let copies = call + count - 1 + tail;
+    let window = f.storage_window((f.arity << 16) | (copies << aot::FORWARD_PREFIX_SHIFT));
     // PC 0 has already been charged. Keep the normal prefix intact for
     // near-limit inputs, unprojected paths, depth failures and diagnostics.
     // This edge never duplicates an executed call.
     writeln!(out, "  store i32 {call}, ptr %position_pc
-  %terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {window}, i32 {parameter})
+  %terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {register}, i32 {window}, i32 {parameter})
   %terminal_retry = icmp eq i32 %terminal_status, {}
   br i1 %terminal_retry, label %ref_cold_0, label %terminal_done
 terminal_done:
   %terminal_count = add i32 %counted_0, {call}
   store i32 %terminal_count, ptr %pending", aot::SCALAR_DECLINED).unwrap();
-    super::fast_status(
-        out,
-        "terminal_status",
-        "terminal_status",
-        &format!("pc_{}", call + 1),
-    );
+    let next = format!("pc_{last}");
+    super::fast_status(out, "terminal_status", "terminal_status",
+        if tail == 0 { &next } else { "terminal_forwarded" });
+    if tail != 0 {
+        // A failed call never executed its continuation.
+        writeln!(out, "terminal_forwarded:
+  %terminal_total = add i32 %terminal_count, {tail}
+  store i32 %terminal_total, ptr %pending
+  br label %{next}").unwrap();
+    }
     writeln!(out, "ref_cold_0:\n  store i32 0, ptr %position_pc").unwrap();
     Some(())
 }
