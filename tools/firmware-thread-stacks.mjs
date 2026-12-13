@@ -130,7 +130,7 @@ function scalarStackBytes(llvm, frames) {
 	return maximum;
 }
 
-function applicationFunctions(llvm, frames) {
+function applicationFunctions(llvm, frames, mode) {
 	// Source maps and strict floating-point lowering append !dbg/strictfp (and
 	// LLVM attribute groups) between the parameter list and opening brace. They
 	// do not change frame identity; omitting those definitions loses call edges.
@@ -156,7 +156,11 @@ function applicationFunctions(llvm, frames) {
 			if (!definition || definition.id !== id) throw new Error(`Missing native scalar implementation ${symbol}`);
 			const body = definition.body, next = new Set([...active, symbol]);
 			for (const call of body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)\(/g)) calls.add(Number(call[1]));
-			indirect ||= /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op|generator_call|generator_resume)\(/.test(body);
+			// perform::<55> returns directly from json_schema or value_operation.
+			// Accessors and user callbacks have their own invoke edges. Only the
+			// interpreter needs the conservative graph for erased instructions.
+			indirect ||= /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|async_call|promise_new|promise_op|generator_call|generator_resume)\(/.test(body)
+				|| (mode === 'vm' && /\bcall\s+i32\s+@uvm_aot_value_op\(/.test(body));
 			const helpers = [...body.matchAll(/\bcall\s+i32\s+@(uvm_aot_fn_\d+_[A-Za-z0-9_]+)\(/g)].map(call => call[1]);
 			// At low optimization the wrapper and selected implementation both have
 			// frames. When LLVM inlines a helper, its frame is already in the caller.
@@ -192,6 +196,9 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	const finish = size('finish_call') + Math.max(size('leave'), publish);
 	const read = operation => size('try_selected_read') + Math.max(checks, size('projection_fits'), assign, size(operation));
 	const helpers = {
+		// A value operation may allocate or throw, but has unwound before
+		// another application frame starts. Include its full temporary path.
+		value_op: size('perform') + Math.max(size('value_operation'), size('json_schema')),
 		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, size('enter_window')),
 		finish_call: finish,
 		finish_call_scalar: size('finish_call_scalar') + finish,
@@ -228,7 +235,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
  */
 export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot' }) {
 	if (!['aot', 'vm'].includes(mode)) throw new Error('Invalid thread stack execution mode');
-	const frames = elfStackFrames(object), functions = applicationFunctions(llvm, frames);
+	const frames = elfStackFrames(object), functions = applicationFunctions(llvm, frames, mode);
 	const runtimeFrames = archiveStackFrames(runtimeArchive);
 	if (!runtimeFrames.size) throw new Error('Rust target stack metadata is missing; thread firmware requires -Z emit-stack-sizes');
 	const runtimeFrameMaximum = [...runtimeFrames.values()].reduce((maximum, bytes) => Math.max(maximum, bytes), 0);
@@ -238,7 +245,7 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	// the largest monomorphization. Inlined helpers are already charged to their
 	// caller's emitted frame. ABI/window spill allowance is additional. A fully
 	// inlined/unknown toolchain shape retains the conservative internal fallback.
-	const trampolines = ['perform', 'async_operation', 'async_value', 'value_operation', 'promise_operation',
+	const trampolines = ['perform', 'async_operation', 'async_value', ...(mode === 'vm' ? ['value_operation'] : []), 'promise_operation',
 		'invoke_values', 'invoke_receiver', 'call_values', 'run_current', 'generator_operation',
 		'generator_create', 'generator_resume', 'generator_run', ...(mode === 'vm' ? ['interpret'] : [])];
 	// A callback can retain invoke_inputs and call_inputs together, even
@@ -248,7 +255,8 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	const transitionFrames = Object.fromEntries(retained.map(name => [name, 0]));
 	let abiFrame = 0;
 	for (const [symbol, bytes] of runtimeFrames) {
-		if (/^uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op|generator_call|generator_resume)$/.test(symbol)) abiFrame = Math.max(abiFrame, bytes);
+		if (/^uvm_aot_(?:invoke\w*|async_call|promise_new|promise_op|generator_call|generator_resume)$/.test(symbol)
+			|| (mode === 'vm' && symbol === 'uvm_aot_value_op')) abiFrame = Math.max(abiFrame, bytes);
 		if (!symbol.includes('Machine') || !symbol.includes('execution')) continue;
 		for (const name of retained) if (symbol.includes(name)) transitionFrames[name] = Math.max(transitionFrames[name], bytes);
 	}

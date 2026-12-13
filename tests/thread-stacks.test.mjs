@@ -205,12 +205,33 @@ test('managed transitions use target runtime frames while audited native calls s
 		llvm: `define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_${call}(ptr %ctx)\n ret i32 %x\n}\n` });
 	const native = make('native_call');
 	assert.equal(native.maximumPathBytes, 32, 'worker native bindings do not synchronously reenter managed callbacks');
-	for (const call of ['invoke', 'value_op', 'async_call', 'promise_new', 'promise_op', 'generator_call', 'generator_resume']) {
+	assert.equal(make('value_op').maximumPathBytes, 32, 'opcode 55 cannot enter user code');
+	for (const call of ['invoke', 'async_call', 'promise_new', 'promise_op', 'generator_call', 'generator_resume']) {
 		const managed = make(call);
 		assert.equal(managed.transitionFrames.perform, 304, 'take maximum monomorphization, not sum of alternatives');
 		assert.equal(managed.transitionReserveBytes, 1168);
 		assert.equal(managed.maximumPathBytes, 32 * 32 + 31 * 1168);
 	}
+});
+
+test('value work uses a single temporary chain even alongside recursive callbacks', () => {
+	const frames = [
+		['uvm_aot_invoke', 128], ['uvm_aot_value_op', 416],
+		machine('perform', 64), machine('value_operation', 672), machine('json_schema', 512),
+		machine('async_value', 112), machine('run_current', 48),
+		machine('invoke_inputs', 272), machine('call_inputs', 624),
+	];
+	const leaves = runtimePlan(['value_op', 'value_op'], frames);
+	assert.equal(leaves.maximumPathBytes, 32);
+	assert.equal(leaves.functions[0].indirect, false);
+	assert.deepEqual(leaves.callPaths, { value_op: 1152 });
+	assert.equal(leaves.runtimeReserveBytes, 24576 + 1280);
+	const callbacks = runtimePlan(['invoke', 'value_op'], frames);
+	assert.equal(callbacks.transitionReserveBytes, 1376);
+	assert.equal(callbacks.maximumPathBytes, 32 * 32 + 31 * 1376);
+	assert.equal(callbacks.callPaths.value_op, 1152);
+	assert.equal(callbacks.functions[0].indirect, true);
+	assert.equal(runtimePlan(['value_op'], frames, 'vm').functions[0].indirect, true);
 });
 
 test('thread implementation is selected only by linked thread imports and verified in manifests', () => {

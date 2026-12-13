@@ -3215,3 +3215,12 @@ conservative join, including earlier inputs. The [tests](../../tests/class-pruni
 cover instance and static calls, a callback, `super` and the wider case.
 All ten class effect cases passed. The two small ES3C28P packages each
 lost one unused body and 144 bytes. These are unlinked packages.
+
+### S3a worker stack accounting
+
+The AOT planner now distinguishes temporary work in opcode 55 from
+callbacks that retain a parent frame. It preserves the VM bound, depth
+limit, runtime reserve and margin. All 16 stack tests passed. The same
+ES3C28P application that failed to start a worker at 127,232 bytes
+completed with a planned 103,680 bytes. The separate Thread example
+ran both its producer and consumer with 90,880 bytes per worker.

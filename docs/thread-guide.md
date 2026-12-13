@@ -299,6 +299,11 @@ still participate in the bounded path calculation.
 
 The `callPaths` entries report the largest temporary stack costs in bytes
 for argument setup, projected reads, return, callback setup and release.
+In native builds, `callPaths.value_op` covers the ABI entry and the
+larger of the JSON and value-operation paths, including the dispatcher.
+Opcode 55 finishes before the application can call a getter or a callback.
+The compiler charges that temporary path once. Indirect invocation uses
+its own instruction and retains its full depth allowance.
 A callback or generator frame that stays active across a nested call is
 charged at each possible nesting level. The planner charges temporary work
 only once at the peak. VM builds allow for all 32 interpreter frames since
