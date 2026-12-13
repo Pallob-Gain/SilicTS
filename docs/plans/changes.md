@@ -2279,3 +2279,9 @@ paths and add explicit coverage for the optimized ones.
 These are focused reruns of the four affected files. The full workspace
 suite was not repeated. The [measurement backlog](roadmap.md#candidates-to-measure-next)
 distinguishes validating incoming JSON from saving storage for unused fields.
+
+### S5 · Mixed initialization and bounded JSON reuse
+
+Mixed layouts precompute key and slot charges. Initialization counts variable string bytes while storing each root. Failed specialization still discards its private body and takes the checked path. The speed profile can keep a single cleared typed JSON slot vector of up to 512 bytes, enough for a 22-field Reading on ESP32-S3. Raw-only firmware keeps the 256-byte bound. Uniqueness, alias, quota and pressure checks remain in force.
+
+Focused mixed layout and reuse checks passed, including exact quota, fallback, weak-reference behavior and the wider capacity boundary. Timing comparisons are tracked in the device notes.

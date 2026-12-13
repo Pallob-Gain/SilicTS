@@ -951,7 +951,11 @@ impl Registry {
         {
             let Ok(header) = object.try_borrow() else { return };
             let Properties::Shaped { slots, .. } = &header.properties else { return };
-            if slots.capacity() > 256 / std::mem::size_of::<Value>()
+            // One speed-profile spare only. Allow a complete 32-slot typed
+            // record on 16-byte Value targets, even when optional keys were
+            // absent. Raw-JSON-only firmware retains the smaller bound.
+            let max_bytes = if cfg!(any(not(target_os = "espidf"), feature = "json-decode")) { 512 } else { 256 };
+            if slots.capacity() > max_bytes / VALUE_BYTES
                 || header.prototype.is_some() || header.constructor.is_some() || !header.private.is_empty()
             { return; }
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
@@ -1072,17 +1076,11 @@ impl Registry {
         }
         if layout.mixed() {
             let mut mixed = super::record_layout::Mixed::new(layout.clone());
-            let mut complete = true;
-            for (i, value) in fields.iter().enumerate() {
-                if !mixed.set(i, value.as_ref().ok_or("uninitialized register")?) {
-                    complete = false;
-                    break;
-                }
-            }
-            if complete {
+            if let Some(charge) = mixed.initialize(fields)? {
                 // Mixed records always use the ordinary managed registry.
                 // In particular, they never enter the scalar-only GC suffix.
-                return self.allocate_record(Properties::Mixed(mixed), prototype, other);
+                self.room(OBJECT_BYTES + charge, other)?;
+                return Ok(self.publish_object(Properties::Mixed(mixed), prototype));
             }
         } else {
             let mut packed = super::record_layout::Packed::new(layout.clone());
@@ -4302,6 +4300,48 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
+    fn json_spare_reuses_wide_schema_slots_but_never_exceeds_its_byte_cap() {
+        let mut registry = Registry::default();
+        let cap = 512 / VALUE_BYTES;
+        // A full schema can reserve more slots than it fills. Keep the
+        // physical capacity bounded, but charge only the keys actually read.
+        let fields = cap - 3;
+        let keys: Vec<String> = (0..fields).map(|i| format!("k{i}")).collect();
+        let shape = registry.schema_shape(&Default::default(), keys.iter().map(String::as_str)).unwrap();
+        let key_bytes = keys.iter().map(String::len).sum::<usize>();
+        let slots = |registry: &mut Registry, capacity: usize| {
+            let mut values = registry.json_slots(capacity);
+            assert!(values.is_empty());
+            values.resize(fields, s("new"));
+            values
+        };
+        assert!(cap * VALUE_BYTES > 256);
+        let first = slots(&mut registry, cap);
+        let address = first.as_ptr();
+        let charge = key_bytes + 3 * fields;
+        let result = registry.new_json_slots(shape.clone(), first, charge, 0).unwrap();
+        let Value::Object(owner) = result else { panic!() };
+        let header = Rc::as_ptr(&owner);
+        let quota = MAX_STRING_STORAGE_BYTES - registry.storage_bytes();
+        registry.recycle_json(owner);
+        assert_eq!(registry.storage_bytes(), 0);
+        let next = slots(&mut registry, cap);
+        assert_eq!(next.as_ptr(), address);
+        let result = registry.new_json_slots(shape.clone(), next, charge, quota).unwrap();
+        let Value::Object(owner) = result else { panic!() };
+        assert_eq!(Rc::as_ptr(&owner), header);
+        registry.recycle_json(owner);
+        let next = slots(&mut registry, cap);
+        assert!(registry.new_json_slots(shape.clone(), next, charge, quota + 1).is_err());
+        let oversized = slots(&mut registry, cap + 1);
+        let result = registry.new_json_slots(shape, oversized, charge, 0).unwrap();
+        let Value::Object(owner) = result else { panic!() };
+        registry.recycle_json(owner);
+        assert!(registry.json_spare.is_none());
     }
 
     #[cfg(feature = "reuse-json-block")]

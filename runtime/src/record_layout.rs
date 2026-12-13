@@ -15,7 +15,9 @@ pub(crate) struct Layout {
     fields: Cow<'static, [Field]>,
     byte_len: u16,
     roots: u8,
-    storage_bytes: usize,
+    // Constant logical charge for a complete body, excluding managed values.
+    // Reuses the word formerly occupied by the descriptor's storage charge.
+    body_charge: usize,
 }
 /// Owner-created schemas use reference counting. A descriptor embedded in
 /// a fixed image has program lifetime and never needs a refcount or a copy.
@@ -76,18 +78,28 @@ impl Layout {
         if Field::wide(bytes, roots) {
             return Err("wide record support is not linked".into());
         }
-        let storage_bytes = std::mem::size_of::<Self>()
-            + output.len() * std::mem::size_of::<Field>()
-            + keys;
+        let body_charge = Self::body_charge(output.len(), keys);
         Ok(Self {
             fields: Cow::Owned(output),
             byte_len: byte_len as u16,
             roots,
-            storage_bytes,
+            body_charge,
         })
     }
+    const fn body_charge(count: usize, keys: usize) -> usize {
+        count * 3 * std::mem::size_of::<Value>() + keys
+    }
     pub(crate) const fn linked(fields: &'static [Field], byte_len: u16, roots: u8) -> Self {
-        Self { fields: Cow::Borrowed(fields), byte_len, roots, storage_bytes: 0 }
+        // Generated descriptors compute this once at Rust compile time.
+        let mut keys = 0;
+        let mut i = 0;
+        while i < fields.len() {
+            let Cow::Borrowed(key) = &fields[i].key else { panic!("fixed field requires a static key") };
+            keys += key.len();
+            i += 1;
+        }
+        Self { fields: Cow::Borrowed(fields), byte_len, roots,
+            body_charge: Self::body_charge(fields.len(), keys) }
     }
     pub fn fields(&self) -> &[Field] {
         &self.fields
@@ -105,7 +117,9 @@ impl Layout {
         self.roots != 0
     }
     pub fn storage_bytes(&self) -> usize {
-        self.storage_bytes
+        if matches!(self.fields, Cow::Borrowed(_)) { return 0; }
+        let keys = self.body_charge - Self::body_charge(self.len(), 0);
+        std::mem::size_of::<Self>() + self.len() * std::mem::size_of::<Field>() + keys
     }
 }
 
@@ -409,10 +423,33 @@ impl Mixed {
         };
         Self { layout, data }
     }
+    // Initialize from the already evaluated STRUCT_NEW window in one pass.
+    // A mismatch discards this private body and takes the ordinary fallback.
+    pub fn initialize(&mut self, fields: &[Option<Value>]) -> Result<Option<usize>> {
+        debug_assert_eq!(fields.len(), self.layout.len());
+        let mut charge = self.layout.body_charge;
+        let (words, roots) = self.data.parts_mut();
+        for (field, slot) in self.layout.fields().iter().zip(fields) {
+            let value = slot.as_ref().ok_or("uninitialized register")?;
+            if field.kind == 13 {
+                charge += value.string_bytes();
+                roots[usize::from(field.offset)] = value.clone();
+            } else if !Self::store_scalar(words, field, value) {
+                return Ok(None);
+            }
+        }
+        debug_assert_eq!(charge, self.storage_bytes());
+        Ok(Some(charge))
+    }
+    #[inline]
+    fn store_scalar(words: &mut [u64], field: &Field, value: &Value) -> bool {
+        let Some(bits) = value_bits(value, field.kind) else { return false };
+        if !canonical_bits(field.kind, bits) { return false; }
+        Packed::write_field(words, field, bits);
+        true
+    }
     pub fn storage_bytes(&self) -> usize {
-        self.layout.len() * 3 * std::mem::size_of::<Value>()
-            + self.layout.fields.iter().map(|field| field.key.len()).sum::<usize>()
-            + self.data.parts().1.iter().map(Value::string_bytes).sum::<usize>()
+        self.layout.body_charge + self.data.parts().1.iter().map(Value::string_bytes).sum::<usize>()
     }
     pub fn get(&self, index: usize) -> crate::object_shapes::PropertyValue<'_> {
         use crate::object_shapes::PropertyValue;
@@ -435,8 +472,7 @@ impl Mixed {
             self.data.parts_mut().1[root] = value.clone();
             return true;
         }
-        let Some(bits) = value_bits(value, field.kind) else { return false };
-        self.set_native_scalar_at(index, field.kind, bits)
+        Self::store_scalar(self.data.parts_mut().0, field, value)
     }
     pub fn scalar_kind_at(&self, index: usize, kind: u8) -> bool {
         kind != 13 && self.layout.fields.get(index).is_some_and(|f| f.kind == kind)
