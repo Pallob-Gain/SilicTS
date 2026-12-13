@@ -2658,6 +2658,39 @@ pub(super) fn execute_arguments(
         imports, constants, states, changed, budget, metrics, live_strings, native, assets, compiled)
 }
 
+// One lazily allocated spare per runtime, shared by external synchronous
+// callbacks and binding refreshes. Never store a Value or a suspended frame
+// between entries. An active machine owns its vectors exclusively.
+#[derive(Default)]
+pub(super) struct EntryScratch(Option<Box<EntryBuffers>>);
+
+#[derive(Default)]
+struct EntryBuffers {
+    slots: Vec<Option<Value>>,
+    callers: Vec<SuspendedFrame>,
+}
+
+impl EntryScratch {
+    const LIMIT: usize = 2048;
+
+    fn eligible(f: &Function) -> bool {
+        !f.is_async && !f.is_generator
+            && f.registers <= Self::LIMIT / std::mem::size_of::<Option<Value>>()
+    }
+
+    fn save(&mut self, registers: Registers, callers: Vec<SuspendedFrame>) {
+        debug_assert!(callers.is_empty());
+        let slots = registers.into_empty();
+        let bytes = slots.capacity() * std::mem::size_of::<Option<Value>>()
+            + callers.capacity() * std::mem::size_of::<SuspendedFrame>();
+        if bytes > Self::LIMIT || bytes == 0 {
+            self.0 = None;
+        } else {
+            **self.0.get_or_insert_with(Default::default) = EntryBuffers { slots, callers };
+        }
+    }
+}
+
 // Keep the closure owner alive while copying directly into the callee.
 // Captures precede the user arguments, just like the compiler's arity table.
 #[derive(Default)]
@@ -2665,6 +2698,7 @@ pub(super) struct Inputs<'a> {
     pub captures: &'a [Value],
     pub arguments: &'a [Value],
     pub dependencies: Vec<u64>,
+    pub scratch: Option<&'a mut EntryScratch>,
 }
 
 pub(super) fn execute_bound(
@@ -2682,7 +2716,7 @@ pub(super) fn execute_bound(
     assets: &Assets,
     compiled: Option<&CompiledProgram>,
 ) -> std::result::Result<(Value, Vec<u64>, usize), ExecutionFailure> {
-    let Inputs { captures, arguments, dependencies } = inputs;
+    let Inputs { captures, arguments, dependencies, scratch } = inputs;
     if captures.len() != functions[entry].captures
         || captures.len() + arguments.len() != functions[entry].arity
     {
@@ -2692,6 +2726,17 @@ pub(super) fn execute_bound(
             pc: 0,
         });
     }
+    let mut scratch = scratch.filter(|_| EntryScratch::eligible(&functions[entry]));
+    let count = functions[entry].registers;
+    let (registers, suspended) =
+        if let Some(buffers) = scratch.as_deref_mut().and_then(|s| s.0.as_deref_mut()) {
+            debug_assert!(buffers.slots.is_empty() && buffers.callers.is_empty());
+            buffers.slots.reserve_exact(count);
+            buffers.slots.resize_with(count, || None);
+            (std::mem::take(&mut buffers.slots).into(), std::mem::take(&mut buffers.callers))
+        } else {
+            (vec![None; count].into(), Vec::new())
+        };
     let mut machine = Machine {
         assets,
         functions,
@@ -2704,10 +2749,10 @@ pub(super) fn execute_bound(
         live_strings,
         native,
         function_id: entry,
-        registers: vec![None; functions[entry].registers].into(),
+        registers,
         register_strings: 0,
         retained_storage: None,
-        suspended: Vec::new(),
+        suspended,
         suspended_strings: 0,
         dependencies,
         returned: None,
@@ -2782,6 +2827,9 @@ pub(super) fn execute_bound(
     }
     if status == OK && machine.error.is_none() && machine.suspended.is_empty() {
         if let Some(value) = machine.returned.take() {
+            if let Some(scratch) = scratch {
+                scratch.save(machine.registers, machine.suspended);
+            }
             return Ok((value, machine.dependencies, machine.failure.pc as usize));
         }
     }
@@ -2798,6 +2846,9 @@ pub(super) fn execute_bound(
 include!("generator_execution.rs");
 include!("async_execution.rs");
 include!("promise_execution.rs");
+#[cfg(test)]
+#[path = "entry_scratch_tests.rs"]
+mod entry_scratch_tests;
 #[cfg(test)]
 #[path = "aot_property_tests.rs"]
 mod aot_property_tests;

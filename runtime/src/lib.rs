@@ -3349,7 +3349,10 @@ pub struct Runtime {
     states: Vec<Value>,
     widgets: Vec<Widget>,
     dependencies: Vec<Vec<u64>>,
-    change_mask: Vec<u64>,
+    // The mask length is fixed for a mount. Its old capacity word
+    // now holds the optional entry spare, at no extra Runtime size.
+    change_mask: Box<[u64]>,
+    entry_scratch: execution::EntryScratch,
     updates: Vec<(usize, Property, Value)>,
     /// Last style revision handed out; never reset, so hosts comparing a
     /// widget's revision cannot confuse records across resets.
@@ -3500,7 +3503,8 @@ impl Runtime {
             states: Vec::new(),
             widgets: Vec::new(),
             dependencies: Vec::new(),
-            change_mask: Vec::new(),
+            change_mask: Box::default(),
+            entry_scratch: Default::default(),
             updates: Vec::new(),
             style_revision: 0,
             metrics: Metrics::default(),
@@ -3624,8 +3628,9 @@ impl Runtime {
             self.fail(Failure::execution(error, "binding"));
         } else if let Err(error) = self.commit_platform_serial() {
             self.platform_failure(error, "async");
+        } else {
+            self.change_mask = changed;
         }
-        self.change_mask = changed;
         true
     }
     /// How long a host may sleep before this runtime has work, provided the
@@ -3802,7 +3807,8 @@ impl Runtime {
         self.states.clear();
         self.widgets.clear();
         self.dependencies.clear();
-        self.change_mask.clear();
+        self.change_mask = Box::default();
+        self.entry_scratch = Default::default();
         self.updates.clear();
         self.disposed = true;
         self.live_strings = 0;
@@ -3989,7 +3995,7 @@ impl Runtime {
             let (value, dependencies, return_pc) = execute_entry(
                 &self.package,
                 binding.function,
-                execution::Inputs { dependencies, ..Default::default() },
+                execution::Inputs { dependencies, scratch: Some(&mut self.entry_scratch), ..Default::default() },
                 &mut self.states,
                 &mut [],
                 self.budget,
@@ -4308,10 +4314,11 @@ impl Runtime {
 
     // Callbacks and async turns are serialized by the execution owner.
     // One scratch mask per owner is bounded by 1024 state slots (128 B).
-    fn take_change_mask(&mut self) -> Vec<u64> {
+    fn take_change_mask(&mut self) -> Box<[u64]> {
         let mut bits = std::mem::take(&mut self.change_mask);
-        bits.clear();
-        bits.resize(self.states.len().div_ceil(64), 0);
+        let words = self.states.len().div_ceil(64);
+        if bits.len() != words { return vec![0; words].into_boxed_slice(); }
+        bits.fill(0);
         bits
     }
 
@@ -4320,7 +4327,7 @@ impl Runtime {
         let result = execute_entry(
             &self.package,
             function,
-            execution::Inputs { captures, arguments, ..Default::default() },
+            execution::Inputs { captures, arguments, scratch: Some(&mut self.entry_scratch), ..Default::default() },
             &mut self.states,
             &mut changed,
             self.budget,
@@ -4338,8 +4345,9 @@ impl Runtime {
             self.fail(Failure::execution(error, "binding"));
         } else if let Err(error) = self.commit_platform_serial() {
             self.platform_failure(error, phase);
+        } else {
+            self.change_mask = changed;
         }
-        self.change_mask = changed;
     }
 
     #[cfg(feature = "simulation")]

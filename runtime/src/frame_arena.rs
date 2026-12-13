@@ -186,6 +186,14 @@ impl Registers {
         self.base = caller.start as usize;
     }
 
+    /// Only a completed root can be reused by another event. Drop the
+    /// complete set of values before exposing the allocation to the owner.
+    pub(super) fn into_empty(mut self) -> Vec<Option<Value>> {
+        debug_assert_eq!(self.base, 0);
+        self.slots.clear();
+        self.slots
+    }
+
     pub(super) fn suspend(&mut self) -> Vec<Option<Value>> {
         // Only a root await or yield may suspend. SavedRegisters compacts a
         // suspended frame to its live storage, excluding unused capacity.

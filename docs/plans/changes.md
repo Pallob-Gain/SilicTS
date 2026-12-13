@@ -2770,3 +2770,7 @@ Class ID ranges or caller selectors can share equivalent formulas and choose a d
 ### Mixed record ownership on fixed targets
 
 A verified image without thread or private-field operations drops each object's unused private vector. Eligible mixed bodies keep a traced slot and a numeric word in their owner, with a compile-time size check. The registry amortizes weak pruning while rechecking capacity and storage before a limit failure. Tests check alias writes, exact quota and address stability. The combined ES3C28P fixture still shows appreciable mixed-call costs.
+
+### Bounded host event storage
+
+Successful synchronous callbacks and binding entries may return cleared registers and caller storage to one owner-local spare of at most 2 KiB. Suspended or failed calls do not publish active frames. Reset and disposal release the spare. Focused tests cover reuse, ownership, lifecycle and the capacity limit.
