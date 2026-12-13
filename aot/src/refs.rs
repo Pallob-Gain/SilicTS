@@ -641,6 +641,48 @@ mod tests {
     }
 
     #[test]
+    fn catch_edges_prove_copies_only_for_the_owners_they_publish() {
+        let mut p = fixture(2);
+        let f = &mut p.functions[0];
+        f.arity = 2;
+        f.registers = 5;
+        f.verified_tags = vec![None; 5];
+        f.blocks = blocks(&[
+            copy(2, 0), Throw { register: 0 }, Return { register: 1 },
+            copy(2, 3), Return { register: 2 },
+        ]);
+        f.blocks[1].catch = Some(CatchTarget { block: 3, register: 3 });
+        let check = |p: &Program, needed| {
+            let triple = "x86_64-pc-windows-msvc";
+            let fixed = crate::emit_fixed_llvm(p, triple).unwrap();
+            let dual = crate::emit_llvm(p, triple).unwrap();
+            for (ir, name) in [(&fixed, "define i32 @uvm_aot_fn_0("),
+                               (&dual, "define internal i32 @uvm_aot_fn_0_fast(")] {
+                let body = ir.split(name).nth(1).unwrap().split('}').next().unwrap();
+                assert!(body.contains("%counted_3 = add i32 %count_3, 1"));
+                assert_eq!(body.contains("%value_3 = call i32 @uvm_aot_move("), needed);
+            }
+        };
+        check(&p, false);
+        p.functions[0].blocks[1].operation = Throw { register: 1 };
+        check(&p, true);
+        p.functions[0].blocks[1].operation = Throw { register: 0 };
+        p.functions[0].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 2 });
+        check(&p, true); // catch entry release retires the previous copy
+        p.functions[0].releases.clear();
+        p.functions[0].blocks[1].operation = Call { target: 1, destination: 2, arguments: 2 << 16 };
+        check(&p, true); // a callee may throw a different value
+        p.functions[0].blocks[3].operation = copy(2, 0);
+        check(&p, false); // a failed call retains the original destination
+        p.functions[0].blocks[1].catch = Some(CatchTarget { block: 3, register: 2 });
+        check(&p, true); // binding overwrites it
+        p.functions[0].blocks[1].catch = Some(CatchTarget { block: 3, register: 3 });
+        p.functions[0].blocks[2].operation = Jump { target: 3 };
+        p.functions[1].blocks[0].operation = Return { register: 1 };
+        check(&p, true); // normal edge returns the other argument
+    }
+
+    #[test]
     fn caught_highest_input_uses_the_full_identity_mask() {
         let mut p = fixture(32);
         let f = &mut p.functions[1];

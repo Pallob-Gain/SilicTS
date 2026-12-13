@@ -192,7 +192,7 @@ fn intersect(old: &mut [usize], other: &[usize]) -> bool {
 /// a back edge alone cannot eliminate the first quota-bearing copy.
 fn available_copies(
     p: &Program, f: &Function, analysis: &Analysis,
-    writes_at: &[BTreeSet<usize>], incoming: &[BTreeSet<usize>],
+    writes_at: &[BTreeSet<usize>],
 ) -> BTreeSet<usize> {
     use crate::values::successors;
     use std::collections::VecDeque;
@@ -208,7 +208,8 @@ fn available_copies(
         let Operation::Value { b, .. } = f.blocks[pc].operation else { unreachable!() };
         Some((slot, owner.unwrap_or(f.registers + b)))
     }).collect();
-    if !copies.iter().flatten().any(|&(slot, _)| writes_at[slot].len() > 1) {
+    let bindings: BTreeSet<_> = f.blocks.iter().filter_map(|b| b.catch.map(|c| c.register)).collect();
+    if !copies.iter().flatten().any(|&(slot, _)| writes_at[slot].len() > 1 || bindings.contains(&slot)) {
         return BTreeSet::new();
     }
     // These operations always execute. Only their successful result can
@@ -233,8 +234,16 @@ fn available_copies(
     }).collect();
     let mut before = vec![Vec::new(); n];
     let mut kill = vec![Vec::new(); n];
+    // Releases are unconditional on entry. A catch binding, in contrast,
+    // is installed only by a particular exceptional predecessor.
+    for row in &f.releases {
+        let mut dead = row.dead;
+        while dead != 0 {
+            before[row.pc as usize].push(row.first as usize + dead.trailing_zeros() as usize);
+            dead &= dead - 1;
+        }
+    }
     for reg in 0..f.registers {
-        for &pc in &incoming[reg] { before[pc].push(reg); }
         for &pc in &writes_at[reg] { kill[pc].push(reg); }
     }
     let mut entry = vec![None; n];
@@ -244,7 +253,7 @@ fn available_copies(
     let mut redundant = BTreeSet::new();
     while let Some(pc) = work.pop_front() {
         let cost = f.registers * (1 + before[pc].len() + kill[pc].len()
-            + usize::from(transfers[pc].is_some()));
+            + usize::from(transfers[pc].is_some()) + 2 * usize::from(f.blocks[pc].catch.is_some()));
         if cost > budget { return BTreeSet::new(); }
         budget -= cost;
         let mut labels = entry[pc].as_ref().unwrap().clone();
@@ -272,7 +281,6 @@ fn available_copies(
             };
             Some((slot, survivor))
         });
-        for &slot in &kill[pc] { detach(&mut labels, slot); }
         let mut merge = |next: usize, facts: &[usize]| {
             if let Some(old) = &mut entry[next] {
                 if !intersect(old, facts) { return; }
@@ -281,8 +289,30 @@ fn available_copies(
             }
             work.push_back(next);
         };
-        // Never propagate the new destination to an exceptional edge.
-        if let Some(catch) = f.blocks[pc].catch { merge(catch.block, &labels); }
+        if let Some(catch) = f.blocks[pc].catch {
+            let mut caught = labels.clone();
+            let op = f.blocks[pc].operation;
+            // finish_call publishes only on success. The old destination
+            // survives unwinding unless the catch itself replaces it.
+            if !matches!(op, Operation::Call { .. }) {
+                for &slot in &kill[pc] { detach(&mut caught, slot); }
+            }
+            let slot = catch.register;
+            // A local THROW clones the original value. The binding is an
+            // independent owner even when the source is subsequently killed.
+            if let Operation::Throw { register } = op {
+                if register != slot {
+                    detach(&mut caught, slot);
+                    if !analysis.kinds[slot].native() && !analysis.kinds[register].native() {
+                        caught[slot] = caught[register];
+                    }
+                }
+            } else {
+                detach(&mut caught, slot);
+            }
+            merge(catch.block, &caught);
+        }
+        for &slot in &kill[pc] { detach(&mut labels, slot); }
         if let Some((slot, id)) = copies[pc].or(result) { labels[slot] = source(&labels, id); }
         successors(f, pc, |next| merge(next, &labels));
     }
@@ -344,7 +374,7 @@ impl Staged {
             }
         }
 
-        staged.redundant = available_copies(p, f, analysis, &writes_at, &incoming);
+        staged.redundant = available_copies(p, f, analysis, &writes_at);
         for &pc in &staged.redundant {
             // A compiler-proven no-op cannot invalidate another pair.
             if let Operation::Value { a, .. } = f.blocks[pc].operation {

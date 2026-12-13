@@ -3104,3 +3104,7 @@ Use one class ID read for related and unrelated closed implementations of the sa
 ### Returned inputs and private awaits
 
 Trace copies saved before parameter writes, local throws and the previous destination on call failure. Reuse an identity only after every path agrees. Retain the independent transfer and unwinding checks. All 18 ownership tests passed, including argument 31 through a handler. Eligible private awaits can keep buffers, views, collections, iterators and typed objects in the existing owner. The 34 focused async tests passed with alias checks, job order, release and quota failure coverage.
+
+### Reference copies across handlers
+
+Keep catch assignment on its own edge. A local throw copies its original owner and a failed synchronous call leaves the old destination intact. Normal and exceptional predecessors must still agree after entry releases. Both emitters keep the first copy and the cost of every executed instruction. All 19 reference tests passed.
