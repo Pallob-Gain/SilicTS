@@ -306,16 +306,23 @@ impl Packed {
     }
 }
 
-// A single allocation for a small escaping record. The two regions are
-// disjoint Rust fields, so numeric stores can never overwrite managed data.
-// References use ordinary Value ownership, drop and collector traversal.
+// The two regions are disjoint Rust fields, so numeric stores cannot
+// overwrite managed data. Put the root first so the inline variant can
+// share its Value discriminant niche with the out-of-line variants.
 #[derive(Debug)]
+#[repr(C)]
 struct Body<const N: usize, const R: usize> {
-    words: [u64; N],
     roots: [Value; R],
+    words: [u64; N],
 }
 #[derive(Debug)]
 enum Payload {
+    // Spend the omitted private-slot Vec on a traced field and one word.
+    // The Rc owner pins both regions after publication. Test builds also
+    // exercise this representation on the host.
+    #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
+        feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
+    Inline(Body<1, 1>),
     Small(Box<Body<2, 1>>),
     Regular(Box<Body<4, 2>>),
     // The lengths fit beside the discriminant, including on 32-bit targets.
@@ -327,8 +334,6 @@ enum Payload {
         roots: u8,
     },
 }
-
-const _: () = assert!(std::mem::size_of::<Payload>() == 2 * std::mem::size_of::<usize>());
 
 #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
 impl Payload {
@@ -380,6 +385,9 @@ impl Payload {
     #[inline]
     fn parts(&self) -> (&[u64], &[Value]) {
         match self {
+            #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
+                feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
+            Self::Inline(data) => (&data.words, &data.roots),
             Self::Small(data) => (&data.words, &data.roots),
             Self::Regular(data) => (&data.words, &data.roots),
             #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
@@ -398,6 +406,9 @@ impl Payload {
     #[inline]
     fn parts_mut(&mut self) -> (&mut [u64], &mut [Value]) {
         match self {
+            #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
+                feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
+            Self::Inline(data) => (&mut data.words, &mut data.roots),
             Self::Small(data) => (&mut data.words, &mut data.roots),
             Self::Regular(data) => (&mut data.words, &mut data.roots),
             #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
@@ -420,10 +431,20 @@ pub(crate) struct Mixed {
     pub layout: LayoutRef,
     data: Payload,
 }
-const _: () = assert!(std::mem::size_of::<Mixed>() <= std::mem::size_of::<Packed>());
+#[cfg(not(any(test, all(target_os = "espidf", feature = "rooted-fields",
+    feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint"))))))]
+const _: () = {
+    assert!(std::mem::size_of::<Payload>() == 2 * std::mem::size_of::<usize>());
+    assert!(std::mem::size_of::<Mixed>() <= std::mem::size_of::<Packed>());
+};
 impl Mixed {
     pub fn new(layout: LayoutRef) -> Self {
         assert!(layout.mixed());
+        #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
+            feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
+        if layout.roots == 1 && layout.byte_len() == 8 {
+            return Self { layout, data: Payload::Inline(Body { words: [0], roots: [Value::Undefined] }) };
+        }
         let data = if layout.roots == 1 && layout.byte_len() <= 16 {
             Payload::Small(Box::new(Body { words: [0; 2], roots: [Value::Undefined] }))
         } else {
@@ -689,7 +710,7 @@ mod tests {
     }
     #[test]
     fn wide_mixed_record_preserves_small_allocations_and_allows_boundaries() {
-        for (scalars, roots) in [(2, 1), (4, 2), (5, 1), (1, 3), (30, 1), (1, 30), (63, 1), (1, 63)] {
+        for (scalars, roots) in [(1, 1), (2, 1), (4, 2), (5, 1), (1, 3), (30, 1), (1, 30), (63, 1), (1, 63)] {
             let fields = (0..scalars + roots)
                 .map(|i| (i.to_string(), if i < scalars { 11 } else { 13 }))
                 .collect();
@@ -697,6 +718,7 @@ mod tests {
             assert_eq!(layout.wide(), scalars > 4 || roots > 2);
             let mut mixed = Mixed::new(layout);
             match &mixed.data {
+                Payload::Inline(_) => assert_eq!((scalars, roots), (1, 1)),
                 Payload::Small(_) => assert_eq!((scalars, roots), (2, 1)),
                 Payload::Regular(_) => assert_eq!((scalars, roots), (4, 2)),
                 Payload::Wide { .. } => assert!(scalars > 4 || roots > 2),

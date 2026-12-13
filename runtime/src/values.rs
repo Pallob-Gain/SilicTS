@@ -103,12 +103,38 @@ impl Property {
             + self.setter.string_bytes()
     }
 }
+// Fixed images with no private operations and no thread imports can
+// never acquire a private edge. Keep the collector's empty iteration and
+// clearing interfaces, but omit the three-word Vec from every object.
+type PrivateField = (Rc<RefCell<Object>>, Value);
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots", not(feature = "threading"))))]
+type PrivateSlots = Vec<PrivateField>;
+#[cfg(all(target_os = "espidf", feature = "fixed-no-private-slots", not(feature = "threading")))]
+use no_private::PrivateSlots;
+#[cfg(all(target_os = "espidf", feature = "fixed-no-private-slots", not(feature = "threading")))]
+mod no_private {
+    use super::PrivateField;
+
+    #[derive(Debug, Default)]
+    pub(crate) struct PrivateSlots;
+    impl PrivateSlots {
+        pub(crate) fn is_empty(&self) -> bool { true }
+        pub(crate) fn clear(&mut self) {}
+        pub(crate) fn iter(&self) -> std::iter::Empty<&PrivateField> { std::iter::empty() }
+    }
+    impl<'a> IntoIterator for &'a PrivateSlots {
+        type Item = &'a PrivateField;
+        type IntoIter = std::iter::Empty<Self::Item>;
+        fn into_iter(self) -> Self::IntoIter { self.iter() }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Object {
     pub properties: Properties,
     pub prototype: Option<Rc<RefCell<Object>>>,
     pub constructor: Option<Value>,
-    pub private: Vec<(Rc<RefCell<Object>>, Value)>,
+    pub private: PrivateSlots,
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     pub symbols: Option<Box<Vec<(u8, Property)>>>,
 }
@@ -145,6 +171,16 @@ struct LegacyObjectCharge {
     private: Vec<(Rc<RefCell<Object>>, Value)>,
 }
 const OBJECT_BYTES: usize = std::mem::size_of::<LegacyObjectCharge>();
+
+// Before inlining, the Packed variant alone required two more words
+// than the Vec in LegacyObjectCharge. Do not grow ordinary MCU objects.
+#[cfg(all(target_os = "espidf", feature = "rooted-fields",
+    feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint"))))]
+const _: () = {
+    // LegacyObjectCharge also predates the optional symbol table.
+    let words = 2 + (cfg!(feature = "iterator-protocols") as usize);
+    assert!(std::mem::size_of::<Object>() <= OBJECT_BYTES + words * std::mem::size_of::<usize>());
+};
 
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
 pub(super) fn flat_json_charge(fields: usize, text_and_keys: usize) -> usize {
@@ -972,7 +1008,7 @@ impl Registry {
             properties,
             prototype,
             constructor: None,
-            private: Vec::new(),
+            private: PrivateSlots::default(),
             #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
             symbols: None,
         }));
@@ -1147,7 +1183,20 @@ impl Registry {
             if let Some(charge) = mixed.initialize(fields)? {
                 // Mixed records always use the ordinary managed registry.
                 // In particular, they never enter the scalar-only GC suffix.
-                self.room(OBJECT_BYTES + charge, other)?;
+                // Weak counts overestimate live slots. Below both limits
+                // the exact count cannot change the admission decision.
+                // Prune every 16 slots so temporary headers cannot pile up.
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+                let threshold = super::gc::CONTAINER_PRESSURE - 1;
+                #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+                let threshold = MAX_CONTAINERS;
+                if cfg!(any(not(target_os = "espidf"), feature = "rooted-fields"))
+                    && self.objects.len() & 15 != 0 && self.container_slots() < threshold
+                {
+                    self.check_growth(OBJECT_BYTES + charge, other)?;
+                } else {
+                    self.room(OBJECT_BYTES + charge, other)?;
+                }
                 return Ok(self.publish_object(Properties::Mixed(mixed), prototype));
             }
         } else {
@@ -3350,6 +3399,76 @@ mod tests {
         r.operation(op, &args.iter().collect::<Vec<_>>(), 0)
             .unwrap()
     }
+    #[test]
+    fn mixed_inline_record_keeps_scalar_and_root_in_owner_across_alias_writes() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let mut r = Registry::default();
+        let layout = LayoutRef::new(Layout::checked(vec![
+            ("x".into(), 11), ("child".into(), 13),
+        ], 9).unwrap());
+        let child = r.new_object(None, 0).unwrap();
+        let weak = Rc::downgrade(object(&child).unwrap());
+        let init = [Some(n(4.0)), Some(child)];
+        let value = r.new_struct(&layout, &Value::Null, &init, 0).unwrap();
+        drop(init);
+        let alias = value.clone();
+        let addresses = |value: &Value| {
+            let mut header = object(value).unwrap().borrow_mut();
+            let start = std::ptr::from_ref(&*header) as usize;
+            let end = start + std::mem::size_of::<Object>();
+            let Properties::Mixed(body) = &mut header.properties else { panic!() };
+            assert!(body.layout.same(&layout));
+            let scalar = body.scalar_slot(0, 11).unwrap() as usize;
+            let root = std::ptr::from_ref(&*body.get(1)) as usize;
+            assert!(scalar >= start && scalar + 8 <= end);
+            assert!(root >= start && root + VALUE_BYTES <= end);
+            assert_eq!(scalar % std::mem::align_of::<u64>(), 0);
+            (scalar, root)
+        };
+        let before = addresses(&value);
+        assert_eq!(weak.strong_count(), 1);
+        assert_eq!(r.storage_bytes(), 2 * OBJECT_BYTES + 6 * VALUE_BYTES + 6);
+        r.set_key(&alias, "x", n(-0.0), 0).unwrap();
+        r.set_key(&alias, "child", s("new"), 0).unwrap();
+        assert_eq!(weak.strong_count(), 0);
+        assert_eq!(addresses(&alias), before);
+        assert_eq!(get(&value, "child").unwrap(), s("new"));
+        assert_eq!(object(&value).unwrap().borrow().properties.native_scalar_at(0, 11), Some((-0.0f64).to_bits()));
+        assert_eq!(r.storage_bytes(), OBJECT_BYTES + 6 * VALUE_BYTES + 9);
+        drop((value, alias));
+        assert_eq!(r.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn mixed_allocation_batches_weak_pruning_but_rechecks_pressure_and_quota() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let mut r = Registry::default();
+        let scalar = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let leaf = r.new_record(scalar, 0).unwrap();
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 11), ("y".into(), 13)]).unwrap());
+        let init = [Some(n(1.0)), Some(s("a"))];
+        let base = r.storage_bytes();
+        let quota = MAX_STRING_STORAGE_BYTES - base - OBJECT_BYTES - 6 * VALUE_BYTES - 3;
+        assert!(r.new_struct(&layout, &Value::Null, &init, quota + 1).is_err());
+        for _ in 0..64 {
+            let value = r.new_struct(&layout, &Value::Null, &init, 0).unwrap();
+            assert!(r.objects.len() <= 16);
+            assert_eq!(r.scalar_tail, 1);
+            assert!(r.objects.last().unwrap().upgrade().unwrap().borrow().scalar_leaf());
+            assert!(r.tracked_objects().last().unwrap().ptr_eq(&Rc::downgrade(object(&value).unwrap())));
+        }
+        assert_eq!(r.storage_bytes(), base);
+        let mut live = vec![r.new_struct(&layout, &Value::Null, &init, quota).unwrap()];
+        for _ in 2..MAX_CONTAINERS {
+            live.push(r.new_struct(&layout, &Value::Null, &init, 0).unwrap());
+        }
+        assert!(r.new_struct(&layout, &Value::Null, &init, 0).unwrap_err().contains("limit exceeded"));
+        live.pop();
+        assert!(r.new_struct(&layout, &Value::Null, &init, 0).is_ok());
+        drop((leaf, live));
+        assert_eq!(r.storage_bytes(), 0);
+    }
+
     #[test]
     fn mixed_layout_preserves_slots_aliases_exact_quota_and_mismatch_fallback() {
         let mut r = Registry::default();
