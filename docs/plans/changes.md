@@ -2118,3 +2118,10 @@ numeric lowering, typed heap and unwrap compilation. Each passed on focused
 rerun after the fixture changes described above. The original aggregate
 run exited with errors. No second full run was performed. The linked
 mixed firmware checks passed during the aggregate run.
+
+### Platform scope in the README
+
+The [README](../../readme.md) describes the native compilation pipeline
+independently of the target. It identifies ESP32-S3 as the current firmware
+target and broader embedded platform support as future work. The build
+example and measurements remain specific to the hardware used.

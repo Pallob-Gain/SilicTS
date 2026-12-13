@@ -1,6 +1,6 @@
 # SilicTS
 
-**SilicTS compiles TypeScript and TSX into native machine code for the ESP32-S3.**
+**SilicTS compiles TypeScript and TSX into native machine code for embedded systems.**
 Write a sensor driver, a touchscreen interface or a web server in TypeScript.
 The default firmware build uses LLVM ahead-of-time compilation, so the chip
 executes your application directly without a JavaScript engine or bytecode interpreter.
@@ -8,6 +8,9 @@ executes your application directly without a JavaScript engine or bytecode inter
 **Our goal is to match the speed of hand-written C++ or Rust on the same hardware.**
 We prioritize execution speed, then RAM use, then flash size. SilicTS is experimental
 and supports a [strict subset of TypeScript](docs/feature-status.md).
+
+The firmware toolchain currently supports **ESP32-S3**. We plan to expand
+support to most embedded platforms over time.
 
 [Build firmware](#set-up-the-firmware-toolchain) · [Run the simulator](#quick-start) · [Device benchmarks](#performance-on-the-esp32-s3) · [Documentation](docs/README.md)
 
@@ -24,9 +27,9 @@ flowchart TD
     Compiler --> Package["app.uvm"]
     Package --> AOT["LLVM ahead-of-time compiler"]
     AOT --> Code["Native machine code"]
-    Code --> Link["ESP-IDF linker"]
+    Code --> Link["Target platform linker"]
     Drivers["Selected native drivers + runtime support"] --> Link
-    Link --> Firmware["firmware.bin · ESP32-S3"]
+    Link --> Firmware["Native firmware for the selected board"]
     Package --> Interpreter["uVM interpreter"]
     Interpreter --> Simulator["Desktop simulator"]
 ```
@@ -186,7 +189,8 @@ The [AOT guide](docs/aot-guide.md) explains toolchain setup, native execution, c
 
 ## Set up the firmware toolchain
 
-Automatic firmware toolchain downloads currently support **Windows x64**. Install these prerequisites first:
+These instructions set up the **ESP32-S3** toolchain. Automatic downloads
+are currently available on **Windows x64**. Install these prerequisites first.
 
 - Node.js 22 or newer.
 - Rust 1.95 or newer with Cargo and the MSVC host toolchain.
