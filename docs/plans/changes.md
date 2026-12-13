@@ -2790,3 +2790,7 @@ Discarded members and inactive branches no longer keep unrelated class metadata 
 ### Two-channel numeric maps
 
 Typed arrays and Buffer can share a checked current-index read in a numeric map, including differently sized elements. Acquisition verifies independent lengths and backing ownership. The four focused native/simulator comparisons passed, including overlapping Buffer reads, clamped half ties and both short-channel errors.
+
+### Sparse frame byte accounting
+
+The saved frame stores its last slot index and a direct-byte count in the original header. The pack pass measures only ordinary roots, and skips holes without decoding scalar tags. Counts above the compact range use the full rescan. The maximum index, aliases, overwritten inputs, boundary cases and host cancellation passed 27 scheduler and 33 native async tests.

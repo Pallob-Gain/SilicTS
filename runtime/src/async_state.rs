@@ -217,9 +217,13 @@ impl SavedSlot {
     }
 
     fn run(input: &[Option<Value>]) -> (u8, usize) {
+        if input[0].is_none() {
+            // Empty stretches need no scalar tag inspection.
+            return (Self::HOLE, 1 + input[1..].iter().take_while(|v| v.is_none()).count());
+        }
         let tag = Self::tag(&input[0]);
         let capacity = match tag {
-            Self::HOLE | Self::UNDEFINED => input.len(),
+            Self::UNDEFINED => input.len(),
             Self::CELL | Self::OBJECT | Self::ARRAY | Self::CALLABLE | Self::PROMISE => LANE_REFS,
             1 | 2 | 12 => LANE_BYTES,
             3 | 4 => LANE_BYTES / 2,
@@ -320,7 +324,9 @@ pub(super) enum SavedRegisters {
     // Store immutable direct payload bytes in the existing header padding.
     // u16::MAX means rescan. Managed pointees have their own registry charge.
     Dense(Box<[Option<Value>]>, u16),
-    Sparse { len: u16, slots: Box<[SavedSlot]> },
+    // The maximum register index fits in a byte, leaving room beside
+    // the discriminant for the same direct charge as in the dense form.
+    Sparse { last: u8, bytes: u16, slots: Box<[SavedSlot]> },
 }
 
 // Generator quota accounting includes the size of the frame header. Neither
@@ -363,10 +369,16 @@ impl SavedRegisters {
         let limit = std::mem::size_of_val(registers.as_slice())
             / (2 * std::mem::size_of::<SavedSlot>());
         let mut count = 0;
+        let mut bytes = 0;
         let mut offset = 0;
         while offset < len {
             let (tag, n) = SavedSlot::run(&registers[offset..]);
             if tag != SavedSlot::HOLE {
+                // Only unclassified singletons can carry a direct charge.
+                // The pointees of typed root lanes have separate owners.
+                if upper != 0 && tag == 0 {
+                    bytes += registers[offset].as_ref().unwrap().string_bytes();
+                }
                 count += 1;
                 if count > limit {
                     return Self::dense(registers, upper);
@@ -390,8 +402,10 @@ impl SavedRegisters {
             offset = end;
         }
         debug_assert_eq!(slots.len(), count);
+        debug_assert!(bytes <= upper);
         Self::Sparse {
-            len: len as u16,
+            last: (len - 1) as u8,
+            bytes: bytes.try_into().unwrap_or(u16::MAX),
             slots: slots.into_boxed_slice(),
         }
     }
@@ -399,7 +413,7 @@ impl SavedRegisters {
     pub fn restore(self) -> Result<Vec<Option<Value>>> {
         let (len, slots) = match self {
             Self::Dense(registers, _) => return Ok(registers.into_vec()),
-            Self::Sparse { len, slots } => (len as usize, slots),
+            Self::Sparse { last, slots, .. } => (last as usize + 1, slots),
         };
         let mut registers = Vec::new();
         registers
@@ -414,7 +428,7 @@ impl SavedRegisters {
 
     pub fn direct_bytes(&self) -> usize {
         match self {
-            Self::Dense(_, bytes) if *bytes != u16::MAX => *bytes as usize,
+            Self::Dense(_, bytes) | Self::Sparse { bytes, .. } if *bytes != u16::MAX => *bytes as usize,
             _ => self.ordinary_values().map(Value::string_bytes).sum(),
         }
     }
@@ -1141,10 +1155,10 @@ mod tests {
         registers[88] = Some(Value::String("saved".into()));
         registers[254..].fill(Some(Value::Undefined));
         let saved = SavedRegisters::save(registers, true);
-        let SavedRegisters::Sparse { len, slots } = &saved else {
+        let SavedRegisters::Sparse { last, bytes, slots } = &saved else {
             panic!("expected sparse frame")
         };
-        assert_eq!((*len, slots.len()), (256, 4));
+        assert_eq!((*last, *bytes, slots.len()), (255, 5, 4));
         assert!(matches!(&slots[0], SavedSlot::Cell(0, _)));
         assert_eq!(Rc::strong_count(&cell), 3);
         assert_eq!(saved.ordinary_values().map(Value::string_bytes).sum::<usize>(), 5);
@@ -1975,7 +1989,7 @@ mod tests {
 
     #[test]
     fn resume_charges_overwrites_and_oversized_or_dead_payloads() {
-        for size in [1, 65534, 65535, 65536] {
+        for size in [1, 65530, 65531, 65534, 65535, 65536] {
             for may_pack in [false, true] {
                 let mut registers = vec![None; 24];
                 registers[2] = Some(Value::String("x".repeat(size).into()));
@@ -1983,6 +1997,9 @@ mod tests {
                 let saved = SavedRegisters::suspend(registers, may_pack, size + 99);
                 assert_eq!(saved.direct_bytes(), size + 4);
                 assert_eq!(matches!(saved, SavedRegisters::Sparse { .. }), may_pack);
+                if let SavedRegisters::Sparse { bytes, .. } = &saved {
+                    assert_eq!(*bytes, u16::try_from(size + 4).unwrap_or(u16::MAX));
+                }
                 let (_, bytes) = saved.resume(&mut [
                     (2, Value::String("first".into())),
                     (2, Value::String("second".into())),

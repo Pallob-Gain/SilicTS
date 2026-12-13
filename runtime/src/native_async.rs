@@ -1343,7 +1343,7 @@ mod tests {
                 let mut runtime = mount(observed.clone(), compiled);
                 assert!(matches!(
                     &runtime.native.asynchronous.tasks[0].registers,
-                    async_state::SavedRegisters::Sparse { len: 96, .. }
+                    async_state::SavedRegisters::Sparse { last: 95, .. }
                 ));
                 let sender = observed.borrow().requests[0].1.clone();
                 if cancel {
