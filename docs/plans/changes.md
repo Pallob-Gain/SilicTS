@@ -2523,3 +2523,19 @@ All 57 release comparisons across the reference, packed channel, class
 and async iterator files passed. A separate ESP32-S3 link found four
 packed mix sites, six forwarded call sites and eight awaits in the IR.
 No device throughput is inferred from these counts.
+
+### S2a · Fixed-width index writes in mixed programs
+
+A paired ES3C28P test uncovered a regression. The packed loop's `u32`
+index invalidated all class targets, even the unrelated method named
+`read`. The compiler now distinguishes numeric key producers from the
+ordinary Number producers required for dense binary64 lists. Unresolved
+strings still block specialization. Numeric method names stay protected
+across direct calls, branches and forwarding helpers, including exact
+64-bit keys and non-finite spellings.
+
+All 36 affected release tests passed with LLVM. The [board control](../../tests/fixtures/native-phase-check.ts)
+produces the exact package used for the corrected device measurement.
+The paired median fell from 28,661 to 22,269 µs for 128 guarded calls.
+The same board was restored to its prior Display image and checked via
+the USB console.

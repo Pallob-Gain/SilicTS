@@ -90,7 +90,7 @@ function factoryExits(body) {
 // Strict checking seals declared methods. It does not make a Base annotation
 // an exact class, or a callable data field immutable. Derive the actual target
 // from construction, never from an asserted type or a method signature.
-export function directMethodSites(compiler, records, numberProducer) {
+export function directMethodSites(compiler, records, numericKeyProducer) {
 	const sites = new Map(), layouts = new Map(), origins = new Map();
 	if (!records.size) return sites;
 	const inputs = closedInputs(compiler);
@@ -348,7 +348,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 		// A selector's declared literal type can disagree with its value
 		// after a write through an asserted view. Require a real producer.
 		if (ts.isStringLiteralLike(key)) written.add(key.text);
-		else if (numberProducer(key)) numericKeys = true;
+		else if (numericKeyProducer(key)) numericKeys = true;
 		else arbitraryKeys = true;
 	}
 	function visit(node) {
@@ -396,12 +396,16 @@ export function directMethodSites(compiler, records, numberProducer) {
 	}
 	for (const file of compiler.graph.files) visit(file);
 	if (arbitraryKeys || written.has('prototype') || written.has('__proto__')) return new Map();
+	// Exact u64/i64 keys and the MCU's decimal float formatting can
+	// differ from String(Number(name)). Conservatively reject every
+	// numeric spelling, including the three non-finite spellings.
+	const mayWrite = name => written.has(name) ||
+		numericKeys && (name === 'NaN' || !Number.isNaN(Number(name)));
 	for (const [access, slot] of sites) {
-		const name = (slot.method ?? slot.get ?? slot.set).name.text;
-		if (written.has(name) || numericKeys && String(Number(name)) === name) sites.delete(access);
+		if (mayWrite((slot.method ?? slot.get ?? slot.set).name.text)) sites.delete(access);
 	}
 	for (const [access, { key }] of branches) {
-		if (written.has(key) || numericKeys && String(Number(key)) === key) branches.delete(access);
+		if (mayWrite(key)) branches.delete(access);
 	}
 	compiler.methodChoices = branches;
 
@@ -417,7 +421,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 		const call = ret.expression, access = call.expression;
 		if (ts.isOptionalChain(call) || !ts.isPropertyAccessExpression(access) || ts.isOptionalChain(access) ||
 			!ts.isIdentifier(access.name) || call.typeArguments?.length || sites.has(access) ||
-			written.has(access.name.text) || call.arguments.length + 1 !== fn.parameters.length ||
+			mayWrite(access.name.text) || call.arguments.length + 1 !== fn.parameters.length ||
 			declaration(access.expression) !== fn.parameters[0] ||
 			!call.arguments.every((arg, i) => declaration(arg) === fn.parameters[i + 1])) continue;
 		// Suppressing the intermediate call cannot suppress a primitive

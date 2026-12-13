@@ -578,7 +578,13 @@ export function typedHeapSites(compiler, classes) {
 		})) copiedCaptures.add(symbol);
 	}
 	const numberProducer = node => scalar(node) === NUMBER;
-	const methodSites = directMethodSites(compiler, classes.records, numberProducer);
+	// A proven primitive index also has a numeric property spelling. Keep
+	// this proof separate from dense lists, which require actual Numbers.
+	const numericKeyProducer = node => {
+		const kind = scalar(node);
+		return kind > 0 && kind <= NUMBER;
+	};
+	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer);
 	for (const root of roots) prove(root);
 	const { signatures, caches } = argumentLayouts(compiler, {
 		uses, fields, sealed, constructors, closed, localRecords, projections, methodSites, binding, inner, outer,

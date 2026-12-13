@@ -110,6 +110,44 @@ test('switch exits, early returns and short-circuit guards prove direct receiver
 	], () => {});
 });
 
+const indexedReceivers = `
+class Sensor { read() { return 10; } }
+class Analog extends Sensor {}
+class Digital extends Sensor { override read() { return 20; } }
+function readSensor(sensor: Sensor) {
+	if (!(sensor instanceof Digital)) return sensor.read();
+	return sensor.read();
+}
+const output = new PackedArray<f32>(2);
+for (let i: u32 = u32(0); i < u32(2); i++) output[i] = f32(i);
+console.log(readSensor(new Analog()), readSensor(new Digital()), output[1]);
+`;
+
+test('a proven primitive index does not invalidate unrelated guarded method calls', async t => {
+	const { targets, body } = inspect(indexedReceivers);
+	assert.deepEqual(targets('readSensor').filter(name => name.endsWith('_read')), ['Sensor_read', 'Digital_read']);
+	assert.ok(!body('readSensor').some(i => i.op === OP.INVOKE_METHOD));
+	const open = inspect(indexedReceivers + `
+		function put(table: Record<string, number>, key: string) { table[key] = 1; }
+		const table: Record<string, number> = {};
+		put(table, 'value');
+	`);
+	assert.ok(open.body('readSensor').some(i => i.op === OP.INVOKE_METHOD));
+	await compareTyped(t, indexedReceivers, ['10 20 1'], () => {});
+});
+
+test('numeric property names remain checked through forwarding helpers', () => {
+	const { body } = inspect(`
+		class Reading { NaN() { return 3; } }
+		function invoke(value: Reading) { return value.NaN(); }
+		const output = new PackedArray<u8>(1);
+		const index = u32(0);
+		output[index] = u8(5);
+		console.log(invoke(new Reading()), output[0]);
+	`);
+	assert.ok(body('invoke').some(i => i.op === OP.INVOKE_METHOD));
+});
+
 const mixed = `
 class Sample {label='idle'; constructor(public x:number, public values:number[]){}}
 class Meter {
