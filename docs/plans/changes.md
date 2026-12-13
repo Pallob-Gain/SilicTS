@@ -2830,3 +2830,15 @@ can rematerialize literal initializers, so those literals no longer exercised
 the differing success and rejection slot masks. The regression still checks
 the packed slot index, failure PCs, checked loads and identical results in
 the interpreter and linked native binary. The focused rerun passed.
+
+### S4 filtered numeric generators
+
+A private numeric for-loop can use up to three immutable local calculations,
+one comparison and a conditional yield or early continue. The compiler
+snapshots the current index and advances it exactly once. Rejected values
+loop synchronously. Only delivered values and exhaustion perform the
+async steps. Mutable predicates, outside captures, additional yields,
+guarded while-loop updates and observable cursors retain the protocol.
+
+The four focused checks cover the emitted package, excluded source forms,
+Node job ordering, callback capture and fixed and dual native execution.

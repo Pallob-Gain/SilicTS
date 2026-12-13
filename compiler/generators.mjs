@@ -21,7 +21,34 @@ function rangePlan(compiler, decl) {
     const statements = decl.body.statements;
     const loop = statements.at(-1);
     if (!loop || !(ts.isForStatement(loop) || ts.isWhileStatement(loop))) return;
-    const parts = ts.isBlock(loop.statement) ? loop.statement.statements : [loop.statement];
+    let parts = ts.isBlock(loop.statement) ? loop.statement.statements : [loop.statement];
+    const locals = [];
+    let guard, skipWhenTrue = false;
+    if (ts.isForStatement(loop)) {
+        // Keep the increment unconditional. A guarded yield in a while
+        // loop might also guard the update and must stay on the protocol.
+        while (parts.length && ts.isVariableStatement(parts[0])) {
+            const list = parts[0].declarationList;
+            if ((list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const ||
+                locals.length + list.declarations.length > 3) return;
+            locals.push(...list.declarations);
+            parts = parts.slice(1);
+        }
+        if (parts.length && ts.isIfStatement(parts[0])) {
+            const branch = parts[0];
+            if (branch.elseStatement) return;
+            guard = strip(branch.expression);
+            const arm = branch.thenStatement;
+            const statement = ts.isBlock(arm) && arm.statements.length === 1 ? arm.statements[0] : arm;
+            if (ts.isContinueStatement(statement) && !statement.label) {
+                skipWhenTrue = true;
+                parts = parts.slice(1);
+            } else {
+                if (parts.length !== 1) return;
+                parts = [statement];
+            }
+        }
+    }
     if (!parts.length || !ts.isExpressionStatement(parts[0])) return;
     const item = strip(parts[0].expression);
     if (!ts.isYieldExpression(item) || item.asteriskToken || !item.expression) return;
@@ -108,25 +135,38 @@ function rangePlan(compiler, decl) {
     if (!stride) return;
     // Bound source duplication. In particular no call, property, assignment
     // or secondary suspension may be moved into the consuming loop.
-    let budget = 9;
+    let budget = guard || locals.length ? 18 : 9;
+    const visible = new Set([...symbols, index]);
     const projection = expr => {
         if (--budget < 0) return false;
         expr = strip(expr);
-        if (ts.isNumericLiteral(expr) || symbol(expr) === index || symbols.includes(symbol(expr))) return true;
+        if (ts.isNumericLiteral(expr)) return Number.isFinite(Number(expr.text));
+        if (ts.isIdentifier(expr)) return visible.has(symbol(expr));
         if (ts.isPrefixUnaryExpression(expr) && [k.TildeToken, k.PlusToken, k.MinusToken].includes(expr.operator))
             return projection(expr.operand);
-        return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken,
+        return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken, k.PercentToken,
             k.AmpersandToken, k.BarToken, k.CaretToken, k.LessThanLessThanToken,
             k.GreaterThanGreaterThanToken, k.GreaterThanGreaterThanGreaterThanToken].includes(expr.operatorToken.kind) &&
             projection(expr.left) && projection(expr.right);
     };
+    // Resolve by declaration identity, in order. This rejects outer values
+    // and reads of a local before its initializer has completed.
+    for (const local of locals) {
+        const binding = symbol(local.name);
+        if (!binding || visible.has(binding) || (local.type && local.type.kind !== k.NumberKeyword) ||
+            !local.initializer || !projection(local.initializer)) return;
+        visible.add(binding);
+    }
+    if (guard && (!ts.isBinaryExpression(guard) || ![k.EqualsEqualsEqualsToken, k.ExclamationEqualsEqualsToken,
+        k.LessThanToken, k.LessThanEqualsToken, k.GreaterThanToken, k.GreaterThanEqualsToken].includes(guard.operatorToken.kind) ||
+        !projection(guard.left) || !projection(guard.right))) return;
     if (!projection(yielded)) return;
     // Preserve the comparison independently of the step. Zero, signed and
     // fractional steps must use the source arithmetic, never a trip count.
     const reversed = comparison === k.GreaterThanToken || comparison === k.GreaterThanEqualsToken;
     const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
     return { name, begin, limit, stride, addition, advanceFirst, yielded, condition, update,
-        indexFirst: indexLeft !== reversed, inclusive };
+        indexFirst: indexLeft !== reversed, inclusive, locals, guard, skipWhenTrue };
 }
 
 export class GeneratorLanguage {
@@ -166,10 +206,26 @@ export class GeneratorLanguage {
         if (advanceFirst) advance();
         fn.scopes.push(new Map());
         decl.parameters.forEach((parameter, i) => fn.bind(parameter.name, { register: args + i }));
-        fn.bind(name, { register: index });
+        // A skipped candidate stays inside this next() call. Snapshot its
+        // index before advancing so both branches share one update, and
+        // branch straight back to the poll without queuing an await.
+        const current = plan.guard ? fn.register(node) : index;
+        if (plan.guard) fn.emit(OP.MOVE, current, index, 0, name);
+        fn.bind(name, { register: current });
+        for (const local of plan.locals)
+            fn.bind(local.name, { register: fn.expression(local.initializer), mutable: false });
+        if (plan.guard) {
+            const test = fn.condition(plan.guard);
+            advance();
+            if (plan.skipWhenTrue) {
+                const keep = fn.emit(OP.JUMP_FALSE, test);
+                fn.emit(OP.JUMP, 0, 0, start);
+                fn.patch(keep);
+            } else fn.emit(OP.JUMP_FALSE, test, 0, start);
+        }
         const value = fn.expression(yielded);
         fn.scopes.pop();
-        if (!advanceFirst) advance();
+        if (!advanceFirst && !plan.guard) advance();
         if (!node.awaitModifier) return { record: { builtin: true }, start, value, exits: [exhausted] };
         // AsyncFromSync also runs both jobs on exhaustion. Define the dead
         // value on that edge without evaluating the source yield expression.

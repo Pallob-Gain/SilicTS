@@ -150,6 +150,57 @@ function* withEffects(n: number): Generator<number, void, undefined> {
 for (const i of withEffects(1)) console.log(i);
 `, 2));
 
+test('private numeric filters skip synchronously, preserve captures and only await emitted items', t => check(t, `
+function* choose(start:number, stop:number, stride:number, mask:number): Generator<number,void,undefined> {
+	for (let i=start; i<stop; i+=stride) {
+		const bits = i & mask, shifted = i + 7;
+		const score:number = shifted * 2;
+		if (bits === 0) { yield score + i; }
+	}
+}
+function* down(start:number, stride:number): Generator<number,void,undefined> {
+	for (let i=start; i>=0; i-=stride) {
+		if (i % 3 !== 0) continue;
+		yield i;
+	}
+}
+function* offset(stop:number): Generator<number,void,undefined> {
+	for (let i=0; i<stop; ++i) {
+		const value = i * 3;
+		yield value - 1;
+	}
+}
+function run() {
+	let end=8, mask=1;
+	const callbacks: (() => number)[] = [];
+	for (const value of choose(0, end, 1, mask)) {
+		end=0; mask=7;
+		if (value === 20) continue;
+		callbacks.push(() => value);
+	}
+	console.log('kept',callbacks[0](),callbacks[1](),callbacks[2]());
+	for (const n of down(10,1)) console.log('down',n);
+	for (const n of choose(0,2,0,1)) { console.log('zero',n); break; }
+	for (const n of offset(3)) console.log('offset',n);
+}
+async function consume() {
+	for await (const n of choose(1,16,2,1)) console.log('unexpected',n);
+	console.log('filtered');
+	for await (const n of down(10,0.5)) {
+		console.log('item',n);
+		if (n === 6) break;
+	}
+	console.log('closed');
+}
+async function ticks() {
+	for (let k=0; k<12; ++k) { await 0; console.log('peer',k); }
+}
+run();
+const pending = ticks();
+await consume();
+await pending;
+`, 0, 11));
+
 test('private async iterator retains one real await, successful steps and Promise identity', t => check(t, `
 async function consume() {
 	let index = 0;

@@ -29,6 +29,13 @@ function* prefix(end:number): Generator<number, void, undefined> {
 function* countdown(n:number): Generator<number, void, undefined> {
 	while (n > 0) yield n--;
 }
+function* filtered(n:number): Generator<number,void,undefined> {
+	for (let i=0; i<n; ++i) {
+		const delta = i - 2;
+		if (delta < 0) continue;
+		yield delta * 2;
+	}
+}
 function arg(x:number) { console.log('arg', x); return x; }
 function run() {
 	let i=1, end=10, stride=2, mask=7;
@@ -46,6 +53,7 @@ function run() {
 	for (const x of negative()) console.log('negative',x);
 	for (const x of prefix(2)) console.log('prefix',x);
 	for (const x of countdown(3)) console.log('postfix',x);
+	for (const x of filtered(6)) console.log('filtered',x);
 }
 async function ticks() {
 	for (let k=0; k<16; k++) { await 0; console.log('tick',k); }
@@ -77,7 +85,7 @@ test('closed stepped loops remove the generator activation and preserve the two 
 		assert.ok(code.includes(OP.POLL), name);
 	}
 	assert.equal(ops('consume').filter(op => op === OP.AWAIT).length, 12);
-	const names = new Set(['scaled','descending','fractional','negative','prefix','countdown']);
+	const names = new Set(['scaled','descending','fractional','negative','prefix','countdown','filtered']);
 	assert.ok(!sourceMap.functions.some(fn => names.has(fn.name)));
 });
 
@@ -97,6 +105,23 @@ test('steps with calls, visible state, extra yields or cleanup keep the generato
 		function* exposed(n:number): Generator<number,void,undefined> {
 			while (n>0) yield n--;
 		}
+		function* predicate(n:number): Generator<number,void,undefined> {
+			for (let i=0; i<n; i++) if (i < step()) yield i;
+		}
+		let cutoff=2;
+		function* capture(n:number): Generator<number,void,undefined> {
+			for (let i=0; i<n; i++) if (i < cutoff) yield i;
+		}
+		function* abrupt(n:number): Generator<number,void,undefined> {
+			for (let i=0; i<n; i++) { if (i > 0) break; yield i; }
+		}
+		function* mutable(n:number): Generator<number,void,undefined> {
+			for (let i=0; i<n; i++) { let j=i; yield ++j; }
+		}
+		for (const i of predicate(3)) console.log(i);
+		for (const i of capture(3)) { console.log(i); cutoff=0; }
+		for (const i of abrupt(3)) console.log(i);
+		for (const i of mutable(3)) console.log(i);
 		for (const i of effects(2)) console.log(i);
 		for (const i of extra(2)) console.log(i);
 		for (const i of cleanup(2)) break;
@@ -104,7 +129,7 @@ test('steps with calls, visible state, extra yields or cleanup keep the generato
 		console.log(cursor.next().value);
 		for (const i of cursor) console.log(i);
 	`, { fileName: 'unfused.ts', packageVersion: 38 });
-	for (const name of ['effects','extra','cleanup','exposed'])
+	for (const name of ['effects','extra','cleanup','exposed','predicate','capture','abrupt','mutable'])
 		assert.ok(sourceMap.functions.some(fn => fn.name === name), name);
 });
 
