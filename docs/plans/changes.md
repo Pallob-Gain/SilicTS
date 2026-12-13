@@ -2713,3 +2713,12 @@ and release from frames retained through recursive callbacks and generators.
 It includes stand-alone scalar adapters and bounds interpreter recursion
 independently of native call elimination. All 25 selected runtime checks
 and the 15 stack-planner tests passed. Stack costs remain calculated bounds.
+
+### Reference ownership across branches
+
+The AOT pass intersects owner relationships at control-flow joins, including
+loops and exceptions. It removes an already established managed copy while
+preserving instruction charges. Register reuse, release, owner transfer or
+any differing predecessor invalidates the affected proof. It emits no alias
+table. All 16 focused Rust tests and both interpreter and native comparison
+tests passed, including a real TypeScript join through distinct temporaries.

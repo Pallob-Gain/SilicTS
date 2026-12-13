@@ -144,6 +144,35 @@ test('a shared suffix selects the original argument and charges the extra branch
 	});
 });
 
+test('borrowed owners converge through distinct temporary slots but a changed arm keeps the copy', async t => {
+	await compareTyped(t, `
+		function check(a: number[], other: number[], flag: boolean) {
+			let item = other;
+			if (flag) item = a; else item = a;
+			item = a;
+			item[0]++;
+			if (flag) item = other;
+			item = a;
+			item[0]++;
+			return item === a;
+		}
+		const data = [10], other = [0];
+		console.log(check(data, other, true), check(data, other, false), data[0], other[0]);
+	`, ['true true 14 0'], ir => {
+		// Six assignments to item. The first join proves a redundant
+		// assignment. At the second join one arm has changed owners.
+		const body = ir.split('define i32 @uvm_aot_fn_').find(part =>
+			part.match(/call i32 @uvm_aot_seq_set\(/g)?.length === 2);
+		assert.ok(body);
+		const writes = new Map();
+		for (const [, slot] of body.matchAll(/%value_\d+ = call i32 @uvm_aot_move\(ptr %ctx, i32 (\d+),/g)) {
+			writes.set(slot, (writes.get(slot) ?? 0) + 1);
+		}
+		assert.equal(Math.max(...writes.values()), 5);
+		assert.match(body, /%counted_(\d+) = add i32 %count_\1, 1\s+store i32 %counted_\1, ptr %pending\s+; silicts-pc \1\s+br label %pc_\d+/);
+	});
+});
+
 test('conflicting origins in a short-circuit join cannot become a shared input slot', async t => {
 	await compareTyped(t, `
 		function select(x:boolean,y:boolean,a:string,b:string) {

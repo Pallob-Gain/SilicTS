@@ -200,6 +200,19 @@ executes invalidates the next copy. A catch that leaves both owners intact
 can retry directly. This never caches the contents of a referenced object
 or a parse result.
 
+### Redundant copies at control-flow joins
+
+The compiler can omit a managed `MOVE` or a repeated string or schema load
+when the destination already holds the same owner on every incoming path.
+It intersects the relationships between live registers at each join, including
+loop entry and exceptional edges. Distinct temporary registers can establish
+the same relationship. A write, transfer, release or catch binding removes
+the affected register. The original charge and checkpoint remain in place.
+
+The proof applies to verified synchronous functions. It skips projected cursor
+scratch space and abandons the entire optimization if the analysis exceeds
+its work or memory budget. No alias table survives into the firmware.
+
 ## Projecting a borrowed return
 
 `uvm_aot_forward_ref` can return an original argument without a callee

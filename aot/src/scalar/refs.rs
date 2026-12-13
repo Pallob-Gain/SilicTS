@@ -140,11 +140,123 @@ pub(super) fn projection(
     Some(arms.swap_remove(0))
 }
 
+/// The first assignment must always happen at its original PC. Reuse
+/// only an existing owner, never the contents of an object or a parse.
+fn candidate(p: &Program, f: &Function, analysis: &Analysis, pc: usize) -> Option<(usize, Option<usize>)> {
+    if analysis.pure[pc] { return None; }
+    let (slot, owner) = match f.blocks[pc].operation {
+        Operation::Value { opcode: 3, a, b, c: 0 } if a != b && !analysis.kinds[b].native() => (a, Some(b)),
+        Operation::Value { opcode: 0, a, b, .. }
+            if matches!(p.constants.get(b), Some(Constant::String(_) | Constant::JsonSchema(_))) => (a, None),
+        _ => return None,
+    };
+    (slot >= f.arity && !analysis.kinds[slot].native()).then_some((slot, owner))
+}
+
+/// Each slot's label names one live representative of an equivalence
+/// class, or an immutable pool item above the register range. Labels
+/// are local to one edge. They do not encode a type or an address.
+fn detach(labels: &mut [usize], slot: usize) {
+    if labels[slot] == slot {
+        // This register is about to be reused. Other owners keep their
+        // identity, but must no longer compare equal to the new value.
+        let mut survivor = None;
+        for (reg, label) in labels.iter_mut().enumerate() {
+            if reg != slot && *label == slot {
+                *label = *survivor.get_or_insert(reg);
+            }
+        }
+    }
+    labels[slot] = slot;
+}
+
+/// Two slots agree at a join exactly when they agree on both edges.
+/// The same physical register need not have supplied the value on each
+/// edge. Canonicalize the intersection to its first surviving owner.
+fn intersect(old: &mut [usize], other: &[usize]) -> bool {
+    if old == other { return false; }
+    let registers = old.len();
+    let mut classes = std::collections::BTreeMap::new();
+    let mut changed = false;
+    for (reg, (left, &right)) in old.iter_mut().zip(other).enumerate() {
+        if *left >= registers && *left == right { continue; }
+        let label = *classes.entry((*left, right)).or_insert(reg);
+        changed |= label != *left;
+        *left = label;
+    }
+    changed
+}
+
+/// A distinct copy can establish the same owners on every incoming edge,
+/// even through different temporaries. Include loop entry in the proof:
+/// a back edge alone cannot eliminate the first quota-bearing copy.
+fn available_copies(
+    p: &Program, f: &Function, analysis: &Analysis,
+    writes_at: &[BTreeSet<usize>], incoming: &[BTreeSet<usize>],
+) -> BTreeSet<usize> {
+    use crate::values::successors;
+    use std::collections::VecDeque;
+
+    // Bound host memory and work. A projected cursor can skip constructing
+    // private scratch values, so its bytecode alone is not a physical proof.
+    let n = f.blocks.len();
+    if n == 0 || n > 8192 || n * f.registers > 262_144
+        || f.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 55, b: 214 | 216, .. }))
+    { return BTreeSet::new(); }
+    let copies: Vec<_> = (0..n).map(|pc| {
+        let (slot, owner) = candidate(p, f, analysis, pc)?;
+        let Operation::Value { b, .. } = f.blocks[pc].operation else { unreachable!() };
+        Some((slot, owner.unwrap_or(f.registers + b)))
+    }).collect();
+    if !copies.iter().flatten().any(|&(slot, _)| writes_at[slot].len() > 1) {
+        return BTreeSet::new();
+    }
+    let mut before = vec![Vec::new(); n];
+    let mut kill = vec![Vec::new(); n];
+    for reg in 0..f.registers {
+        for &pc in &incoming[reg] { before[pc].push(reg); }
+        for &pc in &writes_at[reg] { kill[pc].push(reg); }
+    }
+    let mut entry = vec![None; n];
+    entry[0] = Some((0..f.registers).collect::<Vec<_>>());
+    let mut work = VecDeque::from([0usize]);
+    let mut budget = 4_194_304usize;
+    let mut redundant = BTreeSet::new();
+    while let Some(pc) = work.pop_front() {
+        let cost = f.registers * (1 + before[pc].len() + kill[pc].len());
+        if cost > budget { return BTreeSet::new(); }
+        budget -= cost;
+        let mut labels = entry[pc].as_ref().unwrap().clone();
+        for &slot in &before[pc] { detach(&mut labels, slot); }
+        let source = |labels: &[usize], id: usize| labels.get(id).copied().unwrap_or(id);
+        // A later predecessor can invalidate a provisional result.
+        redundant.remove(&pc);
+        if let Some((slot, id)) = copies[pc] {
+            if labels[slot] == source(&labels, id) { redundant.insert(pc); }
+        }
+        for &slot in &kill[pc] { detach(&mut labels, slot); }
+        let mut merge = |next: usize, facts: &[usize]| {
+            if let Some(old) = &mut entry[next] {
+                if !intersect(old, facts) { return; }
+            } else {
+                entry[next] = Some(facts.to_vec());
+            }
+            work.push_back(next);
+        };
+        // Never propagate the new destination to an exceptional edge.
+        if let Some(catch) = f.blocks[pc].catch { merge(catch.block, &labels); }
+        if let Some((slot, id)) = copies[pc] { labels[slot] = source(&labels, id); }
+        successors(f, pc, |next| merge(next, &labels));
+    }
+    redundant
+}
+
 /// A valid bit means the same pair of slots still owns the same value,
 /// not that the referenced object is immutable. Mutation through an alias
 /// is visible through both owners. No pointer survives a call or a poll.
 #[derive(Default)]
 pub(super) struct Staged {
+    redundant: BTreeSet<usize>,
     slots: BTreeSet<usize>,
     invalidate: std::collections::BTreeMap<usize, Vec<usize>>,
     on_write: std::collections::BTreeMap<usize, Vec<usize>>,
@@ -194,6 +306,14 @@ impl Staged {
             }
         }
 
+        staged.redundant = available_copies(p, f, analysis, &writes_at, &incoming);
+        for &pc in &staged.redundant {
+            // A compiler-proven no-op cannot invalidate another pair.
+            if let Operation::Value { a, .. } = f.blocks[pc].operation {
+                writes_at[a].remove(&pc);
+            }
+        }
+
         // Stage only if there is a clean path from the first copy back
         // to itself. Stop at the first invalidation on every other path.
         // Each of those writes clears the bit in that block, so a join
@@ -205,17 +325,10 @@ impl Staged {
         for block in &f.blocks {
             let pc = block.pc;
             end = end.max(until[pc]);
-            if pc >= end || analysis.pure[pc] {
-                continue;
-            }
-            let (slot, owner) = match block.operation {
-                Value { opcode: 3, a, b, c: 0 } if a != b && !analysis.kinds[b].native() => (a, Some(b)),
-                Value { opcode: 0, a, b, .. }
-                    if matches!(p.constants.get(b), Some(Constant::String(_) | Constant::JsonSchema(_))) => (a, None),
-                _ => continue,
-            };
+            if pc >= end || staged.redundant.contains(&pc) { continue; }
+            let Some((slot, owner)) = candidate(p, f, analysis, pc) else { continue };
             let roots = || Some(slot).into_iter().chain(owner);
-            if slot < f.arity || analysis.kinds[slot].native() || roots().any(|r| incoming[r].contains(&pc)) {
+            if roots().any(|r| incoming[r].contains(&pc)) {
                 continue;
             }
             let mut repeat = false;
@@ -265,6 +378,10 @@ impl Staged {
             }
         }
         staged
+    }
+
+    pub(super) fn redundant(&self, pc: usize) -> bool {
+        self.redundant.contains(&pc)
     }
 
     pub(super) fn entry(&self, out: &mut String) {

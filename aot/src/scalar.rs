@@ -3991,6 +3991,12 @@ pub(crate) fn emit(
         let next_site = sites.get(group + 1).copied().flatten();
         match block.operation {
             Operation::Value { opcode, a, b, c } => {
+                // Keep the original PC, checkpoint and charge. Only the
+                // redundant owner assignment itself can disappear.
+                if staged.redundant(pc) {
+                    writeln!(out, "  br label %{next}").unwrap();
+                    continue;
+                }
                 if matches!(opcode, 0 | 72) && constructors.emit(out, pc, a, b, &next) {
                     continue;
                 }
@@ -5286,6 +5292,103 @@ mod tests {
             let legacy = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
             assert!(legacy.contains("call i32 @uvm_aot_field_get("));
             assert!(!legacy.contains("call i32 @uvm_aot_field_get_scalar("));
+        }
+    }
+
+    #[test]
+    fn borrowed_copies_at_joins_require_both_slots_on_every_edge() {
+        let mut p = guard_program(vec![
+            Operation::Branch { register: 1, when_false: 4 },
+            op(3, 2, 0, 0), op(0, 3, 3, 0),
+            Operation::Jump { target: 6 },
+            op(3, 2, 0, 0), op(0, 3, 3, 0),
+            op(3, 2, 0, 0), op(0, 3, 3, 0),
+            Operation::Return { register: 2 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(3), Some(2), Some(3), Some(3)];
+        let ir = fast_body(&p);
+        for (pc, name) in [(1, "move"), (2, "const"), (4, "move"), (5, "const")] {
+            assert!(ir.contains(&format!("%value_{pc} = call i32 @uvm_aot_{name}(")), "{ir}");
+        }
+        for pc in [6, 7] {
+            assert!(ir.contains(&format!("%counted_{pc} = add i32 %count_{pc}, 1")));
+            assert!(!ir.contains(&format!("%value_{pc} =")));
+            assert!(!ir.contains(&format!("%already_{pc} =")));
+        }
+        let plan = |p: &Program| {
+            let f = &p.functions[0];
+            refs::Staged::plan(p, f, &Analysis::plain(f))
+        };
+        for changed in [
+            Operation::Poll, // missing owner on this edge
+            op(0, 2, 3, 0), // equal tag and different source
+            op(3, 2, 0, uvm_runtime::aot::MOVE_LAST_STRING),
+        ] {
+            let mut other = p.clone();
+            other.functions[0].blocks[4].operation = changed;
+            let staged = plan(&other);
+            assert!(!staged.redundant(6));
+            assert!(staged.redundant(7));
+        }
+        for root in [0, 2] {
+            let mut other = p.clone();
+            other.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 6, first: 0, dead: 1 << root });
+            assert!(!plan(&other).redundant(6));
+        }
+    }
+
+    #[test]
+    fn borrowed_copies_relabel_surviving_owners_after_a_root_is_reused() {
+        let mut p = guard_program(vec![
+            op(3, 2, 0, 0), op(3, 3, 0, 0),
+            op(3, 0, 1, 0), // r0 no longer owns the same reference
+            op(3, 2, 3, 0), // r2 and r3 still agree
+            op(3, 3, 0, 0), // the new r0 must be copied
+            Operation::Return { register: 3 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![None; 4];
+        let f = &p.functions[0];
+        let stage = refs::Staged::plan(&p, f, &Analysis::plain(f));
+        assert!(stage.redundant(3));
+        assert!(!stage.redundant(4));
+    }
+
+    #[test]
+    fn borrowed_copies_include_loop_entry_and_exceptional_predecessors() {
+        let mut p = guard_program(vec![
+            op(3, 2, 0, 0),
+            Operation::Poll,
+            op(3, 2, 0, 0),
+            Operation::Call { target: 1, destination: 3, arguments: (1 << 16) | 2 },
+            Operation::Branch { register: 1, when_false: 1 },
+            op(3, 2, 0, 0),
+            Operation::Return { register: 2 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![None, Some(2), None, None];
+        let plan = |p: &Program| {
+            let f = &p.functions[0];
+            refs::Staged::plan(p, f, &Analysis::plain(f))
+        };
+        assert!(plan(&p).redundant(2));
+        assert!(plan(&p).redundant(5));
+        let mut changed = p.clone();
+        changed.functions[0].blocks[0].operation = Operation::Poll;
+        assert!(!plan(&changed).redundant(2)); // back edge alone cannot prove the first pass
+        changed.functions[0].blocks[3].catch = Some(CatchTarget { block: 5, register: 3 });
+        assert!(plan(&changed).redundant(5)); // unrelated catch keeps both slots
+        for root in [0, 2] {
+            let mut changed = p.clone();
+            changed.functions[0].blocks[3].catch = Some(CatchTarget { block: 5, register: root });
+            assert!(!plan(&changed).redundant(5));
+            changed.functions[0].blocks[3].catch = Some(CatchTarget { block: 1, register: root });
+            assert!(!plan(&changed).redundant(2));
+            changed.functions[0].blocks[3].catch = None;
+            changed.functions[0].blocks[3].operation = op(3, root, 3, 0);
+            assert!(!plan(&changed).redundant(2));
+            assert!(!plan(&changed).redundant(5));
         }
     }
 
