@@ -2323,3 +2323,9 @@ All 12 module-owner checks passed. The [muted Music comparison](es3c28p-typed-ch
 Prove the length snapshot, independent source and fresh output for simple inlined typed and packed array mappers. Use native views for the loop with checked conversion fallback. Mutating, guarded or ambiguous callbacks retain ordinary lowering. The paired benchmark now converts its explicit length to the constructor's numeric type.
 
 The [native comparison](../../tests/view-map-aot.test.mjs) matched all nine outputs and 1,071 instructions before and after reset. The packed block tests passed. ES3C28P produced matching results for map and the explicit loop, including repeated allocations. The yield-inclusive timings are scheduler-sensitive.
+
+### S4 · Ready scalar continuations
+
+Forward immediate scalar bits to native operands while preserving turns and instruction charges. Reuse the frame accounting proof only for a clean repeat at the same await. Restore proven literals directly and reload live values from the frame after real suspension. Handlers, cancellation and observable effects retain the checked path.
+
+The focused Rust groups passed 12 AOT and 12 runtime tests. The [host comparison](../../tests/iterator-inline-async.test.mjs) covered live scalar ordering, suspension and budgets. ES3C28P returned 32,640 for 256 immediate awaits in each of six runs, with a median of 1,454 µs over the five warm batches including the outer async call.

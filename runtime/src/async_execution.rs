@@ -781,6 +781,18 @@ impl Machine<'_> {
             let input = register(&self.registers, operand)?;
             match input {
                 Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Undefined | Value::Null => {
+                    // Like DISCARD, the clean edge back to this site cannot
+                    // create roots or charge storage. Publish the live result
+                    // before the job checkpoint, including when a == b.
+                    if mode == aot::AWAIT_READY_REPEAT && self.resume == pc + 1
+                        && self.compiled.is_some() && self.budget == 0
+                    {
+                        if !scheduler.consume_repeated_discard()? {
+                            return Ok(false);
+                        }
+                        self.registers[destination] = Some(input.clone());
+                        return self.continue_await(pc);
+                    }
                     if !scheduler.consume_ready_await(None)? {
                         return Ok(false);
                     }
@@ -850,7 +862,8 @@ impl Machine<'_> {
         if OPCODE == 42 {
             match self.resume_ready_await(a, b, c) {
                 Ok(true) => return OK,
-                Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_DISCARD) => return aot::SCALAR_DECLINED,
+                Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_DISCARD
+                    | aot::AWAIT_READY_REPEAT) => return aot::SCALAR_DECLINED,
                 Ok(false) => self.retained_storage = None,
                 Err(error) => return self.trap(error),
             }
@@ -1189,6 +1202,63 @@ fn queued_scalar_await_preserves_bits_and_never_overwrites_managed_roots_early()
         assert!(matches!(async_state::settlement(&completion),
             async_state::Settlement::Fulfilled(Value::Number(n)) if n.to_bits() == bits));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 1, 0, 0),
+        instruction(42, 2, 0, 0),
+        instruction(16, 2, 0, 0),
+    ], 4);
+    f.arity = 4;
+    f.suspension_masks = vec![aot::SuspendMask { pc: 1, first: 0, dead: 8 }].into_boxed_slice();
+    f.is_async = true;
+    f.modern_values = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let mode = AWAIT_READY_REPEAT as u32;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 1, 0, mode) != SCALAR_DECLINED {
+                return TRAP;
+            }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        for (pc, value) in [(0, 3.5), (0, -0.), (0, f64::from_bits(0x7ff8_0000_0000_1234)),
+                            (1, 42.), (1, -7.)] {
+            if uvm_aot_set_number(ctx, 0, value) != OK || uvm_aot_tick(ctx, 0, pc) != OK
+                || uvm_aot_await(ctx, pc + 1, 0, mode) != OK
+            {
+                return TRAP;
+            }
+            let frame = &*ctx.cast::<Machine<'_>>();
+            if !matches!(frame.registers[pc as usize + 1], Some(Value::Number(n)) if n.to_bits() == value.to_bits())
+                || (pc == 1 && (frame.register_strings != 0 || frame.registers[3].is_some()))
+            {
+                return TRAP;
+            }
+        }
+        uvm_aot_return(ctx, 2)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    execute_arguments(
+        &package.functions, 0, &[Value::Number(0.), Value::Null,
+            Value::String("old".into()), Value::String("dead".into())], &[], &[], &mut [], &mut [],
+        0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
+    ).unwrap();
+    let completion = native.asynchronous.tasks[0].completion.clone();
+    let before = native.asynchronous.allocations;
+    poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+    assert_eq!(native.asynchronous.allocations - before, 5);
+    assert!(native.asynchronous.tasks.is_empty());
+    assert!(matches!(async_state::settlement(&completion),
+        async_state::Settlement::Fulfilled(Value::Number(-7.))));
 }
 
 #[cfg(test)]

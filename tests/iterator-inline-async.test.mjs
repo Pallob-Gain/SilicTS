@@ -182,6 +182,31 @@ console.log('end');
 		OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET, OP.VALUE_OP]) assert.ok(!ops.includes(op), 'unexpected opcode ' + op);
 });
 
+test('live scalar awaits forward native operands after a queued peer and preserve every job',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function consume() {
+	let total = 0;
+	for (let i = 0; i < 256; i++) total += await i;
+	console.log(total);
+}
+async function peer() {
+	await 1;
+	console.log('peer');
+}
+const work = consume();
+const other = peer();
+console.log('start');
+await work;
+await other;
+console.log('end');
+`, ['start', 'peer', '32640', 'end'], ir => {
+	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 3\)/.exec(ir);
+	assert.ok(probe, 'expected a pure scalar repeat with a live result');
+	const [, pc, result, input] = probe;
+	assert.match(ir, new RegExp('%await_bits_' + pc + ' = load (double|i32), ptr %r' + input + '\\b'));
+	assert.match(ir, new RegExp('store double %await_(?:bits|number)_' + pc + ', ptr %r' + result + '\\b'));
+}));
+
 test('a conditional private iterator keeps its done flag and accumulator native on ready turns',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function consume() {

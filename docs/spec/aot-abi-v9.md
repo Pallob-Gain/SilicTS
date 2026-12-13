@@ -620,6 +620,16 @@ destination is dead, and the repeated path to the same await consists of
 pure scalar work. No slot needs to hold the discarded result on success.
 A decline spills the operand along with the other live locals before the
 ordinary await. This proof never skips job accounting or Promise ordering.
+With `c = AWAIT_READY_REPEAT`, the result is live. The scheduler checks
+the same ordering, capacity, cancellation and owner conditions. The first
+visit releases dead roots, and subsequent visits to that exact continuation
+can skip a new frame sweep only when every backedge is pure. The runtime
+still updates the managed destination. After immediate success the compiler
+can forward independently verified scalar bits into the native destination
+without a second managed read. A genuine suspension reloads the result from
+its own continuation. Catching awaits and unknown inputs keep the normal
+result transfer.
+
 An async iterator adapted from a synchronous iterator still observes both
 checkpoints. The compiler may omit a release only for a slot proven empty
 on every incoming path.
@@ -632,6 +642,14 @@ keeps the native value, and the slow edge retains that writeback.
 An await operand remains an explicit input, even if dead afterwards.
 A missing proof, managed write, catch destination, generator or mixed
 continuation prevents this optimization.
+
+A native continuation can rematerialize a local literal when all definitions
+reaching its live resumes provide identical bits of the same kind. This
+covers Boolean, Number and fixed-width primitives, including signed zero
+and NaN payloads. The compiler excludes these literals from resume masks
+and sparse transfers. Entry arguments, catch bindings and differing bit
+patterns keep their ordinary restores. The managed frame and its root
+lifetimes stay unchanged.
 
 The executor applies the [release masks](package-v38.md#releases-at-suspension)
 after securing the awaited promise or yielded value. The remaining frame

@@ -1255,6 +1255,18 @@ fn infer_values(
                     let result = match opcode {
                         0 => constant_kind(program.constants.get(b)),
                         3 => kinds[b],
+                        // A number, boolean or primitive cannot adopt a thenable.
+                        // The normal continuation has the exact input bits even
+                        // when the caller must suspend and re-enter via its frame.
+                        42 if proof == Proof::Function && function.is_async && block.catch.is_none()
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+                            && verified_kind(function, b).is_some_and(Kind::native) => {
+                                match kinds[b] {
+                                    Kind::Bottom => Kind::Bottom,
+                                    kind if Some(kind) == verified_kind(function, b) => kind,
+                                    _ => Kind::Dynamic,
+                                }
+                            }
                         // The checked producer guarantees the exact kind on
                         // success. Raw/legacy IR keeps using the managed result.
                         73 if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => field_kind(c),
@@ -1533,13 +1545,23 @@ fn ready_awaits(function: &Function, pure: &[bool]) -> Vec<usize> {
     }
     if !sites.iter().any(|&mode| mode != 0) { return sites; }
     let Some(live) = crate::values::NativeUses::all(function) else { return sites };
+    // A rejection from a different await can resume at a shared handler.
+    // In that case a matching resume PC does not identify our suspension.
+    let mut catch_entries = vec![false; sites.len()];
+    for block in &function.blocks {
+        if let (Operation::Value { opcode: 42, .. }, Some(catch)) = (block.operation, block.catch) {
+            if catch.block < catch_entries.len() { catch_entries[catch.block] = true; }
+        }
+    }
     // Bound whole-function work even for generated programs with many awaits.
     let mut visits = 1_000_000usize;
     let mut seen = vec![[usize::MAX; 2]; function.blocks.len()];
     for (pc, mode) in sites.iter_mut().enumerate() {
-        if *mode == 0 || visits == 0 || pc + 1 == function.blocks.len() { continue; }
+        if *mode == 0 || visits == 0 || pc + 1 == function.blocks.len() || catch_entries[pc + 1] {
+            continue;
+        }
         let Operation::Value { a, .. } = function.blocks[pc].operation else { continue };
-        if live.needs(pc + 1, a) { continue; }
+        let used = live.needs(pc + 1, a);
         // Starting at the continuation, track clean and effectful paths
         // separately. A call or store on a loop exit is fine, but even a
         // single such path back (including via a handler) disallows reuse.
@@ -1564,7 +1586,13 @@ fn ready_awaits(function: &Function, pure: &[bool]) -> Vec<usize> {
             }
             crate::values::successors(function, at, |next| todo.push((next, effect)));
         }
-        if returns { *mode = uvm_runtime::aot::AWAIT_READY_DISCARD; }
+        if returns {
+            *mode = if used {
+                uvm_runtime::aot::AWAIT_READY_REPEAT
+            } else {
+                uvm_runtime::aot::AWAIT_READY_DISCARD
+            };
+        }
     }
     sites
 }
@@ -1611,7 +1639,7 @@ fn dirty_flow(
             live[a] = false;
             // The discard probe never reads its scalar operand. It can
             // still be live on the continuation (e.g. a loop's done flag).
-            if ready[pc] == uvm_runtime::aot::AWAIT_READY_ONLY { live[b] = false; }
+            if ready[pc] != uvm_runtime::aot::AWAIT_READY_DISCARD { live[b] = false; }
             let masks = &function.suspensions;
             let start = masks.partition_point(|mask| (mask.pc as usize) < pc);
             for mask in masks[start..].iter().take_while(|mask| mask.pc as usize == pc) {
@@ -2601,6 +2629,23 @@ fn fast_status(out: &mut String, status: &str, suffix: &str, next: &str) {
     writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}\nfail_{suffix}:\n  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
 }
 
+// Only reached after an immediately successful scalar await. The runtime
+// has written the same result to the destination already. Do not dirty it,
+// charge a MOVE or issue a second runtime read. A suspended task returns
+// before this block and reloads its own result through the resume entry.
+fn forward_await(out: &mut String, pc: usize, a: usize, b: usize, analysis: &Analysis) {
+    let kinds = &analysis.kinds;
+    debug_assert!(kinds[a] == kinds[b] || kinds[a] == Kind::Number && kinds[b] == Kind::UInt32);
+    writeln!(out, "await_copy_{pc}:\n  ; silicts-internal\n  %await_bits_{pc} = load {}, ptr %r{b}", kinds[b].llvm()).unwrap();
+    let value = if kinds[a] == kinds[b] {
+        format!("%await_bits_{pc}")
+    } else {
+        writeln!(out, "  %await_number_{pc} = uitofp i32 %await_bits_{pc} to double").unwrap();
+        format!("%await_number_{pc}")
+    };
+    writeln!(out, "  store {} {value}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %pc_{}", kinds[a].llvm(), pc + 1).unwrap();
+}
+
 fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
     out.push_str("  ; silicts-internal\n");
     for &register in registers {
@@ -3131,22 +3176,38 @@ fn checked_copies(function: &Function, analysis: &Analysis) -> Vec<bool> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SavedInteger {
-    Constant(u32),
-    Varying,
+enum SavedScalar {
+    Constant(u64),
+    VaryingUnsigned,
 }
 
-// A finally completion flag is often a single constant across every live
-// suspension even though it takes other values later. Trust only definitions
-// that actually reach a live continuation, never the Number tag by itself.
-fn saved_integer(
-    program: &Program, function: &Function, uses: &NativeUses, resumes: &[usize], reg: usize,
-) -> Option<SavedInteger> {
+// A finally completion flag can be constant at every live suspension even
+// if it changes afterwards. Require exact bits for every reaching write,
+// including signed zero, primitive widths and floating NaN payloads.
+fn saved_scalar(
+    program: &Program, function: &Function, uses: &NativeUses, resumes: &[usize],
+    reg: usize, kind: Kind,
+) -> Option<SavedScalar> {
     let mut result = None;
     for pc in uses.resume_definitions(function, resumes, reg)? {
         let Operation::Value { opcode: 0, b, .. } = function.blocks[pc].operation else { return None };
-        let literal = SavedInteger::Constant(crate::integer::unsigned_literal(program, b)?);
-        result = Some(if result.is_none() || result == Some(literal) { literal } else { SavedInteger::Varying });
+        let bits = match (kind, program.constants.get(b)?) {
+            (Kind::UInt32, _) => u64::from(crate::integer::unsigned_literal(program, b)?),
+            (Kind::Number, Constant::Number(n)) => n.to_bits(),
+            (Kind::Bool, Constant::Bool(value)) => u64::from(*value),
+            (Kind::Primitive(k), Constant::Primitive { kind, bits }) if k == *kind => *bits,
+            _ => return None,
+        };
+        let literal = SavedScalar::Constant(bits);
+        if result.is_none() || result == Some(literal) {
+            result = Some(literal);
+        } else if kind == Kind::UInt32 {
+            // The restore still needs the saved value, but every possible
+            // writer proved that narrowing it to an unsigned integer is exact.
+            result = Some(SavedScalar::VaryingUnsigned);
+        } else {
+            return None;
+        }
     }
     result
 }
@@ -3187,8 +3248,23 @@ pub(crate) fn emit(
         !analysis.pure[block.pc] && matches!(block.operation, Operation::Value { opcode: 60 | 73, .. }
             | Operation::Value { opcode: 55, b: 211 | 213, .. })
     });
+    // An immediately settled scalar await reads its operand's native bits
+    // after the scheduler checkpoint. Keep these dependencies across loops,
+    // preceding managed producers and other suspension entries too.
     let native_uses = (mixed_reads || reloads || (verified_fixed && analysis.suspends))
-        .then(|| NativeUses::new(function, &analysis.pure)).flatten();
+        .then(|| {
+            if !analysis.suspends {
+                return NativeUses::new(function, &analysis.pure);
+            }
+            let mut consumers = analysis.pure.clone();
+            for block in &function.blocks {
+                if let Operation::Value { opcode: 42, a, .. } = block.operation {
+                    consumers[block.pc] = analysis.kinds[a].native()
+                        && analysis.ready_awaits.get(block.pc) != Some(&uvm_runtime::aot::AWAIT_READY_DISCARD);
+                }
+            }
+            NativeUses::new(function, &consumers)
+        }).flatten();
     let needs_copy = |pc: usize, reg| native_uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, reg));
     let restore = if analysis.suspends {
         native_uses.as_ref().and_then(|uses| uses.resume_loads(function, &analysis.resumes))
@@ -3201,16 +3277,17 @@ pub(crate) fn emit(
     // (including an await destination or catch binding) can replace it.
     // This never changes the caller proof or the package signature.
     let stable_inputs = (verified_fixed && analysis.suspends).then(|| checked_copies(function, analysis));
-    let mut integers = vec![None; function.registers];
+    let mut saved_scalars = vec![None; function.registers];
     if let Some(uses) = native_uses.as_ref().filter(|_| verified_fixed && restore.is_some()) {
         for (reg, kind) in analysis.kinds.iter().enumerate() {
-            if *kind == Kind::UInt32 && restored(reg) {
-                integers[reg] = saved_integer(program, function, uses, &analysis.resumes, reg);
+            if (*kind == Kind::UInt32 || single && kind.native()) && restored(reg) {
+                saved_scalars[reg] = saved_scalar(program, function, uses, &analysis.resumes, reg, *kind);
             }
         }
     }
     let exact_restore = |reg: usize, kind| verified_fixed && (single || verified_kind(function, reg) == Some(kind)
-        || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || integers[reg].is_some());
+        || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || saved_scalars[reg].is_some());
+    let literal = |reg: usize| matches!(saved_scalars[reg], Some(SavedScalar::Constant(_)));
     writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
     let field_loops = if single && !mixed_reads && function.blocks.iter().any(|block|
         matches!(block.operation, Operation::Value { opcode: 73 | 74, .. }))
@@ -3280,6 +3357,7 @@ pub(crate) fn emit(
         if reg < function.arity {
             inputs |= 1 << reg;
         }
+        if literal(reg) { continue; }
         match resume_load(reg) {
             ResumeLoad::Always => {
                 resumes[0] |= 1 << reg;
@@ -3298,7 +3376,7 @@ pub(crate) fn emit(
     // its two continuation layouts cannot represent a verified transfer.
     // The input positions below 32 still match the ordinary mask order.
     let from_frame = |r: usize| analysis.kinds[r].native() && restored(r)
-        && !matches!(integers[r], Some(SavedInteger::Constant(_)));
+        && !literal(r);
     let sparse = single && (0..function.registers).any(|r| {
         from_frame(r) && !batched(r) || r >= 32 && r < function.arity && analysis.kinds[r].native()
     });
@@ -3359,7 +3437,7 @@ pub(crate) fn emit(
         writeln!(out, "  %r{register} = alloca {}\n  %dirty_{register} = alloca i1\n  store i1 false, ptr %dirty_{register}", kind.llvm()).unwrap();
         let input = register < 32 && inputs & (1 << register) != 0;
         let saved_load = restored(register) && !batched(register)
-            && !matches!(integers[register], Some(SavedInteger::Constant(_)));
+            && !literal(register);
         if (register < function.arity && !input && (!sparse || register < 32))
             || (saved_load && !sparse) || reload[register] {
             let ty = match kind {
@@ -3470,10 +3548,17 @@ pub(crate) fn emit(
             .enumerate()
             .filter(|(register, kind)| kind.native() && restored(*register))
         {
-            if let Some(SavedInteger::Constant(value)) = integers[register] {
+            if let Some(SavedScalar::Constant(bits)) = saved_scalars[register] {
                 // Only native consumers read this slot. On other continuations
                 // a new definition precedes any use. Keep its dirty bit clear.
-                writeln!(out, "  store i32 {value}, ptr %r{register}").unwrap();
+                let value = match kind {
+                    Kind::UInt32 => bits.to_string(),
+                    Kind::Number => format!("0x{bits:016X}"),
+                    Kind::Bool => (bits != 0).to_string(),
+                    Kind::Primitive(k) => primitive::literal(*k, bits),
+                    _ => unreachable!(),
+                };
+                writeln!(out, "  store {} {value}, ptr %r{register}", kind.llvm()).unwrap();
                 continue;
             }
             // A sparse transfer writes zero bits for unused, missing slots.
@@ -3719,7 +3804,8 @@ pub(crate) fn emit(
         let direct_input = direct_store.or_else(|| number_keys.get(&pc).copied());
         let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
         let discard = await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD;
-        if single && await_mode != 0 && (discard || analysis.dirty_at[pc].len() >= 2)
+        let repeat = await_mode == uvm_runtime::aot::AWAIT_READY_REPEAT;
+        if single && await_mode != 0 && (discard || repeat || analysis.dirty_at[pc].len() >= 2)
         {
             let Operation::Value { a, b, .. } = function.blocks[pc].operation else { unreachable!() };
             let dirty = &analysis.dirty_at[pc];
@@ -3731,7 +3817,12 @@ pub(crate) fn emit(
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
-            let next = format!("pc_{}", pc + 1);
+            let forward = !discard && analysis.kinds[a].native() && needs_copy(pc, a);
+            let next = if forward {
+                format!("await_copy_{pc}")
+            } else {
+                format!("pc_{}", pc + 1)
+            };
             let ready = format!("ready_{pc}");
             fast_status(out, &ready, &ready, &next);
             writeln!(out, "spill_{pc}:").unwrap();
@@ -3740,6 +3831,9 @@ pub(crate) fn emit(
             let status = format!("await_slow_{pc}");
             writeln!(out, "  %{} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 0)", status).unwrap();
             fast_status(out, &status, &status, &next);
+            if forward {
+                forward_await(out, pc, a, b, analysis);
+            }
             continue;
         }
         if direct_input.is_some() || matches!(function.blocks[pc].operation, Operation::Value { opcode: 72, .. }) {
@@ -3899,7 +3993,11 @@ pub(crate) fn emit(
                     dense_lookups.reuse_receiver(out, pc, &next);
                     writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
                 }
-                if opcode == 60 && analysis.kinds[a].native() {
+                if opcode == 42 && analysis.kinds[a].native() && needs_copy(pc, a) {
+                    let status = format!("value_{pc}");
+                    fast_status(out, &status, &status, &format!("await_copy_{pc}"));
+                    forward_await(out, pc, a, b, analysis);
+                } else if opcode == 60 && analysis.kinds[a].native() {
                     // A checked primitive conversion/operation can establish a
                     // native result even when its input was dynamically typed.
                     // The helper already wrote the managed frame: reload clean,
@@ -5447,6 +5545,36 @@ mod tests {
     }
 
     #[test]
+    fn immediate_loop_await_forwards_live_verified_scalars_on_success_only() {
+        let mut program = guard_program(vec![
+            op(0, 0, 5, 0), op(42, 1, 0, 0), op(12, 2, 1, 0),
+            Operation::Branch { register: 2, when_false: 1 },
+            Operation::Return { register: 1 },
+        ], 3, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![Some(2), None, None];
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 4 });
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        let probe = fixed.find("%ready_1 = call i32 @uvm_aot_await(ptr %ctx, i32 1, i32 0, i32 3)").unwrap();
+        assert!(fixed.find("%flushed_status_1_0").unwrap() < probe);
+        assert_eq!(fixed.matches("label %await_copy_1,").count(), 2);
+        assert!(fixed.contains("%await_bits_1 = load i1, ptr %r0"));
+        assert!(fixed.contains("store i1 %await_bits_1, ptr %r1\n  store i1 false, ptr %dirty_1"));
+        assert!(fixed.contains("%scalar_2 = xor i1"));
+        // A Promise or unknown operand may resume with an entirely different
+        // type. A handler may write a different register on the exceptional edge.
+        program.functions[0].verified_tags[0] = None;
+        let unknown = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(!unknown.contains("await_copy_1"));
+        program.functions[0].verified_tags[0] = Some(2);
+        program.functions[0].blocks[1].catch = Some(CatchTarget { block: 4, register: 1 });
+        let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(!caught.contains("await_copy_1"));
+    }
+
+    #[test]
     fn immediate_loop_await_spills_only_on_decline_and_before_a_later_managed_read() {
         let mut program = guard_program(vec![
             constant(0), constant(1), op(42, 2, 0, 0),
@@ -5469,9 +5597,14 @@ mod tests {
         assert!(fixed.contains("%await_slow_2 = call i32 @uvm_aot_await"));
         let mut used = program.functions[0].clone();
         used.blocks[5].operation = Operation::Return { register: 2 };
-        assert_eq!(ready_awaits(&used, &[true; 6])[2], uvm_runtime::aot::AWAIT_READY_ONLY);
+        assert_eq!(ready_awaits(&used, &[true; 6])[2], uvm_runtime::aot::AWAIT_READY_REPEAT);
+        let mut shared = used.clone();
+        shared.blocks[0].operation = op(42, 2, 1, 0);
+        shared.blocks[0].catch = Some(CatchTarget { block: 3, register: 2 });
+        assert_eq!(ready_awaits(&shared, &[true; 6])[2], uvm_runtime::aot::AWAIT_READY_ONLY);
         let mut pure = [true; 6];
         pure[1] = false;
+        assert_eq!(ready_awaits(&used, &pure)[2], uvm_runtime::aot::AWAIT_READY_ONLY);
         assert_eq!(ready_awaits(&program.functions[0], &pure)[2], uvm_runtime::aot::AWAIT_READY_ONLY);
         pure[1] = true;
         pure[5] = false; // Effects on the exit path do not poison the loop.
@@ -5533,6 +5666,47 @@ mod tests {
             program.constants[0] = Constant::Number(number);
             assert!(!fixed(&program).contains("restore_entry:\n  store i32 "));
         }
+    }
+
+    #[test]
+    fn fixed_resume_rematerializes_exact_scalar_literals_without_a_frame_transfer() {
+        let mut program = guard_program(vec![
+            constant(1), op(42, 2, 0, 0), op(3, 3, 1, 0), Operation::Return { register: 3 },
+        ], 4, 1);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[0].is_async = true;
+        for (tag, constant, expected) in [
+            (1, Constant::Number(-0.0), "double 0x8000000000000000"),
+            (1, Constant::Number(f64::from_bits(0x7ff8_0000_0000_1234)), "double 0x7FF8000000001234"),
+            (2, Constant::Bool(false), "i1 false"),
+            (6, Constant::Primitive { kind: 1, bits: 255 }, "i8 255"),
+            (14, Constant::Primitive { kind: 9, bits: 0x8000_0000 }, "float bitcast (i32 2147483648 to float)"),
+        ] {
+            program.constants[0] = constant;
+            program.functions[0].verified_tags = vec![None, Some(tag), None, Some(tag)];
+            let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+            assert!(fixed.contains(&format!("restore_entry:\n  store {expected}, ptr %r1")));
+            assert!(!fixed.contains("%restore_1"));
+            assert!(!fixed.contains("%guard_temp_1"));
+            assert!(!fixed.contains("call ptr @uvm_aot_enter_scalars("));
+        }
+    }
+
+    #[test]
+    fn fixed_resume_keeps_opposite_signed_zeroes_distinct_across_branches() {
+        let mut program = guard_program(vec![
+            constant(1), Operation::Branch { register: 0, when_false: 3 },
+            op(0, 1, 4, 0), op(42, 2, 0, 0), op(13, 3, 1, 0), Operation::Return { register: 3 },
+        ], 4, 1);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.constants[0] = Constant::Number(-0.0);
+        program.constants[4] = Constant::Number(0.);
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![Some(2), Some(1), None, Some(1)];
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(fixed.contains("%restore_1"));
+        assert!(!fixed.contains("restore_entry:\n  store double"));
     }
 
     #[test]

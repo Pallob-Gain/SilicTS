@@ -1954,6 +1954,9 @@ pub const AWAIT_READY_ONLY: usize = 1;
 /// this continuation back to its await is pure scalar work. Spill the
 /// operand as well as the other native locals if the owner declines.
 pub const AWAIT_READY_DISCARD: usize = 2;
+/// Same clean backedge proof, but the operand is published and its result
+/// remains live. A repeat still writes the destination in the managed frame.
+pub const AWAIT_READY_REPEAT: usize = 3;
 operation!(uvm_aot_await, 42);
 operation!(uvm_aot_promise_new, 43);
 operation!(uvm_aot_promise_resolve, 44);
