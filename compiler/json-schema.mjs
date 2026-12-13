@@ -1,13 +1,14 @@
 // SilicTS UVM38 typed JSON schema compiler. Project license not selected.
 import ts from 'typescript';
 import { fitsRecordBody, reserveLayout } from './records.mjs';
-import { jsonProjection } from './json-projection.mjs';
+import { collectionElement, jsonProjection } from './json-projection.mjs';
 
 const N = Object.freeze({
 	NULL: 0, BOOL: 1, NUMBER: 2, STRING: 3, PRIMITIVE: 4, ARRAY: 5, OBJECT: 6, RECORD: 7,
 	TEXT: 8, UNION: 9, DYNAMIC: 10, TUPLE: 11, BOOLEAN: 12, NUMERIC: 13, BASE64: 14, PLANNED_OBJECT: 15,
 });
 const MAX_NODES = 256, MAX_DEPTH = 32, MAX_BYTES = 65536;
+const collection = node => node?.tag === N.ARRAY || node?.tag === N.TUPLE;
 const token = [N.NULL, N.BOOL, N.NUMBER, N.STRING, N.NUMBER, N.ARRAY, N.OBJECT, N.OBJECT,
 	N.STRING, N.UNION, N.DYNAMIC, N.ARRAY, N.BOOL, N.NUMBER, N.STRING];
 const literal = node => [N.NULL, N.TEXT, N.BOOLEAN, N.NUMERIC].includes(node.tag);
@@ -87,9 +88,22 @@ function nestedProjection(nodes, schema, kept) {
 		let id = root;
 		scalar &&= plain && path.length > 1;
 		for (const { key, access } of path) {
-			const fields = nodes[id].fields;
+			const node = nodes[id];
+			if (collection(node)) {
+				// Keep the container, every index and its bounds checks. Only
+				// element object fields can disappear. A length read needs
+				// the container itself, without observing any element.
+				scalar = false;
+				const child = collectionElement(node, key);
+				if (child === undefined && key !== 'length') break;
+				if (!requests.has(id)) requests.set(id, new Set());
+				id = child;
+				if (id === undefined) break;
+				continue;
+			}
+			const fields = node.fields;
 			const index = fields?.findIndex(field => field.key === key) ?? -1;
-			if (index < 0 || fields.length > 64) { scalar = false; break; }
+			if (index < 0) { scalar = false; break; }
 			if (!requests.has(id)) requests.set(id, new Set());
 			const selected = requests.get(id);
 			selected.add(index);
@@ -97,7 +111,7 @@ function nestedProjection(nodes, schema, kept) {
 			scalar &&= selected.size === 1 && !fields[index].optional;
 			id = fields[index].id;
 		}
-		full.add(id);
+		if (id !== undefined) full.add(id);
 		scalar &&= [N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE].includes(nodes[id].tag);
 		if (scalar) for (let i = path.length - 1; i >= 0; --i) sites.push(path[i].access);
 	}
@@ -116,7 +130,18 @@ function nestedProjection(nodes, schema, kept) {
 	for (let id = 0; id <= root; ++id) {
 		const selected = requests.get(id);
 		if (!selected) continue;
-		const fields = nodes[id].fields;
+		const node = nodes[id];
+		if (collection(node)) {
+			// A collection bit carries reachability only. The child masks
+			// describe the common shape across every occurrence of an item.
+			const children = node.ids ?? [node.id];
+			if (children.some(child => bitmap[child >> 3] & (1 << (child & 7)))) {
+				bitmap[id >> 3] |= 1 << (id & 7);
+				count++;
+			}
+			continue;
+		}
+		const fields = node.fields;
 		if (!scalar && selected.size === fields.length &&
 			!fields.some(f => bitmap[f.id >> 3] & (1 << (f.id & 7)))) continue;
 		bitmap[id >> 3] |= 1 << (id & 7);
@@ -141,10 +166,12 @@ function nestedProjection(nodes, schema, kept) {
 // dropped fields are validated by the very same schema as a full decode.
 export function projectJsonSchema(compiler, call, { schema, nodes }) {
 	const root = nodes.at(-1);
-	if (root.tag !== N.OBJECT || !root.fields.length || root.fields.length > 64) return;
+	// Each mask spans the checked object width, up to 256 fields. The
+	// decoder reserves its compact direct plan for the first 64-field tier.
+	if (root.tag !== N.OBJECT || !root.fields.length) return;
 	const fields = root.fields, size = Math.ceil(fields.length / 8);
 	if (schema.jsonSchema.length + size > MAX_BYTES || constantJsonText(compiler, call.arguments[0]) !== undefined) return;
-	const kept = jsonProjection(compiler, call, nodes);
+	const kept = jsonProjection(compiler, call, nodes, collection);
 	if (!kept) return;
 	if (kept.paths) {
 		const nested = nestedProjection(nodes, schema, kept);

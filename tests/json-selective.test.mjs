@@ -78,6 +78,43 @@ test('nested scalar and shared-object plans preserve complete typed validation',
 	`, ['9007199254740993 ok','ok 2 absent','invalid child','invalid sibling'], () => {});
 });
 
+test('projected arrays and tuples validate each item and retain count, order and aliases', async t => {
+	await compareTyped(t, `
+		interface Row { id:number; label:string; active:boolean }
+		interface Group { rows:Row[]; pair:[Row,Row]; tag:string }
+		function report(text:string) {
+			try {
+				const p=JSON.parse<Group>(text), rows=p.rows, pair=p.pair;
+				const last=pair[1];
+				console.log(rows.length, rows.length ? rows[0].id : 0, last.label);
+			} catch (e) { console.log("invalid"); }
+		}
+		const a='{"id":11,"label":"first","active":false}';
+		const b='{"label":"second","id":12,"active":true}';
+		const bad='{"label":"bad","id":13,"active":7}';
+		const end=',"pair":['+a+','+b+'],"tag":"ok"}';
+		report('{"rows":[]'+end);
+		report('{"rows":['+b+','+a+']'+end);
+		report('{"rows":['+a+','+bad+']'+end);
+		report('{"rows":[],"pair":['+bad+','+b+'],"tag":"ok"}');
+		report('{"rows":[],"pair":['+a+'],"tag":"ok"}');
+		report('{"rows":[],"pair":['+a+','+b+','+a+'],"tag":"ok"}');
+	`, ['0 0 second','2 12 second','invalid','invalid','invalid','invalid'], () => {});
+});
+
+test('a projected empty array still traps at its first required index', async t => {
+	await compareTyped(t, `
+		interface Packet { items:{id:number; note:string}[]; marker:boolean }
+		function first(text:string) {
+			const p=JSON.parse<Packet>(text), rows=p.items;
+			console.log(rows.length);
+			const row=rows[0];
+			console.log(row.id);
+		}
+		first('{"items":[],"marker":true}');
+	`, ['0'], () => {}, 'panic: index 0.0 outside sequence of length 0');
+});
+
 test('changing payloads never reuse stale subset keys, values or getter results', async t => {
 	await compareTyped(t, `
 		interface Reading {

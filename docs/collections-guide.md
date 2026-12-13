@@ -194,8 +194,12 @@ still have to match the schema. A malformed
 `id`, a duplicate declared key or trailing garbage still throws. Observing
 the whole object through enumeration, mutation, a callback or serialization
 keeps the full result. [Selective parsing](spec/package-v38.md#selective-typed-parsing)
-supports up to 64 fields per projected object. It can follow a named
-path through nested objects, up to the decoder's depth limit.
+supports up to 256 fields per projected object. It can follow named
+paths, immutable local aliases and literal array or tuple indices up to
+the decoder's depth limit. The compact direct plan handles up to 64
+fields. Wider schemas use the indexed plan. Reading `items[0].price`
+can omit other fields in each item. The decoder still validates every
+element, keeps all positions and checks the index when it is read.
 
 ```ts
 interface Packet { device: Reading; sequence: number }

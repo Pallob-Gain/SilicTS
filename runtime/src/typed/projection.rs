@@ -18,8 +18,8 @@ pub(super) fn marked(bitmap: &[u8], id: usize) -> bool {
     bitmap.get(id / 8).is_some_and(|b| b & (1 << (id % 8)) != 0)
 }
 
-// A descriptor may be shared. Only a selected object can reach another
-// selected object. A complete object, tuple, union, array or dictionary
+// A descriptor may be shared. Only a selected object or an explicitly
+// marked array/tuple may lead to another projection. An unmarked parent
 // must never receive an abbreviated child. Check this once on loading.
 pub(super) fn nested(
     reader: &mut Reader<'_>,
@@ -44,6 +44,28 @@ pub(super) fn nested(
             };
             if invalid { return Err(INVALID.into()); }
             continue;
+        }
+        // A collection is never scalarized and has no field mask.
+        // Keep normal array construction, cardinality and checked indexing.
+        // Its bit proves every use of this descriptor permits child masks.
+        if version == 4 && id != root {
+            let children: Option<&[u16]> = match &nodes[id] {
+                Node::Array(child) => Some(std::slice::from_ref(child)),
+                Node::Tuple(ids) => Some(ids),
+                _ => None,
+            };
+            if let Some(children) = children {
+                let mut descends = false;
+                for &child in children {
+                    let child = child as usize;
+                    if marked(bitmap, child) {
+                        reached[child / 8] |= 1 << (child % 8);
+                        descends = true;
+                    }
+                }
+                if !descends { return Err(INVALID.into()); }
+                continue;
+            }
         }
         install(reader, &mut nodes[..=id], version, id == root)?;
         let Node::Object(obj) = &nodes[id] else { return Err(INVALID.into()); };
@@ -75,7 +97,7 @@ pub(super) fn install(
     };
     let fields = &mut object.fields;
     let count = fields.len();
-    if !(1..=MAX_DIRECT).contains(&count) {
+    if !(1..=MAX_ITEMS).contains(&count) {
         return Err(INVALID.into());
     }
     let bits = reader.take(count.div_ceil(8))?;
@@ -112,7 +134,9 @@ pub(super) fn install(
     let single = kept == 0 || matches!(version, 3 | 5);
     // Small objects always use a linear lookup. A larger object needs
     // the compiler's checked permutation to resolve noncanonical keys.
-    if flat && fields.iter().all(|f| !matches!(f.action,
+    // Only compact projections use a u64 mask and u8 plan lengths.
+    // Wider objects retain their indexed actions and use projected_object.
+    if flat && count <= MAX_DIRECT && fields.iter().all(|f| !matches!(f.action,
         Action::Escaped | Action::IndexedEscaped)
         && (count < 8 || f.action != Action::Plain)) {
         for field in fields.iter_mut() {
@@ -538,7 +562,11 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         } else {
             Value::Undefined
         };
-        let mut seen = [0u64; MAX_ITEMS / 64];
+        // In order, the prefix itself proves uniqueness and presence.
+        // On the first reordering, materialize just that prefix in the
+        // same bounded stack space, using native words on 32-bit targets.
+        let mut ordered = true;
+        let mut seen = [0u32; MAX_ITEMS / 32];
         let mut next = 0;
         let mut first = true;
         loop {
@@ -563,13 +591,22 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 };
                 i
             };
-            next = i + 1;
             let field = &fields[i];
-            let bit = 1u64 << (i % 64);
-            if seen[i / 64] & bit != 0 {
-                return Err(error("duplicate", at).field(&field.key));
+            if ordered && i != next {
+                seen[..next / 32].fill(u32::MAX);
+                if next % 32 != 0 {
+                    seen[next / 32] = (1u32 << (next % 32)) - 1;
+                }
+                ordered = false;
             }
-            seen[i / 64] |= bit;
+            if !ordered {
+                let bit = 1u32 << (i % 32);
+                if seen[i / 32] & bit != 0 {
+                    return Err(error("duplicate", at).field(&field.key));
+                }
+                seen[i / 32] |= bit;
+            }
+            next = i + 1;
             let child = &self.schema.nodes[field.child as usize];
             if !retain || field.flags & DISCARD != 0 {
                 self.discard(child, depth).map_err(|e| e.field(&field.key))?;
@@ -582,8 +619,9 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 }
             }
         }
-        for (i, field) in fields.iter().enumerate() {
-            if !field.optional() && seen[i / 64] & (1 << (i % 64)) == 0 {
+        let start = if ordered { next } else { 0 };
+        for (i, field) in fields.iter().enumerate().skip(start) {
+            if !field.optional() && seen[i / 32] & (1 << (i % 32)) == 0 {
                 return Err(error("missing", self.cursor.pos - 1).field(&field.key));
             }
         }

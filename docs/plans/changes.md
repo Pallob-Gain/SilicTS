@@ -2750,3 +2750,7 @@ Use explicit internal tags for ordinary byte and numeric views. Prove window len
 ### Local callback reachability
 
 Small local numeric functions can follow immutable aliases in a single activation. Share the expansion budget across all calls. Exclude unreachable captures from cell planning and omit inert unused callbacks, including dependencies used only by their bodies. The three-callback control package went from 1,293 to 645 bytes. Fourteen local callback tests passed.
+
+### Selective typed JSON across collections
+
+Extend projection masks to 256 fields, preserving the compact 64-field plan. Ordered keys count as a prefix until the first reordered key. Trace immutable nested aliases and literal element reads across arrays and tuples while retaining every index check. Validate all declared values before exposing a result. Rust masks and linked array, tuple, missing-index and malformed-input checks passed.

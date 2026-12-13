@@ -191,7 +191,7 @@ executable no longer consume storage quota.
 Schema version 1 returns every declared input field. For a dynamic
 `JSON.parse<T>(text)` with a closed use set, the compiler can emit
 versions 2–5. Every version includes the complete validation node table.
-The projected forms require an object root with 1–64 fields. A field mask
+The projected forms require an object root with 1–256 fields. A field mask
 uses `ceil(fieldCount / 8)` bytes in declaration order. The low bit of byte
 zero selects field zero. All masks and bitmaps have zero high padding bits.
 
@@ -205,11 +205,13 @@ Versions 2 and 3 append one root mask after the node table.
 
 Versions 4 and 5 insert a node bitmap of `ceil(nodeCount / 8)` bytes after
 the four-byte schema header and before the node table. Bit `i` of byte
-`j` marks node `8*j + i`. Append one field mask per marked node, in
-ascending node ID order, after the table. Each marked node must be an
-object with 1–64 fields. Mark the root and at least one descendant. Each
-marked descendant must be reachable through a selected field on a marked
-parent. Unmarked nodes cannot reference marked children.
+`j` marks node `8*j + i`. Append one field mask per marked object
+in ascending node ID order after the table. Each marked object has 1–256
+fields. Version 4 can also mark arrays and tuples along the path. These
+nodes have no field masks and must lead to at least one marked child.
+Mark the root and at least one descendant. Each marked descendant must
+be reachable through a selected field or element of a marked parent.
+Unmarked nodes cannot reference marked children.
 
 - Version 4 retains nonempty field selections on nested objects. An
   all-ones mask is legal only to reach a marked child. Optional fields
@@ -226,7 +228,9 @@ required scalar without a binding default can use version 3 even when
 renamed. Nested named reads are bounded to 16 path segments. Shared
 descriptors use the union of requested fields. If one use needs a whole
 child, every occurrence of that descriptor retains the complete child.
-Arrays, tuples, unions, dynamic keys, defaults and escaping children stop
+Literal array and tuple indices can continue through an element object.
+Retain every position, the original bounds check and full validation of
+every element. Unions, dynamic keys, defaults and escaping children stop
 further narrowing. Rest bindings, root escapes, writes and captures keep
 full decoding. Result-form and HTTP decoders use version 1. The firmware
 builder includes `json-projection` only when a reachable schema requests it.

@@ -18,16 +18,27 @@ function replacement(node) {
 		ts.isIdentifier(node.left) && ts.isExpressionStatement(node.parent);
 }
 
+// Preserve numeric element accesses as real indexed reads. Only a
+// canonical literal in range can request a narrower element descriptor.
+export function collectionElement(node, key) {
+	if (!/^(0|[1-9][0-9]{0,2})$/.test(key) || Number(key) >= 256) return;
+	return node.ids ? node.ids[Number(key)] : node.id;
+}
+
+function literalKey(access) {
+	if (ts.isPropertyAccessExpression(access) && ts.isIdentifier(access.name)) return access.name.text;
+	if (ts.isElementAccessExpression(access) &&
+		(ts.isStringLiteralLike(access.argumentExpression) || ts.isNumericLiteral(access.argumentExpression)))
+		return access.argumentExpression.text;
+}
+
 // A literal name continues a proven path. A computed key, a method
 // receiver or a consumed object requires the entire value at that point.
 function read(value) {
 	const base = outer(value), access = base.parent;
 	if (access.expression !== base) return;
-	let key;
-	if (ts.isPropertyAccessExpression(access) && ts.isIdentifier(access.name)) key = access.name.text;
-	else if (ts.isElementAccessExpression(access) && ts.isStringLiteralLike(access.argumentExpression))
-		key = access.argumentExpression.text;
-	else return;
+	const key = literalKey(access);
+	if (key === undefined) return;
 
 	let field = access, complete = true;
 	const path = [{ key, access }];
@@ -42,8 +53,7 @@ function read(value) {
 			break;
 		field = use;
 		if (!complete) continue;
-		const name = ts.isPropertyAccessExpression(field) && ts.isIdentifier(field.name) ? field.name.text :
-			ts.isElementAccessExpression(field) && ts.isStringLiteralLike(field.argumentExpression) ? field.argumentExpression.text : undefined;
+		const name = literalKey(field);
 		if (name === undefined || path.length >= 16) complete = false;
 		else path.push({ key: name, access: field });
 	}
@@ -62,7 +72,7 @@ function local(compiler, decl) {
 
 // This proof only limits materialization. The decoder must still validate
 // every key and value against the complete schema, in original input order.
-export function jsonProjection(compiler, call, nodes) {
+export function jsonProjection(compiler, call, nodes, isCollection = () => false) {
 	const fields = nodes?.at(-1)?.fields;
 	if (!fields || !typedParse(compiler, call)) return;
 	const known = new Set(fields.map(field => field.key)), needed = new Set(), sites = [], dataSites = [];
@@ -94,8 +104,11 @@ export function jsonProjection(compiler, call, nodes) {
 	function result() {
 		needed.dataSites = dataSites;
 		if (scalar && needed.size === 1) needed.sites = sites;
-		if (paths.some(({ path }) => path.length > 1 &&
-			nodes[fields.find(f => f.key === path[0].key).id]?.fields)) {
+		if (paths.some(({ path }) => {
+			if (path.length <= 1) return false;
+			const child = nodes[fields.find(f => f.key === path[0].key).id];
+			return child?.fields || isCollection(child);
+		})) {
 			needed.paths = paths;
 			needed.immutable = immutable;
 		}
@@ -136,20 +149,50 @@ export function jsonProjection(compiler, call, nodes) {
 		uses.get(binding).push(node);
 	}
 	collect(block);
-	const family = new Set([symbol]);
-	for (const binding of family) {
+	// A const binding of a required object field can continue a path.
+	// Keep the original access nodes so a scalar parse can replace every
+	// intermediate read, including those in separate declarations.
+	function aliasable(path) {
+		let node = nodes.at(-1);
+		for (const { key } of path) {
+			if (isCollection(node)) {
+				node = nodes[collectionElement(node, key)];
+			} else {
+				const field = node.fields?.find(f => f.key === key);
+				if (!field || field.optional) return false;
+				node = nodes[field.id];
+			}
+			if (!node?.fields && !isCollection(node)) return false;
+		}
+		return true;
+	}
+	const family = new Map([[symbol, []]]);
+	for (const [binding, prefix] of family) {
 		const source = binding.valueDeclaration;
+		// An escape of a child needs its complete subtree. The parent can
+		// still omit unrelated siblings. Even a dead alias may emit a GET.
+		const keepOwner = () => prefix.length && select({ ...prefix[0], path: prefix, direct: false });
+		if (!uses.has(binding)) keepOwner();
 		for (const id of uses.get(binding) ?? []) {
-			if (id.pos < source.end || owner(id) !== fn) return;
+			if (id.pos < source.end || owner(id) !== fn) {
+				if (keepOwner()) break;
+				return;
+			}
 			const use = id.parent;
 			if (ts.isVariableDeclaration(use) && use.initializer === id && ts.isObjectBindingPattern(use.name)) {
-				if (!selectPattern(use.name)) return;
+				if (!selectPattern(use.name, prefix)) {
+					if (keepOwner()) break;
+					return;
+				}
 				continue;
 			}
 			if (ts.isVariableDeclaration(use) && use.initializer === id && (source.parent.flags & ts.NodeFlags.Const)) {
 				const alias = local(compiler, use);
-				if (!alias || !(use.parent.flags & ts.NodeFlags.Const) || family.has(alias)) return;
-				family.add(alias);
+				if (!alias || !(use.parent.flags & ts.NodeFlags.Const) || family.has(alias)) {
+					if (keepOwner()) break;
+					return;
+				}
+				family.set(alias, prefix);
 				continue;
 			}
 			// Require one concrete schema across reassignments. Identical
@@ -157,7 +200,23 @@ export function jsonProjection(compiler, call, nodes) {
 			if (replacement(use) && use.left === id && (source.parent.flags & ts.NodeFlags.Let) &&
 				typedParse(compiler, use.right) && schemaType(use.right) === schemaType(decl.initializer)) continue;
 			const member = read(id);
-			if (!member || !select(member)) return;
+			if (!member || prefix.length + member.path.length > 16) {
+				if (keepOwner()) break;
+				return;
+			}
+			const path = prefix.concat(member.path);
+			if (immutable && member.plain && path.length < 16) {
+				const target = outer(path.at(-1).access), next = target.parent;
+				if (ts.isVariableDeclaration(next) && next.initializer === target &&
+					!next.type && (next.parent.flags & ts.NodeFlags.Const) && aliasable(path)) {
+					const alias = local(compiler, next);
+					if (alias && !family.has(alias)) {
+						family.set(alias, path);
+						continue;
+					}
+				}
+			}
+			if (!select({ ...path[0], path, direct: !prefix.length && member.direct, plain: member.plain })) return;
 		}
 	}
 	return result();

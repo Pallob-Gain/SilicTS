@@ -2396,6 +2396,59 @@ mod tests {
     }
 
     #[test]
+    fn nested_projection_marks_collection_paths_and_keeps_checked_positions() {
+        // { data: [Row, Row[]], other: number }, Row = { x:number, note:string }.
+        let full = schema(&[
+            &[2], &[3],
+            &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 4, 0, b'n', b'o', b't', b'e', 1, 0, 0],
+            &[5, 2, 0], &[11, 2, 0, 2, 0, 3, 0],
+            &[6, 2, 0, 4, 0, b'd', b'a', b't', b'a', 4, 0, 0,
+                5, 0, b'o', b't', b'h', b'e', b'r', 0, 0, 0],
+        ]);
+        for (version, bitmap, masks) in [
+            (5, 60, &[1, 1][..]), // scalar plans must not cross a collection
+            (4, 52, &[1, 1]), (4, 44, &[1, 1]), // unmarked array or tuple
+            (4, 48, &[1]), (4, 60, &[1, 2]), // no selected descendant
+            (4, 60, &[1, 1, 1]), // no extra mask for an array or tuple
+        ] {
+            assert!(nested_schema(&full, version, bitmap, masks).is_err());
+        }
+        let plan = nested_schema(&full, 4, 60, &[1, 1]).unwrap();
+        let mut r = Registry::default();
+        let mut b = crate::buffers::Registry::default();
+        for (input, len) in [
+            (r#"{"data":[{"x":1,"note":"a"},[]],"other":0}"#, 0),
+            (r#"{"other":2,"data":[{"note":"a","x":1},[{"x":2,"note":"b"},{"note":"c","x":3}]]}"#, 2),
+        ] {
+            let result = plan.decode(input, &mut r, &mut b, &mut 0).unwrap();
+            let Value::Array(tuple) = field(&result, "data") else { panic!() };
+            let tuple = tuple.borrow();
+            assert_eq!(tuple.items.len(), 2);
+            assert_eq!(field(tuple.items[0].as_ref().unwrap(), "x"), Value::Number(1.0));
+            let Some(Value::Array(rows)) = &tuple.items[1] else { panic!() };
+            let rows = rows.borrow();
+            assert_eq!(rows.items.len(), len);
+            for (i, row) in rows.items.iter().enumerate() {
+                let value = row.as_ref().unwrap();
+                assert_eq!(field(value, "x"), Value::Number((i + 2) as f64));
+                let Value::Object(owner) = value else { panic!() };
+                assert!(owner.borrow().properties.find("note").is_none());
+            }
+        }
+        for input in [
+            r#"{"data":[{"x":1,"note":"ok"}],"other":0}"#,
+            r#"{"data":[{"x":1,"note":"ok"},[],0],"other":0}"#,
+            r#"{"data":[{"x":1,"note":true},[]],"other":0}"#,
+            r#"{"data":[{"x":1,"note":"ok"},[{"x":2,"note":"ok"},{"x":3}]],"other":0}"#,
+            r#"{"data":[{"x":1,"note":"ok"},[{"x":2,"note":"ok","note":"again"}]],"other":0}"#,
+        ] {
+            let expected = parse(&full, input).unwrap_err();
+            let actual = parse(&plan, input).unwrap_err();
+            assert_eq!((actual.code, actual.path, actual.offset), (expected.code, expected.path, expected.offset));
+        }
+    }
+
+    #[test]
     fn nested_scalar_projection_preserves_validation_paths_limits_and_charges() {
         // { a:{ b:{ x:number, y:string } }, rows:number[] }
         let s = schema(&[
@@ -2511,6 +2564,71 @@ mod tests {
             let bad = format!(r#"{{{body},"k63":1}}"#);
             assert_eq!(parse(&scalar, &bad).unwrap_err().code, "duplicate");
             entries.reverse();
+        }
+    }
+
+    #[test]
+    fn wide_projected_masks_cover_last_field_without_extending_the_direct_plan() {
+        // 256 declared fields, with 65 required prefix entries and one
+        // required tail. The independent per-input value limit stays 256.
+        let mut object = vec![15, 0, 1];
+        let mut entries = Vec::new();
+        for i in 0..=u8::MAX {
+            let optional = (65..255).contains(&i);
+            object.extend_from_slice(&[4, 0]);
+            object.extend_from_slice(format!("k{i:03}").as_bytes());
+            object.extend_from_slice(&[0, i, u8::from(optional)]);
+            if !optional {
+                entries.push(format!(r#""k{i:03}":{i}"#));
+            }
+        }
+        let full = schema(&[&[2], &object]);
+        let mut bytes = full.bytes().to_vec();
+        bytes[0] = 3;
+        bytes.extend_from_slice(&[0; 31]);
+        assert!(Schema::parse(&bytes).is_err());
+        bytes.push(0x80);
+        let scalar = Schema::parse(&bytes).unwrap();
+        let Node::Object(root) = scalar.nodes.last().unwrap() else { panic!() };
+        assert!(root.direct.is_none());
+        assert_eq!(root.fields[0].action, Action::Indexed);
+        assert_eq!(scalar.flat_growth(4096), Some(0));
+        // A second selected field is legal only for a record projection.
+        bytes[full.bytes().len() + 8] = 1;
+        assert!(Schema::parse(&bytes).is_err());
+        bytes[0] = 2;
+        let pair = Schema::parse(&bytes).unwrap();
+        let mut r = Registry::default();
+        let mut b = crate::buffers::Registry::default();
+        for _ in 0..2 {
+            let input = format!("{{{}}}", entries.join(","));
+            assert_eq!(scalar.decode(&input, &mut r, &mut b, &mut 0).unwrap(), Value::Number(255.0));
+            assert_eq!(r.storage_bytes(), 0);
+            let value = pair.decode(&input, &mut r, &mut b, &mut 0).unwrap();
+            assert_eq!(field(&value, "k064"), Value::Number(64.0));
+            assert_eq!(field(&value, "k255"), Value::Number(255.0));
+            let Value::Object(owner) = value else { panic!() };
+            assert_eq!(owner.borrow().properties.len(), 2);
+            entries.reverse();
+        }
+        // The first mismatch can be at an exact word boundary, beyond
+        // bit 63, a duplicate of the prefix, or a missing required tail.
+        let prefix = entries[..65].join(",");
+        for input in [
+            format!(r#"{{{},"k031":4}}"#, entries[..32].join(",")),
+            format!(r#"{{{},"k063":4}}"#, entries[..64].join(",")),
+            format!(r#"{{{prefix},"k064":4,"k255":1}}"#),
+            format!(r#"{{{prefix},"k255":1,"k255":2}}"#),
+            format!(r#"{{{prefix},"k254":"bad","k255":1}}"#),
+            format!("{{{prefix}}}"),
+            format!("{{{}}}", (0..=255).map(|i| format!(r#""k{i:03}":{i}"#)).collect::<Vec<_>>().join(",")),
+        ] {
+            let expected = parse(&full, &input).unwrap_err();
+            for plan in [&scalar, &pair] {
+                let actual = parse(plan, &input).unwrap_err();
+                assert_eq!((actual.code, &actual.path, actual.offset),
+                    (expected.code, &expected.path, expected.offset));
+            }
         }
     }
 

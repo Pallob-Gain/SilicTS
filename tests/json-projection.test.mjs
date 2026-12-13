@@ -194,26 +194,32 @@ test('scalar and record projections append little-endian root masks to the compl
 	}
 });
 
-test('dynamic projections stop at 64 fields and leave literal construction and invalid inputs intact', () => {
+test('dynamic projections span 256 fields and leave literal construction and invalid inputs intact', () => {
 	const fields = n => Array.from({ length: n }, (_, i) => 'f' + i + ':number').join(';');
 	const { schemas, code } = emitted(`
 		interface Small { id:number }
 		interface Wide { ${fields(64)} }
-		interface TooWide { ${fields(65)} }
+		interface Larger { ${fields(65)} }
+		interface Max { ${fields(255).replaceAll(':number', '?:number')}; f255:number }
 		function small(text:string) { return JSON.parse<Small>(text).id; }
 		function wide(text:string) { return JSON.parse<Wide>(text).f63; }
-		function oversized(text:string) { return JSON.parse<TooWide>(text).f63; }
+		function larger(text:string) { return JSON.parse<Larger>(text).f64; }
+		function last(text:string) { return JSON.parse<Max>(text).f255; }
 		function literal() { return JSON.parse<{id:number; ok:boolean; label:string}>('{"id":7,"ok":true,"label":"ok"}').id; }
 		function invalid() { JSON.parse<Small>('{}'); }
 		let s='{}';
-		small(s); wide(s); oversized(s); literal(); invalid();
+		small(s); wide(s); larger(s); last(s); literal(); invalid();
 	`);
 	const scalar = schemas.filter(schema => schema[0] === 3).sort((a, b) => a.length - b.length);
-	assert.equal(scalar.length, 2);
+	assert.equal(scalar.length, 4);
 	assert.equal(scalar[0].at(-1), 1);
 	assert.deepEqual([...scalar[1].subarray(-8)], [0,0,0,0,0,0,0,128]);
-	assert.equal(schemas.filter(schema => schema[0] === 1).length, 2);
-	assert.equal(schemas.length, 4);
+	assert.deepEqual([...scalar[2].subarray(-9)], [0,0,0,0,0,0,0,0,1]);
+	assert.deepEqual([...scalar[3].subarray(-32)], [...Array(31).fill(0), 128]);
+	for (const name of ['larger', 'last'])
+		assert.deepEqual(code(name).filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
+	assert.equal(schemas.filter(schema => schema[0] === 1).length, 1);
+	assert.equal(schemas.length, 5);
 	assert.ok(code('literal').some(i => i.op === OP.STRUCT_NEW));
 	assert.ok(code('invalid').some(i => i.op === OP.VALUE_OP && i.b === 209));
 });
@@ -241,7 +247,57 @@ test('nested required scalar paths bypass every intermediate property and inspec
 	}
 });
 
-test('shared descriptors union paths, preserve escaping children and stop at arrays or open reads', () => {
+test('immutable aliases can split one scalar path across several local declarations', () => {
+	const { schemas, code } = emitted(`
+		interface Message { meta:{child:{code:number; ignored:boolean}; extra:string}; unused:number }
+		function scalar(text:string) {
+			const root=JSON.parse<Message>(text);
+			const info=root.meta;
+			const part=info["child"], same=part;
+			return same.code + root.meta.child.code;
+		}
+		let s='{}'; scalar(s);
+	`);
+	assert.deepEqual(schemas.map(s => [s[0], ...s.subarray(-3)]), [[5,1,1,1]]);
+	const ops = code('scalar');
+	assert.deepEqual(ops.filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
+	assert.ok(!ops.some(i => i.op === OP.CALL || i.op === OP.FIELD_GET));
+	assert.equal(ops.filter(i => i.op === OP.UNBOX).length, 1);
+});
+
+test('escaping, mutable and unused child aliases retain their complete subtrees', () => {
+	const { schemas } = emitted(`
+		interface Child { x:number; label:string }
+		interface Pair { a:Child; b:Child; other:string }
+		function escape(text:string) {
+			const p=JSON.parse<Pair>(text), a=p.a, b=p.b;
+			return [a.x, b];
+		}
+		function mutate(text:string) {
+			const p=JSON.parse<Pair>(text), a=p.a;
+			a.x = 12;
+			return a.label;
+		}
+		function unused(text:string) {
+			const p=JSON.parse<Pair>(text), a=p.a, copy=a;
+			return p.b.x;
+		}
+		let s='{}'; escape(s); mutate(s); unused(s);
+	`);
+	assert.deepEqual(schemas.map(s => [s[0], s.at(-1)]).sort(), [[2,1],[2,3]]);
+});
+
+test('nested projections retain a high ordinal from a child beyond the compact plan', () => {
+	const fields = Array.from({length: 65}, (_, i) => 'f' + i + ':number').join(';');
+	const { schemas } = emitted(`
+		interface Packet { child:{ ${fields} }; extra:boolean }
+		function read(text:string) { const p = JSON.parse<Packet>(text); return p.child.f64; }
+		let s='{}'; read(s);
+	`);
+	assert.deepEqual(schemas.map(s => [s[0], ...s.subarray(-10)]), [[5,0,0,0,0,0,0,0,0,1,1]]);
+});
+
+test('shared descriptors union array and object paths and preserve escaping children and open reads', () => {
 	const { schemas } = emitted(`
 		interface Child { n:number; name:string; ignored:boolean }
 		interface Pair { left:Child; right:Child; raw:string }
@@ -254,9 +310,36 @@ test('shared descriptors union paths, preserve escaping children and stop at arr
 		together(input); complete(input); collection(input); open(input,"name");
 	`);
 	const nested = schemas.filter(s => s[0] === 4);
-	assert.equal(nested.length, 1);
-	assert.deepEqual([...nested[0].subarray(-2)], [3,3]);
-	assert.deepEqual(schemas.filter(s => s[0] !== 4).map(s => [s[0], s.at(-1)]).sort(), [[2,1],[2,3],[2,3]]);
+	assert.deepEqual(nested.map(s => [...s.subarray(-2)]).sort(), [[3,3],[5,3]]);
+	assert.deepEqual(schemas.filter(s => s[0] !== 4).map(s => [s[0], s.at(-1)]).sort(), [[2,1],[2,3]]);
+});
+
+test('array and tuple projections mark only paths that keep checked element reads', () => {
+	const { schemas } = emitted(`
+		interface Child { id:number; label:string; extra:boolean }
+		interface Group { list:Child[]; pair:[Child,Child]; tag:string }
+		function read(text:string) {
+			const p=JSON.parse<Group>(text), list=p.list, rows=list, pair=p.pair;
+			const first=rows[0], last=pair[1];
+			return rows.length ? first.id + last.label.length : 0;
+		}
+		function dynamic(text:string,i:number) {
+			const p=JSON.parse<Group>(text); return p.list[i].id+p.pair[0].id;
+		}
+		function escape(text:string) {
+			const p=JSON.parse<Group>(text), seq=p.list; return [seq[0].id, p.pair[1]];
+		}
+		function mutate(text:string) {
+			const p=JSON.parse<Group>(text), seq=p.list;
+			seq[0].id = 12; return p.pair[0].id;
+		}
+		let s='{}';
+		read(s); dynamic(s,0); escape(s); mutate(s);
+	`);
+	// Child, collection, tuple and root are marked. Only the object
+	// descriptors carry masks. An escaping shared child retains all keys.
+	assert.deepEqual(schemas.filter(s => s[0] === 4).map(s => [s[4], ...s.subarray(-2)]), [[120,3,3]]);
+	assert.deepEqual(schemas.filter(s => s[0] !== 4).map(s => [s[0], s.at(-1)]), [[2,3]]);
 });
 
 test('optional paths select objects without collapsing absent values into scalars', () => {
