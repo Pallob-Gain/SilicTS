@@ -1617,7 +1617,10 @@ class FunctionCompiler {
 	recordJsonScalar(call, value, sites) {
 		this.jsonScalarSites ??= new Set();
 		for (const site of sites) this.jsonScalarSites.add(site);
-		this.checkScalarRead(sites[0], value, this.compiler.checker.getTypeAtLocation(call));
+		// Nested paths list their leaf first. Check its declared owner,
+		// which can have a different same-named field than the root.
+		const owner = ts.isBindingElement(sites[0]) ? call : sites[0].expression;
+		this.checkScalarRead(sites[0], value, this.compiler.checker.getTypeAtLocation(owner));
 	}
 	// Keep the read and its check adjacent. Only use the declared type of a
 	// required field or index. A narrowing of a previous getter call says

@@ -54,6 +54,29 @@ test('projected fields survive native aliases and throw on malformed siblings', 
 	], () => {});
 });
 
+test('nested scalar and shared-object plans preserve complete typed validation', async t => {
+	await compareTyped(t, `
+		interface Child { id:u64; label:string; note?:string; extra?:string }
+		interface Packet { left:Child; right:Child; tail:string }
+		function leaf(text:string) { return JSON.parse<Packet>(text).left.id; }
+		function report(text:string) {
+			const p = JSON.parse<Packet>(text);
+			console.log(p.left.label, p.right.id, p.right.note ?? "absent");
+		}
+		function pick(text:string) {
+			const { left:{ label: name } } = JSON.parse<Packet>(text);
+			return name;
+		}
+		const s='{"left":{"id":9007199254740993,"label":"ok"},"right":{"label":"other","id":2},"tail":"done"}';
+		console.log(leaf(s), pick(s));
+		report(s);
+		try { console.log(leaf('{"left":{"id":5,"label":1},"right":{"id":3,"label":"ok"},"tail":"ok"}')); }
+		catch (e) { console.log("invalid child"); }
+		try { console.log(leaf('{"left":{"id":5,"label":"ok"},"right":{"id":-1,"label":"ok"},"tail":"ok"}')); }
+		catch (e) { console.log("invalid sibling"); }
+	`, ['9007199254740993 ok','ok 2 absent','invalid child','invalid sibling'], () => {});
+});
+
 test('changing payloads never reuse stale subset keys, values or getter results', async t => {
 	await compareTyped(t, `
 		interface Reading {

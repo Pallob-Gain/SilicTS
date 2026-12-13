@@ -76,6 +76,67 @@ export function jsonSchema(compiler, call, resultForm) {
 	return buildJsonSchema(compiler, call.typeArguments[0], call.arguments[1]);
 }
 
+// Descriptor IDs can be shared by several keys. Union the selected
+// ordinals, then propagate full-value requirements downwards in reverse
+// schema order. A subtree that escapes can never see a narrowed sibling.
+function nestedProjection(nodes, schema, kept) {
+	const root = nodes.length - 1, requests = new Map(), full = new Set();
+	let scalar = kept.immutable;
+	const sites = [], dataSites = [];
+	for (const { path, plain } of kept.paths) {
+		let id = root;
+		scalar &&= plain && path.length > 1;
+		for (const { key, access } of path) {
+			const fields = nodes[id].fields;
+			const index = fields?.findIndex(field => field.key === key) ?? -1;
+			if (index < 0 || fields.length > 64) { scalar = false; break; }
+			if (!requests.has(id)) requests.set(id, new Set());
+			const selected = requests.get(id);
+			selected.add(index);
+			dataSites.push({ id, access });
+			scalar &&= selected.size === 1 && !fields[index].optional;
+			id = fields[index].id;
+		}
+		full.add(id);
+		scalar &&= [N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE].includes(nodes[id].tag);
+		if (scalar) for (let i = path.length - 1; i >= 0; --i) sites.push(path[i].access);
+	}
+	for (let id = root; id >= 0; --id) {
+		if (!full.has(id) && requests.has(id)) continue;
+		requests.delete(id);
+		const node = nodes[id];
+		for (const field of node.fields ?? []) full.add(field.id);
+		for (const child of node.ids ?? []) full.add(child);
+		if (node.id !== undefined) full.add(node.id);
+	}
+	// Children precede parents. Omit a redundant all-ones mask unless
+	// an intermediate object must route the decoder to a deeper mask.
+	const bitmap = new Array(Math.ceil(nodes.length / 8)).fill(0), masks = [];
+	let count = 0;
+	for (let id = 0; id <= root; ++id) {
+		const selected = requests.get(id);
+		if (!selected) continue;
+		const fields = nodes[id].fields;
+		if (!scalar && selected.size === fields.length &&
+			!fields.some(f => bitmap[f.id >> 3] & (1 << (f.id & 7)))) continue;
+		bitmap[id >> 3] |= 1 << (id & 7);
+		const mask = new Array(Math.ceil(fields.length / 8)).fill(0);
+		for (const index of selected) mask[index >> 3] |= 1 << (index & 7);
+		masks.push(...mask);
+		count++;
+	}
+	if (count < 2 || scalar && count !== kept.paths[0].path.length || !(bitmap[root >> 3] & (1 << (root & 7))) ||
+		schema.jsonSchema.length + bitmap.length + masks.length > MAX_BYTES) return;
+	const bytes = schema.jsonSchema.slice();
+	bytes[0] = scalar ? 5 : 4;
+	bytes.splice(4, 0, ...bitmap);
+	bytes.push(...masks);
+	return { schema: { jsonSchema: bytes }, sites: scalar ? sites : undefined,
+		// Fully retained children may escape and acquire accessors.
+		dataSites: scalar ? undefined : dataSites
+			.filter(({ id }) => bitmap[id >> 3] & (1 << (id & 7))).map(({ access }) => access) };
+}
+
 // Project only after the literal fast path. Keep all nodes and actions so
 // dropped fields are validated by the very same schema as a full decode.
 export function projectJsonSchema(compiler, call, { schema, nodes }) {
@@ -85,6 +146,10 @@ export function projectJsonSchema(compiler, call, { schema, nodes }) {
 	if (schema.jsonSchema.length + size > MAX_BYTES || constantJsonText(compiler, call.arguments[0]) !== undefined) return;
 	const kept = jsonProjection(compiler, call, nodes);
 	if (!kept) return;
+	if (kept.paths) {
+		const nested = nestedProjection(nodes, schema, kept);
+		if (nested) return nested;
+	}
 	const selected = kept.sites && fields.find(field => kept.has(field.key));
 	const scalar = selected && !selected.optional &&
 		[N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE].includes(nodes[selected.id].tag);

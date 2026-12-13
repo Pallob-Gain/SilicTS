@@ -216,6 +216,59 @@ test('dynamic projections stop at 64 fields and leave literal construction and i
 	assert.ok(code('invalid').some(i => i.op === OP.VALUE_OP && i.b === 209));
 });
 
+test('nested required scalar paths bypass every intermediate property and inspect the leaf type', () => {
+	const { schemas, code } = emitted(`
+		interface Message { id:string; meta:{sensor:{id:number; label:string}}; extra:boolean }
+		function scalar(text:string) {
+			const p=JSON.parse<Message>(text), alias=p;
+			return p.meta.sensor.id + alias["meta"].sensor["id"];
+		}
+		function direct(text:string) { return JSON.parse<Message>(text).meta.sensor.id + 1; }
+		function pair(text:string) { const p=JSON.parse<Message>(text); return p.meta.sensor.id+p.id.length; }
+		function destructure(text:string) { const { meta:{sensor:{id}} } = JSON.parse<Message>(text); return id; }
+		let input='{}';
+		scalar(input); direct(input); pair(input); destructure(input);
+	`);
+	assert.deepEqual(schemas.map(s => [s[0], s[4], ...s.subarray(-3)]).sort(), [
+		[4, 44, 1, 1, 2], [4, 44, 1, 1, 3], [5, 44, 1, 1, 2],
+	]);
+	for (const name of ['scalar','direct']) {
+		const body = code(name);
+		assert.deepEqual(body.filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
+		assert.equal(body.filter(i => i.op === OP.UNBOX).length, 1);
+	}
+});
+
+test('shared descriptors union paths, preserve escaping children and stop at arrays or open reads', () => {
+	const { schemas } = emitted(`
+		interface Child { n:number; name:string; ignored:boolean }
+		interface Pair { left:Child; right:Child; raw:string }
+		interface Group { left:Child; items:Child[]; raw:string }
+		function together(text:string) { const p=JSON.parse<Pair>(text); return p.left.n+p.right.name.length; }
+		function complete(text:string) { const p=JSON.parse<Pair>(text); return [p.left.n,p.right]; }
+		function collection(text:string) { const p=JSON.parse<Group>(text); return p.items[0].ignored ? p.left.n : 0; }
+		function open(text:string, key:"n"|"name") { const p=JSON.parse<Pair>(text); return p.left[key]; }
+		let input='{}';
+		together(input); complete(input); collection(input); open(input,"name");
+	`);
+	const nested = schemas.filter(s => s[0] === 4);
+	assert.equal(nested.length, 1);
+	assert.deepEqual([...nested[0].subarray(-2)], [3,3]);
+	assert.deepEqual(schemas.filter(s => s[0] !== 4).map(s => [s[0], s.at(-1)]).sort(), [[2,1],[2,3],[2,3]]);
+});
+
+test('optional paths select objects without collapsing absent values into scalars', () => {
+	const { schemas } = emitted(`
+		interface Packet { child?: { code?:number; unused:string }; marker:string }
+		function read(text:string) { const x = JSON.parse<Packet>(text); return x.child?.code ?? -1; }
+		function fallback(text:string) {const {child = {unused:"fallback",code:1}} = JSON.parse<Packet>(text); return child.unused;}
+		let s='{}';
+		read(s); fallback(s);
+	`);
+	assert.deepEqual(schemas.map(s=>s[0]).sort(), [2,4]);
+	assert.deepEqual([...schemas.find(s=>s[0]===4).subarray(-2)], [1,1]);
+});
+
 test('real shorthand escapes and structurally compatible replacements keep their full schemas', () => {
 	const { schemas } = emitted(`
 		interface R { a:number; b:number }

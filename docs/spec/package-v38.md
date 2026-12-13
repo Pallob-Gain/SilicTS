@@ -129,11 +129,13 @@ executable no longer consume storage quota.
 #### Selective typed parsing
 
 Schema version 1 returns every declared input field. For a dynamic
-`JSON.parse<T>(text)` with a closed use set, the compiler can instead emit
-version 2 or 3. All three versions use the same complete node table.
-The projected forms require an object root with 1–64 fields. After the last
-node, exactly `ceil(fieldCount / 8)` bytes select root fields in declaration
-order. The low bit of byte zero selects field zero. Unused high bits are zero.
+`JSON.parse<T>(text)` with a closed use set, the compiler can emit
+versions 2–5. Every version includes the complete validation node table.
+The projected forms require an object root with 1–64 fields. A field mask
+uses `ceil(fieldCount / 8)` bytes in declaration order. The low bit of byte
+zero selects field zero. All masks and bitmaps have zero high padding bits.
+
+Versions 2 and 3 append one root mask after the node table.
 
 - Version 2 selects fewer than all fields. A zero mask validates the input
   and returns `undefined` when the result is discarded. Otherwise the result
@@ -141,15 +143,33 @@ order. The low bit of byte zero selects field zero. Unused high bits are zero.
 - Version 3 selects one required Boolean, number, primitive or string and
   returns that value directly. Each proven read uses the scalar result.
 
+Versions 4 and 5 insert a node bitmap of `ceil(nodeCount / 8)` bytes after
+the four-byte schema header and before the node table. Bit `i` of byte
+`j` marks node `8*j + i`. Append one field mask per marked node, in
+ascending node ID order, after the table. Each marked node must be an
+object with 1–64 fields. Mark the root and at least one descendant. Each
+marked descendant must be reachable through a selected field on a marked
+parent. Unmarked nodes cannot reference marked children.
+
+- Version 4 retains nonempty field selections on nested objects. An
+  all-ones mask is legal only to reach a marked child. Optional fields
+  keep their original presence and selected keys retain input order.
+- Version 5 forwards one required scalar through a chain of required
+  object fields. Each mask selects exactly one field. It must lead to a
+  marked child or a Boolean, number, primitive or string leaf. For
+  `JSON.parse<Packet>(text).device.reading` the decoder can return the
+  reading directly without creating either object.
+
 The [compiler proof](../../compiler/json-projection.mjs) follows local
-bindings and immutable aliases. Object destructuring selects the named
-root fields. A single required scalar without a binding default can use
-version 3 even when renamed. Rest and computed keys never qualify.
-An escape, dynamic access, mutation,
-enumeration, capture or unproved alias requires full decoding. A retained
-nested value keeps its complete representation. Result-form and HTTP
-decoders use version 1. The firmware builder includes `json-projection` only
-when a reachable schema requests it.
+bindings, immutable aliases and named object destructuring. A single
+required scalar without a binding default can use version 3 even when
+renamed. Nested named reads are bounded to 16 path segments. Shared
+descriptors use the union of requested fields. If one use needs a whole
+child, every occurrence of that descriptor retains the complete child.
+Arrays, tuples, unions, dynamic keys, defaults and escaping children stop
+further narrowing. Rest bindings, root escapes, writes and captures keep
+full decoding. Result-form and HTTP decoders use version 1. The firmware
+builder includes `json-projection` only when a reachable schema requests it.
 
 The [decoder](../../runtime/src/typed/projection.rs) validates discarded
 values too, including duplicate and missing fields, scalar ranges, decoded

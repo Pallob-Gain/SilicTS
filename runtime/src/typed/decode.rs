@@ -503,7 +503,7 @@ impl Schema {
         };
         let version = reader.byte()?;
         if version != 1 && !(cfg!(any(not(target_os = "espidf"), feature = "json-projection"))
-            && matches!(version, 2 | 3)) {
+            && matches!(version, 2..=5)) {
             return Err(INVALID.into());
         }
         reader.flag()?;
@@ -513,12 +513,19 @@ impl Schema {
         }
         reader.heights.reserve_exact(n);
         let mut nodes = Vec::with_capacity(n);
-        for _ in 0..n {
-            let node = reader.node(&nodes, version != 1 && nodes.len() + 1 == n)?;
+        #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+        let bitmap = if version >= 4 { reader.take(n.div_ceil(8))? } else { &[] };
+        for id in 0..n {
+            let projected = version != 1 && id + 1 == n;
+            #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+            let projected = projected || projection::marked(bitmap, id);
+            let node = reader.node(&nodes, projected)?;
             nodes.push(node);
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
-        if version != 1 {
+        if version >= 4 {
+            projection::nested(&mut reader, &mut nodes, version, bitmap)?;
+        } else if version != 1 {
             projection::install(&mut reader, &mut nodes, version)?;
         }
         if !reader.data.is_empty() {
@@ -544,6 +551,8 @@ impl Schema {
         let Node::Object(object) = self.nodes.last()? else { return None };
         #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
         if self.projected() {
+            // A nested plan can still visit a temporary open subtree.
+            if self.bytes[0] >= 4 { return None; }
             return projection::flat_growth(object, input);
         }
         let plan = object.direct.as_ref()?;
@@ -1826,8 +1835,8 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         let (fields, direct) = match node {
             Node::Object(obj) => {
                 #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
-                if depth == 1 && self.schema.projected() {
-                    return self.projected_object(obj, depth);
+                if self.schema.projected() && (depth == 1 || projection::selected(obj)) {
+                    return self.projected_object(obj, depth, true);
                 }
                 let mut direct = obj.direct.as_deref();
                 if let Some(plan) = direct {
@@ -2328,6 +2337,92 @@ mod tests {
         bytes[0] = version;
         bytes.push(mask);
         Schema::parse(&bytes)
+    }
+
+    fn nested_schema(base: &Schema, version: u8, bitmap: u8, masks: &[u8]) -> crate::Result<Schema> {
+        let mut bytes = base.bytes().to_vec();
+        bytes[0] = version;
+        bytes.insert(4, bitmap);
+        bytes.extend_from_slice(masks);
+        Schema::parse(&bytes)
+    }
+
+    #[test]
+    fn nested_projection_masks_check_reachability_optional_ancestors_and_padding() {
+        // { a: { x:number, y:string }, b?: { x:number, y:string } }
+        let s = schema(&[
+            &[2], &[3], &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 1, 0, 0],
+            &[6, 2, 0, 1, 0, b'a', 2, 0, 0, 1, 0, b'b', 2, 0, 1],
+        ]);
+        for (v, bits, masks) in [
+            (4, 12, &[1][..]), (4, 12, &[1, 1, 0]), (4, 4, &[1]), (4, 8, &[1]),
+            (4, 28, &[1, 1]), (4, 13, &[1, 1, 1]), (4, 12, &[4, 1]),
+            (4, 12, &[1, 4]), (4, 12, &[3, 1]), (4, 12, &[0, 1]),
+            (5, 12, &[1, 2]), (5, 12, &[3, 1]), (5, 12, &[2, 3]),
+        ] {
+            assert!(nested_schema(&s, v, bits, masks).is_err(), "{v} {bits} {masks:?}");
+        }
+        let plan = nested_schema(&s, 4, 12, &[1, 3]).unwrap();
+        let mut registry = Registry::default();
+        let mut buffers = crate::buffers::Registry::default();
+        for input in [
+            r#"{"a":{"x":1,"y":"first"}}"#,
+            r#"{"b":{"y":"second","x":2},"a":{"y":"first","x":1}}"#,
+        ] {
+            let value = plan.decode(input, &mut registry, &mut buffers, &mut 0).unwrap();
+            let a = field(&value, "a");
+            assert_eq!(field(&a, "x"), Value::Number(1.0));
+            let Value::Object(a) = a else { panic!() };
+            assert!(a.borrow().properties.find("y").is_none());
+            let Value::Object(root) = &value else { panic!() };
+            assert_eq!(root.borrow().properties.find("b").is_some(), input.contains("second"));
+            if input.contains("second") {
+                assert_eq!(field(&field(&value, "b"), "x"), Value::Number(2.0));
+            }
+        }
+        // A shared child reachable through an unprojected array cannot
+        // silently acquire a restricted view from a separate direct use.
+        let shared = schema(&[
+            &[2], &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 0, 0, 0],
+            &[5, 1, 0], &[6, 2, 0, 1, 0, b'a', 1, 0, 0, 1, 0, b'b', 2, 0, 0],
+        ]);
+        assert!(nested_schema(&shared, 4, 10, &[1, 3]).is_err());
+    }
+
+    #[test]
+    fn nested_scalar_projection_preserves_validation_paths_limits_and_charges() {
+        // { a:{ b:{ x:number, y:string } }, rows:number[] }
+        let s = schema(&[
+            &[2], &[3], &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 1, 0, 0],
+            &[6, 1, 0, 1, 0, b'b', 2, 0, 0], &[5, 0, 0],
+            &[6, 2, 0, 1, 0, b'a', 3, 0, 0, 4, 0, b'r', b'o', b'w', b's', 4, 0, 0],
+        ]);
+        let scalar = nested_schema(&s, 5, 44, &[1, 1, 1]).unwrap();
+        let partial = nested_schema(&s, 4, 44, &[1, 1, 1]).unwrap();
+        let mut r = Registry::default();
+        let mut b = crate::buffers::Registry::default();
+        let mut other = 0;
+        let good = r#"{"rows":[1],"a":{"b":{"y":"\uD83D\uDE80","\u0078":-0}}}"#;
+        assert!(matches!(scalar.decode(good, &mut r, &mut b, &mut other),
+            Ok(Value::Number(x)) if x == 0.0 && x.is_sign_negative()));
+        assert_eq!((r.storage_bytes(), b.storage_bytes(), other), (0, 0, 0));
+        assert_eq!(scalar.flat_growth(good.len()), None);
+        for bad in [
+            r#"{"a":{"b":{"x":4,"y":"\uD800"}},"rows":[]}"#,
+            r#"{"a":{"b":{"x":4,"y":0}},"rows":[]}"#,
+            r#"{"a":{"b":{"x":4}},"rows":[]}"#,
+            r#"{"a":{"b":{"x":4,"y":"s","\u0079":"s"}},"rows":[]}"#,
+            r#"{"a":{"b":{"x":4,"y":"s"}},"rows":[1,true]}"#,
+            r#"{"a":{"b":{"x":4,"y":"s"}},"rows":[]}!"#,
+            &format!(r#"{{"a":{{"b":{{"x":1,"y":"{}"}}}},"rows":[]}}"#, "a".repeat(MAX_DECODED + 1)),
+            &format!(r#"{{"a":{{"b":{{"x":1,"y":"s"}}}},"rows":[{}]}}"#, ["1"; 253].join(",")),
+        ] {
+            let expected = parse(&s, bad).unwrap_err();
+            for plan in [&scalar, &partial] {
+                let actual = parse(plan, bad).unwrap_err();
+                assert_eq!((actual.code, &actual.path, actual.offset), (expected.code, &expected.path, expected.offset));
+            }
+        }
     }
 
     #[test]

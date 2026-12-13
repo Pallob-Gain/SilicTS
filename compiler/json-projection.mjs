@@ -18,9 +18,8 @@ function replacement(node) {
 		ts.isIdentifier(node.left) && ts.isExpressionStatement(node.parent);
 }
 
-// A selected child is materialized in full. Never expose the parent as
-// a call receiver. Keep member chains on the ordinary object path since
-// optional chains, method calls and references can lower their own base.
+// A literal name continues a proven path. A computed key, a method
+// receiver or a consumed object requires the entire value at that point.
 function read(value) {
 	const base = outer(value), access = base.parent;
 	if (access.expression !== base) return;
@@ -30,7 +29,8 @@ function read(value) {
 		key = access.argumentExpression.text;
 	else return;
 
-	let field = access;
+	let field = access, complete = true;
+	const path = [{ key, access }];
 	for (;;) {
 		const target = outer(field), use = target.parent;
 		if (ts.isAssignmentTarget(target) || ts.isDeleteExpression(use) ||
@@ -41,8 +41,14 @@ function read(value) {
 		if (use.expression !== target || !(ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)))
 			break;
 		field = use;
+		if (!complete) continue;
+		const name = ts.isPropertyAccessExpression(field) && ts.isIdentifier(field.name) ? field.name.text :
+			ts.isElementAccessExpression(field) && ts.isStringLiteralLike(field.argumentExpression) ? field.argumentExpression.text : undefined;
+		if (name === undefined || path.length >= 16) complete = false;
+		else path.push({ key: name, access: field });
 	}
-	return { key, access, direct: field === access && !ts.isOptionalChain(access) };
+	return { key, access, direct: field === access && !ts.isOptionalChain(access), path,
+		plain: complete && path.every(part => !ts.isOptionalChain(part.access)) };
 }
 
 function local(compiler, decl) {
@@ -60,9 +66,11 @@ export function jsonProjection(compiler, call, nodes) {
 	const fields = nodes?.at(-1)?.fields;
 	if (!fields || !typedParse(compiler, call)) return;
 	const known = new Set(fields.map(field => field.key)), needed = new Set(), sites = [], dataSites = [];
-	function select({ key, access, direct }) {
+	const paths = [];
+	function select({ key, access, direct, path = [{ key, access }], plain = false }) {
 		if (!known.has(key)) return false;
 		needed.add(key);
+		paths.push({ path, plain });
 		dataSites.push(access);
 		if (direct) sites.push(access);
 		else scalar = false;
@@ -70,23 +78,31 @@ export function jsonProjection(compiler, call, nodes) {
 	}
 	// Object binding reads only the named fields. Keep defaults and nested
 	// bindings on the record path so evaluation order and presence survive.
-	function selectPattern(pattern) {
+	function selectPattern(pattern, prefix = []) {
 		if (!pattern.elements.length) return false;
 		for (const item of pattern.elements) {
 			const key = item.propertyName ?? item.name;
 			if (item.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return false;
 			const direct = pattern.elements.length === 1 && ts.isIdentifier(item.name) && !item.initializer;
-			if (!select({ key: key.text, access: item, direct })) return false;
+			const path = [...prefix, { key: key.text, access: item }];
+			if (!item.initializer && ts.isObjectBindingPattern(item.name) && path.length < 16) {
+				if (!selectPattern(item.name, path)) return false;
+			} else if (!select({ ...path[0], direct: direct && path.length === 1, path })) return false;
 		}
 		return true;
 	}
 	function result() {
 		needed.dataSites = dataSites;
 		if (scalar && needed.size === 1) needed.sites = sites;
-		if (needed.size && (needed.sites || needed.size < known.size)) return needed;
+		if (paths.some(({ path }) => path.length > 1 &&
+			nodes[fields.find(f => f.key === path[0].key).id]?.fields)) {
+			needed.paths = paths;
+			needed.immutable = immutable;
+		}
+		if (needed.size && (needed.sites || needed.paths || needed.size < known.size)) return needed;
 	}
 
-	let scalar = true;
+	let scalar = true, immutable = true;
 	const expr = outer(call), parent = expr.parent;
 	if (ts.isExpressionStatement(parent)) return needed;
 	if (ts.isVariableDeclaration(parent) && parent.initializer === expr && ts.isObjectBindingPattern(parent.name))
@@ -105,7 +121,7 @@ export function jsonProjection(compiler, call, nodes) {
 	const owner = node => ts.findAncestor(node, part => ts.isFunctionLike(part) || ts.isClassLike(part));
 	const fn = owner(block);
 	if (!fn || !ts.isFunctionLike(fn) || owner(call) !== fn) return;
-	scalar = !!(decl.parent.flags & ts.NodeFlags.Const);
+	scalar = immutable = !!(decl.parent.flags & ts.NodeFlags.Const);
 	const schemaType = parse => compiler.checker.getTypeFromTypeNode(parse.typeArguments[0]);
 
 	// Index the entire lexical scope before following any aliases. This

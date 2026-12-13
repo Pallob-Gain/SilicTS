@@ -6,6 +6,63 @@ use super::*;
 const DISCARD: u8 = 1;
 const NO_OBJECT: u8 = 2;
 const SCALAR_ONLY: u8 = 4;
+// Versions 4 and 5 do not use the flat growth shortcut. The same spare
+// bit marks each selected node instead. Nothing is added to a Field.
+const NESTED: u8 = 4;
+
+pub(super) fn selected(obj: &Object) -> bool {
+    obj.fields.first().is_some_and(|f| f.flags & NESTED != 0)
+}
+
+pub(super) fn marked(bitmap: &[u8], id: usize) -> bool {
+    bitmap.get(id / 8).is_some_and(|b| b & (1 << (id % 8)) != 0)
+}
+
+// A descriptor may be shared. Only a selected object can reach another
+// selected object. A complete object, tuple, union, array or dictionary
+// must never receive an abbreviated child. Check this once on loading.
+pub(super) fn nested(
+    reader: &mut Reader<'_>,
+    nodes: &mut [Node],
+    version: u8,
+    bitmap: &[u8],
+) -> crate::Result<()> {
+    let root = nodes.len() - 1;
+    if !marked(bitmap, root) || bitmap[root / 8] >> (root % 8) != 1 {
+        return Err(INVALID.into());
+    }
+    let mut reached = [0u8; MAX_NODES / 8];
+    reached[root / 8] = 1 << (root % 8);
+    for id in 0..nodes.len() {
+        if !marked(bitmap, id) {
+            let invalid = match &nodes[id] {
+                Node::Object(obj) => obj.fields.iter().any(|f| marked(bitmap, f.child as usize)),
+                Node::Array(child) | Node::Record(child) => marked(bitmap, *child as usize),
+                Node::Tuple(ids) | Node::Union(ids, _) =>
+                    ids.iter().any(|child| marked(bitmap, *child as usize)),
+                _ => false,
+            };
+            if invalid { return Err(INVALID.into()); }
+            continue;
+        }
+        install(reader, &mut nodes[..=id], version)?;
+        let Node::Object(obj) = &nodes[id] else { return Err(INVALID.into()); };
+        let mut descends = false;
+        for field in &obj.fields {
+            let child = field.child as usize;
+            if field.flags & DISCARD == 0 && marked(bitmap, child) {
+                reached[child / 8] |= 1 << (child % 8);
+                descends = true;
+            }
+        }
+        if !descends && (id == root || version == 4 && obj.fields.iter().all(|f| f.flags & DISCARD == 0)) {
+            return Err(INVALID.into());
+        }
+    }
+    if &reached[..bitmap.len()] != bitmap { return Err(INVALID.into()); }
+    Ok(())
+}
+
 
 pub(super) fn install(
     reader: &mut Reader<'_>,
@@ -38,14 +95,19 @@ pub(super) fn install(
         } else {
             kept += 1;
             keys += field.key.len();
-            if version == 3 && (!scalar || field.optional()) {
-                return Err(INVALID.into());
+            if version == 3 || version == 5 {
+                let path = version == 5 && matches!(&children[field.child as usize],
+                    Node::Object(obj) if selected(obj));
+                if field.optional() || !(scalar || path) { return Err(INVALID.into()); }
             }
         }
     }
-    if (version == 3 && kept != 1) || (version == 2 && kept == count) {
+    if (matches!(version, 3 | 5) && kept != 1) || (version == 2 && kept == count)
+        || (version == 4 && kept == 0)
+    {
         return Err(INVALID.into());
     }
+    if version >= 4 { fields[0].flags |= NESTED; }
     // Unindexed objects have no sorted ordinal table for reordered_key.
     if flat && fields.iter().all(|f| !matches!(f.action,
         Action::Plain | Action::Escaped | Action::IndexedEscaped)) {
@@ -66,7 +128,7 @@ pub(super) fn install(
             ..Direct::default()
         }));
     }
-    if kept == 0 || version == 3 {
+    if kept == 0 || matches!(version, 3 | 5) {
         fields[0].flags |= NO_OBJECT;
         if flat {
             fields[0].flags |= SCALAR_ONLY;
@@ -175,7 +237,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             (Node::Object(object), Some(b'{')) if depth < MAX_DEPTH => {
                 self.values -= 1;
                 self.cursor.pos += 1;
-                self.projected_object(object, depth + 1)?;
+                self.projected_object(object, depth + 1, false)?;
             }
             (Node::Array(_) | Node::Tuple(_), Some(b'[')) if depth < MAX_DEPTH => {
                 self.values -= 1;
@@ -326,24 +388,23 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         Some(result)
     }
 
-    // The root returns a subset or a single value. A recursive invocation
-    // here always belongs to an unobserved child. Retained subtrees go
-    // through value(), which keeps their identity and original key order.
+    // A selected object returns a subset or forwards one scalar. An
+    // unobserved subtree validates without retaining any of its fields.
     pub(super) fn projected_object(
         &mut self,
         object: &'s Object,
         depth: usize,
+        retain: bool,
     ) -> Decoded<Value> {
         let fields = &object.fields;
-        let root = depth == 1;
-        if root {
+        if retain {
             if let Some(plan) = &object.direct {
                 if let Some(value) = self.projected_flat(fields, plan) {
                     return value;
                 }
             }
         }
-        let mut result = if root && fields[0].flags & NO_OBJECT == 0 {
+        let mut result = if retain && fields[0].flags & NO_OBJECT == 0 {
             self.registry.new_object(None, self.other)?
         } else {
             Value::Undefined
@@ -389,7 +450,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             }
             seen[i / 64] |= bit;
             let child = &self.schema.nodes[field.child as usize];
-            if !root || field.flags & DISCARD != 0 {
+            if !retain || field.flags & DISCARD != 0 {
                 self.discard(child, depth).map_err(|e| e.field(&field.key))?;
             } else {
                 let item = self.value(child, depth).map_err(|e| e.field(&field.key))?;

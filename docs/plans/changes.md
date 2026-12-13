@@ -2433,3 +2433,18 @@ A ready, repeated scalar await with a native consumer keeps the returned
 bits on the immediate edge. A decline spills before ordinary suspension.
 [Continuation tests](../../tests/iterator-inline-async.test.mjs) cover
 job order, injection, return, throw, finally and live numeric results.
+
+### S2b · Nested selection for typed JSON
+
+For a dynamic input, a chain such as `JSON.parse<Packet>(text).left.id`
+can now return the required scalar directly. Multiple paths share masks
+and construct only the required parts of eligible objects. The compiler
+combines demands for shared descriptors and keeps whole values at escapes.
+[Schema versions 4 and 5](../spec/package-v38.md#selective-typed-parsing)
+preserve the complete validation table. Discarded children still report
+invalid numeric ranges, malformed binary data and missing keys.
+
+Focused checks covered 35 Rust decoder tests, 10 compiler projection
+cases and 17 schema tests. The [execution fixture](../../tests/json-selective.test.mjs)
+also checks exact u64 results, shared descriptors, nested destructuring
+and errors in a discarded sibling.
