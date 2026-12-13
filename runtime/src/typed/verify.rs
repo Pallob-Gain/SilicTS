@@ -31,6 +31,7 @@ fn field_rep(instruction: Instruction) -> Rep {
     match instruction.c >> 16 {
         11 => Rep::Number,
         12 => Rep::Bool,
+        13 => Rep::Dyn, // A traced slot carries its actual Value without claiming a scalar tag.
         kind => Rep::Primitive(kind as u8), // operand validation bounds this to 1..=10
     }
 }
@@ -149,7 +150,7 @@ fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
             72 => matches!(facts[op.c & 0xffff], Rep::Dyn | Rep::Null | Rep::Undefined),
             73 | 74 => {
                 facts[op.b] == Rep::Dyn
-                    && (op.opcode == 73 || facts[op.a] == Rep::Dyn || facts[op.a] == field_rep(*op))
+                    && (op.opcode == 73 || op.c >> 16 == 13 || facts[op.a] == Rep::Dyn || facts[op.a] == field_rep(*op))
             }
             _ => continue,
         };

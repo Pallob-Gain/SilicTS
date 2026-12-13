@@ -1279,6 +1279,32 @@ fn gc_scalar_proof_requires_checked_code_and_resolved_scalar_imports() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_traced_field_stores_require_a_verified_leaf_source() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::{Dyn, String as Text};
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None]);
+    // Include the high byte so a field ordinal cannot mask the traced kind.
+    let traced = (1 << 24) | (13 << 16);
+    p.functions[0] = function(vec![op(73, 1, 0, traced), op(16, 0, 0, 0)], 2);
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-v1"));
+    p.functions[0].code[0] = op(74, 1, 0, 11 << 16);
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-v1"));
+
+    p.functions[0].code[0] = op(74, 1, 0, traced);
+    assert_eq!(p.collector_proof_kind(), None);
+    p.functions[0].register_reps = Some(Box::new([Dyn, Dyn]));
+    assert_eq!(p.collector_proof_kind(), None);
+    p.functions[0].register_reps = Some(Box::new([Dyn, Text]));
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+    p.functions[0].code[0] = op(74, 0, 0, traced);
+    assert_eq!(p.collector_proof_kind(), None);
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_data_proof_checks_every_stored_owner_across_function_boundaries() {
     use crate::tests::{function, instruction as op};
     use crate::typed::Rep::{Dyn, Number, String as Text};

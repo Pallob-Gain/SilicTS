@@ -50,10 +50,12 @@ fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
     };
     validate(get).unwrap();
     validate(set).unwrap();
+    validate(instruction(73, 3, 2, (13 << 16) | 1)).unwrap();
+    validate(instruction(74, 1, 2, (13 << 16) | 1)).unwrap();
     for op in [
         instruction(72, 2, 0, (2 << 16) | 3),
         instruction(73, 3, 2, 1),
-        instruction(74, 1, 2, (13 << 16) | 1),
+        instruction(74, 1, 2, (14 << 16) | 1),
         instruction(74, 3, 2, field), // the source, not a destination
         instruction(73, 4, 2, field),
     ] {

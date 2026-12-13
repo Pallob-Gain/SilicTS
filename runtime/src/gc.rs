@@ -41,8 +41,8 @@ impl super::Package {
             || self.functions.is_empty()
             // Layout descriptors are immutable. Even if STRUCT_NEW falls
             // back to an ordinary object, its prototype and fields can only
-            // refer to older nodes. FIELD_SET checks the scalar kind and
-            // cannot introduce a reference edge after construction.
+            // refer to older nodes. A later traced field store needs a
+            // separate proof that it cannot create a reference cycle.
             || !self.constants().iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_) | Value::JsonSchema(_)))
             || !self.states.iter().all(|s| leaf(&s.initial))
             || !self.widgets.is_empty() || !self.bindings.is_empty() || !self.events.is_empty()
@@ -84,7 +84,8 @@ impl super::Package {
                 // Keep an explicit upper bound on the buffer ABI as well.
                 54 => matches!(op.b, 0..=55 | 57),
                 55 => matches!(op.b, 6 | 7 | 32..=44 | 96..=115 | 211..=213),
-                72..=74 | 81..=84 => true,
+                72..=73 | 81..=84 => true,
+                74 => (op.c >> 16) & 255 != 13,
                 _ => false,
             });
             data = data && f.code.iter().all(|op| acyclic_data_instruction(f, op));
@@ -122,8 +123,10 @@ fn acyclic_data_instruction(f: &super::Function, op: &super::Instruction) -> boo
             | 160..=161 | 163..=167 | 169..=179 | 208..=217 => true,
             _ => false,
         },
-        // FIELD_SET and numeric-list push enforce scalars themselves.
-        72..=74 | 81 | 83..=84 => true,
+        72..=73 | 81 | 83..=84 => true,
+        // Scalar FIELD_SET enforces its own kind. Traced fields can also
+        // store the receiver itself, so check the source register (a).
+        74 => (op.c >> 16) & 255 != 13 || leaf(op.a),
         82 => leaf(op.c),
         _ => false,
     }

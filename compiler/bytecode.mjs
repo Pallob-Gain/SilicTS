@@ -146,8 +146,8 @@ export function encodePackage(program) {
 			if (!Array.isArray(fields) || fields.length < 1 || fields.length > 64) throw new Error('Invalid packed record layout');
 			const id = constant.classId;
 			if (id !== undefined && (!(program.packageVersion === 38 || program.minimumVersion >= 38) ||
-				!Number.isInteger(id) || id < 1 || id > 0xffff || fields.some(([, kind]) => kind === 13)))
-				throw new Error('Invalid scalar class layout');
+				!Number.isInteger(id) || id < 1 || id > 0xffff))
+				throw new Error('Invalid class layout');
 			writer.u8(8); writer.u8(fields.length | (id === undefined ? 0 : 0x80));
 			if (id !== undefined) writer.u16(id);
 			for (const [key, kind] of fields) {

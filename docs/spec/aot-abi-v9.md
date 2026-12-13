@@ -508,14 +508,14 @@ Only the verified zero-operand form receives this specialization.
 ## Scalar field loops
 
 For `FIELD_GET` and `FIELD_SET`, [typed lowering](../../aot/src/ir.rs)
-groups the packed layouts by field name and scalar kind. If every occurrence
+groups the packed layouts by field name and storage kind. If every occurrence
 of a pair has the same one-based position, it can place that position in the
 high byte of the native operand.
 
 | Bits of `c` | Meaning |
 | --- | --- |
 | 0–15 | Key string constant index. |
-| 16–23 | Exact scalar kind 1–12. |
+| 16–23 | Exact scalar kind 1–12 or traced slot 13. |
 | 24–31 | Zero for ordinary lookup or a candidate field position 1–64. |
 
 The package requires a zero high byte. A position conflict leaves it zero.
@@ -524,6 +524,12 @@ the candidate against the actual descriptor's bounds, name and kind. Only
 the descriptor supplies a byte offset. An invalid candidate fails a checked
 access or prevents a pointer lease. Ordinary objects use their own property
 lookup and writability checks.
+
+Kind 13 selects `rooted-fields` in a fixed image. A direct read returns
+an owned value from the traced slot. A write checks the new storage
+charge before replacing its owner and preserves the collection point.
+The compiler cannot lease this slot as a scalar pointer, reuse its value
+across writes or assume that every reference stored there is acyclic.
 
 A read-only loop can cache multiple invariant own-field reads independently.
 Each check runs at its first executed access. Reuse requires an unchanged

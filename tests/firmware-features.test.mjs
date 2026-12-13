@@ -13,6 +13,9 @@ test('wide mixed storage is optional and requires a verified packed layout', () 
 	assert.ok(!selected('packed-records').includes('wide-records'));
 	assert.deepEqual(selected('packed-records', 'wide-records'), ['packed-records', 'wide-records']);
 	assert.throws(() => selected('wide-records'), /verified packed layout/);
+	assert.ok(!selected('packed-records', 'wide-records').includes('rooted-fields'));
+	assert.deepEqual(selected('packed-records', 'rooted-fields'), ['packed-records', 'rooted-fields']);
+	assert.throws(() => selected('rooted-fields'), /verified packed layout/);
 });
 
 test('only verified acyclic fixed packages can omit cycle collection', () => {

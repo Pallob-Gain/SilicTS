@@ -57,7 +57,11 @@ If every possible class inherits the same method, the call has one direct
 target. When overrides differ, the compiler can reuse the branch that chose
 the object, pass a hidden selector through private functions, or read a class
 ID from the shared record layout or the object's immediate prototype. Each distinct target gets a direct
-call site in the resulting decision tree.
+call site in the resulting decision tree. Small arithmetic methods and
+getters can expand directly into a branch. The caller evaluates the
+arguments once and reads the selected fields at the point of use. A write
+through another variable that refers to the same object is visible on the
+next read.
 
 Classes receive consecutive IDs in depth-first order. A leaf class needs one
 equality test. A base class includes its entire range of descendants. When
@@ -68,7 +72,15 @@ disappear entirely when nothing else observes their prototypes.
 For example, a switch factory can return two siblings that both store
 one numeric field. Their shared layouts carry distinct IDs so that
 `instanceof` still works when the compiler removes the prototype chain.
-Each instance contains only its ordinary field payload and record header.
+This also works when the class stores a numeric field and a reference,
+such as a string label. Each instance contains its field payload and record
+header. The ID is shared by every instance of that layout.
+
+When a local only chooses between inert classes with constant results,
+a private function can keep just the branch information through assignments,
+including guards such as `value instanceof Remote`. If any caller can run
+before the class declaration has initialized, the compiler keeps the
+initialization check.
 
 A loop can read the ID once for an immutable receiver. A local `let`
 can instead carry a selector updated after each successful assignment

@@ -875,6 +875,11 @@ impl Package {
             .any(|value| matches!(value, Value::RecordLayout(_)))
         {
             language_features.push("packed-records");
+            if self.functions.iter().any(|f| f.code.iter().any(|op|
+                matches!(op.opcode, 73 | 74) && op.c >> 16 == 13))
+            {
+                language_features.push("rooted-fields");
+            }
             if self.constants().iter().any(|value| matches!(value, Value::RecordLayout(layout) if layout.wide())) {
                 language_features.push("wide-records");
             }
@@ -2917,7 +2922,7 @@ fn verify_function_full(
                     && a < function.registers
                     && b < function.registers
                     && (c & 0xffff) < constants
-                    && (1..=12).contains(&(c >> 16))
+                    && (1..=13).contains(&(c >> 16))
             }
             81..=83 => {
                 version >= 38 && a < function.registers && b < function.registers && c < function.registers

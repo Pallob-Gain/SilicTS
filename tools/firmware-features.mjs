@@ -188,12 +188,12 @@ export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 			? !acyclicDataOperation(op)
 			: !(op === 6 || op === 7 || op >= 32 && op <= 44 || op >= 96 && op <= 115 || op >= 211 && op <= 213)) ||
 		!Array.isArray(description.languageFeatures) ||
-		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'wide-records' &&
+		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'rooted-fields' && feature !== 'wide-records' &&
 			!(data && ['json-decode', 'json-projection', 'json-base64'].includes(feature))) ||
 		!description.languageFeatures.includes('json-decode') &&
 			(description.languageFeatures.some(feature => feature.startsWith('json-')) ||
 				description.valueOperations.some(op => op === 209 || op === 210)) ||
-		description.languageFeatures.includes('wide-records') && !description.languageFeatures.includes('packed-records') ||
+		description.languageFeatures.some(f => f === 'wide-records' || f === 'rooted-fields') && !description.languageFeatures.includes('packed-records') ||
 		!Array.isArray(description.widgets) || description.widgets.length ||
 		!hardware || hardware.display || hardware.touch || hardware.audio ||
 		hardware.interrupts?.length || hardware.peripherals?.length ||
@@ -355,13 +355,17 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	// Keep language runtime selection separate from the legacy hardware manifest.
 	// These selectors come from the verified package, not source text or imports.
 	if (!validSelectors(valueOperations)) throw new Error('Invalid firmware value operation selection');
-	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'wide-records', 'json-decode', 'json-base64', 'json-projection', 'iterator-protocols', 'generators'].includes(feature)
+	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'rooted-fields', 'wide-records', 'json-decode', 'json-base64', 'json-projection', 'iterator-protocols', 'generators'].includes(feature)
 		|| languageFeatures.indexOf(feature) !== index)) throw new Error('Invalid firmware language feature selection');
 	if (languageFeatures.includes('bigint') || valueOperations.some(operation => operation >= 134 && operation <= 138)) cargoFeatures.push('bigint');
 	if (languageFeatures.includes('regexp') || valueOperations.some(operation => operation >= 192 && operation <= 199)) cargoFeatures.push('regexp');
 	if (valueOperations.includes(139)) cargoFeatures.push('numeric-updates');
 	if (valueOperations.some(operation => operation >= 200 && operation <= 207)) cargoFeatures.push('regexp-strings');
 	if (languageFeatures.includes('packed-records') || valueOperations.includes(208)) cargoFeatures.push('packed-records');
+	if (languageFeatures.includes('rooted-fields')) {
+		if (!languageFeatures.includes('packed-records')) throw new Error('Rooted fields require a verified packed layout');
+		cargoFeatures.push('rooted-fields');
+	}
 	if (languageFeatures.includes('wide-records')) {
 		if (!languageFeatures.includes('packed-records')) throw new Error('Wide records require a verified packed layout');
 		cargoFeatures.push('wide-records');

@@ -253,7 +253,7 @@ impl FixedLayout {
         Self::build(fields, 0)
     }
 
-    /// Sealed class layouts have a nonzero identity and no managed fields.
+    /// Closed classes share a nonzero identity across scalar or mixed bodies.
     pub const fn with_class(fields: &'static [FixedField], tag: u16) -> Self {
         assert!(tag != 0);
         Self::build(fields, tag)
@@ -273,7 +273,6 @@ impl FixedLayout {
             i += 1;
         }
         assert!(bytes > 0 && bytes <= 512);
-        assert!(class_id == 0 || roots == 0);
         #[cfg(all(target_os = "espidf", not(feature = "wide-records")))]
         assert!(!FixedField::wide(bytes, roots));
         Self {
@@ -476,7 +475,7 @@ pub enum Constant {
     BigInt(String),
     RegExp(Vec<u8>),
     JsonSchema(Vec<u8>),
-    /// Verified field names, kinds and optional sealed-class ID (zero for plain layouts).
+    /// Verified field names, kinds and optional class ID (zero for plain layouts).
     RecordLayout(Vec<(String, u8)>, u16),
     Symbol(u8),
     Bool(bool),

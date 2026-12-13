@@ -535,12 +535,11 @@ impl Program {
         for constant in &self.constants {
             // Raw inspection IR need not have passed the package loader.
             // Check each layout once, even when several constructors share it.
-            if let aot::Constant::RecordLayout(fields, class_id) = constant {
+            if let aot::Constant::RecordLayout(fields, _) = constant {
                 if !(1..=64).contains(&fields.len()) {
                     return Err("invalid AOT packed record field count".into());
                 }
                 if fields.iter().any(|(_, kind)| *kind == 13) {
-                    if *class_id != 0 { return Err("a class ID requires scalar record fields".into()); }
                     // Match host layout validation even on raw inspection IR.
                     aot::FixedLayout::offsets(fields)?;
                 }
@@ -692,7 +691,7 @@ impl Program {
                             }
                         }
                         if matches!(opcode, 73 | 74) {
-                            if !(1..=12).contains(&((c >> 16) & 255)) || c >> 24 > uvm_runtime::MAX_RECORD_FIELDS
+                            if !(1..=13).contains(&((c >> 16) & 255)) || c >> 24 > uvm_runtime::MAX_RECORD_FIELDS
                                 || (c >> 24 != 0 && self.abi_version != aot::TYPED_ABI_VERSION) {
                                 return Err("invalid AOT field kind".into());
                             }
@@ -973,7 +972,7 @@ mod tag_tests {
             (0, 2, 0, 2 << 16 | 3), // window past end
             (1, 3, 4, 11 << 16 | 1), // missing receiver
             (1, 3, 2, 11 << 16), // layout in place of key
-            (1, 3, 2, 13 << 16 | 1), // unknown kind
+            (1, 3, 2, 14 << 16 | 1), // unknown kind
             (2, 4, 2, 11 << 16 | 1), // invalid value register
             (2, 3, 2, 1), // absent kind
             (2, 3, 2, 11 << 16 | 2), // absent key

@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
-import { emitReceiverChoice, dispatchChoice } from './class-choices.mjs';
+import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-choices.mjs';
 import { prepareReceiverTables } from './receiver-tables.mjs';
 import { classTest } from './class-tags.mjs';
 import { emitReceiver } from './scalar-dispatch.mjs';
@@ -1105,6 +1105,8 @@ export class ClassLanguage {
 			return this.op(fn, 46, [fn.expression(node.right), this.brand(fn, info, node)], node);
 		}
 		if (node.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword || this.compiler.isErrorConstructor(node.right) || this.lib.global(node.right,'AggregateError')) return;
+		const scalar = fn.scalarMethods?.get(node);
+		if (scalar) return emitReceiver(fn, node, scalar);
 		if (this.compiler.typedHeap?.projections.instances.has(node)) {
 			// Preserve cell reads and temporal-dead-zone checks on the left.
 			fn.expression(node.left);
@@ -1158,6 +1160,29 @@ export class ClassLanguage {
 			},
 		};
 	}
+	// Evaluate a receiver, selector and arguments exactly once. Load common
+	// fields after argument evaluation and arm-specific fields on demand.
+	fieldMethod(fn, site, access, { arms, thresholds }) {
+		this.lib.use(fn, site);
+		const source = access.expression;
+		const receiver = this.taggedReceiver(fn, source);
+		const tag = thresholds && this.classTag(fn, source, receiver, site);
+		const values = arms[0].args.map(arg => fn.expression(arg));
+		const shared = new Map();
+		const read = ([key, kind]) => {
+			if (shared.has(key)) return shared.get(key);
+			const slot = fn.register(site);
+			fn.emit(OP.FIELD_GET, slot, receiver, (kind << 16) | this.compiler.constant(key, site), site);
+			return slot;
+		};
+		for (const field of arms[0].keys)
+			if (arms.every(arm => arm.keys.some(([key]) => key === field[0]))) shared.set(field[0], read(field));
+		const apply = arm => emitReceiver(fn, site, { ...arm, slots: arm.keys.map(read) }, values);
+		if (!thresholds) return apply(arms[0]);
+		return dispatchBranches(fn, site, tag, arms, thresholds, (arm, result) => {
+			fn.emit(OP.MOVE, result, apply(arm), 0, site);
+		});
+	}
 	accessorReference(fn, node) {
 		const choice = this.compiler.methodChoices?.get(node);
 		if (choice) return this.choiceReference(fn, node, choice);
@@ -1194,6 +1219,8 @@ export class ClassLanguage {
 		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
 		const scalar = fn.scalarMethods?.get(node);
 		if (scalar) return { get: () => emitReceiver(fn, node, scalar) };
+		const method = this.compiler.typedHeap?.fieldMethods.get(node);
+		if (method) return { get: () => this.fieldMethod(fn, node, node, method) };
 		const managed = this.compiler.typedHeap?.managedFields.get(node);
 		if (managed && !fn.fixedRegisters && !fn.recordSlots?.has(node)) {
 			// The owning data field cannot be an accessor. A promoted local
@@ -1201,6 +1228,22 @@ export class ClassLanguage {
 			const local = fn.local(node.expression);
 			const object = local && !local.cell && !local.mutable && !fn.expressionValues?.has(node.expression)
 				? local.register : fn.expression(node.expression);
+			if (managed.rooted) {
+				const operand = (13 << 16) | this.compiler.constant(managed.key, node);
+				return {
+					object,
+					get: () => {
+						const value = fn.register(node);
+						fn.emit(OP.FIELD_GET, value, object, operand, node);
+						fn.checkScalarRead(node, value, this.compiler.checker.getTypeAtLocation(node.expression));
+						return value;
+					},
+					set: value => {
+						fn.emit(OP.FIELD_SET, value, object, operand, node);
+						return value;
+					},
+				};
+			}
 			const key = { constant: managed.key };
 			return {
 				object,
@@ -1298,6 +1341,11 @@ export class ClassLanguage {
 		if (scalar) {
 			this.lib.checkArguments(node);
 			return emitReceiver(fn, node, scalar);
+		}
+		const fieldMethod = this.compiler.typedHeap?.fieldMethods.get(node);
+		if (fieldMethod) {
+			this.lib.checkArguments(node);
+			return this.fieldMethod(fn, node, node.expression, fieldMethod);
 		}
 		const projection = this.compiler.typedHeap?.fieldCalls.get(node);
 		if (projection?.receiver) {

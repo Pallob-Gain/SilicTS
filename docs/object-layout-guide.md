@@ -216,9 +216,10 @@ The argument planner checks each caller, including aliases and private
 factory returns. Here both objects have their own `label` data property
 and a proven numeric `id`. One scalar field is enough for a mixed layout
 when a private helper uses both kinds of fields. The numeric update uses
-`FIELD_GET` and `FIELD_SET`. The label stays in a traced slot. Its reads
-and simple assignments can use `VALUE_OP` get and set directly, without
-an accessor call. A getter, setter, dynamic key or untracked alias can
+`FIELD_GET` and `FIELD_SET`. The label stays in a traced slot. When each possible
+receiver has a proven mixed class layout with an ID, its label reads and
+simple writes can also use `FIELD_GET` and `FIELD_SET` with kind 13.
+Otherwise an own field can still use `VALUE_OP` get and set directly. A getter, setter, dynamic key or untracked alias can
 require ordinary dispatch for the entire group.
 
 A strict equality comparison keeps distinct allocations and preserves

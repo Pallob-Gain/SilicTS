@@ -1188,7 +1188,7 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
 }
 
 #[test]
-fn class_layout_header_rejects_zero_ids_bad_counts_mixed_fields_and_older_packages() {
+fn class_layout_header_rejects_zero_ids_bad_counts_root_only_fields_and_older_packages() {
     let reject = |tag: &[u8], older: bool, message: &str| {
         let mut bytes = typed_package();
         if older {
@@ -1216,7 +1216,7 @@ fn class_layout_header_rejects_zero_ids_bad_counts_mixed_fields_and_older_packag
     reject(&[8, 0x80], false, "field count");
     reject(&[8, 0xc1], false, "field count");
     reject(&[8, 0x81, 0, 0, 1, 1, 0, b'a'], false, "class ID");
-    reject(&[8, 0x82, 1, 0, 1, 1, 0, b'a', 13, 1, 0, b'b'], false, "scalar fields");
+    reject(&[8, 0x81, 1, 0, 13, 1, 0, b'a'], false, "requires a scalar field");
     reject(&[8, 0x81, 1, 0, 1, 1, 0, b'a'], true, "require UVM38");
 }
 
@@ -1228,7 +1228,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
         FixedField::new("b", 11, 8),
         FixedField::new("c", 12, 16),
     ];
-    static SECOND: &[FixedField] = &[FixedField::new("d", 3, 0)];
+    static SECOND: &[FixedField] = &[FixedField::new("d", 3, 0), FixedField::new("e", 13, 0)];
     static LAYOUTS: &[FixedLayout] = &[FixedLayout::new(FIRST), FixedLayout::with_class(SECOND, 0x12fe)];
     let mut bytes = typed_package();
     let ir = Package::from_bytes(&bytes).unwrap().aot_ir();
@@ -1244,7 +1244,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     }
     let layouts = [
         8, 3, 1, 1, 0, b'a', 11, 1, 0, b'b', 12, 1, 0, b'c',
-        8, 0x81, 0xfe, 0x12, 3, 1, 0, b'd',
+        8, 0x82, 0xfe, 0x12, 3, 1, 0, b'd', 13, 1, 0, b'e',
     ];
     let old_len = image(&bytes).len();
     bytes.splice(end..end, layouts);
@@ -1256,6 +1256,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     assert!(matches!(checked.aot_ir().constants.last(), Some(aot::Constant::RecordLayout(_, 0x12fe))));
     let probe = descriptor(&bytes).unwrap();
     assert_eq!(probe.layouts[1].layout.class_id, 0x12fe);
+    assert!(probe.layouts[1].layout.mixed());
 
     // Keep every other byte and instruction identical. Both identities
     // must distinguish even a change in the high byte of a class ID.

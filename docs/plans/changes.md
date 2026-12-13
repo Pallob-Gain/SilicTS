@@ -2676,3 +2676,19 @@ The class planner, dispatch budget, typed heap and inherited field suites passed
 
 - Project a pure early return even if a sibling path has a handler, loop or effect. A wrapped selector retries before either logical entry. A leaf can return a dead argument while unrelated loans remain live.
 - Verified both outcomes of the same selector call sites in native and interpreted runs. Only the effectful branch logged a message. The Rust loan tests include alternate handler returns and nested-call rejection.
+
+### Mixed class layouts, direct traced slots and guarded locals
+
+Closed mixed records share a numeric identity in the layout. A traced
+slot uses field kind 13 and keeps its owner, growth charge and collection
+point. The builder selects the access implementation only when used.
+The compiler can expand small arithmetic overrides and eliminate local
+guarded objects across assignments. A private caller proof allows late
+class erasure after an earlier effect and preserves initialization errors.
+
+The focused checks covered exact slot validation, retained storage, cycles,
+alias writes, getter order and class selection in both executors. Both local
+guard kernels were call-free. Rebuilding the matching release emitter and
+runtime together resolved an artifact description mismatch. The
+[ES3C28P link comparison](es3c28p-typed-checks.md#mixed-class-layouts-and-factories)
+saved 35,456 application bytes with unchanged static internal RAM.

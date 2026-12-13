@@ -1643,3 +1643,22 @@ differently. Their sums exclude gaps and unlabelled bytes. The new Music
 IR uses 16 partial loans and five full loans with return-transfer hints
 among 652 static `uvm_aot_prepare_call` sites. These are code counts,
 not measured execution frequencies.
+
+## Mixed class layouts and factories
+
+A local ES3C28P link check combined the factory, override and alias cases
+from [class plans](../../tests/class-native-plans.test.mjs) with the
+[borrowed field selectors](../../tests/reference-calls.test.mjs).
+A log call precedes the second class family. The compiler can now prove
+that every consumer runs after that family's declarations. Both builds
+used the speed profile and 32 KiB instruction cache.
+
+| Build | Package bytes | Application bytes | Static internal RAM bytes |
+| --- | ---: | ---: | ---: |
+| Earlier startup effect kept the second family | 5,866 | 630,416 | 76,239 |
+| All callers proven late | 4,115 | 594,960 | 76,239 |
+
+The application shrank by 35,456 bytes in this case. These are compile
+and link results. They do not measure execution time or peak RAM.
+The generated code for a separate pair of guarded and reassigned scalar
+locals contains two native kernels with no calls in either body.

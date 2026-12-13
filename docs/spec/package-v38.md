@@ -49,8 +49,8 @@ Instructions retain the eight-byte layout `opcode: u8, a: u8, b: u16, c: u32` in
 | 69 | `BOX` | Copy `b` into tagged slot `a`, discarding the static fact. Literal `c = 0`. No heap allocation. |
 | 70 | `UNBOX` | Require the exact tag `c` (1–15) on `b`, then copy into `a`. A mismatch traps with `panic: typed violation`. No coercion. |
 | 72 | `STRUCT_NEW` | Write to `a` using tag-8 layout constant `b` and register window `c`. Entry zero selects the prototype. The remaining 1–64 entries initialize fields in declaration order. |
-| 73 | `FIELD_GET` | Read an own scalar on `b` into `a`. In `c`, bits 0–15 select a key string, bits 16–23 hold the exact scalar kind and bits 24–31 must be zero. |
-| 74 | `FIELD_SET` | Write `a` to an own scalar on `b` using the same field operand as 73. No destination register. |
+| 73 | `FIELD_GET` | Read an own data field on `b` into `a`. In `c`, bits 0–15 select a key string, bits 16–23 hold the storage kind and bits 24–31 must be zero. |
+| 74 | `FIELD_SET` | Write `a` to an own field on `b` using the same field operand as 73. No destination register. |
 | 81 | `SEQ_GET` | Read sequence `b` at index `c` into `a`. Trap on an invalid or absent element. |
 | 82 | `SEQ_SET` | Store value `c` at index `b` of array `a`. Reads all three registers and writes no result register. |
 | 83 | `SEQ_AT` | Read sequence `b` at relative index `c` into `a`. Missing elements produce undefined. |
@@ -77,8 +77,11 @@ inputs, preserving their values and evaluation order.
 
 A tag-8 layout starts with a count byte. Bits 0–6 give the field count
 (1–64). In UVM38, bit 7 indicates a nonzero little-endian `u16` class ID
-immediately after the count and before the fields. A class layout uses
-only scalar kinds 1–12 and requires a sealed initializer. The ID belongs
+immediately after the count and before the fields. A class layout requires
+`undefined` for a sealed scalar initializer or `null` for an initializer
+with traced fields. An invalid prototype or a scalar of the wrong kind
+traps before publication. Only unbranded layout hints may fall back to
+a general object during construction. The ID belongs
 to the shared descriptor. It participates in layout identity, the fixed
 image fingerprint and worker transfer. Two siblings with the same keys
 and field types can therefore remain distinct.
@@ -86,8 +89,7 @@ and field types can therefore remain distinct.
 Kind 13 marks a traced, managed slot in a tag-8 layout. Its offset
 counts roots in declaration order, independently of numeric byte offsets.
 The verifier accepts up to 64 fields, 512 numeric bytes and 4,096 key
-bytes. A mixed layout needs at least one scalar. A scalar field
-instruction or sealed allocation cannot use kind 13.
+bytes. A mixed layout needs at least one scalar. A sealed allocation cannot use kind 13.
 
 Mixed records use the same complete window as scalar records. Small
 payloads hold one or two roots. A mixed layout with more than two roots
@@ -98,9 +100,12 @@ property write that changes a scalar's kind materializes general properties
 on the same object, preserving aliases.
 
 Both field operations use layout kinds 1–10 for primitives, 11 for
-`number` and 12 for `boolean`. Reads and writes require an own data
-property of the exact kind. Writes also require a writable slot. Invalid
-operations are terminal typed violations.
+`number`, 12 for `boolean` and 13 for a traced field. Kind 13 reads produce
+`Dyn` and stores take a complete managed value. Both operations check the
+descriptor, name and kind. Stores account for any growth before replacing
+the previous owner. A traced slot never supplies a raw scalar pointer.
+A write requires a writable field. An invalid operation is a terminal
+typed violation.
 
 The package verifier rejects any nonzero high byte of the field operand.
 After verification, [ABI v9 lowering](aot-abi-v9.md#scalar-field-loops)
@@ -123,7 +128,7 @@ The hidden ID does not make the prototype callable or create an enumerable
 property. An instance needs no additional storage.
 
 `VALUE_OP 218` takes exactly one argument. It reads the shared layout ID of a
-sealed class or the hidden ID of the immediate prototype. A missing ID traps as a typed violation.
+scalar or mixed class layout or the hidden ID of the immediate prototype. A missing ID traps as a typed violation.
 The compiler and verifier independently derive a Number result.
 The public `constructor` property cannot change the result. The compiler
 assigns IDs in preorder within a package and emits subtree bounds as

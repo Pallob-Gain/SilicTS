@@ -74,13 +74,14 @@ function inert(node) {
 
 // Account for every runtime reference to the class itself, in addition to
 // the alias proof for each instance. A single escape keeps all prototypes.
-function eraseDataClasses(compiler, uses, constructors, closed, classes, brands) {
+function eraseDataClasses(compiler, uses, constructors, closed, classes, brands, projected) {
 	const erased = new Set(), layouts = new Map();
 	if (compiler.prune !== false) for (const file of compiler.graph.files) {
-		const families = new Map();
+		const families = new Map(), needsOrder = new Set();
+		let prefix = true;
 		for (const statement of file.statements) {
 			if (!ts.isClassDeclaration(statement)) {
-				if (!inert(statement)) break;
+				if (!inert(statement)) prefix = false;
 				continue;
 			}
 			// Class initialization itself must be inert. An extends edge
@@ -90,10 +91,17 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes, brands)
 				compiler.resolveSymbol(statement.name)?.declarations?.length !== 1 ||
 				statement.members.some(m => ts.isClassStaticBlockDeclaration(m) ||
 					m.name && !ts.isIdentifier(m.name) || m.modifiers?.some(mod =>
-						mod.kind === K.StaticKeyword || ts.isDecorator(mod)))) break;
+						mod.kind === K.StaticKeyword || ts.isDecorator(mod)))) {
+				prefix = false;
+				continue;
+			}
 			const family = record.base ? ts.isIdentifier(record.base) &&
 				families.get(compiler.resolveSymbol(record.base)?.valueDeclaration) : [];
-			if (!family) break;
+			if (!family) {
+				prefix = false;
+				continue;
+			}
+			if (!prefix) needsOrder.add(statement);
 			family.push(statement);
 			families.set(statement, family);
 		}
@@ -109,17 +117,21 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes, brands)
 					if (ts.isBinaryExpression(site) && site.right === id &&
 						compiler.classGuards?.has(site)) continue;
 					if (id.getSourceFile() !== file || !ts.isNewExpression(site) || site.expression !== id ||
-						!constructors.has(site) || !closed.has(site)) continue family;
+						!projected.has(site) && (!constructors.has(site) || !closed.has(site))) continue family;
+					// After any earlier effects, prove order through the entire
+					// private call chain. A textually later helper can run early.
+					if (needsOrder.has(statement) && !compiler.classInitialized?.(site, statement)) continue family;
 					sites.push(site);
 				}
 			}
 			if (!sites.length) continue;
 			// Reserve every layout before removing any class. Deferred
 			// functions can otherwise hit the descriptor budget later.
-			const reserved = sites.map(site => reserveLayout(compiler, constructors.get(site), undefined, brands.get(site)));
+			const materialized = sites.filter(site => !projected.has(site));
+			const reserved = materialized.map(site => reserveLayout(compiler, constructors.get(site), undefined, brands.get(site)));
 			if (!reserved.every(Boolean)) continue;
 			for (const statement of group) erased.add(statement);
-			for (const [i, site] of sites.entries()) layouts.set(site, reserved[i]);
+			for (const [i, site] of materialized.entries()) layouts.set(site, reserved[i]);
 		}
 	}
 	return { erased, layouts };
@@ -316,7 +328,8 @@ export function typedHeapSites(compiler, classes) {
 		// only for a plain literal with no replacement of that slot.
 		const literal = instances[0], refs = new Map();
 		// Managed class fields have a known own data descriptor but no
-		// scalar proof. They must never become FIELD_GET/SET or raw words.
+		// scalar proof. Keep normal access here. A full alias proof may later
+		// select a rooted field operation once every layout is reserved.
 		const managed = new Set(), managedSites = [];
 		for (const [key, kind] of constructors.get(literal) ?? []) if (kind === 13) managed.add(key);
 		if (ts.isObjectLiteralExpression(literal) && own.size <= 8) {
@@ -595,26 +608,31 @@ export function typedHeapSites(compiler, classes) {
 	// still fall back to observing the class ID. Take the preorder IDs
 	// from the proof itself and validate every possible allocation.
 	const brands = new Map(), classIds = new Map();
-	for (const guard of compiler.classGuards?.values() ?? [])
-		for (const row of guard.rows ?? []) classIds.set(row.record.node, row.id);
-	function markBranded(instances) {
+	for (const plans of [compiler.classGuards, compiler.methodChoices])
+		for (const plan of plans?.values() ?? [])
+			for (const row of plan.rows ?? []) classIds.set(row.record.node, row.id);
+	function markBranded(instances, origins) {
 		const ids = [];
 		for (const node of instances) {
 			const layout = constructors.get(node);
-			if (!layout || layout.some(([, kind]) => kind === 13) || !ts.isIdentifier(node.expression)) return;
+			if (!layout || !ts.isIdentifier(node.expression)) return;
+			// Only unboxed fields need exact scalar producers. A traced
+			// field keeps its Value and its existing collector registration.
+			if (origins && layout.some(([key, kind]) => kind !== 13 && origins.get(node).get(key) !== kind)) return;
 			const id = classIds.get(compiler.resolveSymbol(node.expression)?.valueDeclaration);
 			if (!id || id > 0xffff) return;
 			ids.push([node, id]);
 		}
 		for (const [node, id] of ids) {
 			closed.add(node);
-			sealed.add(node);
+			if (!constructors.get(node).some(([, kind]) => kind === 13)) sealed.add(node);
 			brands.set(node, id);
 		}
+		return true;
 	}
 	for (const root of roots) prove(root);
 	const managedFields = new Map(), moduleReceivers = new Map(), sharedRecords = new Set();
-	const { signatures, caches } = argumentLayouts(compiler, {
+	const { signatures, caches, fieldMethods } = argumentLayouts(compiler, {
 		uses, fields, managedFields, sharedRecords, sealed, constructors, closed, markBranded, localRecords, projections, methodSites, binding, inner, outer,
 		keyOf, shape, scalar, kindOf, chainRead, asserted, stableWrite, inputs,
 		constructorFor: producer => constructorPlans(compiler, classes, classUses, kindOf, producer, validKey),
@@ -735,13 +753,31 @@ export function typedHeapSites(compiler, classes) {
 		}
 	}
 	for (const root of roots) proveNumberList(root);
-	const heap = { signatures, caches, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
-		...eraseDataClasses(compiler, classUses, constructors, closed, classes, brands) };
+	// Include fully projected locals in family liveness. Only an ordinary
+	// uncaptured local in a top-level synchronous function is guaranteed to
+	// use promoteRecord. Other owners may need the original class binding.
+	const receivers = scalarReceivers(compiler, { layouts: closed, localRecords, methodSites }, roots, uses,
+		{ scalar, kindOf, chainRead, planFor, outer, asserted });
+	const projected = new Set();
+	for (const [root, plan] of receivers) {
+		const block = root.parent.parent.parent;
+		if (!ts.isFunctionDeclaration(block.parent) || block !== block.parent.body ||
+			!ts.isSourceFile(block.parent.parent) || !compiler.graph.functions.has(block.parent) ||
+			!(root.parent.flags & ts.NodeFlags.BlockScoped)) continue;
+		for (const node of plan.stores.values()) projected.add(node);
+	}
+	const heap = { scalarReceivers: receivers, signatures, caches, fieldMethods, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
+		...eraseDataClasses(compiler, classUses, constructors, closed, classes, brands, projected) };
 	heap.repeatedOwners = repeatedOwners(compiler, uses);
 	heap.moduleReceivers = moduleReceivers;
 	heap.sharedRecords = sharedRecords;
 	heap.literalOwners = [];
 	heap.moduleAliases = new Map();
+	// A retained class can still take the ordinary constructor path. Use
+	// direct traced field operations only after every source got a layout.
+	for (const field of managedFields.values()) {
+		if (field.sources) field.rooted = field.sources.every(node => heap.layouts.has(node));
+	}
 	heap.managedFields = managedFields;
 	const views = new Map();
 	for (const [root, { node, pending, directSites, managedSites, mixedClass, owner: proven }] of sharedInstances) {
@@ -774,7 +810,6 @@ export function typedHeapSites(compiler, classes) {
 	heap.projections = projectClasses(compiler, heap, {
 		classUses, uses, scalar, kindOf, stableWrite, inert, keyOf, chainRead, outer,
 	});
-	heap.scalarReceivers = scalarReceivers(compiler, heap, roots, uses, { scalar, kindOf, chainRead, planFor, outer, asserted });
 	return heap;
 }
 

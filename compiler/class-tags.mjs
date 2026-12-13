@@ -103,6 +103,7 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 			return { rows, arms, key, thresholds: rows.map(row => row.id) };
 	}
 	function publish(compiler, branches) {
+		compiler.classInitialized = initialized;
 		compiler.localClassTags = new Set();
 		compiler.classTagAliases = new Set();
 		const reads = new Set();

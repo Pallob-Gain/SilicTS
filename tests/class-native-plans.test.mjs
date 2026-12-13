@@ -1342,7 +1342,7 @@ test('a mutable receiver and its earlier snapshot do not share a class ID', asyn
 	await compareTyped(t, source, ['17 4'], () => {});
 });
 
-test('a traced sibling keeps prototypes for the family and preserves writes through its alias', async t => {
+test('a traced sibling shares the class ID scheme and preserves writes through its alias', async t => {
 	const source = `
 		class Base { constructor(public n: number) {} }
 		class Child extends Base { label = 'child'; }
@@ -1356,6 +1356,138 @@ test('a traced sibling keeps prototypes for the family and preserves writes thro
 		console.log(run(true), run(false));
 	`;
 	const { functions } = inspect(source);
-	assert.ok(functions.some(f => /_definition/.test(f.name)));
+	assert.ok(!functions.some(f => /_definition/.test(f.name)));
 	await compareTyped(t, source, ['2 16'], () => {});
+});
+
+const scalarSlots = `
+	class Root {
+		constructor(public n: number) {}
+		read(d: number) { return this.n + d; }
+		get scale() { return this.n * 2; }
+	}
+	class Left extends Root {
+		override read(d: number) { return this.n * d; }
+		override get scale() { return this.n + 2; }
+	}
+	class Leaf extends Left {}
+	class Right extends Root {}
+	function make(i: number): Root {
+		switch (i) {
+			case 0: return new Left(10);
+			case 1: return new Leaf(20);
+			default: return new Right(30);
+		}
+	}
+	function score(x: Root) {
+		const a = x;
+		const first = a.read(3);
+		x.n = 7;
+		return first + a.scale + (x instanceof Left ? 100 : 0) + (a instanceof Leaf ? 200 : 0) + (a === x ? 1 : 0);
+	}
+	console.log(score(make(0)), score(make(1)), score(make(2)));
+`;
+
+test('factory overrides and inherited getters use the same immutable ID and observe later writes', async t => {
+	const { body, functions, targets } = inspect(scalarSlots);
+	assert.ok(!functions.some(f => /_constructor|_definition|_read_|_scale_/.test(f.name)));
+	assert.deepEqual(targets('score'), []);
+	const code = body('score');
+	assert.equal(code.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.equal(code.filter(i => i.op === OP.FIELD_GET).length, 2);
+	assert.equal(code.filter(i => i.op === OP.FIELD_SET).length, 1);
+	await compareTyped(t, scalarSlots, ['140 370 48'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_class_id\(/g)?.length, 1);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_invoke_method\(/);
+	});
+});
+
+test('scalar dispatch without an instanceof guard still selects the actual inherited body', async t => {
+	const source = scalarSlots.replace(' + (x instanceof Left ? 100 : 0) + (a instanceof Leaf ? 200 : 0)', '');
+	const { body, functions } = inspect(source);
+	assert.ok(!functions.some(f => /_constructor|_definition/.test(f.name)));
+	assert.equal(body('score').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	await compareTyped(t, source, ['40 70 48'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_class_id\(/g)?.length, 1);
+	});
+});
+
+test('one side-effecting override keeps the actual receiver and call for the entire family', async t => {
+	const source = scalarSlots.replace('return this.n * d;', 'this.n = this.n + 1; return this.n * d;');
+	const { functions } = inspect(source);
+	assert.ok(functions.some(f => /_definition/.test(f.name)));
+	await compareTyped(t, source, ['143 373 48'], () => {});
+});
+
+test('rooted class slots keep traced writes and override selection without property windows', async t => {
+	const source = `
+		class Item {
+			constructor(public n: number, public label: string) {}
+			read(d: number) { return this.n + d; }
+		}
+		class Selected extends Item {
+			override read(d: number) { return this.n * d; }
+		}
+		function select(on: boolean): Item {
+			if (on) return new Selected(7, 'first');
+			return new Item(11, 'other');
+		}
+		function update(x: Item) {
+			const a = x;
+			const before = x.label;
+			a.label = 'new';
+			return before + '/' + x.label + '/' + a.read(4) + '/' + (x instanceof Selected ? 1 : 0);
+		}
+		console.log(update(select(true)), update(select(false)));
+	`;
+	const { functions, body } = inspect(source);
+	assert.ok(!functions.some(f => /_definition|_constructor/.test(f.name)));
+	const app = body('update');
+	assert.equal(app.filter(i => i.op === OP.FIELD_SET && i.argc === 13).length, 1);
+	assert.equal(app.filter(i => i.op === OP.FIELD_GET && i.argc === 13).length, 2);
+	assert.ok(!app.some(i => i.op === OP.VALUE_OP && (i.b === VALUE.GET || i.b === VALUE.SET)));
+	await compareTyped(t, source, ['first/new/28/1 other/new/15/0'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_field_set\(/);
+	});
+});
+
+test('guarded scalar locals and reassignments remove all allocations, prototype reads and calls', async t => {
+	const source = `
+		class Root {
+			constructor(public n: number) {}
+			read(d: number) { return this.n + d; }
+		}
+		class Left extends Root { override read(d: number){return this.n * d;} }
+		class Leaf extends Left {}
+		class Right extends Root {}
+		function score(i: number) {
+			const x = i === 0 ? new Left(10) : i === 1 ? new Leaf(20) : new Right(30);
+			return x.read(3) + (x instanceof Left ? 100 : 0) + (x instanceof Leaf ? 200 : 0);
+		}
+		function change(i: number) {
+			let x: Root = new Left(10);
+			const old = x instanceof Left;
+			if (i === 1) x = new Leaf(20);
+			if (i === 2) x = new Right(30);
+			return (old ? 1000 : 0) + x.read(3) + (x instanceof Left ? 100 : 0) + (x instanceof Leaf ? 200 : 0);
+		}
+		console.log(score(0), score(1), score(2), change(0), change(1), change(2));
+	`;
+	const { functions, body } = inspect(source);
+	assert.deepEqual(functions.map(f => f.name).sort(), ['change', 'score', 'startup']);
+	for (const name of ['score', 'change']) {
+		assert.ok(!body(name).some(i => [OP.VALUE_OP, OP.CELL_GET, OP.STRUCT_NEW, OP.CALL,
+			OP.INVOKE, OP.INVOKE_METHOD, OP.FIELD_GET].includes(i.op)));
+	}
+	await compareTyped(t, source, ['130 360 33 1130 1360 1033'], ir => {
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_(class_id|class_tag|invoke_method|struct_new)\(/);
+	});
+});
+
+test('a top-level effect allows late family erasure only when every caller runs after initialization', () => {
+	const before = "console.log('early');\n";
+	const { functions } = inspect(before + scalarSlots);
+	assert.ok(!functions.some(f => /_definition|_constructor/.test(f.name)));
+	const early = inspect('console.log(make(1).n);\n' + scalarSlots);
+	assert.ok(early.functions.some(f => /_definition/.test(f.name)));
 });

@@ -145,7 +145,8 @@ impl Loops {
             let reads = std::iter::once(first).chain(effects);
             if !reads
                 .clone()
-                .all(|block| matches!(block.operation, Operation::Value { opcode: 73, .. }))
+                .all(|block| matches!(block.operation, Operation::Value { opcode: 73, c, .. }
+                    if (1..=12).contains(&((c >> 16) & 255))))
             {
                 continue;
             }

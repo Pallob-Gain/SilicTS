@@ -12,9 +12,11 @@ The [latest local work](es3c28p-typed-checks.md#class-identity-and-borrowed-call
 covers class identity, inherited dispatch, fixed records, borrowed calls,
 literal lengths, typed JSON projections and ready scalar frames.
 The class probe checks three receiver types and both forms of a call.
-Subsequent changes place class IDs in closed scalar layouts, compare
-them as integers and project scalar field reads through selector wrappers.
-The combined probe links for ES3C28P. The earlier timings predate those changes.
+Subsequent changes place class IDs in closed scalar and mixed layouts,
+compare them as integers and project field reads through selector wrappers.
+Guarded scalar locals can disappear after reassignment. The combined
+[factory and layout probe](es3c28p-typed-checks.md#mixed-class-layouts-and-factories)
+links for ES3C28P. The earlier timings predate those changes.
 Read the [stage table](roadmap.md#remaining-work-from-s2a-to-s5) for
 the remaining representation and measurement work. Keep mutable
 constructors and potentially replaced implementations on checked paths.

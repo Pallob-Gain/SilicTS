@@ -146,6 +146,23 @@ export function dispatchChoice(fn, node, tag, targets, receiver, args, threshold
 	// that ignores this takes just the suffix containing its arguments.
 	const needsThis = targets.some(t => t.receivesThis);
 	const base = fn.argumentWindow(needsThis ? [receiver, ...args] : args, node);
+	return dispatchBranches(fn, node, tag, targets, thresholds, (target, result) => {
+	if (fn.loops.length && target.constantResult !== undefined && !args.length) {
+		// Replacing a call with one CONST never grows the branch.
+		fn.emit(OP.CONST, result, fn.compiler.constant(target.constantResult, node), 0, node);
+	} else {
+		fn.calls.add(target.id);
+		fn.callSites.push({ function: target.id, node });
+		const argc = args.length + Number(target.receivesThis);
+		const start = argc === 0 ? 0 : base + Number(needsThis && !target.receivesThis);
+		fn.emit(OP.CALL, result, target.id, (argc << 16) | start);
+	}
+	});
+}
+
+// Keep a single copy of each distinct target even if it occurs in several
+// disjoint class ranges. Both calls and inlined scalar bodies use this tree.
+export function dispatchBranches(fn, node, tag, targets, thresholds, emit) {
 	const result = fn.register(node);
 	const runs = [], last = new Map(), pending = new Map(), done = [];
 	for (const [index, target] of targets.entries()) {
@@ -162,16 +179,7 @@ export function dispatchChoice(fn, node, tag, targets, receiver, args, threshold
 				return;
 			}
 			for (const jump of pending.get(target) ?? []) fn.patch(jump);
-			if (fn.loops.length && target.constantResult !== undefined && !args.length) {
-				// Replacing a call with one CONST never grows the branch.
-				fn.emit(OP.CONST, result, fn.compiler.constant(target.constantResult, node), 0, node);
-			} else {
-				fn.calls.add(target.id);
-				fn.callSites.push({ function: target.id, node });
-				const argc = args.length + Number(target.receivesThis);
-				const start = argc === 0 ? 0 : base + Number(needsThis && !target.receivesThis);
-				fn.emit(OP.CALL, result, target.id, (argc << 16) | start);
-			}
+			emit(target, result);
 			if (end !== runs.length) done.push(fn.emit(OP.JUMP));
 			return;
 		}

@@ -338,7 +338,7 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
     )
 }
 
-// Read the sealed layout or the prototype's hidden slot by reference.
+// Read the scalar or mixed layout, or the prototype's hidden slot, by reference.
 // Neither ID depends on the writable "constructor" property.
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
 #[inline]
@@ -349,9 +349,16 @@ pub(super) fn class_id(value: &Value) -> Result<u32> {
         if id != 0 { return Ok(u32::from(id)); }
     }
     if let Value::Object(owner) = value {
-        if let Some(proto) = &owner.borrow().prototype {
+        let object = owner.borrow();
+        if let Some(proto) = &object.prototype {
             if let Some(Value::Primitive(tag)) = proto.borrow().constructor {
                 if tag.kind == 5 && tag.bits != 0 { return Ok(tag.bits as u32); }
+            }
+        } else {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            if let Properties::Mixed(body) = &object.properties {
+                let id = body.layout.class_id;
+                if id != 0 { return Ok(u32::from(id)); }
             }
         }
     }
@@ -1070,7 +1077,7 @@ impl Registry {
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn new_record(&mut self, layout: super::record_layout::LayoutRef, other: usize) -> Result<Value> {
-        // A class layout is valid only for a sealed STRUCT_NEW.
+        // Class IDs require an atomically initialized STRUCT_NEW body.
         if layout.class_id != 0 { return Err(super::typed::panic::typed_violation()); }
         // Incomplete legacy builders cannot publish managed slots.
         if layout.mixed() { return self.new_object(None, other); }
@@ -1119,7 +1126,11 @@ impl Registry {
             let record = self.heap.allocate(layout, fields)?;
             return Ok(Value::Heap(record));
         }
-        if layout.class_id != 0 { return Err(super::typed::panic::typed_violation()); }
+        // Scalar class bodies must take the sealed path above. A mixed
+        // class needs a traced owner, with its sole ID in the layout.
+        if layout.class_id != 0 && (!layout.mixed() || !matches!(prototype, Value::Null)) {
+            return Err(super::typed::panic::typed_violation());
+        }
         let prototype = match prototype {
             Value::Null => None,
             Value::Object(object) => Some(object.clone()),
@@ -5070,6 +5081,45 @@ mod tests {
         assert!(registry.new_record(right, 0).is_err());
         drop(live);
         assert_eq!(registry.heap.bytes(), 0);
+    }
+
+    #[test]
+    fn mixed_class_ids_survive_traced_writes_and_reject_invalid_construction() {
+        use crate::aot::{FixedField, FixedLayout};
+        use crate::record_layout::{Layout, LayoutRef};
+        static FIELDS: &[FixedField] = &[
+            FixedField::new("name", 13, 0),
+            FixedField::new("count", 11, 0),
+        ];
+        static FIXED: FixedLayout = FixedLayout::with_class(FIELDS, 0xabcd);
+        let fields = || vec![("name".into(), 13), ("count".into(), 11)];
+        let local = LayoutRef::new(Layout::checked(fields(), 1).unwrap());
+        let plain = LayoutRef::new(Layout::new(fields()).unwrap());
+        let init = [Some(s("before")), Some(n(2.0))];
+        let mut r = Registry::default();
+        let other = r.new_struct(&plain, &Value::Null, &init, 0).unwrap();
+        assert!(class_id(&other).is_err());
+        for (layout, id) in [(local, 1), (LayoutRef::Fixed(&FIXED.layout), 0xabcd)] {
+            let before = r.storage_bytes();
+            let violation = crate::typed::panic::typed_violation();
+            for prototype in [&Value::Undefined, &other] {
+                assert_eq!(r.new_struct(&layout, prototype, &init, 0).unwrap_err(), violation);
+            }
+            assert_eq!(r.new_record(layout.clone(), 0).unwrap_err(), violation);
+            assert_eq!(r.reserve_native_struct(&layout, 0, false).unwrap_err(), violation);
+            for bad in [None, Some(s("wrong kind"))] {
+                let args = [Some(s("temporary")), bad];
+                assert_eq!(r.new_struct(&layout, &Value::Null, &args, 0).unwrap_err(), violation);
+            }
+            assert_eq!(r.storage_bytes(), before);
+            let value = r.new_struct(&layout, &Value::Null, &init, 0).unwrap();
+            let alias = value.clone();
+            assert_eq!(class_id(&alias).unwrap(), id);
+            r.set_key(&alias, "name", s("after"), 0).unwrap();
+            assert_eq!(run(&mut r, 1, &[value.clone(), s("name")]), s("after"));
+            assert_eq!(run(&mut r, 218, &[value]), n(f64::from(id)));
+            assert!(matches!(object(&alias).unwrap().borrow().properties, Properties::Mixed(_)));
+        }
     }
 
     #[test]

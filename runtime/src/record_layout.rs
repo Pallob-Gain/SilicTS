@@ -15,8 +15,8 @@ pub(crate) struct Layout {
     fields: Cow<'static, [Field]>,
     byte_len: u16,
     roots: u8,
-    // Zero describes an ordinary record. A sealed class keeps its ID once
-    // in the shared layout, never in the instance's scalar payload.
+    // Zero describes an ordinary record. A closed class shares its ID
+    // across all scalar or mixed instances of this layout.
     pub(crate) class_id: u16,
     // Constant logical charge for a complete body, excluding managed values.
     body_charge: u16,
@@ -72,9 +72,6 @@ impl Layout {
             output.push(Field { key: Cow::Owned(key), kind, offset });
             bytes = next;
             roots = count;
-        }
-        if class_id != 0 && roots != 0 {
-            return Err("class layouts require scalar fields".into());
         }
         let byte_len = (bytes + 7) & !7;
         if byte_len > 512 {
@@ -439,17 +436,21 @@ impl Mixed {
         Self { layout, data }
     }
     // Initialize from the already evaluated STRUCT_NEW window in one pass.
-    // A mismatch discards this private body and takes the ordinary fallback.
+    // Only unbranded records may fall back to ordinary properties.
     pub fn initialize(&mut self, fields: &[Option<Value>]) -> Result<Option<usize>> {
         debug_assert_eq!(fields.len(), self.layout.len());
         let mut charge = usize::from(self.layout.body_charge);
         let (words, roots) = self.data.parts_mut();
         for (field, slot) in self.layout.fields().iter().zip(fields) {
-            let value = slot.as_ref().ok_or("uninitialized register")?;
+            let value = slot.as_ref().ok_or_else(|| {
+                if self.layout.class_id != 0 { super::typed::panic::typed_violation() }
+                else { "uninitialized register".into() }
+            })?;
             if field.kind == 13 {
                 charge += value.string_bytes();
                 roots[usize::from(field.offset)] = value.clone();
             } else if !Self::store_scalar(words, field, value) {
+                if self.layout.class_id != 0 { return Err(super::typed::panic::typed_violation()); }
                 return Ok(None);
             }
         }

@@ -801,7 +801,9 @@ impl Machine<'_> {
             }
             return self.generator_operation::<OPCODE>(a, b, c);
         }
-        if (matches!(OPCODE, 35..=59 | 72) || (OPCODE == 84 && c >> 16 == 1))
+        if (matches!(OPCODE, 35..=59 | 72) || (OPCODE == 84 && c >> 16 == 1)
+            || (cfg!(any(not(target_os = "espidf"), feature = "rooted-fields"))
+                && matches!(OPCODE, 73 | 74) && (c >> 16) as u8 == 13))
             && self.native.collect_cycles_if_needed()
         {
             self.retained_storage = None;
@@ -1150,6 +1152,41 @@ impl Machine<'_> {
             }
             _ => None,
         }
+    }
+
+    // Rooted fields carry full Values. Resolve their verified position before
+    // touching the body and preflight string growth before replacing the old
+    // owner. Do not hold a mutable borrow across an accounting scan.
+    #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+    fn rooted_field(&mut self, receiver: usize, operand: usize, store: Option<usize>) -> Result<Value> {
+        use crate::object_shapes::Properties;
+        use typed::panic::typed_violation;
+        let Some(Value::String(key)) = self.constants.get(operand & 0xffff) else {
+            return Err(typed_violation());
+        };
+        let Value::Object(owner) = register(&self.registers, receiver)? else { return Err(typed_violation()) };
+        let (slot, previous) = {
+            let object = owner.try_borrow().map_err(|_| typed_violation())?;
+            let Properties::Mixed(body) = &object.properties else { return Err(typed_violation()) };
+            let slot = object.properties.field_position(key, operand >> 24)
+                .or_else(|| object.properties.find(key)).ok_or_else(typed_violation)?;
+            if body.layout.fields()[slot].kind != 13 { return Err(typed_violation()); }
+            let current = body.get(slot);
+            if store.is_none() { return Ok(current.into_owned()); }
+            (slot, current.string_bytes())
+        };
+        let value = register(&self.registers, store.unwrap())?;
+        let growth = value.string_bytes().saturating_sub(previous);
+        if growth != 0 {
+            self.retained_storage = None;
+            let other = *self.live_strings + self.register_strings + self.suspended_strings
+                + self.native.non_value_storage_bytes();
+            self.native.values.check_growth(growth, other)?;
+        }
+        let mut object = owner.try_borrow_mut().map_err(|_| typed_violation())?;
+        let Properties::Mixed(body) = &mut object.properties else { return Err(typed_violation()) };
+        if !body.set(slot, value) { return Err(typed_violation()); }
+        Ok(Value::Undefined)
     }
 
     // FIELD_GET and FIELD_SET never walk the prototype, invoke an accessor
@@ -2327,6 +2364,13 @@ impl Machine<'_> {
                     layout, register(registers, args.start)?, &registers[args.start + 1..args.end], other,
                 )?)
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+            73 if (c >> 16) as u8 == 13 => Some(self.rooted_field(b, c, None)?),
+            #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+            74 if (c >> 16) as u8 == 13 => {
+                self.rooted_field(b, c, Some(a))?;
+                None
+            }
             73 => Some(self.checked_field(b, c, None)?),
             74 => {
                 self.checked_field(b, c, Some(a))?;
@@ -3306,6 +3350,36 @@ mod accounting_tests {
             assert!(matches!(&saved[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
         });
         assert_eq!(Rc::strong_count(&root), 1);
+    }
+
+    #[test]
+    fn uvm38_heap_rooted_fields_preserve_owners_and_check_growth_before_publication() {
+        let mut native = NativeState::default();
+        let layout = record_layout::Layout::checked(vec![("n".into(), 11), ("label".into(), 13)], 42).unwrap();
+        let args = [Some(Value::Number(5.0)), Some(Value::String("a".into()))];
+        let record = native.values.new_struct(&record_layout::LayoutRef::new(layout), &Value::Null, &args, 0).unwrap();
+        let constants = [Value::String("label".into()), Value::String("n".into())];
+        with_constants(&mut native, &[], &constants, |m| {
+            m.assign(0, record.clone()).unwrap();
+            m.assign(1, record).unwrap();
+            m.assign(2, Value::String("four".into())).unwrap();
+            let field = (13 << 16) | (2 << 24);
+            let initial = m.native.retained_storage_bytes();
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - initial - m.register_strings - 2;
+            assert!(m.rooted_field(0, field, Some(2)).is_err());
+            assert_eq!(m.rooted_field(1, field, None).unwrap(), Value::String("a".into()));
+            *m.live_strings -= 1;
+            assert_eq!(m.perform::<74>(2, 0, field), OK);
+            *m.live_strings = 0;
+            assert_eq!(m.native.retained_storage_bytes(), initial + 3);
+            // A stale position hint must resolve the key again. A scalar
+            // at the hinted position is never a legal rooted destination.
+            assert_eq!(m.perform::<73>(3, 1, (13 << 16) | (1 << 24)), OK);
+            assert_eq!(m.registers[3], m.registers[2]);
+            assert!(m.rooted_field(1, field | 1, Some(2)).is_err());
+            assert_eq!(m.checked_field(1, (11 << 16) | 1, None).unwrap(), Value::Number(5.0));
+            assert_eq!(values::class_id(register(&m.registers, 0).unwrap()).unwrap(), 42);
+        });
     }
 
     #[test]

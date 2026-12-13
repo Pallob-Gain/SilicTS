@@ -120,7 +120,7 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 		!ts.isVariableStatement(root.parent.parent) || !ts.isBlock(root.parent.parent.parent) ||
 		symbol?.declarations?.length !== 1 || compiler.asyncLanguage.captured.has(symbol) ||
 		heap.layouts.has(root.initializer) || heap.localRecords.has(root)) return;
-	const stores = new Map(), sites = [];
+	const stores = new Map(), sites = [], guards = [];
 	const conditional = ts.isConditionalExpression(root.initializer);
 	function collect(node) {
 		if (ts.isConditionalExpression(node)) return collect(node.whenTrue) && collect(node.whenFalse);
@@ -140,6 +140,13 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 			stores.set(id, access.right);
 			continue;
 		}
+		if (ts.isBinaryExpression(access) && access.left === id &&
+			access.operatorToken.kind === K.InstanceOfKeyword) {
+			const guard = compiler.classGuards?.get(access);
+			if (!guard || (guard.value === undefined && !guard.rows)) return;
+			guards.push([access, guard]);
+			continue;
+		}
 		const target = outer(access);
 		if (!ts.isPropertyAccessExpression(access) || access.expression !== id || ts.isAssignmentTarget(target) ||
 			chainRead(access) || asserted(target.parent) || ts.isDeleteExpression(target.parent)) return;
@@ -153,7 +160,7 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 		if (method && (call.typeArguments || ts.isOptionalChain(call))) return;
 		sites.push({ access, choice, direct, method });
 	}
-	if (!sites.length || sites.length > 2 || stores.size > 17) return;
+	if ((!sites.length && !guards.length) || sites.length > 2 || stores.size > 17) return;
 	// Only constructors already proved to copy their arguments in order.
 	// Check actual scalar producers at every store, including derived classes.
 	const layouts = new Map();
@@ -189,6 +196,27 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 		if (!tree || lanes.length > 6) return;
 		reads.set(site, { tree, kind, args });
 	}
+	// A local whose only other observable use is instanceof needs no
+	// object. Materialize the exact answer alongside the chosen operands
+	// at initialization and every store. Matching lanes are shared with
+	// arithmetic selectors, including the case of two equal method bodies.
+	for (const [site, guard] of guards) {
+		if (guard.value !== undefined) {
+			reads.set(site, { tree: { literal: guard.value }, args: [] });
+			continue;
+		}
+		const answers = [];
+		for (const node of stores.values()) {
+			if (!ts.isIdentifier(node.expression)) return;
+			const declaration = compiler.resolveSymbol(node.expression)?.valueDeclaration;
+			const row = guard.rows.find(row => row.record.node === declaration);
+			if (!row) return;
+			answers.push({ literal: row.id >= guard.low && row.id <= guard.high });
+		}
+		const tree = combine(answers, NUMBER, lanes);
+		if (!tree || lanes.length > 6) return;
+		reads.set(site, { tree, args: [] });
+	}
 	return { lanes, stores, reads, layouts };
 }
 
@@ -207,7 +235,8 @@ export function bindReceiver(fn, root, plan) {
 	const store = (node, index) => {
 		// Resolve the class binding at the original new expression (including
 		// its TDZ). No slot is overwritten before all inputs finish evaluating.
-		fn.expression(node.expression);
+		const declaration = fn.compiler.resolveSymbol(node.expression)?.valueDeclaration;
+		if (!fn.compiler.typedHeap.erased.has(declaration)) fn.expression(node.expression);
 		const inputs = plan.layouts.get(node).inputs.map(value => fn.expression(value));
 		for (const [i, lane] of plan.lanes.entries()) {
 			const { field, literal } = lane[index];
@@ -240,8 +269,7 @@ export function bindReceiver(fn, root, plan) {
 	return true;
 }
 
-export function emitReceiver(fn, site, { tree, kind, args, slots }) {
-	const values = args.map(arg => fn.expression(arg));
+export function emitReceiver(fn, site, { tree, kind, args, slots }, values = args.map(arg => fn.expression(arg))) {
 	function emit(node) {
 		if (node.literal !== undefined) return fn.loadConstant(node.literal, site);
 		if (node.arg !== undefined) return values[node.arg];

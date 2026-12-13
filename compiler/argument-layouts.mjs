@@ -69,7 +69,7 @@ export function argumentLayouts(compiler, state) {
 	}
 
 	const constructor = state.constructorFor(producer);
-	const formalSites = new Map(), allocations = new Map(), caches = new Map();
+	const formalSites = new Map(), allocations = new Map(), caches = new Map(), fieldMethods = new Map();
 	const deferred = [], memberUses = new Map();
 	function prove(first) {
 		const queue = new Set([first]), origins = new Map(), reads = [], edges = [], stores = [];
@@ -150,11 +150,14 @@ export function argumentLayouts(compiler, state) {
 			if (!key || use.expression !== target || chainRead(use)) return false;
 			const access = outer(use), context = access.parent;
 			const method = state.methodSites.get(use);
-			if (method && access === use && decl && ts.isIdentifier(use.expression) && !ts.isAssignmentTarget(access)) {
+			const choice = compiler.methodChoices?.get(use);
+			if ((method || choice?.thresholds) && access === use && decl && ts.isIdentifier(use.expression) &&
+				!ts.isAssignmentTarget(access)) {
 				const call = ts.isCallExpression(context) && context.expression === access;
-				const member = call ? method.method : method.get;
-				if (!member || (memberUses.get(member) ?? 0) >= 2) return false;
-				reads.push({ decl, use, member, site: call ? context : use });
+				if (call && (ts.isOptionalChain(context) || context.typeArguments)) return false;
+				const bodies = (choice?.thresholds ? choice.arms : [method]).map(slot => call ? slot.method : slot.get);
+				if (bodies.some(body => !body || (memberUses.get(body) ?? 0) >= 2)) return false;
+				reads.push({ decl, use, member: bodies[0], bodies, thresholds: choice?.thresholds, site: call ? context : use });
 				return true;
 			}
 			if (asserted(context) || ts.isDeleteExpression(context) ||
@@ -214,11 +217,19 @@ export function argumentLayouts(compiler, state) {
 		// Field order may differ across allocations. Each receiver carries
 		// its own offsets. Only share the proven key and physical kind.
 		const members = reads.filter(r => r.member);
+		const dispatch = members.some(r => r.thresholds) || members.length && observesPrototype;
+		if (dispatch && (!closedTests || members.length > 2 || members.some(r => r.bodies.length > 8 ||
+			new Set(r.bodies).size > 3 || !direct(owner(r.use))))) return;
 		for (const r of members) {
-			const plan = memberOperands(compiler, r.site, r.member, origins, value => producer(value), kindOf);
-			if (!plan) return;
-			r.computed = plan;
-			r.kind = plan.kind;
+			const plans = new Map();
+			for (const body of new Set(r.bodies)) {
+				const plan = memberOperands(compiler, r.site, body, origins, value => producer(value), kindOf);
+				if (!plan) return;
+				plans.set(body, plan);
+			}
+			r.computed = plans.get(r.member);
+			r.kind = r.computed.kind;
+			r.arms = r.bodies.map(body => plans.get(body));
 		}
 		const scalars = reads.filter(r => r.kind && !r.member);
 		for (const { key, kind, member } of reads) {
@@ -239,12 +250,31 @@ export function argumentLayouts(compiler, state) {
 		if (scalars.length && reads.some(r => r.managed)) {
 			for (const node of origins.keys()) if (ts.isObjectLiteralExpression(node)) state.sharedRecords.add(node);
 		}
+		function markClassLayouts() {
+			if (!state.markBranded(origins.keys(), origins)) return false;
+			const sources = [...origins.keys()];
+			for (const { managed, use, key } of reads) {
+				if (managed && sources.every(node => constructors.get(node).some(([name, kind]) =>
+					name === key && kind === 13))) managedFields.get(use).sources = sources;
+			}
+			return true;
+		}
+		if (dispatch) {
+			// Every possible implementation is a small, pure scalar formula.
+			// Keep the receiver for identity and writes. Commit only once the
+			// entire alias component has exact producers for all scalar inputs.
+			if (!markClassLayouts()) return;
+			for (const { site, bodies, arms, thresholds } of members) {
+				for (const body of new Set(bodies)) memberUses.set(body, (memberUses.get(body) ?? 0) + 1);
+				fieldMethods.set(site, { arms, thresholds });
+			}
+			return;
+		}
 		function finalize() {
 			// Equality requires the allocation and a stable identity, but only
 			// open class tests need a prototype. A numeric class test can
-			// read from a descriptor if all aliases have scalar bodies.
-			if (observesPrototype && closedTests && [...origins.values()].every(own => [...own.values()].every(Boolean)))
-				state.markBranded(origins.keys());
+			// read from a descriptor even when the body also traces references.
+			if (observesPrototype && closedTests) markClassLayouts();
 			if (!observesPrototype) for (const [literal, own] of origins) {
 				if (constructors.has(literal)) closed.add(literal);
 				if ([...own.values()].every(Boolean)) sealed.add(literal);
@@ -345,7 +375,7 @@ export function argumentLayouts(compiler, state) {
 			localRecords.set(root, { ...plan, projected });
 		}
 	}
-	return { signatures, caches };
+	return { signatures, caches, fieldMethods };
 }
 
 // A parameter supplied exclusively by fresh allocations owns that concrete
