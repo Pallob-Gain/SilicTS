@@ -3161,3 +3161,12 @@ requires the registers to survive the actual suspension mask. The proof
 invalidates resumed input, completion kind and caught errors on their
 respective edges. A missing proof keeps the original operation. The
 focused AOT run passed 43 tests for copies, borrowing, spills and awaits.
+
+### Poll jobs and callback argument storage
+
+S3b fills argument and capture slots directly. An eligible synchronous
+animation frame, timer or Promise callback can borrow cleared event
+storage when it already exists. The combined limit remains 2 KiB. A
+timer-only image does not acquire an event buffer for this path. All
+11 selected runtime checks passed, including reuse across three frames,
+quota failure, thrown errors and release.

@@ -720,6 +720,40 @@ impl Machine<'_> {
             }
         }
     }
+    // Event receivers are always undefined. Initialize each input slot once
+    // and account charged aliases as they are installed. Extra arguments stay
+    // rooted in the event slice until the original return point.
+    fn fill_job_slots(
+        target: &Function, captures: &[Value], receiver: bool, args: &mut [Value],
+        slots: &mut Vec<Option<Value>>,
+    ) -> usize {
+        debug_assert!(slots.is_empty());
+        debug_assert!(captures.len() + usize::from(receiver) <= target.arity);
+        slots.reserve_exact(target.registers);
+        let mut strings = 0;
+        for capture in captures {
+            let value = immediate_callback_input(capture).unwrap_or_else(|| {
+                strings += capture.string_bytes();
+                capture.clone()
+            });
+            slots.push(Some(value));
+        }
+        if receiver {
+            slots.push(Some(Value::Undefined));
+        }
+        for arg in args.iter_mut().take(target.arity - slots.len()) {
+            strings += arg.string_bytes();
+            slots.push(Some(std::mem::replace(arg, Value::Undefined)));
+        }
+        slots.resize_with(target.arity, || Some(if target.modern_values {
+            Value::Undefined
+        } else {
+            Value::Null
+        }));
+        slots.resize_with(target.registers, || None);
+        strings
+    }
+
     // Poll creates a fresh machine with no register owner for a timer,
     // frame or Promise reaction. A synchronous compiled callback can run
     // directly there. Keep the logical outer frame for depth and profiling.
@@ -729,29 +763,24 @@ impl Machine<'_> {
     ) -> std::result::Result<Value, ExecutionError> {
         debug_assert!(self.registers.is_empty() && self.suspended.is_empty()
             && self.base_depth == 0 && self.completion.is_none());
-        let mut values = CallbackArgs::Event(args);
         if let Value::Callable(root) = &callable {
             if let async_state::Callable::Function { function, captures } = &**root {
                 let target = &self.functions[*function];
                 if self.compiled.is_some() && self.budget == 0 && !target.is_async
                     && !target.is_generator && target.rest_index.is_none()
                 {
-                    if target.modern_values && values.len() + captures.len()
+                    if target.modern_values && args.len() + captures.len()
                         + usize::from(target.receives_this) > MAX_CALL_ARGUMENTS
                     {
                         return Err("call arguments and captures exceed 32".into());
                     }
-                    let receiver = (target.modern_values && target.receives_this).then_some(Value::Undefined);
-                    if receiver.is_none() {
-                        if let Some(result) = self.try_scalar_inputs(*function, captures, &values) {
+                    let receiver = target.modern_values && target.receives_this;
+                    if !receiver {
+                        if let Some(result) = self.try_scalar_inputs(*function, captures, &CallbackArgs::Event(args)) {
                             return result;
                         }
                     }
-                    debug_assert!(spare.is_empty());
-                    spare.reserve_exact(target.registers);
-                    spare.resize_with(target.registers, || None);
-                    self.register_strings = Self::fill_call_registers(target, &[], spare,
-                        captures, receiver, &mut values);
+                    self.register_strings = Self::fill_job_slots(target, captures, receiver, args, spare);
                     let owner = (self.function_id, self.failure);
                     self.registers = std::mem::take(spare).into();
                     self.base_depth = 1;
@@ -768,7 +797,7 @@ impl Machine<'_> {
                         (self.function_id, self.failure) = owner;
                         let result = self.returned.take().unwrap_or(Value::Null);
                         // No register roots may survive into the next job.
-                        // Cache only a small, cleared allocation in this poll.
+                        // Return only a small, cleared allocation to the poll owner.
                         let slots = std::mem::take(&mut self.registers).into_empty();
                         if slots.capacity() <= 2048 / std::mem::size_of::<Option<Value>>() {
                             *spare = slots;
@@ -789,7 +818,7 @@ impl Machine<'_> {
                 }
             }
         }
-        self.invoke_inputs(callable, Value::Undefined, values)
+        self.invoke_inputs(callable, Value::Undefined, CallbackArgs::Event(args))
     }
 
     // A timer callback has no application caller to return to. Its result
@@ -815,8 +844,9 @@ impl Machine<'_> {
             return Err("call arguments and captures exceed 32".into());
         }
         let completion = self.native.asynchronous.promise()?;
-        let (registers, strings) = self.call_registers(target, captures, receiver,
-            &mut CallbackArgs::Event(arguments.as_mut_slice()));
+        let mut registers = Vec::new();
+        let strings = Self::fill_job_slots(target, captures, receiver.is_some(),
+            arguments.as_mut_slice(), &mut registers);
         debug_assert!(self.native.asynchronous.timer_root.is_none());
         self.native.asynchronous.timer_root = Some(root.clone());
         self.native.asynchronous.depth += 1;
@@ -1774,7 +1804,17 @@ fn timer_owner_queues_after_an_earlier_child_and_reports_its_own_rejection() {
     assert!(native.asynchronous.timer_root.is_none());
 }
 
-pub(super) fn poll(
+#[cfg(test)]
+fn poll(
+    package: &Package, states: &mut [Value], changed: &mut [u64], budget: u64,
+    metrics: &mut Metrics, live_strings: &mut usize, native: &mut NativeState,
+    compiled: Option<&CompiledProgram>,
+) -> std::result::Result<(), ExecutionFailure> {
+    poll_with_scratch(package, states, changed, budget, metrics, live_strings, native, compiled,
+        &mut EntryScratch::default())
+}
+
+pub(super) fn poll_with_scratch(
     package: &Package,
     states: &mut [Value],
     changed: &mut [u64],
@@ -1783,6 +1823,7 @@ pub(super) fn poll(
     live_strings: &mut usize,
     native: &mut NativeState,
     compiled: Option<&CompiledProgram>,
+    _scratch: &mut EntryScratch,
 ) -> std::result::Result<(), ExecutionFailure> {
     let fail = |error: ExecutionError, function: usize, pc: usize| ExecutionFailure {
         error,
@@ -1795,8 +1836,13 @@ pub(super) fn poll(
     };
     // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
     let mut ran_timer = false;
-    // The poll owns no spare beyond this microtask checkpoint.
+    // Borrow only an existing event/binding allocation. A timer-only owner
+    // still releases its spare at the end of this microtask checkpoint.
     let mut job_slots = Vec::new();
+    #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
+    if let Some(buffers) = _scratch.0.as_mut() {
+        job_slots = std::mem::take(&mut buffers.slots);
+    }
     const TURN_LIMIT: u16 = 1024;
     let mut remaining = TURN_LIMIT;
     while remaining != 0 {
@@ -2008,6 +2054,13 @@ pub(super) fn poll(
         if let Some(value) = native.asynchronous.rejected() {
             return Err(fail(ExecutionError::Thrown(value), 0, 0));
         }
+    }
+    // Nested calls may have grown the slot vector. Reapply the combined
+    // capacity limit, including any caller storage reserved by a binding.
+    #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
+    if let Some(buffers) = _scratch.0.as_mut() {
+        let callers = std::mem::take(&mut buffers.callers);
+        _scratch.save(job_slots.into(), callers);
     }
     Ok(())
 }

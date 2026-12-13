@@ -3686,7 +3686,7 @@ impl Runtime {
             self.clear_command();
         }
         let mut changed = self.take_change_mask();
-        let result = execution::poll(
+        let result = execution::poll_with_scratch(
             &self.package,
             &mut self.states,
             &mut changed,
@@ -3695,6 +3695,7 @@ impl Runtime {
             &mut self.live_strings,
             &mut self.native,
             self.compiled.as_ref(),
+            &mut self.entry_scratch,
         );
         if let Err(error) = result {
             self.fail(Failure::execution(error, "async"));

@@ -133,6 +133,66 @@ fn typed_callback_prefix_preserves_bits_and_keeps_the_live_cell_owner() {
 }
 
 #[test]
+fn frame_jobs_borrow_existing_event_storage_across_polls_without_retaining_captures() {
+    use crate::aot::*;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut p = fixture();
+    p.bindings.clear();
+    let mut f = function(vec![instruction(16, 2, 0, 0)], 6);
+    f.modern_values = true;
+    f.captures = 2;
+    f.arity = 3;
+    p.functions = vec![f];
+    unsafe extern "C" fn event(ctx: *mut Context) -> i32 {
+        let m = &mut *ctx.cast::<Machine<'_>>();
+        let Some(Value::Cell(root)) = &m.registers[0] else { return TRAP };
+        if m.register_strings != 2 || !matches!(m.registers[2], Some(Value::Number(_)))
+            || m.registers[3..].iter().any(Option::is_some)
+        {
+            return TRAP;
+        }
+        SEEN.with(|v| v.borrow_mut().push(m.registers.as_ptr() as usize));
+        let stop = matches!(*root.borrow(), Value::Bool(true));
+        m.registers[5] = Some(Value::Cell(root.clone()));
+        if stop { uvm_aot_throw(ctx, 1) } else { uvm_aot_return(ctx, 2) }
+    }
+    let abi = unsafe { CompiledProgram::new(p.aot_ir().fingerprint, vec![event]) };
+    let mut r = Runtime::new_aot(p, 0, abi).unwrap();
+    let root = Rc::new(std::cell::RefCell::new(Value::Bool(false)));
+    let captures = [Value::Cell(root.clone()), Value::String("ab".into())];
+    let frame = |r: &mut Runtime| {
+        let scheduler = &mut r.native.asynchronous;
+        let callback = scheduler.callable(async_state::Callable::Function {
+            function: 0, captures: captures.to_vec(),
+        }).unwrap();
+        scheduler.animation_frame(callback).unwrap();
+        assert!(r.animation_frame());
+    };
+    // A timer-only owner does not acquire a persistent cache.
+    frame(&mut r);
+    assert!(r.entry_scratch.0.is_none());
+    SEEN.with(|v| v.borrow_mut().clear());
+    r.event_arguments(0, "input", &captures, &[Value::Number(1.)]);
+    let slots = r.entry_scratch.0.as_ref().unwrap().slots.as_ptr() as usize;
+    for _ in 0..3 {
+        frame(&mut r);
+        assert!(!r.is_faulted());
+        assert_eq!(Rc::strong_count(&root), 2);
+        let spare = r.entry_scratch.0.as_ref().unwrap();
+        assert!(spare.slots.is_empty() && spare.callers.is_empty());
+        assert_eq!(spare.slots.as_ptr() as usize, slots);
+    }
+    assert_eq!(SEEN.with(|v| v.take()), [slots; 4]);
+    *root.borrow_mut() = Value::Bool(true);
+    frame(&mut r);
+    assert!(r.is_faulted());
+    assert!(r.entry_scratch.0.is_none());
+    assert_eq!(Rc::strong_count(&root), 2);
+}
+
+#[test]
 fn oversized_arenas_never_stay_on_the_owner() {
     let mut scratch = EntryScratch::default();
     let large = EntryScratch::LIMIT / std::mem::size_of::<Option<Value>>() + 1;

@@ -2721,6 +2721,18 @@ pub(super) fn execute_arguments(
         imports, constants, states, changed, budget, metrics, live_strings, native, assets, compiled)
 }
 
+// Common typed event values and live cell handles have no direct storage
+// charge. Keep the generic clone and accounting path for other aliases.
+fn immediate_callback_input(value: &Value) -> Option<Value> {
+    Some(match value {
+        Value::Number(n) => Value::Number(*n),
+        Value::Bool(b) => Value::Bool(*b),
+        Value::Primitive(p) => Value::Primitive(*p),
+        Value::Cell(cell) => Value::Cell(Rc::clone(cell)),
+        _ => return None,
+    })
+}
+
 // One lazily allocated spare per runtime, shared by external synchronous
 // callbacks and binding refreshes. Never store a Value or a suspended frame
 // between entries. An active machine owns its vectors exclusively.
@@ -2749,15 +2761,10 @@ impl EntryBuffers {
         self.slots.reserve_exact(count);
         if compiled {
             for value in captures.iter().chain(arguments).take(count) {
-                // Common event payloads and live captures need neither a
-                // storage walk nor the full Value clone dispatcher.
-                let input = match value {
-                    Value::Number(n) => Value::Number(*n),
-                    Value::Bool(b) => Value::Bool(*b),
-                    Value::Primitive(p) => Value::Primitive(*p),
-                    Value::Cell(cell) => Value::Cell(Rc::clone(cell)),
-                    _ if value.string_bytes() == 0 => value.clone(),
-                    _ => break,
+                let input = match immediate_callback_input(value) {
+                    Some(input) => input,
+                    None if value.string_bytes() == 0 => value.clone(),
+                    None => break,
                 };
                 self.slots.push(Some(input));
             }
