@@ -2329,3 +2329,7 @@ The [native comparison](../../tests/view-map-aot.test.mjs) matched all nine outp
 Forward immediate scalar bits to native operands while preserving turns and instruction charges. Reuse the frame accounting proof only for a clean repeat at the same await. Restore proven literals directly and reload live values from the frame after real suspension. Handlers, cancellation and observable effects retain the checked path.
 
 The focused Rust groups passed 12 AOT and 12 runtime tests. The [host comparison](../../tests/iterator-inline-async.test.mjs) covered live scalar ordering, suspension and budgets. ES3C28P returned 32,640 for 256 immediate awaits in each of six runs, with a median of 1,454 µs over the five warm batches including the outer async call.
+
+### S2d · Linked sibling audit
+
+The [receiver fixture](../../tests/fixtures/firmware-exact-receivers.ts) uses both siblings, a getter, a setter, a super call and observable initialization. The interpreter and native host agreed. The package, ELF and 561,744-byte application kept the live read, write and initializer markers and omitted all four unreachable methods' markers. All seven were present with pruning disabled. The linked artifact check also matched the LLVM body count to the compiler's function list.

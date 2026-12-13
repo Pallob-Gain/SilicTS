@@ -8,6 +8,7 @@ import { compareTyped } from './typed-executors.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/firmware-pruning.ts', import.meta.url), 'utf8');
 const inheritance = readFileSync(new URL('./fixtures/firmware-inheritance.ts', import.meta.url), 'utf8');
+const receivers = readFileSync(new URL('./fixtures/firmware-exact-receivers.ts', import.meta.url), 'utf8');
 const mixed = readFileSync(new URL('./fixtures/firmware-mixed.ts', import.meta.url), 'utf8');
 const artifact = (text, options = {}) => compileSourceArtifact(text, {
 	fileName: 'prune.ts', packageVersion: 38, target: 'ES3C28P', ...options,
@@ -104,6 +105,23 @@ test('base references retain the selected overrides, super and getter without th
 		'SILICTS_BASE_FIELD_ALIVE_D83A6A SILICTS_SECOND_ALIVE_E97126',
 		'SILICTS_STATIC_SUPER_ALIVE_39CA22',
 		'SILICTS_CHILD_STATIC_ALIVE_23CD16 SILICTS_CHILD_FIELD_ALIVE_C48E61',
+	], () => {});
+});
+
+test('two live siblings retain separate inherited accessor and super targets', async t => {
+	const current = artifact(receivers);
+	const names = current.sourceMap.functions.map(f => f.name).join(' ');
+	assert.match(names, /SourceChannel_read/);
+	assert.match(names, /SinkChannel_write/);
+	assert.match(names, /SinkChannel_send/);
+	assert.doesNotMatch(names, /SourceChannel_write|SinkChannel_read|\bChannel_(read|write)/);
+	checkBytes(current.binary, 'receiver package', receivers);
+	const control = artifact(receivers, { prune: false });
+	for (const marker of receivers.match(/SILICTS_\w+/g))
+		assert.ok(control.binary.includes(marker), marker);
+	await compareTyped(t, receivers, [
+		'SILICTS_INIT_ALIVE_24DA60',
+		'SILICTS_SINK_ALIVE_750CF5 SILICTS_SOURCE_ALIVE_0859DE',
 	], () => {});
 });
 
@@ -258,6 +276,7 @@ function checkMixedFeatures(directory) {
 for (const [label, source, directory] of [
 	['class', fixture, process.env.SILICTS_PRUNING_FIRMWARE],
 	['inheritance', inheritance, process.env.SILICTS_INHERITANCE_FIRMWARE],
+	['sibling override', receivers, process.env.SILICTS_RECEIVERS_FIRMWARE],
 	['mixed SDK', mixed, process.env.SILICTS_MIXED_FIRMWARE],
 ]) {
 	if (!directory) continue;

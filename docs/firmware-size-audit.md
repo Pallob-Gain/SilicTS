@@ -53,7 +53,7 @@ Reproduce the class and inheritance checks from the repository root in
 PowerShell with the ESP32 toolchain installed. This builds local files only.
 
 ```powershell
-foreach ($case in 'pruning', 'inheritance') {
+foreach ($case in 'pruning', 'inheritance', 'exact-receivers') {
     $name = "firmware-$case"
     node tools/silicts.mjs build "tests/fixtures/$name.ts" --target ES3C28P -o "out/$name.uvm"
     node tools/silicts.mjs firmware "out/$name.uvm" -o "out/$name" --console usb --performance-profile speed
@@ -61,8 +61,9 @@ foreach ($case in 'pruning', 'inheritance') {
 }
 $env:SILICTS_PRUNING_FIRMWARE = 'out/firmware-pruning'
 $env:SILICTS_INHERITANCE_FIRMWARE = 'out/firmware-inheritance'
+$env:SILICTS_RECEIVERS_FIRMWARE = 'out/firmware-exact-receivers'
 node --test tests/firmware-pruning.test.mjs
-Remove-Item Env:SILICTS_PRUNING_FIRMWARE, Env:SILICTS_INHERITANCE_FIRMWARE
+Remove-Item Env:SILICTS_PRUNING_FIRMWARE, Env:SILICTS_INHERITANCE_FIRMWARE, Env:SILICTS_RECEIVERS_FIRMWARE
 ```
 
 The [test](../tests/firmware-pruning.test.mjs) checks live and dead markers
@@ -71,6 +72,16 @@ count with the compiled function list and runs the hierarchy on both execution
 paths. The positive markers catch stale or unrelated images. The
 [reference I/O fixture](../tests/fixtures/firmware-io.ts) is a build-only
 positive control for all four application bridges on `uvm-esp32s3-reference`.
+
+The [two live siblings](../tests/fixtures/firmware-exact-receivers.ts)
+exercise different read and write paths. The receiver reaching the getter
+is the source. The setter invokes the sink override, whose `super.send()`
+must dispatch back to the sink writer. Construction also has a visible
+side effect. On ES3C28P the package, ELF and 561,744-byte application
+retained all three live markers and excluded the four unreachable hooks.
+The compiler emitted 14 function entries in LLVM IR. The unpruned package
+contains all seven markers. This check covers these specific receivers
+and does not establish universal dead-code removal.
 
 The same 1,717-byte [two-method package](../tests/fixtures/firmware-pruning.ts)
 was linked twice for ES3C28P at 240 MHz with the speed profile and USB console.
