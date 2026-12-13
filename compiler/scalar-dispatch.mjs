@@ -148,10 +148,21 @@ function combine(rows, kind, lanes) {
 	const merged = merge(rows);
 	if (merged || kind !== NUMBER) return merged;
 	const trailing = row => row.op === OP.ADD && row.right.literal !== undefined;
-	if (!rows.some(trailing) || rows.every(trailing)) return;
 	lanes.length = initial;
 	alternatives = 0;
-	return merge(rows.map(row => trailing(row) ? row : { op: OP.ADD, left: row, right: { literal: -0 } }));
+	if (rows.some(trailing) && !rows.every(trailing)) {
+		const added = merge(rows.map(row => trailing(row) ? row : { op: OP.ADD, left: row, right: { literal: -0 } }));
+		if (added) return added;
+		lanes.length = initial;
+		alternatives = 0;
+	}
+	// A plain getter can share its operand with a scaled or offset getter.
+	// Select the unmodified value on the plain arm. A literal is the only
+	// extra operand we may evaluate on a path that does not use it.
+	const sample = rows.find(row => row.op !== undefined);
+	if (!sample || !rows.some(row => row.op === undefined) ||
+		rows.some(row => row.op !== undefined && row.right.literal === undefined)) return;
+	return merge(rows.map(row => row.op !== undefined ? row : { op: OP.MOVE, left: row, right: sample.right }));
 }
 
 function prove(compiler, heap, root, uses, { scalar, privateScalar, kindOf, chainRead, planFor, outer, asserted }) {
@@ -365,6 +376,7 @@ export function emitReceiver(fn, site, { tree, kind, args, slots, destination, c
 		}
 		const left = emit(node.left), right = emit(node.right);
 		function calculate(operation) {
+			if (operation === OP.MOVE) return left;
 			if (kind !== NUMBER) {
 				const op = operation === OP.ADD ? 1 : operation === OP.SUB ? 2 : 3;
 				return fn.compiler.primitiveLanguage.op(fn, kind, op, left, right, site);

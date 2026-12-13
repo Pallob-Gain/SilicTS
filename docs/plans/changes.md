@@ -2762,3 +2762,7 @@ Account for the actual roots of a terminal selector even when its physical retur
 ### Read-only fixed layout tables
 
 Use compatible field prefixes across the fixed descriptor tables and refer to linked string constants for eligible field names. Keep the descriptor ID and class ID unique. The generator tests check compile-time construction, width mismatches, namespace separation and omission when no layout is selected. Two focused tests passed.
+
+### Wider closed override groups
+
+Class ID ranges or caller selectors can share equivalent formulas and choose a differing numeric constant before executing the body. Bound total expansion across all uses, including selector branches. Prove disjoint plain record writes from actual private inputs so an unrelated `value` update cannot disable class specialization. Keep the original call when either proof fails. Seven focused dispatcher tests and three alias, signed-zero and unrelated-write tests passed.

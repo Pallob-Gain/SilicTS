@@ -358,6 +358,34 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		if (arms.length > MAX_RECEIVER_TABLES) return;
 		return { choice: { ...plan, arms, key } };
 	}
+	// Writes to proven plain literals cannot replace an instance method or
+	// descriptor just because an unrelated record has the same property name.
+	// Never rely on the structural type. A single nonliteral input, a cycle,
+	// a reassigned binding or an open call edge invalidates this proof.
+	const literals = new Map();
+	function plainLiteral(expr, depth = 0) {
+		if (!expr || depth > 32) return false;
+		if (literals.has(expr)) return literals.get(expr);
+		literals.set(expr, false);
+		const trace = value => plainLiteral(value, depth + 1);
+		let ok = false;
+		if (ts.isObjectLiteralExpression(expr)) {
+			ok = expr.properties.every(p => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
+				ts.isIdentifier(p.name) && p.name.text !== '__proto__');
+		} else if (ts.isIdentifier(expr)) {
+			const decl = declaration(expr);
+			if (!decl || inputs.written.has(decl)) return false;
+			if (lexical(decl) && ts.isIdentifier(decl.name)) ok = trace(decl.initializer);
+			else if (ts.isParameter(decl) && ts.isIdentifier(decl.name) && !decl.initializer && !decl.dotDotDotToken) {
+				const calls = inputs.callers.get(decl.parent);
+				const i = decl.parent.parameters.indexOf(decl);
+				ok = !!calls?.length && i >= 0 && calls.every(call => trace(call.arguments[i]));
+			}
+		} else if (wrapper(expr)) ok = trace(expr.expression);
+		else if (ts.isConditionalExpression(expr)) ok = trace(expr.whenTrue) && trace(expr.whenFalse);
+		literals.set(expr, ok);
+		return ok;
+	}
 	let arbitraryKeys = false, numericKeys = false;
 	function writeKey(key) {
 		// A selector's declared literal type can disagree with its value
@@ -404,8 +432,10 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 				choice.arms.every(s => s.method?.parameters.length === call.arguments.length))
 				branches.set(node, choice);
 			if (ts.isDeleteExpression(target.parent) || assigning && !member?.set && !accessors) {
-				if (ts.isPropertyAccessExpression(node)) written.add(node.name.text);
-				else writeKey(node.argumentExpression);
+				if (ts.isPropertyAccessExpression(node)) {
+					if (name === 'prototype' || name === '__proto__' || !plainLiteral(node.expression))
+						written.add(node.name.text);
+				} else writeKey(node.argumentExpression);
 			}
 			if (member?.method) {
 				if (ts.isCallExpression(call) && call.expression === node && !ts.isOptionalChain(call)) sites.set(node, member);
@@ -476,7 +506,7 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	// Keep an independent ID plan for tiny field operations in case the
 	// final argument window or dispatch budget cannot carry that ordinal.
 	for (const [access, choice] of branches) {
-		if (choice.sources && choice.arms.length <= 8)
+		if (choice.sources)
 			choice.byId = tags.virtual(origin(access.expression), choice.key);
 	}
 	tags.publish(compiler, branches);

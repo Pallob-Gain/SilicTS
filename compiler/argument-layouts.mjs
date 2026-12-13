@@ -1,6 +1,7 @@
 // SilicTS whole-program argument layout proofs. Project license not selected.
 import ts from 'typescript';
 import { memberOperands } from './scalar-dispatch.mjs';
+import { planFieldDispatch } from './field-dispatch.mjs';
 import { factoryExits } from './direct-methods.mjs';
 
 const K = ts.SyntaxKind;
@@ -239,8 +240,8 @@ export function argumentLayouts(compiler, state) {
 			if (!r.write) inputs.set(r.site, r.kind);
 		}
 		const expand = dispatch || members.some(r => r.write);
-		if (expand && (!closedTests || members.length > 3 || members.some(r => r.bodies.length > 8 ||
-			new Set(r.bodies).size > 3 || !direct(owner(r.use))))) return;
+		if (expand && (!closedTests || members.length > 3 || members.some(r => !direct(owner(r.use))) ||
+			!planFieldDispatch(members))) return;
 		const scalars = reads.filter(r => r.kind && !r.member);
 		for (const { key, kind, member } of reads) {
 			if (member) continue;
@@ -270,13 +271,13 @@ export function argumentLayouts(compiler, state) {
 				if (constructors.has(node)) closed.add(node);
 				if ([...own.values()].every(Boolean)) sealed.add(node);
 			}
-			for (const { site, bodies, arms, thresholds, selector, part } of members) {
+			for (const { site, bodies, selector, plan } of members) {
 				for (const body of new Set(bodies)) memberUses.set(body, (memberUses.get(body) ?? 0) + 1);
-				if (selector) {
+				if (selector && plan.splits) {
 					selector.fieldDispatch = true;
 					for (const row of selector.byId.rows) row.record.classTag = row.id;
 				}
-				fieldMethods.set(site, { arms, thresholds, selector, part, bodies });
+				fieldMethods.set(site, plan);
 			}
 			return;
 		}

@@ -7,6 +7,7 @@ import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-ch
 import { prepareReceiverTables } from './receiver-tables.mjs';
 import { classTest } from './class-tags.mjs';
 import { emitReceiver } from './scalar-dispatch.mjs';
+import { selectorArms } from './field-dispatch.mjs';
 import { typedHeapSites } from './typed-heap.mjs';
 import { reserveLayout } from './records.mjs';
 
@@ -1166,13 +1167,14 @@ export class ClassLanguage {
 	// Reindex the formulae after the table planner has coalesced classes
 	// and reordered rows. An unavailable selector uses the original ID tree.
 	fieldDispatch(fn, site, source, object, plan) {
-		const { selector } = plan;
+		const { selector, factored } = plan;
+		if (!plan.splits) return { arms: [plan.arms[0]] };
 		if (selector && !selector.disabled && selector.tag && fn.receiverTags?.has(selector.selector)) {
-			const arms = selector.arms.map(slot => plan.arms[plan.bodies.indexOf(slot[plan.part])]);
-			if (arms.every(Boolean)) return { arms, tag: fn.receiverTags.get(selector.selector) };
+			const arms = selectorArms(plan);
+			if (arms) return { arms, tag: fn.receiverTags.get(selector.selector), factored };
 		}
-		const tag = plan.thresholds && this.classTag(fn, source, object, site);
-		return { arms: plan.arms, thresholds: plan.thresholds, tag };
+		const tag = this.classTag(fn, source, object, site);
+		return { arms: plan.arms, thresholds: plan.thresholds, tag, factored };
 	}
 	// Evaluate a receiver, selector and arguments exactly once. Load common
 	// fields after argument evaluation and arm-specific fields on demand.
@@ -1184,7 +1186,14 @@ export class ClassLanguage {
 		const values = plan.arms[0].args.map(arg => fn.expression(arg));
 		return this.applyFieldMethod(fn, site, dispatch, receiver, values);
 	}
-	applyFieldMethod(fn, site, { arms, thresholds, tag }, receiver, values) {
+	applyFieldMethod(fn, site, { arms, thresholds, tag, factored }, receiver, values) {
+		if (factored) {
+			const operand = dispatchBranches(fn, site, tag, arms, thresholds, (arm, out) =>
+				fn.emit(OP.CONST, out, this.compiler.constant(factored.literals.get(arm), site), 0, site));
+			values = [...values, operand];
+			arms = [factored.body];
+			tag = undefined;
+		}
 		const shared = new Map();
 		const read = ([key, kind]) => {
 			if (shared.has(key)) return shared.get(key);

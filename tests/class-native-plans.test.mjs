@@ -1614,3 +1614,34 @@ test('local setters and mutating overrides keep active field projections coheren
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_(invoke_method|struct_new|field_set|field_get|class_id)\(/);
 	});
 });
+
+test('writes through unrelated literal arguments cannot disable numeric setter projection', async t => {
+	const source = `
+		class Gauge {
+			constructor(public x: number) {}
+			get value() { return this.x; }
+			set value(v: number) { this.x = v + 1; }
+		}
+		class Scaled extends Gauge {
+			override get value() { return this.x * 2; }
+			override set value(v: number) { this.x = v * 3; }
+		}
+		function update(on: boolean) {
+			const g: Gauge = on ? new Scaled(0) : new Gauge(0);
+			g.value = 4;
+			return g.value;
+		}
+		function unrelated(c: { value: number }) { const p = c; p.value += 1; }
+		const c = { value: 4 };
+		unrelated(c);
+		console.log(update(true), update(false), c.value);`;
+	const code = inspect(source).body('update');
+	assert.ok(code.some(i => i.op === OP.MUL));
+	assert.ok(!code.some(i => [OP.CALL, OP.INVOKE_METHOD, OP.STRUCT_NEW].includes(i.op)));
+	await compareTyped(t, source, ['24 5 5'], () => {});
+	// A private helper with one actual class instance among its inputs
+	// cannot use this non-alias proof, even through a structural view.
+	const mixed = source.replace('unrelated(c);', 'unrelated(c); unrelated(new Gauge(1));');
+	assert.ok(inspect(mixed).body('update').some(i => i.op === OP.INVOKE || i.op === OP.CALL));
+	await compareTyped(t, mixed, ['24 5 5'], () => {});
+});
