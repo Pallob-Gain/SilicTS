@@ -518,6 +518,7 @@ fn emit_llvm_inner(
             }
             out.push_str("declare ptr @uvm_aot_byte_window(ptr, i32, ptr)\ndeclare ptr @uvm_aot_byte_store_window(ptr, i32, ptr)\n");
             out.push_str("declare ptr @uvm_aot_packed_window(ptr, i32, i32, ptr)\ndeclare ptr @uvm_aot_numeric_window(ptr, i32, i32, ptr)\n");
+            out.push_str("declare void @uvm_aot_packed_windows(ptr, i32, i32, i32, ptr)\n");
             out.push_str("declare ptr @uvm_aot_number_window(ptr, i32, ptr)\n");
             out.push_str("declare i32 @uvm_aot_list_pair_room(ptr)\n");
             out.push_str("declare i32 @uvm_aot_get_number(ptr, i32, ptr)\n");
@@ -1224,6 +1225,7 @@ fn emit_registration_impl(
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_byte_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_numeric_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_packed_window;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, *mut uvm_runtime::aot::PackedWindows) = uvm_runtime::aot::uvm_aot_packed_windows;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_byte_store_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut f64 = uvm_runtime::aot::uvm_aot_number_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context) -> i32 = uvm_runtime::aot::uvm_aot_list_pair_room;\n");

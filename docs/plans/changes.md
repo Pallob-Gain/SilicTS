@@ -2402,3 +2402,18 @@ For example, replacing the implicit null return with undefined no longer
 leaves null in the package when nothing else uses it. The regression fixture
 keeps both source functions and removes one constant. This is a package
 size check. Device flash savings depend on the final link.
+
+### S2c and S3b · Ordered transforms and short mappers
+
+A proven packed transform can borrow the input and output together after
+the first checked store. Shared storage uses a single base pointer. Each
+view keeps its own offset, element kind and length. The native loop keeps
+read-before-write order even when one iteration changes the next input.
+A checked fallback invalidates both addresses. Rebuild AOT and runtime
+together for the new paired-window entry point.
+
+A tiny read-only named callback can expand at two synchronous sites in
+the same activation, reading captures at each use. Longer bodies, mutation,
+escape and a third use retain the closure. The [host checks](../../tests/view-overlap-aot.test.mjs)
+cover both overlap directions, in-place and independent storage, a shorter
+output fault, reset and a gain change between two audio channels.

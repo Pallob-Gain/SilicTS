@@ -1190,6 +1190,32 @@ pub unsafe extern "C" fn uvm_aot_packed_window(
     ptr
 }
 
+#[repr(C)]
+pub struct PackedWindows {
+    input: *mut u8,
+    output: *mut u8,
+    input_len: u32,
+    output_len: u32,
+}
+
+/// Acquire an ordered pair of possibly overlapping packed views.
+/// # Safety
+/// Both receivers stay rooted and unchanged. Access elements in program
+/// order, unaligned and within each respective length. No other backing
+/// access, heap effect, suspension or reentry may intervene. Both windows
+/// expire before any checked operation. Pure arithmetic and non-reentrant
+/// checkpoints may run between direct accesses. The output must point to writable
+/// aligned PackedWindows storage disjoint from the context and the views.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_packed_windows(
+    ctx: *mut Context, src: u32, dst: u32, kinds: u32, windows: *mut PackedWindows,
+) {
+    let (input, output, input_len, output_len) = machine(ctx)
+        .packed_windows(src as usize, dst as usize, kinds)
+        .unwrap_or((std::ptr::null_mut(), std::ptr::null_mut(), 0, 0));
+    windows.write(PackedWindows { input, output, input_len, output_len });
+}
+
 /// Exact typed-view lease. A mismatch returns a null pointer and length zero.
 /// # Safety
 /// The caller must keep the owner rooted and unchanged, with exclusive access

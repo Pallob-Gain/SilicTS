@@ -459,6 +459,12 @@ const uint8_t *uvm_aot_byte_window(Context *ctx, uint32_t receiver, uint32_t *le
 uint8_t *uvm_aot_byte_store_window(Context *ctx, uint32_t receiver, uint32_t *length);
 const uint8_t *uvm_aot_packed_window(Context *ctx, uint32_t receiver,
     uint32_t kind, uint32_t *length);
+typedef struct {
+    uint8_t *input, *output;
+    uint32_t input_len, output_len;
+} PackedWindows;
+void uvm_aot_packed_windows(Context *ctx, uint32_t src, uint32_t dst,
+    uint32_t kinds, PackedWindows *windows);
 uint8_t *uvm_aot_numeric_window(Context *ctx, uint32_t receiver, uint32_t kind, uint32_t *length);
 double *uvm_aot_number_window(Context *ctx, uint32_t receiver, uint32_t *length);
 ```
@@ -519,12 +525,19 @@ its private counter and snapshot without changing accumulator width or
 operation order. An empty input returns the seed without pinning memory.
 
 An explicit `u32` transform with one packed read and one packed write
-can use the same window machinery. This proof requires an invariant input
-argument and a separate result constructed from a numeric length. It
-excludes subview destinations that could overlap. Each side keeps its own
-unsigned comparison against the acquired extent. On failure the operation
-uses the original checked site, including its instruction PC. See the
-[transform checks](../../tests/view-map-aot.test.mjs).
+can take independent windows for a [fresh result](../../tests/view-map-aot.test.mjs).
+For [possibly overlapping subviews](../../tests/view-overlap-aot.test.mjs)
+acquire the pair together after the first successful checked write. The
+low byte of `kinds` holds the source kind and the next byte holds the
+destination kind. The output structure must be writable, aligned and
+disjoint from the context and the views. A decline clears both pointers
+and lengths. Each length counts elements of its own kind.
+
+For a shared allocation both pointers come from one mutable borrow. Use
+byte alignment, respect source order and allow aliasing. Each side keeps
+its own unsigned comparison against its extent. A checked access invalidates
+both windows and uses the original instruction PC. Neither pointer can
+survive a receiver change, heap effect, reentry or suspension.
 
 A private counter can use `i32` when it starts at zero, advances by exactly
 one and has a strict upper bound within `u32`. The proof rejects alternate

@@ -221,7 +221,7 @@ export class AsyncLanguage {
 		if (!plan) {
 			const packed = this.compiler.packageVersion === 38 && namedPackedCallback(this.compiler, declaration);
 			if (!packed) return false;
-			this.packedCallbacks.set(packed.argument, packed);
+			for (const entry of packed) this.packedCallbacks.set(entry.argument, entry);
 			return true;
 		}
 		const callee = plan.inline ? undefined : this.function(fn, plan.arrow, declaration);

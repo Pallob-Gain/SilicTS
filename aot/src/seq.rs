@@ -965,7 +965,8 @@ impl Fixed {
 #[derive(Clone, Copy)]
 pub(super) struct Read {
     pc: usize,
-    // PC and receiver of the other side of a checked dense map.
+    // PC and receiver of the other side of a checked dense map or
+    // borrowed packed transform. A single indexed store uses an alias PC.
     pair: Option<(usize, usize)>,
     length: Option<usize>,
     copy: Option<usize>,
@@ -982,6 +983,8 @@ pub(super) struct Read {
 enum Mode {
     Byte,
     Packed(u8),
+    TransformRead(u8, Option<usize>),
+    TransformStore(u8, u8, Option<usize>),
     Numeric(usize),
     ViewStore(usize, Kind),
     Number,
@@ -1038,11 +1041,11 @@ impl Loops {
                 }
             }
             let effects: Vec<_> = region.iter().filter(|b| !analysis.pure[b.pc]).collect();
-            if let [src, read, dst, store] = effects.as_slice() {
+            if let [aliases @ .., src, read, dst, store] = effects.as_slice() {
                 if result.indexed.len() + result.fixed.len() <= 2
                     && src.pc + 2 == read.pc && dst.pc + 3 == store.pc
                 {
-                    if let Some(pair) = Read::packed_transform(function, analysis, start, end, read.pc, store.pc) {
+                    if let Some(pair) = Read::packed_transform(function, analysis, start, end, read.pc, store.pc, aliases) {
                         result.indexed.extend(pair);
                         continue;
                     }
@@ -1316,7 +1319,10 @@ impl Loops {
             )
             .unwrap();
         }
-        for Read { pc, .. } in &self.indexed {
+        for Read { pc, mode, .. } in &self.indexed {
+            if matches!(mode, Mode::TransformStore(..)) {
+                writeln!(out, "  %paired_{pc} = alloca {{ ptr, ptr, i32, i32 }}").unwrap();
+            }
             writeln!(out, "  %byte_base_{pc} = alloca ptr\n  %byte_len_{pc} = alloca i32\n  store i32 0, ptr %byte_len_{pc}\n  %byte_seen_{pc} = alloca i1\n  store i1 false, ptr %byte_seen_{pc}").unwrap();
         }
     }
@@ -1393,6 +1399,7 @@ fixed_move_{pc}:",
         }
         if let Some(read) = self.indexed.iter().find(|r| {
             r.copy == Some(pc)
+                || matches!(r.mode, Mode::TransformRead(_, Some(p)) | Mode::TransformStore(_, _, Some(p)) if p == pc)
                 || matches!(r.mode, Mode::ViewStore(..)) && r.pair.is_some_and(|(alias, _)| alias == pc)
                 || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..))
                     && (r.length == Some(pc) || r.length == Some(pc + 1))
@@ -1430,9 +1437,10 @@ fn dense_callback(body: &[crate::ir::Block], analysis: &Analysis) -> bool {
 impl Read {
     // One read and one write with explicit unsigned indices. The two
     // indices and lengths can differ, so each window keeps its own bounds
-    // test. Only pin a fresh numeric-length output, never a borrowed subview.
+    // test. A borrowed output needs one combined lease with the source.
     fn packed_transform(
         f: &Function, a: &Analysis, start: usize, end: usize, read: usize, store: usize,
+        aliases: &[&crate::ir::Block],
     ) -> Option<[Self; 2]> {
         use Operation::Value as V;
         if read < start + 3 || store < read + 5 || store >= end { return None; }
@@ -1450,7 +1458,7 @@ impl Read {
         let Kind::Primitive(written) = a.kinds[value] else { return None };
         if src != input || dst != output
             || checked != item || !a.buffer_reads[read] || a.kinds[item] != super::rep_kind(tag)
-            || source >= f.arity || result < f.arity
+            || aliases.len() > 2 || ignored == source || ignored == result
             || !matches!(op(read + 1), Operation::ProvenUnwrap)
             || !matches!(op(end), Operation::Jump { target } if target == start)
             || !a.dirty_at[read - 2].is_empty() || !a.dirty_at[store - 3].is_empty()
@@ -1458,21 +1466,41 @@ impl Read {
             || a.dirty_at[store].iter().any(|&r| r != output + 1 && r != value)
         { return None; }
 
-        // A straight-line preheader constructs the result from a numeric
-        // length. An ArrayBuffer constructor could alias the source.
-        let last = |reg, before| (0..before).rev().find(|&i| writes(op(i)).contains(&Some(reg)));
-        let mut alloc = last(result, start)?;
-        if let V { opcode: 3, b, .. } = op(alloc) { alloc = last(b, alloc)?; }
-        let V { opcode: 54, b: 31, c, .. } = op(alloc) else { return None };
-        if c >> 16 != 4 { return None; }
-        let mut length = last((c & 0xffff) + 1, alloc)?;
-        if let V { opcode: 3, b, .. } = op(length) { length = last(b, length)?; }
-        if !matches!(op(length), V { opcode: 55, b: 35, .. } | V { opcode: 0, .. }) { return None; }
+        // Recognize private, invariant copies used to evaluate a parameter
+        // or local exactly once before evaluating its index and RHS.
+        let original = |slot, use_pc| {
+            for block in aliases {
+                if let V { opcode: 3, a: dst, b, c: 0 } = block.operation {
+                    if dst == slot && dst >= f.arity && block.pc < use_pc && a.dirty_at[block.pc].is_empty() {
+                        return (b, Some(block.pc));
+                    }
+                }
+            }
+            (slot, None)
+        };
+        let (src_root, from) = original(source, read - 2);
+        let (dst_root, to) = original(result, store - 3);
+        if usize::from(from.is_some()) + usize::from(to.is_some()) != aliases.len()
+            || from.is_some() && from == to { return None; }
+
+        // Preserve the smaller independent leases for a proven fresh output.
+        // A borrowed window, including a differently sized subview of the
+        // input, must be acquired jointly after the first checked write.
+        let fresh = || {
+            let last = |reg, before| (0..before).rev().find(|&i| writes(op(i)).contains(&Some(reg)));
+            let mut alloc = last(result, start)?;
+            if let V { opcode: 3, b, .. } = op(alloc) { alloc = last(b, alloc)?; }
+            let V { opcode: 54, b: 31, c, .. } = op(alloc) else { return None };
+            if c >> 16 != 4 { return None; }
+            let mut length = last((c & 0xffff) + 1, alloc)?;
+            if let V { opcode: 3, b, .. } = op(length) { length = last(b, length)?; }
+            matches!(op(length), V { opcode: 55, b: 35, .. } | V { opcode: 0, .. }).then_some(())
+        };
 
         let slots = [(input, read - 2), (input + 1, read - 1), (item, read),
             (output, store - 3), (output + 1, store - 2), (value, store - 1)];
         for (index, &(r, pc)) in slots.iter().enumerate() {
-            if r < f.arity || r == result || r == ignored || slots[..index].iter().any(|&(s, _)| r == s)
+            if r < f.arity || r == source || r == result || r == ignored || slots[..index].iter().any(|&(s, _)| r == s)
                 || !writes(op(pc)).contains(&Some(r)) { return None; }
         }
         let rebound = binds_result(f, end, ignored, result);
@@ -1487,12 +1515,16 @@ impl Read {
                 if pc != end && !exit && (pc <= end || to <= end) { return None; }
             }
             for r in writes(block.operation).into_iter().flatten() {
-                if r == source || r == result && (start..=end).contains(&pc)
+                if (r == src_root || r == dst_root) && (start..=end).contains(&pc)
+                    || r == source && from.is_some() && from != Some(pc)
+                    || r == result && to.is_some() && to != Some(pc)
                     || slots.iter().any(|&(s, def)| r == s && pc != def) { return None; }
             }
             let mut invalid = false;
             reads(block.operation, |r| {
                 invalid |= r == ignored && pc >= start && (!rebound || pc <= end)
+                    || r == source && from.is_some() && pc != read - 2
+                    || r == result && to.is_some() && pc != store - 3
                     || (r == input || r == input + 1) && pc != read
                     || (output..=value).contains(&r) && pc != store
                     || r == item && (!(read + 1..store).contains(&pc) || !a.pure[pc]);
@@ -1503,8 +1535,17 @@ impl Read {
             pc, pair: None, length: None, copy: Some(copy), receiver, destination,
             index: receiver + 1, index_type: "i32", bounded: false, mode,
         };
-        Some([access(read, input, item, Mode::Packed(element), read - 2),
-            access(store, output, value, Mode::ViewStore(10 + usize::from(written), a.kinds[value]), store - 3)])
+        if aliases.is_empty() && source < f.arity && result >= f.arity && fresh().is_some()
+            && f.blocks[..start].iter().all(|b| !writes(b.operation).contains(&Some(source)))
+        {
+            return Some([access(read, input, item, Mode::Packed(element), read - 2),
+                access(store, output, value, Mode::ViewStore(10 + usize::from(written), a.kinds[value]), store - 3)]);
+        }
+        let mut get = access(read, input, item, Mode::TransformRead(element, from), read - 2);
+        let mut put = access(store, output, value, Mode::TransformStore(element, written, to), store - 3);
+        get.pair = Some((store, output));
+        put.pair = Some((read, input));
+        Some([get, put])
     }
 
     // A reduce over a closed number list has one checked access. The seed
@@ -2056,7 +2097,7 @@ clamp_{pc}:").unwrap();
     }
 
     pub(super) fn writes_view(self) -> bool {
-        matches!(self.mode, Mode::ViewStore(..))
+        matches!(self.mode, Mode::ViewStore(..) | Mode::TransformStore(..))
     }
 
     pub(super) fn store(self) -> bool {
@@ -2123,7 +2164,8 @@ byte_load_{pc}:
   store double %view_num_{pc}, ptr %r{destination}").unwrap();
                 }
             }
-            Mode::Packed(tag) => {
+            Mode::TransformStore(_, tag, _) => Self::emit_view_store(out, pc, destination, 10 + usize::from(tag), Kind::Primitive(tag)),
+            Mode::Packed(tag) | Mode::TransformRead(tag, _) => {
                 // PackedArray can share a byte allocation with another view.
                 // Only the scalar width and native endianness are guaranteed.
                 let ty = Kind::Primitive(tag).llvm();
@@ -2171,11 +2213,39 @@ byte_checked_{pc}:",
             pc + 1
         )
         .unwrap();
+        // No address may survive a checked access to either side of the
+        // transform. Never attach noalias metadata to these loads or stores.
+        if matches!(self.mode, Mode::TransformRead(..) | Mode::TransformStore(..)) {
+            let (other, _) = self.pair.unwrap();
+            writeln!(out, "  store i32 0, ptr %byte_len_{pc}\n  store i32 0, ptr %byte_len_{other}").unwrap();
+        }
     }
 
     pub(super) fn pin(self, out: &mut String) {
         let Self { pc, receiver, .. } = self;
         let (window, kind) = match self.mode {
+            Mode::TransformRead(..) => {
+                // Wait for the matching checked write. Independent borrows
+                // would invalidate an overlapping pointer into the same Vec.
+                writeln!(out, "byte_pin_{pc}:\n  br label %pc_{}", pc + 1).unwrap();
+                return;
+            }
+            Mode::TransformStore(input, output, _) => {
+                let (read, src) = self.pair.unwrap();
+                let kinds = u32::from(input) | (u32::from(output) << 8);
+                writeln!(out, "byte_pin_{pc}:
+  call void @uvm_aot_packed_windows(ptr %ctx, i32 {src}, i32 {receiver}, i32 {kinds}, ptr %paired_{pc})
+  %windows_{pc} = load {{ ptr, ptr, i32, i32 }}, ptr %paired_{pc}").unwrap();
+                for (idx, at) in [read, pc].into_iter().enumerate() {
+                    writeln!(out, "  %ptr_{at} = extractvalue {{ ptr, ptr, i32, i32 }} %windows_{pc}, {idx}
+  %len_{at} = extractvalue {{ ptr, ptr, i32, i32 }} %windows_{pc}, {}
+  store ptr %ptr_{at}, ptr %byte_base_{at}
+  store i32 %len_{at}, ptr %byte_len_{at}
+  store i1 true, ptr %byte_seen_{at}", idx + 2).unwrap();
+                }
+                writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
+                return;
+            }
             Mode::Byte => ("byte", String::new()),
             Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
             Mode::Numeric(view) | Mode::ViewStore(view, _) => ("numeric", format!("i32 {view}, ")),

@@ -821,6 +821,13 @@ impl Machine<'_> {
         buffers::packed_window(register(&self.registers, receiver).ok()?, kind)
     }
 
+    pub(super) fn packed_windows(
+        &self, src: usize, dst: usize, kinds: u32,
+    ) -> Option<(*mut u8, *mut u8, u32, u32)> {
+        buffers::packed_windows(register(&self.registers, src).ok()?,
+            register(&self.registers, dst).ok()?, kinds)
+    }
+
     pub(super) fn numeric_window(&self, receiver: usize, kind: u32) -> Option<(*mut u8, u32)> {
         buffers::numeric_window(register(&self.registers, receiver).ok()?, kind)
     }

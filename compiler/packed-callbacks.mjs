@@ -74,11 +74,10 @@ function inlineBody(compiler, literal, reduce) {
 	if (simple(body)) return { body, reads, bindings };
 }
 
-// A named mapper has no observable identity if its only use is as the
-// first argument to one built-in packed operation in the same activation.
-// Use the same read-only proof as a literal. A mutating callback, a getter,
-// a second reference (including shorthand) or a deferred use keeps its
-// closure, and the next iteration must load the source again.
+// A named mapper can be expanded at one call, or twice for short expressions
+// (e.g. left and right audio channels). Every reference must be a synchronous
+// built-in packed callback in this activation. Escaping or mutating functions
+// retain the closure and the next iteration must load the source again.
 export function namedPackedCallback(compiler, declaration) {
 	const arrow = declaration.initializer;
 	if (!arrow || !ts.isArrowFunction(arrow) || !ts.isIdentifier(declaration.name) ||
@@ -87,12 +86,12 @@ export function namedPackedCallback(compiler, declaration) {
 	if (!ts.isBlock(block)) return;
 	const symbol = compiler.resolveSymbol(declaration.name);
 	if (!symbol || symbol.declarations?.length !== 1) return;
-	let argument;
+	const argumentsUsed = [];
 	function escapes(node) {
 		if (ts.isIdentifier(node) && node !== declaration.name && node.text === declaration.name.text &&
 			compiler.resolveSymbol(node) === symbol) {
 			const call = node.parent;
-			if (argument || node.pos < declaration.end || !ts.isCallExpression(call) ||
+			if (argumentsUsed.length === 2 || node.pos < declaration.end || !ts.isCallExpression(call) ||
 				call.arguments[0] !== node || call.questionDotToken || !ts.isPropertyAccessExpression(call.expression) ||
 				call.expression.questionDotToken || !['map','filter','reduce'].includes(call.expression.name.text)) return true;
 			for (let parent = call; parent !== block; parent = parent.parent) {
@@ -100,13 +99,25 @@ export function namedPackedCallback(compiler, declaration) {
 			}
 			const kind = compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(call.expression.expression));
 			if (!(kind < 9 || kind === 10 || kind === 12)) return true;
-			argument = node;
+			argumentsUsed.push(node);
 		}
 		return ts.forEachChild(node, escapes);
 	}
-	if (escapes(block) || !argument) return;
-	const inline = inlineBody(compiler, arrow, argument.parent.expression.name.text === 'reduce');
-	if (inline) return { argument, arrow, inline };
+	if (escapes(block) || !argumentsUsed.length) return;
+	if (argumentsUsed.length === 2) {
+		// Bound duplicated code. Inlining reads lexical captures at each
+		// actual use, so values written between the two calls remain live.
+		let remaining = 12;
+		const tooLarge = node => --remaining < 0 || ts.forEachChild(node, tooLarge);
+		if (ts.isBlock(arrow.body) || tooLarge(arrow.body)) return;
+	}
+	const plans = [];
+	for (const argument of argumentsUsed) {
+		const inline = inlineBody(compiler, arrow, argument.parent.expression.name.text === 'reduce');
+		if (!inline) return;
+		plans.push({ argument, arrow, inline });
+	}
+	return plans;
 }
 
 export function packedCallback(language, fn, name, object, node, expression, viewKind) {

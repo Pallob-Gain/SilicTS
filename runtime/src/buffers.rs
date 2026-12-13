@@ -1112,6 +1112,31 @@ pub(super) fn packed_window(target: &Value, kind: u32) -> Option<(*const u8, u32
     Some((bytes.as_ptr(), u32::try_from(view.length).ok()?))
 }
 
+/// Resolve both ends *after* the first checked store. For a shared backing,
+/// derive both addresses from a single mutable pointer, never two overlapping
+/// Rust slices. This preserves forward and backward overlap at any offset.
+pub(super) fn packed_windows(
+    input: &Value, output: &Value, kinds: u32,
+) -> Option<(*mut u8, *mut u8, u32, u32)> {
+    let (Value::ByteView(src), Value::ByteView(dst)) = (input, output) else { return None };
+    let tags = u32::from(primitive_kind(src.kind)?) | (u32::from(primitive_kind(dst.kind)?) << 8);
+    if tags != kinds || src.length == 0 || dst.length == 0 { return None; }
+    let end = |v: &View| v.offset.checked_add(v.length.checked_mul(v.width())?);
+    let mut from = src.backing.bytes.try_borrow_mut().ok()?;
+    if end(src)? > from.len() { return None; }
+    let base = from.as_mut_ptr();
+    let out = if Rc::ptr_eq(&src.backing, &dst.backing) {
+        if end(dst)? > from.len() { return None; }
+        base
+    } else {
+        let mut to = dst.backing.bytes.try_borrow_mut().ok()?;
+        if end(dst)? > to.len() { return None; }
+        to.as_mut_ptr()
+    };
+    Some((base.wrapping_add(src.offset), out.wrapping_add(dst.offset),
+        u32::try_from(src.length).ok()?, u32::try_from(dst.length).ok()?))
+}
+
 /// The view tag is a specialization hint. A mismatch always declines,
 /// including same-width signed, floating-point and clamped aliases.
 pub(super) fn numeric_window(target: &Value, kind: u32) -> Option<(*mut u8, u32)> {
@@ -1537,6 +1562,23 @@ mod tests {
         assert!(packed_window(&ordinary, 5).is_none());
         let empty = invoke(&mut registry, 31, &[n(5), backing, n(4), n(0)]);
         assert!(packed_window(&empty, 5).is_none());
+    }
+
+    #[test]
+    fn paired_packed_windows_share_one_borrow_and_check_both_tags() {
+        let mut registry = Registry::default();
+        let backing = invoke(&mut registry, 0, &[n(16)]);
+        let src = invoke(&mut registry, 31, &[n(5), backing.clone(), n(0), n(4)]);
+        let dst = invoke(&mut registry, 31, &[n(9), backing.clone(), n(4), n(2)]);
+        let tags = 5 | (9 << 8);
+        let (a, b, m, n) = packed_windows(&src, &dst, tags).unwrap();
+        assert_eq!((m, n), (4, 2));
+        assert_eq!(a.wrapping_add(4), b);
+        assert!(packed_windows(&src, &dst, 9 | (9 << 8)).is_none());
+        assert!(packed_windows(&src, &dst, 5 | (5 << 8)).is_none());
+        let Value::ArrayBuffer(backing) = backing else { unreachable!() };
+        let _borrow = backing.bytes.borrow();
+        assert!(packed_windows(&src, &dst, tags).is_none());
     }
 
     #[test]
