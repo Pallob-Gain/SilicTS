@@ -2125,3 +2125,9 @@ The [README](../../readme.md) describes the native compilation pipeline
 independently of the target. It identifies ESP32-S3 as the current firmware
 target and broader embedded platform support as future work. The build
 example and measurements remain specific to the hardware used.
+
+### SilicTS project logo
+
+The GitHub [README](../../README.md) now uses [the SilicTS mark](../assets/silicts.svg).
+Its SVG matches the Wi-Fi Server favicon byte for byte. The example keeps its
+own public asset so serving it needs no paths outside the example.
