@@ -2,9 +2,11 @@
 use super::{aot::{FixedLayout, FixedString}, primitives::Primitive, text::Str, Value};
 
 /// Compile-time materialization of a pool containing only immutable scalars,
-/// well-known symbols, linked strings and fixed record layouts. Its fields are deliberately private.
+/// well-known symbols, linked strings, record layouts, pattern programs and
+/// schema handles. Its fields are deliberately private.
 pub struct FixedConstants<const N: usize> {
     values: [Value; N],
+    schemas: &'static [super::aot::FixedJsonSchema],
     bytes: usize,
     string_bytes: usize,
 }
@@ -12,16 +14,45 @@ pub struct FixedConstants<const N: usize> {
 // SAFETY: the only constructor below creates scalars or Str::fixed over
 // shared immutable FixedString records, ProgramRef::Fixed over immutable
 // pattern programs (never Instance or lastIndex), or LayoutRef::Fixed over immutable
-// FixedLayout tables. BigInt is limited to Small(i64), never Large(Rc<_>).
+// FixedLayout tables. LinkedSchema stores only an immutable plan and
+// a slot index. Mutable decoder caches are allocated by attach() per owner.
+// BigInt is limited to Small(i64), never Large(Rc<_>).
 // The constructor never creates an Rc, RefCell
 // or any other owner-local value. No API can mutate or replace a slot. The
 // normal Value type, including strings allocated by the owner, stays !Sync.
 unsafe impl<const N: usize> Sync for FixedConstants<N> {}
 
+// Only fixed pools implement this trait. A worker can obtain its own
+// immutable slice without making &Value or the general Package Send.
+// Dynamic dispatch is limited to starting a worker.
+#[cfg(feature = "threading")]
+pub(super) trait WorkerPool: Sync {
+    fn worker_pool(&'static self) -> LinkedConstants;
+}
+
+#[cfg(feature = "threading")]
+impl<const N: usize> WorkerPool for FixedConstants<N> {
+    fn worker_pool(&'static self) -> LinkedConstants { self.linked() }
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct LinkedConstants {
+    #[cfg(feature = "threading")]
+    shared: &'static dyn WorkerPool,
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    schemas: &'static [super::aot::FixedJsonSchema],
     pub values: &'static [Value],
     pub bytes: usize,
     pub string_bytes: usize,
+}
+
+impl LinkedConstants {
+    pub(super) fn attach(self, _assets: &mut super::Assets) {
+        #[cfg(feature = "threading")]
+        { _assets.worker_pool = Some(self.shared); }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        { _assets.schemas = self.schemas.iter().map(|plan| plan.instantiate()).collect(); }
+    }
 }
 
 impl<const N: usize> FixedConstants<N> {
@@ -45,6 +76,16 @@ impl<const N: usize> FixedConstants<N> {
         layouts: &'static [FixedLayout],
         patterns: &'static [super::aot::FixedRegExp],
     ) -> Self {
+        Self::from_plans(bytes, strings, layouts, patterns, &[])
+    }
+
+    pub const fn from_plans(
+        bytes: &'static [u8],
+        strings: &'static [FixedString],
+        layouts: &'static [FixedLayout],
+        patterns: &'static [super::aot::FixedRegExp],
+        schemas: &'static [super::aot::FixedJsonSchema],
+    ) -> Self {
         const fn read(bytes: &[u8], at: &mut usize, width: usize) -> u64 {
             let mut bits = 0;
             let mut shift = 0;
@@ -60,6 +101,10 @@ impl<const N: usize> FixedConstants<N> {
         let mut values = [const { Value::Null }; N];
         let mut string_bytes = 0;
         let mut next_string = 0;
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        let mut next_schema = 0;
+        #[cfg(all(target_os = "espidf", not(feature = "json-decode")))]
+        let next_schema = 0;
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
         let mut next_pattern = 0;
         #[cfg(all(target_os = "espidf", not(feature = "regexp")))]
@@ -120,6 +165,17 @@ impl<const N: usize> FixedConstants<N> {
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                 9 => Value::Symbol(read(bytes, &mut at, 1) as u8),
+                #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                10 => {
+                    let schema = &schemas[next_schema];
+                    let len = read(bytes, &mut at, 4) as usize;
+                    assert!(schema.offset == at && len == schema.wire.len() && len <= bytes.len() - at);
+                    at += len;
+                    string_bytes += schema.storage;
+                    let slot = next_schema as u16; // N is itself a verified u16.
+                    next_schema += 1;
+                    Value::LinkedSchema(slot, schema)
+                }
                 _ => panic!("owner-local constant in linked scalar pool"),
             };
             // const evaluation cannot call Drop. Every replaced value is Null.
@@ -127,11 +183,18 @@ impl<const N: usize> FixedConstants<N> {
             i += 1;
         }
         assert!(next_string == strings.len() && next_layout == layouts.len() && next_pattern == patterns.len());
-        Self { values, bytes: at - 16, string_bytes }
+        assert!(next_schema == schemas.len());
+        Self { values, schemas, bytes: at - 16, string_bytes }
     }
 
     pub(super) fn linked(&'static self) -> LinkedConstants {
-        LinkedConstants { values: &self.values, bytes: self.bytes, string_bytes: self.string_bytes }
+        LinkedConstants {
+            #[cfg(feature = "threading")]
+            shared: self,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            schemas: self.schemas,
+            values: &self.values, bytes: self.bytes, string_bytes: self.string_bytes,
+        }
     }
 }
 

@@ -3017,3 +3017,18 @@ case expressions keep source order and the general implementation.
 The [new switch tests](../../tests/string-choice-branches.test.mjs)
 and 11 earlier switch tests passed. The first fixture's package fell
 from 2,550 to 2,012 bytes. Linked firmware sizes require a separate check.
+
+### S2b and S5 shared constant pools
+
+The fixed builder can now evaluate every UVM38 constant tag in a typed
+pool at compile time, provided all BigInts fit signed 64 bits. Each
+schema handle stores its plan and dense slot. Rust computes target-sized
+charges including direct and alternate caches and nested packed layouts.
+Workers share the immutable slice through a private Sync interface.
+Each owner constructs private decoder state. No general Value becomes
+Send or Sync. A wider BigInt still selects the owner-local pool.
+
+The 33 focused runtime tests, BigInt boundary test and six registration
+and language checks passed. They cover the exact prefix, quota and wire
+identity, generated Rust, and two owners with distinct caches sharing
+one fixed constant table.

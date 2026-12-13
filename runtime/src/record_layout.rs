@@ -132,9 +132,13 @@ impl Layout {
         if matches!(self.fields, Cow::Borrowed(_)) { return 0; }
         self.owned_storage_bytes()
     }
-    pub(crate) fn owned_storage_bytes(&self) -> usize {
-        let keys = usize::from(self.body_charge) - Self::body_charge(self.len(), 0);
-        std::mem::size_of::<Self>() + self.len() * std::mem::size_of::<Field>() + keys
+    pub(crate) const fn owned_storage_bytes(&self) -> usize {
+        let count = match &self.fields {
+            Cow::Borrowed(fields) => fields.len(),
+            Cow::Owned(fields) => fields.len(),
+        };
+        let keys = self.body_charge as usize - Self::body_charge(count, 0);
+        std::mem::size_of::<Self>() + count * std::mem::size_of::<Field>() + keys
     }
 }
 

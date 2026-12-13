@@ -127,10 +127,12 @@ borrows the field slice directly. One owner-local layout handle remains.
 
 Tag 10 retains its length and schema bytes. The host validates node types,
 unions, layout eligibility, key order and projection masks. The generated
-registration uses `Package::from_fixed_aot_with_schemas` and static tables.
-The loader compares the wire offset and length, then fills a local array of
-nodes using the precomputed actions. Immutable keys, text, field lists and
-packed layouts refer to flash. The original logical storage charge applies.
+registration provides static tables. A typed flash pool checks the wire
+offset and length during Rust constant evaluation. A mixed pool with a
+wide BigInt uses `Package::from_fixed_aot_with_schemas` and checks spans
+at mount. Each owner initializes a local array of nodes using the
+precomputed actions. Immutable keys, text, field lists and packed
+layouts refer to flash. The original logical storage charge applies.
 [Fixed workers](../../runtime/src/threading.rs) reuse the plan and create
 their own shape caches and decoded objects. Checked packages and host
 readback can still reconstruct the schema from its wire bytes.

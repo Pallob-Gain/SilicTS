@@ -126,6 +126,8 @@ enum Value {
     BigInt(bigint::BigInt),
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     JsonSchema(Rc<typed::decode::Schema>),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    LinkedSchema(u16, &'static aot::FixedJsonSchema),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
     RegExpProgram(regexp::ProgramRef),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -178,6 +180,8 @@ impl PartialEq for Value {
             (Self::RegExp(a), Self::RegExp(b)) => Rc::ptr_eq(a, b),
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
             (Self::JsonSchema(a), Self::JsonSchema(b)) => Rc::ptr_eq(a, b),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            (Self::LinkedSchema(a, x), Self::LinkedSchema(b, y)) => a == b && std::ptr::eq(*x, *y),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             (Self::RegExpProgram(a), Self::RegExpProgram(b)) => std::ptr::eq(&**a, &**b),
             (Self::Primitive(_), _) | (_, Self::Primitive(_)) => {
@@ -243,6 +247,8 @@ impl Value {
             Self::BigInt(value) => value.storage_bytes(),
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
             Self::JsonSchema(value) => value.storage_bytes(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            Self::LinkedSchema(_, plan) => plan.storage,
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Self::RegExpProgram(value) => value.storage_bytes(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -259,6 +265,14 @@ impl Value {
             #[cfg(feature = "threading")]
             Self::Frozen(value) => value.bytes(),
             _ => 0,
+        }
+    }
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    fn schema<'a>(&'a self, assets: &'a Assets) -> Option<&'a typed::decode::Schema> {
+        match self {
+            Self::JsonSchema(local) => Some(local),
+            Self::LinkedSchema(slot, _) => assets.schemas.get(*slot as usize),
+            _ => None,
         }
     }
     fn same_type(&self, other: &Self) -> bool {
@@ -287,7 +301,7 @@ impl Value {
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Self::BigInt(value) => value.display(),
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-            Self::JsonSchema(_) => "<JSON schema>".into(),
+            Self::JsonSchema(_) | Self::LinkedSchema(..) => "<JSON schema>".into(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Self::RegExpProgram(_) => "<compiled RegExp>".into(),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -907,12 +921,12 @@ impl Package {
             language_features.push("generators");
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-        if self.constants().iter().any(|value| matches!(value, Value::JsonSchema(_))) {
+        if self.constants().iter().any(|value| value.schema(&self.assets).is_some()) {
             language_features.push("json-decode");
-            if self.constants().iter().any(|value| matches!(value, Value::JsonSchema(schema) if schema.has_base64())) {
+            if self.constants().iter().any(|value| value.schema(&self.assets).is_some_and(|s| s.has_base64())) {
                 language_features.push("json-base64");
             }
-            if self.constants().iter().any(|value| matches!(value, Value::JsonSchema(schema) if schema.projected())) {
+            if self.constants().iter().any(|value| value.schema(&self.assets).is_some_and(|s| s.projected())) {
                 language_features.push("json-projection");
             }
         }
@@ -1282,6 +1296,7 @@ impl Package {
             schemas,
             None,
         )?;
+        if let Some(pool) = pool { pool.attach(&mut package.assets); }
         package.assets.static_package_bytes = Some(image);
         package.assets.fixed_aot = true;
         package.assets.fixed_image = true;

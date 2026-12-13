@@ -140,7 +140,9 @@ test('fixed typed JSON registrations link field plans for both projection and co
 		{cwd:root,windowsHide:true,encoding:'utf8',timeout:10000});
 	assert.equal(result.status, 0, result.stderr);
 	const registration = readFileSync(name + '.rs', 'utf8');
-	assert.match(registration, /Package::from_fixed_aot_with_schemas\(/);
+	assert.match(registration, /FixedConstants::from_plans\(.+FIXED_JSON\)/);
+	assert.match(registration, /Package::from_fixed_aot_with_constants\(/);
+	assert.doesNotMatch(registration, /from_fixed_aot_with_schemas/);
 	assert.ok((registration.match(/S::new\(FIXED_IMAGE/g) ?? []).length >= 2);
 	assert.match(registration, /S::field\(S::text\(FIXED_IMAGE/);
 	assert.match(registration, /FixedLayout::new\(FIELDS\)/);

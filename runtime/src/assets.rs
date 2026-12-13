@@ -114,6 +114,12 @@ pub(super) struct ImageRef {
 
 #[derive(Default)]
 pub(super) struct Assets {
+    // A linked plan can be shared across worker tasks. Its mutable state
+    // belongs to this package, alongside the other owner-local resources.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub schemas: Box<[super::typed::decode::Schema]>,
+    #[cfg(feature = "threading")]
+    pub worker_pool: Option<&'static dyn super::fixed_constants::WorkerPool>,
     pub fonts: super::fonts::Fonts,
     pub static_package_bytes: Option<&'static [u8]>,
     pub fixed_aot: bool,

@@ -945,6 +945,8 @@ impl Package {
                     super::Value::BigInt(value) => Constant::BigInt(value.display()),
                     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
                     super::Value::JsonSchema(value) => Constant::JsonSchema(value.bytes().to_vec()),
+                    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                    super::Value::LinkedSchema(_, plan) => Constant::JsonSchema(plan.wire.to_vec()),
                     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                     super::Value::RegExpProgram(value) => Constant::RegExp(value.encode()),
                     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -1041,6 +1043,12 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
                 super::Value::BigInt(value) => {
                     self.number(6);
                     self.text(&value.display());
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                super::Value::LinkedSchema(_, plan) => {
+                    self.number(10);
+                    self.number(plan.wire.len());
+                    self.bytes(plan.wire);
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
                 super::Value::JsonSchema(value) => {

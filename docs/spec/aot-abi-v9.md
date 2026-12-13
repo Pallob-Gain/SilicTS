@@ -82,17 +82,20 @@ The compiler drops their table adapters and leaves the body eligible for
 section collection without renumbering diagnostics or changing the package.
 The checked desktop registration keeps all entries.
 
-For a verified UVM38 pool of tags 0 through 5, 8 and 9 only, the emitter links a
-`FixedConstants<N>` table. Rust evaluates the image prefix at compile time,
-including numeric bits, linked UTF-8 strings and the reference to each
-checked record layout. A tag 8 in the stripped prefix consumes one layout
-from the registration in order. The descriptor and keys live in flash.
-The host decoder still validates the original bytes and field offsets. The fixed loader skips
-the exact prefix length and applies the same logical string charge as the
-ordinary reader. No mutable or reference-counted payload enters this
-shared table. An image with any other tag keeps the bounded owner-local
-constant decoder. The image format and fixed execution version stay the
-same.
+A verified UVM38 pool can use a `FixedConstants<N>` table for tags 0
+through 10 when all BigInts fit in signed 64 bits. The checked host
+validates the original bytes and layouts. Rust evaluates the prefix,
+including exact numeric bits, UTF-8 spans, pattern programs, record
+layouts and schema handles, at compile time. Tags 7 and 8 consume the
+corresponding descriptors in order. A tag 10 holds an immutable plan
+and a dense slot into the current owner's JSON cache. Compile-time
+evaluation checks its wire span and computes the target's storage charge.
+
+The loader skips the whole prefix and applies the checked reader's
+logical quota. A worker reads the same immutable table without copying
+each constant. Each owner has separate decoded values, schema caches
+and matcher state. A pool containing a wider BigInt uses the bounded
+owner-local constant reader and the same precomputed schema plans.
 The [firmware verifier](../../tools/firmware-package-policy.mjs) checks
 `aotAbiVersion`, `legacyLowering`, the LLVM header, registration and native
 dispatch. Fixed v9 requires one exported `uvm_aot_fn_N` for each function ID.

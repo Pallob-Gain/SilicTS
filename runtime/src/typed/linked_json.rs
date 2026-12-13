@@ -35,7 +35,7 @@ pub struct FixedJsonSchema {
     pub wire: &'static [u8],
     pub nodes: &'static [FixedJsonNode],
     // The checked reader charges original text even when flash owns it.
-    pub text_bytes: usize,
+    pub(crate) storage: usize,
 }
 
 impl FixedJsonSchema {
@@ -54,7 +54,35 @@ impl FixedJsonSchema {
                 i += 1;
             }
         }
-        Self { offset, wire, text_bytes, nodes }
+        // Compute the checked decoder's charge at target compile time. A
+        // host usize cannot stand in for a device pointer. No bytes owned
+        // by a cache or its alternate shape may disappear from the quota.
+        let mut storage = size_of::<(Box<[u8]>, Box<[Node]>, usize)>()
+            + len + text_bytes + nodes.len() * NODE_CHARGE;
+        let mut i = 0;
+        while i < nodes.len() {
+            match nodes[i] {
+                FixedJsonNode::Tuple(ids) | FixedJsonNode::Union(ids, _) => {
+                    storage += ids.len() * size_of::<u16>();
+                }
+                FixedJsonNode::Object { fields, direct, layout } => {
+                    storage += fields.len() * size_of::<(Box<str>, u16, bool, bool)>();
+                    if let Some((_, _, _, alternate)) = direct {
+                        storage += size_of::<Direct>();
+                        if alternate { storage += size_of::<RefCell<Alternate>>(); }
+                    }
+                    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+                    if let Some(layout) = layout {
+                        storage += layout.layout.owned_storage_bytes() + 2 * size_of::<usize>();
+                    }
+                    #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
+                    assert!(layout.is_none());
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Self { offset, wire, storage, nodes }
     }
 
     pub const fn span(image: &'static [u8], at: usize, len: usize) -> &'static [u8] {
@@ -72,11 +100,7 @@ impl FixedJsonSchema {
         Field { key: Cow::Borrowed(key), child, ordinal, flags, action }
     }
 
-    // Keep the checked reader's target-dependent charges. A host usize
-    // cannot stand in for the size of a pointer on the MCU.
     pub(crate) fn instantiate(&'static self) -> Schema {
-        let mut storage = size_of::<(Box<[u8]>, Box<[Node]>, usize)>()
-            + self.wire.len() + self.text_bytes + self.nodes.len() * NODE_CHARGE;
         use FixedJsonNode as P;
         let nodes = self.nodes.iter().map(|node| match *node {
             P::Null => Node::Literal(Literal::Null),
@@ -91,30 +115,15 @@ impl FixedJsonSchema {
             P::TextValue(s) => Node::Literal(Literal::Text(Cow::Borrowed(s))),
             P::Array(id) => Node::Array(id),
             P::Record(id) => Node::Record(id),
-            P::Tuple(ids) => {
-                storage += size_of_val(ids);
-                Node::Tuple(ids.into())
-            }
-            P::Union(ids, key) => {
-                storage += size_of_val(ids);
-                Node::Union(ids.into(), key)
-            }
+            P::Tuple(ids) => Node::Tuple(ids.into()),
+            P::Union(ids, key) => Node::Union(ids.into(), key),
             P::Object { fields, direct, layout } => {
-                storage += fields.len() * size_of::<(Box<str>, u16, bool, bool)>();
                 let direct = direct.map(|(key_bytes, shape_len, required_count, alternate)| {
-                    storage += size_of::<Direct>();
-                    let alternate = alternate.then(|| {
-                        storage += size_of::<RefCell<Alternate>>();
-                        Box::new(RefCell::new(Alternate::default()))
-                    });
+                    let alternate = alternate.then(|| Box::new(RefCell::new(Alternate::default())));
                     Box::new(Direct { key_bytes, shape_len, required_count, alternate, ..Direct::default() })
                 });
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-                let layout = layout.map(|desc| {
-                    let body = &desc.layout;
-                    storage += body.owned_storage_bytes() + 2 * size_of::<usize>();
-                    crate::record_layout::LayoutRef::Fixed(body)
-                });
+                let layout = layout.map(|desc| crate::record_layout::LayoutRef::Fixed(&desc.layout));
                 #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
                 let _ = layout;
                 Node::Object(Object {
@@ -128,7 +137,7 @@ impl FixedJsonSchema {
         Schema {
             #[cfg(feature = "threading")]
             fixed: Some(self),
-            bytes: Cow::Borrowed(self.wire), nodes, storage,
+            bytes: Cow::Borrowed(self.wire), nodes, storage: self.storage,
         }
     }
 }
@@ -208,19 +217,16 @@ mod tests {
     fn generated_plans_share_field_names_but_not_mutable_caches() {
         use FixedJsonNode as N;
         use FixedJsonSchema as S;
-        static PLAN: S = S {
-            offset: 0,
-            wire: &[1,0,4,0, 2,3,1, 15,3,0, 1,0,b'x',0,0,2, 1,0,b'y',1,1,3, 1,0,b'z',2,2,5],
-            nodes: &[
+        static WIRE: &[u8] = &[1,0,4,0, 2,3,1, 15,3,0, 1,0,b'x',0,0,2, 1,0,b'y',1,1,3, 1,0,b'z',2,2,5];
+        static NODES: &[N] = &[
                 N::Number, N::Text, N::Bool,
                 N::Object { fields: &[
                     S::field("x",0,0,0,Action::Number),
                     S::field("y",1,1,0,Action::Text),
                     S::field("z",2,2,0,Action::Bool),
                 ], direct: Some((3,3,3,false)), layout: None },
-            ],
-            text_bytes: 3,
-        };
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 3, NODES);
         let checked = Schema::parse(PLAN.wire).unwrap();
         let left = PLAN.instantiate();
         let right = PLAN.instantiate();

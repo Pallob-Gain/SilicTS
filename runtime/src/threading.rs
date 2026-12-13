@@ -694,6 +694,7 @@ struct Program {
     functions: Vec<Function>,
     imports: Vec<native::Import>,
     constants: Vec<Data>,
+    pool: Option<&'static dyn super::fixed_constants::WorkerPool>,
     compiled: Option<aot::CompiledProgram>,
     // Workers inherit the owner's budget. Mount rejects a nonzero budget for
     // fast-only native code, so a fast-only worker never sees one either.
@@ -1415,12 +1416,14 @@ impl Runtime {
         {
             return Ok(());
         }
-        let constants = self
-            .package
-            .constants()
-            .iter()
-            .map(Data::from_constant)
-            .collect::<Result<_>>()?;
+        let pool = self.package.assets.worker_pool;
+        // A generated pool is immutable and contains no owner-local Rc.
+        // Checked programs still use the normal transfer representation.
+        let constants = if pool.is_some() {
+            Vec::new()
+        } else {
+            self.package.constants().iter().map(Data::from_constant).collect::<Result<_>>()?
+        };
         let group = Group::new();
         if let Some(wake) = &self.thread_wake {
             let _ = group.wake.set(wake.clone());
@@ -1432,6 +1435,7 @@ impl Runtime {
                 functions: self.package.functions.clone(),
                 imports: self.package.native_imports.clone(),
                 constants,
+                pool,
                 compiled: self.compiled.clone(),
                 budget: {
                     debug_assert!(
@@ -1645,13 +1649,19 @@ fn launch(
 }
 fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: Arc<Group>) {
     let control = worker.control.clone();
+    let mut assets = Assets::default();
+    let fixed_constants = program.pool.map(|pool| {
+        let linked = pool.worker_pool();
+        linked.attach(&mut assets);
+        linked.values
+    });
     let mut runtime = Runtime {
         package: Package {
             identity: program.identity,
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
             constants: program.constants.iter().map(Data::value).collect(),
-            fixed_constants: None,
+            fixed_constants,
             functions: program.functions.clone(),
             states: Vec::new(),
             widgets: Vec::new(),
@@ -1659,7 +1669,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
             events: Vec::new(),
             startup: None,
             hardware: None,
-            assets: Assets::default(),
+            assets,
             on_data: None,
             callables: None,
             native_imports: program.imports.clone(),

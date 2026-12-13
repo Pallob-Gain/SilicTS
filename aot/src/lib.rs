@@ -358,11 +358,10 @@ mod size_tests {
         let big = |value: i128| Constant::BigInt(value.to_string());
         let min = i64::MIN as i128;
         let max = i64::MAX as i128;
-        let pool = [Constant::Null, big(min), big(0), big(max)];
+        let pool = [Constant::Null, big(min), big(0), big(max), Constant::JsonSchema(vec![1, 0, 1, 0, 2])];
         assert!(pool.iter().all(flash_constant));
         for excluded in [
             big(min - 1), big(max + 1), big(1 << 64),
-            Constant::JsonSchema(Vec::new()),
         ] {
             assert!(!pool.iter().chain([&excluded]).all(flash_constant));
         }
@@ -1313,7 +1312,7 @@ fn flash_constant(value: &uvm_runtime::aot::Constant) -> bool {
         Constant::Null | Constant::Number(_) | Constant::Bool(_) | Constant::String(_)
         | Constant::Undefined | Constant::Primitive { .. } | Constant::Symbol(_)
         | Constant::RecordLayout(..) | Constant::RegExp(_) => true,
-        Constant::JsonSchema(_) => false,
+        Constant::JsonSchema(_) => true,
     }
 }
 
@@ -1474,7 +1473,9 @@ fn emit_registration_impl(
             out.push_str("];\n");
         }
         emit_fixed_image(&mut out, package_path, image);
-        if flash_pool {
+        if flash_pool && json_plans {
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_plans(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, FIXED_JSON);", program.constants.len()).unwrap();
+        } else if flash_pool {
             writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns);", program.constants.len()).unwrap();
         }
     }
@@ -1490,7 +1491,7 @@ fn emit_registration_impl(
         } else {
             "&[]"
         };
-        if json_plans {
+        if json_plans && !flash_pool {
             format!("unsafe {{ Package::from_fixed_aot_with_schemas(bytes, &FIXED_EXECUTION, {registry}, {async_registry}, FIXED_JSON) }}?")
         } else if flash_pool {
             format!("unsafe {{ Package::from_fixed_aot_with_constants(bytes, &FIXED_EXECUTION, {registry}, {async_registry}, &FIXED_CONSTANTS) }}?")

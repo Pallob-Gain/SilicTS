@@ -1409,6 +1409,38 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
     let Some(Value::JsonSchema(materialized)) = prepared.constants.last() else { panic!() };
     assert_eq!(materialized.storage_bytes(), owned.storage_bytes());
     assert_eq!(materialized.bytes().as_ptr(), plans[0].wire.as_ptr());
+
+    let pool = Box::leak(Box::new(aot::FixedConstants::<9>::from_plans(
+        linked, d.strings, d.layouts, d.patterns, plans,
+    )));
+    // SAFETY: exact same verified fixture and static registration.
+    let owner = unsafe {
+        Package::from_fixed_aot_with_constants(linked, d, &[], &[], pool)
+    }.unwrap();
+    assert_eq!(owner.constants.capacity(), 0);
+    assert_eq!(owner.aot_ir().constants, checked.aot_ir().constants);
+    assert_eq!(owner.assets.schemas.len(), 1);
+    assert!(owner.description_json().contains("json-decode"));
+    let slot = owner.constants().last().unwrap();
+    assert_eq!(slot.string_bytes(), owned.storage_bytes());
+    assert_eq!(pool.linked().string_bytes, checked.constants().iter().map(Value::string_bytes).sum::<usize>());
+    assert!(std::ptr::eq(slot.schema(&owner.assets).unwrap(), &owner.assets.schemas[0]));
+    assert!(slot.schema(&Assets::default()).is_none());
+    #[cfg(feature = "threading")]
+    {
+        let shared = owner.assets.worker_pool.unwrap();
+        let worker_pool = shared.worker_pool();
+        assert!(std::ptr::eq(worker_pool.values, owner.constants()));
+        let mut other = Assets::default();
+        worker_pool.attach(&mut other);
+        assert!(!std::ptr::eq(&owner.assets.schemas[0], &other.schemas[0]));
+        assert_eq!(slot.schema(&other).unwrap().bytes(), wire);
+        assert!(std::ptr::eq(other.schemas[0].bytes(), plans[0].wire));
+        assert!(other.worker_pool.is_some());
+    }
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        aot::FixedConstants::<9>::from_plans(linked, d.strings, d.layouts, d.patterns, &[])
+    })).is_err());
     let mut truncated = linked.to_vec();
     truncated[end + 1..end + 5].copy_from_slice(&65536u32.to_le_bytes());
     assert!(load_image(freeze(truncated), descriptor(&bytes).unwrap()).is_err());

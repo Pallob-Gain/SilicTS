@@ -1558,7 +1558,7 @@ impl Machine<'_> {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     fn decode_json(&mut self, op: usize, source: usize, schema: usize) -> Result<Option<Value>> {
         let input = register(&self.registers, source)?;
-        let Value::JsonSchema(schema) = register(&self.registers, schema)? else {
+        let Some(schema) = register(&self.registers, schema)?.schema(self.assets) else {
             return Err("JSON decoding requires a verified schema".into());
         };
         let active = *self.live_strings + self.register_strings + self.suspended_strings;
