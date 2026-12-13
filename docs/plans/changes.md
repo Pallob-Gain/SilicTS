@@ -3153,3 +3153,11 @@ aliases still need conservative reachability. All seven [class effect
 tests](../../tests/class-pruning-effects.test.mjs) passed. The first new
 ES3C28P fixture went from 20 to 16 functions and 6,308 to 5,281 package
 bytes with pruning enabled. These are package sizes.
+
+### Surviving owners at resume
+
+S3a and S4 can reuse a proven copy on both sides of a suspension. This
+requires the registers to survive the actual suspension mask. The proof
+invalidates resumed input, completion kind and caught errors on their
+respective edges. A missing proof keeps the original operation. The
+focused AOT run passed 43 tests for copies, borrowing, spills and awaits.

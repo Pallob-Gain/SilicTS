@@ -6161,6 +6161,68 @@ mod tests {
     }
 
     #[test]
+    fn saved_owners_must_survive_the_await_result_and_rejection_edges() {
+        let mut p = guard_program(vec![
+            op(3, 2, 0, 0), op(42, 3, 1, 0), op(3, 2, 0, 0),
+            Operation::Return { register: 2 },
+            op(3, 2, 0, 0), Operation::Return { register: 2 },
+        ], 5, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![None; 5];
+        f.blocks[1].catch = Some(CatchTarget { block: 4, register: 4 });
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0b11010 });
+        let check = |p: &Program, normal: bool, handler: bool| {
+            let f = &p.functions[0];
+            let plan = refs::Staged::plan(p, f, &Analysis::plain(f));
+            assert!(!plan.redundant(0));
+            assert_eq!(plan.redundant(2), normal);
+            assert_eq!(plan.redundant(4), handler);
+        };
+        check(&p, true, true);
+        let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert!(ir.contains("%value_0 = call i32 @uvm_aot_move("));
+        assert!(!ir.contains("%value_2 = call i32 @uvm_aot_move("));
+        assert!(!ir.contains("%value_4 = call i32 @uvm_aot_move("));
+        for slot in [0, 2] {
+            let mut other = p.clone();
+            other.functions[0].suspensions[0].dead |= 1 << slot;
+            check(&other, false, false);
+            other.functions[0].suspensions.clear();
+            other.functions[0].blocks[1].catch = Some(CatchTarget { block: 4, register: slot });
+            check(&other, true, false);
+            other.functions[0].blocks[1].operation = op(42, slot, 1, 0);
+            check(&other, false, false);
+        }
+    }
+
+    #[test]
+    fn saved_owners_respect_generator_send_kind_and_cross_word_drops() {
+        let mut p = guard_program(vec![
+            op(62, 0, 0, 0), op(3, 33, 0, 0), op(63, 1, 0, 2),
+            op(3, 33, 0, 0), Operation::Return { register: 33 },
+        ], 34, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].is_generator = true;
+        p.functions[0].verified_tags = vec![None; 34];
+        let copies = |p: &Program| {
+            let f = &p.functions[0];
+            let plan = refs::Staged::plan(p, f, &Analysis::plain(f));
+            assert!(!plan.redundant(1));
+            plan.redundant(3)
+        };
+        assert!(copies(&p));
+        for op in [op(63, 1, 0, 33), op(63, 33, 0, 2), op(63, 1, 0, 0)] {
+            let mut other = p.clone();
+            other.functions[0].blocks[2].operation = op;
+            assert!(!copies(&other));
+        }
+        p.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 2, first: 32, dead: 2 });
+        assert!(!copies(&p));
+    }
+
+    #[test]
     fn await_flush_keeps_the_operand_and_values_live_on_either_edge() {
         let mut program = guard_program(vec![
             constant(0), constant(1), constant(2), constant(3), op(42, 4, 0, 0),

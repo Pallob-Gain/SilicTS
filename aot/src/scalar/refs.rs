@@ -336,7 +336,7 @@ impl Staged {
         use Operation::{Branch, Jump, Value};
 
         let mut staged = Self::default();
-        if f.is_async || f.is_generator || analysis.suspends || f.verified_tags.is_empty() {
+        if f.verified_tags.is_empty() {
             return staged;
         }
         let n = f.blocks.len();
@@ -374,7 +374,26 @@ impl Staged {
             }
         }
 
+        // Suspension drops the dead owners before resuming on *either*
+        // edge. Treat those drops as writes at the suspension, in addition
+        // to the await result, sent value and generator-kind destinations.
+        // Only equality of two live owners can cross this boundary. Never
+        // use it to cache a pointee, which another job could have mutated.
+        for row in &f.suspensions {
+            let mut dead = row.dead;
+            while dead != 0 {
+                let reg = row.first as usize + dead.trailing_zeros() as usize;
+                if reg >= f.registers || row.pc as usize >= n { return staged; }
+                writes_at[reg].insert(row.pc as usize);
+                dead &= dead - 1;
+            }
+        }
         staged.redundant = available_copies(p, f, analysis, &writes_at);
+        // Dynamic loop flags live on the native stack for one invocation.
+        // They cannot describe a frame that returned to the scheduler.
+        if f.is_async || f.is_generator || analysis.suspends || !f.suspensions.is_empty() {
+            return staged;
+        }
         for &pc in &staged.redundant {
             // A compiler-proven no-op cannot invalidate another pair.
             if let Operation::Value { a, .. } = f.blocks[pc].operation {
