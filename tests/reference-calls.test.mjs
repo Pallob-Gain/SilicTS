@@ -170,3 +170,47 @@ test('multiple shared suffixes compose path costs without duplicating the tails'
 		assert.match(ir, /%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 8192/);
 	});
 });
+
+test('shared call arguments keep their owner across a thrown read and a retry', async t => {
+	await compareTyped(t, `
+		interface Box { count: number }
+		function choose(read: Box, selected: Box) {
+			if (read.count === 1) throw new Error('again');
+			return selected;
+		}
+		function repeat(input: Box) {
+			let selected = input;
+			for (let i = 0; i < 5; i++) {
+				try { selected = choose(input, input); }
+				catch (e) { console.log('caught', selected === input); }
+				input.count++;
+			}
+			console.log(selected === input, selected.count);
+		}
+		function change(input: Box, other: Box) {
+			let selected = input;
+			for (let i = 0; i < 5; i++) {
+				try { selected = choose(input, input); }
+				catch (e) { input = other; }
+				input.count++;
+			}
+			console.log(selected === other, selected.count);
+		}
+		repeat({ count: 0 });
+		change({ count: 0 }, { count: 10 });
+	`, ['caught true', 'true 5', 'true 14'], ir => {
+		// Find the two argument copies by their source and window rather than
+		// fixing register IDs. Only the stable loop may skip repeated copies.
+		const staged = [];
+		for (const body of ir.split('define i32 @uvm_aot_fn_').slice(1)) {
+			const moves = new Map(Array.from(body.matchAll(/%value_(\d+) = call i32 @uvm_aot_move\(ptr %ctx, i32 (\d+), i32 (\d+), i32 0\)/g),
+				([, pc, slot, source]) => [Number(pc), { slot: Number(slot), source }]));
+			for (const [, pc, window] of body.matchAll(/%prepare_(\d+) = call i32 @uvm_aot_prepare_call\(ptr %ctx, i32 \d+, i32 \d+, i32 (\d+)\)/g)) {
+				const a = moves.get(pc - 2), b = moves.get(pc - 1);
+				if (!a || !b || a.source !== b.source || b.slot !== a.slot + 1 || Number(window) !== 0x80020000 + a.slot) continue;
+				staged.push([pc - 2, pc - 1].filter(index => body.includes('%already_' + index + ' = load i1')).length);
+			}
+		}
+		assert.deepEqual(staged.sort(), [0, 2]);
+	});
+});

@@ -107,6 +107,93 @@ pub(super) fn projection(
     Some(arms.swap_remove(0))
 }
 
+/// A transfer after the loop may invalidate a whole-function proof.
+/// Only paths from CALL back to itself can observe a staged copy twice.
+/// Preserve both argument roots through a return or a thrown exception.
+fn shared_arguments(staged: &mut BTreeSet<usize>, p: &Program, f: &Function, analysis: &Analysis) {
+    use crate::values::{successors, NativeUses};
+    use Operation::{Call, Value};
+
+    let n = f.blocks.len();
+    if staged.len() >= 8 || n > 4096 || f.registers > 256 {
+        return;
+    }
+    let mut incoming = Vec::new();
+    let mut live = None;
+    for group in f.blocks.windows(3).filter(|g| matches!(g[2].operation, Call { .. })).take(64) {
+        let [left, right, call] = group else { unreachable!() };
+        let Call { target, arguments, .. } = call.operation else { continue };
+        let Value { opcode: 3, a, b: owner, c: 0 } = left.operation else { continue };
+        let Value { opcode: 3, a: b, b: other, c: 0 } = right.operation else { continue };
+        if owner != other || owner == a || owner == b || a < f.arity || b != a + 1 || arguments != ((2 << 16) | a)
+            || [owner, a, b].iter().any(|&r| analysis.kinds[r].native())
+            || analysis.pure[left.pc] || analysis.pure[right.pc]
+            || staged.contains(&left.pc) && staged.contains(&right.pc)
+            || p.call_window(f, target, arguments) & uvm_runtime::aot::BORROW_SUFFIX == 0
+        {
+            continue;
+        }
+        if incoming.is_empty() {
+            live = NativeUses::all(f);
+            incoming.resize_with(n, Vec::new);
+            for block in &f.blocks {
+                successors(f, block.pc, |next| incoming[next].push(block.pc));
+                if let Some(catch) = block.catch { incoming[catch.block].push(block.pc); }
+            }
+        }
+        let Some(live) = &live else { return };
+        // The call is the last consumer of the staged slots on both exits.
+        // The original owner can stay live, including in the catch handler.
+        if incoming[right.pc].as_slice() != [left.pc] || incoming[call.pc].as_slice() != [right.pc]
+            || [a, b].iter().any(|&r| live.needs(call.pc + 1, r)
+                || call.catch.is_some_and(|c| live.needs(c.block, r)))
+        {
+            continue;
+        }
+        let mut reaches = vec![false; n];
+        let mut work = vec![call.pc];
+        while let Some(pc) = work.pop() {
+            if !std::mem::replace(&mut reaches[pc], true) {
+                work.extend_from_slice(&incoming[pc]);
+            }
+        }
+        // Intersect with forward reachability, including retries through
+        // handlers. Only the two original copies may change these slots.
+        let roots = [owner, a, b];
+        work.push(call.pc);
+        let mut repeat = false;
+        let mut stable = true;
+        while let Some(pc) = work.pop() {
+            if !std::mem::replace(&mut reaches[pc], false) { continue; }
+            let block = &f.blocks[pc];
+            successors(f, pc, |next| work.push(next));
+            if let Some(catch) = block.catch {
+                stable &= !roots.contains(&catch.register);
+                work.push(catch.block);
+            }
+            if pc == left.pc || pc == right.pc {
+                repeat = true;
+            } else {
+                stable &= !writes(block.operation).into_iter().flatten().any(|r| roots.contains(&r));
+                if let Value { opcode: 3, b, c, .. } = block.operation {
+                    stable &= c == 0 || !roots.contains(&b);
+                }
+            }
+            stable &= !f.releases_at(pc).any(|row| roots.iter().any(|&reg| {
+                let bit = reg.wrapping_sub(row.first as usize);
+                bit < 32 && row.dead & (1 << bit) != 0
+            }));
+            if !stable { break; }
+        }
+        if repeat && stable {
+            staged.insert(left.pc);
+            if staged.len() == 8 { return; }
+            staged.insert(right.pc);
+            if staged.len() == 8 { return; }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Staged(BTreeSet<usize>);
 
@@ -222,6 +309,7 @@ impl Staged {
                 }
             }
         }
+        shared_arguments(&mut staged.0, p, f, analysis);
         staged
     }
 

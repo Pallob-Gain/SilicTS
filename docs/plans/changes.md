@@ -2044,3 +2044,11 @@ The two marker tests passed on the package, LLVM output, ELF and binary.
 The live override and GPIO remain. GUI, networking, storage and audio
 are omitted. Set SILICTS_MIXED_FIRMWARE to the linked directory to repeat
 the audit. This is evidence for this fixture, not a universal absence proof.
+
+### S3a · repeated arguments from one owner
+
+A bounded loop proof checks the last use of both staged argument roots
+on success and catch edges, including retries. Roots must remain stable
+on every path back to the call. The first copies, polls, callee reads,
+throws and mutations retain their original execution order. The focused
+shared-owner tests passed on interpreter and both LLVM execution paths.
