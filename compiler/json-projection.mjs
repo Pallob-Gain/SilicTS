@@ -1,0 +1,129 @@
+// SilicTS typed JSON root-field selection. Project license not selected.
+import ts from 'typescript';
+
+function typedParse(compiler, call) {
+	return ts.isCallExpression(call) && !call.questionDotToken && call.typeArguments?.length === 1 &&
+		call.arguments.length === 1 && !ts.isSpreadElement(call.arguments[0]) &&
+		ts.isPropertyAccessExpression(call.expression) && !call.expression.questionDotToken &&
+		call.expression.name.text === 'parse' && compiler.builtins.isGlobal(call.expression.expression, 'JSON');
+}
+
+function outer(node) {
+	while (ts.isParenthesizedExpression(node.parent)) node = node.parent;
+	return node;
+}
+
+function replacement(node) {
+	return ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+		ts.isIdentifier(node.left) && ts.isExpressionStatement(node.parent);
+}
+
+// A selected child is materialized in full. Never expose the parent as
+// a call receiver. Keep member chains on the ordinary object path since
+// optional chains, method calls and references can lower their own base.
+function read(value) {
+	const base = outer(value), access = base.parent;
+	if (access.expression !== base) return;
+	let key;
+	if (ts.isPropertyAccessExpression(access) && ts.isIdentifier(access.name)) key = access.name.text;
+	else if (ts.isElementAccessExpression(access) && ts.isStringLiteralLike(access.argumentExpression))
+		key = access.argumentExpression.text;
+	else return;
+
+	let field = access;
+	for (;;) {
+		const target = outer(field), use = target.parent;
+		if (ts.isAssignmentTarget(target) || ts.isDeleteExpression(use) ||
+			ts.isAsExpression(use) || ts.isTypeAssertionExpression(use) ||
+			ts.isNonNullExpression(use) || ts.isSatisfiesExpression(use)) return;
+		if (field === access && (ts.isCallExpression(use) && use.expression === target ||
+			ts.isTaggedTemplateExpression(use) && use.tag === target)) return;
+		if (use.expression !== target || !(ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)))
+			break;
+		field = use;
+	}
+	return { key, access, direct: field === access && !ts.isOptionalChain(access) };
+}
+
+function local(compiler, decl) {
+	if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
+		!ts.isVariableDeclarationList(decl.parent) || !ts.isVariableStatement(decl.parent.parent) ||
+		!ts.isBlock(decl.parent.parent.parent)) return;
+	const symbol = compiler.resolveSymbol(decl.name);
+	if (symbol?.valueDeclaration === decl && symbol.declarations?.length === 1 &&
+		!compiler.asyncLanguage.captured.has(symbol)) return symbol;
+}
+
+// This proof only limits materialization. The decoder must still validate
+// every key and value against the complete schema, in original input order.
+export function jsonProjection(compiler, call, nodes) {
+	const fields = nodes?.at(-1)?.fields;
+	if (!fields || !typedParse(compiler, call)) return;
+	const known = new Set(fields.map(field => field.key)), needed = new Set(), sites = [], dataSites = [];
+	function select({ key, access, direct }) {
+		if (!known.has(key)) return false;
+		needed.add(key);
+		dataSites.push(access);
+		if (direct) sites.push(access);
+		else scalar = false;
+		return true;
+	}
+	function result() {
+		needed.dataSites = dataSites;
+		if (scalar && needed.size === 1) needed.sites = sites;
+		if (needed.size && (needed.sites || needed.size < known.size)) return needed;
+	}
+
+	let scalar = true;
+	if (ts.isExpressionStatement(outer(call).parent)) return needed;
+	const immediate = read(call);
+	if (immediate) return select(immediate) ? result() : undefined;
+
+	const context = call.parent;
+	let decl;
+	if (ts.isVariableDeclaration(context) && context.initializer === call) decl = context;
+	else if (replacement(context) && context.right === call) decl = compiler.resolveSymbol(context.left)?.valueDeclaration;
+	const symbol = local(compiler, decl);
+	if (!symbol || !decl.initializer || !typedParse(compiler, decl.initializer) ||
+		!(decl.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) return;
+	const block = decl.parent.parent.parent;
+	const owner = node => ts.findAncestor(node, part => ts.isFunctionLike(part) || ts.isClassLike(part));
+	const fn = owner(block);
+	if (!fn || !ts.isFunctionLike(fn) || owner(call) !== fn) return;
+	scalar = !!(decl.parent.flags & ts.NodeFlags.Const);
+	const schemaType = parse => compiler.checker.getTypeFromTypeNode(parse.typeArguments[0]);
+
+	// Index the entire lexical scope before following any aliases. This
+	// also catches reads before an alias declaration and nested captures.
+	const uses = new Map();
+	function collect(node) {
+		if (!ts.isIdentifier(node)) return ts.forEachChild(node, collect);
+		// resolveSymbol follows the value side of { shorthand } as well.
+		const binding = compiler.resolveSymbol(node);
+		if (!binding?.valueDeclaration || binding.valueDeclaration.name === node) return;
+		if (!uses.has(binding)) uses.set(binding, []);
+		uses.get(binding).push(node);
+	}
+	collect(block);
+	const family = new Set([symbol]);
+	for (const binding of family) {
+		const source = binding.valueDeclaration;
+		for (const id of uses.get(binding) ?? []) {
+			if (id.pos < source.end || owner(id) !== fn) return;
+			const use = id.parent;
+			if (ts.isVariableDeclaration(use) && use.initializer === id && (source.parent.flags & ts.NodeFlags.Const)) {
+				const alias = local(compiler, use);
+				if (!alias || !(use.parent.flags & ts.NodeFlags.Const) || family.has(alias)) return;
+				family.add(alias);
+				continue;
+			}
+			// Require one concrete schema across reassignments. Identical
+			// structural types can still order their fields differently.
+			if (replacement(use) && use.left === id && (source.parent.flags & ts.NodeFlags.Let) &&
+				typedParse(compiler, use.right) && schemaType(use.right) === schemaType(decl.initializer)) continue;
+			const member = read(id);
+			if (!member || !select(member)) return;
+		}
+	}
+	return result();
+}

@@ -1,6 +1,7 @@
 // SilicTS UVM38 typed JSON schema compiler. Project license not selected.
 import ts from 'typescript';
 import { fitsRecordBody, reserveLayout } from './records.mjs';
+import { jsonProjection } from './json-projection.mjs';
 
 const N = Object.freeze({
 	NULL: 0, BOOL: 1, NUMBER: 2, STRING: 3, PRIMITIVE: 4, ARRAY: 5, OBJECT: 6, RECORD: 7,
@@ -73,6 +74,29 @@ export function jsonSchema(compiler, call, resultForm) {
 		call.questionDotToken || call.arguments.some(ts.isSpreadElement))
 		compiler.fail(call, 'Typed JSON decoding requires one explicit concrete type and a non-spread input');
 	return buildJsonSchema(compiler, call.typeArguments[0], call.arguments[1]);
+}
+
+// Project only after the literal fast path. Keep all nodes and actions so
+// dropped fields are validated by the very same schema as a full decode.
+export function projectJsonSchema(compiler, call, { schema, nodes }) {
+	const root = nodes.at(-1);
+	if (root.tag !== N.OBJECT || !root.fields.length || root.fields.length > 64) return;
+	const fields = root.fields, size = Math.ceil(fields.length / 8);
+	if (schema.jsonSchema.length + size > MAX_BYTES || constantJsonText(compiler, call.arguments[0]) !== undefined) return;
+	const kept = jsonProjection(compiler, call, nodes);
+	if (!kept) return;
+	const selected = kept.sites && fields.find(field => kept.has(field.key));
+	const scalar = selected && !selected.optional &&
+		[N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE].includes(nodes[selected.id].tag);
+	if (!scalar && kept.size === fields.length) return;
+	const mask = new Array(size).fill(0);
+	for (const [index, field] of fields.entries())
+		if (kept.has(field.key)) mask[index >> 3] |= 1 << (index & 7);
+	const bytes = schema.jsonSchema.slice();
+	bytes[0] = scalar ? 3 : 2;
+	bytes.push(...mask);
+	return { schema: { jsonSchema: bytes }, sites: scalar ? kept.sites : undefined,
+		dataSites: scalar ? undefined : kept.dataSites };
 }
 
 // Request.json has no explicit input argument. Its only parameter slot

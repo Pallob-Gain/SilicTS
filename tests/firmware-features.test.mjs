@@ -463,6 +463,9 @@ test('JSON readers and writer are independent firmware dependencies', () => {
 	assert.deepEqual(select(128), ['json-stringify']);
 	assert.deepEqual(select(129), ['json-parse']);
 	assert.deepEqual(select(209, 210), ['json-decode']);
+	assert.deepEqual(firmwareComponents(app, {
+		valueOperations: [209], languageFeatures: ['json-decode', 'json-projection'],
+	}).cargoFeatures, ['json-decode', 'json-projection']);
 	assert.deepEqual(select(128, 129, 209), ['json-decode', 'json-stringify', 'json-parse']);
 });
 

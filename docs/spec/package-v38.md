@@ -80,7 +80,7 @@ Both field operations use the layout kind numbering (primitive kinds 1–10, num
 
 ### Compiled JSON schemas
 
-Constant tag 10 contains a little-endian `u32` length followed by a validated schema of at most 65,536 bytes. Its header contains version 1 and flags as single bytes and a little-endian `u16` node count. Flag 1 rejects undeclared fields. Nodes refer only to earlier nodes and the last node is the root. See the [encoder](../../compiler/json-schema.mjs) and [loader](../../runtime/src/typed/decode.rs).
+Constant tag 10 contains a little-endian `u32` length followed by a validated schema of at most 65,536 bytes. Its header contains the schema version and flags as single bytes and a little-endian `u16` node count. Flag 1 rejects undeclared fields. Nodes refer only to earlier nodes and the last node is the root. See the [encoder](../../compiler/json-schema.mjs) and [loader](../../runtime/src/typed/decode.rs).
 
 `VALUE_OP` 209 and 210 take input and the schema constant in that order. Both accept text. Selector 210 also accepts raw UTF-8 bytes from a buffer or view. The decoder checks the byte limit before validating UTF-8. Selector 209 adds an exceptional edge to the innermost handler. A decode failure throws a SyntaxError before the destination is written. Selector 210 returns a discriminated result. Quota and execution failures remain fatal. The existing single-argument selector 129 retains its original untyped behavior.
 
@@ -125,6 +125,35 @@ read-only and no identity or alias escapes. A null initializer remains null
 until the first executed assignment. Key order, scalar kinds, exact bits and
 signed zero must match. Source text and schema data omitted from the
 executable no longer consume storage quota.
+
+#### Selective typed parsing
+
+Schema version 1 returns every declared input field. For a dynamic
+`JSON.parse<T>(text)` with a closed use set, the compiler can instead emit
+version 2 or 3. All three versions use the same complete node table.
+The projected forms require an object root with 1–64 fields. After the last
+node, exactly `ceil(fieldCount / 8)` bytes select root fields in declaration
+order. The low bit of byte zero selects field zero. Unused high bits are zero.
+
+- Version 2 selects fewer than all fields. A zero mask validates the input
+  and returns `undefined` when the result is discarded. Otherwise the result
+  holds the selected fields present in the input.
+- Version 3 selects one required Boolean, number, primitive or string and
+  returns that value directly. Each proven read uses the scalar result.
+
+The [compiler proof](../../compiler/json-projection.mjs) follows local
+bindings and immutable aliases. An escape, dynamic access, mutation,
+enumeration, capture or unproved alias requires full decoding. A retained
+nested value keeps its complete representation. Result-form and HTTP
+decoders use version 1. The firmware builder includes `json-projection` only
+when a reachable schema requests it.
+
+The [decoder](../../runtime/src/typed/projection.rs) validates discarded
+values too, including duplicate and missing fields, scalar ranges, decoded
+text and item limits, and trailing input. A discarded ordinary decimal of
+at most 308 bytes without an exponent only needs syntax validation. Longer
+tokens and exponents still require a finite range check. Fixed-width
+integer fields always retain their exact range checks.
 
 #### Compiled field plans
 

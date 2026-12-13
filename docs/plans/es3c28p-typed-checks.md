@@ -1312,3 +1312,35 @@ physical GPIO and omitted LVGL, GUI, SPI, I²C and UART drivers in the
 link audit. It was built and verified without flashing it. The board
 was returned to the saved Display image and a snapshot confirmed zero
 taps and 100% brightness.
+
+## Selective JSON on ES3C28P
+
+The [changing telemetry benchmark](../../tests/fixtures/json-projection-benchmark.ts)
+uses the same 22 fields, data and clock boundaries for each strategy. Each
+row below is the median of five batches after one warm-up. A batch decodes
+64 inputs. The sequence number changes between rounds. The full object
+escapes through enumeration after timing. The two-field case reads
+`seq` and `temperature`. The scalar case reads only `seq`. The last case
+must still throw for invalid input. All cases validate the complete wire
+format and schema.
+
+| Result retained | Median µs per batch | µs per parse | Less time than full |
+| --- | ---: | ---: | ---: |
+| All 22 fields | 4,181 | 65.33 | — |
+| Two fields | 3,449 | 53.89 | 17.5% |
+| One number | 3,053 | 47.70 | 27.0% |
+| Validation only | 2,970 | 46.41 | 29.0% |
+
+The first selective implementation took 97.0 µs for two fields and 69.7 µs
+for one, against 65.7 µs for full decoding. It used the checked per-field
+path. The revised loop checks keys and types in one pass, validates skipped
+decimals without binary64 conversion where the range is proven, and
+publishes retained flat fields together. The scalar and validation-only
+paths allocate no result object. Tests check registry retention separately.
+
+The revised benchmark image used 686,672 bytes of application flash and
+76,711 bytes of linker-reported internal RAM with the speed profile, USB
+console and 240 MHz CPU. It includes all four paths. These numbers do not
+isolate the flash cost of the new decoder. This is a local parsing
+measurement, independent of HTTP, Wi-Fi and UI performance. A later
+compiler change skips accessor dispatch for the two reads after timing.

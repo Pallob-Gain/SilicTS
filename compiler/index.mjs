@@ -1602,6 +1602,14 @@ class FunctionCompiler {
 			if (rep !== undefined) (this.scalarInputs ??= []).push({ register: base + index, rep, node: p });
 		}
 	}
+	// A scalar JSON projection replaces a whole family of immutable reads.
+	// Attach an exact consumer check to the one completed parse, before its
+	// result is copied to aliases. The operation can still fail or throw.
+	recordJsonScalar(call, value, sites) {
+		this.jsonScalarSites ??= new Set();
+		for (const site of sites) this.jsonScalarSites.add(site);
+		this.checkScalarRead(sites[0], value, this.compiler.checker.getTypeAtLocation(call));
+	}
 	// Keep the read and its check adjacent. Only use the declared type of a
 	// required field or index. A narrowing of a previous getter call says
 	// nothing about its next result, and a missing optional field is legal.

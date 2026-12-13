@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { recordLayout, sameLiteralRecord } from './records.mjs';
 import { bindReceiver } from './scalar-dispatch.mjs';
 import { bindCarried } from './carried-classes.mjs';
-import { jsonSchema, literalJsonRecord, requestSchema } from './json-schema.mjs';
+import { jsonSchema, literalJsonRecord, projectJsonSchema, requestSchema } from './json-schema.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -297,7 +297,10 @@ export class LibraryLanguage {
 		};
 	}
 	readMember(fn, node, type, object, key) {
-		const value = this.get(fn, object, key, node);
+		// Projected roots have no accessors and their identity cannot escape.
+		// A nested object is still checked independently by its own read.
+		const value = fn.jsonDataSites?.has(node) ? this.op(fn, VALUE.GET, [object, key], node) :
+			this.get(fn, object, key, node);
 		if (this.requiredIndex(node, type)) {
 			const missing = fn.register(node);
 			fn.emit(OP.EQ, missing, value, this.undefined(fn, node));
@@ -394,6 +397,9 @@ export class LibraryLanguage {
 		const field = this.fieldReference(fn, node);
 		if (field) return field.get();
 		const object = fn.expression(node.expression);
+		// An immediate parse registers its member while evaluating the base.
+		// Named const aliases carry the very same scalar in their local slot.
+		if (fn.jsonScalarSites?.has(node)) return object;
 		const read = () => this.readMember(fn, node, type, object, ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression));
 		return node.questionDotToken ? this.optional(fn, object, node, read) : read();
 	}
@@ -910,13 +916,21 @@ export class LibraryLanguage {
 			const input = fn.expression(node.arguments[0]);
 			return this.op(fn, 210, [input, fn.expression(node.arguments[1])], node, true);
 		}
-		const { schema, nodes } = jsonSchema(this.compiler, node, resultForm);
-		if (!resultForm) {
-			const direct = this.literalJson(fn, node, nodes);
+		const full = jsonSchema(this.compiler, node, resultForm);
+		let plan = full;
+		if (!resultForm && !fn.fixedRegisters && !fn.pure) {
+			const direct = this.literalJson(fn, node, full.nodes);
 			if (direct !== undefined) return direct;
+			plan = projectJsonSchema(this.compiler, node, full) ?? full;
 		}
 		const text = fn.expression(node.arguments[0]);
-		return this.op(fn, resultForm ? 210 : 209, [text, fn.loadConstant(schema, node)], node, true);
+		const value = this.op(fn, resultForm ? 210 : 209, [text, fn.loadConstant(plan.schema, node)], node, true);
+		if (plan.sites) fn.recordJsonScalar(node, value, plan.sites);
+		if (plan.dataSites) {
+			fn.jsonDataSites ??= new Set();
+			for (const site of plan.dataSites) fn.jsonDataSites.add(site);
+		}
+		return value;
 	}
 	call(fn, node) {
 		const bigint = this.bigint.call(fn, node); if (bigint !== undefined) return bigint;

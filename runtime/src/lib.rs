@@ -906,6 +906,9 @@ impl Package {
             if self.constants().iter().any(|value| matches!(value, Value::JsonSchema(schema) if schema.has_base64())) {
                 language_features.push("json-base64");
             }
+            if self.constants().iter().any(|value| matches!(value, Value::JsonSchema(schema) if schema.projected())) {
+                language_features.push("json-projection");
+            }
         }
         for (index, feature) in language_features.iter().enumerate() {
             if index != 0 {

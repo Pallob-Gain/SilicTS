@@ -2301,3 +2301,9 @@ The combined projection, module owner and type-flow tests passed (47 cases). Aga
 ### S5 · Linker readback correction
 
 The first Music verification exposed an assumption about static field names. Generated firmware borrows literals, while the host readback creates a process-lifetime table with owned names. Both now compute the same key charge. The focused wide mixed layout test covers local, fixed and host readback layouts.
+
+### S2b · Selective typed JSON
+
+The compiler proves a closed set of root reads from the AST. The loader verifies the field mask once and firmware only links the projected reader when a schema requires it. Selective reads preserve complete schema validation. A single required scalar can bypass both the result object and property lookup. Escaping identities, mutation and dynamic keys preserve the full decoder.
+
+The [ESP32-S3 comparison](es3c28p-typed-checks.md#selective-json-on-es3c28p) caught a slower first attempt. With the dedicated flat path, median per-parse time was 65.33 µs for full, 53.89 µs for two fields, 47.70 µs for one and 46.41 µs for validation. The 33 decoder tests, six compiler proofs and focused changing-input checks passed.

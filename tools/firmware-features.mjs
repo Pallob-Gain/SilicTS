@@ -340,7 +340,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	// Keep language runtime selection separate from the legacy hardware manifest.
 	// These selectors come from the verified package, not source text or imports.
 	if (!validSelectors(valueOperations)) throw new Error('Invalid firmware value operation selection');
-	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'wide-records', 'json-decode', 'json-base64', 'iterator-protocols', 'generators'].includes(feature)
+	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'wide-records', 'json-decode', 'json-base64', 'json-projection', 'iterator-protocols', 'generators'].includes(feature)
 		|| languageFeatures.indexOf(feature) !== index)) throw new Error('Invalid firmware language feature selection');
 	if (languageFeatures.includes('bigint') || valueOperations.some(operation => operation >= 134 && operation <= 138)) cargoFeatures.push('bigint');
 	if (languageFeatures.includes('regexp') || valueOperations.some(operation => operation >= 192 && operation <= 199)) cargoFeatures.push('regexp');
@@ -353,6 +353,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	}
 	if (languageFeatures.includes('json-decode') || valueOperations.includes(209) || valueOperations.includes(210)) cargoFeatures.push('json-decode');
 	if (languageFeatures.includes('json-base64')) cargoFeatures.push('json-base64');
+	if (languageFeatures.includes('json-projection')) cargoFeatures.push('json-projection');
 	if (valueOperations.includes(128)) cargoFeatures.push('json-stringify');
 	if (valueOperations.includes(129)) cargoFeatures.push('json-parse');
 	if (valueOperations.includes(211)) cargoFeatures.push('string-switch');

@@ -10,6 +10,10 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::mem::{size_of, size_of_val};
 
+#[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+#[path = "projection.rs"]
+mod projection;
+
 const MAX_INPUT: usize = 65536;
 const MAX_DEPTH: usize = 16;
 const MAX_VALUES: usize = 256;
@@ -105,7 +109,8 @@ struct Direct {
     // All counts fit within the existing word. The entire wire schema
     // is at most 65,536 bytes and a direct plan has at most 64 keys.
     key_bytes: u16,
-    required_prefix: u8,
+    // Number of keys in the canonical cached shape.
+    shape_len: u8,
     required_count: u8,
 }
 
@@ -234,7 +239,7 @@ impl<'a> Reader<'a> {
         }
         Ok(id)
     }
-    fn node(&mut self, nodes: &[Node]) -> crate::Result<Node> {
+    fn node(&mut self, nodes: &[Node], projected: bool) -> crate::Result<Node> {
         self.height = 1;
         let node = match self.byte()? {
             0 => Node::Literal(Literal::Null),
@@ -305,7 +310,7 @@ impl<'a> Reader<'a> {
                     Field::check_plan(&fields)?;
                 }
                 let required = fields.iter().take_while(|f| !f.optional()).count();
-                let direct = if tag == 15 && (1..=MAX_DIRECT).contains(&count)
+                let direct = if !projected && tag == 15 && (1..=MAX_DIRECT).contains(&count)
                     && (leaves != 0 || required >= 2 || required == count)
                     && fields.iter().any(|f| f.optional() || !matches!(nodes[f.child as usize],
                         Node::Bool | Node::Number | Node::Primitive(_)
@@ -315,7 +320,7 @@ impl<'a> Reader<'a> {
                     let key_bytes = fields.iter().map(|f| f.key.len()).sum::<usize>();
                     Some(Box::new(Direct {
                         key_bytes: u16::try_from(key_bytes).map_err(|_| INVALID)?,
-                        required_prefix: required as u8,
+                        shape_len: required as u8,
                         required_count: fields.iter().filter(|f| !f.optional()).count() as u8,
                         alternate: (leaves >= 8).then(|| {
                             self.storage += size_of::<RefCell<Alternate>>();
@@ -337,7 +342,7 @@ impl<'a> Reader<'a> {
                     use crate::record_layout::{Layout, MAX_FIELDS};
                     // Check eligibility first. Mixed schemas need no temporary
                     // copies of the keys preceding their first reference field.
-                    if count > 0
+                    if !projected && count > 0
                         && count <= MAX_FIELDS
                         && fields
                             .iter()
@@ -496,7 +501,9 @@ impl Schema {
             // Keep the old logical charge even when the bytes live in flash.
             storage: size_of::<(Box<[u8]>, Box<[Node]>, usize)>() + bytes.len(),
         };
-        if reader.byte()? != 1 {
+        let version = reader.byte()?;
+        if version != 1 && !(cfg!(any(not(target_os = "espidf"), feature = "json-projection"))
+            && matches!(version, 2 | 3)) {
             return Err(INVALID.into());
         }
         reader.flag()?;
@@ -507,8 +514,12 @@ impl Schema {
         reader.heights.reserve_exact(n);
         let mut nodes = Vec::with_capacity(n);
         for _ in 0..n {
-            let node = reader.node(&nodes)?;
+            let node = reader.node(&nodes, version != 1 && nodes.len() + 1 == n)?;
             nodes.push(node);
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+        if version != 1 {
+            projection::install(&mut reader, &mut nodes, version)?;
         }
         if !reader.data.is_empty() {
             return Err(INVALID.into());
@@ -531,11 +542,19 @@ impl Schema {
     // the slower out-of-order and escaped-key paths and incomplete objects.
     pub(crate) fn flat_growth(&self, input: usize) -> Option<usize> {
         let Node::Object(object) = self.nodes.last()? else { return None };
+        #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+        if self.projected() {
+            return projection::flat_growth(object, input);
+        }
         let plan = object.direct.as_ref()?;
         if !matches!(object.fields.first()?.action,
             Action::Number | Action::Text | Action::Primitive | Action::Bool)
         { return None; }
         Some(crate::values::flat_json_charge(object.fields.len(), usize::from(plan.key_bytes) + input.min(MAX_DECODED)))
+    }
+
+    pub(crate) fn projected(&self) -> bool {
+        self.bytes[0] != 1
     }
 
     pub(crate) fn has_base64(&self) -> bool {
@@ -1137,6 +1156,12 @@ impl<'a> Cursor<'a> {
     }
     fn number(&mut self) -> Decoded<&'a str> {
         let start = self.pos;
+        self.scan_number()?;
+        Ok(&self.text[start..self.pos])
+    }
+
+    #[inline]
+    fn scan_number(&mut self) -> Decoded<bool> {
         self.eat(b'-');
         if self.eat(b'0') {
             if matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -1148,13 +1173,14 @@ impl<'a> Cursor<'a> {
         if self.eat(b'.') {
             self.digits()?;
         }
-        if self.eat(b'e') || self.eat(b'E') {
+        let exponent = self.eat(b'e') || self.eat(b'E');
+        if exponent {
             if !self.eat(b'-') {
                 self.eat(b'+');
             }
             self.digits()?;
         }
-        Ok(&self.text[start..self.pos])
+        Ok(exponent)
     }
     // A group of up to nine digits always fits in a u32. On a 32-bit
     // MCU this avoids a wide multiply at every byte, even for a u64 ID.
@@ -1787,6 +1813,10 @@ impl<'a, 's> Decoder<'a, 's, '_> {
     ) -> Decoded<Value> {
         let (fields, direct) = match node {
             Node::Object(obj) => {
+                #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+                if depth == 1 && self.schema.projected() {
+                    return self.projected_object(obj, depth);
+                }
                 let mut direct = obj.direct.as_deref();
                 if let Some(plan) = direct {
                     if matches!(obj.fields[0].action, Action::Number | Action::Text | Action::Primitive | Action::Bool) {
@@ -1797,7 +1827,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                         }
                         // The flat cache belongs to the complete shape. Never
                         // let a fallback install its shorter required prefix.
-                        if usize::from(plan.required_prefix) < obj.fields.len() {
+                        if usize::from(plan.shape_len) < obj.fields.len() {
                             direct = None;
                         }
                     }
@@ -1827,7 +1857,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             // shapes. Later fields append in wire order. Missing optionals
             // must never add keys, slots or quota charges.
             let shape = direct.and_then(|plan| {
-                let prefix = &fields[..usize::from(plan.required_prefix)];
+                let prefix = &fields[..usize::from(plan.shape_len)];
                 self.registry.schema_shape(&plan.shape, prefix.iter().map(|f| f.key.as_ref()))
             });
             if let Some(shape) = shape {
@@ -2281,6 +2311,96 @@ mod tests {
         schema(&[&[2], &[3], &[1], &object])
     }
 
+    fn project(s: &Schema, version: u8, mask: u8) -> crate::Result<Schema> {
+        let mut bytes = s.bytes().to_vec();
+        bytes[0] = version;
+        bytes.push(mask);
+        Schema::parse(&bytes)
+    }
+
+    #[test]
+    fn projection_masks_are_checked_before_use() {
+        let s = device_schema(true);
+        for (version, mask) in [(2, 7), (2, 8), (3, 0), (3, 3), (3, 8), (4, 1)] {
+            assert!(project(&s, version, mask).is_err());
+        }
+        let optional = schema(&[&[2], &[6, 1, 0, 1, 0, b'x', 0, 0, 1]]);
+        assert!(project(&optional, 3, 1).is_err());
+        let array = schema(&[&[2], &[5, 0, 0]]);
+        assert!(project(&array, 2, 0).is_err());
+        let mut bytes = project(&s, 2, 1).unwrap().bytes().to_vec();
+        bytes.pop();
+        assert!(Schema::parse(&bytes).is_err());
+        bytes.extend([0, 0]);
+        assert!(Schema::parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn projected_root_validates_skipped_fields_without_retaining_the_object() {
+        let s = device_schema(true);
+        let input = r#"{"z":true,"y":"\uD83D\uDE80","x":-0}"#;
+        let mut registry = Registry::default();
+        let mut buffers = crate::buffers::Registry::default();
+        let before = registry.storage_bytes();
+        for (version, mask, expected) in [
+            (2, 0, Value::Undefined),
+            (3, 1, Value::Number(-0.0)),
+            (3, 2, Value::String("🚀".into())),
+            (3, 4, Value::Bool(true)),
+        ] {
+            let plan = project(&s, version, mask).unwrap();
+            let value = plan.decode(input, &mut registry, &mut buffers, &mut 0).unwrap();
+            assert_eq!(value, expected);
+            if let Value::Number(n) = value { assert!(n.is_sign_negative()); }
+            assert_eq!(registry.storage_bytes(), before);
+            for bad in [
+                r#"{"z":false,"x":1}"#, r#"{"x":1,"y":"\uD800","z":false}"#,
+                r#"{"x":1e9999,"y":"s","z":true}"#,
+                &format!(r#"{{"x":{},"y":"s","z":true}}"#, "9".repeat(309)),
+                r#"{"x":2.3e,"z":true,"y":"s"}"#, r#"{"x":1,"y":[],"z":true}"#,
+                r#"{"z":true,"y":"a","x":1,"\u0079":"b"}"#, r#"{"x":2,"y":"s","z":false}!"#,
+                r#"{"x":2,"y" 0,"z":true}"#, r#"{"x":2,"y":"s","z":false,"more":[}"#,
+                &format!(r#"{{"x":1,"y":"{}\u20ac","z":false}}"#, "a".repeat(MAX_DECODED - 2)),
+            ] {
+                let a = parse(&s, bad).unwrap_err();
+                let b = parse(&plan, bad).unwrap_err();
+                assert_eq!((a.code, a.path, a.offset), (b.code, b.path, b.offset));
+            }
+        }
+        let subset = project(&s, 2, 5).unwrap();
+        let result = subset.decode(input, &mut registry, &mut buffers, &mut 0).unwrap();
+        assert_eq!(field(&result, "z"), Value::Bool(true));
+        let Value::Object(out) = result else { panic!() };
+        assert!(out.borrow().properties.find("y").is_none());
+    }
+
+    #[test]
+    fn projected_nested_objects_and_arrays_keep_paths_and_limits() {
+        // {x: number, rows: {id: number}[]}
+        let s = schema(&[
+            &[2], &[6, 1, 0, 2, 0, b'i', b'd', 0, 0, 0], &[5, 1, 0],
+            &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 4, 0, b'r', b'o', b'w', b's', 2, 0, 0],
+        ]);
+        let plan = project(&s, 3, 1).unwrap();
+        assert_eq!(plan.flat_growth(32), None);
+        let mut r = Registry::default();
+        let before = r.storage_bytes();
+        let input = r#"{"rows":[{"id":1},{"id":2}],"x":5}"#;
+        assert_eq!(plan.decode(input, &mut r, &mut crate::buffers::Registry::default(), &mut 0).unwrap(),
+                   Value::Number(5.0));
+        assert_eq!(r.storage_bytes(), before);
+        for bad in [
+            r#"{"x":2,"rows":[{"id":1},{"id":false}]}"#,
+            r#"{"x":2,"rows":[{}]}"#,
+            r#"{"x":2,"rows":[{"id":1,"id":1}]}"#,
+            &format!(r#"{{"x":1,"rows":[{}]}}"#, [r#"{"id":1}"#; 130].join(",")),
+        ] {
+            let a = parse(&s, bad).unwrap_err();
+            let b = parse(&plan, bad).unwrap_err();
+            assert_eq!((a.code, a.path, a.offset), (b.code, b.path, b.offset));
+        }
+    }
+
     #[test]
     fn rejects_corrupted_field_actions_ordinals_and_forward_references() {
         let s = device_schema(true);
@@ -2636,7 +2756,7 @@ mod tests {
         let planned = make(true);
         let plain = make(false);
         let Node::Object(object) = planned.nodes.last().unwrap() else { panic!() };
-        assert_eq!(object.direct.as_ref().unwrap().required_prefix, 2);
+        assert_eq!(object.direct.as_ref().unwrap().shape_len, 2);
         assert!(planned.flat_growth(200).is_none());
         let observe = |schema: &Schema, text: &str, other| {
             let mut registry = Registry::default();
