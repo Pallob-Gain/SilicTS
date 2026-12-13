@@ -107,11 +107,14 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		return plan;
 	}
 
-	return node => {
+	return (node, allowEmpty = false) => {
 		const args = node.arguments ?? [];
 		if (args.length > 31 || args.some(ts.isSpreadElement)) return;
 		const plan = describe(node.expression);
-		if (!plan?.fields.length || plan.params.length !== args.length) return;
+		if (!plan || plan.params.length !== args.length) return;
+		// A stateless class has no layout to encode but can be a proven
+		// receiver when all its methods reduce to scalar operations.
+		if (!plan.fields.length) return allowEmpty ? { fields: [], inputs: [] } : undefined;
 		const fields = [], inputs = [];
 		for (const { key, kind, arg, initializer } of plan.fields) {
 			const value = initializer ?? args[arg];

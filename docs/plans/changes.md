@@ -2159,3 +2159,14 @@ moved from 112.563 to 81.547 µs per full record, from 153.172 to 76.781 µs
 with four keys omitted and from 196.266 to 76.578 µs in reversed order.
 Application flash grew by 10,176 bytes. Linker RAM stayed at 76,711 bytes.
 The bounded permutation cache uses runtime memory, excluded from that RAM figure.
+
+### Scalar receivers for read-only class families
+
+Eligible [numeric methods and getters](../object-layout-guide.md#read-only-numeric-methods)
+can read local inputs selected at construction or reassignment. When alternatives
+disagree on an operator the compiler can share the operands and emit just the
+arithmetic choice. Tests cover nested conditional side effects, stateless
+strategies, loop replacement, signed zero, typed wrapping and alias fallback.
+The twelve-receiver probe on ES3C28P took 0.744 µs per call including the
+loop, down from 24.874 µs. The same package bytes were reproduced after
+the conditional and stateless extensions.

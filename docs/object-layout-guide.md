@@ -254,7 +254,7 @@ through the full class environment. Instances that participate in
 `instanceof` keep the prototype needed for that check.
 
 An interface can refer to several implementations. For a closed set of up
-to eight alternatives the compiler can carry a local selector from the
+to sixteen alternatives the compiler can carry a local selector from the
 original conditional or pass one to a private helper. A call then branches
 to the appropriate native method, getter or setter. Shared inherited targets
 collapse to one direct call. A callback escape, dynamic key write or
@@ -265,10 +265,45 @@ assignments, the compiler checks every possible receiver. Distinct
 classes can share one selector value if the same declarations supply
 **all** their visible methods and accessors. The actual receiver keeps
 its own fields and identity. A single inherited member common to every
-receiver needs no selector. If more than eight different member tables
+receiver needs no selector. If more than sixteen different member tables
 remain, calls that need a choice keep ordinary dispatch. The
 [family probe](../tests/fixtures/receiver-families.ts) exercises twelve
 classes, three distinct tables and two different override boundaries.
+
+### Read-only numeric methods
+
+A local receiver that never escapes can disappear altogether. For example,
+the two classes below differ only in the correction applied to a sample.
+
+```ts
+class Sensor {
+    constructor(public offset: number) {}
+    read(n: number) { return n + this.offset; }
+}
+class Calibrated extends Sensor {
+    override read(n: number) { return n + this.offset + 2; }
+}
+function sum(corrected: boolean) {
+    const sensor = corrected ? new Calibrated(5) : new Sensor(1);
+    let total = 0;
+    for (let i = 0; i < 64; i++) total += sensor.read(i);
+    return total;
+}
+```
+
+The [compiler pass](../compiler/scalar-dispatch.mjs) evaluates the original
+condition once. It stores the selected offset and correction in local slots.
+The loop reads the slots and performs the additions. Replacing a receiver
+updates the slots at the successful assignment. Different arithmetic operators
+may need up to two branches per site. The compiler preserves operation order,
+the sign of zero and fixed-width wrapping.
+
+This requires copy-only constructors and up to two read-only method or getter
+sites with small arithmetic expressions. Aliasing, observing identity, capturing
+the instance, calling through a dynamic key or mutating its fields rules out
+this transformation. Other direct calls and checked dispatch remain available.
+
+### Local slots
 
 For a small, nonescaping class the compiler can replace the object with
 local slots, including across a loop.

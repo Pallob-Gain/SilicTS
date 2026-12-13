@@ -1,6 +1,7 @@
 // SilicTS ordinary values and source-library lowering. Project license not selected.
 import ts from 'typescript';
 import { recordLayout } from './records.mjs';
+import { bindReceiver } from './scalar-dispatch.mjs';
 import { bindCarried } from './carried-classes.mjs';
 import { jsonSchema, literalJsonRecord, requestSchema } from './json-schema.mjs';
 import { OP } from './bytecode.mjs';
@@ -166,9 +167,11 @@ export class LibraryLanguage {
 	// reference fields retain the original rooted value without a container.
 	promoteRecord(fn, declaration) {
 		if (fn.promotedAliases?.has(declaration)) return true;
-		const heap = this.compiler.typedHeap, plan = heap?.localRecords?.get(declaration);
+		const heap = this.compiler.typedHeap, receiver = heap?.scalarReceivers?.get(declaration);
+		const plan = receiver ?? heap?.localRecords?.get(declaration);
 		if (!plan || fn.fixedRegisters || fn.async || fn.generator || fn.local(declaration.name) ||
 			this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(declaration.name))) return false;
+		if (receiver) return bindReceiver(fn, declaration, receiver);
 		if (plan.replacements) return bindCarried(fn, heap, declaration, plan);
 		const { node, keys, sites } = plan;
 		// Only erased, copy-only constructors have no prototype work,

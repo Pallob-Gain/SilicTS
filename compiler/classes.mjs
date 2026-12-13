@@ -4,6 +4,7 @@ import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice } from './class-choices.mjs';
+import { emitReceiver } from './scalar-dispatch.mjs';
 import { typedHeapSites } from './typed-heap.mjs';
 import { reserveLayout } from './records.mjs';
 
@@ -1112,6 +1113,8 @@ export class ClassLanguage {
 	}
 	reference(fn, node) {
 		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
+		const scalar = fn.scalarMethods?.get(node);
+		if (scalar) return { get: () => emitReceiver(fn, node, scalar) };
 		const managed = this.compiler.typedHeap?.managedFields.get(node);
 		if (managed && !fn.fixedRegisters) {
 			// Only closed constructor copies qualify. There is no accessor to
@@ -1194,6 +1197,11 @@ export class ClassLanguage {
 			return { method, target };
 	}
 	call(fn, node) {
+		const scalar = fn.scalarMethods?.get(node);
+		if (scalar) {
+			this.lib.checkArguments(node);
+			return emitReceiver(fn, node, scalar);
+		}
 		const projection = this.compiler.typedHeap?.fieldCalls.get(node);
 		if (projection?.receiver) {
 			this.lib.use(fn, node);

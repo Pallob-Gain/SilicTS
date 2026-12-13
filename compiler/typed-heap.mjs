@@ -1,6 +1,7 @@
 // SilicTS closed scalar field proofs for UVM38. Project license not selected.
 import ts from 'typescript';
 import { reserveLayout } from './records.mjs';
+import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
 import { constructorPlans } from './class-layouts.mjs';
 import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
@@ -670,5 +671,6 @@ export function typedHeapSites(compiler, classes) {
 	heap.projections = projectClasses(compiler, heap, {
 		classUses, uses, scalar, kindOf, stableWrite, inert, keyOf, chainRead, outer,
 	});
+	heap.scalarReceivers = scalarReceivers(compiler, heap, roots, uses, { scalar, kindOf, chainRead, planFor });
 	return heap;
 }

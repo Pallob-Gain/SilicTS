@@ -299,7 +299,7 @@ test('stable aliases share local field registers and inherited calls use their c
 	assert.ok(!body('tick').some(i => i.op === OP.CELL_GET));
 	// The common inherited method also qualifies for a numeric projection.
 	assert.deepEqual(targets('shared'), []);
-	assert.ok(body('shared').some(i => i.op === OP.FIELD_GET));
+	assert.ok(!body('shared').some(i => i.op === OP.FIELD_GET || i.op === OP.STRUCT_NEW));
 	assert.ok(body('shared').some(i => i.op === OP.ADD));
 	assert.ok(!body('shared').some(i => i.op === OP.INVOKE_METHOD));
 	assert.equal(body('shared').filter(i => i.op === OP.JUMP_FALSE).length, 1);
@@ -349,22 +349,111 @@ test('one selector serves direct calls and private helpers with different receiv
 	assert.equal(body('reverse').filter(i => i.op === OP.JUMP_FALSE).length, 2);
 });
 
-test('twelve assigned classes share three complete tables with two targets per access', () => {
+function checkProjected(fixture) {
+	const { body } = inspect(fixture);
+	const code = body('measure');
+	assert.ok(!code.some(i => [OP.CALL, OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET].includes(i.op)));
+	assert.ok(code.some(i => i.op === OP.ADD));
+	// Retain the observable identity in a separate copy of the fixture.
+	// It must still use the proven receiver selector and retain its data.
+	return inspect(fixture.replace('let sum = 0;', 'console.log(item === item); let sum = 0;'));
+}
+
+test('twelve assigned classes share data across methods and getters or use three tables if observed', () => {
 	const fixture = readFileSync(new URL('./fixtures/receiver-families.ts', import.meta.url), 'utf8');
-	const { body, targets } = inspect(fixture);
+	const { body, targets } = checkProjected(fixture);
 	assert.deepEqual(targets('measure'), ['Base_read', 'Middle_read', 'Base_offset', 'Last_offset']);
 	assert.ok(!body('measure').some(i => i.op === OP.INVOKE_METHOD));
 });
 
-test('twelve distinct assigned overrides use a single argument window and return slot', () => {
+test('twelve distinct assigned overrides project once or share a window when identity escapes', () => {
 	const fixture = readFileSync(new URL('./fixtures/receiver-distinct.ts', import.meta.url), 'utf8');
-	const { body, targets } = inspect(fixture);
+	const { body, targets } = checkProjected(fixture);
 	const code = body('measure'), calls = code.filter(i => i.op === OP.CALL);
 	assert.equal(calls.length, 12);
 	assert.equal(new Set(targets('measure')).size, 12);
 	assert.equal(new Set(calls.map(i => i.start)).size, 1);
 	assert.equal(new Set(calls.map(i => i.dest)).size, 1);
 	assert.ok(!code.some(i => i.op === OP.INVOKE_METHOD));
+});
+
+const replacement = `
+class Probe {
+	constructor(public x: number) {}
+	read(k: number) { return (this.x + k) * 2; }
+	get bias() { return this.x; }
+}
+class Adjusted extends Probe {
+	override read(k: number) { return (this.x + k) * 3; }
+	override get bias() { return this.x + 5; }
+}
+function change() {
+	let p = new Probe(2);
+	let sum = 0;
+	for (let i = 0; i < 5; i++) {
+		if (i === 1) p = new Adjusted(i);
+		if (i === 3) p = new Probe(0);
+		sum += p.read(i) + p.bias;
+	}
+	return sum;
+}
+class Identity {
+	constructor(public origin: number) {}
+	read() { return this.origin; }
+}
+class Shift extends Identity { override read() { return this.origin + 2; } }
+function signedZero(flag: boolean) {
+	let a = new Identity(-0);
+	if (flag) a = new Shift(-0);
+	return 1 / a.read() < 0;
+}
+class Word {
+	constructor(public n:i32) {}
+	add(k:i32):i32 { return this.n + k; }
+}
+function wrap() {
+	const w = new Word(i32(2147483647));
+	return Number(w.add(i32(1)));
+}
+function alias() {
+	const p = new Probe(2);
+	const other = p;
+	other.x = 13;
+	return p.read(1);
+}
+class Increase { read(n:number) { return n + 3; } }
+class Scale extends Increase { override read(n:number) { return n * 2; } }
+class Decrease extends Increase { override read(n:number) { return n - 5; } }
+function branches(index: number) {
+	const r = index++ === 0 ? new Probe(9) : index++ === 2 ? new Adjusted(7) : new Probe(3);
+	return r.read(2) + index;
+}
+function select() {
+	let r = new Increase();
+	let sum = 0;
+	for (let i = 0; i < 7; i++) {
+		if (i === 1) r = new Scale();
+		if (i === 4) r = new Decrease();
+		sum += r.read(i);
+	}
+	return sum;
+}
+function optional() {
+	const p = new Probe(2);
+	return p?.read(1) + p?.bias;
+}
+console.log(change(),signedZero(false),signedZero(true),wrap(),alias(),optional(),select(),branches(0),branches(1),branches(2));
+`;
+
+test('projected methods keep replacements, getter selection, signed zero and exact primitive arithmetic', { timeout: 180000 }, async t => {
+	const { body } = inspect(replacement);
+	// A chain following a scalar result also uses the receiver during chain lowering.
+	const chain = inspect(replacement.replace('p?.read(1) + p?.bias', 'p.read(1)?.toString()'));
+	assert.ok(chain.body('optional').some(i => i.op === OP.STRUCT_NEW || i.op === OP.CALL));
+	for (const name of ['change', 'signedZero', 'wrap', 'select', 'branches'])
+		assert.ok(!body(name).some(i => [OP.CALL, OP.STRUCT_NEW, OP.INVOKE_METHOD, OP.FIELD_GET].includes(i.op)), name);
+	assert.ok(body('wrap').some(i => i.op === OP.PRIMITIVE && (i.start >>> 8) === 1));
+	await compareTyped(t, replacement, ['47 true false -2147483648 28 8 15 23 30 14'], () => {});
 });
 
 const family = Array.from({length: 16}, (_, i) => i);

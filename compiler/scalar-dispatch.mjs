@@ -1,0 +1,249 @@
+// SilicTS scalar replacement for closed, read-only method families.
+// Project license not selected.
+import ts from 'typescript';
+import { OP } from './bytecode.mjs';
+
+const K = ts.SyntaxKind, NUMBER = 11;
+const arithmetic = new Map([[K.PlusToken, OP.ADD], [K.MinusToken, OP.SUB], [K.AsteriskToken, OP.MUL]]);
+
+// Translate a tiny method to a tree of exact argument, own field and literal
+// reads. No receiver may escape. In particular, getters on the RHS, captures,
+// coercion and calls through another method must keep the ordinary call path.
+function formula(compiler, method, args, fields, scalar, kindOf) {
+	if (!method || method.asteriskToken || method.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
+		method.typeParameters || method.body?.statements.length !== 1 ||
+		method.parameters.length !== args.length || args.length > 3) return;
+	const { checker, primitiveLanguage } = compiler;
+	const statement = method.body.statements[0], signature = checker.getSignatureFromDeclaration(method);
+	if (!signature || !ts.isReturnStatement(statement) || !statement.expression) return;
+	const kind = kindOf(checker.getReturnTypeOfSignature(signature));
+	if (!kind || kind > NUMBER) return;
+	const parameters = new Map();
+	for (const [arg, param] of method.parameters.entries()) {
+		if (!ts.isIdentifier(param.name) || param.name.text === 'this' || param.dotDotDotToken ||
+			param.initializer || param.questionToken || ts.isSpreadElement(args[arg]) ||
+			kindOf(checker.getTypeAtLocation(param.name)) !== kind || scalar(args[arg]) !== kind) return;
+		parameters.set(compiler.resolveSymbol(param.name), arg);
+	}
+	let operations = 0;
+	function read(node) {
+		if (ts.isParenthesizedExpression(node)) return read(node.expression);
+		if (ts.isIdentifier(node)) {
+			const arg = parameters.get(compiler.resolveSymbol(node));
+			if (arg !== undefined) return { arg };
+		} else if (ts.isNumericLiteral(node)) {
+			// A fixed-width literal must carry the same conversion at its original site.
+			if (scalar(node) !== kind) return;
+			const literal = kind === NUMBER ? Number(node.text) : primitiveLanguage.constantValue(node, kind);
+			if (literal !== undefined) return { literal };
+		} else if (ts.isPropertyAccessExpression(node) && node.expression.kind === K.ThisKeyword &&
+			!node.questionDotToken && ts.isIdentifier(node.name)) {
+			const field = fields.findIndex(([key, type]) => key === node.name.text && type === kind);
+			if (field >= 0 && kindOf(checker.getTypeAtLocation(node)) === kind) return { field };
+		} else if (ts.isBinaryExpression(node) && ++operations <= 4) {
+			const op = arithmetic.get(node.operatorToken.kind);
+			if (!op || (primitiveLanguage.kind(node) || NUMBER) !== kind) return;
+			const left = read(node.left), right = read(node.right);
+			if (left && right) return { op, left, right };
+		}
+	}
+	const tree = read(statement.expression);
+	if (tree) return { kind, tree };
+}
+
+// Share operands and arithmetic across overrides with compatible trees.
+// Select it at construction, including replacements in a loop. Preserve
+// floating-point grouping, and use -0 for an absent trailing addition so
+// even an input of -0 retains its sign.
+function combine(rows, kind, lanes) {
+	const initial = lanes.length;
+	let alternatives = 0;
+	function slot(items) {
+		let index = lanes.findIndex(lane => lane.every((v, i) =>
+			v.field === items[i].field && Object.is(v.literal, items[i].literal)));
+		if (index < 0) index = lanes.push(items) - 1;
+		return index;
+	}
+	function merge(items) {
+		const [first] = items;
+		if (first.op !== undefined) {
+			if (items.some(item => item.op === undefined)) return;
+			const left = merge(items.map(item => item.left)), right = merge(items.map(item => item.right));
+			if (!left || !right) return;
+			const ops = [...new Set(items.map(item => item.op))];
+			if (ops.length === 1) return { op: first.op, left, right };
+			// Factor out both operands and choose only the differing operation.
+			// At most two native branches per site, even for sixteen classes.
+			alternatives += ops.length - 1;
+			if (alternatives > 2) return;
+			const tests = ops.slice(0, -1).map(op => slot(items.map(item => ({ literal: item.op === op }))));
+			return { ops, tests, left, right };
+		}
+		if (first.arg !== undefined) return items.every(item => item.arg === first.arg) ? first : undefined;
+		if (items.some(item => item.op !== undefined || item.arg !== undefined)) return;
+		if (first.literal !== undefined && items.every(item => Object.is(item.literal, first.literal))) return first;
+		return { slot: slot(items) };
+	}
+	const merged = merge(rows);
+	if (merged || kind !== NUMBER) return merged;
+	const trailing = row => row.op === OP.ADD && row.right.literal !== undefined;
+	if (!rows.some(trailing) || rows.every(trailing)) return;
+	lanes.length = initial;
+	alternatives = 0;
+	return merge(rows.map(row => trailing(row) ? row : { op: OP.ADD, left: row, right: { literal: -0 } }));
+}
+
+function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor }) {
+	const symbol = compiler.resolveSymbol(root.name);
+	const owner = ts.findAncestor(root, ts.isFunctionLike);
+	if (!owner || owner.asteriskToken || owner.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
+		!ts.isVariableStatement(root.parent.parent) || !ts.isBlock(root.parent.parent.parent) ||
+		symbol?.declarations?.length !== 1 || compiler.asyncLanguage.captured.has(symbol) ||
+		heap.layouts.has(root.initializer) || heap.localRecords.has(root)) return;
+	const stores = new Map(), sites = [];
+	const conditional = ts.isConditionalExpression(root.initializer);
+	function collect(node) {
+		if (ts.isConditionalExpression(node)) return collect(node.whenTrue) && collect(node.whenFalse);
+		if (!ts.isNewExpression(node) || stores.size === 16) return false;
+		stores.set(node, node);
+		return true;
+	}
+	if (conditional) {
+		if (!collect(root.initializer)) return;
+	} else stores.set(root, root.initializer);
+	for (const id of uses.get(symbol) ?? []) {
+		if (id.pos < root.end || ts.findAncestor(id, ts.isFunctionLike) !== owner) return;
+		const access = id.parent;
+		if (ts.isBinaryExpression(access) && access.left === id && access.operatorToken.kind === K.EqualsToken &&
+			ts.isExpressionStatement(access.parent) && ts.isNewExpression(access.right)) {
+			if (conditional) return;
+			stores.set(id, access.right);
+			continue;
+		}
+		if (!ts.isPropertyAccessExpression(access) || access.expression !== id || ts.isAssignmentTarget(access) ||
+			chainRead(access) || ts.isDeleteExpression(access.parent)) return;
+		const choice = compiler.methodChoices?.get(access), direct = heap.methodSites.get(access);
+		if (choice) {
+			if (conditional ? choice.selector !== root.initializer || choice.arms.length !== stores.size
+				: choice.selector !== root || !choice.stores) return;
+		} else if (!direct) return;
+		const call = access.parent;
+		const method = ts.isCallExpression(call) && call.expression === access;
+		if (method && (call.typeArguments || ts.isOptionalChain(call))) return;
+		sites.push({ access, choice, direct, method });
+	}
+	if (!sites.length || sites.length > 2 || stores.size > 17) return;
+	// Only constructors already proved to copy their arguments in order.
+	// Check actual scalar producers at every store, including derived classes.
+	const layouts = new Map();
+	for (const node of stores.values()) {
+		const layout = planFor(node, true);
+		if (!layout || layout.fields.length > 8 || heap.layouts.has(node) || layout.fields.some(([, kind], i) =>
+			kind > NUMBER || scalar(layout.inputs[i]) !== kind)) return;
+		layouts.set(node, layout);
+	}
+	const lanes = [], reads = new Map();
+	for (const { access, choice, direct, method } of sites) {
+		const site = method ? access.parent : access, args = method ? site.arguments : [];
+		const rows = [];
+		let kind;
+		for (const [store, node] of stores) {
+			const tag = conditional ? rows.length : choice?.stores.get(store);
+			const member = direct ?? choice.arms[typeof tag === 'boolean' ? (tag ? 0 : 1) : tag];
+			const body = method ? member?.method : member?.get;
+			const result = formula(compiler, body, args, layouts.get(node).fields, scalar, kindOf);
+			if (!result || kind && kind !== result.kind) return;
+			kind = result.kind;
+			rows.push(result.tree);
+		}
+		const tree = combine(rows, kind, lanes);
+		if (!tree || lanes.length > 6) return;
+		reads.set(site, { tree, kind, args });
+	}
+	return { lanes, stores, reads, layouts };
+}
+
+export function scalarReceivers(compiler, heap, roots, uses, facts) {
+	const plans = new Map();
+	for (const root of roots) {
+		if (!ts.isNewExpression(root.initializer) && !ts.isConditionalExpression(root.initializer)) continue;
+		const plan = prove(compiler, heap, root, uses, facts);
+		if (plan) plans.set(root, plan);
+	}
+	return plans;
+}
+
+export function bindReceiver(fn, root, plan) {
+	const slots = plan.lanes.map(() => fn.register(root));
+	const store = (node, index) => {
+		// Resolve the class binding at the original new expression (including
+		// its TDZ). No slot is overwritten before all inputs finish evaluating.
+		fn.expression(node.expression);
+		const inputs = plan.layouts.get(node).inputs.map(value => fn.expression(value));
+		for (const [i, lane] of plan.lanes.entries()) {
+			const { field, literal } = lane[index];
+			if (field !== undefined) fn.emit(OP.MOVE, slots[i], inputs[field], 0, node);
+			else fn.emit(OP.CONST, slots[i], fn.compiler.constant(literal, node), 0, node);
+		}
+	};
+	let index = 0;
+	function initialize(node) {
+		if (!ts.isConditionalExpression(node)) return store(node, index++);
+		// Follow the original branch tree. Never evaluate an unused arm or
+		// reread an earlier condition after a nested selector changes it.
+		const other = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));
+		initialize(node.whenTrue);
+		const done = fn.emit(OP.JUMP);
+		fn.patch(other);
+		initialize(node.whenFalse);
+		fn.patch(done);
+	}
+	initialize(root.initializer);
+	if (!ts.isConditionalExpression(root.initializer)) {
+		for (const [target, node] of plan.stores) {
+			if (target === root) continue;
+			const i = index++;
+			(fn.recordAssignments ??= new Map()).set(target.parent, () => store(node, i));
+		}
+	}
+	for (const [site, read] of plan.reads)
+		(fn.scalarMethods ??= new Map()).set(site, { ...read, slots });
+	return true;
+}
+
+export function emitReceiver(fn, site, { tree, kind, args, slots }) {
+	const values = args.map(arg => fn.expression(arg));
+	function emit(node) {
+		if (node.literal !== undefined) return fn.loadConstant(node.literal, site);
+		if (node.arg !== undefined) return values[node.arg];
+		if (node.slot !== undefined) {
+			const copy = fn.register(site);
+			fn.emit(OP.MOVE, copy, slots[node.slot], 0, site);
+			return copy;
+		}
+		const left = emit(node.left), right = emit(node.right);
+		function calculate(operation) {
+			if (kind !== NUMBER) {
+				const op = operation === OP.ADD ? 1 : operation === OP.SUB ? 2 : 3;
+				return fn.compiler.primitiveLanguage.op(fn, kind, op, left, right, site);
+			}
+			const register = fn.register(site);
+			fn.emit(operation, register, left, right, site);
+			return register;
+		}
+		if (!node.ops) return calculate(node.op);
+		const result = fn.register(site), done = [];
+		for (const [i, operation] of node.ops.entries()) {
+			const more = i < node.tests.length;
+			const next = more && fn.emit(OP.JUMP_FALSE, slots[node.tests[i]], 0, 0, site);
+			fn.emit(OP.MOVE, result, calculate(operation), 0, site);
+			if (more) {
+				done.push(fn.emit(OP.JUMP));
+				fn.patch(next);
+			}
+		}
+		for (const jump of done) fn.patch(jump);
+		return result;
+	}
+	return emit(tree);
+}
