@@ -262,6 +262,37 @@ forms return one ordinary number or boolean, or combine two number fields
 with `+`, `-` or `*`. The compiler limits this expansion to two sites per
 helper. See the [record tests](../tests/typed-heap.test.mjs) for examples.
 
+### Passing a fresh class instance straight to a consumer
+
+```ts
+class Entry {
+    constructor(public code: number, public label: string) {}
+}
+function entry(code: number) { return new Entry(code, 'a'); }
+function score(item: Entry) {
+    const previous = item.label;
+    item.label = 'ab';
+    return item.code + previous.length + item.label.length;
+}
+
+let total = 0;
+for (let i = 0; i < 32; i++) total += score(entry(i));
+console.log(total); // 592
+```
+
+The compiler can pass the fields directly, preserve the earlier string
+value and compute both literal lengths at build time. This loop then needs
+no class allocation or managed call for the score. An argument with side
+effects still runs once at its original position, even for a field that
+will be overwritten.
+
+[Temporary record analysis](../compiler/temporary-records.mjs) requires
+an already-proven copy-only layout and a fresh, unobservable instance at
+the call. It handles up to eight numeric or string fields, a straight-line
+consumer of at most five statements and at most two expansions per consumer.
+A potentially early class read, shared instance, method call or observable
+initializer keeps its normal semantics. See the [regression cases](../tests/temporary-records.test.mjs).
+
 ### Read-only module data
 
 At the start of a module the compiler can replace a field read with a literal

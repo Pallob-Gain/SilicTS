@@ -2802,3 +2802,7 @@ Trace direct and address-taken symbols from fixed registration and scalar adapte
 ### Native calls through bounded control flow
 
 Reuse the integer proof to bound one backedge. Charge the executed path, including nested calls and the final failed test. Keep the existing 128-instruction and depth limits. The return-identity pass reuses only live owners after a successful result and preserves all transfer and catch behavior. All 169 AOT unit tests passed, followed by two targeted loop tests including the new nested case. AddressSanitizer checked five generated loads over 22 starts. The Rust runtime was not instrumented.
+
+### Mixed temporary records across calls
+
+A verified copy-only class may be scalarized between a private factory and a straight-line consumer, with no escape of its identity. Field versions preserve the prior string reference across an overwrite. Literal lengths use UTF-16 units. All five focused checks passed, including early factory entry before the class initializes, argument evaluation with mutation, side effects, and simulator/native parity. The ES3C28P fixture reduced 32 such factory calls and consumers from 3,258.5 to 38 µs.

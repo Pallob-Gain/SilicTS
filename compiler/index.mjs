@@ -12,6 +12,7 @@ import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
+import { inlineTemporary } from './temporary-records.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
@@ -970,6 +971,8 @@ class BootstrapCompiler extends Compiler {
 			return fn.callValues(op, callee.id, [...prefix, ...args], node);
 		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
+		const immediate = inlineTemporary(fn, callee, declaration, node);
+		if (immediate !== undefined) return immediate;
 		const length = inlineLiteralLength(fn, callee, declaration, node);
 		if (length !== undefined) return length;
 		const args = callee.recordSignature
