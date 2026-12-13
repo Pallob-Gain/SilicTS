@@ -2810,3 +2810,7 @@ A verified copy-only class may be scalarized between a private factory and a str
 ### Class initialization and dead code
 
 Class pruning now proves that same-file lexical reads in computed names and static values are initialized at definition time. A hoisted call can precede an earlier declaration. Keep its temporal dead zone failure at startup and reset, including shorthand fields and `typeof`. Safe reads still disappear with the unused class. Nine class effect tests and 30 typeflow tests passed.
+
+### Async-from-sync rejection and cleanup order
+
+Use two direct awaits for the value and the consumer on a successful synchronous step. A synchronous throw or failing result accessor closes immediately and reaches the consumer on the rejection turn. A rejected yield closes before its peer jobs. Distinguish genuine async methods and preserve a pending body throw over close failures. Fifteen cursor and range tests passed, including Node ordering, interpreter reset and LLVM range and cleanup checks.

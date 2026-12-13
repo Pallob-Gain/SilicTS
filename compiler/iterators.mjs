@@ -25,7 +25,12 @@ export class IteratorLanguage {
 	symbol(fn,id,node){this.use(fn,node);return fn.loadConstant({symbol:id},node);}
 	operation(fn,op,args,node){this.use(fn,node);return this.lib.op(fn,op,args,node,false);}
 	throwType(fn,message,node){fn.emit(OP.THROW,this.operation(fn,ITERATION.TYPE_ERROR,[fn.loadConstant(message,node)],node));this.compiler.requireExceptions(node);}
-	require(fn,value,op,message,node){const valid=this.operation(fn,op,[value],node),bad=fn.emit(OP.JUMP_FALSE,valid),done=fn.emit(OP.JUMP);fn.patch(bad);this.throwType(fn,message,node);fn.patch(done);}
+	require(fn,value,op,message,node,adapter){
+		const valid=this.operation(fn,op,[value],node),bad=fn.emit(OP.JUMP_FALSE,valid),done=fn.emit(OP.JUMP);
+		fn.patch(bad);
+		if (adapter) this.delaySyncFailure(fn, adapter, node, true);
+		this.throwType(fn,message,node);fn.patch(done);
+	}
 	invoke(fn,method,receiver,args,node){return fn.callValues(OP.INVOKE_METHOD,method,[receiver,...args],node);}
 	method(fn,receiver,key,node){return this.lib.get(fn,receiver,key,node);}
 	nullish(fn,value,node){return this.lib.op(fn,33,[value],node,false);}
@@ -307,58 +312,85 @@ export class IteratorLanguage {
 		// Capture next exactly once, including getters. Builtin iterators use the
 		// existing native cursor operation after this one-time protocol lookup.
 		fn.emit(OP.MOVE,record.next,this.method(fn,record.iterator,fn.loadConstant('next',node),node));
-		this.require(fn,record.next,ITERATION.IS_CALLABLE,'Iterator next is not callable',node);
+		// Reading next belongs to GetIterator itself. A non-callable next
+		// instead fails on the first call through the async-from-sync wrapper.
+		this.require(fn,record.next,ITERATION.IS_CALLABLE,'Iterator next is not callable',node,awaiting && record);
 		const synchronous=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,2,node)),done=fn.emit(OP.JUMP);fn.patch(synchronous);
 		const builtin=collection.op(fn,177,[record.iterator],node),custom=fn.emit(OP.JUMP_FALSE,builtin);
 		fn.emit(OP.CONST,record.mode,this.compiler.constant(0));fn.patch(custom);fn.patch(done);
 		return record;
 	}
-	unwrapSync(fn,result,node,record){
-		const done=this.lib.truthy(fn,this.lib.get(fn,result,fn.loadConstant('done',node),node),node);
-		const value=this.lib.get(fn,result,fn.loadConstant('value',node),node);
-		return this.unwrapSyncStep(fn, value, done, node, record);
+	syncFields(fn, result, node) {
+		const done = this.lib.truthy(fn, this.lib.get(fn, result, fn.loadConstant('done', node), node), node);
+		const value = this.lib.get(fn, result, fn.loadConstant('value', node), node);
+		return { done, value };
 	}
-	// A direct synchronous generator cursor already snapshots both slots.
-	// Keep the original promise reaction, rejection cleanup and job order.
-	unwrapSyncStep(fn, value, done, node, record) {
-		const promise=fn.register(node);fn.emit(OP.PROMISE_RESOLVE,promise,value);
-		const missing=this.lib.undefined(fn,node),pending=this.compiler.asyncLanguage.promiseOperation(fn,0,[promise,missing,missing],node),unwrapped=fn.register(node);
-		if(record&&!record.builtin){
-            const error=fn.register(node),handler=fn.beginHandler(node,error);fn.emit(OP.AWAIT,unwrapped,pending);handler.end=fn.instructions.length;fn.tryDepth--;const success=fn.emit(OP.JUMP);handler.catchPC=fn.instructions.length;
-            const close=fn.emit(OP.JUMP_FALSE,done),finished=fn.emit(OP.JUMP);fn.patch(close);this.close(fn,{...record,awaiting:false},{kind:fn.loadConstant(1,node)},node);fn.patch(finished);fn.emit(OP.THROW,error);fn.patch(success);
-        }else fn.emit(OP.AWAIT,unwrapped,pending);return {done,value:unwrapped};
+	// A synchronous failure in AsyncFromSync becomes a rejected promise.
+	// A real async iterator throwing directly (mode 2) has no such wrapper.
+	delaySyncFailure(fn, record, node, close = false) {
+		let skip;
+		if (!record.knownSync && !record.builtin) {
+			const sync = fn.emit(OP.JUMP_FALSE, this.isMode(fn, record, 2, node));
+			skip = fn.emit(OP.JUMP);
+			fn.patch(sync);
+		}
+		if (close) this.close(fn, { ...record, awaiting: false }, { kind: fn.loadConstant(1, node) }, node);
+		fn.emit(OP.AWAIT, fn.register(node), this.lib.undefined(fn, node));
+		if (skip !== undefined) fn.patch(skip);
 	}
-	// The result of a private numeric generator has no getters, thenables
-	// or rejection path. Its value and the consumer still take two turns.
-	awaitScalarPair(fn, value, flag, node) {
+	// Two jobs for an unobservable result and its consumer. For a close
+	// operation the enclosing handler also covers a rejecting first await.
+	awaitPair(fn, value, flag, node) {
 		fn.emit(OP.AWAIT, fn.register(node), value, 0, node);
 		fn.emit(OP.AWAIT, fn.register(node), flag, 0, node);
 	}
-	// A built-in synchronous cursor cannot expose its IteratorResult. Read
-	// value AND done before suspending (another job may advance an alias).
-	// AsyncFromSync still takes two jobs: unwrap the value, then resume the
-	// consumer. Preserve the second turn on rejection as well as completion.
-	awaitCursor(fn, record, node) {
-		const step = this.compiler.collectionLanguage.cursor(fn, record.iterator, node);
-		const value = fn.register(node), error = fn.register(node);
+	// Snapshot both fields before suspension. Rejection of a yielded value
+	// closes the iterator during the first reaction, before the consumer's
+	// second turn. A throw from next() or a result getter closes immediately
+	// and needs only the consumer turn. Share that cold edge for both errors.
+	awaitSyncStep(fn, step, node, record, call) {
+		if (call) {
+			call.end = fn.instructions.length;
+			fn.tryDepth--;
+		}
+		const value = fn.register(node), error = call?.catchRegister ?? fn.register(node);
 		const handler = fn.beginHandler(node, error);
 		fn.emit(OP.AWAIT, value, step.value);
 		handler.end = fn.instructions.length;
 		fn.tryDepth--;
 		const fulfilled = fn.emit(OP.JUMP);
 		handler.catchPC = fn.instructions.length;
-		fn.emit(OP.AWAIT, fn.register(node), step.done);
+		if (!record.builtin) {
+			const close = fn.emit(OP.JUMP_FALSE, step.done), finished = fn.emit(OP.JUMP);
+			fn.patch(close);
+			call.catchPC = fn.instructions.length;
+			if (!record.knownSync) {
+				const sync = fn.emit(OP.JUMP_FALSE, this.isMode(fn, record, 2, node));
+				fn.emit(OP.THROW, error);
+				fn.patch(sync);
+			}
+			this.close(fn, { ...record, awaiting: false }, { kind: fn.loadConstant(1, node) }, node);
+			fn.patch(finished);
+		}
+		fn.emit(OP.AWAIT, fn.register(node), this.lib.undefined(fn, node));
 		fn.emit(OP.THROW, error);
 		fn.patch(fulfilled);
+		// Await a boolean so the unwrapped value is never assimilated again.
 		const done = fn.register(node);
 		fn.emit(OP.AWAIT, done, step.done);
 		return { value, done };
 	}
 	next(fn,record,node,sent,readDone=true) {
 		const collection=this.compiler.collectionLanguage;
-		if(record.builtin && record.awaiting && this.compiler.packageVersion===38)
-			return this.awaitCursor(fn,record,node);
-		if(record.builtin){const step=collection.next(fn,record.iterator,node);return record.awaiting?{result:step.result,...this.unwrapSync(fn,step.result,node)}:step;}
+		if (record.builtin) {
+			if (record.awaiting && this.compiler.packageVersion === 38)
+				return this.awaitSyncStep(fn, collection.cursor(fn, record.iterator, node), node, record);
+			const step = collection.next(fn, record.iterator, node);
+			if (!record.awaiting) return step;
+			const fields = this.syncFields(fn, step.result, node);
+			return { result: step.result, ...this.awaitSyncStep(fn, fields, node, record) };
+		}
+		const call = record.awaiting && fn.beginHandler(node, fn.register(node));
 		const result=fn.register(node),builtin=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,0,node));
 		fn.emit(OP.MOVE,result,collection.op(fn,174,[record.iterator],node));const customDone=fn.emit(OP.JUMP);fn.patch(builtin);
 		fn.emit(OP.MOVE,result,this.invoke(fn,record.next,record.iterator,sent===undefined?[]:[sent],node));fn.patch(customDone);
@@ -370,7 +402,8 @@ export class IteratorLanguage {
 			// The value of a true async iterator is not Promise-unwrapped by the loop.
 			const exhausted=fn.emit(OP.JUMP_FALSE,done),skipValue=fn.emit(OP.JUMP);fn.patch(exhausted);fn.emit(OP.MOVE,value,this.lib.get(fn,result,fn.loadConstant('value',node),node));fn.patch(skipValue);
 			const finish=fn.emit(OP.JUMP);fn.patch(sync);this.require(fn,result,ITERATION.IS_OBJECT,'Iterator next must return an object',node);
-			step=this.unwrapSync(fn,result,node,record);fn.emit(OP.MOVE,done,step.done);fn.emit(OP.MOVE,value,step.value);fn.patch(finish);return {result,done,value};
+			step = this.awaitSyncStep(fn, this.syncFields(fn, result, node), node, record, call);
+			fn.emit(OP.MOVE, done, step.done);fn.emit(OP.MOVE, value, step.value);fn.patch(finish);return {result,done,value};
 		}
 		this.require(fn,result,ITERATION.IS_OBJECT,'Iterator next must return an object',node);
 		return {result,done:readDone?this.lib.truthy(fn,this.lib.get(fn,result,fn.loadConstant('done',node),node),node):undefined};
@@ -407,7 +440,7 @@ export class IteratorLanguage {
 				const missing = this.lib.undefined(fn, node);
 				// A generator has return(), so its unobservable completion value
 				// is unwrapped before resuming a break, return or original throw.
-				if (record.range) this.awaitScalarPair(fn, missing, missing, node);
+				if (record.range) this.awaitPair(fn, missing, missing, node);
 				else fn.emit(OP.AWAIT, fn.register(node), missing);
 			}
 			fn.patch(done);
@@ -417,20 +450,30 @@ export class IteratorLanguage {
 		// getter/call effects still occur. A generic finally alone cannot do this.
 		const error=fn.register(node),handler=fn.beginHandler(node,error);
 		const method=this.method(fn,record.iterator,fn.loadConstant('return',node),node),present=fn.emit(OP.JUMP_FALSE,this.nullish(fn,method,node));
-		if(record.awaiting&&!record.knownAsync){const asyncMissing=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,2,node)),skip=fn.emit(OP.JUMP);fn.patch(asyncMissing);fn.emit(OP.AWAIT,fn.register(node),this.lib.undefined(fn,node));fn.patch(skip);}
+		if (record.awaiting && !record.knownAsync) this.delaySyncFailure(fn, record, node);
 		const absentDone=fn.emit(OP.JUMP);fn.patch(present);
 		this.require(fn,method,ITERATION.IS_CALLABLE,'Iterator return is not callable',node);
 		const result=this.invoke(fn,method,record.iterator,[],node);
-		if (record.knownAsync) {
-			const awaited = fn.register(node);
-			fn.emit(OP.AWAIT, awaited, result);
-			this.require(fn, awaited, ITERATION.IS_OBJECT, 'Iterator return must return an object', node);
-		} else if(record.awaiting){
-			const sync=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,2,node)),awaited=fn.register(node);fn.emit(OP.AWAIT,awaited,result);
-			this.require(fn,awaited,ITERATION.IS_OBJECT,'Iterator return must return an object',node);const complete=fn.emit(OP.JUMP);fn.patch(sync);
-			this.require(fn,result,ITERATION.IS_OBJECT,'Iterator return must return an object',node);this.unwrapSync(fn,result,node);fn.patch(complete);
-		}else this.require(fn,result,ITERATION.IS_OBJECT,'Iterator return must return an object',node);
+		if (record.awaiting) {
+			let complete;
+			if (!record.knownSync) {
+				const sync = !record.knownAsync && fn.emit(OP.JUMP_FALSE, this.isMode(fn, record, 2, node));
+				const awaited = fn.register(node);
+				fn.emit(OP.AWAIT, awaited, result);
+				this.require(fn, awaited, ITERATION.IS_OBJECT, 'Iterator return must return an object', node);
+				if (!record.knownAsync) { complete = fn.emit(OP.JUMP); fn.patch(sync); }
+			}
+			if (!record.knownAsync) {
+				this.require(fn, result, ITERATION.IS_OBJECT, 'Iterator return must return an object', node);
+				const step = this.syncFields(fn, result, node);
+				this.awaitPair(fn, step.value, step.done, node);
+			}
+			if (complete !== undefined) fn.patch(complete);
+		} else this.require(fn,result,ITERATION.IS_OBJECT,'Iterator return must return an object',node);
 		fn.patch(absentDone);handler.end=fn.instructions.length;fn.tryDepth--;const success=fn.emit(OP.JUMP);handler.catchPC=fn.instructions.length;
+		// One rejection turn for a synchronous throw or the second turn
+		// if the return value itself rejected during its first await.
+		if (record.awaiting && !record.knownAsync) this.delaySyncFailure(fn, record, node);
 		const originalThrow=fn.register(node);fn.emit(OP.EQ,originalThrow,frame.kind,fn.loadConstant(1,node));const replace=fn.emit(OP.JUMP_FALSE,originalThrow),preserve=fn.emit(OP.JUMP);fn.patch(replace);fn.emit(OP.THROW,error);
 		fn.patch(preserve);fn.patch(success);fn.patch(done);
 	}

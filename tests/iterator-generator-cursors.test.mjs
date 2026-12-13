@@ -195,8 +195,9 @@ await consume();
 console.log('complete');
 `, 0, 2));
 
-// One top-level await, five protocol sites for the alias, then next and
-// return for the proven async iterator. The Node oracle checks close order.
+// One top-level await, ten generic sites including the rejection-only
+// adapters, then next and return for the proven async iterator. The Node
+// oracle checks the actual number and order of visible turns.
 test('aliased sources retain protocol lookup and known async iterators still await close', t => check(t, `
 async function consume() {
 	const source = {
@@ -221,7 +222,83 @@ async function consume() {
 }
 await consume();
 console.log('complete');
-`, 0, 8));
+`, 0, 13));
+
+test('async-from-sync defers thrown steps and cleanup, closing yielded rejections before peers', t => check(t, `
+function* records(mode: number): Generator<Promise<number>, void, undefined> {
+	if (mode === 0) throw new Error('next');
+	try {
+		if (mode === 1) yield Promise.reject(new Error('yield'));
+		else yield Promise.resolve(7);
+	} finally {
+		console.log('closing', mode);
+		if (mode === 2 || mode === 4) throw new Error('return');
+		if (mode === 3) yield Promise.reject(new Error('close rejection'));
+	}
+}
+async function tick(label: string) {
+	await 0;
+	console.log(label);
+}
+async function direct(mode: number) {
+	try {
+		for await (const n of records(mode)) {
+			console.log('item', n);
+			tick('after body');
+			if (mode === 4) throw new Error('body');
+			break;
+		}
+	} catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
+}
+async function generic(mode: number) {
+	const cursor = records(mode);
+	try {
+		for await (const n of cursor) {
+			console.log('item', n);
+			tick('after body');
+			if (mode === 4) throw new Error('body');
+			break;
+		}
+	} catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
+}
+for (let i = 0; i < 6; i++) {
+	const usingCursor = direct(i);
+	console.log('direct', i);
+	tick('peer');
+	await usingCursor;
+	const usingProtocol = generic(i);
+	console.log('generic', i);
+	tick('peer');
+	await usingProtocol;
+}
+async function checkGetter() {
+	const iterable = {
+		[Symbol.iterator]() {
+			return {
+				next() { return { done: false as const, get value():number { throw new Error('getter'); } }; },
+				return(): IteratorReturnResult<undefined> { console.log('getter cleanup'); throw new Error('close failed'); }
+			};
+		}
+	};
+	try { for await (const n of iterable) console.log('unexpected', n); }
+	catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
+}
+const getter = checkGetter();
+console.log('getter caller');
+await getter;
+async function realAsync() {
+	const iterable = {
+		[Symbol.asyncIterator]() {
+			return { next(): Promise<IteratorResult<number, undefined>> { throw new Error('direct throw'); } };
+		}
+	};
+	try { for await (const n of iterable) console.log('unexpected', n); }
+	catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
+}
+const real = realAsync();
+console.log('real caller');
+await real;
+`, 1, 42));
 
 test('shadowed protocol symbols and generator helpers use their own definitions', t => check(t, `
 const key: typeof Symbol.asyncIterator = Symbol.asyncIterator;
@@ -244,7 +321,7 @@ async function run() {
 	for (const n of numbers(2)) console.log(n);
 }
 await run();
-`, 0, 6));
+`, 0, 11));
 
 test('private async iterator preserves capture mutations, nested awaits, continue, and early return', t => check(t, `
 async function consume() {

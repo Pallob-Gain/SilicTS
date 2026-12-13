@@ -177,7 +177,7 @@ export class GeneratorLanguage {
         fn.patch(exhausted);
         fn.emit(OP.CONST, value, this.compiler.constant(0, node));
         fn.patch(ready);
-        this.protocol.awaitScalarPair(fn, value, more, node);
+        this.protocol.awaitPair(fn, value, more, node);
         return { record: { builtin: true, awaiting: true, range: true }, start, value, exits: [fn.emit(OP.JUMP_FALSE, more)] };
     }
     expression(fn,node){

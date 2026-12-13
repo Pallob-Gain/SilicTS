@@ -416,14 +416,14 @@ export class ControlFlowLanguage {
 			fn.emit(OP.ADD, index, index, one);
 		} else if (!isIn && this.plainGenerator(fn, node, source)) {
 			protocol.use(fn, node);
-			record = { iterator: source, builtin: false, awaiting };
-			if (awaiting) record.mode = fn.loadConstant(1, node);
+			record = { iterator: source, builtin: false, awaiting, knownSync: true };
 			start = fn.instructions.length;
 			value = fn.register(node);
 			const done = fn.register(node);
+			const call = awaiting && fn.beginHandler(node, fn.register(node));
 			fn.emit(OP.GENERATOR_RESUME, value, 3, (1 << 16) | source, node);
 			fn.emit(OP.GENERATOR_RESUME, done, 4, (1 << 16) | source, node);
-			if (awaiting) value = protocol.unwrapSyncStep(fn, value, done, node, record).value;
+			if (awaiting) value = protocol.awaitSyncStep(fn, { value, done }, node, record, call).value;
 			const enter = fn.emit(OP.JUMP_FALSE, done);
 			exits = [fn.emit(OP.JUMP)];
 			fn.patch(enter);
