@@ -419,10 +419,10 @@ test('mixed classes retain managed identities and pass one module instance throu
 	assert.ok(!body('update').some(i => [OP.CALL, OP.INVOKE, OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
 	assert.ok(body('create').some(i => i.op === OP.STRUCT_NEW));
 	assert.ok(body('bump').some(i => i.op === OP.FIELD_SET));
-	assert.ok(body('bump').some(i => i.op === OP.VALUE_OP && i.b === VALUE.SET));
+	assert.ok(body('bump').some(i => i.op === OP.FIELD_SET && i.argc === 13));
 	for (const consumer of ['show', 'get']) {
-		assert.ok(body(consumer).some(i => i.op === OP.VALUE_OP && i.b === VALUE.GET));
-		assert.ok(!body(consumer).some(i => [OP.CALL, OP.INVOKE, OP.FIELD_GET, OP.CELL].includes(i.op)));
+		assert.ok(body(consumer).some(i => i.op === OP.FIELD_GET && i.argc === 13));
+		assert.ok(!body(consumer).some(i => [OP.CALL, OP.INVOKE, OP.VALUE_OP, OP.CELL].includes(i.op)));
 	}
 });
 
@@ -546,8 +546,8 @@ test('persistent receivers pass through const chains and trace mixed single-scal
 		assert.ok(!body(name).some(i => [OP.CELL_GET, OP.CELL_SET, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
 	assert.ok(body('currentValue').some(i => i.op === OP.FIELD_GET));
 	assert.ok(body('increment').some(i => i.op === OP.FIELD_SET));
-	assert.ok(body('currentLabel').some(i => i.op === OP.VALUE_OP && i.b === VALUE.GET));
-	assert.ok(body('increment').some(i => i.op === OP.VALUE_OP && i.b === VALUE.SET));
+	assert.ok(body('currentLabel').some(i => i.op === OP.FIELD_GET && i.argc === 13));
+	assert.ok(body('increment').some(i => i.op === OP.FIELD_SET && i.argc === 13));
 });
 
 test('escaping callbacks copy a stable receiver while escaping objects keep checked access', () => {

@@ -18,7 +18,7 @@ export function fitsRecordBody(fields, minimumScalars = 1) {
 	return numeric <= 512 && (!roots || fields.length - roots >= minimumScalars);
 }
 
-export function recordLayout(compiler, node, allowMixed = false) {
+export function recordLayout(compiler, node, allowMixed = false, shared = compiler.typedHeap?.sharedRecords) {
 	if (!node.properties.length || node.properties.length > 64) return;
 	const fields = [], keys = new Set();
 	let bytes = 0;
@@ -44,7 +44,7 @@ export function recordLayout(compiler, node, allowMixed = false) {
 	// in one allocation. Reference-only literals retain ordinary shapes.
 	// When a private helper or a module callback shares the owner, a
 	// single proven scalar is enough to justify the mixed payload.
-	if (!fitsRecordBody(fields, compiler.typedHeap?.sharedRecords?.has(node) ? 1 : 2)) return;
+	if (!fitsRecordBody(fields, shared?.has(node) ? 1 : 2)) return;
 	return reserveLayout(compiler, fields, bytes);
 }
 

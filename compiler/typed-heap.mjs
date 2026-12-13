@@ -1,6 +1,6 @@
 // SilicTS closed scalar field proofs for UVM38. Project license not selected.
 import ts from 'typescript';
-import { reserveLayout } from './records.mjs';
+import { recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
 import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
@@ -464,6 +464,10 @@ export function typedHeapSites(compiler, classes) {
 				sites.push([access, { key, kind }]);
 			}
 		}
+		if (!checked.size && instances.length === 1 && managedSites.length) {
+			const origins = new Map([[literal, own]]);
+			for (const [, field] of managedSites) field.origins = origins;
+		}
 		if (checked.size) {
 			if (instances.length !== 1 || projected.length || observesPrototype) return;
 			// Every callback can revisit earlier reads. Follow copies after
@@ -773,11 +777,6 @@ export function typedHeapSites(compiler, classes) {
 	heap.sharedRecords = sharedRecords;
 	heap.literalOwners = [];
 	heap.moduleAliases = new Map();
-	// A retained class can still take the ordinary constructor path. Use
-	// direct traced field operations only after every source got a layout.
-	for (const field of managedFields.values()) {
-		if (field.sources) field.rooted = field.sources.every(node => heap.layouts.has(node));
-	}
 	heap.managedFields = managedFields;
 	const views = new Map();
 	for (const [root, { node, pending, directSites, managedSites, mixedClass, owner: proven }] of sharedInstances) {
@@ -804,6 +803,36 @@ export function typedHeapSites(compiler, classes) {
 			if (ts.isSourceFile(local.valueDeclaration.parent.parent.parent)) shareOwner(local, owner.direct);
 			else copiedCaptures.add(local);
 		}
+	}
+	// A scalar mismatch, even in an unread field, can force the entire
+	// object into ordinary storage. Prove the complete descriptor at every
+	// allocation before selecting a traced slot anywhere in the alias group.
+	// Reserve retained constructors without erasing their prototype reads.
+	function rootedKeys(origins) {
+		let common;
+		for (const [node, own] of origins) {
+			if (compiler.collectionLanguage?.protocol.inlineSources.has(node)) return;
+			const layout = ts.isObjectLiteralExpression(node) ? recordLayout(compiler, node, true, sharedRecords)
+				: heap.layouts.get(node) ?? (constructors.has(node) && reserveLayout(compiler, constructors.get(node)));
+			if (!layout) return;
+			const keys = new Set();
+			for (const [key, kind] of layout.recordLayout) {
+				if (kind === 13) {
+					if (!common || common.has(key)) keys.add(key);
+				} else if (own.get(key) !== kind) return;
+			}
+			if (!keys.size) return;
+			common = keys;
+		}
+		return common;
+	}
+	const rooted = new Map();
+	for (const field of managedFields.values()) {
+		const { origins } = field;
+		if (!origins) continue;
+		if (!rooted.has(origins)) rooted.set(origins, rootedKeys(origins));
+		field.rooted = rooted.get(origins)?.has(field.key);
+		delete field.origins;
 	}
 	shareConstViews(compiler, roots, uses, chainRead, outer, shareOwner);
 	planModuleViews(compiler, heap, uses, views);

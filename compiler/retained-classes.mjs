@@ -102,7 +102,7 @@ export function retainedClasses(compiler, roots, facts) {
 			if (!refs || !refs.every(consumer)) return;
 		}
 		let constructor, layout;
-		const managed = new Set();
+		const managed = new Set(), origins = new Map();
 		for (const node of allocations) {
 			const symbol = compiler.resolveSymbol(node.expression), own = shape(node);
 			if (!symbol || !own || constructor && constructor !== symbol) return;
@@ -112,6 +112,7 @@ export function retainedClasses(compiler, roots, facts) {
 			if ([...own].some(([key, kind]) => !kind && !managed.has(key))) return;
 			constructor = symbol;
 			layout = own;
+			origins.set(node, own);
 		}
 		if (!layout) return;
 		const proven = [];
@@ -123,7 +124,7 @@ export function retainedClasses(compiler, roots, facts) {
 			const actual = checker.getTypeAtLocation(access);
 			if (managed.has(key)) {
 				if (kindOf(actual) || !(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))) return;
-				proven.push([access, { key }]);
+				proven.push([access, { key, origins }]);
 			} else {
 				if (!kind || kindOf(actual) !== kind || ts.isAssignmentTarget(target) && !stableWrite(target, kind)) return;
 				proven.push([access, { key, kind }]);

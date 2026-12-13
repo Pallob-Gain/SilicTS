@@ -1215,8 +1215,8 @@ test('a 64-field inherited factory retains traced aliases through private writes
 		run();`);
 	assert.deepEqual(result.body('make').filter(i => i.op === OP.STRUCT_NEW)
 		.map(i => [i.c >>> 16, i.prototypeRep]), [[65, REP.NULL]]);
-	assert.equal(result.body('change').filter(i => i.op === OP.FIELD_SET).length, 2);
-	assert.equal(result.body('change').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.SET).length, 2);
+	assert.deepEqual(result.body('change').filter(i => i.op === OP.FIELD_SET).map(i => i.c >>> 16), [13, 13, 11, 11]);
+	assert.ok(!result.body('change').some(i => i.op === OP.VALUE_OP && [VALUE.GET, VALUE.SET].includes(i.b)));
 	assert.ok(!result.names.some(name => /_constructor|_definition_|__get_property|__set_property/.test(name)));
 	await checkOutput(t, result.binary, ['false ok:3 b:5 true true 9 61 60']);
 });
@@ -1254,8 +1254,34 @@ test('private mixed literals with one scalar use traced records regardless of de
 	assert.deepEqual(result.body('run').filter(i => i.op === OP.STRUCT_NEW).map(i => i.prototypeRep),
 		[REP.NULL, REP.NULL]);
 	assert.ok(!result.names.some(name => /__get_property|__set_property/.test(name)));
-	assert.equal(result.body('rename').filter(i => i.op === OP.FIELD_SET).length, 1);
+	assert.deepEqual(result.body('rename').filter(i => i.op === OP.FIELD_SET).map(i => i.c >>> 16), [13, 11]);
+	assert.ok(result.body('rename').some(i => i.op === OP.FIELD_GET && i.c >>> 16 === 13));
 	await checkOutput(t, result.binary, ['a2 b6 a 2 6']);
+});
+
+test('a single opaque scalar initializer prevents direct traced access for every private caller', async t => {
+	const source = `
+		interface Reading { id:number; name:string }
+		function label(p:Reading, next:string) {
+			const old=p.name;
+			p.name=next;
+			p.id++;
+			return old;
+		}
+		function seed() { return 10; }
+		function demo(){
+			const a={name:'first',id:1}, b={id:7,name:'second',other:seed()};
+			console.log(label(a,'left'),label(b,'right'),a.name,b.name,a.id,b.id);
+		}
+		demo();`;
+	const generic = compile(source);
+	assert.ok(!fields(generic.all).some(i => i.c >>> 16 === 13));
+	assert.ok(generic.body('label').some(i => i.op === OP.VALUE_OP && i.b === VALUE.SET));
+	const exact = compile(source.replace('other:seed()', 'other:10'));
+	assert.deepEqual(fields(exact.body('label')).filter(i => i.c >>> 16 === 13).map(i => i.op),
+		[OP.FIELD_GET, OP.FIELD_SET]);
+	for (const program of [generic, exact])
+		await checkOutput(t, program.binary, ['first second left right 2 8']);
 });
 
 test('a full-width module factory passes one owner to the private consumer', async t => {

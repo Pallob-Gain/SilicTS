@@ -20,6 +20,7 @@ function check(t, source, expected, commands = [], files = {}) {
 		const start = instructionOffset(binary, id);
 		code.set(name, Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => ({
 			op: binary[start + 8 * i], kind: binary.readUInt16LE(start + 8 * i + 2),
+			field: binary.readUInt16LE(start + 8 * i + 6),
 		})));
 	}
 	const out = join(root, 'out');
@@ -100,7 +101,7 @@ test('module arrays keep mixed elements live across element replacement and call
 		change();console.log(inspect(),samples[1].n);
 	`, ['2 3 true 9','x-end 9']);
 	assert.equal(has(OP.CELL).length, 0);
-	assert.equal(has(OP.FIELD_SET, 'tick').length, 1);
+	assert.deepEqual(has(OP.FIELD_SET, 'tick').map(i => i.field), [11, 13]);
 	assert.equal(has(OP.SEQ_SET, 'change').length, 1);
 	assert.equal(has(OP.STRUCT_NEW).length, 3);
 });
@@ -223,7 +224,8 @@ test('a view replaced between calls is read from its live owner', t => {
 		}
 		console.log(run(),run());
 	`, ['12 18']);
-	assert.equal(has(OP.VALUE_OP, 'read').filter(i => i.kind === VALUE.GET).length, 1);
+	assert.deepEqual(has(OP.FIELD_GET, 'read').map(i => i.field), [13]);
+	assert.equal(has(OP.VALUE_OP, 'read').filter(i => i.kind === VALUE.GET).length, 0);
 });
 
 test('factory fallback preserves alternate object descriptors and early closure cells', t => {
@@ -254,7 +256,8 @@ test('projecting views never overflows the direct call argument window', t => {
 		function call(){return sum(${inputs})+sum(${inputs});}
 		console.log(call());
 	`, ['68']);
-	assert.equal(has(OP.VALUE_OP, 'sum').filter(i => i.kind === VALUE.GET).length, 2);
+	assert.deepEqual(has(OP.FIELD_GET, 'sum').map(i => i.field), [13, 13]);
+	assert.ok(!has(OP.FIELD_GET, 'call').length);
 	assert.equal(has(OP.VALUE_OP, 'call').filter(i => i.kind === VALUE.GET).length, 0);
 });
 

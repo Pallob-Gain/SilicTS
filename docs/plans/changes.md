@@ -2692,3 +2692,13 @@ guard kernels were call-free. Rebuilding the matching release emitter and
 runtime together resolved an artifact description mismatch. The
 [ES3C28P link comparison](es3c28p-typed-checks.md#mixed-class-layouts-and-factories)
 saved 35,456 application bytes with unchanged static internal RAM.
+
+### Direct traced fields across aliases and shared owners
+
+The compiler intersects traced keys across every allocation and validates
+all numeric producers against the reserved descriptors. It preserves
+constructor and prototype reads for classes that still need them. Unknown
+initializers, unmatched layouts and ordinary storage retain checked access.
+The interpreter checks covered opposite field orders, 64 fields, an opaque
+unused scalar, array replacements, callback owners and reset. All 14
+module-owner tests passed with the current debug interpreter.

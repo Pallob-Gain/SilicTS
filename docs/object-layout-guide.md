@@ -217,8 +217,12 @@ factory returns. Here both objects have their own `label` data property
 and a proven numeric `id`. One scalar field is enough for a mixed layout
 when a private helper uses both kinds of fields. The numeric update uses
 `FIELD_GET` and `FIELD_SET`. The label stays in a traced slot. When each possible
-receiver has a proven mixed class layout with an ID, its label reads and
-simple writes can also use `FIELD_GET` and `FIELD_SET` with kind 13.
+receiver has a proven mixed layout, its label reads and simple writes can
+also use `FIELD_GET` and `FIELD_SET` with kind 13. This applies to private
+helpers, retained arrays of class instances and stable module owners.
+Every allocation must have room for its descriptor. Even a scalar that
+the helper never reads must have a proven producer because one mismatched
+value can change the storage for the whole object.
 Otherwise an own field can still use `VALUE_OP` get and set directly. A getter, setter, dynamic key or untracked alias can
 require ordinary dispatch for the entire group.
 

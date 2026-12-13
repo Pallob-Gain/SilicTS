@@ -244,21 +244,13 @@ export function argumentLayouts(compiler, state) {
 			if (stores.some(s => producer(s.value, 0, ownReads) !== s.kind)) return;
 		}
 		for (const { use, key, kind } of scalars) fields.set(use, { key, kind });
-		for (const { use, key, managed } of reads) if (managed) managedFields.set(use, { key });
+		for (const { use, key, managed } of reads) if (managed) managedFields.set(use, { key, origins });
 		// A single proven scalar still benefits from an offset when this
 		// mixed object crosses a private call and the callee reads it.
 		if (scalars.length && reads.some(r => r.managed)) {
 			for (const node of origins.keys()) if (ts.isObjectLiteralExpression(node)) state.sharedRecords.add(node);
 		}
-		function markClassLayouts() {
-			if (!state.markBranded(origins.keys(), origins)) return false;
-			const sources = [...origins.keys()];
-			for (const { managed, use, key } of reads) {
-				if (managed && sources.every(node => constructors.get(node).some(([name, kind]) =>
-					name === key && kind === 13))) managedFields.get(use).sources = sources;
-			}
-			return true;
-		}
+		const markClassLayouts = () => state.markBranded(origins.keys(), origins);
 		if (dispatch) {
 			// Every possible implementation is a small, pure scalar formula.
 			// Keep the receiver for identity and writes. Commit only once the
