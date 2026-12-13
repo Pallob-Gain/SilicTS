@@ -774,7 +774,7 @@ struct NumericEvidence {
     defaults: OptionalReads,
     parameters: Vec<usize>,
     reads: Vec<usize>,
-    checked_primitives: BTreeMap<usize, Kind>,
+    checked_kinds: BTreeMap<usize, Kind>,
 }
 
 impl NumericEvidence {
@@ -784,16 +784,14 @@ impl NumericEvidence {
             defaults: OptionalReads::new(),
             parameters: checks.iter().filter_map(|&(reg, tag)| (tag == 1).then_some(reg)).collect(),
             reads: Vec::new(),
-            checked_primitives: BTreeMap::new(),
+            checked_kinds: BTreeMap::new(),
         }
     }
 
     fn with_reads(mut self, reads: &BTreeMap<usize, (usize, usize)>) -> Self {
         for (&pc, &(_, tag)) in reads {
             if tag == 1 { self.reads.push(pc - 1); }
-            if let kind @ Kind::Primitive(_) = rep_kind(tag) {
-                self.checked_primitives.insert(pc - 1, kind);
-            }
+            self.checked_kinds.insert(pc - 1, rep_kind(tag));
         }
         self
     }
@@ -1226,7 +1224,7 @@ fn infer_values(
             // A packed read with an in-place UNBOX establishes its source
             // width even if the only consumer asks for a wider primitive.
             // Keep the original read and mismatch trap, widening afterwards.
-            if let Some(&source) = evidence.checked_primitives.get(&pc) {
+            if let Some(&source @ Kind::Primitive(_)) = evidence.checked_kinds.get(&pc) {
                 if let (Operation::Value { opcode: 54, a, b: 36, .. },
                         Some(Operation::Value { opcode: 60, b, c, .. })) =
                     (function.blocks[pc].operation, function.blocks.get(pc + 2).map(|b| b.operation))
@@ -1323,6 +1321,9 @@ fn infer_values(
                         55 if b == 211 && c >> 16 == 2 && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                             && verified_kind(function, a) == Some(Kind::Primitive(1)) => Kind::Primitive(1),
+                        // Only the adjacent exact check proves the projected kind.
+                        // An arbitrary parse can also produce an object.
+                        55 if b == 209 => evidence.checked_kinds.get(&block.pc).copied().unwrap_or(Kind::Dynamic),
                         68 if evidence.defaults.contains_key(&block.pc) => Kind::Bool,
                         70 if block.pc >= 4 && evidence.defaults.contains_key(&(block.pc - 4)) => rep_kind(c),
                         // The omitted test of a recognized default-parameter
@@ -2210,6 +2211,7 @@ impl Analysis {
                 continue;
             }
             let supported = match pair[0].operation {
+                Operation::Value { opcode: 55, a: dest, b: 209, c: args } => dest == a && args >> 16 == 2,
                 Operation::Value { opcode, a: dest, b, .. } => dest == a && guarded_index_read(opcode, b),
                 Operation::Call { target, destination, .. } => destination == a
                     && properties[target].is_some_and(|kernel| kernel.operation == 1),
@@ -2369,7 +2371,8 @@ impl Analysis {
             .iter()
             .map(|block| {
                 matches!(block.operation, Operation::Value { opcode, a, b, .. }
-                    if (guarded_index_read(opcode, b) || (optional_index_read(opcode, b) && optional.contains_key(&block.pc)))
+                    if (guarded_index_read(opcode, b) || (opcode == 55 && b == 209)
+                        || (optional_index_read(opcode, b) && optional.contains_key(&block.pc)))
                         && kinds[a].native())
             })
             .collect();
@@ -3464,7 +3467,8 @@ pub(crate) fn emit(
         }
     }
     let produces_index = |pc: usize, opcode, a: usize, b| {
-        analysis.buffer_reads[pc] && (guarded_index_read(opcode, b) || optional_index_read(opcode, b))
+        analysis.buffer_reads[pc] && (guarded_index_read(opcode, b) || optional_index_read(opcode, b)
+            || (opcode == 55 && b == 209))
             && produces(analysis.kinds[a])
     };
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
@@ -4077,7 +4081,11 @@ pub(crate) fn emit(
                         _ => "buffer_get_scalar",
                     };
                     let tag = requested(analysis.kinds[a]);
-                    if let Some(&key) = number_keys.get(&pc) {
+                    if opcode == 55 && b == 209 {
+                        let input = c & 0xffff;
+                        let schema = input + 1;
+                        writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_json_parse_typed_scalar(ptr %ctx, i32 {a}, i32 {input}, i32 {schema}, i32 {tag}, ptr %produced_bits)").unwrap();
+                    } else if let Some(&key) = number_keys.get(&pc) {
                         lookup::emit(out, pc, a, b, key, analysis.kinds[key], tag, &dense_lookups);
                     } else {
                         writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
@@ -4112,7 +4120,13 @@ pub(crate) fn emit(
                     writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
                 } else if analysis.buffer_reads[pc] {
                     let reload = format!("buffer_reload_{pc}");
-                    fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
+                    if opcode == 55 && b == 209 {
+                        // A malformed payload throws at the parse PC. Only its
+                        // normal successor may inspect the projected result.
+                        unwind.status(out, pc, &format!("value_{pc}"), block.catch, Some(&reload));
+                    } else {
+                        fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
+                    }
                     if let Some(read) = byte_loops.read(pc) {
                         scalar_reload_after_effect(out, id, pc, a, analysis, &format!("byte_pin_{pc}"),
                             "buffer", delivered, None, next_site);

@@ -2630,3 +2630,17 @@ input or a loan from an ancestor prevents consumption. No frame storage or
 package changes are needed. The four AOT and nine runtime reference tests
 passed, including mixed transfers, quota failure, ancestor loans, two mask
 words and exception unwinding.
+
+### Native arithmetic across JSON and nested loops
+
+The register allocator separates checked scalar projections from opaque
+temporaries. AOT takes the result directly from the decoder. A malformed
+sibling still throws at the parse and an unexpected tag traps at the
+original check. The range proof restarts with no facts at the last join
+before a nested loop. A path that bypasses the reset cannot prove a bound.
+
+All 18 range tests passed. Focused tests exercised the interpreter, fixed
+native and budgeted execution, including exception state, changing source
+strings, exact words above 2^53 and boolean conditions. The ES3C28P
+[combined control](es3c28p-typed-checks.md#native-accumulators-across-typed-reads)
+verified all outputs and restored Display.

@@ -284,7 +284,7 @@ function defaultTests(code, arity, constants) {
  * property read or indexed buffer read is typed from its uses, so it is
  * dynamic only while its register has no use requirement.
  */
-function opaqueRegisters(code, registers, constants, info, required, arity) {
+function opaqueRegisters(code, registers, constants, info, required, arity, readChecks) {
 	const opaque = new Uint8Array(registers);
 	const tests = defaultTests(code, arity, constants);
 	for (let changed = true; changed;) {
@@ -296,6 +296,9 @@ function opaqueRegisters(code, registers, constants, info, required, arity) {
 			else if (opcode === 3 || opcode === 12 || opcode === 13 || tests.has(pc)) result = opaque[b] === 1;
 			else if (opcode >= 4 && opcode <= 11) result = opaque[b] === 1 || opaque[c] === 1;
 			else if (opcode === 33) result = !info.kernel[b] && (!info.property[b] || !required[a]);
+			// A scalar JSON projection succeeds only through its adjacent
+			// exact check. Keep its downstream arithmetic out of opaque slots.
+			else if (opcode === OP.VALUE_OP && b === 209 && readChecks?.has(pc)) result = false;
 			else if (guardedIndexRead(opcode, b)) result = !required[a];
 			else if (opcode === OP.BUFFER_OP) result = true;
 			else if (scalarWindow(opcode, b)) {
@@ -342,7 +345,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	const handlerAt = handlerTable(handlers, code.length);
 	const { first, last } = intervals(code, registers, handlerAt);
 	const required = requiredRegisters(code, registers, info.kernel);
-	const opaque = opaqueRegisters(code, registers, compiler.constants, info, required, arity);
+	const opaque = opaqueRegisters(code, registers, compiler.constants, info, required, arity, splitReads ? fn.readChecks : undefined);
 	const guarded = guardedRegisters(code, registers, arity, info);
 	// Two sharing classes, like a native compiler's register classes: dynamic
 	// values without a use requirement (1), and dynamic values with one whose
@@ -353,7 +356,8 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	// A guarded collection result is dynamic on the wire but can be a
 	// native producer in AOT. Do not reuse its physical slot for an
 	// unrelated object read, which would invalidate the scalar proof.
-	let grouped = false;
+	let grouped = splitReads && !!fn.readChecks?.size && code.some(([op, , b], pc) =>
+		op === OP.VALUE_OP && b === 209 && fn.readChecks.has(pc));
 	// A verified clock sample can stay native, unless a disjoint cell read
 	// or other opaque owner reuses its register. Group samples only in
 	// functions with a loop. This is a placement preference. The AOT still

@@ -2171,6 +2171,22 @@ json_operation!(uvm_aot_json_parse, 129, "json-parse");
 json_operation!(uvm_aot_json_parse_typed, 209, "json-decode");
 json_operation!(uvm_aot_json_decode, 210, "json-decode");
 
+/// Typed projection with an adjacent scalar check. A mismatch leaves
+/// the value available for the original UNBOX at its own source PC.
+/// # Safety
+/// See the native execution contract. Output must be aligned, disjoint
+/// from the execution context, and read only on OK.
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_json_parse_typed_scalar(
+    ctx: *mut Context, dst: u32, input: u32, schema: u32, tag: u32, out: *mut u64,
+) -> i32 {
+    let mut bits = 0;
+    let status = machine(ctx).json_scalar(dst as usize, input as usize, schema as usize, tag, &mut bits);
+    if status == OK { out.write(bits); }
+    status
+}
+
 /// Read a compiler-assigned class tag directly from the receiver.
 /// # Safety
 /// See the module's native execution contract.

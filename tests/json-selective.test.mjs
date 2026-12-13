@@ -1,5 +1,6 @@
 // SilicTS selective JSON conformance. Project license not selected.
 import test from 'node:test';
+import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
 
 test('destructuring validates siblings before defaults and retains exact scalar aliases', async t => {
@@ -102,10 +103,35 @@ test('a hot scalar projection evaluates the argument once and catches bad siblin
 		function extract(text: string) { return JSON.parse<Packet>(text).event.reading; }
 		const inputs = ['{"event":{"reading":5},"tag":"a"}', '{"event":{"reading":7},"tag":false}',
 			'{"tag":"b","event":{"reading":9}}', '{"event":{"reading":3}}'];
-		let i = 0;
+		let i = 0, sum = 0;
 		while (i < 4) {
-			try { console.log(extract(inputs[i++])); }
-			catch (e) { console.log("bad", i); }
+			try {
+				sum += extract(inputs[i++]);
+				console.log(sum);
+			} catch (e) { console.log("bad", i, sum); }
 		}
-	`, ['5', 'bad 2', '9', 'bad 4'], () => {});
+	`, ['5', 'bad 2 5', '14', 'bad 4 14'], ir => {
+		// The increment precedes the parse. Logging uses string ADD after TEXT.
+		const parse = ir.indexOf('call i32 @uvm_aot_json_parse_typed_scalar(');
+		const text = ir.indexOf('call i32 @uvm_aot_text(', parse);
+		assert.ok(parse >= 0 && text > parse);
+		const update = ir.slice(parse, text);
+		assert.match(update, / = fadd double /);
+		assert.doesNotMatch(update, /call i32 @uvm_aot_(?:add|try_get_number)\(/);
+	});
+});
+test('typed projections pass exact words and boolean conditions directly to their consumers', async t => {
+	await compareTyped(t, `
+		interface Packet { word:u64; ready:boolean }
+		function show(text:string) {
+			if (JSON.parse<Packet>(text).ready)
+				console.log(JSON.parse<Packet>(text).word + u64(2));
+		}
+		show('{"word":9007199254740993,"ready":true}');
+		show('{"ready":false,"word":3}');
+		try { show('{"ready":false,"word":-1}'); }
+		catch (e) { console.log('bad word'); }
+	`, ['9007199254740995', 'bad word'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_json_parse_typed_scalar\(/g)?.length, 2);
+	});
 });

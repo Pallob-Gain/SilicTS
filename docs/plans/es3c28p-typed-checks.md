@@ -1575,6 +1575,32 @@ with `native-class-identity.ts` and use a separate output directory.
 Each `IDENTITY` line contains the round, four timings in table order,
 and the four sums. Require `IDENTITY done` before accepting the run.
 
+### Native accumulators across typed reads
+
+The next build used the same ES3C28P, source file, speed profile, cache
+sizes and 25 measured rounds. The compiler now keeps the running total
+native through the checked JSON read. It also proves the index restarts
+on every outer iteration. All three masks in the timing loops compile to
+integer operations. The accumulator uses binary64 throughout because it
+can later receive a fractional value.
+
+| Batch | Prior class and reference build (µs) | Native accumulator (µs) |
+|---|---:|---:|
+| Eight 256-element f32 additions | 2,474 | 2,468 |
+| 128 conditional string lengths | 641 | 56 |
+| 128 alternating inherited and overridden calls | 638 | 54 |
+| 32 nested JSON reads | 1,483 | 1,363 |
+| 128 pairs of ready scalar awaits | 1,731 | 1,745 |
+
+These are batch medians. The compiler can fold both constant-return
+methods. The measured time includes loop control and addition. It is
+not the cost of an arbitrary virtual call. Small movements in the packed
+and await controls do not establish a gain or loss. The image grew by
+64 bytes to 770,800 bytes. Static internal RAM stayed at 76,891 bytes
+and there were no external assets. The verifier checked the image hash
+and checksum. Each measured round reported 765, 2,464 and 8,128. The
+previous Display image was restored and its console snapshot checked.
+
 ### Memory during bundled playback
 
 We repeated the [muted Music control](#private-factory-views-during-music-playback)

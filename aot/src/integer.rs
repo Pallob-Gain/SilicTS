@@ -572,8 +572,9 @@ fn trace_writes(
     {
         return None;
     }
-    // Start with no facts at the last join before the loop. Reject side
-    // entries, exception handlers and outer loops which could re-enter.
+    // Start with no facts at the last join before the loop. An outer
+    // backedge must pass through that same straight-line initializer.
+    // Never carry facts from one outer iteration to the next.
     let mut entry = 0;
     for block in &function.blocks {
         if block.catch.is_some() || crate::values::writes(block.operation)[1].is_some() { return None; }
@@ -587,7 +588,8 @@ fn trace_writes(
             if target < start { entry = entry.max(target); }
             entry = entry.max(block.pc + 1);
         } else if block.pc > end {
-            if target <= end { return None; }
+            if (start..=end).contains(&target) { return None; }
+            if target < start { entry = entry.max(target); }
         } else if target <= block.pc {
             return None;
         }
@@ -599,7 +601,10 @@ fn trace_writes(
         *fuel = fuel.checked_sub(1)?;
         let op = function.blocks[pc].operation;
         if pc >= start
-            && !matches!(op, Operation::Value { opcode: 0 | 3..=6 | 9..=12 | 42 | 90..=96, .. }
+            // Sequence and JSON reads produce opaque values on success.
+            // Their failure exits the loop, since handlers are excluded.
+            && !matches!(op, Operation::Value { opcode: 0 | 3..=6 | 9..=12 | 42 | 81 | 90..=96, .. }
+            | Operation::Value { opcode: 55, b: 209, .. } | Operation::ProvenUnwrap
             | Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. })
         {
             return None;
@@ -911,6 +916,40 @@ mod tests {
         program.functions[0].blocks[8].operation = value(42, 5, 4, 0);
         program.functions[0].blocks[10].operation = Operation::Jump { target: 4 };
         assert!(trace(&program, &mut 256).is_none());
+    }
+
+    #[test]
+    fn independent_reads_cannot_prove_a_numeric_result_or_bound() {
+        for op in [value(81, 0, 5, 1), value(55, 0, 209, 2 << 16)] {
+            let mut p = bounded_loop();
+            let f = &mut p.functions[0];
+            f.verified_tags = vec![None; 6];
+            f.blocks[6].operation = op;
+            let ranges = unsigned_registers(&p, &p.functions[0]);
+            assert!(!ranges[0] && ranges[1]);
+            p.functions[0].blocks[4].operation = value(10, 4, 0, 2);
+            assert!(trace_writes(&p, &p.functions[0], 4, 8, &mut 256).is_none());
+        }
+    }
+
+    #[test]
+    fn nested_trace_requires_reset_on_every_outer_entry() {
+        let mut p = bounded_loop();
+        p.functions[0].verified_tags = vec![None; 6];
+        let trace = |p: &Program| {
+            trace_writes(p, &p.functions[0], 4, 8, &mut 256)
+                .map(|writes| covered_registers(&p.functions[0], &writes))
+        };
+        p.functions[0].blocks[9].operation = Operation::Jump { target: 0 };
+        assert_eq!(trace(&p).unwrap()[1], Range::Known(0, 10));
+        p.functions[0].blocks[9].operation = Operation::Branch { register: 5, when_false: 1 };
+        let ranges = trace(&p).unwrap();
+        assert_eq!(ranges[0], Range::Bottom, "sum carries across outer iterations");
+        assert_eq!(ranges[1], Range::Known(0, 10));
+        for target in [2, 4, 6, 8] {
+            p.functions[0].blocks[9].operation = Operation::Jump { target };
+            assert!(trace(&p).is_none(), "outer edge bypasses the reset at {target}");
+        }
     }
 
     #[test]

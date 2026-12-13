@@ -1444,8 +1444,29 @@ impl Machine<'_> {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     #[inline]
     fn json_schema(&mut self, destination: usize, op: usize, source: usize, schema: usize) -> i32 {
-        match self.decode_json(destination, op, source, schema) {
-            Ok(status) => status,
+        match self.decode_json(op, source, schema) {
+            Ok(Some(value)) => match self.assign(destination, value) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            },
+            Ok(None) => THROWN,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    /// Preserve the collection point of json_native and deliver the checked
+    /// projection from the decoded value before moving it into its frame slot.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    #[inline]
+    pub(super) fn json_scalar(
+        &mut self, destination: usize, source: usize, schema: usize, tag: u32, out: &mut u64,
+    ) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        match self.decode_json(209, source, schema) {
+            Ok(Some(value)) => self.commit_scalar(destination, value, tag, out),
+            Ok(None) => THROWN,
             Err(error) => self.trap(error),
         }
     }
@@ -1453,7 +1474,7 @@ impl Machine<'_> {
     // The decoder never re-enters application code. Only a schema or input
     // failure can reach a catch block. Budget failures remain terminal traps.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-    fn decode_json(&mut self, destination: usize, op: usize, source: usize, schema: usize) -> Result<i32> {
+    fn decode_json(&mut self, op: usize, source: usize, schema: usize) -> Result<Option<Value>> {
         let input = register(&self.registers, source)?;
         let Value::JsonSchema(schema) = register(&self.registers, schema)? else {
             return Err("JSON decoding requires a verified schema".into());
@@ -1491,7 +1512,7 @@ impl Machine<'_> {
             _ => return Err("JSON.parse input must be text".into()),
         };
         let decoded = match result {
-            Ok(value) if op == 209 => return self.assign(destination, value).map(|()| OK),
+            Ok(value) if op == 209 => return Ok(Some(value)),
             Err(error) => {
                 self.retained_storage = None;
                 if let Some(fatal) = error.fatal {
@@ -1508,7 +1529,7 @@ impl Machine<'_> {
                         message,
                         errors: None,
                     }))));
-                    return Ok(THROWN);
+                    return Ok(None); // The syntax error has been published.
                 }
                 Err(error)
             }
@@ -1528,8 +1549,7 @@ impl Machine<'_> {
             }
             Ok(record)
         })?;
-        self.assign(destination, result)?;
-        Ok(OK)
+        Ok(Some(result))
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]

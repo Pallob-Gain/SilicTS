@@ -138,6 +138,16 @@ edge can still need a different cleanup. The compiler removes a redundant releas
 after a mode 3 transfer only when no edge can bypass it. `uvm_aot_release`
 takes the first register and a constant 32-bit mask, with no firmware liveness table.
 
+## Native typed JSON results
+
+For a typed parse immediately followed by a matching in-place scalar
+check, the fixed emitter can use `uvm_aot_json_parse_typed_scalar`.
+The decoder consumes the text and schema once, validates all fields and
+publishes the result to the frame. The caller reads the exact bits only
+on success. A tag mismatch continues at the check with the managed value
+still present. A syntax error follows the parse's original catch edge.
+Branch targets and changes of protected region prevent fusion.
+
 ## Borrowing a synchronous argument window
 
 The host can set bit 31 of the `uvm_aot_prepare_call` window to lend

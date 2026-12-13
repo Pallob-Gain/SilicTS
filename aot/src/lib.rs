@@ -540,6 +540,9 @@ fn emit_llvm_inner(
     if typed_operations(program).any(|op| matches!(op, "map_get" | "map_has" | "set_has")) {
         out.push_str("declare ptr @uvm_aot_dense_window(ptr, i32, i32, ptr)\n");
     }
+    if typed_operations(program).any(|op| op == "json_parse_typed") {
+        out.push_str("declare i32 @uvm_aot_json_parse_typed_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+    }
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("declare ptr @uvm_aot_cursor_numbers(ptr, i32, i64, ptr)\n");
     }
@@ -1278,6 +1281,9 @@ fn emit_registration_impl(
     }
     if typed_operations(program).any(|op| matches!(op, "map_get" | "map_has" | "set_has")) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_dense_window;\n");
+    }
+    if typed_operations(program).any(|op| op == "json_parse_typed") {
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_json_parse_typed_scalar;\n");
     }
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut [f64; 3]) -> *mut f64 = uvm_runtime::aot::uvm_aot_cursor_numbers;\n");
