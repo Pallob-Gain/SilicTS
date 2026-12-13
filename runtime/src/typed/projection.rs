@@ -206,6 +206,13 @@ impl Cursor<'_> {
         while count < limit {
             let start = scan.pos;
             if !scan.mantissa() || scan.pos - start > max { break; }
+            if matches!(scan.peek(), Some(b'e' | b'E')) {
+                let room = max - (scan.pos - start);
+                let Some(power) = scan.small_exponent() else { break };
+                // The magnitude before scaling is strictly less than
+                // 10^(mantissa bytes). A negative exponent can only shrink it.
+                if power > room as i32 { break; }
+            }
             let next = scan.peek();
             if !matches!(next, Some(b',' | b']')) { break; }
             self.pos = scan.pos;

@@ -3108,3 +3108,7 @@ Trace copies saved before parameter writes, local throws and the previous destin
 ### Reference copies across handlers
 
 Keep catch assignment on its own edge. A local throw copies its original owner and a failed synchronous call leaves the old destination intact. Normal and exceptional predecessors must still agree after entry releases. Both emitters keep the first copy and the cost of every executed instruction. All 19 reference tests passed.
+
+### JSON exponents
+
+Adjust the decimal scale before rounding for common signed exponents. Fall back on overflow, malformed tokens and inexact binary32 numerators for fractions. A projected floating array can skip conversion only after proving the decimal remains finite at its declared width. The 42 typed decode tests include signed zero, exact bits, delimiters, range and syntax errors.

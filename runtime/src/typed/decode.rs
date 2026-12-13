@@ -1252,8 +1252,28 @@ impl<'a> Cursor<'a> {
         Some((n, end, negative))
     }
 
-    // Keep the cursor unchanged until the entire shortcut succeeds. Long
-    // decimals and exponents still use the general grammar and conversion.
+    const POW10: [u32; 10] = [
+        1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+    ];
+
+    // pos points to e/E. Leave malformed or very long exponents for the
+    // grammar scanner so it can report its exact error offset.
+    fn small_exponent(&mut self) -> Option<i32> {
+        self.pos += 1;
+        let negative = self.eat(b'-');
+        if !negative { self.eat(b'+'); }
+        let start = self.pos;
+        let mut n = 0i32;
+        while let Some(digit @ b'0'..=b'9') = self.peek() {
+            if self.pos - start >= 3 { return None; }
+            n = n * 10 + i32::from(digit - b'0');
+            self.pos += 1;
+        }
+        (self.pos != start).then_some(if negative { -n } else { n })
+    }
+
+    // Keep the cursor unchanged until the entire shortcut succeeds. Apply
+    // powers of ten in integer space before the only rounding operation.
     #[inline]
     fn short_decimal(&self) -> Option<(u32, u32, usize, bool)> {
         let bytes = self.text.as_bytes();
@@ -1274,8 +1294,22 @@ impl<'a> Cursor<'a> {
                 return None;
             }
         }
-        if matches!(bytes.get(end), Some(b'0'..=b'9' | b'e' | b'E')) {
-            return None;
+        match bytes.get(end) {
+            Some(b'e' | b'E') => {
+                let mut scan = Self { text: self.text, pos: end };
+                let scale = places as i32 - scan.small_exponent()?;
+                if scale < 0 {
+                    magnitude = magnitude.checked_mul(*Self::POW10.get((-scale) as usize)?)?;
+                    places = 0;
+                } else if scale <= 9 {
+                    places = scale as u32;
+                } else {
+                    return None;
+                }
+                end = scan.pos;
+            }
+            Some(b'0'..=b'9') => return None,
+            _ => {}
         }
         Some((magnitude, places, end, negative))
     }
@@ -1286,7 +1320,7 @@ impl<'a> Cursor<'a> {
         if places != 0 {
             // n / 10^p is dyadic exactly when 5^p divides n. For these
             // inputs an exponent adjustment replaces software double division.
-            let odd = [1, 5, 25, 125, 625, 3125, 15625, 78125, 390625][places as usize];
+            let odd = [1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125][places as usize];
             let q = n / odd;
             if q * odd != n {
                 // Both operands are exact. Divide once for correct rounding.
@@ -1295,7 +1329,7 @@ impl<'a> Cursor<'a> {
             }
             n = q;
         }
-        // Up to 30 significant bits and at most eight fractional places.
+        // Up to 32 significant bits and at most nine fractional places.
         // Normalize in one machine word, including the sign of JSON -0.
         let sign = u32::from(negative) << 31;
         let bits = if n == 0 {
@@ -1314,9 +1348,6 @@ impl<'a> Cursor<'a> {
     // Overflow, fractions and malformed input return to number() so syntax
     // errors still precede range errors and retain their original offsets.
     fn primitive_number(&mut self, kind: u8) -> Option<Primitive> {
-        const POW10: [u32; 10] = [
-            1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
-        ];
         if kind == 10 {
             return Some(Primitive { kind, bits: self.short_number()?.to_bits() });
         }
@@ -1329,7 +1360,7 @@ impl<'a> Cursor<'a> {
             }
             let mut value = n as f32;
             if places != 0 {
-                value /= POW10[places as usize] as f32;
+                value /= Self::POW10[places as usize] as f32;
             }
             self.pos = end;
             let bits = (if negative { -value } else { value }).to_bits();
@@ -1340,7 +1371,7 @@ impl<'a> Cursor<'a> {
         let mut n = u64::from(first);
         if matches!(bytes.get(end), Some(b'0'..=b'9')) {
             let (second, next) = Self::digit_group(bytes, end);
-            n = n * u64::from(POW10[next - end]) + u64::from(second);
+            n = n * u64::from(Self::POW10[next - end]) + u64::from(second);
             end = next;
             if let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
                 // Even nineteen nines fit in u64.
@@ -3577,13 +3608,30 @@ mod tests {
     }
 
     #[test]
+    fn short_exponents_round_once_and_preserve_the_delimiter() {
+        for input in ["1.2e3", "1.2E-4", "-0e+9", "-0.0e-08", "1e-009", "4e9", "429496729e1",
+            "1.2345678e+02", "-16777217e+0", "1.25e1", "0.00000001E+7"] {
+            let text = format!("{input},0");
+            let mut c = Cursor { text: &text, pos: 0 };
+            assert_eq!(c.short_number().unwrap().to_bits(), input.parse::<f64>().unwrap().to_bits());
+            assert_eq!(c.peek(), Some(b','));
+            c.pos = 0;
+            assert_eq!(c.primitive_number(9).unwrap().bits, u64::from(input.parse::<f32>().unwrap().to_bits()));
+            assert_eq!(c.peek(), Some(b','));
+        }
+        let mut c = Cursor { text: "16777217e-1", pos: 0 };
+        assert!(c.primitive_number(9).is_none()); // an inexact f32 numerator must fall back
+        assert_eq!(c.pos, 0);
+    }
+
+    #[test]
     fn short_decimals_are_exact_and_failed_scans_never_advance() {
         for input in ["0.0", "-0.00", "-12.75", "0.12345678", "99999999.9", "1.005", "0.01"] {
             let mut c = Cursor { text: input, pos: 0 };
             assert_eq!(c.short_number().unwrap().to_bits(), input.parse::<f64>().unwrap().to_bits());
             assert_eq!(c.pos, input.len());
         }
-        for input in ["-0.", "00.0", ".5", "1.000000000", "1.2e3", "1.2E-4", "-1.2e"] {
+        for input in ["-0.", "00.0", ".5", "1.000000000", "1e+10", "1E-10", "-1.2e", "1e+", "1e--2", "429496730e1"] {
             let mut c = Cursor { text: input, pos: 0 };
             assert_eq!(c.short_number(), None);
             assert_eq!(c.pos, 0);
