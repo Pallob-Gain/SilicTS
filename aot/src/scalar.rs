@@ -3451,11 +3451,14 @@ pub(super) fn emit(
         matches!(block.operation, Operation::Value { opcode: 73 | 74, .. }))
     {
         let native_call = |target: usize| kernels[target].as_ref().is_some_and(fits_depth);
-        crate::heap::Loops::analyze(function, &analysis.pure, native_call, |pc, dst, src, operand| {
+        crate::heap::Loops::analyze(function, &analysis.pure, native_call, |pc, reg, operand, write| {
             let expected = field_kind(operand);
-            needs_copy(pc, dst) && analysis.kinds[dst] == expected
-                && (analysis.kinds[src] == expected
-                    || (analysis.kinds[src] == Kind::UInt32 && expected == Kind::Number))
+            let actual = analysis.kinds[reg];
+            if write {
+                actual == expected || (actual == Kind::UInt32 && expected == Kind::Number)
+            } else {
+                needs_copy(pc, reg) && actual == expected
+            }
         })
     } else {
         crate::heap::Loops::default()
@@ -3966,14 +3969,15 @@ pub(super) fn emit(
             read.emit(out);
         }
         byte_loops.reuse_number(out, pc);
-        let direct_store = match function.blocks[pc].operation {
-            Operation::Value { opcode: 74, a, c, .. }
-                if field_loops.at(pc) == Some(crate::heap::Access::ScalarStore)
-                    && (analysis.kinds[a] == field_kind(c)
-                        || (analysis.kinds[a] == Kind::UInt32 && field_kind(c) == Kind::Number)) => Some(a),
+        let direct_store = match field_loops.at(pc) {
+            Some(crate::heap::Access::ScalarStore) => Some(pc),
+            Some(crate::heap::Access::SharedStore(slot)) => Some(slot),
             _ => None,
         };
-        let direct_input = direct_store.or_else(|| number_keys.get(&pc).copied());
+        let direct_input = match function.blocks[pc].operation {
+            Operation::Value { opcode: 74, a, .. } if direct_store.is_some() => Some(a),
+            _ => number_keys.get(&pc).copied(),
+        };
         let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
         let native_await = await_mode == NATIVE_AWAIT;
         let await_mode = if native_await { uvm_runtime::aot::AWAIT_READY_DISCARD } else { await_mode };
@@ -4118,8 +4122,8 @@ pub(super) fn emit(
                     writeln!(out, "{ready}:\n  %length_raw_{pc} = load double, ptr %produced_bits\n  %length_value_{pc} = fptoui double %length_raw_{pc} to i32\n  store i32 %length_value_{pc}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
                     continue;
                 }
-                if direct_store.is_some() {
-                    crate::heap::scalar_store(out, pc, a, b, c, analysis.kinds[a] == Kind::UInt32);
+                if let Some(slot) = direct_store {
+                    crate::heap::scalar_store(out, pc, slot, a, b, c, analysis.kinds[a] == Kind::UInt32);
                     continue;
                 }
                 if let Some(crate::heap::Access::ReloadAfterStore(store)) = field_loops.at(pc) {

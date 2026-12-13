@@ -2738,3 +2738,7 @@ A private direct wrapper can read a scalar field or string length from the actua
 ### Lexical private slots
 
 Identify each private data field by declaration. A small closed instance and its local immutable aliases can stay in registers across method calls. Private names never enter public string descriptors. Separate base and derived fields of the same spelling. Keep the object when the brand is observable or initialization can run external code. Five private-slot cases passed, including reset.
+
+### Conditional field updates
+
+Let the first executed write obtain one checked pointer. Later operations can reuse that address only for the same immutable receiver, exact field and scalar kind. A possible release, another heap operation or a call that needs a managed frame cancels the proof. Thirteen loop analysis tests passed. Linked checks include zero trips, a write on either arm and repeated reads of the current value.

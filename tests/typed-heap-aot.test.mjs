@@ -189,3 +189,29 @@ test('an outer receiver assignment invalidates a nested read even with a pure sc
 		assert.doesNotMatch(ir, /%seen_field_\d+ = load i1/);
 	});
 });
+
+test('conditional writes and repeated reads share a single native address for a stable field', async t => {
+	await compareTyped(t, `
+		interface Counter { value: number }
+		function adjust(c: Counter, n: number, start: number) {
+			const p = c;
+			let total = 0;
+			for (let i = 0; i < n; i++) {
+				total += p.value;
+				if ((i & 1) === start) p.value += 2;
+				else p.value -= 1;
+				total += p.value;
+			}
+			return total;
+		}
+		const c = { value: 1 };
+		console.log(adjust(c, 0, 0), c.value);
+		console.log(adjust(c, 4, 0), c.value);
+		console.log(adjust(c, 4, 1), c.value);
+	`, ['0 1', '22 3', '26 5'], ir => {
+		const loads = [...ir.matchAll(/%source_\d+ = load ptr, ptr %field_ptr_(\d+)/g)];
+		assert.ok(loads.length >= 4, 'each use reloads the current value after the first store');
+		assert.equal(new Set(loads.map(m => m[1])).size, 1);
+		assert.equal(ir.match(/%field_ptr_\d+ = alloca ptr/g)?.length, 1);
+	});
+});

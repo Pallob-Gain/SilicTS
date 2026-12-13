@@ -552,8 +552,10 @@ have stricter rules.
 The first write to a stable own scalar field can obtain a pointer with
 `uvm_aot_scalar_field_slot`. It remains valid only while the receiver stays
 live and unchanged, without calls, suspension, re-entry or other heap effects.
-If one matching read feeds local arithmetic only, subsequent iterations can
-load the updated bits through the same pointer. Until a write succeeds,
+Every matching read that feeds only local arithmetic can load the updated
+bits through the same pointer. Multiple conditional stores to this exact slot
+share the pointer. The first store executed on any path acquires it. An
+owner release anywhere in the loop rules out sharing. Until a write succeeds,
 including any path that never writes, reads keep their own checked semantics.
 A second field, a possible alias operation or a managed consumer of an outdated
 result prevents this optimization.

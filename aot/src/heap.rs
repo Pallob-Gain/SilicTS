@@ -13,6 +13,7 @@ pub(crate) enum Access {
     ReuseRead,
     ReloadAfterStore(usize),
     ScalarStore,
+    SharedStore(usize),
 }
 
 #[derive(Default)]
@@ -23,7 +24,7 @@ impl Loops {
         function: &Function,
         pure: &[bool],
         native_call: impl Fn(usize) -> bool,
-        native_pair: impl Fn(usize, usize, usize, usize) -> bool,
+        native_field: impl Fn(usize, usize, usize, bool) -> bool,
     ) -> Self {
         let mut result = Self::default();
         if function.is_async
@@ -54,7 +55,9 @@ impl Loops {
             for reg in writes(block.operation).into_iter().flatten() {
                 definitions[reg] = definitions[reg].saturating_add(1);
             }
-            if !pure[block.pc] {
+            // A scalar kernel may still need managed arguments at its
+            // depth guard, even if that call is *after* the loop.
+            if !pure[block.pc] || matches!(block.operation, Operation::Call { target, .. } if !native_call(target)) {
                 reads(block.operation, |reg| managed_reads[reg] = true);
                 for reg in writes(block.operation).into_iter().flatten() {
                     native_sources[reg] = false;
@@ -94,49 +97,49 @@ impl Loops {
             let Some(first) = effects.next() else {
                 continue;
             };
-            if let Operation::Value {
-                opcode: 74,
-                a,
-                b,
-                c,
-            } = first.operation
-            {
-                // A second operation could alias or invalidate the borrowed
-                // slot. Its address never crosses a second heap access.
-                if effects.next().is_none()
-                    && a != b
-                    && (1..=12).contains(&((c >> 16) & 255))
-                    && native_sources[a]
-                    && !region
-                        .iter()
-                        .any(|block| writes(block.operation).contains(&Some(b)))
+            // One stable scalar location may be read and updated along
+            // several branches. Whichever write actually executes first
+            // acquires the address. Until then every read remains checked
+            // at its own PC, even when the loop never executes a write.
+            let accesses = std::iter::once(first).chain(effects.clone());
+            if let Some(store) = accesses.clone().find(|block| {
+                matches!(block.operation, Operation::Value { opcode: 74, .. })
+            }) {
+                let Operation::Value { b, c, .. } = store.operation else { unreachable!() };
+                if !(1..=12).contains(&((c >> 16) & 255))
+                    || region.iter().any(|block| {
+                        writes(block.operation).contains(&Some(b))
+                            || function.releases_at(block.pc).any(|row| {
+                                row.first as usize / 32 == b / 32 && row.dead & (1 << (b % 32)) != 0
+                            })
+                    })
                 {
-                    result.0.insert(first.pc, Access::ScalarStore);
+                    continue;
                 }
-                continue;
-            }
-            // In a read/modify/write loop, borrow only on the first successful
-            // write. A path can read without reaching the write (read-only
-            // properties and zero trips must still work). From then on every
-            // read uses that very address. No alias, second field, or managed
-            // consumer of the stale read result can cross the lease.
-            if let Operation::Value { opcode: 73, a: dst, b, c } = first.operation {
-                let mut rest = effects.clone();
-                if let Some(store) = rest.next() {
-                    if let Operation::Value { opcode: 74, a: src, b: receiver, c: field } = store.operation {
-                        if rest.next().is_none()
-                            && receiver == b && field == c && (1..=12).contains(&((c >> 16) & 255))
-                            && dst >= function.arity && definitions[dst] == 1 && !managed_reads[dst]
-                            && src != b && native_sources[src]
-                            && !region.iter().any(|block| writes(block.operation).contains(&Some(b)))
-                            && native_pair(first.pc, dst, src, c)
-                        {
-                            result.0.insert(first.pc, Access::ReloadAfterStore(store.pc));
-                            result.0.insert(store.pc, Access::ScalarStore);
-                        }
-                        continue;
+                // Check the entire region before publishing any site. A
+                // fallback at even one store could invalidate the address.
+                let valid = accesses.clone().all(|block| {
+                    let Operation::Value { opcode, a, b: receiver, c: field } = block.operation else {
+                        return false;
+                    };
+                    receiver == b && field == c && match opcode {
+                        73 => a >= function.arity && definitions[a] == 1
+                            && !managed_reads[a] && native_field(block.pc, a, c, false),
+                        74 => a != b && native_sources[a] && native_field(block.pc, a, c, true),
+                        _ => false,
+                    }
+                });
+                if valid {
+                    for block in accesses {
+                        let access = match block.operation {
+                            Operation::Value { opcode: 73, .. } => Access::ReloadAfterStore(store.pc),
+                            _ if block.pc == store.pc => Access::ScalarStore,
+                            _ => Access::SharedStore(store.pc),
+                        };
+                        result.0.insert(block.pc, access);
                     }
                 }
+                continue;
             }
             // Checked own-field reads cannot invoke accessors or mutate the
             // object. They can alias one another and execute conditionally.
@@ -152,6 +155,14 @@ impl Loops {
             }
             let mut definitions = vec![0u8; function.registers];
             for block in region {
+                for mask in function.releases_at(block.pc) {
+                    let mut bits = mask.dead;
+                    while bits != 0 {
+                        let reg = mask.first as usize + bits.trailing_zeros() as usize;
+                        if reg < definitions.len() { definitions[reg] = 2; }
+                        bits &= bits - 1;
+                    }
+                }
                 for reg in writes(block.operation).into_iter().flatten() {
                     definitions[reg] = definitions[reg].saturating_add(1);
                 }
@@ -179,7 +190,7 @@ impl Loops {
                     writeln!(out,
                     "  %field_loaded_{pc} = alloca i1\n  store i1 false, ptr %field_loaded_{pc}")
                 }
-                Access::ReloadAfterStore(_) => continue,
+                Access::ReloadAfterStore(_) | Access::SharedStore(_) => continue,
                 Access::ScalarStore => writeln!(
                     out,
                     "  %field_ptr_{pc} = alloca ptr\n  store ptr null, ptr %field_ptr_{pc}"
@@ -241,6 +252,7 @@ checked_field_{pc}:", pc + 1).unwrap();
 pub(crate) fn scalar_store(
     out: &mut String,
     pc: usize,
+    slot: usize,
     a: usize,
     b: usize,
     c: usize,
@@ -248,19 +260,19 @@ pub(crate) fn scalar_store(
 ) {
     writeln!(
         out,
-        "  %slot_{pc} = load ptr, ptr %field_ptr_{pc}
+        "  %slot_{pc} = load ptr, ptr %field_ptr_{slot}
   %first_store_{pc} = icmp eq ptr %slot_{pc}, null
   br i1 %first_store_{pc}, label %resolve_field_{pc}, label %write_field_{pc}
 resolve_field_{pc}:
   %address_{pc} = call ptr @uvm_aot_scalar_field_slot(ptr %ctx, i32 {b}, i32 {c})
   %invalid_field_{pc} = icmp eq ptr %address_{pc}, null
-  store ptr %address_{pc}, ptr %field_ptr_{pc}
+  store ptr %address_{pc}, ptr %field_ptr_{slot}
   br i1 %invalid_field_{pc}, label %field_failed_{pc}, label %write_field_{pc}
 field_failed_{pc}:
   store i32 2, ptr %exit_status
   br label %exit
 write_field_{pc}:
-  %destination_{pc} = load ptr, ptr %field_ptr_{pc}"
+  %destination_{pc} = load ptr, ptr %field_ptr_{slot}"
     )
     .unwrap();
     let kind = (c >> 16) as u8;

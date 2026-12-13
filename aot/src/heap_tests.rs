@@ -437,3 +437,51 @@ fn paired_read_reload_requires_one_writable_field_and_no_managed_consumer() {
         assert_eq!(rejected.at(2), None, "{ops:?}");
     }
 }
+
+#[test]
+fn either_branch_can_start_one_lease_and_reload_after_an_update() {
+    let add = value(4, 3, 2, 2);
+    let again = Operation::Branch { register: FLAG, when_false: 0 };
+    let ops = [
+        READ, add, Operation::Branch { register: FLAG, when_false: 5 },
+        value(74, 3, 0, NUMBER), Operation::Jump { target: 7 },
+        value(0, 4, 0, 0), value(74, 4, 0, NUMBER), again, DONE,
+    ];
+    let selected = plan(&ops);
+    assert_eq!(selected.at(0), Some(Access::ReloadAfterStore(3)));
+    assert_eq!(selected.at(3), Some(Access::ScalarStore));
+    assert_eq!(selected.at(6), Some(Access::SharedStore(3)));
+    let mut entry = String::new();
+    selected.entry(&mut entry);
+    assert_eq!(entry.matches("alloca ptr").count(), 1);
+
+    let second = value(73, 4, 0, NUMBER);
+    let selected = plan(&[READ, add, ops[3], second, again, DONE]);
+    assert_eq!(selected.at(0), Some(Access::ReloadAfterStore(2)));
+    assert_eq!(selected.at(3), Some(Access::ReloadAfterStore(2)));
+    let mut f = fixture(&ops);
+    f.releases.push(uvm_runtime::aot::SuspendMask { pc: 5, first: 0, dead: 1 });
+    assert_eq!(analyze(&f).at(3), None);
+    f.releases.clear();
+    let mut pure = [true; 9];
+    for i in [0, 3, 6, 8] { pure[i] = false; }
+    let denied = Loops::analyze(&f, &pure, |_| false, |pc, _, _, _| pc != 6);
+    assert!(denied.0.is_empty());
+}
+
+#[test]
+fn a_later_depth_guard_and_an_explicit_release_end_reuse() {
+    let add = value(4, 3, 2, 2);
+    let write = value(74, 3, 0, NUMBER);
+    let repeat = Operation::Branch { register: FLAG, when_false: 0 };
+    for reg in [2, 3] {
+        let guard = Operation::Call { target: 3, destination: 4, arguments: (1 << 16) | reg };
+        let f = fixture(&[READ, add, write, repeat, guard, DONE]);
+        assert!(analyze(&f).0.is_empty());
+        let pure = [false, true, false, true, true, true];
+        assert_eq!(Loops::analyze(&f, &pure, |_| true, |_, _, _, _| true).at(2), Some(Access::ScalarStore));
+    }
+    let mut f = fixture(&[READ, repeat, DONE]);
+    f.releases.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 1 << 2 });
+    assert_eq!(analyze(&f).at(0), None);
+}
