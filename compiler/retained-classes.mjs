@@ -1,5 +1,6 @@
 // SilicTS closed class instances retained by ordinary arrays. Project license not selected.
 import ts from 'typescript';
+import { closedCalls } from './closed-calls.mjs';
 import { moduleConsumers } from './module-owners.mjs';
 import { memberOperands } from './scalar-dispatch.mjs';
 import { planFieldDispatch } from './field-dispatch.mjs';
@@ -20,6 +21,7 @@ export function retainedClasses(compiler, roots, facts) {
 	const { checker } = compiler;
 	const { constructors } = facts;
 	const receivers = new Map(), pending = [], loops = new Set(), tagged = new Set();
+	let callers;
 	function familyOf(decl) {
 		let record = compiler.classes.records.get(decl);
 		const seen = new Set();
@@ -84,49 +86,87 @@ export function retainedClasses(compiler, roots, facts) {
 				stores.add(inner(parent.right));
 			}
 		}
-		function producer(node) {
-			if (reads.has(node)) return true;
-			if (ts.isNewExpression(node) && ts.isIdentifier(node.expression)) {
-				allocations.add(node);
-				return true;
+		// Private parameters can carry the original object, including aliases
+		// made inside the helper. Record each actual call and require every
+		// caller of that parameter to join this same proof before publishing.
+		const parameters = new Map(), helpers = new Set();
+		const alias = decl => owned(decl) || local(decl) && helpers.has(ts.findAncestor(decl, ts.isFunctionLike));
+		function argument(call, item) {
+			if (!ts.isIdentifier(call.expression) || call.typeArguments) return false;
+			const index = call.arguments.indexOf(item), fn = compiler.graph.functionDeclaration(call.expression);
+			if (index < 0 || !fn?.body || fn.typeParameters || compiler.asyncLanguage.namedValues.has(fn) ||
+				compiler.resolveSymbol(call.expression)?.valueDeclaration !== fn) return false;
+			callers ??= closedCalls(compiler.graph, id => compiler.resolveSymbol(id));
+			const inputs = callers.get(fn);
+			if (!inputs?.length || index >= fn.parameters.length) return false;
+			if (!helpers.has(fn)) {
+				const implicit = node => ts.isIdentifier(node) && node.text === 'arguments' || ts.forEachChild(node, implicit);
+				if (implicit(fn.body)) return false;
+				helpers.add(fn);
 			}
-			if (!ts.isIdentifier(node)) return false;
-			const decl = compiler.resolveSymbol(node)?.valueDeclaration;
-			if (!owned(decl)) return false;
-			items.add(decl);
+			const param = fn.parameters[index];
+			if (!parameters.has(param)) {
+				parameters.set(param, new Set());
+				items.add(param);
+			}
+			parameters.get(param).add(call);
+			return true;
+		}
+		// Follow both arms of a selection, never the condition. The original
+		// expression still evaluates exactly one arm at the original site.
+		const producers = new Set();
+		function producer(node) {
+			const pending = [node];
+			for (const value of pending) {
+				if (producers.has(value) || reads.has(value)) continue;
+				producers.add(value);
+				if (ts.isConditionalExpression(value)) {
+					pending.push(inner(value.whenTrue), inner(value.whenFalse));
+					continue;
+				}
+				if (ts.isNewExpression(value) && ts.isIdentifier(value.expression)) {
+					allocations.add(value);
+					continue;
+				}
+				if (!ts.isIdentifier(value)) return false;
+				const decl = compiler.resolveSymbol(value)?.valueDeclaration;
+				if (parameters.has(decl)) continue;
+				if (!alias(decl)) return false;
+				items.add(decl);
+			}
 			return true;
 		}
 		function consumer(node) {
-			if (stores.has(node)) return true;
-			const item = outer(node), parent = item.parent;
+			let item = outer(node);
+			while (ts.isConditionalExpression(item.parent) && item.parent.condition !== item) item = outer(item.parent);
+			const value = inner(item), parent = item.parent;
+			if (stores.has(value)) return true;
+			if (value !== node && !producer(value)) return false;
 			if (same(parent)) return true;
 			if (ts.isBinaryExpression(parent) && parent.left === item && parent.operatorToken.kind === K.InstanceOfKeyword) {
 				guards.add(parent);
 				return true;
 			}
-			if (owned(parent) && parent.initializer === item) {
+			if (alias(parent) && parent.initializer === item) {
 				items.add(parent);
 				return true;
 			}
+			if (ts.isCallExpression(parent)) return argument(parent, item);
 			if (parent.expression !== item || !keyOf(parent) || chainRead(parent)) return false;
 			accesses.add(parent);
 			return true;
 		}
-		// A conditional selects one existing value or fresh allocation. Follow
-		// both arms through nested choices, never the condition itself. The
-		// original expression still evaluates and stores exactly one reference.
-		// An unproven leaf invalidates the entire array, including older reads.
-		for (const value of stores) {
-			if (ts.isConditionalExpression(value)) {
-				stores.add(inner(value.whenTrue));
-				stores.add(inner(value.whenFalse));
-			} else if (!producer(value)) return;
-		}
+		for (const value of stores) if (!producer(value)) return;
 		for (const read of reads) if (!consumer(read)) return;
 		for (const item of items) {
-			if (!loopBindings.has(item) && (!item.initializer || !producer(inner(item.initializer)))) return;
+			if (!loopBindings.has(item) && !parameters.has(item) &&
+				(!item.initializer || !producer(inner(item.initializer)))) return;
 			const refs = references(item);
 			if (!refs || !refs.every(consumer)) return;
+		}
+		for (const [param, seen] of parameters) {
+			const inputs = callers.get(param.parent);
+			if (seen.size !== inputs.length || !inputs.every(call => seen.has(call))) return;
 		}
 		// A retained family can have different physical layouts. Prove
 		// each allocation independently and intersect exact field kinds.
@@ -161,11 +201,15 @@ export function retainedClasses(compiler, roots, facts) {
 		const sources = [...variants.values()];
 		for (const read of reads) receivers.set(read, sources);
 		for (const item of loopBindings) for (const ref of references(item)) receivers.set(ref, sources);
-		pending.push({ symbol, consumers, guards, accesses, allocations, layout, origins, loopBindings });
+		pending.push({ symbol, consumers, guards, accesses, allocations, layout, origins, loopBindings, parameters });
 	}
-	function publish({ symbol, consumers, guards, accesses, allocations, layout, origins, loopBindings }, state) {
+	function publish({ symbol, consumers, guards, accesses, allocations, layout, origins, loopBindings, parameters }, state) {
+		// A forwarded adapter can call the original method directly in its
+		// caller. Its parameter reads alone cannot authorize erasure.
+		for (const calls of parameters.values())
+			for (const call of calls) if (compiler.methodForwarders?.has(call)) return;
 		const { managedFields, shareOwner, methodSites, fieldMethods, markBranded, scalar } = state;
-		const proven = [], members = [];
+		const proven = [], members = [], writes = [], ownReads = new Map();
 		for (const guard of guards) if (!compiler.classGuards?.has(guard)) return;
 		for (const access of accesses) {
 			const key = keyOf(access), kind = layout.get(key);
@@ -198,10 +242,16 @@ export function retainedClasses(compiler, roots, facts) {
 				if (kindOf(actual) || !(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))) return;
 				proven.push([access, { key, origins }]);
 			} else {
-				if (kindOf(actual) !== kind || ts.isAssignmentTarget(target) && !stableWrite(target, kind)) return;
+				if (kindOf(actual) !== kind) return;
+				if (ts.isAssignmentTarget(target)) writes.push([target, kind]);
+				else ownReads.set(access, kind);
 				proven.push([access, { key, kind }]);
 			}
 		}
+		// Constructor values and every subsequent store must preserve the
+		// same kind. A read can supply another store only in this proof.
+		const source = value => scalar(value, ownReads);
+		for (const [target, kind] of writes) if (!stableWrite(target, kind, 0, source)) return;
 		if (!planFieldDispatch(members)) return;
 		const needsIdentity = members.some(m => m.thresholds) ||
 			[...guards].some(guard => compiler.classGuards.get(guard).value === undefined);

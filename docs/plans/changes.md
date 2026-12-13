@@ -3032,3 +3032,17 @@ The 33 focused runtime tests, BigInt boundary test and six registration
 and language checks passed. They cover the exact prefix, quota and wire
 identity, generated Rust, and two owners with distinct caches sharing
 one fixed constant table.
+
+### S2a closed interface parameters
+
+A conditional selection and a chain of private helpers can carry a live
+array element without losing the receiver. The compiler checks every
+caller, alias and subsequent store before specializing the parameter.
+A setter, accessor or inherited override still runs for the selected
+receiver. Unknown callers, escaping references and unstable writes
+retain the ordinary method path.
+
+All 16 focused tests passed. The [nine new cases](../../tests/retained-helpers.test.mjs)
+compare both package variants through startup and reset. The first
+mixed-class case fell from 4,523 to 1,504 package bytes. Linked flash
+also depends on the selected runtime and inlining.

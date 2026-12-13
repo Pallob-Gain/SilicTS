@@ -386,7 +386,7 @@ export function argumentLayouts(compiler, state) {
 			localRecords.set(root, { ...plan, projected });
 		}
 	}
-	return { signatures, caches, fieldMethods, privateScalar: value => producer(value) };
+	return { signatures, caches, fieldMethods, privateScalar: (value, ownReads) => producer(value, 0, ownReads) };
 }
 
 // A parameter supplied exclusively by fresh allocations owns that concrete

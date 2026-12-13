@@ -323,7 +323,7 @@ export function typedHeapSites(compiler, classes) {
 		}
 		if (own.size) return own;
 	}
-	function stableWrite(target, kind, depth = 0) {
+	function stableWrite(target, kind, depth = 0, source = scalar) {
 		const parent = target.parent;
 		if (update(parent)) return kind !== BOOL;
 		// In an assignment pattern, x = fallback gets its actual value from
@@ -332,7 +332,7 @@ export function typedHeapSites(compiler, classes) {
 		const op = parent.operatorToken.kind;
 		return (op === K.EqualsToken || kind !== BOOL && [K.PlusEqualsToken, K.MinusEqualsToken,
 			K.AsteriskEqualsToken, K.SlashEqualsToken, K.PercentEqualsToken].includes(op)) &&
-			scalar(parent.right, depth + 1) === kind;
+			source(parent.right, depth + 1) === kind;
 	}
 	// A sealed body has no prototype or dynamic property table. Every alias
 	// must use exact scalar field operations, even on optional reads.
@@ -672,7 +672,7 @@ export function typedHeapSites(compiler, classes) {
 			moduleReceivers.get(fn).add(symbol);
 		}
 	}
-	if (retained) retained.finish({ managedFields, shareOwner, methodSites, fieldMethods, markBranded, scalar });
+	if (retained) retained.finish({ managedFields, shareOwner, methodSites, fieldMethods, markBranded, scalar: privateScalar });
 	// Only unobservable storage may lose Array's holes and named properties.
 	// All aliases must retain the same plain number element type. A cast,
 	// opaque callback, spread, export or use by a reflective API cancels the whole
