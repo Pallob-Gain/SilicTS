@@ -99,21 +99,19 @@ COM8 remains the last verified basic ESP32-S3 N16R8 port (formerly COM3). The pr
 
 ## Earlier checkpoint history
 
-## Codex checkpoint (2026-12-11)
+### Compiler integration checkpoint (2026-12-11)
 
 The user approved completing the handoff and the typed-native plan. Final MCU language operations must not call shared interpreter execution helpers. Longer compile time is acceptable; inlining must remain selective. Nothing is committed. The user has now connected a basic ESP32-S3-N16R8 on COM3 (USB OTG), with no display, speaker or microphone. Only display-free basic checks are authorized on that board; GUI/audio board gates remain deferred.
 
 - Main includes reviewed Phase 2, Phase 3a and Stage P. Phase 2 isolated iterator/generator AOT passed15/15; Phase3a isolated core20/20 plus collection/class fixtures passed; integrated Rust804 passed,3 ignored. Main combined typeflow/application checks passed35/35.
-- Benchmark, Widgets and buffer ES3C28P binaries compile and pass firmware verification. Buffer interpreter output matches Node28/28. Its emitted indexed accesses still use a helper: direct loads are a pending S1b/S1c acceptance gate, not an achieved result. Reports/logs are in out/codex-handoff/.
+- Benchmark, Widgets and buffer ES3C28P binaries compile and pass firmware verification. Buffer interpreter output matches Node28/28. Its emitted indexed accesses still use a helper: direct loads are a pending S1b/S1c acceptance gate, not an achieved result. The original reports are in local build output.
 - Stage P core AOT20/20 and focused class/collection/iterator checks63/63 passed. The inherited broad batch was intentionally stopped after40 passing checks; its unrun remainder belongs to final merged validation. New bounded actual-string-key proofs pass their regressions; seven frozen-source no-prune packages match saved baselines byte-for-byte, with no additional savings from the new proof.
 - S1a is active work in SilicTS-s1. The compiler and editor now use sdk/lib/silicts.d.ts with noLib; declaration/identity tests15/15 pass, project typecheck passes, and all42 examples compile. SDK declarations and sources are migrating. The soundness validator now runs by default before generation; focused tests and independent adversarial reviews are ongoing. Do not claim guards can be removed before S1b verification.
 - Continue S1a correctness fixes, SDK/example migration and compiler integration, then targeted AOT/firmware validation and the final combined suite. Preserve source/config privacy rules and no-commit instruction. COM46 remains unavailable. Root owns COM3 access for display-free buffer/loop checks; use out/com3-native/board.json, not an ES3C28P profile.
 
-The original Claude handoff below remains historical context; this checkpoint supersedes its interrupted-test status.
+### Initial worktree snapshot
 
-**Claude has stopped. All its workflows, monitors and the snapshot helper are stopped, and no agent is editing any tree. It is safe for Codex to start.**
-
-The user asked Claude to stop here and hand over. This page lists exactly what is finished and what is pending. Read [README.md](README.md) first for the direction, decisions, rules and hazards. Then read [roadmap.md](roadmap.md) and [changes.md](changes.md).
+This historical snapshot predates integration. See the [current checkpoint](#current-work-on-dev) for active work and the [roadmap](roadmap.md) for remaining milestones.
 
 **What was saved at the stop (19:28 UTC):**
 - **[status/live-status.md](status/live-status.md):** each tree's change size and every stage's report or last steps. The helper is stopped; rerun `node out/overnight/snapshot-state.mjs` only if you want the tree sizes and patches refreshed.
@@ -121,14 +119,14 @@ The user asked Claude to stop here and hand over. This page lists exactly what i
 - **`out/overnight/phase-1.patch` and `out/overnight/phase-2.patch`:** phase 2 alone, against HEAD + phase 1 + benchmark, without `docs/plans/`.
 - **`out/overnight/logs/p3a-compiler/` and `out/overnight/logs/s1-typeflow/`:** the last test logs of the two stages that were cut off, copied out of the temporary folder.
 
-**State when Claude stopped:**
+**State at the snapshot**
 - Nothing is committed. The last commit, `448b9fda5`, is a working fallback.
 - At 12:40 all three trees compiled and ran the examples, and `cargo check` passed in the main checkout and the phase 3a tree.
 
-**How to run a pending stage without Claude:**
+**Historical workflow references**
 - Every stage's full task is the text of its `agent(...)` call in the workflow script under [status/workflows/](status/workflows/).
 - The shared rules are in the `COMMON` constant at the top of each script. The `${...}` placeholders are earlier stages' reports, which are in [status/reports/](status/reports/).
-- Scratch paths under `C:/Users/pallo/AppData/Local/Temp/claude/...` may be gone; use the copies in [design/](design/) (map in design/README.md).
+- The [design index](design/README.md#scratch-path-map) maps temporary paths to preserved copies.
 - **Run AOT-heavy tests in one tree at a time.** Most timeouts below came from three trees running `test:aot` at once.
 
 ## A. Phase 2: main checkout (`E:/Software projects/Other projects/SilicTS`), code complete

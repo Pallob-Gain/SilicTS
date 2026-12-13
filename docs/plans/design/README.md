@@ -2,7 +2,7 @@
 
 # Design documents and evidence
 
-This folder holds the designs that [roadmap.md](../roadmap.md) implements, and the measurements behind them. Everything here was copied on 2026-12-11 from the session scratchpad of the Claude session that produced it. That scratchpad is temporary and may be gone.
+This folder preserves the design documents and measurements behind the [SilicTS roadmap](../roadmap.md). The files were copied from temporary working directories on 2026-12-11.
 
 How the copies were made:
 - Scratch paths were rewritten to point at the copies in this folder. A reference to something that was not copied says "evidence not preserved".
@@ -173,7 +173,7 @@ The board report and its independent verification are in [status/reports/board-c
 
 ## Scratch-path map
 
-The workflow scripts in [status/workflows/](../status/workflows/) name Claude scratch paths. `${S}` is the scratchpad root, `C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`, which may be gone; the other variables are folders under it. Use these copies instead:
+In the original workflow scripts, `${S}` refers to the temporary working directory. The other variables refer to subdirectories. The table maps those references to the preserved copies.
 
 | Scratch reference | Script(s) | Copy, or what to do |
 |---|---|---|

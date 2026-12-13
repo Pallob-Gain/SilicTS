@@ -609,7 +609,7 @@ The [opt-in firmware profile](../firmware-guide.md#firmware-performance-profiles
 - **Design S0.3 (interrupt word and polls; "AOT ABI v9 base"):** phase 2 did not build it. Phase 2 kept exact instruction accounting with a deferred counter and checkpoints (item 2), added a `#[repr(C)]` position record returned by `uvm_aot_enter` instead of design §7.1's context header, and kept AOT ABI v8. There is no interrupt word. AOT ABI v9 now starts in S1c, and S1b defines `POLL` as a checkpoint site (6.3).
 - **`uvm-aot --fixed-shape`** (design S0.3) was not built; it moves to S1b (6.3).
 - **Design §0.3 and §14 item 1 (flash before RAM):** superseded by the user's priority order in the README: performance, then RAM, then flash.
-- **There is no phase 3c.** #1c was originally listed for phase 3a but was not implemented (confirmed in the Codex review on 2026-12-11); it is deferred, not completed; #12c is dropped, #12d is optional and #13 moved to S5 (table above). The hot-spot plan itself groups the fixes into waves A and B (hotspot §7).
+- **There is no phase 3c.** #1c was originally listed for phase 3a but was not implemented (confirmed during review on 2026-12-11); it is deferred, not completed; #12c is dropped, #12d is optional and #13 moved to S5 (table above). The hot-spot plan itself groups the fixes into waves A and B (hotspot §7).
 - **The lead's 01:55 decision "the device ticks only at function entries and loop back-edges"** (design §0.1 "polls only where needed"): superseded by phase 2's checkpoint placement (every loop, and at most 256 instructions apart on every path).
 
 ### 5.1 S0.4: one header-based `Str` (shared strings)

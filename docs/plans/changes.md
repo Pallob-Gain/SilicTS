@@ -2191,3 +2191,11 @@ numeric guide and [remaining milestones](roadmap.md#remaining-work-from-s2a-to-s
 All three final benchmark packages matched their measured inputs byte for byte.
 The Display firmware was verified and restored on ES3C28P. Its USB console
 reported the touch counter and 100% brightness after restoration.
+
+### Project documentation
+
+The planning READMEs now describe the project, current checkpoints and
+archived designs. Superseded local workflow instructions were replaced
+with links to the preserved material. Project naming guidance lives in
+[AGENTS.md](../../AGENTS.md). Checked all tracked SilicTS README filenames
+and content for assistant names.

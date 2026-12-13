@@ -2,9 +2,9 @@
 
 # Native-performance work: handoff
 
-This folder holds the plans and the change log for the SilicTS native-performance work started in December 2026. It is written so that another agent (for example Codex) or a person can continue it without the original conversation.
+This folder tracks SilicTS native performance. It covers the compiler, native execution, firmware size and measured results since December 2026.
 
-**Start with [NEXT.md](NEXT.md)** and the [remaining work for S2a through S5](roadmap.md#remaining-work-from-s2a-to-s5). These sections supersede the old worktree and workflow instructions. See the [ownership and specialization log](changes.md#native-ownership-and-specialization-follow-up) and [ES3C28P measurements](es3c28p-typed-checks.md#ownership-and-specialization) for the latest implementation and timing evidence.
+**Start with [NEXT.md](NEXT.md)** and the [remaining work for S2a through S5](roadmap.md#remaining-work-from-s2a-to-s5). These sections supersede the old worktree and workflow instructions. See the [ownership and specialization log](changes.md#native-ownership-and-specialization-follow-up) and [ES3C28P measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry) for the latest implementation and timing evidence.
 
 Read the files in this order:
 1. **This README:** direction, decisions, rules, and where the work stands.
@@ -154,38 +154,19 @@ The design's §14 item 1 (flash before RAM) is settled by the priority order: pe
 
 **Keep these documents current:** record every change in [changes.md](changes.md) as it lands, and every plan change in [roadmap.md](roadmap.md).
 
-## Continuing after the previous agent stopped
+## Continuing the work
 
-The work is run by Claude workflows: each stage is one agent with a written task. If credits ran out, the latest state is saved automatically.
+Use [the current checkpoint](NEXT.md) to choose a milestone. Compare the
+working tree with its base before applying changes. The [roadmap](roadmap.md)
+lists the implementation and verification work. Record measured results
+and remaining limitations in the [change log](changes.md).
 
-**What is saved:**
-- **[status/live-status.md](status/live-status.md):** a helper rewrites it about every 10 minutes while the work runs. It records:
-  - each work tree's location, base and change size;
-  - every workflow stage, either done (with its report) or in progress (with the agent's last steps).
-- **`out/overnight/live/<tree>.patch`:** a full binary patch of each tree against its base, refreshed at the same time. It survives the loss of a worktree. The patches include `docs/plans/` (except `status/`); strip that folder before applying a live patch to another tree.
-- **[status/workflows/](status/workflows/):** the workflow scripts. Each `agent(...)` prompt in them is the complete task for that stage, including its tests and acceptance checks.
-- **[status/reports/](status/reports/):** the verbatim report of every finished stage.
-- **The helper:** `out/overnight/snapshot-state.mjs` (local, not in the repository). Run `node out/overnight/snapshot-state.mjs` to refresh the files by hand.
-
-**To continue:**
-1. Run the helper once, so the status is current.
-2. Open `status/live-status.md` and find the stages marked "in progress or cut off".
-3. For each of those stages:
-   1. read its prompt in the workflow script;
-   2. read the reports of the stages before it;
-   3. read its last steps;
-   4. inspect that tree's diff, keeping correct partial edits and finishing the rest.
-4. Run the later stages of the same script in order. They are usually review, fix, a board check (deferred while the board is away) and an evidence check.
-5. Save the phase patch, record the result in [changes.md](changes.md), and move to the next item in [roadmap.md](roadmap.md).
-
-Cautions:
-- There is no workflow runner outside Claude. Run a stage by hand as [changes.md §8](changes.md#8-in-progress-work-what-each-remaining-stage-was-asked-to-do) describes.
-- Only three scripts in `status/workflows/` hold unfinished work: phase 2, phase 3a and stage S1a/P. The others are finished or older work.
-- `status/live-status.md` has two stale entries, `sound-types-design (wf_8a1c54f5-a24)` (superseded by `wf_ff19dc8f-5db`, all done) and `handoff-plan-docs (wf_73c523d4-79c)`. Neither needs continuing.
-- The scripts mention Claude scratch paths under `C:/Users/pallo/AppData/Local/Temp/claude/...`, which may be gone. [design/README.md](design/README.md#scratch-path-map) maps each one to its copy.
-- Before you edit a tree, make sure no agent still works in it. No `node`, `cargo`, `clang` or `idf.py` process should run from it (PowerShell: `Get-CimInstance Win32_Process | Where-Object CommandLine -like '*SilicTS-p3*'`), and no file should have changed in the last 15 minutes.
-- The helper reads the Claude session folder. Without Claude its stage sections stop changing, so record progress in [changes.md §11](changes.md#11-entries).
-- The phase 2 and phase 3a scripts skip their board stages unless run with `args.board`. Run those checks by hand once the board is connected.
+Earlier work used separate worktrees and local snapshots. The historical
+[task descriptions](changes.md#8-in-progress-work-what-each-remaining-stage-was-asked-to-do)
+and [scratch-path map](design/README.md#scratch-path-map) explain those
+artifacts. The main checkout now contains the integrated work. Treat older
+patches, interrupted test reports and local workflow logs as historical
+evidence only. Current working instructions live in [AGENTS.md](../../AGENTS.md).
 
 ## Current implementation status
 
