@@ -106,7 +106,9 @@ export function archiveStackFrames(input) {
 // A scalar path cannot call a managed function, so charge its largest chain
 // once above the managed path, never at every level of managed recursion.
 function scalarStackBytes(llvm, frames) {
-	if (!llvm.includes('internal fastcc ')) return 0;
+	// Even when every private kernel was inlined the exported adapter can
+	// retain a measured frame for runtime callback entry.
+	if (!llvm.includes('@uvm_aot_scalar_')) return 0;
 	const bodies = new Map(), costs = new Map(), visiting = new Set();
 	for (const [, symbol, body] of llvm.matchAll(/^define\b[^\n]*?@(uvm_aot_scalar_(?:adapter|kernel)_\d+)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm))
 		bodies.set(symbol, body);
@@ -170,6 +172,53 @@ function applicationFunctions(llvm, frames) {
 	return result;
 }
 
+// These helpers finish before entering another application frame, or run
+// after that frame unwinds. A borrowed window may take either the real call
+// or a guarded projection. Count the largest live chain once, including
+// helpers outlined by rustc, without charging heap slots to the task stack.
+function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
+	const frames = new Map();
+	// Match the method component in both legacy and v0 Rust symbols.
+	// In particular finish_call_scalar can itself call finish_call.
+	for (const [symbol, bytes] of runtimeFrames) {
+		const execution = symbol.includes('execution') && (symbol.includes('Machine') || symbol.includes('frame_arena'));
+		if (!execution && !(symbol.includes('values') && symbol.includes('sequence'))) continue;
+		for (const name of symbol.match(/[a-z_]+/g)) frames.set(name, Math.max(frames.get(name) ?? 0, bytes));
+	}
+	const size = name => frames.get(name) ?? 0;
+	const checks = size('checked_arguments') + size('checked_roots');
+	const assign = size('assign') + size('assignment_slot');
+	const publish = size('publish_argument') + Math.max(size('transfer_value') + size('assignment_slot'), size('copy_owner'), assign);
+	const finish = size('finish_call') + Math.max(size('leave'), publish);
+	const read = operation => size('try_selected_read') + Math.max(checks, size('projection_fits'), assign, size(operation));
+	const helpers = {
+		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, size('enter_window')),
+		finish_call: finish,
+		finish_call_scalar: size('finish_call_scalar') + finish,
+		release: size('release_slots'),
+		forward_ref: size('forward_ref') + Math.max(size('checked_roots'), size('projection_fits'), publish),
+		try_length_call: size('try_length_call') + read('length'),
+		try_field_call: size('try_field_call') + read('checked_field'),
+	};
+	const paths = {};
+	if (mode === 'vm') {
+		paths.prepare_call = helpers.prepare_call;
+		paths.finish_call = finish;
+	} else {
+		for (const [, name] of llvm.matchAll(/\bcall\s+(?:void|i32)\s+@uvm_aot_(\w+)\(/g)) {
+			if (Object.hasOwn(helpers, name)) paths[name] = helpers[name] + (runtimeFrames.get('uvm_aot_' + name) ?? 0);
+		}
+	}
+	if (indirect) {
+		// call_inputs itself stays live across the child. Only the temporary
+		// argument setup, scalar attempt and register restoration go here.
+		paths.callback = Math.max(size('enter_callback') + size('enter') + size('enter_window'),
+			size('call_registers') + size('fill_call_registers'), size('leave'),
+			size('try_scalar_inputs') + size('try_large_scalar_call') + size('invoke_scalar_kernel'));
+	}
+	return paths;
+}
+
 /**
  * Automatic allocation policy, not a proof for arbitrary third-party C code.
  * Worker imports are restricted to the audited thread/clock runtime. The
@@ -189,34 +238,56 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	// the largest monomorphization. Inlined helpers are already charged to their
 	// caller's emitted frame. ABI/window spill allowance is additional. A fully
 	// inlined/unknown toolchain shape retains the conservative internal fallback.
-	const transitionFrames = Object.fromEntries(['perform', 'async_operation', 'async_value', 'value_operation', 'promise_operation', 'invoke_values', 'invoke_receiver', 'call_values', 'run_current', 'generator_operation', 'generator_create', 'generator_resume', 'generator_run', ...(mode === 'vm' ? ['interpret'] : [])].map(name => [name, 0]));
+	const trampolines = ['perform', 'async_operation', 'async_value', 'value_operation', 'promise_operation',
+		'invoke_values', 'invoke_receiver', 'call_values', 'run_current', 'generator_operation',
+		'generator_create', 'generator_resume', 'generator_run', ...(mode === 'vm' ? ['interpret'] : [])];
+	// A callback can retain invoke_inputs and call_inputs together, even
+	// with a borrowed argument window. generator_step retains its caller
+	// until generator_run returns. None of these is just argument setup.
+	const retained = [...trampolines, 'invoke_inputs', 'call_inputs', 'generator_step'];
+	const transitionFrames = Object.fromEntries(retained.map(name => [name, 0]));
 	let abiFrame = 0;
 	for (const [symbol, bytes] of runtimeFrames) {
 		if (/^uvm_aot_(?:invoke\w*|value_op|async_call|promise_new|promise_op|generator_call|generator_resume)$/.test(symbol)) abiFrame = Math.max(abiFrame, bytes);
 		if (!symbol.includes('Machine') || !symbol.includes('execution')) continue;
-		for (const name of Object.keys(transitionFrames)) if (symbol.includes(name)) transitionFrames[name] = Math.max(transitionFrames[name], bytes);
+		for (const name of retained) if (symbol.includes(name)) transitionFrames[name] = Math.max(transitionFrames[name], bytes);
 	}
 	const measuredTransition = abiFrame + Object.values(transitionFrames).reduce((sum, bytes) => sum + bytes, 0);
 	// Xtensa frames are 16-byte aligned. Only the whole allocated stack needs
 	// coarse allocation rounding; doing that at every call depth wastes RAM.
-	const transitionReserveBytes = measuredTransition ? align(Math.max(1024, measuredTransition + 128), 16) : 2048;
-	const runtimeReserveBytes = align(24576 + runtimeFrameMaximum);
-	let costs = functions.map(fn => mode === 'aot' ? fn.frameBytes : 0);
-	for (let depth = 1; depth < MAX_CALL_DEPTH; depth++) {
-		const largest = Math.max(...costs);
-		costs = functions.map(fn => (mode === 'aot' ? fn.frameBytes : 0) + (fn.indirect
-			? largest + transitionReserveBytes
-			: fn.calls.length ? Math.max(...fn.calls.map(id => costs[id])) : 0));
+	const known = abiFrame || trampolines.some(name => transitionFrames[name]);
+	const transitionReserveBytes = align(Math.max(known ? 1024 : 2048, measuredTransition + 128), 16);
+	const indirect = functions.some(fn => fn.indirect);
+	const callPaths = callHelperPaths(llvm, runtimeFrames, mode, indirect);
+	const runtimeReserveBytes = align(24576 + Math.max(runtimeFrameMaximum, ...Object.values(callPaths)));
+	let applicationBytes;
+	if (mode === 'vm') {
+		// Opcode 33 recursively enters interpret. AOT may erase that edge
+		// by projection or scalar inlining, so bound even direct paths by
+		// the VM depth limit. Each indirect transition already includes one
+		// interpreter frame when its metadata was available.
+		const frame = transitionFrames.interpret || 2048;
+		const edge = indirect ? Math.max(frame, transitionReserveBytes) : frame;
+		applicationBytes = frame + (MAX_CALL_DEPTH - 1) * edge;
+	} else {
+		let costs = functions.map(fn => fn.frameBytes);
+		for (let depth = 1; depth < MAX_CALL_DEPTH; depth++) {
+			const largest = Math.max(...costs);
+			costs = functions.map(fn => fn.frameBytes + (fn.indirect
+				? largest + transitionReserveBytes
+				: fn.calls.length ? Math.max(...fn.calls.map(id => costs[id])) : 0));
+		}
+		applicationBytes = Math.max(...costs);
 	}
 	// At thread entry async jobs may resume functions outside the entry's direct
 	// call graph. Reserve the maximum candidate path for every worker context.
 	const scalarPathBytes = mode === 'aot' ? scalarStackBytes(llvm, frames) : 0;
-	const maximumPathBytes = Math.max(...costs) + scalarPathBytes;
+	const maximumPathBytes = applicationBytes + scalarPathBytes;
 	const allocationBytes = align((runtimeReserveBytes + maximumPathBytes) * 1.125);
 	if (allocationBytes > MAX_STACK_BYTES) throw new Error(`Automatically calculated thread stack ${allocationBytes} exceeds the ${MAX_STACK_BYTES}-byte per-thread limit`);
 	return {
 		format: 'silicts-thread-stacks-v1', mode, analysis: 'target-frames-with-bounded-calls-and-runtime-reserve',
-		maxCallDepth: MAX_CALL_DEPTH, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum,
+		maxCallDepth: MAX_CALL_DEPTH, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum, callPaths,
 		runtimeMetadataFunctions: runtimeFrames.size, maximumPathBytes, scalarPathBytes, marginPercent: 12.5,
 		allocationBytes, maxStackBytes: MAX_STACK_BYTES, memory: 'internal',
 		functions: functions.map(fn => ({ id: fn.id, frameBytes: fn.frameBytes, indirect: fn.indirect, stackBytes: allocationBytes })),

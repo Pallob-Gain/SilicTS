@@ -355,11 +355,8 @@ pub(super) fn class_id(value: &Value) -> Result<u32> {
                 if tag.kind == 5 && tag.bits != 0 { return Ok(tag.bits as u32); }
             }
         } else {
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            if let Properties::Mixed(body) = &object.properties {
-                let id = body.layout.class_id;
-                if id != 0 { return Ok(u32::from(id)); }
-            }
+            let id = object.properties.class_id();
+            if id != 0 { return Ok(u32::from(id)); }
         }
     }
     Err(super::typed::panic::typed_violation())
@@ -390,6 +387,9 @@ fn class_ids_are_checked_immutable_and_separate_from_ordinary_properties() {
     assert_eq!(class_id(&child).unwrap(), u32::MAX);
     assert!(matches!(class_tag(&child), Ok(Value::Number(n)) if n == u32::MAX as f64));
     assert!(!object(&prototype).unwrap().borrow().is_class());
+    registry.operation(22, &[&prototype, &Value::Null], 0).unwrap();
+    assert_eq!(class_id(&child).unwrap(), u32::MAX);
+    assert!(registry.operation(26, &definition, 0).is_err());
 }
 
 pub(super) fn truthy(value: &Value) -> bool {
@@ -602,6 +602,9 @@ pub(super) fn existing_data_store<'a>(args: &[&'a Value]) -> Option<ExistingData
         if !borrowed.properties.scalar_kind_at(index, kind) {
             return None;
         }
+    }
+    if !borrowed.properties.permits_write(Some(index), value, None) {
+        return None;
     }
     let property = borrowed.properties.get(index)?;
     if property.accessor
@@ -1237,7 +1240,11 @@ impl Registry {
         }
         let previous = {
             let object = object.borrow();
-            object.properties.find(&property.key).and_then(|index| object.properties.get(index)).map_or(0, |property| property.bytes())
+            let index = object.properties.find(&property.key);
+            if !object.properties.permits_write(index, &property.value, Some(&property)) {
+                return Err(super::typed::panic::typed_violation());
+            }
+            index.and_then(|index| object.properties.get(index)).map_or(0, |property| property.bytes())
         };
         self.check_growth(property.bytes().saturating_sub(previous), other)?;
         let owner = object;
@@ -1286,6 +1293,7 @@ impl Registry {
                 }
             }
         }
+        if object.properties.class_id() != 0 { return Err(super::typed::panic::typed_violation()); }
         debug_assert!(object.properties.find(key).is_none());
         let packed = object.properties.is_packed();
         self.shapes.push_data(&mut object.properties, key, value);
@@ -1323,6 +1331,9 @@ impl Registry {
                 }
             }
             let index = view.properties.find(key);
+            if !view.properties.permits_write(index, &value, None) {
+                return Err(super::typed::panic::typed_violation());
+            }
             let previous = index
                 .and_then(|index| view.properties.get(index))
                 .map_or(0, |property| property.bytes());
@@ -1777,7 +1788,21 @@ impl Registry {
             }
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-assign")))]
             17 => {
-                object(args[0])?;
+                let target = object(args[0])?;
+                // A late incompatible source must not partially update a
+                // closed class. Ordinary Object.assign keeps its usual order.
+                if target.borrow().properties.class_id() != 0 {
+                    let target = target.borrow();
+                    for source in &args[1..] {
+                        if matches!(source, Value::Null | Value::Undefined) { continue; }
+                        for key in keys(source)? {
+                            let slot = target.properties.find(&key);
+                            if !target.properties.permits_write(slot, &get(source, &key)?, None) {
+                                return Err(super::typed::panic::typed_violation());
+                            }
+                        }
+                    }
+                }
                 for source in &args[1..] {
                     if matches!(source, Value::Null | Value::Undefined) {
                         continue;
@@ -1844,6 +1869,7 @@ impl Registry {
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-prototype-set")))]
             22 => {
                 let o = object(args[0])?;
+                if o.borrow().properties.class_id() != 0 { return Err(super::typed::panic::typed_violation()); }
                 let p = match args[1] {
                     Value::Null => None,
                     v => Some(object(v)?.clone()),
@@ -1866,7 +1892,8 @@ impl Registry {
                     self.promote_record(o);
                 }
                 object.properties.dictionary();
-                if !object.is_class() {
+                // Changing a prototype's parent must not unbrand its children.
+                if !object.is_class() && !matches!(object.constructor, Some(Value::Primitive(_))) {
                     object.constructor = p.is_none().then_some(Value::Undefined);
                 }
                 object.prototype = p;
@@ -1928,6 +1955,10 @@ impl Registry {
                 match args[0] {
                     Value::Object(owner) => {
                         let mut o = owner.borrow_mut();
+                        if o.properties.class_id() != 0 {
+                            if o.properties.find(&k).is_some() { return Err(super::typed::panic::typed_violation()); }
+                            return Ok(Value::Bool(true));
+                        }
                         if o.properties.iter().any(|p| p.key == k && !p.configurable) {
                             return Err("property is not configurable".into());
                         }
@@ -1965,6 +1996,7 @@ impl Registry {
                     return Err("invalid class initializer".into());
                 }
                 let prototype = object(args[1])?;
+                if prototype.borrow().properties.class_id() != 0 { return Err(super::typed::panic::typed_violation()); }
                 if let Some(tag) = args.get(3) {
                     if !matches!(tag, Value::Number(id) if *id >= 1.0 && *id <= u32::MAX as f64 && *id == (*id as u32) as f64)
                         || prototype.borrow().constructor.is_some()
@@ -2032,6 +2064,7 @@ impl Registry {
                     .position(|(key, _)| Rc::ptr_eq(key, brand));
                 match op {
                     30 => {
+                        if target.borrow().properties.class_id() != 0 { return Err(super::typed::panic::typed_violation()); }
                         if index.is_some() {
                             return Err("private field is already initialized".into());
                         }
@@ -5120,6 +5153,58 @@ mod tests {
             assert_eq!(run(&mut r, 218, &[value]), n(f64::from(id)));
             assert!(matches!(object(&alias).unwrap().borrow().properties, Properties::Mixed(_)));
         }
+    }
+
+    #[test]
+    fn mixed_class_aliases_reject_shape_changes_before_generic_writes() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let mut r = Registry::default();
+        let layout = LayoutRef::new(Layout::checked(vec![
+            ("count".into(), 11), ("name".into(), 13),
+        ], 42).unwrap());
+        let init = [Some(n(2.0)), Some(s("before"))];
+        let value = r.new_struct(&layout, &Value::Null, &init, 0).unwrap();
+        let alias = value.clone();
+        let source = r.new_object(None, 0).unwrap();
+        r.set_key(&source, "name", s("partial"), 0).unwrap();
+        r.set_key(&source, "extra", n(9.0), 0).unwrap();
+        let yes = Value::Bool(true);
+        let no = Value::Bool(false);
+        let count = s("count");
+        let name = s("name");
+        let before = r.storage_bytes();
+        let rejects = |r: &mut Registry, op, args: &[&Value]| {
+            assert_eq!(r.operation(op, args, 0).unwrap_err(), crate::typed::panic::typed_violation());
+            assert_eq!(r.storage_bytes(), before);
+            assert_eq!(class_id(&value).unwrap(), 42);
+            assert_eq!(get(&value, "name").unwrap(), s("before"));
+            assert_eq!(get(&value, "count").unwrap(), n(2.0));
+            assert_eq!(keys(&value).unwrap(), ["count", "name"]);
+        };
+        // A cached scalar store must decline before it can bypass the registry.
+        assert!(existing_data_store(&[&alias, &count, &yes]).is_none());
+        rejects(&mut r, 2, &[&alias, &count, &yes]);
+        rejects(&mut r, 2, &[&alias, &s("extra"), &yes]);
+        rejects(&mut r, 17, &[&alias, &source]);
+        rejects(&mut r, 20, &[&alias, &name, &Value::Undefined, &Value::Undefined]);
+        rejects(&mut r, 22, &[&alias, &source]);
+        rejects(&mut r, 24, &[&alias, &name, &n(3.0), &yes, &no, &yes]);
+        rejects(&mut r, 24, &[&alias, &count, &no, &yes, &yes, &yes]);
+        rejects(&mut r, 25, &[&alias, &name]);
+        rejects(&mut r, 26, &[&Value::Null, &alias, &Value::Null, &n(11.0)]);
+        rejects(&mut r, 30, &[&alias, &source, &yes]);
+        rejects(&mut r, 2, &[&alias, &Value::Symbol(1), &yes]);
+
+        // Missing deletes are a no-op. Legal scalar, traced and plain
+        // descriptor writes still reach the same body through either alias.
+        assert_eq!(r.operation(25, &[&alias, &s("extra")], 0).unwrap(), yes);
+        existing_data_store(&[&alias, &count, &n(4.0)]).unwrap().commit();
+        assert_eq!(get(&value, "count").unwrap(), n(4.0));
+        r.operation(24, &[&alias, &name, &source, &yes, &yes, &yes], 0).unwrap();
+        assert_eq!(get(&value, "name").unwrap(), source);
+        r.operation(17, &[&value, &alias], 0).unwrap();
+        assert_eq!(class_id(&alias).unwrap(), 42);
+        assert!(object(&alias).unwrap().borrow().prototype.is_none());
     }
 
     #[test]

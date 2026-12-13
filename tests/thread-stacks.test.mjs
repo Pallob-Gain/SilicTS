@@ -43,6 +43,72 @@ function plan(functions, llvm) {
 	return firmwareThreadStacks({ llvm, object: elf(functions), runtimeArchive: archive(elf([['runtime_fixture', 384]])) });
 }
 
+function runtimePlan(calls, frames, mode = 'aot') {
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) strictfp {
+${calls.map(name => ` call ${name === 'release' ? 'void' : 'i32'} @uvm_aot_${name}(ptr %ctx)`).join('\n')}
+ ret i32 0
+}
+`;
+	return firmwareThreadStacks({ llvm, mode, object: elf([['uvm_aot_fn_0', 32]]), runtimeArchive: archive(elf(frames)) });
+}
+
+function machine(name, size) {
+	return [`_ZN11uvm_runtime9execution7Machine${name.length}${name}17hdeadbeefE`, size];
+}
+function arena(name, size) {
+	return [`_ZN11uvm_runtime9execution11frame_arena9Registers${name.length}${name}17hdeadbeefE`, size];
+}
+
+test('borrowed call preparation, unwind and returned owner publication charge only the largest live helper chain', () => {
+	const frames = [
+		['uvm_aot_prepare_call', 64], machine('prepare_call', 96), machine('push_frame', 128),
+		machine('checked_arguments', 80), machine('checked_roots', 80), arena('enter_window', 272),
+		['uvm_aot_finish_call', 32], ['uvm_aot_finish_call_scalar', 48],
+		machine('finish_call', 160), machine('finish_call_scalar', 64), arena('leave', 112),
+		machine('publish_argument', 288), machine('assign', 160), machine('transfer_value', 304),
+		machine('assignment_slot', 80), ['uvm_aot_release', 48], machine('release_slots', 272),
+	];
+	const calls = ['prepare_call', 'fn_0', 'finish_call', 'finish_call_scalar', 'release', 'release'];
+	const result = runtimePlan(calls, frames);
+	assert.deepEqual(result.callPaths, { prepare_call: 560, finish_call: 864, finish_call_scalar: 944, release: 320 });
+	assert.equal(result.runtimeFrameMaximum, 304);
+	assert.equal(result.runtimeReserveBytes, 24576 + 1024);
+	assert.equal(result.maximumPathBytes, 32 * 32, 'no borrowing helper stays on the stack during direct recursion');
+	const inlined = runtimePlan(calls, [['uvm_aot_finish_call_scalar', 944]]);
+	assert.equal(inlined.allocationBytes, result.allocationBytes);
+	assert.equal(runtimePlan([], frames).runtimeReserveBytes, 24576 + 512, 'unused helper chains are not called');
+});
+
+test('forwarded references and selected field reads use a temporary stack path without entering a child', () => {
+	const frames = [
+		['uvm_aot_forward_ref', 64], machine('forward_ref', 144), machine('checked_roots', 256),
+		machine('publish_argument', 80), machine('transfer_value', 64),
+		['uvm_aot_try_field_call', 32], machine('try_field_call', 96),
+		machine('try_selected_read', 400), machine('checked_field', 512),
+		['uvm_aot_try_length_call', 48], ['_ZN11uvm_runtime6values8sequence6length17hdeadbeefE', 304],
+	];
+	const result = runtimePlan(['forward_ref', 'forward_ref', 'try_field_call', 'try_length_call'], frames);
+	assert.deepEqual(result.callPaths, { forward_ref: 464, try_field_call: 1040, try_length_call: 752 });
+	assert.equal(result.runtimeReserveBytes, 24576 + 1280);
+	assert.equal(result.maximumPathBytes, 32);
+});
+
+test('callback input and generator frames stay live while temporary argument windows are reused', () => {
+	const result = runtimePlan(['invoke_method', 'generator_resume'], [
+		['uvm_aot_invoke_method', 64], machine('invoke_inputs', 160), machine('call_values', 96),
+		machine('call_inputs', 640), machine('generator_step', 192), machine('run_current', 112),
+		arena('enter_callback', 256), arena('enter', 128), arena('enter_window', 512),
+		machine('call_registers', 272), machine('fill_call_registers', 272),
+	]);
+	assert.equal(result.transitionReserveBytes, 1392);
+	assert.equal(result.maximumPathBytes, 32 * 32 + 31 * 1392);
+	assert.equal(result.callPaths.callback, 896, 'borrowed window and separate register allocation are alternatives');
+	assert.equal(result.runtimeReserveBytes, 24576 + 1024);
+	assert.equal(runtimePlan(['invoke'], [machine('call_inputs', 128)]).transitionReserveBytes, 2048,
+		'unknown trampoline shapes retain the conservative fallback');
+	assert.throws(() => runtimePlan(['invoke'], [machine('call_inputs', 3072)]), /per-thread limit/);
+});
+
 test('optimized ELF frame records resolve function relocations and static archives', () => {
 	const input = elf([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 400]]);
 	assert.deepEqual([...elfStackFrames(input)], [['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 400]]);
@@ -193,6 +259,34 @@ test('stack graph accepts reordered definitions but rejects gaps, duplicate and 
 	assert.throws(() => plan(frames, one), /Missing or unordered/);
 	assert.throws(() => plan(frames, zero + zero), /Duplicate generated application function/);
 	assert.throws(() => plan(frames, zero.replace('define i32', 'define i64')), /Unsupported generated application definition/);
+});
+
+test('VM interpreter depth includes direct calls even when native projection removed their IR edges', () => {
+	const frames = [machine('interpret', 288), machine('perform', 576), machine('call_inputs', 512)];
+	const recursive = runtimePlan(['prepare_call', 'fn_0', 'finish_call'], frames, 'vm');
+	assert.equal(recursive.maximumPathBytes, 32 * 288);
+	assert.equal(runtimePlan(['forward_ref'], frames, 'vm').maximumPathBytes, recursive.maximumPathBytes);
+	const callback = runtimePlan(['invoke'], frames, 'vm');
+	assert.equal(callback.transitionReserveBytes, 1504);
+	assert.equal(callback.maximumPathBytes, 288 + 31 * 1504, 'one interpreter frame per level including the root');
+	assert.equal(runtimePlan([], [['unknown', 32]], 'vm').maximumPathBytes, 32 * 2048);
+});
+
+test('an exported scalar adapter keeps its own frame even when every private kernel is inlined', () => {
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ ret i32 0
+}
+define i32 @uvm_aot_scalar_adapter_0(ptr %args, ptr %out) strictfp {
+ %result = call double @uvm_aot_scalar_kernel_0()
+ ret i32 0
+}
+define internal double @uvm_aot_scalar_kernel_0() alwaysinline strictfp {
+ ret double 1.0
+}
+`;
+	const result = plan([['uvm_aot_fn_0', 64], ['uvm_aot_scalar_adapter_0', 288]], llvm);
+	assert.equal(result.scalarPathBytes, 288);
+	assert.equal(result.maximumPathBytes, 64 + 288);
 });
 
 test('private scalar DAG uses actual outlined frames once including inlined intermediates', () => {

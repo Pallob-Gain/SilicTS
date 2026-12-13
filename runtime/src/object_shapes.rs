@@ -280,6 +280,28 @@ impl Properties {
     pub fn packed(layout: LayoutRef) -> Self {
         Self::Packed(Packed::new(layout))
     }
+    // A closed mixed class keeps its only identity in this layout. Generic
+    // data writes must never convert its body to a dictionary or add fields.
+    // A verified image without class identity operations cannot observe a
+    // class ID. Omit these generic write guards in that image.
+    #[inline]
+    pub(super) fn class_id(&self) -> u16 {
+        #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", not(feature = "fixed-no-class-id"))))]
+        if let Self::Mixed(body) = self {
+            return body.layout.class_id;
+        }
+        0
+    }
+    #[inline]
+    pub(super) fn permits_write(&self, slot: Option<usize>, value: &Value, definition: Option<&Property>) -> bool {
+        #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", not(feature = "fixed-no-class-id"))))]
+        if let Self::Mixed(body) = self {
+            return body.layout.class_id == 0 || (definition.is_none_or(plain)
+                && slot.is_some_and(|index| body.accepts(index, value)));
+        }
+        let _ = (slot, value, definition);
+        true
+    }
     /// A fixed layout has plain data fields. Mixed fields can contain
     /// references, so only is_packed() establishes a scalar-only GC leaf.
     pub fn has_fixed_layout(&self) -> bool {
@@ -411,6 +433,7 @@ impl Properties {
         false
     }
     pub fn dictionary(&mut self) -> &mut Vec<Property> {
+        debug_assert_eq!(self.class_id(), 0, "a closed class cannot discard its layout");
         if !matches!(self, Self::Dictionary(_)) {
             let previous = std::mem::take(self);
             let fields = match previous {

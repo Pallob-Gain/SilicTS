@@ -2702,3 +2702,14 @@ initializers, unmatched layouts and ordinary storage retain checked access.
 The interpreter checks covered opposite field orders, 64 fields, an opaque
 unused scalar, array replacements, callback owners and reset. All 14
 module-owner tests passed with the current debug interpreter.
+
+### Alias-safe class identity and worker stack bounds
+
+Closed mixed classes reject descriptor-changing writes before an alias can
+lose its class ID. Valid replacements retain the original owner and ID.
+The fixed image omits these generic write checks without class identity
+operations. The stack planner distinguishes temporary argument preparation
+and release from frames retained through recursive callbacks and generators.
+It includes stand-alone scalar adapters and bounds interpreter recursion
+independently of native call elimination. All 25 selected runtime checks
+and the 15 stack-planner tests passed. Stack costs remain calculated bounds.

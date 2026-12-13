@@ -85,6 +85,7 @@ impl Registry {
     }
     fn put_symbol(&mut self,value:&Value,symbol:u8,property:Property,other:usize)->Result<()> {
         let object=self.symbol_metadata(value,other)?;
+        if object.borrow().properties.class_id()!=0 {return Err(crate::typed::panic::typed_violation());}
         let old=object.borrow().symbols.as_ref().and_then(|properties|properties.iter().find(|(key,_)|*key==symbol)).map(|(_,p)|p.bytes());
         let extra=if old.is_none(){1+if object.borrow().symbols.is_none(){std::mem::size_of::<Vec<(u8,Property)>>() }else{0}}else{0};
         self.check_growth(property.bytes().saturating_sub(old.unwrap_or(0))+extra,other)?;

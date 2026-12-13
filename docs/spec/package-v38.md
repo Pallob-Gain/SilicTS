@@ -84,7 +84,11 @@ traps before publication. Only unbranded layout hints may fall back to
 a general object during construction. The ID belongs
 to the shared descriptor. It participates in layout identity, the fixed
 image fingerprint and worker transfer. Two siblings with the same keys
-and field types can therefore remain distinct.
+and field types can therefore remain distinct. A generic store through an
+alias may update an existing slot of a compatible kind. Attempts to
+replace the descriptor, change its prototype or add a new key must fail
+before a visible change can invalidate the ID. Firmware without identity
+operations can omit the ID checks on generic writes.
 
 Kind 13 marks a traced, managed slot in a tag-8 layout. Its offset
 counts roots in declaration order, independently of numeric byte offsets.

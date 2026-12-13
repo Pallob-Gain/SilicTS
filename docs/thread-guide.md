@@ -296,6 +296,13 @@ The analysis includes both the public generated function and any separately
 emitted fast/strict implementations, including guard fallback. Inlined helpers
 are already included in their caller's target frame; their logical call edges
 still participate in the bounded path calculation.
+
+The `callPaths` entries report the largest temporary stack costs in bytes
+for argument setup, projected reads, return, callback setup and release.
+A callback or generator frame that stays active across a nested call is
+charged at each possible nesting level. The planner charges temporary work
+only once at the peak. VM builds allow for all 32 interpreter frames since
+a call eliminated in native code can still recurse in the interpreter.
 Thread-enabled firmware prefers PSRAM for all ordinary nonzero heap allocations,
 keeping managed metadata and buffers from consuming the internal heap needed for
 contiguous stacks. Allocations can fall back to internal RAM; explicit internal/DMA

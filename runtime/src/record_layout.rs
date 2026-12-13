@@ -481,6 +481,13 @@ impl Mixed {
             kind => Value::Primitive(Primitive { kind, bits }),
         })
     }
+    // Preflight generic writes with the same rules as set(), before a
+    // bulk operation or cached replacement can mutate any visible field.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+    pub(super) fn accepts(&self, index: usize, value: &Value) -> bool {
+        let kind = self.layout.fields[index].kind;
+        kind == 13 || value_bits(value, kind).is_some_and(|bits| canonical_bits(kind, bits))
+    }
     pub fn set(&mut self, index: usize, value: &Value) -> bool {
         let field = &self.layout.fields[index];
         if field.kind == 13 {
