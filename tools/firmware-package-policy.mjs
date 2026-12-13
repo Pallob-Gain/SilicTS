@@ -6,7 +6,7 @@ import { aotLoweringMetadata } from './aot-lowering.mjs';
 /** Magic of the stripped fixed AOT image. No package loader accepts it. */
 export const FIXED_IMAGE_MAGIC = 'SFXI';
 /** One version covers the stripped image header and the fixed execution descriptor. */
-export const FIXED_EXECUTION_VERSION = 3;
+export const FIXED_EXECUTION_VERSION = 4;
 /** ESP-IDF options that would let the bootloader start an image without its SHA-256 check. */
 export const SKIPPED_IMAGE_VALIDATION = ['BOOTLOADER_SKIP_VALIDATE_ALWAYS', 'BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON', 'BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP'];
 

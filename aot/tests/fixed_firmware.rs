@@ -581,6 +581,7 @@ fn descriptor(package: &Package, image: &'static [u8]) -> &'static uvm_runtime::
         fingerprint: ir.fingerprint,
         strings: uvm_runtime::aot::FixedString::leak_for_probe(image).unwrap(),
         layouts: uvm_runtime::aot::FixedLayout::leak_for_probe(&ir.constants).unwrap(),
+        patterns: uvm_runtime::aot::FixedRegExp::leak_for_probe(&ir.constants).unwrap(),
         functions: Box::leak(functions.into_boxed_slice()),
     }))
 }

@@ -284,7 +284,7 @@ mod tests {
         bytes.extend_from_slice(&[GLOBAL, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         bytes.extend_from_slice(&[0; 8]);
         let program =
-            Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()));
+            Value::RegExpProgram(crate::regexp::ProgramRef::local(crate::regexp::Program::decode(&bytes).unwrap()));
         registry
             .regexp_operation(192, &[&program], 0, || Ok(()))
             .unwrap()

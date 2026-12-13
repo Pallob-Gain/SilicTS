@@ -311,7 +311,7 @@ Typed input is bounded to 65,536 UTF-8 bytes, 16 container levels, 256 decoded v
 
 The host reports `json-base64` only for verified schemas containing tag 14. The decoder accepts the standard Base64 alphabet with canonical padding and JSON escapes such as `\/`. Invalid Base64 is a `range` error. Invalid JSON escapes are `syntax` errors. The decoder transfers decoded storage to the Buffer registry and drops a partial result on failure.
 
-The wire encoding stays identical in [fixed images](aot-abi-v5.md#fixed-execution-descriptor-version-3). The fixed loader borrows the schema bytes, declared key text and string literals directly from the linked image. It still validates the nodes and builds an owner-local decoding table. Ordinary package readers own the wire bytes. Both paths charge the same logical storage and return independent decoded values.
+The wire encoding stays identical in [fixed images](aot-abi-v5.md#fixed-execution-descriptor-version-4). The fixed loader borrows the schema bytes, declared key text and string literals directly from the linked image. It still validates the nodes and builds an owner-local decoding table. Ordinary package readers own the wire bytes. Both paths charge the same logical storage and return independent decoded values.
 
 ### Literal string switches
 
@@ -532,7 +532,7 @@ The desktop interpreter and native executors use these masks with verified UVM38
 ## Execution and scope
 
 - The desktop interpreter checks computed writes against their representation by default. A mismatch reports the function, program counter, slot, expected type and observed type. `run --unchecked-types` skips these repeat checks for profiling. Load-time verification still runs.
-- The host builder verifies the entire package before deriving an [SFXI fixed image](aot-abi-v5.md). It strips the complete suffix along with instructions and exception records. Fixed firmware omits the register representation table, repeated representation checks and host proof engine. The [ABI v9 typed registration](aot-abi-v9.md) binds the verified representations to the executable fingerprint. The [v3 fixed descriptor](aot-abi-v5.md#fixed-execution-descriptor-version-3) supplies packed layouts and suspension masks. Each tag 8 in the image consumes a table in order. `--legacy-lowering` selects ABI v8 from the same verified input.
+- The host builder verifies the entire package before deriving an [SFXI fixed image](aot-abi-v5.md). It strips the complete suffix along with instructions and exception records. Fixed firmware omits the register representation table, repeated representation checks and host proof engine. The [ABI v9 typed registration](aot-abi-v9.md) binds the verified representations to the executable fingerprint. The [v4 fixed descriptor](aot-abi-v5.md#fixed-execution-descriptor-version-4) supplies pattern programs, packed layouts and suspension masks. Each tag 8 in the image consumes a table in order. `--legacy-lowering` selects ABI v8 from the same verified input.
 - ESP-IDF VM builds consume the bounded suffix and validate its shape and IDs. They discard the claims and execute the checked operations directly. They do not link the host proof engine.
 - Opcodes 71, 75–80 and 88, including `CAST_CLASS` (71) and its proof, remain reserved for S2a. The loader rejects these instructions. Broader branch-sensitive proofs, general typed heap access and removing remaining dynamic guards are later stages.
 

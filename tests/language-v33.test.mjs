@@ -83,7 +83,8 @@ test('fixed UVM38 pools use small BigInts without changing feature pruning', () 
 		['17', true, []],
 		['0n, 9223372036854775807n', true, ['bigint']],
 		['0n, 9223372036854775808n', false, ['bigint']],
-		['1n, /a/.test("a")', false, ['bigint', 'regexp']],
+		['1n, /a/.test("a")', true, ['bigint', 'regexp']],
+		['9223372036854775808n, /a/.test("a")', false, ['bigint', 'regexp']],
 	]) {
 		const name = join(directory, String(sequence++));
 		const binary = compileSource(`console.log(${args});`, {
@@ -97,6 +98,7 @@ test('fixed UVM38 pools use small BigInts without changing feature pruning', () 
 		const { languageFeatures, valueOperations } = JSON.parse(result.stdout);
 		assert.deepEqual(firmwareComponents(headless, { languageFeatures, valueOperations }).cargoFeatures, expected, args);
 		const registration = readFileSync(name + '.rs', 'utf8');
+		assert.equal(registration.includes('FixedRegExp::new('), args.includes('/a/'), args);
 		assert.equal(registration.includes('static FIXED_CONSTANTS:'), linked, args);
 		assert.equal(registration.includes('Package::from_fixed_aot_with_constants('), linked, args);
 		assert.equal(registration.includes('Package::from_fixed_aot_execution_with_registries('), !linked, args);

@@ -10,7 +10,8 @@ pub struct FixedConstants<const N: usize> {
 }
 
 // SAFETY: the only constructor below creates scalars or Str::fixed over
-// shared immutable FixedString records, or LayoutRef::Fixed over immutable
+// shared immutable FixedString records, ProgramRef::Fixed over immutable
+// pattern programs (never Instance or lastIndex), or LayoutRef::Fixed over immutable
 // FixedLayout tables. BigInt is limited to Small(i64), never Large(Rc<_>).
 // The constructor never creates an Rc, RefCell
 // or any other owner-local value. No API can mutate or replace a slot. The
@@ -35,6 +36,15 @@ impl<const N: usize> FixedConstants<N> {
         strings: &'static [FixedString],
         layouts: &'static [FixedLayout],
     ) -> Self {
+        Self::from_descriptors(bytes, strings, layouts, &[])
+    }
+
+    pub const fn from_descriptors(
+        bytes: &'static [u8],
+        strings: &'static [FixedString],
+        layouts: &'static [FixedLayout],
+        patterns: &'static [super::aot::FixedRegExp],
+    ) -> Self {
         const fn read(bytes: &[u8], at: &mut usize, width: usize) -> u64 {
             let mut bits = 0;
             let mut shift = 0;
@@ -50,6 +60,10 @@ impl<const N: usize> FixedConstants<N> {
         let mut values = [const { Value::Null }; N];
         let mut string_bytes = 0;
         let mut next_string = 0;
+        #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+        let mut next_pattern = 0;
+        #[cfg(all(target_os = "espidf", not(feature = "regexp")))]
+        let next_pattern = 0;
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         let mut next_layout = 0;
         #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
@@ -89,6 +103,12 @@ impl<const N: usize> FixedConstants<N> {
                         if sign == 1 { value.wrapping_neg() } else { value }
                     ))
                 }
+                #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+                7 => {
+                    let program = &patterns[next_pattern].0;
+                    next_pattern += 1;
+                    Value::RegExpProgram(super::regexp::ProgramRef::Fixed(program))
+                }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 => {
                     // The builder stripped field bytes after validation. Only
@@ -105,7 +125,7 @@ impl<const N: usize> FixedConstants<N> {
             std::mem::forget(std::mem::replace(&mut values[i], value));
             i += 1;
         }
-        assert!(next_string == strings.len() && next_layout == layouts.len());
+        assert!(next_string == strings.len() && next_layout == layouts.len() && next_pattern == patterns.len());
         Self { values, bytes: at - 16, string_bytes }
     }
 

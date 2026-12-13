@@ -53,11 +53,11 @@ the package. Firmware `--mode vm` rejects the switch. Rebuild old packages from 
   checked loader recomputes the selected identity on attach. This comparison
   detects accidental mismatches and provides no authentication.
 - The trusted build verifies one package snapshot before producing the
-  [fixed image and descriptor](aot-abi-v5.md#fixed-execution-descriptor-version-3).
-  The image omits instructions, exception records, packed layout bodies and
-  the type suffix. `FixedExecution` supplies the fingerprint, exception
+  [fixed image and descriptor](aot-abi-v5.md#fixed-execution-descriptor-version-4).
+  The image omits instructions, exception records, packed layout bodies,
+  pattern programs and the type suffix. `FixedExecution` supplies the fingerprint, exception
   metadata, [suspension masks](aot-abi-v5.md#suspension-masks) and immutable
-  layout tables. The host compares the reconstructed
+  layout and pattern tables. The host compares the reconstructed
   constants with the original verified constants before publication.
   The MCU trusts the linked pair and cannot recompute the proof from stripped
   bytes. A UVM38 source image can serve either lowering. Keep the generated

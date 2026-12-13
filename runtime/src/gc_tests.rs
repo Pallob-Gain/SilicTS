@@ -1005,7 +1005,7 @@ fn gc_packed_promotion_uses_the_same_container_limit_as_regexp_allocation() {
     let mut bytes = b"RXP1".to_vec();
     bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
     bytes.extend_from_slice(&[0; 8]);
-    let pattern = Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()));
+    let pattern = Value::RegExpProgram(crate::regexp::ProgramRef::local(crate::regexp::Program::decode(&bytes).unwrap()));
     let regexps: Vec<_> = (0..17).map(|_| {
         native.values.regexp_operation(192, &[&pattern], 0, || Ok(())).unwrap()
     }).collect();

@@ -354,7 +354,7 @@ impl Data {
                 crate::typed::decode::Schema::parse(bytes).expect("validated thread JSON schema"),
             )),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-            Self::RegExpProgram(bytes) => Value::RegExpProgram(Rc::new(
+            Self::RegExpProgram(bytes) => Value::RegExpProgram(super::regexp::ProgramRef::local(
                 super::regexp::Program::decode(bytes)
                     .expect("validated immutable thread RegExp program"),
             )),
@@ -2745,11 +2745,11 @@ mod tests {
 #[cfg(all(test, any(not(target_os = "espidf"), feature = "regexp")))]
 mod regexp_transfer_tests {
     use super::*;
-    fn program() -> Rc<crate::regexp::Program> {
+    fn program() -> crate::regexp::ProgramRef {
         let mut bytes = b"RXP1".to_vec();
         bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         bytes.extend_from_slice(&[0; 8]);
-        Rc::new(crate::regexp::Program::decode(&bytes).unwrap())
+        crate::regexp::ProgramRef::local(crate::regexp::Program::decode(&bytes).unwrap())
     }
     #[test]
     fn immutable_regexp_programs_restore_on_worker_without_moving_rc() {

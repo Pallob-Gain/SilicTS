@@ -2,7 +2,10 @@
 // Source parsing and case folding are build-only. This module validates and
 // executes bounded ordered Thompson programs over UTF-16 code units.
 use super::{Result, Value};
+use std::borrow::Cow;
 use std::rc::Rc;
+
+type Ranges = Cow<'static, [(u16, u16)]>;
 
 pub(super) const GLOBAL: u8 = 1;
 pub(super) const IGNORE_CASE: u8 = 2;
@@ -20,7 +23,7 @@ const UNSET: usize = usize::MAX;
 const FULL_SLOTS: usize = (MAX_CAPTURES + 1) * 2;
 
 #[derive(Debug, Clone, Copy)]
-struct Instruction {
+pub struct Instruction {
     op: u8,
     a: u16,
     b: u16,
@@ -28,20 +31,94 @@ struct Instruction {
 }
 #[derive(Debug)]
 pub(super) struct Program {
-    pub source: String,
+    pub source: Cow<'static, str>,
     pub flags: u8,
     pub captures: u8,
     start: u16,
-    instructions: Vec<Instruction>,
-    classes: Vec<Vec<(u16, u16)>>,
+    instructions: Cow<'static, [Instruction]>,
+    classes: Cow<'static, [Ranges]>,
+}
+/// Only the immutable matcher is shared. Each literal evaluation creates
+/// its own Instance with a mutable lastIndex.
+#[derive(Debug, Clone)]
+pub(super) enum ProgramRef {
+    Local(Rc<Program>),
+    Fixed(&'static Program),
+}
+impl std::ops::Deref for ProgramRef {
+    type Target = Program;
+    fn deref(&self) -> &Program {
+        match self {
+            Self::Local(program) => program,
+            Self::Fixed(program) => program,
+        }
+    }
+}
+impl ProgramRef {
+    pub(super) fn local(program: Program) -> Self {
+        Self::Local(Rc::new(program))
+    }
+}
+
+impl Instruction {
+    pub const fn new(op: u8, a: u16, b: u16, c: u16) -> Self {
+        Self { op, a, b, c }
+    }
+}
+
+/// The host verifies all targets, disjoint ranges, capture indices and
+/// size bounds. Only the trusted fixed loader can install this descriptor.
+#[derive(Debug)]
+pub struct FixedRegExp(pub(crate) Program);
+impl FixedRegExp {
+    pub const fn new(
+        source: &'static str, flags: u8, captures: u8, start: u16,
+        instructions: &'static [Instruction], classes: &'static [Ranges],
+    ) -> Self {
+        Self(Program {
+            source: Cow::Borrowed(source), flags, captures, start,
+            instructions: Cow::Borrowed(instructions), classes: Cow::Borrowed(classes),
+        })
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    pub fn leak_for_probe(constants: &[crate::aot::Constant]) -> Result<&'static [Self]> {
+        let rows: Result<Vec<_>> = constants.iter().filter_map(|c| match c {
+            crate::aot::Constant::RegExp(bytes) => Some(Program::decode(bytes).map(Self)),
+            _ => None,
+        }).collect();
+        Ok(Box::leak(rows?.into_boxed_slice()))
+    }
+
+    // Keep the binary format private to the checked decoder. The emitter
+    // only sees the validated scalar operands and character intervals.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn describe(bytes: &[u8]) -> Result<PatternTables> {
+        let p = Program::decode(bytes)?;
+        Ok(PatternTables {
+            source: p.source.into_owned(), flags: p.flags, captures: p.captures, start: p.start,
+            instructions: p.instructions.iter().map(|i| (i.op, i.a, i.b, i.c)).collect(),
+            classes: p.classes.into_owned().into_iter().map(Cow::into_owned).collect(),
+        })
+    }
+}
+
+#[cfg(not(target_os = "espidf"))]
+pub struct PatternTables {
+    pub source: String,
+    pub flags: u8,
+    pub captures: u8,
+    pub start: u16,
+    pub instructions: Vec<(u8, u16, u16, u16)>,
+    pub classes: Vec<Vec<(u16, u16)>>,
 }
 #[derive(Debug)]
 pub(super) struct Instance {
-    pub program: Rc<Program>,
+    pub program: ProgramRef,
     pub last_index: Value,
 }
 impl Instance {
-    pub fn new(program: Rc<Program>) -> Self {
+    pub fn new(program: ProgramRef) -> Self {
         Self {
             program,
             last_index: Value::Number(0.0),
@@ -160,7 +237,7 @@ impl Program {
                 previous = Some(high);
                 ranges.push((low, high));
             }
-            classes.push(ranges);
+            classes.push(Cow::Owned(ranges));
         }
         if reader.position != bytes.len() {
             return Err("trailing RegExp program bytes".into());
@@ -169,12 +246,12 @@ impl Program {
             return Err("RegExp program has no accept state".into());
         }
         Ok(Self {
-            source,
+            source: Cow::Owned(source),
             flags,
             captures,
             start,
-            instructions,
-            classes,
+            instructions: Cow::Owned(instructions),
+            classes: Cow::Owned(classes),
         })
     }
     /// Canonical wire bytes for host-side identity/fingerprinting. This is not a
@@ -193,16 +270,16 @@ impl Program {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         bytes.extend_from_slice(self.source.as_bytes());
-        for instruction in &self.instructions {
+        for instruction in self.instructions.iter() {
             bytes.push(instruction.op);
             bytes.push(0);
             for value in [instruction.a, instruction.b, instruction.c] {
                 bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
-        for ranges in &self.classes {
+        for ranges in self.classes.iter() {
             bytes.extend_from_slice(&(ranges.len() as u16).to_le_bytes());
-            for (low, high) in ranges {
+            for (low, high) in ranges.iter() {
                 bytes.extend_from_slice(&low.to_le_bytes());
                 bytes.extend_from_slice(&high.to_le_bytes());
             }
@@ -223,13 +300,13 @@ impl Program {
     }
     pub fn storage_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.source.capacity()
-            + self.instructions.capacity() * std::mem::size_of::<Instruction>()
-            + self.classes.capacity() * std::mem::size_of::<Vec<(u16, u16)>>()
+            + self.source.len()
+            + self.instructions.len() * std::mem::size_of::<Instruction>()
+            + self.classes.len() * std::mem::size_of::<Ranges>()
             + self
                 .classes
                 .iter()
-                .map(|ranges| ranges.capacity() * std::mem::size_of::<(u16, u16)>())
+                .map(|ranges| ranges.len() * std::mem::size_of::<(u16, u16)>())
                 .sum::<usize>()
     }
     /// Conservative temporary-memory charge, including the UTF-16 slow path and
@@ -661,8 +738,8 @@ mod tests {
                     b: 1,
                     c: 0,
                 },
-            ],
-            classes: vec![vec![(97, 97)], vec![(98, 98)]],
+            ].into(),
+            classes: vec![vec![(97, 97)].into(), vec![(98, 98)].into()].into(),
         }
     }
     #[test]
@@ -765,8 +842,8 @@ mod tests {
                     b: 2,
                     c: 0,
                 },
-            ],
-            classes: vec![vec![(97, 97)]],
+            ].into(),
+            classes: vec![vec![(97, 97)].into()].into(),
         };
         let program = Program::decode(&program.encode()).unwrap();
         assert!(program
@@ -778,7 +855,7 @@ mod tests {
     fn epsilon_cycles_are_bounded_even_for_untrusted_programs() {
         let mut program = literal();
         program.start = 3;
-        program.instructions.push(Instruction {
+        program.instructions.to_mut().push(Instruction {
             op: 2,
             a: 3,
             b: 2,

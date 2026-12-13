@@ -362,7 +362,7 @@ mod size_tests {
         assert!(pool.iter().all(flash_constant));
         for excluded in [
             big(min - 1), big(max + 1), big(1 << 64),
-            Constant::JsonSchema(Vec::new()), Constant::RegExp(Vec::new()),
+            Constant::JsonSchema(Vec::new()),
         ] {
             assert!(!pool.iter().chain([&excluded]).all(flash_constant));
         }
@@ -1255,6 +1255,21 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
     }
     out.push_str("    ],\n    layouts: &[\n");
     out.push_str(&layouts);
+    out.push_str("    ],\n    patterns: &[\n");
+    for constant in &program.constants {
+        let uvm_runtime::aot::Constant::RegExp(bytes) = constant else { continue };
+        let pattern = uvm_runtime::aot::FixedRegExp::describe(bytes)?;
+        writeln!(out, "        uvm_runtime::aot::FixedRegExp::new({:?}, {}, {}, {}, &[",
+            pattern.source, pattern.flags, pattern.captures, pattern.start).unwrap();
+        for (op, a, b, c) in pattern.instructions {
+            writeln!(out, "            uvm_runtime::aot::FixedRegExpOp::new({op}, {a}, {b}, {c}),").unwrap();
+        }
+        out.push_str("        ], &[\n");
+        for ranges in pattern.classes {
+            writeln!(out, "            std::borrow::Cow::Borrowed(&{ranges:?}),").unwrap();
+        }
+        out.push_str("        ]),\n");
+    }
     out.push_str("    ],\n};\n");
     // Check the linked rows against this function's verified register count
     // while compiling the firmware. No metadata scan on the MCU.
@@ -1297,8 +1312,8 @@ fn flash_constant(value: &uvm_runtime::aot::Constant) -> bool {
         Constant::BigInt(decimal) => decimal.parse::<i64>().is_ok(),
         Constant::Null | Constant::Number(_) | Constant::Bool(_) | Constant::String(_)
         | Constant::Undefined | Constant::Primitive { .. } | Constant::Symbol(_)
-        | Constant::RecordLayout(..) => true,
-        Constant::RegExp(_) | Constant::JsonSchema(_) => false,
+        | Constant::RecordLayout(..) | Constant::RegExp(_) => true,
+        Constant::JsonSchema(_) => false,
     }
 }
 
@@ -1445,7 +1460,7 @@ fn emit_registration_impl(
         emit_fixed_execution(&mut out, program, image)?;
         emit_fixed_image(&mut out, package_path, image);
         if flash_pool {
-            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_tables(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts);", program.constants.len()).unwrap();
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns);", program.constants.len()).unwrap();
         }
     }
     out.push_str("pub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");

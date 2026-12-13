@@ -549,6 +549,7 @@ fn check_fixed_image(
         strings: uvm_runtime::aot::FixedString::leak_for_probe(image)?,
         fingerprint: 0,
         layouts: uvm_runtime::aot::FixedLayout::leak_for_probe(&ir.constants)?,
+        patterns: uvm_runtime::aot::FixedRegExp::leak_for_probe(&ir.constants)?,
         functions: Box::leak(functions.into_boxed_slice()),
     }));
     // SAFETY: the image was just derived from the package that the checked

@@ -127,7 +127,7 @@ enum Value {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     JsonSchema(Rc<typed::decode::Schema>),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-    RegExpProgram(Rc<regexp::Program>),
+    RegExpProgram(regexp::ProgramRef),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
     RegExp(Rc<std::cell::RefCell<regexp::Instance>>),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -179,7 +179,7 @@ impl PartialEq for Value {
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
             (Self::JsonSchema(a), Self::JsonSchema(b)) => Rc::ptr_eq(a, b),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-            (Self::RegExpProgram(a), Self::RegExpProgram(b)) => Rc::ptr_eq(a, b),
+            (Self::RegExpProgram(a), Self::RegExpProgram(b)) => std::ptr::eq(&**a, &**b),
             (Self::Primitive(_), _) | (_, Self::Primitive(_)) => {
                 primitives::compare(self, other) == Some(std::cmp::Ordering::Equal)
             }
@@ -763,7 +763,7 @@ fn package_version(header: &mut Reader<'_>) -> Result<usize> {
 }
 
 /// Copy a checked package without its `elided` body ranges (instruction bytes,
-/// record layout bodies, exception records and the UVM38 register and signature
+/// record layout and RegExp bodies, exception records and the UVM38 register and signature
 /// tables) behind a fixed-image header:
 /// magic, source package version, `FIXED_EXECUTION_VERSION`, body length and the
 /// source package's CRC32. Body offsets of retained sections shift, and the
@@ -1391,6 +1391,7 @@ impl Package {
         let fixed = linked.map(|(execution, _)| execution);
         let mut linked_strings = fixed.map_or(&[][..], |descriptor| descriptor.strings).iter();
         let mut linked_layouts = fixed.map_or(&[][..], |descriptor| descriptor.layouts).iter();
+        let mut linked_patterns = fixed.map_or(&[][..], |descriptor| descriptor.patterns).iter();
         for _ in 0..constant_count {
             let value = match reader.u8()? {
                 0 => Value::Null,
@@ -1436,12 +1437,22 @@ impl Package {
                     Value::BigInt(bigint::BigInt::from_bytes(sign, &reader.bytes(length)?)?)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+                7 if version >= 33 && !CHECK_CODE => {
+                    let pattern = linked_patterns.next().ok_or("fixed pattern count mismatch")?;
+                    Value::RegExpProgram(regexp::ProgramRef::Fixed(&pattern.0))
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                 7 if version >= 33 => {
+                    let start = reader.position;
                     let length = reader.u32()?;
                     if length > 65536 {
                         return Err("RegExp program exceeds 65536 bytes".into());
                     }
-                    Value::RegExpProgram(Rc::new(regexp::Program::decode(&reader.bytes(length)?)?))
+                    let program = regexp::Program::decode(&reader.bytes(length)?)?;
+                    if let Some(ranges) = elided.as_mut() {
+                        ranges.push(start..reader.position);
+                    }
+                    Value::RegExpProgram(regexp::ProgramRef::local(program))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 if version >= 34 && !CHECK_CODE => {
@@ -1526,6 +1537,9 @@ impl Package {
         }
         if !FLASH_POOL && linked_layouts.next().is_some() {
             return Err("fixed layout count mismatch".into());
+        }
+        if !FLASH_POOL && linked_patterns.next().is_some() {
+            return Err("fixed pattern count mismatch".into());
         }
         let owned_constants = constants;
         let constants = fixed_constants.unwrap_or(&owned_constants);

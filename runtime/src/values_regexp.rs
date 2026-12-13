@@ -167,7 +167,7 @@ pub(super) fn regexp_get(instance: &Rc<RefCell<Instance>>, key: &str) -> Result<
     let program = &instance.program;
     Ok(match key {
         "lastIndex" => instance.last_index.clone(),
-        "source" => Value::String(program.source.as_str().into()),
+        "source" => Value::String(program.source.as_ref().into()),
         "flags" => Value::String(
             [(1, 'g'), (2, 'i'), (4, 'm'), (8, 's'), (16, 'y')]
                 .iter()
@@ -212,7 +212,7 @@ mod tests {
         let mut bytes = b"RXP1".to_vec();
         bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
         bytes.extend_from_slice(&[0; 8]);
-        Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()))
+        Value::RegExpProgram(crate::regexp::ProgramRef::local(crate::regexp::Program::decode(&bytes).unwrap()))
     }
     #[test]
     fn regexp_mutable_storage_is_owned_once_and_released_with_last_alias() {

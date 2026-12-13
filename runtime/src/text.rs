@@ -37,7 +37,7 @@ impl FixedString {
     }
 
     /// Walk the already verified constant prefix on the build host only.
-    /// Record descriptors are linked separately, leaving a single tag.
+    /// Record and pattern descriptors are linked separately, leaving a single tag.
     #[cfg(not(target_os = "espidf"))]
     pub fn spans(image: &[u8]) -> Result<Vec<(usize, usize)>, String> {
         let mut spans = Vec::new();
@@ -53,12 +53,12 @@ impl FixedString {
         for _ in 0..count {
             let tag = take(&mut bytes, 1)?[0];
             let len = match tag {
-                0 | 4 | 8 => 0,
+                0 | 4 | 7 | 8 => 0,
                 1 => 8,
                 2 | 9 => 1,
                 5 => 9,
                 6 => u16::from_le_bytes(take(&mut bytes, 3)?[1..].try_into().unwrap()) as usize,
-                3 | 7 | 10 => u32::from_le_bytes(take(&mut bytes, 4)?.try_into().unwrap()) as usize,
+                3 | 10 => u32::from_le_bytes(take(&mut bytes, 4)?.try_into().unwrap()) as usize,
                 _ => return Err("invalid fixed constant tag".into()),
             };
             let start = image.len() - bytes.len();

@@ -88,7 +88,7 @@ package without bytecode, exception records, packed field descriptors or the
 UVM38 verification tables. Native
 code and static Rust tables replace them. The firmware links only this
 image; `application.uvm` stays in the output directory for tools and is not
-flashed. See the [image layout](spec/aot-abi-v5.md#fixed-execution-descriptor-version-3).
+flashed. See the [image layout](spec/aot-abi-v5.md#fixed-execution-descriptor-version-4).
 
 Generated registration uses an unsafe loader restricted to this immutable image
 and its matching registries/native program. It asserts at compile time that the

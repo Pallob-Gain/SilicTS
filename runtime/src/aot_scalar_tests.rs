@@ -1650,7 +1650,7 @@ fn language_constants_preserve_identity_and_never_pass_native_scalar_guards() {
     bytes.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0, 4, 0]);
     bytes.extend_from_slice(b"(?:)");
     bytes.extend_from_slice(&[0; 8]);
-    let program = Rc::new(crate::regexp::Program::decode(&bytes).unwrap());
+    let program = crate::regexp::ProgramRef::local(crate::regexp::Program::decode(&bytes).unwrap());
     package
         .constants
         .push(Value::RegExpProgram(program.clone()));
@@ -1661,7 +1661,7 @@ fn language_constants_preserve_identity_and_never_pass_native_scalar_guards() {
     );
     bytes[4] = 1;
     *package.constants.last_mut().unwrap() =
-        Value::RegExpProgram(Rc::new(crate::regexp::Program::decode(&bytes).unwrap()));
+        Value::RegExpProgram(crate::regexp::ProgramRef::local(crate::regexp::Program::decode(&bytes).unwrap()));
     assert_ne!(original.fingerprint, package.aot_ir().fingerprint);
     for value in [Value::BigInt(large), Value::RegExpProgram(program)] {
         with_machine(vec![Some(value)], 0, |machine| unsafe {

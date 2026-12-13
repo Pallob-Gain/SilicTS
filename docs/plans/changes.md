@@ -2887,3 +2887,18 @@ multiplier produced `6 10` in the interpreter. Its verified ES3C28P image
 used 520,864 application bytes and 76,239 static internal RAM bytes.
 The image excluded both the collector and the callback cache. This was
 a link check only.
+
+### Linked regular expressions on fixed targets
+
+S5 moves eligible verified patterns into flash-backed tables in SFXI
+revision 4. Each matcher keeps its own position and accounts for its
+logical storage. Worker boundaries still enforce their own limits.
+Rebuild fixed images, host tools and their sidecars together. The
+application package version remains UVM38.
+
+The 1,190-byte ES3C28P pattern package produced a 580,864-byte application
+before this change and a 573,136-byte application afterwards. The two
+USB speed builds used 76,239 static internal bytes each. The verification
+covered malformed descriptors, limits, distinct matcher state, optional
+linking, generated code and an on-board match and reset. This comparison
+measures size. It does not establish a timing improvement.

@@ -87,7 +87,7 @@ A verified exact source tag can fold a `TAG_TEST` to a Boolean literal. `BOX` lo
 
 For the conditions under which ABI v9 can specialize scalar fields and access sequences through guarded native windows, see [ABI v9](aot-abi-v9.md#scalar-field-loops).
 
-## Fixed execution descriptor version 3
+## Fixed execution descriptor version 4
 
 Fixed MCU AOT firmware no longer ships the `.uvm` package. The trusted builder
 (`uvm-aot --fixed-firmware`) validates the package with the normal checked loader,
@@ -107,10 +107,18 @@ The fixed image is little-endian:
 | --- | --- |
 | 0..4 | magic `SFXI` (no `.uvm` loader accepts it; it does not start with `UVM`) |
 | 4..6 | source package version (1..38) |
-| 6..8 | `FIXED_EXECUTION_VERSION` (3) |
+| 6..8 | `FIXED_EXECUTION_VERSION` (4) |
 | 8..12 | body length |
 | 12..16 | CRC32 of the whole source `.uvm` file, for tools only; the device never checks it |
-| 16.. | the source package body without each function's instruction bytes (`count * 8` after its name, register count and instruction count) and, from UVM4, without the exception table (its `u16` count and 16-byte records). From UVM34, each record layout constant keeps just tag 8. [UVM38](package-v38.md) also omits the entire register representation suffix after host verification. |
+| 16.. | the source package body without each function's instruction bytes (`count * 8` after its name, register count and instruction count) and, from UVM4, without the exception table (its `u16` count and 16-byte records). From UVM33, each regular expression keeps just tag 7. From UVM34, each record layout constant keeps just tag 8. [UVM38](package-v38.md) also omits the entire register representation suffix after host verification. |
+
+Tag 7 consumes the next `FixedRegExp`. The builder validates the ordered
+matcher, targets, capture indices and character ranges before generating
+immutable Rust tables. The fixed loader takes the next program in constant
+order. A pool of otherwise immutable values can remain in flash. Every
+evaluation still creates a separate matcher instance with its own
+`lastIndex`. A worker receiving a serialized program decodes its own copy.
+The portable package format stays unchanged.
 
 Tag 8 consumes the next `FixedLayout` in declaration order. The checked builder
 validates the key set, widths, alignment and size. Rust constant evaluation

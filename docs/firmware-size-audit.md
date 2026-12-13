@@ -49,6 +49,23 @@ the slots with the checked package and rejects a linked direct-only body
 with no LLVM callers. Count actual symbols and application bytes. A count
 of direct-only slots alone cannot tell you the number of discarded bodies.
 
+The [image verifier](../tools/verify-firmware.mjs) also reports
+`aotReachability` for ABI v9. It starts with the registration table,
+scalar adapters and global references. It then follows function and
+address references in LLVM and checks the resulting set against linked
+symbols. A disconnected cycle of callers cannot keep itself alive.
+A redundant symbol folded onto a live entry address adds no body.
+
+- `registeredBodies` counts application bodies in the entry table.
+- `reachableBodies` includes transitively reachable LLVM bodies.
+- `linkedBodies` counts application body symbols in the ELF.
+- `foldedAliases` counts otherwise unmatched symbols sharing a live address.
+
+The checks also cover scalar adapters, generated kernels and selected
+record and class helpers. Native libraries can have their own internal
+callers. Anonymous data and paths that depend on external input require
+separate size and behavior checks.
+
 Reproduce the class and inheritance checks from the repository root in
 PowerShell with the ESP32 toolchain installed. This builds local files only.
 
@@ -406,7 +423,7 @@ asserts at compile time that the linked image has the length and header it was
 generated with, and the builder parses the image once with the fixed loader
 before publishing it; neither adds a byte to the device. External assets, fonts
 and resources keep their length/CRC checks, so `crc32_update` stays linked. See
-[fixed execution descriptor version 3](spec/aot-abi-v5.md#fixed-execution-descriptor-version-3).
+[fixed execution descriptor version 4](spec/aot-abi-v5.md#fixed-execution-descriptor-version-4).
 
 Voice assistant (`out/voice-assistant.uvm`, 216,350 bytes, ES3C28P, `--console
 usb`), same package, board, options and sdkconfig:

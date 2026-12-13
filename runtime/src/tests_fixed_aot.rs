@@ -232,6 +232,7 @@ fn descriptor(bytes: &[u8]) -> Result<&'static aot::FixedExecution> {
         fingerprint: ir.fingerprint,
         strings: aot::FixedString::leak_for_probe(image(bytes))?,
         layouts: aot::FixedLayout::leak_for_probe(&ir.constants)?,
+        patterns: aot::FixedRegExp::leak_for_probe(&ir.constants)?,
         functions: Box::leak(functions.into_boxed_slice()),
     })))
 }
@@ -410,6 +411,7 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
     let metadata = Box::leak(Box::new(aot::FixedExecution {
         fingerprint: typed,
         layouts: &[],
+        patterns: &[],
         strings: descriptor(&bytes).unwrap().strings,
         functions: descriptor(&bytes).unwrap().functions,
     }));
@@ -597,6 +599,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
     let mut checked = Package::from_bytes(&bytes).unwrap().aot_ir();
     checked.functions.push(checked.functions[0].clone());
     let extra = Box::leak(Box::new(aot::FixedExecution {
+        patterns: metadata.patterns,
         strings: metadata.strings,
         layouts: metadata.layouts,
         fingerprint: metadata.fingerprint,
@@ -618,6 +621,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
         .unwrap_err()
         .contains("count mismatch"));
     let wrong_count = Box::leak(Box::new(aot::FixedExecution {
+        patterns: metadata.patterns,
         strings: metadata.strings,
         layouts: metadata.layouts,
         fingerprint: metadata.fingerprint,
@@ -1270,6 +1274,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
         fingerprint: probe.fingerprint,
         functions: probe.functions,
         strings: probe.strings,
+        patterns: probe.patterns,
         layouts,
     }));
     let fixed = load_image(stripped, registration(LAYOUTS)).unwrap();
@@ -1304,10 +1309,9 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
         .contains("duplicate packed record field"));
 }
 
-#[test]
-fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
-    let mut bytes = typed_package();
-    let constants = Package::from_bytes(&bytes).unwrap().aot_ir().constants;
+fn typed_constant_end(bytes: &[u8]) -> usize {
+    let constants = Package::from_bytes(bytes).unwrap().aot_ir().constants;
+    assert_eq!(constants.len(), 8);
     let mut end = 18;
     for constant in &constants {
         end += match constant {
@@ -1318,12 +1322,64 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
             _ => panic!("unexpected fixture constant"),
         };
     }
+    end
+}
+
+#[test]
+fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
+    use aot::{FixedRegExp, FixedRegExpOp as Op};
+    static PATTERNS: &[FixedRegExp] = &[FixedRegExp::new(
+        "a", 1, 0, 1, &[Op::new(0, 0, 0, 0), Op::new(1, 0, 0, 0)],
+        &[std::borrow::Cow::Borrowed(&[(97, 97)])],
+    )];
+    let mut bytes = typed_package();
+    let end = typed_constant_end(&bytes);
+    let wire = PATTERNS[0].0.encode();
+    let mut row = vec![7];
+    row.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+    row.extend_from_slice(&wire);
+    bytes.splice(end..end, row);
+    bytes[16..18].copy_from_slice(&9u16.to_le_bytes());
+    repair(&mut bytes);
+    let checked = Package::from_bytes(&bytes).unwrap();
+    let stripped = image(&bytes);
+    assert_eq!(stripped[end], 7);
+    assert!(!stripped.windows(4).any(|s| s == b"RXP1"));
+    let d = descriptor(&bytes).unwrap();
+    let registration = |patterns| Box::leak(Box::new(aot::FixedExecution {
+        patterns, ..*d
+    }));
+    assert!(load_image(stripped, registration(&[])).unwrap_err().contains("pattern count"));
+    let linked = registration(PATTERNS);
+    let pool = Box::leak(Box::new(aot::FixedConstants::<9>::from_descriptors(
+        stripped, linked.strings, linked.layouts, linked.patterns,
+    )));
+    // SAFETY: the fixed tables describe the checked source above.
+    let fixed = unsafe {
+        Package::from_fixed_aot_with_constants(stripped, linked, &[], &[], pool)
+    }.unwrap();
+    assert!(fixed.constants.is_empty());
+    assert_eq!(checked.aot_ir().constants, fixed.aot_ir().constants);
+    let Value::RegExpProgram(program) = &fixed.constants()[8] else { panic!() };
+    assert!(std::ptr::eq(&**program, &PATTERNS[0].0));
+    assert_eq!(checked.constants()[8].string_bytes(), fixed.constants()[8].string_bytes());
+    assert_eq!(program.find("xa", 0, false, false, || Ok(())).unwrap().unwrap().start, 1);
+    let mut first = regexp::Instance::new(program.clone());
+    let second = regexp::Instance::new(program.clone());
+    first.last_index = Value::Number(1.0);
+    assert_ne!(first.last_index, second.last_index);
+}
+
+#[test]
+fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
+    let mut bytes = typed_package();
+    let end = typed_constant_end(&bytes);
     let wire = [1, 0, 2, 0, 8, 2, 0, b'o', b'k', 6, 1, 0, 1, 0, b'x', 0, 0, 0];
     let mut constant = vec![10];
     constant.extend_from_slice(&(wire.len() as u32).to_le_bytes());
     constant.extend_from_slice(&wire);
     bytes.splice(end..end, constant);
-    bytes[16..18].copy_from_slice(&((constants.len() + 1) as u16).to_le_bytes());
+    bytes[16..18].copy_from_slice(&9u16.to_le_bytes());
     repair(&mut bytes);
     let checked = Package::from_bytes(&bytes).unwrap();
     let linked = image(&bytes);
@@ -1349,6 +1405,7 @@ fn linked_text_points_into_the_image_and_rejects_inconsistent_tables() {
         fingerprint: probe.fingerprint,
         functions: probe.functions,
         layouts: probe.layouts,
+        patterns: probe.patterns,
         strings,
     }));
     let fixed = load_image(linked, registration(strings)).unwrap();
@@ -1360,10 +1417,10 @@ fn linked_text_points_into_the_image_and_rejects_inconsistent_tables() {
     assert!(range.contains(&fixed.functions[0].name.as_ptr()));
     assert!(load_image(linked, registration(&[])).unwrap_err().contains("string count mismatch"));
 
-    // Tag 8 has no payload in the linked image. BigInt, RegExp and schemas
+    // Tags 7 and 8 have no payload in the linked image. BigInt and schemas
     // use distinct lengths and an astral character requires two UTF-16 units.
     let mut prefix = vec![0; 16];
-    prefix.extend_from_slice(&[5, 0, 8, 6, 0, 1, 0, 9, 7, 1, 0, 0, 0, 0, 10, 5, 0, 0, 0, 1, 0, 1, 0, 0, 3, 4, 0, 0, 0]);
+    prefix.extend_from_slice(&[5, 0, 8, 6, 0, 1, 0, 9, 7, 10, 5, 0, 0, 0, 1, 0, 1, 0, 0, 3, 4, 0, 0, 0]);
     prefix.extend_from_slice("\u{1f680}".as_bytes());
     let linked = freeze(prefix);
     let strings = aot::FixedString::leak_for_probe(linked).unwrap();

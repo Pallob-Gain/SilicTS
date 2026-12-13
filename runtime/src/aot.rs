@@ -197,7 +197,13 @@ pub struct Function {
 /// describes, independent of the AOT ABI. Version 2 removed instruction bytes,
 /// exception records and identity checksums from the embedded image.
 /// Version 3 also moves packed record descriptors to linked static tables.
-pub const FIXED_EXECUTION_VERSION: u32 = 3;
+pub const FIXED_EXECUTION_VERSION: u32 = 4;
+
+#[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+pub use super::regexp::{FixedRegExp, Instruction as FixedRegExpOp};
+#[cfg(all(target_os = "espidf", not(feature = "regexp")))]
+#[derive(Debug)]
+pub enum FixedRegExp {}
 
 /// The build host derives the offsets from the same checked layout as the
 /// interpreter. Linked fields borrow their names and entire table from flash.
@@ -348,6 +354,7 @@ pub struct FixedExecution {
     pub strings: &'static [FixedString],
     pub functions: &'static [FixedFunction],
     pub layouts: &'static [FixedLayout],
+    pub patterns: &'static [FixedRegExp],
 }
 
 #[derive(Clone, Copy, Debug)]
