@@ -2949,3 +2949,17 @@ when an unrelated root field has the same name. Mutable aliases, unknown
 callers, escapes and excessive fan-out preserve complete records.
 Thirty-nine focused projection and schema checks and two private-consumer
 cross-executor checks passed.
+
+### Native owner proofs and widget dispatch
+
+S3a follows a returned owner through up to eight direct callees with a
+combined budget of 512 expanded blocks. Recursion and ambiguous or
+suspended results end the proof. All 17 focused checks passed, including
+LLVM comparisons for identical and distinct roots.
+
+S3b allocates one table of widget callbacks at mount. Dense widget IDs
+use a direct slot and gaps are limited to half the populated count. Sparse
+IDs use binary search. Binding replaces the live callback in its declared
+slot. Eligible synchronous entries seed primitive arguments and captured
+cells on first use and on reuse. Charged values retain assignment order.
+All 11 focused event and frame checks passed.

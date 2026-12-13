@@ -2677,7 +2677,7 @@ struct EntryBuffers {
 
 #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
 impl EntryBuffers {
-    // A warmed entry has no old values to drop. Install uncharged inputs
+    // An empty entry has no old values to drop. Install uncharged inputs
     // directly while filling the vacant slots. From the first charged
     // argument on, preserve the normal assignment and failure order.
     fn take_frame(
@@ -2687,8 +2687,17 @@ impl EntryBuffers {
         self.slots.reserve_exact(count);
         if compiled {
             for value in captures.iter().chain(arguments).take(count) {
-                if value.string_bytes() != 0 { break; }
-                self.slots.push(Some(value.clone()));
+                // Common event payloads and live captures need neither a
+                // storage walk nor the full Value clone dispatcher.
+                let input = match value {
+                    Value::Number(n) => Value::Number(*n),
+                    Value::Bool(b) => Value::Bool(*b),
+                    Value::Primitive(p) => Value::Primitive(*p),
+                    Value::Cell(cell) => Value::Cell(Rc::clone(cell)),
+                    _ if value.string_bytes() == 0 => value.clone(),
+                    _ => break,
+                };
+                self.slots.push(Some(input));
             }
         }
         let bound = self.slots.len();
@@ -2764,8 +2773,11 @@ pub(super) fn execute_bound(
     let mut scratch = scratch.filter(|_| EntryScratch::eligible(&functions[entry]));
     #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
     let (registers, suspended, bound) =
-        if let Some(buffers) = scratch.as_deref_mut().and_then(|s| s.0.as_deref_mut()) {
-            buffers.take_frame(count, compiled.is_some(), captures, arguments)
+        if let Some(owner) = scratch.as_deref_mut() {
+            // Use the same input transfer on the first eligible event. A
+            // suspended or oversized entry never borrows this owner's buffers.
+            owner.0.get_or_insert_with(Default::default)
+                .take_frame(count, compiled.is_some(), captures, arguments)
         } else {
             (vec![None; count].into(), Vec::new(), 0)
         };
@@ -2798,13 +2810,15 @@ pub(super) fn execute_bound(
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         generator: None,
     };
-    for (register, value) in captures.iter().chain(arguments).enumerate().skip(bound) {
-        if let Err(error) = machine.assign(register, value.clone()) {
-            return Err(ExecutionFailure {
-                error: error.into(),
-                function: functions[entry].name.to_string(),
-                pc: 0,
-            });
+    if bound < functions[entry].arity {
+        for (register, value) in captures.iter().chain(arguments).enumerate().skip(bound) {
+            if let Err(error) = machine.assign(register, value.clone()) {
+                return Err(ExecutionFailure {
+                    error: error.into(),
+                    function: functions[entry].name.to_string(),
+                    pc: 0,
+                });
+            }
         }
     }
     if functions[entry].is_async {

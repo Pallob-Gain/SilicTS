@@ -13,6 +13,14 @@ impl Function {
     }
 }
 
+/// Host-only bound for an entire return proof, including diamond-shaped
+/// call graphs. A sibling may reuse its depth slot but never its work.
+#[derive(Default)]
+struct ReturnTrace {
+    active: [usize; aot::MAX_SCALAR_KERNEL_DEPTH],
+    blocks: usize,
+}
+
 impl Program {
     /// A synchronous frame can lend its input slots until the callee
     /// exits, even through nested calls and unwinding. The complete
@@ -76,14 +84,24 @@ impl Program {
     /// Trace every successful return back to its possible borrowed inputs.
     /// Zero means at least one owner is unknown, or there is no return.
     pub(crate) fn returned_inputs(&self, caller: &Function, target: usize, args: usize) -> u32 {
+        self.trace_inputs(caller, target, args, 0, &mut ReturnTrace::default())
+    }
+
+    fn trace_inputs(
+        &self, caller: &Function, target: usize, args: usize, depth: usize, trace: &mut ReturnTrace,
+    ) -> u32 {
         let Some(f) = self.functions.get(target) else { return 0 };
         let count = args >> 16;
         if !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) || count > f.registers
             || f.registers > 256 || f.blocks.len() > 64 || f.releases.len() > 64
             || !f.suspensions.is_empty()
+            || depth >= trace.active.len() || trace.active[..depth].contains(&target)
+            || trace.blocks + f.blocks.len() > 64 * aot::MAX_SCALAR_KERNEL_DEPTH
         {
             return 0;
         }
+        trace.active[depth] = target;
+        trace.blocks += f.blocks.len();
         let window = self.call_window(caller, target, args);
         let loans = if window & BORROW_SUFFIX != 0 {
             u32::MAX >> (32 - count)
@@ -148,10 +166,17 @@ impl Program {
                     Operation::Call { destination, target, arguments }
                         if binding.is_none() && destination == slot =>
                     {
-                        // Only follow a verified one-instruction identity.
-                        // No recursive interprocedural search or call elision.
-                        let Some(index) = self.reference_result(f, target, arguments) else { return 0 };
-                        (arguments & 0xffff) + index
+                        // Remap every possible input to the slots *before*
+                        // this call, including an overlapping destination.
+                        // The call, its effects and its cleanup still run.
+                        let mut inputs = self.trace_inputs(f, target, arguments, depth + 1, trace);
+                        if inputs == 0 { return 0; }
+                        while inputs != 0 {
+                            let source = (arguments & 0xffff) + inputs.trailing_zeros() as usize;
+                            pending.push((prev, source));
+                            inputs &= inputs - 1;
+                        }
+                        continue;
                     }
                     _ if writes(op).contains(&Some(slot)) => return 0,
                     _ => slot,
@@ -190,7 +215,7 @@ impl Program {
         // TAKE set. All other returned loans must die on this edge.
         let same = destination.wrapping_sub(first);
         let safe = take | if same < CALL_OWNER_BITS { 1 << same } else { 0 };
-        if loans & !safe == 0 || self.functions[target].can_take_returned_loans(loans, safe) {
+        if loans & !safe == 0 || self.functions[target].can_take_returned_loans(self, loans, safe) {
             window | aot::CALL_TAKE_MIXED
         } else {
             window
@@ -230,7 +255,7 @@ impl Function {
     /// naming a parameter can consume its loan, including through a catch.
     /// A terminal region can also return a selected argument directly.
     /// Include the cold and fast paths regardless of projection budget.
-    fn can_take_returned_loans(&self, loans: usize, safe: usize) -> bool {
+    fn can_take_returned_loans(&self, program: &Program, loans: usize, safe: usize) -> bool {
         let mut returned = 0;
         let mut nested = false;
         for block in &self.blocks {
@@ -244,20 +269,27 @@ impl Function {
         }
         if returned & !safe != 0 { return false; }
         if nested && self.forward_calls().is_some() {
-            // All terminal arms are forward-only. Union through MOVEs
-            // (including untaken arms) and every possible selector input.
-            // No nested callee can introduce a new physical caller root.
+            // Only a terminal projection can consume a remapped physical
+            // loan. Its calls form a straight prefix, then all possible
+            // branches must be considered, even when rarely taken.
+            let mut trace = ReturnTrace::default();
             let mut roots = vec![0; self.registers];
             for (i, root) in roots.iter_mut().take(CALL_OWNER_BITS).enumerate() {
                 *root = loans & (1 << i);
             }
             for block in &self.blocks {
                 match block.operation {
-                    Operation::Call { destination, arguments, .. } => {
+                    Operation::Call { target, destination, arguments } => {
                         let first = arguments & 0xffff;
                         let Some(args) = roots.get(first..first + (arguments >> 16)) else { return false };
-                        let owners = args.iter().fold(0, |mask, &arg| mask | arg);
-                        roots[destination] |= owners;
+                        // Unknown results retain every possible input. A
+                        // proven selector cannot return an unused live loan.
+                        let inputs = program.trace_inputs(self, target, arguments, 0, &mut trace);
+                        let mut owners = 0;
+                        for (i, &root) in args.iter().enumerate() {
+                            if inputs == 0 || inputs & (1 << i) != 0 { owners |= root; }
+                        }
+                        roots[destination] = owners;
                     }
                     Operation::Value { opcode: 3, a, b, .. } => {
                         let owners = roots[b];
@@ -468,8 +500,16 @@ mod tests {
             body.contains("%value_5 = call i32 @uvm_aot_move(")
         };
         assert!(!emits_copy(&p));
-        p.functions[0].blocks[2].operation = copy(5, 1);
-        assert!(emits_copy(&p)); // only one returned owner now agrees with r3
+        let mut nested = p.clone();
+        nested.functions.push(nested.functions[1].clone());
+        nested.functions[1].blocks = blocks(&[
+            Call { target: 2, destination: 3, arguments: 3 << 16 }, Return { register: 3 },
+        ]);
+        assert!(!emits_copy(&nested)); // follow both successful returns through another call
+        for app in [&mut p, &mut nested] {
+            app.functions[0].blocks[2].operation = copy(5, 1);
+            assert!(emits_copy(app)); // only one returned owner now agrees with r3
+        }
     }
 
     #[test]
@@ -516,6 +556,90 @@ mod tests {
         p.functions[1].blocks[0].catch = None;
         p.functions[2].is_async = true;
         assert_eq!(result(&p), 0);
+    }
+
+    #[test]
+    fn nested_owners_follow_reordered_arguments_and_caught_returns() {
+        let mut p = fixture(3);
+        let result = |p: &Program| p.returned_inputs(&p.functions[0], 1, 3 << 16);
+        p.functions.push(p.functions[1].clone());
+        p.functions[1].blocks = blocks(&[
+            copy(3, 1), copy(4, 0), copy(5, 2),
+            Call { target: 2, destination: 3, arguments: (3 << 16) | 3 },
+            Return { register: 3 },
+        ]);
+        p.functions[2].blocks = blocks(&[
+            Branch { register: 2, when_false: 2 }, Return { register: 0 },
+            Throw { register: 0 }, Return { register: 1 },
+        ]);
+        p.functions[2].blocks[2].catch = Some(CatchTarget { block: 3, register: 3 });
+        assert_eq!(result(&p), 0b11); // includes the handler's result
+        p.functions[1].blocks[1].operation = copy(4, 1);
+        assert_eq!(result(&p), 0b10); // both paths reach the same original owner
+        p.functions[2].blocks[3].operation = Return { register: 3 };
+        assert_eq!(result(&p), 0); // caught exception is not a proven owner
+        p.functions[2].blocks[3].operation = Return { register: 1 };
+        p.functions[1].blocks[3].catch = Some(CatchTarget { block: 4, register: 4 });
+        assert_eq!(result(&p), 0); // never infer the nested result on unwind
+        p.functions[1].blocks[3].catch = None;
+        p.functions[1].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 4 });
+        assert_eq!(result(&p), 0); // released argument on one return path
+    }
+
+    #[test]
+    fn nested_owners_exclude_unused_live_inputs_from_mixed_take() {
+        let mut p = fixture(3);
+        let args = (3 << 16) | 31;
+        let mixed = args | (0b101 << CALL_OWNER_SHIFT);
+        let plan = |p: &Program| p.prepared_window(&p.functions[0], 1, args, 0, 0);
+        p.functions[0].releases.push(SuspendMask { pc: 1, first: 32, dead: 2 });
+        p.functions.push(fixture(2).functions.pop().unwrap());
+        p.functions[1].blocks = blocks(&[
+            copy(1, 0), copy(3, 0), copy(4, 2),
+            Call { target: 2, destination: 3, arguments: (2 << 16) | 3 },
+            Return { register: 3 },
+        ]);
+        // r3 used to hold the live loan. On every normal path the
+        // selector replaces it with the dying second input, r4.
+        p.functions[2].blocks = blocks(&[copy(2, 1), Return { register: 2 }]);
+        assert_eq!(plan(&p), mixed | aot::CALL_TAKE_MIXED);
+        p.functions[2].blocks[0].operation = copy(2, 0);
+        assert_eq!(plan(&p), mixed);
+        p.functions[2].blocks = blocks(&[
+            Branch { register: 0, when_false: 2 }, Return { register: 1 }, Return { register: 0 },
+        ]);
+        assert_eq!(plan(&p), mixed);
+        p.functions[2].blocks = blocks(&[copy(2, 1), Return { register: 2 }]);
+        p.functions[2].is_async = true;
+        assert_eq!(plan(&p), mixed); // unknown result includes every input
+    }
+
+    #[test]
+    fn nested_owner_proofs_limit_both_depth_and_total_work() {
+        let mut p = fixture(2);
+        let result = |p: &Program| p.returned_inputs(&p.functions[0], 1, 2 << 16);
+        let limit = aot::MAX_SCALAR_KERNEL_DEPTH;
+        let relay = |target| Call { target, destination: 2, arguments: 2 << 16 };
+        for id in 1..=limit {
+            p.functions.push(p.functions[id].clone());
+            p.functions[id].blocks = blocks(&[relay(id + 1), Return { register: 2 }]);
+        }
+        assert_eq!(result(&p), 0);
+        p.functions[limit].blocks = blocks(&[Return { register: 0 }]);
+        assert_eq!(result(&p), 1);
+        p.functions[2].blocks[0].operation = relay(1);
+        assert_eq!(result(&p), 0); // recursion
+        for id in 1..limit {
+            p.functions[id].blocks = blocks(&[
+                Branch { register: 1, when_false: 3 }, relay(id + 1), Return { register: 2 },
+                relay(id + 1), Return { register: 2 },
+            ]);
+        }
+        let mut trace = ReturnTrace::default();
+        assert_eq!(p.trace_inputs(&p.functions[0], 1, 2 << 16, 0, &mut trace), 0);
+        assert!(trace.blocks <= 64 * limit); // sibling paths spend the same budget
+        p.functions[3].blocks = blocks(&[Return { register: 0 }]);
+        assert_eq!(result(&p), 1); // repeated calls in a smaller diamond are not recursion
     }
 
     #[test]
