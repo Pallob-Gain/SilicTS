@@ -10,6 +10,7 @@ import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
+import { inlineGuardedReference } from './guarded-references.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
@@ -932,6 +933,7 @@ class BootstrapCompiler extends Compiler {
 			args.push(this.classes.argumentSelector(fn, dispatch, node));
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
 		return fn.inlineArithmetic(callee, declaration, args, node) ??
+			inlineGuardedReference(fn, callee, declaration, args, node) ??
 			fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
 	}
 	validateCallEffects() {

@@ -2170,3 +2170,16 @@ strategies, loop replacement, signed zero, typed wrapping and alias fallback.
 The twelve-receiver probe on ES3C28P took 0.744 µs per call including the
 loop, down from 24.874 µs. The same package bytes were reproduced after
 the conditional and stateless extensions.
+
+### Guarded reference results
+
+Small synchronous loop helpers that validate an interface property and
+return an argument can reuse the evaluated argument registers. Two sites
+per helper can inline. Ordinary property reads, throws and the caller's
+handlers keep their semantics. The [new tests](../../tests/guarded-references.test.mjs)
+exercise two aliases, distinct arguments, mutation, catch and finally. The
+existing shared-window test uses a local statement to keep a real call.
+
+The ES3C28P shared-owner fixture improved from 17.754 to 10.405 µs per call
+including one throw per 1,024 iterations. The guard still needs a property
+read if the underlying record layout cannot be proved.

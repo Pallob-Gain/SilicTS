@@ -174,8 +174,11 @@ test('multiple shared suffixes compose path costs without duplicating the tails'
 test('shared call arguments keep their owner across a thrown read and a retry', async t => {
 	await compareTyped(t, `
 		interface Box { count: number }
+		// Keep this a real call so both shared-window paths stay under test.
+		// The fully inlined variant is covered by guarded-references.test.mjs.
 		function choose(read: Box, selected: Box) {
-			if (read.count === 1) throw new Error('again');
+			const count = read.count;
+			if (count === 1) throw new Error('again');
 			return selected;
 		}
 		function repeat(input: Box) {
