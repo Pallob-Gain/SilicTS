@@ -20,6 +20,10 @@ void uvm_owner_sleep(uint32_t microseconds);
 /* Owner task only. Account for both timer sleeps and explicit yields. */
 int32_t uvm_owner_checkpoint_due(void);
 void uvm_owner_record_rest(void);
+#ifdef UVM_ASYNC_IDLE_ACK
+/* Returns nonzero after an idle pass or a one-tick timeout. */
+int32_t uvm_owner_idle_ack(void);
+#endif
 #ifdef __cplusplus
 }
 #endif

@@ -295,6 +295,7 @@ impl Program {
         program.abi_version = aot::TYPED_ABI_VERSION;
         program.fingerprint = fingerprint;
         let bindings = crate::bindings::Bindings::verified(package);
+        let direct_only = package.aot_direct_only();
         let positions = field_positions(&program.constants);
         // Only an immutable, fully verified package can supply presence facts.
         // Never trust source assertions, speculative scalar kinds or edited IR.
@@ -306,6 +307,7 @@ impl Program {
                 .map(|reg| package.aot_register_tag(id, reg))
                 .collect();
             function.bindings = bindings.clone();
+            function.bindings.direct_only = direct_only[id];
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);

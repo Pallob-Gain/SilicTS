@@ -221,6 +221,8 @@ extern "C" {
     fn uvm_watchdog_stop() -> i32;
     fn uvm_owner_initialize();
     fn uvm_owner_checkpoint_due() -> i32;
+    #[cfg(feature = "async-idle-ack")]
+    fn uvm_owner_idle_ack() -> i32;
     fn uvm_owner_record_rest();
     /// Sleep until notified or for at most `microseconds`; see uvm_owner_events.h.
     fn uvm_owner_sleep(microseconds: u32);
@@ -420,6 +422,19 @@ struct Hardware(
 impl Hardware {
     fn new(device: Rc<RefCell<Device>>, console: ConsoleInput) -> Self {
         Self(device, console)
+    }
+    fn service_owner(&mut self) -> Result<(), String> {
+        #[cfg(uvm_app_uart)]
+        drain_tx(&mut self.0.borrow_mut())?;
+        // Test and profiling builds read console commands here, so a reset,
+        // dispose or reboot cancels a long-running callback. Production
+        // firmware has no console input to read.
+        #[cfg(feature = "console-input")]
+        {
+            let (control, console) = &self.1;
+            console.borrow_mut().poll(control)?;
+        }
+        Ok(())
     }
 }
 impl PlatformHardware for Hardware {
@@ -922,16 +937,7 @@ impl PlatformHardware for Hardware {
         Err("UART is not open".into())
     }
     fn scheduler_yield(&mut self) -> Result<(), String> {
-        #[cfg(uvm_app_uart)]
-        drain_tx(&mut self.0.borrow_mut())?;
-        // Test and profiling builds read console commands here, so a reset,
-        // dispose or reboot cancels a long-running callback. Production
-        // firmware has no console input to read.
-        #[cfg(feature = "console-input")]
-        {
-            let (control, console) = &self.1;
-            console.borrow_mut().poll(control)?;
-        }
+        self.service_owner()?;
         unsafe { uvm_scheduler_yield() };
         unsafe { uvm_owner_record_rest() };
         Ok(())
@@ -941,6 +947,17 @@ impl PlatformHardware for Hardware {
         // task to run without preempting synchronous JS or dispatching another
         // JS callback/native completion. Explicit watchdog feeding is separate.
         if unsafe { uvm_owner_checkpoint_due() } != 0 {
+            #[cfg(feature = "async-idle-ack")]
+            {
+                self.service_owner()?;
+                unsafe {
+                    if uvm_owner_idle_ack() == 0 {
+                        uvm_scheduler_yield();
+                    }
+                    uvm_owner_record_rest();
+                }
+            }
+            #[cfg(not(feature = "async-idle-ack"))]
             self.scheduler_yield()?;
         }
         Ok(())

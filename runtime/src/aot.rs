@@ -607,6 +607,9 @@ impl CompiledProgram {
     /// # Safety
     /// The same contract as new_with_kernels applies to every function and
     /// adapter. An omitted suffix of the adapter table means no adapters.
+    /// For verified direct-only IDs the paired emitter may put a shared
+    /// trap at the same index. All calls to those IDs must use direct
+    /// symbols or verified substitutions, never this table.
     pub unsafe fn new_with_fixed_kernels(
         fingerprint: u64,
         functions: &'static [NativeFunction],
@@ -756,6 +759,31 @@ impl Package {
             Identity::Checked(_, true) => self.identity.typed(self, None),
             _ => None,
         }
+    }
+
+    /// Compiler-only proof. A synchronous CALL uses a direct LLVM symbol
+    /// even on fallback. An ordinary call table slot must still be retained
+    /// if the same target can escape, resume or be invoked by the host.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_direct_only(&self) -> Vec<bool> {
+        let mut direct = vec![false; self.functions.len()];
+        if !matches!(self.identity, Identity::Checked(_, true)) {
+            return direct;
+        }
+        for op in self.functions.iter().flat_map(|f| &f.code) {
+            if op.opcode == 33 { direct[op.b] = true; }
+        }
+        for id in super::external_entries(self.startup, &self.events, &self.bindings,
+            self.on_data.as_deref(), self.hardware.as_ref())
+        {
+            direct[id] = false;
+        }
+        // A closure can be called far from its construction (e.g. timer,
+        // worker or SDK callback). Exclusions always win over direct calls.
+        for op in self.functions.iter().flat_map(|f| &f.code) {
+            if matches!(op.opcode, 36 | 41 | 61) { direct[op.b] = false; }
+        }
+        direct
     }
 
     /// Host-only binding selection. Generated Rust resolves these descriptors

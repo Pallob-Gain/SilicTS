@@ -437,6 +437,20 @@ fn v2_truncation_and_rechecksummed_mutations_do_not_panic() {
 }
 
 #[test]
+fn async_checkpoint_selection_requires_a_continuation_site() {
+    let mut package = fixture();
+    package.functions[0].is_async = true;
+    assert!(!package.description_json().contains("asyncCheckpoints"));
+    for opcode in [42, 59] {
+        let mut nested = function(vec![instruction(opcode, 0, 0, 0)], 1);
+        nested.is_async = true;
+        package.functions.push(nested);
+        assert!(package.description_json().contains("\"asyncCheckpoints\":true"));
+        package.functions.pop();
+    }
+}
+
+#[test]
 fn inspecting_metadata_does_not_execute_a_cyclic_startup() {
     let mut package = headless();
     package.functions[0] = function(vec![instruction(14, 0, 0, 0)], 1);

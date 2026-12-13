@@ -291,6 +291,10 @@ export async function buildFirmware(options) {
 	const layout=selectFirmwareFlashLayout(features,{audioDecoders,videoDecoder});
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
 	if(options.profile)native.defines.push('UVM_PROFILE');
+	if(mode==='aot'&&description.asyncCheckpoints===true) {
+		cargoFeatures.push('async-idle-ack');
+		native.defines.push('UVM_ASYNC_IDLE_ACK');
+	}
 	const guiWidgets=firmwareWidgets(description,{nativeLibraries:projectLibraryIds(native.libraries)});
 	if(guiWidgets?.canvas2d)cargoFeatures.push('canvas2d');
 	if(buildOptions.usbDfuOnBoot&&native.needsArduino)throw new Error('USB DFU on boot cannot currently be combined with Arduino native libraries; use --usb-dfu-on-boot disable');

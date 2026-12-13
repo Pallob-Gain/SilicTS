@@ -178,7 +178,7 @@ export function firmwareAotHelpers(llvm, symbols) {
  * the runtime rejects mounting with an explicit instruction budget.
  */
 export function validateFirmwareNativeDispatch(dispatch, mode, {
-	llvm, registration, symbols, packageVersion, aotAbiVersion, legacyLowering,
+	llvm, registration, symbols, packageVersion, aotAbiVersion, legacyLowering, directCallsOnly,
 } = {}) {
 	if (mode !== 'aot' || dispatch !== 'fast-only')
 		throw new Error('Firmware native dispatch policy disagrees with its mode');
@@ -234,9 +234,24 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 	}
 	if (!exported.size) throw new Error('Fast-only firmware has no native functions');
 	if (typed) {
-		const table = [...registration.matchAll(/^ {8}uvm_aot_fn_(\d+),$/gm)];
-		if (table.length !== exported.size || table.some(([, id], index) => id !== String(index) || !exported.has(id)))
+		const table = [...registration.matchAll(/^ {8}(?:uvm_aot_fn_(\d+),|uvm_direct_only, \/\/ fn (\d+))$/gm)];
+		if (table.length !== exported.size || table.some(([, body, slot], index) => (body ?? slot) !== String(index) || !exported.has(String(index))))
 			throw new Error('Fixed AOT ABI v9 requires one native body per registered function');
+		// A placeholder is legal only when the checked package proves
+		// every use is a direct call. Keep the full table in checked hosts.
+		if (table.some(([, , slot]) => slot !== undefined)) {
+			const proof = new Set(directCallsOnly);
+			const direct = new Set([...llvm.matchAll(/\bcall i32 @uvm_aot_fn_(\d+)\(/g)].map(m => m[1]));
+			const linked = new Set([...symbols.matchAll(/^[ \t]*[\da-fA-F]+[ \t]+[TtWw][ \t]+uvm_aot_fn_(\d+)[ \t]*\r?$/gm)].map(m => m[1]));
+			if (!registration.includes('CompiledProgram::new_with_fixed_kernels(') ||
+				!registration.includes('unsafe extern "C" fn uvm_direct_only(_: *mut Context) -> i32 { uvm_runtime::aot::TRAP }') ||
+				table.some(([, , slot], id) => (slot !== undefined) !== proof.has(id)))
+				throw new Error('Direct-only slots disagree with verified package entry points');
+			for (const [, , slot] of table) {
+				if (slot !== undefined && !direct.has(slot) && linked.has(slot))
+					throw new Error('Unreferenced direct-only body was linked for function ' + slot);
+			}
+		}
 	}
 	return dispatch;
 }

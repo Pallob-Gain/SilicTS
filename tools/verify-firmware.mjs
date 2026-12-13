@@ -150,6 +150,7 @@ export async function verifyFirmware(directory,tools) {
 		aotHelpers=firmwareAotHelpers(llvm,symbols);
 		validateFirmwareNativeDispatch(nativeDispatch,manifest.mode,{
 			symbols,packageVersion:packageBytes.readUInt16LE(4),aotAbiVersion,legacyLowering,llvm,
+			directCallsOnly:description?.directCallsOnly,
 			registration:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8'),
 		});
 	}

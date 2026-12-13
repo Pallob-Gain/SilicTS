@@ -557,6 +557,23 @@ struct Binding {
     property: Property,
 }
 
+// One root list for the verifier and fixed native registration. These
+// functions are entered by number, without a bytecode call instruction.
+#[cfg(not(target_os = "espidf"))]
+fn external_entries<'a>(
+    startup: Option<usize>, events: &'a [Option<usize>], bindings: &'a [Binding],
+    on_data: Option<&'a [Option<usize>]>, hardware: Option<&'a Hardware>,
+) -> impl Iterator<Item = usize> + 'a {
+    startup.into_iter()
+        .chain(events.iter().flatten().copied())
+        .chain(bindings.iter().map(|binding| binding.function))
+        .chain(on_data.into_iter().flatten().flatten().copied())
+        .chain(hardware.into_iter().flat_map(|board| {
+            board.uarts.iter().filter_map(|uart| uart.on_readable)
+                .chain(board.interrupts.iter().map(|irq| irq.function))
+        }))
+}
+
 /// Verified bytecode and metadata with immutable or indexed pixel backing.
 /// External pixels are validated on demand. Fields stay private so invalid
 /// bytecode cannot be constructed through the public execution API.
@@ -794,6 +811,29 @@ impl Package {
         }
         // Build-time native dependency selection consumes verified selectors;
         // it never executes startup to discover which helpers may be needed.
+        // Startup itself is async even in synchronous programs. Select the
+        // IDLE handshake only for surviving await or Promise operations.
+        if self.functions.iter().any(|function| {
+            function.code.iter().any(|op| matches!(op.opcode, 42 | 59))
+        }) {
+            output.push_str(",\"asyncCheckpoints\":true");
+        }
+        #[cfg(not(target_os = "espidf"))]
+        {
+            let direct = self.aot_direct_only();
+            if direct.contains(&true) {
+                output.push_str(",\"directCallsOnly\":[");
+                let mut separator = "";
+                for (id, &only) in direct.iter().enumerate() {
+                    if only {
+                        output.push_str(separator);
+                        output.push_str(&id.to_string());
+                        separator = ",";
+                    }
+                }
+                output.push(']');
+            }
+        }
         output.push_str(",\"valueOperations\":[");
         let operations: std::collections::BTreeSet<_> = self
             .functions
@@ -2281,15 +2321,7 @@ impl Package {
         // interprocedural contracts. Include both text and property bindings.
         #[cfg(not(target_os = "espidf"))]
         if let Some(contracts) = _contracts {
-            let external = startup
-                .into_iter()
-                .chain(events.iter().flatten().copied())
-                .chain(bindings.iter().map(|binding| binding.function))
-                .chain(on_data.iter().flatten().flatten().copied())
-                .chain(hardware.iter().flat_map(|board| {
-                    board.uarts.iter().filter_map(|uart| uart.on_readable)
-                        .chain(board.interrupts.iter().map(|irq| irq.function))
-                }));
+            let external = external_entries(startup, &events, &bindings, on_data.as_deref(), hardware.as_ref());
             typed::verify_program(&functions, &constants, external, &contracts)?;
             for function in &mut functions {
                 function.prepare_final_moves();

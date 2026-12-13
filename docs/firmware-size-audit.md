@@ -35,6 +35,20 @@ uses `-ffunction-sections` and `-fdata-sections`. ESP-IDF links with
 a registration table remains live, which is why selection happens before
 linking.
 
+For fixed ABI v9 firmware the [host proof](../runtime/src/aot.rs) can
+remove a second source of references. If every entry into a function is
+a direct synchronous call, its registration slot points to a shared cold
+trap. There is no need for an indirect scalar adapter. A direct call keeps
+the body live. When all calls are replaced or inlined, section collection
+can discard the body. A closure, startup, event, binding, hardware callback,
+async call or generator entry keeps a real pointer even if other callers
+are direct. This applies equally to inherited methods and overrides.
+
+The [firmware checker](../tools/firmware-package-policy.mjs) compares
+the slots with the checked package and rejects a linked direct-only body
+with no LLVM callers. Count actual symbols and application bytes. A count
+of direct-only slots alone cannot tell you the number of discarded bodies.
+
 Reproduce the class and inheritance checks from the repository root in
 PowerShell with the ESP32 toolchain installed. This builds local files only.
 

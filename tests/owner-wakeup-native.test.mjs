@@ -29,6 +29,10 @@ typedef StaticSemaphore_t *SemaphoreHandle_t;
 `);
 		writeFileSync(join(dir, 'freertos/task.h'), '#pragma once\nTickType_t xTaskGetTickCount(void);\nvoid vTaskDelay(TickType_t ticks);\n');
 		writeFileSync(join(dir, 'freertos/semphr.h'), '#pragma once\nSemaphoreHandle_t xSemaphoreCreateBinaryStatic(StaticSemaphore_t *);\nint xSemaphoreGive(SemaphoreHandle_t);\nint xSemaphoreGiveFromISR(SemaphoreHandle_t, BaseType_t *);\nint xSemaphoreTake(SemaphoreHandle_t, TickType_t);\n');
+		writeFileSync(join(dir, 'esp_freertos_hooks.h'), `#pragma once
+#define xPortGetCoreID() 0
+esp_err_t esp_register_freertos_idle_hook_for_cpu(bool (*callback)(void), uint32_t cpu);
+`);
 		writeFileSync(join(dir, 'esp_attr.h'), '#pragma once\n#define IRAM_ATTR\n');
 		writeFileSync(join(dir, 'esp_timer.h'), `#pragma once
 #include <stdint.h>
@@ -46,6 +50,16 @@ esp_err_t esp_timer_stop(esp_timer_handle_t handle);
 static TickType_t ticks, delayed, last_timeout;
 static unsigned sub_tick_us, starts, stops;
 static int notify_during_delay, notify_during_take;
+#ifdef CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0
+static bool (*idle)(void);
+static int hook_calls, idle_behavior;
+esp_err_t esp_register_freertos_idle_hook_for_cpu(bool (*callback)(void), uint32_t cpu) {
+    assert(!idle && cpu == 0);
+    if (++hook_calls == 1) return -1;
+    idle = callback;
+    return ESP_OK;
+}
+#endif
 /* One-shot timer: armed microseconds, fired from inside a blocked take. */
 static void (*deadline)(void *);
 static uint64_t armed_us;
@@ -60,6 +74,13 @@ int xSemaphoreGive(SemaphoreHandle_t s) { s->pending = 1; return 1; }
 int xSemaphoreGiveFromISR(SemaphoreHandle_t s, BaseType_t *woken) { s->pending = 1; *woken = 1; return 1; }
 int xSemaphoreTake(SemaphoreHandle_t s, TickType_t timeout) {
     last_timeout = timeout;
+#ifdef CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0
+    if (s == idle_signal && timeout) {
+        assert(timeout == 1 && !s->pending);
+        if (idle_behavior == 1) { assert(!idle()); assert(idle()); }
+        if (idle_behavior == 2) xSemaphoreGive(s); /* late signal without a fresh pass */
+    }
+#endif
     if (notify_during_take) { notify_during_take = 0; advance(300); uvm_owner_notify(); }
     if (!s->pending && armed_us) { advance(armed_us); armed_us = 0; deadline(NULL); }
     if (s->pending) { s->pending = 0; return 1; }
@@ -129,6 +150,26 @@ int main(void) {
     ticks += 10; assert(uvm_owner_checkpoint_due());
     uvm_owner_record_rest(); assert(!uvm_owner_checkpoint_due());
 
+#ifdef UVM_ASYNC_IDLE_ACK
+    saved = ticks;
+    uvm_owner_notify();
+    assert(!uvm_owner_idle_ack()); /* registration unavailable or unpinned */
+    assert(ticks == saved && owner_signal_storage.pending);
+#ifdef CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0
+    idle_behavior = 1;
+    assert(uvm_owner_idle_ack() && ticks == saved && idle());
+    assert(owner_signal_storage.pending && !idle_storage.pending);
+    idle_behavior = 0;
+    xSemaphoreGive(idle_signal); /* a stale wake must not bypass the timeout */
+    assert(uvm_owner_idle_ack() && ticks == saved + 1 && idle());
+    idle_behavior = 2;
+    assert(!uvm_owner_idle_ack()); /* stale token alone requires fallback */
+    assert(owner_signal_storage.pending && idle() && hook_calls == 2);
+#endif
+    uvm_owner_sleep(0);
+    assert(!owner_signal_storage.pending);
+#endif
+
     /* Without the timer, deadlines round up to whole ticks. */
     owner_timer = NULL; starts = 0;
     uvm_owner_sleep(2500); assert(!starts && last_timeout == 3);
@@ -137,9 +178,11 @@ int main(void) {
 }
 `);
 		const exe = join(dir, process.platform === 'win32' ? 'test.exe' : 'test');
-		const build = spawnSync(clang, ['-std=c11', '-Wall', '-Wextra', '-Werror', '-I', dir, '-I', join(root, 'platforms/esp32s3/main'), join(dir, 'test.c'), '-o', exe], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
-		assert.equal(build.status, 0, build.stdout + build.stderr);
-		const run = spawnSync(exe, [], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
-		assert.equal(run.status, 0, run.stdout + run.stderr);
+		for (const flags of [[], ['-DUVM_ASYNC_IDLE_ACK'], ['-DUVM_ASYNC_IDLE_ACK', '-DCONFIG_ESP_MAIN_TASK_AFFINITY_CPU0']]) {
+			const build = spawnSync(clang, [...flags, '-std=c11', '-Wall', '-Wextra', '-Werror', '-I', dir, '-I', join(root, 'platforms/esp32s3/main'), join(dir, 'test.c'), '-o', exe], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+			assert.equal(build.status, 0, build.stdout + build.stderr);
+			const run = spawnSync(exe, [], { encoding: 'utf8', windowsHide: true, timeout: 5000 });
+			assert.equal(run.status, 0, run.stdout + run.stderr);
+		}
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });

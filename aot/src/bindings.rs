@@ -14,6 +14,8 @@ pub(crate) struct Entry {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Bindings {
     pub clock: Option<usize>,
+    /// Set per function only after checking all package entry points.
+    pub direct_only: bool,
     exact: Arc<BTreeMap<usize, Entry>>,
 }
 
@@ -22,7 +24,7 @@ impl Bindings {
         let exact = package.aot_exact_imports()
             .map(|(id, binding)| (id, Entry { name: format!("abi2_{id}"), binding }))
             .collect();
-        Self { clock: package.aot_clock_import(), exact: Arc::new(exact) }
+        Self { clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false }
     }
 
     pub fn direct(&self, id: usize, window: usize) -> Option<&str> {

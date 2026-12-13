@@ -162,7 +162,11 @@ Live Promises, pending Promise reactions, callback values, captured cells, suspe
 
 `scheduler.yield()` remains synchronous: it gives platform work time to run and then resumes the same active call stack. Use `await` for application-level suspension. Neither yielding, awaiting, nor timer callbacks implicitly feed an application watchdog. Applications that take watchdog ownership must arrange their own feeds or stop it explicitly.
 
-Between completed async jobs, the ESP32 owner checks how many FreeRTOS ticks have elapsed since its last rest. At the 10 ms threshold (at least one tick), it yields for one tick so the idle task can run. The owner loop and async checkpoints share this accounting. A scheduled wait that crossed a tick already counts as rest, so waking a timer does not immediately force another delay. This checkpoint preserves Promise job order, dispatches no application callbacks and delivers no new native completions. Cancellation is checked before the next job. Synchronous application segments still run to completion and need explicit yielding for long-running loops.
+Between completed async jobs, the ESP32 owner checks how many FreeRTOS ticks have elapsed since its last rest. At the 10 ms threshold (at least one tick), it gives the idle task a chance to run. The owner loop and async checkpoints share this accounting. A scheduled wait that crossed a tick already counts as rest, so waking a timer does not immediately force another delay.
+
+Fixed AOT firmware with an await or Promise operation can resume as soon as the idle task on the same core acknowledges the wait. The owner must be pinned to that core. The wait is capped at one tick. If the hook is unavailable, the owner yields for one tick as before. This mechanism has its own signal and leaves device notifications pending. Synchronous programs without those operations omit the hook and its storage.
+
+The checkpoint preserves Promise job order, dispatches no application callbacks and delivers no new native completions. Cancellation is checked before the next job. Synchronous application segments still run to completion and need explicit yielding for long-running loops. Explicit yields and watchdog feeding keep their existing behavior.
 
 ## Native asynchronous operations and threads
 

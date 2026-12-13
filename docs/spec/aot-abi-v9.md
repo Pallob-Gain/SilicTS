@@ -71,6 +71,15 @@ function table and the nullable scalar adapter pointers are static. An
 omitted suffix of the adapter table represents functions without adapters.
 The immutable tables stay shared when the runtime creates worker threads.
 
+For a checked fixed pair, a synchronous CALL target without an indirect
+entry may use the shared `uvm_direct_only` trap at its original ID. The
+host intersects the CALL targets with the complement of the external
+roots, closure targets, async calls and generator calls. A fallback CALL
+still uses the direct symbol. No dynamic dispatch may target these slots.
+The compiler drops their table adapters and leaves the body eligible for
+section collection without renumbering diagnostics or changing the package.
+The checked desktop registration keeps all entries.
+
 For a verified UVM38 pool of tags 0 through 5, 8 and 9 only, the emitter links a
 `FixedConstants<N>` table. Rust evaluates the image prefix at compile time,
 including numeric bits, linked UTF-8 strings and the reference to each

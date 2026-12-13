@@ -20,9 +20,60 @@ static SemaphoreHandle_t owner_signal;
 static esp_timer_handle_t owner_timer;
 static TickType_t rested;
 
+#ifdef UVM_ASYNC_IDLE_ACK
+#include "esp_freertos_hooks.h"
+#include <stdatomic.h>
+
+#if defined(CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0) || defined(CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1)
+/* A dedicated static semaphore preserves device wakeups and task
+ * notification slots. Only IDLE on the pinned owner's core can signal. */
+static StaticSemaphore_t idle_storage;
+static SemaphoreHandle_t idle_signal;
+static atomic_bool idle_waiting;
+
+/* Avoid displacing application instructions while the core is idle. */
+static bool IRAM_ATTR acknowledge_idle(void) {
+    if (!atomic_load_explicit(&idle_waiting, memory_order_acquire)) return true;
+    atomic_store_explicit(&idle_waiting, false, memory_order_release);
+    xSemaphoreGive(idle_signal);
+    /* Giving can immediately preempt IDLE. Complete another idle pass
+     * on resumption instead of sleeping with a new waiter armed. */
+    return false;
+}
+#endif
+
+int32_t uvm_owner_idle_ack(void) {
+#if defined(CONFIG_ESP_MAIN_TASK_AFFINITY_CPU0) || defined(CONFIG_ESP_MAIN_TASK_AFFINITY_CPU1)
+    if (!idle_signal) {
+        idle_signal = xSemaphoreCreateBinaryStatic(&idle_storage);
+        if (!idle_signal) return 0;
+        if (esp_register_freertos_idle_hook_for_cpu(acknowledge_idle, xPortGetCoreID()) != ESP_OK) {
+            idle_signal = NULL;
+            return 0;
+        }
+    }
+    /* A timeout can race IDLE just before the give. Neither a pending
+     * signal nor a delayed give alone proves that IDLE ran this time. */
+    xSemaphoreTake(idle_signal, 0);
+    atomic_store_explicit(&idle_waiting, true, memory_order_release);
+    const BaseType_t signaled = xSemaphoreTake(idle_signal, 1);
+    const bool pending = atomic_load_explicit(&idle_waiting, memory_order_acquire);
+    atomic_store_explicit(&idle_waiting, false, memory_order_release);
+    /* A timeout already paid one tick. A stale signal with no idle
+     * observation needs the caller's ordinary one-tick fallback. */
+    return !signaled || !pending;
+#else
+    return 0;
+#endif
+}
+#endif
+
 /* An async turn can contain many ready continuations. Use the same sleep
  * history as the outer loop, so an idle timer wakeup does not immediately
  * incur another tick delay. Unsigned subtraction handles tick wraparound. */
+#ifdef UVM_ASYNC_IDLE_ACK
+IRAM_ATTR
+#endif
 int32_t uvm_owner_checkpoint_due(void) {
     const TickType_t interval = pdMS_TO_TICKS(10) ? pdMS_TO_TICKS(10) : 1;
     return (TickType_t)(xTaskGetTickCount() - rested) >= interval;

@@ -1153,8 +1153,14 @@ fn emit_registration_impl(
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
     // Branching kernels are private native calls. Their path-dependent
     // instruction charge cannot be represented by a fixed-cost adapter.
-    let kernels: Vec<_> = scalar::kernels(program).into_iter()
-        .map(|kernel| kernel.filter(|k| !k.branching)).collect();
+    // A direct LLVM call keeps its own body alive. Do not let the
+    // registration table pin unused copies after scalar specialization,
+    // inlining or reference forwarding. Preserve IDs for fault locations.
+    let direct = |id: usize| fixed.is_some()
+        && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+        && program.functions[id].bindings.direct_only;
+    let kernels: Vec<_> = scalar::kernels(program).into_iter().enumerate()
+        .map(|(id, kernel)| kernel.filter(|k| !k.branching && !direct(id))).collect();
     let property_kernels = property::kernels(program);
     // Every scalar kernel ends at its original RETURN. Checked here, so fixed
     // firmware, which carries no instruction bytes, never has to re-read it.
@@ -1179,8 +1185,12 @@ fn emit_registration_impl(
             .ok_or("async native module path is not UTF-8")?;
         writeln!(out, "#[path = {path:?}]\nmod native_async_bindings;").unwrap();
     }
+    if (0..program.functions.len()).any(direct) {
+        out.push_str("#[cold]\nunsafe extern \"C\" fn uvm_direct_only(_: *mut Context) -> i32 { uvm_runtime::aot::TRAP }\n");
+    }
     out.push_str("extern \"C\" {\n");
     for id in 0..program.functions.len() {
+        if direct(id) { continue; }
         writeln!(out, "    fn uvm_aot_fn_{id}(context: *mut Context) -> i32;").unwrap();
         if kernels[id].is_some() {
             writeln!(out, "    fn uvm_aot_scalar_adapter_{id}(arguments: *const RawScalar, result: *mut RawScalar) -> i32;").unwrap();
@@ -1303,7 +1313,11 @@ fn emit_registration_impl(
         "    let functions: Vec<NativeFunction> = vec![\n"
     });
     for id in 0..program.functions.len() {
-        writeln!(out, "        uvm_aot_fn_{id},").unwrap();
+        if direct(id) {
+            writeln!(out, "        uvm_direct_only, // fn {id}").unwrap();
+        } else {
+            writeln!(out, "        uvm_aot_fn_{id},").unwrap();
+        }
     }
     out.push_str("    ];\n    // SAFETY: the trusted build must derive this table and native object from\n    // an unmodified Program::from_package result for these exact package bytes.\n    // It must link the matching generated functions and runtime ABI. The public\n    // text emitters and fingerprint alone do not prove this requirement.\n");
     let (constructor, borrow, count) = if fixed.is_some() {

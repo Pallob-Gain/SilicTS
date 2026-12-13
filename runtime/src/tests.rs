@@ -127,6 +127,25 @@ pub(super) fn fixture() -> Package {
 fn u16_bytes(bytes: &mut Vec<u8>, number: usize) {
     bytes.extend_from_slice(&(number as u16).to_le_bytes());
 }
+#[test]
+fn fixed_registration_keeps_all_escaping_entries_even_with_direct_callers() {
+    let mut package = fixture();
+    // Binding 0, event 1, startup 2, UART data 3, and the three
+    // function-valued instructions all take precedence over CALL.
+    package.startup = Some(2);
+    package.on_data = Some(vec![Some(3)]);
+    for _ in 2..9 {
+        package.functions.push(function(vec![instruction(16, 0, 0, 0)], 1));
+    }
+    let code = &mut package.functions[2].code;
+    code.extend((0..8).map(|id| instruction(33, 0, id, 0)));
+    code.extend([instruction(36, 0, 4, 0), instruction(41, 0, 5, 0), instruction(61, 0, 6, 0)]);
+    assert!(!package.aot_direct_only().contains(&true));
+    package.identity = aot::Identity::Checked(aot::fingerprint, true);
+    assert_eq!(package.aot_direct_only(), [false, false, false, false, false, false, false, true, false]);
+    assert!(package.description_json().contains("\"directCallsOnly\":[7]"));
+}
+
 fn u32_bytes(bytes: &mut Vec<u8>, number: usize) {
     bytes.extend_from_slice(&(number as u32).to_le_bytes());
 }

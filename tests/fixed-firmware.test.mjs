@@ -239,6 +239,15 @@ entry:
 	assert.throws(() => validate({ registration: borrowed }), /immutable native call tables/);
 	const tables = "    let functions: &'static [NativeFunction] = &[\n    let scalar_kernels: &'static [Option<&'static ScalarKernel>] = &[\n";
 	assert.equal(validate({ registration: tables + borrowed }), 'fast-only');
+	const selected = tables + borrowed.replace('uvm_aot_fn_0,', 'uvm_direct_only, // fn 0') +
+		'unsafe extern "C" fn uvm_direct_only(_: *mut Context) -> i32 { uvm_runtime::aot::TRAP }\n';
+	const direct = { registration: selected, directCallsOnly: [0] };
+	assert.equal(validate(direct), 'fast-only');
+	assert.throws(() => validate({ registration: selected }), /entry points/);
+	assert.throws(() => validate({ ...direct, directCallsOnly: [1] }), /entry points/);
+	assert.throws(() => validate({ ...direct, symbols: '40009120 T uvm_aot_fn_0\n' }), /Unreferenced/);
+	assert.equal(validate({ ...direct, symbols: '40009120 T uvm_aot_fn_0\n',
+		llvm: llvm.replace('ret i32 0', '%r = call i32 @uvm_aot_fn_0(ptr %ctx)\n  ret i32 %r') }), 'fast-only');
 	for (const name of ['uvm_aot_try_property_call', 'uvm_aot_try_property_scalar']) {
 		const symbols = '42000100 t ' + name + '\n';
 		assert.throws(() => validate({ symbols }), /unused property kernel/);

@@ -1884,3 +1884,31 @@ but no tick had been observed. Have the worker wait for the first owner
 timer notification with a bounded timeout. A blocked main owner still
 fails the test. All 24 tests in `tests/threads.test.mjs` passed on
 rerun under compiler load. No production thread behavior changed.
+
+### S2d and S4 · fixed entry points and async checkpoints
+
+A single set of external roots drives the verifier and [fixed call
+selection](../firmware-size-audit.md#checking-reachability-in-the-linked-image).
+A verified synchronous target that cannot be called indirectly no longer
+roots a second adapter or the original body through the table. The fixed
+loader preserves IDs. The checker compares each placeholder with its
+proof and checks the linked symbols. Among 42 checked example packages,
+292 of 1,415 IDs could omit the table reference. Five of those had no
+direct LLVM callers. The shared-tail probe dropped 304 application bytes
+and retained the same static RAM. Its linked ELF omitted function 2.
+The [depth probe](../../tests/fixtures/reference-depth.ts) reached the
+32-frame bound and also called the same function directly and by timer.
+
+The pinned ESP32 owner can resume as soon as its own idle task runs.
+This applies at the existing async checkpoint after a long busy stretch.
+A timeout, unavailable hook or stale notification cannot bypass required
+idle service. The semaphore is independent of device notifications.
+The helper and its storage are selected at build time. A synchronous
+image stayed at 549,424 application bytes and 76,239 static RAM bytes.
+The extended async image used 180 additional static bytes. No change
+to explicit scheduler or thread yields, Promise order or watchdog feeds.
+
+All 753 runtime unit tests and the 11 focused firmware policy and
+owner checks passed. The native harness covered disabled, unpinned,
+pinned, timeout and stale signal paths. The linked ES3C28P checks
+included inherited calls and a mixed direct and timer callback.
