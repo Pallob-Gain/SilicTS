@@ -1728,6 +1728,68 @@ impl Machine<'_> {
         }
     }
 
+    // The argument window and opcode have already been verified. Bound
+    // the largest possible allocation and keep the result on this frame
+    // for subsequent writes and iterator steps. External producers are
+    // sampled afresh. Near pressure the registry gets the exact remainder.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    fn build_collection<const OP: usize>(&mut self, destination: usize, source: usize) -> Result<()> {
+        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let native = &mut *self.native;
+        let cached = &mut self.retained_storage;
+        let mut budget = |growth: Option<usize>| {
+            if let Some(bytes) = growth {
+                let total = active + native.retained_storage_bound(cached);
+                if total.saturating_add(bytes) < MAX_STRING_STORAGE_BYTES * 3 / 4 {
+                    *cached = cached.map(|n| n + bytes);
+                    return 0;
+                }
+            }
+            *cached = None;
+            active + native.non_value_storage_bytes()
+        };
+        let value = if matches!(OP, 160 | 167) {
+            let other = budget(Some(std::mem::size_of::<collections::Table>()));
+            native.values.new_table(OP == 167, other)?
+        } else {
+            let receiver = register(&self.registers, source)?;
+            let key = register(&self.registers, source + 1)?;
+            // Thread snapshots have distinct conversion and error rules.
+            #[cfg(feature = "threading")]
+            if matches!(receiver, Value::Frozen(_)) {
+                let count = if OP == 162 { 3 } else { 2 };
+                return self.value_operation(destination, OP, (count << 16) | source);
+            }
+            if OP == 173 {
+                let other = budget(Some(std::mem::size_of::<collections::Iterator>() + receiver.string_bytes()));
+                native.values.new_iterator(receiver, key, other)?
+            } else {
+                let item = if OP == 162 { register(&self.registers, source + 2)? } else { &Value::Undefined };
+                let table = match (OP, receiver) {
+                    (162, Value::Map(table)) | (168, Value::Set(table)) => table,
+                    (162, _) => return Err("Map operation requires a Map receiver".into()),
+                    _ => return Err("Set operation requires a Set receiver".into()),
+                };
+                let growth = table.borrow().dense_growth(key, item);
+                let other = budget(growth);
+                native.values.table_set(table, key, item, other)?;
+                receiver.clone()
+            }
+        };
+        self.assign(destination, value)
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn collection_build<const OP: usize>(&mut self, dst: usize, source: usize) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        match self.build_collection::<OP>(dst, source) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     // Fixed LLVM binds each read to a concrete collection entry point.
     // Match VALUE_OP's collection point and assignment quotas without
     // creating a 32-argument window or invoking the general dispatcher.
@@ -3585,6 +3647,43 @@ mod accounting_tests {
         drop(trial);
         assert!(empty.new_struct(layout, &Value::Null, &fields, available + 1).is_err());
         empty.new_struct(layout, &Value::Null, &fields, available).unwrap();
+    }
+
+    #[test]
+    fn fixed_collection_builders_charge_growth_and_refresh_at_quota() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            m.build_collection::<160>(0, 0).unwrap();
+            for i in 0..80 {
+                m.assign(1, Value::Number(i as f64)).unwrap();
+                m.assign(2, Value::String("payload".into())).unwrap();
+                m.build_collection::<162>(3, 0).unwrap();
+                assert!(m.retained_storage.unwrap() >= m.native.retained_storage_bytes());
+            }
+            m.assign(1, Value::Number(1.)).unwrap();
+            m.build_collection::<173>(3, 0).unwrap();
+            assert!(m.retained_storage.unwrap() >= m.native.retained_storage_bytes());
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - m.register_strings;
+            *m.live_strings = room;
+            m.assign(1, Value::Number(80.)).unwrap();
+            assert!(m.build_collection::<162>(3, 0).unwrap_err().contains("storage"));
+            assert!(m.retained_storage.is_none());
+            assert!(matches!(m.registers[3], Some(Value::Iterator(_))));
+            m.read_collection::<163>(4, 0, 1).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(false)));
+            m.assign(1, Value::Number(1.)).unwrap();
+            assert!(m.build_collection::<173>(3, 0).is_err());
+            m.read_collection::<214>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Number(0.)));
+            *m.live_strings = 0;
+            m.build_collection::<167>(0, 0).unwrap();
+            m.assign(1, Value::Number(-0.)).unwrap();
+            m.build_collection::<168>(1, 0).unwrap();
+            assert_eq!(m.registers[1], m.registers[0]);
+            m.assign(1, Value::Number(9.)).unwrap();
+            m.build_collection::<168>(3, 0).unwrap();
+            assert!(m.retained_storage.is_none());
+        });
     }
 
     #[test]

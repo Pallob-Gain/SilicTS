@@ -126,6 +126,11 @@ fn slot(key: &Value, mask: usize) -> usize {
     };
     bucket(word, mask)
 }
+// Called only when at least one new slot is required.
+fn entry_capacity(len: usize) -> usize {
+    if len <= 8 { len.next_power_of_two() } else { (len + 7) & !7 }
+}
+
 impl Table {
     pub(super) fn visit_values<E>(
         &self,
@@ -264,6 +269,20 @@ impl Table {
             self.order = KeyOrder::Sorted;
         }
     }
+    // At most one capacity step for a dense insertion. No key payload or
+    // hash slots are needed. The registry still charges actual growth.
+    pub(super) fn dense_growth(&self, key: &Value, value: &Value) -> Option<usize> {
+        if self.order != KeyOrder::Dense { return None; }
+        let Value::Number(number) = key else { return None };
+        let len = self.entries.len();
+        let index = dense_index(number.to_bits())?;
+        if index > len { return None; }
+        let extra = if index == len && len == self.entries.capacity() {
+            entry_capacity(len + 1) - len
+        } else { 0 };
+        Some(extra * std::mem::size_of::<Entry>() + value.string_bytes())
+    }
+
     fn position(&self, state: &Iterator) -> usize {
         // While no entry has been removed, sequence and position coincide.
         // A delete or clear leaves next_sequence ahead of len permanently.
@@ -550,7 +569,7 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
 }
 
 impl values::Registry {
-    fn new_table(&mut self, is_set: bool, other: usize) -> Result<Value> {
+    pub(super) fn new_table(&mut self, is_set: bool, other: usize) -> Result<Value> {
         self.room(std::mem::size_of::<Table>(), other)?;
         let table = Rc::new(RefCell::new(Table::default()));
         self.tables.push(Rc::downgrade(&table));
@@ -561,7 +580,7 @@ impl values::Registry {
             Value::Map(table)
         })
     }
-    fn table_set(
+    pub(super) fn table_set(
         &mut self,
         table: &Rc<RefCell<Table>>,
         key: &Value,
@@ -598,10 +617,8 @@ impl values::Registry {
         // reallocation per key. Larger tables keep at most seven spares.
         let mut capacity = if len <= old_capacity {
             old_capacity
-        } else if len <= 8 {
-            len.next_power_of_two()
         } else {
-            (len + 7) & !7
+            entry_capacity(len)
         };
         // Keep index load at most 2/3, leaving a terminating slot.
         let old_slots = current.slots.len();
@@ -651,7 +668,7 @@ impl values::Registry {
         }
         Ok(())
     }
-    fn new_iterator(&mut self, value: &Value, mode: &Value, other: usize) -> Result<Value> {
+    pub(super) fn new_iterator(&mut self, value: &Value, mode: &Value, other: usize) -> Result<Value> {
         let Value::Number(mode) = mode else {
             return Err("iterator mode must be an integer from 0 through 4".into());
         };

@@ -511,6 +511,14 @@ slot. Calls preserve collection points, destination quotas and the usual
 status convention. Only selected symbols enter the module's declarations
 and signature checks. Public iterator results keep their existing ABI.
 
+UVM38 also binds `uvm_aot_map_new`, `uvm_aot_map_set`, `uvm_aot_set_new`,
+`uvm_aot_set_add` and `uvm_aot_iterator_new` directly. The source names
+the start of a verified zero-, two- or three-register window. The final
+operand is ignored. Dense writes and iterator creation carry a conservative
+byte bound into subsequent operations. Each operation still includes
+concurrent queues in its budget and falls back to exact accounting near
+collection pressure. A sparse key invalidates the cached owner bound.
+
 Checked scalar consumers may instead use `uvm_aot_value_scalar` with the
 original two-argument window and selectors 161, 163 or 169. The producer
 publishes the managed result once. Optional `Map.get` reads distinguish

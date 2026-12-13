@@ -2273,6 +2273,25 @@ pub unsafe extern "C" fn uvm_aot_class_tag(ctx: *mut Context, dst: u32, source: 
     machine(ctx).class_tag(dst as usize, source as usize)
 }
 
+macro_rules! collection_build {
+    ($name:ident, $selector:literal) => {
+        /// # Safety
+        /// The verified source window supplies the selector's arguments.
+        /// See the module's native execution contract.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(ctx: *mut Context, dst: u32, source: u32, _: u32) -> i32 {
+            machine(ctx).collection_build::<$selector>(dst as usize, source as usize)
+        }
+    };
+}
+
+collection_build!(uvm_aot_map_new, 160);
+collection_build!(uvm_aot_map_set, 162);
+collection_build!(uvm_aot_set_new, 167);
+collection_build!(uvm_aot_set_add, 168);
+collection_build!(uvm_aot_iterator_new, 173);
+
 macro_rules! collection_read {
     ($name:ident, $selector:literal) => {
         /// Operands are register offsets in the current verified frame.

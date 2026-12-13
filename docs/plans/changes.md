@@ -3080,3 +3080,19 @@ registry during finally. The 31 feature tests cover both selections.
 On ES3C28P, the worker image without either queue fell from 881,840 to
 867,760 app bytes. Static internal RAM stayed at 77,179 bytes. These are
 linked values. The scheduler itself lives in runtime storage.
+
+### S2c direct construction and write calls
+
+The AOT build binds Map and Set construction, insertion and iterator
+creation to direct functions with verified argument slots. It bounds
+sequential insertion by the real capacity step and keeps a conservative
+owner total for later steps. Sparse stores and near-limit operations
+use the exact external budget. Every operation samples concurrent jobs.
+
+All 26 focused Rust checks passed. The typed cursor test checks the
+emitted calls and compares the interpreter, fixed and budgeted AOT.
+On ES3C28P, 256-key insertion fell to 11.719 µs for Map and 8.309 µs
+for Set. The eight-key iterator took 9.125 µs per key. The application
+grew 3,552 bytes from the preceding intermediate build and was still
+14,352 bytes smaller than the 8aa138940 control. The new paths cut
+the median round from 105.760 to 100.373 ms against that control.

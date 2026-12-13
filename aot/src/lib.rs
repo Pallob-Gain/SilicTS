@@ -98,16 +98,21 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
     })
 }
 
-// Raw ABI v8 keeps its own operation contract. UVM38 fixes both the read
+// Raw ABI v8 keeps its own operation contract. UVM38 fixes both the collection
 // operation and the argument register numbers at compile time.
 fn direct_value_name(selector: usize) -> Option<&'static str> {
     Some(match selector {
         129 => "json_parse",
         209 => "json_parse_typed",
         210 => "json_decode",
+        160 => "map_new",
         161 => "map_get",
+        162 => "map_set",
         163 => "map_has",
+        167 => "set_new",
+        168 => "set_add",
         169 => "set_has",
+        173 => "iterator_new",
         214 => "cursor_next",
         215 => "cursor_done",
         216 => "cursor_key",
