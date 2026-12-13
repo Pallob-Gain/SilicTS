@@ -204,7 +204,13 @@ export class AsyncLanguage {
 		if (!callee.captureCount && !receivesThis && !callee.async && !callee.generator)
 			callee.parameterDispatch = compiler.classes?.parameterDispatch(declaration);
 		callee.recordSignature = compiler.typedHeap?.signatures.get(declaration);
+		const inputs = compiler.typedHeap?.moduleViewPlans?.get(declaration)?.inputs;
+		if (inputs?.size && !receivesThis && !callee.recordSignature && captures.size &&
+			callee.captureSymbols.every(symbol => compiler.typedHeap.moduleReceivers.get(declaration).has(symbol)) &&
+			callee.captureCount + parameters.length + inputs.size <= 32)
+			callee.moduleInputs = [...inputs];
 		compiler.callables.push({ fn: callee.id, arity: callee.captureCount + Number(receivesThis) +
+			(callee.moduleInputs?.length ?? 0) +
 			(callee.recordSignature?.arity ?? parameters.length) + (callee.parameterDispatch?.length ?? 0) });
 		compiler.callableQueue.push({ declaration, fn: callee, captures });
 		if (callee.async || captures.size) this.use(fn, node);

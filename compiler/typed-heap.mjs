@@ -7,7 +7,7 @@ import { projectClasses } from './scalar-classes.mjs';
 import { constructorPlans } from './class-layouts.mjs';
 import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
 import { retainedClasses } from './retained-classes.mjs';
-import { moduleOwner } from './module-owners.mjs';
+import { moduleFactoryLiteral, moduleOwner, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
 import { directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 
@@ -303,9 +303,11 @@ export function typedHeapSites(compiler, classes) {
 	// must use exact scalar field operations, even on optional reads.
 	const sealed = new Set(), localRecords = new Map(), projections = new Map(), counts = new Map();
 	function prove(root) {
-		const own = shape(inner(root.initializer));
+		const init = inner(root.initializer);
+		const factory = ts.isCallExpression(init) && moduleFactoryLiteral(compiler, root, init, uses, inner);
+		const own = shape(factory || init);
 		if (!own) return;
-		const pending = [root], seen = new Set(), sites = [], instances = [inner(root.initializer)];
+		const pending = [root], seen = new Set(), sites = [], instances = [factory || init];
 		const projected = [], localReads = [];
 		// A local record can contain references without becoming a heap
 		// layout. Keep the original reference in its own rooted register,
@@ -335,7 +337,10 @@ export function typedHeapSites(compiler, classes) {
 				const alias = outer(read).parent;
 				return binding(alias) && ts.isSourceFile(alias.parent.parent.parent);
 			}));
-		const checked = new Set();
+		if (factory && !shared) return;
+		const managedType = type => type.flags & (ts.TypeFlags.Object | ts.TypeFlags.StringLike) ||
+			factory && (type.isUnion() ? type.types.every(managedType) : type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined));
+		const checked = new Set(), dependents = factory && new Map();
 		if (shared) for (const [key, kind] of constructors.get(literal) ?? []) {
 			if (kind !== 13 && !own.get(key)) checked.add(key);
 		}
@@ -345,7 +350,7 @@ export function typedHeapSites(compiler, classes) {
 			const value = ts.isPropertyAssignment(field) ? field.initializer : field.name;
 			const type = checker.getTypeAtLocation(value);
 			if (kindOf(type)) checked.add(key);
-			else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.StringLike)) managed.add(key);
+			else if (managedType(type)) managed.add(key);
 		}
 		let observesPrototype = false;
 		let exact = [...own.values()].every(Boolean);
@@ -407,7 +412,7 @@ export function typedHeapSites(compiler, classes) {
 							field && !(field.flags & ts.SymbolFlags.Optional)) {
 							const actual = checker.getTypeOfSymbolAtLocation(field, field.valueDeclaration ?? access);
 							if (managedField) {
-								if (checked.has(key) ? kindOf(actual) : !kindOf(actual) && actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))
+								if (checked.has(key) ? kindOf(actual) : !kindOf(actual) && managedType(actual))
 									managedSites.push([access, { key }]);
 							} else if (actual.flags & (ref === 'text' ? ts.TypeFlags.StringLike : ts.TypeFlags.Object))
 								localReads.push([access, { key }]);
@@ -416,13 +421,20 @@ export function typedHeapSites(compiler, classes) {
 					continue;
 				}
 				if (ts.isAssignmentTarget(property) && !stableWrite(property, kind)) {
-					// A parameter or a call may supply a value that has only
-					// an annotation. Keep this key checked on every path,
-					// including earlier reads that a callback could repeat.
-					if (!shared || !ts.isBinaryExpression(parent) || parent.left !== property ||
-						ts.isAssignmentTarget(parent)) return;
-					checked.add(key);
-					exact = false;
+					const sources = factory && fixedFieldSources(compiler, property, kind, rootSymbol, own);
+					if (sources) {
+						for (const from of sources) {
+							if (from === key) continue;
+							if (!dependents.has(from)) dependents.set(from, new Set());
+							dependents.get(from).add(key);
+						}
+					} else {
+						// A parameter or call may supply only an annotation.
+						if (!shared || !ts.isBinaryExpression(parent) || parent.left !== property ||
+							ts.isAssignmentTarget(parent)) return;
+						checked.add(key);
+						exact = false;
+					}
 				}
 				const type = checker.getTypeAtLocation(target), field = checker.getPropertyOfType(type, key);
 				if (chainRead(access) || type.isUnion() || !field || field.flags & ts.SymbolFlags.Optional ||
@@ -436,6 +448,11 @@ export function typedHeapSites(compiler, classes) {
 		}
 		if (checked.size) {
 			if (instances.length !== 1 || projected.length || observesPrototype) return;
+			// Every callback can revisit earlier reads. Follow copies after
+			// gathering all writes, including later nonlocal writes. Set
+			// iteration visits newly added keys once, even through cycles.
+			if (dependents) for (const from of checked)
+				for (const to of dependents.get(from) ?? []) checked.add(to);
 			let remaining = 0;
 			for (const site of sites) {
 				const [access, { key }] = site;
@@ -443,6 +460,20 @@ export function typedHeapSites(compiler, classes) {
 				else sites[remaining++] = site;
 			}
 			sites.length = remaining;
+		}
+		if (factory) {
+			// A return site belongs to the factory, not the startup frame.
+			// Never promote it unless all calls and all result uses are closed.
+			if (instances.length !== 1 || projected.length || observesPrototype ||
+				![...own].every(([key, kind]) => kind || managed.has(key) || checked.has(key))) return;
+			const directSites = [...sites, ...managedSites];
+			const owner = moduleOwner(compiler, root, pending, directSites, uses,
+				{ inner, outer, chainRead, importers: true });
+			if (!owner) return;
+			for (const [access, field] of sites) fields.set(access, field);
+			if (exact) sealed.add(factory);
+			sharedInstances.set(root, { node: factory, pending, directSites, managedSites, mixedClass: !exact, owner });
+			return;
 		}
 		for (const [access, field] of sites) fields.set(access, field);
 		for (const [call, plan] of projected) {
@@ -679,12 +710,15 @@ export function typedHeapSites(compiler, classes) {
 	heap.literalOwners = [];
 	heap.moduleAliases = new Map();
 	heap.managedFields = managedFields;
-	for (const [root, { node, pending, directSites, managedSites, mixedClass }] of sharedInstances) {
+	const views = new Map();
+	for (const [root, { node, pending, directSites, managedSites, mixedClass, owner: proven }] of sharedInstances) {
 		if (!sealed.has(node) && !mixedClass) continue;
-		const owner = moduleOwner(compiler, root, pending, directSites, uses, { inner, outer, chainRead });
+		const owner = proven ?? moduleOwner(compiler, root, pending, directSites, uses, { inner, outer, chainRead });
 		if (!owner) continue;
 		if (ts.isObjectLiteralExpression(node)) {
 			heap.moduleRecords.add(node);
+			if (proven && pending.length === 1)
+				stableModuleViews(compiler, root, node, directSites, outer, views);
 			if (mixedClass && node === root.initializer && pending.slice(1).every(decl =>
 				(decl.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(decl.initializer)))
 				heap.literalOwners.push({ root, pending, sites: directSites });
@@ -702,6 +736,7 @@ export function typedHeapSites(compiler, classes) {
 			else copiedCaptures.add(local);
 		}
 	}
+	planModuleViews(compiler, heap, uses, views);
 	heap.projections = projectClasses(compiler, heap, {
 		classUses, uses, scalar, kindOf, stableWrite, inert, keyOf, chainRead, outer,
 	});

@@ -4,12 +4,38 @@ import ts from 'typescript';
 const K = ts.SyntaxKind;
 const owner = node => ts.findAncestor(node.parent, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent));
 
+// A single private call can contribute the literal that actually escapes.
+// Keep the function call, arguments, effects, exception edges and all its
+// locals. A return type alone cannot exclude a getter or a different owner.
+export function moduleFactoryLiteral(compiler, root, call, uses, inner) {
+	if (!(root.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(root.parent.parent) ||
+		!ts.isSourceFile(root.parent.parent.parent) || !ts.isIdentifier(call.expression) ||
+		call.questionDotToken || call.typeArguments || call.arguments.some(ts.isSpreadElement)) return;
+	const fn = compiler.graph.functionDeclaration(call.expression);
+	if (!fn?.body || !fn.name || fn.parent !== root.getSourceFile() || !compiler.graph.functions.has(fn) ||
+		fn.modifiers?.length || fn.asteriskToken || fn.typeParameters || compiler.asyncLanguage.namedValues.has(fn)) return;
+	const symbol = compiler.resolveSymbol(fn.name), refs = uses.get(symbol);
+	if (symbol?.declarations?.length !== 1 || refs?.length !== 1 || refs[0] !== call.expression) return;
+	const expr = onlyReturn(fn);
+	const value = expr && inner(expr);
+	if (value && ts.isObjectLiteralExpression(value) && value.properties.length <= 31) return value;
+}
+function onlyReturn(fn) {
+	const last = fn.body.statements.at(-1);
+	if (!last || !ts.isReturnStatement(last) || !last.expression) return;
+	function alternate(node) {
+		if (node === last || ts.isFunctionLike(node) || ts.isClassLike(node)) return false;
+		return ts.isReturnStatement(node) || ts.forEachChild(node, alternate);
+	}
+	if (!alternate(fn.body)) return last.expression;
+}
+
 // Capture a reference, never a pointer into the startup frame. The ordinary
 // closure / continuation then owns its reference across every suspension or
 // callback. This is safe only when even the earliest closure creation occurs
 // after initialization. A private function can be hoisted, so follow *every*
 // use of its binding back to startup, including uses as values.
-export function moduleConsumers(compiler, root, reads, uses, chainRead) {
+export function moduleConsumers(compiler, root, reads, uses, chainRead, importers = false) {
 	const source = root.getSourceFile(), consumers = new Set(), direct = new Set();
 	let startup = false;
 	function reachedAfterInit(node) {
@@ -26,7 +52,8 @@ export function moduleConsumers(compiler, root, reads, uses, chainRead) {
 			// Class environments and nested hoisted declarations can create
 			// cells before the first textual use. Preserve that environment.
 			if (!ts.isFunctionDeclaration(scope) || scope.parent !== source || !scope.name || !scope.body ||
-				scope.modifiers?.some(m => m.kind !== K.AsyncKeyword) || scope.typeParameters ||
+				scope.modifiers?.some(m => m.kind !== K.AsyncKeyword && !(importers && m.kind === K.ExportKeyword)) ||
+				scope.typeParameters ||
 				!compiler.graph.functions.has(scope) || scope.parameters.some(p =>
 					!ts.isIdentifier(p.name) || p.name.text === 'this' || p.initializer || p.questionToken || p.dotDotDotToken))
 				return false;
@@ -43,6 +70,17 @@ export function moduleConsumers(compiler, root, reads, uses, chainRead) {
 		if (symbol?.declarations?.length !== 1 || !refs?.length) return;
 		let onlyCalls = !compiler.asyncLanguage.namedValues.has(fn);
 		for (const id of refs) {
+			// SourceGraph rejects cycles and emits every dependency before
+			// its importers. A consumer used by a later file is initialized
+			// there even if called during that file's startup. Keep the
+			// exported callable ABI and still prove every same-file use.
+			if (importers && id.getSourceFile() !== source &&
+				fn.modifiers?.some(m => m.kind === K.ExportKeyword) &&
+				compiler.graph.files.indexOf(id.getSourceFile()) > compiler.graph.files.indexOf(source)) {
+				onlyCalls = false;
+				if (!ts.isImportSpecifier(id.parent)) startup = true;
+				continue;
+			}
 			if (!reachedAfterInit(id)) return;
 			const call = id.parent;
 			if (!ts.isCallExpression(call) || call.expression !== id || chainRead(call) ||
@@ -56,7 +94,7 @@ export function moduleConsumers(compiler, root, reads, uses, chainRead) {
 
 // Prove every alias independently. An alias captured by a later arrow
 // needs a rooted reference in that arrow, but no second heap cell.
-export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer, chainRead }) {
+export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer, chainRead, importers }) {
 	const symbol = compiler.resolveSymbol(root.name);
 	const reads = [...(uses.get(symbol) ?? [])], aliases = new Map(), copied = [];
 	for (const alias of pending.slice(1)) {
@@ -71,7 +109,7 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 		// original was already live, a function could observe the alias TDZ.
 		if (!fn) {
 			if (!ts.isSourceFile(alias.parent.parent.parent) ||
-				!moduleConsumers(compiler, alias, refs, uses, chainRead)) return;
+				!moduleConsumers(compiler, alias, refs, uses, chainRead, importers)) return;
 			aliases.set(local, undefined);
 			if (captured) copied.push(local);
 			for (const read of refs) reads.push(read);
@@ -95,6 +133,139 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 	}
 	if (reads.length !== sites.length + pending.length - 1 ||
 		!sites.every(([site]) => ts.isIdentifier(site.expression))) return;
-	const direct = moduleConsumers(compiler, root, reads, uses, chainRead);
+	const direct = moduleConsumers(compiler, root, reads, uses, chainRead, importers);
 	if (direct) return { direct, copied };
+}
+
+// Fixed-width arithmetic emits an exact primitive or throws. Follow only
+// the same receiver's fields, numeric literals and const aliases. In particular
+// a direct indexed read can return null even with a native numeric annotation.
+// A successful proof is conditional on every field it reads remaining exact.
+export function fixedFieldSources(compiler, target, kind, symbol, fields) {
+	const node = target.parent, primitive = compiler.primitiveLanguage;
+	if (kind > 10 || !ts.isBinaryExpression(node) || node.left !== target || ts.isAssignmentTarget(node) ||
+		node.operatorToken.kind !== K.EqualsToken || primitive.kind(target) !== kind ||
+		primitive.kind(node.right) !== kind) return;
+	const seen = new Set(), sources = new Set();
+	function operand(expr, depth = 0) {
+		if (depth > 16) return false;
+		if (ts.isParenthesizedExpression(expr)) return operand(expr.expression, depth + 1);
+		if (ts.isNumericLiteral(expr)) return true;
+		if (ts.isPropertyAccessExpression(expr)) {
+			if (expr.questionDotToken || !ts.isIdentifier(expr.expression) ||
+				compiler.resolveSymbol(expr.expression) !== symbol || fields.get(expr.name.text) !== kind ||
+				primitive.kind(expr) !== kind) return false;
+			sources.add(expr.name.text);
+			return true;
+		}
+		if (ts.isIdentifier(expr)) {
+			const decl = compiler.resolveSymbol(expr)?.valueDeclaration;
+			if (!decl || seen.has(decl) || !ts.isVariableDeclaration(decl) ||
+				!(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer) return false;
+			seen.add(decl);
+			return operand(decl.initializer, depth + 1);
+		}
+		return ts.isBinaryExpression(expr) && [K.PlusToken, K.MinusToken, K.AsteriskToken,
+			K.SlashToken, K.PercentToken].includes(expr.operatorToken.kind) &&
+			operand(expr.left, depth + 1) && operand(expr.right, depth + 1);
+	}
+	if (operand(node.right)) return sources;
+}
+
+// Keep the extra input slots in hot calls limited to small, proven views.
+// Each slot holds a rooted ByteView reference with the same backing store.
+// Resolve a size from trusted constructors, never from a type annotation.
+function smallView(compiler, node, depth = 0) {
+	if (!node || depth > 12) return;
+	const next = expr => smallView(compiler, expr, depth + 1);
+	if (ts.isIdentifier(node)) {
+		const decl = compiler.resolveSymbol(node)?.valueDeclaration;
+		if (decl && ts.isVariableDeclaration(decl) && decl.parent.flags & ts.NodeFlags.Const)
+			return next(decl.initializer);
+	} else if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
+		const fn = compiler.graph.functionDeclaration(node.expression);
+		if (fn?.body && !fn.modifiers?.length && !fn.asteriskToken) return next(onlyReturn(fn));
+	} else if (ts.isNewExpression(node) && node.arguments?.length === 1) {
+		const kind = compiler.bufferLanguage.constructorKind(node.expression);
+		if (!(kind <= 8 || kind === 12)) return;
+		const arg = node.arguments[0];
+		if (ts.isPropertyAccessExpression(arg) && arg.name.text === 'buffer') {
+			const base = next(arg.expression);
+			if (base) return { bytes: base.bytes, count: base.bytes };
+			return;
+		}
+		const count = ts.isNumericLiteral(arg) ? Number(arg.text) :
+			ts.isArrayLiteralExpression(arg) ? (arg.elements.some(ts.isSpreadElement) ? undefined : arg.elements.length) :
+			next(arg)?.count;
+		// Even the widest element fits within a 2 KiB alias.
+		if (Number.isInteger(count) && count <= 256) return { count, bytes: count * 8 };
+	}
+}
+
+// An immutable binding to a mutable typed array may be copied. Mutations of
+// the elements remain visible everywhere. Never snapshot a replaceable view.
+export function stableModuleViews(compiler, root, literal, sites, outer, views) {
+	const writes = new Set(sites.filter(([site]) => ts.isAssignmentTarget(outer(site))).map(([, f]) => f.key));
+	const symbol = compiler.resolveSymbol(root.name);
+	for (const field of literal.properties) {
+		const key = field.name.text;
+		if (writes.has(key) || !smallView(compiler, field.initializer ?? field.name)) continue;
+		const slot = { symbol, key };
+		for (const [site, f] of sites)
+			if (f.key === key && ts.isPropertyAccessExpression(site)) views.set(site, slot);
+	}
+}
+
+// Lift immutable reads out of loops and forward them across repeated
+// direct calls with one lexical caller. Stop at the outer activation,
+// never in a process global. Leave cold calls and escaping closures alone.
+export function planModuleViews(compiler, heap, uses, views) {
+	if (!views.size) return;
+	const plans = new Map();
+	const plan = fn => {
+		if (!plans.has(fn)) plans.set(fn, { inputs: new Set(), cache: new Set() });
+		return plans.get(fn);
+	};
+	function loop(node, scope) {
+		for (let n = node.parent; n !== scope; n = n.parent)
+			if (ts.isIterationStatement(n, false)) return true;
+		return false;
+	}
+	const simple = fn => fn && ts.isFunctionDeclaration(fn) && ts.isSourceFile(fn.parent) &&
+		!fn.asteriskToken && fn.parameters.every(p => ts.isIdentifier(p.name) && !p.initializer);
+	const repeated = new Map(), requested = new Map();
+	for (const [site, slot] of views) {
+		const fn = owner(site);
+		if (!requested.has(fn)) requested.set(fn, new Set());
+		requested.get(fn).add(slot);
+	}
+	for (const [fn, receivers] of heap.moduleReceivers) {
+		if (!simple(fn) || fn.modifiers?.length || heap.signatures.has(fn) ||
+			fn.parameters.length + receivers.size + (requested.get(fn)?.size ?? 0) > 32) continue;
+		const refs = uses.get(compiler.resolveSymbol(fn.name)), caller = refs?.length && owner(refs[0]);
+		if (!simple(caller) || caller === fn || caller.parent !== fn.parent ||
+			refs.some(id => owner(id) !== caller || !ts.isCallExpression(id.parent) ||
+				id.parent.arguments.length !== fn.parameters.length)) continue;
+		if (refs.length > 1 || loop(refs[0], caller)) repeated.set(fn, caller);
+	}
+	for (const [site, slot] of views) {
+		let fn = owner(site);
+		if (!simple(fn) || !(repeated.has(fn) || loop(site, fn))) continue;
+		const seen = new Set();
+		for (;;) {
+			if (seen.has(fn)) break;
+			seen.add(fn);
+			const { inputs, cache } = plan(fn);
+			if (cache.has(slot) || inputs.has(slot) || cache.size + inputs.size >= 8) break;
+			if (!repeated.has(fn) || !heap.moduleReceivers.get(fn).has(slot.symbol) ||
+				fn.parameters.length + heap.moduleReceivers.get(fn).size + inputs.size >= 32) {
+				cache.add(slot);
+				break;
+			}
+			inputs.add(slot);
+			fn = repeated.get(fn);
+		}
+	}
+	heap.moduleViewPlans = plans;
+	heap.moduleViews = views;
 }

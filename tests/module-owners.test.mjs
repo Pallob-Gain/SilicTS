@@ -11,9 +11,9 @@ import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
-function check(t, source, expected, commands = []) {
+function check(t, source, expected, commands = [], files = {}) {
 	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName: 'owner.tsx', target: 'desktop', packageVersion: 38,
+		fileName: 'owner.tsx', target: 'desktop', packageVersion: 38, files,
 	});
 	const code = new Map();
 	for (const { id, name } of sourceMap.functions) {
@@ -137,4 +137,123 @@ test('a mounted button callback owns the receiver after startup returns', t => {
 	assert.equal(has(OP.CELL).length, 0);
 	assert.equal(has(OP.CLOSURE).length, 1);
 	assert.equal(has(OP.FIELD_SET).length, 1);
+});
+
+test('a private factory keeps effects and passes immutable views through repeated direct calls', t => {
+	const has = check(t, `
+		import { advance as run } from './engine';
+		console.log(await run(2), await run(1));
+	`, ['built','2','3','4 6'], [], {
+		'engine.ts': `
+			function table() {const result=new Uint8Array(4);return result;}
+			function create() {
+				const input=table(), output=new Uint8Array(input.buffer);
+				console.log('built');
+				return {input, output, count:0};
+			}
+			const state=create();
+			function write(n:number) {state.output[0]=state.input[0]+n;}
+			function pair(){write(1);write(1);}
+			export async function advance(n:number) {
+				for(let i=0;i<n;i++){ pair();state.count++;await Promise.resolve(0); }
+				console.log(state.count);
+				return state.output[0];
+			}
+		`,
+	});
+	assert.equal(has(OP.STRUCT_NEW, 'create').length, 1);
+	for (const name of ['write','pair']) {
+		assert.equal(has(OP.CELL_GET, name).length, 0);
+		assert.equal(has(OP.VALUE_OP, name).filter(i => i.kind === VALUE.GET).length, 0);
+	}
+	assert.equal(has(OP.CALL, 'pair').length, 2);
+	assert.equal(has(OP.FIELD_SET, 'advance').length, 1);
+});
+
+test('fixed-width owner arithmetic preserves wrapping and current values through const aliases', t => {
+	const has = check(t, `
+		interface State { frame:u8; previous:u8; index:u8 }
+		function build():State{return {frame:254, previous:0, index:4};}
+		const data=build();
+		function advance(){
+			const next=data.frame+1;
+			data.previous=data.frame;
+			data.frame=next;
+			data.index=(data.index+1)%5;
+			console.log(data.previous,data.frame,data.index);
+		}
+		advance();advance();
+	`, ['254 255 0','255 0 1']);
+	assert.equal(has(OP.FIELD_SET, 'advance').length, 3);
+	assert.equal(has(OP.VALUE_OP, 'advance').filter(i => i.kind === VALUE.GET || i.kind === VALUE.SET).length, 0);
+});
+
+test('unverified sibling writes propagate through field copies and const aliases', t => {
+	const has = check(t, `
+		interface State {first:u8; second:u8; third:u8; stable:u8; previous:u8}
+		function build():State{return {first:1,second:2,third:3,stable:254,previous:0};}
+		const s=build();
+		function copy(){
+			const next=s.second;
+			s.third=next;
+			s.second=s.first;
+			s.previous=s.stable;
+			s.stable=s.stable+1;
+			console.log(s.first,s.second,s.third,s.previous,s.stable);
+		}
+		function change(i:number){
+			const source=new PackedArray<u8>(1);
+			source[0]=8;
+			s.first=source[i];
+		}
+		copy();change(0);copy();copy();
+	`, ['1 1 2 254 255','8 8 1 255 0','8 8 8 0 1']);
+	// Only the independent exact pair can use unchecked field operations.
+	assert.equal(has(OP.FIELD_SET, 'copy').length, 2);
+	assert.equal(has(OP.VALUE_OP, 'copy').filter(i => i.kind === VALUE.SET).length, 2);
+});
+
+test('a view replaced between calls is read from its live owner', t => {
+	const has = check(t, `
+		function build(){return {view:new Uint8Array([3]),count:0};}
+		const holder=build();
+		function read(){return holder.view[0];}
+		function run(){
+			const first=read();holder.view=new Uint8Array([9]);return first+read();
+		}
+		console.log(run(),run());
+	`, ['12 18']);
+	assert.equal(has(OP.VALUE_OP, 'read').filter(i => i.kind === VALUE.GET).length, 1);
+});
+
+test('factory fallback preserves alternate object descriptors and early closure cells', t => {
+	const has = check(t, `
+		function build(active:boolean){
+			if (active) return {get n(){console.log('getter');return 9;}};
+			return {n:1};
+		}
+		const source=build(true);
+		function read(){return source.n;}
+		function prepare(){return ()=>++later.count;}
+		const first=prepare();
+		function make(){return {count:5};}
+		const later=make();
+		console.log(read(),first(),first());
+	`, ['getter','9 6 7']);
+	assert.equal(has(OP.FIELD_GET,'read').length, 0);
+	assert.ok(has(OP.CELL_GET).length);
+});
+
+test('projecting views never overflows the direct call argument window', t => {
+	const args=Array.from({length:30}, (_,i)=>'x'+i+':number').join(',');
+	const inputs=Array.from({length:30},(_,i)=>i).join(',');
+	const has=check(t,`
+		function build(){return {a:new Uint8Array([2]),b:new Uint8Array([3]),count:0};}
+		const holder=build();
+		function sum(${args}){return holder.a[0]+holder.b[0]+x29;}
+		function call(){return sum(${inputs})+sum(${inputs});}
+		console.log(call());
+	`, ['68']);
+	assert.equal(has(OP.VALUE_OP, 'sum').filter(i => i.kind === VALUE.GET).length, 2);
+	assert.equal(has(OP.VALUE_OP, 'call').filter(i => i.kind === VALUE.GET).length, 0);
 });

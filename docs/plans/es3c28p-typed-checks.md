@@ -1344,3 +1344,39 @@ console and 240 MHz CPU. It includes all four paths. These numbers do not
 isolate the flash cost of the new decoder. This is a local parsing
 measurement, independent of HTTP, Wi-Fi and UI performance. A later
 compiler change skips accessor dispatch for the two reads after timing.
+
+## Private factory views during Music playback
+
+The ES3C28P ran the same bundled PCM track, muted, with the public template,
+no drive scan and no external service. Both builds used USB test mode,
+the speed profile, 240 MHz and the same 1,810,920 asset bytes. The control
+used the factory and capture passes from `58979ce08`. The second build
+forwarded proven stable view references. The final field-dependency check
+produced the same instrumented 178,170-byte package. Both runs reported
+Ready, Playing at 0:05, and Paused at 0:09.
+
+For each build, time the existing `await drawSpectrum(visualization.levels)`
+in `animate` with `timer.getMicroseconds()` around the call and log the elapsed
+value after the second read. Use the same console click on control 16 at 7
+and 17 seconds. Exclude the first drawing call from the median and nearest-rank
+90th percentile. The interval includes the intentional asynchronous yields.
+It measures completion of the application drawing work, including scheduling,
+and does not measure physical display refresh or touch latency.
+
+| Measure | Control | Forwarded views |
+| --- | ---: | ---: |
+| Timed calls after warm-up | 49 | 53 |
+| Median drawing time | 42.204 ms | 29.987 ms |
+| 90th percentile | 57.833 ms | 41.647 ms |
+| Minimum internal heap free | 92,727 B | 92,727 B |
+| Minimum main stack free during playback | 35,628 B | 35,628 B |
+| Free PSRAM at 12 s | 7,809,756 B | 7,811,936 B |
+| Static internal RAM | 165,867 B | 165,867 B |
+| Application flash | 2,718,512 B | 2,712,544 B |
+
+The median fell by 28.9% in these two captures. The optimized IR for
+`updateSide` has none of the four property-call sites or four cell loads
+seen in the control. The array contents stay mutable across yields. The
+compiler passes the view owners through regular argument slots. No
+pointer into a movable backing survives a yield. The measurements do
+not establish audible quality, radio reliability or underrun counts.

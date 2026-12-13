@@ -2311,3 +2311,9 @@ The [ESP32-S3 comparison](es3c28p-typed-checks.md#selective-json-on-es3c28p) cau
 ### S2b · Skipped binary and nullable children
 
 An unobserved Base64 field can now validate padding, escapes and decoded byte limits without reserving or adopting a buffer. A unique object, array or string alternative in a nullable or disjoint union can follow the same discard path. Ambiguous tagged objects keep normal branch selection. All 34 focused decoder tests passed, including zero retained registry and external buffer charges.
+
+### S2a · Private factories and module views
+
+A closed factory can supply a private module owner when every use follows initialization. Eligible repeated calls pass bounded immutable view references in the existing argument window. Numeric field copies depend on the safety of every source write, including later writes in callbacks. An unsafe write propagates through the dependency graph. Replaced views, alternate returns, escaping owners and oversized calls retain ordinary access.
+
+All 12 module-owner checks passed. The [muted Music comparison](es3c28p-typed-checks.md#private-factory-views-during-music-playback) measured a 28.9% reduction in median drawing time with unchanged minimum free internal RAM and main stack during playback.
