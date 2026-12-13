@@ -495,12 +495,19 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		// One direct target costs no extra branch. For a polymorphic slot,
 		// limit expansion across the whole wrapper, including ID-based trees
 		// which do not go through the local selector budget.
-		if (path.some(method => (expanded.get(method) ?? 0) >= 2)) continue;
+		if (path.some(method => expanded.get(method)?.sites >= 2)) continue;
 		const choice = choose(access, next.key, members, assignedChoice(access, next.key));
-		if (!choice || new Set(choice.arms).size > 4 || !choice.arms.every(next.accepts)) continue;
+		if (!choice || !choice.arms.every(next.accepts)) continue;
+		// Budget the emitted calls across sites. A five-way interface and a
+		// two-way interface fit within the budget of two four-way sites.
+		const calls = new Set(choice.arms).size;
+		if (path.some(method => (expanded.get(method)?.calls ?? 0) + calls > 8)) continue;
 		if (choice.thresholds && choice.arms.filter((arm, i, all) => arm !== all[i - 1]).length > 8) continue;
 		if (!reserveClassDispatch(budgets, choice)) continue;
-		for (const method of path) expanded.set(method, (expanded.get(method) ?? 0) + 1);
+		for (const method of path) {
+			const used = expanded.get(method) ?? { sites: 0, calls: 0 };
+			expanded.set(method, { sites: used.sites + 1, calls: used.calls + calls });
+		}
 		wrappers.set(access, slot.method);
 		sites.delete(access);
 		branches.set(access, choice);

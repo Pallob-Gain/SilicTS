@@ -134,10 +134,11 @@ work, reordered arguments and mutable callable fields keep their original
 behavior. A captured override
 can keep the outer direct call and use the closure inside it.
 
-For multiple possible targets, the compiler limits expansion to two sites
-per wrapper and four distinct targets per site. An ID-based decision tree
-can use at most eight contiguous runs of targets. Other sites reuse the
-wrapper. A `super.read(x)` call always enters the lexical base method, which
+For multiple possible targets, each wrapper can expand at two sites.
+Together they can emit up to eight target calls. A two-way split leaves
+room for a five-way split, while two five-way sites share the original
+wrapper at the second site. An ID-based decision tree can use at most
+eight contiguous runs of targets. A `super.read(x)` call always enters the lexical base method, which
 still uses the actual receiver for `this.convert(x)`.
 
 ### Forwarding an interface method

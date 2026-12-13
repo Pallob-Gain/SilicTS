@@ -2818,3 +2818,7 @@ Use two direct awaits for the value and the consumer on a successful synchronous
 ### Paired offline measurements
 
 [Two reproducible checks](es3c28p-typed-checks.md#local-fields-typed-json-and-async-iteration-on-es3c28p) compare `8aa138940` with the final field and sequence code on ES3C28P. All outputs matched in each of 20 timed rounds. Median times went from 84,707 to 598 µs for 64 local class operations and from 12,181.5 to 1,634 µs for eight promises in an async loop. The application flash savings were 70,800 and 17,504 bytes with unchanged static internal RAM. These are fixture-specific comparisons. Both runs restored Display and checked its snapshot.
+
+### Five implementations behind an inherited interface method
+
+A transparent inherited method with five inner overrides used to enter the shared outer method and repeat the inner lookup. Pool the same eight possible target calls across the two eligible sites per wrapper, preserving the ID run and family limits. One-, two- and five-implementation tests exercise direct selectors, a grandchild and a factory returning a base interface. A second large site still calls the shared wrapper and selects the same override. Twelve class cases and the family-budget gate passed, including checked and linked execution. The five-way selector fixture grew from 5,466 to 5,718 package bytes. That is a package comparison, not linked flash.

@@ -1243,6 +1243,57 @@ test('repeated calls keep a shared wrapper after two polymorphic expansions', ()
 		['High_convert','High_convert','Value_convert','Value_convert','Value_read','Value_read']);
 });
 
+const fiveReaders = `
+interface Reader { read(n: number): number }
+class Base implements Reader {
+	read(n: number) { return this.convert(n); }
+	convert(n: number) { return n + 1; }
+}
+class A extends Base {}
+class B extends Base { override convert(n: number) { return n + 2; } }
+class C extends Base { override convert(n: number) { return n + 3; } }
+class D extends Base { override convert(n: number) { return n + 4; } }
+class Fifth extends Base { override convert(n: number) { return n + 5; } }
+class E extends Fifth {}
+`;
+
+test('inherited interface wrappers share the target budget across one, two and five implementations', async t => {
+	const fixture = fiveReaders + `
+function one(r: Reader, n: number) { const y = r.read(n); return y + 100; }
+function two(r: Reader, n: number) { const y = r.read(n); return y + 100; }
+function five(r: Reader, n: number) { const y = r.read(n); return y + 100; }
+console.log(one(new E(), 10), two(new A(), 10), two(new E(), 10));
+console.log(five(new E(), 10), five(new A(), 10), five(new D(), 10), five(new B(), 10), five(new C(), 10));
+`;
+	const { targets, body } = inspect(fixture);
+	assert.deepEqual(targets('one'), ['Fifth_convert']);
+	assert.deepEqual(targets('two').sort(), ['Base_convert', 'Fifth_convert']);
+	assert.deepEqual(targets('five').sort(), ['B_convert', 'Base_convert', 'C_convert', 'D_convert', 'Fifth_convert']);
+	for (const name of ['one', 'two', 'five'])
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD || i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	await compareTyped(t, fixture, ['115 111 115', '115 111 114 112 113'], () => {});
+});
+
+test('a five-way class ID split leaves the second large call on the shared inherited wrapper', async t => {
+	const fixture = fiveReaders + `
+function make(i: number): Reader {
+	if (i === 0) return new A();
+	if (i === 1) return new B();
+	if (i === 2) return new C();
+	if (i === 3) return new D();
+	return new E();
+}
+function viaID(i: number) { return make(i).read(20); }
+function again(i: number) { return make(i).read(30); }
+for (let i = 0; i < 5; ++i) console.log(viaID(i), again(i));
+`;
+	const { targets, body } = inspect(fixture);
+	assert.equal(body('viaID').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.deepEqual(targets('viaID').sort(), ['B_convert', 'Base_convert', 'C_convert', 'D_convert', 'Fifth_convert']);
+	assert.deepEqual(targets('again'), ['Base_read']);
+	await compareTyped(t, fixture, ['21 31', '22 32', '23 33', '24 34', '25 35'], () => {});
+});
+
 test('a captured inner method keeps the direct outer call, while native reference forwarding preserves identity', async t => {
 	const source = `
 		let bias = 2;
