@@ -3144,3 +3144,12 @@ branches for u8, i32, u64, f32 and f64. Interpreter and both host LLVM modes
 agree on wrapping and rounding. The selected bodies have direct operations
 and no managed call instructions. The related type, dispatch, budget and
 retained-helper tests passed 241 cases.
+
+### Named assignment and class reachability
+
+S2d follows the keys of proven literal sources to preserve observable
+getters, inherited setters and static setters. Unknown keys and possible
+aliases still need conservative reachability. All seven [class effect
+tests](../../tests/class-pruning-effects.test.mjs) passed. The first new
+ES3C28P fixture went from 20 to 16 functions and 6,308 to 5,281 package
+bytes with pruning enabled. These are package sizes.

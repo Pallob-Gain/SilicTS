@@ -1479,16 +1479,50 @@ class TypeFlow {
 		if (name === '*' || name === '') this.dynamicGet(this.unknown, result, name === '*');
 		else this.getProperty(this.unknown, name, result);
 	}
+	// A fresh literal has no hidden keys from aliases or spreads. Its values
+	// have already flowed into their named fields while evaluating args().
+	literalAssignKeys(args) {
+		const names = new Set();
+		for (const input of args.slice(1)) {
+			const source = unwrap(input);
+			if (!ts.isObjectLiteralExpression(source)) return;
+			for (const property of source.properties) {
+				if (!(ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) ||
+					!(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) return;
+				const name = property.name.text;
+				if (name === '__proto__' || numericName(name)) return;
+				names.add(name);
+			}
+		}
+		return names;
+	}
+	// An unknown computed setter could receive any of these values. Require
+	// each base to have resolved already, without a replacement or mixin.
+	namedAssignTarget(cls) {
+		for (const owner of this.chain(cls)) {
+			if (owner.decorated || owner.builtinBase || owner.dynamicMembers.length) return false;
+			const base = owner.node.heritageClauses?.find(h => h.token === ts.SyntaxKind.ExtendsKeyword)?.types[0]?.expression;
+			if (base && (!ts.isIdentifier(base) || owner.parents.size !== 1 ||
+				this.symbolOf(base)?.valueDeclaration !== [...owner.parents][0].node)) return false;
+		}
+		return true;
+	}
 	// Object.assign copies own enumerable properties of every source into
 	// the target through ordinary [[Set]]: setters may run.
 	objectAssign(node, ctx) {
 		const args = this.args(node.arguments, ctx), target = args[0]?.spread ?? args[0] ?? this.externalNode;
+		const names = !args[0]?.spread && this.literalAssignKeys(node.arguments);
 		const sources = this.join(...args.slice(1).map(source => source.spread ?? source));
 		if (args.slice(1).some(source => source.spread)) this.add(sources, this.EXTERNAL);
 		this.watch(target, item => {
 			if (item.kind === KIND.OBJECT) this.copyInto(item.node, sources);
 			else if (item.kind === KIND.INSTANCE || item.kind === KIND.CONSTRUCTOR) {
 				const cls = this.classInfo(item.node), statics = item.kind === KIND.CONSTRUCTOR;
+				if (names && this.namedAssignTarget(cls)) {
+					const receiver = this.constant(item);
+					for (const name of names) this.setProperty(receiver, name, this.field(name), node, ctx);
+					return;
+				}
 				this.allMembers(cls, statics, undefined, this.join(this.allFields, this.unknown), ctx);
 				if (!statics) this.makeOwnAll(cls, true);
 				this.watch(sources, source => { if (source.kind === KIND.OBJECT) this.flow(this.objectState(source.node).dynamic, this.dynamicFields); else if (source.kind !== KIND.PRIMITIVE) this.add(this.unknown, source); });

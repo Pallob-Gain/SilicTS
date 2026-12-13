@@ -74,6 +74,85 @@ test('discarded statics, subclasses, dynamic writes and method bodies do not ret
 	}
 });
 
+test('Object.assign with fresh fields follows the inherited setter and the actual receiver', async t => {
+	const [live, control] = await compare(t, `
+		class Source {
+			describe() { return 'attached'; }
+			get reading() { console.log('source'); return 3; }
+		}
+		class Base {
+			n = 1;
+			get level() { console.log('get'); return this.n; }
+			set level(input:number) { this.n = this.convert(input); console.log('set', this.n); }
+			convert(input:number) { console.log('UNUSED_BASE'); return input; }
+			idle() { return 'UNUSED_IDLE'; }
+			set disabled(input:number) { console.log('UNUSED_SETTER', input); }
+		}
+		class Meter extends Base {
+			offset = 0;
+			source: Source | undefined;
+			override convert(input:number) { return input * 2; }
+			get disabledReading() { return 'UNUSED_GETTER'; }
+		}
+		function mark() { console.log('next'); return 4; }
+		const meter = new Meter();
+		const source = new Source();
+		const same = Object.assign(meter, {level: source.reading}, {'offset': mark(), source});
+		console.log(same === meter, same.level + same.offset, same.source.describe());
+	`, ['source', 'next', 'set 6', 'get', 'true 10 attached']);
+	for (const marker of ['UNUSED_BASE', 'UNUSED_IDLE', 'UNUSED_SETTER', 'UNUSED_GETTER']) {
+		assert.ok(control.binary.includes(marker), marker);
+		assert.ok(!live.binary.includes(marker), marker);
+	}
+	assert.ok(live.binary.length < control.binary.length);
+});
+
+test('Object.assign respects accessor overrides and keeps computed keys conservative', async t => {
+	const source = `
+		class Base {
+			set level(input:number) { console.log('UNUSED_SETTER', input); }
+			get level() { console.log('UNUSED_GETTER'); return 0; }
+		}
+		class Meter extends Base {
+			n = 0;
+			override set level(input:number) { this.n = input; console.log('write', input); }
+			override get level() { console.log('read'); return this.n; }
+		}
+		const level = 8;
+		const result = Object.assign(new Meter(), {level});
+		console.log(result.level);
+	`;
+	const expected = ['write 8', 'read', '8'];
+	const [live, control] = await compare(t, source, expected);
+	assert.ok(control.names.some(name => name.startsWith('Base_level')));
+	assert.ok(!live.names.some(name => name.startsWith('Base_level')));
+	const key = "function key(): 'level' { console.log('key'); return 'level'; }\n";
+	const computedSource = source.replace('{level}', '{[key()]: level}');
+	const [open] = await compare(t, key + computedSource, ['key', ...expected]);
+	assert.ok(open.names.some(name => name.startsWith('Base_level')));
+	const computedTarget = source.replace('override set level', 'set [key()]').replace('override get level', 'get [key()]');
+	const [dynamic] = await compare(t, key + computedTarget, ['key', 'key', ...expected]);
+	assert.ok(dynamic.names.some(name => name.startsWith('Base_level')));
+});
+
+test('Object.assign follows an inherited static setter to a derived method', async t => {
+	const [live, control] = await compare(t, `
+		class Base {
+			static set level(input:number) { console.log('updated', this.convert(input)); }
+			static convert(input:number) { console.log('UNUSED_CONVERT'); return input; }
+		}
+		class Meter extends Base {
+			static override convert(input:number) { return input * 2; }
+			static hidden() { return 'UNUSED_STATIC'; }
+		}
+		Object.assign(Meter, {level: 7});
+	`, ['updated 14']);
+	for (const marker of ['UNUSED_CONVERT', 'UNUSED_STATIC']) {
+		assert.ok(control.binary.includes(marker), marker);
+		assert.ok(!live.binary.includes(marker), marker);
+	}
+});
+
 test('computed names on an unconstructed class run before its static initializers in source order', async t => {
 	await compare(t, `
 	function key(value:string){console.log('key',value); return value;}
