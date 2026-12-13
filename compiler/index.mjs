@@ -12,7 +12,7 @@ import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
-import { inlineTemporary } from './temporary-records.mjs';
+import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
@@ -2083,6 +2083,7 @@ class FunctionCompiler {
 		if (constant && this.compiler.controlFlowLanguage?.bindStringChoice(this, declaration)) return;
 		if (this.compiler.classes?.promoteModuleFields(this, declaration)) return;
 		if (this.compiler.libraryLanguage?.promoteRecord(this, declaration)) return;
+		if (constant && bindTemporary(this, declaration)) return;
 		if (!this.local(declaration.name) && this.compiler.asyncLanguage?.captured.has(this.compiler.checker.getSymbolAtLocation(declaration.name))) {
 			this.compiler.asyncLanguage.use(this, declaration);
 			const register = this.register(declaration); this.emit(OP.CELL, register, 65535);

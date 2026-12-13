@@ -71,6 +71,77 @@ test('scalar erasure preserves evaluation, overwritten values and UTF-16 on both
 	return compareTyped(t, dynamic + effects, ['608', 'next 0', 'name 0', '1', 'next 1', 'name 1', '3'], () => {});
 });
 
+const staged = `
+class Tick { constructor(public code:number, public label:string) {} }
+function pack(code:number,label:string) { return new Tick(code,label); }
+function take(item:Tick) {
+	const alias=item;
+	const old=alias.label;
+	item.label='xyz';
+	alias.code=alias.code+2;
+	return old.length*100 + item.code*10 + alias.label.length;
+}
+function nameFor(i:number) {
+	console.log('input',i);
+	return i%2===0 ? '😀' : 'x';
+}
+let cursor=1;
+let total=0;
+for(let i=0;i<3;++i) {
+	const row=pack(cursor,nameFor(i));
+	const view=row;
+	++cursor;
+	console.log('before',i,cursor);
+	const result=take(view);
+	console.log('out',result);
+	total+=result;
+}
+console.log(total);
+`;
+const literal = staged
+	.replace('class Tick { constructor(public code:number, public label:string) {} }', 'interface Tick { code:number; label:string; }')
+	.replace('return new Tick(code,label);', 'return {code,label};');
+
+test('local const aliases preserve the original input slots for mixed factories and constructors', () => {
+	const direct = staged.replace(/function pack.*\n/, '').replace('pack(cursor,nameFor(i))', 'new Tick(cursor,nameFor(i))');
+	const shorthand = literal.replace(/function pack.*\n/, '').replace('const row=pack(cursor,nameFor(i));',
+		'const code=cursor; const row={code,label:nameFor(i)};');
+	for (const text of [staged, direct, literal, shorthand]) {
+		const { names, code } = emitted(text.replace('const view=row;', 'const copy=row; const view=copy;'));
+		assert.deepEqual(names, ['startup', 'nameFor']);
+		for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.INVOKE, OP.INVOKE_METHOD])
+			assert.ok(!code.includes(op));
+		assert.equal(code.filter(op => op === OP.CALL).length, 1);
+		assert.equal(code.filter(op => op === OP.SEQ_OP).length, 1);
+		assert.ok(code.indexOf(OP.CALL) < code.indexOf(OP.LOG));
+		assert.ok(code.indexOf(OP.LOG) < code.indexOf(OP.SEQ_OP));
+	}
+});
+
+const repeated = source.replace('j < 32', 'j < 2').replace('mixed += consume(entry(j));',
+	'{ const row = entry(j); for (let k = 0; k < 2; ++k) mixed += consume(row); }');
+
+test('repeated, captured and mutable aliases keep the original owner', () => {
+	assert.ok(emitted(repeated).names.includes('consume'));
+	for (const body of [
+		'const alias = row; mixed += consume(alias) + consume(alias);',
+		'const later = () => consume(row); mixed += later() + later();',
+		'let alias = row; mixed += consume(alias);',
+		'row.label = "changed"; mixed += consume(row);',
+		'try { mixed += consume(row); } catch (e) { mixed++; }',
+	]) {
+		const text = source.replace('mixed += consume(entry(j));', '{ const row = entry(j); ' + body + ' }');
+		assert.ok(emitted(text).names.includes('consume'), body);
+	}
+});
+
+test('deferred mixed values preserve effects, UTF-16 lengths and repeated mutation', async t => {
+	const expected = ['input 0','before 0 2','out 233','input 1','before 1 3','out 143',
+		'input 2','before 2 4','out 253','629'];
+	await compareTyped(t, staged + repeated, [...expected, '16'], () => {});
+	await compareTyped(t, literal, expected, () => {});
+});
+
 test('a factory entered before its class keeps the original initialization error', t => {
 	const entry = source.slice(source.indexOf('class Entry'), source.indexOf('function entry'));
 	const hoisted = source.replace(entry, '') + entry;

@@ -2842,3 +2842,15 @@ guarded while-loop updates and observable cursors retain the protocol.
 
 The four focused checks cover the emitted package, excluded source forms,
 Node job ordering, callback capture and fixed and dual native execution.
+
+### S2a private record aliases
+
+A loop-local constructor, single-return factory or mixed literal can pass
+its fields through a linear chain of constant aliases and into one private
+consumer. The producer runs at the declaration. Input slots capture its
+values before intervening effects. The consumer runs at the call site.
+The compiler limits staged inputs to 16 per caller and keeps the previous
+consumer limits. Mutable aliases, nested repeated use, captures, try
+blocks and suspension retain ordinary ownership. Checks cover mutation,
+alias identity, startup and reset, UTF-16 lengths, interpreter execution
+and fixed and portable native results.

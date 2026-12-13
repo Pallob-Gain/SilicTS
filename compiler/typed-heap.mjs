@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
+import { temporarySites } from './temporary-records.mjs';
 import { privateDataField } from './private-slots.mjs';
 import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
@@ -792,6 +793,7 @@ export function typedHeapSites(compiler, classes) {
 	}
 	const heap = { scalarReceivers: receivers, signatures, caches, fieldMethods, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
 		...eraseDataClasses(compiler, classUses, constructors, closed, classes, brands, projected) };
+	heap.temporarySites = temporarySites(compiler, roots, uses, startupSuspends);
 	heap.repeatedOwners = repeatedOwners(compiler, uses);
 	heap.moduleReceivers = moduleReceivers;
 	heap.sharedRecords = sharedRecords;
