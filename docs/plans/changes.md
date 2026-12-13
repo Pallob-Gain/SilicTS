@@ -2036,3 +2036,11 @@ registers. A mutating callback or escaped reference still has an
 independent closure. Small scalar helpers also work in method and async
 activations, with ordinary capture cells where another callable observes
 the value. Focused package and reset probes passed.
+
+### S2d · mixed dependencies
+
+Added an ES3C28P class hierarchy that uses GPIO and has inactive SDK calls.
+The two marker tests passed on the package, LLVM output, ELF and binary.
+The live override and GPIO remain. GUI, networking, storage and audio
+are omitted. Set SILICTS_MIXED_FIRMWARE to the linked directory to repeat
+the audit. This is evidence for this fixture, not a universal absence proof.

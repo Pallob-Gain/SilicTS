@@ -8,6 +8,7 @@ import { compareTyped } from './typed-executors.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/firmware-pruning.ts', import.meta.url), 'utf8');
 const inheritance = readFileSync(new URL('./fixtures/firmware-inheritance.ts', import.meta.url), 'utf8');
+const mixed = readFileSync(new URL('./fixtures/firmware-mixed.ts', import.meta.url), 'utf8');
 const artifact = (text, options = {}) => compileSourceArtifact(text, {
 	fileName: 'prune.ts', packageVersion: 38, target: 'ES3C28P', ...options,
 });
@@ -220,17 +221,51 @@ test('a captured flag, mutable binding or shadowed parameter is not a build-time
 	for (const text of ['CAPTURED_VALUE', 'PARAMETER_VALUE', 'MUTABLE_VALUE']) assert.ok(binary.includes(text), text);
 });
 
+test('mixed SDK pruning retains GPIO and the live override without dormant driver dependencies', () => {
+	const current = artifact(mixed);
+	const names = current.sourceMap.functions.map(f => f.name);
+	assert.ok(names.some(name => name.startsWith('Instrument_label_')));
+	assert.ok(names.some(name => name.startsWith('Input_read_')));
+	assert.doesNotMatch(names.join(' '), /Instrument_read|Digital_read|Inactive|_diagnostics|unusedServices/);
+	checkBytes(current.binary, 'mixed package', mixed);
+	const control = artifact(mixed, { prune: false });
+	for (const marker of mixed.match(/SILICTS_\w+/g))
+		assert.ok(control.binary.includes(marker), marker);
+	for (const name of ['unusedServices', 'open', 'info', 'readdir']) {
+		assert.ok(control.sourceMap.functions.some(fn => fn.name === name), name);
+		assert.ok(!names.includes(name), name);
+	}
+	assert.ok(control.binary.includes('uvm.display.brightness.set'));
+	assert.ok(!current.binary.includes('uvm.display.brightness.set'));
+});
+
+function checkMixedFeatures(directory) {
+	const image = JSON.parse(readFileSync(join(directory, 'firmware.json'), 'utf8'));
+	assert.equal(image.target, 'ES3C28P');
+	assert.deepEqual(image.hardware.gpios.map(gpio => gpio.pin), [2]);
+	assert.equal(image.ioSelection.gpio, true);
+	for (const kind of ['uart', 'spi', 'i2c', 'shared']) assert.equal(image.ioSelection[kind], false, kind);
+	for (const kind of ['gui', 'audio', 'network', 'filesystem']) assert.equal(image.features[kind], false, kind);
+	for (const kind of ['displayDriver', 'touchDriver', 'audioDriver']) assert.equal(image.features[kind], null, kind);
+	assert.deepEqual(image.features.networkApis, []);
+	assert.deepEqual(image.features.filesystemDrivers, []);
+	assert.deepEqual(image.driverPackages, []);
+	assert.deepEqual(image.storage, []);
+}
+
 // After building each fixture, use its directory to check the actual linked
 // outputs. A positive marker guards against scanning a stale or unrelated file.
 for (const [label, source, directory] of [
 	['class', fixture, process.env.SILICTS_PRUNING_FIRMWARE],
 	['inheritance', inheritance, process.env.SILICTS_INHERITANCE_FIRMWARE],
+	['mixed SDK', mixed, process.env.SILICTS_MIXED_FIRMWARE],
 ]) {
 	if (!directory) continue;
 	test('unused ' + label + ' data is absent from linked ESP32 firmware', () => {
 		for (const name of ['application.uvm', 'firmware.elf', 'firmware.bin']) {
 			checkBytes(readFileSync(join(directory, name)), name, source);
 		}
+		if (source === mixed) checkMixedFeatures(directory);
 		const ir = readFileSync(join(directory, 'application.ll'), 'utf8');
 		assert.equal((ir.match(/^define i32 @uvm_aot_fn_/gm) ?? []).length,
 			artifact(source).sourceMap.functions.length);
