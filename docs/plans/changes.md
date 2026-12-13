@@ -2307,3 +2307,7 @@ The first Music verification exposed an assumption about static field names. Gen
 The compiler proves a closed set of root reads from the AST. The loader verifies the field mask once and firmware only links the projected reader when a schema requires it. Selective reads preserve complete schema validation. A single required scalar can bypass both the result object and property lookup. Escaping identities, mutation and dynamic keys preserve the full decoder.
 
 The [ESP32-S3 comparison](es3c28p-typed-checks.md#selective-json-on-es3c28p) caught a slower first attempt. With the dedicated flat path, median per-parse time was 65.33 µs for full, 53.89 µs for two fields, 47.70 µs for one and 46.41 µs for validation. The 33 decoder tests, six compiler proofs and focused changing-input checks passed.
+
+### S2b · Skipped binary and nullable children
+
+An unobserved Base64 field can now validate padding, escapes and decoded byte limits without reserving or adopting a buffer. A unique object, array or string alternative in a nullable or disjoint union can follow the same discard path. Ambiguous tagged objects keep normal branch selection. All 34 focused decoder tests passed, including zero retained registry and external buffer charges.

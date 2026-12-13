@@ -1072,19 +1072,22 @@ impl<'a> Cursor<'a> {
     // No decoded string is created. For plain input the closing quote gives
     // the exact backing size before decoding the first quartet.
     #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
-    fn base64(&mut self, limit: usize) -> Decoded<Vec<u8>> {
+    fn base64<const KEEP: bool>(&mut self, limit: usize) -> Decoded<(Vec<u8>, usize)> {
         self.need(b'"')?;
         let remaining = &self.text[self.pos..];
         let end = remaining
             .find('"')
             .ok_or_else(|| error("syntax", self.text.len()))?;
-        let raw = &remaining.as_bytes()[..end];
-        let padding = usize::from(raw.ends_with(b"=")) + usize::from(raw.ends_with(b"=="));
-        let capacity = (end / 4 * 3).saturating_sub(padding);
         let mut output = Vec::new();
-        output
-            .try_reserve_exact(capacity.min(limit))
-            .map_err(|_| DecodeError::from(String::from("buffer allocation failed")))?;
+        let mut discarded = 0;
+        if KEEP {
+            let raw = &remaining.as_bytes()[..end];
+            let padding = usize::from(raw.ends_with(b"=")) + usize::from(raw.ends_with(b"=="));
+            let capacity = (end / 4 * 3).saturating_sub(padding);
+            output
+                .try_reserve_exact(capacity.min(limit))
+                .map_err(|_| DecodeError::from(String::from("buffer allocation failed")))?;
+        }
         while !self.eat(b'"') {
             let mut data = [0u8; 4];
             let mut pad = 0;
@@ -1124,8 +1127,13 @@ impl<'a> Cursor<'a> {
                 return Err(error("range", self.pos));
             }
             let n = 3 - pad;
-            if output.len() + n > limit {
+            let len = if KEEP { output.len() } else { discarded };
+            if len + n > limit {
                 return Err(error("limit", self.pos));
+            }
+            if !KEEP {
+                discarded += n;
+                continue;
             }
             let [a, b, c, d] = data;
             let decoded = [(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d];
@@ -1139,8 +1147,12 @@ impl<'a> Cursor<'a> {
         }
         // Escapes can overestimate the decoded length. Do not retain that
         // surplus after the buffer registry charges its actual byte count.
-        output.shrink_to_fit();
-        Ok(output)
+        if KEEP {
+            output.shrink_to_fit();
+            Ok((output, 0))
+        } else {
+            Ok((output, discarded))
+        }
     }
 
     fn digits(&mut self) -> Decoded<()> {
@@ -1475,7 +1487,7 @@ struct First<'a> {
 impl<'a, 's> Decoder<'a, 's, '_> {
     #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
     fn binary(&mut self) -> Decoded<Value> {
-        let bytes = self.cursor.base64(self.bytes)?;
+        let (bytes, _) = self.cursor.base64::<true>(self.bytes)?;
         let length = bytes.len();
         // other includes all existing backing bytes. adopt_bytes charges them
         // itself, together with live ordinary objects. Resolve the conservative
@@ -2372,6 +2384,35 @@ mod tests {
         assert_eq!(field(&result, "z"), Value::Bool(true));
         let Value::Object(out) = result else { panic!() };
         assert!(out.borrow().properties.find("y").is_none());
+    }
+
+    #[test]
+    fn projected_nullable_binary_and_arrays_validate_without_backings() {
+        // {x: number, b: Base64 | null, a: number[] | null}
+        let s = schema(&[
+            &[2], &[14], &[0], &[9, 2, 0, 1, 0, 2, 0], &[5, 0, 0],
+            &[9, 2, 0, 4, 0, 2, 0], &[6, 3, 0, 1, 0, b'x', 0, 0, 0,
+                1, 0, b'b', 3, 0, 0, 1, 0, b'a', 5, 0, 0],
+        ]);
+        let plan = project(&s, 3, 1).unwrap();
+        for input in [r#"{"x":1,"b":"\/w==","a":[1,2]}"#, r#"{"x":1,"b":null,"a":null}"#] {
+            let mut r = Registry::default();
+            let mut b = crate::buffers::Registry::default();
+            let mut other = 0;
+            let value = plan.decode(input, &mut r, &mut b, &mut other).unwrap();
+            assert_eq!(value, Value::Number(1.0));
+            assert_eq!((r.storage_bytes(), b.storage_bytes(), other), (0, 0, 0));
+        }
+        for input in [
+            r#"{"x":1,"b":"AB==","a":[]}"#,
+            r#"{"x":1,"b":"QQ==","a":[false]}"#,
+            r#"{"x":1,"b":"QQ==","a":false}"#,
+            &format!(r#"{{"x":1,"b":"{}","a":null}}"#, "AAAA".repeat(MAX_DECODED / 3 + 1)),
+        ] {
+            let a = parse(&s, input).unwrap_err();
+            let b = parse(&plan, input).unwrap_err();
+            assert_eq!((a.code, a.path, a.offset), (b.code, b.path, b.offset));
+        }
     }
 
     #[test]

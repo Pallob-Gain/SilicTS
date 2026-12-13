@@ -140,7 +140,30 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         if self.values == 0 {
             return Err(error("limit", at));
         }
-        match (node, self.cursor.peek()) {
+        // For a disjoint nullable or mixed union, the first token
+        // identifies a unique nonliteral kind. Never guess a discriminator.
+        let token = self.cursor.peek();
+        let node = match (node, token) {
+            (Node::Union(ids, discriminator), Some(c @ (b'"' | b'[' | b'{'))) => {
+                let kind = match c {
+                    b'"' => Kind::Text,
+                    b'[' => Kind::Array,
+                    _ if discriminator.is_none() => Kind::Object,
+                    _ => return self.value(node, depth).map(drop),
+                };
+                ids.iter().map(|&id| &self.schema.nodes[id as usize])
+                    .find(|n| n.kind() == Some(kind) && !matches!(n, Node::Literal(_)))
+                    .unwrap_or(node)
+            }
+            _ => node,
+        };
+        match (node, token) {
+            #[cfg(any(not(target_os = "espidf"), feature = "json-base64"))]
+            (Node::Base64, Some(b'"')) => {
+                self.values -= 1;
+                let (_, len) = self.cursor.base64::<false>(self.bytes)?;
+                self.bytes -= len;
+            }
             (Node::Text, Some(b'"')) => {
                 self.values -= 1;
                 self.bytes -= self.cursor.discard_text(self.bytes)?;

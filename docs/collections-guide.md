@@ -153,7 +153,23 @@ The ID stays exact above the safe integer range of an ordinary number. Integer f
 
 `JSON.parse<Reading>(text)` returns the record directly and throws a catchable `SyntaxError` on decode failure. A recoverable result carries one of `syntax`, `missing`, `kind`, `range`, `duplicate`, `variant` or `limit`, a path and a zero-based UTF-8 byte offset. Diagnostic paths are bounded. Application resource failures remain terminal.
 
-Concrete schemas support nested data objects, arrays, tuples, string-keyed records, scalar literals, distinguishable unions and discriminated objects. A late discriminator needs lookahead. Recursive application schemas, class constructors and accessors are unsupported. The compiler rejects unresolved generic arguments. The typed decoder accepts at most 65,536 input bytes, 16 levels, 256 materialized values and 16 KiB of decoded string data. Dynamic `JsonValue` roots use the smaller limits below.
+When only one field is needed, write the access directly.
+
+```ts
+function temperature(text: string): f32 {
+    return JSON.parse<Reading>(text).temperature;
+}
+```
+
+The compiler can return the scalar directly or keep a subset of fields from
+a local parse. Unused fields still have to match the schema. A malformed
+`id`, a duplicate declared key or trailing garbage still throws. Observing
+the whole object through enumeration, mutation, a callback or serialization
+keeps the full result. [Selective parsing](spec/package-v38.md#selective-typed-parsing)
+covers up to 64 root fields. The recoverable `decode<T>` API retains its
+ordinary complete result.
+
+Concrete schemas support nested data objects, arrays, tuples, string-keyed records, scalar literals, distinguishable unions and discriminated objects. A late discriminator needs lookahead. Recursive application schemas, class constructors and accessors are unsupported. The compiler rejects unresolved generic arguments. The typed decoder accepts at most 65,536 input bytes, 16 levels, 256 schema values and 16 KiB of decoded string data, including declared fields omitted from a projected result. Dynamic `JsonValue` roots use the smaller limits below.
 
 For eligible flat records with 8–64 fields, the [compiled field plan](spec/package-v38.md#compiled-field-plans)
 groups consecutive required `number` fields and identifies optional fields
