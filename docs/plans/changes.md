@@ -3205,3 +3205,13 @@ public template settings, covering 1,415 registered bodies. This covers
 compilation. It does not imply that each example was flashed or that
 the whole workspace ran again at the last commit. Regenerate earlier
 fixed images with the current builder and its version 4 format.
+
+### Overrides at a shared call site
+
+A shared call can select an inherited implementation on one branch and
+an override on another. S2a and S2d now analyze each receiver with its
+actual body. A ninth distinct class or an open receiver restores the
+conservative join, including earlier inputs. The [tests](../../tests/class-pruning-effects.test.mjs)
+cover instance and static calls, a callback, `super` and the wider case.
+All ten class effect cases passed. The two small ES3C28P packages each
+lost one unused body and 144 bytes. These are unlinked packages.

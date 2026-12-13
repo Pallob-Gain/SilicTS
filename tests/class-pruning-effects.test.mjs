@@ -74,6 +74,56 @@ test('discarded statics, subclasses, dynamic writes and method bodies do not ret
 	}
 });
 
+test('a shared call site passes only matching receivers into inherited and overridden methods', async t => {
+	for (const modifier of ['', 'static ']) {
+		const instance = name => modifier ? name : `new ${name}()`;
+		const source = `
+			class Base {
+				${modifier}run() { return this.draw(); }
+				${modifier}draw(): string { return 'UNUSED_BASE'; }
+			}
+			class Screen extends Base {
+				${modifier}override draw() { return 'screen'; }
+			}
+			class Idle extends Base {
+				${modifier}override run() { return 'idle'; }
+				${modifier}override draw() { return 'UNUSED_IDLE'; }
+			}
+			class Badge extends Base {
+				${modifier}override run() { return 'tag ' + super.run(); }
+				${modifier}override draw() { return 'badge'; }
+			}
+			function show(device: ${modifier ? 'typeof Base' : 'Base'}) { return device.run(); }
+			const later = () => show(${instance('Badge')});
+			console.log(show(${instance('Screen')}), show(${instance('Idle')}), later());
+		`;
+		const [live, control] = await compare(t, source, ['screen idle tag badge']);
+		for (const marker of ['UNUSED_IDLE', 'UNUSED_BASE']) {
+			assert.ok(control.binary.includes(marker), marker);
+			assert.ok(!live.binary.includes(marker), marker);
+		}
+		assert.ok(live.binary.length < control.binary.length);
+	}
+});
+
+test('a ninth receiver keeps previous and later overrides reachable at the shared call site', async t => {
+	const screens = Array.from({ length: 9 }, (_, i) => `
+		class Screen${i} extends Base { override draw() { return 'screen${i}'; } }
+		console.log(show(new Screen${i}()));
+	`);
+	const [live] = await compare(t, `
+		class Base { run() { return this.draw(); } draw(): string { return 'base'; } }
+		class Idle extends Base {
+			override run() { return 'idle'; }
+			override draw() { return 'CONSERVATIVE_IDLE'; }
+		}
+		function show(device: Base) { return device.run(); }
+		console.log(show(new Idle()));
+		${screens.join('\n')}
+	`, ['idle', ...screens.map((_, i) => 'screen' + i)]);
+	assert.ok(live.binary.includes('CONSERVATIVE_IDLE'));
+});
+
 test('Object.assign with fresh fields follows the inherited setter and the actual receiver', async t => {
 	const [live, control] = await compare(t, `
 		class Source {

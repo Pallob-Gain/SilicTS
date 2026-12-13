@@ -274,6 +274,30 @@ class TypeFlow {
 			else if (value.kind !== KIND.CONSTRUCTOR) this.unknownCall(args, receiver, result, site, ctx);
 		});
 	}
+	// A single call site can select an inherited method for one receiver
+	// and an override for another. Joining the callees before passing this
+	// would also run the inherited body on the overriding receiver.
+	invokeNamed(receiver, name, args, result, site, ctx) {
+		const invoke = target => {
+			const callee = this.getProperty(target, name, this.node(), site.expression, ctx);
+			this.invoke(callee, target, args, result, site, ctx);
+		};
+		// Bound work at wide sites. Once an open receiver or a ninth class
+		// arrives, replay every previous and future receiver together.
+		const shared = this.node();
+		invoke(shared);
+		let remaining = 8;
+		this.watch(receiver, value => {
+			if (remaining < 0) return;
+			if (!remaining || (value.kind !== KIND.INSTANCE && value.kind !== KIND.CONSTRUCTOR)) {
+				remaining = -1;
+				this.flow(receiver, shared);
+				return;
+			}
+			remaining--;
+			invoke(this.lookupReceiver(this.classInfo(value.node), value.kind === KIND.CONSTRUCTOR, ctx, false));
+		});
+	}
 	// Library and SDK declarations are trusted to return what they declare. A
 	// result is a fresh built-in object or a primitive (never a value the call
 	// was given) when no part of the uninstantiated return type can name an
@@ -1432,6 +1456,11 @@ class TypeFlow {
 					else this.getFrom(value, method, calleeValue, callee, ctx);
 				});
 				this.invoke(calleeValue, ref.receiver, args, result, node, ctx);
+				return result;
+			}
+			if (method && callee.expression.kind !== ts.SyntaxKind.SuperKeyword &&
+				this.directCallee(callee) && ref.receiver !== this.unknown) {
+				this.invokeNamed(ref.receiver, method, this.args(node.arguments, ctx), result, node, ctx);
 				return result;
 			}
 			const calleeValue = ref.get();
