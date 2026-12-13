@@ -8,18 +8,25 @@ Continue through the final roadmap stage and its verification unless the user as
 
 ## Current work on dev
 
-The [latest local work](es3c28p-typed-checks.md#class-identity-and-borrowed-calls-on-es3c28p)
-covers class identity, inherited dispatch, fixed records, borrowed calls,
-literal lengths, typed JSON projections and ready scalar frames.
-The class probe checks three receiver types and both forms of a call.
-Subsequent changes place class IDs in closed scalar and mixed layouts,
-compare them as integers and project field reads through selector wrappers.
-Guarded scalar locals can disappear after reassignment or a proven single-field update. Setter and method projections preserve aliases across different overrides. The combined
-[factory and layout probe](es3c28p-typed-checks.md#mixed-class-layouts-and-factories)
-links for ES3C28P. The earlier timings predate those changes.
-Read the [stage table](roadmap.md#remaining-work-from-s2a-to-s5) for
-the remaining representation and measurement work. Keep mutable
-constructors and potentially replaced implementations on checked paths.
+The latest [verification across S2a to S5](changes.md#verification-across-s2a-to-s5)
+covers the changes after `51223acf0`, including a combined ES3C28P run.
+
+The [stage table](roadmap.md#remaining-work-from-s2a-to-s5) separates
+the verified optimizations from the original representation proposals.
+The [extended board checks](es3c28p-typed-checks.md#extended-workloads-and-owner-jobs)
+cover real worker tasks and separate builds for timer and reaction jobs.
+The [paired board checks](es3c28p-typed-checks.md#local-fields-typed-json-and-async-iteration-on-es3c28p)
+cover inherited accessors and class identity, calls through aliases,
+temporary records, mixed numeric views, nested JSON reads, synchronous
+and async generator loops and typed maps. See the
+[muted Music check](es3c28p-typed-checks.md#music-memory-after-callback-reuse)
+for heap and stack observations. No live credentials were needed.
+
+The class planner uses receiver IDs or caller selectors. An inherited
+wrapper shares a budget for eight target calls across two sites. Keep
+observable initialization, decorators, escapes and unresolved lookup on
+checked paths. Preserve the order of iterator close, peer microtasks and
+catch handlers when an async loop consumes synchronous input.
 
 The published [checkpoint](changes.md#native-integration-and-linked-image)
 on `dev` is `51223acf0`. The [follow-up](changes.md#combined-native-path-verification)
@@ -38,7 +45,9 @@ for the earlier single-input measurements with scheduler waits excluded.
 Earlier sections below are historical. Do not replay old patches or
 merge former worktrees again.
 
-Rebuild the compiler, runtime, sidecars and firmware together. Compare
+Rebuild the compiler, runtime, sidecars and firmware together. Regenerate
+older firmware output directories before using the new uploader. The
+fixed-image format now uses version 4 for linked metadata. Compare
 [each benchmark](../../examples/benchmark/README.md) with its own
 control. For symbol removal use the [linked class and inheritance audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image).
 The tracked tests and reports contain the reproduction steps. Keep raw
@@ -54,12 +63,14 @@ captures, machine-specific workflow output and private configuration local.
   Check switch fallthrough, reachable overrides and guarded exits with
   [class dispatch](../../tests/class-native-plans.test.mjs).
   S2b selects [nested paths](../../tests/json-projection.test.mjs) of up to
-  16 named fields with up to 64 keys per projected object. Rebuild the
+  256 keys per projected object, including paths across literal tuple
+  or array indices. The compact mask handles 64 fields. Rebuild the
   compiler and decoder together for schema versions 4 and 5.
 - S2c and S2d cover [overlapping packed transforms](../../tests/view-overlap-aot.test.mjs),
   [two-input maps and loops](../../tests/view-mix-aot.test.mjs),
   stable manual cursor windows, private key arguments, three-level overrides
-  and direct-only registrations. Preserve insertion order, aliases and
+  and direct-only registrations. Run the [linked code check](../firmware-size-audit.md#checking-reachability-in-the-linked-image)
+  against the final image. Preserve insertion order, aliases and
   indirect entries, including timers and board events.
 - S3a can split a read-only parameter into native fields. Check the
   [borrowed return](../spec/aot-abi-v9.md#projecting-a-borrowed-return)
@@ -67,7 +78,8 @@ captures, machine-specific workflow output and private configuration local.
   joins followed by a field read, length or comparison. Check dynamic
   strings separately from literal lengths. Preserve charge
   and release order on failure. S3b includes nested callbacks, a captured
-  read-only channel and small named packed mappers used twice.
+  read-only channel and small named packed mappers used twice. Synchronous
+  entries may reuse a cleared frame. Check failure, suspension and disposal.
 - S4 covers private iterator factories, scalar writebacks, immediate await
   results and [numeric generator resumes](../../tests/iterator-inline-async.test.mjs).
   A second await site can keep numeric state across ready turns. Test

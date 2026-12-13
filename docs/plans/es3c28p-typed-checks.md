@@ -1667,9 +1667,10 @@ locals contains two native kernels with no calls in either body.
 
 These are offline measurements with the same source on the same board.
 The control used the compiler, AOT and ESP runtime from `8aa138940`.
-The final compiler is `cc933f6a3`. It emits the same field package as the
-timed `bcfb832c7` build. We rebuilt and measured the sequence application
-after the final async error handling change.
+The sequence run used `cc933f6a3`. It emits the same field package as the
+timed `bcfb832c7` build. The inherited interface change in `59c7249bb`
+produced identical package bytes for both tests. These figures precede
+the change that omits unused callback storage.
 Both builds targeted ES3C28P at 240 MHz with the speed profile,
 32 KiB instruction cache, Rust optimization level 2, USB console,
 no profiling and no external assets. Each row gives microseconds per
@@ -1756,3 +1757,117 @@ through 22. Confirm the outputs before comparing the durations. These
 measurements describe two small applications. Static RAM excludes heap,
 stacks and PSRAM. Neither application measures UI latency, live audio,
 networking or performance against a C++ implementation.
+
+### Music memory after callback reuse
+
+We repeated the [offline playback check](#memory-during-bundled-playback)
+with the field, callback and sparse frame changes. The measured image
+used the public configuration, zero volume, bundled PCM, no drive scan
+and the same 1,810,920 asset bytes. Console commands started and paused
+playback. We discarded the first draw and sampled memory at 5, 12 and
+22 seconds. The firmware verifier found 304 reachable and 304 linked
+application bodies out of 305 emitted in LLVM.
+
+| Measure | Earlier control | Updated build |
+| --- | ---: | ---: |
+| Draws after warm-up | 52 | 54 |
+| Median including yields | 30.651 ms | 29.961 ms |
+| 90th percentile including yields | 41.274 ms | 39.288 ms |
+| Minimum free internal heap | 92,727 B | 92,727 B |
+| Minimum free main stack | 35,628 B | 35,628 B |
+| Free PSRAM at 12 seconds | 7,812,284 B | 7,811,712 B |
+| Static internal RAM | 165,867 B | 165,867 B |
+| Application image | 2,718,528 B | 2,709,104 B |
+| Application plus external assets | 4,529,448 B | 4,520,024 B |
+
+The application saved 9,424 bytes. The 12-second PSRAM sample showed
+572 fewer free bytes. This single run cannot establish a sustained
+drawing speed change or a PSRAM minimum. It does not measure physical
+touch latency, audio quality or radio underruns. We restored Display
+and checked both buttons and the brightness control by console snapshot.
+
+## Extended workloads and owner jobs
+
+We ran [extended.ts](../../examples/benchmark/extended.ts) offline on the
+same ES3C28P using the [extended benchmark commands](../../examples/benchmark/README.md).
+Each build used 240 MHz, the speed profile, 32 KiB instruction cache,
+Rust optimization level 2 and the USB console. Profiling and test mode
+were off. The application needed no external assets. We took the median
+of rounds 2 through 26 for each case. The 1.5 second pause is outside the
+timers. The operation timings include loop work. The round includes
+logging, so its median cannot be reconstructed from the other rows.
+
+| Measure | Control `8aa138940` | Direct writes `9cc75e3a9` | Combined `c7519a27e` |
+| --- | ---: | ---: | ---: |
+| Round, ms | 105.760 | 100.373 | 100.512 |
+| Map set, 256 entries, µs | 17.500 | 11.719 | 11.738 |
+| Set add, 256 entries, µs | 14.180 | 8.309 | 8.316 |
+| Map set, 8 entries, µs | 32.250 | 26.125 | 26.250 |
+| Map keys next, 8 entries, µs | 9.750 | 9.125 | 8.125 |
+| Map for-of, 256 entries, µs | 3.021 | 2.959 | 2.922 |
+| Map get, 256 entries, µs | 1.057 | 1.076 | 1.084 |
+| Map get, 64 entries, µs | 1.096 | 1.117 | 1.123 |
+| Class escaping store, µs | 8.488 | 8.375 | 8.414 |
+| Class local read, µs | 0.434 | 0.430 | 0.438 |
+| Typed JSON, 1,024 B, µs | 50.266 | 46.734 | 46.641 |
+| Typed JSON, 128 B, µs | 31.172 | 30.672 | 30.703 |
+| Typed JSON, 32 B, µs | 19.156 | 19.094 | 19.016 |
+| Generator for-of, µs | 0.266 | 0.211 | 0.211 |
+| Custom async iterator, µs | 35.188 | 33.500 | 32.938 |
+| Application image, B | 766,256 | 751,904 | 752,240 |
+| Static internal RAM, B | 76,451 | 76,451 | 76,451 |
+
+The combined round took 4.96% less time than the control. The largest
+slowdown among the 34 operation medians was 2.55% for Map get at 256
+entries. The 64-entry lookup was 2.46% slower. The largest slowdown against the immediately
+preceding direct-write build was 2.46% in Set iteration at 256 entries.
+Both comparisons stayed inside the [3% threshold](roadmap.md#gate-rules). The class store result includes
+an escaping allocation. Its small change gives little evidence of a
+general allocation speedup. These runs do not establish equivalence
+with hand-written C++ or measure peak dynamic RAM.
+
+There were two tradeoffs during development. Sharing constants by itself
+left the 8-entry Map insertion about 7% slower. After omitting unused
+queues the 8-entry keys iterator took 10.25 µs per step. Direct writes
+and bounded growth proofs recovered these cases. The intermediate image
+was 748,352 bytes. The combined image spends 3,888 bytes more than that
+intermediate build and still saves 14,016 bytes over the control.
+The last two columns used identical application package bytes.
+
+### Owner jobs on ES3C28P
+
+The firmware builder selects timer jobs and explicit Promise reactions
+separately. Each row ran on the board. The workloads differ, so comparing
+the row sizes would conflate the application with the queue settings.
+
+| Timers | Reactions | Check |
+| --- | --- | --- |
+| Off | Off | A real worker and its owner each decoded the same record and ran a stateful pattern, returning 46 independently. |
+| On | Off | The extended benchmark completed all 25 measured rounds on the timer. |
+| Off | On | A worker ran alongside four class implementations from three roots. Two selections each returned 1157 with different identities. A byte view and a Map kept their identity through await. Counter callbacks printed 2 and 4. The Promise cleanup ran before result 43. |
+| On | On | The receiver switched between a base implementation and an override. The reaction ran before the timer and the owner completed with 20. |
+
+The reactions-only image linked all 16 reachable bodies, including nine
+registered entries. Its image occupied 985,680 bytes with 77,179 bytes
+of static internal RAM. The timers-only benchmark linked all eight
+reachable bodies with seven registered entries. We verified the image
+checksums and hashes before upload, then restored Display and confirmed
+its buttons and brightness control via the console. The console does
+not exercise the physical touch sensor.
+
+### Integrated check after the timing run
+
+We used the same offline ES3C28P with USB test mode for a correctness
+check through `24c437080`. We matched the ordered output of the host
+interpreter, including the worker and main owner, repeated inherited
+updates crossing zero in a u64, different `instanceof` results, saved
+Map and byte-view identities, closure cells and Promise cleanup. Named
+assignment ran the source, next value, inherited setter and getter in
+order. A wide BigInt survived keyed lookup and arithmetic and printed
+18,446,744,073,709,551,618. The last line was `final 43`.
+
+All 56 reachable bodies were linked, including 47 registered bodies.
+The image hash and checksum passed. The board ran with reactions enabled
+and timers disabled. We restored the original Display firmware and
+confirmed the button labels and brightness via console snapshot.
+This check adds no timing samples to the earlier table.

@@ -3179,3 +3179,29 @@ pool keep its fixed layout and allows Map and Set to compare and hash a
 borrowed integer directly. Formatting and arithmetic may still need
 temporary storage. Twelve focused Rust checks, the emitter test and two
 registration cases passed.
+
+### Verification across S2a to S5
+
+See the [eight stages](roadmap.md#remaining-work-from-s2a-to-s5), the
+[comparison with the control](es3c28p-typed-checks.md#extended-workloads-and-owner-jobs)
+and the [integrated board check](es3c28p-typed-checks.md#integrated-check-after-the-timing-run).
+We used an offline ES3C28P. The timed checkpoint and the subsequent
+correctness check used separate builds. Display was restored. Live
+services and physical touch were outside this run.
+
+We ran `npm test` once during integration. TypeScript passed. The Rust
+workspace reported 1,192 passed and three opt-in tests ignored. Node
+reported 2,039 of 2,043 passing in that run. One fixture still expected
+constants in the saved mask after the compiler started restoring them on
+resume. The corrected expectation passed. Three link failures occurred
+while builds with different LTO settings used the same archive directory.
+Those cases passed with isolated artifacts. The thin-LTO parity batch
+passed all 25 cases.
+
+After the fixes we ran focused groups, including 98 JavaScript checks,
+20 teardown and debugging checks and 42 LLVM host cases. Counts overlap.
+The final compiler produced Xtensa objects for all 42 example builds with
+public template settings, covering 1,415 registered bodies. This covers
+compilation. It does not imply that each example was flashed or that
+the whole workspace ran again at the last commit. Regenerate earlier
+fixed images with the current builder and its version 4 format.

@@ -83,7 +83,7 @@ section collection without renumbering diagnostics or changing the package.
 The checked desktop registration keeps all entries.
 
 A verified UVM38 pool can use a `FixedConstants<N>` table for tags 0
-through 10 when all BigInts fit in signed 64 bits. The checked host
+through 10, including BigInts up to 4,096 bits. The checked host
 validates the original bytes and layouts. Rust evaluates the prefix,
 including exact numeric bits, UTF-8 spans, pattern programs, record
 layouts and schema handles, at compile time. Tags 7 and 8 consume the
@@ -94,8 +94,10 @@ evaluation checks its wire span and computes the target's storage charge.
 The loader skips the whole prefix and applies the checked reader's
 logical quota. A worker reads the same immutable table without copying
 each constant. Each owner has separate decoded values, schema caches
-and matcher state. A pool containing a wider BigInt uses the bounded
-owner-local constant reader and the same precomputed schema plans.
+and matcher state. Signed 64-bit BigInts stay inline. Larger literals
+borrow canonical little-endian magnitudes from the image. The sign and
+length accompany the slice. Map and Set can hash and compare it directly.
+Arithmetic and formatting can still require temporary storage.
 The [firmware verifier](../../tools/firmware-package-policy.mjs) checks
 `aotAbiVersion`, `legacyLowering`, the LLVM header, registration and native
 dispatch. Fixed v9 requires one exported `uvm_aot_fn_N` for each function ID.
@@ -216,7 +218,10 @@ loop entry and exceptional edges. Distinct temporary registers can establish
 the same relationship. A write, transfer, release or catch binding removes
 the affected register. The original charge and checkpoint remain in place.
 
-The proof applies to verified synchronous functions. It skips projected cursor
+The proof applies to synchronous and resumable functions with verified
+layouts. For a suspension it drops facts involving a register outside
+the saved mask on either exit. Resume inputs, completion kinds and
+caught errors invalidate the registers they replace. It skips projected cursor
 scratch space and abandons the entire optimization if the analysis exceeds
 its work or memory budget. No alias table survives into the firmware.
 
@@ -225,11 +230,15 @@ if every return traces through reaching copies to parameters on every
 incoming path, including loop and handler edges, and all possible
 parameters designate the same owner. A callee may save a copy before
 overwriting an input. This proves the copy's identity even when the
-original slot cannot be lent. Transfer still requires a separate proof. The proof checks up to
-64 blocks and 64 release rows. A consuming move needs a surviving owner
+original slot cannot be lent. Transfer still requires a separate proof.
+The proof checks up to 64 blocks and 64 release rows per function,
+eight nested levels and 512 visited blocks overall. A consuming move needs a surviving owner
 or an immutable constant to establish a subsequent redundant copy.
-The call and any consuming move still execute. No result fact reaches a
-handler on the failure edge.
+The call and any consuming move still execute. Only the normal exit
+publishes the result. A failed call preserves its previous destination
+until a catch assignment or release overwrites it. A local throw copies
+its operand into the binding. When both exits join, a later copy can
+disappear only if the identities agree on both paths.
 
 ## Projecting a borrowed return
 
