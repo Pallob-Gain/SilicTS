@@ -2219,3 +2219,13 @@ Receiver projection requires compatible visible and concrete parameter
 and result types. Wrapped writes retain their setters. The [class tests](../../tests/class-native-plans.test.mjs)
 cover the strict numeric diagnostics and the wrapped setter alongside
 the native arithmetic cases.
+
+### Native receiver integration results
+
+One final `npm test` passed with strict type checking, 1,092 Rust tests and
+1,849 JavaScript and LLVM tests. Three opt-in Rust checks requiring live
+desktop microphone or speaker access stayed ignored. LLVM was required.
+The mixed SDK audit checked the previously built linked image and found
+GPIO and the live override, without unused driver groups or dead markers.
+The separate [ES3C28P measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry)
+cover the three firmware probes flashed in this pass.

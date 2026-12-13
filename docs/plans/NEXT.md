@@ -9,11 +9,13 @@ Continue through the final roadmap stage and its verification unless the user as
 ## Current work on dev
 
 The published `dev` checkpoint for this pass is `2ab92118e`. Follow
-the local history through `7ff25e6d0` for the compiler, emitter and
+the local history through `41513a3c0` for the compiler, emitter and
 firmware changes. The [receiver and JSON measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry)
 cover scalar selection, numeric decoding, inline text and guarded calls. Start with the [S2a through S5 status](roadmap.md#remaining-work-from-s2a-to-s5),
 [change log](changes.md#native-ownership-and-specialization-follow-up)
 and [ES3C28P checks](es3c28p-typed-checks.md#ownership-and-specialization).
+The [final integration run](changes.md#native-receiver-integration-results)
+passed the strict source check, Rust workspace and JavaScript tests.
 Earlier sections below are historical. Do not replay old patches or
 merge former worktrees again.
 
