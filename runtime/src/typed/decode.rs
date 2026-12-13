@@ -526,7 +526,7 @@ impl Schema {
         if version >= 4 {
             projection::nested(&mut reader, &mut nodes, version, bitmap)?;
         } else if version != 1 {
-            projection::install(&mut reader, &mut nodes, version)?;
+            projection::install(&mut reader, &mut nodes, version, true)?;
         }
         if !reader.data.is_empty() {
             return Err(INVALID.into());
@@ -542,17 +542,15 @@ impl Schema {
         self.storage
     }
 
-    // The loader verifies a wholly scalar action list, at most 64
-    // scalar keys, no nested children or base64 backings. Unknown keys
-    // are skipped or rejected, duplicate names fail before insertion, and
+    // The loader verifies a flat scalar action list or a projection with
+    // no retained or temporary container owners. Unknown keys are skipped
+    // or rejected, duplicate names fail before insertion, and
     // unescaping UTF-8 can only shorten a string. The same bound covers
     // the slower out-of-order and escaped-key paths and incomplete objects.
     pub(crate) fn flat_growth(&self, input: usize) -> Option<usize> {
         let Node::Object(object) = self.nodes.last()? else { return None };
         #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
         if self.projected() {
-            // A nested plan can still visit a temporary open subtree.
-            if self.bytes[0] >= 4 { return None; }
             return projection::flat_growth(object, input);
         }
         let plan = object.direct.as_ref()?;
@@ -602,7 +600,7 @@ impl Schema {
         }
         // No callbacks or asynchronous work can run while the builder owns
         // this scope. Its accounting snapshot is discarded even on data errors.
-        registry.with_storage_scope(|registry| {
+        let mut decode = |registry: &mut Registry| {
             let mut decoder = Decoder {
                 cursor: Cursor { text, pos: 0 },
                 dynamic,
@@ -627,8 +625,16 @@ impl Schema {
             if result.is_ok() {
                 *other = decoder.other;
             }
-            Ok(result)
-        })?
+            result
+        };
+        // Closed projections never mutate the registry, even on malformed
+        // input. In particular there is no live-owner scan for an unused
+        // numeric array or an object on the way to a single scalar.
+        #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+        if self.projected() && projection::scalar_only(root) {
+            return decode(registry);
+        }
+        registry.with_storage_scope(|registry| Ok(decode(registry)))?
     }
 }
 
@@ -2406,7 +2412,7 @@ mod tests {
         assert!(matches!(scalar.decode(good, &mut r, &mut b, &mut other),
             Ok(Value::Number(x)) if x == 0.0 && x.is_sign_negative()));
         assert_eq!((r.storage_bytes(), b.storage_bytes(), other), (0, 0, 0));
-        assert_eq!(scalar.flat_growth(good.len()), None);
+        assert_eq!(scalar.flat_growth(good.len()), Some(0));
         for bad in [
             r#"{"a":{"b":{"x":4,"y":"\uD800"}},"rows":[]}"#,
             r#"{"a":{"b":{"x":4,"y":0}},"rows":[]}"#,
@@ -2422,6 +2428,121 @@ mod tests {
                 let actual = parse(plan, bad).unwrap_err();
                 assert_eq!((actual.code, &actual.path, actual.offset), (expected.code, &expected.path, expected.offset));
             }
+        }
+    }
+
+    #[test]
+    fn projected_flat_consumes_extensions_and_permutations_in_one_pass() {
+        // a, b?, c?, d..g required numeric run, h?. Retain a and f.
+        let mut object = vec![15, 8, 0];
+        for (i, flag) in [2, 146, 138, 26, 2, 2, 2, 130].into_iter().enumerate() {
+            object.extend_from_slice(&[1, 0, b'a' + i as u8, 0, i as u8, flag]);
+        }
+        let base = schema(&[&[2], &object]);
+        let plan = project(&base, 2, 33).unwrap();
+        let Node::Object(root) = plan.nodes.last().unwrap() else { panic!() };
+        let mut registry = Registry::default();
+        let mut held = Vec::new();
+        for (text, count, a, f, position) in [
+            (r#"{"extra":{"ignored":[{}]},"a":0,"d":4,"e":5,"f":6,"g":7}"#, 5, 0, 6, 0),
+            (r#"{"f":8,"e":0,"d":1,"a":42,"h":0,"g":2,"extra":"\u2020"}"#, 6, 42, 8, 1),
+            (r#"{"f":3,"e":0,"d":1,"a":9,"g":2,"extra":"\u2020"}"#, 5, 9, 3, 1),
+            (r#"{"a":4,"b":0,"c":1,"d":2,"e":3,"more":[],"\u0066":1e2,"g":-0,"h":7,"tail":1}"#,
+                8, 4, 100, 0),
+            (r#"{"b":1,"a":2,"g":7,"f":5,"e":2,"d":9}"#, 6, 2, 5, 0),
+        ] {
+            let mut d = Decoder {
+                cursor: Cursor { text, pos: 1 }, schema: &plan, registry: &mut registry,
+                buffers: &mut crate::buffers::Registry::default(), other: 0, dynamic: false,
+                values: count, bytes: 0,
+            };
+            // A successful fallback would hide an extra scan of the input.
+            let value = d.projected_flat(root, 1).unwrap().unwrap();
+            assert_eq!((d.cursor.pos, d.values, d.bytes), (text.len(), 0, 0));
+            held.push((value, a, f, position));
+        }
+        for (value, a, f, position) in held {
+            let Value::Object(out) = &value else { panic!() };
+            assert_eq!(out.borrow().properties.find("a"), Some(position));
+            assert_eq!(out.borrow().properties.find("f"), Some(1 - position));
+            assert_eq!(field(&value, "a"), Value::Number(a as f64));
+            assert_eq!(field(&value, "f"), Value::Number(f as f64));
+        }
+        for bad in [
+            r#"{"a":0,"d":4,"e":5,"f":6,"g":7,"extra":[1,]}"#,
+            r#"{"f":6,"a":0,"d":4,"e":5,"f":1,"g":7}"#,
+            r#"{"a":0,"d":4,"e":5,"extra":false,"g":7}"#,
+            r#"{"a":0,"d":4,"e":1e409,"f":6,"g":7}"#,
+            r#"{"a":0,"d":4,"e":01,"f":6,"g":7}"#,
+            r#"{"a":0,"d":4,"e":5,"f":6,"g":7,"extra":{"x":"\uD800"}}"#,
+        ] {
+            let a = parse(&base, bad).unwrap_err();
+            let b = parse(&plan, bad).unwrap_err();
+            assert_eq!((a.code, a.path, a.offset), (b.code, b.path, b.offset));
+        }
+        let mut reject = plan.bytes().to_vec();
+        reject[1] = 1;
+        let e = parse(&Schema::parse(&reject).unwrap(), r#"{"extra":1}"#).unwrap_err();
+        assert_eq!((e.code, e.path.as_str(), e.offset), ("kind", "$.extra", 1));
+    }
+
+    #[test]
+    fn projected_full_bitmap_rejects_duplicate_after_all_64_fields() {
+        let mut object = vec![15, 64, 0];
+        let mut entries = Vec::new();
+        for i in 0..64u8 {
+            object.extend_from_slice(&[3, 0]);
+            object.extend_from_slice(format!("k{i:02}").as_bytes());
+            object.extend_from_slice(&[0, i, 0]);
+            entries.push(format!(r#""k{i:02}":{i}"#));
+        }
+        let mut bytes = schema(&[&[2], &object]).bytes().to_vec();
+        bytes[0] = 3;
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 128]);
+        let scalar = Schema::parse(&bytes).unwrap();
+        let Node::Object(root) = scalar.nodes.last().unwrap() else { panic!() };
+        assert!(root.direct.is_none());
+        for _ in 0..2 {
+            let body = entries.join(",");
+            let good = format!(r#"{{{body},"unknown":null}}"#);
+            let mut r = Registry::default();
+            let result = scalar.decode(&good, &mut r, &mut crate::buffers::Registry::default(), &mut 0);
+            assert_eq!(result.unwrap(), Value::Number(63.0));
+            let bad = format!(r#"{{{body},"k63":1}}"#);
+            assert_eq!(parse(&scalar, &bad).unwrap_err().code, "duplicate");
+            entries.reverse();
+        }
+    }
+
+    #[test]
+    fn projected_float_arrays_check_width_without_retaining_backings() {
+        // { a: string, b: f32[], c: f64[] }
+        let base = schema(&[
+            &[3], &[4, 9], &[4, 10], &[5, 1, 0], &[5, 2, 0],
+            &[6, 3, 0, 1, 0, b'a', 0, 0, 0, 1, 0, b'b', 3, 0, 0, 1, 0, b'c', 4, 0, 0],
+        ]);
+        let scalar = project(&base, 3, 1).unwrap();
+        let good = r#"{"b":[0,-0,1.25,3.4028234e38],"c":[1e308,0.0001],"a":"\u00e9"}"#;
+        let mut r = Registry::default();
+        let mut b = crate::buffers::Registry::default();
+        assert_eq!(scalar.decode(good, &mut r, &mut b, &mut 0).unwrap(), Value::String("é".into()));
+        assert_eq!((scalar.flat_growth(good.len()), r.storage_bytes(), b.storage_bytes()), (Some(0), 0, 0));
+        for bad in [
+            r#"{"b":[-0,3.4028236e38],"c":[],"a":"ok"}"#,
+            r#"{"b":[false],"c":[],"a":"ok"}"#,
+            r#"{"b":[1],"c":[0,1e309],"a":"ok"}"#,
+            r#"{"b":[],"c":[1.2e+],"a":"ok"}"#,
+            &format!(r#"{{"b":[{}],"c":[],"a":"ok"}}"#, "9".repeat(39)),
+            &format!(r#"{{"b":[],"c":[{}],"a":"ok"}}"#, "9".repeat(309)),
+        ] {
+            let a = parse(&base, bad).unwrap_err();
+            let b = parse(&scalar, bad).unwrap_err();
+            assert_eq!((a.code, a.path, a.offset), (b.code, b.path, b.offset));
+        }
+        // Both open shapes may still allocate while validating dropped data.
+        for child in [&[7u8, 0, 0][..], &[10]] {
+            let open = schema(&[&[2], child, &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 1, 0, b'y', 1, 0, 0]]);
+            assert_eq!(project(&open, 3, 1).unwrap().flat_growth(40), None);
         }
     }
 
@@ -2518,7 +2639,7 @@ mod tests {
             &[6, 2, 0, 1, 0, b'x', 0, 0, 0, 4, 0, b'r', b'o', b'w', b's', 2, 0, 0],
         ]);
         let plan = project(&s, 3, 1).unwrap();
-        assert_eq!(plan.flat_growth(32), None);
+        assert_eq!(plan.flat_growth(32), Some(0));
         let mut r = Registry::default();
         let before = r.storage_bytes();
         let input = r#"{"rows":[{"id":1},{"id":2}],"x":5}"#;

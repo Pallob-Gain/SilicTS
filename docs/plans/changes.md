@@ -2484,3 +2484,13 @@ then found and reclaimed a two-owner cycle after the last root dropped.
 The linked ES3C28P speed image for a nested reading, scalar Map and array
 reported `omitted-acyclic-v1`. Its verified application occupied 646,896
 bytes with 76,239 bytes of static internal RAM. No board run.
+
+### S2b · Closed scalar results and retained field order
+
+The decoder reuses verified runs, handles unknown keys in strip mode
+without restarting the record, and can reuse a complete retained shape
+despite a different order among discarded fields. Closed scalar paths
+skip registry accounting scans. The register still charges returned text.
+Discarded floats keep range checks where the token length or exponent
+could allow overflow. The 38 focused typed decoder tests cover a duplicate
+after 64 keys, float-array limits, permutations and original error paths.

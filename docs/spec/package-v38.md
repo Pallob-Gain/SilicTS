@@ -173,10 +173,22 @@ builder includes `json-projection` only when a reachable schema requests it.
 
 The [decoder](../../runtime/src/typed/projection.rs) validates discarded
 values too, including duplicate and missing fields, scalar ranges, decoded
-text and item limits, and trailing input. A discarded ordinary decimal of
-at most 308 bytes without an exponent only needs syntax validation. Longer
-tokens and exponents still require a finite range check. Fixed-width
-integer fields always retain their exact range checks.
+text and item limits, and trailing input. A discarded decimal without an
+exponent needs only syntax validation up to 38 bytes for `f32` and 308
+bytes for `f64` or `number`. Longer tokens and exponents still require
+a finite range check. Fixed-width integer fields retain exact range checks.
+
+Flat projections use the verified numeric runs and optional-key jumps
+below. Extra keys in strip mode can be consumed in place. A complete
+retained shape in declaration order can reuse its shape descriptor even
+when the other keys arrive in a different order. Incomplete retained
+shapes cannot populate this cache.
+
+For a single required scalar, the loader can prove that neither the
+selected path nor any discarded child creates a container. This saves a
+registry scan. Assignment still charges the actual string result. A
+dynamic value, dictionary or tagged union anywhere in the nested plan
+keeps the ordinary ownership checks.
 
 #### Compiled field plans
 

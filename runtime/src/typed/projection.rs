@@ -6,8 +6,8 @@ use super::*;
 const DISCARD: u8 = 1;
 const NO_OBJECT: u8 = 2;
 const SCALAR_ONLY: u8 = 4;
-// Versions 4 and 5 do not use the flat growth shortcut. The same spare
-// bit marks each selected node instead. Nothing is added to a Field.
+// The root is implicit. On child nodes the same bit identifies a path
+// selected by the compiler. It never doubles as a growth proof there.
 const NESTED: u8 = 4;
 
 pub(super) fn selected(obj: &Object) -> bool {
@@ -45,7 +45,7 @@ pub(super) fn nested(
             if invalid { return Err(INVALID.into()); }
             continue;
         }
-        install(reader, &mut nodes[..=id], version)?;
+        install(reader, &mut nodes[..=id], version, id == root)?;
         let Node::Object(obj) = &nodes[id] else { return Err(INVALID.into()); };
         let mut descends = false;
         for field in &obj.fields {
@@ -68,6 +68,7 @@ pub(super) fn install(
     reader: &mut Reader<'_>,
     nodes: &mut [Node],
     version: u8,
+    root: bool,
 ) -> crate::Result<()> {
     let Some((Node::Object(object), children)) = nodes.split_last_mut() else {
         return Err(INVALID.into());
@@ -107,10 +108,13 @@ pub(super) fn install(
     {
         return Err(INVALID.into());
     }
-    if version >= 4 { fields[0].flags |= NESTED; }
-    // Unindexed objects have no sorted ordinal table for reordered_key.
+    if !root { fields[0].flags |= NESTED; }
+    let single = kept == 0 || matches!(version, 3 | 5);
+    // Small objects always use a linear lookup. A larger object needs
+    // the compiler's checked permutation to resolve noncanonical keys.
     if flat && fields.iter().all(|f| !matches!(f.action,
-        Action::Plain | Action::Escaped | Action::IndexedEscaped)) {
+        Action::Escaped | Action::IndexedEscaped)
+        && (count < 8 || f.action != Action::Plain)) {
         for field in fields.iter_mut() {
             field.action = match children[field.child as usize] {
                 Node::Number => Action::Number,
@@ -120,28 +124,46 @@ pub(super) fn install(
                 _ => unreachable!(),
             };
         }
-        reader.storage += size_of::<Direct>();
-        object.direct = Some(Box::new(Direct {
-            shape_len: kept as u8,
-            required_count: fields.iter().filter(|f| !f.optional()).count() as u8,
-            key_bytes: u16::try_from(keys).map_err(|_| INVALID)?,
-            ..Direct::default()
-        }));
+        // A validation-only or single-result parse never uses a shape
+        // cache. Keep the plan only if it carries an optional-field count.
+        let required = fields.iter().filter(|f| !f.optional()).count();
+        if !single || required != count {
+            reader.storage += size_of::<Direct>();
+            object.direct = Some(Box::new(Direct {
+                shape_len: kept as u8,
+                required_count: required as u8,
+                key_bytes: u16::try_from(keys).map_err(|_| INVALID)?,
+                ..Direct::default()
+            }));
+        }
     }
-    if kept == 0 || matches!(version, 3 | 5) {
+    if single {
         fields[0].flags |= NO_OBJECT;
-        if flat {
+        // A single retained path passes only through selected objects,
+        // ending at a required scalar. Its siblings use discard(), including
+        // disjoint nullable arrays, objects and base64. A dynamic value,
+        // dictionary or tagged union can still build a temporary owner.
+        // Refuse the shortcut even for an unused such descriptor.
+        if root && (flat || children.iter().all(|n| matches!(n,
+            Node::Bool | Node::Number | Node::Primitive(_) | Node::Text | Node::Literal(_)
+            | Node::Object(_) | Node::Array(_) | Node::Tuple(_) | Node::Base64
+            | Node::Union(_, None)))) {
             fields[0].flags |= SCALAR_ONLY;
         }
     }
     Ok(())
 }
 
+pub(super) fn scalar_only(root: &Node) -> bool {
+    matches!(root, Node::Object(obj) if obj.fields[0].flags & SCALAR_ONLY != 0)
+}
+
 pub(super) fn flat_growth(object: &Object, input: usize) -> Option<usize> {
-    // No registry entries can escape this parse. A returned string has at
-    // most the input's UTF-8 size and is charged on assignment as usual.
+    // This bound covers retained registry owners. A scalar result
+    // creates none. Assignment checks the exact register string bytes,
+    // and the caller reserves MAX_STRING_BYTES for a thrown error.
     if object.fields[0].flags & SCALAR_ONLY != 0 {
-        return Some(input.min(MAX_DECODED));
+        return Some(0);
     }
     let plan = object.direct.as_ref()?;
     Some(crate::values::flat_json_charge(usize::from(plan.shape_len),
@@ -150,15 +172,48 @@ pub(super) fn flat_growth(object: &Object, input: usize) -> Option<usize> {
 
 impl Cursor<'_> {
     #[inline]
-    fn skip_finite(&mut self) -> Option<()> {
+    fn skip_finite(&mut self, narrow: bool) -> Decoded<()> {
         let start = self.pos;
-        let exponent = self.scan_number().ok()?;
-        // Every plain decimal of at most 308 bytes is below 10^308.
-        // An exponent or a longer token needs the ordinary range check.
-        if exponent || self.pos - start > 308 {
-            numeric(&self.text[start..self.pos], &Node::Number, start).ok()?;
+        let exponent = self.scan_number()?;
+        // Decimal tokens of at most 38 or 308 bytes are smaller than
+        // 10^38 or 10^308 respectively. Exponents and longer tokens
+        // still use the exact target-width conversion and range check.
+        let safe_digits = if narrow { 38 } else { 308 };
+        if exponent || self.pos - start > safe_digits {
+            let kind = if narrow { &Node::Primitive(9) } else { &Node::Number };
+            numeric(&self.text[start..self.pos], kind, start)?;
         }
-        Some(())
+        Ok(())
+    }
+
+    // Retain only the field index. An unrecognized key in strip mode
+    // consumes its value here, without restarting the enclosing record.
+    #[inline(never)]
+    fn projected_miss(
+        &mut self, fields: &[Field], at: usize, next: usize, depth: usize, reject: bool,
+    ) -> Decoded<Option<usize>> {
+        self.pos = at;
+        if let Some(field) = fields.get(next) {
+            if field.optional() && field.lookahead() != 0 {
+                let required = next + field.lookahead();
+                if self.flat_key(&fields[required]).is_some() {
+                    return Ok(Some(required));
+                }
+                self.pos = at;
+            }
+        }
+        let key = self.quoted(Some(MAX_KEY))?;
+        self.space();
+        self.need(b':').map_err(|e| e.field(&key))?;
+        if let Some(index) = Field::lookup(fields, &key) {
+            self.space();
+            return Ok(Some(index));
+        }
+        if reject {
+            return Err(error("kind", at).field(&key));
+        }
+        self.skip(depth).map_err(|e| e.field(&key))?;
+        Ok(None)
     }
 
     // Even unobserved schema strings consume decoded length budget. Check
@@ -230,7 +285,11 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 self.values -= 1;
                 self.bytes -= self.cursor.discard_text(self.bytes)?;
             }
-            (Node::Number | Node::Primitive(_), Some(b'-' | b'0'..=b'9')) => {
+            (Node::Number | Node::Primitive(9 | 10), Some(b'-' | b'0'..=b'9')) => {
+                self.values -= 1;
+                self.cursor.skip_finite(matches!(node, Node::Primitive(9)))?;
+            }
+            (Node::Primitive(_), Some(b'-' | b'0'..=b'9')) => {
                 self.values -= 1;
                 self.number_leaf(node)?;
             }
@@ -252,6 +311,16 @@ impl<'a, 's> Decoder<'a, 's, '_> {
     }
 
     fn discard_array(&mut self, node: &'s Node, depth: usize) -> Decoded<()> {
+        // A discarded homogeneous float array does not need to enter
+        // the recursive value decoder for each ordinary decimal.
+        let numeric = match node {
+            Node::Array(id) => match self.schema.nodes[*id as usize] {
+                Node::Number | Node::Primitive(10) => Some(false),
+                Node::Primitive(9) => Some(true),
+                _ => None,
+            },
+            _ => None,
+        };
         let mut count = 0;
         loop {
             self.cursor.space();
@@ -264,6 +333,14 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             }
             if count >= MAX_ITEMS {
                 return Err(error("limit", self.cursor.pos).index(count));
+            }
+            if let Some(narrow) = numeric {
+                if self.values != 0 && matches!(self.cursor.peek(), Some(b'-' | b'0'..=b'9')) {
+                    self.values -= 1;
+                    self.cursor.skip_finite(narrow).map_err(|e| e.index(count))?;
+                    count += 1;
+                    continue;
+                }
             }
             let id = match node {
                 Node::Array(id) => *id,
@@ -285,33 +362,55 @@ impl<'a, 's> Decoder<'a, 's, '_> {
     // The projection keeps only verified, plain scalar keys here. Keep
     // diagnostics and complex values out of the successful scalar loop.
     #[inline(never)]
-    fn projected_flat(&mut self, fields: &[Field], plan: &Direct) -> Option<Decoded<Value>> {
+    pub(super) fn projected_flat(&mut self, object: &'s Object, depth: usize) -> Option<Decoded<Value>> {
+        let fields = &object.fields;
+        let plan = object.direct.as_deref();
         let mut cursor = self.cursor;
         let mut bytes = self.bytes;
         let mut scalar = Value::Undefined;
         let mut indices = [0u8; MAX_DIRECT];
-        let mut order: Option<KeyOrder> = None;
+        // The result only needs the order of retained slots. After a
+        // mismatch a single bitmap suffices for duplicate checks.
+        let mut ordered = true;
+        let mut seen = 0u64;
+        let mut next = 0;
+        let mut first = true;
         let single = fields[0].flags & NO_OBJECT != 0;
         let mut slots = if single {
             Vec::new()
         } else {
-            self.registry.json_slots(usize::from(plan.shape_len))
+            self.registry.json_slots(usize::from(plan?.shape_len))
         };
         let mut charge = 0;
         let mut count = 0;
-        let mut required = usize::from(plan.required_count);
+        let mut required = plan.map_or(fields.len(), |p| usize::from(p.required_count));
         cursor.space();
-        while count < fields.len() && cursor.peek() != Some(b'}') {
-            if count != 0 && !cursor.eat(b',') { return None; }
+        while cursor.peek() != Some(b'}') {
+            if !first && !cursor.eat(b',') { return None; }
+            first = false;
             cursor.space();
             let at = cursor.pos;
-            let (field, index) = if order.is_none() && cursor.flat_key(&fields[count]).is_some() {
-                (&fields[count], count)
+            let index = if fields.get(next).is_some_and(|f| cursor.flat_key(f).is_some()) {
+                next
             } else {
-                cursor.pos = at;
-                let f = cursor.reordered_key(fields, count, plan, &mut order)?;
-                (f, usize::from(order.as_ref()?.indices[count]))
+                let Some(i) = cursor.projected_miss(fields, at, next, depth, self.schema.bytes[1] != 0).ok()? else {
+                    cursor.space();
+                    continue;
+                };
+                if ordered {
+                    if count == fields.len() { return None; }
+                    seen = (1u64 << count) - 1;
+                    ordered = false;
+                }
+                i
             };
+            if !ordered {
+                let bit = 1u64 << index;
+                if seen & bit != 0 { return None; }
+                seen |= bit;
+            }
+            next = index + 1;
+            let field = &fields[index];
             required -= usize::from(!field.optional());
             count += 1;
             let keep = field.flags & DISCARD == 0;
@@ -319,7 +418,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 Action::Number if !keep => {
                     // Validate decimal syntax without converting ignored
                     // telemetry into software binary64 values on the MCU.
-                    cursor.skip_finite()?;
+                    cursor.skip_finite(false).ok()?;
                     Value::Undefined
                 }
                 Action::Number => cursor.flat_number()?,
@@ -349,7 +448,16 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                     let Node::Primitive(kind) = &self.schema.nodes[field.child as usize] else {
                         return None;
                     };
-                    Value::Primitive(cursor.primitive_number(*kind)?)
+                    if !keep && matches!(kind, 9 | 10) {
+                        cursor.skip_finite(*kind == 9).ok()?;
+                        Value::Undefined
+                    } else if let Some(primitive) = cursor.primitive_number(*kind) {
+                        Value::Primitive(primitive)
+                    } else {
+                        // Exponent notation can be valid for a float.
+                        let at = cursor.pos;
+                        numeric(cursor.number().ok()?, &Node::Primitive(*kind), at).ok()?
+                    }
                 }
                 _ => return None,
             };
@@ -363,6 +471,26 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 }
             }
             cursor.space();
+            // A compiler-verified required-number run can validate skipped
+            // telemetry without returning through action dispatch for every
+            // item. A new key order or a retained value ends the run.
+            if ordered && !field.optional() && field.lookahead() != 0 {
+                for following in &fields[next..next + field.lookahead()] {
+                    if following.flags & DISCARD == 0 { break; }
+                    let before = cursor;
+                    if !cursor.eat(b',') { return None; }
+                    cursor.space();
+                    if cursor.flat_key(following).is_none() {
+                        cursor = before;
+                        break;
+                    }
+                    cursor.skip_finite(false).ok()?;
+                    cursor.space();
+                    next += 1;
+                    count += 1;
+                    required -= 1;
+                }
+            }
         }
         if !cursor.eat(b'}') || required != 0 || count > self.values {
             return None;
@@ -370,10 +498,12 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         let result = if single {
             Ok(scalar)
         } else {
+            let plan = plan?;
             // The canonical cache is valid only for a complete retained
             // shape in declaration order. Omissions cannot install it.
             let scratch = Default::default();
-            let cache = if order.is_none() && slots.len() == usize::from(plan.shape_len) {
+            let cache = if slots.len() == usize::from(plan.shape_len)
+                && (ordered || indices[..slots.len()].is_sorted()) {
                 &plan.shape
             } else {
                 &scratch
@@ -397,11 +527,10 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         retain: bool,
     ) -> Decoded<Value> {
         let fields = &object.fields;
-        if retain {
-            if let Some(plan) = &object.direct {
-                if let Some(value) = self.projected_flat(fields, plan) {
-                    return value;
-                }
+        if retain && matches!(fields[0].action,
+            Action::Number | Action::Text | Action::Primitive | Action::Bool) {
+            if let Some(value) = self.projected_flat(object, depth) {
+                return value;
             }
         }
         let mut result = if retain && fields[0].flags & NO_OBJECT == 0 {
@@ -429,15 +558,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             }) {
                 next
             } else {
-                self.cursor.pos = at;
-                let key = self.cursor.quoted(Some(MAX_KEY))?;
-                self.cursor.space();
-                self.cursor.need(b':').map_err(|e| e.field(&key))?;
-                let Some(i) = Field::lookup(fields, &key) else {
-                    if self.schema.bytes[1] != 0 {
-                        return Err(error("kind", at).field(&key));
-                    }
-                    self.cursor.skip(depth).map_err(|e| e.field(&key))?;
+                let Some(i) = self.cursor.projected_miss(fields, at, next, depth, self.schema.bytes[1] != 0)? else {
                     continue;
                 };
                 i
