@@ -40,6 +40,11 @@ impl FixedString {
     /// Record and pattern descriptors are linked separately, leaving a single tag.
     #[cfg(not(target_os = "espidf"))]
     pub fn spans(image: &[u8]) -> Result<Vec<(usize, usize)>, String> {
+        Self::image_spans(image, 3)
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    pub fn image_spans(image: &[u8], wanted: u8) -> Result<Vec<(usize, usize)>, String> {
         let mut spans = Vec::new();
         let mut bytes = image.get(16..).ok_or("truncated fixed header")?;
         fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
@@ -65,6 +70,8 @@ impl FixedString {
             let payload = take(&mut bytes, len)?;
             if tag == 3 {
                 std::str::from_utf8(payload).map_err(|_| "invalid fixed UTF-8")?;
+            }
+            if tag == wanted {
                 spans.push((start, len));
             }
         }

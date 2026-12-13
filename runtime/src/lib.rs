@@ -1189,13 +1189,14 @@ impl Package {
         let image_source = bytes.clone();
         let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
         let mut elided = Vec::new();
-        let mut package = Self::from_execution_source::<true, true, false>(
+        let mut package = Self::from_execution_source::<true, true, false, false>(
             source.as_mut(),
             true,
             registry,
             async_registry,
             None,
             None,
+            &[],
             Some(&mut elided),
         )?;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
@@ -1228,7 +1229,7 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        Self::from_linked_image::<false>(image, execution, registry, async_registry, None)
+        Self::from_linked_image::<false, false>(image, execution, registry, async_registry, None, &[])
     }
 
     /// Load a fixed image with its compile-time scalar, string and layout pool.
@@ -1243,24 +1244,42 @@ impl Package {
         async_registry: &'static [native_async::Binding],
         constants: &'static aot::FixedConstants<N>,
     ) -> Result<Self> {
-        Self::from_linked_image::<true>(image, execution, registry, async_registry, Some(constants.linked()))
+        Self::from_linked_image::<true, false>(image, execution, registry, async_registry, Some(constants.linked()), &[])
     }
 
-    fn from_linked_image<const FLASH_POOL: bool>(
+    /// Load fixed firmware with the host's typed JSON node and field tables.
+    ///
+    /// # Safety
+    /// The contract of `from_fixed_aot_execution_with_registries` applies.
+    /// Every plan must come from the checked schema at the same image offset.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub unsafe fn from_fixed_aot_with_schemas(
+        image: &'static [u8],
+        execution: &'static aot::FixedExecution,
+        registry: &'static [native::Binding],
+        async_registry: &'static [native_async::Binding],
+        schemas: &'static [aot::FixedJsonSchema],
+    ) -> Result<Self> {
+        Self::from_linked_image::<false, true>(image, execution, registry, async_registry, None, schemas)
+    }
+
+    fn from_linked_image<const FLASH_POOL: bool, const JSON_PLANS: bool>(
         image: &'static [u8],
         execution: &'static aot::FixedExecution,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
         pool: Option<fixed_constants::LinkedConstants>,
+        schemas: &'static [aot::FixedJsonSchema],
     ) -> Result<Self> {
         let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(image));
-        let mut package = Self::from_execution_source::<false, false, FLASH_POOL>(
+        let mut package = Self::from_execution_source::<false, false, FLASH_POOL, JSON_PLANS>(
             source.as_mut(),
             true,
             registry,
             async_registry,
             Some((execution, image)),
             pool,
+            schemas,
             None,
         )?;
         package.assets.static_package_bytes = Some(image);
@@ -1276,13 +1295,14 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        Self::from_execution_source::<CHECK_HARDWARE, true, false>(
+        Self::from_execution_source::<CHECK_HARDWARE, true, false, false>(
             source,
             indexed_pixels,
             registry,
             async_registry,
             None,
             None,
+            &[],
             None,
         )
     }
@@ -1290,13 +1310,14 @@ impl Package {
     /// `CHECK_CODE` parses and verifies a complete `.uvm` package; otherwise the
     /// source is a stripped fixed-execution image described by `fixed`. In checked
     /// mode `elided` collects the body ranges a fixed image omits.
-    fn from_execution_source<const CHECK_HARDWARE: bool, const CHECK_CODE: bool, const FLASH_POOL: bool>(
+    fn from_execution_source<const CHECK_HARDWARE: bool, const CHECK_CODE: bool, const FLASH_POOL: bool, const JSON_PLANS: bool>(
         source: &mut dyn PackageRead,
         indexed_pixels: bool,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
         linked: Option<(&'static aot::FixedExecution, &'static [u8])>,
         pool: Option<fixed_constants::LinkedConstants>,
+        schemas: &'static [aot::FixedJsonSchema],
         mut elided: Option<&mut Vec<std::ops::Range<usize>>>,
     ) -> Result<Self> {
         let file_length = source
@@ -1392,6 +1413,7 @@ impl Package {
         let mut linked_strings = fixed.map_or(&[][..], |descriptor| descriptor.strings).iter();
         let mut linked_layouts = fixed.map_or(&[][..], |descriptor| descriptor.layouts).iter();
         let mut linked_patterns = fixed.map_or(&[][..], |descriptor| descriptor.patterns).iter();
+        let mut linked_schemas = schemas.iter();
         for _ in 0..constant_count {
             let value = match reader.u8()? {
                 0 => Value::Null,
@@ -1510,6 +1532,18 @@ impl Package {
                     Value::Symbol(id)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                10 if version >= 38 && JSON_PLANS => {
+                    let plan = linked_schemas.next().ok_or("fixed schema count mismatch")?;
+                    let length = reader.u32()?;
+                    let start = 16 + reader.position;
+                    reader.skip(length)?;
+                    // Two evaluations of a Rust const can have different addresses.
+                    if start != plan.offset || length != plan.wire.len() {
+                        return Err("fixed schema offset mismatch".into());
+                    }
+                    Value::JsonSchema(Rc::new(plan.instantiate()))
+                }
+                #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
                 10 if version >= 38 => {
                     let length = reader.u32()?;
                     if !(5..=65536).contains(&length) {
@@ -1540,6 +1574,9 @@ impl Package {
         }
         if !FLASH_POOL && linked_patterns.next().is_some() {
             return Err("fixed pattern count mismatch".into());
+        }
+        if JSON_PLANS && linked_schemas.next().is_some() {
+            return Err("fixed schema count mismatch".into());
         }
         let owned_constants = constants;
         let constants = fixed_constants.unwrap_or(&owned_constants);

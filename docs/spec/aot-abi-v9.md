@@ -42,8 +42,10 @@ the package. Firmware `--mode vm` rejects the switch. Rebuild old packages from 
   are `0x101` and `0x103`. A heap fingerprint also covers the aligned
   layout sizes and field offsets. JSON schema constants contribute their
   complete encoded bytes to the fingerprint. Fixed loading borrows the
-  immutable bytes, field names and string literals from the image. Schema
-  validation and allocation of the local node table still happen at load time.
+  immutable bytes, field names and string literals from the image. The
+  builder validates each schema and emits the [decode plan](../../runtime/src/typed/linked_json.rs).
+  Rust checks the plan's feature requirements during compilation. Each
+  owner initializes its node table and mutable caches independently.
 - The [runtime fingerprint](../../runtime/src/aot.rs) is a deterministic
   64-bit FNV-1a hash. The typed stream starts with version 9 and the feature
   word, each as a little-endian 64-bit integer. It includes each function's

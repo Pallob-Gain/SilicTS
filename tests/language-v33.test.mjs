@@ -124,3 +124,35 @@ test('dynamic numeric updates honor ECMAScript whitespace without selecting BigI
 	const selected=firmwareComponents(firmwareFeatures({application:{display:null,touch:null}}),{languageFeatures:description.languageFeatures,valueOperations:description.valueOperations});
 	assert.ok(!selected.cargoFeatures.includes('bigint'));
 });
+
+test('fixed typed JSON registrations link field plans for both projection and complete objects', () => {
+	const name = join(directory, String(sequence++));
+	const source = `
+		interface Sensor { uniqueKey: number; ok: boolean; }
+		interface Header { id: number; name: string; }
+		function decode(text:string) { return JSON.parse<Sensor>(text); }
+		function read(text:string) { return JSON.parse<Header>(text).id; }
+		console.log(JSON.stringify(decode('{"uniqueKey":8,"ok":true}')), read('{"id":4,"name":"Io"}'));
+	`;
+	writeFileSync(name + '.uvm', compileSource(source, { packageVersion: 38, target: 'desktop' }));
+	const result = spawnSync(emitter, [name + '.uvm', '--fixed-firmware',
+		'--emit-llvm', name + '.ll', '--emit-registration', name + '.rs'],
+		{cwd:root,windowsHide:true,encoding:'utf8',timeout:10000});
+	assert.equal(result.status, 0, result.stderr);
+	const registration = readFileSync(name + '.rs', 'utf8');
+	assert.match(registration, /Package::from_fixed_aot_with_schemas\(/);
+	assert.ok((registration.match(/S::new\(FIXED_IMAGE/g) ?? []).length >= 2);
+	assert.match(registration, /S::field\(S::text\(FIXED_IMAGE/);
+	assert.match(registration, /FixedLayout::new\(FIELDS\)/);
+	assert.doesNotMatch(registration, /uniqueKey/);
+	// Type-check the actual generated initializers, including borrowed arrays
+	// and nested packed layouts. A source match cannot detect const Drop errors.
+	const debug = join(root, 'target', 'debug');
+	const compiled = spawnSync(process.env.RUSTC ?? 'rustc', [
+		'--edition=2021', '--crate-type=lib', '--crate-name', 'silicts_json_registration', '--emit=metadata',
+		'--extern', 'uvm_runtime=' + join(debug, 'libuvm_runtime.rlib'), '-L', 'dependency=' + join(debug, 'deps'),
+		name + '.rs', '-o', name + '.rmeta',
+	], {cwd:root, windowsHide:true, encoding:'utf8', timeout:60000});
+	assert.ifError(compiled.error);
+	assert.equal(compiled.status, 0, compiled.stderr);
+});

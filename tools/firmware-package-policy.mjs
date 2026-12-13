@@ -134,7 +134,9 @@ export function validateFirmwareExecutionValidatorSymbols(symbols, plan) {
 		if (match && (/^<?uvm_runtime::(?:prepare_handlers|verify_function(?:_full|_with_hardware)?|verify_binding(?:_calls|_for)?|aot::fingerprint|package_version)(?:$|::|\.)/.test(match[1]) ||
 			/^<?uvm_runtime::typed::(?:read|verify|(?:reps::)?Rep>?::decode)(?:$|::|\.)/.test(match[1]) ||
 			/^<?uvm_runtime::Function>?::check_register(?:$|::|\.)/.test(match[1]) ||
-			/^<uvm_runtime::Package>::from_execution_source::<(?:true|false), true(?:, (?:true|false))?>(?:$|::|\.)/.test(match[1]) ||
+			/^<uvm_runtime::Package>::from_execution_source::<(?:true|false), true(?:, (?:true|false)){0,2}>(?:$|::|\.)/.test(match[1]) ||
+			/^<?uvm_runtime::typed::decode::(?:Schema>?::(?:from_wire|parse|read_nodes)|Reader>?::node|validate_union|projection::(?:install|nested))(?:$|::|\.)/.test(match[1]) ||
+			/^<?uvm_runtime::regexp::Program>?::decode(?:$|::|\.)/.test(match[1]) ||
 			(plan.imageIntegrity === 'bootloader-sha256' && /^<?uvm_runtime::Reader>?::pixel_checksum(?:$|::)/.test(match[1]))))
 			validators.push(match[1]);
 	}

@@ -117,7 +117,7 @@ matcher, targets, capture indices and character ranges before generating
 immutable Rust tables. The fixed loader takes the next program in constant
 order. A pool of otherwise immutable values can remain in flash. Every
 evaluation still creates a separate matcher instance with its own
-`lastIndex`. A worker receiving a serialized program decodes its own copy.
+`lastIndex`. Fixed workers share only the verified program.
 The portable package format stays unchanged.
 
 Tag 8 consumes the next `FixedLayout` in declaration order. The checked builder
@@ -125,13 +125,15 @@ validates the key set, widths, alignment and size. Rust constant evaluation
 checks the generated offsets. The loader verifies the descriptor count and
 borrows the field slice directly. One owner-local layout handle remains.
 
-Tag 10 retains its length and schema bytes. The fixed loader bounds-checks the
-span, validates the schema and builds an owner-local node table. It borrows the
-wire bytes, key names and string literals from the immutable image. The same
-logical quota applies when a checked reader owns those bytes. Exporting a
-schema through [thread data](../../runtime/src/threading.rs) still copies the
-wire bytes and rebuilds the schema for the receiving owner. Decoded objects
-remain local to each decode.
+Tag 10 retains its length and schema bytes. The host validates node types,
+unions, layout eligibility, key order and projection masks. The generated
+registration uses `Package::from_fixed_aot_with_schemas` and static tables.
+The loader compares the wire offset and length, then fills a local array of
+nodes using the precomputed actions. Immutable keys, text, field lists and
+packed layouts refer to flash. The original logical storage charge applies.
+[Fixed workers](../../runtime/src/threading.rs) reuse the plan and create
+their own shape caches and decoded objects. Checked packages and host
+readback can still reconstruct the schema from its wire bytes.
 
 String constants retain their original UTF-8 spans in the fixed image. The
 builder supplies a parallel table of `FixedString` descriptors. Generated Rust

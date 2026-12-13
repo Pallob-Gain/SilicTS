@@ -201,6 +201,14 @@ fields. Wider schemas use the indexed plan. Reading `items[0].price`
 can omit other fields in each item. The decoder still validates every
 element, keeps all positions and checks the index when it is read.
 
+The compiler can follow nested named bindings and calls to private
+read-only helpers. If a private function returns a parsed object to
+several known callers, its decode plan keeps every field any of them
+can observe. Unknown callers, escaping values and excessive analysis
+work keep the complete result. The host prepares these schema tables
+while building fixed firmware. Incoming data still gets checked on
+every call, including fields the application never reads.
+
 ```ts
 interface Packet { device: Reading; sequence: number }
 

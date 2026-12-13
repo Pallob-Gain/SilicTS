@@ -70,7 +70,7 @@ pub(super) fn nested(
         install(reader, &mut nodes[..=id], version, id == root)?;
         let Node::Object(obj) = &nodes[id] else { return Err(INVALID.into()); };
         let mut descends = false;
-        for field in &obj.fields {
+        for field in obj.fields.iter() {
             let child = field.child as usize;
             if field.flags & DISCARD == 0 && marked(bitmap, child) {
                 reached[child / 8] |= 1 << (child % 8);
@@ -95,7 +95,7 @@ pub(super) fn install(
     let Some((Node::Object(object), children)) = nodes.split_last_mut() else {
         return Err(INVALID.into());
     };
-    let fields = &mut object.fields;
+    let fields = object.fields.to_mut();
     let count = fields.len();
     if !(1..=MAX_ITEMS).contains(&count) {
         return Err(INVALID.into());

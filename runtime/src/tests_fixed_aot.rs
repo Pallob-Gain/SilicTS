@@ -1363,6 +1363,7 @@ fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
     let Value::RegExpProgram(program) = &fixed.constants()[8] else { panic!() };
     assert!(std::ptr::eq(&**program, &PATTERNS[0].0));
     assert_eq!(checked.constants()[8].string_bytes(), fixed.constants()[8].string_bytes());
+    assert_eq!(pool.linked().string_bytes, checked.constants().iter().map(Value::string_bytes).sum::<usize>());
     assert_eq!(program.find("xa", 0, false, false, || Ok(())).unwrap().unwrap().start, 1);
     let mut first = regexp::Instance::new(program.clone());
     let second = regexp::Instance::new(program.clone());
@@ -1390,6 +1391,24 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
     assert_eq!(borrowed.bytes(), wire);
     assert_eq!(borrowed.storage_bytes(), owned.storage_bytes());
     assert_eq!(fixed.aot_ir().constants, checked.aot_ir().constants);
+
+    use aot::{FixedJsonAction, FixedJsonNode as N, FixedJsonSchema as S};
+    let field = S::field("x", 0, 0, 0, FixedJsonAction::Plain);
+    let nodes = Box::leak(Box::new([
+        N::TextValue("ok"),
+        N::Object { fields: Box::leak(Box::new([field])), direct: None, layout: None },
+    ]));
+    let plan = S::new(linked, end + 5, wire.len(), 3, nodes);
+    let plans = Box::leak(Box::new([plan]));
+    let d = descriptor(&bytes).unwrap();
+    // SAFETY: these plans reproduce the verified two-node schema above.
+    let prepared = unsafe {
+        Package::from_fixed_aot_with_schemas(linked, d, &[], &[], plans)
+    }.unwrap();
+    assert_eq!(prepared.aot_ir().constants, checked.aot_ir().constants);
+    let Some(Value::JsonSchema(materialized)) = prepared.constants.last() else { panic!() };
+    assert_eq!(materialized.storage_bytes(), owned.storage_bytes());
+    assert_eq!(materialized.bytes().as_ptr(), plans[0].wire.as_ptr());
     let mut truncated = linked.to_vec();
     truncated[end + 1..end + 5].copy_from_slice(&65536u32.to_le_bytes());
     assert!(load_image(freeze(truncated), descriptor(&bytes).unwrap()).is_err());

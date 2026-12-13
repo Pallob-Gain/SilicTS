@@ -197,6 +197,7 @@ pub struct Function {
 /// describes, independent of the AOT ABI. Version 2 removed instruction bytes,
 /// exception records and identity checksums from the embedded image.
 /// Version 3 also moves packed record descriptors to linked static tables.
+/// Version 4 links the immutable matcher programs and omits their wire payloads.
 pub const FIXED_EXECUTION_VERSION: u32 = 4;
 
 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -309,6 +310,11 @@ impl FixedLayout {
         Ok(Box::leak(layouts.into_boxed_slice()))
     }
 }
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+pub use super::typed::decode::{Action as FixedJsonAction, linked_json::{FixedJsonSchema, FixedJsonNode}};
+#[cfg(all(target_os = "espidf", not(feature = "json-decode")))]
+pub enum FixedJsonSchema {}
 
 pub use super::fixed_constants::FixedConstants;
 pub use super::text::FixedString;

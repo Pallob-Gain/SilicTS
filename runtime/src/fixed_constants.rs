@@ -106,6 +106,7 @@ impl<const N: usize> FixedConstants<N> {
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                 7 => {
                     let program = &patterns[next_pattern].0;
+                    string_bytes += program.storage_bytes();
                     next_pattern += 1;
                     Value::RegExpProgram(super::regexp::ProgramRef::Fixed(program))
                 }

@@ -2975,3 +2975,21 @@ Reentry and releases invalidate the proof.
 Focused simulator and native checks cover the generated loop, resets,
 instruction accounting and a short second view that must still trap at
 PC 17. See [the regression cases](../../tests/sequence-snapshot-aot.test.mjs).
+
+### Linked JSON plans and worker isolation
+
+S2b, S2d and S5 move the verified schema, key spans, nested packed
+layouts, projection actions and union selection into the generated Rust
+registration. The fixed MCU loader checks offsets and lengths. It
+instantiates private caches and keeps target-sized quota charges. The
+host reader still checks arbitrary packages. Linked verification rejects
+leftover plan parsers while allowing code that decodes live input.
+
+Worker transfers reuse immutable plans, layouts and RegExp programs.
+Each worker has its own mutable state, including the matcher position.
+The checked simulator and ES3C28P both printed
+`schemas 46 46 {"valid":true,"id":27}` on a combined worker and owner
+probe. The board returned to Display. The generated registration compiled
+against the runtime, the focused loader and worker tests passed, and the
+linked-image checks passed for the worker, integration and benchmark
+images. Corrected RegExp storage accounting includes linked patterns.

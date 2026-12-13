@@ -254,10 +254,16 @@ impl Program {
             classes: Cow::Owned(classes),
         })
     }
+    // Preserve the worker template's wire charge for linked matchers.
+    pub(super) fn encoded_len(&self) -> usize {
+        14 + self.source.len() + 8 * self.instructions.len()
+            + self.classes.iter().map(|ranges| 2 + 4 * ranges.len()).sum::<usize>()
+    }
+
     /// Canonical wire bytes for host-side identity/fingerprinting. This is not a
     /// pattern compiler and is unreferenced by MCU execution.
     pub fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(self.encoded_len());
         bytes.extend_from_slice(b"RXP1");
         bytes.push(self.flags);
         bytes.push(self.captures);
@@ -298,16 +304,19 @@ impl Program {
         .filter_map(|(flag, letter)| (self.flags & flag != 0).then_some(letter))
         .collect()
     }
-    pub fn storage_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.source.len()
-            + self.instructions.len() * std::mem::size_of::<Instruction>()
-            + self.classes.len() * std::mem::size_of::<Ranges>()
-            + self
-                .classes
-                .iter()
-                .map(|ranges| ranges.len() * std::mem::size_of::<(u16, u16)>())
-                .sum::<usize>()
+    pub const fn storage_bytes(&self) -> usize {
+        let source = match &self.source { Cow::Borrowed(s) => s.len(), Cow::Owned(s) => s.len() };
+        let ops = match &self.instructions { Cow::Borrowed(s) => s.len(), Cow::Owned(s) => s.len() };
+        let rows = match &self.classes { Cow::Borrowed(s) => *s, Cow::Owned(s) => s.as_slice() };
+        let mut total = std::mem::size_of::<Self>() + source
+            + ops * std::mem::size_of::<Instruction>() + rows.len() * std::mem::size_of::<Ranges>();
+        let mut i = 0;
+        while i < rows.len() {
+            let n = match &rows[i] { Cow::Borrowed(s) => s.len(), Cow::Owned(s) => s.len() };
+            total += n * std::mem::size_of::<(u16, u16)>();
+            i += 1;
+        }
+        total
     }
     /// Conservative temporary-memory charge, including the UTF-16 slow path and
     /// both priority lists plus the bounded epsilon stack. Charge before find.

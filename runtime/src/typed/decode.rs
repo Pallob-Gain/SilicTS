@@ -1,5 +1,5 @@
 // SilicTS typed JSON. Project license not yet selected.
-// Schemas are verified once at package load. Decoding creates only the requested
+// The host verifies schemas once. Decoding creates only the requested
 // values, never a second JSON tree or an intermediate serialized representation.
 use crate::{
     primitives::{self, Primitive},
@@ -14,6 +14,9 @@ use std::mem::{size_of, size_of_val};
 #[path = "projection.rs"]
 mod projection;
 
+#[path = "linked_json.rs"]
+pub(crate) mod linked_json;
+
 const MAX_INPUT: usize = 65536;
 const MAX_DEPTH: usize = 16;
 const MAX_VALUES: usize = 256;
@@ -26,13 +29,15 @@ const INVALID: &str = "invalid typed JSON schema";
 
 #[derive(Debug)]
 pub(crate) struct Schema {
+    #[cfg(feature = "threading")]
+    fixed: Option<&'static linked_json::FixedJsonSchema>,
     bytes: Cow<'static, [u8]>,
     nodes: Box<[Node]>,
     storage: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Action {
+pub enum Action {
     Plain,
     Escaped,
     Indexed,
@@ -43,8 +48,8 @@ enum Action {
     Bool,
 }
 
-#[derive(Debug)]
-struct Field {
+#[derive(Debug, Clone)]
+pub struct Field {
     key: Cow<'static, str>,
     child: u8,
     ordinal: u8,
@@ -102,6 +107,12 @@ struct Alternate {
     prefix: u8,
 }
 
+impl Default for Alternate {
+    fn default() -> Self {
+        Self { shape: Default::default(), indices: [0; MAX_DIRECT], key_bytes: 0, len: 0, prefix: 0 }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Direct {
     shape: crate::object_shapes::SchemaShape,
@@ -115,8 +126,8 @@ struct Direct {
 }
 
 #[derive(Debug)]
-struct Object {
-    fields: Box<[Field]>,
+struct Object<F = Cow<'static, [Field]>> {
+    fields: F,
     direct: Option<Box<Direct>>,
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     layout: Option<crate::record_layout::LayoutRef>,
@@ -130,8 +141,11 @@ enum Literal {
     Text(Cow<'static, str>),
 }
 
+// Preserve the original quota even when the field table lives in flash.
+const NODE_CHARGE: usize = size_of::<Node<Box<[Field]>>>();
+
 #[derive(Debug)]
-enum Node {
+enum Node<F = Cow<'static, [Field]>> {
     Any,
     Bool,
     Number,
@@ -142,7 +156,7 @@ enum Node {
     Array(u16),
     Tuple(Box<[u16]>),
     Record(u16),
-    Object(Object),
+    Object(Object<F>),
     // Index in the first object branch's field table, when needed.
     Union(Box<[u16]>, Option<u16>),
 }
@@ -324,11 +338,7 @@ impl<'a> Reader<'a> {
                         required_count: fields.iter().filter(|f| !f.optional()).count() as u8,
                         alternate: (leaves >= 8).then(|| {
                             self.storage += size_of::<RefCell<Alternate>>();
-                            Box::new(RefCell::new(Alternate {
-                                shape: Default::default(),
-                                indices: [0; MAX_DIRECT],
-                                key_bytes: 0, len: 0, prefix: 0,
-                            }))
+                            Box::new(RefCell::new(Alternate::default()))
                         }),
                         ..Direct::default()
                     }))
@@ -367,7 +377,7 @@ impl<'a> Reader<'a> {
                     }
                 };
                 Node::Object(Object {
-                    fields: fields.into_boxed_slice(),
+                    fields: Cow::Owned(fields),
                     direct,
                     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                     layout,
@@ -469,6 +479,11 @@ fn validate_union(nodes: &[Node], ids: &[u16]) -> crate::Result<Option<u16>> {
 }
 
 impl Schema {
+    #[cfg(feature = "threading")]
+    pub(crate) fn fixed(&self) -> Option<&'static linked_json::FixedJsonSchema> {
+        self.fixed
+    }
+
     #[cfg(any(test, feature = "threading"))]
     pub(crate) fn parse(bytes: &[u8]) -> crate::Result<Self> {
         Self::from_wire(Cow::Owned(bytes.to_vec()))
@@ -483,6 +498,8 @@ impl Schema {
             Cow::Owned(data) => Self::read_nodes(data, |s| Cow::Owned(s.to_owned()))?,
         };
         Ok(Self {
+            #[cfg(feature = "threading")]
+            fixed: None,
             bytes,
             nodes,
             storage,
@@ -531,7 +548,7 @@ impl Schema {
         if !reader.data.is_empty() {
             return Err(INVALID.into());
         }
-        let storage = reader.storage + size_of_val(&nodes[..]);
+        let storage = reader.storage + NODE_CHARGE * nodes.len();
         Ok((nodes.into_boxed_slice(), storage))
     }
 

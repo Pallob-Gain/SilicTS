@@ -311,7 +311,7 @@ Typed input is bounded to 65,536 UTF-8 bytes, 16 container levels, 256 decoded v
 
 The host reports `json-base64` only for verified schemas containing tag 14. The decoder accepts the standard Base64 alphabet with canonical padding and JSON escapes such as `\/`. Invalid Base64 is a `range` error. Invalid JSON escapes are `syntax` errors. The decoder transfers decoded storage to the Buffer registry and drops a partial result on failure.
 
-The wire encoding stays identical in [fixed images](aot-abi-v5.md#fixed-execution-descriptor-version-4). The fixed loader borrows the schema bytes, declared key text and string literals directly from the linked image. It still validates the nodes and builds an owner-local decoding table. Ordinary package readers own the wire bytes. Both paths charge the same logical storage and return independent decoded values.
+The wire encoding stays identical in [fixed images](aot-abi-v5.md#fixed-execution-descriptor-version-4). The fixed loader borrows the schema bytes, declared key text and string literals directly from the linked image. The build host validates the nodes. The generated registration supplies the field tables, packed layouts, projection actions and union choices. Each owner builds its local node array and caches from that plan. Ordinary package readers own the wire bytes. Both paths charge the same logical storage and return independent decoded values.
 
 ### Literal string switches
 

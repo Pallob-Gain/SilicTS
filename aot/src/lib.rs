@@ -1456,8 +1456,23 @@ fn emit_registration_impl(
     let flash_pool = fixed.is_some()
         && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
         && program.constants.iter().all(flash_constant);
+    let json_plans = fixed.is_some() && program.constants.iter()
+        .any(|entry| matches!(entry, uvm_runtime::aot::Constant::JsonSchema(_)));
     if let Some(image) = fixed {
         emit_fixed_execution(&mut out, program, image)?;
+        if json_plans {
+            use uvm_runtime::aot::{Constant, FixedJsonSchema, FixedString};
+            let mut spans = FixedString::image_spans(image, 10)?.into_iter();
+            out.push_str("use uvm_runtime::aot::{FixedJsonSchema as S, FixedJsonNode as N};\nstatic FIXED_JSON: &[S] = &[\n");
+            for constant in &program.constants {
+                let Constant::JsonSchema(wire) = constant else { continue };
+                let (start, len) = spans.next().ok_or("missing fixed schema")?;
+                if wire != &image[start..start + len] { return Err("mismatched fixed schema".into()); }
+                out.push_str(&FixedJsonSchema::registration(wire, start)?);
+            }
+            if spans.next().is_some() { return Err("unexpected fixed schema".into()); }
+            out.push_str("];\n");
+        }
         emit_fixed_image(&mut out, package_path, image);
         if flash_pool {
             writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns);", program.constants.len()).unwrap();
@@ -1475,7 +1490,9 @@ fn emit_registration_impl(
         } else {
             "&[]"
         };
-        if flash_pool {
+        if json_plans {
+            format!("unsafe {{ Package::from_fixed_aot_with_schemas(bytes, &FIXED_EXECUTION, {registry}, {async_registry}, FIXED_JSON) }}?")
+        } else if flash_pool {
             format!("unsafe {{ Package::from_fixed_aot_with_constants(bytes, &FIXED_EXECUTION, {registry}, {async_registry}, &FIXED_CONSTANTS) }}?")
         } else {
             format!("unsafe {{ Package::from_fixed_aot_execution_with_registries(bytes, &FIXED_EXECUTION, {registry}, {async_registry}) }}?")

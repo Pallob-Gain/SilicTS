@@ -165,6 +165,10 @@ test('fixed execution links omit general proof work without rejecting live guard
 	for (const name of ['uvm_runtime::prepare_handlers', 'uvm_runtime::verify_function_full', 'uvm_runtime::verify_binding_calls', 'uvm_runtime::aot::fingerprint',
 		'uvm_runtime::typed::read', 'uvm_runtime::typed::verify::verify_registers',
 		'<uvm_runtime::typed::reps::Rep>::decode', '<uvm_runtime::Function>::check_register',
+		'<uvm_runtime::Package>::from_execution_source::<true, true, false, false>',
+		'<uvm_runtime::typed::decode::Schema>::read_nodes', 'uvm_runtime::typed::decode::Schema::from_wire',
+		'uvm_runtime::typed::decode::Reader::node', 'uvm_runtime::typed::decode::projection::install',
+		'<uvm_runtime::regexp::Program>::decode', 'uvm_runtime::typed::decode::validate_union',
 		'uvm_runtime::package_version', '<uvm_runtime::Package>::from_execution_source::<true, true, false>', '<uvm_runtime::Package>::from_execution_source::<false, true>', '<uvm_runtime::Package>::from_execution_source::<true, true>']) {
 		const symbols = `42001000 t ${name}\n`;
 		assert.throws(() => validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'build-time' }), /retained build-time execution validators/);
@@ -179,6 +183,10 @@ test('fixed execution links omit general proof work without rejecting live guard
 	assert.deepEqual(validateFirmwareExecutionValidatorSymbols([
 		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false>',
 		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false, true>',
+		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false, false, true>',
+		'42001000 t <uvm_runtime::typed::decode::Schema>::decode',
+		'42001000 t uvm_runtime::typed::decode::projection::projected_object',
+		'42001000 t uvm_runtime::regexp::Program::find',
 		'42001000 t <core::option::Option<usize>>::map::<<uvm_runtime::Package>::from_execution_source<false, true>::{closure#3}>',
 		'42001000 t uvm_runtime::crc32_update',
 		'42001000 t <uvm_runtime::Reader>::skip',

@@ -112,12 +112,18 @@ enum Data {
     Primitive(super::primitives::Primitive),
     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
     BigInt(u8, Vec<u8>),
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-decode", not(feature = "fixed-aot"))))]
     JsonSchema(Vec<u8>),
-    #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-decode", feature = "fixed-aot")))]
+    FixedJsonSchema(&'static aot::FixedJsonSchema),
+    #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", not(feature = "fixed-aot"))))]
     RegExpProgram(Vec<u8>),
-    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", feature = "fixed-aot")))]
+    FixedRegExpProgram(&'static super::regexp::Program),
+    #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", not(feature = "fixed-aot"))))]
     RecordLayout(Vec<(String, u8)>, u16),
+    #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", feature = "fixed-aot")))]
+    FixedRecordLayout(&'static super::record_layout::Layout),
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     WellKnownSymbol(u8),
     Bool(bool),
@@ -178,10 +184,31 @@ impl Data {
         match value {
             Value::String(text) => Ok(Self::text(text)),
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-            Value::JsonSchema(schema) => Ok(Self::JsonSchema(schema.bytes().to_vec())),
-            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            Value::JsonSchema(schema) => {
+                // A fixed worker only needs the immutable plan. Keep the wire
+                // reader out of fixed firmware, including its worker path.
+                #[cfg(any(not(target_os = "espidf"), feature = "fixed-aot"))]
+                if let Some(plan) = schema.fixed() {
+                    return Ok(Self::FixedJsonSchema(plan));
+                }
+                #[cfg(all(target_os = "espidf", feature = "fixed-aot"))]
+                return Err("missing linked worker JSON schema".into());
+                #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-aot")))]
+                Ok(Self::JsonSchema(schema.bytes().to_vec()))
+            }
+            #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", feature = "fixed-aot")))]
+            Value::RegExpProgram(super::regexp::ProgramRef::Fixed(program)) =>
+                Ok(Self::FixedRegExpProgram(program)),
+            #[cfg(all(target_os = "espidf", feature = "fixed-aot", feature = "regexp"))]
+            Value::RegExpProgram(_) => Err("missing linked worker regular expression".into()),
+            #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", not(feature = "fixed-aot"))))]
             Value::RegExpProgram(program) => Ok(Self::RegExpProgram(program.encode())),
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", feature = "fixed-aot")))]
+            Value::RecordLayout(super::record_layout::LayoutRef::Fixed(layout)) =>
+                Ok(Self::FixedRecordLayout(layout)),
+            #[cfg(all(target_os = "espidf", feature = "fixed-aot", feature = "packed-records"))]
+            Value::RecordLayout(_) => Err("missing linked worker record layout".into()),
+            #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", not(feature = "fixed-aot"))))]
             Value::RecordLayout(layout) => Ok(Self::RecordLayout(
                 layout
                     .fields()
@@ -349,16 +376,22 @@ impl Data {
             Self::BigInt(sign, bytes) => Value::BigInt(
                 super::bigint::BigInt::from_bytes(*sign, bytes).expect("validated thread BigInt"),
             ),
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            #[cfg(any(not(target_os = "espidf"), all(feature = "json-decode", feature = "fixed-aot")))]
+            Self::FixedJsonSchema(plan) => Value::JsonSchema(Rc::new(plan.instantiate())),
+            #[cfg(any(not(target_os = "espidf"), all(feature = "json-decode", not(feature = "fixed-aot"))))]
             Self::JsonSchema(bytes) => Value::JsonSchema(Rc::new(
                 crate::typed::decode::Schema::parse(bytes).expect("validated thread JSON schema"),
             )),
-            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", feature = "fixed-aot")))]
+            Self::FixedRegExpProgram(program) => Value::RegExpProgram(super::regexp::ProgramRef::Fixed(program)),
+            #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", not(feature = "fixed-aot"))))]
             Self::RegExpProgram(bytes) => Value::RegExpProgram(super::regexp::ProgramRef::local(
                 super::regexp::Program::decode(bytes)
                     .expect("validated immutable thread RegExp program"),
             )),
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", feature = "fixed-aot")))]
+            Self::FixedRecordLayout(layout) => Value::RecordLayout(super::record_layout::LayoutRef::Fixed(layout)),
+            #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", not(feature = "fixed-aot"))))]
             Self::RecordLayout(fields, class_id) => Value::RecordLayout(super::record_layout::LayoutRef::new(
                 super::record_layout::Layout::checked(fields.clone(), *class_id)
                     .expect("validated immutable thread record layout"),
@@ -419,11 +452,18 @@ impl Data {
         match self {
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Self::BigInt(_, v) => v.len(),
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+            #[cfg(any(not(target_os = "espidf"), all(feature = "json-decode", feature = "fixed-aot")))]
+            Self::FixedJsonSchema(plan) => plan.wire.len(),
+            #[cfg(any(not(target_os = "espidf"), all(feature = "json-decode", not(feature = "fixed-aot"))))]
             Self::JsonSchema(bytes) => bytes.len(),
-            #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
+            #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", feature = "fixed-aot")))]
+            Self::FixedRegExpProgram(program) => program.encoded_len(),
+            #[cfg(any(not(target_os = "espidf"), all(feature = "regexp", not(feature = "fixed-aot"))))]
             Self::RegExpProgram(bytes) => bytes.len(),
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", feature = "fixed-aot")))]
+            Self::FixedRecordLayout(layout) => layout.fields().iter().map(|field| field.key.len() + 3).sum::<usize>()
+                + if layout.class_id == 0 { 0 } else { 2 },
+            #[cfg(any(not(target_os = "espidf"), all(feature = "packed-records", not(feature = "fixed-aot"))))]
             Self::RecordLayout(fields, class_id) => fields.iter().map(|(key, _)| key.len() + 3).sum::<usize>()
                 + if *class_id == 0 { 0 } else { 2 },
             Self::String(v) => v.len(),
@@ -2742,6 +2782,90 @@ mod tests {
     }
 }
 
+#[cfg(all(test, not(target_os = "espidf")))]
+mod json_transfer_tests {
+    use super::*;
+    use crate::aot::{FixedJsonAction as A, FixedJsonNode as N, FixedJsonSchema as S};
+    use crate::typed::decode::Schema;
+
+    // Keep id and validate the discarded label. Each owner needs its own
+    // mutable shape cache even when its field names and wire are in flash.
+    const WIRE: &[u8] = &[
+        2, 0, 3, 0, 2, 3, 6, 2, 0,
+        2, 0, b'i', b'd', 0, 0, 0,
+        5, 0, b'l', b'a', b'b', b'e', b'l', 1, 0, 0,
+        1,
+    ];
+    static NODES: &[N] = &[
+        N::Number,
+        N::Text,
+        N::Object {
+            fields: &[
+                S::field(S::text(WIRE, 11, 2), 0, 0, 0, A::Number),
+                S::field(S::text(WIRE, 18, 5), 1, 0, 1, A::Text),
+            ],
+            direct: Some((2, 1, 2, false)),
+            layout: None,
+        },
+    ];
+    static PLAN: S = S::new(WIRE, 0, WIRE.len(), 7, NODES);
+
+    fn exercise(schema: &Schema) {
+        let mut values = values::Registry::default();
+        let mut buffers = buffers::Registry::default();
+        for input in [r#"{"id":7,"label":"x"}"#, r#"{"label":"y","id":7}"#] {
+            let value = schema.decode(input, &mut values, &mut buffers, &mut 0).unwrap();
+            let Value::Object(object) = value else { panic!("expected a projection") };
+            let owner = object.borrow();
+            assert_eq!(owner.properties.find("id"), Some(0));
+            assert_eq!(owner.properties.get(0).unwrap().value.as_ref(), &Value::Number(7.0));
+            assert!(owner.properties.find("label").is_none());
+        }
+        let error = schema.decode(r#"{"id":7,"label":0}"#, &mut values, &mut buffers, &mut 0).unwrap_err();
+        assert_eq!((error.code, error.path.as_str()), ("kind", "$.label"));
+    }
+
+    #[test]
+    fn fixed_worker_schemas_share_the_plan_and_rebuild_local_state() {
+        let value = Value::JsonSchema(Rc::new(PLAN.instantiate()));
+        assert!(Data::from_value(&value).is_err());
+        let template = Arc::new(Data::from_constant(&value).unwrap());
+        drop(value);
+        let charge = Schema::parse(WIRE).unwrap().storage_bytes();
+        assert_eq!(template.bytes(), WIRE.len());
+        let workers = [0, 1].map(|_| {
+            let template = Arc::clone(&template);
+            std::thread::spawn(move || {
+                let Value::JsonSchema(schema) = template.value() else { panic!() };
+                let Value::JsonSchema(other) = template.value() else { panic!() };
+                assert!(!Rc::ptr_eq(&schema, &other));
+                for owner in [schema, other] {
+                    assert!(std::ptr::eq(owner.fixed().unwrap(), &PLAN));
+                    assert!(std::ptr::eq(owner.bytes(), PLAN.wire));
+                    assert_eq!(owner.storage_bytes(), charge);
+                    exercise(&owner);
+                }
+            })
+        });
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn checked_worker_schemas_keep_the_wire_fallback() {
+        let value = Value::JsonSchema(Rc::new(Schema::parse(WIRE).unwrap()));
+        assert!(Data::from_value(&value).is_err());
+        let data = Data::from_constant(&value).unwrap();
+        drop(value);
+        assert_eq!(data.bytes(), WIRE.len());
+        let Value::JsonSchema(schema) = data.value() else { panic!() };
+        assert!(schema.fixed().is_none());
+        assert_eq!(schema.bytes(), PLAN.wire);
+        exercise(&schema);
+    }
+}
+
 #[cfg(all(test, any(not(target_os = "espidf"), feature = "regexp")))]
 mod regexp_transfer_tests {
     use super::*;
@@ -2752,10 +2876,45 @@ mod regexp_transfer_tests {
         crate::regexp::ProgramRef::local(crate::regexp::Program::decode(&bytes).unwrap())
     }
     #[test]
+    #[cfg(any(not(target_os = "espidf"), feature = "fixed-aot"))]
+    fn linked_matchers_share_instructions_but_keep_private_last_index() {
+        use crate::aot::{FixedRegExp, FixedRegExpOp as Op};
+        use crate::regexp::{Instance, ProgramRef};
+        static PATTERN: FixedRegExp = FixedRegExp::new(
+            "[ac]", 1, 0, 1, &[Op::new(0, 0, 0, 0), Op::new(1, 0, 0, 0)],
+            &[std::borrow::Cow::Borrowed(&[(97, 97), (99, 99)])],
+        );
+        let source = Value::RegExpProgram(ProgramRef::Fixed(&PATTERN.0));
+        assert!(Data::from_value(&source).is_err());
+        let data = Data::from_constant(&source).unwrap();
+        let wire = PATTERN.0.encode();
+        assert_eq!(data.bytes(), wire.len());
+        assert_eq!(PATTERN.0.encoded_len(), wire.len());
+        let charge = crate::regexp::Program::decode(&wire).unwrap().storage_bytes();
+        let mut original = Instance::new(ProgramRef::Fixed(&PATTERN.0));
+        original.last_index = Value::Number(8.0);
+        std::thread::spawn(move || {
+            let restored = data.value();
+            assert_eq!(restored.string_bytes(), charge);
+            let Value::RegExpProgram(program) = restored else { panic!() };
+            assert!(std::ptr::eq(&*program, &PATTERN.0));
+            let mut local = Instance::new(program);
+            assert_eq!(local.last_index, Value::Number(0.0));
+            let found = local.program.find("bc", 0, false, false, || Ok(())).unwrap().unwrap();
+            assert_eq!((found.start, found.end), (1, 2));
+            local.last_index = Value::Number(found.end as f64);
+            assert_eq!(local.last_index, Value::Number(2.0));
+        }).join().unwrap();
+        assert_eq!(original.last_index, Value::Number(8.0));
+    }
+
+    #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-aot")))]
+    #[test]
     fn immutable_regexp_programs_restore_on_worker_without_moving_rc() {
         let original = program();
         let bytes = original.encode();
-        let data = Data::RegExpProgram(bytes.clone());
+        let data = Data::from_constant(&Value::RegExpProgram(original.clone())).unwrap();
+        assert_eq!(original.encoded_len(), bytes.len());
         assert_eq!(data.bytes(), bytes.len());
         let copied = std::thread::spawn(move || {
             let Value::RegExpProgram(restored) = data.value() else {
@@ -2800,6 +2959,37 @@ mod regexp_transfer_tests {
 mod record_layout_transfer_tests {
     use super::*;
     #[test]
+    #[cfg(any(not(target_os = "espidf"), feature = "fixed-aot"))]
+    fn linked_layouts_preserve_table_identity_charges_and_class_id() {
+        use crate::aot::{FixedField, FixedLayout};
+        use crate::record_layout::LayoutRef;
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Data>();
+        static FIELDS: &[FixedField] = &[
+            FixedField::new("flag", 12, 0),
+            FixedField::new("id", 11, 8),
+            FixedField::new("name", 13, 0),
+        ];
+        static SIMPLE: FixedLayout = FixedLayout::new(FIELDS);
+        static BRANDED: FixedLayout = FixedLayout::with_class(FIELDS, 0xabcd);
+        for (layout, id) in [(&SIMPLE.layout, 0), (&BRANDED.layout, 0xabcd)] {
+            let value = Value::RecordLayout(LayoutRef::Fixed(layout));
+            assert!(Data::from_value(&value).is_err());
+            let data = Data::from_constant(&value).unwrap();
+            assert_eq!(data.bytes(), 4 + 2 + 4 + 9 + if id == 0 { 0 } else { 2 });
+            std::thread::spawn(move || {
+                let Value::RecordLayout(restored) = data.value() else { panic!() };
+                assert!(std::ptr::eq(&*restored, layout));
+                assert_eq!(restored.class_id, id);
+                assert_eq!(restored.byte_len(), 16);
+                assert_eq!(restored.fields()[2].offset, 0);
+                assert!(restored.mixed());
+            }).join().unwrap();
+        }
+    }
+
+    #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-aot")))]
+    #[test]
     fn class_layout_metadata_preserves_both_id_bytes_for_worker_execution() {
         use crate::record_layout::{Layout, LayoutRef};
         let layout = Layout::checked(vec![("x".into(), 11)], 0xabcd).unwrap();
@@ -2811,6 +3001,7 @@ mod record_layout_transfer_tests {
         assert!(Data::from_value(&source).is_err());
     }
 
+    #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-aot")))]
     #[test]
     fn packed_record_layouts_restore_as_owner_local_metadata() {
         let fields = vec![
@@ -2820,7 +3011,7 @@ mod record_layout_transfer_tests {
         ];
         let original = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(fields.clone()).unwrap());
         let original_ptr = std::ptr::from_ref(&*original) as usize;
-        let data = Data::RecordLayout(fields, 0);
+        let data = Data::from_constant(&Value::RecordLayout(original.clone())).unwrap();
         assert_eq!(data.bytes(), 5 + 4 + 4 + 9);
         let copied = std::thread::spawn(move || {
             let Value::RecordLayout(layout) = data.value() else {
