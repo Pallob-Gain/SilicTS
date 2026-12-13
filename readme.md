@@ -3,19 +3,51 @@
   SilicTS
 </h1>
 
-**SilicTS compiles TypeScript and TSX into native machine code for embedded systems.**
-Write a sensor driver, a touchscreen interface or a web server in TypeScript.
-The default firmware build uses LLVM ahead-of-time compilation, so the chip
-executes your application directly without a JavaScript engine or bytecode interpreter.
+**Build embedded interfaces with TSX and compile your TypeScript application to native machine code.**
 
-**Our goal is to match the speed of hand-written C++ or Rust on the same hardware.**
-We prioritize execution speed, then RAM use, then flash size. SilicTS is experimental
-and supports a [strict subset of TypeScript](docs/feature-status.md).
+SilicTS aims to make building a touchscreen app for a microcontroller as
+straightforward as building a web interface. Describe your layout and style
+the controls in TSX. Write a TypeScript handler for a tap or a new sensor
+reading. When the handler changes state, SilicTS updates the native LVGL
+widgets that depend on it. You can leave touch coordinates and redraws to
+the UI layer.
 
-The firmware toolchain currently supports **ESP32-S3**. We plan to expand
-support to most embedded platforms over time.
+The same TypeScript application can read sensors, control hardware or serve
+a web dashboard. LLVM compiles it ahead of time, so the chip runs native
+code without a JavaScript engine or bytecode interpreter.
 
-[Build firmware](#set-up-the-firmware-toolchain) · [Run the simulator](#quick-start) · [Device benchmarks](#performance-on-the-esp32-s3) · [Documentation](docs/README.md)
+**Our performance goal is to match hand-written C++ or Rust on the same hardware.**
+We prioritize execution speed, then RAM use, then flash size. SilicTS is
+experimental and supports a [strict subset of TypeScript](docs/feature-status.md).
+The firmware toolchain currently targets **ESP32-S3**. We plan to support
+most embedded platforms over time.
+
+[Run the counter](#quick-start) · [Build firmware](#set-up-the-firmware-toolchain) · [Device benchmarks](#performance-on-the-esp32-s3) · [Documentation](docs/README.md)
+
+## A touchscreen in TSX
+
+In this simplified [counter](examples/counter/app.tsx), one tap changes a
+single value. Both labels update automatically.
+
+```tsx
+import { View, Text, Button, state } from '@silicts/ui';
+
+export function App() {
+	const count = state(0);
+	return (
+		<View style={{ flex: 1, alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+			<Text style={{ fontSize: 32 }}>Count: {count.value}</Text>
+			<Text>Double: {count.value * 2}</Text>
+			<Button onClick={() => count.value++}>Increase</Button>
+		</View>
+	);
+}
+```
+
+The [entry point](examples/counter/main.ts) handles display and touch
+wiring separately. You can preview the screen in the desktop simulator
+and use the same component on the device. For a larger example, explore
+[Widgets](examples/widgets/README.md) with tabs, charts and an on-screen keyboard.
 
 ## Compilation and execution
 

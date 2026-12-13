@@ -2199,3 +2199,11 @@ archived designs. Superseded local workflow instructions were replaced
 with links to the preserved material. Project naming guidance lives in
 [AGENTS.md](../../AGENTS.md). Checked all tracked SilicTS README filenames
 and content for assistant names.
+
+### Embedded UI in the project introduction
+
+The [main README](../../readme.md) puts declarative touchscreen UI and
+native TypeScript firmware together. Compiled the TSX snippet with the
+counter entry point and ran two simulated taps. The displayed counts
+were 0, 1, 2 and the doubled values were 0, 2, 4. Both text bindings
+updated each time.
