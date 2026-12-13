@@ -77,11 +77,9 @@ test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and 
 	const input = join(directory, 'resume.uvm');
 	const emitIr = join(directory, 'resume.ll');
 	await writeFile(input, compileSource(`
-		async function value(fail: boolean): Promise<number> {
+		// Constants can be rematerialized. Use parameters to exercise real resume slots.
+		async function value(fail: boolean, success: number, base: number, failure: number): Promise<number> {
 			// An edge-only slot before the shared input changes its packed index.
-			const success = 2.5;
-			const base = 10.25;
-			const failure = 3.5;
 			try {
 				await (fail ? Promise.reject(new Error('rejected')) : Promise.resolve());
 				return base + success;
@@ -111,8 +109,8 @@ test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and 
 		console.log(await sample(gauge, 3));
 		console.log(await sample(gauge, 4));
 		console.log(gauge.count);
-		console.log(await value(false));
-		console.log(await value(true));
+		console.log(await value(false, 2.5, 10.25, 3.5));
+		console.log(await value(true, 2.5, 10.25, 3.5));
 		console.log('done');
 	`, { fileName: join(directory, 'resume.ts'), target: 'desktop', packageVersion: 38 }));
 	const app = await buildAot({ input, output: join(directory, 'resume' + suffix), clang, emitIr,

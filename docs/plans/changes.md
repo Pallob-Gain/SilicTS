@@ -2822,3 +2822,11 @@ Use two direct awaits for the value and the consumer on a successful synchronous
 ### Five implementations behind an inherited interface method
 
 A transparent inherited method with five inner overrides used to enter the shared outer method and repeat the inner lookup. Pool the same eight possible target calls across the two eligible sites per wrapper, preserving the ID run and family limits. One-, two- and five-implementation tests exercise direct selectors, a grandchild and a factory returning a base interface. A second large site still calls the shared wrapper and selects the same override. Twelve class cases and the family-budget gate passed, including checked and linked execution. The five-way selector fixture grew from 5,466 to 5,718 package bytes. That is a package comparison, not linked flash.
+
+### S4 resume coverage after constant reconstruction
+
+The numeric resume fixture now takes three binary64 arguments. The compiler
+can rematerialize literal initializers, so those literals no longer exercised
+the differing success and rejection slot masks. The regression still checks
+the packed slot index, failure PCs, checked loads and identical results in
+the interpreter and linked native binary. The focused rerun passed.
