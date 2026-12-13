@@ -5,7 +5,7 @@ import { OP } from './bytecode.mjs';
 // Only simple, read-only bodies may share the loop registers. In
 // particular a callback that mutates through an alias stays a real call
 // and every iteration reloads the source after the previous invocation.
-function inlineBody(compiler, literal, reduce) {
+function inlineBody(compiler, literal, reduce, channel = false) {
 	if (!ts.isArrowFunction(literal) || literal.modifiers?.length ||
 		!literal.parameters.every(p => ts.isIdentifier(p.name) && !p.initializer && !p.dotDotDotToken)) return;
 	const typed = compiler.packageVersion === 38;
@@ -56,6 +56,14 @@ function inlineBody(compiler, literal, reduce) {
 			if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') reads.set(node, 'length');
 			else if (node.argumentExpression && same(node.argumentExpression, reduce ? 2 : 1)) reads.set(node, 'item');
 			else return false;
+			return true;
+		}
+		// A second packed channel is also a checked indexed load. Evaluate
+		// the capture inside the callback, after the primary read. This keeps
+		// short inputs, empty loops and a captured cell's TDZ observable.
+		if (channel && ts.isElementAccessExpression(node) && ts.isIdentifier(node.expression) &&
+			same(node.argumentExpression, 1) && compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(node.expression)) === 12) {
+			channel = false;
 			return true;
 		}
 		return false;
@@ -113,7 +121,9 @@ export function namedPackedCallback(compiler, declaration) {
 	}
 	const plans = [];
 	for (const argument of argumentsUsed) {
-		const inline = inlineBody(compiler, arrow, argument.parent.expression.name.text === 'reduce');
+		const expression = argument.parent.expression;
+		const mix = expression.name.text === 'map' && compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(expression.expression)) === 12;
+		const inline = inlineBody(compiler, arrow, expression.name.text === 'reduce', mix);
 		if (!inline) return;
 		plans.push({ argument, arrow, inline });
 	}
@@ -125,7 +135,8 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 	const reduce = name === 'reduce', typed = compiler.packageVersion === 38;
 	const args = language.args(fn, node, 1, 2, reduce);
 	const named = compiler.asyncLanguage.packedCallbacks.get(args[0]);
-	const literal = named?.arrow ?? args[0], inline = named?.inline ?? inlineBody(compiler, literal, reduce);
+	const literal = named?.arrow ?? args[0];
+	const inline = named?.inline ?? inlineBody(compiler, literal, reduce, name === 'map' && viewKind === 12);
 	const callback = inline ? undefined : fn.expression(literal);
 	const extra = args[1] ? fn.expression(args[1]) : fn.loadConstant(undefined, node);
 	if (!inline) language.op(fn, 35, [callback], node);

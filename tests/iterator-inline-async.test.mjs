@@ -241,6 +241,42 @@ console.log('end');
 	assert.match(ir, new RegExp('store double %await_(?:bits|number)_' + pc + ', ptr %r' + result + '\\b'));
 }));
 
+test('alternating awaits preserve intervening effects and defer scalar spills until a scheduler decline',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function consume() {
+	let total = 0;
+	for (let i = 0; i < 24; i++) {
+		total += await i;
+		if (i === 1) console.log('step', total);
+		await (i + 1);
+	}
+	console.log('sum', total);
+}
+async function peer() {
+	await 0;
+	console.log('peer 1');
+	await 0;
+	console.log('peer 2');
+}
+const work = consume();
+const other = peer();
+console.log('start');
+await work;
+await other;
+console.log('end');
+`, ['start', 'peer 1', 'peer 2', 'step 1', 'sum 276', 'end'], ir => {
+	const probes = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 2\)/g)];
+	assert.equal(probes.length, 2);
+	for (const probe of probes) {
+		const [, pc, input] = probe;
+		const spill = ir.indexOf('spill_' + pc + ':', probe.index);
+		assert.ok(spill > probe.index);
+		assert.ok(ir.indexOf('%flushed_status_' + pc + '_' + input + ' =', probe.index) > spill);
+	}
+	assert.ok(ir.includes('%await_bits_' + probes[0][1] + ' = load'));
+	assert.ok(!ir.includes('%await_bits_' + probes[1][1] + ' = load'));
+}));
+
 test('a conditional private iterator keeps its done flag and accumulator native on ready turns',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function consume() {

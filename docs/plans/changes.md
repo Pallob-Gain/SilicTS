@@ -2506,3 +2506,20 @@ On a grouped scalar allocation, a matching live page supplies its own
 slot descriptor without a temporary owner or displacement of the two
 ordinary cached layouts. Seven speed-feature heap tests passed, including
 three interleaved layouts, aliases, sparse releases and cleanup.
+
+### S2c, S3a, S3b and S4 · Native transforms and continuations
+
+Two packed inputs can share the destination backing. The emitter keeps
+source order and checks a common index against the shortest view. Shifted
+indices keep separate checks. A short map can capture a second stable
+channel. An invalid read still reaches the first failing instruction.
+
+After a conditional call the selected owner can feed a field read, length
+or strict equality without copying the returned reference. Scalar loops
+can carry native state through distinct ready await sites. Declining the
+immediate path still publishes live values and respects queued work.
+
+All 57 release comparisons across the reference, packed channel, class
+and async iterator files passed. A separate ESP32-S3 link found four
+packed mix sites, six forwarded call sites and eight awaits in the IR.
+No device throughput is inferred from these counts.

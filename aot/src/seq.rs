@@ -58,6 +58,7 @@ struct ViewMap {
     item: usize,
     read_op: usize,
     write_op: usize,
+    channel_index: Option<usize>,
 }
 
 impl ViewMap {
@@ -95,9 +96,28 @@ impl ViewMap {
             || !matches!(op(store - 1), V { opcode: 3, a, c: 0, .. } if a == output + 2)
             || !matches!(op(end - 1), V { opcode: 4, a, b, c } if a == index && b == index && c == one)
             || !matches!(op(end), Operation::Jump { target } if target == head)
-            || !f.blocks[read + 2..store - 3].iter().all(|b|
-                matches!(super::bitwise::decode(b.operation), V { opcode: 0 | 3..=8 | 13 | 60 | 90..=96, .. }))
         { return None; }
+
+        // A packed callback may read one captured channel at its current
+        // index. Narrow only a dedicated copy of that same bounded counter.
+        // Borrow eligibility and the second channel's own bound are separate.
+        let body = &f.blocks[read + 2..store - 3];
+        let mut channel_index = None;
+        for b in body {
+            if matches!(super::bitwise::decode(b.operation), V { opcode: 0 | 3..=8 | 13 | 60 | 90..=96, .. }) {
+                continue;
+            }
+            if channel_index.is_some_and(|(_, pc)| (pc..=pc + 1).contains(&b.pc)) { continue; }
+            let pc = b.pc + 2;
+            if channel_index.is_some() || read_op != 36 || write_op != 37 || pc + 1 >= store - 3 { return None; }
+            let V { opcode: 38, a: cell, c: 0, .. } = b.operation else { return None };
+            if !copy(pc - 1, cell + 1, index)
+                || !matches!(op(pc), V { opcode: 54, b: 36, c, .. } if c == ((2 << 16) | cell))
+                || !matches!(op(pc + 1), Operation::ProvenUnwrap)
+                || cell < f.arity
+            { return None; }
+            channel_index = Some((cell + 1, pc));
+        }
 
         let rebound = binds_result(f, end, ignored, result);
         // Nothing can enter partway, replace a receiver, observe the ignored
@@ -116,7 +136,8 @@ impl ViewMap {
             }
             for r in writes(block.operation).into_iter().flatten() {
                 if rebound && pc == end + 1 && r == ignored { continue; }
-                if r == source && (head - 7..=end).contains(&pc)
+                if channel_index.is_some_and(|(slot, get)| r == slot && pc != get - 1)
+                    || r == source && (head - 7..=end).contains(&pc)
                     || slots.iter().any(|&(s, def)| r == s && pc != def && !(r == index && pc == end - 1))
                 { return None; }
             }
@@ -132,10 +153,12 @@ impl ViewMap {
             });
             if invalid { return None; }
         }
-        Some(Self { length, length_copy, index, more, read, store, input, output, item, read_op, write_op })
+        Some(Self { length, length_copy, index, more, read, store, input, output, item, read_op, write_op,
+            channel_index: channel_index.map(|(slot, _)| slot) })
     }
 
     fn windows(&self, a: &Analysis) -> Option<[Read; 2]> {
+        if self.channel_index.is_some() { return None; } // Acquire all three together.
         let Self { length, index, read, store, input, output, item, read_op, write_op, .. } = *self;
         let value = output + 2;
         let &(checked, tag) = a.read_checks.get(&(read + 1))?;
@@ -274,8 +297,8 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
         if let Some(map) = ViewMap::recognize(program, function, head, end) {
             // The counter starts at zero and increments by one only when
             // below a successful u32 snapshot. Do not narrow the mapped value.
-            let indices = [map.index, map.input + 1, map.output + 1];
-            if indices.iter().all(|&r| kinds[r].numeric()) {
+            let indices = [map.index, map.input + 1, map.output + 1].into_iter().chain(map.channel_index);
+            if indices.clone().all(|r| kinds[r].numeric()) {
                 for r in indices { kinds[r] = Kind::UInt32; }
                 kinds[map.length] = Kind::UInt32;
                 kinds[map.length_copy] = Kind::UInt32;
@@ -965,8 +988,8 @@ impl Fixed {
 #[derive(Clone, Copy)]
 pub(super) struct Read {
     pc: usize,
-    // PC and receiver of the other side of a checked dense map or
-    // borrowed packed transform. A single indexed store uses an alias PC.
+    // PC and receiver of the other side of a checked dense map.
+    // A single indexed store uses an alias PC.
     pair: Option<(usize, usize)>,
     length: Option<usize>,
     copy: Option<usize>,
@@ -980,11 +1003,37 @@ pub(super) struct Read {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct Channel {
+    pc: usize,
+    receiver: usize,
+    destination: usize,
+    tag: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Transform {
+    first: Channel,
+    second: Option<Channel>,
+    store: usize,
+    shared_index: bool,
+}
+
+impl Transform {
+    fn sites(self) -> impl Iterator<Item = usize> {
+        [Some(self.first.pc), self.second.map(|s| s.pc), Some(self.store)].into_iter().flatten()
+    }
+
+    fn ty(self) -> &'static str {
+        if self.second.is_some() { "{ ptr, ptr, ptr, i32, i32, i32 }" } else { "{ ptr, ptr, i32, i32 }" }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Byte,
     Packed(u8),
-    TransformRead(u8, Option<usize>),
-    TransformStore(u8, u8, Option<usize>),
+    TransformRead(u8, Option<usize>, Transform),
+    TransformStore(u8, Option<usize>, Transform),
     Numeric(usize),
     ViewStore(usize, Kind),
     Number,
@@ -1041,14 +1090,11 @@ impl Loops {
                 }
             }
             let effects: Vec<_> = region.iter().filter(|b| !analysis.pure[b.pc]).collect();
-            if let [aliases @ .., src, read, dst, store] = effects.as_slice() {
-                if result.indexed.len() + result.fixed.len() <= 2
-                    && src.pc + 2 == read.pc && dst.pc + 3 == store.pc
-                {
-                    if let Some(pair) = Read::packed_transform(function, analysis, start, end, read.pc, store.pc, aliases) {
-                        result.indexed.extend(pair);
-                        continue;
-                    }
+            let available = 4 - result.indexed.len() - result.fixed.len();
+            if available >= 2 {
+                if let Some(group) = Read::packed_transform(function, analysis, start, end, &effects, available) {
+                    result.indexed.extend(group);
+                    continue;
                 }
             }
             if let Some(store) = effects.last().and_then(|b| Read::indexed_store(function, analysis, start, end, b.pc)) {
@@ -1320,8 +1366,8 @@ impl Loops {
             .unwrap();
         }
         for Read { pc, mode, .. } in &self.indexed {
-            if matches!(mode, Mode::TransformStore(..)) {
-                writeln!(out, "  %paired_{pc} = alloca {{ ptr, ptr, i32, i32 }}").unwrap();
+            if let Mode::TransformStore(_, _, group) = mode {
+                writeln!(out, "  %paired_{pc} = alloca {}", group.ty()).unwrap();
             }
             writeln!(out, "  %byte_base_{pc} = alloca ptr\n  %byte_len_{pc} = alloca i32\n  store i32 0, ptr %byte_len_{pc}\n  %byte_seen_{pc} = alloca i1\n  store i1 false, ptr %byte_seen_{pc}").unwrap();
         }
@@ -1399,7 +1445,7 @@ fixed_move_{pc}:",
         }
         if let Some(read) = self.indexed.iter().find(|r| {
             r.copy == Some(pc)
-                || matches!(r.mode, Mode::TransformRead(_, Some(p)) | Mode::TransformStore(_, _, Some(p)) if p == pc)
+                || matches!(r.mode, Mode::TransformRead(_, Some(p), _) | Mode::TransformStore(_, Some(p), _) if p == pc)
                 || matches!(r.mode, Mode::ViewStore(..)) && r.pair.is_some_and(|(alias, _)| alias == pc)
                 || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..))
                     && (r.length == Some(pc) || r.length == Some(pc + 1))
@@ -1435,53 +1481,139 @@ fn dense_callback(body: &[crate::ir::Block], analysis: &Analysis) -> bool {
 }
 
 impl Read {
-    // One read and one write with explicit unsigned indices. The two
-    // indices and lengths can differ, so each window keeps its own bounds
-    // test. A borrowed output needs one combined lease with the source.
+    // One or two reads followed by a single write. Each independent index
+    // keeps its own bounds check. Entirely reject a region with another
+    // effect, an observable operand slot, a changing owner or a side entry.
     fn packed_transform(
-        f: &Function, a: &Analysis, start: usize, end: usize, read: usize, store: usize,
-        aliases: &[&crate::ir::Block],
-    ) -> Option<[Self; 2]> {
+        f: &Function, a: &Analysis, start: usize, end: usize,
+        effects: &[&crate::ir::Block], available: usize,
+    ) -> Option<Vec<Self>> {
         use Operation::Value as V;
-        if read < start + 3 || store < read + 5 || store >= end { return None; }
+        // Release masks are not ordinary register writes. A dropped
+        // operand would invalidate both a cached alias and its raw base.
+        if !(4..=9).contains(&effects.len())
+            || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
+        { return None; }
         let op = |i: usize| f.blocks[i].operation;
-        let V { opcode: 54, a: item, b: 36, c: get } = op(read) else { return None };
+        let store = effects.last()?.pc;
         let V { opcode: 54, a: ignored, b: 37, c: put } = op(store) else { return None };
-        if get >> 16 != 2 || put >> 16 != 3 { return None; }
-        let input = get & 0xffff;
+        if put >> 16 != 3 || store >= end || store < start + 8
+            || !matches!(op(end), Operation::Jump { target } if target == start)
+        { return None; }
         let output = put & 0xffff;
-        let V { opcode: 3, a: src, b: source, c: 0 } = op(read - 2) else { return None };
-        let V { opcode: 3, a: dst, b: result, c: 0 } = op(store - 3) else { return None };
-        let &(checked, tag) = a.read_checks.get(&(read + 1))?;
-        let Kind::Primitive(element) = a.kinds[item] else { return None };
         let value = output + 2;
         let Kind::Primitive(written) = a.kinds[value] else { return None };
-        if src != input || dst != output
-            || checked != item || !a.buffer_reads[read] || a.kinds[item] != super::rep_kind(tag)
-            || aliases.len() > 2 || ignored == source || ignored == result
-            || !matches!(op(read + 1), Operation::ProvenUnwrap)
-            || !matches!(op(end), Operation::Jump { target } if target == start)
-            || !a.dirty_at[read - 2].is_empty() || !a.dirty_at[store - 3].is_empty()
-            || a.dirty_at[read].iter().any(|&r| r != input + 1)
-            || a.dirty_at[store].iter().any(|&r| r != output + 1 && r != value)
-        { return None; }
+        if a.dirty_at[store].iter().any(|&r| r != output + 1 && r != value) { return None; }
 
-        // Recognize private, invariant copies used to evaluate a parameter
-        // or local exactly once before evaluating its index and RHS.
-        let original = |slot, use_pc| {
-            for block in aliases {
-                if let V { opcode: 3, a: dst, b, c: 0 } = block.operation {
-                    if dst == slot && dst >= f.arity && block.pc < use_pc && a.dirty_at[block.pc].is_empty() {
-                        return (b, Some(block.pc));
+        let mut channels = Vec::with_capacity(3);
+        let mut earliest = start + 3;
+        for effect in &effects[..effects.len() - 1] {
+            let pc = effect.pc;
+            match effect.operation {
+                V { opcode: 54, a: item, b: 36, c: get } => {
+                    if channels.len() >= 2 || pc < earliest || pc + 5 > store || get >> 16 != 2 { return None; }
+                    let input = get & 0xffff;
+                    let &(checked, tag) = a.read_checks.get(&(pc + 1))?;
+                    let Kind::Primitive(element) = a.kinds[item] else { return None };
+                    if checked != item || !a.buffer_reads[pc] || a.kinds[item] != super::rep_kind(tag)
+                        || !matches!(op(pc + 1), Operation::ProvenUnwrap)
+                        || a.dirty_at[pc].iter().any(|&r| r != input + 1)
+                    { return None; }
+                    channels.push(Channel { pc, receiver: input, destination: item, tag: element });
+                    earliest = pc + 4;
+                }
+                V { opcode: 3 | 38, c: 0, .. } if a.dirty_at[pc].is_empty() => {}
+                _ => return None,
+            }
+        }
+        let first = *channels.first()?;
+        if channels.len() + 1 > available { return None; }
+        let second = channels.get(1).copied();
+        channels.push(Channel { pc: store, receiver: output, destination: value, tag: written });
+
+        // A receiver can be copied directly from a local or from a captured
+        // cell. A cell read must succeed at its original PC before reuse.
+        // No cell writes, calls or resumptions are allowed in this region.
+        let copy_pc = |c: &Channel| c.pc - if c.pc == store { 3 } else { 2 };
+        let aliases: Vec<_> = effects.iter().copied().filter(|b|
+            matches!(b.operation, V { opcode: 3 | 38, .. }) && !channels.iter().any(|c| b.pc == copy_pc(c))
+        ).collect();
+        if effects.len() != channels.len() * 2 + aliases.len() { return None; }
+        let mut owners = Vec::with_capacity(channels.len());
+        let mut slots = Vec::with_capacity(3 * channels.len());
+        for channel in &channels {
+            let Channel { pc, receiver, destination, .. } = *channel;
+            let copy = copy_pc(channel);
+            let V { opcode: 3 | 38, a: dst, b: source, c: 0 } = op(copy) else { return None };
+            if dst != receiver || ignored == source || !a.dirty_at[copy].is_empty()
+                || !matches!(a.kinds[receiver + 1], Kind::Primitive(5) | Kind::UInt32)
+            { return None; }
+            let mut owner = (source, None, source, copy);
+            for block in &aliases {
+                if let V { a: bound, b: root, .. } = block.operation {
+                    if bound == source && bound >= f.arity && block.pc < copy {
+                        if owner.1.is_some() || owners.iter().any(|&(_, alias, _, _)| alias == Some(block.pc)) {
+                            return None;
+                        }
+                        owner = (source, Some(block.pc), root, copy);
                     }
                 }
             }
-            (slot, None)
+            owners.push(owner);
+            slots.extend([(receiver, copy), (receiver + 1, copy + 1),
+                (destination, if pc == store { pc - 1 } else { pc })]);
+        }
+        if owners.iter().filter(|owner| owner.1.is_some()).count() != aliases.len() { return None; }
+        let source = owners[0].0;
+        let result = owners.last()?.0;
+        for (index, &(r, pc)) in slots.iter().enumerate() {
+            if r < f.arity || r == ignored || owners.iter().any(|&(s, _, _, _)| r == s)
+                || slots[..index].iter().any(|&(s, _)| r == s) || !writes(op(pc)).contains(&Some(r))
+            { return None; }
+        }
+        let rebound = binds_result(f, end, ignored, result);
+        for block in &f.blocks {
+            let pc = block.pc;
+            if let Some(to) = target(block.operation) {
+                let exit = (start..first.pc - 2).contains(&pc) && to == end + 1
+                    && matches!(block.operation, Operation::Branch { .. });
+                if pc != end && !exit && (pc <= end || to <= end) { return None; }
+            }
+            for r in writes(block.operation).into_iter().flatten() {
+                if owners.iter().any(|&(s, alias, root, _)| r == root && (start..=end).contains(&pc)
+                    || r == s && alias.is_some() && alias != Some(pc))
+                    || slots.iter().any(|&(s, def)| r == s && pc != def) { return None; }
+            }
+            let mut invalid = false;
+            reads(block.operation, |r| {
+                invalid |= r == ignored && pc >= start && (!rebound || pc <= end)
+                    || owners.iter().any(|&(s, alias, _, copy)| r == s && alias.is_some() && pc != copy)
+                    || channels.iter().any(|c| (r == c.receiver || r == c.receiver + 1) && pc != c.pc
+                        || r == c.destination && if c.pc == store { pc != store }
+                            else { !(c.pc + 1..store).contains(&pc) || !a.pure[pc] });
+            });
+            if invalid { return None; }
+        }
+
+        // A branch-free transform can share a single bounds predicate when
+        // every index is a bit-preserving copy of the same loop-head value.
+        // Follow definitions backwards to reject changes between snapshots,
+        // offset expressions, narrowing conversions and merged indices.
+        let origin = |channel: &Channel| {
+            let mut slot = channel.receiver + 1;
+            for block in f.blocks[start..channel.pc].iter().rev() {
+                if !writes(block.operation).contains(&Some(slot)) { continue; }
+                match block.operation {
+                    V { opcode: 3, a: dest, b, c: 0 } | V { opcode: 60, a: dest, b, c: 5 }
+                        if dest == slot && a.kinds[b] == a.kinds[dest] => slot = b,
+                    _ => return None,
+                }
+            }
+            Some(slot)
         };
-        let (src_root, from) = original(source, read - 2);
-        let (dst_root, to) = original(result, store - 3);
-        if usize::from(from.is_some()) + usize::from(to.is_some()) != aliases.len()
-            || from.is_some() && from == to { return None; }
+        let shared_index = second.is_some() && origin(&first).is_some_and(|index|
+            channels[1..].iter().all(|channel| origin(channel) == Some(index)));
+        let group = Transform { first, second, store, shared_index };
 
         // Preserve the smaller independent leases for a proven fresh output.
         // A borrowed window, including a differently sized subview of the
@@ -1497,55 +1629,21 @@ impl Read {
             matches!(op(length), V { opcode: 55, b: 35, .. } | V { opcode: 0, .. }).then_some(())
         };
 
-        let slots = [(input, read - 2), (input + 1, read - 1), (item, read),
-            (output, store - 3), (output + 1, store - 2), (value, store - 1)];
-        for (index, &(r, pc)) in slots.iter().enumerate() {
-            if r < f.arity || r == source || r == result || r == ignored || slots[..index].iter().any(|&(s, _)| r == s)
-                || !writes(op(pc)).contains(&Some(r)) { return None; }
-        }
-        let rebound = binds_result(f, end, ignored, result);
-        for i in [input + 1, output + 1] {
-            if a.kinds[i] != Kind::Primitive(5) { return None; }
-        }
-        for block in &f.blocks {
-            let pc = block.pc;
-            if let Some(to) = target(block.operation) {
-                let exit = (start..read - 2).contains(&pc) && to == end + 1
-                    && matches!(block.operation, Operation::Branch { .. });
-                if pc != end && !exit && (pc <= end || to <= end) { return None; }
-            }
-            for r in writes(block.operation).into_iter().flatten() {
-                if (r == src_root || r == dst_root) && (start..=end).contains(&pc)
-                    || r == source && from.is_some() && from != Some(pc)
-                    || r == result && to.is_some() && to != Some(pc)
-                    || slots.iter().any(|&(s, def)| r == s && pc != def) { return None; }
-            }
-            let mut invalid = false;
-            reads(block.operation, |r| {
-                invalid |= r == ignored && pc >= start && (!rebound || pc <= end)
-                    || r == source && from.is_some() && pc != read - 2
-                    || r == result && to.is_some() && pc != store - 3
-                    || (r == input || r == input + 1) && pc != read
-                    || (output..=value).contains(&r) && pc != store
-                    || r == item && (!(read + 1..store).contains(&pc) || !a.pure[pc]);
-            });
-            if invalid { return None; }
-        }
-        let access = |pc, receiver, destination, mode, copy| Read {
-            pc, pair: None, length: None, copy: Some(copy), receiver, destination,
-            index: receiver + 1, index_type: "i32", bounded: false, mode,
-        };
-        if aliases.is_empty() && source < f.arity && result >= f.arity && fresh().is_some()
-            && f.blocks[..start].iter().all(|b| !writes(b.operation).contains(&Some(source)))
-        {
-            return Some([access(read, input, item, Mode::Packed(element), read - 2),
-                access(store, output, value, Mode::ViewStore(10 + usize::from(written), a.kinds[value]), store - 3)]);
-        }
-        let mut get = access(read, input, item, Mode::TransformRead(element, from), read - 2);
-        let mut put = access(store, output, value, Mode::TransformStore(element, written, to), store - 3);
-        get.pair = Some((store, output));
-        put.pair = Some((read, input));
-        Some([get, put])
+        let independent = group.second.is_none() && aliases.is_empty() && source < f.arity
+            && result >= f.arity && fresh().is_some() && matches!(op(first.pc - 2), V { opcode: 3, .. })
+            && matches!(op(store - 3), V { opcode: 3, .. })
+            && f.blocks[..start].iter().all(|b| !writes(b.operation).contains(&Some(source)));
+        Some(channels.into_iter().zip(owners).map(|(channel, (_, alias, _, copy))| {
+            let Channel { pc, receiver, destination, tag } = channel;
+            let mode = match (independent, pc == store) {
+                (true, false) => Mode::Packed(tag),
+                (true, true) => Mode::ViewStore(10 + usize::from(tag), a.kinds[value]),
+                (false, false) => Mode::TransformRead(tag, alias, group),
+                (false, true) => Mode::TransformStore(tag, alias, group),
+            };
+            Read { pc, pair: None, length: None, copy: Some(copy), receiver, destination,
+                index: receiver + 1, index_type: "i32", bounded: false, mode }
+        }).collect())
     }
 
     // A reduce over a closed number list has one checked access. The seed
@@ -2117,15 +2215,22 @@ clamp_{pc}:").unwrap();
         } else {
             writeln!(out, "  %byte_small_{pc} = load {index_type}, ptr %r{index}\n  %byte_index_{pc} = zext {index_type} %byte_small_{pc} to i32").unwrap();
         }
-        writeln!(out, "  %byte_limit_{pc} = load i32, ptr %byte_len_{pc}").unwrap();
-        if self.bounded {
-            writeln!(out, "  %byte_inside_{pc} = icmp ne i32 %byte_limit_{pc}, 0").unwrap();
-        } else {
-            writeln!(out, "  %byte_inside_{pc} = icmp ult i32 %byte_index_{pc}, %byte_limit_{pc}").unwrap();
+        let gate = match self.mode {
+            Mode::TransformRead(_, _, group) | Mode::TransformStore(_, _, group)
+                if group.shared_index => group.first.pc,
+            _ => pc,
+        };
+        if gate == pc {
+            writeln!(out, "  %byte_limit_{pc} = load i32, ptr %byte_len_{pc}").unwrap();
+            if self.bounded {
+                writeln!(out, "  %byte_inside_{pc} = icmp ne i32 %byte_limit_{pc}, 0").unwrap();
+            } else {
+                writeln!(out, "  %byte_inside_{pc} = icmp ult i32 %byte_index_{pc}, %byte_limit_{pc}").unwrap();
+            }
         }
         writeln!(
             out,
-            "  br i1 %byte_inside_{pc}, label %byte_load_{pc}, label %byte_checked_{pc}{}
+            "  br i1 %byte_inside_{gate}, label %byte_load_{pc}, label %byte_checked_{pc}{}
 byte_load_{pc}:
   ; silicts-pc {pc}
   %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}", self.likely_hit()
@@ -2164,8 +2269,8 @@ byte_load_{pc}:
   store double %view_num_{pc}, ptr %r{destination}").unwrap();
                 }
             }
-            Mode::TransformStore(_, tag, _) => Self::emit_view_store(out, pc, destination, 10 + usize::from(tag), Kind::Primitive(tag)),
-            Mode::Packed(tag) | Mode::TransformRead(tag, _) => {
+            Mode::TransformStore(tag, _, _) => Self::emit_view_store(out, pc, destination, 10 + usize::from(tag), Kind::Primitive(tag)),
+            Mode::Packed(tag) | Mode::TransformRead(tag, _, _) => {
                 // PackedArray can share a byte allocation with another view.
                 // Only the scalar width and native endianness are guaranteed.
                 let ty = Kind::Primitive(tag).llvm();
@@ -2213,11 +2318,12 @@ byte_checked_{pc}:",
             pc + 1
         )
         .unwrap();
-        // No address may survive a checked access to either side of the
-        // transform. Never attach noalias metadata to these loads or stores.
-        if matches!(self.mode, Mode::TransformRead(..) | Mode::TransformStore(..)) {
-            let (other, _) = self.pair.unwrap();
-            writeln!(out, "  store i32 0, ptr %byte_len_{pc}\n  store i32 0, ptr %byte_len_{other}").unwrap();
+        // A checked operation on any channel invalidates the entire group.
+        // Never attach noalias metadata to these ordered loads or stores.
+        if let Mode::TransformRead(_, _, group) | Mode::TransformStore(_, _, group) = self.mode {
+            for site in group.sites() {
+                writeln!(out, "  store i32 0, ptr %byte_len_{site}").unwrap();
+            }
         }
     }
 
@@ -2230,18 +2336,36 @@ byte_checked_{pc}:",
                 writeln!(out, "byte_pin_{pc}:\n  br label %pc_{}", pc + 1).unwrap();
                 return;
             }
-            Mode::TransformStore(input, output, _) => {
-                let (read, src) = self.pair.unwrap();
-                let kinds = u32::from(input) | (u32::from(output) << 8);
-                writeln!(out, "byte_pin_{pc}:
-  call void @uvm_aot_packed_windows(ptr %ctx, i32 {src}, i32 {receiver}, i32 {kinds}, ptr %paired_{pc})
-  %windows_{pc} = load {{ ptr, ptr, i32, i32 }}, ptr %paired_{pc}").unwrap();
-                for (idx, at) in [read, pc].into_iter().enumerate() {
-                    writeln!(out, "  %ptr_{at} = extractvalue {{ ptr, ptr, i32, i32 }} %windows_{pc}, {idx}
-  %len_{at} = extractvalue {{ ptr, ptr, i32, i32 }} %windows_{pc}, {}
+            Mode::TransformStore(output, _, group) => {
+                let ty = group.ty();
+                let Channel { receiver: src, tag, .. } = group.first;
+                let count = if group.second.is_some() { 3 } else { 2 };
+                let kinds = u32::from(tag) | (u32::from(output) << (8 * (count - 1)));
+                writeln!(out, "byte_pin_{pc}:").unwrap();
+                if let Some(extra) = group.second {
+                    let kinds = kinds | u32::from(extra.tag) << 8;
+                    writeln!(out, "  call void @uvm_aot_packed_mix(ptr %ctx, i32 {src}, i32 {}, i32 {receiver}, i32 {kinds}, ptr %paired_{pc})", extra.receiver).unwrap();
+                } else {
+                    writeln!(out, "  call void @uvm_aot_packed_windows(ptr %ctx, i32 {src}, i32 {receiver}, i32 {kinds}, ptr %paired_{pc})").unwrap();
+                }
+                writeln!(out, "  %windows_{pc} = load {ty}, ptr %paired_{pc}").unwrap();
+                for (idx, at) in group.sites().enumerate() {
+                    writeln!(out, "  %ptr_{at} = extractvalue {ty} %windows_{pc}, {idx}
+  %len_{at} = extractvalue {ty} %windows_{pc}, {}
   store ptr %ptr_{at}, ptr %byte_base_{at}
   store i32 %len_{at}, ptr %byte_len_{at}
-  store i1 true, ptr %byte_seen_{at}", idx + 2).unwrap();
+  store i1 true, ptr %byte_seen_{at}", idx + count).unwrap();
+                }
+                if group.shared_index {
+                    // Compute the common extent once per acquisition. A miss
+                    // executes all checked operations in their original order.
+                    let left = group.first.pc;
+                    let right = group.second.unwrap().pc;
+                    writeln!(out, "  %left_shorter_{pc} = icmp ult i32 %len_{left}, %len_{right}
+  %input_limit_{pc} = select i1 %left_shorter_{pc}, i32 %len_{left}, i32 %len_{right}
+  %output_shorter_{pc} = icmp ult i32 %len_{pc}, %input_limit_{pc}
+  %mix_limit_{pc} = select i1 %output_shorter_{pc}, i32 %len_{pc}, i32 %input_limit_{pc}
+  store i32 %mix_limit_{pc}, ptr %byte_len_{left}").unwrap();
                 }
                 writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
                 return;

@@ -339,15 +339,8 @@ pub(super) fn project(
     Some((parameter, copies != 0, cold_arm))
 }
 
-// One acyclic continuation can select either a live input or the result
-// of a completed call. Keep a slot index, never a reference into the arena.
-struct Arm {
-    slot: usize,
-    pc: usize,
-    cost: usize,
-    copies: usize,
-}
-
+// A continuation still names the original physical owner, even when
+// earlier copies overwrote this slot in the *logical* register file.
 fn copy_root(roots: &mut [Option<usize>], op: Operation) -> Option<()> {
     let Operation::Value { opcode: 3, a, b, c } = op else { return None };
     let root = (*roots.get(b)?)?;
@@ -358,76 +351,133 @@ fn copy_root(roots: &mut [Option<usize>], op: Operation) -> Option<()> {
     Some(())
 }
 
-fn result_arm(f: &Function, mut roots: Vec<Option<usize>>, mut pc: usize) -> Option<Arm> {
-    let (mut cost, mut copies) = (0, 0);
-    loop {
-        cost += 1;
-        match f.blocks.get(pc)?.operation {
-            Operation::Return { register } => {
-                return Some(Arm { slot: (*roots.get(register)?)?, pc, cost, copies });
-            }
-            Operation::Jump { target } if target > pc => pc = target,
-            op => {
-                copy_root(&mut roots, op)?;
-                copies += 1;
-                pc += 1;
-            }
-        }
-    }
+// Every leaf returns an owner or consumes it at the same checked read.
+// For a read, cost includes the read but not the subsequent RETURN.
+struct Arm {
+    slot: String,
+    rhs: String,
+    pc: String,
+    cost: String,
+    copies: usize,
+    read: Option<(usize, &'static str, usize)>,
 }
 
-struct Join {
-    predicate: usize,
-    yes: Arm,
-    no: Arm,
-}
-
-impl Join {
+impl Arm {
     fn emit(&self, out: &mut String) {
-        let Self { predicate, yes, no } = self;
-        writeln!(out, "  %joined_flag = load i1, ptr %r{predicate}").unwrap();
-        for (name, left, right) in [
-            ("slot", yes.slot, no.slot),
-            ("pc", yes.pc, no.pc),
-            ("cost", yes.cost, no.cost),
-        ] {
-            writeln!(out, "  %joined_{name} = select i1 %joined_flag, i32 {left}, i32 {right}").unwrap();
+        let Self { slot, rhs, pc, cost, read, .. } = self;
+        writeln!(out, "  store i32 {pc}, ptr %position_pc").unwrap();
+        if let Some((read_pc, name, result)) = read {
+            // A trap leaves through the ordinary exit. In particular, a
+            // failing FIELD_GET must report its own PC and no RETURN.
+            writeln!(out, "  ; silicts-pc {read_pc}
+  store i32 {cost}, ptr %pending
+  %joined_read = call i32 @uvm_aot_{name}(ptr %ctx, i32 {result}, i32 {slot}, i32 {rhs})").unwrap();
+            super::fast_status(out, "joined_read", "joined_read", "joined_done");
+            let return_pc = read_pc + 1;
+            writeln!(out, "joined_done:
+  ; silicts-pc {return_pc}
+  store i32 {return_pc}, ptr %position_pc
+  %joined_total = add i32 {cost}, 1
+  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {result}, i32 %joined_total)").unwrap();
+        } else {
+            writeln!(out, "  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {slot}, i32 {cost})").unwrap();
         }
-        writeln!(out, "  store i32 %joined_pc, ptr %position_pc
-  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 %joined_slot, i32 %joined_cost)
-  ret i32 %joined_return").unwrap();
+        out.push_str("  ret i32 %joined_return\n");
     }
 }
 
-// Include only a verified Boolean that is available at entry. The argument
-// or the result can be copied on either edge, including after a join. Each
-// complete path must lead to one live owner without a second effect.
-fn joined_return(f: &Function, analysis: &Analysis, mut roots: Vec<Option<usize>>,
-    call: usize, destination: usize) -> Option<Join> {
-    roots[destination] = Some(destination);
-    for block in &f.blocks[call + 1..] {
-        if let Operation::Branch { register, when_false } = block.operation {
-            let predicate = roots[register]?;
-            if predicate >= f.arity || analysis.kinds[predicate] != Kind::Bool
-                || super::verified_kind(f, predicate) != Some(Kind::Bool)
-                || when_false <= block.pc + 1 {
-                return None;
+struct Continuation<'a> {
+    f: &'a Function,
+    analysis: &'a Analysis,
+    destination: usize,
+    branches: usize,
+    ir: String,
+}
+
+impl Continuation<'_> {
+    fn arm(&mut self, mut roots: Vec<Option<usize>>, mut pc: usize, mut cost: usize) -> Option<Arm> {
+        let mut copies = 0;
+        loop {
+            cost += 1;
+            let owner = |reg: usize| {
+                let root = (*roots.get(reg)?)?;
+                Some(if root == self.destination { "%terminal_owner".to_string() } else { root.to_string() })
+            };
+            let op = self.f.blocks.get(pc)?.operation;
+            match op {
+                Operation::Jump { target } if target > pc => pc = target,
+                Operation::Value { opcode: 3, .. } => {
+                    copy_root(&mut roots, op)?;
+                    copies += 1;
+                    pc += 1;
+                }
+                Operation::Branch { register, when_false } => {
+                    let predicate = (*roots.get(register)?)?;
+                    if predicate >= self.f.arity || self.analysis.kinds[predicate] != Kind::Bool
+                        || super::verified_kind(self.f, predicate) != Some(Kind::Bool)
+                        || when_false <= pc + 1 || self.branches >= 7 {
+                        return None;
+                    }
+                    // Bound expanded branches, including repeated suffixes.
+                    // Eager selects only read verified Boolean inputs.
+                    let suffix = if self.branches == 0 { String::new() } else { format!("_{}", self.branches) };
+                    self.branches += 1;
+                    let yes = self.arm(roots.clone(), pc + 1, cost)?;
+                    let no = self.arm(roots, when_false, cost)?;
+                    if yes.read != no.read { return None; }
+                    writeln!(self.ir, "  %joined_flag{suffix} = load i1, ptr %r{predicate}").unwrap();
+                    let mut pick = |name, left: String, right: String| {
+                        if left == right { return left; }
+                        let selected = format!("%joined_{name}{suffix}");
+                        writeln!(self.ir, "  {selected} = select i1 %joined_flag{suffix}, i32 {left}, i32 {right}").unwrap();
+                        selected
+                    };
+                    return Some(Arm {
+                        slot: pick("slot", yes.slot, no.slot),
+                        rhs: pick("rhs", yes.rhs, no.rhs),
+                        pc: pick("pc", yes.pc, no.pc),
+                        cost: pick("cost", yes.cost, no.cost),
+                        copies: copies + yes.copies.max(no.copies),
+                        read: yes.read,
+                    });
+                }
+                Operation::Return { register } => {
+                    // A straight forwarding wrapper must actually use the
+                    // result. A conditional may prefer a different owner.
+                    if self.branches == 0 && roots[register] != Some(self.destination) {
+                        return None;
+                    }
+                    return Some(Arm {
+                        slot: owner(register)?, rhs: String::new(), pc: pc.to_string(),
+                        cost: cost.to_string(), copies, read: None,
+                    });
+                }
+                Operation::Value { opcode, a, b, c } if a >= self.f.arity => {
+                    // These operations cannot re-enter, mutate an input,
+                    // allocate, or add string bytes. Keep the original ABI
+                    // operation and its tag/bounds checks, executed once.
+                    let rhs = match opcode {
+                        9 if !self.analysis.pure[pc] => owner(c)?,
+                        73 if super::field_kind(c).native() => c.to_string(),
+                        84 if c == 0 => c.to_string(),
+                        _ => return None,
+                    };
+                    if self.f.blocks.get(pc + 1)?.operation != (Operation::Return { register: a }) {
+                        return None;
+                    }
+                    return Some(Arm {
+                        slot: owner(b)?, rhs, pc: pc.to_string(), cost: cost.to_string(), copies,
+                        read: Some((pc, crate::operation_name(opcode)?, a)),
+                    });
+                }
+                _ => return None,
             }
-            let mut yes = result_arm(f, roots.clone(), block.pc + 1)?;
-            let mut no = result_arm(f, roots, when_false)?;
-            for arm in [&mut yes, &mut no] {
-                arm.cost += block.pc + 1;
-                arm.copies += block.pc - call - 1;
-            }
-            return Some(Join { predicate, yes, no });
         }
-        copy_root(&mut roots, block.operation)?;
     }
-    None
 }
 
 /// Prove a terminal region of parameter aliases followed by a forwarding
-/// call and a return through zero or more local aliases. No transient
+/// call and a return or scalar read through local aliases. No transient
 /// owner escapes. Use the original window even for reordered, duplicated
 /// or overwritten aliases. Every virtual copy still counts towards quota.
 pub(super) fn terminal(
@@ -473,7 +523,6 @@ pub(super) fn terminal(
     if destination < f.arity
         || analysis.kinds[destination].native()
         || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count)
-        || f.arity > program.functions[target].registers
     {
         return None;
     }
@@ -489,33 +538,22 @@ pub(super) fn terminal(
         .iter()
         .copied()
         .collect::<Option<Vec<_>>>()?;
-    let join = joined_return(f, analysis, roots, call, destination);
-    let (register, tail) = if let Some(plan) = &join {
-        (destination, plan.yes.copies.max(plan.no.copies))
-    } else {
-        if analysis.pure.iter().any(|&pure| pure) {
-            return None;
-        }
-        let Operation::Return { register } = f.blocks[last].operation else {
-            return None;
-        };
-        // A named local between the call and return is often two MOVEs.
-        // Require one unbroken chain. Never skip a check or a second use.
-        let mut result = destination;
-        for block in &f.blocks[call + 1..last] {
-            let Operation::Value { opcode: 3, a, b, .. } = block.operation else {
-                return None;
-            };
-            if b != result || a < f.arity || analysis.kinds[a].native() {
-                return None;
-            }
-            result = a;
-        }
-        if result != register {
-            return None;
-        }
-        (register, last - call - 1)
-    };
+    // The ABI bounds the physical window by the callee register count.
+    // Additional scalar parameters (for example, a wrapper's own flag)
+    // need no storage charge unless they are also forwarded. Every opaque
+    // or string root remains part of the bound, even on a discarded arm.
+    let mut base = 0;
+    let mut end = f.arity;
+    if end > program.functions[target].registers {
+        let needed = |id| !f.storage_free(id) || remap.contains(&id);
+        base = (0..end).find(|&id| needed(id))?;
+        end = (base..end).rfind(|&id| needed(id))? + 1;
+        if end - base > program.functions[target].registers { return None; }
+    }
+
+    roots[destination] = Some(destination);
+    let mut continuation = Continuation { f, analysis, destination, branches: 0, ir: String::new() };
+    let exit = continuation.arm(roots, call + 1, call + 1)?;
     let parameter = if let Some(arg) = program.reference_result(f, target, arguments) {
         remap[arg].to_string()
     } else {
@@ -536,38 +574,33 @@ pub(super) fn terminal(
     };
     // Reserve the post-call copies too. The result is one of the input
     // roots, so each such copy costs at most one original window.
-    let copies = call + count - 1 + tail;
-    let window = f.storage_window((f.arity << 16) | (copies << aot::FORWARD_PREFIX_SHIFT));
-    // Keep the normal prefix intact for
-    // near-limit inputs, unprojected paths, depth failures and diagnostics.
-    // This edge never duplicates an executed call.
-    writeln!(out, "  store i32 {call}, ptr %position_pc
-  %terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {register}, i32 {window}, i32 {parameter})
+    let copies = call + count - 1 + exit.copies;
+    let window = f.storage_window(base | ((end - base) << 16) | (copies << aot::FORWARD_PREFIX_SHIFT));
+    // The callee returns a known live argument. Use its physical index
+    // as the destination too: the ABI still checks depth, storage and
+    // cancellation, but no extra owner needs to be published or dropped.
+    writeln!(out, "  %terminal_owner = and i32 {parameter}, 255").unwrap();
+    let parameter = if base != 0 {
+        // Every possible projected index is in [base, end). Relativizing
+        // the slot cannot borrow from the packed cost or return PC.
+        writeln!(out, "  %terminal_operand = sub i32 {parameter}, {base}").unwrap();
+        "%terminal_operand"
+    } else {
+        &parameter
+    };
+    // A declined call never entered the callee. Retry the original code
+    // in order, including every real copy, check and diagnostic position.
+    writeln!(out, "  ; silicts-pc {call}
+  store i32 {call}, ptr %position_pc
+  %terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 %terminal_owner, i32 {window}, i32 {parameter})
   %terminal_retry = icmp eq i32 %terminal_status, {}
   br i1 %terminal_retry, label %ref_cold_0, label %terminal_done
-terminal_done:", aot::SCALAR_DECLINED).unwrap();
-    if let Some(plan) = join {
-        // The first MOVE can belong to a pure group. Account from entry
-        // regardless of whether the first managed PC was already counted.
-        writeln!(out, "  store i32 {}, ptr %pending", call + 1).unwrap();
-        super::fast_status(out, "terminal_status", "terminal_status", "terminal_join");
-        out.push_str("terminal_join:\n");
-        plan.emit(out);
-        writeln!(out, "ref_cold_0:\n  store i32 0, ptr %position_pc").unwrap();
-        return Some(());
-    }
-    writeln!(out, "  %terminal_count = add i32 %counted_0, {call}
-  store i32 %terminal_count, ptr %pending").unwrap();
-    let next = format!("pc_{last}");
-    super::fast_status(out, "terminal_status", "terminal_status",
-        if tail == 0 { &next } else { "terminal_forwarded" });
-    if tail != 0 {
-        // A failed call never executed its continuation.
-        writeln!(out, "terminal_forwarded:
-  %terminal_total = add i32 %terminal_count, {tail}
-  store i32 %terminal_total, ptr %pending
-  br label %{next}").unwrap();
-    }
-    writeln!(out, "ref_cold_0:\n  store i32 0, ptr %position_pc").unwrap();
+terminal_done:
+  store i32 {}, ptr %pending", aot::SCALAR_DECLINED, call + 1).unwrap();
+    super::fast_status(out, "terminal_status", "terminal_status", "terminal_join");
+    out.push_str("terminal_join:\n");
+    out.push_str(&continuation.ir);
+    exit.emit(out);
+    writeln!(out, "ref_cold_0:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc").unwrap();
     Some(())
 }

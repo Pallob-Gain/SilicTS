@@ -828,6 +828,13 @@ impl Machine<'_> {
             register(&self.registers, dst).ok()?, kinds)
     }
 
+    pub(super) fn packed_mix(
+        &self, left: usize, right: usize, dst: usize, kinds: u32,
+    ) -> Option<([*mut u8; 3], [u32; 3])> {
+        let view = |i| register(&self.registers, i).ok();
+        buffers::packed_mix(view(left)?, view(right)?, view(dst)?, kinds)
+    }
+
     pub(super) fn numeric_window(&self, receiver: usize, kind: u32) -> Option<(*mut u8, u32)> {
         buffers::numeric_window(register(&self.registers, receiver).ok()?, kind)
     }

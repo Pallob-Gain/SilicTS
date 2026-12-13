@@ -204,23 +204,28 @@ and 64 alias joins each, with a 256-instruction expansion budget per caller.
 | 13–18 | Executed instructions before the return on this path |
 | 19–24 | Upper bound on extra copies that could own string bytes |
 
-Normally the caller materializes its argument window. A wrapper consisting
-of parameter copies, a forwarding call and a return can pass the original
-parameter window instead. Resolve reordered and duplicate arguments to
-their original indices. A return through a chain of local copies qualifies
-when each copy reads the previous result and writes a managed local.
-Publish directly into the final return slot. Charge post-call copies only
-on success. One post-call branch may select the result or an original
-parameter if its predicate is a verified Boolean available at entry.
-Both paths must end in a return after only copies and forward jumps. The
-emitter selects the physical owner, return PC and executed instruction
-count together. An intervening check, effect, checkpoint or unproved
-owner requires the original code.
+A wrapper can use the original parameter window for a forwarding call.
+The compiler maps reordered and duplicate arguments to physical indices.
+It can trim unused scalar parameters from either end if the complete
+window would exceed the callee's register count. Every forwarded argument
+and every potentially charged root stays in the window. The projected
+argument number is relative to the trimmed base. Its absolute slot is also
+the destination, so the callee returns without copying the owner.
 
-In this case only, bits 24–31 of the window hold the total number of
-skipped copies before and after the call plus the logical callee arity
-minus one. Use the longer copy path for a conditional return. The physical window already accounts for one copy. Suppress
-transfers and preserve the original charge for each skipped instruction.
+After the call, the compiler follows copies, forward jumps and up to seven
+expanded Boolean branches. Every predicate must be verified at entry.
+Every path must supply a live owner for each operand. A path can return
+its selected owner directly. Alternatively, all paths may converge on
+the same strict equality, checked scalar field read or sequence length
+followed by a return. The operation runs once on the selected slots.
+A failed check reports the original read PC and excludes the return
+from the charge. A write through a reference, another call, an early
+release, a checkpoint or an unproved owner keeps the original code.
+
+For these wrappers only, bits 24–31 hold the skipped copies before and
+after the call plus the logical callee arity minus one. The physical
+window already accounts for one copy. Preserve the executed instruction
+count of each path and charge post-call work only after success.
 
 Check call depth and argument quota before entry. For possible temporary
 string owners, bound each copy by the total string bytes in the physical
@@ -469,12 +474,18 @@ typedef struct {
 } PackedWindows;
 void uvm_aot_packed_windows(Context *ctx, uint32_t src, uint32_t dst,
     uint32_t kinds, PackedWindows *windows);
+typedef struct {
+    uint8_t *addresses[3];
+    uint32_t lengths[3];
+} PackedMix;
+void uvm_aot_packed_mix(Context *ctx, uint32_t left, uint32_t right,
+    uint32_t dst, uint32_t kinds, PackedMix *windows);
 uint8_t *uvm_aot_numeric_window(Context *ctx, uint32_t receiver, uint32_t kind, uint32_t *length);
 double *uvm_aot_number_window(Context *ctx, uint32_t receiver, uint32_t *length);
 ```
 
 The [sequence pass](../../aot/src/seq.rs) recognizes a single access site
-or a matched map read and store. Overlapping back edges, including nested loops,
+or up to two packed reads followed by a store. Overlapping back edges, including nested loops,
 form one region. The proof requires a stable receiver, no intervening calls
 or other heap effects, and no handlers, suspension or re-entry. Dedicated
 scalar temporaries must have no later managed consumer of stale data.
@@ -537,11 +548,22 @@ destination kind. The output structure must be writable, aligned and
 disjoint from the context and the views. A decline clears both pointers
 and lengths. Each length counts elements of its own kind.
 
-For a shared allocation both pointers come from one mutable borrow. Use
-byte alignment, respect source order and allow aliasing. Each side keeps
-its own unsigned comparison against its extent. A checked access invalidates
-both windows and uses the original instruction PC. Neither pointer can
-survive a receiver change, heap effect, reentry or suspension.
+A [two-input transform](../../tests/view-mix-aot.test.mjs) can acquire
+three views together after its first checked store. The low three bytes
+of `kinds`, the addresses and the element counts use left, right, output
+order. Declining one view clears all three pointers and lengths. The same
+alignment and ownership rules apply as for `PackedWindows`. A map callback
+may read a captured packed channel using its current index. The capture
+is first evaluated at the original read, so an empty map skips it.
+
+Each distinct backing supplies one mutable base. Loads and stores use
+byte alignment and preserve source order even if all three views overlap.
+If the compiler proves all three indices copy the same loop-head value,
+one unsigned comparison against the minimum element count guards the
+iteration. Different indices keep independent checks. A miss preserves
+the original checked access order and fault PC. A checked access invalidates
+the whole group. No pointer survives a receiver change, heap effect,
+reentry or suspension.
 
 A private counter can use `i32` when it starts at zero, advances by exactly
 one and has a strict upper bound within `u32`. The proof rejects alternate
@@ -657,15 +679,16 @@ before calling the ordinary await. The instruction is charged once and a
 trap is terminal. The package still requires `c = 0`. The operand is always
 available even if it dies on both continuation edges.
 
-With `c = AWAIT_READY_DISCARD`, the operand is a verified scalar, the
-destination is dead, and the repeated path to the same await consists of
-pure scalar work. No slot needs to hold the discarded result on success.
+With `c = AWAIT_READY_DISCARD`, the operand is a verified scalar and
+the managed destination is dead. No slot needs to hold the discarded
+result on success.
 A decline spills the operand along with the other live locals before the
 ordinary await. This proof never skips job accounting or Promise ordering.
 With `c = AWAIT_READY_REPEAT`, the result is live. The scheduler checks
 the same ordering, capacity, cancellation and owner conditions. The first
-visit releases dead roots, and subsequent visits to that exact continuation
-can skip a new frame sweep only when every backedge is pure. The runtime
+visit releases dead roots. A repeat at the same resume PC can skip
+another sweep only when all paths back to that site without an intervening
+await consist of pure scalar work. The runtime
 still updates the managed destination. After immediate success the compiler
 can forward independently verified scalar bits into the native destination
 without a second managed read. A genuine suspension reloads the result from
@@ -678,6 +701,14 @@ The previous value's release mask never applies to that new result, even
 when the input and output share a register. A later managed read or
 suspension receives a writeback. A decline spills the original operand
 before the ordinary await.
+
+The proof tracks paths that cross a different non-catching await
+separately. Immediate success and queued resumption both establish
+that other site's resume PC. A return to the first site therefore runs
+full cleanup, even if the intervening work created managed roots. A
+shortcut that bypasses the second await must still be pure. A different
+await whose rejection handler could share the first resume PC rules out
+this optimization.
 
 An async iterator adapted from a synchronous iterator still observes both
 checkpoints. The compiler may omit a release only for a slot proven empty

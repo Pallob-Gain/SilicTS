@@ -1112,29 +1112,48 @@ pub(super) fn packed_window(target: &Value, kind: u32) -> Option<(*const u8, u32
     Some((bytes.as_ptr(), u32::try_from(view.length).ok()?))
 }
 
-/// Resolve both ends *after* the first checked store. For a shared backing,
-/// derive both addresses from a single mutable pointer, never two overlapping
-/// Rust slices. This preserves forward and backward overlap at any offset.
+/// Acquire every view after the first checked store. Each distinct backing
+/// yields one mutable base. Reusing that base (including for non-adjacent
+/// aliases) avoids constructing overlapping Rust references. The optimizer
+/// sees the exact group size, either a pair or a two-input transform.
+fn packed_spans<const N: usize>(
+    views: [&View; N], mut kinds: u32,
+) -> Option<([*mut u8; N], [u32; N])> {
+    let mut bases = [(std::ptr::null_mut(), 0); N];
+    let mut addresses = [std::ptr::null_mut(); N];
+    let mut lengths = [0; N];
+    for (i, v) in views.iter().enumerate() {
+        if v.length == 0 || u32::from(primitive_kind(v.kind)?) != kinds & 255 { return None; }
+        kinds >>= 8;
+        let shared = views[..i].iter().position(|prev| Rc::ptr_eq(&v.backing, &prev.backing));
+        let (base, available) = if let Some(j) = shared {
+            bases[j]
+        } else {
+            let mut bytes = v.backing.bytes.try_borrow_mut().ok()?;
+            (bytes.as_mut_ptr(), bytes.len())
+        };
+        if v.offset.checked_add(v.length.checked_mul(v.width())?)? > available { return None; }
+        bases[i] = (base, available);
+        addresses[i] = base.wrapping_add(v.offset);
+        lengths[i] = u32::try_from(v.length).ok()?;
+    }
+    (kinds == 0).then_some((addresses, lengths))
+}
+
 pub(super) fn packed_windows(
     input: &Value, output: &Value, kinds: u32,
 ) -> Option<(*mut u8, *mut u8, u32, u32)> {
     let (Value::ByteView(src), Value::ByteView(dst)) = (input, output) else { return None };
-    let tags = u32::from(primitive_kind(src.kind)?) | (u32::from(primitive_kind(dst.kind)?) << 8);
-    if tags != kinds || src.length == 0 || dst.length == 0 { return None; }
-    let end = |v: &View| v.offset.checked_add(v.length.checked_mul(v.width())?);
-    let mut from = src.backing.bytes.try_borrow_mut().ok()?;
-    if end(src)? > from.len() { return None; }
-    let base = from.as_mut_ptr();
-    let out = if Rc::ptr_eq(&src.backing, &dst.backing) {
-        if end(dst)? > from.len() { return None; }
-        base
-    } else {
-        let mut to = dst.backing.bytes.try_borrow_mut().ok()?;
-        if end(dst)? > to.len() { return None; }
-        to.as_mut_ptr()
-    };
-    Some((base.wrapping_add(src.offset), out.wrapping_add(dst.offset),
-        u32::try_from(src.length).ok()?, u32::try_from(dst.length).ok()?))
+    let ([a, b], [m, n]) = packed_spans([src, dst], kinds)?;
+    Some((a, b, m, n))
+}
+
+pub(super) fn packed_mix(
+    left: &Value, right: &Value, output: &Value, kinds: u32,
+) -> Option<([*mut u8; 3], [u32; 3])> {
+    let (Value::ByteView(a), Value::ByteView(b), Value::ByteView(c)) = (left, right, output)
+        else { return None };
+    packed_spans([a, b, c], kinds)
 }
 
 /// The view tag is a specialization hint. A mismatch always declines,
@@ -1579,6 +1598,33 @@ mod tests {
         let Value::ArrayBuffer(backing) = backing else { unreachable!() };
         let _borrow = backing.bytes.borrow();
         assert!(packed_windows(&src, &dst, tags).is_none());
+    }
+
+    #[test]
+    fn packed_mix_validates_every_view_before_publishing_the_group() {
+        let mut registry = Registry::default();
+        let bytes = invoke(&mut registry, 0, &[n(32)]);
+        let second = invoke(&mut registry, 0, &[n(12)]);
+        let a = invoke(&mut registry, 31, &[n(1), bytes.clone(), n(2), n(6)]);
+        let b = invoke(&mut registry, 31, &[n(3), bytes.clone(), n(4), n(5)]);
+        let c = invoke(&mut registry, 31, &[n(5), bytes.clone(), n(8), n(4)]);
+        let d = invoke(&mut registry, 31, &[n(3), second.clone(), n(0), n(6)]);
+        let tags = 1 | (3 << 8) | (5 << 16);
+        let ([x, y, z], lengths) = packed_mix(&a, &b, &c, tags).unwrap();
+        assert_eq!(lengths, [6, 5, 4]);
+        assert_eq!(x.wrapping_add(2), y);
+        assert_eq!(x.wrapping_add(6), z);
+        let ([x, _, z], lengths) = packed_mix(&a, &d, &c, tags).unwrap();
+        assert_eq!(lengths, [6, 6, 4]);
+        assert_eq!(x.wrapping_add(6), z);
+        for mismatch in [1, 1 << 8, 1 << 16, 1 << 24] {
+            assert!(packed_mix(&a, &b, &c, tags ^ mismatch).is_none());
+        }
+        let empty = invoke(&mut registry, 31, &[n(3), bytes, n(0), n(0)]);
+        assert!(packed_mix(&a, &empty, &c, tags).is_none());
+        let Value::ArrayBuffer(second) = second else { unreachable!() };
+        let _borrow = second.bytes.borrow();
+        assert!(packed_mix(&a, &d, &c, tags).is_none());
     }
 
     #[test]

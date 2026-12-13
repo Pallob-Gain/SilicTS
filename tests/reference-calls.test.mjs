@@ -184,7 +184,8 @@ test('borrowed terminal wrappers forward reordered and duplicate parameters with
 	`, ['A B'], ir => {
 		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 2);
 		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
-		assert.match(ir, /%terminal_count = add i32 %counted_0, 4/);
+		assert.match(ir, /terminal_done:\r?\n  store i32 5, ptr %pending/);
+		assert.match(ir, /%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner, i32 6\)/);
 	});
 });
 
@@ -206,9 +207,49 @@ test('post-call reference joins select real owners and charge only the chosen pa
 		console.log(changed(true,'one','two'));
 	`, ['green red','changed','two'], ir => {
 		assert.equal(ir.match(/%joined_return = call i32 @uvm_aot_return_counted/g)?.length, 1);
-		assert.match(ir, /%joined_slot = select i1 %joined_flag, i32 (\d+), i32 (?!\1\b)\d+/);
+		assert.match(ir, /%joined_slot = select i1 %joined_flag, i32 %terminal_owner, i32 \d+/);
 		const costs = ir.match(/%joined_cost = select i1 %joined_flag, i32 (\d+), i32 (\d+)/);
 		assert.equal(+costs[1] - +costs[2], 2);
+	});
+});
+
+test('borrowed joins feed one checked scalar read, length or comparison without copying the result', async t => {
+	await compareTyped(t, `
+		function choose(flag:boolean, a:string, b:string){ if(flag) return a; return b; }
+		function length(y:boolean, x:boolean, a:string, b:string){
+			const result = choose(x,b,a);
+			let selected = a;
+			if(x) selected = result;
+			if(y) selected = b;
+			return selected.length;
+		}
+		function check(x:boolean, a:string, b:string){
+			const reply = choose(x,b,a);
+			let selected = a;
+			if(x) selected = reply;
+			return b === selected;
+		}
+		interface Box { count:number }
+		function pick(flag:boolean, a:Box, b:Box){ if(flag) return a; return b; }
+		function read(x:boolean, a:Box, b:Box){
+			const got = pick(x,b,a);
+			let src = a;
+			if(x) src = got;
+			return src.count;
+		}
+		for(let i=0; i<4; i++){
+			const x = (i&1) === 1, y = (i&2) === 2;
+			console.log(length(y,x,'red','blue'),check(x,'red','blue'),read(x,{count:11},{count:22}));
+		}
+	`, ['3 false 11','4 true 22','4 false 11','4 true 22'], ir => {
+		assert.equal(ir.match(/%joined_read = call i32 @uvm_aot_/g)?.length, 3);
+		assert.match(ir, /%terminal_operand = sub i32 %alias_selected_0, 1/);
+		assert.match(ir, /%terminal_status = call i32 @uvm_aot_forward_ref\(ptr %ctx, i32 \d+, i32 %terminal_owner, i32 \d+, i32 %terminal_operand\)/);
+		assert.match(ir, /%joined_slot = select i1 %joined_flag, i32 %joined_slot_1, i32 %joined_slot_2/);
+		assert.match(ir, /%joined_read = call i32 @uvm_aot_seq_op\(ptr %ctx, i32 \d+, i32 %joined_slot, i32 0\)/);
+		assert.match(ir, /%joined_read = call i32 @uvm_aot_eq\(ptr %ctx, i32 \d+, i32 \d+, i32 %joined_rhs\)/);
+		assert.match(ir, /%joined_read = call i32 @uvm_aot_field_get\(ptr %ctx, i32 \d+, i32 %joined_slot, i32 \d+\)/);
+		assert.equal(ir.match(/%joined_total = add i32 %joined_cost, 1/g)?.length, 3);
 	});
 });
 
@@ -224,7 +265,8 @@ test('borrowed named returns skip the local copies on success and keep real cont
 		console.log(named('first','last'), observed('read','other'));
 	`, ['read','first read'], ir => {
 		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 1);
-		assert.match(ir, /%terminal_total = add i32 %terminal_count, 2/);
+		const success = ir.match(/terminal_done:\r?\n  store i32 (\d+), ptr %pending[^]*?%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner, i32 (\d+)\)/);
+		assert.equal(+success[2] - +success[1], 3, 'two copies and return count only after success');
 		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
 	});
 });

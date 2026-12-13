@@ -1216,6 +1216,28 @@ pub unsafe extern "C" fn uvm_aot_packed_windows(
     windows.write(PackedWindows { input, output, input_len, output_len });
 }
 
+#[repr(C)]
+pub struct PackedMix {
+    addresses: [*mut u8; 3],
+    lengths: [u32; 3],
+}
+
+/// Acquire all three windows or decline the whole transform. Kind bytes,
+/// addresses and element counts are in left, right, destination order.
+/// # Safety
+/// Same lifetime and program-order contract as `uvm_aot_packed_windows`
+/// for all three views. The output must point to aligned writable PackedMix
+/// storage disjoint from the context and the views.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_packed_mix(
+    ctx: *mut Context, left: u32, right: u32, dst: u32, kinds: u32, windows: *mut PackedMix,
+) {
+    let (addresses, lengths) = machine(ctx)
+        .packed_mix(left as usize, right as usize, dst as usize, kinds)
+        .unwrap_or(([std::ptr::null_mut(); 3], [0; 3]));
+    windows.write(PackedMix { addresses, lengths });
+}
+
 /// Exact typed-view lease. A mismatch returns a null pointer and length zero.
 /// # Safety
 /// The caller must keep the owner rooted and unchanged, with exclusive access
