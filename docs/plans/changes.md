@@ -2726,3 +2726,7 @@ tests passed, including a real TypeScript join through distinct temporaries.
 ### Single-field updates through inherited slots
 
 Resolve each override by the selected body or class ID. A private caller can share one field write after a branch, or write distinct fields on separate arms. Keep overlapping local projections coherent. Preserve calls for side effects and observable postfix returns. The 180-case integration run found four structural expectations. Three checked older code generation. The fourth exposed a local allocation which the independent scalar proof now eliminates. The four focused reruns passed.
+
+### Native continuation copies
+
+Trace reaching definitions through copies of the same native kind. A fixed continuation can reconstruct an identical literal after resuming. Skip saving a value only if every consumer can use the native value or reconstruct it. Keep managed and exceptional edges, speculative transfers, signed zero and budgeted resumes distinct. All 14 targeted Rust resume tests passed.

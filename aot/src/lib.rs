@@ -614,7 +614,7 @@ fn emit_llvm_inner(
                 };
                 if dual && !typed {
                     scalar::emit(&mut out, program, fast_function, id, &analysis, &kernels,
-                        &property_kernels, false, false, &definition);
+                        &property_kernels, false, dispatch, false, &definition);
                     if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
                     continue;
                 }
@@ -642,6 +642,7 @@ fn emit_llvm_inner(
                     &kernels,
                     &property_kernels,
                     !function.verified_tags.is_empty(),
+                    dispatch,
                     triple.starts_with("xtensa-"),
                     &definition,
                 );
@@ -661,7 +662,7 @@ fn emit_llvm_inner(
                     closed.keep_native_locals(body);
                     native_bitwise = native_bitwise && scalar::bitwise::all_native(body, &closed);
                     if scalar::emit(&mut out, program, body, id, &closed, &kernels, &property_kernels,
-                        !function.verified_tags.is_empty(), triple.starts_with("xtensa-"), &definition)
+                        !function.verified_tags.is_empty(), dispatch, triple.starts_with("xtensa-"), &definition)
                     {
                         return Err(format!("typed function {id} still requires a strict continuation"));
                     }

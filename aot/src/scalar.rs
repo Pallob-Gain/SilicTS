@@ -3288,10 +3288,11 @@ enum SavedScalar {
 // including signed zero, primitive widths and floating NaN payloads.
 fn saved_scalar(
     program: &Program, function: &Function, uses: &NativeUses, resumes: &[usize],
-    reg: usize, kind: Kind,
+    reg: usize, kinds: &[Kind],
 ) -> Option<SavedScalar> {
+    let kind = kinds[reg];
     let mut result = None;
-    for pc in uses.resume_definitions(function, resumes, reg)? {
+    for pc in uses.resume_definitions(function, resumes, reg, |source| kinds[source] == kind)? {
         let Operation::Value { opcode: 0, b, .. } = function.blocks[pc].operation else { return None };
         let bits = match (kind, program.constants.get(b)?) {
             (Kind::UInt32, _) => u64::from(crate::integer::unsigned_literal(program, b)?),
@@ -3314,6 +3315,48 @@ fn saved_scalar(
     result
 }
 
+/// A fixed continuation always re-enters this body. Its local native
+/// scalars need a frame copy only for a managed consumer or for an actual
+/// reload. A rematerialized literal has neither cost on a native-only path.
+/// Keep managed writes and both yield outputs separate from scalar locals,
+/// including when register allocation reuses a slot for a new value.
+fn continuation_spills(
+    f: &Function, analysis: &Analysis, restore: &[ResumeLoad], saved: &[Option<SavedScalar>],
+) -> Option<Vec<Vec<usize>>> {
+    let mut local: Vec<_> = analysis.kinds.iter().enumerate().map(|(reg, kind)|
+        reg >= f.arity && kind.native() && (restore[reg] == ResumeLoad::Never
+            || matches!(saved[reg], Some(SavedScalar::Constant(_))))
+    ).collect();
+    let mut managed = vec![false; f.blocks.len()];
+    for block in &f.blocks {
+        let pc = block.pc;
+        // A failed speculative reload could transfer to a body that
+        // expects the whole frame. Do not prune across such a boundary.
+        if (analysis.property_reads[pc] || analysis.buffer_reads[pc])
+            && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc)
+        {
+            return None;
+        }
+        if let Some(catch) = block.catch { local[catch.register] = false; }
+        if !analysis.pure[pc] {
+            for reg in writes(block.operation).into_iter().flatten() { local[reg] = false; }
+        }
+        // A scalar kernel can still need its physical arguments at the
+        // depth limit. Await and yield consume their inputs before pruning.
+        managed[pc] = !analysis.pure[pc] || matches!(block.operation,
+            Operation::Call { .. } | Operation::Value { opcode: 42 | 63 | 70, .. });
+    }
+    if !local.contains(&true) { return None; }
+    // Follow both edges of a throwing instruction. The normal destination
+    // is not overwritten when control instead reaches a handler.
+    let uses = NativeUses::new(f, &managed)?;
+    let mut spills = analysis.dirty_at.clone();
+    for (pc, regs) in spills.iter_mut().enumerate() {
+        regs.retain(|&reg| !local[reg] || uses.needs(pc, reg));
+    }
+    Some(spills)
+}
+
 /// Emit one function's unlimited-budget native body as `definition` (for
 /// example `internal i32 @uvm_aot_fn_3_fast` or, in fast-only fixed firmware,
 /// `i32 @uvm_aot_fn_3`). Effects store their exact position in the
@@ -3321,7 +3364,7 @@ fn saved_scalar(
 /// calling `uvm_aot_tick`. Returns whether the body continues in the strict
 /// copy (`_strict`), which the caller must then emit.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn emit(
+pub(super) fn emit(
     out: &mut String,
     program: &Program,
     function: &Function,
@@ -3330,6 +3373,7 @@ pub(crate) fn emit(
     kernels: &[Option<Kernel>],
     property_kernels: &[Option<uvm_runtime::aot::PropertyKernel>],
     verified_fixed: bool,
+    dispatch: crate::Dispatch,
     xtensa: bool,
     definition: &str,
 ) -> bool {
@@ -3388,10 +3432,15 @@ pub(crate) fn emit(
     if let Some(uses) = native_uses.as_ref().filter(|_| verified_fixed && restore.is_some()) {
         for (reg, kind) in analysis.kinds.iter().enumerate() {
             if (*kind == Kind::UInt32 || single && kind.native()) && restored(reg) {
-                saved_scalars[reg] = saved_scalar(program, function, uses, &analysis.resumes, reg, *kind);
+                saved_scalars[reg] = saved_scalar(program, function, uses, &analysis.resumes, reg, &analysis.kinds);
             }
         }
     }
+    // A dual module can resume via its budgeted body. Only fixed builds
+    // know that the very same rematerialization code owns every resume.
+    let pruned = restore.as_deref().filter(|_| single && dispatch == crate::Dispatch::FastOnly)
+        .and_then(|loads| continuation_spills(function, analysis, loads, &saved_scalars));
+    let dirty_at = pruned.as_ref().unwrap_or(&analysis.dirty_at);
     let exact_restore = |reg: usize, kind| verified_fixed && (single || verified_kind(function, reg) == Some(kind)
         || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || saved_scalars[reg].is_some());
     let literal = |reg: usize| matches!(saved_scalars[reg], Some(SavedScalar::Constant(_)));
@@ -3933,7 +3982,7 @@ pub(crate) fn emit(
         if single && await_mode != 0 && (discard || repeat || analysis.dirty_at[pc].len() >= 2)
         {
             let Operation::Value { a, b, .. } = function.blocks[pc].operation else { unreachable!() };
-            let dirty = &analysis.dirty_at[pc];
+            let dirty = &dirty_at[pc];
             if !discard && dirty.contains(&b) {
                 flush(out, &analysis.kinds, &[b], pc);
             }
@@ -3965,11 +4014,11 @@ pub(crate) fn emit(
             continue;
         }
         if direct_input.is_some() || matches!(function.blocks[pc].operation, Operation::Value { opcode: 72, .. }) {
-            let dirty: Vec<_> = analysis.dirty_at[pc].iter().copied()
+            let dirty: Vec<_> = dirty_at[pc].iter().copied()
                 .filter(|&r| Some(r) != direct_input && !constructors.temporary(pc, r)).collect();
             flush(out, &analysis.kinds, &dirty, pc);
         } else {
-            flush(out, &analysis.kinds, &analysis.dirty_at[pc], pc);
+            flush(out, &analysis.kinds, &dirty_at[pc], pc);
         }
         if let Some(step) = cursor_steps.get(&pc) {
             step.emit(out, pc);
@@ -6068,6 +6117,9 @@ mod tests {
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(fixed.contains("call i32 @uvm_aot_generator_start("));
         assert!(fixed.contains("call i32 @uvm_aot_generator_yield("));
+        // The native add rematerializes r1, but the yield consumes r2.
+        assert!(!fixed.contains("%flushed_status_3_1"));
+        assert!(fixed.contains("%flushed_status_3_2"));
         assert!(fixed.contains("%restore_2_") && fixed.contains("%restore_4_"));
         assert!(!fixed.contains("%restore_3_"));
         assert!(fixed.contains("%scalar_5 = fcmp oeq double"));
@@ -6320,6 +6372,50 @@ mod tests {
     }
 
     #[test]
+    fn fixed_resume_omits_literal_copy_spills_until_a_managed_edge_observes_them() {
+        let mut program = guard_program(vec![
+            constant(1), op(3, 2, 1, 0), op(42, 3, 0, 0),
+            op(13, 4, 2, 0), Operation::Return { register: 4 },
+            Operation::Return { register: 2 },
+        ], 5, 1);
+        program.constants[0] = Constant::Number(0.25);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![None, Some(1), Some(1), None, Some(1)];
+        let fixed = |p: &Program| crate::emit_fixed_llvm(p, "xtensa-esp-elf").unwrap();
+        let ir = fixed(&program);
+        assert!(ir.contains("restore_entry:\n  store double 0x3FD0000000000000, ptr %r2"));
+        assert!(!ir.contains("%flushed_status_2_1"));
+        assert!(!ir.contains("%flushed_status_2_2"));
+        assert!(!ir.contains("%restore_2_"));
+        // The dual entry can resume through an instruction-budgeted body.
+        assert!(fast_body(&program).contains("%flushed_status_2_2"));
+
+        // A rejected await returns the original scalar directly. The
+        // successful edge can still rematerialize its copy for arithmetic.
+        program.functions[0].blocks[2].catch = Some(CatchTarget { block: 5, register: 3 });
+        let caught = fixed(&program);
+        assert!(caught.contains("%flushed_status_2_2"));
+        assert!(!caught.contains("%flushed_status_2_1"));
+    }
+
+    #[test]
+    fn resume_copy_sources_distinguish_different_locals_at_the_same_join() {
+        let f = function(vec![
+            constant(1), op(0, 2, 4, 0),
+            Operation::Branch { register: 0, when_false: 5 },
+            op(3, 3, 1, 0), Operation::Jump { target: 6 }, op(3, 3, 2, 0),
+            op(42, 4, 0, 0), Operation::Return { register: 3 },
+        ], 5);
+        let uses = NativeUses::all(&f).unwrap();
+        let mut defs = uses.resume_definitions(&f, &[0, 7], 3, |_| true).unwrap();
+        defs.sort_unstable();
+        assert_eq!(defs, [0, 1]);
+        assert!(uses.resume_definitions(&f, &[0, 7], 3, |reg| reg != 2).is_none());
+    }
+
+    #[test]
     fn fixed_resume_keeps_opposite_signed_zeroes_distinct_across_branches() {
         let mut program = guard_program(vec![
             constant(1), Operation::Branch { register: 0, when_false: 3 },
@@ -6358,7 +6454,7 @@ mod tests {
         let f = &mut program.functions[0];
         f.blocks[3].catch = Some(CatchTarget { block: 4, register: 1 });
         let uses = NativeUses::all(f).unwrap();
-        assert!(uses.resume_definitions(f, &[0, 4], 1).is_none());
+        assert!(uses.resume_definitions(f, &[0, 4], 1, |_| true).is_none());
     }
 
     #[test]

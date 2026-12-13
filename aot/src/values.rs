@@ -230,10 +230,11 @@ impl NativeUses {
     }
 
     /// Walk backwards from live continuations to the writes that supplied
-    /// the saved register. An exceptional edge retains the old value unless
+    /// the saved register. Follow same-representation MOVEs back through
+    /// joins and loops. An exceptional edge retains the old value unless
     /// the handler binds the register itself. Reject entry and catch inputs.
     pub(crate) fn resume_definitions(
-        &self, function: &Function, resumes: &[usize], reg: usize,
+        &self, function: &Function, resumes: &[usize], reg: usize, same_kind: impl Fn(usize) -> bool,
     ) -> Option<Vec<usize>> {
         let n = function.blocks.len();
         if n > 4096 || reg < function.arity {
@@ -258,26 +259,34 @@ impl NativeUses {
             }
         }
         let mut pending: Vec<_> = resumes.iter().copied()
-            .filter(|&pc| pc != 0 && self.needs(pc, reg)).collect();
-        let mut visited = vec![false; n];
+            .filter(|&pc| pc != 0 && self.needs(pc, reg)).map(|pc| (pc, reg)).collect();
+        // Two paths can name different locals at the very same PC.
+        // Bound the number of distinct states for adversarial copy graphs.
+        let mut visited = vec![[0; 4]; n];
+        let mut remaining = 4 * n;
         let mut defs = Vec::new();
-        while let Some(pc) = pending.pop() {
+        while let Some((pc, reg)) = pending.pop() {
             if pc == 0 || incoming[pc].is_empty() {
                 return None;
             }
-            if std::mem::replace(&mut visited[pc], true) {
-                continue;
-            }
+            if has(&visited[pc], reg) { continue; }
+            remaining = remaining.checked_sub(1)?;
+            visited[pc][reg / 64] |= 1 << (reg % 64);
             for &(prev, exceptional) in &incoming[pc] {
                 if exceptional {
                     if handler(function, prev)?.register == reg {
                         return None;
                     }
                 } else if writes(function.blocks[prev].operation).contains(&Some(reg)) {
-                    defs.push(prev);
+                    if let Operation::Value { opcode: 3, b, .. } = function.blocks[prev].operation {
+                        if b < function.arity || !same_kind(b) { return None; }
+                        pending.push((prev, b));
+                    } else {
+                        defs.push(prev);
+                    }
                     continue;
                 }
-                pending.push(prev);
+                pending.push((prev, reg));
             }
         }
         (!defs.is_empty()).then_some(defs)
