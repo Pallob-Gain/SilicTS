@@ -62,6 +62,48 @@ test('packed mixes preserve overlapping writes, widen inputs and guard a shared 
 		assert.match(ir, /store i32 %write_in_/);
 	}));
 
+const typedMix = `
+function combine(left: Float32Array, right: Uint16Array) {
+	return left.map((value, i) => value + right[i]);
+}
+function bytes(left: Buffer, right: Uint8Array) {
+	const sum = (value: number, i: number) => value + right[i];
+	return left.map(sum);
+}
+function clamp(left: Uint8ClampedArray, right: Float32Array) {
+	return left.map((value, i) => value + right[i]);
+}
+
+console.log(combine(new Float32Array([0.5,-1.5,0,2.25]), new Uint16Array([1,2,65535,100])).join(','));
+console.log(combine(new Float32Array(0), new Uint16Array(0)).length);
+const buffer = Buffer.from([1,2,4,8,250]);
+console.log(bytes(buffer.subarray(0,4), new Uint8Array(buffer.buffer,1,4)).join(','), buffer.join(','));
+console.log(clamp(new Uint8ClampedArray([0,2,3,200]), new Float32Array([-1,0.5,0.5,100])).join(','));
+`;
+
+test('ordinary view maps share the channel bound and preserve overlapping Buffer reads and clamp ties', t =>
+	compareTyped(t, typedMix, [
+		'1.5,0.5,65535,102.25', '0', '3,6,12,2 1,2,4,8,250', '0,2,4,255'
+	], ir => {
+		assert.equal((ir.match(/call void @uvm_aot_packed_mix\(/g) ?? []).length, 3);
+		assert.equal((ir.match(/%mix_limit_\d+ = select/g) ?? []).length, 3);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 3);
+		assert.match(ir, /%view_raw_\d+ = load i16,/);
+		assert.match(ir, /%view_raw_\d+ = load float,/);
+		assert.match(ir, /%whole_\d+ = fcmp oeq double/);
+	}));
+
+test('a shorter captured numeric view keeps the original missing-index failure', t =>
+	compareTyped(t, `
+		function mix(a: Float32Array, b: Uint16Array) {
+			return a.map((v, i) => v + b[i]);
+		}
+		console.log(mix(new Float32Array([1,2,3]), new Uint16Array([4,5])).join(','));
+	`, [], ir => {
+		assert.match(ir, /call void @uvm_aot_packed_mix\(/);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 1);
+	}, 'panic: index 2.0 outside sequence of length 2'));
+
 test('a short captured packed channel fails on its first missing index', t =>
 	compareTyped(t, zip + `
 		const a = new PackedArray<f32>([1,2,3,4,5,6]);

@@ -2786,3 +2786,7 @@ Inline eligible stepped ranges while preserving argument snapshots, end tests, i
 ### Closed calls and class side effects
 
 Discarded members and inactive branches no longer keep unrelated class metadata alive through an unused alias or write. Preserve effectful computed keys on uninstantiated classes and keep checked non-null expressions in static initializers. Six pruning checks, two decorator checks and three dependency checks passed.
+
+### Two-channel numeric maps
+
+Typed arrays and Buffer can share a checked current-index read in a numeric map, including differently sized elements. Acquisition verifies independent lengths and backing ownership. The four focused native/simulator comparisons passed, including overlapping Buffer reads, clamped half ties and both short-channel errors.

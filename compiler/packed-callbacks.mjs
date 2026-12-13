@@ -2,6 +2,8 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 
+const isElementView = kind => kind < 9 || kind === 10 || kind === 12;
+
 // Only simple, read-only bodies may share the loop registers. In
 // particular a callback that mutates through an alias stays a real call
 // and every iteration reloads the source after the previous invocation.
@@ -58,11 +60,11 @@ function inlineBody(compiler, literal, reduce, channel = false) {
 			else return false;
 			return true;
 		}
-		// A second packed channel is also a checked indexed load. Evaluate
-		// the capture inside the callback, after the primary read. This keeps
-		// short inputs, empty loops and a captured cell's TDZ observable.
+		// A second typed array, Buffer or PackedArray is also a checked
+		// indexed load. Keep the capture inside the callback, after the
+		// primary read, preserving short inputs, empty loops and the TDZ.
 		if (channel && ts.isElementAccessExpression(node) && ts.isIdentifier(node.expression) &&
-			same(node.argumentExpression, 1) && compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(node.expression)) === 12) {
+			same(node.argumentExpression, 1) && isElementView(compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(node.expression)))) {
 			channel = false;
 			return true;
 		}
@@ -106,7 +108,7 @@ export function namedPackedCallback(compiler, declaration) {
 				if (ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isOptionalChain(parent)) return true;
 			}
 			const kind = compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(call.expression.expression));
-			if (!(kind < 9 || kind === 10 || kind === 12)) return true;
+			if (!isElementView(kind)) return true;
 			argumentsUsed.push(node);
 		}
 		return ts.forEachChild(node, escapes);
@@ -122,7 +124,7 @@ export function namedPackedCallback(compiler, declaration) {
 	const plans = [];
 	for (const argument of argumentsUsed) {
 		const expression = argument.parent.expression;
-		const mix = expression.name.text === 'map' && compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(expression.expression)) === 12;
+		const mix = expression.name.text === 'map';
 		const inline = inlineBody(compiler, arrow, expression.name.text === 'reduce', mix);
 		if (!inline) return;
 		plans.push({ argument, arrow, inline });
@@ -136,7 +138,7 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 	const args = language.args(fn, node, 1, 2, reduce);
 	const named = compiler.asyncLanguage.packedCallbacks.get(args[0]);
 	const literal = named?.arrow ?? args[0];
-	const inline = named?.inline ?? inlineBody(compiler, literal, reduce, name === 'map' && viewKind === 12);
+	const inline = named?.inline ?? inlineBody(compiler, literal, reduce, name === 'map');
 	const callback = inline ? undefined : fn.expression(literal);
 	const extra = args[1] ? fn.expression(args[1]) : fn.loadConstant(undefined, node);
 	if (!inline) language.op(fn, 35, [callback], node);

@@ -99,9 +99,9 @@ impl ViewMap {
             || !matches!(op(end), Operation::Jump { target } if target == head)
         { return None; }
 
-        // A packed callback may read one captured channel at its current
-        // index. Narrow only a dedicated copy of that same bounded counter.
-        // Borrow eligibility and the second channel's own bound are separate.
+        // A map over any numeric view may also read one captured view at
+        // the same index. Only the index copy narrows. The joint acquisition
+        // still checks all three view kinds and their independent extents.
         let body = &f.blocks[read + 2..store - 3];
         let mut channel_index = None;
         for b in body {
@@ -110,10 +110,10 @@ impl ViewMap {
             }
             if channel_index.is_some_and(|(_, pc)| (pc..=pc + 1).contains(&b.pc)) { continue; }
             let pc = b.pc + 2;
-            if channel_index.is_some() || read_op != 36 || write_op != 37 || pc + 1 >= store - 3 { return None; }
+            if channel_index.is_some() || pc + 1 >= store - 3 { return None; }
             let V { opcode: 38, a: cell, c: 0, .. } = b.operation else { return None };
             if !copy(pc - 1, cell + 1, index)
-                || !matches!(op(pc), V { opcode: 54, b: 36, c, .. } if c == ((2 << 16) | cell))
+                || !matches!(op(pc), V { opcode: 54, b: 36 | 38..=46, c, .. } if c == ((2 << 16) | cell))
                 || !matches!(op(pc + 1), Operation::ProvenUnwrap)
                 || cell < f.arity
             { return None; }
