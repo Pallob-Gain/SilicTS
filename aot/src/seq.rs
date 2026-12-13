@@ -254,6 +254,35 @@ fn view_reduction(program: &Program, f: &Function, head: usize, end: usize) -> O
     Some([length, index, offset, more])
 }
 
+// Follow a locally saved length through dedicated, single-definition copies.
+// No side entry may bypass the producing instruction. This proves a u32 limit
+// only: the indexed view may be shorter, or the list may have since shrunk.
+fn saved_length(f: &Function, head: usize, mut source: usize, definitions: &[usize]) -> Option<Vec<usize>> {
+    use Operation::Value as V;
+    let mut chain = Vec::new();
+    for block in f.blocks[head.saturating_sub(32)..head].iter().rev() {
+        if !writes(block.operation).contains(&Some(source)) { continue; }
+        if source < f.arity || definitions[source] != 1 { return None; }
+        chain.push(source);
+        match block.operation {
+            V { opcode: 3, b, .. } => {
+                source = b;
+                continue;
+            }
+            V { opcode: 54, b: 3, c, .. } if c >> 16 == 1 => {}
+            V { opcode: 84, c: 0, .. } => {}
+            _ => return None,
+        }
+        if f.blocks.iter().any(|other| target(other.operation)
+            .is_some_and(|t| block.pc < t && t < head))
+        {
+            return None;
+        }
+        return Some(chain);
+    }
+    None
+}
+
 // The general unsigned proof intentionally ignores nested loops. A canonical
 // inner for-loop resets its private counter before every entry, so we can
 // prove that counter locally without knowing anything about the outer bound.
@@ -443,10 +472,16 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
         else {
             continue;
         };
+        let mut snapshot = None;
         let (rhs, comparison) = match op(head + 2) {
             V {
                 opcode: 0, a, b, ..
             } if literal(b).is_some() => (a, head + 3),
+            V { opcode: 3, a, b, .. } if matches!(op(head + 3), V { opcode: 10, .. }) => {
+                let Some(chain) = saved_length(function, head, b, &definitions) else { continue };
+                snapshot = Some(chain);
+                (a, head + 3)
+            }
             V {
                 opcode: 3, a: arg, ..
             } => {
@@ -575,6 +610,9 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
                 .iter()
                 .all(|&reg| reg >= function.arity && definitions[reg] == 1 && kinds[reg].numeric())
         {
+            if let Some(chain) = snapshot {
+                for r in chain { kinds[r] = Kind::UInt32; }
+            }
             kinds[counter] = Kind::UInt32;
             kinds[rhs] = Kind::UInt32;
             kinds[test] = Kind::Bool;
@@ -1735,6 +1773,7 @@ impl Read {
             || store != end - 2
             || store < read + 3
             || end - start > 32
+            || f.releases.iter().any(|row| (start - 4..=end).contains(&(row.pc as usize)))
         {
             return None;
         }
@@ -1850,7 +1889,9 @@ impl Read {
         let access = |pc, receiver, destination, mode, pair| Self {
             pc,
             pair: Some(pair),
-            bounded: false,
+            // The same unsigned index passed the snapshot comparison. No
+            // owner, length or index can change before the matching store.
+            bounded: true,
             length: None,
             copy: None,
             receiver,
@@ -2228,8 +2269,11 @@ clamp_{pc}:").unwrap();
         } else {
             writeln!(out, "  %byte_small_{pc} = load {index_type}, ptr %r{index}\n  %byte_index_{pc} = zext {index_type} %byte_small_{pc} to i32").unwrap();
         }
-        let gate = match self.mode {
-            Mode::TransformRead(_, _, group) | Mode::TransformStore(_, _, group)
+        let gate = match (self.mode, self.pair) {
+            // map_pair acquired equally sized, distinct windows together.
+            // Its read dominates this store even on the checked path.
+            (Mode::Store(_), Some((read, _))) => read,
+            (Mode::TransformRead(_, _, group) | Mode::TransformStore(_, _, group), _)
                 if group.shared_index => group.first.pc,
             _ => pc,
         };
@@ -2425,7 +2469,6 @@ byte_checked_{pc}:",
   %map_valid_{pc} = and i1 %map_equal_{pc}, %map_distinct_{pc}
   %map_bound_{pc} = select i1 %map_valid_{pc}, i32 %map_input_size_{pc}, i32 0
   store i32 %map_bound_{pc}, ptr %byte_len_{read}
-  store i32 %map_bound_{pc}, ptr %byte_len_{pc}
   store ptr %map_source_{pc}, ptr %byte_base_{read}
   store ptr %map_result_{pc}, ptr %byte_base_{pc}
   br label %pc_{next}", next = pc + 1).unwrap();

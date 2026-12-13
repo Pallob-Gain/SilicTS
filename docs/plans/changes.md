@@ -2963,3 +2963,15 @@ IDs use binary search. Binding replaces the live callback in its declared
 slot. Eligible synchronous entries seed primitive arguments and captured
 cells on first use and on reuse. Charged values retain assignment order.
 All 11 focused event and frame checks passed.
+
+### Saved sequence lengths and dense map windows
+
+S2c follows up to 32 single-definition copies before a loop header. A
+length captured from one view proves bounds only for a matching receiver.
+For a dense numeric map with equal lengths and distinct owners, the
+compiler shares the window check across both reads and the result store.
+Reentry and releases invalidate the proof.
+
+Focused simulator and native checks cover the generated loop, resets,
+instruction accounting and a short second view that must still trap at
+PC 17. See [the regression cases](../../tests/sequence-snapshot-aot.test.mjs).
