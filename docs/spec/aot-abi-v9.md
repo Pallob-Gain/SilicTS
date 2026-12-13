@@ -216,7 +216,8 @@ scratch space and abandons the entire optimization if the analysis exceeds
 its work or memory budget. No alias table survives into the firmware.
 
 After a successful call the result can inherit a loan's identity if every
-return traces through single-definition copies to borrowed parameters and
+return traces through reaching copies to borrowed parameters on every
+incoming path, including loop and handler edges, and
 all possible parameters designate the same owner. The proof checks up to
 64 blocks and 64 release rows. A consuming move needs a surviving owner
 or an immutable constant to establish a subsequent redundant copy.
@@ -238,6 +239,10 @@ predicate. A synchronous function can also reuse a Boolean omitted from
 native liveness when every reaching writer stores its shadow directly.
 A missing shadow, including one unavailable after resume, keeps a checked
 read of the selected frame slot.
+
+Separate field and length returns can use different source registers,
+operation PCs and executed instruction counts. The selected exit supplies
+all three, including the PC for a failing access.
 
 An alternate path that needs an effect or a throw executes the original
 callee from its entry. Selection only inspected materialized Boolean

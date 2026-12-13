@@ -815,6 +815,14 @@ impl Machine<'_> {
                     }
                     value
                 }
+                // These references are charged by the values registry.
+                // No scalar-only continuation proof applies to a managed root.
+                Value::Object(_) | Value::Array(_) if mode != aot::AWAIT_READY_REPEAT => {
+                    if !scheduler.consume_ready_await(None)? {
+                        return Ok(false);
+                    }
+                    input.clone()
+                }
                 _ => return Ok(false),
             }
         };
@@ -1039,15 +1047,18 @@ impl Machine<'_> {
                     return Err("suspended async task limit exceeded (256)".into());
                 }
                 let input = get(b)?;
-                let bound = self.native.asynchronous.await_bound(&input);
-                // No observer can see the private scalar wrapper. Reuse an
-                // uncharged scalar destination (possibly the operand itself)
-                // without dropping a managed root earlier than normal resume.
+                // Transfer private ready payloads straight to the resume slot.
+                // Never replace an old managed owner before its ordinary resume.
+                // A real Promise keeps its identity and its reaction ordering.
                 let scalar = |v: &Value| matches!(v,
                     Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Null | Value::Undefined);
+                let in_slot = (scalar(&input) || matches!(input,
+                    Value::String(_) | Value::Buffer(_) | Value::Object(_) | Value::Array(_)))
+                    && self.registers[a].as_ref().is_none_or(scalar);
+                let bound = self.native.asynchronous.await_bound((!in_slot).then_some(&input));
                 let (waiting, registered_order, ready_order, inline) =
-                    if scalar(&input) && self.registers[a].as_ref().is_none_or(scalar) {
-                        let order = self.native.asynchronous.register_scalar_wait()?;
+                    if in_slot {
+                        let order = self.native.asynchronous.register_private_wait()?;
                         (None, order, order, Some(input))
                     } else {
                         let waiting = self.native.asynchronous.settled_promise(input, false)?;
@@ -1056,12 +1067,18 @@ impl Machine<'_> {
                     };
                 let mut registers = self.registers.suspend();
                 self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
-                if inline.is_some() {
-                    registers[a] = inline;
+                let mut upper = self.register_strings;
+                if let Some(value) = inline {
+                    // The source may still be live. A zero pre-suspension charge
+                    // already proves that this copy carries no direct bytes.
+                    if upper != 0 {
+                        upper = upper.saturating_add(value.string_bytes());
+                    }
+                    registers[a] = Some(value);
                 }
                 self.native.asynchronous.enqueue_await(async_state::Task {
                     function: self.function_id,
-                    registers: async_state::SavedRegisters::suspend(registers, ready_order == 0, self.register_strings),
+                    registers: async_state::SavedRegisters::suspend(registers, ready_order == 0, upper),
                     pc: self.failure_pc() + 1,
                     await_pc: self.failure_pc(),
                     destination: a,
@@ -1208,6 +1225,104 @@ fn queued_scalar_await_preserves_bits_and_never_overwrites_managed_roots_early()
         poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, None).unwrap();
         assert!(matches!(async_state::settlement(&completion),
             async_state::Settlement::Fulfilled(Value::Number(n)) if n.to_bits() == bits));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn private_await_queues_one_slot_for_managed_values_and_preserves_real_promises() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+    f.arity = 2;
+    f.is_async = true;
+    f.modern_values = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    for release_source in [false, true] {
+        if release_source {
+            package.functions[0].suspension_masks =
+                vec![aot::SuspendMask { pc: 0, first: 0, dead: 1 }].into_boxed_slice();
+        }
+        for kind in 0..5 {
+            let mut native = NativeState::default();
+            let mut metrics = Metrics::default();
+            let input = match kind {
+                0 => Value::String("é".into()),
+                1 => Value::Buffer(std::rc::Rc::from([1u8, 2, 3])),
+                2 => native.values.new_object(None, 0).unwrap(),
+                3 => native.values.new_array(Vec::new(), 0).unwrap(),
+                _ => Value::Promise(native.asynchronous.settled_promise(Value::Bool(true), false).unwrap()),
+            };
+            execute_arguments(
+                &package.functions, 0, &[input.clone(), Value::Null], &[], &[], &mut [], &mut [],
+                0, &mut metrics, &mut 0, &mut native, &package.assets, None,
+            ).unwrap();
+            let task = &native.asynchronous.tasks[0];
+            let expected = if let Value::Promise(real) = &input {
+                assert!(std::rc::Rc::ptr_eq(task.waiting.as_ref().unwrap(), real));
+                assert_eq!(native.asynchronous.promises.len(), 2);
+                Value::Bool(true)
+            } else {
+                assert!(task.waiting.is_none());
+                assert_eq!(native.asynchronous.promises.len(), 1);
+                input.clone()
+            };
+            let bytes = input.string_bytes() * if release_source { 1 } else { 2 };
+            assert_eq!(task.registers.direct_bytes(), bytes);
+            assert_eq!(native.asynchronous.storage_bound(), bytes);
+            assert_eq!(native.asynchronous.storage_bytes(), bytes);
+            assert_eq!(native.asynchronous.allocations, 2);
+            let completion = task.completion.clone();
+            poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, None).unwrap();
+            assert!(matches!(async_state::settlement(&completion),
+                async_state::Settlement::Fulfilled(value) if value == expected));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn private_await_ready_references_reuse_owner_frame_after_initial_yield() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 1, 0, 0), instruction(42, 2, 1, 0), instruction(16, 2, 0, 0),
+    ], 3);
+    f.arity = 1;
+    f.is_async = true;
+    f.modern_values = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        if uvm_aot_tick(ctx, 0, 1) != OK
+            || uvm_aot_await(ctx, 2, 1, AWAIT_READY_ONLY as u32) != OK
+        {
+            return TRAP;
+        }
+        uvm_aot_return(ctx, 2)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    for input in [
+        native.values.new_object(None, 0).unwrap(),
+        native.values.new_array(Vec::new(), 0).unwrap(),
+    ] {
+        let mut metrics = Metrics::default();
+        execute_arguments(
+            &package.functions, 0, std::slice::from_ref(&input), &[], &[], &mut [], &mut [],
+            0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
+        ).unwrap();
+        let completion = native.asynchronous.tasks[0].completion.clone();
+        let before = native.asynchronous.allocations;
+        poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+        assert_eq!(native.asynchronous.allocations - before, 1);
+        assert!(native.asynchronous.tasks.is_empty());
+        assert!(matches!(async_state::settlement(&completion),
+            async_state::Settlement::Fulfilled(value) if value == input));
     }
 }
 

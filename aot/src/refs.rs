@@ -73,15 +73,14 @@ impl Program {
         args | (selected << CALL_OWNER_SHIFT)
     }
 
-    /// Possible input owners on every successful return. A callee may
-    /// mutate the referent, throw, or call other functions. Only a verified
-    /// input loan or a chain of single-definition copies can carry identity.
-    /// Zero means there is no proof, including when any return is unknown.
+    /// Trace every successful return back to its possible borrowed inputs.
+    /// Zero means at least one owner is unknown, or there is no return.
     pub(crate) fn returned_inputs(&self, caller: &Function, target: usize, args: usize) -> u32 {
         let Some(f) = self.functions.get(target) else { return 0 };
         let count = args >> 16;
         if !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) || count > f.registers
-            || f.blocks.len() > 64 || f.releases.len() > 64
+            || f.registers > 256 || f.blocks.len() > 64 || f.releases.len() > 64
+            || !f.suspensions.is_empty()
         {
             return 0;
         }
@@ -93,40 +92,71 @@ impl Program {
         };
         if loans == 0 { return 0; }
 
-        // A verified local read has a reaching definition. If there is
-        // only one writer in the entire function it must be that writer,
-        // even at a join. Never follow a released slot or a catch binding.
-        let mut defined = vec![false; f.registers];
-        let mut blocked = vec![false; f.registers];
-        for row in &f.releases {
-            let mut mask = row.dead;
-            while mask != 0 {
-                blocked[row.first as usize + mask.trailing_zeros() as usize] = true;
-                mask &= mask - 1;
-            }
-        }
-        for block in &f.blocks {
-            if let Some(catch) = block.catch { blocked[catch.register] = true; }
-            for slot in writes(block.operation).into_iter().flatten() {
-                blocked[slot] |= defined[slot];
-                defined[slot] = true;
-            }
-        }
-        let mut origin = vec![0; f.registers];
-        for (slot, root) in origin.iter_mut().take(count).enumerate() {
-            *root = loans & (1 << slot);
-        }
-        let mut returned = 0;
-        for block in &f.blocks {
+        // Only inspect definitions that reach a RETURN. A local can change
+        // on every iteration or in a handler, provided every incoming edge
+        // still leads to a loan. The caller checks that all those loans
+        // hold the same owner before dropping a subsequent copy.
+        let mut incoming = [0u64; 64];
+        let mut pending = Vec::new();
+        for (pc, block) in f.blocks.iter().enumerate() {
             match block.operation {
-                Operation::Value { opcode: 3, a, b, .. } if a >= count && !blocked[a] => {
-                    origin[a] = origin[b];
-                }
-                Operation::Return { register } => {
-                    if origin[register] == 0 { return 0; }
-                    returned |= origin[register];
-                }
+                Operation::Return { register } => pending.push((pc, register)),
+                // A projected cursor can omit physical scratch writes.
+                Operation::Value { opcode: 55, b: 214 | 216, .. } => return 0,
                 _ => {}
+            }
+            crate::values::successors(f, pc, |next| incoming[next] |= 1 << pc);
+            if let Some(catch) = block.catch {
+                if catch.block >= f.blocks.len() { return 0; }
+                incoming[catch.block] |= 1 << pc;
+            }
+        }
+        // Each (PC, slot) pair is visited once. A loop header must also
+        // trace its entry edge, even when a back edge reaches PC zero.
+        let mut seen = vec![0u64; f.registers];
+        let mut returned = 0;
+        while let Some((pc, slot)) = pending.pop() {
+            if slot >= f.registers { return 0; }
+            if seen[slot] & (1 << pc) != 0 { continue; }
+            seen[slot] |= 1 << pc;
+            for row in f.releases_at(pc) {
+                let bit = slot.wrapping_sub(row.first as usize);
+                if bit < 32 && row.dead & (1 << bit) != 0 { return 0; }
+            }
+            if pc == 0 {
+                if slot >= count || loans & (1 << slot) == 0 { return 0; }
+                returned |= 1 << slot;
+            } else if incoming[pc] == 0 {
+                return 0;
+            }
+            let mut edges = incoming[pc];
+            while edges != 0 {
+                let prev = edges.trailing_zeros() as usize;
+                edges &= edges - 1;
+                // A failed operation never establishes a normal result.
+                // Neither a replaced catch slot nor a consumed source can
+                // prove that the old value still reaches this return.
+                // When both edges lead here, require a fact valid on
+                // unwind too, never a successful write on just one edge.
+                let block = &f.blocks[prev];
+                let binding = block.catch.filter(|catch| catch.block == pc);
+                if binding.is_some_and(|catch| catch.register == slot) { return 0; }
+                let op = block.operation;
+                let source = match op {
+                    Operation::Value { opcode: 3, a, b, .. } if binding.is_none() && a == slot => b,
+                    Operation::Value { opcode: 3, b, c, .. } if b == slot && c != 0 => return 0,
+                    Operation::Call { destination, target, arguments }
+                        if binding.is_none() && destination == slot =>
+                    {
+                        // Only follow a verified one-instruction identity.
+                        // No recursive interprocedural search or call elision.
+                        let Some(index) = self.reference_result(f, target, arguments) else { return 0 };
+                        (arguments & 0xffff) + index
+                    }
+                    _ if writes(op).contains(&Some(slot)) => return 0,
+                    _ => slot,
+                };
+                pending.push((prev, source));
             }
         }
         returned
@@ -398,6 +428,94 @@ mod tests {
         p.functions[1].blocks[1].operation = copy(3, 0);
         p.functions[1].releases.push(SuspendMask { pc: 4, first: 0, dead: 1 << 5 });
         assert_eq!(plan(&p), take); // cleanup disallows physical return remapping
+    }
+
+    fn blocks(ops: &[Operation]) -> Vec<Block> {
+        ops.iter().copied().enumerate().map(|(pc, operation)| Block { pc, operation, catch: None }).collect()
+    }
+
+    fn copy(a: usize, b: usize) -> Operation {
+        Value { opcode: 3, a, b, c: 0 }
+    }
+
+    #[test]
+    fn returned_owners_skip_only_the_copy_after_a_successful_join() {
+        let mut p = fixture(3);
+        let args = (3 << 16) | 4;
+        let caller = &mut p.functions[0];
+        caller.arity = 3;
+        caller.registers = 8;
+        caller.verified_tags = vec![None, None, Some(2), None, None, None, Some(2), None];
+        caller.blocks = blocks(&[
+            copy(3, 0), copy(4, 0), copy(5, 0), copy(6, 2),
+            Call { target: 1, destination: 7, arguments: args },
+            copy(3, 7), Return { register: 3 },
+        ]);
+        let f = &mut p.functions[1];
+        f.registers = 4;
+        f.verified_tags = vec![None, None, Some(2), None];
+        f.blocks = blocks(&[
+            Branch { register: 2, when_false: 3 }, copy(3, 0), Jump { target: 4 }, copy(3, 1),
+            Poll, Return { register: 3 },
+        ]);
+        assert_eq!(p.returned_inputs(&p.functions[0], 1, args), 0b11);
+        let emits_copy = |p: &Program| {
+            let ir = crate::emit_llvm(p, "x86_64-pc-windows-msvc").unwrap();
+            let body = ir.split("define internal i32 @uvm_aot_fn_0_fast").nth(1).unwrap()
+                .split('}').next().unwrap();
+            assert!(body.contains("%prepare_4 = call i32 @uvm_aot_prepare_call("));
+            assert!(body.contains("%counted_5 = add i32 %count_5, 1"));
+            body.contains("%value_5 = call i32 @uvm_aot_move(")
+        };
+        assert!(!emits_copy(&p));
+        p.functions[0].blocks[2].operation = copy(5, 1);
+        assert!(emits_copy(&p)); // only one returned owner now agrees with r3
+    }
+
+    #[test]
+    fn returned_owners_trace_handler_writes_and_kills_on_their_own_edges() {
+        let mut p = fixture(3);
+        let result = |p: &Program| p.returned_inputs(&p.functions[0], 1, 3 << 16);
+        let f = &mut p.functions[1];
+        f.blocks = blocks(&[
+            copy(3, 0), Branch { register: 2, when_false: 4 }, Throw { register: 0 },
+            copy(3, 1), Return { register: 3 },
+        ]);
+        f.blocks[2].catch = Some(CatchTarget { block: 3, register: 3 });
+        assert_eq!(result(&p), 0b11); // handler overwrites the exception before reading r3
+        p.functions[1].blocks[3].operation = Poll;
+        assert_eq!(result(&p), 0); // the thrown value escapes instead
+        p.functions[1].blocks[2].catch = Some(CatchTarget { block: 3, register: 4 });
+        assert_eq!(result(&p), 1); // handler leaves the owner alone
+        p.functions[1].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 3 });
+        assert_eq!(result(&p), 0);
+        p.functions[1].blocks[3].operation = copy(3, 1);
+        assert_eq!(result(&p), 0b11); // only the prior definition was released
+        p.functions[1].blocks[3].operation = Value { opcode: 3, a: 4, b: 3, c: aot::MOVE_OWNED };
+        p.functions[1].releases.clear();
+        assert_eq!(result(&p), 0); // a transfer can empty the source even without a release row
+    }
+
+    #[test]
+    fn returned_owners_follow_nested_identity_and_every_loop_predecessor() {
+        let mut p = fixture(3);
+        let result = |p: &Program| p.returned_inputs(&p.functions[0], 1, 3 << 16);
+        p.functions.push(p.functions[1].clone());
+        let f = &mut p.functions[1];
+        f.blocks = blocks(&[
+            Call { destination: 3, target: 2, arguments: 3 << 16 },
+            Branch { register: 2, when_false: 4 }, copy(3, 1), Jump { target: 1 },
+            Return { register: 3 },
+        ]);
+        assert_eq!(result(&p), 0b11);
+        p.functions[1].blocks[2].operation = KnownTagTest { destination: 3, result: false };
+        assert_eq!(result(&p), 0); // a back edge can contribute an unrelated value
+        p.functions[1].blocks[2].operation = copy(3, 1);
+        p.functions[1].blocks[0].catch = Some(CatchTarget { block: 4, register: 5 });
+        assert_eq!(result(&p), 0); // the failed call cannot publish its destination
+        p.functions[1].blocks[0].catch = None;
+        p.functions[2].is_async = true;
+        assert_eq!(result(&p), 0);
     }
 
     #[test]

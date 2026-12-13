@@ -2911,3 +2911,16 @@ subtrees and dynamic use keep all required fields. Unused fields still
 undergo validation. The compiler cases passed 19 checks and the focused
 native projection run passed nine, including exact integers, malformed
 siblings, empty arrays and repeated payloads.
+
+### Ownership across calls and suspension
+
+S3a removes a redundant post-call copy only if every successful return
+identifies one surviving owner. Loop entries and handlers participate
+in the proof. Each call, its releases and its instruction cost remain.
+Fourteen focused reference tests passed.
+
+S4 can resume an exclusive managed string, buffer, array or object through
+an available destination. It preserves the logical limits, registry
+order and a real microtask turn. The targeted runs passed 43 async and
+51 owner and typed-runtime cases. The combined ES3C28P check exercised
+managed awaits with dispatch and captures.

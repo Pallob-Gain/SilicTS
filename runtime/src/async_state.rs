@@ -508,7 +508,7 @@ pub(super) struct Task {
     pub destination: usize,
     pub ready_order: u64,
     pub registered_order: u64,
-    // None is a private, ready scalar already held in its resume slot. It
+    // None is a private, ready value already held in its resume slot. It
     // occupies one logical Promise slot until dequeue, without another Rc.
     pub waiting: Option<Rc<RefCell<Promise>>>,
     pub completion: Rc<RefCell<Promise>>,
@@ -600,9 +600,8 @@ impl Scheduler {
         drop(self.reclaim_promises(false));
     }
 
-    // Keep at most one allocation, only during a new registration. A sole
-    // registry owner, no weak observers, and a fulfilled scalar guarantee
-    // that no identity or managed edge can escape into the new promise.
+    // Recycle one fulfilled allocation during registration only. A sole
+    // registry owner and no weak observers make the old identity invisible.
     fn reclaim_promises(&mut self, reuse: bool) -> Option<Rc<RefCell<Promise>>> {
         self.discard_stable = false;
         let mut spare = None;
@@ -617,7 +616,21 @@ impl Scheduler {
                 PromiseState::Number { .. }
                 | PromiseState::Bool { .. }
                 | PromiseState::Primitive { .. }
-                | PromiseState::Empty { .. } if reuse && spare.is_none() && Rc::weak_count(p) == 0 => {
+                | PromiseState::Empty { .. }
+                | PromiseState::String { .. }
+                | PromiseState::Buffer { .. }
+                | PromiseState::Array { .. }
+                | PromiseState::Object { .. }
+                    if reuse && spare.is_none() && Rc::weak_count(p) == 0 =>
+                {
+                    // Release managed roots here, as ordinary removal would.
+                    // They may be the last owners of later registry entries.
+                    if matches!(promise.state, PromiseState::String { .. } | PromiseState::Buffer { .. }
+                        | PromiseState::Array { .. } | PromiseState::Object { .. })
+                    {
+                        drop(promise);
+                        p.borrow_mut().clear();
+                    }
                     spare = Some(p.clone());
                     false
                 }
@@ -640,10 +653,10 @@ impl Scheduler {
     }
 
     // No user code may run between this capture and enqueue_await. The only
-    // new payloads are a private settled wrapper and the saved register roots.
-    // An existing Promise contributes zero here (its registry owns its charge).
-    pub fn await_bound(&self, input: &Value) -> Option<usize> {
-        self.cached_storage_bound().map(|bytes| bytes.saturating_add(input.string_bytes()))
+    // new payloads are the saved register roots and any separate wrapper.
+    // In-slot operands are already charged by SavedRegisters.
+    pub fn await_bound(&self, wrapper: Option<&Value>) -> Option<usize> {
+        self.cached_storage_bound().map(|bytes| bytes.saturating_add(wrapper.map_or(0, Value::string_bytes)))
     }
 
     pub fn enqueue_await(&mut self, task: Task, bound: Option<usize>) {
@@ -813,7 +826,7 @@ impl Scheduler {
             })
     }
 
-    // Called only for a fulfilled Promise or a bare scalar. Remember an empty
+    // Called only for a fulfilled Promise or an uncharged bare value. Remember an empty
     // checkpoint only after successful consumption. A decline must not mutate
     // the registry or mark a promise handled before spilling the native frame.
     pub fn consume_ready_await(&mut self, waiting: Option<&RefCell<Promise>>) -> Result<bool> {
@@ -823,7 +836,7 @@ impl Scheduler {
         if let Some(waiting) = waiting {
             self.register_wait(waiting);
         } else {
-            self.register_scalar_wait()?;
+            self.register_private_wait()?;
         }
         self.idle_through = self.clock.get();
         self.discard_stable = false;
@@ -835,7 +848,7 @@ impl Scheduler {
     // can make an earlier one collectible on the following pass.
     pub fn consume_repeated_discard(&mut self) -> Result<bool> {
         if self.discard_stable && self.idle_checkpoint() {
-            self.idle_through = self.advance_scalar_wait()?;
+            self.idle_through = self.advance_private_wait()?;
             return Ok(true);
         }
         let before = self.promises.len();
@@ -848,14 +861,14 @@ impl Scheduler {
         self.discard_stable = false;
     }
 
-    // The scalar's temporary Promise has no identity or payload charge.
+    // A bare operand needs no externally visible Promise or separate payload.
     // Still release unreachable roots and count its settlement and wait.
-    pub fn register_scalar_wait(&mut self) -> Result<u64> {
+    pub fn register_private_wait(&mut self) -> Result<u64> {
         self.prune_promises();
-        self.advance_scalar_wait()
+        self.advance_private_wait()
     }
 
-    fn advance_scalar_wait(&mut self) -> Result<u64> {
+    fn advance_private_wait(&mut self) -> Result<u64> {
         self.require_promise_slot()?;
         let registered = self.clock.get().saturating_add(2);
         self.clock.set(registered);
@@ -1826,10 +1839,39 @@ mod tests {
     }
 
     #[test]
+    fn private_await_recycled_typed_promise_releases_children_in_registry_order() {
+        let mut native = crate::NativeState::default();
+        let s = &mut native.asynchronous;
+        let parent = s.promise().unwrap();
+        let child = s.settled_promise(Value::String("held".into()), false).unwrap();
+        let weak_child = Rc::downgrade(&child);
+        let array = native.values.new_array(vec![Some(Value::Promise(child))], 0).unwrap();
+        settle(&parent, array, false);
+        let address = Rc::as_ptr(&parent);
+        assert_eq!(s.storage_bytes(), 4);
+        drop(parent);
+
+        // The child's only strong owners were the array and the registry.
+        // Delaying array release until the end of retain would leave it alive.
+        let spare = s.reclaim_promises(true).expect("sole typed owner is reusable");
+        assert_eq!(Rc::as_ptr(&spare), address);
+        assert!(!spare.borrow().ready());
+        assert!(weak_child.upgrade().is_none());
+        assert!(s.promises.is_empty());
+        assert_eq!(s.storage_bytes(), 0);
+
+        let observed = s.settled_promise(Value::Buffer(Rc::from([1u8, 2])), false).unwrap();
+        let weak = Rc::downgrade(&observed);
+        drop(observed);
+        assert!(s.reclaim_promises(true).is_none());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
     fn queued_scalars_consume_promise_capacity_until_resume_or_disposal() {
         let mut s = Scheduler::default();
         let mut keep = (0..MAX_ASYNC - 1).map(|_| s.promise().unwrap()).collect::<Vec<_>>();
-        let order = s.register_scalar_wait().unwrap();
+        let order = s.register_private_wait().unwrap();
         s.tasks.push_back(Task {
             function: 0, registers: SavedRegisters::save(vec![Some(Value::Bool(true))], false),
             pc: 1, await_pc: 0, destination: 0, registered_order: order, ready_order: order,
@@ -1839,7 +1881,7 @@ mod tests {
         assert_eq!(ready_order(&s.tasks[0]), Some((order, order)));
         assert!(s.has_ready_microtask());
         assert!(s.promise().unwrap_err().contains("live promise limit"));
-        assert!(s.register_scalar_wait().unwrap_err().contains("live promise limit"));
+        assert!(s.register_private_wait().unwrap_err().contains("live promise limit"));
         assert!(s.settled_promise(Value::Bool(false), false).is_err());
         let same = s.settled_promise(Value::Promise(keep[1].clone()), false).unwrap();
         assert!(Rc::ptr_eq(&same, &keep[1]));
@@ -2043,7 +2085,7 @@ mod tests {
         let Value::Cell(cell) = &cell else { unreachable!() };
         *cell.borrow_mut() = Value::Null;
         let input = Value::String("wrapper".into());
-        let bound = s.await_bound(&input);
+        let bound = s.await_bound(Some(&input));
         let waiting = s.settled_promise(input, false).unwrap();
         let (registered_order, ready_order) = s.register_wait(&waiting);
         s.enqueue_await(Task {
@@ -2054,10 +2096,10 @@ mod tests {
         assert_eq!(s.storage_bound(), 6 + 7 + 5); // Kept the old conservative charge.
         assert_eq!(s.storage_bytes(), 7 + 5);
         settle(&completion, Value::String("new".into()), false);
-        assert!(s.await_bound(&Value::Null).is_none());
+        assert!(s.await_bound(Some(&Value::Null)).is_none());
         assert_eq!(s.storage_bound(), 7 + 5 + 3);
         s.forget_storage_bound();
-        assert!(s.await_bound(&Value::Undefined).is_none());
+        assert!(s.await_bound(Some(&Value::Undefined)).is_none());
     }
 
     #[test]
