@@ -456,6 +456,47 @@ test('projected methods keep replacements, getter selection, signed zero and exa
 	await compareTyped(t, replacement, ['47 true false -2147483648 28 8 15 23 30 14'], () => {});
 });
 
+test('structural views cannot hide incompatible scalar returns or parameters', () => {
+	assert.throws(() => inspect(`
+		interface Reading { readonly size: number; read(): number }
+		class ByteReading {
+			constructor(public value: u8) {}
+			get size(): u8 { return this.value; }
+			read(): u8 { return this.value; }
+		}
+		function exposed() {
+			const view: Reading = new ByteReading(u8(7));
+			return view.size + view.read();
+		}
+		console.log(exposed());
+	`), /native numeric kinds are disjoint/);
+	assert.throws(() => inspect(`
+		interface ByteInput { accept(n: u8): number }
+		class Plain { accept(n: number) { return n + 1; } }
+		function contextual() {
+			const view: ByteInput = new Plain();
+			const x = 2;
+			return view.accept(x);
+		}
+		console.log(contextual());
+	`), /function parameters\/return are incompatible/);
+});
+
+test('structural setter writes through a wrapper keep their observable effect', () => {
+	const { body } = inspect(`
+		class WithSetter {
+			get n(): number { return 1; }
+			set n(x: number) { console.log(x); }
+		}
+		function write() {
+			const view = new WithSetter();
+			(view.n as number) = 2;
+		}
+		write();
+	`);
+	assert.ok(body('write').some(i => i.op === OP.CALL || i.op === OP.INVOKE_METHOD));
+});
+
 const family = Array.from({length: 16}, (_, i) => i);
 const wide = `
 class Family {

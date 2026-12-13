@@ -93,7 +93,7 @@ function combine(rows, kind, lanes) {
 	return merge(rows.map(row => trailing(row) ? row : { op: OP.ADD, left: row, right: { literal: -0 } }));
 }
 
-function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor }) {
+function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor, outer, asserted }) {
 	const symbol = compiler.resolveSymbol(root.name);
 	const owner = ts.findAncestor(root, ts.isFunctionLike);
 	if (!owner || owner.asteriskToken || owner.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
@@ -120,8 +120,9 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor 
 			stores.set(id, access.right);
 			continue;
 		}
-		if (!ts.isPropertyAccessExpression(access) || access.expression !== id || ts.isAssignmentTarget(access) ||
-			chainRead(access) || ts.isDeleteExpression(access.parent)) return;
+		const target = outer(access);
+		if (!ts.isPropertyAccessExpression(access) || access.expression !== id || ts.isAssignmentTarget(target) ||
+			chainRead(access) || asserted(target.parent) || ts.isDeleteExpression(target.parent)) return;
 		const choice = compiler.methodChoices?.get(access), direct = heap.methodSites.get(access);
 		if (choice) {
 			if (conditional ? choice.selector !== root.initializer || choice.arms.length !== stores.size
@@ -145,15 +146,23 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor 
 	const lanes = [], reads = new Map();
 	for (const { access, choice, direct, method } of sites) {
 		const site = method ? access.parent : access, args = method ? site.arguments : [];
+		// An interface can expose the same property or method under a
+		// different numeric contract. Keep its original boundary checks.
+		const { checker } = compiler;
+		const kind = kindOf(checker.getTypeAtLocation(site));
+		if (!kind) return;
+		if (method) {
+			const signature = checker.getResolvedSignature(site);
+			if (!signature || signature.parameters.length !== args.length ||
+				signature.parameters.some(param => kindOf(checker.getTypeOfSymbolAtLocation(param, site)) !== kind)) return;
+		}
 		const rows = [];
-		let kind;
 		for (const [store, node] of stores) {
 			const tag = conditional ? rows.length : choice?.stores.get(store);
 			const member = direct ?? choice.arms[typeof tag === 'boolean' ? (tag ? 0 : 1) : tag];
 			const body = method ? member?.method : member?.get;
 			const result = formula(compiler, body, args, layouts.get(node).fields, scalar, kindOf);
-			if (!result || kind && kind !== result.kind) return;
-			kind = result.kind;
+			if (!result || kind !== result.kind) return;
 			rows.push(result.tree);
 		}
 		const tree = combine(rows, kind, lanes);

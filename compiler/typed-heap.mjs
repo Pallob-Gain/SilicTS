@@ -671,6 +671,6 @@ export function typedHeapSites(compiler, classes) {
 	heap.projections = projectClasses(compiler, heap, {
 		classUses, uses, scalar, kindOf, stableWrite, inert, keyOf, chainRead, outer,
 	});
-	heap.scalarReceivers = scalarReceivers(compiler, heap, roots, uses, { scalar, kindOf, chainRead, planFor });
+	heap.scalarReceivers = scalarReceivers(compiler, heap, roots, uses, { scalar, kindOf, chainRead, planFor, outer, asserted });
 	return heap;
 }

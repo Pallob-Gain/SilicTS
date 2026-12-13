@@ -170,7 +170,8 @@ for (let i = 0; i < bytes.length; i++) bytes[i] = i * 3;
 let total = 0;
 for (let i = 0; i < bytes.length; i++) total += bytes[i] % 5;
 const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
-console.log(walk(points), total, label(total));
+function scaledByte(value: u8): number { return Number(u32(value)) * 2; }
+console.log(walk(points), total, label(total), scaledByte(u8(27)));
 function label(n: number): string { return 'n' + n; }
 console.log('done');
 `;

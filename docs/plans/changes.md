@@ -2207,3 +2207,15 @@ native TypeScript firmware together. Compiled the TSX snippet with the
 counter entry point and ran two simulated taps. The displayed counts
 were 0, 1, 2 and the doubled values were 0, 2, 4. Both text bindings
 updated each time.
+
+### Numeric contracts and register allocation
+
+The register allocator now reserves possible scalar results and argument
+windows for `Number(value)`, including helper calls that become typed kernels.
+The [allocation test](../../tests/register-allocation.test.mjs) confirms the
+same LLVM code shape with and without register reuse.
+
+Receiver projection requires compatible visible and concrete parameter
+and result types. Wrapped writes retain their setters. The [class tests](../../tests/class-native-plans.test.mjs)
+cover the strict numeric diagnostics and the wrapped setter alongside
+the native arithmetic cases.
