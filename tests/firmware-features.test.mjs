@@ -150,19 +150,19 @@ test('fixed object dispatch is reduced only for verified typed packages with com
 	assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, 1, 2, 18, 19, 29, 32, 44, 47, 128, 208, 212]), reduced);
 	const groups = [
 		['accessor-definition', 20], ['prototype-get', 21], ['prototype-set', 22], ['prototype-test', 23],
-		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28],
+		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28], ['class-id', 218],
 		['private-slots', 30, 31, 45, 46], ['object-create', 132],
 	];
 	const all = groups.map(([name]) => 'fixed-no-' + name);
 	for (const [name, ...ops] of groups) for (const op of ops) {
-		assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, op, 208]),
+		assert.deepEqual(firmwareFixedObjectFeatures(typed, [0, op, 208].sort((a, b) => a - b)),
 			all.filter(flag => flag !== 'fixed-no-' + name), 'retain selector ' + op);
 	}
 	// A normal class uses data-property definition and the class selectors.
 	// Neither prototype mutation nor private storage is implied by a class.
 	assert.deepEqual(firmwareFixedObjectFeatures(typed, [24, 26, 27, 28]),
 		all.filter(flag => flag !== 'fixed-no-property-define' && flag !== 'fixed-no-class-ops'));
-	assert.deepEqual(firmwareFixedObjectFeatures(typed, groups.map(([, op]) => op)), []);
+	assert.deepEqual(firmwareFixedObjectFeatures(typed, groups.map(([, op]) => op).sort((a, b) => a - b)), []);
 	for (const metadata of [undefined, null, '0', [-1], [65536], [2, 1], [1, 1], new Array(1)]) {
 		assert.deepEqual(firmwareFixedObjectFeatures(typed, metadata), []);
 	}

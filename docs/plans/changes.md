@@ -2665,3 +2665,9 @@ in the middle of a chain and preserved argument side effects.
 Read-only argument groups now pass scalar fields through nested conditional exits and private relays. Shadowed locals keep their own bindings. A cold write preserves object identity, with fixed loads and stores when the source and destination share a proven layout. A cumulative budget bounds class-ID branch expansion across ordinary calls and forwarded methods.
 
 The class planner, dispatch budget, typed heap and inherited field suites passed 128 checks. The new execution fixtures agree in the interpreter, fixed native code and budgeted native code.
+
+### Shared class IDs and selected scalar returns
+
+- Keep nominal identity in UVM38 scalar layouts when the entire alias group is known. Preserve IDs across the simulator, fixed images and worker transfers. Compare integer IDs directly in AOT and allow firmware to omit class construction independently.
+- Read a field of a selected argument in the caller. Preserve alias order, control checks, exact bits and failure PCs. Effectful selectors still run normally.
+- Host tests cover layout and fingerprint validation, switching factories, alias snapshots and exact-width field returns. A combined ES3C28P probe linked at 586,176 application bytes and 76,239 static internal RAM bytes. No timing measurement was taken for this build.

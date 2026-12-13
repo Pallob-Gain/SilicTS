@@ -159,8 +159,8 @@ test('factory results retain their most-derived slot with or without a class gua
 		assert.deepEqual(targets(name).filter(n => n.endsWith('_read')).sort(), ['BaseTag_read', 'LeafTag_read']);
 	}
 	await compareTyped(t, taggedFactories, ['14 1024 1568 44', '3 104 156 31'], ir => {
-		assert.match(ir, /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 218,/);
-		assert.match(ir, /%class_key_\d+ = fptoui double %class_number_\d+ to i32/);
+		assert.match(ir, /%class_key_\d+ = call i32 @uvm_aot_class_id\(ptr %ctx, i32 \d+\)/);
+		assert.doesNotMatch(ir, /fptoui double %class_number_/);
 	});
 });
 
@@ -1059,7 +1059,7 @@ test('local stores keep sibling IDs distinct across inherited calls and private 
 	await compareTyped(t, storedTags, [
 		'true false 1 1', 'false true 2 102', 'false true 3 113', 'false false 8 8',
 		'true true false', 'true false true', 'false 0', 'true 14',
-	], ir => assert.match(ir, /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 218,/));
+	], ir => assert.match(ir, /call i32 @uvm_aot_class_id\(ptr %ctx, i32 \d+\)/));
 });
 
 const inheritedThis = `
@@ -1292,4 +1292,70 @@ test('a write in the cold branch keeps the shared argument and its identity', as
 	assert.ok(body('read').some(i => i.op === OP.FIELD_SET));
 	assert.deepEqual(body('startup').filter(i => i.op === OP.CALL).map(i => i.argc), [2, 2]);
 	await compareTyped(t, source, ['2 5 5'], () => {});
+});
+
+test('sealed sibling layouts keep distinct IDs through a switch factory and immutable aliases', async t => {
+	const source = `
+		class Root { constructor(public n: number) {} }
+		class Left extends Root {}
+		class Leaf extends Left {}
+		class Right extends Root {}
+		function make(i: number): Root {
+			switch (i) {
+				case 0: return new Left(10);
+				case 1: return new Leaf(20);
+				default: return new Right(30);
+			}
+		}
+		function score(x: Root) {
+			const a = x;
+			return a.n + (x instanceof Left ? 100 : 0) + (a instanceof Leaf ? 200 : 0) + (a === x ? 1 : 0);
+		}
+		console.log(score(make(0)), score(make(1)), score(make(2)));
+	`;
+	const { body, functions } = inspect(source);
+	assert.ok(!functions.some(f => /_constructor|_definition/.test(f.name)));
+	const layouts = body('make').filter(i => i.op === OP.STRUCT_NEW).map(i => i.b);
+	assert.equal(new Set(layouts).size, 3);
+	assert.equal(body('score').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	await compareTyped(t, source, ['111 321 31'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_class_id\(/g)?.length, 1);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_invoke_method\(/);
+	});
+});
+
+test('a mutable receiver and its earlier snapshot do not share a class ID', async t => {
+	const source = `
+		class Base { constructor(public n: number) {} }
+		class Child extends Base {}
+		function score(flag: boolean) {
+			let r = new Base(2);
+			const first = r;
+			if (flag) r = new Child(5);
+			return (r instanceof Child ? 10 : 0) + r.n + (first instanceof Child ? 100 : 0) + first.n;
+		}
+		console.log(score(true), score(false));
+	`;
+	const { body, functions } = inspect(source);
+	assert.equal(body('score').filter(i => i.op === OP.STRUCT_NEW).length, 2);
+	assert.ok(!functions.some(f => /_definition/.test(f.name)));
+	await compareTyped(t, source, ['17 4'], () => {});
+});
+
+test('a traced sibling keeps prototypes for the family and preserves writes through its alias', async t => {
+	const source = `
+		class Base { constructor(public n: number) {} }
+		class Child extends Base { label = 'child'; }
+		function make(flag: boolean): Base { if (flag) return new Base(1); return new Child(5); }
+		function run(flag: boolean) {
+			const r = make(flag);
+			const a = r;
+			a.n++;
+			return (r instanceof Child ? 10 : 0) + r.n;
+		}
+		console.log(run(true), run(false));
+	`;
+	const { functions } = inspect(source);
+	assert.ok(functions.some(f => /_definition/.test(f.name)));
+	await compareTyped(t, source, ['2 16'], () => {});
 });

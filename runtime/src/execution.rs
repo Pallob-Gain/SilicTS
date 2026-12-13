@@ -594,18 +594,47 @@ impl Machine<'_> {
         OK
     }
 
-    /// A verified wrapper invokes one selector and returns a sequence
-    /// length. Both frames borrow the caller's unchanged argument roots.
-    /// All declines precede either entry check or any instruction charge.
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_length_call(
         &mut self, wrapper: usize, destination: usize, window: usize, selector: usize,
         call_pc: usize, slot: usize, read_pc: usize, work: u32,
     ) -> i32 {
+        self.try_selected_read(wrapper, destination, window, selector, call_pc, slot, read_pc, work,
+            |m, source| register(&m.registers, source).and_then(values::sequence::length))
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_field_call(
+        &mut self, wrapper: usize, destination: usize, window: usize, selector: usize,
+        call_pc: usize, slot: usize, read_pc: usize, work: u32, operand: usize,
+        bits: Option<&mut u64>,
+    ) -> i32 {
+        self.try_selected_read(wrapper, destination, window, selector, call_pc, slot, read_pc, work,
+            |m, source| {
+                let value = m.checked_field(source, operand, None)?;
+                // The checked reader already established the descriptor's
+                // exact kind. Capture its bits before overwriting any alias.
+                if let Some(out) = bits { *out = aot::scalar_parts(&value).1; }
+                Ok(value)
+            })
+    }
+
+    /// A verified wrapper invokes one selector and reads one scalar. Both
+    /// frames borrow the caller's unchanged roots. All declines precede
+    /// both entry checks and instruction charges. Each reader specializes
+    /// independently so length-only builds need no field-access code.
+    #[allow(clippy::too_many_arguments)]
+    fn try_selected_read(
+        &mut self, wrapper: usize, destination: usize, window: usize, selector: usize,
+        call_pc: usize, slot: usize, read_pc: usize, work: u32,
+        read: impl FnOnce(&mut Self, usize) -> Result<Value>,
+    ) -> i32 {
         let depth = self.call_depth() as usize;
         let copies = window >> aot::FORWARD_PREFIX_SHIFT;
         if self.budget != 0 || depth + 2 > MAX_CALL_DEPTH || copies == 0
-            || selector >= self.functions.len() || call_pc >= read_pc || read_pc + 1 >= aot::FORWARD_LIMIT
+            || selector >= self.functions.len() || call_pc >= read_pc || read_pc >= aot::FORWARD_LIMIT - 1
             || work <= call_pc as u32 + 1 || work >= aot::MAX_CHECKPOINT_INSTRUCTIONS
         {
             return aot::SCALAR_DECLINED;
@@ -639,7 +668,7 @@ impl Machine<'_> {
         // RETURN only on success and publish after consuming the owner.
         self.account(work - (call_pc as u32 + 1));
         self.set_failure(wrapper, read_pc);
-        let result = match register(&self.registers, range.start + slot).and_then(values::sequence::length) {
+        let result = match read(self, range.start + slot) {
             Ok(result) => result,
             Err(error) => return self.trap(error),
         };
@@ -1151,7 +1180,8 @@ impl Machine<'_> {
             slot
         } else {
             self.native.values.cached_property_slot(
-                &target, key, self.function_id as u32, self.failure_pc() as u32,
+                // A projected read runs in its caller's physical frame.
+                &target, key, self.failure.function, self.failure.pc,
             ).or_else(|| target.properties.find(key)).ok_or_else(typed::panic::typed_violation)?
         };
         if let Some((_, bits)) = incoming {
@@ -1226,7 +1256,7 @@ impl Machine<'_> {
                 55 if b == 211 => self.switch_result(c),
                 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                 55 if b == 213 => self.number_pop_or(c),
-                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
                 55 if b == 218 && c >> 16 == 1 => values::class_tag(register(slots, c & 0xffff)?),
                 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
                 55 if matches!(b, 161 | 163 | 169) && c >> 16 == 2 => {
@@ -1619,7 +1649,19 @@ impl Machine<'_> {
 
     // Match the VALUE_OP collection point without building a generic
     // argument window or copying any part of the receiver.
-    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+    #[inline]
+    pub(super) fn class_id(&mut self, source: usize) -> u32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        match register(&self.registers, source).and_then(super::values::class_id) {
+            Ok(id) => id,
+            Err(error) => { self.trap(error); 0 }
+        }
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
     #[inline]
     pub(super) fn class_tag(&mut self, destination: usize, source: usize) -> i32 {
         if self.native.collect_cycles_if_needed() {
@@ -2938,6 +2980,96 @@ mod accounting_tests {
             assert_eq!((m.failure_function(), m.failure_pc()), (1, 6));
             assert_eq!(m.registers[0], Some(Value::Number(4.)));
             assert_eq!(m.registers[1], Some(Value::String("held".into())));
+        });
+    }
+
+    #[test]
+    fn projected_field_call_preflights_both_frames_and_publishes_only_on_success() {
+        let functions = [
+            function(vec![instruction(16, 0, 0, 0)], 4),
+            function(vec![instruction(16, 0, 0, 0); 8], 4),
+            function(vec![instruction(16, 0, 0, 0)], 1),
+        ];
+        let keys = [Value::String("unused".into()), Value::String("n".into())];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &keys, &functions, |m| {
+            let object = m.native.values.new_object(None, 0).unwrap();
+            let Value::Object(ref cell) = object else { unreachable!() };
+            let mut field = values::Property::data("n".into(),
+                Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
+            field.writable = false;
+            m.native.values.put(cell, field, 0).unwrap();
+            m.assign(1, Value::String("held".into())).unwrap();
+            m.assign(2, object).unwrap();
+            m.assign(3, Value::Bool(true)).unwrap();
+            let window = (4 << aot::FORWARD_PREFIX_SHIFT) | aot::CALL_STORAGE_PROOF
+                | (3 << aot::CALL_STORAGE_SHIFT) | (3 << 16) | 1;
+            let operand = (1 << 24) | (7 << 16) | 1;
+            let read = |m: &mut Machine<'_>, dst, descriptor, out: *mut u64| {
+                let ctx = (m as *mut Machine<'_>).cast::<Context>();
+                // SAFETY: both frames select the same active physical
+                // window. The optional output lives outside the arena.
+                unsafe { aot::uvm_aot_try_field_call(ctx, 1, dst, window as u32, 2, 2, 1, 6, 8, descriptor, out) }
+            };
+
+            m.set_failure(0, 3);
+            let mut bits = 17;
+            m.budget = 10;
+            assert_eq!(read(m, 0, operand, &mut bits), aot::SCALAR_DECLINED);
+            m.budget = 0;
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - 16;
+            assert_eq!(read(m, 0, operand, &mut bits), aot::SCALAR_DECLINED);
+            *m.live_strings = 0;
+            m.base_depth = MAX_CALL_DEPTH - 2;
+            assert_eq!(read(m, 0, operand, &mut bits), aot::SCALAR_DECLINED);
+            m.base_depth -= 1;
+            assert_eq!(bits, 17);
+            assert_eq!(m.metrics.instructions, 0);
+            assert_eq!((m.failure_function(), m.failure_pc()), (0, 3));
+            assert!(m.registers[0].is_none());
+
+            assert_eq!(read(m, 0, operand, std::ptr::null_mut()), OK);
+            assert_eq!(m.try_primitive(0, 7), Some(u64::MAX));
+            assert_eq!(m.metrics.instructions, 9);
+            assert_eq!((m.failure_function(), m.failure_pc()), (0, 7));
+            assert_eq!(m.register_strings, 4);
+            assert!(m.suspended.is_empty());
+
+            // A wrong field kind fails at the wrapper's read. No
+            // destination, result bits or RETURN charge may escape.
+            assert_eq!(read(m, 3, 11 << 16 | 1, &mut bits), TRAP);
+            assert_eq!(bits, 17);
+            assert_eq!(m.registers[3], Some(Value::Bool(true)));
+            assert_eq!(m.metrics.instructions, 17);
+            assert_eq!((m.failure_function(), m.failure_pc()), (1, 6));
+        });
+    }
+
+    #[test]
+    fn projected_field_call_can_replace_its_receiver_and_preserve_signed_zero() {
+        let functions = [
+            function(vec![instruction(16, 0, 0, 0)], 2),
+            function(vec![instruction(16, 0, 0, 0); 4], 2),
+            function(vec![instruction(16, 0, 0, 0)], 1),
+        ];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[Value::String("n".into())], &functions, |m| {
+            let object = m.native.values.new_object(None, 0).unwrap();
+            let Value::Object(ref cell) = object else { unreachable!() };
+            m.native.values.put(cell, values::Property::data("n".into(), Value::Number(-0.0)), 0).unwrap();
+            m.assign(0, object).unwrap();
+            let window = (3 << aot::FORWARD_PREFIX_SHIFT) | (1 << 16);
+            let ctx = (m as *mut Machine<'_>).cast::<Context>();
+            let mut bits = 0;
+            // SAFETY: one initialized root, with independent scalar storage.
+            let status = unsafe {
+                aot::uvm_aot_try_field_call(ctx, 1, 0, window, 2, 0, 0, 2, 4, 11 << 16, &mut bits)
+            };
+            assert_eq!(status, OK);
+            assert_eq!(bits, (-0.0f64).to_bits());
+            assert_eq!(m.get_number(0).unwrap().to_bits(), bits);
+            assert_eq!(m.metrics.instructions, 5);
+            assert_eq!((m.failure_function(), m.failure_pc()), (0, 3));
         });
     }
 

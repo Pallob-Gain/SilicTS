@@ -144,7 +144,12 @@ export function encodePackage(program) {
 			if ((program.minimumVersion ?? 1) < 34) throw new Error('Packed record layouts require UVM34');
 			const fields = constant.recordLayout;
 			if (!Array.isArray(fields) || fields.length < 1 || fields.length > 64) throw new Error('Invalid packed record layout');
-			writer.u8(8); writer.u8(fields.length);
+			const id = constant.classId;
+			if (id !== undefined && (!(program.packageVersion === 38 || program.minimumVersion >= 38) ||
+				!Number.isInteger(id) || id < 1 || id > 0xffff || fields.some(([, kind]) => kind === 13)))
+				throw new Error('Invalid scalar class layout');
+			writer.u8(8); writer.u8(fields.length | (id === undefined ? 0 : 0x80));
+			if (id !== undefined) writer.u16(id);
 			for (const [key, kind] of fields) {
 				const bytes = Buffer.from(key, 'utf8');
 				if (!key || bytes.length > 4096 || kind < 1 || kind > (program.packageVersion === 38 || program.minimumVersion >= 38 ? 13 : 12)) throw new Error('Invalid packed record field');

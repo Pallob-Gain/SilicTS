@@ -1,6 +1,7 @@
 // SilicTS whole-program argument layout proofs. Project license not selected.
 import ts from 'typescript';
 import { memberOperands } from './scalar-dispatch.mjs';
+import { factoryExits } from './direct-methods.mjs';
 
 const K = ts.SyntaxKind;
 const owner = node => ts.findAncestor(node, part => ts.isFunctionLike(part) || ts.isClassLike(part));
@@ -72,7 +73,7 @@ export function argumentLayouts(compiler, state) {
 	const deferred = [], memberUses = new Map();
 	function prove(first) {
 		const queue = new Set([first]), origins = new Map(), reads = [], edges = [], stores = [];
-		let identity = false, observesPrototype = false;
+		let identity = false, observesPrototype = false, closedTests = true;
 		function source(input) {
 			const node = inner(input);
 			if (ts.isConditionalExpression(node)) return source(node.whenTrue) && source(node.whenFalse);
@@ -124,8 +125,10 @@ export function argumentLayouts(compiler, state) {
 			if (ts.isBinaryExpression(use) &&
 				[K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.InstanceOfKeyword].includes(use.operatorToken.kind)) {
 				identity = true;
-				if (use.operatorToken.kind === K.InstanceOfKeyword && compiler.classGuards?.get(use)?.value === undefined)
+				if (use.operatorToken.kind === K.InstanceOfKeyword && compiler.classGuards?.get(use)?.value === undefined) {
 					observesPrototype = true;
+					if (use.left !== target || !compiler.classGuards?.has(use)) closedTests = false;
+				}
 				return true;
 			}
 			if (ts.isReturnStatement(use)) {
@@ -183,7 +186,7 @@ export function argumentLayouts(compiler, state) {
 				visited.add(decl);
 				// A normal exit must return an actual source. Include returns from
 				// handlers and finally as well, excluding nested declarations.
-				if (!ts.isReturnStatement(decl.body.statements.at(-1) ?? decl)) return;
+				if (!ts.isReturnStatement(decl.body.statements.at(-1) ?? decl) && !factoryExits(decl.body)) return;
 				let valid = true;
 				function scan(node) {
 					if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
@@ -207,7 +210,7 @@ export function argumentLayouts(compiler, state) {
 				if (id.pos < decl.end || owner(id) !== owner(decl) || !consume(id, decl)) return;
 			}
 		}
-		if (!origins.size || !reads.length) return;
+		if (!origins.size || !reads.length && !(observesPrototype && closedTests)) return;
 		// Field order may differ across allocations. Each receiver carries
 		// its own offsets. Only share the proven key and physical kind.
 		const members = reads.filter(r => r.member);
@@ -238,7 +241,10 @@ export function argumentLayouts(compiler, state) {
 		}
 		function finalize() {
 			// Equality requires the allocation and a stable identity, but only
-			// instanceof needs the prototype. Traced slots always stay rooted.
+			// open class tests need a prototype. A numeric class test can
+			// read from a descriptor if all aliases have scalar bodies.
+			if (observesPrototype && closedTests && [...origins.values()].every(own => [...own.values()].every(Boolean)))
+				state.markBranded(origins.keys());
 			if (!observesPrototype) for (const [literal, own] of origins) {
 				if (constructors.has(literal)) closed.add(literal);
 				if ([...own.values()].every(Boolean)) sealed.add(literal);

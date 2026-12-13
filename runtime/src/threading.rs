@@ -117,7 +117,7 @@ enum Data {
     #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
     RegExpProgram(Vec<u8>),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    RecordLayout(Vec<(String, u8)>),
+    RecordLayout(Vec<(String, u8)>, u16),
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     WellKnownSymbol(u8),
     Bool(bool),
@@ -188,6 +188,7 @@ impl Data {
                     .iter()
                     .map(|field| (field.key.to_string(), field.kind))
                     .collect(),
+                layout.class_id,
             )),
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
             Value::Symbol(id) => {
@@ -358,8 +359,8 @@ impl Data {
                     .expect("validated immutable thread RegExp program"),
             )),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            Self::RecordLayout(fields) => Value::RecordLayout(super::record_layout::LayoutRef::new(
-                super::record_layout::Layout::new(fields.clone())
+            Self::RecordLayout(fields, class_id) => Value::RecordLayout(super::record_layout::LayoutRef::new(
+                super::record_layout::Layout::checked(fields.clone(), *class_id)
                     .expect("validated immutable thread record layout"),
             )),
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
@@ -423,7 +424,8 @@ impl Data {
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             Self::RegExpProgram(bytes) => bytes.len(),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            Self::RecordLayout(fields) => fields.iter().map(|(key, _)| key.len() + 3).sum(),
+            Self::RecordLayout(fields, class_id) => fields.iter().map(|(key, _)| key.len() + 3).sum::<usize>()
+                + if *class_id == 0 { 0 } else { 2 },
             Self::String(v) => v.len(),
             Self::FixedText(literal) => literal.utf8_len(),
             Self::Buffer(v) | Self::ByteView(v, _) => v.len(),
@@ -2797,6 +2799,18 @@ mod regexp_transfer_tests {
 mod record_layout_transfer_tests {
     use super::*;
     #[test]
+    fn class_layout_metadata_preserves_both_id_bytes_for_worker_execution() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let layout = Layout::checked(vec![("x".into(), 11)], 0xabcd).unwrap();
+        let source = Value::RecordLayout(LayoutRef::new(layout));
+        let copy = Data::from_constant(&source).unwrap();
+        assert_eq!(copy.bytes(), 1 + 3 + 2);
+        let Value::RecordLayout(restored) = copy.value() else { panic!("layout expected") };
+        assert_eq!(restored.class_id, 0xabcd);
+        assert!(Data::from_value(&source).is_err());
+    }
+
+    #[test]
     fn packed_record_layouts_restore_as_owner_local_metadata() {
         let fields = vec![
             ("count".to_string(), 5),
@@ -2805,7 +2819,7 @@ mod record_layout_transfer_tests {
         ];
         let original = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(fields.clone()).unwrap());
         let original_ptr = std::ptr::from_ref(&*original) as usize;
-        let data = Data::RecordLayout(fields);
+        let data = Data::RecordLayout(fields, 0);
         assert_eq!(data.bytes(), 5 + 4 + 4 + 9);
         let copied = std::thread::spawn(move || {
             let Value::RecordLayout(layout) = data.value() else {

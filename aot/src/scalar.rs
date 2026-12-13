@@ -729,7 +729,7 @@ fn never_number(program: &Program, function: &Function, values: &Values) -> Vec<
                                 | Constant::BigInt(_)
                                 | Constant::RegExp(_)
                                 | Constant::JsonSchema(_)
-                                | Constant::RecordLayout(_)
+                                | Constant::RecordLayout(..)
                                 | Constant::Symbol(_)
                         )
                     ),
@@ -1557,6 +1557,35 @@ pub(crate) struct Analysis {
     defaults: Vec<DefaultParameter>,
     /// The parameter whose native omitted flag a prologue's pure EQ reads.
     omitted: Vec<Option<usize>>,
+}
+
+// A private ID register compared only in native code needs no tagged
+// Number in the frame. Check every use, including loop and catch edges.
+// Leave mixed joins, alternate definitions and suspension on the normal
+// producer path since they can expose a managed register implicitly.
+fn comparison_ids(function: &Function, analysis: &Analysis) -> Vec<bool> {
+    let mut ids = vec![false; function.registers];
+    for block in &function.blocks {
+        if let Operation::Value { opcode: 55, a, b: 218, c } = block.operation {
+            if c >> 16 == 1 && a >= function.arity && analysis.kinds[a] == Kind::UInt32
+                && verified_kind(function, a) == Some(Kind::Number)
+            {
+                ids[a] = true;
+            }
+        }
+    }
+    if !ids.iter().any(|&id| id) { return ids; }
+    for block in &function.blocks {
+        let op = block.operation;
+        if let Some(catch) = block.catch { ids[catch.register] = false; }
+        if !matches!(op, Operation::Value { opcode: 55, b: 218, c, .. } if c >> 16 == 1) {
+            for reg in writes(op).into_iter().flatten() { ids[reg] = false; }
+        }
+        if !analysis.pure[block.pc] || !matches!(op, Operation::Value { opcode: 9..=11, .. }) {
+            crate::values::reads(op, |reg| ids[reg] = false);
+        }
+    }
+    ids
 }
 
 // AOT-only site classification. The runtime receives AWAIT_READY_DISCARD
@@ -3316,6 +3345,10 @@ pub(crate) fn emit(
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
             && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc)
     });
+    let ids = (single && !mixed_reads && !function.is_generator && !analysis.suspends
+        && !function.is_async && analysis.optional_reads.is_empty())
+        .then(|| comparison_ids(function, analysis));
+    let native_id = |reg: usize| ids.as_ref().is_some_and(|flags| flags[reg]);
     // Managed consumers already see the frame. Only native consumers need
     // a second copy, including reads on loop back edges and in catch blocks.
     let reloads = verified_fixed && function.blocks.iter().any(|block| {
@@ -3496,6 +3529,7 @@ pub(crate) fn emit(
     let mut reload = vec![false; analysis.kinds.len()];
     for (pc, block) in function.blocks.iter().enumerate().filter(|(pc, _)| !analysis.pure[*pc]) {
         let (destination, delivered) = match block.operation {
+            Operation::Value { opcode: 55, a, b: 218, .. } if native_id(a) => continue,
             Operation::Value { opcode: 55, a, b: 218, .. } if analysis.kinds[a] == Kind::UInt32
                 && needs_copy(pc, a) => (a, true),
             Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
@@ -4039,8 +4073,23 @@ pub(crate) fn emit(
                 if field_loops.at(pc) == Some(crate::heap::Access::ReuseRead) {
                     crate::heap::reuse_read(out, pc);
                 }
+                if opcode == 55 && b == 218 && native_id(a) {
+                    // Zero is reserved for a trap. The comparison consumes the
+                    // returned integer directly, including the full u32 range.
+                    writeln!(out, "  %class_key_{pc} = call i32 @uvm_aot_class_id(ptr %ctx, i32 {})
+  %class_ok_{pc} = icmp ne i32 %class_key_{pc}, 0
+  br i1 %class_ok_{pc}, label %class_ready_{pc}, label %class_trap_{pc}
+class_trap_{pc}:
+  store i32 {}, ptr %exit_status
+  br label %exit
+class_ready_{pc}:
+  store i32 %class_key_{pc}, ptr %r{a}
+  store i1 false, ptr %dirty_{a}
+  br label %{next}", c & 0xffff, uvm_runtime::aot::TRAP).unwrap();
+                    continue;
+                }
                 if opcode == 55 && b == 218 && needs_copy(pc, a) && analysis.kinds[a] == Kind::UInt32 {
-                    // One checked prototype read supplies both the frame value
+                    // One checked ID read supplies both the frame value
                     // and the native ID. Compare the ID as an integer thereafter.
                     let status = format!("class_id_{pc}");
                     let ready = format!("class_id_ready_{pc}");
@@ -4167,9 +4216,12 @@ pub(crate) fn emit(
                         // No operation in the callee has run on this edge.
                         writeln!(out, "ref_cold_{pc}:").unwrap();
                     } else {
-                        let _ = aliases::length_call(out, program, function, analysis, pc, target,
+                        let _ = aliases::read_call(out, program, function, analysis, pc, target,
                             destination, arguments, native_uses.as_ref(), &mut alias_budget, &next);
                     }
+                } else if single && produces(analysis.kinds[destination]) {
+                    let _ = aliases::read_call(out, program, function, analysis, pc, target,
+                        destination, arguments, native_uses.as_ref(), &mut alias_budget, &next);
                 }
                 if analysis.property_reads[pc] {
                     if optional {
@@ -5539,7 +5591,7 @@ mod tests {
         let emit = |p: &Program, budget: &mut usize| {
             let f = &p.functions[0];
             let mut ir = String::new();
-            let _ = aliases::length_call(&mut ir, p, f, &Analysis::plain(f), 0, 1, 4,
+            let _ = aliases::read_call(&mut ir, p, f, &Analysis::plain(f), 0, 1, 4,
                 (3 << 16) | 1, None, budget, "pc_1");
             ir
         };

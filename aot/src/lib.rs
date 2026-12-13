@@ -516,6 +516,7 @@ fn emit_llvm_inner(
         if typed {
             out.push_str("declare i32 @uvm_aot_forward_ref(ptr, i32, i32, i32, i32)\n");
             out.push_str("declare i32 @uvm_aot_try_length_call(ptr, i32, i32, i32, i32, i32, i32, i32, i32)\n");
+            out.push_str("declare i32 @uvm_aot_try_field_call(ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr)\n");
             for clock in clock_bindings(program) {
                 writeln!(out, "declare i32 @uvm_aot_{clock}(ptr, i32, ptr)").unwrap();
             }
@@ -551,6 +552,9 @@ fn emit_llvm_inner(
     for name in operations {
         let attr = if name == "panic" { " cold" } else { "" };
         writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i32, i32){attr}").unwrap();
+        if name == "class_tag" {
+            out.push_str("declare i32 @uvm_aot_class_id(ptr, i32)\n");
+        }
         if matches!(name, "map_get" | "map_has" | "set_has") {
             writeln!(out, "declare i32 @uvm_aot_{name}_number(ptr, i32, i32, double, i32, ptr)").unwrap();
         }
@@ -1106,13 +1110,17 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
     }
     out.push_str("    ],\n    layouts: &[\n");
     for constant in &program.constants {
-        if let uvm_runtime::aot::Constant::RecordLayout(fields) = constant {
+        if let uvm_runtime::aot::Constant::RecordLayout(fields, class_id) = constant {
             let offsets = uvm_runtime::aot::FixedLayout::offsets(fields)?;
             out.push_str("        { static FIELDS: &[uvm_runtime::aot::FixedField] = &[\n");
             for ((name, kind), offset) in fields.iter().zip(offsets) {
                 writeln!(out, "            uvm_runtime::aot::FixedField::new({name:?}, {kind}, {offset}),").unwrap();
             }
-            out.push_str("        ]; uvm_runtime::aot::FixedLayout::new(FIELDS) },\n");
+            if *class_id == 0 {
+                out.push_str("        ]; uvm_runtime::aot::FixedLayout::new(FIELDS) },\n");
+            } else {
+                writeln!(out, "        ]; uvm_runtime::aot::FixedLayout::with_class(FIELDS, {class_id}) }},").unwrap();
+            }
         }
     }
     out.push_str("    ],\n};\n");
@@ -1157,7 +1165,7 @@ fn flash_constant(value: &uvm_runtime::aot::Constant) -> bool {
         Constant::BigInt(decimal) => decimal.parse::<i64>().is_ok(),
         Constant::Null | Constant::Number(_) | Constant::Bool(_) | Constant::String(_)
         | Constant::Undefined | Constant::Primitive { .. } | Constant::Symbol(_)
-        | Constant::RecordLayout(_) => true,
+        | Constant::RecordLayout(..) => true,
         Constant::RegExp(_) | Constant::JsonSchema(_) => false,
     }
 }
@@ -1271,6 +1279,7 @@ fn emit_registration_impl(
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_forward_ref;\n");
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_try_length_call;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_try_field_call;\n");
         }
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_scalars;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, i32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_finish_call_scalar;\n");
@@ -1290,6 +1299,9 @@ fn emit_registration_impl(
     }
     for name in typed_operations(program) {
         writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
+        if name == "class_tag" {
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32) -> u32 = uvm_runtime::aot::uvm_aot_class_id;\n");
+        }
         if matches!(name, "map_get" | "map_has" | "set_has") {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, f64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_number;").unwrap();
         }

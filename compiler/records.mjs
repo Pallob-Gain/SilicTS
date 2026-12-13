@@ -48,11 +48,12 @@ export function recordLayout(compiler, node, allowMixed = false) {
 	return reserveLayout(compiler, fields, bytes);
 }
 
-export function reserveLayout(compiler, fields, bytes = fields.reduce((n, [key]) => n + Buffer.byteLength(key, 'utf8'), 0)) {
+export function reserveLayout(compiler, fields, bytes = fields.reduce((n, [key]) => n + Buffer.byteLength(key, 'utf8'), 0), classId = 0) {
 	if (bytes > 4096) return;
 	// Use a portable upper bound for the 64-bit host layout metadata. Exhausting
 	// this optional optimization budget keeps the ordinary object representation.
-	const signature = JSON.stringify(fields);
+	// Identical physical widths do not make sibling classes interchangeable.
+	const signature = classId ? JSON.stringify([classId, fields]) : JSON.stringify(fields);
 	const layouts = compiler.recordLayouts ??= new Map();
 	if (!layouts.has(signature)) {
 		const storage = 32 + fields.length * 40 + bytes;
@@ -60,7 +61,7 @@ export function reserveLayout(compiler, fields, bytes = fields.reduce((n, [key])
 		if (total > 65536) return;
 		compiler.recordLayoutBytes = total; layouts.set(signature, storage);
 	}
-	return { recordLayout: fields };
+	return classId ? { recordLayout: fields, classId } : { recordLayout: fields };
 }
 
 // Compare already validated flat plans. Preserve -0, field order, primitive

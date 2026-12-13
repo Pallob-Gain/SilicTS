@@ -74,7 +74,7 @@ function inert(node) {
 
 // Account for every runtime reference to the class itself, in addition to
 // the alias proof for each instance. A single escape keeps all prototypes.
-function eraseDataClasses(compiler, uses, constructors, closed, classes) {
+function eraseDataClasses(compiler, uses, constructors, closed, classes, brands) {
 	const erased = new Set(), layouts = new Map();
 	if (compiler.prune !== false) for (const file of compiler.graph.files) {
 		const families = new Map();
@@ -97,8 +97,8 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes) {
 			family.push(statement);
 			families.set(statement, family);
 		}
-		// Drop the prototype chain as a unit. A folded class test still
-		// evaluates its receiver, but no longer consumes the constructor.
+		// Drop the prototype chain as a unit. Folded and numeric class
+		// tests evaluate their receivers without using a constructor.
 		family: for (const group of new Set(families.values())) {
 			const bases = new Set(group.map(node => classes.records.get(node).base));
 			const sites = [];
@@ -107,7 +107,7 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes) {
 					if (bases.has(id)) continue;
 					const site = id.parent;
 					if (ts.isBinaryExpression(site) && site.right === id &&
-						compiler.classGuards?.get(site)?.value !== undefined) continue;
+						compiler.classGuards?.has(site)) continue;
 					if (id.getSourceFile() !== file || !ts.isNewExpression(site) || site.expression !== id ||
 						!constructors.has(site) || !closed.has(site)) continue family;
 					sites.push(site);
@@ -116,7 +116,7 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes) {
 			if (!sites.length) continue;
 			// Reserve every layout before removing any class. Deferred
 			// functions can otherwise hit the descriptor budget later.
-			const reserved = sites.map(site => reserveLayout(compiler, constructors.get(site)));
+			const reserved = sites.map(site => reserveLayout(compiler, constructors.get(site), undefined, brands.get(site)));
 			if (!reserved.every(Boolean)) continue;
 			for (const statement of group) erased.add(statement);
 			for (const [i, site] of sites.entries()) layouts.set(site, reserved[i]);
@@ -354,7 +354,7 @@ export function typedHeapSites(compiler, classes) {
 			if (kindOf(type)) checked.add(key);
 			else if (managedType(type)) managed.add(key);
 		}
-		let observesPrototype = false;
+		let observesPrototype = false, closedTests = true;
 		let exact = [...own.values()].every(Boolean);
 		for (const decl of pending) {
 			if (ts.isVariableStatement(decl.parent.parent) &&
@@ -380,8 +380,10 @@ export function typedHeapSites(compiler, classes) {
 				}
 				if (ts.isBinaryExpression(access)) {
 					const op = access.operatorToken.kind;
-					if (op === K.InstanceOfKeyword && compiler.classGuards?.get(access)?.value === undefined)
+					if (op === K.InstanceOfKeyword && compiler.classGuards?.get(access)?.value === undefined) {
 						observesPrototype = true;
+						if (access.left !== target || !compiler.classGuards?.has(access)) closedTests = false;
+					}
 					if (op === K.EqualsEqualsEqualsToken || op === K.ExclamationEqualsEqualsToken || op === K.InstanceOfKeyword) continue;
 				}
 				if (ts.isCallExpression(access)) {
@@ -540,6 +542,7 @@ export function typedHeapSites(compiler, classes) {
 				localRecords.set(root, { node: instances[0], keys: [...own.keys()], sites: localSites, projected,
 					aliases: pending.slice(1) });
 		}
+		if (observesPrototype && closedTests && exact) markBranded(instances);
 		if (!observesPrototype) for (const node of instances) {
 			if (constructors.has(node)) closed.add(node);
 			if (exact) sealed.add(node);
@@ -588,10 +591,31 @@ export function typedHeapSites(compiler, classes) {
 		return kind > 0 && kind <= NUMBER;
 	};
 	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer);
+	// Receiver-table budgeting runs later. Even a planned selector can
+	// still fall back to observing the class ID. Take the preorder IDs
+	// from the proof itself and validate every possible allocation.
+	const brands = new Map(), classIds = new Map();
+	for (const guard of compiler.classGuards?.values() ?? [])
+		for (const row of guard.rows ?? []) classIds.set(row.record.node, row.id);
+	function markBranded(instances) {
+		const ids = [];
+		for (const node of instances) {
+			const layout = constructors.get(node);
+			if (!layout || layout.some(([, kind]) => kind === 13) || !ts.isIdentifier(node.expression)) return;
+			const id = classIds.get(compiler.resolveSymbol(node.expression)?.valueDeclaration);
+			if (!id || id > 0xffff) return;
+			ids.push([node, id]);
+		}
+		for (const [node, id] of ids) {
+			closed.add(node);
+			sealed.add(node);
+			brands.set(node, id);
+		}
+	}
 	for (const root of roots) prove(root);
 	const managedFields = new Map(), moduleReceivers = new Map(), sharedRecords = new Set();
 	const { signatures, caches } = argumentLayouts(compiler, {
-		uses, fields, managedFields, sharedRecords, sealed, constructors, closed, localRecords, projections, methodSites, binding, inner, outer,
+		uses, fields, managedFields, sharedRecords, sealed, constructors, closed, markBranded, localRecords, projections, methodSites, binding, inner, outer,
 		keyOf, shape, scalar, kindOf, chainRead, asserted, stableWrite, inputs,
 		constructorFor: producer => constructorPlans(compiler, classes, classUses, kindOf, producer, validKey),
 	});
@@ -712,7 +736,7 @@ export function typedHeapSites(compiler, classes) {
 	}
 	for (const root of roots) proveNumberList(root);
 	const heap = { signatures, caches, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
-		...eraseDataClasses(compiler, classUses, constructors, closed, classes) };
+		...eraseDataClasses(compiler, classUses, constructors, closed, classes, brands) };
 	heap.repeatedOwners = repeatedOwners(compiler, uses);
 	heap.moduleReceivers = moduleReceivers;
 	heap.sharedRecords = sharedRecords;

@@ -134,7 +134,9 @@ function emitted(source) {
 		if (tag === 2) { at++; continue; }
 		if (tag === 5) { at += 9; continue; }
 		if (tag === 8) {
-			for (let n = binary[at++]; n; n--) at += 3 + binary.readUInt16LE(at + 1);
+			const header = binary[at++];
+			if (header & 0x80) at += 2;
+			for (let n = header & 0x7f; n; n--) at += 3 + binary.readUInt16LE(at + 1);
 			continue;
 		}
 		assert.ok(tag === 3 || tag === 10, 'unexpected fixture constant ' + tag);

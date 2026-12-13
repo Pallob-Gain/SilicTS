@@ -9,16 +9,19 @@ use super::aot::FixedField as Field;
 use std::borrow::Cow;
 
 /// Immutable, checked metadata shared by every record created from one hint.
-/// The wire format contains names and kinds only; offsets are always derived.
+/// Wire metadata stores names, kinds and an optional ID. Offsets are always derived.
 #[derive(Debug)]
 pub(crate) struct Layout {
     fields: Cow<'static, [Field]>,
     byte_len: u16,
     roots: u8,
+    // Zero describes an ordinary record. A sealed class keeps its ID once
+    // in the shared layout, never in the instance's scalar payload.
+    pub(crate) class_id: u16,
     // Constant logical charge for a complete body, excluding managed values.
-    // Reuses the word formerly occupied by the descriptor's storage charge.
-    body_charge: usize,
+    body_charge: u16,
 }
+const _: () = assert!(Layout::body_charge(MAX_FIELDS, MAX_KEY_BYTES) <= u16::MAX as usize);
 /// Owner-created schemas use reference counting. A descriptor embedded in
 /// a fixed image has program lifetime and never needs a refcount or a copy.
 #[derive(Clone, Debug)]
@@ -45,6 +48,9 @@ impl std::ops::Deref for LayoutRef {
 }
 impl Layout {
     pub fn new(fields: Vec<(String, u8)>) -> Result<Self> {
+        Self::checked(fields, 0)
+    }
+    pub(crate) fn checked(fields: Vec<(String, u8)>, class_id: u16) -> Result<Self> {
         if fields.is_empty() || fields.len() > MAX_FIELDS {
             return Err("packed record layout requires 1 through 64 fields".into());
         }
@@ -67,6 +73,9 @@ impl Layout {
             bytes = next;
             roots = count;
         }
+        if class_id != 0 && roots != 0 {
+            return Err("class layouts require scalar fields".into());
+        }
         let byte_len = (bytes + 7) & !7;
         if byte_len > 512 {
             return Err("packed record storage exceeds 512 bytes".into());
@@ -83,13 +92,14 @@ impl Layout {
             fields: Cow::Owned(output),
             byte_len: byte_len as u16,
             roots,
-            body_charge,
+            class_id,
+            body_charge: body_charge as u16,
         })
     }
     const fn body_charge(count: usize, keys: usize) -> usize {
         count * 3 * std::mem::size_of::<Value>() + keys
     }
-    pub(crate) const fn linked(fields: &'static [Field], byte_len: u16, roots: u8) -> Self {
+    pub(crate) const fn linked(fields: &'static [Field], byte_len: u16, roots: u8, class_id: u16) -> Self {
         // Generated descriptors compute this once at Rust compile time.
         let mut keys = 0;
         let mut i = 0;
@@ -102,8 +112,9 @@ impl Layout {
             };
             i += 1;
         }
-        Self { fields: Cow::Borrowed(fields), byte_len, roots,
-            body_charge: Self::body_charge(fields.len(), keys) }
+        assert!(keys <= MAX_KEY_BYTES);
+        Self { fields: Cow::Borrowed(fields), byte_len, roots, class_id,
+            body_charge: Self::body_charge(fields.len(), keys) as u16 }
     }
     pub fn fields(&self) -> &[Field] {
         &self.fields
@@ -122,7 +133,7 @@ impl Layout {
     }
     pub fn storage_bytes(&self) -> usize {
         if matches!(self.fields, Cow::Borrowed(_)) { return 0; }
-        let keys = self.body_charge - Self::body_charge(self.len(), 0);
+        let keys = usize::from(self.body_charge) - Self::body_charge(self.len(), 0);
         std::mem::size_of::<Self>() + self.len() * std::mem::size_of::<Field>() + keys
     }
 }
@@ -431,7 +442,7 @@ impl Mixed {
     // A mismatch discards this private body and takes the ordinary fallback.
     pub fn initialize(&mut self, fields: &[Option<Value>]) -> Result<Option<usize>> {
         debug_assert_eq!(fields.len(), self.layout.len());
-        let mut charge = self.layout.body_charge;
+        let mut charge = usize::from(self.layout.body_charge);
         let (words, roots) = self.data.parts_mut();
         for (field, slot) in self.layout.fields().iter().zip(fields) {
             let value = slot.as_ref().ok_or("uninitialized register")?;
@@ -453,7 +464,7 @@ impl Mixed {
         true
     }
     pub fn storage_bytes(&self) -> usize {
-        self.layout.body_charge + self.data.parts().1.iter().map(Value::string_bytes).sum::<usize>()
+        usize::from(self.layout.body_charge) + self.data.parts().1.iter().map(Value::string_bytes).sum::<usize>()
     }
     pub fn get(&self, index: usize) -> crate::object_shapes::PropertyValue<'_> {
         use crate::object_shapes::PropertyValue;
@@ -633,7 +644,7 @@ mod tests {
         ];
         static FIXED: FixedLayout = FixedLayout::new(FIELDS);
         let fields: Vec<_> = FIELDS.iter().map(|f| (f.key.to_string(), f.kind)).collect();
-        let probe = FixedLayout::leak_for_probe(&[crate::aot::Constant::RecordLayout(fields.clone())]).unwrap();
+        let probe = FixedLayout::leak_for_probe(&[crate::aot::Constant::RecordLayout(fields.clone(), 0)]).unwrap();
         assert_eq!(probe[0].layout.body_charge, FIXED.layout.body_charge);
         for layout in [LayoutRef::new(Layout::new(fields).unwrap()), LayoutRef::Fixed(&FIXED.layout),
             LayoutRef::Fixed(&probe[0].layout)] {

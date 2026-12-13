@@ -1188,6 +1188,39 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
 }
 
 #[test]
+fn class_layout_header_rejects_zero_ids_bad_counts_mixed_fields_and_older_packages() {
+    let reject = |tag: &[u8], older: bool, message: &str| {
+        let mut bytes = typed_package();
+        if older {
+            bytes.truncate(bytes.len() - 14);
+            bytes[..4].copy_from_slice(b"UVMb");
+            bytes[4..6].copy_from_slice(&37u16.to_le_bytes());
+            bytes[6..8].copy_from_slice(&37u16.to_le_bytes());
+            repair(&mut bytes);
+        }
+        // Keep all existing constant indexes by appending to the wire pool.
+        let old = Package::from_bytes(&bytes).unwrap().aot_ir().constants;
+        let end = old.iter().fold(18, |at, literal| at + match literal {
+            aot::Constant::Null | aot::Constant::Undefined => 1,
+            aot::Constant::Number(_) => 9,
+            aot::Constant::Bool(_) => 2,
+            aot::Constant::String(s) => 5 + s.len(),
+            _ => panic!("unexpected fixture constant"),
+        });
+        bytes.splice(end..end, tag.iter().copied());
+        bytes[16..18].copy_from_slice(&((old.len() + 1) as u16).to_le_bytes());
+        repair(&mut bytes);
+        assert!(Package::from_bytes(&bytes).unwrap_err().contains(message));
+        assert!(Package::from_bytes_with_fixed_image(bytes, &[], &[]).unwrap_err().contains(message));
+    };
+    reject(&[8, 0x80], false, "field count");
+    reject(&[8, 0xc1], false, "field count");
+    reject(&[8, 0x81, 0, 0, 1, 1, 0, b'a'], false, "class ID");
+    reject(&[8, 0x82, 1, 0, 1, 1, 0, b'a', 13, 1, 0, b'b'], false, "scalar fields");
+    reject(&[8, 0x81, 1, 0, 1, 1, 0, b'a'], true, "require UVM38");
+}
+
+#[test]
 fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     use aot::{FixedExecution, FixedField, FixedLayout};
     static FIRST: &[FixedField] = &[
@@ -1196,7 +1229,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
         FixedField::new("c", 12, 16),
     ];
     static SECOND: &[FixedField] = &[FixedField::new("d", 3, 0)];
-    static LAYOUTS: &[FixedLayout] = &[FixedLayout::new(FIRST), FixedLayout::new(SECOND)];
+    static LAYOUTS: &[FixedLayout] = &[FixedLayout::new(FIRST), FixedLayout::with_class(SECOND, 0x12fe)];
     let mut bytes = typed_package();
     let ir = Package::from_bytes(&bytes).unwrap().aot_ir();
     let mut end = 18;
@@ -1211,7 +1244,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     }
     let layouts = [
         8, 3, 1, 1, 0, b'a', 11, 1, 0, b'b', 12, 1, 0, b'c',
-        8, 1, 3, 1, 0, b'd',
+        8, 0x81, 0xfe, 0x12, 3, 1, 0, b'd',
     ];
     let old_len = image(&bytes).len();
     bytes.splice(end..end, layouts);
@@ -1220,7 +1253,18 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     let checked = Package::from_bytes(&bytes).unwrap();
     let stripped = image(&bytes);
     assert_eq!(stripped.len(), old_len + 2); // Only the tags remain.
+    assert!(matches!(checked.aot_ir().constants.last(), Some(aot::Constant::RecordLayout(_, 0x12fe))));
     let probe = descriptor(&bytes).unwrap();
+    assert_eq!(probe.layouts[1].layout.class_id, 0x12fe);
+
+    // Keep every other byte and instruction identical. Both identities
+    // must distinguish even a change in the high byte of a class ID.
+    let mut other = bytes.clone();
+    other[end + 17] ^= 1;
+    repair(&mut other);
+    let other = Package::from_bytes(&other).unwrap();
+    assert_ne!(checked.aot_ir().fingerprint, other.aot_ir().fingerprint);
+    assert_ne!(checked.aot_typed_fingerprint().unwrap(), other.aot_typed_fingerprint().unwrap());
     let registration = |layouts| Box::leak(Box::new(FixedExecution {
         fingerprint: probe.fingerprint,
         functions: probe.functions,

@@ -130,10 +130,10 @@ impl Object {
     }
     // Undefined marks an explicit null prototype. A class has a callable
     // initializer, or Null when only its static identity can be observed.
-    // A number belongs to a prototype, never a constructor. It identifies
+    // A u32 belongs to a prototype, never a constructor. It identifies
     // the defining class without adding any bytes to ordinary instances.
     pub(super) fn has_implicit_prototype(&self) -> bool {
-        matches!(self.constructor, None | Some(Value::Number(_)))
+        matches!(self.constructor, None | Some(Value::Primitive(_)))
     }
 }
 // Retain the pre-shape logical allocation charge independently of physical storage.
@@ -296,7 +296,9 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
         26 => count == 3 || count == 4,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
-        27 | 28 | 218 => count == 1,
+        27 | 28 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+        218 => count == 1,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots")))]
         30 | 45 => count == 3,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots")))]
@@ -336,19 +338,30 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
     )
 }
 
-// Class identity is separate from the writable "constructor" property.
-// Read the prototype's hidden slot by reference, with no Rc traffic.
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+// Read the sealed layout or the prototype's hidden slot by reference.
+// Neither ID depends on the writable "constructor" property.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
 #[inline]
-pub(super) fn class_tag(value: &Value) -> Result<Value> {
+pub(super) fn class_id(value: &Value) -> Result<u32> {
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    if let Value::Heap(record) = value {
+        let id = record.class_id();
+        if id != 0 { return Ok(u32::from(id)); }
+    }
     if let Value::Object(owner) = value {
         if let Some(proto) = &owner.borrow().prototype {
-            if let Some(Value::Number(id)) = proto.borrow().constructor {
-                return Ok(Value::Number(id));
+            if let Some(Value::Primitive(tag)) = proto.borrow().constructor {
+                if tag.kind == 5 && tag.bits != 0 { return Ok(tag.bits as u32); }
             }
         }
     }
     Err(super::typed::panic::typed_violation())
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+#[inline]
+pub(super) fn class_tag(value: &Value) -> Result<Value> {
+    class_id(value).map(|id| Value::Number(f64::from(id)))
 }
 
 #[test]
@@ -367,6 +380,7 @@ fn class_ids_are_checked_immutable_and_separate_from_ordinary_properties() {
     assert!(registry.operation(27, &[&prototype], 0).is_err());
     registry.set_key(&prototype, "constructor", Value::Number(7.0), 0).unwrap();
     registry.set_key(&child, "constructor", Value::Number(8.0), 0).unwrap();
+    assert_eq!(class_id(&child).unwrap(), u32::MAX);
     assert!(matches!(class_tag(&child), Ok(Value::Number(n)) if n == u32::MAX as f64));
     assert!(!object(&prototype).unwrap().borrow().is_class());
 }
@@ -1056,6 +1070,8 @@ impl Registry {
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn new_record(&mut self, layout: super::record_layout::LayoutRef, other: usize) -> Result<Value> {
+        // A class layout is valid only for a sealed STRUCT_NEW.
+        if layout.class_id != 0 { return Err(super::typed::panic::typed_violation()); }
         // Incomplete legacy builders cannot publish managed slots.
         if layout.mixed() { return self.new_object(None, other); }
         self.allocate_record(Properties::packed(layout), None, other)
@@ -1103,6 +1119,7 @@ impl Registry {
             let record = self.heap.allocate(layout, fields)?;
             return Ok(Value::Heap(record));
         }
+        if layout.class_id != 0 { return Err(super::typed::panic::typed_violation()); }
         let prototype = match prototype {
             Value::Null => None,
             Value::Object(object) => Some(object.clone()),
@@ -1962,12 +1979,16 @@ impl Registry {
                 p.enumerable = false;
                 p.configurable = false;
                 self.put(o, p, other)?;
-                if let Some(&tag) = args.get(3) {
-                    prototype.borrow_mut().constructor = Some(tag.clone());
+                if let Some(&Value::Number(id)) = args.get(3) {
+                    // Validate once above, then keep the hidden ID in native
+                    // integer form for every later guard and dispatch.
+                    prototype.borrow_mut().constructor = Some(Value::Primitive(
+                        super::primitives::Primitive { kind: 5, bits: *id as u32 as u64 },
+                    ));
                 }
                 value
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
             218 => class_tag(args[0])?,
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
             27 => object(args[0])?
@@ -5019,6 +5040,36 @@ mod tests {
                 .unwrap(),
             n(2.0)
         );
+    }
+
+    #[test]
+    fn class_layout_tags_distinguish_identical_scalar_shapes_without_body_bytes() {
+        use crate::aot::{FixedField, FixedLayout};
+        use crate::record_layout::{Layout, LayoutRef};
+        static FIELDS: &[FixedField] = &[FixedField::new("x", 11, 0)];
+        static BRAND: FixedLayout = FixedLayout::with_class(FIELDS, u16::MAX);
+        let plain = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let left = LayoutRef::new(Layout::checked(vec![("x".into(), 11)], 1).unwrap());
+        let right = LayoutRef::Fixed(&BRAND.layout);
+        let values = [Some(n(11.0))];
+        let mut registry = Registry::default();
+        let mut live = Vec::new();
+        for layout in [&plain, &left, &right] {
+            live.push(registry.new_struct(layout, &Value::Undefined, &values, 0).unwrap());
+        }
+        assert_eq!(registry.heap.bytes(), 3 * crate::typed::heap::charge(&plain));
+        assert!(registry.operation(218, &[&live[0]], 0).is_err());
+        for (index, id) in [(1, 1.0), (2, 65535.0)] {
+            let alias = live[index].clone();
+            let Value::Heap(body) = &alias else { unreachable!() };
+            body.access("x", 11, Some(9.0f64.to_bits())).unwrap();
+            assert_eq!(registry.operation(218, &[&live[index]], 0).unwrap(), n(id));
+            assert_eq!(registry.operation(218, &[&alias], 0).unwrap(), n(id));
+        }
+        assert!(registry.new_struct(&left, &Value::Null, &values, 0).is_err());
+        assert!(registry.new_record(right, 0).is_err());
+        drop(live);
+        assert_eq!(registry.heap.bytes(), 0);
     }
 
     #[test]

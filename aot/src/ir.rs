@@ -266,7 +266,7 @@ fn fold_verified_tags(blocks: &mut [Block], register_tag: impl Fn(usize) -> Opti
 fn field_positions(constants: &[aot::Constant]) -> std::collections::HashMap<(&str, u8), usize> {
     let mut positions = std::collections::HashMap::new();
     for constant in constants {
-        let aot::Constant::RecordLayout(fields) = constant else { continue };
+        let aot::Constant::RecordLayout(fields, _) = constant else { continue };
         for (index, (key, kind)) in fields.iter().enumerate() {
             let position = index + 1;
             let seen = positions.entry((key.as_str(), *kind)).or_insert(position);
@@ -317,7 +317,7 @@ fn local_field_positions(function: &mut Function, constants: &[aot::Constant]) {
             match origins[value] {
                 Some(Origin::Copy(source)) => value = source,
                 Some(Origin::Layout(index)) => {
-                    let aot::Constant::RecordLayout(fields) = &constants[index] else { break };
+                    let aot::Constant::RecordLayout(fields, _) = &constants[index] else { break };
                     if let Some(slot) = fields.iter().position(|(name, kind)| name == key && *kind == (*c >> 16) as u8) {
                         *c |= (slot + 1) << 24;
                     }
@@ -535,11 +535,12 @@ impl Program {
         for constant in &self.constants {
             // Raw inspection IR need not have passed the package loader.
             // Check each layout once, even when several constructors share it.
-            if let aot::Constant::RecordLayout(fields) = constant {
+            if let aot::Constant::RecordLayout(fields, class_id) = constant {
                 if !(1..=64).contains(&fields.len()) {
                     return Err("invalid AOT packed record field count".into());
                 }
                 if fields.iter().any(|(_, kind)| *kind == 13) {
+                    if *class_id != 0 { return Err("a class ID requires scalar record fields".into()); }
                     // Match host layout validation even on raw inspection IR.
                     aot::FixedLayout::offsets(fields)?;
                 }
@@ -680,7 +681,7 @@ impl Program {
                             return Err("invalid AOT unbox tag".into());
                         }
                         if opcode == 72 {
-                            let Some(aot::Constant::RecordLayout(fields)) = self.constants.get(b) else {
+                            let Some(aot::Constant::RecordLayout(fields, _)) = self.constants.get(b) else {
                                 return Err("invalid AOT STRUCT_NEW layout constant".into());
                             };
                             // The first argument is the prototype. The remaining
@@ -879,9 +880,9 @@ mod tag_tests {
     #[test]
     fn field_positions_only_specialize_one_ordinal_per_name_and_kind() {
         let layouts = [
-            aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)]),
-            aot::Constant::RecordLayout(vec![("p".into(), 1), ("y".into(), 11), ("x".into(), 11)]),
-            aot::Constant::RecordLayout(vec![("x".into(), 1)]),
+            aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)], 0),
+            aot::Constant::RecordLayout(vec![("p".into(), 1), ("y".into(), 11), ("x".into(), 11)], 0),
+            aot::Constant::RecordLayout(vec![("x".into(), 1)], 0),
         ];
         let positions = super::field_positions(&layouts);
         assert_eq!(positions[&("x", 11)], 0);
@@ -893,8 +894,8 @@ mod tag_tests {
     fn local_field_positions_follow_copies_but_reject_conflicting_joins_and_catch_writes() {
         use Operation::{Branch, Call, Jump, Return, Value};
         let constants = [
-            aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)]),
-            aot::Constant::RecordLayout(vec![("y".into(), 11), ("x".into(), 11)]),
+            aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)], 0),
+            aot::Constant::RecordLayout(vec![("y".into(), 11), ("x".into(), 11)], 0),
             aot::Constant::String("x".into()),
         ];
         let field = 11 << 16 | 2;
@@ -937,7 +938,7 @@ mod tag_tests {
             abi_version: aot::ABI_VERSION,
             fingerprint: 0,
             constants: vec![
-                Constant::RecordLayout(vec![("x".into(), 11)]),
+                Constant::RecordLayout(vec![("x".into(), 11)], 0),
                 Constant::String("x".into()),
             ],
             functions: vec![aot::Function {
@@ -983,8 +984,9 @@ mod tag_tests {
             assert!(Program::lower(edited).is_err(), "accepted {pc}: {a} {b} {c}");
         }
         for (index, bad) in [
-            (0, Constant::RecordLayout(vec![("x".into(), 13)])),
-            (0, Constant::RecordLayout(vec![("".into(), 11)])),
+            (0, Constant::RecordLayout(vec![("x".into(), 13)], 0)),
+            (0, Constant::RecordLayout(vec![("".into(), 11)], 0)),
+            (0, Constant::RecordLayout(vec![("x".into(), 13)], 1)),
             (1, Constant::String(String::new())),
             (1, Constant::String("x".repeat(4097))),
         ] {

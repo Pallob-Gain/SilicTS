@@ -279,6 +279,20 @@ either logical entry. Both entries still observe cancellation. The
 selected branch determines the instruction count and owner. A failed
 read reports the wrapper's original PC and omits its return charge.
 
+For a scalar field wrapper, `uvm_aot_try_field_call` applies the same
+two-entry checks and reads from the selected argument in the caller.
+It uses the original read PC and descriptor. A null output requests
+a frame result. For a proven native destination a successful read
+returns raw scalar bits through a writable `u64` pointer. A decline
+leaves the original call available without having consumed either entry.
+
+`uvm_aot_class_id(ctx, source)` returns a nonzero unsigned class ID.
+Zero signals a recorded trap. AOT can compare the integer directly
+when all consumers are proven numeric comparisons and there is no
+conflicting write or suspension. Other consumers keep the Number result
+of `uvm_aot_class_tag`. A fixed build can omit both when no class ID
+read is reachable, independently of class construction.
+
 For repeated calls with one boolean and literal strings, the
 [compiler](../../compiler/literal-length.mjs) can instead prove both
 UTF-16 lengths before emitting the package. It follows simple local

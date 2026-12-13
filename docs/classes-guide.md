@@ -56,7 +56,7 @@ The compiler traces actual constructions through private callers and factories.
 If every possible class inherits the same method, the call has one direct
 target. When overrides differ, the compiler can reuse the branch that chose
 the object, pass a hidden selector through private functions, or read a class
-ID from the object's shared prototype. Each distinct target gets a direct
+ID from the shared record layout or the object's immediate prototype. Each distinct target gets a direct
 call site in the resulting decision tree.
 
 Classes receive consecutive IDs in depth-first order. A leaf class needs one
@@ -65,6 +65,10 @@ all possible objects give the same answer and the constructor is initialized,
 the compiler can replace the check with a constant. The receiver expression
 still runs once, including any side effects. A family of inert classes can
 disappear entirely when nothing else observes their prototypes.
+For example, a switch factory can return two siblings that both store
+one numeric field. Their shared layouts carry distinct IDs so that
+`instanceof` still works when the compiler removes the prototype chain.
+Each instance contains only its ordinary field payload and record header.
 
 A loop can read the ID once for an immutable receiver. A local `let`
 can instead carry a selector updated after each successful assignment

@@ -509,3 +509,31 @@ test('shared call arguments keep their owner across a thrown read and a retry', 
 		assert.deepEqual(staged.sort(), [2, 2]);
 	});
 });
+
+test('selector wrappers read fields on caller roots and leave noisy selectors alone', async t => {
+	await compareTyped(t, `
+		interface Reading { count: number; ok: boolean; ticks: u64 }
+		function choose(x: boolean, a: Reading, b: Reading) { if (x) return b; return a; }
+		function count(x: boolean, a: Reading, b: Reading) {
+			const selected = choose(x, b, a);
+			let picked = b;
+			if (x) picked = selected;
+			return picked.count;
+		}
+		function exact(x: boolean, a: Reading, b: Reading) { return choose(x, b, a).ticks; }
+		function enabled(x: boolean, a: Reading, b: Reading) { return choose(x, a, b).ok; }
+		function noisy(x: boolean, a: Reading, b: Reading) { console.log('choose'); return x ? a : b; }
+		function observed(x: boolean, a: Reading, b: Reading) { return noisy(x, a, b).count; }
+		const a: Reading = { count: 3, ok: false, ticks: u64(9) };
+		const b: Reading = { ok: true, ticks: u64(21), count: 8 };
+		for (let i = 0; i < 2; i++) {
+			const on = i === 0;
+			console.log(count(on, a, b) + 1, exact(on, a, b), enabled(on, a, b), count(on, a, a));
+		}
+		console.log(observed(true, b, a));
+	`, ['4 9 true 3', '9 21 false 3', 'choose', '8'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 4);
+		assert.match(ir, /br i1 %field_retry_\d+, label %field_slow_\d+, label %field_done_/);
+		assert.match(ir, /field_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_prepare_call/);
+	});
+});

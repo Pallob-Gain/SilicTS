@@ -74,7 +74,7 @@ impl Constructors {
             {
                 let base = c & 0xffff;
                 let build = || {
-                    let Constant::RecordLayout(fields) = program.constants.get(layout)? else {
+                    let Constant::RecordLayout(fields, _) = program.constants.get(layout)? else {
                         return None;
                     };
                     let marker: usize = last[base]?;

@@ -104,15 +104,28 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 	}
 	function publish(compiler, branches) {
 		compiler.localClassTags = new Set();
+		compiler.classTagAliases = new Set();
 		const reads = new Set();
+		function stable(binding, before) {
+			return binding?.name && ts.isIdentifier(binding.name) && !facts.written.has(binding) &&
+				binding.end <= before.pos &&
+				ts.findAncestor(binding, ts.isFunctionLike) === ts.findAncestor(before, ts.isFunctionLike) &&
+				(ts.isParameter(binding) || facts.lexical(binding) && binding.initializer &&
+					ts.isVariableStatement(binding.parent.parent));
+		}
 		for (const [site, plan] of [...guards, ...branches]) {
 			const value = ts.isBinaryExpression(site) ? site.left : site.expression;
 			if (!plan.rows || plan.choice || !ts.isIdentifier(value)) continue;
-			const binding = facts.declaration(value);
-			if (!binding || !ts.isIdentifier(binding.name) || facts.written.has(binding) ||
-				binding.end > site.pos || ts.findAncestor(binding, ts.isFunctionLike) !== ts.findAncestor(site, ts.isFunctionLike)) continue;
-			if (!ts.isParameter(binding) && !(facts.lexical(binding) && binding.initializer &&
-				ts.isVariableStatement(binding.parent.parent))) continue;
+			let binding = facts.declaration(value);
+			if (!stable(binding, site)) continue;
+			// Count immutable copies with their source. Every step moves
+			// strictly earlier in the same activation, so cycles cannot join.
+			while (ts.isVariableDeclaration(binding) && ts.isIdentifier(binding.initializer)) {
+				const source = facts.declaration(binding.initializer);
+				if (!stable(source, binding)) break;
+				compiler.classTagAliases.add(binding);
+				binding = source;
+			}
 			// A dominating immutable local can retain its tag once. Never
 			// cache by source spelling across a store, closure or loop edge.
 			// One syntactic read can execute on every trip. Cache at the

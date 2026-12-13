@@ -255,6 +255,12 @@ impl Drop for ObjRef {
 }
 
 impl ObjRef {
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+    #[inline]
+    pub(crate) fn class_id(&self) -> u16 {
+        self.descriptor.layout.class_id
+    }
+
     pub(crate) fn init_address(&self) -> *mut u8 {
         self.words.as_ptr().wrapping_add(self.base()).cast_mut().cast::<u8>()
     }

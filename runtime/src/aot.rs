@@ -250,6 +250,16 @@ impl FixedLayout {
     /// Generated static initializers check the invariants required by the
     /// native loads here, at Rust compile time. No check runs on the device.
     pub const fn new(fields: &'static [FixedField]) -> Self {
+        Self::build(fields, 0)
+    }
+
+    /// Sealed class layouts have a nonzero identity and no managed fields.
+    pub const fn with_class(fields: &'static [FixedField], tag: u16) -> Self {
+        assert!(tag != 0);
+        Self::build(fields, tag)
+    }
+
+    const fn build(fields: &'static [FixedField], class_id: u16) -> Self {
         assert!(!fields.is_empty() && fields.len() <= crate::MAX_RECORD_FIELDS);
         let (mut bytes, mut roots) = (0, 0);
         let mut i = 0;
@@ -263,11 +273,12 @@ impl FixedLayout {
             i += 1;
         }
         assert!(bytes > 0 && bytes <= 512);
+        assert!(class_id == 0 || roots == 0);
         #[cfg(all(target_os = "espidf", not(feature = "wide-records")))]
         assert!(!FixedField::wide(bytes, roots));
         Self {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            layout: super::record_layout::Layout::linked(fields, ((bytes + 7) & !7) as u16, roots),
+            layout: super::record_layout::Layout::linked(fields, ((bytes + 7) & !7) as u16, roots, class_id),
         }
     }
 
@@ -284,12 +295,10 @@ impl FixedLayout {
     pub fn leak_for_probe(constants: &[Constant]) -> Result<&'static [Self], String> {
         let mut layouts = Vec::new();
         for constant in constants {
-            if let Constant::RecordLayout(fields) = constant {
-                let offsets = Self::offsets(fields)?;
-                let table: Vec<_> = fields.iter().zip(offsets).map(|((key, kind), offset)| {
-                    FixedField { key: key.clone().into(), kind: *kind, offset }
-                }).collect();
-                layouts.push(Self::new(Box::leak(table.into_boxed_slice())));
+            if let Constant::RecordLayout(fields, class_id) = constant {
+                let checked = super::record_layout::Layout::checked(fields.clone(), *class_id)?;
+                let table = Box::leak(checked.fields().to_vec().into_boxed_slice());
+                layouts.push(Self::build(table, *class_id));
             }
         }
         Ok(Box::leak(layouts.into_boxed_slice()))
@@ -467,7 +476,8 @@ pub enum Constant {
     BigInt(String),
     RegExp(Vec<u8>),
     JsonSchema(Vec<u8>),
-    RecordLayout(Vec<(String, u8)>),
+    /// Verified field names, kinds and optional sealed-class ID (zero for plain layouts).
+    RecordLayout(Vec<(String, u8)>, u16),
     Symbol(u8),
     Bool(bool),
     String(String),
@@ -932,6 +942,7 @@ impl Package {
                             .iter()
                             .map(|field| (field.key.to_string(), field.kind))
                             .collect(),
+                        value.class_id,
                     ),
                     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                     super::Value::Symbol(id) => Constant::Symbol(*id),
@@ -1035,7 +1046,10 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 super::Value::RecordLayout(value) => {
                     self.number(8);
-                    self.number(value.len());
+                    // Both legacy and typed execution observe the class ID.
+                    let branded = value.class_id != 0;
+                    self.number(value.len() | if branded { 0x80 } else { 0 });
+                    if branded { self.number(usize::from(value.class_id)); }
                     if self.1 { self.number(value.byte_len()); }
                     for field in value.fields() {
                         if self.1 { self.number(usize::from(field.offset)); }
@@ -1832,6 +1846,28 @@ pub unsafe extern "C" fn uvm_aot_try_length_call(
     )
 }
 
+/// Read one verified scalar data field after a projected selector.
+/// # Safety
+/// The same entry, root and work proofs as uvm_aot_try_length_call apply.
+/// The selected source must be the receiver of the wrapper's FIELD_GET,
+/// with its original encoded key, kind and optional field position.
+/// A non-null out must be aligned writable u64 storage distinct from ctx.
+/// Exact scalar bits are published only after successful assignment.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_field_call(
+    ctx: *mut Context, wrapper: u32, destination: u32, window: u32, selector: u32,
+    call_pc: u32, slot: u32, read_pc: u32, work: u32, operand: u32, out: *mut u64,
+) -> i32 {
+    let mut bits = 0;
+    let status = machine(ctx).try_field_call(
+        wrapper as usize, destination as usize, window as usize, selector as usize,
+        call_pc as usize, slot as usize, read_pc as usize, work, operand as usize,
+        if out.is_null() { None } else { Some(&mut bits) },
+    );
+    if status == OK && !out.is_null() { out.write(bits); }
+    status
+}
+
 /// Try a compiler-proven property helper without allocating a managed frame.
 /// Return 4 without effects when receiver/layout/value/budget guards decline;
 /// otherwise return an ordinary native status after accounting the helper body.
@@ -2187,10 +2223,20 @@ pub unsafe extern "C" fn uvm_aot_json_parse_typed_scalar(
     status
 }
 
-/// Read a compiler-assigned class tag directly from the receiver.
+/// Obtains the nonzero ID for comparison-only consumers. Zero denotes
+/// a recorded typed trap, including a receiver without an ID.
 /// # Safety
 /// See the module's native execution contract.
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_class_id(ctx: *mut Context, source: u32) -> u32 {
+    machine(ctx).class_id(source as usize)
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+/// Read and publish a managed Number for a non-native consumer.
+/// # Safety
+/// See the module's native execution contract.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_class_tag(ctx: *mut Context, dst: u32, source: u32, _: u32) -> i32 {
     machine(ctx).class_tag(dst as usize, source as usize)

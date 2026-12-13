@@ -75,6 +75,14 @@ in a sealed initializer traps before publication. With an ordinary layout
 hint, the runtime can materialize general properties from the same evaluated
 inputs, preserving their values and evaluation order.
 
+A tag-8 layout starts with a count byte. Bits 0–6 give the field count
+(1–64). In UVM38, bit 7 indicates a nonzero little-endian `u16` class ID
+immediately after the count and before the fields. A class layout uses
+only scalar kinds 1–12 and requires a sealed initializer. The ID belongs
+to the shared descriptor. It participates in layout identity, the fixed
+image fingerprint and worker transfer. Two siblings with the same keys
+and field types can therefore remain distinct.
+
 Kind 13 marks a traced, managed slot in a tag-8 layout. Its offset
 counts roots in declaration order, independently of numeric byte offsets.
 The verifier accepts up to 64 fields, 512 numeric bytes and 4,096 key
@@ -114,8 +122,8 @@ an unused internal constructor slot. Invalid inputs fail before publication.
 The hidden ID does not make the prototype callable or create an enumerable
 property. An instance needs no additional storage.
 
-`VALUE_OP 218` takes exactly one argument. It reads the hidden class ID
-of the immediate prototype. A missing ID traps as a typed violation.
+`VALUE_OP 218` takes exactly one argument. It reads the shared layout ID of a
+sealed class or the hidden ID of the immediate prototype. A missing ID traps as a typed violation.
 The compiler and verifier independently derive a Number result.
 The public `constructor` property cannot change the result. The compiler
 assigns IDs in preorder within a package and emits subtree bounds as

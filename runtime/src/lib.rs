@@ -1446,10 +1446,17 @@ impl Package {
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 8 if version >= 34 => {
                     let start = reader.position;
-                    let count = reader.u8()? as usize;
+                    let header = reader.u8()? as usize;
+                    let count = header & 0x7f;
                     if !(1..=MAX_RECORD_FIELDS).contains(&count) {
                         return Err("invalid packed record field count".into());
                     }
+                    let class_id = if header & 0x80 != 0 {
+                        if version < 38 { return Err("class layouts require UVM38".into()); }
+                        let id = reader.u16()? as u16;
+                        if id == 0 { return Err("invalid packed record class ID".into()); }
+                        id
+                    } else { 0 };
                     let mut fields = Vec::with_capacity(count);
                     let mut total = 0usize;
                     for _ in 0..count {
@@ -1466,7 +1473,7 @@ impl Package {
                             .map_err(|_| "invalid record key UTF-8")?;
                         fields.push((key, kind));
                     }
-                    let layout = record_layout::Layout::new(fields)?;
+                    let layout = record_layout::Layout::checked(fields, class_id)?;
                     if let Some(ranges) = elided.as_mut() {
                         ranges.push(start..reader.position);
                     }

@@ -624,11 +624,11 @@ fn region_calls(program: &Program, f: &Function) -> Option<Vec<usize>> {
     Some(calls)
 }
 
-/// A bounded wrapper can select a sequence entirely in its caller.
+/// A bounded wrapper can select a sequence or record in its caller.
 /// No inner cold edge can run after either logical entry. The runtime
 /// preflights both frames before the first control check.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn length_call(
+pub(super) fn read_call(
     out: &mut String, program: &Program, caller: &Function, analysis: &Analysis,
     pc: usize, target: usize, destination: usize, arguments: usize,
     uses: Option<&NativeUses>, budget: &mut usize, next: &str,
@@ -638,7 +638,8 @@ pub(super) fn length_call(
     let mut remaining = budget.checked_sub(f.blocks.len())?;
     if f.arity != arguments >> 16 || first + f.arity > caller.registers
         || caller.verified_tags.is_empty()
-        || !f.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 84, c: 0, .. }))
+        || !f.blocks.iter().any(|b| matches!(b.operation,
+            Operation::Value { opcode: 84, c: 0, .. } | Operation::Value { opcode: 73, .. }))
     {
         return None;
     }
@@ -677,7 +678,25 @@ pub(super) fn length_call(
         f, analysis, last, branches: 0, ir: String::new(),
     };
     let exit = continuation.arm(roots, call + 1, call + 1)?;
-    let Read { pc: read, name: "seq_op", .. } = exit.read? else { return None; };
+    let Read { pc: read, name, field, .. } = exit.read?;
+    let kind = *analysis.kinds.get(destination)?;
+    // Reuse the normal scalar call's return join. Its slow edge checks the
+    // requested tag. The projected edge must prove that very same tag.
+    let (name, extra, success) = match (name, field) {
+        ("seq_op", None) if !kind.native() => ("length", String::new(), next.to_owned()),
+        ("field_get", Some(tag)) => {
+            let (bits, success) = if kind.native() {
+                if super::field_kind(usize::from(tag) << 16) != kind
+                    || super::verified_kind(caller, destination) != Some(kind)
+                    || analysis.property_reads[pc] { return None; }
+                ("%produced_bits", format!("return_reload_{pc}"))
+            } else {
+                ("null", next.to_owned())
+            };
+            ("field", format!(", i32 {}, ptr {bits}", exit.rhs), success)
+        }
+        _ => return None,
+    };
     // Every earlier instruction could hold a copy, including the result.
     // The original window itself is charged by checked_arguments.
     let copies = call + count + scratch + 1 + exit.copies;
@@ -687,17 +706,17 @@ pub(super) fn length_call(
     out.push_str(&ir);
     writeln!(out, "  {} = and i32 {operand}, 255", last.slot()).unwrap();
     out.push_str(&continuation.ir);
-    let status = format!("length_call_{pc}");
+    let status = format!("{name}_call_{pc}");
     writeln!(out, "  %selector_path_{pc} = lshr i32 {operand}, {}
   %selector_depth_{pc} = and i32 %selector_path_{pc}, {}
   %selector_work_{pc} = add i32 %selector_depth_{pc}, 1
   %wrapper_work_{pc} = add i32 %selector_work_{pc}, {}
-  %{status} = call i32 @uvm_aot_try_length_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {window}, i32 {selector}, i32 {call}, i32 {}, i32 {read}, i32 %wrapper_work_{pc})
-  %length_retry_{pc} = icmp eq i32 %{status}, {}
-  br i1 %length_retry_{pc}, label %length_slow_{pc}, label %length_done_{pc}
-length_done_{pc}:", aot::FORWARD_DEPTH_SHIFT, aot::FORWARD_LIMIT - 1, exit.cost, exit.slot, aot::SCALAR_DECLINED).unwrap();
-    super::fast_status(out, &status, &status, next);
-    writeln!(out, "length_slow_{pc}:").unwrap();
+  %{status} = call i32 @uvm_aot_try_{name}_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {window}, i32 {selector}, i32 {call}, i32 {}, i32 {read}, i32 %wrapper_work_{pc}{extra})
+  %{name}_retry_{pc} = icmp eq i32 %{status}, {}
+  br i1 %{name}_retry_{pc}, label %{name}_slow_{pc}, label %{name}_done_{pc}
+{name}_done_{pc}:", aot::FORWARD_DEPTH_SHIFT, aot::FORWARD_LIMIT - 1, exit.cost, exit.slot, aot::SCALAR_DECLINED).unwrap();
+    super::fast_status(out, &status, &status, &success);
+    writeln!(out, "{name}_slow_{pc}:").unwrap();
     Some(())
 }
 

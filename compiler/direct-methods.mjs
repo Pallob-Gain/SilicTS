@@ -41,7 +41,7 @@ const wrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpression(
 // Prove all normal exits of a small private factory. The call and all
 // effects stay in place. An exceptional path never supplies a receiver.
 // A possible fallthrough, bare return or finally block opens the set.
-function factoryExits(body) {
+export function factoryExits(body) {
 	const values = [];
 	let remaining = 64;
 	function statements(list, current) {

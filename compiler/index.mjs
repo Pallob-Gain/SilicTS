@@ -330,7 +330,7 @@ class Compiler {
 	constant(value, node = this.sourceFile) {
 		if (value === undefined) this.minimumVersion = Math.max(this.minimumVersion,13);
 		const languageConstant = value && typeof value === 'object' && (typeof value.bigint === 'string' || value.regexp !== undefined || value.jsonSchema !== undefined || value.recordLayout !== undefined || value.symbol !== undefined);
-		if (languageConstant) this.minimumVersion = Math.max(this.minimumVersion, value.jsonSchema !== undefined ? 38 : value.recordLayout !== undefined || value.symbol !== undefined ? 34 : 33);
+		if (languageConstant) this.minimumVersion = Math.max(this.minimumVersion, value.jsonSchema !== undefined || value.classId !== undefined ? 38 : value.recordLayout !== undefined || value.symbol !== undefined ? 34 : 33);
 		if (value !== null && !languageConstant && !isPrimitiveConstant(value) && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
 		if (typeof value === 'number' && !Number.isFinite(value)) this.fail(node, 'Numeric literals must be finite');
 		if (typeof value === 'string') this.checkStringLiteral(value, node);
@@ -2094,6 +2094,8 @@ class FunctionCompiler {
 		this.bind(declaration.name, binding);
 		if (!this.fixedRegisters && this.compiler.localClassTags?.has(declaration))
 			binding.classTag = this.compiler.classes.classTag(this, declaration.name, register, declaration);
+		else if (!this.fixedRegisters && this.compiler.classTagAliases?.has(declaration))
+			binding.classTag = this.local(declaration.initializer)?.classTag;
 		if (!constant) this.compiler.classes?.storeReceiverTag(this, declaration);
 	}
 	variables(list) {
