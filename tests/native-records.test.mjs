@@ -232,10 +232,27 @@ test('native records preserve object behavior while specializing own scalar slot
 				if(depth===0)return value.x;
 				return descend(depth-1,value);
 			}
-			const value={x:4};console.log(descend(29,value));console.log(descend(30,value));`);
+			// An indexed source keeps the guarded helper and its logical frame.
+			const inputs=[{x:4}];const value=inputs[0];
+			console.log(descend(29,value));console.log(descend(30,value));`);
 		const snapshot = equal(app);
 		assert.match(readFileSync(app.ir,'utf8'), /call i32 @uvm_aot_try_property_call/);
 		assert.deepEqual(snapshot.logs, ['4']);
 		assert.equal(snapshot.faulted,true);assert.match(snapshot.failure.message,/32 frames/);
+	});
+	await t.test('direct field access preserves the 32-frame limit without a property call', async () => {
+		const app = await compile(`
+			function descend(depth:number,value:{readonly x:number}):number{
+				if(depth===0)return value.x;
+				return descend(depth-1,value);
+			}
+			const value={x:4};console.log(descend(30,value));console.log(descend(31,value));`);
+		const ir = readFileSync(app.ir, 'utf8');
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_try_property_call/);
+		assert.match(ir, /call i32 @uvm_aot_field_get/);
+		const snapshot = equal(app);
+		assert.deepEqual(snapshot.logs, ['4']);
+		assert.equal(snapshot.faulted, true);
+		assert.match(snapshot.failure.message, /32 frames/);
 	});
 });

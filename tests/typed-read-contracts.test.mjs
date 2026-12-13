@@ -57,6 +57,7 @@ const source = `
 		for (let i = 0; i < 2; i++) if (r.enabled) count++;
 		return count;
 	}
+	function checkedEnabled(r: { enabled: boolean }) { return r.enabled ? 1 : 0; }
 	function multiply(k: number) { return k * 2; }
 	function apply(fn: (k: number) => number) { return fn(5); }
 	interface Variant { readonly amount: number | string; }
@@ -106,6 +107,7 @@ const source = `
 	console.log(sumLoop(list), wide(new PackedArray<u64>([u64('9007199254740993')])));
 	console.log(optional({ mixed: null, caption: '*' }, list, bytes, 'ab'));
 	console.log(countEnabled({ enabled: true }), countEnabled({ enabled: false }), apply(multiply));
+	if (checkedEnabled([{ enabled: false }][0]) !== 0) throw new Error('wrong flag');
 	const variants = [new Varying(), new Varying()];
 	const mixed = variants[0];
 	console.log(readMixed(mixed), mixed.n);
@@ -136,7 +138,7 @@ test('UVM38 checks required reads and checks nullable scalar defaults only on th
 	for (const [name, op, selector, rep = REP.NUMBER] of [
 		['sumField', OP.CALL, getter],
 		['lastRead', OP.CALL, getter],
-		['countEnabled', OP.CALL, getter, REP.BOOL],
+		['checkedEnabled', OP.CALL, getter, REP.BOOL],
 		['sumArray', OP.SEQ_GET],
 		['sumBytes', OP.BUFFER_OP, 36],
 		['wide', OP.BUFFER_OP, 36, REP.U64],
@@ -147,6 +149,13 @@ test('UVM38 checks required reads and checks nullable scalar defaults only on th
 		const [read] = reads;
 		assert.deepEqual(code[read.pc + 1], { pc: read.pc + 1, op: OP.UNBOX, a: read.a, b: read.a, c: rep }, name);
 	}
+	// An exact Boolean owner supplies one typed read before the loop.
+	const enabled = body('countEnabled');
+	const flag = enabled.filter(i => i.op === OP.FIELD_GET);
+	assert.equal(flag.length, 1);
+	assert.equal(flag[0].c >>> 16, 12);
+	assert.ok(flag[0].pc < enabled.findIndex(i => i.op === OP.POLL));
+	assert.ok(!enabled.some(i => [OP.UNBOX, OP.CALL].includes(i.op)));
 	assert.ok(!body('sumLoop').some(i => i.op === OP.CALL && i.b === getter));
 	const other = body('optional');
 	assert.equal(other.filter(i => i.op === OP.CALL && i.b === getter).length, 3);
@@ -232,7 +241,8 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		return body;
 	}
 	for (const [name, producer] of [
-		['sumField', 'finish_call_scalar'], ['countEnabled', 'finish_call_scalar'],
+		['sumField', 'finish_call_scalar'], ['checkedEnabled', 'finish_call_scalar'],
+		['countEnabled', 'field_get_scalar'],
 		['sumArray', 'seq_get_scalar'], ['sumBytes', 'buffer_get_scalar'],
 		['multiply', 'enter_scalars'],
 	]) {

@@ -9,7 +9,9 @@ Continue through the final roadmap stage and its verification unless the user as
 ## Current work on dev
 
 The last published checkpoint for this pass is `7be2701c2`. The local
-S2a and S3a changes extend record layout proofs and native calls together.
+S2a and S3a changes in `888facd76` extend record layout proofs and native
+calls together. See the [integration results](changes.md#record-and-call-integration-results)
+and [next measurements](roadmap.md#candidates-to-measure-next).
 Start with the [stage table](roadmap.md#remaining-work-from-s2a-to-s5),
 [change log](changes.md#native-records-across-private-calls)
 and [ES3C28P checks](es3c28p-typed-checks.md#native-record-arguments-and-ownership).

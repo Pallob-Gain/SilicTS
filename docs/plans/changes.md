@@ -2255,3 +2255,27 @@ muted Music and the driver link audit. Strict type checking, the Rust workspace,
 the new argument tests and differential seed 5359416 passed. The single
 integration run is recorded separately. See the [stage table](roadmap.md#remaining-work-from-s2a-to-s5)
 for remaining bounds and follow-up work.
+
+### Record and call integration results
+
+One `npm.cmd test` run for `888facd76` passed strict type checking and
+1,102 Rust tests. The three opt-in live desktop audio tests stayed ignored.
+Node reported 1,864 passing and nine failing entries, including one parent
+suite. The eight failing cases asserted older code generation. No production
+code changed after the run. The corrected checks still exercise the guarded
+paths and add explicit coverage for the optimized ones.
+
+- JSON and native records passed 31/31 together. An aliased mutable field
+  uses a direct read followed by a real decode. Both direct and guarded
+  field access trap at the same 32-frame limit. A direct field read
+  consumes no extra helper frame.
+- Typed heap passed all 67 tests, including reset, overrides, default fields,
+  observable constructors and enumeration order. Both typed-read contracts
+  then passed separately with distinct known and indexed Boolean inputs.
+- The seeded differential test (5359416) and the linked mixed GPIO
+  firmware audit passed. Host LLVM tests used release archives with LTO
+  disabled for host linking. Firmware used the unchanged speed profile.
+
+These are focused reruns of the four affected files. The full workspace
+suite was not repeated. The [measurement backlog](roadmap.md#candidates-to-measure-next)
+distinguishes validating incoming JSON from saving storage for unused fields.

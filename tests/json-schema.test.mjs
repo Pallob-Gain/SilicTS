@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { VALUE } from '../compiler/library.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
 const compile = (source, packageVersion = 38) =>
@@ -106,7 +107,10 @@ test('immutable text aliases preserve fresh records without treating mutable pro
 		const offsets = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => start + 8 * i);
 		assert.equal(offsets.filter(i => binary[i] === OP.STRUCT_NEW).length, opcode ? 0 : 1, name);
 		const calls = offsets.filter(i => binary[i] === OP.VALUE_OP).map(i => binary.readUInt16LE(i + 2));
-		assert.deepEqual(calls, opcode ? [opcode] : [], name);
+		// The alias write rules out constant folding. The proven own field
+		// is read directly, then the typed decoder must consume its live text.
+		const expected = name === 'aliased' ? [VALUE.GET, opcode] : opcode ? [opcode] : [];
+		assert.deepEqual(calls, expected, name);
 	}
 	assert.throws(() => compile(`
 		console.log(run());

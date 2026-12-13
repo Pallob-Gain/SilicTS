@@ -59,7 +59,7 @@ recursion, catch paths, instruction charges and the [stack planner](../../tests/
 before widening any proof. Compare a genuinely escaping class with a local
 instance whose allocation disappears. Preserve the [device gates](#gate-rules).
 
-Next candidates from the implementation review, in measurement order
+### Candidates to measure next
 
 1. The [22-field Reading](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
    requests 22 slots for both the full and partial payloads in
@@ -70,6 +70,15 @@ Next candidates from the implementation review, in measurement order
    sole-owner, weak-reference and memory-pressure checks. Use changing
    inputs and compare full, partial and reversed payloads, including peak
    internal heap. Constant JSON assignment cannot measure this work.
+
+   For a second comparison, derive a set of required output fields from
+   every use and alias of a private typed parse. Validate the entire input
+   and schema, including unused values, duplicate keys, numeric ranges,
+   limits and malformed suffixes. Materialize only the fields consumers
+   can observe. An escape, mutation, dynamic lookup, enumeration or
+   serialization must preserve the full object. Test zero, one and all
+   fields used with the same changing payload. Measure allocations and
+   execution time separately.
 2. The [mixed storage path](../../runtime/src/record_layout.rs) revisits
    keys and roots for storage accounting. Precompute the fixed key charge
    on each trusted layout. Accumulate variable string charges as stores

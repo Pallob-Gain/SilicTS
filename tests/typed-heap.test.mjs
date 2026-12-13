@@ -108,7 +108,9 @@ test('derived scalar layouts retain the ordered base prefix, default fields, pro
 	assert.ok(!result.body('run').some(i => i.op === OP.INVOKE));
 	assert.deepEqual(fields(result.body('run')).map(i => i.op),
 		[OP.FIELD_GET,OP.FIELD_SET,OP.FIELD_GET,OP.FIELD_GET,OP.FIELD_GET]);
-	assert.ok(result.body('preferences').some(i => i.op === OP.STRUCT_NEW));
+	const preferences = result.body('preferences');
+	assert.ok(preferences.some(i => i.op === OP.ADD));
+	assert.ok(!preferences.some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.INVOKE].includes(i.op)));
 	await checkOutput(t, result.binary, ['6 5 true true x,y,done']);
 });
 
@@ -396,7 +398,10 @@ test('observable instances keep inheritance, accessors, class identity and enume
 		console.log(child.doubled);child.doubled=24;console.log(child.x,child.doubled);
 		console.log(Object.keys(ordered).join(','),JSON.stringify(ordered));
 	`);
-	for (const name of ['Base', 'Escaped', 'Ordered', 'Named', 'Child']) assert.ok(names.includes(name + '_constructor'), name);
+	// The private identity helper returns its sole argument. No observer
+	// inspects Escaped's prototype, unlike the remaining class families.
+	assert.ok(!names.includes('Escaped_constructor'));
+	for (const name of ['Base', 'Ordered', 'Named', 'Child']) assert.ok(names.includes(name + '_constructor'), name);
 	await checkOutput(t, binary, ['1 3 true true', '16', '12 24', 'z,a {"z":4,"a":5}']);
 });
 
@@ -785,7 +790,10 @@ test('interface calls dispatch to one, two and five concrete implementations', a
 		console.log(${Array.from({length:count}, (_, i) => 'read' + count + '(new Source' + i + '(10))').join(',')});
 	`);
 	const result = compile('interface Reader { read():number; }' + implementations.join('\n') + calls.join('\n'));
-	assert.deepEqual(directNames(result, 'read1'), ['Source0_read']);
+	// One concrete implementation passes x directly to the projected formula.
+	assert.ok(result.body('read1').some(i => i.op === OP.ADD));
+	assert.ok(!result.body('read1').some(i =>
+		[OP.FIELD_GET, OP.CALL, OP.INVOKE, OP.INVOKE_METHOD].includes(i.op)));
 	for (const name of ['read2', 'read5']) assert.ok(!result.names.includes(name));
 	assert.deepEqual(directNames(result).filter(n => n.endsWith('_read')),
 		['Source0_read', 'Source1_read', 'Source0_read', 'Source1_read', 'Source2_read', 'Source3_read', 'Source4_read']);
@@ -1008,7 +1016,9 @@ test('closed numeric methods read promoted fields and inherited fields without a
 	assert.ok(!code.some(i => [OP.STRUCT_NEW,OP.CALL,OP.FIELD_GET,OP.INVOKE,OP.INVOKE_METHOD].includes(i.op)));
 	assert.ok(!result.names.some(n=>n.includes('Vector_')));
 	assert.ok(!result.body('derived').some(i=>[OP.CALL,OP.INVOKE,OP.INVOKE_METHOD].includes(i.op)));
-	assert.equal(result.body('derived').filter(i=>i.op===OP.FIELD_GET).length, 3);
+	const derived = result.body('derived');
+	assert.ok(!derived.some(i => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW].includes(i.op)));
+	assert.equal(derived.filter(i => i.op === OP.ADD).length, 2);
 	await checkOutput(t, result.binary, ['60 4']);
 });
 
