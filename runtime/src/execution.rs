@@ -940,6 +940,9 @@ impl Machine<'_> {
             };
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+        // The AOT stack planner charges opcode 55 once. Never invoke an
+        // application function here or in value_operation. Callback dispatch
+        // must be a separate instruction visible to the call graph.
         if OPCODE == 55 && matches!(b, 209 | 210) {
             let Some(args) = arguments(c, self.registers.len()).filter(|range| range.len() == 2) else {
                 return self.trap(typed::panic::BAD_JSON_ARGUMENTS);
@@ -1144,6 +1147,8 @@ impl Machine<'_> {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Properties::Mixed(fields) => return fields.scalar_slot(index, kind),
             Properties::Shaped { slots, .. } => slots.get_mut(index)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            Properties::Record(fields) => fields.value_mut(index)?,
             Properties::Dictionary(fields) => {
                 let field = fields.get_mut(index)?;
                 if field.accessor || !field.writable { return None; }

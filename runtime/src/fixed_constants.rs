@@ -7,8 +7,17 @@ use super::{aot::{FixedLayout, FixedString}, primitives::Primitive, text::Str, V
 pub struct FixedConstants<const N: usize> {
     values: [Value; N],
     schemas: &'static [super::aot::FixedJsonSchema],
-    bytes: usize,
-    string_bytes: usize,
+    prefix: Prefix,
+}
+
+// The stripped image has no code between function headers. Rust can form
+// these two fixed-stride tables at compile time without copying any rows.
+// Their byte alignment also covers a prefix ending at an odd address.
+pub(super) struct Prefix {
+    pub bytes: usize,
+    pub string_bytes: usize,
+    pub states: &'static [[u8; 4]],
+    pub functions: &'static [[u8; 8]],
 }
 
 // SAFETY: the only constructor below creates scalars or Str::fixed over
@@ -42,8 +51,7 @@ pub(super) struct LinkedConstants {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     schemas: &'static [super::aot::FixedJsonSchema],
     pub values: &'static [Value],
-    pub bytes: usize,
-    pub string_bytes: usize,
+    pub prefix: &'static Prefix,
 }
 
 impl LinkedConstants {
@@ -201,7 +209,17 @@ impl<const N: usize> FixedConstants<N> {
         assert!(next_string == strings.len() && next_layout == layouts.len() && next_pattern == patterns.len());
         assert!(next_schema == schemas.len());
         assert!(next_bigint == bigints.len());
-        Self { values, schemas, bytes: at - 16, string_bytes }
+        // Resolve both counts while compiling the static. At mount the
+        // bounded seek skips the pool and both tables together.
+        let state_count = read(bytes, &mut at, 2) as usize;
+        assert!(state_count <= 1024);
+        let states = bytes.split_at(at).1.split_at(4 * state_count).0.as_chunks::<4>().0;
+        at += 4 * state_count;
+        let function_count = read(bytes, &mut at, 2) as usize;
+        assert!(function_count <= 4096);
+        let functions = bytes.split_at(at).1.split_at(8 * function_count).0.as_chunks::<8>().0;
+        at += 8 * function_count;
+        Self { values, schemas, prefix: Prefix { bytes: at - 16, string_bytes, states, functions } }
     }
 
     pub(super) fn linked(&'static self) -> LinkedConstants {
@@ -210,7 +228,8 @@ impl<const N: usize> FixedConstants<N> {
             shared: self,
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
             schemas: self.schemas,
-            values: &self.values, bytes: self.bytes, string_bytes: self.string_bytes,
+            values: &self.values,
+            prefix: &self.prefix,
         }
     }
 }
@@ -228,13 +247,20 @@ mod tests {
             6, 1, 1, 0, 1,
             6, 0, 8, 0, 255, 255, 255, 255, 255, 255, 255, 127,
             6, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128,
-            3, 1, 0, 0, 0, b'X', 42,
+            3, 1, 0, 0, 0, b'X',
+            1, 0, 4, 0, 3, 0,
+            1, 0, 4, 0, 0, 1, 0, 0, 1, 0,
+            42,
         ];
-        static STRINGS: &[FixedString] = &[FixedString::from_image(IMAGE, IMAGE.len() - 2, 1)];
+        static STRINGS: &[FixedString] = &[FixedString::from_image(IMAGE, IMAGE.len() - 18, 1)];
         static POOL: FixedConstants<5> = FixedConstants::from_image(IMAGE, STRINGS);
         let linked = POOL.linked();
-        assert_eq!(linked.bytes, IMAGE.len() - 17);
-        assert_eq!(linked.string_bytes, 1);
+        assert_eq!(linked.prefix.bytes, IMAGE.len() - 17);
+        assert_eq!(linked.prefix.string_bytes, 1);
+        assert_eq!(linked.prefix.states, &[[4, 0, 3, 0]]);
+        assert_eq!(linked.prefix.functions, &[[4, 0, 0, 1, 0, 0, 1, 0]]);
+        assert_eq!(linked.prefix.states[0].as_ptr(), IMAGE[IMAGE.len() - 15..].as_ptr());
+        assert_eq!(linked.prefix.functions[0].as_ptr(), IMAGE[IMAGE.len() - 9..].as_ptr());
         for (i, expected) in [0, -1, i64::MAX, i64::MIN].into_iter().enumerate() {
             assert!(matches!(&linked.values[i],
                 Value::BigInt(crate::bigint::BigInt::Small(actual)) if *actual == expected));
@@ -252,7 +278,7 @@ mod tests {
             6, 1, 8, 0, 1, 0, 0, 0, 0, 0, 0, 128,
             6, 0, 9, 0, 255, 2, 1, 0, 0, 0, 0, 0, 1,
             6, 1, 1, 0, 7,
-            2, 1, 42,
+            2, 1, 0, 0, 0, 0, 42,
         ];
         static WIDE: &[&[u8]] = &[
             IMAGE.split_at(19).1.split_at(11).0,
@@ -282,8 +308,8 @@ mod tests {
                 assert_eq!(value.add(other).unwrap(), BigInt::from_i128(n + m));
             }
         }
-        assert_eq!(linked.bytes, IMAGE.len() - 17);
-        assert_eq!(linked.string_bytes, charge);
+        assert_eq!(linked.prefix.bytes, IMAGE.len() - 17);
+        assert_eq!(linked.prefix.string_bytes, charge);
         assert_eq!(linked.values[4], Value::Bool(true));
         static WRONG: &[&[u8]] = &[WIDE[1], WIDE[0], WIDE[2]];
         assert!(std::panic::catch_unwind(|| {
@@ -311,18 +337,29 @@ mod tests {
     }
 
     #[test]
+    fn linked_headers_reject_excess_counts_and_truncated_rows() {
+        for tail in [&[1, 4][..], &[0, 0, 1, 16], &[1, 0, 0, 0, 0], &[0, 0, 1, 0, 0]] {
+            let mut bytes = vec![0; 16];
+            bytes.extend([1, 0, 0]);
+            bytes.extend_from_slice(tail);
+            let image = Box::leak(bytes.into_boxed_slice());
+            assert!(std::panic::catch_unwind(|| FixedConstants::<1>::from_image(image, &[])).is_err());
+        }
+    }
+
+    #[test]
     fn pool_preserves_primitive_bits_embedded_nuls_and_utf16_metrics() {
         static IMAGE: &[u8] = &[
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             7, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 2, 1,
             3, 5, 0, 0, 0, 0, 240, 159, 152, 128,
-            4, 5, 7, 255, 255, 255, 255, 255, 255, 255, 255, 9, 1, 42,
+            4, 5, 7, 255, 255, 255, 255, 255, 255, 255, 255, 9, 1, 0, 0, 0, 0, 42,
         ];
         static STRINGS: &[FixedString] = &[FixedString::from_image(IMAGE, 35, 5)];
         static POOL: FixedConstants<7> = FixedConstants::from_image(IMAGE, STRINGS);
         let linked = POOL.linked();
-        assert_eq!(linked.bytes, IMAGE.len() - 17);
-        assert_eq!(linked.string_bytes, 5);
+        assert_eq!(linked.prefix.bytes, IMAGE.len() - 17);
+        assert_eq!(linked.prefix.string_bytes, 5);
         assert!(matches!(linked.values[0], Value::Null));
         assert!(matches!(linked.values[1], Value::Number(n) if n.to_bits() == (-0f64).to_bits()));
         assert!(matches!(linked.values[2], Value::Bool(true)));

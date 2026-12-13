@@ -531,6 +531,10 @@ test('JSON readers and writer are independent firmware dependencies', () => {
 		valueOperations: [209], languageFeatures: ['json-decode', 'json-projection'],
 	}).cargoFeatures, ['json-decode', 'json-projection']);
 	assert.deepEqual(select(128, 129, 209), ['json-decode', 'json-stringify', 'json-parse']);
+	assert.deepEqual(firmwareComponents(app, {
+		valueOperations: [209], languageFeatures: ['json-decode', 'json-record'],
+	}).cargoFeatures, ['json-decode', 'json-record']);
+	assert.throws(() => firmwareComponents(app, { languageFeatures: ['json-record'] }), /verified JSON schema/);
 });
 
 test('compact arrays and typed pop keep native number list storage', () => {

@@ -581,6 +581,10 @@ impl Schema {
         self.bytes[0] != 1
     }
 
+    pub(crate) fn has_record(&self) -> bool {
+        self.nodes.iter().any(|node| matches!(node, Node::Record(_)))
+    }
+
     pub(crate) fn has_base64(&self) -> bool {
         self.nodes.iter().any(|node| matches!(node, Node::Base64))
     }
@@ -1916,6 +1920,8 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 layout: Some(layout),
                 ..
             }) => self.registry.new_record(layout.clone(), self.other)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            Node::Record(_) if !self.dynamic => self.registry.new_json_dict(self.other)?,
             _ => self.registry.new_object(None, self.other)?,
         };
         let Value::Object(object) = &value else {
@@ -2024,6 +2030,11 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 self.registry
                     .append_schema_field(object, &key, item, self.other)?;
             } else {
+                #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+                if !self.dynamic && matches!(node, Node::Record(_)) {
+                    self.registry.append_json_dict(object, key, item, self.other)?;
+                    continue;
+                }
                 self.registry.put_data(object, &key, item, self.other)?;
             }
         }
@@ -3707,6 +3718,45 @@ mod tests {
             let err = parse(&s, text).unwrap_err();
             assert_eq!((err.code, err.path.as_str()), (code, "$.t"));
         }
+    }
+
+    #[test]
+    fn record_dictionary_preserves_wire_order_duplicate_checks_and_mutations() {
+        let s = schema(&[&[2], &[7, 0, 0]]);
+        assert!(s.has_record());
+        assert!(!schema(&[&[2]]).has_record());
+        let mut registry = Registry::default();
+        let mut buffers = crate::buffers::Registry::default();
+        // The root consumes one of the 256 decoded values.
+        let fields = (0..255).map(|i| format!(r#""p{i}":{i}"#)).collect::<Vec<_>>().join(",");
+        let object = s.decode(&format!("{{{fields}}}"), &mut registry, &mut buffers, &mut 0).unwrap();
+        let Value::Object(owner) = &object else { panic!() };
+        let normal = registry.new_object(None, 0).unwrap();
+        let Value::Object(reference) = &normal else { panic!() };
+        for i in 0..255 {
+            let key = format!("p{i}");
+            let expected = Value::Number(i as f64);
+            assert_eq!(field(&object, &key), expected);
+            assert_eq!(owner.borrow().properties.get(i).unwrap().key, key);
+            registry.put_data(reference, &key, expected, 0).unwrap();
+        }
+        assert_eq!(owner.borrow().properties.storage_bytes(), reference.borrow().properties.storage_bytes());
+        assert!(owner.borrow().properties.find("absent").is_none());
+        // Duplicate detection precedes the limit and value syntax, including escaped keys.
+        let duplicate = format!("{{{fields},\"\\u007012\":?}}");
+        assert_eq!(parse(&s, &duplicate).unwrap_err().code, "duplicate");
+        assert_eq!(parse(&s, &format!("{{{fields},\"extra\":1}}")).unwrap_err().code, "limit");
+        registry.put_data(owner, "p254", Value::Number(-1.0), 0).unwrap();
+        registry.put_data(owner, "new", Value::Number(8.0), 0).unwrap();
+        assert_eq!(field(&object, "p254"), Value::Number(-1.0));
+        assert_eq!(field(&object, "new"), Value::Number(8.0));
+        assert!(matches!(owner.borrow().properties, crate::object_shapes::Properties::Record(_)));
+        // A descriptor change must preserve the new key and discard the compact index.
+        let charge = owner.borrow().properties.storage_bytes();
+        owner.borrow_mut().properties.dictionary()[1].writable = false;
+        assert_eq!(owner.borrow().properties.storage_bytes(), charge);
+        assert_eq!(field(&object, "new"), Value::Number(8.0));
+        assert!(!owner.borrow().properties.get(1).unwrap().writable);
     }
 
     #[test]

@@ -8,21 +8,78 @@ use std::time::Instant;
 use std::time::Duration;
 pub(super) const MAX_ASYNC: usize = 256;
 
+// Without iterator methods the original two-variant Callable fits in four
+// words using Vec's pointer niche. Keep that footprint by dropping the
+// capacity word from its immutable capture array. Iterator-enabled builds
+// already have a separate discriminant and keep their existing accounting.
+#[cfg(all(target_os = "espidf", not(feature = "iterator-protocols")))]
+type Captures = Box<[Value]>;
+#[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+type Captures = Vec<Value>;
+
 #[derive(Debug)]
 pub(super) enum Callable {
     #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
     GeneratorMethod(u8),
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     IteratorMethod(u8),
+    // Store the exact scalar bits in the space otherwise used by Vec.
+    // Byte alignment keeps the callback header compact on 32-bit owners.
+    Scalar {
+        function: usize,
+        kind: u8,
+        bits: [u8; 8],
+    },
     Function {
         function: usize,
-        captures: Vec<Value>,
+        captures: Captures,
     },
     Resolver {
         promise: Rc<RefCell<Promise>>,
         reject: bool,
     },
 }
+
+const _: () = assert!(
+    std::mem::size_of::<Callable>() <= std::mem::size_of::<(u8, usize, Captures)>()
+);
+
+fn restore_scalar(kind: u8, bits: u64) -> Value {
+    match kind {
+        11 => Value::Number(f64::from_bits(bits)),
+        12 => Value::Bool(bits != 0),
+        _ => Value::Primitive(super::primitives::Primitive { kind, bits }),
+    }
+}
+
+impl Callable {
+    pub fn closure(function: usize, slots: &[Option<Value>]) -> Self {
+        if let [Some(value)] = slots {
+            if matches!(SavedSlot::tag(&slots[0]), 1..=12) {
+                let (kind, bits) = super::aot::scalar_parts(value);
+                return Self::Scalar { function, kind, bits: bits.to_ne_bytes() };
+            }
+        }
+        Self::Function {
+            function,
+            captures: slots.iter().map(|s| s.clone().expect("checked capture window")).collect(),
+        }
+    }
+
+    // The caller owns one temporary only for an inline scalar. Ordinary
+    // environments stay borrowed from their live closure throughout entry.
+    pub fn function<'a>(&'a self, slot: &'a mut Value) -> Option<(&'a usize, &'a [Value])> {
+        match self {
+            Self::Function { function, captures } => Some((function, captures)),
+            Self::Scalar { function, kind, bits } => {
+                *slot = restore_scalar(*kind, u64::from_ne_bytes(*bits));
+                Some((function, std::slice::from_ref(slot)))
+            }
+            _ => None,
+        }
+    }
+}
+
 // Owned observation at the existing await, reaction and thread boundaries.
 // Adoption stays pending until the forwarding job runs.
 #[derive(Debug)]
@@ -288,11 +345,7 @@ impl SavedSlot {
             debug_assert!(run.len() <= data.len());
             for (item, word) in run.iter_mut().zip(data) {
                 let bits = (*word).into();
-                *item = Some(match kind {
-                    11 => Value::Number(f64::from_bits(bits)),
-                    12 => Value::Bool(bits != 0),
-                    _ => Value::Primitive(super::primitives::Primitive { kind, bits }),
-                });
+                *item = Some(restore_scalar(kind, bits));
             }
         }
         fn roots<T>(
@@ -1231,6 +1284,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scalar_closures_keep_exact_bits_distinct_identity_and_the_live_quota() {
+        let mut owner = Scheduler::default();
+        for value in [
+            Value::Number(-0.0),
+            Value::Number(f64::from_bits(0x7ff8_0000_0000_1234)),
+            Value::Bool(true),
+            Value::Primitive(crate::primitives::Primitive::new(8, u64::MAX).unwrap()),
+        ] {
+            let expected = crate::aot::scalar_parts(&value);
+            let closure = Callable::closure(7, &[Some(value)]);
+            assert!(matches!(closure, Callable::Scalar { .. }));
+            let mut slot = Value::Undefined;
+            let (function, captures) = closure.function(&mut slot).unwrap();
+            assert_eq!((*function, captures.len()), (7, 1));
+            assert_eq!(crate::aot::scalar_parts(&captures[0]), expected);
+        }
+        let empty = Callable::closure(2, &[]);
+        assert!(matches!(empty, Callable::Function { captures, .. } if captures.capacity() == 0));
+        let cell = Rc::new(RefCell::new(Value::Bool(false)));
+        let shared = Callable::closure(2, &[Some(Value::Cell(cell.clone()))]);
+        assert!(matches!(shared, Callable::Function { captures, .. }
+            if matches!(&captures[0], Value::Cell(c) if Rc::ptr_eq(c, &cell))));
+        let make = || Callable::closure(2, &[Some(Value::Number(42.))]);
+        let mut roots: Vec<_> = (0..MAX_ASYNC).map(|_| owner.callable(make()).unwrap()).collect();
+        assert_ne!(roots[0], roots[1]);
+        assert_eq!(owner.storage_bytes(), 0);
+        assert!(owner.callable(make()).unwrap_err().contains("live callback limit"));
+        roots.pop();
+        assert_ne!(owner.callable(make()).unwrap(), roots[0]);
+        assert_eq!(owner.allocations, MAX_ASYNC as u64 + 1);
+    }
+
+    #[test]
     fn sparse_frames_retain_aliases_and_distinguish_holes_from_undefined() {
         let cell = Rc::new(RefCell::new(Value::Null));
         let mut registers = vec![None; 256];
@@ -1437,7 +1523,7 @@ mod tests {
                 Value::Callable(callable) => {
                     if seen.insert((1, Rc::as_ptr(&callable) as usize)) {
                         match &*callable {
-                            Callable::GeneratorMethod(_) | Callable::IteratorMethod(_)=>{},
+                            Callable::GeneratorMethod(_) | Callable::IteratorMethod(_) | Callable::Scalar { .. } => {}
                             Callable::Function { captures, .. } => {
                                 roots.extend(captures.iter().cloned())
                             }

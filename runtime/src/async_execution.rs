@@ -690,7 +690,9 @@ impl Machine<'_> {
                     Value::Null
                 })
             }
-            async_state::Callable::Function { function, captures } => {
+            async_state::Callable::Function { .. } | async_state::Callable::Scalar { .. } => {
+                let mut slot = Value::Undefined;
+                let (function, captures) = callable.function(&mut slot).unwrap();
                 let target = &self.functions[*function];
                 if target.modern_values
                     && values.len() + captures.len() + usize::from(target.receives_this)
@@ -764,7 +766,8 @@ impl Machine<'_> {
         debug_assert!(self.registers.is_empty() && self.suspended.is_empty()
             && self.base_depth == 0 && self.completion.is_none());
         if let Value::Callable(root) = &callable {
-            if let async_state::Callable::Function { function, captures } = &**root {
+            let mut slot = Value::Undefined;
+            if let Some((function, captures)) = root.function(&mut slot) {
                 let target = &self.functions[*function];
                 if self.compiled.is_some() && self.budget == 0 && !target.is_async
                     && !target.is_generator && target.rest_index.is_none()
@@ -828,7 +831,8 @@ impl Machine<'_> {
     fn enter_timer_root(
         &mut self, root: &Rc<async_state::Callable>, arguments: &mut Option<Value>,
     ) -> Result<bool> {
-        let async_state::Callable::Function { function, captures } = &**root else {
+        let mut slot = Value::Undefined;
+        let Some((function, captures)) = root.function(&mut slot) else {
             return Ok(false);
         };
         let target = &self.functions[*function];
@@ -1081,16 +1085,12 @@ impl Machine<'_> {
         };
         let value = match OPCODE {
             36 => {
-                let captures = args(c)?;
+                let captures = input_window(c)?;
                 if captures.len() != self.functions[b].captures {
                     return Err("closure capture count mismatch".into());
                 }
-                self.native
-                    .asynchronous
-                    .callable(async_state::Callable::Function {
-                        function: b,
-                        captures,
-                    })?
+                let closure = async_state::Callable::closure(b, &self.registers[captures]);
+                self.native.asynchronous.callable(closure)?
             }
             37 => self.native.asynchronous.cell(if b == 65535 {
                 Value::Uninitialized
@@ -1616,9 +1616,7 @@ fn synchronous_owner_jobs_share_only_empty_storage_and_keep_order_depth_and_resu
     let scheduler = &mut native.asynchronous;
     let mut promises = Vec::new();
     for i in 0..4 {
-        let callback = scheduler.callable(Callable::Function {
-            function: 0, captures: vec![Value::Number(i as f64)],
-        }).unwrap();
+        let callback = scheduler.callable(Callable::closure(0, &[Some(Value::Number(i as f64))])).unwrap();
         if i == 3 {
             scheduler.animation_frame(callback).unwrap();
             scheduler.begin_frame(42.);

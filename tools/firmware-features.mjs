@@ -189,7 +189,7 @@ export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 			: !(op === 6 || op === 7 || op >= 32 && op <= 44 || op >= 96 && op <= 115 || op >= 211 && op <= 213)) ||
 		!Array.isArray(description.languageFeatures) ||
 		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'rooted-fields' && feature !== 'wide-records' &&
-			!(data && ['json-decode', 'json-projection', 'json-base64'].includes(feature))) ||
+			!(data && ['json-decode', 'json-projection', 'json-base64', 'json-record'].includes(feature))) ||
 		!description.languageFeatures.includes('json-decode') &&
 			(description.languageFeatures.some(feature => feature.startsWith('json-')) ||
 				description.valueOperations.some(op => op === 209 || op === 210)) ||
@@ -401,7 +401,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	// Keep language runtime selection separate from the legacy hardware manifest.
 	// These selectors come from the verified package, not source text or imports.
 	if (!validSelectors(valueOperations)) throw new Error('Invalid firmware value operation selection');
-	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'rooted-fields', 'wide-records', 'json-decode', 'json-base64', 'json-projection', 'iterator-protocols', 'generators'].includes(feature)
+	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'rooted-fields', 'wide-records', 'json-decode', 'json-base64', 'json-projection', 'json-record', 'iterator-protocols', 'generators'].includes(feature)
 		|| languageFeatures.indexOf(feature) !== index)) throw new Error('Invalid firmware language feature selection');
 	if (languageFeatures.includes('bigint') || valueOperations.some(operation => operation >= 134 && operation <= 138)) cargoFeatures.push('bigint');
 	if (languageFeatures.includes('regexp') || valueOperations.some(operation => operation >= 192 && operation <= 199)) cargoFeatures.push('regexp');
@@ -419,6 +419,10 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	if (languageFeatures.includes('json-decode') || valueOperations.includes(209) || valueOperations.includes(210)) cargoFeatures.push('json-decode');
 	if (languageFeatures.includes('json-base64')) cargoFeatures.push('json-base64');
 	if (languageFeatures.includes('json-projection')) cargoFeatures.push('json-projection');
+	if (languageFeatures.includes('json-record')) {
+		if (!languageFeatures.includes('json-decode')) throw new Error('Record storage requires a verified JSON schema');
+		cargoFeatures.push('json-record');
+	}
 	if (valueOperations.includes(128)) cargoFeatures.push('json-stringify');
 	if (valueOperations.includes(129)) cargoFeatures.push('json-parse');
 	if (valueOperations.includes(211)) cargoFeatures.push('string-switch');

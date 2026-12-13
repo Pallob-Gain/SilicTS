@@ -1029,6 +1029,27 @@ impl Registry {
         Ok(self.publish_object(properties, prototype))
     }
 
+    #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+    pub(super) fn new_json_dict(&mut self, other: usize) -> Result<Value> {
+        self.room(OBJECT_BYTES, other)?;
+        Ok(self.publish_object(Properties::Record(Default::default()), None))
+    }
+
+    // Only the schema decoder can hold this unpublished object. It has
+    // already rejected duplicate keys and validated the key and item limits.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+    pub(super) fn append_json_dict(
+        &mut self, owner: &Rc<RefCell<Object>>, key: std::borrow::Cow<'_, str>, value: Value, other: usize,
+    ) -> Result<()> {
+        self.check_growth(key.len() + 3 * VALUE_BYTES + value.string_bytes(), other)?;
+        let mut object = owner.borrow_mut();
+        let Properties::Record(fields) = &mut object.properties else {
+            return Err(super::typed::panic::typed_violation());
+        };
+        fields.append(key.into_owned().into_boxed_str(), value);
+        Ok(())
+    }
+
     fn publish_object(&mut self, properties: Properties, prototype: Option<Rc<RefCell<Object>>>) -> Value {
         let o = Rc::new(RefCell::new(Object {
             properties,

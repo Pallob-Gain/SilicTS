@@ -10,6 +10,9 @@ Continue through the final roadmap stage and its verification unless the user as
 
 The latest [verification across S2a to S5](changes.md#verification-across-s2a-to-s5)
 covers the changes after `51223acf0`, including a combined ES3C28P run.
+The [worker check](es3c28p-typed-checks.md#worker-stacks-and-open-keys)
+covers the subsequent stack correction, single scalar captures, typed
+dictionaries and the expanded fixed prefix.
 
 The [stage table](roadmap.md#remaining-work-from-s2a-to-s5) separates
 the verified optimizations from the original representation proposals.

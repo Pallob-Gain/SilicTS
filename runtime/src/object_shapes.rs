@@ -91,6 +91,8 @@ pub(crate) enum Properties {
         slots: Vec<Value>,
     },
     Dictionary(Vec<Property>),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+    Record(crate::record_dict::Dict),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     Packed(Packed),
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -192,6 +194,8 @@ impl Properties {
         match self {
             Self::Shaped { slots, .. } => slots.len(),
             Self::Dictionary(v) => v.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            Self::Record(fields) => fields.len(),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::Packed(v) => v.len(),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -216,6 +220,8 @@ impl Properties {
             Self::Dictionary(properties) => {
                 properties.iter().position(|property| property.key == key)
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            Self::Record(fields) => fields.find(key),
             _ => self.slot(key),
         }
     }
@@ -257,6 +263,16 @@ impl Properties {
             Self::Mixed(v) => Some(PropertyRef {
                 key: &v.layout.fields().get(index)?.key,
                 value: v.get(index),
+                getter: &Value::Undefined,
+                setter: &Value::Undefined,
+                accessor: false,
+                writable: true,
+                enumerable: true,
+                configurable: true,
+            }),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            Self::Record(fields) => fields.get(index).map(|(key, value)| PropertyRef {
+                key, value: PropertyValue::Borrowed(value),
                 getter: &Value::Undefined,
                 setter: &Value::Undefined,
                 accessor: false,
@@ -331,6 +347,8 @@ impl Properties {
         }
         match self {
             Self::Shaped { slots, .. } => slots[index] = value,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            Self::Record(fields) => *fields.value_mut(index).unwrap() = value,
             Self::Dictionary(properties) => properties[index].value = value,
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::Packed(_) => unreachable!(),
@@ -456,6 +474,8 @@ impl Properties {
                         )
                     })
                     .collect(),
+                #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+                Self::Record(fields) => fields.descriptors(),
                 Self::Dictionary(_) => unreachable!(),
             };
             *self = Self::Dictionary(fields);
@@ -470,6 +490,13 @@ impl Properties {
     }
     pub fn push(&mut self, property: Property) {
         if plain(&property) {
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            if let Self::Record(fields) = self {
+                if fields.has_room() {
+                    fields.append(property.key.into_boxed_str(), property.value);
+                    return;
+                }
+            }
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             if let Self::Packed(data) = self {
                 if data.push(&property.key, &property.value) {
@@ -804,6 +831,13 @@ impl Shapes {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if let Properties::Packed(data) = properties {
             if data.push(key, &value) { return; }
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+        if let Properties::Record(fields) = properties {
+            if fields.has_room() {
+                fields.append(key.into(), value);
+                return;
+            }
         }
         // The packed fast path borrows the schema key. Materialize a key
         // only when the resulting dictionary actually owns it.

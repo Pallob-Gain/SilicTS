@@ -88,7 +88,8 @@ impl State {
         let Value::Callable(callback) = value else {
             return Err("widget event requires a callable closure".into());
         };
-        let Callable::Function { function, captures } = callback.as_ref() else {
+        let mut slot = Value::Undefined;
+        let Some((function, captures)) = callback.function(&mut slot) else {
             return Err("widget event cannot bind a Promise resolver".into());
         };
         if *function != declared.function() || captures.len() != declared.captures() {
@@ -144,10 +145,7 @@ mod tests {
         runtime
             .native
             .asynchronous
-            .callable(Callable::Function {
-                function: 1,
-                captures: vec![Value::Number(value)],
-            })
+            .callable(Callable::closure(1, &[Some(Value::Number(value))]))
             .unwrap()
     }
     fn bind_callback(runtime: &mut Runtime, value: &Value) -> Result<Value> {

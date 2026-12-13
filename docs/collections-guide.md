@@ -224,6 +224,16 @@ throws. Reading the whole child keeps its complete contents. The recoverable
 
 Concrete schemas support nested data objects, arrays, tuples, string-keyed records, scalar literals, distinguishable unions and discriminated objects. A late discriminator needs lookahead. Recursive application schemas, class constructors and accessors are unsupported. The compiler rejects unresolved generic arguments. The typed decoder accepts at most 65,536 input bytes, 16 levels, 256 schema values and 16 KiB of decoded string data, including declared fields omitted from a projected result. Dynamic `JsonValue` roots use the smaller limits below.
 
+A typed `Record<string, T>` keeps its keys and values in insertion order.
+There is no layout to generate for each new sequence of names. Fewer
+than eight keys use a short scan. From eight keys onward the existing
+entries hold a hash index. A lookup always checks the full key. Duplicate
+names, including escaped equivalents, fail before the second value is
+decoded. Updating a key keeps its position. If a program changes a
+property descriptor, the object can switch to full descriptors while
+keeping its identity, values and logical quota. The firmware builder
+selects `json-record` only when a verified schema contains this node.
+
 For eligible flat records with 8–64 fields, the [compiled field plan](spec/package-v38.md#compiled-field-plans)
 groups consecutive required `number` fields and identifies optional fields
 that can be skipped together. The decoder caches one alternate key order

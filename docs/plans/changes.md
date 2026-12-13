@@ -3224,3 +3224,24 @@ limit, runtime reserve and margin. All 16 stack tests passed. The same
 ES3C28P application that failed to start a worker at 127,232 bytes
 completed with a planned 103,680 bytes. The separate Thread example
 ran both its producer and consumer with 90,880 bytes per worker.
+
+### Indexed records, callbacks and startup tables
+
+S2a and S2b use a compact insertion-ordered dictionary for open keys in
+typed JSON. It reuses the decoder's uniqueness proof and stores hash
+buckets in its entries beginning at eight keys. S2d selects the feature
+from verified record schemas. Full descriptors take over when needed.
+Existing key enumeration, charge and duplicate error priority are covered
+by tests. The [device run](es3c28p-typed-checks.md#worker-stacks-and-open-keys)
+confirmed the index was present only in the image with the schema.
+
+S3b and S4 keep a single numeric or Boolean capture inline with exact bits
+and preserve the separate identity of each closure. Other captures keep
+their owned environment. S5 borrows the state and function rows following
+the constants. The additional two slices cost 16 static bytes on a 32-bit
+target. Widget and later sections still use the checked reader.
+
+The focused Rust run passed 117 checks, the feature and pruning group
+passed 52, and type flow, inheritance and typed JSON passed 68. The
+Xtensa matrix again emitted 1,415 registered bodies across all 42
+examples. These are focused checks after the earlier workspace run.

@@ -20,6 +20,8 @@ mod collections;
 mod generator_state;
 pub mod host_view;
 mod object_shapes;
+#[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+mod record_dict;
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
 mod record_layout;
 #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
@@ -937,6 +939,9 @@ impl Package {
             if self.constants().iter().any(|value| value.schema(&self.assets).is_some_and(|s| s.projected())) {
                 language_features.push("json-projection");
             }
+            if self.constants().iter().any(|value| value.schema(&self.assets).is_some_and(|s| s.has_record())) {
+                language_features.push("json-record");
+            }
         }
         for (index, feature) in language_features.iter().enumerate() {
             if index != 0 {
@@ -1410,16 +1415,16 @@ impl Package {
             fixed_image: !CHECK_CODE,
             checksum: u32::MAX,
         };
-        // A generated flash pool is already in native Value layout. Skip
-        // its entire wire prefix in one seek and compile out the decode loop.
+        // The generated pool includes borrowed state and function rows.
+        // Skip the complete prefix in one bounded seek.
         let mut decoded_strings = 0;
-        let fixed_constants = if FLASH_POOL {
+        let (fixed_constants, prefix) = if FLASH_POOL {
             let pool = pool.ok_or("missing linked constant pool")?;
-            reader.skip(pool.bytes)?;
-            add_string_storage(&mut decoded_strings, pool.string_bytes)?;
-            Some(pool.values)
+            reader.skip(pool.prefix.bytes)?;
+            add_string_storage(&mut decoded_strings, pool.prefix.string_bytes)?;
+            (Some(pool.values), Some(pool.prefix))
         } else {
-            None
+            (None, None)
         };
         let constant_count = if FLASH_POOL { 0 } else { reader.u16()? };
         if !FLASH_POOL && constant_count == 0 {
@@ -1603,30 +1608,53 @@ impl Package {
         }
         let owned_constants = constants;
         let constants = fixed_constants.unwrap_or(&owned_constants);
-        let state_count = reader.count(1024, "states")?;
-        let mut states = Vec::new();
-        for _ in 0..state_count {
-            let name = constant_string(&constants, reader.u16()?)?.into_name();
+        let state_count = match prefix {
+            Some(p) => p.states.len(),
+            None => reader.count(1024, "states")?,
+        };
+        let mut states = if FLASH_POOL { Vec::with_capacity(state_count) } else { Vec::new() };
+        for id in 0..state_count {
+            let row = prefix.map(|p| p.states[id]);
+            let name = constant_string(&constants, match row {
+                Some([a, b, ..]) => u16::from_le_bytes([a, b]) as usize,
+                None => reader.u16()?,
+            })?.into_name();
             let initial = constants
-                .get(reader.u16()?)
+                .get(match row {
+                    Some([.., a, b]) => u16::from_le_bytes([a, b]) as usize,
+                    None => reader.u16()?,
+                })
                 .ok_or("invalid state constant")?
                 .clone();
             add_string_storage(&mut decoded_strings, name.len() + initial.string_bytes())?;
             states.push(State { name, initial });
         }
-        let function_count = reader.count(4096, "functions")?;
+        let function_count = match prefix {
+            Some(p) => p.functions.len(),
+            None => reader.count(4096, "functions")?,
+        };
         if !CHECK_CODE && fixed.unwrap().functions.len() != function_count {
             return Err("fixed AOT function count mismatch".into());
         }
-        let mut functions = Vec::new();
+        let mut functions = if FLASH_POOL { Vec::with_capacity(function_count) } else { Vec::new() };
         for id in 0..function_count {
-            let name = constant_string(&constants, reader.u16()?)?.into_name();
+            let row = prefix.map(|p| p.functions[id]);
+            let name = constant_string(&constants, match row {
+                Some([a, b, ..]) => u16::from_le_bytes([a, b]) as usize,
+                None => reader.u16()?,
+            })?.into_name();
             add_string_storage(&mut decoded_strings, name.len())?;
-            let registers = reader.u16()?;
+            let registers = match row {
+                Some([_, _, a, b, ..]) => u16::from_le_bytes([a, b]) as usize,
+                None => reader.u16()?,
+            };
             if !(1..=256).contains(&registers) {
                 return Err("function register count must be 1..256".into());
             }
-            let count = reader.u32()?;
+            let count = match row {
+                Some([.., a, b, c, d]) => u32::from_le_bytes([a, b, c, d]) as usize,
+                None => reader.u32()?,
+            };
             if !(1..=65536).contains(&count) {
                 return Err("function instruction count must be 1..65536".into());
             }
@@ -4369,7 +4397,8 @@ impl Runtime {
     ) {
         #[cfg(feature = "native-widgets")]
         if let Some(callback) = self.native.ui_events.callback(widget) {
-            let async_state::Callable::Function { function, captures } = callback.as_ref() else {
+            let mut slot = Value::Undefined;
+            let Some((function, captures)) = callback.function(&mut slot) else {
                 unreachable!("verified widget callback")
             };
             self.event_arguments(*function, phase, captures, arguments);

@@ -78,6 +78,21 @@ test('UVM38 collector proof distinguishes plain telemetry from cyclic collection
 	assert.equal(firmwareCycleCollector(lowering, cyclic, []), 'retained');
 });
 
+test('typed open keys select ordered dictionary support without charging fixed schemas', () => {
+	const describe = source => inspect(source, { packageVersion: 38, target: 'ES3C28P' });
+	const typed = describe(`
+		function read(text:string) {
+			const values = JSON.parse<Record<string, number>>(text);
+			console.log(values['x'], Object.keys(values).length);
+		}
+		read('{"x":7}');
+	`);
+	assert.ok(typed.languageFeatures.includes('json-decode'));
+	assert.ok(typed.languageFeatures.includes('json-record'));
+	const closed = describe(`function read(text:string) { return JSON.parse<{x:number}>(text).x; } console.log(read('{"x":7}'));`);
+	assert.equal(closed.languageFeatures.includes('json-record'), false);
+});
+
 test('fixed UVM38 pools link BigInts through 4096 bits without changing feature pruning', () => {
 	const headless = firmwareFeatures({ application: { display: null, touch: null } });
 	for (const [args, wide, expected] of [

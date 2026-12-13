@@ -448,6 +448,49 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
 }
 
 #[test]
+fn linked_prefix_skips_state_and_function_rows_in_one_seek() {
+    struct Source(std::io::Cursor<&'static [u8]>, u64, usize);
+    impl std::io::Read for Source {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let at = self.0.position();
+            assert!(at + buf.len() as u64 <= 16 || at >= self.1, "reread linked rows");
+            self.0.read(buf)
+        }
+    }
+    impl std::io::Seek for Source {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            // The header reader first positions the body at 16. Count
+            // only the forward seek over the linked prefix.
+            if self.0.position() == 16 && to != std::io::SeekFrom::Start(16) {
+                self.2 += 1;
+                assert_eq!(to, std::io::SeekFrom::Current(self.1 as i64 - 16));
+            }
+            self.0.seek(to)
+        }
+    }
+
+    let mut bytes = typed_package();
+    let at = typed_constant_end(&bytes);
+    bytes.splice(at..at + 2, [1, 0, 2, 0, 3, 0]); // state "count" initialized to 0
+    repair(&mut bytes);
+    let wire = image(&bytes);
+    let metadata = descriptor(&bytes).unwrap();
+    let pool = Box::leak(Box::new(aot::FixedConstants::<8>::from_image(wire, metadata.strings)));
+    let checked = Package::from_bytes(&bytes).unwrap();
+    let end = typed_constant_end(&bytes) + 4 + 4 * checked.states.len() + 8 * checked.functions.len();
+    let mut source = Source(std::io::Cursor::new(wire), end as u64, 0);
+    let fixed = Package::from_execution_source::<false, false, true, false>(
+        &mut source, true, &[], &[], Some((metadata, wire)), Some(pool.linked()), &[], None,
+    ).unwrap();
+    assert_eq!(source.2, 1);
+    assert_eq!(fixed.states[0].name, "count");
+    assert_eq!(fixed.states[0].initial, Value::Number(0.0));
+    assert_eq!(fixed.functions[0].name, checked.functions[0].name);
+    assert_eq!(fixed.functions[0].registers, checked.functions[0].registers);
+    assert_eq!(fixed.functions[0].instruction_count, checked.functions[0].instruction_count);
+}
+
+#[test]
 #[cfg(not(target_os = "espidf"))]
 fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generation() {
     let bytes = typed_package();
@@ -1363,7 +1406,7 @@ fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
     let Value::RegExpProgram(program) = &fixed.constants()[8] else { panic!() };
     assert!(std::ptr::eq(&**program, &PATTERNS[0].0));
     assert_eq!(checked.constants()[8].string_bytes(), fixed.constants()[8].string_bytes());
-    assert_eq!(pool.linked().string_bytes, checked.constants().iter().map(Value::string_bytes).sum::<usize>());
+    assert_eq!(pool.linked().prefix.string_bytes, checked.constants().iter().map(Value::string_bytes).sum::<usize>());
     assert_eq!(program.find("xa", 0, false, false, || Ok(())).unwrap().unwrap().start, 1);
     let mut first = regexp::Instance::new(program.clone());
     let second = regexp::Instance::new(program.clone());
@@ -1435,7 +1478,7 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
     assert!(owner.description_json().contains("json-decode"));
     let slot = owner.constants().last().unwrap();
     assert_eq!(slot.string_bytes(), owned.storage_bytes());
-    assert_eq!(pool.linked().string_bytes, checked.constants().iter().map(Value::string_bytes).sum::<usize>());
+    assert_eq!(pool.linked().prefix.string_bytes, checked.constants().iter().map(Value::string_bytes).sum::<usize>());
     assert!(std::ptr::eq(slot.schema(&owner.assets).unwrap(), &owner.assets.schemas[0]));
     assert!(slot.schema(&Assets::default()).is_none());
     #[cfg(feature = "threading")]

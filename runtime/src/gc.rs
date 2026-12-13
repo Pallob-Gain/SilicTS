@@ -211,6 +211,7 @@ impl Node {
         use async_state::Callable;
         match value {
             Callable::Function { captures, .. } => !captures.is_empty(),
+            Callable::Scalar { .. } => false,
             Callable::Resolver { .. } => true,
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             Callable::GeneratorMethod(_) => false,
@@ -322,6 +323,7 @@ impl Node {
                 async_state::Callable::GeneratorMethod(_)=>{},
                 #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
                 async_state::Callable::IteratorMethod(_)=>{},
+                async_state::Callable::Scalar { .. } => {}
                 async_state::Callable::Function { captures, .. } => {
                     for capture in captures {
                         value(capture)?;

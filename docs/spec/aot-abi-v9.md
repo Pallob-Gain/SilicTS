@@ -91,9 +91,15 @@ corresponding descriptors in order. A tag 10 holds an immutable plan
 and a dense slot into the current owner's JSON cache. Compile-time
 evaluation checks its wire span and computes the target's storage charge.
 
-The loader skips the whole prefix and applies the checked reader's
-logical quota. A worker reads the same immutable table without copying
-each constant. Each owner has separate decoded values, schema caches
+The fixed pool contains borrowed slices of the state and function headers
+immediately following the constants. The rows are byte-aligned and
+occupy four and eight bytes respectively. The loader skips all three
+tables in one seek and applies the checked reader's logical quota. It
+reads names and initial values from the rows, reserves space for the
+exact counts, and checks the register limits and function metadata.
+Widgets and later sections still use the reader.
+
+A worker reads the same immutable table without copying each constant. Each owner has separate decoded values, schema caches
 and matcher state. Signed 64-bit BigInts stay inline. Larger literals
 borrow canonical little-endian magnitudes from the image. The sign and
 length accompany the slice. Map and Set can hash and compare it directly.

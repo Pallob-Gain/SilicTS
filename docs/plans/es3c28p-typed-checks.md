@@ -1871,3 +1871,38 @@ The image hash and checksum passed. The board ran with reactions enabled
 and timers disabled. We restored the original Display firmware and
 confirmed the button labels and brightness via console snapshot.
 This check adds no timing samples to the earlier table.
+
+### Worker stacks and open keys
+
+We extended the integrated check to parse a 96-key `Record<string, number>`,
+enumerate it, replace one value and append another. It also tested two
+closures with distinct captured numbers, a Promise callback, a shared
+method site and `super`. Its first run failed at `Thread.spawn`. ESP-IDF
+reported 299,239 bytes free internally, with a largest free block of
+126,976 bytes. The planner had requested 127,232 contiguous bytes.
+
+We traced opcode 55 through `Machine::perform`. Its value and JSON paths
+return before any application callback. The builder was charging the
+672-byte value handler as if it stayed on the stack for all 31 nested
+transitions. Charging the temporary chain once reduced the calculated
+stack by 23,552 bytes after the margin and alignment. The 32-frame bound,
+35,328-byte runtime reserve and 12.5% margin stayed the same. The firmware
+still uses internal memory for the task stack.
+
+| Offline ES3C28P check | Planned bytes per worker | Registered / linked bodies | Application bytes | Static internal bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Extended integrated program | 103,680 | 58 / 70 | 1,135,584 | 77,179 |
+| [Thread example](../../examples/thread/main.ts) | 90,880 | 49 / 54 | 853,072 | 77,179 |
+
+These are planned allocations and linked sizes. They are not stack
+high-water measurements. The first link map contained the record index.
+The Thread map did not. Both images used USB test mode, 240 MHz, the
+speed profile, the 32 KiB cache and no external assets.
+
+Both images passed on COM46 after the stack correction. The original
+program returned `dict 96 p0 p95 4560 99 6`, `captures false 8 9`,
+`screen idle tag badge` and `final 43` in the same order as the host.
+The Thread example reported 20 produced, sum 210, latest signal 20 and
+protected value 20. Its worker-local async operation and the example
+both completed. We restored Display, verified its flash hash and checked
+the button labels and brightness control over USB.

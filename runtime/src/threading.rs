@@ -1188,16 +1188,18 @@ impl Graph {
         let node = match value {
             Value::ThreadHandle(handle) => Node::Handle(handle.clone()),
             Value::Cell(cell) => Node::Cell(self.add(&cell.borrow(), infrastructure, seen)?),
-            Value::Callable(callable) => match &**callable {
-                async_state::Callable::Function { function, captures } => Node::Callable(
+            Value::Callable(callable) => {
+                let mut slot = Value::Undefined;
+                let (function, captures) = callable.function(&mut slot)
+                    .ok_or("Promise resolvers cannot cross threads")?;
+                Node::Callable(
                     *function,
                     captures
                         .iter()
                         .map(|v| self.add(v, infrastructure, seen))
                         .collect::<Result<_>>()?,
-                ),
-                _ => return Err("Promise resolvers cannot cross threads".into()),
-            },
+                )
+            }
             Value::Object(object) => {
                 let object = object.borrow();
                 self.charge(
@@ -1772,7 +1774,8 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
             let Value::Callable(callable) = &args[0] else {
                 return Err("Thread.spawn requires a compiled function".into());
             };
-            let async_state::Callable::Function { function, .. } = &**callable else {
+            let (async_state::Callable::Function { function, .. }
+                | async_state::Callable::Scalar { function, .. }) = &**callable else {
                 return Err("Promise resolver cannot be a thread entry".into());
             };
             let core = args[1].number()?;
