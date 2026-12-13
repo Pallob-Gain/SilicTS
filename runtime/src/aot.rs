@@ -1463,7 +1463,7 @@ pub unsafe extern "C" fn uvm_aot_enter_slots(
         return std::ptr::null_mut();
     }
     if count > u32::from(u8::MAX) + 1 {
-        frame.scalar_trap("native scalar entry exceeds 256 slots".into());
+        frame.scalar_trap(super::typed::panic::SCALAR_ENTRY_LIMIT.into());
         return std::ptr::null_mut();
     }
     for slot in 0..count as usize {
@@ -1717,7 +1717,7 @@ pub unsafe extern "C" fn uvm_aot_set_bool(ctx: *mut Context, register: u32, valu
     let machine = machine(ctx);
     match value {
         0 | 1 => machine.set_scalar(register as usize, super::Value::Bool(value == 1)),
-        _ => machine.scalar_trap("invalid native Boolean".into()),
+        _ => machine.scalar_trap(super::typed::panic::BAD_NATIVE_BOOL.into()),
     }
 }
 

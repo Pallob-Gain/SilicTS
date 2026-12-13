@@ -28,6 +28,28 @@ pub(crate) const CALL_STATUS: &str = diagnostic!("C8", "invalid native function 
 pub(crate) const BAD_IMPORT: &str = diagnostic!("C9", "invalid native import");
 pub(crate) const BAD_ARGUMENTS: &str = diagnostic!("C10", "invalid native call arguments");
 pub(crate) const BAD_COMPLETION: &str = diagnostic!("C11", "invalid native execution completion");
+pub(crate) const BAD_REGISTER: &str = diagnostic!("C12", "invalid register");
+pub(crate) const BAD_CALL_WINDOW: &str = diagnostic!("C13", "invalid call arguments");
+pub(crate) const BAD_CALL_TARGET: &str = diagnostic!("C14", "invalid call target");
+pub(crate) const BAD_JSON_ARGUMENTS: &str = diagnostic!("C15", "invalid JSON decode arguments");
+pub(crate) const BAD_BUFFER_WINDOW: &str = diagnostic!("C16", "invalid buffer arguments");
+pub(crate) const BAD_BUFFER_ARITY: &str = diagnostic!("C17", "invalid buffer operation arguments");
+pub(crate) const BAD_SCALAR_OPERATION: &str = diagnostic!("C18", "invalid scalar operation");
+pub(crate) const BAD_JSON_OPERATION: &str = diagnostic!("C19", "invalid native JSON operation");
+pub(crate) const BAD_VALUE_WINDOW: &str = diagnostic!("C20", "invalid ordinary value arguments");
+pub(crate) const BAD_SWITCH_WINDOW: &str = diagnostic!("C21", "invalid string switch arguments");
+pub(crate) const BAD_LIST_WINDOW: &str = diagnostic!("C22", "invalid number list arguments");
+pub(crate) const BAD_NUMERIC_SOURCE: &str = diagnostic!("C23", "invalid numeric source");
+pub(crate) const BAD_OPCODE: &str = diagnostic!("C24", "invalid opcode");
+#[cfg(all(target_os = "espidf", feature = "fixed-aot"))]
+pub(crate) const REQUIRE_NATIVE: &str = diagnostic!("C25", "fixed AOT firmware requires native execution");
+pub(crate) const INSTRUCTION_LIMIT: &str = diagnostic!("C26", "instruction budget exhausted");
+pub(crate) const SCALAR_ENTRY_LIMIT: &str = diagnostic!("C27", "native scalar entry exceeds 256 slots");
+pub(crate) const BAD_NATIVE_BOOL: &str = diagnostic!("C28", "invalid native Boolean");
+pub(crate) const WORKER_RESOURCES: &str = diagnostic!("C29", "mounted application resources cannot be accessed from a worker thread");
+pub(crate) const LOCKED_AWAIT: &str = diagnostic!("C30", "cannot await while holding a thread mutex or Shared update lock");
+pub(crate) const WORKER_IMPORT: &str = diagnostic!("C31", "native binding is not transferable to an application worker thread");
+pub(crate) const IMPORT_ARITY: &str = diagnostic!("C32", "native call argument count mismatch");
 
 pub(crate) fn valid(kind: usize) -> bool {
     matches!(u8::try_from(kind), Ok(UNWRAP | UNREACHABLE | MISSING_KEY))

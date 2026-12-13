@@ -84,6 +84,33 @@ fn suspended_entry_keeps_its_own_storage_across_an_unrelated_event() {
 }
 
 #[test]
+fn compiled_entry_seeds_only_the_zero_charge_prefix_and_releases_inputs() {
+    let root = Rc::new(std::cell::RefCell::new(Value::Null));
+    let captures = [Value::Cell(root.clone())];
+    let args = [Value::Number(-0.), Value::String("é".into()), Value::Bool(true)];
+    let mut spare = EntryBuffers::default();
+    let (slots, _, bound) = spare.take_frame(5, true, &captures, &args);
+    assert_eq!(bound, 2);
+    assert_eq!(Rc::strong_count(&root), 3);
+    assert!(matches!(slots[1], Some(Value::Number(n)) if n.is_sign_negative()));
+    assert!(slots[2..].iter().all(Option::is_none));
+    let address = slots.as_ptr();
+    spare.slots = slots.into_empty();
+    assert_eq!(Rc::strong_count(&root), 2);
+    // The interpreter still validates every incoming register.
+    let (slots, _, bound) = spare.take_frame(5, false, &captures, &args);
+    assert_eq!(bound, 0);
+    assert_eq!(slots.as_ptr(), address);
+    assert!(slots.iter().all(Option::is_none));
+    spare.slots = slots.into_empty();
+    let (slots, _, bound) = spare.take_frame(2, true, &captures, &args[..1]);
+    assert_eq!(bound, 2);
+    assert_eq!(slots.len(), 2);
+    drop(slots);
+    assert_eq!(Rc::strong_count(&root), 2);
+}
+
+#[test]
 fn oversized_arenas_never_stay_on_the_owner() {
     let mut scratch = EntryScratch::default();
     let large = EntryScratch::LIMIT / std::mem::size_of::<Option<Value>>() + 1;

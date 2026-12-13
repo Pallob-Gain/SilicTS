@@ -241,6 +241,27 @@ export function firmwareIoSelection(lowering, description, nativeLibraries) {
 	};
 }
 
+// Only widget events, bindings, GPIO interrupts and serial receive handlers
+// can re-enter execute_bound with scratch storage. Startup runs once and
+// timers and promise reactions use poll. Check both serial IDs, including 0.
+export function firmwareEntryScratch(io, description) {
+	const hardware = description?.application;
+	return !(io?.version === 1 && hardware && hardware.display === null &&
+		Array.isArray(description.widgets) && !description.widgets.length &&
+		(hardware.interrupts === undefined || Array.isArray(hardware.interrupts) && !hardware.interrupts.length) &&
+		(hardware.uarts === undefined || Array.isArray(hardware.uarts) &&
+			hardware.uarts.every(port => port?.onData === null && port?.onReadable === null)));
+}
+
+export function validateFirmwareEntryScratch(manifest, description, symbols) {
+	const io = firmwareIoSelection(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries);
+	const keep = firmwareEntryScratch(io, description);
+	if (manifest.entryScratch !== keep) throw new Error('Callback storage selection disagrees with the verified package');
+	if (!keep && (typeof symbols !== 'string' ||
+		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+.*\buvm_runtime::execution::(?:EntryScratch|EntryBuffers)\b/m.test(symbols)))
+		throw new Error('Unused synchronous callback storage linked into fixed firmware');
+}
+
 // Keep the aggregate Cargo feature for images using none of a family. A
 // single retained operation must not pull in every sibling dispatch arm.
 function exclusions(operations, aggregate, groups) {

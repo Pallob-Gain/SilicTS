@@ -16,7 +16,7 @@ import { validateFirmwareHeapCommands, validateFirmwareBuildConfig, validateFirm
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareNetworkSelection } from './firmware-network-policy.mjs';
-import { validateFirmwareFeatures, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols } from './firmware-features.mjs';
+import { validateFirmwareFeatures, validateFirmwareEntryScratch, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols } from './firmware-features.mjs';
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
@@ -212,6 +212,7 @@ export async function verifyFirmware(directory,tools) {
 		if(aotAbiVersion===9)aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
 	}
 	if(manifest.cycleCollector!==undefined)validateFirmwareCycleCollector(manifest,description,symbols);
+	if(manifest.entryScratch!==undefined)validateFirmwareEntryScratch(manifest,description,symbols);
 	if(manifest.nativeData!==undefined)validateFirmwareNativeData(manifest,description,symbols);
 	if(description)validateFirmwareFixedValueSymbols(manifest,description,symbols);
 	const hardwareValidators=packageValidation?validateFirmwareHardwareValidatorSymbols(symbols,packageValidation):undefined;
@@ -295,7 +296,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,audioDecoders,videoDecoder,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,audioDecoders,videoDecoder,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

@@ -2864,3 +2864,16 @@ arm retries the original wrapper before any effects or virtual entry.
 The existing checked call ABI and expansion limits apply. Three focused
 comparisons, including mutation and shared suffixes, passed against the
 interpreter, fixed execution and the portable budgeted binary.
+
+### Callback frames, cursor costs and host diagnostics
+
+Fixed headless applications with no possible callback entry can exclude the
+spare frame cache. Check linked symbols and keep UART callback zero live.
+Seed uncharged arguments while preparing the other frames, then use normal
+quota checks from the first charged argument. Scan pairs of aligned words for
+plain JSON text. Walk numeric cursor indices as bytes on Xtensa. Compact
+host diagnostics now cover 32 execution failures and six typed traps.
+
+The extended COM46 control passed the 3% comparison after the cursor change.
+Display kept the cache and passed console tap, reset and slider checks.
+The original Display image was restored. See the board checks for the costs.

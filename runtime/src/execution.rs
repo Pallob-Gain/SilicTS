@@ -319,7 +319,7 @@ impl Machine<'_> {
             return self.trap(error);
         }
         if self.budget != 0 && self.metrics.instructions >= self.budget {
-            return self.trap("instruction budget exhausted");
+            return self.trap(typed::panic::INSTRUCTION_LIMIT);
         }
         // This checks bounds and code identity, without fetching an instruction
         // or interpreting an opcode on the native execution path.
@@ -348,7 +348,7 @@ impl Machine<'_> {
         if incoming > MAX_STRING_BYTES {
             return Err("produced string exceeds 65536 bytes".into());
         }
-        let destination = self.registers.get_mut(id).ok_or("invalid register")?;
+        let destination = self.registers.get_mut(id).ok_or(typed::panic::BAD_REGISTER)?;
         let previous = destination.as_ref().map_or(0, Value::string_bytes);
         let next = self.register_strings - previous + incoming;
         if next > self.register_strings {
@@ -477,13 +477,13 @@ impl Machine<'_> {
         }
         let filtered = window & aot::CALL_STORAGE_PROOF != 0;
         let raw = if filtered { window & !(aot::CALL_STORAGE_PROOF | aot::CALL_STORAGE_MASK) } else { window };
-        let range = arguments(raw, self.registers.len()).ok_or("invalid call arguments")?;
-        let target = self.functions.get(callee).ok_or("invalid call target")?;
+        let range = arguments(raw, self.registers.len()).ok_or(typed::panic::BAD_CALL_WINDOW)?;
+        let target = self.functions.get(callee).ok_or(typed::panic::BAD_CALL_TARGET)?;
         // A chain scans a common set of caller roots. Its logical argument
         // permutations never populate a callee frame. Real frames still
         // require space for the complete incoming window.
         if destination >= self.registers.len() || (!chain && range.len() > target.registers) {
-            return Err("invalid call arguments".into());
+            return Err(typed::panic::BAD_CALL_WINDOW.into());
         }
         let mut argument_strings = 0;
         if filtered {
@@ -492,7 +492,7 @@ impl Machine<'_> {
             // opaque or string roots, in their original argument order.
             let mut mask = (window & aot::CALL_STORAGE_MASK) >> aot::CALL_STORAGE_SHIFT;
             if mask >> range.len().min(8) != 0 {
-                return Err("invalid call arguments".into());
+                return Err(typed::panic::BAD_CALL_WINDOW.into());
             }
             while mask != 0 {
                 let id = range.start + mask.trailing_zeros() as usize;
@@ -719,7 +719,7 @@ impl Machine<'_> {
         let raw = window & !(aot::BORROW_SUFFIX | aot::CALL_OWNER_MASK | aot::CALL_TAKE_MIXED);
         let (range, argument_strings) = self.checked_arguments(callee, destination, raw)?;
         if owners >> range.len().min(aot::CALL_OWNER_BITS) != 0 || (take_mixed && (borrow || owners == 0)) {
-            return Err("invalid call arguments".into());
+            return Err(typed::panic::BAD_CALL_WINDOW.into());
         }
         let target = &self.functions[callee];
         // Reserve both halves before switching frames. Once enter succeeds
@@ -826,11 +826,11 @@ impl Machine<'_> {
         {
             if self.native.threading.worker() && matches!(OPCODE, 1 | 2 | 19..=22 | 29..=32 | 34) {
                 return self
-                    .trap("mounted application resources cannot be accessed from a worker thread");
+                    .trap(typed::panic::WORKER_RESOURCES);
             }
             if OPCODE == 42 && self.native.threading.holds_lock() {
                 return self
-                    .trap("cannot await while holding a thread mutex or Shared update lock");
+                    .trap(typed::panic::LOCKED_AWAIT);
             }
             if OPCODE == 35 {
                 let Some(import) = self.imports.get(b).copied() else {
@@ -871,7 +871,7 @@ impl Machine<'_> {
                     )
                 {
                     return self.trap(
-                        "native binding is not transferable to an application worker thread",
+                        typed::panic::WORKER_IMPORT,
                     );
                 }
             }
@@ -942,7 +942,7 @@ impl Machine<'_> {
         #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
         if OPCODE == 55 && matches!(b, 209 | 210) {
             let Some(args) = arguments(c, self.registers.len()).filter(|range| range.len() == 2) else {
-                return self.trap("invalid JSON decode arguments");
+                return self.trap(typed::panic::BAD_JSON_ARGUMENTS);
             };
             return self.json_schema(a, b, args.start, args.start + 1);
         }
@@ -976,7 +976,7 @@ impl Machine<'_> {
         if self.native.collect_cycles_if_needed() { self.retained_storage = None; }
         #[cfg(feature = "threading")]
         if self.native.threading.worker() {
-            return self.trap("native binding is not transferable to an application worker thread");
+            return self.trap(typed::panic::WORKER_IMPORT);
         }
         self.retained_storage = None;
         let Some(args) = self.registers.get(first..first.saturating_add(N)) else {
@@ -1335,9 +1335,9 @@ impl Machine<'_> {
                     self.native.buffers.operation(26, &args, 0)
                 }
                 54 if matches!(b, 7 | 36 | 38..=46) => {
-                    let args = arguments(c, slots.len()).ok_or("invalid buffer arguments")?;
+                    let args = arguments(c, slots.len()).ok_or(typed::panic::BAD_BUFFER_WINDOW)?;
                     if args.len() != 2 {
-                        return Err("invalid buffer operation arguments".into());
+                        return Err(typed::panic::BAD_BUFFER_ARITY.into());
                     }
                     let value = buffers::read_index(
                         register(slots, args.start)?,
@@ -1346,7 +1346,7 @@ impl Machine<'_> {
                     )?;
                     Ok(self.buffer_result(value))
                 }
-                _ => Err("invalid scalar operation".into()),
+                _ => Err(typed::panic::BAD_SCALAR_OPERATION.into()),
             }
         };
         let value = match compute() {
@@ -1366,7 +1366,7 @@ impl Machine<'_> {
     /// may be skipped. A refusal does not advance the iterator.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn cursor_numbers(
-        &mut self, slots: u32, mut scratch: u64, values: &mut [f64; 3],
+        &mut self, slots: u32, scratch: u64, values: &mut [f64; 3],
     ) -> Option<*mut f64> {
         let source = slots as u8 as usize;
         let input = (slots >> 8) as u8 as usize;
@@ -1379,11 +1379,12 @@ impl Machine<'_> {
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
         let Value::Number(acc) = self.registers.get(input)?.as_ref()? else { return None };
-        if !matches!(self.registers.get(output)?, Some(Value::Number(_))) { return None; }
-        let count = scratch as u8;
-        for _ in 0..count {
-            scratch >>= 8;
-            if !matches!(self.registers.get(scratch as u8 as usize)?,
+        if input != output && !matches!(self.registers.get(output)?, Some(Value::Number(_))) { return None; }
+        // The low byte counts up to seven one-byte register IDs. Walk
+        // them directly, avoiding a two-word shift per slot on Xtensa.
+        let bytes = scratch.to_le_bytes();
+        for &reg in bytes[1..].get(..usize::from(bytes[0]))? {
+            if !matches!(self.registers.get(usize::from(reg))?,
                 None | Some(Value::Number(_) | Value::Bool(_) | Value::Null | Value::Undefined))
             { return None; }
         }
@@ -1431,7 +1432,7 @@ impl Machine<'_> {
         operation: usize,
         window: usize,
     ) -> Result<()> {
-        let range = arguments(window, self.registers.len()).ok_or("invalid buffer arguments")?;
+        let range = arguments(window, self.registers.len()).ok_or(typed::panic::BAD_BUFFER_WINDOW)?;
         let count = range.len();
         let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
         for (slot, id) in slots.iter_mut().zip(range) {
@@ -1491,7 +1492,7 @@ impl Machine<'_> {
                 Err(error) => self.trap(error),
             };
         }
-        self.trap("invalid native JSON operation")
+        self.trap(typed::panic::BAD_JSON_OPERATION)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
@@ -1635,8 +1636,8 @@ impl Machine<'_> {
 
     #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
     fn switch_result(&self, window: usize) -> Result<Value> {
-        let range = arguments(window, self.registers.len()).ok_or("invalid ordinary value arguments")?;
-        if range.len() != 2 { return Err("invalid string switch arguments".into()); }
+        let range = arguments(window, self.registers.len()).ok_or(typed::panic::BAD_VALUE_WINDOW)?;
+        if range.len() != 2 { return Err(typed::panic::BAD_SWITCH_WINDOW.into()); }
         super::string_switch::select(
             register(&self.registers, range.start)?,
             register(&self.registers, range.start + 1)?,
@@ -1685,7 +1686,7 @@ impl Machine<'_> {
     fn number_pop_or(&self, window: usize) -> Result<Value> {
         let base = window & 0xffff;
         if window >> 16 != 2 {
-            return Err("invalid number list arguments".into());
+            return Err(typed::panic::BAD_LIST_WINDOW.into());
         }
         let (Value::List(list), Value::Number(fallback)) =
             (register(&self.registers, base)?, register(&self.registers, base + 1)?)
@@ -1793,7 +1794,7 @@ impl Machine<'_> {
             return self.assign(destination, self.number_pop_or(window)?);
         }
         let range =
-            arguments(window, self.registers.len()).ok_or("invalid ordinary value arguments")?;
+            arguments(window, self.registers.len()).ok_or(typed::panic::BAD_VALUE_WINDOW)?;
         let count = range.len();
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
         match (operation, count) {
@@ -2284,16 +2285,16 @@ impl Machine<'_> {
             )),
             35 => {
                 let range =
-                    arguments(c, function.registers).ok_or("invalid native call arguments")?;
+                    arguments(c, function.registers).ok_or(typed::panic::BAD_ARGUMENTS)?;
                 let count = range.len();
                 let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
                 for (slot, id) in slots.iter_mut().zip(range) {
                     *slot = register(&registers, id)?;
                 }
-                let import = *imports.get(b).ok_or("invalid native import")?;
+                let import = *imports.get(b).ok_or(typed::panic::BAD_IMPORT)?;
                 if import == native::Import::SsrSnapshot {
                     if count != 1 {
-                        return Err("native call argument count mismatch".into());
+                        return Err(typed::panic::IMPORT_ARITY.into());
                     }
                     let other = *live_strings
                         + register_strings
@@ -2302,7 +2303,7 @@ impl Machine<'_> {
                     Some(native.values.snapshot(slots[0], other)?)
                 } else if import == native::Import::ResourceInfo {
                     if count != 1 {
-                        return Err("native call argument count mismatch".into());
+                        return Err(typed::panic::IMPORT_ARITY.into());
                     }
                     let Value::String(route) = slots[0] else {
                         return Err("resource route must be a string".into());
@@ -2398,7 +2399,7 @@ impl Machine<'_> {
             84 => {
                 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                 if c >> 16 == 1 {
-                    let source = (c & 0xffff).checked_sub(1).ok_or("invalid numeric source")?;
+                    let source = (c & 0xffff).checked_sub(1).ok_or(typed::panic::BAD_NUMERIC_SOURCE)?;
                     let value = self.push_number(b, source)?;
                     return self.assign(a, value);
                 }
@@ -2409,7 +2410,7 @@ impl Machine<'_> {
                     values::sequence::truncate(target, register(registers, c - 1)?)?
                 })
             }
-            _ => return Err("invalid opcode".into()),
+            _ => return Err(typed::panic::BAD_OPCODE.into()),
         };
         if let Some(value) = result {
             self.assign(a, value)?;
@@ -2422,7 +2423,7 @@ impl Machine<'_> {
     fn interpret(&mut self) -> i32 {
         // Mount rejects missing compiled registration; retain a defensive trap
         // for internal callers without linking any interpreter opcode dispatch.
-        self.trap("fixed AOT firmware requires native execution")
+        self.trap(typed::panic::REQUIRE_NATIVE)
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
@@ -2540,7 +2541,7 @@ impl Machine<'_> {
                 83 => self.perform::<83>(a, b, c),
                 84 => self.perform::<84>(a, b, c),
 
-                _ => self.trap("invalid opcode"),
+                _ => self.trap(typed::panic::BAD_OPCODE),
             };
             if status == THROWN {
                 let function = &self.functions[self.function_id];
@@ -2661,15 +2662,42 @@ pub(super) fn execute_arguments(
 // One lazily allocated spare per runtime, shared by external synchronous
 // callbacks and binding refreshes. Never store a Value or a suspended frame
 // between entries. An active machine owns its vectors exclusively.
+#[cfg(all(target_os = "espidf", feature = "fixed-no-entry-scratch"))]
+pub(super) type EntryScratch = ();
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
 #[derive(Default)]
 pub(super) struct EntryScratch(Option<Box<EntryBuffers>>);
 
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
 #[derive(Default)]
 struct EntryBuffers {
     slots: Vec<Option<Value>>,
     callers: Vec<SuspendedFrame>,
 }
 
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
+impl EntryBuffers {
+    // A warmed entry has no old values to drop. Install uncharged inputs
+    // directly while filling the vacant slots. From the first charged
+    // argument on, preserve the normal assignment and failure order.
+    fn take_frame(
+        &mut self, count: usize, compiled: bool, captures: &[Value], arguments: &[Value],
+    ) -> (Registers, Vec<SuspendedFrame>, usize) {
+        debug_assert!(self.slots.is_empty() && self.callers.is_empty());
+        self.slots.reserve_exact(count);
+        if compiled {
+            for value in captures.iter().chain(arguments).take(count) {
+                if value.string_bytes() != 0 { break; }
+                self.slots.push(Some(value.clone()));
+            }
+        }
+        let bound = self.slots.len();
+        self.slots.resize_with(count, || None);
+        (std::mem::take(&mut self.slots).into(), std::mem::take(&mut self.callers), bound)
+    }
+}
+
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
 impl EntryScratch {
     const LIMIT: usize = 2048;
 
@@ -2726,16 +2754,20 @@ pub(super) fn execute_bound(
             pc: 0,
         });
     }
-    let mut scratch = scratch.filter(|_| EntryScratch::eligible(&functions[entry]));
     let count = functions[entry].registers;
-    let (registers, suspended) =
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-entry-scratch"))]
+    let (registers, suspended, bound) = {
+        let _ = scratch;
+        (vec![None; count].into(), Vec::new(), 0)
+    };
+    #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
+    let mut scratch = scratch.filter(|_| EntryScratch::eligible(&functions[entry]));
+    #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
+    let (registers, suspended, bound) =
         if let Some(buffers) = scratch.as_deref_mut().and_then(|s| s.0.as_deref_mut()) {
-            debug_assert!(buffers.slots.is_empty() && buffers.callers.is_empty());
-            buffers.slots.reserve_exact(count);
-            buffers.slots.resize_with(count, || None);
-            (std::mem::take(&mut buffers.slots).into(), std::mem::take(&mut buffers.callers))
+            buffers.take_frame(count, compiled.is_some(), captures, arguments)
         } else {
-            (vec![None; count].into(), Vec::new())
+            (vec![None; count].into(), Vec::new(), 0)
         };
     let mut machine = Machine {
         assets,
@@ -2766,7 +2798,7 @@ pub(super) fn execute_bound(
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         generator: None,
     };
-    for (register, value) in captures.iter().chain(arguments).enumerate() {
+    for (register, value) in captures.iter().chain(arguments).enumerate().skip(bound) {
         if let Err(error) = machine.assign(register, value.clone()) {
             return Err(ExecutionFailure {
                 error: error.into(),
@@ -2827,6 +2859,7 @@ pub(super) fn execute_bound(
     }
     if status == OK && machine.error.is_none() && machine.suspended.is_empty() {
         if let Some(value) = machine.returned.take() {
+            #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
             if let Some(scratch) = scratch {
                 scratch.save(machine.registers, machine.suspended);
             }
@@ -3553,7 +3586,12 @@ mod accounting_tests {
             let slots = 3 | (2 << 8) | (2 << 16) | (1 << 24);
             let scratch = 1 | (4 << 8);
             let mut numbers = [0.; 3];
+            // Every rejected preflight must leave the first entry unread.
+            assert!(m.cursor_numbers(slots, 8, &mut numbers).is_none());
+            assert!(m.cursor_numbers(slots, 1 | (255 << 8), &mut numbers).is_none());
             m.assign(4, Value::String("held".into())).unwrap();
+            let last_held = 7 | (4u64 << 56) | 0x0001_0101_0101_0100;
+            assert!(m.cursor_numbers(slots, last_held, &mut numbers).is_none());
             assert!(m.cursor_numbers(slots, scratch, &mut numbers).is_none());
             assert_eq!(m.register_strings, 4);
             m.assign(4, Value::Null).unwrap();

@@ -28,6 +28,27 @@ function typedPanic(prefix) {
 		case 'C9': return 'invalid native import';
 		case 'C10': return 'invalid native call arguments';
 		case 'C11': return 'invalid native execution completion';
+		case 'C12': return 'invalid register';
+		case 'C13': return 'invalid call arguments';
+		case 'C14': return 'invalid call target';
+		case 'C15': return 'invalid JSON decode arguments';
+		case 'C16': return 'invalid buffer arguments';
+		case 'C17': return 'invalid buffer operation arguments';
+		case 'C18': return 'invalid scalar operation';
+		case 'C19': return 'invalid native JSON operation';
+		case 'C20': return 'invalid ordinary value arguments';
+		case 'C21': return 'invalid string switch arguments';
+		case 'C22': return 'invalid number list arguments';
+		case 'C23': return 'invalid numeric source';
+		case 'C24': return 'invalid opcode';
+		case 'C25': return 'fixed AOT firmware requires native execution';
+		case 'C26': return 'instruction budget exhausted';
+		case 'C27': return 'native scalar entry exceeds 256 slots';
+		case 'C28': return 'invalid native Boolean';
+		case 'C29': return 'mounted application resources cannot be accessed from a worker thread';
+		case 'C30': return 'cannot await while holding a thread mutex or Shared update lock';
+		case 'C31': return 'native binding is not transferable to an application worker thread';
+		case 'C32': return 'native call argument count mismatch';
 	}
 	const payload = /^P([56]) (-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|inf|NaN)) (\d+)$/.exec(code);
 	if (!payload) return;

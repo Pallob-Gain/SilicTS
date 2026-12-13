@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, validateFirmwareFixedValueSymbols, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, validateFirmwareEntryScratch, validateFirmwareFixedValueSymbols, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -16,6 +16,33 @@ test('wide mixed storage is optional and requires a verified packed layout', () 
 	assert.ok(!selected('packed-records', 'wide-records').includes('rooted-fields'));
 	assert.deepEqual(selected('packed-records', 'rooted-fields'), ['packed-records', 'rooted-fields']);
 	assert.throws(() => selected('rooted-fields'), /verified packed layout/);
+});
+
+test('fixed builds keep synchronous entry storage only with a possible event or binding', () => {
+	const manifest = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false, nativeLibraries: [], entryScratch: false };
+	const serial = { onReadable: null, onData: null };
+	const source = {
+		application: { boardPolicy: {}, display: null, gpios: [], buses: [] },
+		nativeImports: [], widgets: [], asyncCheckpoints: true,
+	};
+	const board = props => ({ ...source, application: { ...source.application, ...props } });
+	const linked = '42000258 t <uvm_runtime::execution::EntryScratch>::save';
+	for (const info of [source, board({ interrupts: [], uarts: [serial] })]) {
+		validateFirmwareEntryScratch(manifest, info, '42000090 T uvm_runtime::execution::poll');
+		assert.throws(() => validateFirmwareEntryScratch(manifest, info, linked), /Unused synchronous callback/);
+		assert.throws(() => validateFirmwareEntryScratch({ ...manifest, entryScratch: true }, info, ''), /selection/);
+	}
+	for (const info of [
+		{ ...source, widgets: [{}] }, { ...source, widgets: undefined }, board({ display: {} }),
+		board({ interrupts: [{ function: 0 }] }), board({ interrupts: {} }),
+		board({ uarts: [{ ...serial, onReadable: 0 }] }), board({ uarts: [{ ...serial, onData: 0 }] }),
+		board({ uarts: [null] }), board({ uarts: [{}] }), board({ boardPolicy: null }),
+	]) {
+		validateFirmwareEntryScratch({ ...manifest, entryScratch: true }, info, linked);
+		assert.throws(() => validateFirmwareEntryScratch(manifest, info, ''), /selection/);
+	}
+	for (const config of [{ mode: 'vm' }, { aotAbiVersion: 8 }, { legacyLowering: true }, { nativeLibraries: ['custom'] }])
+		assert.throws(() => validateFirmwareEntryScratch({ ...manifest, ...config }, source, ''), /selection/);
 });
 
 test('only verified acyclic fixed packages can omit cycle collection', () => {

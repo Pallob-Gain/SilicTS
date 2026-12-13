@@ -59,7 +59,8 @@ looks up the original function and PC. Without a source map it can still
 expand the message and report the raw location. The setting covers unwrap,
 unreachable, missing key, type violation, indexing and array length traps
 (`P1`–`P6`). It also covers fatal checkpoint, PC, projection, catch,
-return, import, argument and completion failures (`C1`–`C11`).
+return, import and completion failures, invalid operation and register
+windows, instruction limits and worker restrictions (`C1`–`C32`).
 For example, `C4` expands to `invalid native reference projection`.
 The firmware leaves application exceptions, console logs, Rust panics and
 simulator diagnostics unchanged. When decoding a capture, the host expands

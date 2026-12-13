@@ -124,13 +124,24 @@ mod json_text {
             }
             len += 1;
         }
-        for &word in words {
-            if (word | word.wrapping_sub(0x2020_2020)
+        // Combine two aligned checks before branching. On the first
+        // suspect pair, restart with individual words to keep the byte
+        // cursor and the UTF-16 count exact for either half.
+        #[inline(always)]
+        fn special(word: u32) -> u32 {
+            word | word.wrapping_sub(0x2020_2020)
                 | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
-                | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101)) & 0x8080_8080 != 0
-            {
+                | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101)
+        }
+        let mut remaining = words;
+        while let [a, b, tail @ ..] = remaining {
+            if (special(*a) | special(*b)) & 0x8080_8080 != 0 {
                 break;
             }
+            len += 8;
+            remaining = tail;
+        }
+        if remaining.first().is_some_and(|&w| special(w) & 0x8080_8080 == 0) {
             len += 4;
         }
         len
@@ -657,7 +668,7 @@ mod tests {
 
     #[test]
     fn json_ascii_groups_respect_every_delimiter_lane_and_byte_limit() {
-        for offset in (0..8).chain(80..88) {
+        for offset in (0..8).chain(16..33).chain(80..96) {
             let prefix = "b".repeat(offset);
             for b in 0..=127u8 {
                 let body = format!("{prefix}{}xyz😃", char::from(b));
