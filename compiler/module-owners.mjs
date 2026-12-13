@@ -18,7 +18,7 @@ export function moduleFactoryLiteral(compiler, root, call, uses, inner) {
 	if (symbol?.declarations?.length !== 1 || refs?.length !== 1 || refs[0] !== call.expression) return;
 	const expr = onlyReturn(fn);
 	const value = expr && inner(expr);
-	if (value && ts.isObjectLiteralExpression(value) && value.properties.length <= 31) return value;
+	if (value && ts.isObjectLiteralExpression(value) && value.properties.length <= 64) return value;
 }
 function onlyReturn(fn) {
 	const last = fn.body.statements.at(-1);

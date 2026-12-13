@@ -645,6 +645,35 @@ fn fast_frames_store_positions_and_settle_deferred_charges() {
 }
 
 #[test]
+fn projected_scalar_return_preserves_bits_charges_and_existing_roots() {
+    for (tag, bits) in [
+        (1, 0xff), (3, 0xfedc), (7, u64::MAX), (9, 0x7fc0_1234),
+        (11, (-0.0f64).to_bits()), (11, 0x7ff8_0000_0000_1234), (12, 1),
+    ] {
+        let root = Value::String("held".into());
+        with_machine(vec![Some(root.clone())], 0, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            assert_eq!(uvm_aot_return_scalar_counted(ctx, tag, bits, 7), OK);
+            assert_eq!(scalar_bits(machine.returned.as_ref().unwrap(), tag), Some(bits));
+            assert_eq!(machine.registers[0], Some(root));
+            assert_eq!(machine.register_strings, 4);
+            assert_eq!(machine.metrics.instructions, 7);
+        });
+    }
+    for (budget, tag, bits, charge, expected) in [
+        (1, 11, 0, 1, 0), (0, 11, 0, 257, 0),
+        (0, 12, 2, 3, 3), (0, 1, 256, 2, 2), (0, 13, 0, 1, 1),
+    ] {
+        with_machine(vec![None], budget, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            assert_eq!(uvm_aot_return_scalar_counted(ctx, tag, bits, charge), TRAP);
+            assert_eq!(machine.metrics.instructions, expected);
+            assert!(machine.returned.is_none());
+        });
+    }
+}
+
+#[test]
 fn scalar_completion_publishes_bits_only_after_a_matching_successful_return() {
     let functions = [
         function(vec![instruction(33, 1, 1, 1 << 16), instruction(16, 1, 0, 0)], 2),

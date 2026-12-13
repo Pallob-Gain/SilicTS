@@ -1316,7 +1316,8 @@ fn infer_values(
                                 kind if conversion::total(kind, Kind::Number) => Kind::Number,
                                 _ => Kind::Dynamic,
                             },
-                        55 if b == 213 && c >> 16 == 2 && proof == Proof::Function
+                        55 if (b == 213 && c >> 16 == 2 || b == 218 && c >> 16 == 1)
+                            && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                             && verified_kind(function, a) == Some(Kind::Number) => Kind::Number,
                         55 if b == 211 && c >> 16 == 2 && proof == Proof::Function
@@ -1561,6 +1562,24 @@ pub(crate) struct Analysis {
 // because the managed destination is dead until its next writeback. The
 // immediate continuation takes the original native bits instead.
 const NATIVE_AWAIT: usize = usize::MAX;
+
+// At different ready sites the suspension masks may disagree. Omitting
+// a sweep is valid only if the frame could never have owned a reference,
+// including its parameters, catch destinations and earlier temporaries.
+fn scalar_await_frame(function: &Function, analysis: &Analysis) -> bool {
+    // The single-site loop already skips cleanup on each repeat.
+    function.is_async && !function.is_generator && function.rest_index.is_none()
+        && analysis.ready_awaits.iter().filter(|&&mode| mode != 0).nth(1).is_some()
+        && (0..function.arity).all(|r| function.storage_free(r))
+        && function.blocks.iter().all(|block| block.catch.is_none() && match block.operation {
+            Operation::Value { opcode: 42, b, .. } => verified_kind(function, b).is_some_and(Kind::native),
+            Operation::Value { opcode: 0 | 3..=13 | 60 | 68..=70, a, .. } =>
+                analysis.pure[block.pc] && analysis.kinds[a].native(),
+            Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. } |
+                Operation::Return { .. } | Operation::KnownTagTest { .. } | Operation::ProvenUnwrap => true,
+            _ => false,
+        })
+}
 
 /// On a loop back edge a scalar await can often resume without changing
 /// frames. Restrict the probe to typed, non-catching sites. Other awaits
@@ -2400,7 +2419,7 @@ impl Analysis {
         }
         let reload_slots = function.blocks.iter().enumerate().filter(|(pc, block)| {
             property_reads[*pc] || buffer_reads[*pc] || !pure[*pc] && matches!(block.operation,
-                Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213, .. }
+                Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
                 | Operation::Call { destination: a, .. } if kinds[a].native())
         }).count();
         let bridge_slots = dirty_at.iter().map(Vec::len).sum::<usize>()
@@ -3287,6 +3306,7 @@ pub(crate) fn emit(
     let out = &mut body;
     let mut unwind = crate::Unwind::<true>::default();
     let single = verified_fixed && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
+    let scalar_frame = single && scalar_await_frame(function, analysis);
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let sites = check_sites(function, analysis, kernels);
     let mixed_reads = verified_fixed && !analysis.suspends && (0..function.blocks.len()).any(|pc| {
@@ -3297,7 +3317,7 @@ pub(crate) fn emit(
     // a second copy, including reads on loop back edges and in catch blocks.
     let reloads = verified_fixed && function.blocks.iter().any(|block| {
         !analysis.pure[block.pc] && matches!(block.operation, Operation::Value { opcode: 60 | 73, .. }
-            | Operation::Value { opcode: 55, b: 211 | 213, .. })
+            | Operation::Value { opcode: 55, b: 211 | 213 | 218, .. })
     });
     // An immediately settled scalar await reads its operand's native bits
     // after the scheduler checkpoint. Keep these dependencies across loops,
@@ -3375,11 +3395,13 @@ pub(crate) fn emit(
     staged.entry(out);
     // Bound expansion across repeated call sites as well as per projection.
     let mut alias_budget = 256;
-    let has_scalar_calls =
-        function.blocks.iter().enumerate().any(|(pc, block)| {
-            analysis.pure[pc] && matches!(block.operation, Operation::Call { .. })
-        });
-    if has_scalar_calls {
+    let fits_depth = |kernel: &Kernel| single && function.bindings.depth_bound
+        .is_some_and(|bound| bound + kernel.depth <= uvm_runtime::MAX_CALL_DEPTH);
+    let needs_depth = function.blocks.iter().enumerate().any(|(pc, block)| {
+        analysis.pure[pc] && matches!(block.operation,
+            Operation::Call { target, .. } if !fits_depth(kernels[target].as_ref().unwrap()))
+    });
+    if needs_depth {
         out.push_str("  %call_depth = call i32 @uvm_aot_call_depth(ptr %ctx)\n");
     }
     for default in analysis
@@ -3469,7 +3491,9 @@ pub(crate) fn emit(
     let mut reload = vec![false; analysis.kinds.len()];
     for (pc, block) in function.blocks.iter().enumerate().filter(|(pc, _)| !analysis.pure[*pc]) {
         let (destination, delivered) = match block.operation {
-            Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213, .. }
+            Operation::Value { opcode: 55, a, b: 218, .. } if analysis.kinds[a] == Kind::UInt32
+                && needs_copy(pc, a) => (a, true),
+            Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
                 if needs_copy(pc, a) => (a, produces(analysis.kinds[a])),
             Operation::Value { opcode, a, b, .. } if analysis.buffer_reads[pc] =>
                 (a, produces_index(pc, opcode, a, b)),
@@ -3739,6 +3763,10 @@ pub(crate) fn emit(
                 {
                     let kernel = kernels[target].as_ref().unwrap();
                     let pc = block.pc;
+                    if fits_depth(kernel) {
+                        emit_kernel_call(out, pc, target, destination, arguments, &analysis.kinds, kernel);
+                        continue;
+                    }
                     writeln!(out, "  %depth_ok_{pc} = icmp ule i32 %call_depth, {}\n  br i1 %depth_ok_{pc}, label %kernel_call_{pc}, label %kernel_depth_{pc}\nkernel_depth_{pc}:", uvm_runtime::MAX_CALL_DEPTH - kernel.depth).unwrap();
                     if verified_fixed && kernel.depth == 1 {
                         // The failed CALL is the faulting PC. No argument can
@@ -3873,6 +3901,9 @@ pub(crate) fn emit(
             // Charge once, even on cancellation. A decline hasn't enqueued a
             // job or changed scheduler order, so only that edge may retry.
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
+            let await_mode = if discard && scalar_frame {
+                uvm_runtime::aot::AWAIT_READY_SCALAR_FRAME
+            } else { await_mode };
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
             let forward = native_await || !discard && analysis.kinds[a].native() && needs_copy(pc, a);
@@ -4003,7 +4034,17 @@ pub(crate) fn emit(
                 if field_loops.at(pc) == Some(crate::heap::Access::ReuseRead) {
                     crate::heap::reuse_read(out, pc);
                 }
-                if (opcode == 73 || opcode == 55 && matches!(b, 211 | 213))
+                if opcode == 55 && b == 218 && needs_copy(pc, a) && analysis.kinds[a] == Kind::UInt32 {
+                    // One checked prototype read supplies both the frame value
+                    // and the native ID. Compare the ID as an integer thereafter.
+                    let status = format!("class_id_{pc}");
+                    let ready = format!("class_id_ready_{pc}");
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_value_scalar(ptr %ctx, i32 {a}, i32 218, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    fast_status(out, &status, &status, &ready);
+                    writeln!(out, "{ready}:\n  %class_number_{pc} = load double, ptr %produced_bits\n  %class_key_{pc} = fptoui double %class_number_{pc} to i32\n  store i32 %class_key_{pc}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    continue;
+                }
+                if (opcode == 73 || opcode == 55 && matches!(b, 211 | 213 | 218))
                     && needs_copy(pc, a) && produces(analysis.kinds[a])
                 {
                     // Both checked operations publish their exact bits with
@@ -4090,15 +4131,17 @@ pub(crate) fn emit(
             }
             Operation::Return { register } => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {register}, i32 %charged_{pc})\n  ret i32 %return_{pc}").unwrap(),
             Operation::Throw { register } => {
+                let register = function.throw_operand(pc, register);
                 writeln!(out, "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})").unwrap();
                 unwind.status(out, pc, &format!("throw_{pc}"), block.catch, None);
             }
             Operation::Call { target, destination, arguments } => {
                 if single && !analysis.kinds[destination].native() {
                     let projection = refs::projection(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref())
-                        .map(|operand| (operand, false, false))
+                        .map(|operand| (operand, 0, false))
                         .or_else(|| aliases::project(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref(), None, &mut alias_budget));
-                    if let Some((parameter, quota_guard, cold_arm)) = projection {
+                    if let Some((parameter, copies, cold_arm)) = projection {
+                        let quota_guard = copies != 0;
                         let arguments = function.storage_window(arguments);
                         writeln!(out, "  %forward_{pc} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {parameter})").unwrap();
                         if quota_guard {
@@ -4108,6 +4151,9 @@ pub(crate) fn emit(
                         if !quota_guard && !cold_arm { continue; }
                         // No operation in the callee has run on this edge.
                         writeln!(out, "ref_cold_{pc}:").unwrap();
+                    } else {
+                        let _ = aliases::length_call(out, program, function, analysis, pc, target,
+                            destination, arguments, native_uses.as_ref(), &mut alias_budget, &next);
                     }
                 }
                 if analysis.property_reads[pc] {
@@ -4118,7 +4164,7 @@ pub(crate) fn emit(
                 } else if property_kernels[target].is_some() {
                     crate::property::emit_try(out, pc, target, destination, arguments, &next, true);
                 }
-                let arguments = program.call_window(function, target, arguments);
+                let arguments = program.prepared_window(function, target, arguments, pc, destination);
                 let arguments = if single { function.storage_window(arguments) } else { arguments };
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                 fast_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
@@ -5393,6 +5439,119 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_entry_retries_a_wider_physical_scan_before_charging_any_calls() {
+        use uvm_runtime::aot::{FORWARD_PREFIX_SHIFT, TYPED_ABI_VERSION};
+        let mut p = guard_program(vec![
+            call(1, 2, 0, 1),
+            op(84, 3, 2, 0),
+            Operation::Return { register: 3 },
+        ], 4, 2);
+        p.abi_version = TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(3), Some(3), Some(3), Some(1)];
+        let mut target = function(vec![Operation::Return { register: 0 }], 2);
+        target.arity = 1;
+        target.verified_tags = vec![Some(3), None];
+        p.functions.push(target);
+        // The second input may carry string bytes even though the real
+        // call never receives it. A wider scan is only an upper bound.
+        let ir = fast_body(&p);
+        let window = (1usize << FORWARD_PREFIX_SHIFT) | (2 << 16);
+        assert!(ir.contains(&format!("i32 %terminal_owner, i32 {window}, i32 0)")), "{ir}");
+        assert!(ir.contains("br i1 %terminal_retry, label %terminal_cold, label %terminal_done"));
+        assert!(ir.contains("terminal_done:\n  store i32 1, ptr %pending"));
+        assert!(ir.contains("terminal_cold:\n  ; silicts-pc 0"));
+    }
+
+    #[test]
+    fn borrowed_chain_commits_only_a_complete_plan_and_bounds_the_largest_scratch() {
+        use uvm_runtime::aot::{FORWARD_CHAIN, FORWARD_PREFIX_SHIFT, TYPED_ABI_VERSION};
+        let mut p = guard_program(vec![
+            call(1, 2, 0, 2),
+            op(3, 3, 2, 0),
+            op(3, 4, 1, 0),
+            call(1, 2, 3, 2),
+            Operation::Return { register: 2 },
+        ], 5, 2);
+        p.abi_version = TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(3); 5];
+        let mut target = function(vec![op(3, 2, 0, 0), Operation::Return { register: 2 }], 3);
+        target.arity = 2;
+        target.verified_tags = vec![Some(3); 3];
+        p.functions.push(target);
+        let emit = |p: &Program, budget: &mut usize| {
+            let f = &p.functions[0];
+            let mut ir = String::new();
+            let _ = aliases::terminal(&mut ir, p, f, &Analysis::plain(f), &[None; 5], budget);
+            ir
+        };
+        let mut remaining = 4;
+        let ir = emit(&p, &mut remaining);
+        assert_eq!(remaining, 0);
+        // At the second call three prior logical values may still be
+        // live, plus two arguments and one callee copy. Reserve once.
+        let roots = FORWARD_CHAIN | (2 << 16);
+        let first = roots | (5 << FORWARD_PREFIX_SHIFT);
+        assert!(ir.contains(&format!("i32 %terminal_owner, i32 {first},")), "{ir}");
+        assert!(ir.contains(&format!("i32 %terminal_owner_1, i32 {roots},")));
+        assert!(ir.contains("store i32 4, ptr %pending"));
+        assert!(ir.contains("%terminal_owner_1, i32 5)"));
+        assert_eq!(ir.matches("%terminal_retry =").count(), 1);
+        let mut remaining = 3;
+        assert!(emit(&p, &mut remaining).is_empty());
+        assert_eq!(remaining, 3);
+        p.functions[0].blocks[2].operation = Operation::Poll;
+        assert!(emit(&p, &mut 256).is_empty());
+    }
+
+    #[test]
+    fn borrowed_length_projects_only_complete_regions_with_room_for_both_calls() {
+        let mut p = guard_program(vec![call(1, 4, 1, 3), Operation::Return { register: 4 }], 5, 4);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![None, Some(2), Some(3), Some(3), None];
+        let mut wrapper = function(vec![
+            call(2, 3, 0, 3), op(84, 4, 3, 0), Operation::Return { register: 4 },
+        ], 5);
+        wrapper.arity = 3;
+        wrapper.verified_tags = vec![Some(2), Some(3), Some(3), Some(3), None];
+        let mut selector = function(vec![
+            Operation::Branch { register: 0, when_false: 2 },
+            Operation::Return { register: 1 },
+            Operation::Return { register: 2 },
+        ], 3);
+        selector.arity = 3;
+        selector.verified_tags = vec![Some(2), Some(3), Some(3)];
+        p.functions.extend([wrapper, selector]);
+        let emit = |p: &Program, budget: &mut usize| {
+            let f = &p.functions[0];
+            let mut ir = String::new();
+            let _ = aliases::length_call(&mut ir, p, f, &Analysis::plain(f), 0, 1, 4,
+                (3 << 16) | 1, None, budget, "pc_1");
+            ir
+        };
+        let mut budget = 6;
+        let fast = emit(&p, &mut budget);
+        assert_eq!(budget, 0);
+        assert!(fast.contains("call i32 @uvm_aot_try_length_call("));
+        assert!(fast.contains("%alias_0_0_arg = add i32 %alias_0_0_offset, 1"));
+        let mut budget = 5;
+        assert!(emit(&p, &mut budget).is_empty());
+        assert_eq!(budget, 5);
+        for (target, pc, changed) in [
+            (1, 1, op(84, 4, 3, 2)), // mutates the sequence
+            (1, 2, Operation::Return { register: 3 }), // returns an owner
+            (2, 2, Operation::Throw { register: 2 }), // selector may retry
+        ] {
+            let mut other = p.clone();
+            other.functions[target].blocks[pc].operation = changed;
+            let mut budget = 256;
+            assert!(emit(&other, &mut budget).is_empty());
+            assert_eq!(budget, 256);
+        }
+        p.functions[0].verified_tags[1] = None;
+        assert!(emit(&p, &mut 256).is_empty());
+    }
+
+    #[test]
     fn borrowed_read_requires_live_inputs_on_both_edges_and_an_unchanged_quota() {
         let mut p = guard_program(vec![
             op(3, 3, 1, 0), op(3, 4, 2, 0),
@@ -5602,6 +5761,16 @@ mod tests {
         assert!(fixed.contains("call void @uvm_aot_account(ptr %ctx, i32 %depth_pending_1)"));
         assert!(fixed.contains("call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 0, i32 1)"));
         assert!(!fixed.contains("@uvm_aot_fn_0_strict("));
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[1].verified_tags = vec![Some(1), Some(1)];
+        program.functions[0].bindings.depth_bound = Some(uvm_runtime::MAX_CALL_DEPTH - 1);
+        let proven = emit(&program);
+        assert!(!proven.contains("call i32 @uvm_aot_call_depth("));
+        assert!(!proven.contains("call i32 @uvm_aot_call_depth_trap("));
+        assert!(proven.contains("@uvm_aot_scalar_kernel_1("));
+        program.functions[0].bindings.depth_bound = Some(uvm_runtime::MAX_CALL_DEPTH);
+        assert!(emit(&program).contains("call i32 @uvm_aot_call_depth("));
+        program.abi_version = uvm_runtime::aot::ABI_VERSION;
         // A nested failure can instead originate at a call inside the callee.
         let mut middle = function(vec![call, Operation::Return { register: 1 }], 2);
         middle.arity = 1;

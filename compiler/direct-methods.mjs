@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { closedCalls } from './closed-calls.mjs';
 import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
 import { parameterChoices } from './receiver-tables.mjs';
+import { classTags } from './class-tags.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
@@ -202,8 +203,12 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 			members = origin(value.expression, true, depth + 1);
 		} else if (ts.isIdentifier(value)) {
 			const binding = declaration(value);
-			if (!binding || inputs.written.has(binding)) return;
-			if (constructor && ts.isClassDeclaration(binding)) members = layout(binding)?.members;
+			if (!binding) return;
+			if (inputs.written.has(binding)) {
+				// A local with a complete set of direct stores can supply the
+				// union of actual receiver classes, never a constructor identity.
+				if (!constructor) members = assignedPlan(value, value, depth)?.members;
+			} else if (constructor && ts.isClassDeclaration(binding)) members = layout(binding)?.members;
 			else if (lexical(binding) && ts.isIdentifier(binding.name) && binding.initializer)
 				members = trace(binding.initializer);
 			else if (ts.isParameter(binding)) {
@@ -318,17 +323,27 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	// exclude keys written via such views until the heap has sealed layouts.
 	// Numeric indices on arrays cannot overwrite ordinary member names.
 	const written = new Set(), branches = new Map();
-	const choiceFacts = { origin, declaration, written: inputs.written, lexical, returned };
+	const choiceFacts = { origin, declaration, written: inputs.written, lexical, returned, assignedPlan };
 	const assignments = new Map();
 	const parameterChoice = parameterChoices(compiler, inputs, choiceFacts, assignedPlan);
-	function assignedPlan(access, value) {
+	const tags = classTags(records, layout, choices, choiceFacts, inputs, parameterChoice);
+	function assignedPlan(access, value, depth = 0) {
 		const selector = declaration(value);
 		if (!selector || !inputs.stores.has(selector) || selector.end > access.pos) return;
-		if (!assignments.has(selector)) assignments.set(selector,
-			assignedReceiver(selector, inputs.stores.get(selector), compiler, origin));
+		if (!assignments.has(selector)) {
+			// An assignment can depend on another local or its own earlier
+			// value. Reject cycles instead of proving a partial set of writes.
+			assignments.set(selector, undefined);
+			const plan = assignedReceiver(selector, inputs.stores.get(selector), compiler,
+				expr => origin(expr, false, depth + 1));
+			if (plan) {
+				plan.members = plan.variants.reduce(common);
+				assignments.set(selector, plan);
+			}
+		}
 		const plan = assignments.get(selector);
 		if (!plan || ts.findAncestor(access, ts.isFunctionLike) !== plan.owner) return;
-		return { selector, table: plan.variants, stores: plan.stores };
+		return { selector, table: plan.variants, stores: plan.stores, members: plan.members };
 	}
 	function assignedChoice(access, key) {
 		const plan = assignedPlan(access, access.expression);
@@ -351,6 +366,13 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		else if (numericKeyProducer(key)) numericKeys = true;
 		else arbitraryKeys = true;
 	}
+	function collectGuards(node) {
+		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword)
+			tags.guard(node);
+		ts.forEachChild(node, collectGuards);
+	}
+	for (const file of compiler.graph.files) collectGuards(file);
+	tags.resolve(compiler);
 	function visit(node) {
 		if (arbitraryKeys) return;
 		if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
@@ -361,7 +383,7 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 				ts.isElementAccessExpression(node) && ts.isStringLiteralLike(key) ? key.text : undefined;
 			const base = node.expression.kind === ts.SyntaxKind.SuperKeyword;
 			const members = name && !ts.isOptionalChain(node) && (base ? superMethods(node.expression) : origin(node.expression));
-			const assigned = !members && name && !base && !ts.isOptionalChain(node) && assignedChoice(node, name);
+			const assigned = name && !base && !ts.isOptionalChain(node) && !members?.has(name) && assignedChoice(node, name);
 			const member = name && !ts.isOptionalChain(node) &&
 				(members?.get(name) ?? assigned?.common ?? (!base && guarded(node.expression, name, members)));
 			// A proven setter call cannot install an own field. All writes
@@ -369,8 +391,8 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 			const assigning = ts.isAssignmentTarget(target);
 			const call = node.parent;
 			const choice = !member && name && !base && !ts.isOptionalChain(node) && !ts.isDeleteExpression(target.parent) &&
-				((members ? receiverChoice(node, node.expression, name, choiceFacts) : assigned?.choice)
-					?? parameterChoice(node, name));
+				(assigned?.choice ?? (members ? receiverChoice(node, node.expression, name, choiceFacts) : undefined)
+					?? parameterChoice(node, name) ?? tags.virtual(members, name));
 			const accessors = choice && choice.arms.every(s => s.get && (!assigning || s.set));
 			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
 				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&
@@ -395,7 +417,10 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		ts.forEachChild(node, visit);
 	}
 	for (const file of compiler.graph.files) visit(file);
-	if (arbitraryKeys || written.has('prototype') || written.has('__proto__')) return new Map();
+	if (arbitraryKeys || written.has('prototype') || written.has('__proto__')) {
+		compiler.classGuards = undefined;
+		return new Map();
+	}
 	// Exact u64/i64 keys and the MCU's decimal float formatting can
 	// differ from String(Number(name)). Conservatively reject every
 	// numeric spelling, including the three non-finite spellings.
@@ -408,6 +433,7 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		if (mayWrite(key)) branches.delete(access);
 	}
 	compiler.methodChoices = branches;
+	tags.publish(compiler, branches);
 
 	// Resolve a pure forwarding adapter separately at each caller. When a
 	// private helper receives distinct interface implementations at different
@@ -415,12 +441,16 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	// have *one* concrete target. Do not clone the body or add type tests.
 	const forwarders = new Map();
 	for (const [fn, calls] of inputs.callers) {
-		if (!calls.length || !fn.body || fn.typeParameters?.length || fn.body.statements.length !== 1) continue;
-		const [ret] = fn.body.statements;
+		if (!calls.length || !fn.body || fn.typeParameters?.length) continue;
+		// Both edges of a side-effect-free class guard sometimes forward the
+		// same virtual slot. Select that slot directly in the caller's loop.
+		const guarded = sameGuardedSlot(fn, tags.guards, declaration);
+		if (!guarded && fn.body.statements.length !== 1) continue;
+		const ret = guarded ?? fn.body.statements[0];
 		if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isCallExpression(ret.expression)) continue;
 		const call = ret.expression, access = call.expression;
 		if (ts.isOptionalChain(call) || !ts.isPropertyAccessExpression(access) || ts.isOptionalChain(access) ||
-			!ts.isIdentifier(access.name) || call.typeArguments?.length || sites.has(access) ||
+			!ts.isIdentifier(access.name) || call.typeArguments?.length || !guarded && sites.has(access) ||
 			mayWrite(access.name.text) || call.arguments.length + 1 !== fn.parameters.length ||
 			declaration(access.expression) !== fn.parameters[0] ||
 			!call.arguments.every((arg, i) => declaration(arg) === fn.parameters[i + 1])) continue;
@@ -441,8 +471,30 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 			plans.push({ site, method, choice, methods });
 		}
 		if (plans.length !== calls.length || new Set(plans.flatMap(p => p.methods)).size > MAX_RECEIVER_TABLES) continue;
-		for (const { site, method, choice } of plans) forwarders.set(site, { method, choice, call, fn });
+		for (const { site, method, choice } of plans)
+			forwarders.set(site, { method, choice, call, fn, hotOnly: !!guarded });
 	}
 	compiler.methodForwarders = forwarders;
 	return sites;
+}
+
+function sameGuardedSlot(fn, guards, declaration) {
+	const [first, next] = fn.body.statements;
+	if (!fn.parameters.length || !first || !ts.isIfStatement(first) ||
+		fn.body.statements.length !== (first.elseStatement ? 1 : 2)) return;
+	let test = first.expression;
+	while (ts.isParenthesizedExpression(test) || ts.isPrefixUnaryExpression(test) &&
+		test.operator === ts.SyntaxKind.ExclamationToken)
+		test = ts.isParenthesizedExpression(test) ? test.expression : test.operand;
+	if (!guards.has(test) || !ts.isIdentifier(test.left) || declaration(test.left) !== fn.parameters[0]) return;
+	const single = n => ts.isBlock(n) && n.statements.length === 1 ? n.statements[0] : n;
+	const a = single(first.thenStatement), b = single(first.elseStatement ?? next);
+	if (![a, b].every(ret => ts.isReturnStatement(ret) && ret.expression && ts.isCallExpression(ret.expression) &&
+		!ret.expression.typeArguments && !ts.isOptionalChain(ret.expression) &&
+		ts.isPropertyAccessExpression(ret.expression.expression) && !ts.isOptionalChain(ret.expression.expression) &&
+		ts.isIdentifier(ret.expression.expression.name) &&
+		declaration(ret.expression.expression.expression) === fn.parameters[0] &&
+		ret.expression.arguments.length + 1 === fn.parameters.length &&
+		ret.expression.arguments.every((arg, i) => declaration(arg) === fn.parameters[i + 1]))) return;
+	if (a.expression.expression.name.text === b.expression.expression.name.text) return a;
 }

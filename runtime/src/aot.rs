@@ -250,7 +250,7 @@ impl FixedLayout {
     /// Generated static initializers check the invariants required by the
     /// native loads here, at Rust compile time. No check runs on the device.
     pub const fn new(fields: &'static [FixedField]) -> Self {
-        assert!(!fields.is_empty() && fields.len() <= 64);
+        assert!(!fields.is_empty() && fields.len() <= crate::MAX_RECORD_FIELDS);
         let (mut bytes, mut roots) = (0, 0);
         let mut i = 0;
         while i < fields.len() {
@@ -471,6 +471,35 @@ pub enum Constant {
     Symbol(u8),
     Bool(bool),
     String(String),
+}
+
+#[cfg(not(target_os = "espidf"))]
+fn propagate_depths(edges: &[Vec<usize>], depths: &mut [usize]) {
+    use super::MAX_CALL_DEPTH;
+    let mut queue: std::collections::VecDeque<_> = (0..edges.len()).collect();
+    let mut queued = vec![true; edges.len()];
+    while let Some(from) = queue.pop_front() {
+        queued[from] = false;
+        let next = (depths[from] + 1).min(MAX_CALL_DEPTH);
+        for &to in &edges[from] {
+            if depths[to] >= next { continue; }
+            depths[to] = next;
+            if !queued[to] {
+                queued[to] = true;
+                queue.push_back(to);
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg(not(target_os = "espidf"))]
+fn static_depth_saturates_recursive_and_indirect_paths_only() {
+    let max = super::MAX_CALL_DEPTH;
+    let edges = [vec![1, 2], vec![2], vec![3], vec![], vec![5], vec![4, 6], vec![], vec![8], vec![]];
+    let mut depths = [1, 1, 1, 1, 1, 1, 1, max, 1];
+    propagate_depths(&edges, &mut depths);
+    assert_eq!(depths, [1, 2, 3, 4, max, max, max, max, max]);
 }
 
 /// An owned inspection snapshot. Editing it cannot change a verified package.
@@ -797,6 +826,32 @@ impl Package {
         direct
     }
 
+    /// Upper bound on the depth at entry to each verified body. A callback,
+    /// resumed generator or async entry can have an arbitrary parent stack.
+    /// Relaxing the direct edges to saturation marks recursive components
+    /// and all of their descendants without recursively walking the graph.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_depth_bounds(&self) -> Vec<usize> {
+        use super::MAX_CALL_DEPTH;
+        let mut bounds = vec![1; self.functions.len()];
+        if !matches!(self.identity, Identity::Checked(_, true)) {
+            bounds.fill(MAX_CALL_DEPTH);
+            return bounds;
+        }
+        let mut edges = vec![Vec::new(); self.functions.len()];
+        for (i, function) in self.functions.iter().enumerate() {
+            for op in &function.code {
+                match op.opcode {
+                    33 => edges[i].push(op.b),
+                    36 | 41 | 61 => bounds[op.b] = MAX_CALL_DEPTH,
+                    _ => {}
+                }
+            }
+        }
+        propagate_depths(&edges, &mut bounds);
+        bounds
+    }
+
     /// Host-only binding selection. Generated Rust resolves these descriptors
     /// again at compile time against the linked registry, never the host stubs.
     #[cfg(not(target_os = "espidf"))]
@@ -1119,6 +1174,24 @@ pub unsafe extern "C" fn uvm_aot_scalar_field_slot(
     }
 }
 
+/// Try to borrow a scalar for one immediate native load. A null result
+/// leaves the machine untouched. FIELD_GET can also read data that has
+/// no writable lease, including a read-only dictionary property.
+///
+/// # Safety
+/// The receiver remains rooted. Read only the exact width and alignment
+/// described by uvm_aot_scalar_field_slot, before any other ABI call.
+/// Do not store through the returned address or let it escape.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_scalar_field(
+    ctx: *mut Context,
+    receiver: u32,
+    operand: u32,
+) -> *const u8 {
+    machine(ctx).scalar_field_slot(receiver as usize, operand as usize)
+        .map_or(std::ptr::null(), |slot| slot.cast_const())
+}
+
 /// Return dense, writable number slots or a null, empty window for all
 /// other representations. This operation does not allocate or advance the PC.
 /// # Safety
@@ -1395,6 +1468,22 @@ pub unsafe extern "C" fn uvm_aot_return_counted(
     machine(ctx).return_counted(register as usize, executed)
 }
 
+/// Return the native bits of a checked scalar without a temporary owner.
+///
+/// # Safety
+/// Same accounting contract as uvm_aot_return_counted. The generated
+/// path must preserve all live roots until frame exit and pass canonical
+/// zero-extended bits for the corresponding RawScalar kind.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_return_scalar_counted(
+    ctx: *mut Context,
+    kind: u32,
+    bits: u64,
+    executed: u32,
+) -> i32 {
+    machine(ctx).return_scalar_counted(kind, bits, executed)
+}
+
 /// Return 1 when this invocation permits bounded native checkpoints, otherwise 0.
 /// Explicit instruction budgets must use the strict per-instruction path.
 /// # Safety
@@ -1628,6 +1717,10 @@ pub unsafe extern "C" fn uvm_aot_return(ctx: *mut Context, register: u32) -> i32
     machine(ctx).return_value(register as usize)
 }
 
+/// Private ABI 9 THROW register bit. The throw has no local handler, so
+/// an owned source can become the outstanding exception without a retain.
+pub const THROW_ESCAPE: usize = 1 << 31;
+
 /// Create an explicit application throw.
 /// # Safety
 /// See the module's native execution contract.
@@ -1649,6 +1742,14 @@ pub unsafe extern "C" fn uvm_aot_catch(ctx: *mut Context, register: u32) -> i32 
 /// place, a middle window is restored before return or unwind.
 pub const BORROW_SUFFIX: usize = 1 << 31;
 
+/// Bits 24..30 in prepare_call, never a raw or projected call operand.
+/// With BORROW_SUFFIX the whole window is lent. A set bit allows returning
+/// that argument by transfer when its caller slot dies at the next PC.
+/// Without BORROW_SUFFIX only the selected arguments are lent.
+pub const CALL_OWNER_SHIFT: usize = 24;
+pub const CALL_OWNER_BITS: usize = 7;
+pub const CALL_OWNER_MASK: usize = ((1 << CALL_OWNER_BITS) - 1) << CALL_OWNER_SHIFT;
+
 /// Private fixed-call proof. The base fits in one byte, count in six bits.
 /// When present, bits 8..15 mark the arguments still requiring a storage
 /// scan. Never interpret these bits in a package or a generic API window.
@@ -1661,6 +1762,8 @@ const _: () = assert!(crate::MAX_CALL_ARGUMENTS < 64);
 /// # Safety
 /// See the module's native execution contract. CALL_STORAGE_PROOF requires
 /// verified initialization and zero storage for every unmarked register.
+/// Each lent parameter must be read-only across all ordinary and catch
+/// paths. A transferred result requires the caller's successor release.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_prepare_call(
     ctx: *mut Context,
@@ -1680,6 +1783,10 @@ pub const FORWARD_DEPTH_SHIFT: usize = 13;
 pub const FORWARD_SCRATCH_SHIFT: usize = 19;
 pub const FORWARD_PAGE_SHIFT: usize = 25;
 pub const FORWARD_LIMIT: usize = 64;
+/// A sequence of projections uses the same physical caller roots for
+/// every selector. No callee frame is allocated. The first call reserves
+/// all virtual copies, and each subsequent call keeps its source in place.
+pub const FORWARD_CHAIN: usize = 1 << 23;
 /// Nonzero high byte of a projected input window. The actual window
 /// contains original caller roots. Count virtual moves plus input copies
 /// minus one, whose bytes are already reserved by checked_arguments.
@@ -1694,11 +1801,30 @@ const _: () = assert!(FORWARD_LIMIT as u32 <= MAX_CHECKPOINT_INSTRUCTIONS);
 /// scratch bound or projected terminal prefix requires a normal retry from
 /// the original first instruction on SCALAR_DECLINED, before effects.
 /// CALL_STORAGE_PROOF covers the physical argument roots, as in prepare_call.
+/// FORWARD_CHAIN requires a closed sequence of selectors on unchanged
+/// argument roots. Only the first can decline, before any selector runs.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_forward_ref(
     ctx: *mut Context, callee: u32, destination: u32, window: u32, parameter: u32,
 ) -> i32 {
     machine(ctx).forward_ref(callee as usize, destination as usize, window as usize, parameter as usize)
+}
+
+/// Try a wrapper returning the length of a selected argument.
+/// # Safety
+/// Both calls are verified acyclic projections over the same materialized
+/// roots. The window's prefix bounds every additional copy in both frames.
+/// Slot is relative to that window. Work counts both selected paths through
+/// the read, excluding the final RETURN. Retry only on SCALAR_DECLINED.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_length_call(
+    ctx: *mut Context, wrapper: u32, destination: u32, window: u32, selector: u32,
+    call_pc: u32, slot: u32, read_pc: u32, work: u32,
+) -> i32 {
+    machine(ctx).try_length_call(
+        wrapper as usize, destination as usize, window as usize, selector as usize,
+        call_pc as usize, slot as usize, read_pc as usize, work,
+    )
 }
 
 /// Try a compiler-proven property helper without allocating a managed frame.
@@ -2005,6 +2131,9 @@ pub const AWAIT_READY_DISCARD: usize = 2;
 /// Same clean backedge proof, but the operand is published and its result
 /// remains live. A repeat still writes the destination in the managed frame.
 pub const AWAIT_READY_REPEAT: usize = 3;
+/// As DISCARD, with only scalar values in the entire verified frame.
+/// Distinct ready sites can skip releasing slots that cannot own roots.
+pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
 operation!(uvm_aot_await, 42);
 operation!(uvm_aot_promise_new, 43);
 operation!(uvm_aot_promise_resolve, 44);
@@ -2036,6 +2165,15 @@ macro_rules! json_operation {
 json_operation!(uvm_aot_json_parse, 129, "json-parse");
 json_operation!(uvm_aot_json_parse_typed, 209, "json-decode");
 json_operation!(uvm_aot_json_decode, 210, "json-decode");
+
+/// Read a compiler-assigned class tag directly from the receiver.
+/// # Safety
+/// See the module's native execution contract.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_class_tag(ctx: *mut Context, dst: u32, source: u32, _: u32) -> i32 {
+    machine(ctx).class_tag(dst as usize, source as usize)
+}
 
 macro_rules! collection_read {
     ($name:ident, $selector:literal) => {

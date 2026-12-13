@@ -1,5 +1,41 @@
 // SilicTS synchronous call-frame storage. Project license not selected.
 use super::{Result, Value};
+use std::rc::Rc;
+
+/// Retain only when the destination does not already own this identity.
+/// Compare the owner, never the contents of a mutable reference. Use Rc's
+/// inline increment, leaving its private layout and overflow check in Rust.
+#[inline]
+pub(super) fn copy_owner(value: &Value, old: Option<&Value>) -> Option<Value> {
+    macro_rules! retain {
+        ($kind:ident, $owner:expr) => {
+            if matches!(old, Some(Value::$kind(prior)) if Rc::ptr_eq($owner, prior)) {
+                None
+            } else {
+                Some(Value::$kind(Rc::clone($owner)))
+            }
+        };
+    }
+    match value {
+        Value::Cell(root) => retain!(Cell, root),
+        Value::Object(root) => retain!(Object, root),
+        Value::Array(root) => retain!(Array, root),
+        Value::Buffer(root) => retain!(Buffer, root),
+        Value::ByteView(root) => retain!(ByteView, root),
+        Value::ArrayBuffer(root) => retain!(ArrayBuffer, root),
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        Value::List(root) => retain!(List, root),
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        Value::Heap(root) => {
+            if matches!(old, Some(Value::Heap(prior)) if root.same(prior)) {
+                None
+            } else {
+                Some(Value::Heap(root.clone()))
+            }
+        }
+        _ => Some(value.clone()),
+    }
+}
 
 /// Frames grow in one owner-local vector. Each frame has a stable *index*,
 /// never a borrowed pointer across a call. Caller roots remain alive during
@@ -10,20 +46,35 @@ pub(super) struct Registers {
     base: usize,
 }
 
-// At most 32 frames of 256 registers. Saved offsets and a u16 result
-// register keep SuspendedFrame the same size on Xtensa.
+// At most 32 frames of 256 registers. Saved offsets plus two bytes
+// for the result slot and its ownership keep the Xtensa frame at 16 bytes.
 #[derive(Clone, Copy)]
 pub(super) struct Caller {
     start: u16,
     end: u16,
     first: u8,
+    // Count for whole windows. The high bit selects a sparse mask for
+    // mixed parameters, without increasing the saved frame size.
     borrowed: u8,
 }
+
+const MIXED: u8 = 1 << crate::aot::CALL_OWNER_BITS;
+const _: () = assert!(crate::MAX_CALL_ARGUMENTS < MIXED as usize);
 
 impl Caller {
     #[inline]
     pub(super) fn borrows(self, slot: usize) -> bool {
-        slot < self.borrowed as usize
+        if self.borrowed & MIXED != 0 {
+            slot < crate::aot::CALL_OWNER_BITS && self.borrowed & (1 << slot) != 0
+        } else {
+            slot < self.borrowed as usize
+        }
+    }
+
+    #[inline]
+    pub(super) fn source(self, slot: usize) -> usize {
+        debug_assert!(self.borrows(slot));
+        self.first as usize + slot
     }
 }
 
@@ -53,13 +104,20 @@ impl Registers {
     /// window, number of registers and logical storage. Grow only at a new
     /// high water mark, without geometric over-allocation on the device.
     pub(super) fn enter(&mut self, args: std::ops::Range<usize>, size: usize, borrow: bool) -> Result<Caller> {
+        self.enter_window(args, size, borrow, 0)
+    }
+
+    pub(super) fn enter_window(
+        &mut self, args: std::ops::Range<usize>, size: usize, borrow: bool, selected: u8,
+    ) -> Result<Caller> {
+        debug_assert!(selected == 0 || (!borrow && selected < MIXED));
         let end = self.slots.len();
         debug_assert!(end <= crate::MAX_CALL_DEPTH * 256);
         let caller = Caller {
             start: self.base as u16,
             end: end as u16,
             first: args.start as u8,
-            borrowed: if borrow { args.len() as u8 } else { 0 },
+            borrowed: if borrow { args.len() as u8 } else if selected != 0 { MIXED | selected } else { 0 },
         };
         let overlap = if borrow && args.end == self.len() { args.len() } else { 0 };
         let next = end - overlap;
@@ -73,6 +131,15 @@ impl Registers {
                 // Reservation above is the last fallible step.
                 for index in source {
                     let value = self.slots[index].take();
+                    self.slots.push(value);
+                }
+            } else if selected != 0 {
+                for (slot, index) in source.enumerate() {
+                    let value = if caller.borrows(slot) {
+                        self.slots[index].take()
+                    } else {
+                        self.slots[index].clone()
+                    };
                     self.slots.push(value);
                 }
             } else {
@@ -100,10 +167,19 @@ impl Registers {
     pub(super) fn leave(&mut self, caller: Caller) {
         if caller.borrowed != 0 && self.base == caller.end as usize {
             let first = caller.start as usize + caller.first as usize;
-            for index in 0..caller.borrowed as usize {
+            let mut restore = |index: usize| {
                 debug_assert!(self.slots[first + index].is_none());
                 debug_assert!(self.slots[self.base + index].is_some());
                 self.slots[first + index] = self.slots[self.base + index].take();
+            };
+            if caller.borrowed & MIXED == 0 {
+                for index in 0..caller.borrowed as usize { restore(index); }
+            } else {
+                let mut mask = caller.borrowed & !MIXED;
+                while mask != 0 {
+                    restore(mask.trailing_zeros() as usize);
+                    mask &= mask - 1;
+                }
             }
         }
         self.slots.truncate(caller.end as usize);

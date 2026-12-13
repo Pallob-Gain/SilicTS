@@ -241,6 +241,47 @@ console.log('end');
 	assert.match(ir, new RegExp('store double %await_(?:bits|number)_' + pc + ', ptr %r' + result + '\\b'));
 }));
 
+test('a scalar-only frame skips the empty release sweep across distinct ready sites',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function sum() {
+	let total = 0;
+	for (let i = 0; i < 128; i++) {
+		total += await i;
+		await (i + 1);
+	}
+	return total;
+}
+async function peer() {
+	await 0;
+	console.log('peer');
+}
+const work = sum();
+const other = peer();
+console.log('start');
+console.log(await work);
+await other;
+`, ['start', 'peer', '8128'], ir => {
+	const ready = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 4\)/g)];
+	assert.equal(ready.length, 2);
+	for (const [, pc] of ready) assert.ok(ir.includes('spill_' + pc + ':'));
+}));
+
+test('a string parameter alone blocks scalar-only cleanup across ready sites',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function sum(owner: string) {
+	let total = 0;
+	for (let i = 0; i < 8; i++) {
+		total += await i;
+		await (i + 1);
+	}
+	return total;
+}
+console.log(await sum("retained"));
+`, ['28'], ir => {
+	assert.doesNotMatch(ir, /%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 4\)/);
+	assert.equal([...ir.matchAll(/%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 2\)/g)].length, 2);
+}));
+
 test('alternating awaits preserve intervening effects and defer scalar spills until a scheduler decline',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function consume() {

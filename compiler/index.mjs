@@ -11,6 +11,7 @@ import { REP } from './types.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
+import { inlineLiteralLength } from './literal-length.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
 import { moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
@@ -322,14 +323,17 @@ class Compiler {
 		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.isErrorType(item) || this.isSerialBufferType(item)))
 			this.fail(node, 'Expected a scalar, null, Error or SerialBuffer');
 	}
+	checkStringLiteral(value, node) {
+		if (!value.isWellFormed()) this.fail(node, 'Strings cannot contain unpaired UTF-16 surrogates');
+		if (Buffer.byteLength(value, 'utf8') > 65536) this.fail(node, 'String exceeds 65536 UTF-8 bytes');
+	}
 	constant(value, node = this.sourceFile) {
 		if (value === undefined) this.minimumVersion = Math.max(this.minimumVersion,13);
 		const languageConstant = value && typeof value === 'object' && (typeof value.bigint === 'string' || value.regexp !== undefined || value.jsonSchema !== undefined || value.recordLayout !== undefined || value.symbol !== undefined);
 		if (languageConstant) this.minimumVersion = Math.max(this.minimumVersion, value.jsonSchema !== undefined ? 38 : value.recordLayout !== undefined || value.symbol !== undefined ? 34 : 33);
 		if (value !== null && !languageConstant && !isPrimitiveConstant(value) && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
 		if (typeof value === 'number' && !Number.isFinite(value)) this.fail(node, 'Numeric literals must be finite');
-		if (typeof value === 'string' && !value.isWellFormed()) this.fail(node, 'Strings cannot contain unpaired UTF-16 surrogates');
-		if (typeof value === 'string' && Buffer.byteLength(value, 'utf8') > 65536) this.fail(node, 'String exceeds 65536 UTF-8 bytes');
+		if (typeof value === 'string') this.checkStringLiteral(value, node);
 		const key = `${typeof value}:${Object.is(value, -0) ? '-0' : JSON.stringify(value)}`;
 		if (this.constantIds.has(key)) return this.constantIds.get(key);
 		if (this.constants.length >= 65535) this.fail(node, 'Too many constants');
@@ -875,6 +879,11 @@ class BootstrapCompiler extends Compiler {
 				if (fn.recordSignature?.params.has(index)) continue;
 				const value = parameter.initializer ? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
 				this.libraryLanguage.bindPattern(fn,parameter.name,value,false,parameter);
+				if (!fn.fixedRegisters && this.localClassTags?.has(parameter)) {
+					const local = fn.local(parameter.name);
+					if (local && !local.cell)
+						local.classTag = this.classes.classTag(fn, parameter.name, local.register, parameter);
+				}
 				const cache = this.typedHeap?.caches.get(parameter);
 				if (cache && !fn.fixedRegisters) this.libraryLanguage.cacheFields(fn, register, cache);
 			}
@@ -961,6 +970,8 @@ class BootstrapCompiler extends Compiler {
 			return fn.callValues(op, callee.id, [...prefix, ...args], node);
 		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
+		const length = inlineLiteralLength(fn, callee, declaration, node);
+		if (length !== undefined) return length;
 		const args = callee.recordSignature
 			? this.libraryLanguage.recordArguments(fn, node, callee.recordSignature)
 			: this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
@@ -968,6 +979,7 @@ class BootstrapCompiler extends Compiler {
 			args.push(this.classes.argumentSelector(fn, dispatch, node));
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
 		return fn.inlineArithmetic(callee, declaration, args, node) ??
+			this.libraryLanguage.inlineJsonScalar(fn, callee, declaration, args) ??
 			inlineGuardedReference(fn, callee, declaration, args, node) ??
 			fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
 	}
@@ -1700,8 +1712,12 @@ class FunctionCompiler {
 		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
 		return result;
 	}
-	argumentWindow(values, node) {
-		if (values.length > 32) this.fail(node, 'A call supports at most 32 arguments including the receiver and captures');
+	argumentWindow(values, node, opcode) {
+		// STRUCT_NEW reads a register slice directly. Its first slot holds
+		// the prototype and each subsequent slot initializes one field.
+		if (opcode === OP.STRUCT_NEW) {
+			if (values.length < 2 || values.length > 65) this.fail(node, 'A record requires 1 through 64 fields');
+		} else if (values.length > 32) this.fail(node, 'A call supports at most 32 arguments including the receiver and captures');
 		// Arguments have been evaluated. A complete ordered window can be
 		// anywhere in the frame. A prefix ending at the allocation frontier
 		// can instead be extended with just the remaining copies. Never
@@ -1717,7 +1733,7 @@ class FunctionCompiler {
 		return base;
 	}
 	callValues(opcode, target, values, node) {
-		const base = this.argumentWindow(values, node);
+		const base = this.argumentWindow(values, node, opcode);
 		const result = this.register(node);
 		this.emit(opcode, result, target, (values.length << 16) | base);
 		return result;
@@ -2074,7 +2090,10 @@ class FunctionCompiler {
 		const value = this.expression(declaration.initializer, kind), local = this.local(declaration.name);
 		if (local?.cell) { this.emit(OP.CELL_SET, local.register, value); return; }
 		const register = this.register(declaration); this.emit(OP.MOVE, register, value);
-		this.bind(declaration.name, { register, mutable: !constant });
+		const binding = { register, mutable: !constant };
+		this.bind(declaration.name, binding);
+		if (!this.fixedRegisters && this.compiler.localClassTags?.has(declaration))
+			binding.classTag = this.compiler.classes.classTag(this, declaration.name, register, declaration);
 		if (!constant) this.compiler.classes?.storeReceiverTag(this, declaration);
 	}
 	variables(list) {

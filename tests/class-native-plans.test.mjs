@@ -21,7 +21,7 @@ function inspect(source) {
 		});
 	};
 	const targets = name => body(name).filter(i => i.op === OP.CALL).map(i => functions[i.b].name.replace(/_\d+$/, ''));
-	return { body, targets };
+	return { body, targets, functions };
 }
 
 const factorySelections = `
@@ -54,7 +54,9 @@ test('private factories share inherited targets only across proven normal exits'
 	const { body, targets } = inspect(factorySelections);
 	assert.ok(!body('direct').some(i => i.op === OP.INVOKE_METHOD));
 	assert.ok(targets('direct').includes('BaseMeter_read'));
-	assert.ok(body('dynamic').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(!body('dynamic').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(body('dynamic').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.deepEqual(targets('dynamic').filter(n => n.endsWith('_read')).sort(), ['Alternate_read','BaseMeter_read']);
 	await compareTyped(t, factorySelections, [
 		'make 0', 'make 1', 'voltage current voltage other', 'make -1', 'caught',
 	], () => {});
@@ -101,13 +103,236 @@ console.log(fallsThrough(new A()), fallsThrough(new C()));
 test('switch exits, early returns and short-circuit guards prove direct receiver targets', async t => {
 	const {body, targets} = inspect(guardedFactories);
 	assert.ok(targets('shared').includes('Sensor_read'));
-	assert.ok(body('uncertain').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(!body('uncertain').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(body('uncertain').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.deepEqual(targets('uncertain').filter(n => n.endsWith('_read')).sort(), ['C_read','Sensor_read']);
 	assert.deepEqual(targets('guarded').filter(name => name.endsWith('_read')), ['Sensor_read', 'C_read']);
-	assert.ok(!body('guarded').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(!body('guarded').some(i => i.op === OP.INVOKE_METHOD || i.op === OP.CELL_GET ||
+		i.op === OP.VALUE_OP && [VALUE.CLASS_TAG, VALUE.IS_PROTOTYPE].includes(i.b)));
 	assert.deepEqual(targets('combined').filter(name => name.endsWith('_read')), ['C_read']);
 	await compareTyped(t, guardedFactories, [
 		'base base override base', 'base override false true', 'fallthrough', 'base override',
 	], () => {});
+});
+
+const taggedFactories = `
+class BaseTag {
+	constructor(public v: number) {}
+	read(n: number) { return this.v + n; }
+	get level() { return this.v; }
+	set level(n: number) { this.v = n; }
+}
+class GroupTag extends BaseTag {}
+class LeafTag extends GroupTag {
+	override read(n: number) { return this.v * n; }
+	override get level() { return this.v + 1; }
+	override set level(n: number) { this.v = n + 1; }
+}
+class TwinTag extends BaseTag {}
+function makeTag(i: number): BaseTag {
+	if (i === 0) return new BaseTag(10);
+	if (i === 1) return new GroupTag(20);
+	if (i === 2) return new LeafTag(30);
+	return new TwinTag(40);
+}
+function useTag(i: number) {
+	const value = makeTag(i);
+	value.level = value.level + 2;
+	return (value instanceof GroupTag ? 1000 : 0) + (value instanceof LeafTag ? 500 : 0) + value.read(2);
+}
+function inspectTag(x: BaseTag) {
+	return (x instanceof GroupTag ? 100 : 0) + (x instanceof LeafTag ? 50 : 0) +
+		(x instanceof TwinTag ? 25 : 0) + x.read(2);
+}
+console.log(useTag(0), useTag(1), useTag(2), useTag(3));
+console.log(inspectTag(new BaseTag(1)), inspectTag(new GroupTag(2)), inspectTag(new LeafTag(3)), inspectTag(new TwinTag(4)));
+`;
+
+test('factory results retain their most-derived slot with or without a class guard', async t => {
+	const { body, targets } = inspect(taggedFactories);
+	// The class tag is shared by the getter, setter, both guards and the call.
+	assert.equal(body('useTag').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.ok(!body('inspectTag').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	for (const name of ['useTag', 'inspectTag']) {
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD ||
+			i.op === OP.VALUE_OP && i.b === VALUE.IS_PROTOTYPE));
+		assert.deepEqual(targets(name).filter(n => n.endsWith('_read')).sort(), ['BaseTag_read', 'LeafTag_read']);
+	}
+	await compareTyped(t, taggedFactories, ['14 1024 1568 44', '3 104 156 31'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 218,/);
+		assert.match(ir, /%class_key_\d+ = fptoui double %class_number_\d+ to i32/);
+	});
+});
+
+test('the caller preserves guards with effects and can remove equivalent pure forwarding branches', async t => {
+	const source = `
+	class MeterBase { read(){return 11;} }
+	class FirstMeter extends MeterBase {}
+	class OtherMeter extends MeterBase { override read(){return 23;} }
+	class LastMeter extends OtherMeter {}
+	function plain(x:MeterBase) { return x.read(); }
+	function conditional(x:MeterBase) {
+		if (!(x instanceof OtherMeter)) return x.read();
+		return x.read();
+	}
+	function observe(x:MeterBase) {
+		if (x instanceof OtherMeter) console.log('override');
+		return x.read();
+	}
+	const a=new FirstMeter(), b=new LastMeter();
+	let sum=0;
+	for (let i=0;i<4;i++) {
+		sum+=conditional(i%2===0?a:b);
+		sum+=plain(i%2===0?a:b);
+	}
+	console.log(sum,observe(a),observe(b));`;
+	const { body, targets } = inspect(source);
+	assert.ok(!targets('startup').includes('conditional'));
+	assert.ok(!targets('startup').includes('plain'));
+	assert.ok(!body('observe').some(i => i.op === OP.INVOKE_METHOD || i.op === OP.CELL_GET ||
+		i.op === OP.VALUE_OP && i.b === VALUE.IS_PROTOTYPE));
+	await compareTyped(t, source, ['override', '136 11 23'], () => {});
+});
+
+test('an early call cannot suppress a constructor temporal dead zone', () => {
+	const { body } = inspect(`
+		class A { read(){return 1;} }
+		function check(a:A) { return a instanceof Later; }
+		console.log(check(new A()));
+		class Later extends A {}
+		console.log(check(new Later()));`);
+	assert.ok(body('check').some(i => i.op === OP.VALUE_OP && i.b === VALUE.IS_PROTOTYPE));
+});
+
+const staticInitializer = `
+function assess(value: Meter) { return value instanceof Meter; }
+class Meter {
+	constructor() { console.log('inner', this instanceof Meter); }
+	static initialized = assess(new Meter());
+}
+console.log(Meter.initialized);
+`;
+
+test('an external helper captures the outer class binding during static initialization', () => {
+	const { body, functions } = inspect(staticInitializer);
+	const startup = body('startup');
+	const outer = startup.find(i => i.op === OP.CELL && i.b === 65535);
+	const define = startup.find(i => i.op === OP.CLOSURE);
+	assert.equal(define.argc, 1);
+	assert.equal(define.start, outer.dest);
+	assert.ok(startup.findIndex(i => i.op === OP.CELL_SET && i.dest === outer.dest) >
+		startup.findIndex(i => i.op === OP.INVOKE && i.b === define.dest));
+
+	const definition = body(functions[define.b].name);
+	const inner = definition.find(i => i.op === OP.CELL && i.b === 65535);
+	const closure = name => definition.find(i => i.op === OP.CLOSURE && functions[i.b].name === name);
+	assert.ok(definition.some(i => i.op === OP.CELL_SET && i.dest === inner.dest));
+	assert.equal(closure('Meter_constructor').start, inner.dest);
+	assert.notEqual(inner.dest, 0);
+	assert.equal(closure('assess').start, 0);
+	assert.ok(body('assess').some(i => i.op === OP.CELL_GET && i.b === 0));
+});
+
+test('a static method forwards the outer class binding to a helper default argument', () => {
+	const { body, functions } = inspect(`
+		function check(value: Meter, matches = value instanceof Meter) { return matches; }
+		function relay(value: Meter) { return check(value); }
+		class Meter {
+			static read() { return relay(new Meter()); }
+			static initialized = Meter.read();
+		}
+		console.log(Meter.initialized);`);
+	const method = body(functions.find(f => f.name.startsWith('Meter_read_')).name);
+	const relay = method.find(i => i.op === OP.CLOSURE && functions[i.b].name === 'relay');
+	assert.equal(relay.argc, 1);
+	assert.notEqual(relay.start, method.find(i => i.op === OP.CELL_GET).b);
+	assert.ok(body('relay').some(i => i.op === OP.CLOSURE && functions[i.b].name === 'check' && i.argc === 1));
+	assert.ok(body('check').some(i => i.op === OP.CELL_GET && i.b === 0));
+});
+
+test('static construction sees the inner class before an external helper traps', t =>
+	compareTyped(t, staticInitializer, ['inner true'], () => {}, 'Cannot access lexical variable before initialization'));
+
+test('one class test or virtual slot inside a loop reads the invariant ID before its back edge', () => {
+	const {body} = inspect(`
+		class A { read() { return 1; } }
+		class B extends A { override read() { return 2; } }
+		function make(flag:boolean): A { if (flag) return new A(); return new B(); }
+		function measure(x:A) {
+			let n = 0;
+			for (let i = 0; i < 8; i++) if (x instanceof B) n++;
+			return n;
+		}
+		function apply(flag:boolean) {
+			const x = make(flag);
+			let n = 0;
+			for (let i = 0; i < 8; i++) n += x.read();
+			return n;
+		}
+		function different() {
+			let n = 0;
+			for (let i = 0; i < 8; i++) {
+				const x = make(i === 0);
+				n += x.read();
+			}
+			return n;
+		}
+		console.log(measure(make(true)), measure(make(false)), apply(true), apply(false), different());
+	`);
+	for (const name of ['measure', 'apply', 'different']) {
+		const ops = body(name);
+		const poll = ops.findIndex(op => op.op === OP.POLL);
+		const tags = ops.flatMap((op, i) => op.op === OP.VALUE_OP && op.b === VALUE.CLASS_TAG ? [i] : []);
+		assert.ok(poll >= 0);
+		assert.equal(tags.length, 1);
+		assert.equal(tags[0] < poll, name !== 'different', name);
+	}
+});
+
+test('captured state leaves a closed receiver on direct inherited slots', () => {
+	const {body, targets} = inspect(`
+		class A { read(){return 1;} get level(){return 3;} }
+		class B extends A { override read(){return 2;} override get level(){return 4;} }
+		class C extends B {}
+		let n = 0;
+		function apply(a:A){n++; return a.read() + a.level;}
+		console.log(apply(new A()), apply(new B()), apply(new C()), n);
+	`);
+	assert.equal(body('apply').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.ok(!body('apply').some(i => i.op === OP.INVOKE_METHOD));
+	assert.deepEqual(targets('apply').filter(name => name.endsWith('_read')).sort(), ['A_read','B_read']);
+});
+
+test('a transitive default argument capture keeps the class ID available without a selector', async t => {
+	const source = `
+		class A {}
+		class B extends A {}
+		let counter = 0;
+		function bump(n = ++counter) { return n; }
+		function check(x: A) { bump(); return x instanceof B; }
+		console.log(check(new A()), check(new B()), counter);
+	`;
+	const {body} = inspect(source);
+	assert.ok(body('check').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	await compareTyped(t, source, ['false true 2'], () => {});
+});
+
+test('a relay can carry a guard selector to a later private helper without reading the prototype', () => {
+	const {body, targets} = inspect(`
+		class ReadBase { read(){return 1;} }
+		class Cal extends ReadBase { override read(){return 2;} }
+		class Sub extends Cal {}
+		class Other extends ReadBase {}
+		function relay(x:ReadBase){return testValue(x);}
+		function testValue(x:ReadBase){return x instanceof Cal ? x.read():x.read()+2;}
+		const a = new Sub(), b=new Other();
+		console.log(relay(a),relay(b));
+	`);
+	assert.deepEqual(targets('testValue').sort(), ['Cal_read', 'ReadBase_read']);
+	for (const name of ['testValue', 'relay']) {
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD ||
+			i.op === OP.VALUE_OP && [VALUE.CLASS_TAG, VALUE.IS_PROTOTYPE].includes(i.b)));
+	}
 });
 
 const indexedReceivers = `
@@ -280,9 +505,14 @@ test('unknown writes, destructuring, captures and exceptions cannot leave a stal
 		function capture(){let op=new A(); const change=()=>{op=new B();}; change(); return op.run();}
 		function attempt(){let op=new A();try{op=new B();}catch{}return op.run();}
 		function escape(other:A){let op=new A();op=other;return op.run();}
+		const indirect = escape;
+		function storedParam(other:A){let op=new A();op=other;return op.run();}
 		function replacement(op:A){op=new B();return op.run();}
 		function assigned(flag:boolean){let op=new A();[op]=[new B()];if(flag)op=new A();return op.run();}
-		console.log(capture(),attempt(),escape(new B()),escape(new A()),replacement(new A()),assigned(false));`);
+		console.log(capture(),attempt(),escape(new B()),indirect(new A()),replacement(new A()),assigned(false));
+		console.log(storedParam(new A()),storedParam(new B()));`);
+	assert.ok(body('storedParam').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.ok(!body('storedParam').some(i => i.op === OP.INVOKE_METHOD));
 	for (const name of ['capture','attempt','escape','replacement','assigned'])
 		assert.ok(body(name).some(i => i.op === OP.INVOKE_METHOD), name);
 });
@@ -745,10 +975,13 @@ test('forwarding cannot invent a selector for captured or escaped parameters', (
 	const captured = chain.replace('function enterStep', 'let bias=1; function enterStep')
 		.replace('return relayStep(item,x)+1', 'return relayStep(item,x)+bias');
 	const escaped = chain + '\nconst indirect=relayStep; console.log(indirect(new ScaleOp(),2));';
-	for (const source of [captured, escaped]) {
-		const { body } = inspect(source);
-		assert.ok(body('finalStep').some(i => i.op === OP.INVOKE_METHOD));
-	}
+	// A capture prevents an extra selector parameter, but every actual
+	// class is still known. An escaped function has a genuinely open set.
+	const closed = inspect(captured);
+	assert.ok(closed.body('relayStep').some(i => i.op === OP.CALL && i.argc === 2));
+	assert.ok(closed.body('finalStep').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.deepEqual(closed.targets('finalStep').sort(), ['AddOp_run','OffsetOp_run','ScaleOp_run']);
+	assert.ok(inspect(escaped).body('finalStep').some(i => i.op === OP.INVOKE_METHOD));
 });
 
 test('mixed layout and closed selector execution agree across interpreter and native resets', { timeout: 300000 }, async t => {
@@ -768,4 +1001,63 @@ test('mixed layout and closed selector execution agree across interpreter and na
 		'9 15 13 27 5',
 		'9 12 6',
 	], () => {});
+});
+
+const storedTags = `
+class BaseValue {
+	constructor(public n: number) {}
+	read() { return this.n; }
+}
+class FirstValue extends BaseValue {}
+class SecondValue extends BaseValue {}
+class NestedValue extends SecondValue {}
+class OtherValue extends BaseValue { override read() { return this.n * 2; } }
+function inspectValue(v: BaseValue) {
+	return (v instanceof SecondValue ? 100 : 0) + (v instanceof NestedValue ? 10 : 0) + v.read();
+}
+function relayValue(v: BaseValue) { return inspectValue(v); }
+function changeValue() {
+	let item: BaseValue = new FirstValue(1);
+	for (let i = 0; i < 4; i++) {
+		if (i === 1) item = new SecondValue(2);
+		if (i === 2) item = new NestedValue(3);
+		if (i === 3) item = new OtherValue(4);
+		console.log(item instanceof FirstValue, item instanceof SecondValue, item.read(), relayValue(item));
+	}
+}
+function sameMethod(flag: boolean) {
+	let v: BaseValue = new FirstValue(5);
+	const before = v instanceof FirstValue;
+	if (flag) v = new SecondValue(6);
+	console.log(before, v instanceof FirstValue, v instanceof SecondValue);
+}
+function factory(flag: boolean): BaseValue {
+	if (flag) return new OtherValue(7);
+	return new NestedValue(8);
+}
+function mixedStore(flag: boolean) {
+	let v: BaseValue = new FirstValue(0);
+	if (flag) v = factory(flag);
+	console.log(v instanceof OtherValue, v.read());
+}
+changeValue();
+sameMethod(false);
+sameMethod(true);
+mixedStore(false);
+mixedStore(true);`;
+
+test('local stores keep sibling IDs distinct across inherited calls and private relays', async t => {
+	const { body, targets } = inspect(storedTags);
+	for (const name of ['changeValue', 'inspectValue', 'sameMethod', 'mixedStore']) {
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD ||
+			i.op === OP.VALUE_OP && i.b === VALUE.IS_PROTOTYPE), name);
+		if (name !== 'mixedStore')
+			assert.ok(!body(name).some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG), name);
+	}
+	assert.ok(body('mixedStore').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.deepEqual(targets('inspectValue').sort(), ['BaseValue_read', 'OtherValue_read']);
+	await compareTyped(t, storedTags, [
+		'true false 1 1', 'false true 2 102', 'false true 3 113', 'false false 8 8',
+		'true true false', 'true false true', 'false 0', 'true 14',
+	], ir => assert.match(ir, /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 218,/));
 });

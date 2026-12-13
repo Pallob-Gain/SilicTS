@@ -13,7 +13,7 @@ const NUMBER = 11, BOOL = 12;
 // result. No type assertion or structural annotation can introduce a layout.
 export function argumentLayouts(compiler, state) {
 	const { checker, graph } = compiler;
-	const { uses, fields, sealed, constructors, closed, localRecords, projections,
+	const { uses, fields, managedFields, sealed, constructors, closed, localRecords, projections,
 		binding, inner, outer, keyOf, shape, scalar, kindOf, chainRead, asserted } = state;
 	const calls = new Map(), visited = new Set(), scalarArgs = new Map();
 
@@ -71,7 +71,7 @@ export function argumentLayouts(compiler, state) {
 	const deferred = [], memberUses = new Map();
 	function prove(first) {
 		const queue = new Set([first]), origins = new Map(), reads = [], edges = [];
-		let identity = false;
+		let identity = false, observesPrototype = false;
 		function source(input) {
 			const node = inner(input);
 			if (ts.isConditionalExpression(node)) return source(node.whenTrue) && source(node.whenFalse);
@@ -123,6 +123,8 @@ export function argumentLayouts(compiler, state) {
 			if (ts.isBinaryExpression(use) &&
 				[K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.InstanceOfKeyword].includes(use.operatorToken.kind)) {
 				identity = true;
+				if (use.operatorToken.kind === K.InstanceOfKeyword && compiler.classGuards?.get(use)?.value === undefined)
+					observesPrototype = true;
 				return true;
 			}
 			if (ts.isReturnStatement(use)) {
@@ -157,11 +159,17 @@ export function argumentLayouts(compiler, state) {
 			const type = checker.getTypeAtLocation(target), prop = checker.getPropertyOfType(type, key);
 			if (!prop || prop.flags & ts.SymbolFlags.Optional || type.isUnion() ||
 				!compiler.libraryLanguage.object(type) || compiler.libraryLanguage.array(type)) return false;
-			const kind = kindOf(checker.getTypeOfSymbolAtLocation(prop, prop.valueDeclaration ?? use));
-			const write = ts.isAssignmentTarget(access);
-			if (write && !state.stableWrite(access, kind) &&
-				!(assignment(context) && context.left === access && producer(context.right) === kind)) return false;
-			reads.push({ decl, use, key, kind, write });
+			const actual = checker.getTypeOfSymbolAtLocation(prop, prop.valueDeclaration ?? use);
+			const kind = kindOf(actual), write = ts.isAssignmentTarget(access);
+			// A traced field can hold a new owner. Require a simple assignment
+			// to a proven own data property. Never infer scalar bits from it.
+			const managed = !kind && !!(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object));
+			if (write) {
+				const store = assignment(context) && context.left === access;
+				if (kind ? !state.stableWrite(access, kind) && !(store && producer(context.right) === kind)
+					: !managed || !store) return false;
+			}
+			reads.push({ decl, use, key, kind, write, managed });
 			return true;
 		}
 
@@ -205,14 +213,21 @@ export function argumentLayouts(compiler, state) {
 			r.kind = plan.kind;
 		}
 		const scalars = reads.filter(r => r.kind && !r.member);
-		for (const { key, kind, write, member } of reads) {
+		for (const { key, kind, member } of reads) {
 			if (member) continue;
-			if (!kind && write) return;
 			for (const own of origins.values()) if (own.get(key) !== kind) return;
 		}
 		for (const { use, key, kind } of scalars) fields.set(use, { key, kind });
+		for (const { use, key, managed } of reads) if (managed) managedFields.set(use, { key });
+		// A single proven scalar still benefits from an offset when this
+		// mixed object crosses a private call and the callee reads it.
+		if (scalars.length && reads.some(r => r.managed)) {
+			for (const node of origins.keys()) if (ts.isObjectLiteralExpression(node)) state.sharedRecords.add(node);
+		}
 		function finalize() {
-			if (!identity) for (const [literal, own] of origins) {
+			// Equality requires the allocation and a stable identity, but only
+			// instanceof needs the prototype. Traced slots always stay rooted.
+			if (!observesPrototype) for (const [literal, own] of origins) {
 				if (constructors.has(literal)) closed.add(literal);
 				if ([...own.values()].every(Boolean)) sealed.add(literal);
 			}

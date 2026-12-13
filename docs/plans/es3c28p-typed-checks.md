@@ -1496,3 +1496,124 @@ After uploading to the test board, capture the USB serial output at
 115200 baud. Each `NATIVE` row gives the round, five batch times in table
 order and three check values. Require all 25 measured rows and
 `NATIVE done` before computing the medians.
+
+## Class identity and borrowed calls on ES3C28P
+
+On 2026-12-13 the same ES3C28P ran two offline controls with the USB
+console, UVM38, AOT ABI 9 and the speed profile. Each table gives the median
+elapsed microseconds per batch, including the loop and accumulation.
+The timers exclude explicit scheduler yields and logging. No empty-loop
+cost was subtracted.
+
+### Selecting an inherited method
+
+[The class control](../../tests/fixtures/native-class-identity.ts) receives
+one of three actual classes through a factory. `Direct` inherits
+`Reading.read()`, `Calibrated` overrides it and `Derived` inherits the
+override. In 30 rounds, each of the four sums had to be 128, 256 or 256
+respectively. All matched. Discarding the first three rounds leaves
+nine rounds for each class.
+
+| 128 iterations | Direct | Calibrated | Derived | All 27 rounds |
+|---|---:|---:|---:|---:|
+| Cached ID against the Calibrated subtree | 52 | 55 | 50 | 52 |
+| Same object against a mutable constructor | 3,776 | 3,745 | 3,773 | 3,773 |
+| Call without a guard | 46 | 46 | 47 | 47 |
+| Call with a guard | 50 | 51 | 51 | 51 |
+
+The fixed constructor lets LLVM compare an integer against a class range.
+The compiler reads the immutable ID once **before** the timer. In this
+control the cached check took about 1/73 of the prototype-walk time.
+A first version used comparison helpers and took 502 µs. The two methods
+return literals, so their bodies can disappear after target selection.
+These figures describe the loops. They do not establish a universal
+per-call cost or parity with hand-written C++.
+
+### Combined workload
+
+The [previous control](#paired-native-paths-on-es3c28p) and the current
+[fixture](../../tests/fixtures/native-phase-check.ts) use the same inputs,
+speed profile and 32 KiB caches. Both use rounds 4–28 after four warm-ups.
+
+| Batch | Previous `ff3b462c6` (µs) | Current (µs) | Time saved |
+|---|---:|---:|---:|
+| Eight 256-element f32 additions | 2,481 | 2,474 | 0.3% |
+| 128 conditional string lengths | 2,394 | 641 | 73.2% |
+| 128 calls alternating inherited and overridden targets | 22,269 | 638 | 97.1% |
+| 32 nested JSON reads with alternating key orders | 1,807 | 1,483 | 17.9% |
+| 128 pairs of ready scalar awaits | 2,278 | 1,731 | 24.0% |
+
+The packed timing difference is within measurement noise. The length
+control passes literal strings. The compiler can select between their
+UTF-16 lengths using the original flag, which it evaluates once. Before
+this specialization, the same source took 1,578 µs using the borrowed
+length path. [Separate tests](../../tests/reference-calls.test.mjs)
+exercise runtime strings, effects, failure locations and quota limits.
+
+During integration the JSON batch rose to 2,292 µs. Folding the private
+scalar decoder into the loop brought it to 1,671 µs. The final linked
+image measured 1,483 µs. The final package also keeps the scalar
+consumer check and maps the parse to its source line. Layout changed between links, so the difference
+between those last two values cannot be attributed to the decoder alone.
+The decoder still validates discarded values, including required siblings.
+Each round returned 765, 2,464 and 8,128. No panic, watchdog report or
+console error appeared. The original Display image was restored and the
+console snapshot showed both buttons and the brightness control.
+
+| Build measurement | Previous | Current |
+|---|---:|---:|
+| Application image (bytes) | 774,592 | 770,736 |
+| External assets (bytes) | 0 | 0 |
+| Static internal RAM (bytes) | 76,891 | 76,891 |
+
+The separate class control used 613,984 application bytes and 76,711
+static internal RAM bytes. Neither fixture measures peak heap, task stack
+high-water marks or Music playback. Use the
+[paired build commands](#repeating-the-paired-timing-control) for the
+combined case. For the class control replace `native-phase-check.ts`
+with `native-class-identity.ts` and use a separate output directory.
+Each `IDENTITY` line contains the round, four timings in table order,
+and the four sums. Require `IDENTITY done` before accepting the run.
+
+### Memory during bundled playback
+
+We repeated the [muted Music control](#private-factory-views-during-music-playback)
+with the current compiler. The earlier forwarded-view build serves as a
+reference for the same application. This compares two checkpoints and
+does not isolate the cost of one compiler change. Both used the public
+configuration, bundled PCM, USB profiling, no drive scan and the same
+1,810,920 external asset bytes. The compiler reproduced the exact package
+after the local receiver changes.
+
+| Measure | Earlier forwarded views | Current |
+|---|---:|---:|
+| Calls after warm-up | 53 | 52 |
+| Median including yields | 29.987 ms | 30.651 ms |
+| 90th percentile | 41.647 ms | 41.274 ms |
+| Minimum free internal heap | 92,727 B | 92,727 B |
+| Minimum free main stack | 35,628 B | 35,628 B |
+| Free PSRAM at 12 seconds | 7,811,936 B | 7,812,284 B |
+| Static internal RAM | 165,867 B | 165,867 B |
+| Application image | 2,712,544 B | 2,718,528 B |
+
+The current median increased 2.2% and the 90th percentile fell 0.9%.
+One short capture per image cannot establish a consistent change in
+drawing speed. The image grew by 5,984 bytes. Internal heap and main stack
+headroom were unchanged. The PSRAM value is a sample, so its minimum
+over the run is unknown.
+
+The console showed zero volume before the first click. Playback then
+reported the offline source, Playing and Paused. This excludes radio,
+microphone and external services. Audio underruns and physical touch
+latency were not measured. The uploader verified the restored Display
+image and a fresh snapshot showed both buttons and the brightness control.
+
+For a size cross-check we compared the two Music ELFs with
+`xtensa-esp-elf-nm -C --defined-only -S`, counting each symbol start once.
+Generated `uvm_aot_fn_*` bodies grew by 153 bytes in total. Frame entry,
+argument handling, collection and value dispatch also changed between
+builds. Absolute symbol sizes can shift when LLVM partitions a function
+differently. Their sums exclude gaps and unlabelled bytes. The new Music
+IR uses 16 partial loans and five full loans with return-transfer hints
+among 652 static `uvm_aot_prepare_call` sites. These are code counts,
+not measured execution frequencies.

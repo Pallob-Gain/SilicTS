@@ -6,12 +6,16 @@ use uvm_runtime::{aot, Package};
 pub const MAX_INSTRUCTIONS: usize = uvm_runtime::MAX_EXECUTABLE_BYTES / 8;
 
 fn argument_window(window: usize, registers: usize) -> Result<usize, String> {
+    register_window(window, registers, uvm_runtime::MAX_CALL_ARGUMENTS)
+}
+
+fn register_window(window: usize, registers: usize, limit: usize) -> Result<usize, String> {
     if window > u32::MAX as usize {
         return Err("invalid AOT argument window".into());
     }
     let count = window >> 16;
     let first = window & 0xffff;
-    if count > uvm_runtime::MAX_CALL_ARGUMENTS
+    if count > limit
         || (count == 0 && window != 0)
         || first.checked_add(count).is_none_or(|end| end > registers)
     {
@@ -207,48 +211,6 @@ impl Program {
         (*register < callee.arity && callee.releases.is_empty()
             && self.call_window(caller, target, args) & aot::BORROW_SUFFIX != 0).then_some(*register)
     }
-
-    /// Lend a read-only argument window across a synchronous call. A
-    /// suffix overlaps the parameter prefix, while other windows move
-    /// temporarily. Neither keeps a pointer across frame arena growth.
-    /// Every edge must preserve all inputs, including a thrown exception.
-    pub(crate) fn call_window(&self, caller: &Function, target: usize, args: usize) -> usize {
-        let count = args >> 16;
-        if self.abi_version != aot::TYPED_ABI_VERSION
-            || count == 0 || count > uvm_runtime::MAX_CALL_ARGUMENTS
-            || (args & 0xffff) + count > caller.registers || caller.verified_tags.is_empty()
-        {
-            return args;
-        }
-        let first = args & 0xffff;
-        if first + count != caller.registers
-            && (first..first + count).all(|r| caller.storage_free(r))
-        {
-            // A pure scalar copy has no root traffic to eliminate.
-            return args;
-        }
-        let callee = &self.functions[target];
-        if callee.is_async || callee.is_generator || callee.verified_tags.is_empty()
-            || callee.arity != count || callee.rest_index.is_some()
-            || callee.releases.iter().any(|m| (m.first as usize) < count
-                && (m.first as usize) + (m.dead.trailing_zeros() as usize) < count)
-        {
-            return args;
-        }
-        for block in &callee.blocks {
-            if block.catch.is_some_and(|c| c.register < count)
-                || crate::values::writes(block.operation).into_iter().flatten().any(|r| r < count)
-                // The last-leaf/string hints are optional transfers. The
-                // machine copies on escape from a borrowed parameter.
-                // MOVE_OWNED changes the logical charge, so never elide it.
-                || matches!(block.operation, Operation::Value { opcode: 3, b, c, .. }
-                    if b < count && !matches!(c, 0 | aot::MOVE_LAST_STRING | aot::MOVE_LAST_LEAF))
-            {
-                return args;
-            }
-        }
-        args | aot::BORROW_SUFFIX
-    }
 }
 
 // Use only verified package facts here. An inspection Program may be edited,
@@ -299,7 +261,7 @@ fn fold_verified_tags(blocks: &mut [Block], register_tag: impl Fn(usize) -> Opti
 }
 
 // A field name with one position across all packed layouts needs no
-// linear walk. Conflicting positions retain ordinary lookup. The high
+// linear walk. Conflicts need a separate receiver proof below. The high
 // byte is private to typed AOT and carries no source-package authority.
 fn field_positions(constants: &[aot::Constant]) -> std::collections::HashMap<(&str, u8), usize> {
     let mut positions = std::collections::HashMap::new();
@@ -316,6 +278,57 @@ fn field_positions(constants: &[aot::Constant]) -> std::collections::HashMap<(&s
     positions
 }
 
+// When unrelated layouts put a key at different positions, follow only
+// exact reaching allocations and their copies. Different definitions in a
+// live register (including catch writes) cannot supply a common position.
+fn local_field_positions(function: &mut Function, constants: &[aot::Constant]) {
+    use crate::values::{Definition, Values};
+    use Operation::Value;
+    if !function.blocks.iter().any(|b| matches!(b.operation, Value { opcode: 72, .. }))
+        || !function.blocks.iter().any(|b| matches!(b.operation,
+            Value { opcode: 73 | 74, c, .. } if c >> 24 == 0))
+    {
+        return;
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Origin { Layout(usize), Copy(usize), Other }
+    let values = Values::new(function);
+    let mut origins = vec![None; values.len()];
+    for (definition, id) in values.definitions(function) {
+        let origin = match definition {
+            Definition::Instruction(pc, 0) => match function.blocks[pc].operation {
+                Value { opcode: 72, b, .. } => Origin::Layout(b),
+                Value { opcode: 3, b, .. } => values.read(pc, b).map_or(Origin::Other, Origin::Copy),
+                _ => Origin::Other,
+            },
+            _ => Origin::Other,
+        };
+        if origins[id].replace(origin).is_some_and(|other| other != origin) {
+            origins[id] = Some(Origin::Other);
+        }
+    }
+    for block in &mut function.blocks {
+        let Value { opcode: 73 | 74, b, c, .. } = &mut block.operation else { continue };
+        if *c >> 24 != 0 { continue; }
+        let aot::Constant::String(key) = &constants[*c & 0xffff] else { continue };
+        let Some(mut value) = values.read(block.pc, *b) else { continue };
+        // A cyclic copy chain or a distant origin keeps the checked search.
+        for _ in 0..16 {
+            match origins[value] {
+                Some(Origin::Copy(source)) => value = source,
+                Some(Origin::Layout(index)) => {
+                    let aot::Constant::RecordLayout(fields) = &constants[index] else { break };
+                    if let Some(slot) = fields.iter().position(|(name, kind)| name == key && *kind == (*c >> 16) as u8) {
+                        *c |= (slot + 1) << 24;
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
 impl Program {
     pub fn from_package(package: &Package) -> Result<Self, String> {
         let mut program = Self::lower(package.aot_ir())?;
@@ -326,6 +339,7 @@ impl Program {
         program.fingerprint = fingerprint;
         let bindings = crate::bindings::Bindings::verified(package);
         let direct_only = package.aot_direct_only();
+        let depths = package.aot_depth_bounds();
         let positions = field_positions(&program.constants);
         // Only an immutable, fully verified package can supply presence facts.
         // Never trust source assertions, speculative scalar kinds or edited IR.
@@ -338,6 +352,7 @@ impl Program {
                 .collect();
             function.bindings = bindings.clone();
             function.bindings.direct_only = direct_only[id];
+            function.bindings.depth_bound = Some(depths[id]);
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
@@ -360,6 +375,7 @@ impl Program {
                     };
                 }
             }
+            local_field_positions(function, &program.constants);
             function.fuse_transfers();
         }
         Ok(program)
@@ -669,13 +685,13 @@ impl Program {
                             };
                             // The first argument is the prototype. The remaining
                             // registers supply exactly one value per layout key.
-                            let count = argument_window(c, function.registers)?;
+                            let count = register_window(c, function.registers, uvm_runtime::MAX_RECORD_FIELDS + 1)?;
                             if fields.is_empty() || count != fields.len() + 1 {
                                 return Err("invalid AOT STRUCT_NEW argument count".into());
                             }
                         }
                         if matches!(opcode, 73 | 74) {
-                            if !(1..=12).contains(&((c >> 16) & 255)) || c >> 24 > 64
+                            if !(1..=12).contains(&((c >> 16) & 255)) || c >> 24 > uvm_runtime::MAX_RECORD_FIELDS
                                 || (c >> 24 != 0 && self.abi_version != aot::TYPED_ABI_VERSION) {
                                 return Err("invalid AOT field kind".into());
                             }
@@ -871,6 +887,47 @@ mod tag_tests {
         assert_eq!(positions[&("x", 11)], 0);
         assert_eq!(positions[&("x", 1)], 1);
         assert_eq!(positions[&("y", 11)], 2);
+    }
+
+    #[test]
+    fn local_field_positions_follow_copies_but_reject_conflicting_joins_and_catch_writes() {
+        use Operation::{Branch, Call, Jump, Return, Value};
+        let constants = [
+            aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)]),
+            aot::Constant::RecordLayout(vec![("y".into(), 11), ("x".into(), 11)]),
+            aot::Constant::String("x".into()),
+        ];
+        let field = 11 << 16 | 2;
+        let make = |b| Value { opcode: 72, a: 3, b, c: 3 << 16 };
+        let read = |b| Value { opcode: 73, a: 5, b, c: field };
+        let mut f = Function {
+            name: "ordinal".into(), registers: 6, arity: 3, captures: 0,
+            verified_tags: vec![None; 6], suspensions: vec![], releases: vec![],
+            bindings: Default::default(), is_async: false, is_generator: false,
+            receives_this: false, rest_index: None, modern_values: true, handlers: vec![],
+            blocks: [
+                make(0),
+                Value { opcode: 3, a: 4, b: 3, c: 0 },
+                read(4),
+                make(1),
+                Value { opcode: 74, a: 5, b: 3, c: field },
+                Branch { register: 1, when_false: 8 },
+                make(0),
+                Jump { target: 9 },
+                make(1),
+                read(3),
+                make(1),
+                Call { target: 0, destination: 5, arguments: 0 },
+                read(3),
+                Return { register: 5 },
+            ].into_iter().enumerate().map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
+        };
+        f.blocks[11].catch = Some(CatchTarget { block: 12, register: 3 });
+        local_field_positions(&mut f, &constants);
+        for (pc, ordinal) in [(2, 1), (4, 2), (9, 0), (12, 0)] {
+            let Value { c, .. } = f.blocks[pc].operation else { panic!() };
+            assert_eq!(c, field | ordinal << 24, "at {pc}");
+        }
     }
 
     #[test]

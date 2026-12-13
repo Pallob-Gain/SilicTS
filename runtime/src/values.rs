@@ -130,8 +130,10 @@ impl Object {
     }
     // Undefined marks an explicit null prototype. A class has a callable
     // initializer, or Null when only its static identity can be observed.
+    // A number belongs to a prototype, never a constructor. It identifies
+    // the defining class without adding any bytes to ordinary instances.
     pub(super) fn has_implicit_prototype(&self) -> bool {
-        self.constructor.is_none()
+        matches!(self.constructor, None | Some(Value::Number(_)))
     }
 }
 // Retain the pre-shape logical allocation charge independently of physical storage.
@@ -292,9 +294,9 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-delete")))]
         25 => count == 2,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
-        26 => count == 3,
+        26 => count == 3 || count == 4,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
-        27 | 28 => count == 1,
+        27 | 28 | 218 => count == 1,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots")))]
         30 | 45 => count == 3,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-private-slots")))]
@@ -330,8 +332,43 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
         1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
             | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
             | 130..=131 | 133..=139
-            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217
+            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218
     )
+}
+
+// Class identity is separate from the writable "constructor" property.
+// Read the prototype's hidden slot by reference, with no Rc traffic.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+#[inline]
+pub(super) fn class_tag(value: &Value) -> Result<Value> {
+    if let Value::Object(owner) = value {
+        if let Some(proto) = &owner.borrow().prototype {
+            if let Some(Value::Number(id)) = proto.borrow().constructor {
+                return Ok(Value::Number(id));
+            }
+        }
+    }
+    Err(super::typed::panic::typed_violation())
+}
+
+#[test]
+fn class_ids_are_checked_immutable_and_separate_from_ordinary_properties() {
+    let mut registry = Registry::default();
+    let prototype = registry.new_object(None, 0).unwrap();
+    let child = registry.new_object(Some(object(&prototype).unwrap().clone()), 0).unwrap();
+    assert!(class_tag(&child).is_err());
+    for id in [0.0, -1.0, 0.5, f64::INFINITY, f64::NAN, u32::MAX as f64 + 1.0] {
+        assert!(registry.operation(26, &[&Value::Null, &prototype, &Value::Null, &Value::Number(id)], 0).is_err());
+    }
+    let tag = Value::Number(u32::MAX as f64);
+    let definition = [&Value::Null, &prototype, &Value::Null, &tag];
+    registry.operation(26, &definition, 0).unwrap();
+    assert!(registry.operation(26, &definition, 0).is_err());
+    assert!(registry.operation(27, &[&prototype], 0).is_err());
+    registry.set_key(&prototype, "constructor", Value::Number(7.0), 0).unwrap();
+    registry.set_key(&child, "constructor", Value::Number(8.0), 0).unwrap();
+    assert!(matches!(class_tag(&child), Ok(Value::Number(n)) if n == u32::MAX as f64));
+    assert!(!object(&prototype).unwrap().borrow().is_class());
 }
 
 pub(super) fn truthy(value: &Value) -> bool {
@@ -1899,7 +1936,14 @@ impl Registry {
                 if !matches!(args[0], Value::Callable(_) | Value::Null) {
                     return Err("invalid class initializer".into());
                 }
-                object(args[1])?;
+                let prototype = object(args[1])?;
+                if let Some(tag) = args.get(3) {
+                    if !matches!(tag, Value::Number(id) if *id >= 1.0 && *id <= u32::MAX as f64 && *id == (*id as u32) as f64)
+                        || prototype.borrow().constructor.is_some()
+                    {
+                        return Err("invalid class tag".into());
+                    }
+                }
                 let base = match args[2] {
                     Value::Null | Value::Undefined => None,
                     v => {
@@ -1918,8 +1962,13 @@ impl Registry {
                 p.enumerable = false;
                 p.configurable = false;
                 self.put(o, p, other)?;
+                if let Some(&tag) = args.get(3) {
+                    prototype.borrow_mut().constructor = Some(tag.clone());
+                }
                 value
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
+            218 => class_tag(args[0])?,
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-ops")))]
             27 => object(args[0])?
                 .borrow()

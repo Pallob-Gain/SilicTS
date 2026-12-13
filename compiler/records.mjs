@@ -15,9 +15,7 @@ export function fitsRecordBody(fields, minimumScalars = 1) {
 		if (!width) return false;
 		numeric = ((numeric + width - 1) & -width) + width;
 	}
-	// A mixed record needs a complete STRUCT_NEW window, including one
-	// prototype slot. The scalar-only incremental builder still accepts 64.
-	return numeric <= 512 && (!roots || (fields.length <= 31 && fields.length - roots >= minimumScalars));
+	return numeric <= 512 && (!roots || fields.length - roots >= minimumScalars);
 }
 
 export function recordLayout(compiler, node, allowMixed = false) {
@@ -44,9 +42,9 @@ export function recordLayout(compiler, node, allowMixed = false) {
 	}
 	// All eligible mixed payloads keep numeric words and traced roots
 	// in one allocation. Reference-only literals retain ordinary shapes.
-	// A persistent module record is shared across calls, so a single
-	// proven scalar is enough to justify the mixed payload.
-	if (!fitsRecordBody(fields, compiler.typedHeap?.moduleRecords?.has(node) ? 1 : 2)) return;
+	// When a private helper or a module callback shares the owner, a
+	// single proven scalar is enough to justify the mixed payload.
+	if (!fitsRecordBody(fields, compiler.typedHeap?.sharedRecords?.has(node) ? 1 : 2)) return;
 	return reserveLayout(compiler, fields, bytes);
 }
 

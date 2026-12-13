@@ -8,6 +8,14 @@ Continue through the final roadmap stage and its verification unless the user as
 
 ## Current work on dev
 
+The [latest local work](es3c28p-typed-checks.md#class-identity-and-borrowed-calls-on-es3c28p)
+covers class identity, inherited dispatch, fixed records, borrowed calls,
+literal lengths, typed JSON projections and ready scalar frames.
+The class probe checks three receiver types and both forms of a call.
+Read the [stage table](roadmap.md#remaining-work-from-s2a-to-s5) for
+the remaining representation and measurement work. Keep mutable
+constructors and potentially replaced implementations on checked paths.
+
 The published [checkpoint](changes.md#native-integration-and-linked-image)
 on `dev` is `51223acf0`. The [follow-up](changes.md#combined-native-path-verification)
 covers the eight rows of the [stage table](roadmap.md#remaining-work-from-s2a-to-s5).
@@ -36,6 +44,8 @@ captures, machine-specific workflow output and private configuration local.
   callbacks with the [record argument](../../tests/argument-layouts.test.mjs)
   and [module owner](../../tests/module-owners.test.mjs) tests.
   Multiple private factory exits can share one inherited implementation.
+  If multiple targets remain, verify the actual class interval and the
+  selected override through both a factory and a base-typed parameter.
   Check switch fallthrough, reachable overrides and guarded exits with
   [class dispatch](../../tests/class-native-plans.test.mjs).
   S2b selects [nested paths](../../tests/json-projection.test.mjs) of up to
@@ -49,7 +59,8 @@ captures, machine-specific workflow output and private configuration local.
 - S3a can split a read-only parameter into native fields. Check the
   [borrowed return](../spec/aot-abi-v9.md#projecting-a-borrowed-return)
   and [return tests](../../tests/reference-calls.test.mjs) for conditional
-  joins followed by a field read, length or comparison. Preserve charge
+  joins followed by a field read, length or comparison. Check dynamic
+  strings separately from literal lengths. Preserve charge
   and release order on failure. S3b includes nested callbacks, a captured
   read-only channel and small named packed mappers used twice.
 - S4 covers private iterator factories, scalar writebacks, immediate await

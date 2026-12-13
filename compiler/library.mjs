@@ -4,6 +4,7 @@ import { recordLayout, sameLiteralRecord } from './records.mjs';
 import { bindReceiver } from './scalar-dispatch.mjs';
 import { bindCarried } from './carried-classes.mjs';
 import { jsonSchema, literalJsonRecord, projectJsonSchema, requestSchema } from './json-schema.mjs';
+import { typedParse } from './json-projection.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -25,7 +26,7 @@ export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	GETTER: 18, SETTER: 19, ACCESSOR: 20, GET_PROTO: 21, SET_PROTO: 22, IS_PROTOTYPE: 23,
 	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
 	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44,
-	NUMBER_LIST: 212, NUMBER_POP_OR: 213 });
+	NUMBER_LIST: 212, NUMBER_POP_OR: 213, CLASS_TAG: 218 });
 
 // Name and type lookup can see through every assertion. Runtime evaluation
 // must stop at each checked non-null assertion in a typed package.
@@ -408,7 +409,7 @@ export class LibraryLanguage {
 		const regexp = this.regexp.construct(fn, node); if (regexp !== undefined) return regexp;
 		if (ts.isObjectLiteralExpression(node)) {
 			if (this.compiler.collectionLanguage?.protocol.inlineSources.has(node)) return this.undefined(fn, node);
-			const whole = this.compiler.packageVersion === 38 && node.properties.length <= 31 && !fn.fixedRegisters;
+			const whole = this.compiler.packageVersion === 38 && node.properties.length <= 64 && !fn.fixedRegisters;
 			const layout = recordLayout(this.compiler, node, whole);
 			if (whole && layout) {
 				const sealed = this.compiler.typedHeap?.sealed.has(node) && !layout.recordLayout.some(([, kind]) => kind === 13);
@@ -418,6 +419,12 @@ export class LibraryLanguage {
 				return this.struct(fn, node, layout, prototype, values);
 			}
 			const value = this.op(fn, layout ? 208 : VALUE.OBJECT, [fn.loadConstant(layout ?? null, node)], node);
+			// A wide generic literal can exhaust the frame with one separate
+			// SET window per field. The new object is the last register, so
+			// extend it with two reusable slots. Keys and initializers still
+			// finish in source order before each store.
+			const slots = this.compiler.packageVersion === 38 && !fn.fixedRegisters && node.properties.length > 31 &&
+				[fn.register(node), fn.register(node)];
 			for (const field of node.properties) {
 				if (ts.isSpreadAssignment(field)) { this.copyObject(fn,value,fn.expression(field.expression),field,true); continue; }
 				if (ts.isMethodDeclaration(field) || ts.isGetAccessorDeclaration(field) || ts.isSetAccessorDeclaration(field)) {
@@ -428,7 +435,11 @@ export class LibraryLanguage {
 				const expression = ts.isPropertyAssignment(field) ? field.initializer : ts.isShorthandPropertyAssignment(field) ? field.name : undefined;
 				if (!expression) fn.fail(field, 'Unsupported object member');
 				const member = ts.isShorthandPropertyAssignment(field) ? this.shorthand(fn, field) : fn.expression(expression);
-				this.op(fn, VALUE.SET, [value, key, member], field);
+				if (slots) {
+					fn.emit(OP.MOVE, slots[0], key, 0, field);
+					fn.emit(OP.MOVE, slots[1], member, 0, field);
+					fn.emit(OP.VALUE_OP, fn.register(field), VALUE.SET, (3 << 16) | value, field);
+				} else this.op(fn, VALUE.SET, [value, key, member], field);
 			}
 			return value;
 		}
@@ -914,6 +925,39 @@ export class LibraryLanguage {
 		} else if (!sameLiteralRecord(fn.literalPlans?.get(owner.init), plan)) return build();
 		return local.register;
 	}
+	// A private leaf decoder is a single checked operation. Reuse the evaluated
+	// string register in a hot caller, keeping all validation at the parse site.
+	inlineJsonScalar(fn, callee, declaration, args) {
+		if (this.compiler.packageVersion !== 38 || !fn.loops.length || fn.fixedRegisters || fn.pure ||
+			callee.receivesThis || callee.async || callee.generator || (callee.inlineSites ?? 0) >= 2 ||
+			!ts.isFunctionDeclaration(declaration) || declaration.modifiers?.length || declaration.typeParameters ||
+			declaration.body?.statements.length !== 1 || declaration.parameters.length !== 1 || args.length !== 1) return;
+		const [param] = declaration.parameters, [stmt] = declaration.body.statements;
+		if (!ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken || param.questionToken ||
+			!ts.isReturnStatement(stmt) || !stmt.expression) return;
+		let parse = stmt.expression;
+		while (ts.isPropertyAccessExpression(parse) || ts.isElementAccessExpression(parse)) {
+			if (ts.isOptionalChain(parse) || (ts.isElementAccessExpression(parse) && !ts.isStringLiteral(parse.argumentExpression))) return;
+			parse = parse.expression;
+		}
+		if (parse === stmt.expression || !typedParse(this.compiler, parse) || !ts.isIdentifier(parse.arguments[0]) ||
+			this.compiler.resolveSymbol(parse.arguments[0])?.valueDeclaration !== param) return;
+		const checker = this.compiler.checker, leaf = checker.getTypeAtLocation(stmt.expression);
+		if (checker.getTypeAtLocation(param.name).flags !== ts.TypeFlags.String ||
+			!(leaf.flags & (ts.TypeFlags.Number | ts.TypeFlags.String | ts.TypeFlags.Boolean)) ||
+			this.compiler.primitiveLanguage.typeKind(leaf) ||
+			checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(declaration)) !== leaf) return;
+		const plan = projectJsonSchema(this.compiler, parse, jsonSchema(this.compiler, parse, false));
+		if (!plan?.sites?.includes(stmt.expression)) return;
+		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
+		const caller = fn.sourceNode;
+		fn.sourceNode = parse;
+		try {
+			return this.emitJsonPlan(fn, parse, false, args[0], plan);
+		} finally {
+			fn.sourceNode = caller;
+		}
+	}
 	typedJson(fn, node, resultForm) {
 		// Only the verified SDK body receives the caller's schema in the
 		// options slot. Never interpret an application option value as a schema.
@@ -930,7 +974,9 @@ export class LibraryLanguage {
 			if (direct !== undefined) return direct;
 			plan = projectJsonSchema(this.compiler, node, full) ?? full;
 		}
-		const text = fn.expression(node.arguments[0]);
+		return this.emitJsonPlan(fn, node, resultForm, fn.expression(node.arguments[0]), plan);
+	}
+	emitJsonPlan(fn, node, resultForm, text, plan) {
 		const value = this.op(fn, resultForm ? 210 : 209, [text, fn.loadConstant(plan.schema, node)], node, true);
 		if (plan.sites) fn.recordJsonScalar(node, value, plan.sites);
 		if (plan.dataSites) {

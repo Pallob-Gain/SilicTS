@@ -24,16 +24,24 @@ function parameterOf(site, value, { declaration, written, lexical, returned }) {
 // through named callees, before requiring an incoming selector.
 function closedRelay(compiler, fn) {
 	const seen = new Set();
+	// Match the closure scan, including transitive default expressions.
+	// A captured value changes the ABI even when the body is closed.
+	function captures(target) {
+		seen.add(target);
+		for (const param of target.parameters)
+			if (param.initializer && external(param.initializer)) return true;
+		return external(target.body);
+	}
 	function external(node) {
+		if (ts.isExpressionWithTypeArguments(node)) return external(node.expression);
+		if (ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
+		if (compiler.classGuards?.has(node)) return external(node.left);
 		if (node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword) return true;
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
 			if (compiler.asyncLanguage.valueSymbol(node)) return true;
 			const target = compiler.resolveSymbol(node)?.valueDeclaration;
 			if (target && !target.getSourceFile().isDeclarationFile) {
-				if (ts.isFunctionDeclaration(target) && target.body && !seen.has(target)) {
-					seen.add(target);
-					if (external(target.body)) return true;
-				}
+				if (ts.isFunctionDeclaration(target) && target.body && !seen.has(target) && captures(target)) return true;
 				if ((ts.isVariableDeclaration(target) || ts.isParameter(target) || ts.isClassDeclaration(target) ||
 					ts.isBindingElement(target) || ts.isEnumDeclaration(target) || ts.isExportAssignment(target)) &&
 					!ts.findAncestor(target, item => seen.has(item))) return true;
@@ -41,8 +49,7 @@ function closedRelay(compiler, fn) {
 		}
 		return ts.forEachChild(node, external);
 	}
-	seen.add(fn);
-	return fn.parameters.length <= 16 && !external(fn.body);
+	return fn.parameters.length <= 16 && !captures(fn);
 }
 
 // Trace the closed producer graph backwards, retaining each parameter as
@@ -50,6 +57,10 @@ function closedRelay(compiler, fn) {
 // check reserves at most one hidden argument per ordinary parameter.
 export function parameterChoices(compiler, inputs, facts, assigned) {
 	const cache = new Map(), eligible = new Map();
+	function canRelay(fn) {
+		if (!eligible.has(fn)) eligible.set(fn, closedRelay(compiler, fn));
+		return eligible.get(fn);
+	}
 	function plan(selector, depth = 0) {
 		if (cache.has(selector)) return cache.get(selector);
 		const fn = selector.parent, calls = inputs.callers.get(fn);
@@ -66,9 +77,8 @@ export function parameterChoices(compiler, inputs, facts, assigned) {
 				const parent = parameterOf(call, arg, facts);
 				let relay;
 				if (parent) {
-					if (!eligible.has(parent.parent)) eligible.set(parent.parent, closedRelay(compiler, parent.parent));
-					if (eligible.get(parent.parent)) relay = plan(parent, depth + 1);
-				} else if (!members) relay = assigned(call, arg);
+					if (canRelay(parent.parent)) relay = plan(parent, depth + 1);
+				} else relay = assigned(call, arg);
 				if (relay) {
 					sources.set(call, { relay });
 					for (const row of relay.table) table.add(row);
@@ -83,11 +93,13 @@ export function parameterChoices(compiler, inputs, facts, assigned) {
 		cache.set(selector, result);
 		return result;
 	}
-	return (access, key) => {
-		const selector = parameterOf(access, access.expression, facts);
+	return (access, key, receiver = access.expression) => {
+		const selector = parameterOf(access, receiver, facts);
 		const param = selector && plan(selector);
-		if (!param || param.table.length < 2) return;
-		const arms = param.table.map(members => members.get(key));
+		// A closure may still have a closed set of inputs. Let the caller
+		// select by actual class ID when no selector fits its signature.
+		if (!param || param.table.length < 2 || !canRelay(selector.parent)) return;
+		const arms = param.table.map(members => typeof key === 'function' ? key(members) : members.get(key));
 		if (arms.every(Boolean) && new Set(arms).size > 1)
 			return { ...param, arms, key };
 	};
@@ -102,7 +114,7 @@ function orderRows(rows, keys) {
 	for (const key of keys) {
 		const ids = new Map();
 		const order = rows.map(row => {
-			const member = row.get(key);
+			const member = typeof key === 'function' ? key(row) : row.get(key);
 			if (!ids.has(member)) ids.set(member, ids.size);
 			return ids.get(member);
 		});
@@ -152,6 +164,8 @@ function installFamily(compiler, family, encodings) {
 			prior = arms[i];
 		}
 		instructions += cost(arms, 'method') + cost(arms, 'get') + cost(arms, 'set');
+		if (typeof site.key === 'function')
+			instructions += 1 + 8 * arms.filter((arm, i) => arm.match && !arms[i - 1]?.match).length;
 		// At most 8 KiB of 8-byte branch/call instructions per connected family.
 		if (instructions > 1024) return false;
 		site.arms = arms;
@@ -208,7 +222,10 @@ export function prepareReceiverTables(compiler) {
 		}
 		return plan;
 	}
-	for (const choice of compiler.methodChoices?.values() ?? []) register(choice).sites.push(choice);
+	for (const choice of compiler.methodChoices?.values() ?? [])
+		if (!choice.thresholds) register(choice).sites.push(choice);
+	for (const { choice } of compiler.classGuards?.values() ?? [])
+		if (choice) register(choice).sites.push(choice);
 	for (const { choice } of compiler.methodForwarders?.values() ?? []) if (choice) register(choice).sites.push(choice);
 	compiler.receiverRelays = new Map();
 	for (const plan of plans.values()) {
@@ -223,4 +240,13 @@ export function prepareReceiverTables(compiler) {
 		if (!installFamily(compiler, family, encodings))
 			for (const { sites } of family) for (const site of sites) site.disabled = true;
 	}
+	// A successful closed relay always carries its own selector. Only
+	// other mixed receivers need storage in the shared class prototype.
+	for (const guard of compiler.classGuards?.values() ?? []) {
+		const choice = guard.choice;
+		if (choice?.tag && !choice.disabled) continue;
+		for (const row of guard.rows ?? []) row.record.classTag = row.id;
+	}
+	for (const plan of compiler.methodChoices?.values() ?? [])
+		for (const row of plan.rows ?? []) row.record.classTag = row.id;
 }

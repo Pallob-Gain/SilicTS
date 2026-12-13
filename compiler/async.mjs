@@ -167,19 +167,29 @@ export class AsyncLanguage {
 		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
 		if(lexicalClass&&compiler.classes.needsEnvironment(lexicalClass,declaration)){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
 		const visit = item => {
+			// Match scanCaptures: a decorator's nested this: Class annotation
+			// names a type only. Its closure never reads the class cell.
+			if (ts.isExpressionWithTypeArguments(item)) return visit(item.expression);
+			if (ts.isTypeNode(item) || ts.isInterfaceDeclaration(item) || ts.isTypeAliasDeclaration(item)) return;
 			// Pruned classes and members capture nothing: they are never compiled.
 			if (compiler.unusedClassMembers?.has(item) || compiler.unusedClasses?.has(item)) return;
+			// A proven class test consumes the receiver's selector or tag.
+			// No constructor reference crosses this call boundary.
+			if (compiler.classGuards?.has(item)) { visit(item.left); return; }
 			const prop = compiler.components?.prop(item, fn.componentContext);
 			if (prop?.kind === 'ref') visit(prop.node);
 			if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {
 				const valueSymbol=this.valueSymbol(item),symbol = valueSymbol??compiler.resolveSymbol(item);
 				const target=valueSymbol?compiler.graph.functionDeclaration(item):symbol?.valueDeclaration;
 				if (target && (!ancestor(target, declaration)||valueSymbol)) {
-					const local = fn.localSymbol(symbol) ?? this.startup?.localSymbol(symbol);
-					if (local&&(!ts.isFunctionDeclaration(target)||valueSymbol)) captures.set(symbol, local);
+					const key = compiler.classes.captureKey(symbol, declaration, item);
+					const local = fn.localSymbol(compiler.classes.captureKey(key, node, declaration)) ?? this.startup?.localSymbol(symbol);
+					if (local && (!ts.isFunctionDeclaration(target) || valueSymbol)) captures.set(key, local);
 				}
 				if (target && ts.isFunctionDeclaration(target) && compiler.graph.functions.has(target) && !visitedFunctions.has(target)) {
-					visitedFunctions.add(target); visit(target.body);
+					visitedFunctions.add(target);
+					for (const parameter of target.parameters) if (parameter.initializer) visit(parameter.initializer);
+					visit(target.body);
 				}
 			}
 			ts.forEachChild(item, visit);
@@ -259,7 +269,7 @@ export class AsyncLanguage {
 		this.use(fn, node);
 		const callee = this.function(fn, declaration, node);
 		const values = (callee.captureSymbols ?? []).map(symbol => {
-			const local = fn.localSymbol(symbol);
+			const local = fn.localSymbol(this.compiler.classes.captureKey(symbol, node, declaration));
 			const copied = this.compiler.typedHeap?.copiedCaptures.has(symbol);
 			if (!local || (copied ? local.cell || local.mutable : !local.cell))
 				fn.fail(node, 'A callback capture must reference a lexical variable in the enclosing scope');

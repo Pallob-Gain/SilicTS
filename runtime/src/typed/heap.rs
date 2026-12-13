@@ -205,6 +205,7 @@ impl Heap {
 }
 
 impl Clone for ObjRef {
+    #[inline]
     fn clone(&self) -> Self {
         let copy = Self { words: self.words.clone(), descriptor: self.descriptor.clone() };
         #[cfg(feature = "reuse-scalar-block")]
@@ -258,6 +259,7 @@ impl ObjRef {
         self.words.as_ptr().wrapping_add(self.base()).cast_mut().cast::<u8>()
     }
 
+    #[inline]
     pub(crate) fn same(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.words, &other.words) && self.base() == other.base()
     }
@@ -533,6 +535,31 @@ mod tests {
             assert_eq!(heap.bytes(), survivors.len() * charge(&layout));
         }
         assert_eq!(owner.unused.get(), 0);
+    }
+
+    #[test]
+    fn full_record_window_accounts_for_the_final_field_and_does_not_widen_calls() {
+        let count = crate::MAX_RECORD_FIELDS;
+        let window = (count + 1) << 16 | 191;
+        assert_eq!(crate::struct_inputs(window, 256), Some(191..256));
+        assert!(crate::arguments(window, 256).is_none());
+        assert!(crate::struct_inputs(window, 255).is_none());
+        assert!(crate::struct_inputs((count + 2) << 16, 256).is_none());
+        assert!(crate::struct_inputs(1 << 16, 256).is_none());
+        let mut heap = Heap::default();
+        let layout = LayoutRef::new(Layout::new((0..count)
+            .map(|i| (i.to_string(), 11)).collect()).unwrap());
+        let mut fields = vec![Some(Value::Number(1.0)); count];
+        fields[count - 1] = Some(Value::Number(63.5));
+        let record = heap.allocate(&layout, &fields).unwrap();
+        assert_eq!(record.access("63", count << 8 | 11, None).unwrap(), Value::Number(63.5));
+        assert_eq!(record.slot("63", count << 8 | 11), Some(record.init_address().wrapping_add(504)));
+        assert!(record.slot("62", count << 8 | 11).is_none());
+        fields[count - 1] = None;
+        assert!(heap.allocate(&layout, &fields).is_err());
+        assert_eq!((heap.live(), heap.bytes()), (1, 520));
+        drop(record);
+        assert_eq!((heap.live(), heap.bytes()), (0, 0));
     }
 
     #[test]

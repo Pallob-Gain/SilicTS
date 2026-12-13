@@ -8,6 +8,7 @@ mod integer;
 pub mod ir;
 mod primitive;
 mod property;
+mod refs;
 mod scalar;
 use scalar::budgeted;
 mod values;
@@ -111,6 +112,7 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
         215 => "cursor_done",
         216 => "cursor_key",
         217 => "cursor_value",
+        218 => "class_tag",
         _ => return None,
     })
 }
@@ -149,7 +151,7 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
     (65..=u8::MAX)
         .filter(move |&op| used[op as usize])
         .filter_map(operation_name)
-        .chain((129..=217).filter(move |&op| reads[op]).filter_map(direct_value_name))
+        .chain((129..=218).filter(move |&op| reads[op]).filter_map(direct_value_name))
 }
 
 fn typed_heap(program: &Program) -> bool {
@@ -513,6 +515,7 @@ fn emit_llvm_inner(
     if typed_transfers(program, dispatch) {
         if typed {
             out.push_str("declare i32 @uvm_aot_forward_ref(ptr, i32, i32, i32, i32)\n");
+            out.push_str("declare i32 @uvm_aot_try_length_call(ptr, i32, i32, i32, i32, i32, i32, i32, i32)\n");
             for clock in clock_bindings(program) {
                 writeln!(out, "declare i32 @uvm_aot_{clock}(ptr, i32, ptr)").unwrap();
             }
@@ -531,7 +534,7 @@ fn emit_llvm_inner(
         if constructs_records(program) {
             out.push_str("declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\n");
         }
-        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_scalar_counted(ptr, i32, i64, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     bindings::declarations(&mut out, program);
     if typed_operations(program).any(|op| matches!(op, "map_get" | "map_has" | "set_has")) {
@@ -777,6 +780,7 @@ fn emit_strict(
                 writeln!(out, "  %return_{pc} = call i32 @uvm_aot_return(ptr %ctx, i32 {register})\n  ret i32 %return_{pc}").unwrap();
             }
             Operation::Throw { register } => {
+                let register = function.throw_operand(pc, register);
                 writeln!(
                     out,
                     "  %throw_{pc} = call i32 @uvm_aot_throw(ptr %ctx, i32 {register})"
@@ -792,7 +796,7 @@ fn emit_strict(
                 if property_kernels[target].is_some() {
                     property::emit_try(out, pc, target, destination, arguments, &next, false);
                 }
-                let arguments = program.map_or(arguments, |p| p.call_window(function, target, arguments));
+                let arguments = program.map_or(arguments, |p| p.prepared_window(function, target, arguments, pc, destination));
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                 check_status(
                     out,
@@ -1237,6 +1241,8 @@ fn emit_registration_impl(
             features |= uvm_runtime::aot::FEATURE_HEAP;
             out.push_str("const _: () = assert!(uvm_runtime::aot::FEATURE_HEAP == 2);\n");
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_scalar_field_slot;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *const u8 = uvm_runtime::aot::uvm_aot_try_scalar_field;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, u32) -> i32 = uvm_runtime::aot::uvm_aot_return_scalar_counted;\n");
             if constructs_records(program) {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_alloc_scalar;\n");
             }
@@ -1261,6 +1267,7 @@ fn emit_registration_impl(
     if typed_transfers(program, dispatch) {
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_forward_ref;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_try_length_call;\n");
         }
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_scalars;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, i32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_finish_call_scalar;\n");

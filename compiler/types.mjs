@@ -26,7 +26,7 @@ function directResult([opcode, , b, c], constants) {
 		case OP.TAG_TEST: return REP.BOOL;
 		case OP.BOX: return REP.DYN;
 		case OP.UNBOX: return c;
-		case OP.VALUE_OP: return b === 211 ? REP.U8 : b === 213 ? REP.NUMBER : REP.DYN;
+		case OP.VALUE_OP: return b === 211 ? REP.U8 : b === 213 || b === 218 ? REP.NUMBER : REP.DYN;
 		case OP.FIELD_GET: {
 			const kind = c >>> 16;
 			return kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : REP.U8 + kind - 1;

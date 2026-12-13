@@ -2564,3 +2564,42 @@ these cases from more general layout, ownership, callback and allocation
 work. Mixed graphs still visit weak quota entries. Peak heap, stack use
 and playback responsiveness need separate measurements. No live service
 was invoked for the paired device test.
+
+### Class identity, native reference calls and the ES3C28P controls
+
+On 2026-12-13 the compiler started numbering closed class families by
+subtree. It can fold a fixed answer, carry the selector of a construction
+through private calls or compare the actual class ID. Inherited methods,
+getters and setters select the correct override regardless of a source
+guard. A local assignment can carry the same selector. Sibling identities
+remain distinct until every observed slot and guard agrees. Constructor
+initialization, replacement, mutable keys and captures retain their effects.
+
+The compiler and both executors now agree on the class identity operation
+and mixed records of up to 64 fields. Native calls can lend a subset of
+their arguments and transfer an owner on normal return or escaping throw.
+A chain of up to eight selectors can project one native-width field read.
+Proven acyclic bounds remove redundant depth checks. Distinct immediate
+await sites can skip an empty release sweep in a scalar frame. A loop can
+specialize a bounded literal length selector and inline a private projected
+JSON scalar decoder while preserving validation and error locations.
+
+The [board controls](es3c28p-typed-checks.md#class-identity-and-borrowed-calls-on-es3c28p)
+matched the final packages byte for byte. The alternating call batch fell
+from 22,269 to 638 µs. The combined image shrank by 3,856 bytes. The
+[Music image](es3c28p-typed-checks.md#memory-during-bundled-playback)
+grew by 5,984 bytes with unchanged minimum free internal heap and main
+stack. Drawing timings moved in opposite directions. Display was restored.
+
+The full integration run exposed a scalar-await mode on single-site loops.
+After restricting it to multiple sites we resumed at the workspace build.
+Rust passed 1,153 tests with three opt-in ignores. Node passed 1,939 of
+1,948 on the initial pass. Eight decorator cases exposed a type-only
+capture. One class test expected dynamic lookup on a closed false branch.
+All nine passed after the fixes. The 88 affected decorator, class and
+JSON checks passed, followed by 119 class, layout and inheritance checks
+after extending local assignment analysis. These batches overlap. Strict
+typing passed. The [sanitizer check](../../tools/check-reference-asan.mjs)
+instrumented all five LLVM field loads and passed 22 starts. It does
+not instrument the Rust runtime. Further scope is recorded in the
+[stage table](roadmap.md#remaining-work-from-s2a-to-s5).

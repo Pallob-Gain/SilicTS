@@ -2,7 +2,7 @@
 use super::{primitives::Primitive, Result, Value};
 use std::rc::Rc;
 
-pub(crate) const MAX_FIELDS: usize = 64;
+pub(crate) const MAX_FIELDS: usize = crate::MAX_RECORD_FIELDS;
 const MAX_KEY_BYTES: usize = 4096;
 
 use super::aot::FixedField as Field;

@@ -16,7 +16,7 @@ fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
         30 | 31 | 48 | 49 | 52 | 53 | 84 => Rep::Number,
         // String switch returns a checked u8 ordinal, including 255 for a miss.
         55 if instruction.b == 211 => Rep::Primitive(1),
-        55 if instruction.b == 213 => Rep::Number,
+        55 if matches!(instruction.b, 213 | 218) => Rep::Number,
         60 => match (instruction.c >> 8) & 255 {
             12..=14 => Rep::Bool,
             _ => Rep::Primitive((instruction.c & 255) as u8),

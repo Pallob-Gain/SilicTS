@@ -366,6 +366,13 @@ impl Properties {
             _ => None,
         }
     }
+    // A typed native operand may identify a one-based field position.
+    // Recheck the actual key and initialized length before using it. A
+    // changed shape or a dictionary must still use ordinary lookup.
+    #[inline]
+    pub(super) fn field_position(&self, key: &str, position: usize) -> Option<usize> {
+        position.checked_sub(1).filter(|&slot| self.slot_matches(slot, key))
+    }
     fn slot_matches(&self, slot: usize, key: &str) -> bool {
         match self {
             Self::Shaped { shape, slots } => {
@@ -858,6 +865,26 @@ mod tests {
         let reset = shapes.schema_shape(&plan, keys.iter().map(String::as_str)).unwrap();
         assert!(!Rc::ptr_eq(&shape, &reset));
         assert_eq!(shapes.count, 1);
+    }
+
+    #[test]
+    fn field_positions_check_mixed_keys_and_ignore_changed_descriptors() {
+        let layout = LayoutRef::new(crate::record_layout::Layout::new(
+            vec![("name".into(), 13), ("tick".into(), 11)]).unwrap());
+        let mut mixed = crate::record_layout::Mixed::new(layout);
+        mixed.initialize(&[Some(Value::String("hi".into())), Some(Value::Number(3.0))])
+            .unwrap().unwrap();
+        let mut fields = Properties::Mixed(mixed);
+        assert_eq!(fields.field_position("tick", 2), Some(1));
+        for position in [0, 1, 3, 64, usize::MAX] {
+            assert_eq!(fields.field_position("tick", position), None);
+        }
+        let mut changed = field("tick", 7.0);
+        changed.writable = false;
+        fields.replace(1, changed);
+        assert_eq!(fields.field_position("tick", 2), None);
+        assert_eq!(fields.find("tick"), Some(1));
+        assert!(!fields.get(1).unwrap().writable);
     }
 
     #[test]

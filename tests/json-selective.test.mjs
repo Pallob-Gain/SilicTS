@@ -94,3 +94,18 @@ test('changing payloads never reuse stale subset keys, values or getter results'
 		report('{"id":4,"note":"cold","voltage":4,"zone":"t","enabled":true,"humidity":26,"label":"D",'+tail);
 	`, ['hot A 9', 'undefined B 3', 'undefined C 9', 'cold D 9'], () => {});
 });
+
+
+test('a hot scalar projection evaluates the argument once and catches bad siblings in its caller', async t => {
+	await compareTyped(t, `
+		interface Packet { event: { reading: number }; tag: string }
+		function extract(text: string) { return JSON.parse<Packet>(text).event.reading; }
+		const inputs = ['{"event":{"reading":5},"tag":"a"}', '{"event":{"reading":7},"tag":false}',
+			'{"tag":"b","event":{"reading":9}}', '{"event":{"reading":3}}'];
+		let i = 0;
+		while (i < 4) {
+			try { console.log(extract(inputs[i++])); }
+			catch (e) { console.log("bad", i); }
+		}
+	`, ['5', 'bad 2', '9', 'bad 4'], () => {});
+});

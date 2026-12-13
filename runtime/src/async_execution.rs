@@ -759,7 +759,7 @@ impl Machine<'_> {
         }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
-        let value = if mode == aot::AWAIT_READY_DISCARD {
+        let value = if matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME) {
             if self.compiled.is_none() || self.budget != 0 {
                 return Ok(false);
             }
@@ -773,6 +773,13 @@ impl Machine<'_> {
             }
             if !scheduler.consume_ready_await(None)? {
                 return Ok(false);
+            }
+            // The compiler inspected all entry arguments and every write.
+            // No dead register can hold a string or a managed owner here.
+            // A different site still consumes a full job and prunes promises.
+            if mode == aot::AWAIT_READY_SCALAR_FRAME {
+                self.resume = pc + 1;
+                return self.continue_await(pc);
             }
             // A new site still needs full suspension cleanup. The result
             // is dead and the scalar operand may exist only in LLVM.
@@ -863,7 +870,7 @@ impl Machine<'_> {
             match self.resume_ready_await(a, b, c) {
                 Ok(true) => return OK,
                 Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_DISCARD
-                    | aot::AWAIT_READY_REPEAT) => return aot::SCALAR_DECLINED,
+                    | aot::AWAIT_READY_REPEAT | aot::AWAIT_READY_SCALAR_FRAME) => return aot::SCALAR_DECLINED,
                 Ok(false) => self.retained_storage = None,
                 Err(error) => return self.trap(error),
             }

@@ -73,12 +73,10 @@ export function assignedReceiver(decl, writes, compiler, origin) {
 	function add(node, value) {
 		const members = origin(value);
 		if (!members) return false;
-		// One tag serves every access on this local. Group siblings by
-		// their entire visible member table, never just the first method
-		// called. An independent getter or setter can distinguish them.
-		// The receiver itself is still evaluated and stored each time.
-		let index = variants.findIndex(row => row === members || row.size === members.size &&
-			[...row].every(([key, slot]) => members.get(key) === slot));
+		// Equal inherited methods do not imply equal class identities.
+		// Keep siblings distinct until orderRows has seen every observed
+		// method, accessor and instanceof test, including private callees.
+		let index = variants.indexOf(members);
 		if (index < 0) index = variants.push(members) - 1;
 		stores.set(node, index);
 		return true;
@@ -142,7 +140,7 @@ export function emitReceiverChoice(fn, root, plans) {
 // The ordinal indexes a compile-time table. Balance its runs, not the
 // number of concrete classes, and share a single call for each target.
 // Every edge goes forward, including repeated non-adjacent implementations.
-export function dispatchChoice(fn, node, tag, targets, receiver, args) {
+export function dispatchChoice(fn, node, tag, targets, receiver, args, thresholds) {
 	// Receiver and arguments are already evaluated in source order. Lay
 	// them out once, so all branches use the same snapshots. A method
 	// that ignores this takes just the suffix containing its arguments.
@@ -164,19 +162,24 @@ export function dispatchChoice(fn, node, tag, targets, receiver, args) {
 				return;
 			}
 			for (const jump of pending.get(target) ?? []) fn.patch(jump);
-			fn.calls.add(target.id);
-			fn.callSites.push({ function: target.id, node });
-			const argc = args.length + Number(target.receivesThis);
-			const start = argc === 0 ? 0 : base + Number(needsThis && !target.receivesThis);
-			fn.emit(OP.CALL, result, target.id, (argc << 16) | start);
+			if (fn.loops.length && target.constantResult !== undefined && !args.length) {
+				// Replacing a call with one CONST never grows the branch.
+				fn.emit(OP.CONST, result, fn.compiler.constant(target.constantResult, node), 0, node);
+			} else {
+				fn.calls.add(target.id);
+				fn.callSites.push({ function: target.id, node });
+				const argc = args.length + Number(target.receivesThis);
+				const start = argc === 0 ? 0 : base + Number(needsThis && !target.receivesThis);
+				fn.emit(OP.CALL, result, target.id, (argc << 16) | start);
+			}
 			if (end !== runs.length) done.push(fn.emit(OP.JUMP));
 			return;
 		}
 		const middle = (begin + end) >>> 1;
 		let test = tag;
-		if (targets.length !== 2) {
+		if (thresholds || targets.length !== 2) {
 			test = fn.register(node);
-			fn.emit(OP.LT, test, tag, fn.loadConstant(runs[middle].index, node), node);
+			fn.emit(OP.LT, test, tag, fn.loadConstant(thresholds?.[runs[middle].index] ?? runs[middle].index, node), node);
 		}
 		const other = fn.emit(OP.JUMP_FALSE, test);
 		branch(begin, middle);

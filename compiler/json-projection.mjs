@@ -1,7 +1,7 @@
 // SilicTS typed JSON root-field selection. Project license not selected.
 import ts from 'typescript';
 
-function typedParse(compiler, call) {
+export function typedParse(compiler, call) {
 	return ts.isCallExpression(call) && !call.questionDotToken && call.typeArguments?.length === 1 &&
 		call.arguments.length === 1 && !ts.isSpreadElement(call.arguments[0]) &&
 		ts.isPropertyAccessExpression(call.expression) && !call.expression.questionDotToken &&

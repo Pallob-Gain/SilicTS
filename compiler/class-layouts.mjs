@@ -101,7 +101,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				!add(member.name, right)) return;
 		}
 		if (statement !== body.length || ctor && ctor.parameters.length !== params.length ||
-			fields.length > 31) return;
+			fields.length > 64) return;
 		const plan = { fields, params };
 		cache.set(node, plan);
 		return plan;

@@ -154,7 +154,7 @@ test('copy-only constructors preserve argument order and prototype, and custom i
 	const calls = code.filter(i => i.op === OP.CALL && [id('first'), id('second')].includes(i.b));
 	assert.deepEqual(calls.map(i => i.b), [id('first'), id('second')]);
 	assert.ok(calls[1].pc < news[0].pc);
-	assert.ok(code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.IS_PROTOTYPE));
+	assert.ok(!code.some(i => i.op === OP.VALUE_OP && [VALUE.IS_PROTOTYPE, VALUE.CLASS_TAG].includes(i.b)));
 	assert.deepEqual(fields(code), []);
 });
 
@@ -197,14 +197,14 @@ test('accessors, structural parameters, escapes, dynamic writes and alias replac
 	assert.deepEqual(fields(all), []);
 });
 
-test('STRUCT_NEW reserves one argument for the prototype and falls back above 31 fields', async t => {
-	const literal = n => Array.from({length:n}, (_, i) => 'p' + i + ':' + i).join(',');
-	// Mutate both last fields so module-literal folding cannot erase either layout.
-	const { all, binary } = compile('const a={' + literal(31) + '};const b={' + literal(32) +
-		'};a.p30++;b.p31++;console.log(a.p0,b.p0,a.p30,b.p31);');
-	assert.deepEqual(all.filter(i => i.op === OP.STRUCT_NEW).map(i => i.c >>> 16), [32]);
-	assert.equal(all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 1);
-	await checkOutput(t, binary, ['0 0 31 32']);
+test('STRUCT_NEW takes a prototype and up to 64 fields, with larger records retaining ordinary storage', async t => {
+	const literal = n => Array.from({ length: n }, (_, i) => 'p' + i + ':' + i).join(',');
+	for (const n of [31, 32, 64, 65]) {
+		const { all, binary } = compile(`const a={${literal(n)}};a.p${n - 1}++;console.log(a.p0,a.p${n - 1});`);
+		assert.deepEqual(all.filter(i => i.op === OP.STRUCT_NEW).map(i => i.c >>> 16), n <= 64 ? [n + 1] : []);
+		assert.ok(all.some(i => i.op === OP.VALUE_OP && i.b === VALUE.OBJECT) === (n > 64));
+		await checkOutput(t, binary, ['0 ' + n]);
+	}
 });
 
 async function checkOutput(t, binary, expected) {
@@ -379,6 +379,49 @@ test('a hoisted call before the declaration cannot bypass class initialization',
 		class Vec { x:number; constructor(x:number){this.x=x;} }
 	`);
 	assert.ok(names.includes('Vec_constructor'));
+});
+
+test('literal length selection removes only calls with a complete, effect-free proof', () => {
+	const { names, body, binary } = compile(`
+		function pick(x:boolean, a:string, b:string) { if (x) return b; return a; }
+		function length(x:boolean, a:string, b:string) { return pick(x,a,b).length; }
+		function logged(x:boolean, a:string, b:string) {
+			if (x) console.log('effect');
+			return pick(x,a,b).length;
+		}
+		for (let i = 0; i < 2; i++) {
+			console.log(length(i === 0, 'discarded-literal', 'a🚀'), logged(i === 0, 'abc', 'def'));
+		}
+	`);
+	assert.ok(!names.includes('length') && names.includes('logged'));
+	assert.equal(body('startup').filter(i => i.op === OP.CALL).length, 1);
+	assert.ok(!binary.includes(Buffer.from('discarded-literal')));
+});
+
+test('discarded literal selectors still validate the string encoding and size', () => {
+	const source = text => `
+		function length(x:boolean, a:string, b:string) { return (x ? a : b).length; }
+		for (let i=0; i<2; ++i) console.log(length(i === 0, '${text}', 'ok'));
+	`;
+	assert.throws(() => compile(source('\\uD800')), /unpaired UTF-16/);
+	assert.throws(() => compile(source('é'.repeat(32769))), /65536 UTF-8 bytes/);
+});
+
+test('folded class tests keep identity without retaining a prototype or constructor family', async t => {
+	const { binary, names, all } = compile(`
+		class Point { constructor(public x: number) {} }
+		class Pair extends Point { y: number = 1; }
+		class Other { z: number = 2; }
+		const p = new Pair(4);
+		const q = new Other();
+		const alias = p;
+		console.log(p.x, p.y, alias instanceof Point, p instanceof Pair, p instanceof Other,
+			q instanceof Point, q.z, p === alias);
+	`);
+	assert.deepEqual(names, ['startup']);
+	assert.equal(all.filter(i => i.op === OP.STRUCT_NEW).length, 2);
+	assert.ok(!all.some(i => i.op === OP.CLOSURE || i.op === OP.VALUE_OP));
+	await checkOutput(t, binary, ['4 1 true true false false 2 true']);
 });
 
 test('observable instances keep inheritance, accessors, class identity and enumeration order', async t => {
@@ -655,16 +698,19 @@ test('source guards select distinct overrides without adding dispatch tests', as
 		const item = new Child();
 		function check(r:Base){if(item===r)return r.read(6);return r.read(7);}
 		console.log(branch(new Base()),branch(item),branch(new More()),choose(true),choose(false));
-		console.log(check(new Base()),check(item));
+		console.log(check(new Base()),check(item),check(new Child()));
 	`);
 	for (const name of ['branch','choose']) {
 		assert.deepEqual(directNames(result, name).filter(n => n.endsWith('_read')), ['Child_read','Base_read']);
 		assert.ok(!result.body(name).some(i => i.op === OP.INVOKE_METHOD));
-		assert.equal(result.body(name).filter(i => i.op === OP.VALUE_OP && i.b === VALUE.IS_PROTOTYPE).length, 1);
+		assert.ok(!result.body(name).some(i => i.op === OP.VALUE_OP && [VALUE.IS_PROTOTYPE, VALUE.CLASS_TAG].includes(i.b)));
 	}
-	assert.deepEqual(directNames(result, 'check').filter(n => n.endsWith('_read')), ['Child_read']);
-	assert.equal(result.body('check').filter(i => i.op === OP.INVOKE_METHOD).length, 1);
-	await checkOutput(t, result.binary, ['4 12 12 6 14','8 16']);
+	// Equality fixes the true branch. The false branch may still receive
+	// a different Child, so it must select both implementations by ID.
+	assert.deepEqual(directNames(result, 'check').filter(n => n.endsWith('_read')), ['Child_read','Base_read','Child_read']);
+	assert.equal(result.body('check').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.ok(!result.body('check').some(i => i.op === OP.INVOKE_METHOD));
+	await checkOutput(t, result.binary, ['4 12 12 6 14','8 16 17']);
 });
 
 test('source guards retain dispatch for surviving overrides, changed receivers and open inputs', async t => {
@@ -678,7 +724,10 @@ test('source guards retain dispatch for surviving overrides, changed receivers a
 		const callback = open;
 		console.log(mixed(new Base()),mixed(new Child()),mixed(new Leaf()),changed(new Child()),callback(new Leaf()));
 	`);
-	for (const name of ['mixed','changed','open'])
+	assert.ok(!result.body('mixed').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(directNames(result, 'mixed').includes('Child_read'));
+	assert.ok(directNames(result, 'mixed').includes('Leaf_read'));
+	for (const name of ['changed','open'])
 		assert.ok(result.body(name).some(i => i.op === OP.INVOKE_METHOD), name);
 	await checkOutput(t, result.binary, ['0 2 3 1 3']);
 });
@@ -773,7 +822,11 @@ test('open, reassigned, captured and mutable callable receivers cannot use stale
 		const handler=later(false);
 		console.log(assign(true),field(false),capture(false),handler());
 	`);
-	for (const fn of ['assign','field','capture']) assert.ok(result.body(fn).some(i => i.op === OP.INVOKE_METHOD), fn);
+	// The conditional initializer is mixed. Use the actual object's tag
+	// after the store, never the stale selector of the initial expression.
+	assert.ok(result.body('assign').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.ok(!result.body('assign').some(i => i.op === OP.INVOKE_METHOD));
+	for (const fn of ['field','capture']) assert.ok(result.body(fn).some(i => i.op === OP.INVOKE_METHOD), fn);
 	await checkOutput(t, result.binary, ['2 3 8 2']);
 });
 
@@ -1134,6 +1187,90 @@ for(const value of indirect()) console.log('delegate',value);`);
 	assert.deepEqual(result.all.filter(i => i.op === OP.GENERATOR_RESUME).map(i => [i.b, i.c >>> 16]),
 		[[3, 1], [4, 1], [3, 1], [4, 1]]);
 	await checkOutput(t, result.binary, ["item 1","item undefined","item 3","closed","early 1","closed","delegate 1","delegate undefined","delegate 3","closed"]);
+});
+
+test('a 64-field inherited factory retains traced aliases through private writes and identity tests', async t => {
+	const fields = Array.from({ length: 61 }, (_, i) => 'v' + i + '=' + i + ';').join('');
+	const result = compile(`
+		class Base {constructor(public id:number,public name:string,public data:number[]){}}
+		class Entry extends Base {${fields}}
+		function make(id:number,label:string,values:number[]){return new Entry(id,label,values);}
+		function change(item:Entry,text:string,replacement:number[]){
+			const alias=item;
+			const old=alias.data;
+			alias.name=text;
+			item.data=replacement;
+			item.id++;
+			item.v60++;
+			return old;
+		}
+		function read(item:Entry){return item.name+':'+item.id;}
+		function run(){
+			const first=[4];
+			const next=[9];
+			const p=make(2,'a',first), q=make(5,'b',next);
+			const prev=change(p,'ok',next);
+			console.log(p===q,read(p),read(q),prev===first,p.data===q.data,p.data[0],p.v60,q.v60);
+		}
+		run();`);
+	assert.deepEqual(result.body('make').filter(i => i.op === OP.STRUCT_NEW)
+		.map(i => [i.c >>> 16, i.prototypeRep]), [[65, REP.NULL]]);
+	assert.equal(result.body('change').filter(i => i.op === OP.FIELD_SET).length, 2);
+	assert.equal(result.body('change').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.SET).length, 2);
+	assert.ok(!result.names.some(name => /_constructor|_definition_|__get_property|__set_property/.test(name)));
+	await checkOutput(t, result.binary, ['false ok:3 b:5 true true 9 61 60']);
+});
+
+test('private managed access keeps promoted locals in registers and respects accessor edges', async t => {
+	const promoted = compile(`
+		class Item { constructor(public label:string,public id:number){} }
+		function id(item:Item){return item.id;}
+		function run(){const p=new Item('x',2);return p.label+id(p);}
+		console.log(run());`);
+	assert.ok(!promoted.body('run').some(i => [OP.STRUCT_NEW, OP.VALUE_OP, OP.CALL].includes(i.op)));
+	await checkOutput(t, promoted.binary, ['x2']);
+
+	const open = compile(`
+		interface Item { id:number; label:string }
+		function edit(item:Item){ const old=item.label; item.label='new'; item.id++; return old; }
+		const plain={id:4,label:'old'};
+		let word='first';
+		const rich={id:9,get label(){console.log('get');return word;},set label(v:string){console.log('set',v);word=v;}};
+		console.log(edit(plain),plain.label,edit(rich),word,rich.id);`);
+	assert.deepEqual(fields(open.body('edit')), []);
+	assert.ok(open.names.includes('__get_property') && open.names.includes('__set_property'));
+	await checkOutput(t, open.binary, ['get', 'set new', 'old new first new 10']);
+});
+
+test('private mixed literals with one scalar use traced records regardless of declaration order', async t => {
+	const result = compile(`
+		interface Item { name:string; id:number; }
+		function rename(p:Item,label:string){p.name=label;p.id++;return p.name+p.id;}
+		function run(){
+			const first={id:1,name:'old'}, second={name:'second',id:5};
+			console.log(rename(first,'a'),rename(second,'b'),first.name,first.id,second.id);
+		}
+		run();`);
+	assert.deepEqual(result.body('run').filter(i => i.op === OP.STRUCT_NEW).map(i => i.prototypeRep),
+		[REP.NULL, REP.NULL]);
+	assert.ok(!result.names.some(name => /__get_property|__set_property/.test(name)));
+	assert.equal(result.body('rename').filter(i => i.op === OP.FIELD_SET).length, 1);
+	await checkOutput(t, result.binary, ['a2 b6 a 2 6']);
+});
+
+test('a full-width module factory passes one owner to the private consumer', async t => {
+	const data = Array.from({ length: 63 }, (_, i) => 'v' + i + ':' + i).join(',');
+	const result = compile(`
+		function make(){return {label:'a',${data}};}
+		const owner=make();
+		function change(){owner.label='b';owner.v62++;console.log(owner.label,owner.v62);}
+		change();`);
+	assert.deepEqual(result.body('make').filter(i => i.op === OP.STRUCT_NEW).map(i => i.c >>> 16), [65]);
+	const entry = result.body('startup').find(i => i.op === OP.CALL && i.b === result.id('change'));
+	assert.equal(entry.c >>> 16, 1);
+	assert.ok(result.body('change').some(i => i.op === OP.FIELD_SET));
+	assert.ok(!result.body('change').some(i => [OP.CALL, OP.CELL_GET, OP.INVOKE].includes(i.op)));
+	await checkOutput(t, result.binary, ['b 63']);
 });
 
 test('escaping mixed record uses checked numeric offsets and separate managed fields', () => {

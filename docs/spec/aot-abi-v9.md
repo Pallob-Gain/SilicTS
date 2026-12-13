@@ -146,6 +146,16 @@ register facts. Every callee path must leave the parameter slots intact.
 Writes, early releases, transfers that consume a parameter, catch
 destinations that overlap arguments and suspension exclude borrowing.
 
+With bit 31 clear, bits 24–30 can lend individual read-only owners
+among the first seven arguments. Unselected arguments are copied.
+With bit 31 set the whole window is lent, and those seven bits instead
+identify returned owners the caller can transfer after success. A transfer
+needs the same destination or a release on the normal successor. It cannot
+consume an ancestor's loan. A partial window clears its mask on entry so it
+cannot grant transfer rights. A throw that escapes the frame can transfer
+its own source with operand bit 31. Local catches and lent sources retain
+their owners. Both normal and exceptional exits restore borrowed slots.
+
 A suffix can overlap the callee's parameter prefix. The arena moves a
 middle window temporarily and restores it on return or unwind. The frame
 stores indices so arena growth cannot invalidate a borrowed address.
@@ -241,7 +251,49 @@ depth failure. Otherwise check control and charge the selected path plus
 one return. These hints are private to paired generated code and its
 runtime. Rebuild both together.
 
+A terminal projection may chain up to eight selectors, including an
+entry at PC zero. Window bit 23 keeps the root argument window available
+across the chain. The first call checks the peak temporary storage for
+the entire chain. Later selectors cannot decline after that check.
+A proven scalar read consumes the exact field width immediately after
+obtaining its address. A missing address takes the ordinary checked
+read at the same PC. No pointer crosses another call.
+
+A length wrapper with one selector can also project both frames at the
+caller. Preflight verifies the maximum depth and live storage before
+either logical entry. Both entries still observe cancellation. The
+selected branch determines the instruction count and owner. A failed
+read reports the wrapper's original PC and omits its return charge.
+
+For repeated calls with one boolean and literal strings, the
+[compiler](../../compiler/literal-length.mjs) can instead prove both
+UTF-16 lengths before emitting the package. It follows simple local
+assignments, branches and private selectors with bounded depth and work.
+Each literal must pass the usual encoding and length checks. The boolean
+expression runs once at the call site, even when both lengths agree.
+Dynamic text, unknown effects or a failed proof keep the original call.
+
+On Windows x64 with MSVC and the project LLVM installation, run
+`node tools/check-reference-asan.mjs` from the repository root to check
+the [projected reads](../../tests/fixtures/borrowed-loads.mjs). The tool
+requires sanitizer instrumentation before each native load of a boolean,
+u8, f32, number and u64. Two processes each perform ten resets. This
+instruments the generated LLVM. Rust code and MCU firmware use their
+ordinary builds.
+
 ## Direct control flow and initialization
+
+For calls to scalar kernels the builder propagates conservative maximum
+entry depths from the verified call graph. Entry points start at depth
+one. Indirect, async and generator targets start at the maximum depth.
+Cycles and their descendants saturate at 32. Only a path whose entry
+bound plus its entire kernel depth fits in 32 frames can omit the check.
+All other paths retain the original call-depth trap.
+
+A verified `CLASS_TAG` can deliver a Number and an unsigned native ID
+from one prototype read. Comparisons with proven ID bounds use LLVM
+integer comparisons. No application cast or field named `constructor`
+can establish that proof.
 
 Pure scalar functions with forward branches can call other proven scalar
 functions. Every predecessor must define each input, all returns must agree
@@ -350,6 +402,13 @@ ignores the schema operand, which is zero. Both budgeted and fixed paths
 select these entries at compile time. The typed parser keeps its exception
 edge, while the recoverable decoder produces a result value. See the
 [compiled field plans](package-v38.md#compiled-field-plans).
+
+A private one-argument wrapper that returns a scalar field of
+`JSON.parse<T>(text)` can emit the same projection directly at up to two
+loop call sites. The compiler keeps the source location of the parse,
+the scalar consumer check and full validation of discarded fields.
+Optional chains, computed keys with effects and wider return contracts
+keep the wrapper. A result that escapes as an object still has identity.
 
 A verified synchronous flat schema can reserve the object, key and
 payload charge with an upper bound. For untyped input a per-byte bound
@@ -709,6 +768,13 @@ full cleanup, even if the intervening work created managed roots. A
 shortcut that bypasses the second await must still be pure. A different
 await whose rejection handler could share the first resume PC rules out
 this optimization.
+
+A frame whose arguments and every reaching write are scalar has no
+managed roots to release. For a discarded or native-only ready result,
+`AWAIT_READY_SCALAR_FRAME` skips the empty release sweep even across
+different sites. Promise pruning, job ordering, turn limits and the
+ordinary spill path on a decline are unchanged. A catch binding, an
+opaque input or a potentially managed write disables the proof.
 
 An async iterator adapted from a synchronous iterator still observes both
 checkpoints. The compiler may omit a release only for a slot proven empty

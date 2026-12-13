@@ -150,7 +150,7 @@ function emitted(source) {
 			return { op: binary[pos], b: binary.readUInt16LE(pos + 2) };
 		});
 	}
-	return { schemas, code };
+	return { schemas, code, sourceMap };
 }
 
 test('scalar and record projections append little-endian root masks to the complete validation schema', () => {
@@ -287,4 +287,29 @@ test('real shorthand escapes and structurally compatible replacements keep their
 		box(s); change(s);
 	`);
 	assert.deepEqual(schemas.map(schema => schema[0]), [1, 1]);
+});
+
+
+test('hot scalar decoder calls retain the complete schema and a bounded inline budget', () => {
+	const { schemas, code, sourceMap } = emitted(`
+		interface Packet { event: { reading: number }; tag: string }
+		function extract(text: string) { return JSON.parse<Packet>(text).event["reading"]; }
+		const inputs = ['{"event":{"reading":5},"tag":"a"}','{"tag":"b","event":{"reading":9}}'];
+		let sum = 0;
+		for (let i = 0; i < 4; ++i) {
+			sum += extract(inputs[i & 1]);
+			sum += extract(inputs[0]);
+			sum += extract(inputs[1]);
+		}
+		console.log(sum);
+	`);
+	assert.equal(schemas.length, 1);
+	assert.equal(schemas[0][0], 5);
+	const body = code('startup');
+	const positions = sourceMap.functions.find(f => f.name === 'startup').positions;
+	const parseLines = body.flatMap((op, pc) => op.op === OP.VALUE_OP && op.b === 209
+		? [positions.findLast(p => p.pc <= pc).line] : []);
+	assert.deepEqual(parseLines, [3, 3]);
+	assert.equal(body.filter(i => i.op === OP.CALL).length, 1);
+	assert.equal(code('extract').filter(i => i.op === OP.VALUE_OP && i.b === 209).length, 1);
 });

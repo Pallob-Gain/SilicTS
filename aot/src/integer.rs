@@ -502,6 +502,8 @@ fn value_range(program: &Program, op: Operation, read: impl Fn(usize) -> Range) 
         0 => literal_range(program, b),
         3 => read(b),
         4..=8 => numeric_range(opcode, read(b), read(c)),
+        // CLASS_TAG only succeeds for an immutable, positive u32 class ID.
+        55 if b == 218 && c >> 16 == 1 => Range::Known(1, u32::MAX),
         93 => bitwise_range(opcode, read(b), Range::Known(0, 0)),
         90..=96 => bitwise_range(opcode, read(b), read(c)),
         _ => Range::Unknown,

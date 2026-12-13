@@ -256,7 +256,7 @@ export function firmwareFixedObjectFeatures(lowering, valueOperations) {
 	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || !validSelectors(valueOperations)) return [];
 	return exclusions(valueOperations, 'fixed-data-properties', [
 		['accessor-definition', 20], ['prototype-get', 21], ['prototype-set', 22], ['prototype-test', 23],
-		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28],
+		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28, 218],
 		['private-slots', 30, 31, 45, 46], ['object-create', 132],
 	]);
 }

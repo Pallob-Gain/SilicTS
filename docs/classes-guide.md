@@ -34,7 +34,51 @@ The compiler checks all uses before removing a definition. An observable prototy
 
 When the compiler can trace a receiver to a concrete construction, it can call its method, getter or setter directly. A `const` alias or an interface view can preserve that evidence. Lookup follows the actual class hierarchy, including overrides. A derived getter shadows the complete base descriptor, even if the derived class has no setter. A compound update evaluates the receiver, getter, right-hand side and setter in order.
 
-Decorators, constructor replacements, fields that mask methods, captured environments and writes through unknown keys can prevent this optimization. When several possible receiver classes reach a call, direct dispatch requires the same target in every case. For a small, closed set of constructor inputs, an existing `instanceof` or identity branch can narrow the alternatives to a single implementation. This needs no additional type test. Lexical `super` selects the declaring base implementation with the actual derived receiver. Ordinary prototype lookup handles the remaining cases.
+An `instanceof` check is optional. Calling `meter.read()` through a base type
+selects the nearest implementation on the actual object's inheritance
+chain. A subclass that inherits an override keeps that override. A lexical
+`super.read()` starts at the declaring class's base and keeps the same receiver.
+
+```ts
+class Meter { read() { return 10; } }
+class Calibrated extends Meter { override read() { return 20; } }
+class Remote extends Calibrated {}
+
+function sample(meter: Meter) { return meter.read(); }
+const remote = new Remote();
+console.log(sample(new Meter()), sample(remote)); // 10 20
+console.log(remote instanceof Meter, remote instanceof Calibrated); // true true
+```
+
+### How SilicTS selects an implementation
+
+The compiler traces actual constructions through private callers and factories.
+If every possible class inherits the same method, the call has one direct
+target. When overrides differ, the compiler can reuse the branch that chose
+the object, pass a hidden selector through private functions, or read a class
+ID from the object's shared prototype. Each distinct target gets a direct
+call site in the resulting decision tree.
+
+Classes receive consecutive IDs in depth-first order. A leaf class needs one
+equality test. A base class includes its entire range of descendants. When
+all possible objects give the same answer and the constructor is initialized,
+the compiler can replace the check with a constant. The receiver expression
+still runs once, including any side effects. A family of inert classes can
+disappear entirely when nothing else observes their prototypes.
+
+A loop can read the ID once for an immutable receiver. A local `let`
+can instead carry a selector updated after each successful assignment
+when the compiler knows every store. Two siblings that inherit the same
+method are still distinct if any local guard or private callee tests
+their identities. A factory that can return either class on the same
+assignment needs the actual ID. A captured helper can also use this ID
+when its calling convention cannot accept an extra selector.
+
+The compiler keeps ordinary lookup when the set of implementations is open,
+a decorator or constructor can replace an object, a data field masks a method,
+or a write can invalidate the proof. A mutable constructor on the right of
+`instanceof` keeps its runtime prototype test. An interface or cast alone
+cannot establish an object's class.
 
 ### Forwarding an interface method
 

@@ -118,15 +118,31 @@ each required data field before selecting `FIELD_GET` or `FIELD_SET`. A getter,
 dynamic key, replacement or escape can require ordinary property access. A
 record with mixed fields can still use a direct operation for a proven scalar.
 
-`STRUCT_NEW` takes a prototype and up to 31 field values. A copy-only
-constructor can use it after its arguments have run once in source order.
-This instruction alone does not imply that the object can lose its property
-table. A class definition can disappear only if the compiler also accounts
-for every use of the class and preserves initialization order.
+[`STRUCT_NEW`](spec/package-v38.md#construction-and-field-operations)
+reads a prototype and 1–64 field values directly from consecutive frame
+registers. The count includes inherited fields. A copy-only constructor
+can combine up to 31 explicit arguments with literal initializers. The
+compiler evaluates arguments once in source order. Calls still have a
+32-slot limit including the receiver and captures.
+
+A literal with more than 64 fields or no available layout budget keeps
+ordinary properties. For large literals the compiler reuses two registers
+for the key and value of each store. This reduces register pressure while
+preserving the order of computed keys, initializers and stores. The usual
+256-register limit per function still applies.
 
 Fully closed scalar allocations use [ObjRef](../runtime/src/typed/heap.rs). Each body stores naturally aligned numeric and boolean fields in shared, owner-local words. The handle keeps the immutable layout and budget alive. The logical charge is eight bytes plus the aligned payload, so a four-double body costs 40 bytes against the quota. This excludes shared descriptor storage and register handles. The last release returns the quota immediately. These records cannot form cycles. Ordinary mutable packed records enter cycle tracking before they acquire a reference.
 
 A fixed native loop can reuse a successful field read or a validated destination address if the receiver and result lifetimes are proven. Resolution occurs on first access, preserving zero-trip loops and failure positions. Re-entry, ambiguous control flow and interfering operations exclude this optimization. Dynamic property operations and nontrivial classes still use the general representation. A paired update such as `p.x += i` can load the last stored value through the same validated slot. General reference-bearing layouts and virtual dispatch still require separate handling.
+
+For a scalar read or write, the native builder can select the field's
+position when every matching layout agrees. Two records can declare the
+same key in different positions. In that case the builder follows the
+receiver's local copies back to its allocation, examining at most 16
+definitions including the allocation. A conflicting branch or exception
+handler, an unknown input or a longer chain keeps checked lookup. The
+runtime checks that the selected slot is initialized and has the requested
+key. A changed shape or dictionary can still use ordinary lookup.
 
 Fixed firmware borrows field tables from flash. Speed builds may retain one
 released scalar block and one empty [numeric list](collections-guide.md#dense-number-lists-in-uvm38)
@@ -177,6 +193,36 @@ exception. A write updates the object before the cached value. An
 unproven writer or an alias returned across recursive activations blocks
 this optimization. A cast, escaped function, dynamic key or effectful
 getter can require checked access. See the [executable cases](../tests/argument-layouts.test.mjs).
+
+### Mixed records across private calls
+
+```ts
+interface Item { id: number; label: string }
+function rename(item: Item, label: string) {
+	item.label = label;
+	item.id++;
+	return item.label + item.id;
+}
+const first = { id: 1, label: 'old' };
+const second = { label: 'other', id: 5 };
+console.log(rename(first, 'a'), rename(second, 'b')); // a2 b6
+```
+
+The argument planner checks each caller, including aliases and private
+factory returns. Here both objects have their own `label` data property
+and a proven numeric `id`. One scalar field is enough for a mixed layout
+when a private helper uses both kinds of fields. The numeric update uses
+`FIELD_GET` and `FIELD_SET`. The label stays in a traced slot. Its reads
+and simple assignments can use `VALUE_OP` get and set directly, without
+an accessor call. A getter, setter, dynamic key or untracked alias can
+require ordinary dispatch for the entire group.
+
+A strict equality comparison keeps distinct allocations and preserves
+alias identity. The compiler can still omit an unobserved prototype if
+all uses of the class and instances are accounted for and initialization
+order is preserved. The [record tests](../tests/typed-heap.test.mjs)
+cover a 64-field inherited class, replacement of a shared array and a
+getter and setter that each run once.
 
 ### Local records with scalar and reference fields
 
@@ -245,9 +291,10 @@ reset creates fresh values. No mutable global is shared between instances.
 ### Mutable fields shared by private functions
 
 A private module binding can own a record or array for the lifetime of
-one application instance. The compiler follows uses back to startup and
-checks the initialization time of each alias. A direct call can receive
-the instance in its argument window. A deferred callback, generator or
+one application instance. A single private factory call can supply a
+literal with up to 64 fields. The compiler follows uses back to startup
+and checks the initialization time of each alias. A direct call can pass
+the whole instance in one argument slot. A deferred callback, generator or
 async continuation keeps its own rooted reference. All see the same writes.
 Reset creates a fresh instance.
 

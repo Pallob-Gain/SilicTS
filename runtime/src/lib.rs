@@ -105,6 +105,7 @@ pub const MAX_SERIAL_RX_BYTES: usize = 4096;
 pub const MAX_SERIAL_TX_BYTES: usize = 65536;
 pub const MAX_CALL_DEPTH: usize = 32;
 pub const MAX_CALL_ARGUMENTS: usize = 32;
+pub const MAX_RECORD_FIELDS: usize = 64;
 type Result<T> = std::result::Result<T, String>;
 
 #[derive(Debug)]
@@ -1446,7 +1447,7 @@ impl Package {
                 8 if version >= 34 => {
                     let start = reader.position;
                     let count = reader.u8()? as usize;
-                    if !(1..=64).contains(&count) {
+                    if !(1..=MAX_RECORD_FIELDS).contains(&count) {
                         return Err("invalid packed record field count".into());
                     }
                     let mut fields = Vec::with_capacity(count);
@@ -2499,9 +2500,19 @@ fn verify_binding_calls(functions: &[Function], bindings: &[Binding]) -> Result<
 }
 
 fn arguments(c: usize, registers: usize) -> Option<std::ops::Range<usize>> {
+    register_window(c, registers, MAX_CALL_ARGUMENTS)
+}
+
+// STRUCT_NEW consumes its register slice in place. Ordinary calls and
+// operations that stage arguments on the stack retain their smaller bound.
+fn struct_inputs(c: usize, registers: usize) -> Option<std::ops::Range<usize>> {
+    register_window(c, registers, MAX_RECORD_FIELDS + 1).filter(|args| args.len() >= 2)
+}
+
+fn register_window(c: usize, registers: usize, limit: usize) -> Option<std::ops::Range<usize>> {
     let base = c & 0xffff;
     let count = c >> 16;
-    (count <= MAX_CALL_ARGUMENTS
+    (count <= limit
         && (count != 0 || base == 0)
         && base <= registers
         && count <= registers - base)
@@ -2599,13 +2610,11 @@ fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
 // Operand validation precedes both definite assignment and lifetime analysis.
 // Keep implicit windows and the third SEQ_SET source in the same read set.
 fn instruction_reads(instruction: &Instruction, registers: usize) -> impl Iterator<Item = usize> {
-    let window = if matches!(
-        instruction.opcode,
-        33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59 | 61 | 64 | 72
-    ) {
-        arguments(instruction.c, registers).expect("verified argument window")
-    } else {
-        0..0
+    let window = match instruction.opcode {
+        72 => struct_inputs(instruction.c, registers).expect("verified record window"),
+        33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59 | 61 | 64 =>
+            arguments(instruction.c, registers).expect("verified argument window"),
+        _ => 0..0,
     };
     reads(instruction)
         .into_iter()
@@ -2894,7 +2903,7 @@ fn verify_function_full(
                 version >= 38
                     && a < function.registers
                     && b < constants
-                    && arguments(c, function.registers).is_some_and(|args| args.len() >= 2)
+                    && struct_inputs(c, function.registers).is_some()
             }
             73 | 74 => {
                 version >= 38

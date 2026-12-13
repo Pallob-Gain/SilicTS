@@ -16,6 +16,24 @@ struct Alias {
     predicate: Option<String>,
 }
 
+// A returned value is a physical argument index in SSA. Distinct calls
+// can write the same logical destination without losing an older alias.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Root {
+    Argument(usize),
+    Returned(usize),
+}
+
+impl Root {
+    fn slot(self) -> String {
+        match self {
+            Self::Argument(index) => index.to_string(),
+            Self::Returned(0) => "%terminal_owner".into(),
+            Self::Returned(index) => format!("%terminal_owner_{index}"),
+        }
+    }
+}
+
 struct Edge {
     label: String,
     cost: String,
@@ -56,15 +74,13 @@ pub(super) fn project(
     destination: usize,
     arguments: usize,
     native_uses: Option<&NativeUses>,
-    remap: Option<&[usize]>,
+    remap: Option<&[Root]>,
     budget: &mut usize,
-) -> Option<(String, bool, bool)> {
+) -> Option<(String, usize, bool)> {
     let callee = &program.functions[target];
-    let first = if remap.is_some() {
-        0
-    } else {
-        arguments & 0xffff
-    };
+    // A remapped selector names slots relative to the physical roots.
+    // A terminal region starts at zero, a projected caller at its window.
+    let first = arguments & 0xffff;
     let count = arguments >> 16;
     let size = callee.blocks.len();
     // This proof does not require a read-only callee prefix. Even a
@@ -73,7 +89,7 @@ pub(super) fn project(
     if program.abi_version != aot::TYPED_ABI_VERSION
         || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count)
         || callee.arity != count
-        || first + count > caller.registers
+        || (remap.is_none() && first + count > caller.registers)
         || callee.registers < count
         || caller.verified_tags.is_empty()
         || callee.verified_tags.is_empty()
@@ -117,12 +133,23 @@ pub(super) fn project(
     let mut loaded = 0u32;
     let mut ir = String::new();
     for (param, slot) in initial[..count].iter_mut().enumerate() {
+        // Track logical operands separately. Two call results can name
+        // distinct dynamic roots even if they share a physical register.
+        let source = 1u32.checked_shl(param as u32)?;
         let selected = match remap {
-            Some(indices) => *indices.get(param)?,
+            Some(indices) => match *indices.get(param)? {
+                Root::Argument(index) => index,
+                owner @ Root::Returned(_) => {
+                    // It may carry storage, but can never prove a Boolean.
+                    may_charge |= source;
+                    *slot = Alias { origins: source, value: owner.slot(), predicate: None };
+                    continue;
+                }
+            },
             None => param,
         };
         let id = first + selected;
-        let source = 1u32.checked_shl(selected as u32)?;
+        if id >= caller.registers { return None; }
         if super::verified_kind(caller, id) == Some(Kind::Bool) {
             booleans |= source;
         }
@@ -136,9 +163,10 @@ pub(super) fn project(
         };
         let predicate = if super::refs::native_boolean(caller, analysis, native_uses, pc, id) {
             let name = format!("%alias_input_{pc}_{id}");
-            if loaded & source == 0 {
+            let bit = 1u32.checked_shl(selected as u32)?;
+            if loaded & bit == 0 {
                 writeln!(ir, "  {name} = load i1, ptr %r{id}").unwrap();
-                loaded |= source;
+                loaded |= bit;
             }
             Some(name)
         } else {
@@ -168,7 +196,10 @@ pub(super) fn project(
         writeln!(ir, "{label}:").unwrap();
         if !eligible[index] {
             cold_arm = true;
-            writeln!(ir, "  br label %ref_cold_{pc}").unwrap();
+            // A terminal region selects every root before entering any
+            // call, so even its last cold arm can retry from the prefix.
+            let cold = if remap.is_some() { terminal_cold(caller).to_owned() } else { format!("ref_cold_{pc}") };
+            writeln!(ir, "  br label %{cold}").unwrap();
             continue;
         }
         let (mut slots, cost, mut path_copies) = if index == 0 {
@@ -323,7 +354,8 @@ pub(super) fn project(
         returns.join(", ")
     )
     .unwrap();
-    let parameter = if copies == 0 {
+    // Terminal calls reserve the maximum scratch in the first preflight.
+    let parameter = if copies == 0 || remap.is_some() {
         format!("%alias_selected_{pc}")
     } else {
         writeln!(
@@ -336,12 +368,12 @@ pub(super) fn project(
     };
     *budget -= size;
     out.push_str(&ir);
-    Some((parameter, copies != 0, cold_arm))
+    Some((parameter, copies, cold_arm))
 }
 
 // A continuation still names the original physical owner, even when
 // earlier copies overwrote this slot in the *logical* register file.
-fn copy_root(roots: &mut [Option<usize>], op: Operation) -> Option<()> {
+fn copy_root(roots: &mut [Option<Root>], op: Operation) -> Option<()> {
     let Operation::Value { opcode: 3, a, b, c } = op else { return None };
     let root = (*roots.get(b)?)?;
     if c != 0 && a != b {
@@ -349,6 +381,14 @@ fn copy_root(roots: &mut [Option<usize>], op: Operation) -> Option<()> {
     }
     *roots.get_mut(a)? = Some(root);
     Some(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Read {
+    pc: usize,
+    name: &'static str,
+    result: usize,
+    field: Option<u8>,
 }
 
 // Every leaf returns an owner or consumes it at the same checked read.
@@ -359,21 +399,50 @@ struct Arm {
     pc: String,
     cost: String,
     copies: usize,
-    read: Option<(usize, &'static str, usize)>,
+    read: Option<Read>,
 }
 
 impl Arm {
     fn emit(&self, out: &mut String) {
         let Self { slot, rhs, pc, cost, read, .. } = self;
         writeln!(out, "  store i32 {pc}, ptr %position_pc").unwrap();
-        if let Some((read_pc, name, result)) = read {
+        if let Some(Read { pc: read_pc, name, result, field }) = *read {
             // A trap leaves through the ordinary exit. In particular, a
             // failing FIELD_GET must report its own PC and no RETURN.
             writeln!(out, "  ; silicts-pc {read_pc}
-  store i32 {cost}, ptr %pending
-  %joined_read = call i32 @uvm_aot_{name}(ptr %ctx, i32 {result}, i32 {slot}, i32 {rhs})").unwrap();
-            super::fast_status(out, "joined_read", "joined_read", "joined_done");
+  store i32 {cost}, ptr %pending").unwrap();
             let return_pc = read_pc + 1;
+            if let Some(kind) = field {
+                // No managed address survives another call. Load the exact
+                // width as integer bits, preserving NaNs and signed zero.
+                // Read-only or boxed fields still use checked FIELD_GET.
+                let width = match kind {
+                    11 => 64,
+                    12 => 8,
+                    _ => crate::primitive::width(kind),
+                };
+                let align = (width / 8).min(4);
+                writeln!(out, "  %joined_address = call ptr @uvm_aot_try_scalar_field(ptr %ctx, i32 {slot}, i32 {rhs})
+  %joined_ready = icmp ne ptr %joined_address, null
+  br i1 %joined_ready, label %joined_load, label %joined_checked
+joined_load:
+  %joined_bits = load i{width}, ptr %joined_address, align {align}").unwrap();
+                let value = if width == 64 {
+                    "%joined_bits"
+                } else {
+                    writeln!(out, "  %joined_wide = zext i{width} %joined_bits to i64").unwrap();
+                    "%joined_wide"
+                };
+                writeln!(out, "  ; silicts-pc {return_pc}
+  store i32 {return_pc}, ptr %position_pc
+  %joined_scalar_cost = add i32 {cost}, 1
+  %joined_scalar = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {kind}, i64 {value}, i32 %joined_scalar_cost)
+  ret i32 %joined_scalar
+joined_checked:
+  ; silicts-pc {read_pc}").unwrap();
+            }
+            writeln!(out, "  %joined_read = call i32 @uvm_aot_{name}(ptr %ctx, i32 {result}, i32 {slot}, i32 {rhs})").unwrap();
+            super::fast_status(out, "joined_read", "joined_read", "joined_done");
             writeln!(out, "joined_done:
   ; silicts-pc {return_pc}
   store i32 {return_pc}, ptr %position_pc
@@ -386,23 +455,28 @@ impl Arm {
     }
 }
 
+struct Caller<'a> {
+    f: &'a Function,
+    pc: usize,
+    first: usize,
+    uses: Option<&'a NativeUses>,
+}
+
 struct Continuation<'a> {
+    caller: Option<Caller<'a>>,
     f: &'a Function,
     analysis: &'a Analysis,
-    destination: usize,
+    last: Root,
     branches: usize,
     ir: String,
 }
 
 impl Continuation<'_> {
-    fn arm(&mut self, mut roots: Vec<Option<usize>>, mut pc: usize, mut cost: usize) -> Option<Arm> {
+    fn arm(&mut self, mut roots: Vec<Option<Root>>, mut pc: usize, mut cost: usize) -> Option<Arm> {
         let mut copies = 0;
         loop {
             cost += 1;
-            let owner = |reg: usize| {
-                let root = (*roots.get(reg)?)?;
-                Some(if root == self.destination { "%terminal_owner".to_string() } else { root.to_string() })
-            };
+            let owner = |reg: usize| Some((*roots.get(reg)?)?.slot());
             let op = self.f.blocks.get(pc)?.operation;
             match op {
                 Operation::Jump { target } if target > pc => pc = target,
@@ -412,20 +486,33 @@ impl Continuation<'_> {
                     pc += 1;
                 }
                 Operation::Branch { register, when_false } => {
-                    let predicate = (*roots.get(register)?)?;
-                    if predicate >= self.f.arity || self.analysis.kinds[predicate] != Kind::Bool
-                        || super::verified_kind(self.f, predicate) != Some(Kind::Bool)
-                        || when_false <= pc + 1 || self.branches >= 7 {
+                    let Root::Argument(predicate) = (*roots.get(register)?)? else { return None };
+                    if predicate >= self.f.arity || when_false <= pc + 1 || self.branches >= 7 {
                         return None;
                     }
                     // Bound expanded branches, including repeated suffixes.
                     // Eager selects only read verified Boolean inputs.
-                    let suffix = if self.branches == 0 { String::new() } else { format!("_{}", self.branches) };
+                    let (suffix, source, native) = if let Some(caller) = &self.caller {
+                        let id = caller.first + predicate;
+                        if super::verified_kind(caller.f, id) != Some(Kind::Bool) { return None; }
+                        let native = super::refs::native_boolean(caller.f, self.analysis, caller.uses, caller.pc, id);
+                        (format!("_call_{}_{}", caller.pc, self.branches), id, native)
+                    } else {
+                        if self.analysis.kinds[predicate] != Kind::Bool
+                            || super::verified_kind(self.f, predicate) != Some(Kind::Bool) { return None; }
+                        let suffix = if self.branches == 0 { String::new() } else { format!("_{}", self.branches) };
+                        (suffix, predicate, true)
+                    };
                     self.branches += 1;
                     let yes = self.arm(roots.clone(), pc + 1, cost)?;
                     let no = self.arm(roots, when_false, cost)?;
                     if yes.read != no.read { return None; }
-                    writeln!(self.ir, "  %joined_flag{suffix} = load i1, ptr %r{predicate}").unwrap();
+                    if native {
+                        writeln!(self.ir, "  %joined_flag{suffix} = load i1, ptr %r{source}").unwrap();
+                    } else {
+                        writeln!(self.ir, "  %joined_bool{suffix} = call i32 @uvm_aot_condition(ptr %ctx, i32 {source})
+  %joined_flag{suffix} = icmp eq i32 %joined_bool{suffix}, 1").unwrap();
+                    }
                     let mut pick = |name, left: String, right: String| {
                         if left == right { return left; }
                         let selected = format!("%joined_{name}{suffix}");
@@ -444,7 +531,7 @@ impl Continuation<'_> {
                 Operation::Return { register } => {
                     // A straight forwarding wrapper must actually use the
                     // result. A conditional may prefer a different owner.
-                    if self.branches == 0 && roots[register] != Some(self.destination) {
+                    if self.branches == 0 && roots[register] != Some(self.last) {
                         return None;
                     }
                     return Some(Arm {
@@ -457,7 +544,7 @@ impl Continuation<'_> {
                     // allocate, or add string bytes. Keep the original ABI
                     // operation and its tag/bounds checks, executed once.
                     let rhs = match opcode {
-                        9 if !self.analysis.pure[pc] => owner(c)?,
+                        9 if self.caller.is_none() && !self.analysis.pure[pc] => owner(c)?,
                         73 if super::field_kind(c).native() => c.to_string(),
                         84 if c == 0 => c.to_string(),
                         _ => return None,
@@ -467,7 +554,10 @@ impl Continuation<'_> {
                     }
                     return Some(Arm {
                         slot: owner(b)?, rhs, pc: pc.to_string(), cost: cost.to_string(), copies,
-                        read: Some((pc, crate::operation_name(opcode)?, a)),
+                        read: Some(Read {
+                            pc, name: crate::operation_name(opcode)?, result: a,
+                            field: (opcode == 73).then_some((c >> 16) as u8),
+                        }),
                     });
                 }
                 _ => return None,
@@ -476,18 +566,43 @@ impl Continuation<'_> {
     }
 }
 
-/// Prove a terminal region of parameter aliases followed by a forwarding
-/// call and a return or scalar read through local aliases. No transient
-/// owner escapes. Use the original window even for reordered, duplicated
-/// or overwritten aliases. Every virtual copy still counts towards quota.
-pub(super) fn terminal(
-    out: &mut String,
-    program: &Program,
-    f: &Function,
-    analysis: &Analysis,
-    sites: &[Option<usize>],
-    budget: &mut usize,
-) -> Option<()> {
+fn terminal_cold(f: &Function) -> &'static str {
+    // A CALL at PC zero has its own ordinary projection and retry label.
+    if matches!(f.blocks[0].operation, Operation::Call { .. }) { "terminal_cold" } else { "ref_cold_0" }
+}
+
+struct Stage {
+    pc: usize,
+    target: usize,
+    window: usize,
+    operand: String,
+}
+
+impl Stage {
+    fn emit(&self, out: &mut String, index: usize, copies: usize, cold: &str) {
+        let Self { pc, target, window, operand } = self;
+        let owner = Root::Returned(index).slot();
+        let suffix = if index == 0 { String::new() } else { format!("_{index}") };
+        let status = format!("terminal_status{suffix}");
+        let join = format!("terminal_join{suffix}");
+        let window = if index == 0 { window | (copies << aot::FORWARD_PREFIX_SHIFT) } else { *window };
+        writeln!(out, "  ; silicts-pc {pc}
+  store i32 {pc}, ptr %position_pc
+  %{status} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {owner}, i32 {window}, i32 {operand})").unwrap();
+        if index == 0 {
+            // The entire region can decline before the first control
+            // check. No later edge may replay an earlier logical call.
+            writeln!(out, "  %terminal_retry = icmp eq i32 %terminal_status, {}
+  br i1 %terminal_retry, label %{cold}, label %terminal_done
+terminal_done:", aot::SCALAR_DECLINED).unwrap();
+        }
+        writeln!(out, "  store i32 {}, ptr %pending", pc + 1).unwrap();
+        super::fast_status(out, &status, &status, &join);
+        writeln!(out, "{join}:").unwrap();
+    }
+}
+
+fn region_calls(program: &Program, f: &Function) -> Option<Vec<usize>> {
     if program.abi_version != aot::TYPED_ABI_VERSION
         || f.verified_tags.is_empty()
         || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&f.arity)
@@ -499,108 +614,195 @@ pub(super) fn terminal(
         || !f.suspensions.is_empty()
         || !f.releases.is_empty()
         || f.blocks.iter().any(|b| b.catch.is_some())
-        || sites.iter().skip(1).any(Option::is_some)
     {
         return None;
     }
-    let last = f.blocks.len() - 1;
-    let call = f.blocks[..last].iter().position(|block| matches!(block.operation, Operation::Call { .. }))?;
-    // PC zero must start a separate copy prefix. A call there has its
-    // own projection and retry labels.
-    if call == 0 {
+    let calls: Vec<_> = f.blocks.iter().filter_map(|block| match block.operation {
+        Operation::Call { .. } => Some(block.pc),
+        _ => None,
+    }).collect();
+    Some(calls)
+}
+
+/// A bounded wrapper can select a sequence entirely in its caller.
+/// No inner cold edge can run after either logical entry. The runtime
+/// preflights both frames before the first control check.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn length_call(
+    out: &mut String, program: &Program, caller: &Function, analysis: &Analysis,
+    pc: usize, target: usize, destination: usize, arguments: usize,
+    uses: Option<&NativeUses>, budget: &mut usize, next: &str,
+) -> Option<()> {
+    let f = &program.functions[target];
+    let first = arguments & 0xffff;
+    let mut remaining = budget.checked_sub(f.blocks.len())?;
+    if f.arity != arguments >> 16 || first + f.arity > caller.registers
+        || caller.verified_tags.is_empty()
+        || !f.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 84, c: 0, .. }))
+    {
         return None;
     }
-    let Operation::Call {
-        target,
-        destination,
-        arguments,
-    } = f.blocks[call].operation
-    else {
+    let calls = region_calls(program, f)?;
+    let &[call] = calls.as_slice() else { return None; };
+    let Operation::Call { target: selector, destination: result, arguments: args } = f.blocks[call].operation else {
         return None;
     };
-    let first = arguments & 0xffff;
-    let count = arguments >> 16;
-    if destination < f.arity
-        || analysis.kinds[destination].native()
-        || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count)
-    {
-        return None;
-    }
+    let count = args >> 16;
+    if result < f.arity || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) { return None; }
     let mut roots = vec![None; f.registers];
-    for (index, value) in roots.get_mut(..f.arity)?.iter_mut().enumerate() {
-        *value = Some(index);
+    for (id, root) in roots.get_mut(..f.arity)?.iter_mut().enumerate() {
+        *root = Some(Root::Argument(id));
     }
     for block in &f.blocks[..call] {
         copy_root(&mut roots, block.operation)?;
     }
-    let remap = roots
-        .get(first..first + count)?
-        .iter()
-        .copied()
-        .collect::<Option<Vec<_>>>()?;
-    // The ABI bounds the physical window by the callee register count.
-    // Additional scalar parameters (for example, a wrapper's own flag)
-    // need no storage charge unless they are also forwarded. Every opaque
-    // or string root remains part of the bound, even on a discarded arm.
-    let mut base = 0;
-    let mut end = f.arity;
-    if end > program.functions[target].registers {
-        let needed = |id| !f.storage_free(id) || remap.contains(&id);
-        base = (0..end).find(|&id| needed(id))?;
-        end = (base..end).rfind(|&id| needed(id))? + 1;
-        if end - base > program.functions[target].registers { return None; }
+    let start = args & 0xffff;
+    let remap = roots.get(start..start + count)?.iter().copied().collect::<Option<Vec<_>>>()?;
+    let mut ir = String::new();
+    let (operand, scratch) = if let Some(arg) = program.reference_result(f, selector, args) {
+        remaining = remaining.checked_sub(1)?;
+        (remap[arg].slot(), 0)
+    } else {
+        let (operand, scratch, cold) = project(
+            &mut ir, program, caller, analysis, pc, selector, destination, (count << 16) | first,
+            uses, Some(&remap), &mut remaining,
+        )?;
+        if cold { return None; }
+        (operand, scratch)
+    };
+    let last = Root::Returned(pc + 1);
+    *roots.get_mut(result)? = Some(last);
+    let mut continuation = Continuation {
+        caller: Some(Caller { f: caller, pc, first, uses }),
+        f, analysis, last, branches: 0, ir: String::new(),
+    };
+    let exit = continuation.arm(roots, call + 1, call + 1)?;
+    let Read { pc: read, name: "seq_op", .. } = exit.read? else { return None; };
+    // Every earlier instruction could hold a copy, including the result.
+    // The original window itself is charged by checked_arguments.
+    let copies = call + count + scratch + 1 + exit.copies;
+    if copies > u8::MAX as usize { return None; }
+    let window = caller.storage_window(arguments) | (copies << aot::FORWARD_PREFIX_SHIFT);
+    *budget = remaining;
+    out.push_str(&ir);
+    writeln!(out, "  {} = and i32 {operand}, 255", last.slot()).unwrap();
+    out.push_str(&continuation.ir);
+    let status = format!("length_call_{pc}");
+    writeln!(out, "  %selector_path_{pc} = lshr i32 {operand}, {}
+  %selector_depth_{pc} = and i32 %selector_path_{pc}, {}
+  %selector_work_{pc} = add i32 %selector_depth_{pc}, 1
+  %wrapper_work_{pc} = add i32 %selector_work_{pc}, {}
+  %{status} = call i32 @uvm_aot_try_length_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {window}, i32 {selector}, i32 {call}, i32 {}, i32 {read}, i32 %wrapper_work_{pc})
+  %length_retry_{pc} = icmp eq i32 %{status}, {}
+  br i1 %length_retry_{pc}, label %length_slow_{pc}, label %length_done_{pc}
+length_done_{pc}:", aot::FORWARD_DEPTH_SHIFT, aot::FORWARD_LIMIT - 1, exit.cost, exit.slot, aot::SCALAR_DECLINED).unwrap();
+    super::fast_status(out, &status, &status, next);
+    writeln!(out, "length_slow_{pc}:").unwrap();
+    Some(())
+}
+
+/// Prove a terminal region of parameter aliases and forwarding calls
+/// followed by a return or scalar read through local aliases. No transient
+/// owner escapes. Use the original window even for reordered, duplicated
+/// or overwritten aliases. Every virtual copy still counts towards quota.
+pub(super) fn terminal(
+    out: &mut String,
+    program: &Program,
+    f: &Function,
+    analysis: &Analysis,
+    sites: &[Option<usize>],
+    budget: &mut usize,
+) -> Option<()> {
+    if sites.iter().skip(1).any(Option::is_some) { return None; }
+    let calls = region_calls(program, f)?;
+    let last = *calls.last()?;
+    if calls.len() > aot::MAX_SCALAR_KERNEL_DEPTH { return None; }
+    let chain = calls.len() > 1;
+    let mut roots = vec![None; f.registers];
+    for (index, value) in roots.get_mut(..f.arity)?.iter_mut().enumerate() {
+        *value = Some(Root::Argument(index));
     }
 
-    roots[destination] = Some(destination);
-    let mut continuation = Continuation { f, analysis, destination, branches: 0, ir: String::new() };
-    let exit = continuation.arm(roots, call + 1, call + 1)?;
-    let parameter = if let Some(arg) = program.reference_result(f, target, arguments) {
-        remap[arg].to_string()
-    } else {
-        project(
-            out,
-            program,
-            f,
-            analysis,
-            0,
-            target,
-            destination,
-            arguments,
-            None,
-            Some(&remap),
-            budget,
-        )?
-        .0
+    // Build all selections privately, using only immutable arguments.
+    // A missing root or unsupported operation at any step discards the
+    // whole region, including its expansion cost.
+    let mut selections = String::new();
+    let mut remaining = *budget;
+    let mut stages = Vec::new();
+    let mut copies = 0;
+    for block in &f.blocks[..=last] {
+        let Operation::Call { target, destination, arguments } = block.operation else {
+            copy_root(&mut roots, block.operation)?;
+            continue;
+        };
+        let first = arguments & 0xffff;
+        let count = arguments >> 16;
+        if destination < f.arity || analysis.kinds[destination].native()
+            || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count)
+        {
+            return None;
+        }
+        let remap = roots.get(first..first + count)?.iter().copied().collect::<Option<Vec<_>>>()?;
+        let index = stages.len();
+        let label = if index == 0 && block.pc != 0 { 0 } else { f.blocks.len() + index };
+        let (parameter, scratch) = if let Some(arg) = program.reference_result(f, target, arguments) {
+            (remap[arg].slot(), 0)
+        } else {
+            let (parameter, scratch, _) = project(
+                &mut selections, program, f, analysis, label, target, destination, count << 16,
+                None, Some(&remap), &mut remaining,
+            )?;
+            (parameter, scratch)
+        };
+        // Each earlier instruction can own at most one virtual copy,
+        // including results kept alive across another selector. Only
+        // one callee's argument window and scratch are live at a time.
+        copies = copies.max(block.pc + count - 1 + scratch);
+        let result = Root::Returned(index);
+        writeln!(selections, "  {} = and i32 {parameter}, 255", result.slot()).unwrap();
+        roots[destination] = Some(result);
+
+        // Sequences scan all physical roots, even for a smaller logical
+        // call. For one call trim unused scalar inputs to fit the callee.
+        let mut base = 0;
+        let mut end = f.arity;
+        if !chain && end > program.functions[target].registers {
+            let needed = |id| !f.storage_free(id) || remap.contains(&Root::Argument(id));
+            base = (0..end).find(|&id| needed(id))?;
+            end = (base..end).rfind(|&id| needed(id))? + 1;
+            if end - base > program.functions[target].registers { return None; }
+        }
+        // A CALL at entry may have no virtual copies at all. If its
+        // scan includes unrelated charged roots, still request a retry
+        // on quota failure instead of trapping on the wider estimate.
+        if end - base > count { copies = copies.max(1); }
+        let mut window = f.storage_window(base | ((end - base) << 16));
+        if chain { window |= aot::FORWARD_CHAIN; }
+        let operand = if base == 0 {
+            parameter
+        } else {
+            // The index is in [base, end). Subtraction cannot borrow
+            // from the packed charge or return PC.
+            writeln!(selections, "  %terminal_operand = sub i32 {parameter}, {base}").unwrap();
+            "%terminal_operand".to_owned()
+        };
+        stages.push(Stage { pc: block.pc, target, window, operand });
+    }
+
+    let mut continuation = Continuation {
+        caller: None, f, analysis, last: Root::Returned(stages.len() - 1), branches: 0, ir: String::new(),
     };
-    // Reserve the post-call copies too. The result is one of the input
-    // roots, so each such copy costs at most one original window.
-    let copies = call + count - 1 + exit.copies;
-    let window = f.storage_window(base | ((end - base) << 16) | (copies << aot::FORWARD_PREFIX_SHIFT));
-    // The callee returns a known live argument. Use its physical index
-    // as the destination too: the ABI still checks depth, storage and
-    // cancellation, but no extra owner needs to be published or dropped.
-    writeln!(out, "  %terminal_owner = and i32 {parameter}, 255").unwrap();
-    let parameter = if base != 0 {
-        // Every possible projected index is in [base, end). Relativizing
-        // the slot cannot borrow from the packed cost or return PC.
-        writeln!(out, "  %terminal_operand = sub i32 {parameter}, {base}").unwrap();
-        "%terminal_operand"
-    } else {
-        &parameter
-    };
-    // A declined call never entered the callee. Retry the original code
-    // in order, including every real copy, check and diagnostic position.
-    writeln!(out, "  ; silicts-pc {call}
-  store i32 {call}, ptr %position_pc
-  %terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 %terminal_owner, i32 {window}, i32 {parameter})
-  %terminal_retry = icmp eq i32 %terminal_status, {}
-  br i1 %terminal_retry, label %ref_cold_0, label %terminal_done
-terminal_done:
-  store i32 {}, ptr %pending", aot::SCALAR_DECLINED, call + 1).unwrap();
-    super::fast_status(out, "terminal_status", "terminal_status", "terminal_join");
-    out.push_str("terminal_join:\n");
+    let exit = continuation.arm(roots, last + 1, last + 1)?;
+    copies += exit.copies;
+    if copies > u8::MAX as usize { return None; }
+    *budget = remaining;
+    out.push_str(&selections);
+    let cold = terminal_cold(f);
+    for (index, stage) in stages.iter().enumerate() {
+        stage.emit(out, index, copies, cold);
+    }
     out.push_str(&continuation.ir);
     exit.emit(out);
-    writeln!(out, "ref_cold_0:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc").unwrap();
+    writeln!(out, "{cold}:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc").unwrap();
     Some(())
 }

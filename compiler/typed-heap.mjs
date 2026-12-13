@@ -97,8 +97,8 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes) {
 			family.push(statement);
 			families.set(statement, family);
 		}
-		// Drop the prototype chain as a unit. No retained subclass,
-		// instanceof, escaped instance or class value may need it.
+		// Drop the prototype chain as a unit. A folded class test still
+		// evaluates its receiver, but no longer consumes the constructor.
 		family: for (const group of new Set(families.values())) {
 			const bases = new Set(group.map(node => classes.records.get(node).base));
 			const sites = [];
@@ -106,6 +106,8 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes) {
 				for (const id of uses.get(statement) ?? []) {
 					if (bases.has(id)) continue;
 					const site = id.parent;
+					if (ts.isBinaryExpression(site) && site.right === id &&
+						compiler.classGuards?.get(site)?.value !== undefined) continue;
 					if (id.getSourceFile() !== file || !ts.isNewExpression(site) || site.expression !== id ||
 						!constructors.has(site) || !closed.has(site)) continue family;
 					sites.push(site);
@@ -331,7 +333,7 @@ export function typedHeapSites(compiler, classes) {
 		// including shorthand fields. A managed slot always holds the
 		// original Value, even if it came from a call or an alias.
 		const rootSymbol = compiler.resolveSymbol(root.name);
-		const shared = own.size <= 31 && root.parent.flags & ts.NodeFlags.Const &&
+		const shared = own.size <= 64 && root.parent.flags & ts.NodeFlags.Const &&
 			ts.isVariableStatement(root.parent.parent) && ts.isSourceFile(root.parent.parent.parent) &&
 			(compiler.asyncLanguage.captured.has(rootSymbol) || uses.get(rootSymbol)?.some(read => {
 				const alias = outer(read).parent;
@@ -378,7 +380,8 @@ export function typedHeapSites(compiler, classes) {
 				}
 				if (ts.isBinaryExpression(access)) {
 					const op = access.operatorToken.kind;
-					if (op === K.InstanceOfKeyword) observesPrototype = true;
+					if (op === K.InstanceOfKeyword && compiler.classGuards?.get(access)?.value === undefined)
+						observesPrototype = true;
 					if (op === K.EqualsEqualsEqualsToken || op === K.ExclamationEqualsEqualsToken || op === K.InstanceOfKeyword) continue;
 				}
 				if (ts.isCallExpression(access)) {
@@ -586,12 +589,12 @@ export function typedHeapSites(compiler, classes) {
 	};
 	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer);
 	for (const root of roots) prove(root);
+	const managedFields = new Map(), moduleReceivers = new Map(), sharedRecords = new Set();
 	const { signatures, caches } = argumentLayouts(compiler, {
-		uses, fields, sealed, constructors, closed, localRecords, projections, methodSites, binding, inner, outer,
+		uses, fields, managedFields, sharedRecords, sealed, constructors, closed, localRecords, projections, methodSites, binding, inner, outer,
 		keyOf, shape, scalar, kindOf, chainRead, asserted, stableWrite, inputs,
 		constructorFor: producer => constructorPlans(compiler, classes, classUses, kindOf, producer, validKey),
 	});
-	const managedFields = new Map(), moduleReceivers = new Map();
 	function shareOwner(symbol, direct) {
 		copiedCaptures.add(symbol);
 		for (const fn of direct) {
@@ -712,7 +715,7 @@ export function typedHeapSites(compiler, classes) {
 		...eraseDataClasses(compiler, classUses, constructors, closed, classes) };
 	heap.repeatedOwners = repeatedOwners(compiler, uses);
 	heap.moduleReceivers = moduleReceivers;
-	heap.moduleRecords = new Set();
+	heap.sharedRecords = sharedRecords;
 	heap.literalOwners = [];
 	heap.moduleAliases = new Map();
 	heap.managedFields = managedFields;
@@ -722,7 +725,7 @@ export function typedHeapSites(compiler, classes) {
 		const owner = proven ?? moduleOwner(compiler, root, pending, directSites, uses, { inner, outer, chainRead });
 		if (!owner) continue;
 		if (ts.isObjectLiteralExpression(node)) {
-			heap.moduleRecords.add(node);
+			sharedRecords.add(node);
 			if (proven && pending.length === 1)
 				stableModuleViews(compiler, root, node, directSites, outer, views);
 			if (mixedClass && node === root.initializer && pending.slice(1).every(decl =>

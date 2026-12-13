@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
+import { borrowedSource, borrowedLogs } from './fixtures/borrowed-loads.mjs';
 
 test('native reference windows keep identity through aliases, retries and unwind', async t => {
 	await compareTyped(t, `
@@ -253,6 +254,109 @@ test('borrowed joins feed one checked scalar read, length or comparison without 
 	});
 });
 
+test('private length selectors fold UTF-16 literals and evaluate the flag once on every branch', async t => {
+	await compareTyped(t, `
+		let calls = 0;
+		function condition() { return ++calls === 1; }
+		function pick(x: boolean, a: string, b: string) { return x ? b : a; }
+		function size(x: boolean, a: string, b: string) {
+			const answer = pick(x, a, b);
+			let selected = a;
+			if (x) selected = answer;
+			return selected.length;
+		}
+		for (let i = 0; i < 2; i++)
+			console.log(size(condition(), 'x', 'a🚀'), size(condition(), 'xy', '🚀'), calls);
+	`, ['3 2 2','1 2 4'], ir => {
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_try_length_call\(/);
+	});
+});
+
+test('nested length calls select caller roots and leave effectful wrappers on real frames', async t => {
+	await compareTyped(t, `
+		function select(x: boolean, a: string, b: string) { if (x) return a; return b; }
+		function size(x: boolean, a: string, b: string) {
+			const reply = select(x, b, a);
+			let value = a;
+			if (x) value = reply;
+			return value.length;
+		}
+		function observed(x: boolean, a: string, b: string) {
+			const reply = select(x, b, a);
+			console.log(reply);
+			return reply.length;
+		}
+		function noisy(x: boolean, a: string, b: string) {
+			if (x) return a;
+			console.log('side');
+			return b;
+		}
+		function retry(x: boolean, a: string, b: string) { return noisy(x, a, b).length; }
+		const strings = ['x', 'a🚀', 'abcdef', ''];
+		for (let i = 0; i < 2; i++) {
+			console.log(size(i === 0, strings[0], strings[1]), size(i !== 0, strings[2], strings[3]));
+		}
+		console.log(observed(true, 'x', 'test'), retry(false, 'a', 'xy'));
+	`, ['3 6', '1 0', 'test', 'side', '4 2'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_try_length_call\(/g)?.length, 2);
+		assert.match(ir, /%joined_slot_call_\d+_0 = select i1 %joined_flag_call_\d+_0, i32 %terminal_owner_\d+, i32 1/);
+		assert.match(ir, /%wrapper_work_\d+ = add i32 %selector_work_\d+, %joined_cost_call_/);
+		assert.match(ir, /br i1 %length_retry_\d+, label %length_slow_\d+, label %length_done_/);
+		assert.match(ir, /length_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_prepare_call/);
+	});
+});
+
+test('successive selectors keep physical roots through argument permutations and a final native read', async t => {
+	await compareTyped(t, borrowedSource, borrowedLogs, ir => {
+		const chain = ir.split('define i32 @uvm_aot_fn_').find(body => body.includes('%terminal_status_1 ='));
+		assert.ok(chain, 'both selector calls should use SSA owners');
+		assert.match(chain, /%joined_slot = select i1 %joined_flag, i32 %terminal_owner_1, i32 %terminal_owner\b/);
+		assert.match(chain, /%joined_address = call ptr @uvm_aot_try_scalar_field\(ptr %ctx, i32 %joined_slot,/);
+		assert.equal(chain.match(/%terminal_retry = icmp/g)?.length, 1);
+		assert.doesNotMatch(chain.split('terminal_done:')[1].split('joined_load:')[0], /@uvm_aot_(?:move|prepare_call)\(/);
+		for (const [kind,width] of [[1,8],[7,64],[9,32],[11,64],[12,8]]) {
+			const body = ir.split('define i32 @uvm_aot_fn_').find(fn => fn.includes('@uvm_aot_return_scalar_counted(ptr %ctx, i32 ' + kind + ','));
+			assert.ok(body?.includes('%joined_bits = load i' + width + ', ptr %joined_address'), 'native field kind ' + kind);
+		}
+	});
+});
+
+test('a later selector can retry only before the first call and preserves earlier owners', async t => {
+	await compareTyped(t, `
+		function choose(flag:boolean, a:string, b:string) { if (flag) return a; return b; }
+		function reuse(x:boolean, y:boolean, z:boolean, a:string, b:string) {
+			const one = choose(x, a, b);
+			const two = choose(y, b, one);
+			const three = choose(z, one, two);
+			return three;
+		}
+		function first(flag:boolean, a:number[], b:number[]) { if (flag) return b; return a; }
+		function retry(ok:boolean, a:number[], b:number[]) {
+			if (ok) return a;
+			a[0]++;
+			throw new Error('once');
+		}
+		function second(x:boolean, ok:boolean, a:number[], b:number[]) {
+			const row = first(x, a, b);
+			return retry(ok, row, a);
+		}
+		console.log(reuse(true,true,true,'a','b'), reuse(true,true,false,'a','b'), reuse(true,false,false,'a','b'));
+		const left=[1], right=[2];
+		console.log(second(true,true,left,right)===right, second(false,true,left,right)===left);
+		try { second(true,false,left,right); } catch (e) { console.log('caught',left[0],right[0]); }
+	`, ['a b a','true true','caught 1 3'], ir => {
+		const bodies = ir.split('define i32 @uvm_aot_fn_');
+		const three = bodies.find(body => body.includes('%terminal_status_2 ='));
+		assert.ok(three, 'a third selector may reuse either earlier SSA owner');
+		assert.match(three, /%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner_2,/);
+		const retry = bodies.find(body => body.includes('%terminal_status_1 =') && /alias_\d+_\d+:\r?\n  br label %ref_cold_0/.test(body));
+		assert.ok(retry, 'a mutable arm needs its original instructions');
+		const [select, executed] = retry.split('%terminal_status =');
+		assert.match(select, /br label %ref_cold_0/);
+		assert.doesNotMatch(executed.split('terminal_done:')[1].split('ref_cold_0:')[0], /label %ref_cold_0/);
+	});
+});
+
 test('borrowed named returns skip the local copies on success and keep real continuation effects', async t => {
 	await compareTyped(t, `
 		function choose(a:string,b:string) { return b; }
@@ -269,6 +373,34 @@ test('borrowed named returns skip the local copies on success and keep real cont
 		assert.equal(+success[2] - +success[1], 3, 'two copies and return count only after success');
 		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
 	});
+});
+
+test('dual-entry methods keep the depth guard when invoked through a recursive callback', async t => {
+	await compareTyped(t, `
+		function leaf(n: number): number { return n + 1; }
+		class Ops { both(): number { return leaf(2); } }
+		function shallow(): number { return leaf(8); }
+		function descend(depth: number, invoke: () => number): number {
+			if (depth === 0) return invoke();
+			return descend(depth - 1, invoke);
+		}
+		const ops = new Ops();
+		const viaBoth = ops.both;
+		console.log(shallow(), ops.both(), descend(28, viaBoth));
+		console.log(descend(29, viaBoth));
+	`, ['9 3 3'], ir => {
+		// At depth 28 leaf enters frame 32. One more recursive call puts both itself there.
+		const bodies = [...ir.matchAll(/define i32 @uvm_aot_fn_(\d+)\([^]*?\n\}/g)];
+		const closures = new Set([...ir.matchAll(/call i32 @uvm_aot_closure\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(m => m[1]));
+		const method = bodies.find(([body, id]) => closures.has(id) && body.includes('@uvm_aot_scalar_kernel_'));
+		assert.ok(method, 'a closure calls the scalar leaf');
+		assert.ok(bodies.some(([body]) => body.includes('call i32 @uvm_aot_fn_' + method[1] + '(') ||
+			body.includes('@uvm_aot_scalar_kernel_' + method[1] + '(')), 'the same method is called directly');
+		assert.match(method[0], /%depth_ok_\d+ = icmp ule i32 %call_depth, 31/);
+		const leaf = method[0].match(/@uvm_aot_scalar_kernel_\d+\(/)[0];
+		assert.ok(bodies.some(([body]) => body.includes(leaf) && !body.includes('@uvm_aot_call_depth(')),
+			'shallow can call the same leaf without a depth guard');
+	}, 'call stack depth exceeds 32 frames');
 });
 
 test('counted callbacks reuse native control flow and report actual branch work', async t => {

@@ -48,7 +48,7 @@ Instructions retain the eight-byte layout `opcode: u8, a: u8, b: u16, c: u32` in
 | 68 | `TAG_TEST` | Write to `a` whether the actual tag of `b` belongs to the nonzero 16-bit mask in `c`. |
 | 69 | `BOX` | Copy `b` into tagged slot `a`, discarding the static fact. Literal `c = 0`. No heap allocation. |
 | 70 | `UNBOX` | Require the exact tag `c` (1–15) on `b`, then copy into `a`. A mismatch traps with `panic: typed violation`. No coercion. |
-| 72 | `STRUCT_NEW` | Write to `a` using tag-8 layout constant `b` and the argument window `c`. Entry zero selects the prototype. Entries 1–31 initialize the fields in declaration order. |
+| 72 | `STRUCT_NEW` | Write to `a` using tag-8 layout constant `b` and register window `c`. Entry zero selects the prototype. The remaining 1–64 entries initialize fields in declaration order. |
 | 73 | `FIELD_GET` | Read an own scalar on `b` into `a`. In `c`, bits 0–15 select a key string, bits 16–23 hold the exact scalar kind and bits 24–31 must be zero. |
 | 74 | `FIELD_SET` | Write `a` to an own scalar on `b` using the same field operand as 73. No destination register. |
 | 81 | `SEQ_GET` | Read sequence `b` at index `c` into `a`. Trap on an invalid or absent element. |
@@ -60,7 +60,20 @@ The verifier checks every register bound, including the third read of `SEQ_SET` 
 
 ### Construction and field operations
 
-The first argument of `STRUCT_NEW` is a class prototype, null for an ordinary literal or undefined for a sealed scalar record. Sealed allocations require the compiler to prove every field initializer and alias use. An ordinary layout hint allows the runtime to preserve a different incoming value by materializing normal properties. Sealed initialization rejects any incompatible value before publication.
+For `STRUCT_NEW`, bits 0–15 of `c` give the first register and bits 16–31
+give the count. The count must equal the layout's field count plus one
+(2–65 registers). The [loader](../../runtime/src/lib.rs) checks the full
+window against the frame and includes every input in definite assignment
+and lifetime analysis. Only this instruction reads the larger window
+directly from the frame. Calls still accept at most 32 slots, including
+any receiver and captures.
+
+The first register holds a class prototype, `null` for an ordinary record
+without a prototype, or `undefined` for a sealed scalar record. Sealing
+requires proof of every initializer and alias use. An incompatible value
+in a sealed initializer traps before publication. With an ordinary layout
+hint, the runtime can materialize general properties from the same evaluated
+inputs, preserving their values and evaluation order.
 
 Kind 13 marks a traced, managed slot in a tag-8 layout. Its offset
 counts roots in declaration order, independently of numeric byte offsets.
@@ -68,15 +81,45 @@ The verifier accepts up to 64 fields, 512 numeric bytes and 4,096 key
 bytes. A mixed layout needs at least one scalar. A scalar field
 instruction or sealed allocation cannot use kind 13.
 
-The source compiler builds mixed records with a complete `STRUCT_NEW`
-window of up to 31 fields. Small payloads use the existing one- or
-two-root storage. Above two roots or 32 numeric bytes the builder selects
-`wide-records` alongside `packed-records`. A single allocation holds an
-aligned numeric prefix followed by the initialized roots. The collector
-traces every managed slot. A change of scalar type materializes ordinary
-properties on the same object, preserving aliases.
+Mixed records use the same complete window as scalar records. Small
+payloads hold one or two roots. A mixed layout with more than two roots
+or more than 32 numeric bytes selects `wide-records` alongside
+`packed-records`. One allocation holds the aligned numeric prefix and the
+initialized roots. The collector traces every managed slot. An ordinary
+property write that changes a scalar's kind materializes general properties
+on the same object, preserving aliases.
 
-Both field operations use the layout kind numbering (primitive kinds 1–10, number 11, boolean 12). The package verifier rejects any nonzero high byte. Only [ABI v9 lowering](aot-abi-v9.md#scalar-field-loops) may add a one-based field position to that byte after verification. Reads and writes require the receiver to have the requested own data property with the exact kind. Writes also require a writable slot. Invalid operations are terminal typed violations. A shape on a structural parameter alone gives no such proof. The [object layout guide](../object-layout-guide.md) covers storage, escape analysis and native loops.
+Both field operations use layout kinds 1–10 for primitives, 11 for
+`number` and 12 for `boolean`. Reads and writes require an own data
+property of the exact kind. Writes also require a writable slot. Invalid
+operations are terminal typed violations.
+
+The package verifier rejects any nonzero high byte of the field operand.
+After verification, [ABI v9 lowering](aot-abi-v9.md#scalar-field-loops)
+can place a one-based field position (1–64) in that byte. The builder
+uses the common position if all layouts containing the key and kind agree.
+For conflicting positions, [the AOT builder](../../aot/src/ir.rs) can
+trace a local receiver through copies to a known allocation. Ambiguous
+origins retain position zero and checked lookup. The runtime validates
+the candidate against the actual receiver. An ordinary object that has
+changed shape can fall back to key lookup. The [object layout guide](../object-layout-guide.md)
+covers the source proofs and storage choices.
+
+### Class identity
+
+`VALUE_OP 26` constructs a class from the initializer, prototype and base.
+A fourth argument may assign a class ID to the prototype. Accept only an
+integral Number from 1 through 4,294,967,295 and a fresh prototype with
+an unused internal constructor slot. Invalid inputs fail before publication.
+The hidden ID does not make the prototype callable or create an enumerable
+property. An instance needs no additional storage.
+
+`VALUE_OP 218` takes exactly one argument. It reads the hidden class ID
+of the immediate prototype. A missing ID traps as a typed violation.
+The compiler and verifier independently derive a Number result.
+The public `constructor` property cannot change the result. The compiler
+assigns IDs in preorder within a package and emits subtree bounds as
+constants. IDs are private to one build.
 
 ### Compiled JSON schemas
 
