@@ -1574,18 +1574,45 @@ class TypeFlow {
 		}
 		return false;
 	}
+	initializedClassRead(node) {
+		let declaration = this.symbolOf(node)?.valueDeclaration;
+		// SourceGraph rejects import cycles and evaluates dependencies first.
+		if (!declaration || declaration.getSourceFile() !== node.getSourceFile()) return true;
+		while (ts.isBindingElement(declaration)) declaration = declaration.parent.parent;
+		const owner = ts.findAncestor(node, ts.isClassLike);
+		if (declaration === owner) {
+			// The inner class name exists for field initializers, but not for keys or extends.
+			const member = ts.findAncestor(node, item => item.parent === owner);
+			return ts.isPropertyDeclaration(member) && !!member.initializer && member.initializer.pos <= node.pos;
+		}
+		let scope = declaration.parent;
+		if (ts.isVariableDeclaration(declaration)) {
+			if (!ts.isVariableDeclarationList(scope) || !(scope.flags & ts.NodeFlags.BlockScoped)) return true;
+			if (!ts.isVariableStatement(scope.parent)) return false;
+			scope = scope.parent.parent;
+		} else if (!ts.isClassDeclaration(declaration)) return true;
+		if ((!ts.isBlock(scope) && !ts.isSourceFile(scope)) || declaration.end > node.pos) return false;
+		// A hoisted function can be entered before a textually earlier declaration.
+		// Start at the class because a computed method key runs at definition.
+		for (let current = owner; current; current = current.parent) {
+			if (current === scope) return true;
+			if (ts.isFunctionDeclaration(current)) return false;
+		}
+		return false;
+	}
 	pureExpression(node) {
 		// A non-null assertion is an observable UVM38 check, even when
 		// neither the initialized property nor the class has any reader.
 		node = unwrap(node, true);
 		if (!node) return true;
 		if (ts.isLiteralExpression(node) || ts.isNoSubstitutionTemplateLiteral(node) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword, ts.SyntaxKind.ThisKeyword].includes(node.kind)) return true;
-		if (ts.isIdentifier(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) return true;
+		if (ts.isIdentifier(node)) return this.initializedClassRead(node);
+		if (ts.isFunctionExpression(node) || ts.isArrowFunction(node)) return true;
 		if (ts.isPrefixUnaryExpression(node)) return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken].includes(node.operator) && ts.isLiteralExpression(unwrap(node.operand, true));
 		if (ts.isArrayLiteralExpression(node)) return node.elements.every(element => !ts.isSpreadElement(element) && this.pureExpression(element));
 		if (ts.isObjectLiteralExpression(node)) return node.properties.every(property =>
 			(ts.isPropertyAssignment(property) && (!ts.isComputedPropertyName(property.name) || this.pureExpression(property.name.expression)) && this.pureExpression(property.initializer)) ||
-			ts.isShorthandPropertyAssignment(property) && !property.objectAssignmentInitializer ||
+			ts.isShorthandPropertyAssignment(property) && !property.objectAssignmentInitializer && this.initializedClassRead(property.name) ||
 			((ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property)) && !ts.isComputedPropertyName(property.name)));
 		if (ts.isPropertyAccessExpression(node)) {
 			const symbol = this.checker.getSymbolAtLocation(node);

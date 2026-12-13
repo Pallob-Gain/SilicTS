@@ -125,6 +125,46 @@ test('an active static initializer keeps the base identity, dynamic writes and c
 	assert.ok(live.names.some(name => name.startsWith('Counter_fixed')));
 });
 
+const uninitialized = 'Cannot access lexical variable before initialization';
+
+test('unused static fields preserve lexical reads in a hoisted function', async t => {
+	for (const initializer of ['Later', 'typeof Later', '{ Later }']) {
+		await compare(t, `
+			enter();
+			class Later {}
+			function enter() {
+				class Dormant { static value = ${initializer}; }
+				console.log('unreachable');
+			}
+		`, [], uninitialized);
+	}
+});
+
+test('an unused computed method name still reads the outer lexical binding', async t => {
+	await compare(t, `
+		function enter() {
+			class Dormant { [later]() { return 1; } }
+			console.log('unreachable');
+		}
+		enter();
+		let later = 'name';
+	`, [], uninitialized);
+});
+
+test('earlier lexical bindings and the inner class name still allow definition pruning', async t => {
+	const [live] = await compare(t, `
+		let ready = 'name';
+		class Base {}
+		class Dormant extends Base {
+			static value = ready;
+			static self = Dormant;
+			[ready]() { return 1; }
+		}
+		console.log('done');
+	`, ['done']);
+	assert.deepEqual(live.names, ['startup']);
+});
+
 test('an unread static initializer still evaluates its checked assertion', async t => {
 	await compare(t, `
 		function readNumber():number|undefined { return undefined; }

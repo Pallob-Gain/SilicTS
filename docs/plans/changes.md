@@ -2806,3 +2806,7 @@ Reuse the integer proof to bound one backedge. Charge the executed path, includi
 ### Mixed temporary records across calls
 
 A verified copy-only class may be scalarized between a private factory and a straight-line consumer, with no escape of its identity. Field versions preserve the prior string reference across an overwrite. Literal lengths use UTF-16 units. All five focused checks passed, including early factory entry before the class initializes, argument evaluation with mutation, side effects, and simulator/native parity. The ES3C28P fixture reduced 32 such factory calls and consumers from 3,258.5 to 38 µs.
+
+### Class initialization and dead code
+
+Class pruning now proves that same-file lexical reads in computed names and static values are initialized at definition time. A hoisted call can precede an earlier declaration. Keep its temporal dead zone failure at startup and reset, including shorthand fields and `typeof`. Safe reads still disappear with the unused class. Nine class effect tests and 30 typeflow tests passed.
