@@ -6,6 +6,7 @@ use super::{Analysis, Kind};
 use crate::ir::{Function, Operation, Program};
 use crate::values::{reads, writes};
 use std::fmt::Write;
+use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_NUMERIC};
 
 fn target(operation: Operation) -> Option<usize> {
     match operation {
@@ -1015,6 +1016,7 @@ struct Transform {
     first: Channel,
     second: Option<Channel>,
     store: usize,
+    output_kind: Kind,
     shared_index: bool,
 }
 
@@ -1496,13 +1498,18 @@ impl Read {
         { return None; }
         let op = |i: usize| f.blocks[i].operation;
         let store = effects.last()?.pc;
-        let V { opcode: 54, a: ignored, b: 37, c: put } = op(store) else { return None };
+        let V { opcode: 54, a: ignored, b: code, c: put } = op(store) else { return None };
         if put >> 16 != 3 || store >= end || store < start + 8
             || !matches!(op(end), Operation::Jump { target } if target == start)
         { return None; }
         let output = put & 0xffff;
         let value = output + 2;
-        let Kind::Primitive(written) = a.kinds[value] else { return None };
+        let output_kind = a.kinds[value];
+        let written = match (code, output_kind) {
+            (37, Kind::Primitive(tag)) => tag,
+            (47..=55 | 57, Kind::Number | Kind::UInt32) => TRANSFORM_NUMERIC | (code - 47) as u8,
+            _ => return None,
+        };
         if a.dirty_at[store].iter().any(|&r| r != output + 1 && r != value) { return None; }
 
         let mut channels = Vec::with_capacity(3);
@@ -1510,11 +1517,16 @@ impl Read {
         for effect in &effects[..effects.len() - 1] {
             let pc = effect.pc;
             match effect.operation {
-                V { opcode: 54, a: item, b: 36, c: get } => {
+                V { opcode: 54, a: item, b: code @ (36 | 38..=46), c: get } => {
                     if channels.len() >= 2 || pc < earliest || pc + 5 > store || get >> 16 != 2 { return None; }
                     let input = get & 0xffff;
                     let &(checked, tag) = a.read_checks.get(&(pc + 1))?;
-                    let Kind::Primitive(element) = a.kinds[item] else { return None };
+                    let element = match (code, a.kinds[item]) {
+                        (36, Kind::Primitive(tag)) => tag,
+                        (36, Kind::Number) => TRANSFORM_BYTE,
+                        (38..=46, Kind::Number) => TRANSFORM_NUMERIC | (code - 38) as u8,
+                        _ => return None,
+                    };
                     if checked != item || !a.buffer_reads[pc] || a.kinds[item] != super::rep_kind(tag)
                         || !matches!(op(pc + 1), Operation::ProvenUnwrap)
                         || a.dirty_at[pc].iter().any(|&r| r != input + 1)
@@ -1611,9 +1623,9 @@ impl Read {
             }
             Some(slot)
         };
-        let shared_index = second.is_some() && origin(&first).is_some_and(|index|
+        let shared_index = origin(&first).is_some_and(|index|
             channels[1..].iter().all(|channel| origin(channel) == Some(index)));
-        let group = Transform { first, second, store, shared_index };
+        let group = Transform { first, second, store, output_kind, shared_index };
 
         // Preserve the smaller independent leases for a proven fresh output.
         // A borrowed window, including a differently sized subview of the
@@ -1629,7 +1641,8 @@ impl Read {
             matches!(op(length), V { opcode: 55, b: 35, .. } | V { opcode: 0, .. }).then_some(())
         };
 
-        let independent = group.second.is_none() && aliases.is_empty() && source < f.arity
+        let independent = first.tag < TRANSFORM_NUMERIC && written < TRANSFORM_NUMERIC
+            && group.second.is_none() && aliases.is_empty() && source < f.arity
             && result >= f.arity && fresh().is_some() && matches!(op(first.pc - 2), V { opcode: 3, .. })
             && matches!(op(store - 3), V { opcode: 3, .. })
             && f.blocks[..start].iter().all(|b| !writes(b.operation).contains(&Some(source)));
@@ -2238,7 +2251,18 @@ byte_load_{pc}:
         .unwrap();
         // Cell<f64> is naturally aligned. Some 32-bit ABIs require only
         // four-byte alignment, even though the slot width is eight bytes.
-        match self.mode {
+        // Acquisition checked the actual view tags as one group. Reuse
+        // the existing unaligned loads and checked numeric conversions,
+        // keeping the original transform mode for joint invalidation.
+        let access = match self.mode {
+            Mode::TransformRead(TRANSFORM_BYTE, ..) => Mode::Byte,
+            Mode::TransformRead(tag, ..) if tag & TRANSFORM_NUMERIC != 0 =>
+                Mode::Numeric(usize::from(tag & !TRANSFORM_NUMERIC)),
+            Mode::TransformStore(tag, _, group) if tag & TRANSFORM_NUMERIC != 0 =>
+                Mode::ViewStore(usize::from(tag & !TRANSFORM_NUMERIC), group.output_kind),
+            other => other,
+        };
+        match access {
             Mode::Byte => writeln!(
                 out,
                 "  %byte_addr_{pc} = getelementptr i8, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
@@ -2360,11 +2384,15 @@ byte_checked_{pc}:",
                     // Compute the common extent once per acquisition. A miss
                     // executes all checked operations in their original order.
                     let left = group.first.pc;
-                    let right = group.second.unwrap().pc;
-                    writeln!(out, "  %left_shorter_{pc} = icmp ult i32 %len_{left}, %len_{right}
-  %input_limit_{pc} = select i1 %left_shorter_{pc}, i32 %len_{left}, i32 %len_{right}
-  %output_shorter_{pc} = icmp ult i32 %len_{pc}, %input_limit_{pc}
-  %mix_limit_{pc} = select i1 %output_shorter_{pc}, i32 %len_{pc}, i32 %input_limit_{pc}
+                    let limit = if let Some(right) = group.second.map(|c| c.pc) {
+                        writeln!(out, "  %left_shorter_{pc} = icmp ult i32 %len_{left}, %len_{right}
+  %input_limit_{pc} = select i1 %left_shorter_{pc}, i32 %len_{left}, i32 %len_{right}").unwrap();
+                        format!("%input_limit_{pc}")
+                    } else {
+                        format!("%len_{left}")
+                    };
+                    writeln!(out, "  %output_shorter_{pc} = icmp ult i32 %len_{pc}, {limit}
+  %mix_limit_{pc} = select i1 %output_shorter_{pc}, i32 %len_{pc}, i32 {limit}
   store i32 %mix_limit_{pc}, ptr %byte_len_{left}").unwrap();
                 }
                 writeln!(out, "  br label %pc_{}", pc + 1).unwrap();

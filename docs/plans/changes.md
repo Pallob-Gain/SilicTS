@@ -2742,3 +2742,7 @@ Identify each private data field by declaration. A small closed instance and its
 ### Conditional field updates
 
 Let the first executed write obtain one checked pointer. Later operations can reuse that address only for the same immutable receiver, exact field and scalar kind. A possible release, another heap operation or a call that needs a managed frame cancels the proof. Thirteen loop analysis tests passed. Linked checks include zero trips, a write on either arm and repeated reads of the current value.
+
+### Two-input native view operations
+
+Use explicit internal tags for ordinary byte and numeric views. Prove window lengths independently, compare a shared index once and retain the source order for aliases. Test ordered overlapping writes, clamped bytes, Float32 and Uint16 inputs, Float64 output and a shorter destination. Runtime and linked transform checks passed.

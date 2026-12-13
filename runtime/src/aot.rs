@@ -1276,6 +1276,13 @@ pub unsafe extern "C" fn uvm_aot_packed_window(
     ptr
 }
 
+/// One kind byte per transform channel. Primitive tags 1..=10 retain
+/// their exact packed representation. Set this bit for a numeric view
+/// and store the view kind in the low bits, including clamped writes.
+pub const TRANSFORM_NUMERIC: u8 = 0x80;
+/// A read-only byte channel accepts Uint8, Uint8Clamped and Buffer.
+pub const TRANSFORM_BYTE: u8 = 0xff;
+
 #[repr(C)]
 pub struct PackedWindows {
     input: *mut u8,
@@ -1284,7 +1291,7 @@ pub struct PackedWindows {
     output_len: u32,
 }
 
-/// Acquire an ordered pair of possibly overlapping packed views.
+/// Acquire an ordered pair of possibly overlapping packed or numeric views.
 /// # Safety
 /// Both receivers stay rooted and unchanged. Access elements in program
 /// order, unaligned and within each respective length. No other backing

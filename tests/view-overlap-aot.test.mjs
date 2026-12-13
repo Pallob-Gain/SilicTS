@@ -60,8 +60,39 @@ test('a shorter overlapping output traps at its own boundary after a successful 
 		copy(a, new PackedArray<u32>(a.buffer,4,3));
 	`, [], ir => {
 		assert.match(ir, /call void @uvm_aot_packed_windows\(/);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 2);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 1);
+		assert.match(ir, /%mix_limit_\d+ = select/);
 	}, 'panic: index 3.0 outside sequence of length 3'));
+
+test('typed transforms share exact bounds and preserve byte aliasing and clamped writes', t =>
+	compareTyped(t, `
+		function copy(src: Uint8Array, dst: Uint8Array) {
+			for (let i:u32 = u32(0); i < u32(4); i++) dst[i] = src[i] * 3;
+		}
+		const bytes = new Uint8Array([1,2,3,4,5]);
+		copy(bytes, new Uint8Array(bytes.buffer, 1, 4));
+		console.log(bytes.join(','));
+		function blend(src: Float32Array, offset: Uint16Array, dst: Float64Array) {
+			for (let i:u32 = u32(0); i < u32(4); i++) dst[i] = src[i] + offset[i];
+		}
+		const output = new Float64Array(4);
+		blend(new Float32Array([0.5,-1.5,0,2.25]), new Uint16Array([1,2,65535,100]), output);
+		console.log(output.join(','));
+		function clamp(src: Float32Array, dst: Uint8ClampedArray) {
+			for (let i:u32 = u32(0); i < u32(6); i++) dst[i] = src[i] + 0.5;
+		}
+		const channel = new Uint8ClampedArray(6);
+		clamp(new Float32Array([0.5,-4.5,0,1,299.5,30.5]), channel);
+		console.log(channel.join(','));
+	`, ['1,3,9,27,81', '1.5,0.5,65535,102.25', '1,0,0,2,255,31'], ir => {
+		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 2);
+		assert.equal((ir.match(/call void @uvm_aot_packed_mix\(/g) ?? []).length, 1);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 3);
+		assert.match(ir, /%view_raw_\d+ = load i16,/);
+		assert.match(ir, /%view_raw_\d+ = load float,/);
+		assert.match(ir, /store double %write_in_/);
+		assert.match(ir, /%whole_\d+ = fcmp oeq/);
+	}));
 
 test('a second mapper use keeps captures live and expansion stays bounded', () => {
 	const names = source => compileSourceArtifact(source, { fileName: 'pair.ts', packageVersion: 38 })

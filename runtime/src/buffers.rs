@@ -1123,7 +1123,16 @@ fn packed_spans<const N: usize>(
     let mut addresses = [std::ptr::null_mut(); N];
     let mut lengths = [0; N];
     for (i, v) in views.iter().enumerate() {
-        if v.length == 0 || u32::from(primitive_kind(v.kind)?) != kinds & 255 { return None; }
+        use crate::aot::{TRANSFORM_BYTE, TRANSFORM_NUMERIC};
+        let matches = match kinds as u8 {
+            // These share byte loads, but their writes differ. A broad
+            // hint can never authorize a store or DataView indexing.
+            TRANSFORM_BYTE => i + 1 < N && matches!(v.kind, 1 | 2 | 10),
+            tag if tag & TRANSFORM_NUMERIC != 0 =>
+                matches!(v.kind, 0..=8 | 10) && v.kind == usize::from(tag & !TRANSFORM_NUMERIC),
+            tag => primitive_kind(v.kind) == Some(tag),
+        };
+        if v.length == 0 || !matches { return None; }
         kinds >>= 8;
         let shared = views[..i].iter().position(|prev| Rc::ptr_eq(&v.backing, &prev.backing));
         let (base, available) = if let Some(j) = shared {
@@ -1598,6 +1607,31 @@ mod tests {
         let Value::ArrayBuffer(backing) = backing else { unreachable!() };
         let _borrow = backing.bytes.borrow();
         assert!(packed_windows(&src, &dst, tags).is_none());
+    }
+
+    #[test]
+    fn transform_windows_validate_numeric_kinds_and_only_share_byte_reads() {
+        use crate::aot::{TRANSFORM_BYTE, TRANSFORM_NUMERIC};
+        let mut registry = Registry::default();
+        let bytes = invoke(&mut registry, 0, &[n(32)]);
+        let src = array(&mut registry, 2, bytes.clone(), 2, 10);
+        let dst = array(&mut registry, 4, bytes.clone(), 4, 4);
+        let packed = invoke(&mut registry, 31, &[n(5), bytes, n(8), n(2)]);
+        let numeric = |view: u8| u32::from(TRANSFORM_NUMERIC | view);
+        let byte = u32::from(TRANSFORM_BYTE);
+        let tags = byte | (numeric(4) << 8);
+        let (a, b, m, count) = packed_windows(&src, &dst, tags).unwrap();
+        assert_eq!((m, count), (10, 4));
+        assert_eq!(a.wrapping_add(2), b);
+        let ([_, _, c], lengths) = packed_mix(&src, &dst, &packed, tags | (5 << 16)).unwrap();
+        assert_eq!(lengths, [10, 4, 2]);
+        assert_eq!(a.wrapping_add(6), c);
+        assert!(packed_windows(&src, &src, byte | (byte << 8)).is_none());
+        assert!(packed_windows(&src, &src, byte | (numeric(1) << 8)).is_none());
+        assert!(packed_windows(&src, &src, byte | (numeric(2) << 8)).is_some());
+        assert!(packed_windows(&src, &dst, byte | (numeric(3) << 8)).is_none());
+        assert!(packed_windows(&src, &dst, byte | (3 << 8)).is_none());
+        assert!(packed_windows(&packed, &dst, numeric(6) | (numeric(4) << 8)).is_none());
     }
 
     #[test]
