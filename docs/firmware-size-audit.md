@@ -121,6 +121,48 @@ symbols. They cannot establish that every byte in every application is
 necessary. In particular, a runtime-selected method name can require keeping
 several implementations.
 
+## Collector selection and native transforms on ES3C28P
+
+On 2026-12-13 each comparison used identical TypeScript inputs,
+equal-length build paths, the same installed ESP tools, UVM38, the speed
+profile and USB console. The published control used `51223acf0`. The
+local emitter and runtime were built from `a5fd895cd`. The compiler fix
+in `ff3b462c6` left telemetry byte-identical and changed the combined
+program, which was relinked alongside a fresh control. Cache paths in
+the exported setup scripts pointed to the shared installation. All four
+builds passed `tools/verify-firmware.mjs` with valid checksums and hashes.
+External assets occupied zero bytes.
+
+| Input | Published application (B) | Local application (B) | Change (B) | Static internal RAM in both (B) |
+| --- | ---: | ---: | ---: | ---: |
+| Scalar telemetry | 656,256 | 647,648 | −8,608 | 76,239 |
+| Combined native paths | 799,392 | 799,920 | +528 | 76,419 |
+
+The [telemetry case](../tests/language-v33.test.mjs) reads one nested
+number from typed JSON, reads a scalar Map entry and indexes an array.
+Both compilers produced the same package hash. The newer build omitted
+the collector, which the older image retained. The delta covers all
+changes between the two revisions, including the decoder.
+
+The combined case used the [two-input packed loops](../tests/view-mix-aot.test.mjs),
+[conditional reference reads](../tests/reference-calls.test.mjs),
+[switch and guard factories](../tests/class-native-plans.test.mjs),
+the same telemetry and [alternating awaits](../tests/iterator-inline-async.test.mjs).
+The newer compiler emitted four packed mix sites. The linked application
+function count fell from 28 to 27, and generic method call sites in IR
+fell from eight to three. The image grew by 0.07%. Both images retained
+the collector. The [separate timing program](plans/es3c28p-typed-checks.md#paired-native-paths-on-es3c28p)
+measures execution on the device. The table covers linked size only.
+
+For a repeat comparison use the same input source in both revisions and
+the same relative paths. Rebuild the package and the firmware for each.
+
+```powershell
+node tools/silicts.mjs build probe.ts --target ES3C28P --package-version 38 -o probe.uvm
+node tools/silicts.mjs firmware probe.uvm --console usb --performance-profile speed -o out/probe
+node tools/verify-firmware.mjs out/probe --output out/probe-report.json
+```
+
 ## Implemented follow-up: whole-program class pruning (2026-12-11)
 
 `silicts build` omits classes and class members that the whole-program type

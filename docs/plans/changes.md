@@ -2539,3 +2539,28 @@ produces the exact package used for the corrected device measurement.
 The paired median fell from 28,661 to 22,269 µs for 128 guarded calls.
 The same board was restored to its prior Display image and checked via
 the USB console.
+
+### Combined native path verification
+
+On 2026-12-13 the combined workspace run passed strict type checking,
+1,131 Rust tests and 1,923 JavaScript and native integration tests with
+LLVM required. Three opt-in desktop audio tests were ignored. The
+speed-feature heap suite passed seven tests separately. The device
+check then identified the fixed-width index issue described above.
+After that compiler-only correction, all 36 affected tests passed in
+`class-native-plans`, `inherited-fields` and `view-mix-aot`. The
+workspace count is from before this last correction.
+
+In a [matched comparison](../firmware-size-audit.md#collector-selection-and-native-transforms-on-es3c28p)
+the telemetry application shrank by 8,608 bytes. The combined application
+grew by 528 bytes and linked one fewer application function. Static RAM
+was unchanged for each pair. These are separate programs from the
+[device timing control](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p).
+That control grew by 5,504 bytes. Its five measured batches took less time
+on the same physical board. The original Display image is running again.
+
+The [stage table](roadmap.md#remaining-work-from-s2a-to-s5) distinguishes
+these cases from more general layout, ownership, callback and allocation
+work. Mixed graphs still visit weak quota entries. Peak heap, stack use
+and playback responsiveness need separate measurements. No live service
+was invoked for the paired device test.

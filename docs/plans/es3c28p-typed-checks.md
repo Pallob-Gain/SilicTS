@@ -1442,3 +1442,57 @@ The first batch took 6,650 µs. The following five took 1,521, 1,345, 2,728,
 1,454 and 1,332 µs. The median was 1,454 µs including the outer async
 call and its continuation. This measures immediate scalar results only.
 A suspended I/O operation or an async iterator may have different costs.
+
+## Paired native paths on ES3C28P
+
+On 2026-12-13 the [offline timing control](../../tests/fixtures/native-phase-check.ts)
+ran on the same physical ES3C28P with the published `51223acf0` compiler
+and the corrected local `ff3b462c6` compiler. Both used the USB console,
+UVM38, ABI 9, the speed profile, 32 KiB instruction and data caches, and
+Rust opt-level 2. The new compiler used the unchanged `a5fd895cd` emitter
+and runtime. The fixture reproduced the corrected package byte for byte.
+
+The table reports median elapsed microseconds per **batch**. Each run
+discarded rounds 0–3 and used rounds 4–28. The timer surrounds the loops,
+including calls and accumulation. Logging and explicit scheduler yields
+are outside those intervals. There is no empty-loop subtraction.
+
+| Timed batch | Published (µs) | Corrected (µs) | Time saved |
+|---|---:|---:|---:|
+| Eight 256-element packed f32 additions into an output view | 32,520 | 2,481 | 92.4% |
+| 128 conditional string returns followed by length | 4,810 | 2,394 | 50.2% |
+| 128 guarded calls alternating two implementations | 28,661 | 22,269 | 22.3% |
+| 32 nested JSON scalar reads with two key orders | 2,445 | 1,807 | 26.1% |
+| 128 pairs of scalar awaits including async call and return | 2,500 | 2,278 | 8.9% |
+
+The first run exposed a slower guarded case, 31,460 µs against 28,668 µs.
+The compiler treated an unrelated `u32` store as a possible write to
+`read`. Both guarded paths still invoked the generic method dispatcher.
+The correction retains direct calls for unrelated names while preserving
+the numeric and dynamic cases. The table uses a fresh paired run with
+that correction. All measured rounds returned 765, 2,464 and 8,128.
+No watchdog, panic or console error appeared. Display was restored and
+its two buttons and brightness text were confirmed via a console snapshot.
+
+The timing application grew from 769,088 to 774,592 bytes. Both builds
+reported 76,891 bytes of static internal RAM and zero external assets.
+Peak heap, stack use, UI latency and streaming audio were outside this
+control. The guarded case still costs about 174 µs per iteration including
+the type test, outer call and accumulation. It does not isolate the direct
+method itself or establish parity with C++.
+
+### Repeating the paired timing control
+
+Use the same fixture file in both checkouts. Build the package again
+with each compiler before linking and verifying the image.
+
+```powershell
+node tools/silicts.mjs build tests/fixtures/native-phase-check.ts --target ES3C28P --package-version 38 -o out/native-phase.uvm
+node tools/silicts.mjs firmware out/native-phase.uvm --console usb --performance-profile speed -o out/native-phase-device
+node tools/verify-firmware.mjs out/native-phase-device
+```
+
+After uploading to the test board, capture the USB serial output at
+115200 baud. Each `NATIVE` row gives the round, five batch times in table
+order and three check values. Require all 25 measured rows and
+`NATIVE done` before computing the medians.

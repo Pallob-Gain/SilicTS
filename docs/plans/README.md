@@ -187,7 +187,7 @@ See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es
 | S1c typed native generation | main checkout | ABI v9 for verified UVM38, one fixed body per function, ES3C28P checks complete | [ABI](../spec/aot-abi-v9.md) and [measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |
 
-The [combined npm run and focused reruns](changes.md#final-integrated-checks) are recorded. Live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
+The [combined workspace run and focused reruns](changes.md#combined-native-path-verification) and [paired ES3C28P measurements](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p) record the current results. Live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
 
 The S1c baseline on `dev` is `94451eb2a`. The [next checkpoint](NEXT.md) includes the measured optimizations from S2 through S5 and the cycle analysis. The starting base commit was `448b9fda5` on branch `dev`. The worktrees' base tree, `58a09847fc286616fefad011c1ed2b5c1c142370`, is that commit plus `out/overnight/phase-1.patch` and `examples/benchmark/main.ts`. The FFI-backed SNTP and WebSocket client std modules are already in `448b9fda5` and are not pending.
 
