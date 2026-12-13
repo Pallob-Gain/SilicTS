@@ -194,8 +194,21 @@ still have to match the schema. A malformed
 `id`, a duplicate declared key or trailing garbage still throws. Observing
 the whole object through enumeration, mutation, a callback or serialization
 keeps the full result. [Selective parsing](spec/package-v38.md#selective-typed-parsing)
-covers up to 64 root fields. The recoverable `decode<T>` API retains its
-ordinary complete result.
+supports up to 64 fields per projected object. It can follow a named
+path through nested objects, up to the decoder's depth limit.
+
+```ts
+interface Packet { device: Reading; sequence: number }
+
+function deviceTemperature(text: string) {
+    return JSON.parse<Packet>(text).device.temperature;
+}
+```
+
+With a required scalar at the end of this path, the decoder can return it
+without building either parent object. Invalid data in `sequence` still
+throws. Reading the whole child keeps its complete contents. The recoverable
+`decode<T>` API retains its ordinary complete result.
 
 Concrete schemas support nested data objects, arrays, tuples, string-keyed records, scalar literals, distinguishable unions and discriminated objects. A late discriminator needs lookahead. Recursive application schemas, class constructors and accessors are unsupported. The compiler rejects unresolved generic arguments. The typed decoder accepts at most 65,536 input bytes, 16 levels, 256 schema values and 16 KiB of decoded string data, including declared fields omitted from a projected result. Dynamic `JsonValue` roots use the smaller limits below.
 

@@ -2448,3 +2448,24 @@ Focused checks covered 35 Rust decoder tests, 10 compiler projection
 cases and 17 schema tests. The [execution fixture](../../tests/json-selective.test.mjs)
 also checks exact u64 results, shared descriptors, nested destructuring
 and errors in a discarded sibling.
+
+### Native integration and linked image
+
+The combined `npm test` run passed strict type checking and 1,123 Rust
+tests. Three opt-in desktop audio tests were ignored. LLVM was required.
+Of 1,916 JavaScript and native integration tests, 1,915 passed on the
+first run. The only failure expected a shadowed value to survive when a
+private helper's only caller supplied a literal key. Split this into a
+closed-key test and an indirect call that really can escape. All 11 tests
+in [inherited fields](../../tests/inherited-fields.test.mjs) then passed
+with LLVM. The correction changed tests only.
+
+An ES3C28P speed build combined the ordered subview and mapper fixture,
+nested selective JSON with a u64, a conditional borrowed return and
+synchronous generator resumes. The image verifier confirmed 12 AOT
+functions, two paired-window call sites, four reference-forwarding sites,
+a generator yield and valid checksums. Application flash used 733,520
+bytes and external assets used zero bytes. Static internal RAM used
+76,239 bytes. GUI, audio, networking, filesystem and peripheral drivers
+were omitted. This build was linked without flashing. Runtime throughput,
+peak memory and physical behavior need independent measurements.

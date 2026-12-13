@@ -8,16 +8,18 @@ Continue through the final roadmap stage and its verification unless the user as
 
 ## Current work on dev
 
-The last published checkpoint for this pass is `7be2701c2`. Local work on
-`dev` spans all eight rows of the [stage table](roadmap.md#remaining-work-from-s2a-to-s5).
+The follow-up on `dev` after `7be2701c2` spans all eight rows of the
+[stage table](roadmap.md#remaining-work-from-s2a-to-s5). See the
+[integration results](changes.md#native-integration-and-linked-image) for
+the host and firmware checks.
 Read the [change log](changes.md#native-records-across-private-calls)
 and [next measurements](roadmap.md#candidates-to-measure-next) before extending
 the proofs. The [JSON](es3c28p-typed-checks.md#selective-json-on-es3c28p),
 [Music](es3c28p-typed-checks.md#private-factory-views-during-music-playback)
 and [linked inheritance](../firmware-size-audit.md#checking-reachability-in-the-linked-image)
 checks record separate controls. See the [packed loop measurements](es3c28p-typed-checks.md#packed-loops-with-yields-outside-the-timer)
-for timings with the scheduler waits excluded. Focused checks do not replace
-final integration.
+for timings with the scheduler waits excluded. These earlier device timings
+do not measure the newest paths.
 
 Earlier sections below are historical. Do not replay old patches or
 merge former worktrees again.
@@ -32,23 +34,27 @@ captures, machine-specific workflow output and private configuration local.
   Check fixed storage, immutable aliases, mutable factory returns and
   callbacks with the [record argument](../../tests/argument-layouts.test.mjs)
   and [module owner](../../tests/module-owners.test.mjs) tests.
-  S2b can select root fields from [typed object bindings](../../tests/json-projection.test.mjs)
-  in schemas with up to 64 root keys. Keep the matching decoder and
-  compiler together for optional flags and run lengths.
-- S2c and S2d cover typed packed callbacks, stable manual cursor windows,
-  three-level overrides and direct-only registrations. Preserve insertion
-  order, aliases and indirect entries, including timers and board events.
+  Multiple private factory exits can share one inherited implementation.
+  S2b selects [nested paths](../../tests/json-projection.test.mjs) of up to
+  16 named fields with up to 64 keys per projected object. Rebuild the
+  compiler and decoder together for schema versions 4 and 5.
+- S2c and S2d cover [overlapping packed transforms](../../tests/view-overlap-aot.test.mjs),
+  stable manual cursor windows, private key arguments, three-level overrides
+  and direct-only registrations. Preserve insertion order, aliases and
+  indirect entries, including timers and board events.
 - S3a can split a read-only parameter into native fields. Check the
   [borrowed return](../spec/aot-abi-v9.md#projecting-a-borrowed-return)
-  and [named return tests](../../tests/reference-calls.test.mjs) when extending terminal windows. Preserve the
-  original charge and release order on failure. S3b includes nested
-  callbacks. The [next proof](roadmap.md#suggested-next-implementation)
-  concerns owners crossing nonterminal joins.
-- S4 covers private iterator factories with live parameters, scalar writebacks at
-  suspension and idle service after CPU-intensive work. Measure first
+  and [return tests](../../tests/reference-calls.test.mjs) before extending
+  the single conditional return to a [later use](roadmap.md#suggested-next-implementation).
+  Preserve charge and release order on failure. S3b includes nested callbacks
+  and short read-only packed mappers used twice.
+- S4 covers private iterator factories, scalar writebacks, immediate await
+  results and [numeric generator resumes](../../tests/iterator-inline-async.test.mjs).
+  Measure first
   response and sustained throughput separately from post-load delays.
-- S5 covers reordered switch choices, immutable tables, bounded reuse and
-  optional host panic symbols. [Muted Music](es3c28p-typed-checks.md#music-playback-memory)
+- S5 removes dead literals and native import entries even in packages with
+  no dead functions. It also covers reordered switch choices, immutable
+  tables, bounded reuse and optional host panic symbols. [Muted Music](es3c28p-typed-checks.md#music-playback-memory)
   documents an earlier playback check. Keep linker RAM separate from peak
   heap and stack measurements.
 - Track cycle detection and candidate-only collection separately. Use public

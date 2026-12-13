@@ -86,6 +86,22 @@ test('base reads, constructor and initializer effects, accessors and key order r
 		assert.ok(binary.includes(marker), marker);
 });
 
+test('closed private keys omit the shadowed static value and the unread sibling', () => {
+	const source = `
+		class Dynamic { static id = 'DYNAMIC'; }
+		class DynamicChild extends Dynamic { static override id = 'dynamic'; static other = 'other'; }
+		function read(key: 'id' | 'other') { return DynamicChild[key]; }
+		console.log(read('id'));
+	`;
+	const { binary } = build(source);
+	assert.ok(binary.includes('dynamic'));
+	assert.ok(!binary.includes('DYNAMIC'));
+	assert.ok(!binary.includes('other'));
+	const both = build(source + "console.log(read('other'));").binary;
+	assert.ok(both.includes('dynamic') && both.includes('other'));
+	assert.ok(!both.includes('DYNAMIC'));
+});
+
 test('direct, inherited, dynamic, reflective and computed declarations stay conservative', () => {
 	const { binary } = build(`
 		class Direct { static id = 'DIRECT'; }
@@ -100,7 +116,9 @@ test('direct, inherited, dynamic, reflective and computed declarations stay cons
 		class Dynamic { static id = 'DYNAMIC'; }
 		class DynamicChild extends Dynamic { static override id = 'dynamic'; static other = 'other'; }
 		function read(key: 'id' | 'other') { return DynamicChild[key]; }
-		console.log(read('id'));
+		// An indirect call leaves the set of possible keys open.
+		const viaCallback = read;
+		console.log(viaCallback('id'), viaCallback('other'));
 
 		class Reflected { id = 'REFLECTED'; }
 		class Visible extends Reflected { override id = 'visible'; }
