@@ -1662,3 +1662,97 @@ The application shrank by 35,456 bytes in this case. These are compile
 and link results. They do not measure execution time or peak RAM.
 The generated code for a separate pair of guarded and reassigned scalar
 locals contains two native kernels with no calls in either body.
+
+## Local fields, typed JSON and async iteration on ES3C28P
+
+These are offline measurements with the same source on the same board.
+The control used the compiler, AOT and ESP runtime from `8aa138940`.
+The final compiler is `cc933f6a3`. It emits the same field package as the
+timed `bcfb832c7` build. We rebuilt and measured the sequence application
+after the final async error handling change.
+Both builds targeted ES3C28P at 240 MHz with the speed profile,
+32 KiB instruction cache, Rust optimization level 2, USB console,
+no profiling and no external assets. Each row gives microseconds per
+**batch**. The first three rounds warmed up the board. The medians and
+nearest-rank 90th percentiles use the next 20 rounds. Console output and
+explicit scheduler yields sit outside the timed intervals.
+
+### Field and call results
+
+[The field fixture](../../tests/fixtures/native-field-updates.ts) exercises a
+copy-only subclass, accessors, writes to shared state, a mixed local class,
+two different input widths and full validation of a discarded array.
+The paired results compare the control with the native loop and temporary
+record build. Each round checked all six results including the alternating
+field sum, last field value, mixed score, last transformed element and
+selected JSON sum.
+
+| Work per batch | Control median | Updated median | Control p90 | Updated p90 |
+| --- | ---: | ---: | ---: | ---: |
+| 64 subclass selections with a setter, four updates, getter and class test | 84,707 | 598 | 85,054 | 600 |
+| 128 updates through an alias with two reads each | 1,553.5 | 342.5 | 1,556 | 350 |
+| 32 fresh string and number records passed straight to a consumer | 3,258.5 | 38 | 3,271 | 39 |
+| 16 calls adding eight Float32 and Uint16 elements into Float64 | 2,580.5 | 1,074 | 2,585 | 1,078 |
+| Eight nested typed JSON reads with 48 unselected array items per message | 4,095 | 633 | 4,263 | 640 |
+
+The first intermediate build took 1,526 / 343 / 2,709 / 1,148 / 3,116 µs
+in the same row order. After further layout and JSON projection work the
+medians were 1,527 / 334.5 / 3,218.5 / 1,110.5 / 813.5 µs. The mixed case
+lost much of its early gain. Eliminating the temporary at the call site
+changed that result substantially. The 38 µs result measures an optimized
+computation whose instance has no observable identity. It does not measure
+the cost of allocating 32 objects which must stay alive. Likewise the
+typed decoder still checks discarded values. Its result must be used to
+keep the computation observable.
+
+| Field fixture | Package bytes | Application bytes | Static internal RAM bytes |
+| --- | ---: | ---: | ---: |
+| Control | 9,625 | 800,864 | 76,711 |
+| Intermediate | 5,740 | 765,904 | 76,711 |
+| Nested projection | 5,518 | 738,752 | 76,711 |
+| Bounded direct calls and fresh temporaries | 5,125 | 730,064 | 76,711 |
+
+### Sequence results
+
+[The sequence fixture](../../tests/fixtures/native-sequence-check.ts)
+checks the sums 1,024, 256 and 36, and the mapped endpoints 0.5 and
+381.5, on every measured run. The async rows include the actual async
+iteration and its completion. A rejected promise or a throwing iterator
+requires separate ordering checks.
+
+| Work per batch | Control median | Updated median | Control p90 | Updated p90 |
+| --- | ---: | ---: | ---: | ---: |
+| 64 stepped synchronous values with a mask | 3,844 | 114.5 | 3,847 | 118 |
+| 16 stepped values consumed with `for await` | 17,345 | 1,213 | 17,459 | 1,217 |
+| Eight yielded promises consumed with `for await` | 12,181.5 | 1,634 | 12,246 | 1,674 |
+| One 128-element Float32 map with a second Uint16 input | 6,086 | 734.5 | 6,093 | 738 |
+
+The earlier cursor implementation measured 3,517.5 µs for eight yielded
+promises. Direct awaits preserve the value and consumer turns and avoid
+creating an intermediate reaction on success. The 16-value range varied
+by less than 1% between the two updated builds.
+
+The sequence package changed from 8,819 to 4,957 bytes and the application
+from 765,904 to 748,400 bytes. Both builds used 76,891 bytes of static
+internal RAM. The updated linked image contained eight reachable AOT bodies.
+The firmware verifier checked the application hashes, partition table and
+linked symbols before the board run. Display was restored and its controls
+were confirmed by console snapshot.
+
+### Repeating the offline measurements
+
+Build each fixture in its own output directory. Replace `native-field-updates`
+with `native-sequence-check` throughout for the second application.
+
+```sh
+node tools/silicts.mjs build tests/fixtures/native-field-updates.ts --target ES3C28P -o out/native-field-updates.uvm
+node tools/silicts.mjs firmware out/native-field-updates.uvm --console usb --performance-profile speed -o out/native-field-updates-device
+node tools/verify-firmware.mjs out/native-field-updates-device
+```
+
+Use the same source file and the respective compiler and runtime together
+for each control. Compare the `FIELDS` or `SEQUENCE` lines for rounds 3
+through 22. Confirm the outputs before comparing the durations. These
+measurements describe two small applications. Static RAM excludes heap,
+stacks and PSRAM. Neither application measures UI latency, live audio,
+networking or performance against a C++ implementation.

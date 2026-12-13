@@ -2814,3 +2814,7 @@ Class pruning now proves that same-file lexical reads in computed names and stat
 ### Async-from-sync rejection and cleanup order
 
 Use two direct awaits for the value and the consumer on a successful synchronous step. A synchronous throw or failing result accessor closes immediately and reaches the consumer on the rejection turn. A rejected yield closes before its peer jobs. Distinguish genuine async methods and preserve a pending body throw over close failures. Fifteen cursor and range tests passed, including Node ordering, interpreter reset and LLVM range and cleanup checks.
+
+### Paired offline measurements
+
+[Two reproducible checks](es3c28p-typed-checks.md#local-fields-typed-json-and-async-iteration-on-es3c28p) compare `8aa138940` with the final field and sequence code on ES3C28P. All outputs matched in each of 20 timed rounds. Median times went from 84,707 to 598 µs for 64 local class operations and from 12,181.5 to 1,634 µs for eight promises in an async loop. The application flash savings were 70,800 and 17,504 bytes with unchanged static internal RAM. These are fixture-specific comparisons. Both runs restored Display and checked its snapshot.
