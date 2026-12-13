@@ -3130,3 +3130,17 @@ Interpret Boolean constants in evaluation order when selecting a build-time bran
 The [headless host audit](../debugging-and-profiling.md#checking-release-on-the-host) checks registered weak owners and typed allocation counts without extending their lifetime. The negative test holds an array, scalar record and numeric list past teardown and checks that releasing them clears the report. The flag is host-only.
 
 The focused Rust check and 20 Node cases passed. The interpreter and LLVM executable each completed the combined worker, callback and async fixture across reset, dispose, reset and quit. Eleven offline examples passed repeated teardown. A separate host binding of the native numbers example retained all six exports and the exact integer and signed-zero results.
+
+### Repeated inherited numeric updates
+
+S2a uses a cumulative expansion budget for small private methods. A fourth
+call no longer rules out an entire family by itself. Inherited increments
+and decrements preserve the selected width and the value returned by the
+prefix or postfix form. Numeric methods named `next` stay ordinary methods.
+Actual iterator sites still check their protocol.
+
+The new [counter test](../../tests/class-native-plans.test.mjs) exercises both
+branches for u8, i32, u64, f32 and f64. Interpreter and both host LLVM modes
+agree on wrapping and rounding. The selected bodies have direct operations
+and no managed call instructions. The related type, dispatch, budget and
+retained-helper tests passed 241 cases.

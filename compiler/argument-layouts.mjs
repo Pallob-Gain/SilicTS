@@ -240,7 +240,7 @@ export function argumentLayouts(compiler, state) {
 			if (!r.write) inputs.set(r.site, r.kind);
 		}
 		const expand = dispatch || members.some(r => r.write);
-		if (expand && (!closedTests || members.length > 3 || members.some(r => !direct(owner(r.use))) ||
+		if (expand && (!closedTests || members.some(r => !direct(owner(r.use))) ||
 			!planFieldDispatch(members))) return;
 		const scalars = reads.filter(r => r.kind && !r.member);
 		for (const { key, kind, member } of reads) {

@@ -210,7 +210,7 @@ export function retainedClasses(compiler, roots, facts) {
 				// Removing a prototype requires a complete scalar body for every
 				// reachable target. Otherwise keep the dispatch and class object.
 				const choice = compiler.methodChoices?.get(access), direct = methodSites.get(access);
-				if (members.length >= 3 || target !== access || (!direct && !choice?.thresholds) ||
+				if (target !== access || (!direct && !choice?.thresholds) ||
 					call && (ts.isOptionalChain(parent) || parent.typeArguments)) return;
 				const setter = ts.isAssignmentTarget(access);
 				if (setter && (!ts.isBinaryExpression(parent) || parent.left !== access ||

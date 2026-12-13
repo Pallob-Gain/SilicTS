@@ -55,13 +55,21 @@ function cost(arm) {
 // distinct body once, including its reads and write, even for disjoint runs.
 // A later selector can reorder the classes but must stay within this bound.
 export function planFieldDispatch(members) {
+	// A short getter or increment need not disqualify a whole family
+	// after its third use. Bound all sites together, and separately cap
+	// duplication of any one implementation after the first three sites.
+	if (members.length > MAX_FIELD_INSTRUCTIONS / 2) return false;
 	let remaining = MAX_FIELD_INSTRUCTIONS;
+	const repeats = new Map();
 	for (const member of members) {
 		const { bodies, thresholds, selector, part } = member;
 		const targets = [], arms = [], byBody = new Map();
 		for (const [i, arm] of member.arms.entries()) {
 			const body = bodies[i];
 			if (!byBody.has(body)) {
+				const uses = (repeats.get(body) ?? 0) + 1;
+				if (uses > 3 && uses * cost(arm) > MAX_FIELD_INSTRUCTIONS / 4) return false;
+				repeats.set(body, uses);
 				const prior = targets.find(target => sameLayout(target, arm) && sameTree(target.tree, arm.tree));
 				if (!prior) targets.push(arm);
 				byBody.set(body, prior ?? arm);

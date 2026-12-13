@@ -1696,3 +1696,55 @@ test('writes through unrelated literal arguments cannot disable numeric setter p
 	assert.ok(inspect(mixed).body('update').some(i => i.op === OP.INVOKE || i.op === OP.CALL));
 	await compareTyped(t, mixed, ['24 5 5'], () => {});
 });
+
+test('inherited fixed-width updates share a single ID and preserve wrapping and rounding', async t => {
+	// More than three sites, but the entire family fits the formula budget.
+	// The ordinary numeric next method has no iterator protocol.
+	const counter = `
+	class Meter {
+		constructor(public n:TYPE) {}
+		get value():TYPE {return this.n;}
+		set value(d:TYPE){this.n=d;}
+		step(d:TYPE):TYPE {this.n+=d;return this.n;}
+		next():TYPE {return ++this.n;}
+	}
+	class Reverse extends Meter {
+		override step(d:TYPE):TYPE {this.n-=d;return this.n;}
+		override next():TYPE {return --this.n;}
+	}
+	function update(row:Meter) {
+		row.value=TYPE('START');
+		const first=row.next();
+		const second=row.step(TYPE(3));
+		const third=row.next();
+		console.log(first,second,third,row.value,row instanceof Reverse);
+	}
+	function run() {
+		const rows:Meter[]=[new Meter(TYPE(5)),new Reverse(TYPE(6))];
+		for (const row of rows) update(row);
+	}
+	run();
+	`;
+	const cases = [
+		['u8', '255', '0 3 4 4 false', '254 251 250 250 true'],
+		['i32', '2147483647', '-2147483648 -2147483645 -2147483644 -2147483644 false',
+			'2147483646 2147483643 2147483642 2147483642 true'],
+		['u64', '18446744073709551615', '0 3 4 4 false',
+			'18446744073709551614 18446744073709551611 18446744073709551610 18446744073709551610 true'],
+		['f32', '16777216', '16777216 16777220 16777220 16777220 false',
+			'16777215 16777212 16777211 16777211 true'],
+		['f64', '0.5', '1.5 4.5 5.5 5.5 false', '-0.5 -3.5 -4.5 -4.5 true'],
+	];
+	const source = cases.map(([kind, start], i) => counter.replaceAll('TYPE', kind).replace('START', start)
+		.replace(/\b(Meter|Reverse|update|run)\b/g, '$1_' + i)).join('\n');
+	const { functions, body } = inspect(source);
+	assert.equal(functions.length, 1 + cases.length * 2);
+	for (const i of cases.keys()) {
+		const code = body('update_' + i);
+		assert.equal(code.filter(row => row.op === OP.FIELD_SET).length, 4);
+		assert.equal(code.filter(row => row.op === OP.VALUE_OP && row.b === VALUE.CLASS_TAG).length, 1);
+		assert.ok(!code.some(row => [OP.INVOKE_METHOD, OP.INVOKE, OP.CALL].includes(row.op)));
+	}
+	await compareTyped(t, source, cases.flatMap(row => row.slice(2)), ir =>
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_invoke_method\(/));
+});

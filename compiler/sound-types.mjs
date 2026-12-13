@@ -616,7 +616,17 @@ export class SoundTypes {
 			}
 		}
 		if(source.symbol===target.symbol && source.nativeOrigin && source.nativeOrigin===target.nativeOrigin && source.args.length===target.args.length)return;
-		if(this.property(target,'next')?.value.type?.getCallSignatures().length){const issue=this.iteratorCloseIssue(source);if(issue)return path+issue;}
+		if (this.property(target, 'next')?.value.type?.getCallSignatures().length) {
+			// A scalar next() method cannot satisfy IteratorResult. Keep the
+			// normal signature checks below. Actual protocol consumers also
+			// check the result and close channels at the iteration site.
+			const results = this.protocolResults(target, 'next');
+			if (!results.length || !results.every(result =>
+				['native', 'number', 'string', 'boolean', 'bigint'].includes(result.kind))) {
+				const issue = this.iteratorCloseIssue(source);
+				if (issue) return path + issue;
+			}
+		}
 		const sourceCalls = source.type?.getCallSignatures() ?? [], targetCalls = target.type?.getCallSignatures() ?? [];
 		for (const targetCall of targetCalls) {
 			if (!sourceCalls.some(sourceCall => !this.signature(sourceCall, targetCall, source, target, new Set(state)))) return path + 'function parameters/return are incompatible or optional parameters were dropped';

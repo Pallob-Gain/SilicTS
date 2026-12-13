@@ -133,6 +133,9 @@ export class PrimitiveLanguage {
 		this.use(node); const result = fn.register(node);
 		fn.emit(OP.PRIMITIVE, result, left, (kind | (op << 8) | (right << 16)) >>> 0); return result;
 	}
+	one(kind) {
+		return { primitive: kind, bits: kind === 9 ? '1065353216' : kind === 10 ? '4607182418800017408' : '1' };
+	}
 	convert(fn, value, kind, node) {
 		if (!kind) return value;
 		// FIELD_GET already returns a fresh register with this exact width.
@@ -268,7 +271,7 @@ export class PrimitiveLanguage {
 		if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
 			if ([ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator)) {
 				const ref = this.reference(fn, node.operand), old = this.convert(fn, ref.get(), kind, node.operand);
-				const one = fn.loadConstant({ primitive: kind, bits: kind === 9 ? '1065353216' : kind === 10 ? '4607182418800017408' : '1' }, node);
+				const one = fn.loadConstant(this.one(kind), node);
 				const value = this.op(fn, kind, node.operator === ts.SyntaxKind.PlusPlusToken ? 1 : 2, old, one, node);
 				ref.set(value); return ts.isPostfixUnaryExpression(node) ? old : value;
 			}

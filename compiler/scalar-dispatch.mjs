@@ -20,7 +20,11 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 	const expression = statement.expression;
 	if (!expression) return;
 	const setter = ts.isSetAccessorDeclaration(method);
-	const kind = setter ? NUMBER : kindOf(checker.getReturnTypeOfSignature(signature));
+	// Setters return void. Their sole input must agree with the site,
+	// the physical destination and each operand before eliding the call.
+	const kind = setter && method.parameters.length === 1
+		? kindOf(checker.getTypeAtLocation(method.parameters[0].name))
+		: kindOf(checker.getReturnTypeOfSignature(signature));
 	if (!kind || kind > NUMBER) return;
 	const parameters = new Map();
 	for (const [arg, param] of method.parameters.entries()) {
@@ -59,7 +63,7 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 	// Only a proven own numeric slot can be written directly. A setter
 	// returns its caller's RHS. A mutating method must return the exact
 	// value just written, so no second access or conversion is observable.
-	if (!allowStore || kind !== NUMBER) return;
+	if (!allowStore) return;
 	let target, tree;
 	if (ts.isBinaryExpression(expression)) {
 		target = expression.left;
@@ -77,7 +81,8 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 		if (ts.isPostfixUnaryExpression(expression) && ts.isReturnStatement(statement)) return;
 		target = expression.operand;
 		const left = read(target);
-		if (left) tree = { op: expression.operator === K.PlusPlusToken ? OP.ADD : OP.SUB, left, right: { literal: 1 } };
+		if (left) tree = { op: expression.operator === K.PlusPlusToken ? OP.ADD : OP.SUB,
+			left, right: { literal: kind === NUMBER ? 1 : primitiveLanguage.one(kind) } };
 	}
 	if (!tree || !target) return;
 	const slot = read(target)?.field;
