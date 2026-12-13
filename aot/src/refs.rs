@@ -100,11 +100,9 @@ struct ReturnTrace {
 }
 
 impl Program {
-    /// A synchronous frame can lend its input slots until the callee
-    /// exits, even through nested calls and unwinding. The complete
-    /// window can overlap in place. For a mixed window, move just the
-    /// selected read-only owners and copy the remaining parameters.
-    pub(crate) fn call_window(&self, caller: &Function, target: usize, args: usize) -> usize {
+    /// Only verified synchronous calls establish a one-to-one mapping
+    /// from the input window to frame slots, before any callee writes.
+    fn input_frame(&self, caller: &Function, target: usize, args: usize) -> Option<&Function> {
         let count = args >> 16;
         let first = args & 0xffff;
         if self.abi_version != aot::TYPED_ABI_VERSION
@@ -112,20 +110,31 @@ impl Program {
             || first + count > caller.registers
             || caller.verified_tags.len() != caller.registers
         {
-            return args;
+            return None;
         }
         if first + count != caller.registers
             && (first..first + count).all(|r| caller.storage_free(r))
         {
             // A non-overlapping scalar copy has no ownership traffic.
-            return args;
+            return None;
         }
-        let callee = &self.functions[target];
+        let callee = self.functions.get(target)?;
         if callee.is_async || callee.is_generator || callee.rest_index.is_some()
             || callee.arity != count || callee.verified_tags.len() != callee.registers
         {
-            return args;
+            return None;
         }
+        Some(callee)
+    }
+
+    /// A synchronous frame can lend its input slots until the callee
+    /// exits, even through nested calls and unwinding. The complete
+    /// window can overlap in place. For a mixed window, move just the
+    /// selected read-only owners and copy the remaining parameters.
+    pub(crate) fn call_window(&self, caller: &Function, target: usize, args: usize) -> usize {
+        let Some(callee) = self.input_frame(caller, target, args) else { return args };
+        let count = args >> 16;
+        let first = args & 0xffff;
 
         // Parameter slots fit one release word. Include exceptional
         // bindings and implicit writes even on cold paths. Optional
@@ -159,7 +168,9 @@ impl Program {
         args | (selected << CALL_OWNER_SHIFT)
     }
 
-    /// Trace every successful return back to its possible borrowed inputs.
+    /// Trace every successful return to its original input identities.
+    /// A copied input starts with the same value as a loan. Reassigning
+    /// that slot forbids lending it but cannot change a saved copy.
     /// Zero means at least one owner is unknown, or there is no return.
     pub(crate) fn returned_inputs(&self, caller: &Function, target: usize, args: usize) -> u32 {
         self.trace_inputs(caller, target, args, 0, &mut ReturnTrace::default())
@@ -168,9 +179,9 @@ impl Program {
     fn trace_inputs(
         &self, caller: &Function, target: usize, args: usize, depth: usize, trace: &mut ReturnTrace,
     ) -> u32 {
-        let Some(f) = self.functions.get(target) else { return 0 };
+        let Some(f) = self.input_frame(caller, target, args) else { return 0 };
         let count = args >> 16;
-        if !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) || count > f.registers
+        if count > f.registers
             || f.registers > 256 || f.blocks.len() > 64 || f.releases.len() > 64
             || !f.suspensions.is_empty()
             || depth >= trace.active.len() || trace.active[..depth].contains(&target)
@@ -180,18 +191,11 @@ impl Program {
         }
         trace.active[depth] = target;
         trace.blocks += f.blocks.len();
-        let window = self.call_window(caller, target, args);
-        let loans = if window & BORROW_SUFFIX != 0 {
-            u32::MAX >> (32 - count)
-        } else {
-            ((window & aot::CALL_OWNER_MASK) >> CALL_OWNER_SHIFT) as u32
-        };
-        if loans == 0 { return 0; }
 
         // Only inspect definitions that reach a RETURN. A local can change
-        // on every iteration or in a handler, provided every incoming edge
-        // still leads to a loan. The caller checks that all those loans
-        // hold the same owner before dropping a subsequent copy.
+        // on every iteration or in a handler. Trace each reaching definition
+        // back to the entry window. The caller still must prove every possible
+        // source agrees before dropping a subsequent copy.
         let mut incoming = [0u64; 64];
         let mut pending = Vec::new();
         for (pc, block) in f.blocks.iter().enumerate() {
@@ -220,7 +224,7 @@ impl Program {
                 if bit < 32 && row.dead & (1 << bit) != 0 { return 0; }
             }
             if pc == 0 {
-                if slot >= count || loans & (1 << slot) == 0 { return 0; }
+                if slot >= count { return 0; }
                 returned |= 1 << slot;
             } else if incoming[pc] == 0 {
                 return 0;
@@ -229,21 +233,27 @@ impl Program {
             while edges != 0 {
                 let prev = edges.trailing_zeros() as usize;
                 edges &= edges - 1;
-                // A failed operation never establishes a normal result.
-                // Neither a replaced catch slot nor a consumed source can
-                // prove that the old value still reaches this return.
-                // When both edges lead here, require a fact valid on
-                // unwind too, never a successful write on just one edge.
                 let block = &f.blocks[prev];
                 let binding = block.catch.filter(|catch| catch.block == pc);
-                if binding.is_some_and(|catch| catch.register == slot) { return 0; }
                 let op = block.operation;
+                if binding.is_some_and(|catch| catch.register == slot) {
+                    // A local THROW sends exactly its operand to the handler.
+                    // Errors from calls and other effects have unknown owners.
+                    let Operation::Throw { register } = op else { return 0 };
+                    pending.push((prev, register));
+                    continue;
+                }
                 let source = match op {
                     Operation::Value { opcode: 3, a, b, .. } if binding.is_none() && a == slot => b,
                     Operation::Value { opcode: 3, b, c, .. } if b == slot && c != 0 => return 0,
-                    Operation::Call { destination, target, arguments }
-                        if binding.is_none() && destination == slot =>
-                    {
+                    Operation::Call { destination, target, arguments } if destination == slot => {
+                        if binding.is_some() {
+                            // finish_call restores the old destination on
+                            // throw. A shared successor also sees the normal
+                            // result, so trace both definitions in that case.
+                            pending.push((prev, slot));
+                            if prev + 1 != pc { continue; }
+                        }
                         // Remap every possible input to the slots *before*
                         // this call, including an overlapping destination.
                         // The call, its effects and its cleanup still run.
@@ -591,6 +601,77 @@ mod tests {
     }
 
     #[test]
+    fn saved_parameter_identity_skips_only_the_repeated_caller_move() {
+        let mut p = fixture(2);
+        let args = (2 << 16) | 3;
+        let caller = &mut p.functions[0];
+        caller.arity = 2;
+        caller.registers = 6;
+        caller.verified_tags = vec![None; 6];
+        caller.blocks = blocks(&[
+            copy(2, 0), copy(3, 0), copy(4, 1),
+            Call { target: 1, destination: 5, arguments: args },
+            copy(2, 5), Return { register: 2 },
+        ]);
+        // Both parameters are overwritten. A caller must supply real
+        // copies, but r2 preserves the identity of the first input.
+        p.functions[1].blocks = blocks(&[
+            copy(2, 0), copy(0, 1), copy(1, 2), Poll, Return { register: 1 },
+        ]);
+        let check = |p: &Program, mask, repeated| {
+            assert_eq!(p.call_window(&p.functions[0], 1, args), args);
+            assert_eq!(p.returned_inputs(&p.functions[0], 1, args), mask);
+            let triple = "x86_64-pc-windows-msvc";
+            let fixed = crate::emit_fixed_llvm(p, triple).unwrap();
+            let dual = crate::emit_llvm(p, triple).unwrap();
+            for (ir, name) in [(&fixed, "define i32 @uvm_aot_fn_0("),
+                               (&dual, "define internal i32 @uvm_aot_fn_0_fast(")] {
+                let body = ir.split(name).nth(1).unwrap().split('}').next().unwrap();
+                assert!(body.contains("%value_0 = call i32 @uvm_aot_move("));
+                assert!(body.contains("%prepare_3 = call i32 @uvm_aot_prepare_call("));
+                assert!(body.contains("%counted_4 = add i32 %count_4, 1"));
+                assert_eq!(body.contains("%value_4 = call i32 @uvm_aot_move("), repeated);
+            }
+        };
+        check(&p, 1, false);
+        p.functions[1].blocks[2].operation = copy(1, 0);
+        check(&p, 2, true); // r0 now holds the other argument
+        p.functions[1].blocks[2].operation = KnownTagTest { destination: 1, result: true };
+        check(&p, 0, true); // a computed result is unrelated to either input
+    }
+
+    #[test]
+    fn caught_highest_input_uses_the_full_identity_mask() {
+        let mut p = fixture(32);
+        let f = &mut p.functions[1];
+        f.blocks = blocks(&[Throw { register: 31 }, Return { register: 1 }]);
+        f.blocks[0].catch = Some(CatchTarget { block: 1, register: 1 });
+        let args = 32 << 16;
+        assert_eq!(p.returned_inputs(&p.functions[0], 1, args), 0x8000_0000);
+        assert_eq!(p.prepared_window(&p.functions[0], 1, args, 0, 33) & aot::CALL_TAKE_MIXED, 0);
+    }
+
+    #[test]
+    fn caught_call_returns_only_the_preexisting_destination_on_unwind() {
+        let mut p = fixture(2);
+        p.functions.push(fixture(2).functions.pop().unwrap());
+        let result = |p: &Program| p.returned_inputs(&p.functions[0], 1, 2 << 16);
+        p.functions[1].blocks = blocks(&[
+            copy(2, 1), Call { target: 2, destination: 2, arguments: 2 << 16 },
+            Return { register: 1 }, Return { register: 2 },
+        ]);
+        p.functions[1].blocks[1].catch = Some(CatchTarget { block: 3, register: 3 });
+        assert_eq!(result(&p), 2); // the nested normal result is r0, never read
+        p.functions[1].blocks[0].operation = copy(2, 0);
+        assert_eq!(result(&p), 3);
+        p.functions[1].blocks[0].operation = Poll;
+        assert_eq!(result(&p), 0); // no previous destination established
+        p.functions[1].blocks[0].operation = copy(2, 1);
+        p.functions[1].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 2 });
+        assert_eq!(result(&p), 0);
+    }
+
+    #[test]
     fn returned_owners_trace_handler_writes_and_kills_on_their_own_edges() {
         let mut p = fixture(3);
         let result = |p: &Program| p.returned_inputs(&p.functions[0], 1, 3 << 16);
@@ -602,7 +683,10 @@ mod tests {
         f.blocks[2].catch = Some(CatchTarget { block: 3, register: 3 });
         assert_eq!(result(&p), 0b11); // handler overwrites the exception before reading r3
         p.functions[1].blocks[3].operation = Poll;
-        assert_eq!(result(&p), 0); // the thrown value escapes instead
+        assert_eq!(result(&p), 1); // the local handler returned the thrown r0
+        p.functions[1].blocks[2].operation = Throw { register: 1 };
+        assert_eq!(result(&p), 0b11); // other branch still uses r0
+        p.functions[1].blocks[2].operation = Throw { register: 0 };
         p.functions[1].blocks[2].catch = Some(CatchTarget { block: 3, register: 4 });
         assert_eq!(result(&p), 1); // handler leaves the owner alone
         p.functions[1].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 3 });
@@ -655,10 +739,15 @@ mod tests {
         p.functions[1].blocks[1].operation = copy(4, 1);
         assert_eq!(result(&p), 0b10); // both paths reach the same original owner
         p.functions[2].blocks[3].operation = Return { register: 3 };
-        assert_eq!(result(&p), 0); // caught exception is not a proven owner
+        assert_eq!(result(&p), 0b10); // the explicit throw carries input 0, mapped to r1
         p.functions[2].blocks[3].operation = Return { register: 1 };
         p.functions[1].blocks[3].catch = Some(CatchTarget { block: 4, register: 4 });
-        assert_eq!(result(&p), 0); // never infer the nested result on unwind
+        assert_eq!(result(&p), 0b10); // old destination and normal result both came from r1
+        p.functions[1].blocks[0].operation = copy(3, 0);
+        assert_eq!(result(&p), 0b11); // the old destination also reaches the shared target
+        p.functions[1].blocks[0].operation = copy(3, 1);
+        p.functions[1].blocks[3].catch = Some(CatchTarget { block: 4, register: 3 });
+        assert_eq!(result(&p), 0); // a call's thrown value may have any origin
         p.functions[1].blocks[3].catch = None;
         p.functions[1].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 4 });
         assert_eq!(result(&p), 0); // released argument on one return path

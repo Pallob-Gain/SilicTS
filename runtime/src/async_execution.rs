@@ -34,6 +34,23 @@ impl CallbackArgs<'_> {
     }
 }
 
+// These operands own storage charged by another registry. Holding the
+// original reference in the task therefore preserves both the byte charge
+// and identity. Real promises must still follow the adoption/wait protocol.
+#[inline]
+fn await_reference(value: &Value) -> bool {
+    match value {
+        Value::Object(_) | Value::Array(_) | Value::ArrayBuffer(_) | Value::ByteView(_) => true,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        Value::Map(_) | Value::Set(_) | Value::Iterator(_) => true,
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        Value::Heap(_) => true,
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        Value::List(_) => true,
+        _ => false,
+    }
+}
+
 impl Machine<'_> {
     /// Guarded data-only canonical property call. All declining paths retain
     /// the original callee, including its exact quota/depth/failure locations.
@@ -889,9 +906,8 @@ impl Machine<'_> {
                     }
                     value
                 }
-                // These references are charged by the values registry.
                 // No scalar-only continuation proof applies to a managed root.
-                Value::Object(_) | Value::Array(_) if mode != aot::AWAIT_READY_REPEAT => {
+                root if mode != aot::AWAIT_READY_REPEAT && await_reference(root) => {
                     if !scheduler.consume_ready_await(None)? {
                         return Ok(false);
                     }
@@ -1127,8 +1143,8 @@ impl Machine<'_> {
                 // A real Promise keeps its identity and its reaction ordering.
                 let scalar = |v: &Value| matches!(v,
                     Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Null | Value::Undefined);
-                let in_slot = (scalar(&input) || matches!(input,
-                    Value::String(_) | Value::Buffer(_) | Value::Object(_) | Value::Array(_)))
+                let in_slot = (scalar(&input) || await_reference(&input)
+                    || matches!(input, Value::String(_) | Value::Buffer(_)))
                     && self.registers[a].as_ref().is_none_or(scalar);
                 let bound = self.native.asynchronous.await_bound((!in_slot).then_some(&input));
                 let (waiting, registered_order, ready_order, inline) =
@@ -1320,7 +1336,7 @@ fn private_await_queues_one_slot_for_managed_values_and_preserves_real_promises(
             package.functions[0].suspension_masks =
                 vec![aot::SuspendMask { pc: 0, first: 0, dead: 1 }].into_boxed_slice();
         }
-        for kind in 0..5 {
+        for kind in 0..11 {
             let mut native = NativeState::default();
             let mut metrics = Metrics::default();
             let input = match kind {
@@ -1328,6 +1344,15 @@ fn private_await_queues_one_slot_for_managed_values_and_preserves_real_promises(
                 1 => Value::Buffer(std::rc::Rc::from([1u8, 2, 3])),
                 2 => native.values.new_object(None, 0).unwrap(),
                 3 => native.values.new_array(Vec::new(), 0).unwrap(),
+                4 => native.values.new_table(false, 0).unwrap(),
+                5 => native.values.new_table(true, 0).unwrap(),
+                6 => {
+                    let map = native.values.new_table(false, 0).unwrap();
+                    native.values.new_iterator(&map, &Value::Number(1.), 0).unwrap()
+                }
+                7 => native.values.operation(212, &[], 0).unwrap(),
+                8 => native.buffers.adopt_bytes(vec![4, 5, 6], 0).unwrap(),
+                9 => native.buffers.operation(0, &[&Value::Number(8.)], 0).unwrap(),
                 _ => Value::Promise(native.asynchronous.settled_promise(Value::Bool(true), false).unwrap()),
             };
             execute_arguments(
@@ -1384,9 +1409,16 @@ fn private_await_ready_references_reuse_owner_frame_after_initial_yield() {
     }
     let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
     let mut native = NativeState::default();
+    let map = native.values.new_table(false, 0).unwrap();
     for input in [
         native.values.new_object(None, 0).unwrap(),
         native.values.new_array(Vec::new(), 0).unwrap(),
+        native.values.new_table(false, 0).unwrap(),
+        native.values.new_table(true, 0).unwrap(),
+        native.values.new_iterator(&map, &Value::Number(1.), 0).unwrap(),
+        native.values.operation(212, &[], 0).unwrap(),
+        native.buffers.adopt_bytes(vec![4, 5, 6], 0).unwrap(),
+        native.buffers.operation(0, &[&Value::Number(8.)], 0).unwrap(),
     ] {
         let mut metrics = Metrics::default();
         execute_arguments(

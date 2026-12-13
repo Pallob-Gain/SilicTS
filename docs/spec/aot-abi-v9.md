@@ -220,10 +220,12 @@ The proof applies to verified synchronous functions. It skips projected cursor
 scratch space and abandons the entire optimization if the analysis exceeds
 its work or memory budget. No alias table survives into the firmware.
 
-After a successful call the result can inherit a loan's identity if every
-return traces through reaching copies to borrowed parameters on every
-incoming path, including loop and handler edges, and
-all possible parameters designate the same owner. The proof checks up to
+After a successful call the result can inherit an argument's identity
+if every return traces through reaching copies to parameters on every
+incoming path, including loop and handler edges, and all possible
+parameters designate the same owner. A callee may save a copy before
+overwriting an input. This proves the copy's identity even when the
+original slot cannot be lent. Transfer still requires a separate proof. The proof checks up to
 64 blocks and 64 release rows. A consuming move needs a surviving owner
 or an immutable constant to establish a subsequent redundant copy.
 The call and any consuming move still execute. No result fact reaches a
@@ -829,6 +831,14 @@ zero-charge value if no earlier Promise job is ready. Every continuation
 consumes a job from the same turn limit, cooperates with the host and
 checks cancellation and retained storage. It cannot poll external I/O
 or run a timer ahead of the Promise queue.
+
+A private await can hold the original object, class record, array, numeric
+list, Map, Set, built-in iterator, ArrayBuffer or view in the resume slot.
+The backing registry still owns its storage charge. An old managed
+destination prevents early replacement. Strings and immutable buffers
+can occupy a queued slot with their payload charged there. Each private
+wait still consumes a logical Promise slot and follows settlement order.
+An actual Promise retains its identity, handlers and adoption steps.
 
 For verified scalar awaits in loops outside a handler, fixed code may
 publish the operand and call `uvm_aot_await` with the private operand

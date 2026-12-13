@@ -3100,3 +3100,7 @@ the median round from 105.760 to 100.373 ms against that control.
 ### Retained implementations from independent roots
 
 Use one class ID read for related and unrelated closed implementations of the same structural interface. Keep private brands separate and preserve prototype setup, getter shadowing, field order and mutation. The four-class fixture shrank from 7,383 to 2,395 package bytes. The focused class set passed 20 tests including startup and reset.
+
+### Returned inputs and private awaits
+
+Trace copies saved before parameter writes, local throws and the previous destination on call failure. Reuse an identity only after every path agrees. Retain the independent transfer and unwinding checks. All 18 ownership tests passed, including argument 31 through a handler. Eligible private awaits can keep buffers, views, collections, iterators and typed objects in the existing owner. The 34 focused async tests passed with alias checks, job order, release and quota failure coverage.
