@@ -1801,6 +1801,9 @@ pub const FORWARD_DEPTH_SHIFT: usize = 13;
 pub const FORWARD_SCRATCH_SHIFT: usize = 19;
 pub const FORWARD_PAGE_SHIFT: usize = 25;
 pub const FORWARD_LIMIT: usize = 64;
+/// Outside the valid selector PC range. The wrapper reads a caller root
+/// directly. Pass the wrapper ID as selector and charge one entry only.
+pub const DIRECT_READ_PC: usize = FORWARD_LIMIT;
 /// A sequence of projections uses the same physical caller roots for
 /// every selector. No callee frame is allocated. The first call reserves
 /// all virtual copies, and each subsequent call keeps its source in place.
@@ -1830,10 +1833,11 @@ pub unsafe extern "C" fn uvm_aot_forward_ref(
 
 /// Try a wrapper returning the length of a selected argument.
 /// # Safety
-/// Both calls are verified acyclic projections over the same materialized
-/// roots. The window's prefix bounds every additional copy in both frames.
-/// Slot is relative to that window. Work counts both selected paths through
-/// the read, excluding the final RETURN. Retry only on SCALAR_DECLINED.
+/// The wrapper and optional selector are verified acyclic projections on
+/// the same materialized roots. DIRECT_READ_PC denotes no selector. The
+/// window prefix bounds all extra copies. Slot is relative to that window.
+/// Work counts the chosen paths through the read, excluding the wrapper's
+/// RETURN. Retry only on SCALAR_DECLINED.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_try_length_call(
     ctx: *mut Context, wrapper: u32, destination: u32, window: u32, selector: u32,

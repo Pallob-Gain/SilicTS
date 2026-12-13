@@ -2730,3 +2730,7 @@ Resolve each override by the selected body or class ID. A private caller can sha
 ### Native continuation copies
 
 Trace reaching definitions through copies of the same native kind. A fixed continuation can reconstruct an identical literal after resuming. Skip saving a value only if every consumer can use the native value or reconstruct it. Keep managed and exceptional edges, speculative transfers, signed zero and budgeted resumes distinct. All 14 targeted Rust resume tests passed.
+
+### Projected native argument reads
+
+A private direct wrapper can read a scalar field or string length from the actual caller root across control-flow joins. Preflight argument copies, depth, quota and accounting before taking the direct path. Observable operations retain their frames. The depth-limit test and linked parity test passed with exact u64 values and a non-BMP string.

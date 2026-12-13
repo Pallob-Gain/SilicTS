@@ -613,7 +613,7 @@ fn region_calls(program: &Program, f: &Function) -> Option<Vec<usize>> {
     if program.abi_version != aot::TYPED_ABI_VERSION
         || f.verified_tags.is_empty()
         || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&f.arity)
-        || !(3..=aot::FORWARD_LIMIT).contains(&f.blocks.len())
+        || !(2..=aot::FORWARD_LIMIT).contains(&f.blocks.len())
         || f.is_async
         || f.is_generator
         || f.rest_index.is_some()
@@ -632,8 +632,8 @@ fn region_calls(program: &Program, f: &Function) -> Option<Vec<usize>> {
 }
 
 /// A bounded wrapper can select a sequence or record in its caller.
-/// All selector retries branch to the original call before either logical
-/// entry. The runtime preflights both frames before the first control check.
+/// A direct read needs one entry, a nested selector needs two. Retry
+/// the original call only before the first logical entry.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_call(
     out: &mut String, program: &Program, caller: &Function, analysis: &Analysis,
@@ -651,28 +651,34 @@ pub(super) fn read_call(
         return None;
     }
     let calls = region_calls(program, f)?;
-    let &[call] = calls.as_slice() else { return None; };
-    let Operation::Call { target: selector, destination: result, arguments: args } = f.blocks[call].operation else {
-        return None;
-    };
-    let count = args >> 16;
-    if result < f.arity || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) { return None; }
     let mut roots = vec![None; f.registers];
     for (id, root) in roots.get_mut(..f.arity)?.iter_mut().enumerate() {
         *root = Some(Root::Argument(id));
     }
-    for block in &f.blocks[..call] {
-        copy_root(&mut roots, block.operation)?;
-    }
-    let start = args & 0xffff;
-    let remap = roots.get(start..start + count)?.iter().copied().collect::<Option<Vec<_>>>()?;
     let last = Root::Returned(pc + 1);
-    *roots.get_mut(result)? = Some(last);
+    let (start, nested) = match calls.as_slice() {
+        [] => (0, None),
+        &[call] => {
+            let Operation::Call { target: selector, destination: result, arguments: args } = f.blocks[call].operation else {
+                return None;
+            };
+            let count = args >> 16;
+            if result < f.arity || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) { return None; }
+            for block in &f.blocks[..call] {
+                copy_root(&mut roots, block.operation)?;
+            }
+            let first = args & 0xffff;
+            let remap = roots.get(first..first + count)?.iter().copied().collect::<Option<Vec<_>>>()?;
+            *roots.get_mut(result)? = Some(last);
+            (call + 1, Some((call, selector, args, remap)))
+        }
+        _ => return None,
+    };
     let mut continuation = Continuation {
         caller: Some(Caller { f: caller, pc, first, uses }),
         f, analysis, last, branches: 0, ir: String::new(),
     };
-    let exit = continuation.arm(roots, call + 1, call + 1)?;
+    let exit = continuation.arm(roots, start, start)?;
     let Read { pc: read, name, field, .. } = exit.read?;
     let kind = *analysis.kinds.get(destination)?;
     // Reuse the normal scalar call's return join. Its slow edge checks the
@@ -693,35 +699,44 @@ pub(super) fn read_call(
         _ => return None,
     };
     let mut ir = String::new();
-    let (operand, scratch) = if let Some(arg) = program.reference_result(f, selector, args) {
-        remaining = remaining.checked_sub(1)?;
-        (remap[arg].slot(), 0)
+    let (selector, call, copies, work) = if let Some((call, selector, args, remap)) = nested {
+        let count = remap.len();
+        let (operand, scratch) = if let Some(arg) = program.reference_result(f, selector, args) {
+            remaining = remaining.checked_sub(1)?;
+            (remap[arg].slot(), 0)
+        } else {
+            let retry = format!("{name}_slow_{pc}");
+            let (operand, scratch, _) = project(
+                &mut ir, program, caller, analysis, pc, selector, destination, (count << 16) | first,
+                uses, Some((&remap, &retry)), &mut remaining,
+            )?;
+            (operand, scratch)
+        };
+        writeln!(ir, "  {} = and i32 {operand}, 255", last.slot()).unwrap();
+        ir.push_str(&continuation.ir);
+        writeln!(ir, "  %selector_path_{pc} = lshr i32 {operand}, {}
+  %selector_depth_{pc} = and i32 %selector_path_{pc}, {}
+  %selector_work_{pc} = add i32 %selector_depth_{pc}, 1
+  %wrapper_work_{pc} = add i32 %selector_work_{pc}, {}",
+            aot::FORWARD_DEPTH_SHIFT, aot::FORWARD_LIMIT - 1, exit.cost).unwrap();
+        // Every earlier instruction could hold a copy, including the result.
+        let copies = call + count + scratch + 1 + exit.copies;
+        (selector, call, copies, format!("%wrapper_work_{pc}"))
     } else {
-        let retry = format!("{name}_slow_{pc}");
-        let (operand, scratch, _) = project(
-            &mut ir, program, caller, analysis, pc, selector, destination, (count << 16) | first,
-            uses, Some((&remap, &retry)), &mut remaining,
-        )?;
-        (operand, scratch)
+        // The selected owner is already a caller argument. No virtual
+        // selector entry, temporary result or extra copy is required.
+        ir = continuation.ir;
+        (target, aot::DIRECT_READ_PC, exit.copies, exit.cost)
     };
-    // Every earlier instruction could hold a copy, including the result.
-    // The original window itself is charged by checked_arguments.
-    let copies = call + count + scratch + 1 + exit.copies;
     if copies > u8::MAX as usize { return None; }
     let window = caller.storage_window(arguments) | (copies << aot::FORWARD_PREFIX_SHIFT);
     *budget = remaining;
     out.push_str(&ir);
-    writeln!(out, "  {} = and i32 {operand}, 255", last.slot()).unwrap();
-    out.push_str(&continuation.ir);
     let status = format!("{name}_call_{pc}");
-    writeln!(out, "  %selector_path_{pc} = lshr i32 {operand}, {}
-  %selector_depth_{pc} = and i32 %selector_path_{pc}, {}
-  %selector_work_{pc} = add i32 %selector_depth_{pc}, 1
-  %wrapper_work_{pc} = add i32 %selector_work_{pc}, {}
-  %{status} = call i32 @uvm_aot_try_{name}_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {window}, i32 {selector}, i32 {call}, i32 {}, i32 {read}, i32 %wrapper_work_{pc}{extra})
+    writeln!(out, "  %{status} = call i32 @uvm_aot_try_{name}_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {window}, i32 {selector}, i32 {call}, i32 {}, i32 {read}, i32 {work}{extra})
   %{name}_retry_{pc} = icmp eq i32 %{status}, {}
   br i1 %{name}_retry_{pc}, label %{name}_slow_{pc}, label %{name}_done_{pc}
-{name}_done_{pc}:", aot::FORWARD_DEPTH_SHIFT, aot::FORWARD_LIMIT - 1, exit.cost, exit.slot, aot::SCALAR_DECLINED).unwrap();
+{name}_done_{pc}:", exit.slot, aot::SCALAR_DECLINED).unwrap();
     super::fast_status(out, &status, &status, &success);
     writeln!(out, "{name}_slow_{pc}:").unwrap();
     Some(())

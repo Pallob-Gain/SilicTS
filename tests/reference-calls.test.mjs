@@ -301,6 +301,35 @@ test('private length selectors fold UTF-16 literals and evaluate the flag once o
 	});
 });
 
+test('direct reads borrow caller roots across joins and keep effectful calls on real frames', async t => {
+	await compareTyped(t, `
+		interface Reading { ticks: u64 }
+		function exact(x: boolean, a: Reading, b: Reading) {
+			let selected = b;
+			if (x) selected = a;
+			return selected.ticks;
+		}
+		function size(x: boolean, a: string, b: string) {
+			let selected = a;
+			if (x) selected = b;
+			return selected.length;
+		}
+		function observed(a: Reading) { console.log('read'); return a.ticks; }
+		const a: Reading = { ticks: u64(9) };
+		const b: Reading = { ticks: u64(23) };
+		const strings = ['ok', 'a🚀'];
+		for (let i = 0; i < 2; i++) {
+			console.log(exact(i === 0, a, b), size(i === 0, strings[0], strings[1]), observed(a));
+			a.ticks = u64(17);
+		}
+	`, ['read', '9 3 9', 'read', '23 2 17'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 1);
+		assert.match(ir, /call i32 @uvm_aot_try_field_call\(ptr %ctx, i32 (\d+), i32 \d+, i32 \d+, i32 \1, i32 64, i32 %joined_slot_call_/);
+		assert.match(ir, /call i32 @uvm_aot_try_length_call\(ptr %ctx, i32 (\d+), i32 \d+, i32 \d+, i32 \1, i32 64, i32 %joined_slot_call_/);
+		assert.doesNotMatch(ir, /%selector_path_\d+ =/);
+	});
+});
+
 test('nested length calls select caller roots and leave effectful wrappers on real frames', async t => {
 	await compareTyped(t, `
 		function select(x: boolean, a: string, b: string) { if (x) return a; return b; }

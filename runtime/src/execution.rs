@@ -621,10 +621,10 @@ impl Machine<'_> {
             })
     }
 
-    /// A verified wrapper invokes one selector and reads one scalar. Both
-    /// frames borrow the caller's unchanged roots. All declines precede
-    /// both entry checks and instruction charges. Each reader specializes
-    /// independently so length-only builds need no field-access code.
+    /// A verified wrapper reads one scalar, optionally through a selector.
+    /// Borrow unchanged caller roots. Decline before any entry checks or
+    /// instruction charges. Each reader specializes independently so
+    /// length-only builds need no field-access code.
     #[allow(clippy::too_many_arguments)]
     fn try_selected_read(
         &mut self, wrapper: usize, destination: usize, window: usize, selector: usize,
@@ -633,17 +633,31 @@ impl Machine<'_> {
     ) -> i32 {
         let depth = self.call_depth() as usize;
         let copies = window >> aot::FORWARD_PREFIX_SHIFT;
-        if self.budget != 0 || depth + 2 > MAX_CALL_DEPTH || copies == 0
-            || selector >= self.functions.len() || call_pc >= read_pc || read_pc >= aot::FORWARD_LIMIT - 1
-            || work <= call_pc as u32 + 1 || work >= aot::MAX_CHECKPOINT_INSTRUCTIONS
+        if self.budget != 0 || read_pc >= aot::FORWARD_LIMIT - 1
+            || work == 0 || work >= aot::MAX_CHECKPOINT_INSTRUCTIONS
         {
             return aot::SCALAR_DECLINED;
         }
+        // checked_arguments checks the wrapper's depth and input charge.
+        // A direct projection has no second entry or extra physical frame.
+        let prefix = if call_pc == aot::DIRECT_READ_PC {
+            if selector != wrapper || copies > read_pc || work > read_pc as u32 + 1 {
+                return aot::SCALAR_DECLINED;
+            }
+            0
+        } else {
+            if depth + 2 > MAX_CALL_DEPTH || copies == 0 || selector >= self.functions.len()
+                || call_pc >= read_pc || work <= call_pc as u32 + 1
+            {
+                return aot::SCALAR_DECLINED;
+            }
+            call_pc as u32 + 1
+        };
         let roots = window & (aot::FORWARD_CHAIN - 1);
         let Ok((range, bytes)) = self.checked_arguments(wrapper, destination, roots) else {
             return aot::SCALAR_DECLINED;
         };
-        if slot >= range.len() || !self.projection_fits(bytes, copies, true) {
+        if slot >= range.len() || !self.projection_fits(bytes, copies, prefix != 0) {
             return aot::SCALAR_DECLINED;
         }
 
@@ -651,8 +665,8 @@ impl Machine<'_> {
         self.native.profiler.enter(wrapper, false, depth + 1);
         self.set_failure(wrapper, 0);
         let mut status = self.check_control();
-        if status == OK {
-            self.account(call_pc as u32 + 1);
+        if status == OK && prefix != 0 {
+            self.account(prefix);
             #[cfg(feature = "profiling")]
             self.native.profiler.enter(selector, false, depth + 2);
             self.set_failure(selector, 0);
@@ -664,9 +678,9 @@ impl Machine<'_> {
         self.native.profiler.leave();
         if status != OK { return status; }
 
-        // Work includes both paths up to the read. Charge the outer
-        // RETURN only on success and publish after consuming the owner.
-        self.account(work - (call_pc as u32 + 1));
+        // Charge the wrapper RETURN only on success and publish after
+        // consuming the owner, even when it aliases the destination.
+        self.account(work - prefix);
         self.set_failure(wrapper, read_pc);
         let result = match read(self, range.start + slot) {
             Ok(result) => result,
@@ -2988,6 +3002,48 @@ mod accounting_tests {
             assert_eq!(m.registers[0], Some(root.clone()));
             assert_eq!(m.registers[2], Some(root));
             assert_eq!(m.register_strings, 8);
+        });
+    }
+
+    #[test]
+    fn direct_reads_borrow_at_the_depth_limit_and_charge_only_one_entry() {
+        let functions = [
+            function(vec![instruction(16, 0, 0, 0)], 4),
+            function(vec![instruction(16, 0, 0, 0); 4], 4),
+        ];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[], &functions, |m| {
+            m.assign(1, Value::String("held".into())).unwrap();
+            m.assign(2, Value::Bool(true)).unwrap();
+            let direct = aot::DIRECT_READ_PC;
+            let window = (2 << 16) | 1;
+            let copied = window | (1 << aot::FORWARD_PREFIX_SHIFT);
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            m.set_failure(0, 3);
+            m.base_depth = MAX_CALL_DEPTH - 1;
+            assert_eq!(m.try_length_call(1, 0, window, 1, direct, 0, 0, 1), aot::SCALAR_DECLINED);
+            m.base_depth -= 1;
+            assert_eq!(m.try_length_call(1, 0, window, 0, direct, 0, 0, 1), aot::SCALAR_DECLINED);
+            assert_eq!(m.try_length_call(1, 0, window, 1, direct, 0, 0, 2), aot::SCALAR_DECLINED);
+            assert_eq!(m.try_length_call(1, 0, copied, 1, direct, 0, 0, 1), aot::SCALAR_DECLINED);
+            *m.live_strings = room - 8;
+            assert_eq!(m.try_length_call(1, 0, copied, 1, direct, 0, 2, 3), aot::SCALAR_DECLINED);
+            assert_eq!(m.metrics.instructions, 0);
+            assert_eq!((m.failure_function(), m.failure_pc()), (0, 3));
+            assert!(m.registers[0].is_none());
+            assert_eq!(m.try_length_call(1, 0, window, 1, direct, 0, 0, 1), OK);
+            assert_eq!(m.metrics.instructions, 2);
+            assert_eq!(m.registers[0], Some(Value::Number(4.)));
+            *m.live_strings = room - 12;
+            assert_eq!(m.try_length_call(1, 1, copied, 1, direct, 0, 2, 3), OK);
+            assert_eq!(m.metrics.instructions, 6);
+            assert_eq!(m.registers[1], Some(Value::Number(4.)));
+            assert_eq!(m.register_strings, 0);
+            assert!(m.suspended.is_empty());
+            assert_eq!(m.try_length_call(1, 0, window, 1, direct, 1, 2, 2), TRAP);
+            assert_eq!(m.metrics.instructions, 8);
+            assert_eq!((m.failure_function(), m.failure_pc()), (1, 2));
+            assert_eq!(m.registers[0], Some(Value::Number(4.)));
         });
     }
 
