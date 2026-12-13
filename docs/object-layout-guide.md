@@ -260,6 +260,16 @@ to the appropriate native method, getter or setter. Shared inherited targets
 collapse to one direct call. A callback escape, dynamic key write or
 unresolved constructor can invalidate that proof.
 
+For a local `let` with an initializer and at most 16 subsequent simple
+assignments, the compiler checks every possible receiver. Distinct
+classes can share one selector value if the same declarations supply
+**all** their visible methods and accessors. The actual receiver keeps
+its own fields and identity. A single inherited member common to every
+receiver needs no selector. If more than eight different member tables
+remain, calls that need a choice keep ordinary dispatch. The
+[family probe](../tests/fixtures/receiver-families.ts) exercises twelve
+classes, three distinct tables and two different override boundaries.
+
 For a small, nonescaping class the compiler can replace the object with
 local slots, including across a loop.
 

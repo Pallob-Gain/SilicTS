@@ -301,6 +301,9 @@ export function directMethodSites(compiler, records, numberProducer) {
 		// Different constructors can inherit one implementation. Keep
 		// evaluating the actual mutable receiver but avoid a selector entirely.
 		if (arms.every(slot => slot === arms[0])) return { common: arms[0] };
+		// Validate every store first. Larger sets can still share a single
+		// inherited body, but never generate a partial or unbounded selector.
+		if (arms.length > 8) return;
 		return { choice: { selector, arms, key, stores: plan.stores } };
 	}
 	let arbitraryKeys = false, numericKeys = false;

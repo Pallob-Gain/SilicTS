@@ -1947,3 +1947,20 @@ value defaults and exhaustion. The final linked ES3C28P benchmark measured
 9.250, 3.781 and 3.191 µs per key at 8, 64 and 256 keys, respectively.
 The earlier revision took 10.625, 5.594 and 5.148 µs. The main benchmark
 emitted identical LLVM before and after this final change.
+
+### S2a · wider inherited families
+
+The compiler groups local assignments by complete visible member identity.
+A shared method remains direct even beyond eight concrete layouts. Distinct
+getters and setters still distinguish groups. Two contiguous targets now
+split at the actual change of implementation, so each has one call site.
+More than eight distinct tables keep ordinary dispatch for varying targets.
+The compiler still validates every write, including the last override.
+
+The [family probe](../../tests/fixtures/receiver-families.ts) exercised
+twelve receivers with independent method and getter overrides. Per pair
+the median fell from 156.245 to 40.201 µs on the ES3C28P. Application
+bytes rose from 599,840 to 600,096. Static internal RAM stayed at 76,271
+bytes. All 90 class, inheritance and typed heap checks passed. Compiling
+42 existing examples again produced byte-identical packages using public
+configuration templates.

@@ -62,11 +62,13 @@ export function assignedReceiver(decl, writes, compiler, origin) {
 	function add(node, value) {
 		const members = origin(value);
 		if (!members) return false;
-		let index = variants.indexOf(members);
-		if (index < 0) {
-			if (variants.length >= 8) return false;
-			index = variants.push(members) - 1;
-		}
+		// One tag serves every access on this local. Group siblings by
+		// their entire visible member table, never just the first method
+		// called. An independent getter or setter can distinguish them.
+		// The receiver itself is still evaluated and stored each time.
+		let index = variants.findIndex(row => row === members || row.size === members.size &&
+			[...row].every(([key, slot]) => members.get(key) === slot));
+		if (index < 0) index = variants.push(members) - 1;
 		stores.set(node, index);
 		return true;
 	}
@@ -133,14 +135,19 @@ export function dispatchChoice(fn, node, tag, targets, receiver, args) {
 	const result = fn.register(node);
 	function branch(begin, end) {
 		const target = targets[begin];
-		if (targets.slice(begin, end).every(t => t === target)) {
+		let split = begin + 1;
+		while (split < end && targets[split] === target) split++;
+		if (split === end) {
 			fn.calls.add(target.id);
 			fn.callSites.push({ function: target.id, node });
 			const value = fn.callValues(OP.CALL, target.id, target.receivesThis ? [receiver, ...args] : args, node);
 			fn.emit(OP.MOVE, result, value, 0, node);
 			return;
 		}
-		const middle = (begin + end) >>> 1;
+		// Two contiguous targets require one comparison, even if the
+		// inherited group spans the midpoint of the balanced tree.
+		const middle = targets.slice(split, end).every(t => t === targets[split])
+			? split : (begin + end) >>> 1;
 		let test = tag;
 		if (targets.length !== 2) {
 			test = fn.register(node);

@@ -1,5 +1,6 @@
 // SilicTS native class layout and selector regression checks. Project license not selected.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
@@ -345,6 +346,31 @@ test('one selector serves direct calls and private helpers with different receiv
 		assert.ok(!body(fn).some(i => i.op === OP.INVOKE_METHOD), fn);
 	assert.equal(body('branches').filter(i => i.op === OP.CALL && i.argc === 3).length, 2);
 	assert.equal(body('reverse').filter(i => i.op === OP.JUMP_FALSE).length, 2);
+});
+
+test('twelve assigned classes share three complete tables with two targets per access', () => {
+	const fixture = readFileSync(new URL('./fixtures/receiver-families.ts', import.meta.url), 'utf8');
+	const { body, targets } = inspect(fixture);
+	assert.deepEqual(targets('measure'), ['Base_read', 'Middle_read', 'Base_offset', 'Last_offset']);
+	assert.ok(!body('measure').some(i => i.op === OP.INVOKE_METHOD));
+});
+
+test('nine distinct assigned overrides retain dispatch while the shared method stays direct', () => {
+	const variants = Array.from({ length: 9 }, (_, i) =>
+		`class C${i} extends Base {override read(){return ${i};}}`).join('\n');
+	const stores = Array.from({ length: 8 }, (_, i) =>
+		`if(n===${i + 1}) item=new C${i + 1}();`).join('\n');
+	const { body, targets } = inspect(`
+		class Base {read(){return -1;} shared(n:number){return n+5;}}
+		${variants}
+		function select(n:number) {
+			let item:Base=new C0();
+			${stores}
+			return item.read() + item.shared(n);
+		}
+		console.log(select(8));`);
+	assert.equal(body('select').filter(i => i.op === OP.INVOKE_METHOD).length, 1);
+	assert.ok(!targets('select').some(name => name.endsWith('_read')));
 });
 
 test('a larger open override family never dispatches through a truncated selector', () => {
