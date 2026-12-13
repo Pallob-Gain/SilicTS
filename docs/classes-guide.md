@@ -80,6 +80,34 @@ or a write can invalidate the proof. A mutable constructor on the right of
 `instanceof` keeps its runtime prototype test. An interface or cast alone
 cannot establish an object's class.
 
+### Calling an override through `this`
+
+```ts
+class Channel {
+  read(x: number) { return this.convert(x); }
+  convert(x: number) { return x; }
+}
+class Scaled extends Channel {
+  override convert(x: number) { return x * 2; }
+}
+class Remote extends Scaled {}
+const channel: Channel = new Remote();
+console.log(channel.read(3)); // 6
+```
+
+Here `Remote` inherits `read` from `Channel` and `convert` from `Scaled`.
+SilicTS can call `Scaled.convert` directly on the original receiver.
+A single return that forwards each parameter in order qualifies when the
+input and output contracts agree. Additional work, reordered arguments and
+mutable callable fields keep their original behavior. A captured override
+can keep the outer direct call and use the closure inside it.
+
+For multiple possible targets, the compiler limits expansion to two sites
+per wrapper and four distinct targets per site. An ID-based decision tree
+can use at most eight contiguous runs of targets. Other sites reuse the
+wrapper. A `super.read(x)` call always enters the lexical base method, which
+still uses the actual receiver for `this.convert(x)`.
+
 ### Forwarding an interface method
 
 Consider a private helper with a single return statement and two calls.

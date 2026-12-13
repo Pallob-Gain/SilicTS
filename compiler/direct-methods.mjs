@@ -366,6 +366,10 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 		else if (numericKeyProducer(key)) numericKeys = true;
 		else arbitraryKeys = true;
 	}
+	function choose(node, name, members, assigned) {
+		return assigned?.choice ?? (members ? receiverChoice(node, node.expression, name, choiceFacts) : undefined)
+			?? parameterChoice(node, name) ?? tags.virtual(members, name);
+	}
 	function collectGuards(node) {
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword)
 			tags.guard(node);
@@ -391,8 +395,7 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 			const assigning = ts.isAssignmentTarget(target);
 			const call = node.parent;
 			const choice = !member && name && !base && !ts.isOptionalChain(node) && !ts.isDeleteExpression(target.parent) &&
-				(assigned?.choice ?? (members ? receiverChoice(node, node.expression, name, choiceFacts) : undefined)
-					?? parameterChoice(node, name) ?? tags.virtual(members, name));
+				choose(node, name, members, assigned);
 			const accessors = choice && choice.arms.every(s => s.get && (!assigning || s.set));
 			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
 				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&
@@ -432,6 +435,38 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	for (const [access, { key }] of branches) {
 		if (mayWrite(key)) branches.delete(access);
 	}
+	// Resolve this.inner(...) on the actual class set, not the class
+	// declaring the wrapper. A lexical super call can have a more-derived
+	// receiver than its lookup base and must keep its original binding.
+	const expanded = new Map(), wrappers = new Map();
+	for (const [access, slot] of sites) {
+		if (!slot.method || access.expression.kind === ts.SyntaxKind.SuperKeyword) continue;
+		const next = forwardedThisSlot(compiler, slot.method, access.parent);
+		if (!next || mayWrite(next.key)) continue;
+		const members = origin(access.expression);
+		if (members?.get(slot.method.name.text) !== slot) continue;
+		const shared = members.get(next.key);
+		if (shared) {
+			if (next.accepts(shared)) {
+				wrappers.set(access, slot.method);
+				sites.set(access, shared);
+			}
+			continue;
+		}
+		// One direct target costs no extra branch. For a polymorphic slot,
+		// limit expansion across the whole wrapper, including ID-based trees
+		// which do not go through the local selector budget.
+		const count = expanded.get(slot.method) ?? 0;
+		if (count >= 2) continue;
+		const choice = choose(access, next.key, members, assignedChoice(access, next.key));
+		if (!choice || new Set(choice.arms).size > 4 || !choice.arms.every(next.accepts)) continue;
+		if (choice.thresholds && choice.arms.filter((arm, i, all) => arm !== all[i - 1]).length > 8) continue;
+		expanded.set(slot.method, count + 1);
+		wrappers.set(access, slot.method);
+		sites.delete(access);
+		branches.set(access, choice);
+	}
+	compiler.receiverWrappers = wrappers;
 	compiler.methodChoices = branches;
 	tags.publish(compiler, branches);
 
@@ -476,6 +511,35 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	}
 	compiler.methodForwarders = forwarders;
 	return sites;
+}
+
+// An inherited wrapper may still invoke an override on its actual receiver.
+// Only redirect an exact pass-through. Keep the original definition for
+// indirect calls, including borrowed methods with an unrelated receiver.
+function forwardedThisSlot(compiler, outer, site) {
+	const plain = method => method && !method.asteriskToken && !method.typeParameters &&
+		!method.parent.typeParameters && !has(method, ts.SyntaxKind.AsyncKeyword) &&
+		method.parameters.length === site.arguments.length && method.parameters.every(p =>
+			ts.isIdentifier(p.name) && p.name.text !== 'this' && !p.initializer && !p.dotDotDotToken && !p.questionToken);
+	if (!plain(outer) || outer.body.statements.length !== 1 || site.typeArguments ||
+		site.arguments.some(ts.isSpreadElement)) return;
+	const [stmt] = outer.body.statements;
+	if (!ts.isReturnStatement(stmt) || !stmt.expression || !ts.isCallExpression(stmt.expression)) return;
+	const call = stmt.expression, access = call.expression;
+	if (ts.isOptionalChain(call) || call.typeArguments || !ts.isPropertyAccessExpression(access) ||
+		ts.isOptionalChain(access) || access.expression.kind !== ts.SyntaxKind.ThisKeyword ||
+		!ts.isIdentifier(access.name) || access.name.text === outer.name.text ||
+		call.arguments.length !== outer.parameters.length || call.arguments.some((arg, i) =>
+			!ts.isIdentifier(arg) || compiler.resolveSymbol(arg)?.valueDeclaration !== outer.parameters[i])) return;
+
+	const { checker } = compiler;
+	const returns = method => checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(method));
+	const result = returns(outer);
+	if (result !== checker.getTypeAtLocation(call) || result !== checker.getTypeAtLocation(site)) return;
+	const parameters = outer.parameters.map(p => checker.getTypeAtLocation(p.name));
+	const accepts = slot => plain(slot?.method) && returns(slot.method) === result &&
+		slot.method.parameters.every((p, i) => checker.getTypeAtLocation(p.name) === parameters[i]);
+	return { key: access.name.text, accepts };
 }
 
 function sameGuardedSlot(fn, guards, declaration) {

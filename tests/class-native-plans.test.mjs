@@ -1061,3 +1061,145 @@ test('local stores keep sibling IDs distinct across inherited calls and private 
 		'true true false', 'true false true', 'false 0', 'true 14',
 	], ir => assert.match(ir, /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 218,/));
 });
+
+const inheritedThis = `
+class Channel {
+	constructor(public value: number) {}
+	read(delta: number) { return this.convert(delta); }
+	convert(delta: number) { return this.value + delta; }
+}
+class Inherited extends Channel {}
+class Scaled extends Channel {
+	override convert(delta: number) { return this.value * delta; }
+}
+class Remote extends Scaled {}
+function makeChannel(index: number): Channel {
+	if (index === 0) return new Inherited(4);
+	if (index === 1) return new Scaled(5);
+	return new Remote(6);
+}
+function throughFactory(index: number) {
+	let calls = 2;
+	const ch = makeChannel(index);
+	const result = ch.read(++calls);
+	return result + calls;
+}
+function viaBase(ch: Channel, n: number) {
+	const reading = ch.read(n);
+	return reading + 1;
+}
+function oneTarget(n: number) {
+	const ch = new Remote(n);
+	console.log(ch instanceof Channel);
+	return ch.read(3);
+}
+class DerivedChannel extends Channel {
+	override read(delta: number) { return super.read(delta) + 1; }
+	override convert(delta: number) { return this.value - delta; }
+}
+console.log(throughFactory(0), throughFactory(1), throughFactory(2));
+console.log(viaBase(new Inherited(4), 2), viaBase(new Remote(6), 2), oneTarget(8));
+console.log(new DerivedChannel(9).read(2));
+`;
+
+test('an inherited pass-through selects the actual inner override, including a grandchild and a lexical super caller', async t => {
+	const { body, targets } = inspect(inheritedThis);
+	for (const name of ['throughFactory', 'viaBase']) {
+		assert.deepEqual(targets(name).filter(n => /_(read|convert)$/.test(n)).sort(), ['Channel_convert','Scaled_convert']);
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
+	}
+	assert.ok(body('throughFactory').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.ok(!body('viaBase').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.deepEqual(targets('oneTarget'), ['Scaled_convert']);
+	await compareTyped(t, inheritedThis, ['10 18 21', 'true', '7 13 24', '8'], () => {});
+});
+
+test('forwarding keeps side effects, reordered parameters, mutable fields and overrides of the outer method', async t => {
+	const source = `
+		class Meter {
+			n = 0;
+			step(x: number) { this.n++; return this.gain(x); }
+			gain(x: number) { return this.n + x; }
+			read(a: number, b: number) { return this.diff(b, a); }
+			diff(a: number, b: number) { return a - b; }
+			measure(x: number) { return this.gain(x); }
+		}
+		class Other extends Meter { override measure(x: number) { return x + 10; } }
+		class Mutable {
+			apply = (n: number) => n;
+			run(x: number) { return this.apply(x); }
+		}
+		function testMeter(m: Meter) { return m.step(2) + m.read(5, 3) + m.measure(2); }
+		function testMutable(m: Mutable) {
+			m.apply = (n: number) => n + 20;
+			return m.run(1);
+		}
+		console.log(testMeter(new Meter()), testMeter(new Other()), testMutable(new Mutable()));
+	`;
+	const { targets } = inspect(source);
+	assert.deepEqual(targets('testMeter').sort(), ['Meter_measure','Meter_read','Meter_step','Other_measure']);
+	assert.deepEqual(targets('testMutable'), ['__set_property','Mutable_run']);
+	await compareTyped(t, source, ['4 13 21'], () => {});
+});
+
+test('repeated calls keep a shared wrapper after two polymorphic expansions', () => {
+	const fixture = `
+		class Value {
+			read() { return this.convert(); }
+			convert() { return 1; }
+		}
+		class High extends Value { override convert() { return 2; } }
+		class Low extends Value {}
+		function make(flag: boolean): Value {
+			if (flag) return new High();
+			return new Low();
+		}
+		function repeated(flag: boolean) {
+			const v = make(flag);
+			return v.read() + v.read() + v.read() + v.read();
+		}
+		console.log(repeated(true), repeated(false));
+	`;
+	const { targets, body } = inspect(fixture);
+	assert.equal(body('repeated').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.deepEqual(targets('repeated').filter(n => /_(read|convert)$/.test(n)).sort(),
+		['High_convert','High_convert','Value_convert','Value_convert','Value_read','Value_read']);
+});
+
+test('a captured inner method keeps the direct outer call, while native reference forwarding preserves identity', async t => {
+	const source = `
+		let bias = 2;
+		class Input {
+			read(n: number) { return this.apply(n); }
+			apply(n: number) { return bias + n; }
+		}
+		class Twice extends Input { override apply(n:number){return n*2;} }
+		function one(x:Input){const y=x.read(4); return y;}
+		function both(x: Input) {const y=x.read(3); return y;}
+		console.log(one(new Input()), both(new Input()), both(new Twice()));
+		bias=5;
+		console.log(one(new Input()));
+		interface RecordRef { n: number }
+		class Selector {
+			pick(a: RecordRef, b: RecordRef) { return this.select(a, b); }
+			select(a: RecordRef, b: RecordRef) { return a; }
+		}
+		class Last extends Selector {
+			override select(a: RecordRef, b: RecordRef) { return b; }
+		}
+		function use(s: Selector, first: RecordRef, last: RecordRef) {
+			const picked = s.pick(first, last);
+			picked.n++;
+			return picked === last;
+		}
+		const left = { n: 1 }, right = { n: 2 };
+		console.log(use(new Selector(), left, right), use(new Last(), left, right), left.n, right.n);
+	`;
+	const { targets, body } = inspect(source);
+	for (const name of ['one', 'both']) {
+		assert.deepEqual(targets(name), ['Input_read']);
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
+	}
+	assert.deepEqual(targets('use').filter(n => n.endsWith('_select')).sort(), ['Last_select', 'Selector_select']);
+	await compareTyped(t, source, ['6 5 6', '9', 'false true 2 3'], () => {});
+});

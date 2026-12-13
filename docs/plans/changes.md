@@ -2603,3 +2603,20 @@ typing passed. The [sanitizer check](../../tools/check-reference-asan.mjs)
 instrumented all five LLVM field loads and passed 22 starts. It does
 not instrument the Rust runtime. Further scope is recorded in the
 [stage table](roadmap.md#remaining-work-from-s2a-to-s5).
+
+### Inherited methods calling an override through this
+
+The [compiler](../../compiler/direct-methods.mjs) resolves a transparent
+`return this.convert(x)` using the caller's actual receiver set. It checks
+both signatures and parameter order. Shared targets reuse one direct
+call. Polymorphic expansion is limited to two sites per wrapper, four
+targets and eight class-ID runs per site. Captured inner targets can
+fall back to the original direct wrapper. Lexical super calls keep their
+receiver. No application type assertion proves a target.
+
+Five [focused checks](../../tests/class-native-plans.test.mjs) passed,
+including a grandchild, a setter on a callable field, side effects,
+reference identity and mutations, a captured target and the expansion
+limit. Strict type checking passed. All three measured packages matched
+their device inputs byte for byte. None exercises this new shortcut, so
+there is no separate device timing claim for the shortcut.

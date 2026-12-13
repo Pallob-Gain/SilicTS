@@ -84,6 +84,7 @@ export class ClassLanguage {
 			this.compiler.typedHeap = typedHeapSites(this.compiler, this);
 			this.directSites = this.compiler.typedHeap.methodSites;
 			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
+			for (const wrapper of this.compiler.receiverWrappers?.values() ?? []) this.directOwners.add(wrapper.parent);
 			this.selectors = new Map();
 			this.receiverStores = new Map();
 			prepareReceiverTables(this.compiler);
@@ -1283,7 +1284,12 @@ export class ClassLanguage {
 		return !!choice.thresholds || fn.receiverTags?.has(choice.selector) || inside(choice.selector, receiver);
 	}
 	directMethod(node) {
-		const method = this.directSites?.get(node.expression)?.method, target = method && this.directTargets.get(method);
+		let method = this.directSites?.get(node.expression)?.method;
+		// An inner override may need a closure environment, or its selector
+		// may exceed the caller's budget. The outer slot is still exact.
+		if (!method || !this.directTargets.has(method))
+			method = this.compiler.receiverWrappers?.get(node.expression);
+		const target = method && this.directTargets.get(method);
 		if (target && node.arguments.length === method.parameters.length && !node.arguments.some(ts.isSpreadElement))
 			return { method, target };
 	}
