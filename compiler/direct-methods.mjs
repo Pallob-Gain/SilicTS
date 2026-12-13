@@ -1,5 +1,6 @@
 // SilicTS exact-instance method analysis. Project license not selected.
 import ts from 'typescript';
+import { compiledNode } from './reachability.mjs';
 import { closedCalls } from './closed-calls.mjs';
 import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
 import { parameterChoices, reserveClassDispatch } from './receiver-tables.mjs';
@@ -31,7 +32,7 @@ function closedInputs(compiler) {
 			if (!stores.has(decl)) stores.set(decl, []);
 			stores.get(decl).push(target);
 		}
-	});
+	}, node => compiledNode(compiler, node));
 	return { callers, written, stores };
 }
 
@@ -399,6 +400,8 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 			?? parameterChoice(node, name) ?? tags.virtual(members, name);
 	}
 	function collectGuards(node) {
+		node = compiledNode(compiler, node);
+		if (!node) return;
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.InstanceOfKeyword)
 			tags.guard(node);
 		ts.forEachChild(node, collectGuards);
@@ -407,6 +410,8 @@ export function directMethodSites(compiler, records, numericKeyProducer) {
 	tags.resolve(compiler);
 	function visit(node) {
 		if (arbitraryKeys) return;
+		node = compiledNode(compiler, node);
+		if (!node) return;
 		if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
 			let target = node;
 			while (wrapper(target.parent)) target = target.parent;

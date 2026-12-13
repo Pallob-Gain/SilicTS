@@ -1,5 +1,6 @@
 // uVM asynchronous language lowering. Project license not yet selected.
 import ts from 'typescript';
+import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
 import { localArrow, callLocalArrow } from './local-arrows.mjs';
 import { namedPackedCallback } from './packed-callbacks.mjs';
@@ -9,19 +10,6 @@ const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(
 	ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) || ts.isConstructorDeclaration(node);
 const ancestor = (node, parent) => { for (let current = node; current; current = current.parent) if (current === parent) return true; return false; };
 const owner = node => { for (let current = node.parent; current; current = current.parent) if (isFunction(current) || ts.isSourceFile(current)) return current; };
-
-// Match the statements and declarations emitted by the compiler. A name
-// seen solely in a discarded callback or build-time branch must not give
-// the live owner an extra captured cell or a receiver argument.
-function compiledNode(compiler, node) {
-	while (node && ts.isIfStatement(node)) {
-		const selected = compiler.typeFlow?.selectedBranches.get(node);
-		if (selected === undefined) break;
-		node = selected;
-	}
-	if (node && !compiler.unusedClassMembers?.has(node) && !compiler.unusedClasses?.has(node) &&
-		!compiler.unusedModuleValues?.has(node)) return node;
-}
 
 export class AsyncLanguage {
 	constructor(compiler) {

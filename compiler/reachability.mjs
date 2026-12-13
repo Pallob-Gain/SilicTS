@@ -1,5 +1,19 @@
 // SilicTS final executable reachability. Project license not yet selected.
+import ts from 'typescript';
 import { OP } from './opcodes.mjs';
+
+// Follow the same declarations and build-time branches as emission.
+// A discarded reference must not keep a capture, prototype or class table
+// live. A disabled write cannot change the targets of compiled calls.
+export function compiledNode(compiler, node) {
+	while (node && ts.isIfStatement(node)) {
+		const selected = compiler.typeFlow?.selectedBranches.get(node);
+		if (selected === undefined) break;
+		node = selected;
+	}
+	if (node && !compiler.unusedClassMembers?.has(node) && !compiler.unusedClasses?.has(node) &&
+		!compiler.unusedModuleValues?.has(node)) return node;
+}
 
 const functionOperand = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL, OP.CLOSURE]);
 

@@ -1,5 +1,6 @@
 // SilicTS class and modern decorator lowering. Project license not selected.
 import ts from 'typescript';
+import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
@@ -63,9 +64,13 @@ export class ClassLanguage {
 		// Class bodies form lexical environments even before they are linked.
 		for (const source of this.compiler.graph.files) {
 			const visit = node => {
+				node = compiledNode(this.compiler, node);
+				if (!node) return;
 				if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
 					this.record(node);
 					const capture = child => {
+						child = compiledNode(this.compiler, child);
+						if (!child) return;
 						if (ts.isExpressionWithTypeArguments(child)) return capture(child.expression);
 						if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;
 						if (ts.isIdentifier(child)) {
@@ -75,7 +80,7 @@ export class ClassLanguage {
 						}
 						ts.forEachChild(child, capture);
 					};
-					for (const member of node.members) if (!this.compiler.unusedClassMembers?.has(member)) capture(member);
+					for (const member of node.members) capture(member);
 				}
 				ts.forEachChild(node, visit);
 			};
@@ -320,7 +325,8 @@ export class ClassLanguage {
 			result.set(record.token, local);
 		}
 		const visit = child => {
-			if (this.compiler.unusedClassMembers?.has(child)) return;
+			child = compiledNode(this.compiler, child);
+			if (!child) return;
 			if (this.compiler.classGuards?.has(child)) { visit(child.left); return; }
 			if (ts.isExpressionWithTypeArguments(child)) return visit(child.expression);
 			if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;

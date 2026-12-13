@@ -46,9 +46,9 @@ const isAutoAccessor = node => ts.isPropertyDeclaration(node) && hasModifier(nod
 const decoratorsOf = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
 const isFunctionLike = node => ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) ||
 	ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) || ts.isConstructorDeclaration(node);
-const unwrap = node => {
+const unwrap = (node, keepNonNull = false) => {
 	while (node && (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) ||
-		ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node))) node = node.expression;
+		!keepNonNull && ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node))) node = node.expression;
 	return node;
 };
 const numericName = name => typeof name === 'string' && name !== '' && String(Number(name)) === name;
@@ -1575,11 +1575,13 @@ class TypeFlow {
 		return false;
 	}
 	pureExpression(node) {
-		node = unwrap(node);
+		// A non-null assertion is an observable UVM38 check, even when
+		// neither the initialized property nor the class has any reader.
+		node = unwrap(node, true);
 		if (!node) return true;
 		if (ts.isLiteralExpression(node) || ts.isNoSubstitutionTemplateLiteral(node) || [ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword, ts.SyntaxKind.ThisKeyword].includes(node.kind)) return true;
 		if (ts.isIdentifier(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node)) return true;
-		if (ts.isPrefixUnaryExpression(node)) return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken].includes(node.operator) && ts.isLiteralExpression(unwrap(node.operand));
+		if (ts.isPrefixUnaryExpression(node)) return [ts.SyntaxKind.MinusToken, ts.SyntaxKind.PlusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken].includes(node.operator) && ts.isLiteralExpression(unwrap(node.operand, true));
 		if (ts.isArrayLiteralExpression(node)) return node.elements.every(element => !ts.isSpreadElement(element) && this.pureExpression(element));
 		if (ts.isObjectLiteralExpression(node)) return node.properties.every(property =>
 			(ts.isPropertyAssignment(property) && (!ts.isComputedPropertyName(property.name) || this.pureExpression(property.name.expression)) && this.pureExpression(property.initializer)) ||
@@ -1739,6 +1741,9 @@ class TypeFlow {
 		const modes = this.live.get(member) ?? new Set(), any = modes.has('any') || modes.has('has');
 		const constructed = instantiated.has(cls.node);
 		if (ts.isConstructorDeclaration(member)) return !constructed;
+		// Computed keys execute at class definition, even if no instance is
+		// constructed and nobody subsequently reads this method or field.
+		if (member.name && ts.isComputedPropertyName(member.name) && !this.pureExpression(member.name.expression)) return false;
 		// Without instances, no instance member or initializer can run.
 		if (!isStatic(member) && !constructed) return true;
 		if ((isStatic(member) ? cls.enumeratedStatic : cls.enumeratedInstance) && (cls.parents.size || cls.builtinBase) &&

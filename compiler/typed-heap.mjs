@@ -1,5 +1,6 @@
 // SilicTS closed scalar field proofs for UVM38. Project license not selected.
 import ts from 'typescript';
+import { compiledNode } from './reachability.mjs';
 import { recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
 import { privateDataField } from './private-slots.mjs';
@@ -73,6 +74,21 @@ function inert(node) {
 	});
 }
 
+// A discarded static declaration must independently have no definition
+// effects before the whole class can disappear. Keep computed keys,
+// decorators, conversions, accessor storage and even simple binding reads.
+function inertStatic(compiler, member) {
+	if (!compiler.unusedClassMembers.has(member) || !member.name || !ts.isIdentifier(member.name) ||
+		['name', 'prototype', '__proto__'].includes(member.name.text)) return false;
+	if (ts.isMethodDeclaration(member) || ts.isGetAccessorDeclaration(member) ||
+		ts.isSetAccessorDeclaration(member)) return true;
+	if (!ts.isPropertyDeclaration(member) || member.modifiers?.some(m => m.kind === K.AccessorKeyword) ||
+		compiler.primitiveLanguage.kind(member.name)) return false;
+	const value = member.initializer;
+	return !value || ts.isNumericLiteral(value) || ts.isStringLiteralLike(value) ||
+		[K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(value.kind);
+}
+
 // Account for every runtime reference to the class itself, in addition to
 // the alias proof for each instance. A single escape keeps all prototypes.
 function eraseDataClasses(compiler, uses, constructors, closed, classes, brands, projected) {
@@ -81,6 +97,7 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes, brands,
 		const families = new Map(), needsOrder = new Set();
 		let prefix = true;
 		for (const statement of file.statements) {
+			if (compiler.unusedClasses.has(statement)) continue;
 			if (!ts.isClassDeclaration(statement)) {
 				if (!inert(statement)) prefix = false;
 				continue;
@@ -92,7 +109,7 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes, brands,
 				compiler.resolveSymbol(statement.name)?.declarations?.length !== 1 ||
 				statement.members.some(m => ts.isClassStaticBlockDeclaration(m) ||
 					m.name && !ts.isIdentifier(m.name) && !privateDataField(m) || m.modifiers?.some(mod =>
-						mod.kind === K.StaticKeyword || ts.isDecorator(mod)))) {
+						mod.kind === K.StaticKeyword && !inertStatic(compiler, m) || ts.isDecorator(mod)))) {
 				prefix = false;
 				continue;
 			}
@@ -224,6 +241,8 @@ export function typedHeapSites(compiler, classes) {
 	const inputs = new Map(), moduleFields = new Map(), sharedInstances = new Map();
 	let startupSuspends = false;
 	function visit(node) {
+		node = compiledNode(compiler, node);
+		if (!node) return;
 		if ((ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier) &&
 			!ts.findAncestor(node, ts.isFunctionLike)) startupSuspends = true;
 		if (ts.isNewExpression(node)) allocations.push(node);

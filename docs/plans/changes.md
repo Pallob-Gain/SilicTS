@@ -2782,3 +2782,7 @@ Direct child bindings can collapse to a required scalar. A hot private decoder c
 ### S4 private cursor and range extensions
 
 Inline eligible stepped ranges while preserving argument snapshots, end tests, induction order, breaks and async turns. A direct synchronous generator with unobservable completion can feed a for-await loop through its value/done pair. Keep the complete protocol for delegation, aliases and observable returns. All 16 focused range, cursor and state tests passed, including native rejection and abrupt-close handling.
+
+### Closed calls and class side effects
+
+Discarded members and inactive branches no longer keep unrelated class metadata alive through an unused alias or write. Preserve effectful computed keys on uninstantiated classes and keep checked non-null expressions in static initializers. Six pruning checks, two decorator checks and three dependency checks passed.
