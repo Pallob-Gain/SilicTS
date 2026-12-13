@@ -2027,3 +2027,12 @@ and wire permutation outside recursive frames. Missing keys occupy no
 slot. Full schema order alone qualifies for shape caching. The new
 22-field mixed fixture also checks retained values and the exact u64 ID.
 All 27 targeted decoder tests and 16 schema tests passed.
+
+### S2c and S3b · private callbacks
+
+Single-use named packed map, filter and reduce callbacks use the
+read-only expression proof. Parameter aliases reuse the corresponding
+registers. A mutating callback or escaped reference still has an
+independent closure. Small scalar helpers also work in method and async
+activations, with ordinary capture cells where another callable observes
+the value. Focused package and reset probes passed.

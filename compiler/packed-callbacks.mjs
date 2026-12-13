@@ -17,7 +17,7 @@ function inlineBody(compiler, literal, reduce) {
 		for (const statement of body.statements.slice(0, -1)) {
 			if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) return;
 			for (const decl of statement.declarationList.declarations) {
-				if (locals.length === 3 || !ts.isIdentifier(decl.name) || !decl.initializer) return;
+				if (locals.length === 8 || !ts.isIdentifier(decl.name) || !decl.initializer) return;
 				locals.push(decl);
 			}
 		}
@@ -56,20 +56,59 @@ function inlineBody(compiler, literal, reduce) {
 	// Every local must be a read-only expression. A bare alias can reuse
 	// the argument slot, including the source subview and its current index.
 	const bindings = [];
+	let computed = 0;
 	for (const decl of locals) {
 		if (!simple(decl.initializer)) return;
 		const parameter = !decl.type && ts.isIdentifier(decl.initializer)
 			? aliases.get(compiler.resolveSymbol(decl.initializer)) : undefined;
 		if (parameter !== undefined) aliases.set(compiler.resolveSymbol(decl.name), parameter);
+		else if (++computed > 3) return;
 		bindings.push({ decl, parameter });
 	}
 	if (simple(body)) return { body, reads, bindings };
 }
+
+// A named mapper has no observable identity if its only use is as the
+// first argument to one built-in packed operation in the same activation.
+// Use the same read-only proof as a literal. A mutating callback, a getter,
+// a second reference (including shorthand) or a deferred use keeps its
+// closure, and the next iteration must load the source again.
+export function namedPackedCallback(compiler, declaration) {
+	const arrow = declaration.initializer;
+	if (!arrow || !ts.isArrowFunction(arrow) || !ts.isIdentifier(declaration.name) ||
+		!ts.isVariableStatement(declaration.parent.parent) || !(declaration.parent.flags & ts.NodeFlags.Const)) return;
+	const block = declaration.parent.parent.parent;
+	if (!ts.isBlock(block)) return;
+	const symbol = compiler.resolveSymbol(declaration.name);
+	if (!symbol || symbol.declarations?.length !== 1) return;
+	let argument;
+	function escapes(node) {
+		if (ts.isIdentifier(node) && node !== declaration.name && node.text === declaration.name.text &&
+			compiler.resolveSymbol(node) === symbol) {
+			const call = node.parent;
+			if (argument || node.pos < declaration.end || !ts.isCallExpression(call) ||
+				call.arguments[0] !== node || call.questionDotToken || !ts.isPropertyAccessExpression(call.expression) ||
+				call.expression.questionDotToken || !['map','filter','reduce'].includes(call.expression.name.text)) return true;
+			for (let parent = call; parent !== block; parent = parent.parent) {
+				if (ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isOptionalChain(parent)) return true;
+			}
+			const kind = compiler.bufferLanguage.kind(compiler.checker.getTypeAtLocation(call.expression.expression));
+			if (!(kind < 9 || kind === 10 || kind === 12)) return true;
+			argument = node;
+		}
+		return ts.forEachChild(node, escapes);
+	}
+	if (escapes(block) || !argument) return;
+	const inline = inlineBody(compiler, arrow, argument.parent.expression.name.text === 'reduce');
+	if (inline) return { argument, arrow, inline };
+}
+
 export function packedCallback(language, fn, name, object, node, expression, viewKind) {
 	const compiler = language.compiler, lib = compiler.libraryLanguage;
 	const reduce = name === 'reduce', typed = compiler.packageVersion === 38;
 	const args = language.args(fn, node, 1, 2, reduce);
-	const literal = args[0], inline = inlineBody(compiler, literal, reduce);
+	const named = compiler.asyncLanguage.packedCallbacks.get(args[0]);
+	const literal = named?.arrow ?? args[0], inline = named?.inline ?? inlineBody(compiler, literal, reduce);
 	const callback = inline ? undefined : fn.expression(literal);
 	const extra = args[1] ? fn.expression(args[1]) : fn.loadConstant(undefined, node);
 	if (!inline) language.op(fn, 35, [callback], node);

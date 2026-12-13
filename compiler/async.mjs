@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { localArrow, callLocalArrow } from './local-arrows.mjs';
+import { namedPackedCallback } from './packed-callbacks.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ||
@@ -14,6 +15,7 @@ export class AsyncLanguage {
 		this.compiler = compiler;
 		this.captured = new Set();
 		this.localArrows = new Map();
+		this.packedCallbacks = new WeakMap();
 		this.inlineCaptures = new Set();
 		this.namedValues = new Map();
 		// Share the existing capture/materialization reachability with feature selection.
@@ -209,7 +211,12 @@ export class AsyncLanguage {
 	}
 	bindLocalArrow(fn, declaration) {
 		const plan = this.localArrows.get(declaration);
-		if (!plan) return false;
+		if (!plan) {
+			const packed = this.compiler.packageVersion === 38 && namedPackedCallback(this.compiler, declaration);
+			if (!packed) return false;
+			this.packedCallbacks.set(packed.argument, packed);
+			return true;
+		}
 		const callee = plan.inline ? undefined : this.function(fn, plan.arrow, declaration);
 		if (callee?.receivesThis || callee?.captureThis) return false;
 		const prefix = [];

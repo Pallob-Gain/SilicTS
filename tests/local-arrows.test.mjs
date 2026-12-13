@@ -234,6 +234,24 @@ test('block-local numeric updates and nested event activations reuse their own l
 	await check(t, binary, '66 9 15 0');
 });
 
+test('method-local helpers can read and update captures without allocating a closure', async t => {
+	const { binary, functions } = compile(`
+		class Counter {
+			read(seed:number) {
+				let n = seed;
+				const get = () => n;
+				const inc = () => { n += 1; return n; };
+				const mask = (x:number) => x & 1;
+				const before = get();
+				return before + mask(inc()) + get();
+			}
+		}
+		const c = new Counter();
+		console.log(c.read(2), c.read(3));`);
+	assert.ok(!functions.some(f => f.name.startsWith('callback_')));
+	await check(t, binary, '6 7');
+});
+
 test('retained callbacks keep separate iteration captures and late mutation', async t => {
 	const { binary, body } = compile(`
 		function retain() {

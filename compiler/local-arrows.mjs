@@ -92,7 +92,7 @@ function inlineOf(compiler, declaration, calls, owner) {
 			captures.push(returned);
 		}
 	} else if (returned || discarded || !numeric(expression)) return;
-	if (captures.length && new Set(argumentsUsed.values()).size === parameters.size)
+	if ((captures.length || parameters.size) && new Set(argumentsUsed.values()).size === parameters.size)
 		return { expression, captures, argumentsUsed };
 }
 
@@ -103,13 +103,12 @@ export function localArrow(compiler, declaration) {
 	const arrow = declaration.initializer, statement = declaration.parent.parent;
 	if (!arrow || !ts.isArrowFunction(arrow) || !(declaration.parent.flags & ts.NodeFlags.Const) ||
 		!ts.isIdentifier(declaration.name) || declaration.type || !ts.isVariableStatement(statement) ||
-		arrow.modifiers?.length || arrow.typeParameters?.length || !arrow.parameters.length || arrow.parameters.length > 4) return;
+		arrow.modifiers?.length || arrow.typeParameters?.length || arrow.parameters.length > 4) return;
 	const block = statement.parent;
 	if (!ts.isBlock(block)) return;
 	const owner = ts.findAncestor(block, node => ts.isFunctionLike(node) || ts.isClassLike(node));
-	if (!owner || !(ts.isFunctionDeclaration(owner) || ts.isFunctionExpression(owner) || ts.isArrowFunction(owner)) ||
-		owner.asteriskToken ||
-		owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+	if (!owner || !(ts.isFunctionDeclaration(owner) || ts.isFunctionExpression(owner) || ts.isArrowFunction(owner) ||
+		ts.isMethodDeclaration(owner)) || owner.asteriskToken ||
 		arrow.parameters.some(p => !ts.isIdentifier(p.name) || p.type?.kind !== ts.SyntaxKind.NumberKeyword ||
 			p.initializer || p.dotDotDotToken || p.questionToken)) return;
 	const symbol = compiler.resolveSymbol(declaration.name), calls = [];
@@ -133,7 +132,8 @@ export function localArrow(compiler, declaration) {
 	// proven local scalar operations there, never manufacture a new capture
 	// prefix across an enclosing callback or a TSX component boundary.
 	const inline = inlineOf(compiler, declaration, calls, owner);
-	if (!inline && (!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
+	if (!inline && (!arrow.parameters.length || owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
+		!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
 		owner.parent.languageVariant === ts.LanguageVariant.JSX)) return;
 	return { arrow, inline };
 }
