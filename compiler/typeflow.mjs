@@ -497,12 +497,13 @@ class TypeFlow {
 		});
 		return cls;
 	}
-	memberInfo(member, cls) {
+	// A named call or accessor uses the class that resolved the lookup,
+	// even when its definition is inherited. A later escape, unknown key or
+	// indirect read must still widen the same method to the whole hierarchy.
+	memberInfo(member, cls, receiver) {
 		const info = this.fnInfo(member);
-		if (!info.cls) {
-			info.cls = cls; info.isStatic = isStatic(member);
-			this.flow(info.isStatic ? cls.staticThis : cls.instThis, this.thisOf(info));
-		}
+		if (!info.cls) { info.cls = cls; info.isStatic = isStatic(member); }
+		this.flow(receiver ?? (info.isStatic ? cls.staticThis : cls.instThis), this.thisOf(info));
 		return info;
 	}
 	definitionContext(node) {
@@ -676,10 +677,17 @@ class TypeFlow {
 		if (!modes) this.live.set(member, modes = new Set());
 		if (modes.has(mode)) return;
 		modes.add(mode);
-		if (cls && isFunctionLike(member) && (mode === 'any' || ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member))) {
-			// Accessors run when their property is read or written.
-			if ((mode !== 'set' && ts.isGetAccessorDeclaration(member)) || (mode !== 'get' && ts.isSetAccessorDeclaration(member))) this.reach(this.memberInfo(member, cls));
-		}
+		// Named reads and writes reach their accessors with the lookup
+		// receiver below. Reflective uses still require every receiver.
+		if (cls && (mode === 'any' || mode === 'has') && (ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)))
+			this.reach(this.memberInfo(member, cls));
+	}
+	accessor(member, owner, receiver, ctx) {
+		this.markMember(member, ts.isGetAccessorDeclaration(member) ? 'get' : 'set', owner);
+		const info = this.memberInfo(member, owner, receiver);
+		this.reach(info);
+		this.recordCall(ctx, undefined, member);
+		return info;
 	}
 	// Prototype lookup: visit the first class on each path that defines the
 	// member, or report a miss. Requests replay when a parent appears later.
@@ -724,6 +732,17 @@ class TypeFlow {
 		run();
 	}
 	// Property reads.
+	// super changes the lookup start but passes the caller's actual this.
+	// Cache a singleton per exact class, independent of later subclasses.
+	lookupReceiver(cls, statics, ctx, startAtParents) {
+		if (startAtParents) return ctx.this;
+		if (statics) return cls.directStatic ??= this.constant(this.value(KIND.CONSTRUCTOR, cls.node));
+		return cls.directInstance ??= this.constant(this.value(KIND.INSTANCE, cls.node));
+	}
+	directCallee(site) {
+		return site?.parent && ts.isCallExpression(site.parent) && site.parent.expression === site &&
+			(ts.isPropertyAccessExpression(site) || ts.isElementAccessExpression(site));
+	}
 	getProperty(receiver, name, result, site, ctx) {
 		if (ctx?.owner) this.owner(ctx.owner).effects.reads.add(name);
 		if (receiver !== this.unknown) this.namedRead(name, result);
@@ -731,13 +750,14 @@ class TypeFlow {
 		return result;
 	}
 	getFrom(value, name, result, site, ctx) {
+		const direct = this.directCallee(site);
 		switch (value.kind) {
 		case KIND.INSTANCE:
 			if (name === 'constructor') this.add(result, this.value(KIND.CONSTRUCTOR, value.node));
-			return this.instanceGet(this.classInfo(value.node), name, result, ctx);
+			return this.instanceGet(this.classInfo(value.node), name, result, ctx, false, direct);
 		case KIND.CONSTRUCTOR:
 			if (['call', 'apply', 'bind'].includes(name)) { this.add(this.unknown, value); this.add(result, this.EXTERNAL); return; }
-			return this.staticGet(this.classInfo(value.node), name, result, ctx);
+			return this.staticGet(this.classInfo(value.node), name, result, ctx, false, direct);
 		case KIND.FUNCTION:
 			// Function.prototype.call/apply/bind read as values: the target may
 			// later run with any receiver and arguments.
@@ -751,11 +771,19 @@ class TypeFlow {
 			this.flow(this.field(name), result); this.flow(this.dynamicFields, result); this.flow(this.unknown, result);
 		}
 	}
-	instanceGet(cls, name, result, ctx, startAtParents = false) {
+	readMembers(owner, entry, result, ctx, receiver, direct) {
+		for (const method of entry.methods) {
+			this.markMember(method, 'get', owner);
+			this.memberInfo(method, owner, direct ? receiver : undefined);
+			this.add(result, this.value(KIND.FUNCTION, method));
+		}
+		for (const getter of entry.getters) this.flow(this.accessor(getter, owner, receiver, ctx).ret, result);
+	}
+	instanceGet(cls, name, result, ctx, startAtParents = false, direct = false) {
 		if (!startAtParents) { this.flow(this.own(cls, name), result); this.markFields(cls, name, false, 'get'); }
+		const receiver = this.lookupReceiver(cls, false, ctx, startAtParents);
 		const visit = (current, entry) => {
-			for (const method of entry.methods) { this.markMember(method, 'get', current); this.memberInfo(method, current); this.add(result, this.value(KIND.FUNCTION, method)); }
-			for (const getter of entry.getters) { this.markMember(getter, 'get', current); const info = this.memberInfo(getter, current); this.reach(info); this.recordCall(ctx, undefined, getter); this.flow(info.ret, result); }
+			this.readMembers(current, entry, result, ctx, receiver, direct);
 			for (const auto of entry.auto) { this.markMember(auto, 'get', current); this.flow(this.field(name), result); }
 			if (current.decorated) this.flow(this.unknown, result);
 		};
@@ -771,16 +799,16 @@ class TypeFlow {
 		if (startAtParents) for (const parent of cls.parents) this.lookup(parent, name, false, visit, missing);
 		else this.lookup(cls, name, false, visit, missing);
 	}
-	staticGet(cls, name, result, ctx, startAtParents = false) {
+	staticGet(cls, name, result, ctx, startAtParents = false, direct = false) {
 		if (name === 'prototype' && !startAtParents) {
 			// The prototype can create instances outside the analysis.
 			this.instantiate(cls, [{ spread: this.unknown }], result, ctx);
 			return;
 		}
 		this.markFields(cls, name, true, 'get', startAtParents);
+		const receiver = this.lookupReceiver(cls, true, ctx, startAtParents);
 		const visit = (current, entry) => {
-			for (const method of entry.methods) { this.markMember(method, 'get', current); this.memberInfo(method, current); this.add(result, this.value(KIND.FUNCTION, method)); }
-			for (const getter of entry.getters) { this.markMember(getter, 'get', current); const info = this.memberInfo(getter, current); this.reach(info); this.recordCall(ctx, undefined, getter); this.flow(info.ret, result); }
+			this.readMembers(current, entry, result, ctx, receiver, direct);
 			// A read through a class with no own field observes the nearest
 			// inherited static value even when its children all replace it.
 			for (const member of entry.fields) this.directFieldReads.add(member);
@@ -810,8 +838,9 @@ class TypeFlow {
 	instanceSet(cls, name, value, ctx, startAtParents = false) {
 		if (!startAtParents) this.markFields(cls, name, false, 'set');
 		let accessor = false;
+		const receiver = this.lookupReceiver(cls, false, ctx, startAtParents);
 		const visit = (current, entry) => {
-			for (const setter of entry.setters) { accessor = true; this.markMember(setter, 'set', current); const info = this.memberInfo(setter, current); this.reach(info); this.recordCall(ctx, undefined, setter); if (info.params[0]) this.flow(value, info.params[0]); }
+			for (const setter of entry.setters) { accessor = true; const info = this.accessor(setter, current, receiver, ctx); if (info.params[0]) this.flow(value, info.params[0]); }
 			for (const auto of entry.auto) { accessor = true; this.markMember(auto, 'set', current); }
 			if (current.decorated) this.escape(value);
 			if (!entry.setters.length && !entry.auto.length && !startAtParents) this.activateOwn(cls, name);
@@ -822,8 +851,9 @@ class TypeFlow {
 	}
 	staticSet(cls, name, value, ctx, startAtParents = false) {
 		if (!startAtParents) this.markFields(cls, name, true, 'set');
+		const receiver = this.lookupReceiver(cls, true, ctx, startAtParents);
 		const visit = (current, entry) => {
-			for (const setter of entry.setters) { this.markMember(setter, 'set', current); const info = this.memberInfo(setter, current); this.reach(info); this.recordCall(ctx, undefined, setter); if (info.params[0]) this.flow(value, info.params[0]); }
+			for (const setter of entry.setters) { const info = this.accessor(setter, current, receiver, ctx); if (info.params[0]) this.flow(value, info.params[0]); }
 			for (const member of [...entry.auto, ...entry.fields]) this.markMember(member, 'set', current);
 			if (current.decorated) this.escape(value);
 		};
@@ -1075,7 +1105,7 @@ class TypeFlow {
 			const key = ts.isPropertyAccessExpression(node) ? { names: [node.name.text] } : this.constantKey(node.argumentExpression);
 			if (ts.isElementAccessExpression(node)) this.expression(node.argumentExpression, ctx);
 			return {
-				get: () => this.superGet(key, ctx),
+				get: () => this.superGet(key, ctx, this.directCallee(node)),
 				set: value => this.superSet(key, value, ctx),
 				receiver: ctx.this,
 			};
@@ -1105,12 +1135,13 @@ class TypeFlow {
 			receiver,
 		};
 	}
-	superGet(key, ctx) {
+	superGet(key, ctx, direct) {
 		const result = this.node(), cls = ctx.cls;
 		if (!cls) return this.generic(ctx.owner, ctx);
 		if (key.names) for (const name of key.names) {
-			if (ctx.static) this.staticGet(cls, name, result, ctx, true); else this.instanceGet(cls, name, result, ctx, true);
-			cls.requests.push(() => { if (ctx.static) this.staticGet(cls, name, result, ctx, true); else this.instanceGet(cls, name, result, ctx, true); });
+			const request = () => ctx.static ? this.staticGet(cls, name, result, ctx, true, direct) : this.instanceGet(cls, name, result, ctx, true, direct);
+			request();
+			cls.requests.push(request);
 		} else for (const parent of this.chain(cls)) if (parent !== cls) this.allMembers(parent, !!ctx.static, result, undefined, ctx);
 		return result;
 	}

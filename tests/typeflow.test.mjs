@@ -104,6 +104,107 @@ test('receiver-preserving extracted wrappers and callbacks retain called methods
 	includes(pruned, ['Sensor.calibrate']);
 });
 
+test('an inherited call prunes unreachable sibling methods and pure data but preserves initializer effects', () => {
+	const source = `
+		function signal() { console.log("ACTIVE_EFFECT"); return 7; }
+		class Base {
+			tag = "UNUSED_BASE_DATA";
+			run() { return this.describe() + this.tag; }
+			describe(): string { return "UNUSED_BASE_METHOD"; }
+		}
+		class Active extends Base {
+			override tag = "ACTIVE_DATA";
+			override describe() { return "ACTIVE_METHOD"; }
+		}
+		class Idle extends Base {
+			override tag = "UNUSED_IDLE_DATA";
+			override describe() { return "UNUSED_IDLE_METHOD"; }
+			audit = signal();
+			status() { return 12; }
+		}
+		function read(device: Base) { return device.run(); }
+		console.log(new Idle().status(), read(new Active()));
+	`;
+	const { artifact, pruned } = analyze(source);
+	includes(pruned, ['Idle.tag', 'Idle.describe', 'Base.describe']);
+	excludes(pruned, ['Base.run', 'Active.describe', 'Active.tag', 'Idle.status']);
+	const unpruned = analyze(source, { prune: false }).artifact.binary;
+	for (const marker of ['UNUSED_IDLE_METHOD', 'UNUSED_BASE_METHOD', 'UNUSED_IDLE_DATA']) {
+		assert.ok(unpruned.includes(marker), marker);
+		assert.ok(!artifact.binary.includes(marker), marker);
+	}
+	for (const marker of ['ACTIVE_EFFECT', 'ACTIVE_METHOD', 'ACTIVE_DATA']) assert.ok(artifact.binary.includes(marker), marker);
+});
+
+test('static and instance super calls look up the base but retain the actual subclass receiver', () => {
+	for (const modifier of ['', 'static ']) {
+		const { artifact, pruned } = analyze(`
+			class Base {
+				${modifier}run() { return this.draw(); }
+				${modifier}draw(): string { return "UNUSED_BASE"; }
+			}
+			class Screen extends Base {
+				${modifier}override run() { return super.run(); }
+				${modifier}override draw() { return "ACTIVE_SCREEN"; }
+			}
+			class Idle extends Base {
+				${modifier}override draw() { return "UNUSED_IDLE"; }
+				${modifier}status() { return 1; }
+			}
+			console.log(${modifier ? 'Idle' : 'new Idle()'}.status(), ${modifier ? 'Screen' : 'new Screen()'}.run());
+		`);
+		includes(pruned, [`Base.${modifier}draw`, `Idle.${modifier}draw`]);
+		excludes(pruned, [`Base.${modifier}run`, `Screen.${modifier}run`, `Screen.${modifier}draw`]);
+		assert.ok(artifact.binary.includes('ACTIVE_SCREEN'));
+		assert.ok(!artifact.binary.includes('UNUSED_'));
+	}
+});
+
+test('inherited accessors retain only hooks selected by their getter and setter receivers', () => {
+	const { artifact, pruned } = analyze(`
+		class Base {
+			get text() { return this.read(); }
+			set text(next: string) { this.write(next); }
+			read(): string { return "UNUSED_BASE_READ"; }
+			write(next: string) { console.log("UNUSED_BASE_WRITE", next); }
+		}
+		class Input extends Base {
+			override read() { return "ACTIVE_READ"; }
+			override write(next: string) { console.log("UNUSED_INPUT_WRITE", next); }
+		}
+		class Output extends Base {
+			override read() { return "UNUSED_OUTPUT_READ"; }
+			override write(next: string) { console.log("ACTIVE_WRITE", next); }
+		}
+		const output = new Output();
+		output.text = new Input().text;
+	`);
+	includes(pruned, ['Base.read', 'Base.write', 'Input.write', 'Output.read']);
+	excludes(pruned, ['Base.get text', 'Base.set text', 'Input.read', 'Output.write']);
+	assert.ok(artifact.binary.includes('ACTIVE_READ') && artifact.binary.includes('ACTIVE_WRITE'));
+	assert.ok(!artifact.binary.includes('UNUSED_'));
+});
+
+test('callbacks, later arguments and dynamic keys preserve newly reachable inherited call targets', () => {
+	const source = `
+		class Base { run() { return this.draw(); } draw(): string { return "BASE"; } }
+		class First extends Base { override draw() { return "ACTIVE_FIRST"; } }
+		class Later extends Base { override draw() { return "ACTIVE_LATER"; } status() { return "ok"; } }
+		function read(device: Base) { return device.run(); }
+		const other = new Later();
+		console.log(read(new First()));
+	`;
+	for (const path of [
+		'console.log(read(other));',
+		'console.log([1].map(() => other.run()).length);',
+		'function key(): "status" | "run" { return "run"; } console.log(other[key()]());',
+	]) {
+		const { artifact, pruned } = analyze(source + path);
+		excludes(pruned, ['Base.run', 'First.draw', 'Later.draw']);
+		assert.ok(artifact.binary.includes('ACTIVE_FIRST') && artifact.binary.includes('ACTIVE_LATER'), path);
+	}
+});
+
 test('unproved but valid dynamic keys keep every member of the reachable class', () => {
 	const { pruned } = analyze(`
 		class Commands {

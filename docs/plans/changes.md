@@ -2291,3 +2291,9 @@ Focused mixed layout and reuse checks passed, including exact quota, fallback, w
 AOT keeps verified Boolean joins in native SSA and encodes a sparse argument mask for fixed calls. Only slots proven free of storage charges can leave the scan. An acyclic pure scalar callback with one return location can now reuse a branchy native kernel. The version 3 adapter reports the work actually executed, including called children. Unproved operands, explicit instruction budgets and ambiguous return locations retain the checked paths.
 
 Focused checks covered verifier masks, argument quotas, borrowed aliases, conditional joins, the callback ABI and a branchy Array.map through the interpreter, fixed executable and budgeted executable. This establishes code generation and parity without claiming a device timing gain.
+
+### S2d · Exact receiver propagation
+
+Named invocations and accessors propagate their lookup receiver into inherited bodies. A super lookup starts at the parent while preserving the calling receiver. Indirect reads and escapes can still widen the possible set. Tests cover side-effectful initializers, dormant data, sibling overrides, accessors, statics and late call targets.
+
+The combined projection, module owner and type-flow tests passed (47 cases). Against the preceding analysis, the five small inherited-method fixtures lost 149–423 bytes from their .uvm packages. These sizes describe the test packages only.
