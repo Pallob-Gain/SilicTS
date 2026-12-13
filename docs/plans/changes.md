@@ -1912,3 +1912,21 @@ All 753 runtime unit tests and the 11 focused firmware policy and
 owner checks passed. The native harness covered disabled, unpinned,
 pinned, timeout and stale signal paths. The linked ES3C28P checks
 included inherited calls and a mixed direct and timer callback.
+
+### S3a and S4 · native scalars across async effects
+
+The compiler can omit a writeback at an unrelated effect if every managed
+reader is already covered and each suspension either kills the value or
+still writes it. The logical suspension masks include the rejection edge.
+Missing masks, unsupported operations, catch destinations and generators
+stay conservative. Ready awaits preserve the native value. A declined
+probe still publishes the original suspension inputs before retrying.
+
+The [async test](../../tests/async-aot.test.mjs) covers a redefined local
+read only in the second await's catch. All 122 emitter unit tests, ten
+fixed firmware tests and 40 targeted Node tests passed. Fixed dispatch
+was verified offline on 42 example packages. The public async benchmark
+went from 62 to 17 static number write sites in the fixed LLVM. On the
+ES3C28P the first response took 97 µs and a stream of 16 took 4.563 µs
+per item. Keeping the old writes at every other effect had taken 5.313 µs
+per item in the intermediate build. No reduction in Promise checkpoints.

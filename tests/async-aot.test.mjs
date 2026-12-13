@@ -85,6 +85,17 @@ async function failing():Promise<void>{
 try{await failing();}catch(error){console.log('outer catch',error instanceof Error);}
 async function replacement():Promise<number>{try{return 9;}finally{await wait(2);return 10;}}
 console.log('replacement',await replacement());
+// The second suspension must retain the new scalar even though it is
+// dead at the first wait and only the rejection edge can observe it.
+async function catchOnly(seed:number):Promise<number>{
+	let value=seed+100;
+	await wait(1);
+	value=seed+7;
+	try{await new Promise<void>((resolve,reject)=>setTimeout(()=>reject(new Error('later')),2));}
+	catch(error){return value+1;}
+	return 0;
+}
+console.log('catch only',await catchOnly(34));
 console.log('clock',timer.getMicroseconds()>=begin,Date.now()>=wall,wall>0);
 const epoch=new Date(0);console.log('date',epoch.getTime(),epoch.toISOString(),Date.parse('1970-01-01T00:00:00.000Z'),Date.UTC(1970,0,1));
 console.log('done');`;
@@ -101,7 +112,7 @@ test('LLVM resumes async functions, closures and finally at O0 and O2', {
 		await writeFile(input, compileSource(source, { fileName: join(directory, 'main.ts') }));
 		const expected = ['async begin', 'caller', 'async resumed', 'answer 7', 'b 2', 'a 1',
 			'direct', 'adopted', 'direct', 'wrapped 2', 'rounds 3',
-			'inner catch true', 'async finally', 'outer catch true', 'replacement 10',
+			'inner catch true', 'async finally', 'outer catch true', 'replacement 10', 'catch only 42',
 			'clock true true true', 'date 0 1970-01-01T00:00:00.000Z 0 0', 'done'];
 		for (const opt of ['0', '2']) {
 			const ir = join(directory, `async-${opt}.ll`);

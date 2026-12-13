@@ -554,6 +554,15 @@ An async iterator adapted from a synchronous iterator still observes both
 checkpoints. The compiler may omit a release only for a slot proven empty
 on every incoming path.
 
+The fixed compiler can skip an otherwise redundant write of a scalar
+local between effects. Every managed reader needs its own existing
+writeback. At each await either the verifier marks the slot dead for
+both continuations or the exact await has a writeback. The ready edge
+keeps the native value, and the slow edge retains that writeback.
+An await operand remains an explicit input, even if dead afterwards.
+A missing proof, managed write, catch destination, generator or mixed
+continuation prevents this optimization.
+
 The executor applies the [release masks](package-v38.md#releases-at-suspension)
 after securing the awaited promise or yielded value. The remaining frame
 owns all references needed by any continuation. This applies to dense and

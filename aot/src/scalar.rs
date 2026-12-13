@@ -1747,8 +1747,8 @@ impl Analysis {
     /// This also covers mutually exclusive readers without adding a dirty
     /// check to a loop or relying on a spill to dominate a catch edge.
     pub(crate) fn keep_native_locals(&mut self, function: &Function) {
-        if function.verified_tags.is_empty() || function.is_async || function.is_generator
-            || self.suspends
+        if function.verified_tags.is_empty() || function.is_generator
+            || ((function.is_async || self.suspends) && function.suspensions.is_empty())
         {
             return;
         }
@@ -1772,7 +1772,29 @@ impl Analysis {
                 continue;
             }
             if let Operation::Value { opcode, .. } = block.operation {
-                if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
+                if opcode == 42 {
+                    // The ready path can decline. A slot must be dead on
+                    // both continuations or have a writeback at this exact
+                    // await. Do not add a new spill to any suspension.
+                    let masks = &function.suspensions;
+                    let start = masks.partition_point(|row| (row.pc as usize) < pc);
+                    let mut covered = vec![false; function.registers];
+                    for row in masks[start..].iter().take_while(|row| row.pc as usize == pc) {
+                        let mut bits = row.dead;
+                        while bits != 0 {
+                            let reg = row.first as usize + bits.trailing_zeros() as usize;
+                            if reg < covered.len() { covered[reg] = true; }
+                            bits &= bits - 1;
+                        }
+                    }
+                    if masks.get(start).is_none_or(|row| row.pc as usize != pc) {
+                        return;
+                    }
+                    for &reg in &self.dirty_at[pc] { covered[reg] = true; }
+                    for (keep, safe) in eligible.iter_mut().zip(covered) {
+                        *keep &= safe;
+                    }
+                } else if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
                     return;
                 }
             }
@@ -1787,6 +1809,11 @@ impl Analysis {
         let mut last_read = vec![None; function.registers];
         for (pc, registers) in self.dirty_at.iter_mut().enumerate() {
             if registers.is_empty() {
+                continue;
+            }
+            // The suspension consumes all live values even when its
+            // operand is the only register named by the instruction.
+            if matches!(function.blocks[pc].operation, Operation::Value { opcode: 42, .. }) {
                 continue;
             }
             crate::values::reads(function.blocks[pc].operation, |reg| last_read[reg] = Some(pc));
@@ -5048,6 +5075,68 @@ mod tests {
             assert!(fixed.contains(&format!("%flushed_status_4_{reg}")), "missing r{reg}");
         }
         assert!(!fixed.contains("%flushed_status_4_3"));
+    }
+
+    #[test]
+    fn async_spill_elision_needs_coverage_at_every_await_and_keeps_the_operand() {
+        let mut program = guard_program(vec![
+            constant(0), constant(1), constant(2), constant(3),
+            effect(0), op(42, 4, 0, 0), op(42, 4, 3, 0),
+            Operation::Return { register: 1 }, Operation::Return { register: 2 },
+        ], 5, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.blocks[6].catch = Some(CatchTarget { block: 8, register: 4 });
+        f.verified_tags = vec![Some(1), Some(1), Some(1), Some(1), None];
+        // r0 is consumed by the effect and first await. r1 survives on
+        // success, r2 through the catch and r3 feeds the second wait.
+        f.suspensions = vec![
+            uvm_runtime::aot::SuspendMask { pc: 5, first: 0, dead: 0b10001 },
+            uvm_runtime::aot::SuspendMask { pc: 6, first: 0, dead: 0b11001 },
+        ];
+        let mut analysis = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        analysis.keep_native_locals(&program.functions[0]);
+        for reg in 0..4 { assert!(analysis.dirty_at[4].contains(&reg)); }
+
+        // Now r0 has no consumer after its definition. A missing row at
+        // either suspension must still prevent the new proof.
+        program.functions[0].blocks[4].operation = effect(1);
+        program.functions[0].blocks[5].operation = op(42, 4, 1, 0);
+        for missing in [false, true] {
+            if missing { program.functions[0].suspensions.pop(); }
+            let f = &program.functions[0];
+            let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
+            assert!(analysis.dirty_at[4].contains(&0));
+            analysis.keep_native_locals(f);
+            assert_eq!(analysis.dirty_at[4].contains(&0), missing);
+            for reg in 1..4 { assert!(analysis.dirty_at[4].contains(&reg)); }
+        }
+    }
+
+    #[test]
+    fn live_async_local_can_wait_until_a_verified_suspension_writeback() {
+        // Only the fallthrough observes the effect. The other edge
+        // already requires writing r0 at the common await.
+        let mut program = guard_program(vec![
+            constant(0), op(0, 1, 5, 0), Operation::Branch { register: 1, when_false: 4 },
+            effect(1), op(42, 2, 1, 0), op(4, 3, 0, 0), Operation::Return { register: 3 },
+        ], 4, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![Some(1), Some(2), None, Some(1)];
+        f.suspensions = vec![uvm_runtime::aot::SuspendMask { pc: 4, first: 0, dead: 0b1110 }];
+        let f = &program.functions[0];
+        for covered in [true, false] {
+            let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
+            assert!(analysis.dirty_at[3].contains(&0));
+            assert!(analysis.dirty_at[4].contains(&0));
+            if !covered { analysis.dirty_at[4].retain(|&r| r != 0); }
+            analysis.keep_native_locals(f);
+            assert_eq!(analysis.dirty_at[3].contains(&0), !covered);
+            assert_eq!(analysis.dirty_at[4].contains(&0), covered);
+        }
     }
 
     #[test]
