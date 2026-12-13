@@ -2229,3 +2229,7 @@ The mixed SDK audit checked the previously built linked image and found
 GPIO and the live override, without unused driver groups or dead markers.
 The separate [ES3C28P measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry)
 cover the three firmware probes flashed in this pass.
+
+### S3a · Linked strings in worker messages
+
+Immutable strings already stored in the linked image keep their static descriptor when crossing a worker boundary. Heap strings still copy into owned message storage. The focused Rust test checks pointer identity in a real worker, Unicode metrics and message size limits. Native async provider ownership is separate.

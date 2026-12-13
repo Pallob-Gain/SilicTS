@@ -122,8 +122,8 @@ enum Data {
     WellKnownSymbol(u8),
     Bool(bool),
     String(String),
-    /// Package constants only. The immutable linked descriptor is static;
-    /// owner-local Rc storage never enters the worker program.
+    /// Immutable, linked UTF-8 and its precomputed metrics live for the
+    /// whole program. No owner-local Rc crosses the worker boundary.
     FixedText(&'static crate::text::FixedString),
     Buffer(Vec<u8>),
     ByteView(Vec<u8>, usize),
@@ -165,14 +165,18 @@ impl Tree {
     }
 }
 impl Data {
+    fn text(text: &Str) -> Self {
+        match text.as_fixed() {
+            Some(literal) => Self::FixedText(literal),
+            None => Self::String(text.as_str().to_owned()),
+        }
+    }
+
     // Immutable package constants are rebuilt for each worker owner. These
     // internal variants do not extend the ordinary message/capture data API.
     fn from_constant(value: &Value) -> Result<Self> {
         match value {
-            Value::String(text) => Ok(match text.as_fixed() {
-                Some(literal) => Self::FixedText(literal),
-                None => Self::String(text.as_str().to_owned()),
-            }),
+            Value::String(text) => Ok(Self::text(text)),
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
             Value::JsonSchema(schema) => Ok(Self::JsonSchema(schema.bytes().to_vec())),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
@@ -321,7 +325,8 @@ impl Data {
                 Self::BigInt(sign, bytes)
             }
             Value::Bool(v) => Self::Bool(*v),
-            Value::String(v) => Self::String(v.as_str().to_owned()),
+            // Charge the UTF-8 payload even when storage is immutable flash.
+            Value::String(v) => Self::text(v),
             Value::Buffer(v) => Self::Buffer(v.to_vec()),
             Value::ByteView(view) if matches!(view.kind, 1 | 10 | 11..=20) => {
                 Self::ByteView(buffers::bytes(value)?.as_ref().to_vec(), view.kind)
@@ -420,7 +425,7 @@ impl Data {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Self::RecordLayout(fields) => fields.iter().map(|(key, _)| key.len() + 3).sum(),
             Self::String(v) => v.len(),
-            Self::FixedText(literal) => Str::fixed(literal).len(),
+            Self::FixedText(literal) => literal.utf8_len(),
             Self::Buffer(v) | Self::ByteView(v, _) => v.len(),
             Self::Frozen(frozen) => frozen.bytes(),
             Self::Array(items) => {
@@ -2115,28 +2120,34 @@ mod tests {
     }
 
     #[test]
-    fn worker_constants_share_linked_text_but_messages_still_copy_and_enforce_limits() {
+    fn worker_constants_and_messages_share_linked_text_and_enforce_limits() {
         use crate::text::FixedString;
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Data>();
         static LABEL: FixedString = FixedString::new("a\u{1f680}");
         let value = Value::String(Str::fixed(&LABEL));
         let constant = Data::from_constant(&value).unwrap();
-        assert_eq!(constant.bytes(), 5);
+        let message = Data::from_value(&value).unwrap();
+        drop(value);
         std::thread::spawn(move || {
-            let Value::String(text) = constant.value() else {
-                panic!("expected a text constant");
-            };
-            assert!(std::ptr::eq(text.as_fixed().unwrap(), &LABEL));
-            assert_eq!(text.utf16_len(), 3);
+            for data in [constant, message] {
+                assert_eq!(data.bytes(), 5);
+                let Value::String(text) = data.value() else {
+                    panic!("expected a text value");
+                };
+                assert!(std::ptr::eq(text.as_fixed().unwrap(), &LABEL));
+                assert_eq!(text.utf16_len(), 3);
+            }
         })
         .join()
         .unwrap();
 
-        assert!(matches!(Data::from_value(&value).unwrap(), Data::String(_)));
         let local = Value::String("owned".into());
         assert!(matches!(Data::from_constant(&local).unwrap(), Data::String(_)));
+        assert!(matches!(Data::from_value(&local).unwrap(), Data::String(s) if s == "owned"));
         static BYTES: [u8; MAX_DATA + 1] = [b'x'; MAX_DATA + 1];
+        static LIMIT: FixedString = FixedString::from_image(&BYTES, 0, MAX_DATA);
+        assert_eq!(Data::from_value(&Value::String(Str::fixed(&LIMIT))).unwrap().bytes(), MAX_DATA);
         static LARGE: FixedString = FixedString::from_image(&BYTES, 0, BYTES.len());
         let large = Value::String(Str::fixed(&LARGE));
         assert_eq!(Data::from_constant(&large).unwrap().bytes(), MAX_DATA + 1);
