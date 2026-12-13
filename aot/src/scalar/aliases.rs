@@ -19,6 +19,7 @@ struct Alias {
 struct Edge {
     label: String,
     cost: String,
+    copies: usize,
     slots: Vec<Alias>,
 }
 
@@ -122,10 +123,11 @@ pub(super) fn project(
         };
         let id = first + selected;
         let source = 1u32.checked_shl(selected as u32)?;
-        match super::verified_kind(caller, id) {
-            Some(Kind::Bool) => booleans |= source,
-            Some(kind) if kind.native() => (),
-            _ => may_charge |= source,
+        if super::verified_kind(caller, id) == Some(Kind::Bool) {
+            booleans |= source;
+        }
+        if !caller.storage_free(id) {
+            may_charge |= source;
         }
         let take = if remap.is_some() {
             0
@@ -169,8 +171,8 @@ pub(super) fn project(
             writeln!(ir, "  br label %ref_cold_{pc}").unwrap();
             continue;
         }
-        let (mut slots, cost) = if index == 0 {
-            (std::mem::take(&mut initial), "0".to_owned())
+        let (mut slots, cost, mut path_copies) = if index == 0 {
+            (std::mem::take(&mut initial), "0".to_owned(), 0)
         } else {
             let pred: Vec<_> = incoming[index].iter().map(|&i| &edges[i]).collect();
             let first = pred.first()?;
@@ -219,7 +221,11 @@ pub(super) fn project(
                 }
             }
             let cost = merge(&mut ir, &format!("{label}_work"), "i32", &pred, |e| &e.cost);
-            (slots, cost)
+            // The CFG is acyclic. Only one predecessor executes, so
+            // bound the storage on the longest path, not all arms added
+            // together. The generated code still uses a single constant.
+            let peak = pred.iter().map(|edge| edge.copies).max()?;
+            (slots, cost, peak)
         };
         for row in callee.releases_at(index) {
             let mut dead = row.dead;
@@ -252,7 +258,7 @@ pub(super) fn project(
             Operation::Value { opcode: 3, a, b, c } => {
                 let value = source(b)?.clone();
                 if value.origins & may_charge != 0 {
-                    copies += 1;
+                    path_copies += 1;
                 }
                 // Treat optional last-use transfers as consuming the source
                 // even though an in-place borrower would copy on escape.
@@ -293,6 +299,7 @@ pub(super) fn project(
                 .unwrap();
             }
             Operation::Return { register } => {
+                copies = copies.max(path_copies);
                 let position = ((index & 15) << aot::FORWARD_PC_SHIFT)
                     | ((index >> 4) << aot::FORWARD_PAGE_SHIFT);
                 writeln!(ir, "  %{label}_position = or i32 {charged}, {position}\n  %{label}_result = or i32 %{label}_position, {}\n  br label %alias_exit_{pc}", source(register)?.value).unwrap();
@@ -304,6 +311,7 @@ pub(super) fn project(
             label,
             slots,
             cost: charged,
+            copies: path_copies,
         });
     }
     if returns.is_empty() {

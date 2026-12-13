@@ -215,7 +215,11 @@ An intermediate checkpoint or release excludes this optimization.
 
 Check call depth and argument quota before entry. For possible temporary
 string owners, bound each copy by the total string bytes in the physical
-window. If the bound would exceed quota, `SCALAR_DECLINED` resumes the
+window. Each join takes the maximum copy count of its predecessors.
+Mutually exclusive arms cannot both charge storage. A verified number,
+Boolean, primitive, null or undefined value contributes no string bytes.
+Opaque operands still count. The emitter uses a single conservative bound
+for every projected return. If it would exceed quota, `SCALAR_DECLINED` resumes the
 original call or wrapper before charging the skipped instructions, taking
 ownership or entering the profiler. That path executes copies and releases
 in order, preserving the exact failing PC even if a copy precedes a call

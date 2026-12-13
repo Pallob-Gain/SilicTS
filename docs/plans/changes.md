@@ -2333,3 +2333,7 @@ The focused Rust groups passed 12 AOT and 12 runtime tests. The [host comparison
 ### S2d · Linked sibling audit
 
 The [receiver fixture](../../tests/fixtures/firmware-exact-receivers.ts) uses both siblings, a getter, a setter, a super call and observable initialization. The interpreter and native host agreed. The package, ELF and 561,744-byte application kept the live read, write and initializer markers and omitted all four unreachable methods' markers. All seven were present with pruning disabled. The linked artifact check also matched the LLVM body count to the compiler's function list.
+
+### S3a · Reference joins and string quotas
+
+A forward-only alias graph now carries the maximum temporary copy count at each join. This avoids charging both branches in the same call. The compiler shares its storage proof with argument staging, so verified null and undefined bindings need no string quota retry. A dynamic value still requires the conservative check. Nine focused Rust tests passed, including the merged bound, sentinel-only paths and missing proof cases. This change targets avoidable fallback near quota. No isolated timing improvement was measured.

@@ -141,6 +141,12 @@ impl Function {
         self.releases[first..].iter().take_while(move |row| row.pc as usize == pc)
     }
 
+    /// Only these verified physical tags exclude string storage. In
+    /// particular, null and undefined need no native scalar shadow.
+    pub(crate) fn storage_free(&self, register: usize) -> bool {
+        matches!(self.verified_tags.get(register), Some(Some(1 | 2 | 4..=15)))
+    }
+
     /// Only emitted for verified fixed calls. The physical frame still
     /// contains every argument. Keep strings and opaque inputs in the
     /// logical storage scan, including untyped buffers and BigInts.
@@ -150,10 +156,10 @@ impl Function {
         if first > 255 || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) {
             return window;
         }
-        let Some(tags) = self.verified_tags.get(first..first + count) else { return window };
+        if first + count > self.verified_tags.len() { return window; }
         let mut mask = 0usize;
-        for (i, tag) in tags.iter().enumerate() {
-            if !matches!(tag, Some(1 | 2 | 4..=15)) {
+        for i in 0..count {
+            if !self.storage_free(first + i) {
                 if i >= 8 { return window; }
                 mask |= 1usize << i;
             }
@@ -216,7 +222,7 @@ impl Program {
         }
         let first = args & 0xffff;
         if first + count != caller.registers
-            && (first..first + count).all(|r| matches!(caller.verified_tags.get(r), Some(Some(1 | 2 | 4..=15))))
+            && (first..first + count).all(|r| caller.storage_free(r))
         {
             // A pure scalar copy has no root traffic to eliminate.
             return args;

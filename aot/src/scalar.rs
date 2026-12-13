@@ -5238,6 +5238,17 @@ mod tests {
         assert!(fast.contains("%alias_0_4_r3 = phi i32 [ 1, %alias_0_2 ], [ 2, %alias_0_3 ]"), "{fast}");
         assert!(fast.contains("%alias_0_4_work = phi i32"));
         assert!(fast.contains("i32 %alias_quota_0)"));
+        // Exactly one arm copies an operand, even when both may charge.
+        let scratch = 1usize << uvm_runtime::aot::FORWARD_SCRATCH_SHIFT;
+        assert!(fast.contains(&format!("%alias_quota_0 = or i32 %alias_selected_0, {scratch}\n")));
+        let mut sentinels = p.clone();
+        sentinels.functions[0].verified_tags[1..3].copy_from_slice(&[Some(4), Some(5)]);
+        sentinels.functions[1].verified_tags[1..3].copy_from_slice(&[Some(4), Some(5)]);
+        let cheap = fast_body(&sentinels);
+        assert!(cheap.contains("call i32 @uvm_aot_forward_ref("));
+        assert!(!cheap.contains("%alias_quota_") && !cheap.contains("ref_cold_0:"));
+        sentinels.functions[0].verified_tags[2] = None;
+        assert!(fast_body(&sentinels).contains("%alias_quota_0"));
         assert!(fast.contains("ref_cold_0:"));
         assert!(fast.contains("call i32 @uvm_aot_prepare_call("));
         let decline = |p: &Program| {
