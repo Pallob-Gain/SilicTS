@@ -2297,3 +2297,7 @@ Focused checks covered verifier masks, argument quotas, borrowed aliases, condit
 Named invocations and accessors propagate their lookup receiver into inherited bodies. A super lookup starts at the parent while preserving the calling receiver. Indirect reads and escapes can still widen the possible set. Tests cover side-effectful initializers, dormant data, sibling overrides, accessors, statics and late call targets.
 
 The combined projection, module owner and type-flow tests passed (47 cases). Against the preceding analysis, the five small inherited-method fixtures lost 149–423 bytes from their .uvm packages. These sizes describe the test packages only.
+
+### S5 · Linker readback correction
+
+The first Music verification exposed an assumption about static field names. Generated firmware borrows literals, while the host readback creates a process-lifetime table with owned names. Both now compute the same key charge. The focused wide mixed layout test covers local, fixed and host readback layouts.

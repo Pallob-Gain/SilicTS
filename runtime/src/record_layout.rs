@@ -94,8 +94,12 @@ impl Layout {
         let mut keys = 0;
         let mut i = 0;
         while i < fields.len() {
-            let Cow::Borrowed(key) = &fields[i].key else { panic!("fixed field requires a static key") };
-            keys += key.len();
+            // Firmware uses borrowed literals. The host linker readback
+            // also builds fixed tables from verified, owned package keys.
+            keys += match &fields[i].key {
+                Cow::Borrowed(key) => key.len(),
+                Cow::Owned(key) => key.len(),
+            };
             i += 1;
         }
         Self { fields: Cow::Borrowed(fields), byte_len, roots,
@@ -628,8 +632,11 @@ mod tests {
             Field::new("tail", 11, 32),
         ];
         static FIXED: FixedLayout = FixedLayout::new(FIELDS);
-        let fields = FIELDS.iter().map(|f| (f.key.to_string(), f.kind)).collect();
-        for layout in [LayoutRef::new(Layout::new(fields).unwrap()), LayoutRef::Fixed(&FIXED.layout)] {
+        let fields: Vec<_> = FIELDS.iter().map(|f| (f.key.to_string(), f.kind)).collect();
+        let probe = FixedLayout::leak_for_probe(&[crate::aot::Constant::RecordLayout(fields.clone())]).unwrap();
+        assert_eq!(probe[0].layout.body_charge, FIXED.layout.body_charge);
+        for layout in [LayoutRef::new(Layout::new(fields).unwrap()), LayoutRef::Fixed(&FIXED.layout),
+            LayoutRef::Fixed(&probe[0].layout)] {
             assert!(layout.wide());
             assert_eq!(layout.byte_len(), 40);
             let mut mixed = Mixed::new(layout);
