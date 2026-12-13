@@ -1,6 +1,6 @@
 // SilicTS exact-instance method analysis. Project license not selected.
 import ts from 'typescript';
-import { assignedReceiver, receiverChoice, receiverOrigins } from './class-choices.mjs';
+import { assignedReceiver, receiverChoice, receiverOrigins, MAX_RECEIVER_TABLES } from './class-choices.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
@@ -79,7 +79,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 		const a = choices.get(left), b = choices.get(right);
 		if (a && b) {
 			const both = new Set([...a, ...b]);
-			if (both.size <= 8) choices.set(shared, [...both]);
+			if (both.size <= MAX_RECEIVER_TABLES) choices.set(shared, [...both]);
 		}
 		return shared;
 	}
@@ -240,7 +240,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 				tag.set(call, source
 					? { selector: source.selector, indices: source.arms.map(ordinal) }
 					: ordinal(members));
-				if (table.length > 8) return;
+				if (table.length > MAX_RECEIVER_TABLES) return;
 			}
 			if (table.length < 2) return;
 			// Two alternatives use a single JUMP_FALSE, where true is arm 0.
@@ -303,7 +303,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 		if (arms.every(slot => slot === arms[0])) return { common: arms[0] };
 		// Validate every store first. Larger sets can still share a single
 		// inherited body, but never generate a partial or unbounded selector.
-		if (arms.length > 8) return;
+		if (arms.length > MAX_RECEIVER_TABLES) return;
 		return { choice: { selector, arms, key, stores: plan.stores } };
 	}
 	let arbitraryKeys = false, numericKeys = false;
@@ -399,7 +399,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 					!ts.isIdentifier(p.name) || checker.getTypeAtLocation(p.name) !== checker.getTypeAtLocation(fn.parameters[i + 1].name)))) break;
 			plans.push({ site, method, choice, methods });
 		}
-		if (plans.length !== calls.length || new Set(plans.flatMap(p => p.methods)).size > 8) continue;
+		if (plans.length !== calls.length || new Set(plans.flatMap(p => p.methods)).size > MAX_RECEIVER_TABLES) continue;
 		for (const { site, method, choice } of plans) forwarders.set(site, { method, choice, call, fn });
 	}
 	compiler.methodForwarders = forwarders;

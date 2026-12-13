@@ -2006,3 +2006,14 @@ no MCU decision or tag. Mixed animation, audio and numeric test values
 now state their contract. Checked the project, acceptance and rejection
 cases and the compiler entry point, including a bare let with two
 proved numeric stores.
+
+### S2a · wider inherited dispatch
+
+Known receiver families use up to sixteen distinct method tables. Ordered
+argument and receiver snapshots share one call window. A balanced selector
+has at most four comparisons and repeated targets share a call site.
+Unknown receiver sets keep checked dispatch. Nine focused tests passed,
+including the 17th-table fallback, mixed receivers, accessors and reset.
+On ES3C28P the twelve-implementation fixture improved from 75.984 to
+24.874 µs/call. Application bytes went from 592,496 to 593,248 and
+static internal RAM stayed at 76,271 bytes.

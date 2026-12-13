@@ -16,7 +16,8 @@ function inspect(source) {
 		const start = instructionOffset(binary, functions.find(f => f.name === name).id);
 		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => {
 			const offset = start + i * 8;
-			return { op: binary[offset], b: binary.readUInt16LE(offset + 2), argc: binary.readUInt16LE(offset + 6) };
+			return { op: binary[offset], dest: binary[offset + 1], b: binary.readUInt16LE(offset + 2),
+				start: binary.readUInt16LE(offset + 4), argc: binary.readUInt16LE(offset + 6) };
 		});
 	};
 	const targets = name => body(name).filter(i => i.op === OP.CALL).map(i => functions[i.b].name.replace(/_\d+$/, ''));
@@ -355,38 +356,78 @@ test('twelve assigned classes share three complete tables with two targets per a
 	assert.ok(!body('measure').some(i => i.op === OP.INVOKE_METHOD));
 });
 
-test('nine distinct assigned overrides retain dispatch while the shared method stays direct', () => {
-	const variants = Array.from({ length: 9 }, (_, i) =>
-		`class C${i} extends Base {override read(){return ${i};}}`).join('\n');
-	const stores = Array.from({ length: 8 }, (_, i) =>
-		`if(n===${i + 1}) item=new C${i + 1}();`).join('\n');
-	const { body, targets } = inspect(`
-		class Base {read(){return -1;} shared(n:number){return n+5;}}
-		${variants}
-		function select(n:number) {
-			let item:Base=new C0();
-			${stores}
-			return item.read() + item.shared(n);
-		}
-		console.log(select(8));`);
-	assert.equal(body('select').filter(i => i.op === OP.INVOKE_METHOD).length, 1);
-	assert.ok(!targets('select').some(name => name.endsWith('_read')));
+test('twelve distinct assigned overrides use a single argument window and return slot', () => {
+	const fixture = readFileSync(new URL('./fixtures/receiver-distinct.ts', import.meta.url), 'utf8');
+	const { body, targets } = inspect(fixture);
+	const code = body('measure'), calls = code.filter(i => i.op === OP.CALL);
+	assert.equal(calls.length, 12);
+	assert.equal(new Set(targets('measure')).size, 12);
+	assert.equal(new Set(calls.map(i => i.start)).size, 1);
+	assert.equal(new Set(calls.map(i => i.dest)).size, 1);
+	assert.ok(!code.some(i => i.op === OP.INVOKE_METHOD));
 });
 
-test('a larger open override family never dispatches through a truncated selector', () => {
-	const variants = Array.from({ length: 9 }, (_, i) =>
+const family = Array.from({length: 16}, (_, i) => i);
+const wide = `
+class Family {
+	n = 1;
+	get score() { return this.n; }
+	set score(value:number) { this.n = value; }
+	read(a:number,b:number,c:number) { return -1; }
+}
+class OtherFamily extends Family {
+	override get score() { return this.n + 1; }
+	override set score(value:number) { this.n = value * 2; }
+}
+${family.map(i => `class V${i} extends ${i % 2 ? 'OtherFamily' : 'Family'} {
+	override read(a:number,b:number,c:number) { return 100*a + 10*b + c + ${i}${i % 2 ? ' + this.n' : ''}; }
+}`).join('\n')}
+function consumeFamily(item:Family) {
+	let state=1;
+	const result = item.read(state++, state++, state++);
+	return result*10+state;
+}
+function exerciseFamily(k:number) {
+	const item = ${family.slice(0,-1).map(i => `k===${i} ? new V${i}() : `).join('')}new V15();
+	item.score += 1;
+	return consumeFamily(item);
+}
+for (let k=0; k<16; k++) console.log(exerciseFamily(k));
+`;
+
+test('a full receiver table coalesces alternating inherited accessors and mixed this windows', () => {
+	const { body, targets } = inspect(wide);
+	assert.deepEqual(targets('exerciseFamily').filter(name => name.endsWith('_score')).sort(),
+		['Family_score','Family_score','OtherFamily_score','OtherFamily_score']);
+	assert.equal(targets('consumeFamily').length, 16);
+	const calls = body('consumeFamily').filter(i => i.op === OP.CALL);
+	assert.deepEqual([...new Set(calls.map(i => i.argc))].sort(), [3,4]);
+	assert.equal(new Set(calls.map(i => i.start + i.argc)).size, 1);
+	for (const name of ['consumeFamily','exerciseFamily'])
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD), name);
+});
+
+test('a seventeenth distinct override never dispatches through a truncated selector', () => {
+	const variants = Array.from({ length: 17 }, (_, i) =>
 		`class V${i} extends Base {override run(){return ${i};}}`).join('\n');
-	const calls = Array.from({ length: 9 }, (_, i) => `consume(new V${i}())`).join(',');
+	const calls = Array.from({ length: 17 }, (_, i) => `consume(new V${i}())`).join(',');
+	const stores = Array.from({ length: 16 }, (_, i) => `if(k===${i+1}) item=new V${i+1}();`).join('\n');
 	const { body } = inspect(`
-		class Base {run(){return -1;}}
+		class Base {run(){return -1;} shared(k:number){return k+5;}}
 		${variants}
 		function consume(v:Base){const n=v.run();return n+1;}
-		console.log(${calls});`);
-	assert.ok(body('consume').some(i => i.op === OP.INVOKE_METHOD));
+		function select(k:number){
+			let item:Base=new V0();
+			${stores}
+			return item.run()+item.shared(k);
+		}
+		console.log(${calls},select(16));`);
+	for (const name of ['consume','select'])
+		assert.equal(body(name).filter(i => i.op === OP.INVOKE_METHOD).length, 1);
 });
 
 test('mixed layout and closed selector execution agree across interpreter and native resets', { timeout: 300000 }, async t => {
-	await compareTyped(t, mixed + dispatch + persistent + remapped, [
+	await compareTyped(t, mixed + dispatch + persistent + remapped + wide, [
 		'6 8 new',
 		'idle! 4 true 4',
 		'3 B true',
@@ -397,5 +438,6 @@ test('mixed layout and closed selector execution agree across interpreter and na
 		'rpm 7 9 12 8 active 4',
 		'34 25',
 		'36 66 21 32 13 11 22 13',
+		...family.map(i => String((123 + i + (i % 2 ? 6 : 0)) * 10 + 4)),
 	], () => {});
 });

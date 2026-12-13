@@ -2,6 +2,10 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 
+// A complete selector is bounded to four comparisons per access. Larger
+// sets can still call a shared inherited implementation unconditionally.
+export const MAX_RECEIVER_TABLES = 16;
+
 const bare = node => ts.isParenthesizedExpression(node) ? bare(node.expression) : node;
 
 // A receiver's original condition is evaluated exactly once. Carry the chosen
@@ -29,7 +33,7 @@ export function receiverOrigins(access, value, { origin, declaration, written, l
 	if (!ts.isConditionalExpression(value) || ts.findAncestor(value, ts.isFunctionLike) !== scope) return;
 	const arms = [];
 	function add(node) {
-		if (arms.length >= 8) return false;
+		if (arms.length >= MAX_RECEIVER_TABLES) return false;
 		const inner = bare(node);
 		if (ts.isConditionalExpression(inner)) return add(inner.whenTrue) && add(inner.whenFalse);
 		const members = origin(node, constructor);
@@ -128,36 +132,51 @@ export function emitReceiverChoice(fn, root, plans) {
 	return result;
 }
 
-// Keep each callee as a single native body. A balanced tree needs at most
-// three scalar comparisons for eight implementations. Shared subtrees whose
-// leaves inherit one implementation collapse to a single direct call.
+// The ordinal indexes a compile-time table. Balance its runs, not the
+// number of concrete classes, and share a single call for each target.
+// Every edge goes forward, including repeated non-adjacent implementations.
 export function dispatchChoice(fn, node, tag, targets, receiver, args) {
+	// Receiver and arguments are already evaluated in source order. Lay
+	// them out once, so all branches use the same snapshots. A method
+	// that ignores this takes just the suffix containing its arguments.
+	const needsThis = targets.some(t => t.receivesThis);
+	const base = fn.argumentWindow(needsThis ? [receiver, ...args] : args, node);
 	const result = fn.register(node);
+	const runs = [], last = new Map(), pending = new Map(), done = [];
+	for (const [index, target] of targets.entries()) {
+		if (target === targets[index - 1]) continue;
+		last.set(target, runs.length);
+		runs.push({ index, target });
+	}
 	function branch(begin, end) {
-		const target = targets[begin];
-		let split = begin + 1;
-		while (split < end && targets[split] === target) split++;
-		if (split === end) {
+		if (begin + 1 === end) {
+			const { target } = runs[begin];
+			if (last.get(target) !== begin) {
+				if (!pending.has(target)) pending.set(target, []);
+				pending.get(target).push(fn.emit(OP.JUMP));
+				return;
+			}
+			for (const jump of pending.get(target) ?? []) fn.patch(jump);
 			fn.calls.add(target.id);
 			fn.callSites.push({ function: target.id, node });
-			const value = fn.callValues(OP.CALL, target.id, target.receivesThis ? [receiver, ...args] : args, node);
-			fn.emit(OP.MOVE, result, value, 0, node);
+			const argc = args.length + Number(target.receivesThis);
+			const start = argc === 0 ? 0 : base + Number(needsThis && !target.receivesThis);
+			fn.emit(OP.CALL, result, target.id, (argc << 16) | start);
+			if (end !== runs.length) done.push(fn.emit(OP.JUMP));
 			return;
 		}
-		// Two contiguous targets require one comparison, even if the
-		// inherited group spans the midpoint of the balanced tree.
-		const middle = targets.slice(split, end).every(t => t === targets[split])
-			? split : (begin + end) >>> 1;
+		const middle = (begin + end) >>> 1;
 		let test = tag;
 		if (targets.length !== 2) {
 			test = fn.register(node);
-			fn.emit(OP.LT, test, tag, fn.loadConstant(middle, node), node);
+			fn.emit(OP.LT, test, tag, fn.loadConstant(runs[middle].index, node), node);
 		}
 		const other = fn.emit(OP.JUMP_FALSE, test);
 		branch(begin, middle);
-		const done = fn.emit(OP.JUMP);
-		fn.patch(other); branch(middle, end); fn.patch(done);
+		fn.patch(other);
+		branch(middle, end);
 	}
-	branch(0, targets.length);
+	branch(0, runs.length);
+	for (const jump of done) fn.patch(jump);
 	return result;
 }

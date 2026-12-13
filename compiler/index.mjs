@@ -1651,7 +1651,7 @@ class FunctionCompiler {
 		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
 		return result;
 	}
-	callValues(opcode, target, values, node) {
+	argumentWindow(values, node) {
 		if (values.length > 32) this.fail(node, 'A call supports at most 32 arguments including the receiver and captures');
 		// Arguments have been evaluated. A complete ordered window can be
 		// anywhere in the frame. A prefix ending at the allocation frontier
@@ -1665,6 +1665,10 @@ class FunctionCompiler {
 			else ready = 0;
 		}
 		for (let i = ready; i < values.length; i++) this.emit(OP.MOVE, this.register(node), values[i]);
+		return base;
+	}
+	callValues(opcode, target, values, node) {
+		const base = this.argumentWindow(values, node);
 		const result = this.register(node);
 		this.emit(opcode, result, target, (values.length << 16) | base);
 		return result;
