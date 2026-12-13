@@ -171,6 +171,86 @@ test('one conditional seed preserves selected constructor effects through push a
 	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
 });
 
+test('unrelated retained implementations share dispatch while preserving each class identity', async t => {
+	const { names, count } = await compare(t, family + `
+	class Backwards { constructor(public label:string, public n:number){} read(d:number){return this.n-d;} }
+	class Twin { constructor(public n:number, public label:string){} read(d:number){return this.n*d;} }
+	function score(x:Reader){
+		const copy=x;
+		copy.n+=1;
+		return copy.read(4)+(x instanceof Base ? 10:0)+(x instanceof Scaled?100:0)+(x instanceof Twin?1000:0);
+	}
+	function run(flag:boolean){
+		const remote=new Remote(2,'scaled'), twin=new Twin(2,'twin');
+		const rows:Reader[]=[flag?remote:twin,new Backwards('minus',8),new Offset(3,'plus')];
+		rows.push(flag?twin:remote);
+		let total=0;
+		for(const row of rows) total+=score(row);
+		rows[0].label='first';
+		console.log(total,remote.label,twin.label,rows[1].n,rows[0]===remote);
+	}
+	run(true);run(false);
+	`, ['1157 first twin 9 true','1157 scaled first 9 false']);
+	assert.deepEqual(names, ['startup','run','score']);
+	assert.equal(count('run', OP.STRUCT_NEW), 4);
+	assert.equal(count('run', OP.SEQ_OP), 1);
+	assert.equal(count('run', OP.FIELD_SET, 13), 1);
+	assert.equal(count('score', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
+	assert.equal(count('score', OP.FIELD_SET, 11), 1);
+	assert.equal(count('score', OP.INVOKE_METHOD) + count('score', OP.CALL), 0);
+});
+
+test('a retained prototype and an erased unrelated hierarchy use the same ID order', async t => {
+	const { names, count } = await compare(t, family + `
+	class Manual { static {console.log('init');} constructor(public n:number,public label:string){} read(d:number){return this.n-d;} }
+	function run(){
+		const rows:Reader[]=[new Manual(7,'x'),new Remote(3,'y')];
+		let sum=0;
+		for(const x of rows) sum+=x.read(4)+(x instanceof Manual?100:0)+(x instanceof Scaled?1000:0);
+		console.log(sum);
+	}
+	run();
+	`, ['init','1115']);
+	assert.equal(names.filter(name => name.includes('_definition')).length, 1);
+	assert.equal(count('run', OP.SEQ_OP), 1);
+	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
+	assert.equal(count('run', OP.INVOKE_METHOD) + count('run', OP.CALL), 0);
+});
+
+test('an own data field on one root cannot substitute for a getter on another root', async t => {
+	const { names, count } = await compare(t, family + `
+	class Sample extends Scaled { extra=42; }
+	class Hidden { constructor(public n:number, public label:string){} get extra(){console.log('get');return 7;} read(d:number){return this.extra-d;} }
+	function run(){
+		const rows:Reader[]=[new Sample(3,'b'),new Hidden(2,'a')];
+		let sum=0;
+		for(const x of rows) sum+=x.read(4)+(x instanceof Base?100:0);
+		console.log(sum);
+	}
+	run();
+	`, ['get','115']);
+	assert.ok(names.some(name => name.startsWith('Hidden_extra_')));
+	assert.equal(count('run', OP.SEQ_OP), 0);
+});
+
+test('equal private spellings on separate roots retain their original brands', async t => {
+	const { names, count } = await compare(t, family + `
+	class Secret { #n=6; constructor(public n:number,public label:string){} read(d:number){return this.#n+d;} }
+	class SecretOther { #n=9; constructor(public n:number,public label:string){} read(d:number){return this.#n+d;} }
+	function run(){
+		const rows:Reader[]=[new Secret(2,'a'),new SecretOther(3,'b'),new Remote(5,'c')];
+		let sum=0;
+		for(const x of rows) sum+=x.read(4)+(x instanceof Secret?100:0);
+		console.log(sum);
+	}
+	run();
+	`, ['143']);
+	assert.ok(names.some(name => name.startsWith('Secret_read_')));
+	assert.ok(names.some(name => name.startsWith('SecretOther_read_')));
+	assert.equal(count('run', OP.SEQ_OP), 0);
+	assert.equal(count('run', OP.INVOKE_METHOD), 1);
+});
+
 test('a conditional external input blocks specialization of the entire retained group', async t => {
 	const { names, count } = await compare(t, family + `
 	function score(p:Reader){ return p.read(4); }

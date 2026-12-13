@@ -3096,3 +3096,7 @@ for Set. The eight-key iterator took 9.125 µs per key. The application
 grew 3,552 bytes from the preceding intermediate build and was still
 14,352 bytes smaller than the 8aa138940 control. The new paths cut
 the median round from 105.760 to 100.373 ms against that control.
+
+### Retained implementations from independent roots
+
+Use one class ID read for related and unrelated closed implementations of the same structural interface. Keep private brands separate and preserve prototype setup, getter shadowing, field order and mutation. The four-class fixture shrank from 7,383 to 2,395 package bytes. The focused class set passed 20 tests including startup and reset.

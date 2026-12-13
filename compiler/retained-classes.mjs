@@ -22,16 +22,6 @@ export function retainedClasses(compiler, roots, facts) {
 	const { constructors } = facts;
 	const receivers = new Map(), pending = [], loops = new Set(), tagged = new Set();
 	let callers;
-	function familyOf(decl) {
-		let record = compiler.classes.records.get(decl);
-		const seen = new Set();
-		while (record?.base) {
-			if (seen.has(record)) return;
-			seen.add(record);
-			record = compiler.classes.records.get(compiler.resolveSymbol(record.base)?.valueDeclaration);
-		}
-		return record?.node;
-	}
 	function prove(root, literal, owner) {
 		const owned = decl => local(decl) && (owner ? ts.findAncestor(decl, ts.isFunctionLike) === owner :
 			decl.getSourceFile() === root.getSourceFile());
@@ -168,19 +158,19 @@ export function retainedClasses(compiler, roots, facts) {
 			const inputs = callers.get(param.parent);
 			if (seen.size !== inputs.length || !inputs.every(call => seen.has(call))) return;
 		}
-		// A retained family can have different physical layouts. Prove
-		// each allocation independently and intersect exact field kinds.
-		let family, layout;
+		// The ordinary constructor plan checks the whole base chain. An
+		// interface can join different roots, but it proves neither field
+		// kinds nor private identities. Validate every physical allocation
+		// before taking the intersection of publicly addressable slots.
+		let layout;
 		const origins = new Map(), variants = new Map();
 		for (const node of allocations) {
 			const decl = compiler.resolveSymbol(node.expression)?.valueDeclaration;
-			const own = shape(node);
-			if (!decl || !own) return;
-			const base = familyOf(decl);
-			if (!base || family && base !== family) return;
-			family = base;
-			const slots = new Map(constructors.get(node));
-			for (const [key, kind] of slots) if (kind !== 13 && own.get(key) !== kind) return;
+			const plan = constructors.get(node), own = shape(node);
+			if (!plan || !own || !compiler.classes.records.get(decl)?.plain) return;
+			const slots = new Map(plan);
+			for (const [key, kind] of slots)
+				if (typeof key !== 'string' || kind !== 13 && own.get(key) !== kind) return;
 			if (!layout) layout = slots;
 			else for (const [key, kind] of layout) if (slots.get(key) !== kind) layout.delete(key);
 			origins.set(node, own);
@@ -255,6 +245,8 @@ export function retainedClasses(compiler, roots, facts) {
 		if (!planFieldDispatch(members)) return;
 		const needsIdentity = members.some(m => m.thresholds) ||
 			[...guards].some(guard => compiler.classGuards.get(guard).value === undefined);
+		// IDs come from the global class preorder. Keep one for each
+		// concrete class even when two roots share every field and formula.
 		if (needsIdentity && !markBranded(allocations, origins)) return;
 		// Every access to this array is known. Index writes can append but
 		// never create a hole. No custom iterator can replace enumeration.
