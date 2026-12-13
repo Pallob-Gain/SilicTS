@@ -88,20 +88,27 @@ impl<T: Block> Blocks<T> {
     #[inline]
     fn put_with<const PAIRS: bool>(&mut self, size: usize, take: impl FnOnce() -> T) {
         debug_assert!((1..=MAX_WORDS).contains(&size));
-        if let Some(last) = &self.recent {
+        let keep_recent = if let Some(last) = &self.recent {
+            let words = last.words();
             // Pairs of equally sized objects often die together. Keep both
             // when possible, then avoid cloning or evicting either one during
             // a bulk release of a large array of the same record type.
-            if PAIRS && last.words() == size
+            if PAIRS && words == size
                 && (size * 2 > MAX_WORDS || self.second.as_ref().is_some_and(|b| b.words() == size))
             {
                 return;
             }
-            if PAIRS || last.words() != size {
-                self.second = self.recent.take();
-            }
-        }
-        if self.second.as_ref().is_some_and(|b| (!PAIRS && b.words() == size) || b.words() + size > MAX_WORDS) {
+            // Decide before overwriting the older slot. A large recent
+            // block can be incompatible while the older one still fits.
+            (PAIRS || words != size) && words + size <= MAX_WORDS
+        } else {
+            false
+        };
+        if keep_recent {
+            self.second = self.recent.take();
+        } else if self.second.as_ref().is_some_and(|b| {
+            (!PAIRS && b.words() == size) || b.words() + size > MAX_WORDS
+        }) {
             self.second = None;
         }
         self.recent = Some(take());
@@ -116,5 +123,51 @@ impl<T: Block> Blocks<T> {
     #[cfg(all(test, feature = "reuse-list-block"))]
     pub fn recent(&self) -> &T {
         self.recent.as_ref().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mixed_releases<T: Block>(
+        fresh: impl Fn(usize) -> T,
+        recycle: impl Fn(&mut Blocks<T>, T),
+    ) {
+        let mut pool = Blocks::default();
+        let mut allocations = 0;
+        for _ in 0..64 {
+            let mut reserve = |size| pool.take(size).unwrap_or_else(|| {
+                allocations += 1;
+                fresh(size)
+            });
+            let small = reserve(4);
+            let medium = reserve(24);
+            let large = reserve(28);
+            // Both larger layouts fit with the small block, never together.
+            recycle(&mut pool, small);
+            recycle(&mut pool, large);
+            assert!(pool.retained() <= MAX_WORDS);
+            recycle(&mut pool, medium);
+            assert!(pool.retained() <= MAX_WORDS);
+        }
+        // Three cold allocations, then only the large block on each pass.
+        assert_eq!(allocations, 3 + 63);
+        assert_eq!(pool.retained(), 4 + 24);
+    }
+
+    #[cfg(feature = "reuse-list-block")]
+    #[test]
+    fn mixed_list_releases_keep_the_compatible_capacity() {
+        mixed_releases(Vec::<Cell<f64>>::with_capacity, Blocks::put);
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn mixed_record_releases_keep_the_compatible_body() {
+        mixed_releases(
+            |size| (1..size).map(|_| Cell::new(0u64)).collect::<Rc<[_]>>(),
+            |pool, body| pool.put_clone(&body),
+        );
     }
 }

@@ -146,6 +146,31 @@ test('private conditional strings become ordinals at declaration, preserving fal
 	assert.equal(binary.includes('S5_absent_'), false, 'neither the selected text nor the case keys should survive');
 });
 
+test('private choices share an ordinal across reordered, missing and fallthrough labels', () => {
+	const source = `
+		function route(n:number) {
+			const key:string = n===1?'ord_one':n===2?'ord_two':n===3?'ord_three':'ord_neither';
+			let total=0;
+			switch(key) {
+				case 'ord_one': total+=1;
+				case 'ord_three': total+=3; break;
+				default: total+=8; break;
+				case 'ord_four': total+=4;
+				case 'ord_five': total+=5;
+			}
+			switch(key) {
+				case 'ord_two': total+=20; break;
+				case 'ord_one': total+=10; break;
+				case 'ord_five': total+=50;
+				case 'ord_four': total+=40;
+			}
+			return total;
+		}
+		console.log(route(1),route(2),route(3),route(4));`;
+	const { binary } = check(source, 38, false, ['14 28 3 8']);
+	assert.equal(binary.includes('ord_'), false);
+});
+
 test('direct const-enum labels select one string table while ordinary enum labels stay dynamic', () => {
 	const program = `enum Code { A='red', B='green', C='blue', D='white' }
 		function color(key:string){

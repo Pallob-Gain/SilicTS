@@ -2060,3 +2060,13 @@ and shifts. The yielded value is still captured before the Promise turn.
 Other closures see the live binding. Retained and effectful protocols
 continue to perform ordinary lookups. The new reset and disposal test
 exercises a suspended iterator with an independently scheduled mutation.
+
+### S5 · switch choices and bounded reuse
+
+Private string choices can share a numeric ordinal across switches with
+different literal order and missing labels. Branches retain source-order
+fallthrough. A mixed-size release now checks whether the recent block
+fits before evicting an older compatible one. The same two slots and
+256-byte limit remain. In the 64-batch 4/28/24-word release probe each
+pool needed 66 fresh blocks, down from 129. This measures allocation
+counts. It is not an MCU latency measurement.

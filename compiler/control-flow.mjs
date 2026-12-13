@@ -147,8 +147,8 @@ export class ControlFlowLanguage {
 		if(!target)fn.fail(node,breaking?'break requires an enclosing loop or switch':'continue requires an enclosing loop');
 		fn.loopJump(target,breaking?'breaks':'continues');
 	}
-	// A private choice used only by switches with the same case order can be
-	// represented by its ordinal from birth. Evaluate conditions in place,
+	// A private choice can use one ordinal across different sets and
+	// orders of cases. Only the jump targets change. Evaluate conditions in place,
 	// including on paths where no switch is reached. No string table is needed.
 	bindStringChoice(fn, decl) {
 		const init = decl.initializer;
@@ -168,12 +168,16 @@ export class ControlFlowLanguage {
 		if (!collect(init)) return;
 		const uses = switchUses(this.compiler, decl);
 		if (!uses) return;
-		let keys;
+		const switches = new Map();
 		for (const use of uses) {
-			const labels = switchKeys(this.compiler, use.caseBlock.clauses.filter(ts.isCaseClause));
-			if (!labels || keys && (keys.length !== labels.length || keys.some((k, i) => labels[i] !== k))) return;
-			keys = labels;
+			const clauses = use.caseBlock.clauses.filter(ts.isCaseClause);
+			const labels = switchKeys(this.compiler, clauses);
+			if (!labels) return;
+			switches.set(use, new Map(labels.map((key, i) => [key, clauses[i]])));
 		}
+		const keys = [...new Set(leaves.values())].filter(key => [...switches.values()].some(map => map.has(key)));
+		// Bound the emitted decision tree by the size of each original switch.
+		if ([...switches.values()].some(map => keys.length > map.size)) return;
 		const index = fn.register(decl);
 		const emit = node => {
 			if (ts.isParenthesizedExpression(node)) return emit(node.expression);
@@ -191,7 +195,9 @@ export class ControlFlowLanguage {
 		};
 		emit(init);
 		fn.stringChoices ??= new Map();
-		for (const use of uses) fn.stringChoices.set(use, index);
+		for (const [use, labels] of switches) {
+			fn.stringChoices.set(use, { index, cases: keys.map(key => labels.get(key)) });
+		}
 		return true;
 	}
 	// Cache a literal dispatch target for an immutable local captured outside
@@ -277,7 +283,10 @@ export class ControlFlowLanguage {
 			? switchTable(this.compiler, cases) : undefined);
 		let otherwise;
 		if (promoted !== undefined) {
-			otherwise = this.ordinalDispatch(fn, node, cases, targets, promoted);
+			otherwise = this.ordinalDispatch(fn, node, promoted.cases, targets, promoted.index);
+			// An ordinal matched only by a different switch selects this
+			// switch's default (or the exit). Keep source-order fallthrough.
+			for (const target of targets) target.clause ??= defaultClause;
 		} else if (table !== undefined) {
 			otherwise = this.stringDispatch(fn, node, discriminant, cases, table, targets, cache, reuse);
 		} else {
@@ -294,7 +303,13 @@ export class ControlFlowLanguage {
 			if(clause===defaultClause)fn.patch(otherwise);
 			for(const statement of clause.statements)fn.statement(statement);
 		}
-		fn.loops.pop();if(!defaultClause)fn.patch(otherwise);for(const exit of scope.breaks)fn.patch(exit);fn.scopes.pop();
+		fn.loops.pop();
+		if (!defaultClause) {
+			fn.patch(otherwise);
+			for (const target of targets) if (!target.clause) fn.patch(target.jump);
+		}
+		for (const exit of scope.breaks) fn.patch(exit);
+		fn.scopes.pop();
 	}
 	// Follow only immutable lexical aliases. The expression itself still runs,
 	// so TDZ failures, argument evaluation and generator identity are unchanged.
