@@ -98,7 +98,7 @@ pub(super) fn check(
                 forward(pc + 1)?
             }
             Operation::Value {
-                opcode: 0 | 3..=13 | 60,
+                opcode: 0 | 3..=13 | 55 | 60,
                 ..
             } if pure(b.operation, kinds, program, nonzero) => forward(pc + 1)?,
             _ => return None,
@@ -137,12 +137,14 @@ pub(super) fn emit(
     )
     .unwrap();
     let mut count = 0;
+    let mut first = 0;
     for b in blocks {
         let pc = b.pc;
         let next = pc + 1;
         if starts[pc] {
             writeln!(out, "flow{pc}:").unwrap();
             count = 0;
+            first = pc;
         }
         count += 1;
         if let Operation::Call { target, destination, arguments } = b.operation {
@@ -154,7 +156,7 @@ pub(super) fn emit(
                 count += callee.instructions;
             }
         } else if !matches!(b.operation, Operation::Value { opcode: 70, .. }) {
-            emit_scalar(out, b.operation, kinds, &program.constants, pc, None);
+            emit_scalar(out, b.operation, kinds, &program.constants, pc, None, &blocks[first..pc]);
         }
         if !matches!(
             b.operation,

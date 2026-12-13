@@ -14,7 +14,10 @@ export function aotLoweringMetadata(llvm, packageVersion, legacyLowering = false
 	const expected = packageVersion === 38 && !legacyLowering ? 9 : 8;
 	if (aotAbiVersion !== expected)
 		throw new Error(`Expected AOT ABI ${expected} in generated LLVM IR for UVM${packageVersion}`);
-	return { aotAbiVersion, legacyLowering };
+	const metadata = { aotAbiVersion, legacyLowering };
+	if (aotAbiVersion === 9 && llvm.startsWith('; All bitwise operations lowered natively.\n'))
+		metadata.nativeBitwise = true;
+	return metadata;
 }
 
 // Inspect the emitter's own header without loading a large IR file twice.

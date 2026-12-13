@@ -5,6 +5,7 @@ pub(super) mod budgeted;
 #[path = "seq.rs"]
 mod seq;
 mod scaling;
+pub(crate) mod bitwise;
 mod construct;
 mod flow;
 mod lookup;
@@ -407,6 +408,7 @@ pub(crate) fn emit_kernels(
                     &program.constants,
                     block.pc,
                     None,
+                    &program.functions[id].blocks[..block.pc],
                 );
             }
             let Operation::Return { register } =
@@ -809,7 +811,7 @@ fn speculated_numbers(
                 }
                 Definition::Catch(_) | Definition::Instruction(_, 1) => false,
                 Definition::Instruction(pc, _) if evidence.reads.binary_search(&pc).is_ok() => true,
-                Definition::Instruction(pc, _) => match function.blocks[pc].operation {
+                Definition::Instruction(pc, _) => match bitwise::decode(function.blocks[pc].operation) {
                     Operation::Value { opcode: 0, b, .. } => {
                         matches!(program.constants.get(b), Some(Constant::Number(_)))
                     }
@@ -823,7 +825,7 @@ fn speculated_numbers(
                             && (operand(pc, b, &number) || operand(pc, c, &number))
                     }
                     Operation::Value {
-                        opcode: 5..=8 | 13, ..
+                        opcode: 5..=8 | 13 | 90..=96, ..
                     } => true,
                     Operation::Value { opcode, b, .. } if guarded_index_read(opcode, b) => {
                         !properties.is_empty() && required
@@ -963,9 +965,9 @@ fn requirements(
                         }
                     }
                 };
-                match block.operation {
+                match bitwise::decode(block.operation) {
                     Operation::Value {
-                        opcode: 5..=8,
+                        opcode: 5..=8 | 90..=92 | 94..=96,
                         b,
                         c,
                         ..
@@ -1003,7 +1005,7 @@ fn requirements(
                         require(a, field_kind(c), &mut need);
                     }
                     Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
-                    Operation::Value { opcode: 13, b, .. } => require(b, Kind::Number, &mut need),
+                    Operation::Value { opcode: 13 | 93, b, .. } => require(b, Kind::Number, &mut need),
                     Operation::Value {
                         opcode: 60, b, c, ..
                     } => {
@@ -1211,7 +1213,7 @@ fn infer_values(
     loop {
         let mut changed = false;
         for block in &function.blocks {
-            let (destination, result) = match block.operation {
+            let (destination, result) = match bitwise::decode(block.operation) {
                 Operation::KnownTagTest { destination, .. } => (destination, Kind::Bool),
                 Operation::Value { opcode, a, b, c } => {
                     let result = match opcode {
@@ -1243,11 +1245,11 @@ fn infer_values(
                                 _ => Kind::Dynamic,
                             }
                         }
-                        4..=8 => binary_type(kinds[b], kinds[c], Kind::Number, false),
+                        4..=8 | 90..=92 | 94..=96 => binary_type(kinds[b], kinds[c], Kind::Number, false),
                         9 => binary_type(kinds[b], kinds[c], Kind::Bool, true),
                         10 | 11 => binary_type(kinds[b], kinds[c], Kind::Bool, false),
                         12 => unary_type(kinds[b], Kind::Bool, Kind::Bool),
-                        13 => unary_type(kinds[b], Kind::Number, Kind::Number),
+                        13 | 93 => unary_type(kinds[b], Kind::Number, Kind::Number),
                         60 => {
                             let (kind, operation, _) = primitive::decode(c);
                             if primitive::comparison(operation) {
@@ -1321,6 +1323,7 @@ fn infer_values(
 }
 
 fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool]) -> bool {
+    let operation = bitwise::decode(operation);
     match operation {
         Operation::Value {
             opcode: 0, a, b, ..
@@ -1336,14 +1339,14 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
             kinds[a].native() && (kinds[a] == kinds[b] || kinds[a].numeric() && kinds[b].numeric())
         }
         Operation::Value {
-            opcode: 4..=8 | 13,
+            opcode: 4..=8 | 13 | 90..=96,
             a,
             b,
             c,
         } => {
             kinds[a].numeric()
                 && kinds[b].numeric()
-                && (matches!(operation, Operation::Value { opcode: 13, .. }) || kinds[c].numeric())
+                && (matches!(operation, Operation::Value { opcode: 13 | 93, .. }) || kinds[c].numeric())
         }
         Operation::Value { opcode: 9, a, b, c } => {
             kinds[a] == Kind::Bool
@@ -2170,7 +2173,7 @@ impl Analysis {
             defaults,
             checked_defaults,
         } = infer_values(program, function, Proof::Function, kernels, &properties, optional, evidence);
-        let unsigned = crate::integer::unsigned_registers(program, function);
+        let unsigned = bitwise::unsigned_registers(program, function, &kinds);
         for (kind, unsigned) in kinds.iter_mut().zip(unsigned) {
             if *kind == Kind::Number && unsigned {
                 *kind = Kind::UInt32;
@@ -2581,11 +2584,13 @@ fn emit_scalar(
     constants: &[Constant],
     pc: usize,
     omitted: Option<usize>,
+    prefix: &[crate::ir::Block],
 ) {
     if let Operation::KnownTagTest { destination, result } = operation {
         writeln!(out, "  ; silicts-pc {pc}\n  store i1 {result}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}").unwrap();
         return;
     }
+    let operation = bitwise::decode(operation);
     let Operation::Value { opcode, a, b, c } = operation else {
         return;
     };
@@ -2599,7 +2604,9 @@ fn emit_scalar(
         return;
     }
     let result_type = kinds[a].llvm();
-    let result = if opcode == 0 {
+    let result = if matches!(opcode, 90..=96) {
+        bitwise::emit(out, operation, kinds, pc, prefix, constants)
+    } else if opcode == 0 {
         match constants[b] {
             Constant::Number(number) if kinds[a] == Kind::UInt32 => (number as u32).to_string(),
             Constant::Number(number) => format!("0x{:016X}", number.to_bits()),
@@ -3610,6 +3617,7 @@ pub(crate) fn emit(
                     &program.constants,
                     block.pc,
                     analysis.omitted[block.pc],
+                    &function.blocks[start..block.pc],
                 );
             }
             writeln!(out, "  ; silicts-internal\n  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();

@@ -1120,3 +1120,26 @@ The board was restored to the Display test with 100% brightness. Console
 injection incremented and reset the count and changed brightness to 80%
 and back. All four snapshots reported no fault. This checks dispatch
 and application logic independently of physical sensor input.
+
+### Native bitwise operations in calls
+
+The [reference probe](../../tests/fixtures/reference-ownership-benchmark.ts)
+uses `i & 1` for a captured counter and masks 1, 2 and 4 for two
+reference selectors. Both builds use ES3C28P with the speed profile
+and USB console. Each entry is a single capture's median of rounds 2–12,
+with 1,024 operations per round. The checks were 4,096 and 512 in every
+measured round. The comparison uses the saved control before native
+bitwise lowering and a new build with that lowering enabled.
+
+| Case | Control µs/op | Native masks µs/op |
+|---|---:|---:|
+| Two-way selection | 15.987 | 7.957 |
+| Four-way selection | 41.017 | 15.104 |
+| Local callback counter | 10.780 | 0.142 |
+
+The application shrank from 566,528 to 559,856 bytes. Static internal
+RAM stayed at 76,271 bytes. The callback case includes local inlining
+and loop optimization. It does not measure the latency of a standalone
+AND instruction or of a callback that escapes. The full-width conversion
+for general binary64 inputs is tested separately in
+[the executor comparisons](../../tests/bitwise-native-aot.test.mjs).

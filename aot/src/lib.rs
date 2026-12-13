@@ -549,6 +549,10 @@ fn emit_llvm_inner(
     }
     let kernels = scalar::kernels(program);
     scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
+    // Only a final, single-body lowering can discharge the package selectors.
+    // A size fallback starts a fresh emission without this proof.
+    let mut native_bitwise = typed && optimize && dispatch == Dispatch::FastOnly
+        && program.functions.iter().any(scalar::bitwise::present);
     for (id, function) in program.functions.iter().enumerate() {
         let fused;
         let mut fast_function = function;
@@ -643,12 +647,14 @@ fn emit_llvm_inner(
                         }
                     };
                     closed.keep_native_locals(body);
+                    native_bitwise = native_bitwise && scalar::bitwise::all_native(body, &closed);
                     if scalar::emit(&mut out, program, body, id, &closed, &kernels, &property_kernels,
                         !function.verified_tags.is_empty(), triple.starts_with("xtensa-"), &definition)
                     {
                         return Err(format!("typed function {id} still requires a strict continuation"));
                     }
                 } else if strict && !dual {
+                    native_bitwise = false;
                     emit_strict(
                         &mut out,
                         function,
@@ -658,12 +664,21 @@ fn emit_llvm_inner(
                         limit,
                         None,
                     )?;
+                } else {
+                    native_bitwise = native_bitwise && scalar::bitwise::all_native(fast_function, &analysis);
                 }
             }
         }
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
         }
+    }
+    if native_bitwise {
+        out.insert_str(0, "; All bitwise operations lowered natively.\n");
+    }
+    scalar::bitwise::finish(&mut out);
+    if out.len() > limit {
+        return Err(LLVM_SIZE_ERROR.into());
     }
     Ok(out)
 }

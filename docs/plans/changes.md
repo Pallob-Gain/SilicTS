@@ -1983,3 +1983,15 @@ and reproduced the package bytes checked by the fixed-registration pass.
 No live service, audio stream or microphone was required. The ES3C28P
 was left on the Display application at 100% brightness after four
 fault-free console-driven snapshots.
+
+### S2c and S3b · native Number masks and shifts
+
+The compiler and verifier derive Number results from the same operand
+windows. The scalar emitter and dense numeric callbacks use LLVM integer
+operations for proven inputs. Proven low words and masked bounds avoid
+conversions. General binary64 values use a defined low-word conversion,
+including large magnitudes and non-finite inputs. BigInt and unresolved
+sites keep their own operations. Fixed firmware drops the managed bitwise
+path only with an emitter proof covering every site. Five new simulator
+and LLVM comparisons passed. The [ES3C28P probe](es3c28p-typed-checks.md#native-bitwise-operations-in-calls)
+measured the callback at 0.142 µs/op, down from 10.780.

@@ -3,7 +3,9 @@ import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
-const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken]);
+const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
+	ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.BarToken, ts.SyntaxKind.CaretToken,
+	ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken, ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken]);
 const updates = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.PlusEqualsToken,
 	ts.SyntaxKind.MinusEqualsToken, ts.SyntaxKind.AsteriskEqualsToken]);
 
@@ -42,19 +44,21 @@ function inlineOf(compiler, declaration, calls, owner) {
 	if (discarded && calls.some(call => !ts.isExpressionStatement(call.parent))) return;
 	if (arrow.type && arrow.type.kind !== (discarded ? ts.SyntaxKind.VoidKeyword : ts.SyntaxKind.NumberKeyword)) return;
 	const captures = [], argumentsUsed = new Map();
+	const ownerNumber = target => target && ts.isParameter(target) && target.parent === owner &&
+		ts.isIdentifier(target.name) && target.type?.kind === ts.SyntaxKind.NumberKeyword &&
+		!target.initializer && !target.questionToken && !target.dotDotDotToken;
 	function capture(node, write) {
 		const target = compiler.resolveSymbol(node)?.valueDeclaration;
 		// A required numeric argument of the owner already has a live
 		// binding. Its value can change between calls, just like a let.
-		if (target && ts.isParameter(target) && target.parent === owner &&
-			ts.isIdentifier(target.name) && target.type?.kind === ts.SyntaxKind.NumberKeyword &&
-			!target.initializer && !target.questionToken && !target.dotDotDotToken) {
+		if (ownerNumber(target)) {
 			captures.push(node);
 			return true;
 		}
 		if (!target || !ts.isVariableDeclaration(target) || !ts.isIdentifier(target.name) ||
 			!availableIn(target, declaration, owner) || !(target.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
-			!target.initializer || !ts.isNumericLiteral(target.initializer) ||
+			!target.initializer || !(ts.isNumericLiteral(target.initializer) ||
+				ts.isIdentifier(target.initializer) && ownerNumber(compiler.resolveSymbol(target.initializer)?.valueDeclaration)) ||
 			(target.type && target.type.kind !== ts.SyntaxKind.NumberKeyword) ||
 			!(compiler.checker.getTypeAtLocation(target.name).flags & ts.TypeFlags.NumberLike)) return false;
 		captures.push(node);
@@ -64,6 +68,8 @@ function inlineOf(compiler, declaration, calls, owner) {
 	function numeric(node) {
 		if (ts.isParenthesizedExpression(node)) return numeric(node.expression);
 		if (ts.isNumericLiteral(node)) return true;
+		if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.TildeToken)
+			return --budget >= 0 && numeric(node.operand);
 		if (ts.isIdentifier(node)) {
 			const index = parameters.get(compiler.resolveSymbol(node));
 			if (index === undefined) return capture(node, false);

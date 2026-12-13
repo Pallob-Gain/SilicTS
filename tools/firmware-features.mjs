@@ -264,7 +264,7 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 	disabled.push(...exclusions(operations, 'fixed-no-conversions', [
 		['typeof', 34], ['to-number', 35], ['to-string', 36],
 	]));
-	if (!uses(37, 43)) disabled.push('fixed-no-bitwise');
+	if (!uses(37, 43) || lowering.nativeBitwise === true) disabled.push('fixed-no-bitwise');
 	if (!uses(6, 9)) disabled.push('fixed-no-array-ends');
 	if (!uses(10, 16)) disabled.push('fixed-no-array-transforms');
 	disabled.push(...exclusions(operations, 'fixed-no-property-reflection', [

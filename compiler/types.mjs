@@ -46,7 +46,10 @@ function directResult([opcode, , b, c], constants) {
 
 function dependentResult([opcode, , b, c], reps) {
 	if (opcode === OP.MOVE) return reps[b];
-	const left = reps[b], right = opcode === OP.NEG ? REP.NUMBER : reps[c];
+	// VALUE_OP uses a contiguous window. Unary ~ has the same first and last input.
+	const first = opcode === OP.VALUE_OP ? c & 0xffff : b;
+	const last = opcode === OP.VALUE_OP ? first + (c >>> 16) - 1 : opcode === OP.NEG ? b : c;
+	const left = reps[first], right = reps[last];
 	if (left === UNSEEN || right === UNSEEN) return UNSEEN;
 	// ADD may concatenate and generic arithmetic also accepts BigInt.
 	if (left === REP.NUMBER && right === REP.NUMBER) return REP.NUMBER;
@@ -72,7 +75,11 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 	for (const instruction of fn.instructions) {
 		const [opcode, , b, c] = instruction;
 		const binary = opcode >= OP.ADD && opcode <= OP.MOD;
-		if (opcode === OP.MOVE || opcode === OP.NEG || binary) {
+		if (opcode === OP.VALUE_OP && b >= 37 && b <= 43) {
+			// BigInt uses these selectors too. Every operand must prove Number.
+			const base = c & 0xffff;
+			for (let i = 0; i < (c >>> 16); ++i) (dependents[base + i] ??= []).push(instruction);
+		} else if (opcode === OP.MOVE || opcode === OP.NEG || binary) {
 			(dependents[b] ??= []).push(instruction);
 			if (binary && c !== b) (dependents[c] ??= []).push(instruction);
 		} else {

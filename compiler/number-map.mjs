@@ -4,7 +4,9 @@ import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
 const K = ts.SyntaxKind;
-const arithmetic = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken]);
+const arithmetic = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken,
+	K.AmpersandToken, K.BarToken, K.CaretToken, K.LessThanLessThanToken,
+	K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken]);
 
 const comparison = new Set([K.LessThanToken, K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken,
 	K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken]);
@@ -70,7 +72,7 @@ export function numberCallback(compiler, call, numberProducer) {
 			return ts.isBinaryExpression(test) && comparison.has(test.operatorToken.kind) &&
 				simple(test.left) && simple(test.right) && simple(node.whenTrue) && simple(node.whenFalse);
 		}
-		if (ts.isPrefixUnaryExpression(node)) return (node.operator === K.MinusToken || node.operator === K.PlusToken) && simple(node.operand);
+		if (ts.isPrefixUnaryExpression(node)) return (node.operator === K.MinusToken || node.operator === K.PlusToken || node.operator === K.TildeToken) && simple(node.operand);
 		return ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && simple(node.left) && simple(node.right);
 	}
 	if (!simple(body) || compiler.primitiveLanguage.context(body) || compiler.primitiveLanguage.kind(body)) return false;

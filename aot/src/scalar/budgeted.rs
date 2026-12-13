@@ -142,7 +142,7 @@ impl<'a> Islands<'a> {
             }
         }
         let operation = self.function.blocks[pc].operation;
-        emit_scalar(out, operation, &self.kinds, &self.program.constants, pc, None);
+        emit_scalar(out, operation, &self.kinds, &self.program.constants, pc, None, &[]);
         if let Some(outputs) = self.outputs.get(&pc) {
             flush(out, &self.kinds, outputs, pc);
         }

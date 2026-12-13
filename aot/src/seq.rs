@@ -771,7 +771,7 @@ enum Mode {
     Numeric(usize),
     ViewStore(usize, Kind),
     Number,
-    Store,
+    Store(Kind),
 }
 
 impl Loops {
@@ -1175,6 +1175,22 @@ byte_move_{pc}:",
     }
 }
 
+// Keep the callback inside the pinned window only for native scalar steps.
+// The bitwise decoder checks the VALUE_OP selector and exact argument count.
+// Purity additionally requires numeric operands and excludes managed helpers.
+fn dense_callback(body: &[crate::ir::Block], analysis: &Analysis) -> bool {
+    body.iter().all(|block| {
+        analysis.pure[block.pc]
+            && matches!(
+                super::bitwise::decode(block.operation),
+                Operation::Value {
+                    opcode: 0 | 3..=8 | 13 | 90..=96,
+                    ..
+                }
+            )
+    })
+}
+
 impl Read {
     // A reduce over a closed number list has one checked access. The seed
     // precedes the snapshot. No jump may re-enter with a different owner,
@@ -1194,7 +1210,7 @@ impl Read {
             || !matches!(op(start), Operation::Poll)
             || !matches!(op(start + 2), Operation::Branch { register, when_false } if register == flag && when_false == end + 1)
             || !matches!(op(pc + 1), Operation::ProvenUnwrap)
-            || !(pc + 2..end - 1).all(|i| matches!(op(i), V { opcode: 0 | 3..=8 | 13, .. }))
+            || !dense_callback(&f.blocks[pc + 2..end - 1], analysis)
             || !matches!(op(end - 1), V { opcode: 4, a, b, .. } if a == index && b == index)
             || !matches!(op(end), Operation::Jump { target } if target == start)
             || index < f.arity || item < f.arity
@@ -1315,15 +1331,7 @@ impl Read {
             || !matches!(op(start), Operation::Poll)
             || !matches!(op(start + 2), Operation::Branch { register, when_false } if register == more && when_false == end + 1)
             || !matches!(op(read + 1), Operation::ProvenUnwrap)
-            || !(read + 2..store).all(|pc| {
-                matches!(
-                    op(pc),
-                    V {
-                        opcode: 0 | 3..=8 | 13,
-                        ..
-                    }
-                )
-            })
+            || !dense_callback(&f.blocks[read + 2..store], analysis)
             || !writes(op(store - 1)).contains(&Some(value))
             || !matches!(op(end - 1), V { opcode: 4, a, b, .. } if a == index && b == index)
             || !matches!(op(end), Operation::Jump { target } if target == start)
@@ -1331,7 +1339,7 @@ impl Read {
             || analysis.kinds[index] != Kind::UInt32
             || analysis.kinds[length] != Kind::UInt32
             || analysis.kinds[item] != Kind::Number
-            || analysis.kinds[value] != Kind::Number
+            || !analysis.kinds[value].numeric()
             || !analysis.buffer_reads[read]
             || analysis.read_checks.get(&(read + 1)) != Some(&(item, 1))
             || analysis.dirty_at[read].as_slice() != [index]
@@ -1386,7 +1394,13 @@ impl Read {
         };
         Some([
             access(read, source, item, Mode::Number, (store, result)),
-            access(store, result, value, Mode::Store, (read, source)),
+            access(
+                store,
+                result,
+                value,
+                Mode::Store(analysis.kinds[value]),
+                (read, source),
+            ),
         ])
     }
 
@@ -1416,9 +1430,10 @@ impl Read {
                 a,
                 b,
                 c,
-            } => (Mode::Store, a, b, c),
+            } => (Mode::Store(Kind::Number), a, b, c),
             _ => return None,
         };
+        let store = matches!(mode, Mode::Store(_));
         if analysis.kinds[index] != Kind::UInt32
             || analysis.kinds[destination] != Kind::Number
             || index < f.arity
@@ -1431,7 +1446,7 @@ impl Read {
                 opcode: 3, a, b, ..
             } if a == receiver
                 && a >= f.arity
-                && pc == first + 2 + usize::from(mode == Mode::Store) =>
+                && pc == first + 2 + usize::from(store) =>
             {
                 if !analysis.dirty_at[first].is_empty() {
                     return None;
@@ -1439,7 +1454,7 @@ impl Read {
                 if !matches!(f.blocks[first + 1].operation, V { opcode: 3, a, .. } if a == index) {
                     return None;
                 }
-                if mode == Mode::Store
+                if store
                     && !matches!(f.blocks[pc - 1].operation,
                     V { opcode: 3 | 0, a, .. } if a == destination)
                 {
@@ -1515,10 +1530,10 @@ impl Read {
         let dirty = &analysis.dirty_at[pc];
         if !(dirty.contains(&index)
             || length.is_some() && analysis.dirty_at[first].contains(&index))
-            || (mode == Mode::Store && !dirty.contains(&destination))
+            || (store && !dirty.contains(&destination))
             || dirty
                 .iter()
-                .any(|&r| r != index && (mode != Mode::Store || r != destination))
+                .any(|&r| r != index && (!store || r != destination))
         {
             return None;
         }
@@ -1542,7 +1557,7 @@ impl Read {
                 if reg == index && length.is_none() && b.pc != first + 1 {
                     return None;
                 }
-                if reg == destination && b.pc != pc - usize::from(mode == Mode::Store) {
+                if reg == destination && b.pc != pc - usize::from(store) {
                     return None;
                 }
             }
@@ -1730,7 +1745,7 @@ clamp_{pc}:").unwrap();
     }
 
     pub(super) fn store(self) -> bool {
-        self.mode == Mode::Store
+        matches!(self.mode, Mode::Store(_))
     }
 
     pub(super) fn emit(self, out: &mut String) {
@@ -1808,13 +1823,26 @@ byte_load_{pc}:
   store double %list_value_{pc}, ptr %r{destination}"
             )
             .unwrap(),
-            Mode::Store => writeln!(
-                out,
-                "  %list_addr_{pc} = getelementptr double, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  %list_value_{pc} = load double, ptr %r{destination}
-  store double %list_value_{pc}, ptr %list_addr_{pc}, align 4"
-            )
-            .unwrap(),
+            Mode::Store(kind) => {
+                writeln!(out, "  %list_addr_{pc} = getelementptr double, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}").unwrap();
+                if kind == Kind::UInt32 {
+                    // The mapped scalar is narrow, but number lists always store f64.
+                    writeln!(
+                        out,
+                        "  %list_word_{pc} = load i32, ptr %r{destination}
+  %list_value_{pc} = uitofp i32 %list_word_{pc} to double"
+                    )
+                    .unwrap();
+                } else {
+                    debug_assert_eq!(kind, Kind::Number);
+                    writeln!(out, "  %list_value_{pc} = load double, ptr %r{destination}").unwrap();
+                }
+                writeln!(
+                    out,
+                    "  store double %list_value_{pc}, ptr %list_addr_{pc}, align 4"
+                )
+                .unwrap();
+            }
         }
         writeln!(
             out,
@@ -1836,7 +1864,7 @@ byte_checked_{pc}:",
             Mode::Byte => ("byte", String::new()),
             Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
             Mode::Numeric(view) | Mode::ViewStore(view, _) => ("numeric", format!("i32 {view}, ")),
-            Mode::Store | Mode::Number => ("number", String::new()),
+            Mode::Store(_) | Mode::Number => ("number", String::new()),
         };
         // Even a signed or wider view can reuse its receiver and length.
         // A declined window has length zero and all reads stay checked.

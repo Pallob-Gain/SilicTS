@@ -484,6 +484,8 @@ test('verified value families are independently removed, preserving implicit ite
 		assert.deepEqual(firmwareFixedValueFeatures(fixed, selectors, []), all.filter(name => name !== 'fixed-no-' + key));
 	}
 	assert.deepEqual(firmwareFixedValueFeatures(fixed, [5, 128], ['generators']), all);
+	assert.deepEqual(firmwareFixedValueFeatures({ ...fixed, nativeBitwise: true }, [37, 43], []), all);
+	assert.ok(!firmwareFixedValueFeatures({ ...fixed, nativeBitwise: 1 }, [37], []).includes('fixed-no-bitwise'));
 	for (const [ops, features] of [[[214], []], [[215], []], [[216], []], [[217], []], [[222], []], [[], ['iterator-protocols']]])
 		assert.ok(!firmwareFixedValueFeatures(fixed, ops, features).includes('fixed-no-collections'));
 	for (const metadata of [[undefined, [], []], [fixed, [2, 1], []], [fixed, [], undefined],

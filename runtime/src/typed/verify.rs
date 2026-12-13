@@ -36,14 +36,15 @@ fn field_rep(instruction: Instruction) -> Rep {
 }
 
 fn dependent_result(instruction: Instruction, reps: &[Option<Rep>]) -> Option<Rep> {
-    let left = reps[instruction.b]?;
-    if instruction.opcode == 3 {
-        return Some(left);
-    }
-    let right = if instruction.opcode == 13 {
-        Rep::Number
-    } else {
-        reps[instruction.c]?
+    let (left, right) = match instruction.opcode {
+        3 => return reps[instruction.b],
+        13 => (reps[instruction.b]?, Rep::Number),
+        55 => {
+            // The validated window contains one operand for ~ and two otherwise.
+            let args = arguments(instruction.c, reps.len())?;
+            (reps[args.start]?, reps[args.end - 1]?)
+        }
+        _ => (reps[instruction.b]?, reps[instruction.c]?),
     };
     Some(match (left, right) {
         (Rep::Number, Rep::Number) => Rep::Number,
@@ -112,6 +113,13 @@ fn derive_registers(
                 }
             }
             33 => proof.merge(destination, previous[instruction.b].result),
+            // Bitwise selectors also accept BigInt. Revisit every use if an
+            // operand widens, including on loop edges and from implicit writes.
+            55 if (37..=43).contains(&instruction.b) => {
+                for arg in arguments(instruction.c, function.registers).unwrap() {
+                    proof.users[arg].push(pc);
+                }
+            }
             63 => {
                 proof.merge(destination, Rep::Dyn);
                 proof.merge(instruction.c & 65535, Rep::Dyn);
@@ -172,6 +180,46 @@ fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
 pub(super) fn verify_registers(function: &Function, constants: &[Value]) -> Result<()> {
     let facts = derive_registers(function, constants, &vec![Rep::Dyn; function.arity], &[])?;
     check_registers(function, &facts)
+}
+
+#[test]
+fn bitwise_results_require_number_evidence_for_the_entire_window() {
+    use crate::tests::{function, instruction};
+    use Rep::{Dyn, Number};
+
+    let constants = [
+        Value::Number(1.0),
+        Value::BigInt(crate::bigint::BigInt::from_i64(1)),
+    ];
+    for selector in 37..=43 {
+        let count = if selector == 40 { 1 } else { 2 };
+        let mut f = function(
+            vec![
+                instruction(0, 1, 0, 0),
+                instruction(0, 2, 0, 0),
+                instruction(55, 3, selector, (count << 16) | 1),
+                instruction(55, 0, 40, (1 << 16) | 3),
+                instruction(16, 0, 0, 0),
+            ],
+            4,
+        );
+        for left in 0..=1 {
+            for right in 0..=1 {
+                f.code[0].b = left;
+                f.code[1].b = right;
+                let result = if left == 0 && (count == 1 || right == 0) {
+                    Number
+                } else {
+                    Dyn
+                };
+                let input = [Number, Dyn];
+                f.register_reps = Some(Box::new([result, input[left], input[right], result]));
+                verify_registers(&f, &constants).unwrap();
+                f.register_reps.as_mut().unwrap()[3] = if result == Number { Dyn } else { Number };
+                assert!(verify_registers(&f, &constants).is_err());
+            }
+        }
+    }
 }
 
 // Unseen is distinct from Dyn. A single conflicting or opaque use makes

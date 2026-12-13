@@ -51,6 +51,7 @@ const OPAQUE = new Set([1, 17, 20, 21, 23, 24, 25, 26, 29, 30, 31, 32, 34, 35, 3
 const guardedIndexRead = (op, b) => op === OP.SEQ_GET || (op === OP.BUFFER_OP && (b === 3 || b === 7 || b === 26 || b === 36 || (b >= 38 && b <= 46)));
 // The native proof accepts only forward edges. A conditional body can
 // return early, so its bounds must include calls after its first return.
+const bitwise = (op, selector) => op === OP.VALUE_OP && selector >= 37 && selector <= 43;
 const KERNEL_OPERATIONS = new Set([0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 33, 60, OP.UNWRAP, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.RETURN]);
 function kernelEnd(code, typed) {
 	const first = code.findIndex(([op]) => op === OP.RETURN);
@@ -209,7 +210,7 @@ function information(compiler) {
 			!handlers.has(fn.id) && ret >= 0 && ret < KERNEL_INSTRUCTIONS &&
 			code.slice(0, ret).every(([opcode, , b, target], pc) =>
 				typed && (opcode === OP.JUMP || opcode === OP.JUMP_FALSE) ? target > pc && target <= ret :
-				KERNEL_OPERATIONS.has(opcode) && (opcode !== 0 || scalarConstant(compiler.constants[b])));
+				bitwise(opcode, b) || KERNEL_OPERATIONS.has(opcode) && (opcode !== 0 || scalarConstant(compiler.constants[b])));
 		return shape ? code.slice(0, ret) : undefined;
 	});
 	const kernel = prefixes.map(Boolean);
@@ -242,7 +243,7 @@ function requiredRegisters(code, registers, kernel, text) {
 		else if (opcode === 12 || opcode === 13) required[b] = 1;
 		else if (opcode === 15) required[a] = 1;
 		else if (opcode === 60) { required[b] = 1; if (!unaryPrimitive((c >>> 8) & 255)) required[c >>> 16] = 1; }
-		else if (opcode === 33 && kernel[b]) { const args = window(c); if (args) for (let i = 0; i < args.count; i++) required[args.base + i] = 1; }
+		else if (opcode === 33 && kernel[b] || bitwise(opcode, b)) { const args = window(c); if (args) for (let i = 0; i < args.count; i++) required[args.base + i] = 1; }
 	}
 	for (let changed = true; changed;) {
 		changed = false;
@@ -295,6 +296,12 @@ function opaqueRegisters(code, registers, constants, info, required, arity) {
 			else if (opcode === 33) result = !info.kernel[b] && (!info.property[b] || !required[a]);
 			else if (guardedIndexRead(opcode, b)) result = !required[a];
 			else if (opcode === OP.BUFFER_OP) result = true;
+			else if (bitwise(opcode, b)) {
+				// Keep a possible Number result out of unrelated managed slots.
+				// The AOT must still prove both inputs, since BigInt shares the op.
+				const first = c & 0xffff;
+				result = opaque[first] === 1 || b !== 40 && opaque[first + 1] === 1;
+			}
 			else result = OPAQUE.has(opcode);
 			if (!result) continue;
 			for (const register of writes(instruction)) if (!opaque[register]) { opaque[register] = 1; changed = true; }

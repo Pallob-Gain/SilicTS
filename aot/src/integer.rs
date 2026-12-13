@@ -20,6 +20,9 @@ enum Symbol {
 enum Range {
     Bottom,
     Known(u32, u32),
+    // Exact ToUint32 bits only. The original number (including -0) must
+    // still use binary64 storage and cannot enter unsigned arithmetic.
+    Coerced(u32),
     Unknown,
 }
 
@@ -28,6 +31,7 @@ impl Range {
         match (self, other) {
             (Self::Bottom, value) | (value, Self::Bottom) => value,
             (Self::Known(a, b), Self::Known(c, d)) => Self::Known(a.min(c), b.max(d)),
+            (Self::Coerced(a), Self::Coerced(b)) if a == b => Self::Coerced(a),
             _ => Self::Unknown,
         }
     }
@@ -51,6 +55,25 @@ fn literal(program: &Program, index: usize) -> Option<Symbol> {
 pub(crate) fn unsigned_literal(program: &Program, index: usize) -> Option<u32> {
     let Symbol::Constant(value) = literal(program, index)? else { return None };
     u32::try_from(value).ok()
+}
+
+fn literal_range(program: &Program, index: usize) -> Range {
+    let Some(Constant::Number(value)) = program.constants.get(index) else {
+        return Range::Unknown;
+    };
+    if let Some(word) = unsigned_literal(program, index) {
+        return Range::Known(word, word);
+    }
+    Range::Coerced(uint32(*value))
+}
+
+// Same conversion as runtime::values::uint32, including infinities/NaN.
+pub(crate) fn uint32(value: f64) -> u32 {
+    if value.is_finite() {
+        value.trunc().rem_euclid(4294967296.0) as u32
+    } else {
+        0
+    }
 }
 
 fn destination(operation: Operation) -> Option<usize> {
@@ -89,6 +112,25 @@ fn symbol(program: &Program, operation: Operation, state: &[Option<Symbol>]) -> 
             }
             _ => None,
         },
+        90..=96 => {
+            let Symbol::Constant(left) = state[b]? else {
+                return None;
+            };
+            let right = if opcode == 93 {
+                0
+            } else {
+                let Symbol::Constant(right) = state[c]? else {
+                    return None;
+                };
+                right as u32
+            };
+            let word = bitwise_bits(opcode, left as u32, right);
+            Some(Symbol::Constant(if opcode == 96 {
+                i64::from(word)
+            } else {
+                i64::from(word as i32)
+            }))
+        }
         10 | 11 => match (state[b], state[c]) {
             (Some(Symbol::Affine(variable, offset)), Some(Symbol::Constant(bound))) => {
                 Some(Symbol::Less {
@@ -369,9 +411,71 @@ fn loop_ranges(
     Some(result)
 }
 
+// Normalized Number bitwise operations take register inputs. All except
+// >>> produce signed i32 numbers. A sign bit must never become a large
+// positive number just because its bit pattern fits in an LLVM i32.
+fn bitwise_bits(opcode: u8, x: u32, y: u32) -> u32 {
+    match opcode {
+        90 => x & y,
+        91 => x | y,
+        92 => x ^ y,
+        93 => !x,
+        94 => x << (y & 31),
+        95 => ((x as i32) >> (y & 31)) as u32,
+        96 => x >> (y & 31),
+        _ => unreachable!(),
+    }
+}
+
+fn bitwise_range(opcode: u8, left: Range, right: Range) -> Range {
+    let bits = |range| match range {
+        Range::Bottom => None,
+        Range::Known(lo, hi) => Some((lo, hi)),
+        Range::Coerced(word) => Some((word, word)),
+        Range::Unknown => Some((0, u32::MAX)),
+    };
+    let (Some((a, b)), Some((c, d))) = (bits(left), bits(right)) else {
+        return Range::Bottom;
+    };
+    let signed_max = i32::MAX as u32;
+    if a == b && c == d {
+        let word = bitwise_bits(opcode, a, c);
+        return if opcode == 96 || word <= signed_max {
+            Range::Known(word, word)
+        } else {
+            Range::Coerced(word)
+        };
+    }
+
+    // Shift counts wrap every 32 values. Across a boundary use all counts.
+    let (min_shift, max_shift) = if c >> 5 == d >> 5 {
+        (c & 31, d & 31)
+    } else {
+        (0, 31)
+    };
+    match opcode {
+        90 if b.min(d) <= signed_max => Range::Known(0, b.min(d)),
+        91 | 92 if b.max(d) <= signed_max => {
+            // Both sign bits are clear. Every bit through the highest
+            // possible set bit of either input may be present.
+            let bound = b.max(d);
+            let high = u32::MAX.checked_shr(bound.leading_zeros()).unwrap_or(0);
+            Range::Known(if opcode == 91 { a.max(c) } else { 0 }, high)
+        }
+        92 if a.min(c) > signed_max => Range::Known(0, signed_max),
+        93 if a > signed_max => Range::Known(!b, !a),
+        94 if b <= signed_max >> max_shift => Range::Known(a << min_shift, b << max_shift),
+        95 if b <= signed_max => Range::Known(a >> max_shift, b >> min_shift),
+        96 => Range::Known(a >> max_shift, b >> min_shift),
+        _ => Range::Unknown,
+    }
+}
+
 fn numeric_range(opcode: u8, left: Range, right: Range) -> Range {
     match (left, right) {
-        (Range::Unknown, _) | (_, Range::Unknown) => Range::Unknown,
+        (Range::Unknown | Range::Coerced(_), _) | (_, Range::Unknown | Range::Coerced(_)) => {
+            Range::Unknown
+        }
         (Range::Bottom, _) | (_, Range::Bottom) => Range::Bottom,
         (Range::Known(a, b), Range::Known(c, d)) => {
             let (low, high) = match opcode {
@@ -390,6 +494,20 @@ fn numeric_range(opcode: u8, left: Range, right: Range) -> Range {
     }
 }
 
+fn value_range(program: &Program, op: Operation, read: impl Fn(usize) -> Range) -> Range {
+    let Operation::Value { opcode, b, c, .. } = op else {
+        return Range::Unknown;
+    };
+    match opcode {
+        0 => literal_range(program, b),
+        3 => read(b),
+        4..=8 => numeric_range(opcode, read(b), read(c)),
+        93 => bitwise_range(opcode, read(b), Range::Known(0, 0)),
+        90..=96 => bitwise_range(opcode, read(b), read(c)),
+        _ => Range::Unknown,
+    }
+}
+
 // Trace a bounded scalar loop, including fused generators. A done flag
 // commonly joins two paths at AWAIT, so a single affine exit test cannot
 // describe it. Trace only integer/boolean facts. Never execute application
@@ -397,9 +515,18 @@ fn numeric_range(opcode: u8, left: Range, right: Range) -> Range {
 // runtime trip counts are unchanged.
 #[derive(Clone, Copy)]
 enum Fact {
-    Word(u32),
+    Number(Range),
     Flag(bool),
     Opaque,
+}
+
+impl Fact {
+    fn range(self) -> Range {
+        match self {
+            Self::Number(range) => range,
+            _ => Range::Unknown,
+        }
+    }
 }
 
 fn fact(program: &Program, op: Operation, state: &[Fact]) -> Fact {
@@ -408,15 +535,22 @@ fn fact(program: &Program, op: Operation, state: &[Fact]) -> Fact {
     match opcode {
         0 => match program.constants.get(b) {
             Some(Constant::Bool(x)) => Flag(*x),
-            _ => unsigned_literal(program, b).map_or(Opaque, Word),
+            _ => Number(literal_range(program, b)),
         },
         3 => state[b],
-        4..=6 | 9..=11 => {
-            let (Word(x), Word(y)) = (state[b], state[c]) else { return Opaque };
+        4..=6 | 90..=96 => Number(value_range(program, op, |reg| state[reg].range())),
+        9..=11 => {
+            // A mask can bound an opaque input without revealing its value.
+            // Follow a branch only when both operands are exact.
+            let (Range::Known(x, hi_x), Range::Known(y, hi_y)) =
+                (state[b].range(), state[c].range())
+            else {
+                return Opaque;
+            };
+            if x != hi_x || y != hi_y {
+                return Opaque;
+            }
             match opcode {
-                4 => x.checked_add(y).map_or(Opaque, Word),
-                5 => x.checked_sub(y).map_or(Opaque, Word),
-                6 => x.checked_mul(y).map_or(Opaque, Word),
                 9 => Flag(x == y),
                 10 => Flag(x < y),
                 _ => Flag(x <= y),
@@ -462,16 +596,15 @@ fn trace_writes(
     while pc <= end {
         *fuel = fuel.checked_sub(1)?;
         let op = function.blocks[pc].operation;
-        if pc >= start && !matches!(op, Operation::Value { opcode: 0 | 3..=6 | 9..=12 | 42, .. }
-            | Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. }) {
+        if pc >= start
+            && !matches!(op, Operation::Value { opcode: 0 | 3..=6 | 9..=12 | 42 | 90..=96, .. }
+            | Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. })
+        {
             return None;
         }
         if let Some(reg) = destination(op) {
             state[reg] = fact(program, op, &state);
-            ranges[pc] = ranges[pc].join(match state[reg] {
-                Word(value) => Range::Known(value, value),
-                _ => Range::Unknown,
-            });
+            ranges[pc] = ranges[pc].join(state[reg].range());
         }
         pc = match op {
             Operation::Jump { target } => target,
@@ -559,18 +692,7 @@ pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<
             if matches!(fixed[register], Range::Known(_, _)) {
                 continue;
             }
-            let value = match block.operation {
-                Operation::Value { opcode: 0, b, .. } => unsigned_literal(program, b)
-                    .map_or(Range::Unknown, |value| Range::Known(value, value)),
-                Operation::Value { opcode: 3, b, .. } => ranges[b],
-                Operation::Value {
-                    opcode: opcode @ (4..=8),
-                    b,
-                    c,
-                    ..
-                } => numeric_range(opcode, ranges[b], ranges[c]),
-                _ => Range::Unknown,
-            };
+            let value = value_range(program, block.operation, |reg| ranges[reg]);
             let joined = ranges[register].join(value);
             if joined != ranges[register] {
                 ranges[register] = if pass >= widen_after { Range::Unknown } else { joined };
@@ -648,6 +770,111 @@ mod tests {
                     .collect(),
             }],
         }
+    }
+
+    #[test]
+    fn bitwise_conversions_do_not_narrow_the_original_number() {
+        use Range::{Coerced, Known, Unknown};
+        let mut p = bounded_loop();
+        for (value, word) in [
+            (-0.0, 0),
+            (f64::NEG_INFINITY, 0),
+            (f64::NAN, 0),
+            (-1.75, u32::MAX),
+            (4294967297.5, 1),
+        ] {
+            p.constants[0] = Constant::Number(value);
+            let raw = literal_range(&p, 0);
+            assert_eq!(raw, Coerced(word));
+            assert_eq!(numeric_range(4, raw, Known(0, 0)), Unknown);
+            assert_eq!(bitwise_range(96, raw, Known(0, 0)), Known(word, word));
+        }
+        let minus_one = Coerced(u32::MAX);
+        let one = Known(1, 1);
+        assert_eq!(bitwise_range(90, minus_one, one), one);
+        assert_eq!(bitwise_range(91, minus_one, one), minus_one);
+        assert_eq!(bitwise_range(92, minus_one, one), Coerced(u32::MAX - 1));
+        let unary = value(93, 0, 0, usize::MAX);
+        assert_eq!(value_range(&p, unary, |i| [minus_one][i]), Known(0, 0));
+        assert_eq!(bitwise_range(94, one, minus_one), Coerced(1 << 31));
+        assert_eq!(bitwise_range(95, minus_one, Known(33, 33)), minus_one);
+        assert_eq!(bitwise_range(96, minus_one, minus_one), one);
+        let constants = [Some(Symbol::Constant(-1))];
+        assert_eq!(symbol(&p, unary, &constants), Some(Symbol::Constant(0)));
+        assert_eq!(symbol(&p, value(95, 0, 0, 0), &constants), constants[0]);
+    }
+
+    #[test]
+    fn bitwise_ranges_respect_the_sign_bit_and_wrapping_shift_counts() {
+        use Range::{Known, Unknown};
+        let one = Known(1, 1);
+        let small = Known(4, 7);
+        let large = Known(1 << 31, u32::MAX);
+        let wrapped = Known(31, 32);
+        assert_eq!(bitwise_range(90, Unknown, one), Known(0, 1));
+        assert_eq!(bitwise_range(90, one, Unknown), Known(0, 1));
+        assert_eq!(bitwise_range(90, large, large), Unknown);
+        assert_eq!(bitwise_range(91, small, one), small);
+        assert_eq!(bitwise_range(92, small, one), Known(0, 7));
+        assert_eq!(bitwise_range(91, small, large), Unknown);
+        assert_eq!(bitwise_range(92, large, one), Unknown);
+        assert_eq!(
+            bitwise_range(93, large, Known(0, 0)),
+            Known(0, i32::MAX as u32)
+        );
+        assert_eq!(bitwise_range(94, small, Known(33, 34)), Known(8, 28));
+        assert_eq!(bitwise_range(94, one, wrapped), Unknown);
+        assert_eq!(bitwise_range(95, small, one), Known(2, 3));
+        assert_eq!(bitwise_range(95, large, wrapped), Unknown);
+        assert_eq!(bitwise_range(96, large, wrapped), Known(1, u32::MAX));
+        assert_eq!(bitwise_range(96, Unknown, Unknown), Known(0, u32::MAX));
+    }
+
+    #[test]
+    fn bounded_masked_sum_tracks_values_and_rejects_overflow() {
+        let mut program = bounded_loop();
+        let f = &mut program.functions[0];
+        f.verified_tags = vec![None; f.registers];
+        f.blocks[5].operation = Operation::Branch {
+            register: 4,
+            when_false: 10,
+        };
+        f.blocks[6].operation = value(4, 0, 0, 5); // sum += i & 1
+        f.blocks.insert(
+            6,
+            Block {
+                pc: 6,
+                operation: value(90, 5, 1, 3),
+                catch: None,
+            },
+        );
+        for (pc, block) in f.blocks.iter_mut().enumerate() {
+            block.pc = pc;
+        }
+        let trace = |p: &Program| {
+            let f = &p.functions[0];
+            covered_registers(f, &trace_writes(p, f, 4, 9, &mut 256).unwrap())
+        };
+        let ranges = trace(&program);
+        assert_eq!(ranges[5], Range::Known(0, 1));
+        assert_eq!(ranges[0], Range::Known(0, 5));
+        assert!(unsigned_registers(&program, &program.functions[0])[0]);
+
+        program
+            .constants
+            .push(Constant::Number(f64::from(u32::MAX)));
+        program.functions[0].blocks[0].operation = value(0, 0, 3, 0);
+        assert_eq!(trace(&program)[0], Range::Bottom);
+        assert!(!unsigned_registers(&program, &program.functions[0])[0]);
+    }
+
+    #[test]
+    fn masked_opaque_value_is_bounded_but_cannot_decide_a_branch() {
+        let p = bounded_loop();
+        let mut state = [Fact::Opaque, Fact::Number(Range::Known(1, 1))];
+        state[0] = fact(&p, value(90, 0, 0, 1), &state);
+        assert_eq!(state[0].range(), Range::Known(0, 1));
+        assert!(matches!(fact(&p, value(10, 0, 0, 1), &state), Fact::Opaque));
     }
 
     #[test]
