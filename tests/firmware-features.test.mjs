@@ -27,6 +27,17 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 	assert.equal(choose({ ...scalar, valueOperations: [6, 7, 211, 212, 213],
 		languageFeatures: ['packed-records'] }), fixed.cycleCollector);
 	assert.equal(choose({ ...scalar, languageFeatures: ['packed-records', 'wide-records'] }), fixed.cycleCollector);
+	const data = {
+		...scalar, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-data-v1' },
+		languageFeatures: ['json-decode', 'json-projection'], valueOperations: [1, 5, 160, 162, 209],
+	};
+	assert.equal(choose(data), fixed.cycleCollector);
+	assert.equal(choose({ ...data, collectorProof: scalar.collectorProof }), 'retained');
+	assert.equal(choose({ ...data, languageFeatures: ['json-projection'] }), 'retained');
+	for (const op of [17, 20, 22, 24, 26, 30, 45, 139, 218])
+		assert.equal(choose({ ...data, valueOperations: [op] }), 'retained');
+	assert.doesNotThrow(() => validateFirmwareCycleCollector(fixed, data, ''));
+	assert.throws(() => validateFirmwareCycleCollector(fixed, data, '42000100 T uvm_runtime::gc::Graph::trace'), /collector symbols/);
 	for (const change of [
 		{ collectorProof: undefined }, { collectorProof: { kind: 'scalar-v2', nativeImportCount: 1 } },
 		{ nativeImports: [] }, { widgets: [{}] }, { languageFeatures: ['packed-records', 'generators'] },

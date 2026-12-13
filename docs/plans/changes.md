@@ -2469,3 +2469,18 @@ bytes and external assets used zero bytes. Static internal RAM used
 76,239 bytes. GUI, audio, networking, filesystem and peripheral drivers
 were omitted. This build was linked without flashing. Runtime throughput,
 peak memory and physical behavior need independent measurements.
+
+### S2d and S5 · Collector selection for data programs
+
+After the published `51223acf0` checkpoint the host can also certify
+programs using ordinary containers, typed JSON and scalar Map entries.
+Each proof covers all retained functions. Insertion requires verified
+scalar operands even for keys. In mixed programs a collection can bypass
+isolated leaves before allocating graph entries. Quota entries still
+receive a visit. A cycle introduced later remains detectable.
+
+The 384-owner regression retained no graph scratch for isolated leaves,
+then found and reclaimed a two-owner cycle after the last root dropped.
+The linked ES3C28P speed image for a nested reading, scalar Map and array
+reported `omitted-acyclic-v1`. Its verified application occupied 646,896
+bytes with 76,239 bytes of static internal RAM. No board run.

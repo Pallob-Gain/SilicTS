@@ -24,6 +24,36 @@ fn collect(native: &mut NativeState) -> CollectionStats {
     stats
 }
 #[test]
+fn gc_scalar_quota_entries_use_no_graph_scratch_and_can_later_close_cycles() {
+    let mut native = NativeState::default();
+    let mut held = Vec::new();
+    for i in 0..128 {
+        let n = Value::Number(i as f64);
+        let map = native.values.operation(160, &[], 0).unwrap();
+        native.values.operation(162, &[&map, &n, &n], 0).unwrap();
+        held.push(map);
+        held.push(native.values.new_array(vec![Some(n)], 0).unwrap());
+        held.push(native.values.new_object(None, 0).unwrap());
+    }
+    let stats = collect(&mut native);
+    assert_eq!((stats.scanned_nodes, stats.scratch_bytes), (0, 0));
+    assert_eq!(native.values.container_slots(), 384);
+
+    // Both nodes start as leaves. One keeps the other alive after its
+    // external owner disappears. Adding a reverse edge makes a real cycle.
+    let map = &held[0];
+    let sequence = &held[1];
+    native.values.operation(162, &[map, &Value::Null, sequence], 0).unwrap();
+    assert_eq!(collect(&mut native).scanned_nodes, 2);
+    native.values.operation(6, &[sequence, map], 0).unwrap();
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    held.drain(..2);
+    let stats = collect(&mut native);
+    assert_eq!((stats.scanned_nodes, stats.reclaimed_nodes), (2, 2));
+    assert_eq!(native.values.container_slots(), 382);
+}
+
+#[test]
 fn gc_external_owners_preserve_cycles_until_the_last_owner_is_dropped() {
     let mut native = NativeState::default();
     let value = array(&mut native);
@@ -1244,6 +1274,49 @@ fn gc_scalar_proof_requires_checked_code_and_resolved_scalar_imports() {
         assert!(!p.acyclic_collector_proof(), "{opcode} / {selector}");
     }
     p.functions[2].code.clear();
+    assert!(!p.acyclic_collector_proof());
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
+fn gc_data_proof_checks_every_stored_owner_across_function_boundaries() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::{Dyn, Number, String as Text};
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None, Some(0)]);
+    // The first function admits ordinary arrays. The other must never
+    // apply the numeric-list-only rule to an arbitrary array store.
+    p.functions[0] = function(vec![op(55, 0, 5, 0), op(16, 0, 0, 0)], 1);
+    p.functions[0].register_reps = Some(Box::new([Dyn]));
+    p.functions.push(function(vec![op(82, 0, 1, 2), op(16, 0, 0, 0)], 4));
+    p.functions[1].register_reps = Some(Box::new([Dyn, Text, Number, Text]));
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+    assert!(p.description_json().contains("\"kind\":\"acyclic-data-v1\""));
+    p.functions[1].code[0] = op(82, 0, 1, 0);
+    assert!(!p.acyclic_collector_proof());
+    for (selector, count, first_written) in [(2, 3, 2), (6, 3, 1), (9, 2, 1),
+        (11, 4, 3), (162, 3, 1), (168, 2, 1)] {
+        p.functions[1].code[0] = op(55, 0, selector, count << 16);
+        assert!(p.acyclic_collector_proof(), "selector {selector}");
+        for slot in first_written..count {
+            let reps = p.functions[1].register_reps.as_mut().unwrap();
+            let old = std::mem::replace(&mut reps[slot], Dyn);
+            assert!(!p.acyclic_collector_proof(), "selector {selector}, r{slot}");
+            p.functions[1].register_reps.as_mut().unwrap()[slot] = old;
+        }
+    }
+    for selector in [1, 4, 129, 160, 167, 173, 209, 210, 214] {
+        p.functions[1].code[0] = op(55, 0, selector, 2 << 16);
+        assert!(p.acyclic_collector_proof(), "selector {selector}");
+    }
+    for selector in [17, 20, 22, 24, 26, 30, 45, 220] {
+        p.functions[1].code[0] = op(55, 0, selector, 2 << 16);
+        assert!(!p.acyclic_collector_proof(), "selector {selector}");
+    }
+    p.functions[1].code[0] = op(55, 0, 162, 3 << 16);
+    p.functions[1].register_reps = None;
     assert!(!p.acyclic_collector_proof());
 }
 

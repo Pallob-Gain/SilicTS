@@ -918,8 +918,8 @@ impl Package {
         }
         output.push(']');
         #[cfg(not(target_os = "espidf"))]
-        if self.acyclic_collector_proof() {
-            let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"acyclic-v1\",\"nativeImportCount\":{}}}",
+        if let Some(proof) = self.collector_proof_kind() {
+            let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"{proof}\",\"nativeImportCount\":{}}}",
                 self.native_imports.len());
         }
         // Include every retained widget, including initially hidden tabs. Build

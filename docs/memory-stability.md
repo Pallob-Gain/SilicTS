@@ -18,9 +18,18 @@ can hold scalars, sealed numeric records, dense number lists and binary
 views. A view owns its byte backing and no references to other application
 values. A struct constructor can also create an ordinary object with edges
 to previously constructed objects. Subsequent permitted field writes accept
-only scalars, so those edges cannot form a cycle. Unproved operations,
-ordinary mutable arrays, closures, user promises, external bindings and
-widget or peripheral callbacks keep collection enabled.
+only scalars, so those edges cannot form a cycle.
+
+A second whole-program proof, `acyclic-data-v1`, covers JSON trees,
+ordinary arrays, objects, Maps, Sets and their built-in iterators. A newly
+constructed value can point to existing values. Later operations can
+read, reorder or remove edges. Any insertion into an existing owner must
+have an independently verified scalar source. This includes both the
+key and value of a Map. One unresolved store anywhere in the program
+prevents this proof. The compiler cannot combine a function that creates
+an ordinary array with the more permissive dense-list-only store rule.
+Closures, user promises, external bindings and widget or peripheral
+callbacks keep collection enabled.
 
 The desktop skips collection for an owner with this proof. Fixed ABI v9
 firmware can report `omitted-acyclic-v1` in `firmware.json`. The builder
@@ -55,6 +64,15 @@ an Error without nested errors cannot point back into the graph. The
 collector skips those leaves at entry and while scanning edges. Closure
 quotas still apply. Promise resolvers and functions with captures remain
 candidates.
+
+On a mixed heap, the collector inspects weak quota entries before
+allocating scratch records. An owner with no outgoing managed edges and
+no incoming graph edges needs no record. Each pass checks the current
+contents, so a Map that later stores a cycle becomes a candidate again.
+A node already referenced from a candidate stays pinned during trial
+deletion. The `scanned_nodes` statistic counts the trial graph, excluding
+quota entries that the initial inspection could discard. Collection
+timing, quota accounting and deferral on outstanding borrows are unchanged.
 
 Unhandled rejections remain rooted until the scheduler reports them. Promise
 adoption remains a scheduler obligation until processed. Consequently, unresolved

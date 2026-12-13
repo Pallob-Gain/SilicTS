@@ -6,15 +6,15 @@ import {join} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {compileSource} from '../compiler/index.mjs';
 import {root} from './thread-fixtures.mjs';
-import {firmwareComponents,firmwareFeatures} from '../tools/firmware-features.mjs';
+import {firmwareComponents,firmwareFeatures,firmwareCycleCollector} from '../tools/firmware-features.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 const emitter=join(root,'target','debug',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 mkdirSync(join(root,'out'),{recursive:true});
 const directory=mkdtempSync(join(root,'out','language-v33-'));
 let sequence=0;
-function inspect(source){
+function inspect(source, options = {}){
 	const id=sequence++,input=join(directory,`${id}.uvm`);
-	const binary=compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop'});writeFileSync(input,binary);
+	const binary=compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop',...options});writeFileSync(input,binary);
 	const result=spawnSync(emitter,[input,'--describe'],{cwd:root,windowsHide:true,encoding:'latin1',timeout:10000});
 	assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout);
 }
@@ -28,6 +28,31 @@ test('verified constant dependencies select BigInt and RegExp without unrelated 
 	}
 });
 
+
+test('UVM38 collector proof distinguishes plain telemetry from cyclic collection entries', () => {
+	const inspectTyped = source => inspect(source, { packageVersion: 38, target: 'ES3C28P' });
+	const telemetry = inspectTyped(`
+		interface Packet { event:{ reading:number; id:string }; label:string }
+		function read(input:string) { return JSON.parse<Packet>(input).event.reading; }
+		const counts = new Map<string,number>();
+		counts.set('ok', 2);
+		const samples = ['hot', 'cool'];
+		console.log(read('{"event":{"reading":2.5,"id":"a"},"label":"b"}'), counts.get('ok'), samples[1]);
+	`);
+	const cyclic = inspectTyped(`
+		interface Box { m:Map<string, Box> }
+		const m = new Map<string, Box>();
+		const box = {m};
+		m.set('test', box);
+		console.log(m.has('test'));
+	`);
+	const lowering = { aotAbiVersion: 9, legacyLowering: false };
+	assert.equal(telemetry.collectorProof.kind, 'acyclic-data-v1');
+	assert.ok(telemetry.languageFeatures.includes('json-projection'));
+	assert.equal(firmwareCycleCollector(lowering, telemetry, []), 'omitted-acyclic-v1');
+	assert.equal(cyclic.collectorProof, undefined);
+	assert.equal(firmwareCycleCollector(lowering, cyclic, []), 'retained');
+});
 
 test('fixed UVM38 pools use small BigInts without changing feature pruning', () => {
 	const headless = firmwareFeatures({ application: { display: null, touch: null } });

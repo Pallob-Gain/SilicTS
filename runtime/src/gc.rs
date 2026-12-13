@@ -29,6 +29,10 @@ pub(super) const CONTAINER_PRESSURE: usize = 1008;
 #[cfg(not(target_os = "espidf"))]
 impl super::Package {
     pub(super) fn acyclic_collector_proof(&self) -> bool {
+        self.collector_proof_kind().is_some()
+    }
+
+    pub(super) fn collector_proof_kind(&self) -> Option<&'static str> {
         use super::native::Import;
         let leaf = |v: &Value| matches!(v, Value::Null | Value::Undefined | Value::Bool(_)
             | Value::Number(_) | Value::Primitive(_) | Value::String(_));
@@ -39,7 +43,7 @@ impl super::Package {
             // back to an ordinary object, its prototype and fields can only
             // refer to older nodes. FIELD_SET checks the scalar kind and
             // cannot introduce a reference edge after construction.
-            || !self.constants().iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_)))
+            || !self.constants().iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_) | Value::JsonSchema(_)))
             || !self.states.iter().all(|s| leaf(&s.initial))
             || !self.widgets.is_empty() || !self.bindings.is_empty() || !self.events.is_empty()
             || self.on_data.iter().flatten().any(Option::is_some)
@@ -53,30 +57,75 @@ impl super::Package {
                 matches!(import, Import::ClockMicroseconds | Import::SchedulerYield)
             })
         {
-            return false;
+            return None;
         }
-        self.functions.iter().enumerate().all(|(id, f)| {
+        let mut simple = !self.constants().iter().any(|v| matches!(v, Value::JsonSchema(_)));
+        let mut data = true;
+        for (id, f) in self.functions.iter().enumerate() {
             // Startup can own an implicit completion. It is never a register,
             // and no await, adoption, or user promise is possible here. A
             // scalar return is retired by Scheduler::prune_promises alone.
-            (!f.is_async || Some(id) == self.startup)
-                && !f.is_generator && !f.receives_this && f.captures == 0
-                && f.rest_index.is_none() && f.fixed.is_none()
-                && !f.code.is_empty() && f.code.len() == f.instruction_count
-                && f.code.iter().all(|op| match op.opcode {
-                    // Scalar core, logging, direct verified calls, clocks,
-                    // primitive operations, checkpoints and typed boundaries.
-                    0..=18 | 30..=33 | 35 | 48..=49 | 60 | 65..=70 => true,
-                    // No source of ordinary arrays, callbacks, cells or user
-                    // promises. Views retain only their backing and dense
-                    // lists accept only numbers. No store can close a cycle.
-                    // Keep an explicit upper bound on the buffer ABI as well.
-                    54 => matches!(op.b, 0..=55 | 57),
-                    55 => matches!(op.b, 6 | 7 | 32..=44 | 96..=115 | 211..=213),
-                    72..=74 | 81..=84 => true,
-                    _ => false,
-                })
-        })
+            if (f.is_async && Some(id) != self.startup)
+                || f.is_generator || f.receives_this || f.captures != 0
+                || f.rest_index.is_some() || f.fixed.is_some()
+                || f.code.is_empty() || f.code.len() != f.instruction_count {
+                return None;
+            }
+            // The two proofs cover whole programs. Mixing the rules at
+            // individual sites would allow an arbitrary write into an array
+            // constructed in a different function.
+            simple = simple && f.code.iter().all(|op| match op.opcode {
+                // Scalar core, logging, direct verified calls, clocks,
+                // primitive operations, checkpoints and typed boundaries.
+                0..=18 | 30..=33 | 35 | 48..=49 | 60 | 65..=70 => true,
+                // No source of ordinary arrays, callbacks, cells or user
+                // promises. Views retain only their backing and dense
+                // lists accept only numbers. No store can close a cycle.
+                // Keep an explicit upper bound on the buffer ABI as well.
+                54 => matches!(op.b, 0..=55 | 57),
+                55 => matches!(op.b, 6 | 7 | 32..=44 | 96..=115 | 211..=213),
+                72..=74 | 81..=84 => true,
+                _ => false,
+            });
+            data = data && f.code.iter().all(|op| acyclic_data_instruction(f, op));
+            if !simple && !data { return None; }
+        }
+        Some(if simple { "acyclic-v1" } else { "acyclic-data-v1" })
+    }
+}
+
+// With ordinary containers, new owners may reference only earlier values.
+// A subsequent write must remove an edge or store a verified scalar. This
+// excludes even a single unproved map key, array append or object write.
+#[cfg(not(target_os = "espidf"))]
+fn acyclic_data_instruction(f: &super::Function, op: &super::Instruction) -> bool {
+    use super::typed::Rep;
+    let Some(slots) = f.register_reps.as_deref().filter(|r| r.len() == f.registers) else {
+        return false;
+    };
+    let leaf = |index: usize| slots.get(index).is_some_and(|r| *r != Rep::Dyn);
+    let stores = |skip| super::arguments(op.c, f.registers)
+        .is_some_and(|range| range.len() >= skip && range.skip(skip).all(leaf));
+    match op.opcode {
+        0..=18 | 23..=28 | 30..=33 | 35 | 48..=53 | 60 | 65..=70 => true,
+        54 => matches!(op.b, 0..=55 | 57),
+        55 => match op.b {
+            // set, push/unshift, splice and map/set insertion. Map keys
+            // are also owners. The leading receiver is never stored.
+            2 => stores(2),
+            6 | 9 | 162 | 168 => stores(1),
+            11 => stores(3),
+            // Fresh containers, scalar operations, reads, enumeration,
+            // removal and reordering cannot add an edge to an older owner.
+            0..=1 | 3..=5 | 7..=8 | 10 | 12..=16 | 18..=19 | 21 | 23 | 25
+            | 32..=44 | 47..=48 | 64..=79 | 96..=115 | 128..=129 | 132
+            | 160..=161 | 163..=167 | 169..=179 | 208..=217 => true,
+            _ => false,
+        },
+        // FIELD_SET and numeric-list push enforce scalars themselves.
+        72..=74 | 81 | 83..=84 => true,
+        82 => leaf(op.c),
+        _ => false,
     }
 }
 
@@ -402,7 +451,7 @@ impl Graph {
             node: Some(node),
             incoming: 0,
             registry_holds: usize::from(registry_hold),
-            start: 0,
+            start: usize::MAX, // interned as a target, outgoing edges not visited yet
             end: 0,
             marked: false,
             obligation: false,
@@ -433,6 +482,30 @@ impl Graph {
         self.edges.push(id);
         Ok(())
     }
+    // A weak quota entry is not proof of a cycle. Discover its outgoing
+    // edges before allocating a graph record. A scalar-only owner with
+    // no incoming edge needs neither a pin nor a hash entry. It can
+    // acquire references later, so repeat this proof at each collection.
+    fn seed_weak(&mut self, node: Node) -> GcResult<()> {
+        let start = self.edges.len();
+        let obligation = node.visit(|target| self.edge(target))?;
+        if self.edges.len() == start && !obligation {
+            // Preserve atomic deferral even for an externally borrowed leaf.
+            if !node.writable() { return Err("managed value is borrowed"); }
+            return Ok(());
+        }
+        // A target (including a self-edge) may already have interned this
+        // node. Reuse its incoming count and never trace the same edges twice.
+        let id = self.intern(node, false)?;
+        let record = &mut self.nodes[id];
+        if record.start != usize::MAX {
+            return Err("duplicate managed registry entry");
+        }
+        record.start = start;
+        record.end = self.edges.len();
+        record.obligation = obligation;
+        Ok(())
+    }
     fn seed(&mut self, native: &NativeState) -> GcResult<()> {
         for node in native
             .values
@@ -440,7 +513,7 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.intern(Node::Object(node), false)?;
+            self.seed_weak(Node::Object(node))?;
         }
         for node in native
             .values
@@ -448,7 +521,7 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.intern(Node::Array(node), false)?;
+            self.seed_weak(Node::Array(node))?;
         }
         for node in native
             .values
@@ -456,7 +529,7 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.intern(Node::Table(node), false)?;
+            self.seed_weak(Node::Table(node))?;
         }
         for node in native
             .values
@@ -464,7 +537,7 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.intern(Node::Iterator(node), false)?;
+            self.seed_weak(Node::Iterator(node))?;
         }
         for node in native
             .asynchronous
@@ -472,7 +545,7 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.intern(Node::Cell(node), false)?;
+            self.seed_weak(Node::Cell(node))?;
         }
         for node in native
             .asynchronous
@@ -481,11 +554,11 @@ impl Graph {
             .filter_map(std::rc::Weak::upgrade)
         {
             if Node::callable_candidate(&node) {
-                self.intern(Node::Callable(node), false)?;
+                self.seed_weak(Node::Callable(node))?;
             }
         }
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-        for node in native.generators.frames.iter().filter_map(std::rc::Weak::upgrade) {self.intern(Node::Generator(node),false)?;}
+        for node in native.generators.frames.iter().filter_map(std::rc::Weak::upgrade) {self.seed_weak(Node::Generator(node))?;}
         for node in &native.asynchronous.promises {
             self.intern(Node::Promise(node.clone()), true)?;
         }
@@ -494,6 +567,10 @@ impl Graph {
     fn trace(&mut self) -> GcResult<()> {
         let mut current = 0;
         while current < self.nodes.len() {
+            if self.nodes[current].start != usize::MAX {
+                current += 1;
+                continue;
+            }
             // This extra pin ends before reference counts are inspected.
             let node = self.nodes[current].node.as_ref().unwrap().clone();
             let start = self.edges.len();

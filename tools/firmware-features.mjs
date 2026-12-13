@@ -165,19 +165,34 @@ function validSelectors(operations) {
 	return true;
 }
 
+// Mirror the host's closed data-operation set. The verified host is also
+// responsible for proving the representation of each stored operand.
+function acyclicDataOperation(op) {
+	return op <= 16 || op === 18 || op === 19 || op === 21 || op === 23 || op === 25 ||
+		op >= 32 && op <= 44 || op === 47 || op === 48 || op >= 64 && op <= 79 ||
+		op >= 96 && op <= 115 || op === 128 || op === 129 || op === 132 ||
+		op >= 160 && op <= 179 || op >= 208 && op <= 217;
+}
+
 // Host proof covers every retained instruction, including cold branches,
 // implicit rest arrays, callback tables and the actual resolved import variants.
 // Its absence is never evidence. ABI 9 is verified against the packaged UVM38
 // before this policy is consulted, and VM builds have no lowering metadata.
 export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 	const proof = description?.collectorProof, hardware = description?.application;
+	const data = proof?.kind === 'acyclic-data-v1';
 	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
-		proof?.kind !== 'acyclic-v1' || !Array.isArray(nativeLibraries) || nativeLibraries.length ||
+		(!data && proof?.kind !== 'acyclic-v1') || !Array.isArray(nativeLibraries) || nativeLibraries.length ||
 		!Array.isArray(description.nativeImports) || description.nativeImports.length !== proof.nativeImportCount ||
-		!validSelectors(description.valueOperations) || description.valueOperations.some(op =>
-			!(op === 6 || op === 7 || op >= 32 && op <= 44 || op >= 96 && op <= 115 || op >= 211 && op <= 213)) ||
+		!validSelectors(description.valueOperations) || description.valueOperations.some(op => data
+			? !acyclicDataOperation(op)
+			: !(op === 6 || op === 7 || op >= 32 && op <= 44 || op >= 96 && op <= 115 || op >= 211 && op <= 213)) ||
 		!Array.isArray(description.languageFeatures) ||
-		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'wide-records') ||
+		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'wide-records' &&
+			!(data && ['json-decode', 'json-projection', 'json-base64'].includes(feature))) ||
+		!description.languageFeatures.includes('json-decode') &&
+			(description.languageFeatures.some(feature => feature.startsWith('json-')) ||
+				description.valueOperations.some(op => op === 209 || op === 210)) ||
 		description.languageFeatures.includes('wide-records') && !description.languageFeatures.includes('packed-records') ||
 		!Array.isArray(description.widgets) || description.widgets.length ||
 		!hardware || hardware.display || hardware.touch || hardware.audio ||
