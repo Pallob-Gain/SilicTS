@@ -1,6 +1,6 @@
 // SilicTS ordinary values and source-library lowering. Project license not selected.
 import ts from 'typescript';
-import { recordLayout } from './records.mjs';
+import { recordLayout, sameLiteralRecord } from './records.mjs';
 import { bindReceiver } from './scalar-dispatch.mjs';
 import { bindCarried } from './carried-classes.mjs';
 import { jsonSchema, literalJsonRecord, requestSchema } from './json-schema.mjs';
@@ -176,8 +176,19 @@ export class LibraryLanguage {
 		const { node, keys, sites } = plan;
 		// Only erased, copy-only constructors have no prototype work,
 		// side effects or class-initialization check left at the new site.
+		if (!ts.isObjectLiteralExpression(node) && !heap.layouts.has(node)) return false;
+		const slots = this.recordValues(fn, node, keys);
+		fn.recordSlots ??= new Map();
+		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
+		for (const [call] of plan.projected) fn.recordSlots.set(call, slots);
+		// Only skip alias declarations after the root really was promoted.
+		// A failed layout reservation must leave the original object live.
+		for (const alias of plan.aliases) (fn.promotedAliases ??= new Set()).add(alias);
+		return true;
+	}
+	recordValues(fn, node, keys) {
+		const heap = this.compiler.typedHeap;
 		const literal = ts.isObjectLiteralExpression(node);
-		if (!literal && !heap.layouts.has(node)) return false;
 		const slots = new Map();
 		for (const [index, key] of keys.entries()) {
 			const field = literal ? node.properties[index] : (heap.inputs.get(node) ?? node.arguments)[index];
@@ -187,13 +198,51 @@ export class LibraryLanguage {
 			fn.emit(OP.MOVE, slot, value, 0, field);
 			slots.set(key, slot);
 		}
+		return slots;
+	}
+	cacheFields(fn, object, { param, layout, keys, sites, forwarded }) {
+		const slots = new Map();
 		fn.recordSlots ??= new Map();
-		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
-		for (const [call] of plan.projected) fn.recordSlots.set(call, slots);
-		// Only skip alias declarations after the root really was promoted.
-		// A failed layout reservation must leave the original object live.
-		for (const alias of plan.aliases) (fn.promotedAliases ??= new Set()).add(alias);
-		return true;
+		for (const key of keys) {
+			const descriptor = (layout.get(key) << 16) | this.compiler.constant(key, param);
+			const slot = fn.register(param);
+			fn.emit(OP.FIELD_GET, slot, object, descriptor, param);
+			slots.set(key, slot);
+			for (const r of sites) if (r.key === key) {
+				fn.recordSlots.set(r.use, slot);
+				if (r.write) (fn.writeThrough ??= new Map()).set(r.use, { object, descriptor });
+			}
+		}
+		for (const arg of forwarded) (fn.cachedArguments ??= new Map()).set(arg, slots);
+	}
+	recordArguments(fn, node, signature) {
+		// Snapshot every receiver before evaluating the next argument. Read
+		// fields only after all argument side effects, as at function entry.
+		const args = node.arguments.map((arg, i) => {
+			if (!signature.params.has(i)) return fn.expression(arg);
+			const slots = fn.recordSlots?.get(arg);
+			if (slots) return slots;
+			const heap = this.compiler.typedHeap;
+			if (!fn.fixedRegisters && heap.sealed.has(arg)) {
+				if (ts.isObjectLiteralExpression(arg))
+					return this.recordValues(fn, arg, arg.properties.map(field => field.name.text));
+				if (heap.layouts.has(arg))
+					return this.recordValues(fn, arg, heap.constructors.get(arg).map(([key]) => key));
+			}
+			return fn.expression(arg);
+		});
+		for (const [index, fields] of signature.params) {
+			const receiver = args[index];
+			for (const { key, kind, index: position } of fields) {
+				if (receiver instanceof Map) args[position] = receiver.get(key);
+				else {
+					const result = fn.register(node);
+					fn.emit(OP.FIELD_GET, result, receiver, (kind << 16) | this.compiler.constant(key, node), node);
+					args[position] = result;
+				}
+			}
+		}
+		return args;
 	}
 	inlineFieldCall(fn, node, plan) {
 		const slots = fn.recordSlots?.get(node);
@@ -224,7 +273,11 @@ export class LibraryLanguage {
 				fn.emit(OP.MOVE, copy, slot, 0, node);
 				return copy;
 			},
-			set: value => fn.emit(OP.MOVE, slot, value, 0, node),
+			set: value => {
+				const store = fn.writeThrough?.get(node);
+				if (store) fn.emit(OP.FIELD_SET, value, store.object, store.descriptor, node);
+				fn.emit(OP.MOVE, slot, value, 0, node);
+			},
 		};
 		const field = this.compiler.typedHeap?.fields.get(node);
 		if (!field || fn.fixedRegisters) return;
@@ -824,11 +877,29 @@ export class LibraryLanguage {
 		// Preserve a captured const's initialization check, even in a
 		// hoisted function called before its module declaration executes.
 		if (!ts.isStringLiteralLike(node.arguments[0])) fn.expression(node.arguments[0]);
-		// Only the descriptor and immutable scalar constants are shared.
-		// Each evaluation allocates a fresh ordinary, non-sealed record.
-		const prototype = fn.loadConstant(null, node);
-		const fields = plan.values.map(value => fn.loadConstant(value, node));
-		return this.struct(fn, node, plan.layout, prototype, fields);
+		if (ts.isVariableDeclaration(node.parent) && node.parent.initializer === node)
+			(fn.literalPlans ??= new Map()).set(node, plan);
+		const build = () => {
+			const prototype = fn.loadConstant(null, node);
+			const fields = plan.values.map(value => fn.loadConstant(value, node));
+			return this.struct(fn, node, plan.layout, prototype, fields);
+		};
+		const owner = this.compiler.typedHeap?.repeatedOwners.get(node);
+		if (!owner || fn.async || fn.generator) return build();
+		const local = fn.local(node.parent.left);
+		if (!local?.mutable || local.cell || local.register === undefined ||
+			!owner.keys.every(key => plan.layout.recordLayout.some(([name]) => name === key))) return build();
+		// A private, read-only owner has no observable allocation identity.
+		// Reuse an identical initializer or materialize on the first executed
+		// assignment. Never move the allocation before a possibly empty loop.
+		if (owner.init.kind === ts.SyntaxKind.NullKeyword) {
+			const empty = fn.register(node);
+			fn.emit(OP.TAG_TEST, empty, local.register, 1 << REP.NULL, node);
+			const done = fn.emit(OP.JUMP_FALSE, empty);
+			fn.emit(OP.MOVE, local.register, build());
+			fn.patch(done);
+		} else if (!sameLiteralRecord(fn.literalPlans?.get(owner.init), plan)) return build();
+		return local.register;
 	}
 	typedJson(fn, node, resultForm) {
 		// Only the verified SDK body receives the caller's schema in the

@@ -177,7 +177,8 @@ export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 		!validSelectors(description.valueOperations) || description.valueOperations.some(op =>
 			!(op === 6 || op === 7 || op >= 32 && op <= 44 || op >= 96 && op <= 115 || op >= 211 && op <= 213)) ||
 		!Array.isArray(description.languageFeatures) ||
-		description.languageFeatures.some(feature => feature !== 'packed-records') ||
+		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'wide-records') ||
+		description.languageFeatures.includes('wide-records') && !description.languageFeatures.includes('packed-records') ||
 		!Array.isArray(description.widgets) || description.widgets.length ||
 		!hardware || hardware.display || hardware.touch || hardware.audio ||
 		hardware.interrupts?.length || hardware.peripherals?.length ||
@@ -339,13 +340,17 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	// Keep language runtime selection separate from the legacy hardware manifest.
 	// These selectors come from the verified package, not source text or imports.
 	if (!validSelectors(valueOperations)) throw new Error('Invalid firmware value operation selection');
-	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'json-decode', 'json-base64', 'iterator-protocols', 'generators'].includes(feature)
+	if (!Array.isArray(languageFeatures) || languageFeatures.some((feature, index) => !['bigint', 'regexp', 'packed-records', 'wide-records', 'json-decode', 'json-base64', 'iterator-protocols', 'generators'].includes(feature)
 		|| languageFeatures.indexOf(feature) !== index)) throw new Error('Invalid firmware language feature selection');
 	if (languageFeatures.includes('bigint') || valueOperations.some(operation => operation >= 134 && operation <= 138)) cargoFeatures.push('bigint');
 	if (languageFeatures.includes('regexp') || valueOperations.some(operation => operation >= 192 && operation <= 199)) cargoFeatures.push('regexp');
 	if (valueOperations.includes(139)) cargoFeatures.push('numeric-updates');
 	if (valueOperations.some(operation => operation >= 200 && operation <= 207)) cargoFeatures.push('regexp-strings');
 	if (languageFeatures.includes('packed-records') || valueOperations.includes(208)) cargoFeatures.push('packed-records');
+	if (languageFeatures.includes('wide-records')) {
+		if (!languageFeatures.includes('packed-records')) throw new Error('Wide records require a verified packed layout');
+		cargoFeatures.push('wide-records');
+	}
 	if (languageFeatures.includes('json-decode') || valueOperations.includes(209) || valueOperations.includes(210)) cargoFeatures.push('json-decode');
 	if (languageFeatures.includes('json-base64')) cargoFeatures.push('json-base64');
 	if (valueOperations.includes(128)) cargoFeatures.push('json-stringify');

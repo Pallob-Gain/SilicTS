@@ -2,20 +2,27 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 
-// A complete selector is bounded to four comparisons per access. Larger
-// sets can still call a shared inherited implementation unconditionally.
-export const MAX_RECEIVER_TABLES = 16;
+// Limit analysis to one byte of possible ordinals. The generated-code
+// budget is charged separately, after folding equivalent target rows.
+export const MAX_RECEIVER_TABLES = 1 << 8;
 
 const bare = node => ts.isParenthesizedExpression(node) ? bare(node.expression) : node;
 
 // A receiver's original condition is evaluated exactly once. Carry the chosen
 // arm in an ordinary typed local, never in a JS-visible property. The tag is
 // local to this activation. An escape to another function cannot read it.
-export function receiverOrigins(access, value, { origin, declaration, written, lexical }) {
+export function receiverOrigins(access, value, { origin, declaration, written, lexical, returned }) {
 	const scope = ts.findAncestor(access, ts.isFunctionLike);
 	let constructor = false;
 	for (let depth = 0; depth <= 32; depth++) {
 		value = bare(value);
+		const argument = returned(value)?.argument;
+		if (argument) { value = argument; continue; }
+		if (ts.isAsExpression(value) || ts.isSatisfiesExpression(value) ||
+			ts.isTypeAssertionExpression(value) || ts.isNonNullExpression(value)) {
+			value = value.expression;
+			continue;
+		}
 		if (!constructor && ts.isNewExpression(value)) {
 			value = value.expression;
 			constructor = true;
@@ -48,14 +55,14 @@ export function receiverChoice(access, value, key, facts) {
 	const choice = receiverOrigins(access, value, facts);
 	if (!choice) return;
 	const arms = choice.arms.map(members => members.get(key));
-	if (arms.every(Boolean) && new Set(arms).size > 1) return { selector: choice.selector, arms, key };
+	if (arms.every(Boolean) && new Set(arms).size > 1) return { selector: choice.selector, table: choice.arms, arms, key };
 }
 
 // A local let with a finite set of complete assignments can change its
 // virtual target. Update a private selector after each successful store,
 // never by re-evaluating the RHS or by changing the object's properties.
 export function assignedReceiver(decl, writes, compiler, origin) {
-	if (!writes?.length || writes.length > 16 || !ts.isVariableDeclaration(decl) ||
+	if (!writes?.length || writes.length >= MAX_RECEIVER_TABLES || !ts.isVariableDeclaration(decl) ||
 		!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent) ||
 		!(decl.parent.flags & ts.NodeFlags.Let) || !ts.isVariableStatement(decl.parent.parent) ||
 		!ts.isBlock(decl.parent.parent.parent) || ts.findAncestor(decl, ts.isTryStatement) ||
@@ -97,7 +104,7 @@ export function emitReceiverChoice(fn, root, plans) {
 		// their tables agree. Otherwise both follow the same branch.
 		const source = plan.required ?? root;
 		if (tags.has(source)) continue;
-		const values = plan.required?.values ?? plan.arms.map((_, i) => plan.arms.length === 2 ? i === 0 : i);
+		const values = plan.required?.values ?? plan.values ?? plan.arms.map((_, i) => plan.arms.length === 2 ? i === 0 : i);
 		const key = values.join(',');
 		if (!slots.has(key)) slots.set(key, { register: fn.register(root), values });
 		tags.set(source, slots.get(key).register);
@@ -106,7 +113,7 @@ export function emitReceiverChoice(fn, root, plans) {
 	// ordinals are attached to the selected leaf after construction.
 	const booleans = [], ordinals = [];
 	for (const slot of slots.values()) {
-		if (slot.values.length === 2 && typeof slot.values[0] === 'boolean') booleans.push(slot);
+		if (slot.values.length === 2 && slot.values[0] !== slot.values[1] && typeof slot.values[0] === 'boolean') booleans.push(slot);
 		else ordinals.push(slot);
 	}
 	let next = 0;

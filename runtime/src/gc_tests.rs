@@ -872,6 +872,44 @@ fn gc_mixed_record_keeps_managed_slots_traced_before_and_after_shape_changes() {
 }
 
 #[test]
+fn gc_wide_mixed_record_releases_roots_after_quota_failure_and_cycle_cleanup() {
+    let mut native = NativeState::default();
+    let fields = (0..31).map(|i| (format!("p{i}"), if i == 29 { 11 } else { 13 })).collect();
+    let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(fields).unwrap());
+    let child = array(&mut native);
+    let weak = Rc::downgrade(&child);
+    let mut fields = vec![Some(Value::Array(child.clone())); 31];
+    fields[29] = Some(Value::Number(5.0));
+    let owners = Rc::strong_count(&child);
+    assert!(native.values.new_struct(&layout, &Value::Null, &fields, usize::MAX).is_err());
+    assert_eq!(Rc::strong_count(&child), owners);
+    fields[30] = None;
+    assert!(native.values.new_struct(&layout, &Value::Null, &fields, 0).is_err());
+    assert_eq!(Rc::strong_count(&child), owners - 1);
+    fields[30] = Some(Value::Null);
+    let value = native.values.new_struct(&layout, &Value::Null, &fields, 0).unwrap();
+    native.values.set_key(&value, "p30", value.clone(), 0).unwrap();
+    drop(fields);
+    drop(child);
+    assert_eq!(weak.strong_count(), 29);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    let Value::Object(owner) = &value else { unreachable!() };
+    assert!(matches!(owner.borrow().properties, crate::object_shapes::Properties::Mixed(_)));
+    let charged = native.values.storage_bytes();
+    native.values.set_key(&value, "p0", Value::String("abc".into()), 0).unwrap();
+    assert_eq!(native.values.storage_bytes(), charged + 3);
+    assert_eq!(weak.strong_count(), 28);
+    native.values.set_key(&value, "p29", Value::Null, 0).unwrap();
+    assert!(matches!(owner.borrow().properties, crate::object_shapes::Properties::Dictionary(_)));
+    assert_eq!(weak.strong_count(), 28);
+    assert_eq!(native.values.storage_bytes(), charged + 3);
+    drop(value);
+    assert!(collect(&mut native).reclaimed_nodes >= 1);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(native.values.storage_bytes(), 0);
+}
+
+#[test]
 fn gc_packed_record_fallback_traces_new_references_and_preserves_external_aliases() {
     let mut native = NativeState::default();
     let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("field".into(), 11)]).unwrap());

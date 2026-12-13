@@ -152,21 +152,59 @@ stores indices so arena growth cannot invalidate a borrowed address.
 The arguments stay rooted and both logical string windows count toward
 the quota. A borrowed argument that escapes the callee needs a new owner.
 
-For a direct parameter return or a verified forward graph of up to seven
-Boolean branches, `uvm_aot_forward_ref` needs no callee register frame.
-Every leaf returns an argument. The compiler retains an alias at a join
-only if every incoming origin agrees. AOT independently verifies every
-edge, the read-only window and Boolean conditions before LLVM selects a
-slot in SSA. Bits 0–7 select the argument, bits 8–11 identify the return
-instruction, bit 12 permits transfer of a slot released at the next PC,
-and bits 13–15 count only the tests on the selected path. Never transfer
-a parent loan. Check depth, control and string limits before publishing.
-Each return starts with its minimum entry depth. On a longer edge from
-block A to B, add `depth(A) + 1 - depth(B)` to the test count. The sum
-charges exactly the executed branches and one return, even across several
-joins. Effects, throws, suspension and
-unproven joins retain the ordinary call. These hints are private to paired
-generated code and its runtime. Rebuild both together.
+A synchronous loop can reuse a managed argument copy or a string or
+schema constant. Execute the first assignment in place to establish an
+owner and charge its storage. A path back to the copy can reuse it while
+both slots still own the same value. Writing or consuming either slot,
+releasing it early or binding an exception to it clears the corresponding
+SSA validity bit. In a chain of copies, only a writer that actually
+executes invalidates the next copy. A catch that leaves both owners intact
+can retry directly. This never caches the contents of a referenced object
+or a parse result.
+
+## Projecting a borrowed return
+
+`uvm_aot_forward_ref` can return an original argument without a callee
+frame. For a direct return or up to seven verified Boolean branches AOT
+uses native selects, adjusting each longer edge by the difference from
+the shortest entry path. For larger forward graphs, copies, jumps and
+reassigned parameters, a live join uses an LLVM phi to select the actual
+argument index and the executed instruction count. Distinct origins can
+meet. Every incoming value must still be a live argument, and every
+possible origin of a branch condition must be verified Boolean. An
+alternate path that needs an effect or a throw executes the original
+callee from its entry. Selection only inspected materialized Boolean
+arguments, so no effect has to be replayed. Back edges, suspension,
+callee exception handlers and unresolved inputs exclude projection.
+General projections are bounded at 64 instructions
+and 64 alias joins each, with a 256-instruction expansion budget per caller.
+
+| Operand bits | Meaning |
+| --- | --- |
+| 0–7 | Selected argument index |
+| 8–11, 25–26 | Low four and high two bits of the selected return PC |
+| 12 | Transfer a source released at the next PC, unless borrowed from the parent |
+| 13–18 | Executed instructions before the return on this path |
+| 19–24 | Upper bound on extra copies that could own string bytes |
+
+Normally the caller materializes its argument window. A wrapper consisting
+of parameter copies, a forwarding call and its immediate return can pass
+the original parameter window instead. Resolve reordered and duplicate
+arguments to their original indices. In this case only, bits 24–31 of the
+window hold the number of skipped copies plus the logical callee arity
+minus one. The physical window already accounts for one copy. Suppress
+transfers and preserve the original charge for each skipped instruction.
+An intermediate checkpoint or release excludes this optimization.
+
+Check call depth and argument quota before entry. For possible temporary
+string owners, bound each copy by the total string bytes in the physical
+window. If the bound would exceed quota, `SCALAR_DECLINED` resumes the
+original call or wrapper before charging the skipped instructions, taking
+ownership or entering the profiler. That path executes copies and releases
+in order, preserving the exact failing PC even if a copy precedes a call
+depth failure. Otherwise check control and charge the selected path plus
+one return. These hints are private to paired generated code and its
+runtime. Rebuild both together.
 
 ## Direct control flow and initialization
 

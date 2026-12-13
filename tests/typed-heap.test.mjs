@@ -44,8 +44,11 @@ test('UVM38 benchmark uses closed class and mixed literal fields through local a
 	assert.ok(method.some(i => i.op === OP.MUL));
 	assert.ok(!method.some(i => [OP.CALL, OP.INVOKE, OP.INVOKE_METHOD].includes(i.op)));
 	assert.equal(flags, 0x103);
-	const [point] = body('startup').filter(i => i.op === OP.STRUCT_NEW);
-	assert.equal(point.c >>> 16, 4);
+	const layouts = body('startup').filter(i => i.op === OP.STRUCT_NEW);
+	assert.deepEqual(layouts.map(i => [i.c >>> 16, i.prototypeRep]), [
+		// Read-only Holder and its aliases are compiled to constants.
+		[4, REP.UNDEFINED], // Point has three sealed scalar fields.
+	]);
 	const allocation = body('classAllocation');
 	assert.ok(!allocation.some(i => i.op === OP.STRUCT_NEW));
 	assert.deepEqual(fields(allocation).map(i => i.op), [OP.FIELD_GET]);
@@ -53,7 +56,7 @@ test('UVM38 benchmark uses closed class and mixed literal fields through local a
 	for (const [name, expected] of [
 		['classFieldRead', [OP.FIELD_GET]],
 		['classFieldWrite', [OP.FIELD_SET, OP.FIELD_GET]],
-		['objectFieldRead', [OP.FIELD_GET]],
+		['objectFieldRead', []],
 	]) {
 		const code = body(name), accesses = fields(code);
 		assert.deepEqual(accesses.map(i => i.op), expected, name);
@@ -338,7 +341,7 @@ test('module consumers reuse immutable argument slots through immediate local al
 	await checkOutput(t, result.binary, ['11 14 3 6']);
 });
 
-test('module consumers preserve cells for replacement, escaped functions and observable identity', async t => {
+test('escaped functions keep closure identity while replacement and observable aliases keep cells', async t => {
 	const result = compile(`
 		class Counter { constructor(public x:number) {} }
 		let current=new Counter(2);
@@ -354,7 +357,9 @@ test('module consumers preserve cells for replacement, escaped functions and obs
 		console.log(update(),next(),alias===aliased,alias.x);
 		console.log(capture(),capture(),replace(),mutable.x);
 	`);
-	for (const name of ['update', 'next', 'same', 'capture', 'replace'])
+	assert.ok(!result.body('next').some(i => i.op === OP.CELL_GET));
+	assert.ok(result.body('next').some(i => i.op === OP.FIELD_SET));
+	for (const name of ['update', 'same', 'capture', 'replace'])
 		assert.ok(result.body(name).some(i => i.op === OP.CELL_GET), name);
 	await checkOutput(t, result.binary, ['3 5 10', '21 6 true 10', '6 7 11 6']);
 	assert.throws(() => compile(`
@@ -1136,7 +1141,7 @@ test('escaping mixed record uses checked numeric offsets and separate managed fi
 	])));
 	for (const extra of [', host: label, state: label', ', x: id, y: id, z: id']) {
 		const wide = compile(source.replace('active: true', 'active: true' + extra));
-		assert.ok(!wide.body('make').some(i => i.op === OP.STRUCT_NEW));
+		assert.deepEqual(wide.body('make').filter(i => i.op === OP.STRUCT_NEW).map(i => i.prototypeRep), [REP.NULL]);
 	}
 });
 

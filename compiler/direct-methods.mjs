@@ -1,6 +1,7 @@
 // SilicTS exact-instance method analysis. Project license not selected.
 import ts from 'typescript';
-import { assignedReceiver, receiverChoice, receiverOrigins, MAX_RECEIVER_TABLES } from './class-choices.mjs';
+import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
+import { parameterChoices } from './receiver-tables.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
@@ -23,7 +24,7 @@ function closedInputs(compiler) {
 	const callers = new Map(), written = new Set(), stores = new Map();
 	for (const fn of compiler.graph.functions) {
 		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.length && !fn.asteriskToken &&
-			fn.parameters.length && fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
+			fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
 				!p.initializer && !p.questionToken && !p.dotDotDotToken) &&
 			compiler.resolveSymbol(fn.name)?.declarations?.length === 1) callers.set(fn, []);
 	}
@@ -88,6 +89,24 @@ export function directMethodSites(compiler, records, numberProducer) {
 		if (!ts.isIdentifier(id)) return;
 		const symbol = compiler.resolveSymbol(id);
 		if (symbol?.declarations?.length === 1) return symbol.valueDeclaration;
+	}
+	// A synchronous identity helper returns an argument snapshot, even if
+	// subsequent arguments mutate the original local. Keep the call and all
+	// effects. Only its class provenance and branch selector pass through.
+	// A factory's own expression may prove a common target, never a selector
+	// belonging to a different activation.
+	function returned(call) {
+		if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
+		const fn = declaration(call.expression);
+		if (!inputs.callers.has(fn) || fn.typeParameters || fn.body?.statements.length !== 1) return;
+		const statement = fn.body.statements[0];
+		if (!ts.isReturnStatement(statement) || !statement.expression) return;
+		let value = statement.expression;
+		while (wrapper(value)) value = value.expression;
+		const param = declaration(value);
+		if (param && ts.isParameter(param) && param.parent === fn && !inputs.written.has(param))
+			return { argument: call.arguments[fn.parameters.indexOf(param)] };
+		if (ts.isNewExpression(value) || ts.isConditionalExpression(value)) return { factory: value };
 	}
 	function layout(node) {
 		if (!node || !records.has(node) || inputs.written.has(node)) return;
@@ -165,6 +184,9 @@ export function directMethodSites(compiler, records, numberProducer) {
 				for (let i = 1; members && (members.size || choices.has(members)) && i < calls.length; i++)
 					members = common(members, trace(calls[i].arguments[index]));
 			}
+		} else if (ts.isCallExpression(value)) {
+			const result = returned(value);
+			if (result) members = trace(result.argument ?? result.factory);
 		} else if (wrapper(value)) members = trace(value.expression);
 		else if (ts.isConditionalExpression(value)) members = common(trace(value.whenTrue), trace(value.whenFalse));
 		cache.set(value, members);
@@ -203,73 +225,6 @@ export function directMethodSites(compiler, records, numberProducer) {
 		}
 	}
 
-	// A private helper has a closed set of actual argument expressions.
-	// One tiny hidden selector can serve every virtual use of the same
-	// parameter. Its identity comes from concrete producers at the caller,
-	// independent of the parameter type or a narrowing inside the helper.
-	const parameters = new Map(), encodings = new Map();
-	function parameterChoice(access, key) {
-		let selector = declaration(access.expression);
-		// An unwritten alias in this activation preserves the original selector.
-		// A second activation cannot use the caller's local tag.
-		const owner = ts.findAncestor(access, ts.isFunctionLike);
-		for (let depth = 0; depth < 32 && selector && ts.isVariableDeclaration(selector); depth++) {
-			if (!lexical(selector) ||
-				!selector.initializer || !ts.isIdentifier(selector.name) || inputs.written.has(selector) ||
-				selector.end > access.pos || ts.findAncestor(selector, ts.isFunctionLike) !== owner) return;
-			selector = declaration(selector.initializer);
-		}
-		if (!selector || !ts.isParameter(selector) || inputs.written.has(selector)) return;
-		const fn = selector.parent, calls = inputs.callers.get(fn);
-		if (!calls?.length || fn.parameters.length >= 32 || owner !== fn) return;
-		if (!parameters.has(selector)) {
-			parameters.set(selector, undefined);
-			// Number actual layouts once per parameter. Calls may provide
-			// different subsets, repeat a layout or reverse their arm order.
-			// Each source branch stores the final ordinal directly, so there
-			// is no second lookup or condition evaluation at the call site.
-			const index = fn.parameters.indexOf(selector), tag = new Map(), table = [];
-			const ordinal = members => {
-				const found = table.indexOf(members);
-				return found < 0 ? table.push(members) - 1 : found;
-			};
-			for (const call of calls) {
-				const arg = call.arguments[index], members = origin(arg);
-				if (!members) return;
-				const source = choices.get(members)?.length > 1 && receiverOrigins(call, arg, choiceFacts);
-				tag.set(call, source
-					? { selector: source.selector, indices: source.arms.map(ordinal) }
-					: ordinal(members));
-				if (table.length > MAX_RECEIVER_TABLES) return;
-			}
-			if (table.length < 2) return;
-			// Two alternatives use a single JUMP_FALSE, where true is arm 0.
-			const encode = n => table.length === 2 ? n === 0 : n;
-			for (const [call, source] of tag) {
-				if (typeof source === 'number') {
-					tag.set(call, encode(source));
-					continue;
-				}
-				const values = source.indices.map(encode), key = values.join(',');
-				const maps = encodings.get(source.selector) ?? new Map();
-				if (!maps.has(key)) {
-					// Bound hidden registers for a receiver reused by many
-					// helpers with incompatible numbering.
-					if (maps.size >= 4) return;
-					maps.set(key, { selector: source.selector, values });
-					encodings.set(source.selector, maps);
-				}
-				tag.set(call, maps.get(key));
-			}
-			parameters.set(selector, { table, tag });
-		}
-		const plan = parameters.get(selector);
-		if (!plan) return;
-		const arms = plan.table.map(members => members.get(key));
-		if (arms.every(Boolean) && new Set(arms).size > 1)
-			return { selector, arms, key, tag: plan.tag };
-	}
-
 	// A lexical super call starts on the home class's base prototype even
 	// when a further subclass overrides the same method. Never substitute
 	// the derived receiver's lookup or treat static super as an instance.
@@ -287,16 +242,22 @@ export function directMethodSites(compiler, records, numberProducer) {
 	// exclude keys written via such views until the heap has sealed layouts.
 	// Numeric indices on arrays cannot overwrite ordinary member names.
 	const written = new Set(), branches = new Map();
-	const choiceFacts = { origin, declaration, written: inputs.written, lexical };
+	const choiceFacts = { origin, declaration, written: inputs.written, lexical, returned };
 	const assignments = new Map();
-	function assignedChoice(access, key) {
-		const selector = declaration(access.expression);
+	const parameterChoice = parameterChoices(compiler, inputs, choiceFacts, assignedPlan);
+	function assignedPlan(access, value) {
+		const selector = declaration(value);
 		if (!selector || !inputs.stores.has(selector) || selector.end > access.pos) return;
 		if (!assignments.has(selector)) assignments.set(selector,
 			assignedReceiver(selector, inputs.stores.get(selector), compiler, origin));
 		const plan = assignments.get(selector);
 		if (!plan || ts.findAncestor(access, ts.isFunctionLike) !== plan.owner) return;
-		const arms = plan.variants.map(members => members.get(key));
+		return { selector, table: plan.variants, stores: plan.stores };
+	}
+	function assignedChoice(access, key) {
+		const plan = assignedPlan(access, access.expression);
+		if (!plan) return;
+		const arms = plan.table.map(members => members.get(key));
 		if (!arms.every(Boolean)) return;
 		// Different constructors can inherit one implementation. Keep
 		// evaluating the actual mutable receiver but avoid a selector entirely.
@@ -304,7 +265,7 @@ export function directMethodSites(compiler, records, numberProducer) {
 		// Validate every store first. Larger sets can still share a single
 		// inherited body, but never generate a partial or unbounded selector.
 		if (arms.length > MAX_RECEIVER_TABLES) return;
-		return { choice: { selector, arms, key, stores: plan.stores } };
+		return { choice: { ...plan, arms, key } };
 	}
 	let arbitraryKeys = false, numericKeys = false;
 	function writeKey(key) {
@@ -332,8 +293,8 @@ export function directMethodSites(compiler, records, numberProducer) {
 			const assigning = ts.isAssignmentTarget(target);
 			const call = node.parent;
 			const choice = !member && name && !base && !ts.isOptionalChain(node) && !ts.isDeleteExpression(target.parent) &&
-				(members ? receiverChoice(node, node.expression, name, choiceFacts) ?? parameterChoice(node, name)
-					: assigned?.choice);
+				((members ? receiverChoice(node, node.expression, name, choiceFacts) : assigned?.choice)
+					?? parameterChoice(node, name));
 			const accessors = choice && choice.arms.every(s => s.get && (!assigning || s.set));
 			if (accessors || choice && ts.isCallExpression(call) && call.expression === node &&
 				!ts.isOptionalChain(call) && !call.arguments.some(ts.isSpreadElement) &&

@@ -206,5 +206,16 @@ export function moduleLiterals(compiler) {
 				!statement.declarationList.declarations.every(collect)) break;
 		}
 	}
-	return { values, ...closedReads(compiler, candidates) };
+	const { objects, reads } = closedReads(compiler, candidates);
+	// Unlike the inert prefix, these bindings may follow arbitrary effects.
+	// moduleOwner has proved initialization order for every alias, including
+	// uses reached through hoisted functions. Only erase literal data when
+	// every consumer is a direct read and no field can change.
+	for (const { root, pending, sites } of compiler.typedHeap?.literalOwners ?? []) {
+		const fields = dataFields(compiler, root.initializer);
+		if (!fields || !sites.every(([access, field]) => fields.has(field.key) && foldableRead(access))) continue;
+		for (const decl of pending) objects.add(compiler.resolveSymbol(decl.name));
+		for (const [access, field] of sites) reads.set(access, fields.get(field.key));
+	}
+	return { values, objects, reads };
 }

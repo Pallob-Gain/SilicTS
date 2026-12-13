@@ -62,14 +62,18 @@ The verifier checks every register bound, including the third read of `SEQ_SET` 
 
 The first argument of `STRUCT_NEW` is a class prototype, null for an ordinary literal or undefined for a sealed scalar record. Sealed allocations require the compiler to prove every field initializer and alias use. An ordinary layout hint allows the runtime to preserve a different incoming value by materializing normal properties. Sealed initialization rejects any incompatible value before publication.
 
-A tag-8 layout can designate up to two managed fields with kind 13.
-Their offsets count traced slots in declaration order, separately from
-the aligned numeric byte offsets. A mixed layout requires 1 through 32
-numeric bytes before final padding. Kind 13 cannot be used in a scalar
-field instruction or a sealed allocation. The compiler selects this
-layout for plain literals with at least two scalar fields and at most 31
-fields in total. Other literals use normal shapes. The collector traces
-each managed value and a change of scalar type materializes ordinary
+Kind 13 marks a traced, managed slot in a tag-8 layout. Its offset
+counts roots in declaration order, independently of numeric byte offsets.
+The verifier accepts up to 64 fields, 512 numeric bytes and 4,096 key
+bytes. A mixed layout needs at least one scalar. A scalar field
+instruction or sealed allocation cannot use kind 13.
+
+The source compiler builds mixed records with a complete `STRUCT_NEW`
+window of up to 31 fields. Small payloads use the existing one- or
+two-root storage. Above two roots or 32 numeric bytes the builder selects
+`wide-records` alongside `packed-records`. A single allocation holds an
+aligned numeric prefix followed by the initialized roots. The collector
+traces every managed slot. A change of scalar type materializes ordinary
 properties on the same object, preserving aliases.
 
 Both field operations use the layout kind numbering (primitive kinds 1–10, number 11, boolean 12). The package verifier rejects any nonzero high byte. Only [ABI v9 lowering](aot-abi-v9.md#scalar-field-loops) may add a one-based field position to that byte after verification. Reads and writes require the receiver to have the requested own data property with the exact kind. Writes also require a writable slot. Invalid operations are terminal typed violations. A shape on a structural parameter alone gives no such proof. The [object layout guide](../object-layout-guide.md) covers storage, escape analysis and native loops.
@@ -102,8 +106,9 @@ Every node starts with a `u8` tag. Multibyte operands use little-endian byte ord
 
 The compiler can construct a fresh ordinary `STRUCT_NEW` for
 `JSON.parse('{"x":1,"y":2}')` and its explicitly typed equivalent.
-Only a direct, complete string literal with a nonempty flat record of
-at most 16 distinct, unescaped keys and at most 4 KiB of UTF-8 qualifies.
+The input must be a proven constant string containing a nonempty flat
+record with at most 31 distinct, unescaped keys and at most 4 KiB of UTF-8.
+This includes immutable aliases and proven own fields of module constants.
 The record must fit a scalar or bounded mixed layout. A typed record
 must match every required key with no extras. Integer fields use the
 original decimal digits, including 64-bit values, with no wrapping.
@@ -113,9 +118,13 @@ order and the usual enumeration of numeric keys.
 
 Invalid, duplicate, optional, dynamic and unsupported inputs and the
 result-returning `decode` API keep runtime decoding. Error order and input
-limits stay on those paths. Each optimized evaluation still pays normal
-container, property and live string charges. Source text and schema data
-omitted from the executable no longer consume storage quota.
+limits stay on those paths. Each materialized record pays normal container,
+property and live string charges. A private local repeatedly assigned the
+same constant record in a loop may reuse it if all observations are
+read-only and no identity or alias escapes. A null initializer remains null
+until the first executed assignment. Key order, scalar kinds, exact bits and
+signed zero must match. Source text and schema data omitted from the
+executable no longer consume storage quota.
 
 #### Compiled field plans
 

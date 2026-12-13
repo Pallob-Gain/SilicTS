@@ -1,0 +1,264 @@
+// SilicTS interprocedural record arguments. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compileFileArtifact, compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
+import { readFileSync } from 'node:fs';
+import { instructionOffset } from './package-sections.mjs';
+import { compareTyped } from './typed-executors.mjs';
+
+function instructions({ binary, sourceMap }, name) {
+	const start = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === name).id);
+	return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => {
+		const at = start + i * 8;
+		return { op: binary[at], c: binary.readUInt32LE(at + 4) };
+	});
+}
+const compile = source => compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 38 });
+const native = op => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW, OP.VALUE_OP].includes(op);
+
+test('f32 record arguments become scalar function inputs with no materialized receiver', () => {
+	const app = compileFileArtifact('tests/fixtures/argument-layouts.ts', { packageVersion: 38 });
+	const measure = instructions(app, 'measure');
+	assert.deepEqual(measure.filter(i => i.op === OP.CALL).map(i => i.c >>> 16), [2, 3]);
+	assert.ok(!measure.some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
+	for (const name of ['calculate', 'combine']) {
+		const body = instructions(app, name);
+		assert.ok(body.some(i => i.op === OP.PRIMITIVE && (i.c & 255) === 9));
+		assert.ok(!body.some(i => native(i.op)));
+	}
+});
+
+const arithmetic = `
+	interface Pair { x: number; y: number }
+	function weighted(a: Pair, b: Pair, scale: number) {
+		const product = a.x * b.y;
+		return (product + a.y - b.x) * scale;
+	}
+	function test() {
+		const first = {x: 2, y: 4};
+		const second = {y: 6, x: 1};
+		const alias = first;
+		const before = weighted(alias, second, 2);
+		first.y++;
+		return before + weighted(first, alias, 3) + weighted(second, second, 1);
+	}
+	console.log(test());`;
+
+test('multiple receivers, repeated aliases and reordered keys keep one scalar implementation', async t => {
+	const app = compile(arithmetic);
+	for (const name of ['test', 'weighted']) assert.ok(!instructions(app, name).some(i => native(i.op)));
+	await compareTyped(t, arithmetic, ['80'], ir => {
+		assert.match(ir, /call double @uvm_aot_scalar_kernel_\d+\(double [^)]*, double [^)]*, double [^)]*, double [^)]*, double /);
+	});
+});
+
+test('reassignment and later argument effects observe original receiver and final field contents', async t => {
+	const source = `
+		interface Point { x:number; y:number }
+		function calc(p:Point, factor:number){ return p.x * factor + p.y; }
+		function run(){
+			let p={x:1,y:2};
+			const same=p;
+			const a=calc(p, same.x=4);
+			const b=calc(p, (p={x:11,y:20}).x);
+			console.log(a,b,same.x,p.x);
+		}
+		run();`;
+	await compareTyped(t, source, ['18 46 4 11'], () => {});
+});
+
+test('returns, private calls and caught failures propagate real owners', async t => {
+	const source = `
+		interface Box { n: number }
+		function choose(a: Box,b: Box,flag: boolean) { if(flag) return a; return b; }
+		function increment(item: Box) {
+			const alias = item;
+			alias.n++;
+			if(alias.n === 5) throw new Error('five');
+			return alias;
+		}
+		function run(a: Box, b: Box) {
+			let selected = a;
+			try { selected = increment(choose(a,b,false)); } catch (e) { console.log('caught', selected===a, b.n); }
+			selected = increment(choose(a,b,true));
+			console.log(selected === a, a.n, b.n);
+		}
+		run({n:2}, {n:4});`;
+	const code = instructions(compile(source), 'increment');
+	assert.ok(code.some(i => i.op === OP.FIELD_GET) && code.some(i => i.op === OP.FIELD_SET));
+	await compareTyped(t, source, ['caught true 5', 'true 3 5'], () => {});
+});
+
+test('hot owned fields survive throw, alias writes, and a second direct observer', async t => {
+	const source = `
+		interface Item { n: number }
+		function choose(a:Item,b:Item) {
+			if (a.n === 0) throw new Error('retry');
+			return b;
+		}
+		function show(p: Item) { console.log('visible', p.n); }
+		function loop(p: Item) {
+			let alias = p;
+			for (let i = 0; i < 4; i++) {
+				try { alias = choose(p, alias); } catch (e) { alias.n=1; }
+				alias.n++;
+			}
+			show(p);
+			console.log(p === alias, p.n);
+		}
+		loop({n:0});`;
+	const body = instructions(compile(source), 'loop');
+	assert.equal(body.filter(i => i.op === OP.FIELD_GET).length, 1);
+	assert.ok(body.findIndex(i => i.op === OP.FIELD_GET) < body.findIndex(i => i.op === OP.POLL));
+	await compareTyped(t, source, ['visible 5','true 5'], () => {});
+});
+
+test('an open edge, accessor, dynamic key or leaked alias invalidates the whole proof', async t => {
+	const source = `
+		interface P { readonly x:number }
+		function square(p:P) { const x=p.x; return x*x; }
+		const a={x:2};
+		const b={get x(){console.log('getter'); return 4;}};
+		console.log(square(a),square(b));`;
+	const checked = text => assert.ok(!instructions(compile(text), 'square').some(i => i.op === OP.FIELD_GET));
+	checked(source);
+	checked(source.replace('square(b)', 'square(a)').replace('const a={x:2};', 'const a={x:2}; const escaped=[a];'));
+	checked(source.replace('square(b)', 'square(a)').replace('const a={x:2};',
+		"const a:{x:number;[k:string]:number}={x:2}; const key:string='x'; a[key]=7;"));
+	await compareTyped(t, source, ['getter','4 16'], () => {});
+});
+
+test('private class formulas and helper aliases pass only the fields their bodies read', async t => {
+	const source = `
+		interface Metric { calc(v: number): number; readonly scale: number }
+		class Base {
+			constructor(public x:number, public y:number) {}
+			calc(v:number) { return this.x * v + this.y; }
+			get scale() { return this.y; }
+		}
+		class Derived extends Base {}
+		function read(sensor:Metric, value:number) {
+			const local = sensor;
+			return local.calc(value) + local.scale;
+		}
+		function relay(sensor:Metric, n:number) { return read(sensor,n); }
+		function run() {
+			const s = new Derived(2,3);
+			return relay(s,4);
+		}
+		console.log(run());`;
+	const app = compile(source);
+	assert.ok(!app.sourceMap.functions.some(fn => /__get_property|Base_constructor|_definition_/.test(fn.name)));
+	assert.ok(!instructions(app, 'run').some(i => native(i.op)));
+	for (const fn of ['read','relay']) {
+		const code = instructions(app, fn);
+		assert.ok(!code.some(i => native(i.op) || i.op === OP.INVOKE_METHOD));
+	}
+	assert.equal(instructions(app, 'relay').find(i => i.op === OP.CALL).c >>> 16, 3);
+	await compareTyped(t, source, ['14'], () => {});
+});
+
+test('wide owned records retain the same managed payload through borrowed return edges', async t => {
+	const source = readFileSync(new URL('./fixtures/native-record-owners.ts', import.meta.url), 'utf8');
+	assert.ok(instructions(compile(source), 'startup').some(i => i.op === OP.STRUCT_NEW));
+	await compareTyped(t, source, ['RECORDS_OK 2 F 10'], () => {});
+});
+
+test('recursive activations at the same allocation site keep separate owners', async t => {
+	const source = `
+		interface P { x:number }
+		function inner(p:P,n:number):P {
+			if (n===0) return p;
+			const alias=inner({x:5},0);
+			for (let i=0;i<2;i++){ console.log(alias.x); alias.x++; }
+			console.log('outer', p.x);
+			return p;
+		}
+		inner({x:1},1);`;
+	await compareTyped(t, source, ['5','6','outer 1'], () => {});
+});
+
+test('a factory returns distinct fixed layouts without retaining a constructor prototype', async t => {
+	const source = `
+		class Point { constructor(public x:f32, public y:f32){} }
+		function factory(x:f32, y:f32) { return new Point(x,y); }
+		const first = factory(f32(12), f32(14));
+		const second = factory(f32(1), f32(2));
+		first.x = f32(3);
+		console.log(Number(first.x), Number(second.y));`;
+	const app = compile(source);
+	assert.equal(instructions(app, 'factory').filter(i => i.op === OP.STRUCT_NEW).length, 1);
+	assert.ok(instructions(app, 'startup').some(i => i.op === OP.FIELD_SET));
+	assert.ok(!app.sourceMap.functions.some(fn => /Point_constructor|_definition_/.test(fn.name)));
+	await compareTyped(t, source, ['3 2'], () => {});
+});
+
+test('a late read-only mixed owner folds across aliases without folding an observable write', async t => {
+	const source = `
+		console.log('before');
+		const data = {name: 'lamp', count: 7};
+		function read() { const alias = data; return alias.name + ':' + data.count; }
+		const live = {name: 'lamp', count: 7};
+		function change() { const alias = live; alias.name = 'changed'; return live.name; }
+		console.log(read(), change(), read());`;
+	const app = compile(source);
+	assert.ok(!instructions(app, 'read').some(i => native(i.op) || i.op === OP.CELL_GET));
+	assert.ok(instructions(app, 'change').some(i => i.op === OP.VALUE_OP)); // mutable text retains a traced slot
+	await compareTyped(t, source, ['before','lamp:7 changed lamp:7'], () => {});
+});
+
+test('a switch branch can skip an alias initializer before creating a closure', () => {
+	const app = compile(`
+		console.log('start');
+		const data = {name: 'x', n: 1};
+		function use(k: number) {
+			switch (k) {
+				case 0: const alias = data; break;
+				case 1: const show = () => console.log(alias.name); show(); break;
+			}
+		}
+		use(1);`);
+	assert.ok(instructions(app, 'use').some(i => i.op === OP.CELL));
+	assert.ok(instructions(app, app.sourceMap.functions.find(fn => fn.name.startsWith('callback_')).name)
+		.some(i => i.op === OP.CELL_GET));
+});
+
+test('flat literal assignments reuse only private identical records and preserve zero-trip loops', async t => {
+	const source = `
+		interface Packet { value: number; label: string; on: boolean }
+		function cached(n: number) {
+			const input = '{"value":7,"label":"ok","on":true}';
+			let full = JSON.parse<Packet>(input);
+			let maybe: Packet | null = null;
+			for (let i = 0; i < n; i++) {
+				full = JSON.parse<Packet>(input);
+				if (i > 0) maybe = JSON.parse<Packet>(input);
+			}
+			return full.label + ':' + (maybe === null ? '-' : String(maybe.value));
+		}
+		function live(n: number) {
+			let full = JSON.parse<Packet>('{"value":7,"label":"ok","on":true}');
+			const first = full;
+			for (let i = 0; i < n; i++) {
+				full = JSON.parse<Packet>('{"value":7,"label":"ok","on":true}');
+				full.value++;
+			}
+			console.log(first === full, first.value, full.value);
+		}
+		function changed(n: number) {
+			let full = JSON.parse<Packet>('{"value":7,"label":"ok","on":true}');
+			for (let i = 0; i < n; i++) full = JSON.parse<Packet>('{"value":2,"label":"new","on":true}');
+			return full.value;
+		}
+		console.log(cached(0),cached(1),cached(4),changed(0),changed(2));
+		live(0);
+		live(3);`;
+	const app = compile(source);
+	const builds = name => instructions(app, name).filter(i => i.op === OP.STRUCT_NEW).length;
+	assert.equal(builds('cached'), 2); // one initialized, one conditional first assignment
+	assert.ok(instructions(app, 'cached').some(i => i.op === OP.TAG_TEST));
+	assert.equal(builds('live'), 2);
+	assert.equal(builds('changed'), 2);
+	await compareTyped(t, source, ['ok:- ok:- ok:7 7 2', 'true 7 7', 'false 7 8'], () => {});
+});

@@ -41,29 +41,49 @@ image is the acceptance check for removal of unused firmware code and data.
 
 | Stage | Implemented and checked | What still needs evidence or a stronger proof |
 |---|---|---|
-| S2a · classes and objects | Stable local aliases retain field registers. A selector covers up to sixteen distinct tables, sharing one evaluated argument window. [Twelve read-only overrides](../../tests/fixtures/receiver-distinct.ts) now share arithmetic over scalar slots. ES3C28P measured 0.744 µs per call after selection. | Larger sets can still share one inherited target. Varying targets above the limit use checked dispatch. Escaping objects retain identity. General mixed layouts and persistent module storage still need ownership proofs. |
+| S2a · classes and objects | [Private call graphs](../../compiler/argument-layouts.mjs) propagate layouts through arguments, aliases and factories. Private module owners survive callbacks and suspension. Mixed layouts can hold up to 31 fields in one allocation. Up to 256 receiver rows share a bounded dispatch plan. | A closed receiver needs proof at every call. Dynamic writes, escaping identities, open prototypes and oversized dispatch groups retain checked access or dispatch. A universal replacement heap and general decorated vtables are separate design work. |
 | S2b · typed JSON | Required, optional and reordered flat fields use explicit leaf actions, a bounded 64-key permutation and exact storage for escaped strings. [Mixed payload](../../tests/fixtures/typed-json-benchmark/mixed/main.ts) uses compiled runs, an alternate order cache and inline text. Full records measured 81.547 µs. | Larger or nested records keep general decoding. A mismatch replays the checked decoder for exact errors. Live service measurements still need the device owner. |
 | S2c · sequences and collections | Stable cursor aliases can avoid setup copies. Dense numeric callbacks use native masks and shifts. [Single-use packed mappers](../../tests/packed-blocks.test.mjs) can share argument registers with up to three computed locals and bounded aliases. | Escape, reentry, mutation and overlapping writes still prevent borrowing across callbacks. Continue invalidating any span that can move. |
 | S2d · firmware dependencies | Direct-only registration, post-lowering pruning and inherited override selection have linked marker checks. [Mixed SDK test](../../tests/firmware-pruning.test.mjs) retains GPIO and excludes inactive GUI, network, audio and filesystem imports. | Preserve effectful initializers, open dynamic lookup, indirect event targets and unknown native dependencies. Check markers for each new driver family. |
-| S3a · calls and references | Shared tails have exact per-edge charges. [Repeated calls](../../tests/fixtures/reference-shared-benchmark.ts) can stage two argument roots from one owner after last-use checks on return and exception paths. Small guarded returns can inline and preserve both owners. Proven numeric conversions stay native across scalar calls. | Other joins and changing roots need their own liveness proof. General reference SSA and unrestricted borrowing remain open. |
+| S3a · calls and references | Read-only record arguments become native parameters. Verified alias joins use SSA, terminal calls can forward reordered or repeated owners and shared tails retain exact charges. [Exception retry loop](../../tests/fixtures/reference-shared-benchmark.ts) measured 0.792 µs per iteration on ES3C28P. | Reentry, suspension, unproved liveness and observable mutations still require owners. The native alias proof is bounded. General reference-count inlining and unrestricted cross-frame borrowing remain open. |
 | S3b · closures and bindings | Selected ABI2 signatures use direct shims. Numeric helpers in methods, nested events and async activations can reuse local slots. [Reset and disposal](../../tests/async-host.test.mjs) exercise separate live callback cells. | Retained callbacks keep their own lifetime. Arbitrary native reentry, mutable shared captures and general event entry points retain managed boundaries. |
 | S4 · async and generators | Private async factories can use required owner parameters, masks and shifts, retaining a live binding across queued mutations. Counted ranges, suspension masks and idle wakeups remain enabled. | Escaping protocols, observable accessors and arbitrary cancellation keep full protocol handling. Live Voice Assistant and Echo Bot tests require the owner. |
 | S5 · memory and flash | Private string choices reuse an ordinal across reordered or partially overlapping switches. Mixed record and list sizes reuse compatible blocks within the existing two-slot cap. Immutable tables and opt-in host panic symbols remain available. | Larger pools and stack records still require evidence of lifetime, stack bounds, throughput and memory. Dynamic values remain owner-local. |
 
 ### Suggested next implementation
 
-Build on the [native receiver and telemetry controls](es3c28p-typed-checks.md#native-receivers-and-telemetry).
-The next proof should transfer the exact layout of an argument across every
-known call edge, including aliases. A guard like `read.count` can then use a
-fixed slot when the field is always an own data property. Preserve observable
-getters, throws, mutations, checkpoints and instruction charges. Require the
-[stack planner](../../tests/thread-stacks.test.mjs) and [hardware gates](#gate-rules)
-before expanding inline budgets. Measure escaping receivers with different
-method bodies separately from receivers that disappear.
+Use the [record argument and ownership controls](es3c28p-typed-checks.md#native-record-arguments-and-ownership)
+for call-boundary work. Extend only the cases that still need managed slots,
+starting with mixed references on nonterminal joins. Check allocation failure,
+recursion, catch paths, instruction charges and the [stack planner](../../tests/thread-stacks.test.mjs)
+before widening any proof. Compare a genuinely escaping class with a local
+instance whose allocation disappears. Preserve the [device gates](#gate-rules).
 
-For JSON, compare alternating key orders and nested records with stable
-telemetry. Keep the existing full, partial and reversed probes. Measure
-the extra flash and peak heap of any new specialization.
+Next candidates from the implementation review, in measurement order
+
+1. The [22-field Reading](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
+   requests 22 slots for both the full and partial payloads in
+   [flat_object](../../runtime/src/typed/decode.rs). At 16 bytes per slot
+   on ESP-IDF without BigInt this needs 352 bytes, above the 256-byte
+   [recycling limit](../../runtime/src/values.rs). Compare one cleared
+   schema-sized spare against the current speed profile. Preserve the
+   sole-owner, weak-reference and memory-pressure checks. Use changing
+   inputs and compare full, partial and reversed payloads, including peak
+   internal heap. Constant JSON assignment cannot measure this work.
+2. The [mixed storage path](../../runtime/src/record_layout.rs) revisits
+   keys and roots for storage accounting. Precompute the fixed key charge
+   on each trusted layout. Accumulate variable string charges as stores
+   succeed. Verify mutation, fallback and quota parity before enabling it.
+3. In [Music](../../examples/music/canvas.ts), `updateSide` still has four
+   property-call sites for the data and motion arrays in the emitted LLVM
+   IR. These occur before the pair loop. Test propagating verified private
+   factory return layouts to module owners. Check frame time under playback
+   before broadening specialization. Static site counts are not a timing
+   profile. For remaining direct calls, prove which arguments cannot hold
+   strings before skipping any runtime storage accounting.
+
+These are hypotheses. Measure each with a focused control before grouping
+accepted changes for a single workspace integration run.
 
 Track the [cycle collector](#7-hybrid-cycle-collection) separately.
 Preserve deterministic releases and prove acyclic programs can omit it.
@@ -933,7 +953,7 @@ So far the worktree has:
 
 ### 6.5 S2a: typed heap, structs, classes, interfaces, methods
 
-**Status** — Closed scalar class instances use fixed field offsets, including eligible instances retained in arrays. A sealed construction site can reserve one body and emit native stores. The compiler can replace suitable local, loop-carried and startup-only module objects with registers and resolve finite constructor choices. Mixed records can combine packed scalars with managed references. Eligible private consumers of a module instance share a direct receiver, including stable local alias chains. A receiver set that inherits one implementation shares its target. Assigned receivers can group identical member tables before applying the eight-way limit. The compiler also handles selected inherited initializers, mixed constructor parameters and closed sets of overrides. An array publication can transfer its last temporary directly into an existing slot. General persistent module storage, unrestricted mixed layouts and full virtual dispatch tables remain open.
+**Status** — [Closed record arguments](../object-layout-guide.md#passing-a-record-to-a-private-helper) can stay entirely in native registers. Fixed owners retain exact fields across private calls, factories, arrays and eligible callbacks. Read-only mixed literals can fold after arbitrary startup effects when initialization dominates every use. Wide mixed bodies are linked on demand. The bounded receiver planner groups inherited targets and emits balanced direct calls or scalar expressions. Observable identity, dynamic keys, decorators and open receivers retain their original semantics. The full replacement heap and opcode list below describe the original design, not prerequisites of the current encoding.
 
 **Goal:** objects have fixed layouts in one typed heap used by both executors, and calls are direct. This replaces property lookup, shapes and dictionaries for typed code.
 
@@ -1068,7 +1088,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.9 S3a: native calling convention, SSA references, Rule L
 
-**Status** — Private scalar calls support nested forward branches with exact executed-path accounting up to 8 levels and 128 expanded instructions. The compiler places candidate argument windows at the frame end and independently proves [read-only borrowing](../spec/aot-abi-v9.md#borrowing-a-synchronous-argument-window). Both executors apply [allocation-owner releases](../spec/package-v38.md#reference-lifetimes). Releasing every temporary regressed performance on the ES3C28P. Fixed code can stage stable reference arguments at first use, forward eligible borrowed results, select slots through acyclic shared tails and share unwind paths. A same-owner pair can be staged across verified catch retries. General reference SSA and unrestricted borrowing remain open.
+**Status** — Private scalar calls support nested forward branches with exact executed-path accounting up to 8 levels and 128 expanded instructions. [Borrowed return projection](../spec/aot-abi-v9.md#projecting-a-borrowed-return) tracks aliases across bounded control flow and terminal argument permutations. Both executors respect [allocation-owner releases](../spec/package-v38.md#reference-lifetimes). A stageable argument retains its owner through verified retries. Writes, transfers, exception bindings and releases invalidate reuse. Read-only record helpers can take separate native scalars. Unrestricted SSA references, inline reference counting and full per-function cleanup ladders remain design goals for paths outside these proofs.
 
 **Goal:** native references live in SSA registers, with inline retain and release, +0 borrowed parameters, `fastcc` typed calls, and string constants as flash addresses.
 

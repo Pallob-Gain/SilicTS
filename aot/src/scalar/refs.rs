@@ -1,12 +1,22 @@
 // SilicTS fixed AOT reference staging. Project license not selected.
-//! A loop often re-copies an immutable argument into the same private slot.
-//! Keep the first real copy at its original PC (including its quota check).
-//! If neither slot can change, the staged root and charge are already exact
-//! on later iterations. Only a local SSA bit is needed, never a heap address.
+//! Preserve the first quota-bearing copy at its original PC. Track actual
+//! root validity through loop edges and exception handlers. LLVM receives
+//! only slot indices and validity bits, never managed addresses.
 use super::{Analysis, Constant, Function, Operation, Program};
 use crate::values::writes;
 use std::collections::BTreeSet;
 use std::fmt::Write;
+
+pub(super) fn retire(caller: &Function, pc: usize, destination: usize, source: usize) -> usize {
+    if source != destination && caller.releases_at(pc + 1).any(|row| {
+        let bit = source.wrapping_sub(row.first as usize);
+        bit < 32 && row.dead & (1 << bit) != 0
+    }) {
+        uvm_runtime::aot::FORWARD_TAKE
+    } else {
+        0
+    }
+}
 
 /// Keep a borrowed result as an SSA slot index, never a pointer into the
 /// relocatable register arena. Charge the executed arm and preserve the
@@ -16,16 +26,11 @@ pub(super) fn projection(
     pc: usize, target: usize, destination: usize, arguments: usize,
     native_uses: Option<&crate::values::NativeUses>,
 ) -> Option<String> {
-    use uvm_runtime::aot::{BORROW_SUFFIX, FORWARD_DEPTH_SHIFT, FORWARD_PC_SHIFT, FORWARD_TAKE};
+    use uvm_runtime::aot::{BORROW_SUFFIX, FORWARD_DEPTH_SHIFT, FORWARD_PC_SHIFT};
     let first = arguments & 0xffff;
     let operand = |parameter: usize, return_pc: usize, depth: usize| {
-        let source = first + parameter;
-        let retire = source != destination && caller.releases_at(pc + 1).any(|row| {
-            let bit = source.wrapping_sub(row.first as usize);
-            bit < 32 && row.dead & (1 << bit) != 0
-        });
         parameter | (return_pc << FORWARD_PC_SHIFT) | (depth << FORWARD_DEPTH_SHIFT)
-            | if retire { FORWARD_TAKE } else { 0 }
+            | retire(caller, pc, destination, first + parameter)
     };
     if let Some(parameter) = program.reference_result(caller, target, arguments) {
         return Some(operand(parameter, 0, 0).to_string());
@@ -107,223 +112,157 @@ pub(super) fn projection(
     Some(arms.swap_remove(0))
 }
 
-/// A transfer after the loop may invalidate a whole-function proof.
-/// Only paths from CALL back to itself can observe a staged copy twice.
-/// Preserve both argument roots through a return or a thrown exception.
-fn shared_arguments(staged: &mut BTreeSet<usize>, p: &Program, f: &Function, analysis: &Analysis) {
-    use crate::values::{successors, NativeUses};
-    use Operation::{Call, Value};
-
-    let n = f.blocks.len();
-    if staged.len() >= 8 || n > 4096 || f.registers > 256 {
-        return;
-    }
-    let mut incoming = Vec::new();
-    let mut live = None;
-    for group in f.blocks.windows(3).filter(|g| matches!(g[2].operation, Call { .. })).take(64) {
-        let [left, right, call] = group else { unreachable!() };
-        let Call { target, arguments, .. } = call.operation else { continue };
-        let Value { opcode: 3, a, b: owner, c: 0 } = left.operation else { continue };
-        let Value { opcode: 3, a: b, b: other, c: 0 } = right.operation else { continue };
-        if owner != other || owner == a || owner == b || a < f.arity || b != a + 1 || arguments != ((2 << 16) | a)
-            || [owner, a, b].iter().any(|&r| analysis.kinds[r].native())
-            || analysis.pure[left.pc] || analysis.pure[right.pc]
-            || staged.contains(&left.pc) && staged.contains(&right.pc)
-            || p.call_window(f, target, arguments) & uvm_runtime::aot::BORROW_SUFFIX == 0
-        {
-            continue;
-        }
-        if incoming.is_empty() {
-            live = NativeUses::all(f);
-            incoming.resize_with(n, Vec::new);
-            for block in &f.blocks {
-                successors(f, block.pc, |next| incoming[next].push(block.pc));
-                if let Some(catch) = block.catch { incoming[catch.block].push(block.pc); }
-            }
-        }
-        let Some(live) = &live else { return };
-        // The call is the last consumer of the staged slots on both exits.
-        // The original owner can stay live, including in the catch handler.
-        if incoming[right.pc].as_slice() != [left.pc] || incoming[call.pc].as_slice() != [right.pc]
-            || [a, b].iter().any(|&r| live.needs(call.pc + 1, r)
-                || call.catch.is_some_and(|c| live.needs(c.block, r)))
-        {
-            continue;
-        }
-        let mut reaches = vec![false; n];
-        let mut work = vec![call.pc];
-        while let Some(pc) = work.pop() {
-            if !std::mem::replace(&mut reaches[pc], true) {
-                work.extend_from_slice(&incoming[pc]);
-            }
-        }
-        // Intersect with forward reachability, including retries through
-        // handlers. Only the two original copies may change these slots.
-        let roots = [owner, a, b];
-        work.push(call.pc);
-        let mut repeat = false;
-        let mut stable = true;
-        while let Some(pc) = work.pop() {
-            if !std::mem::replace(&mut reaches[pc], false) { continue; }
-            let block = &f.blocks[pc];
-            successors(f, pc, |next| work.push(next));
-            if let Some(catch) = block.catch {
-                stable &= !roots.contains(&catch.register);
-                work.push(catch.block);
-            }
-            if pc == left.pc || pc == right.pc {
-                repeat = true;
-            } else {
-                stable &= !writes(block.operation).into_iter().flatten().any(|r| roots.contains(&r));
-                if let Value { opcode: 3, b, c, .. } = block.operation {
-                    stable &= c == 0 || !roots.contains(&b);
-                }
-            }
-            stable &= !f.releases_at(pc).any(|row| roots.iter().any(|&reg| {
-                let bit = reg.wrapping_sub(row.first as usize);
-                bit < 32 && row.dead & (1 << bit) != 0
-            }));
-            if !stable { break; }
-        }
-        if repeat && stable {
-            staged.insert(left.pc);
-            if staged.len() == 8 { return; }
-            staged.insert(right.pc);
-            if staged.len() == 8 { return; }
-        }
-    }
-}
-
+/// A valid bit means the same pair of slots still owns the same value,
+/// not that the referenced object is immutable. Mutation through an alias
+/// is visible through both owners. No pointer survives a call or a poll.
 #[derive(Default)]
-pub(super) struct Staged(BTreeSet<usize>);
+pub(super) struct Staged {
+    slots: BTreeSet<usize>,
+    invalidate: std::collections::BTreeMap<usize, Vec<usize>>,
+    on_write: std::collections::BTreeMap<usize, Vec<usize>>,
+}
 
 impl Staged {
     pub(super) fn plan(p: &Program, f: &Function, analysis: &Analysis) -> Self {
+        use crate::values::successors;
+        use Operation::{Branch, Jump, Value};
+
         let mut staged = Self::default();
         if f.is_async || f.is_generator || analysis.suspends || f.verified_tags.is_empty() {
             return staged;
         }
-        let mut until = vec![0; f.blocks.len()];
-        let mut writers = vec![0u32; f.registers];
-        let mut unstable = vec![false; f.registers];
+        let n = f.blocks.len();
+        let mut until = vec![0; n];
+        let mut writes_at = vec![BTreeSet::new(); f.registers];
+        let mut incoming = vec![BTreeSet::new(); f.registers];
         for block in &f.blocks {
-            for r in writes(block.operation).into_iter().flatten() {
-                writers[r] += 1;
+            for reg in writes(block.operation).into_iter().flatten() {
+                writes_at[reg].insert(block.pc);
             }
-            // Every cycle contains a backward edge. Include exceptional
-            // edges too. Extra marked PCs only make the proof conservative.
+            // A late transfer can consume a register without writing it.
+            // Forwarded/packed transfers have a corresponding successor kill.
+            if let Value { opcode: 3, b, c, .. } = block.operation {
+                if c != 0 {
+                    writes_at[b].insert(block.pc);
+                }
+            }
+            // Count exceptional back edges too. A catch binding is installed
+            // before the handler executes, not when the protected call starts.
             let mut edge = |target: usize| until[target] = until[target].max(block.pc + 1);
             if let Some(catch) = block.catch {
                 edge(catch.block);
-                unstable[catch.register] = true;
+                incoming[catch.register].insert(catch.block);
             }
             match block.operation {
-                Operation::Jump { target } | Operation::Branch { when_false: target, .. } => edge(target),
-                Operation::Value { opcode: 3, b, c, .. } if c != 0 => unstable[b] = true,
+                Jump { target } | Branch { when_false: target, .. } => edge(target),
                 _ => {}
             }
         }
         for row in &f.releases {
             let mut mask = row.dead;
             while mask != 0 {
-                unstable[row.first as usize + mask.trailing_zeros() as usize] = true;
+                incoming[row.first as usize + mask.trailing_zeros() as usize].insert(row.pc as usize);
                 mask &= mask - 1;
             }
         }
+
+        // Stage only if there is a clean path from the first copy back
+        // to itself. Stop at the first invalidation on every other path.
+        // Each of those writes clears the bit in that block, so a join
+        // selects the right fact even if the new value is a different root.
+        // Cap optional proof work and emitted flags, never correctness.
         let mut end = 0;
-        let mut stable = vec![false; f.registers];
-        for r in 0..f.arity {
-            stable[r] = writers[r] == 0 && !unstable[r];
-        }
+        let mut budget = 256 * 1024;
+        let mut seen = vec![usize::MAX; n];
         for block in &f.blocks {
             let pc = block.pc;
             end = end.max(until[pc]);
-            if pc >= end {
-                // Outside every possible cycle a unique writer executes at
-                // most once. An input parameter has an additional definition.
-                for r in writes(block.operation).into_iter().flatten() {
-                    stable[r] = r >= f.arity && writers[r] == 1 && !unstable[r];
-                }
+            if pc >= end || analysis.pure[pc] {
                 continue;
             }
-            let slot = match block.operation {
-                Operation::Value { opcode: 3, a, b, c: 0 } if stable[b] && !analysis.kinds[b].native() => a,
-                Operation::Value { opcode: 0, a, b, .. } if matches!(p.constants.get(b), Some(Constant::String(_))) => a,
+            let (slot, owner) = match block.operation {
+                Value { opcode: 3, a, b, c: 0 } if a != b && !analysis.kinds[b].native() => (a, Some(b)),
+                Value { opcode: 0, a, b, .. }
+                    if matches!(p.constants.get(b), Some(Constant::String(_) | Constant::JsonSchema(_))) => (a, None),
                 _ => continue,
             };
-            if slot >= f.arity && writers[slot] == 1 && !unstable[slot]
-                && !analysis.pure[pc] && !analysis.kinds[slot].native()
-            {
-                staged.0.insert(pc);
-                // Bound live flags and generated branches even on unusually
-                // large application functions.
-                if staged.0.len() == 8 { break; }
+            let roots = || Some(slot).into_iter().chain(owner);
+            if slot < f.arity || analysis.kinds[slot].native() || roots().any(|r| incoming[r].contains(&pc)) {
+                continue;
             }
-        }
-        // The allocator can reuse the schema and source registers before or
-        // after a loop. For one-entry loops we need stability only between
-        // visits to the staging PC. Keep the first quota-bearing copy and
-        // each actual parse, including its allocation, identity and errors.
-        if staged.0.len() < 8 && f.handlers.is_empty() && f.blocks.len() <= 4096
-            && !f.blocks.iter().any(|b| b.catch.is_some())
-        {
-            use Operation::{Branch, Jump, Value as V};
-            for end in f.blocks.iter().filter(|b| matches!(b.operation, Jump { target } if target < b.pc)).take(32) {
-                let Jump { target: start } = end.operation else { unreachable!() };
-                if end.pc - start > 96 { continue; }
-                let body = &f.blocks[start..=end.pc];
-                if !body.iter().any(|b| matches!(b.operation, V { opcode: 55, b: 129 | 209 | 210, .. })) {
+            let mut repeat = false;
+            let mut invalidations = Vec::new();
+            let mut work = Vec::new();
+            successors(f, pc, |next| work.push(next));
+            while let Some(at) = work.pop() {
+                if seen[at] == pc {
                     continue;
                 }
-                // No outer back edge or skipped initialization can revisit
-                // this region after the source was reassigned elsewhere.
-                if f.blocks[end.pc + 1..].iter().any(|b| matches!(b.operation,
-                    Jump { target } | Branch { when_false: target, .. } if target <= end.pc))
-                    || body.iter().any(|b| matches!(b.operation,
-                        Jump { target } | Branch { when_false: target, .. } if target < start))
-                { continue; }
-                let mut changed = vec![0u32; f.registers];
-                for b in body {
-                    for r in writes(b.operation).into_iter().flatten() { changed[r] += 1; }
-                    if let V { opcode: 3, b: r, c, .. } = b.operation {
-                        if c != 0 { changed[r] += 2; }
+                if budget == 0 {
+                    return staged;
+                }
+                budget -= 1;
+                seen[at] = pc;
+                if at == pc {
+                    repeat = true;
+                    continue;
+                }
+                if roots().any(|r| writes_at[r].contains(&at) || incoming[r].contains(&at)) {
+                    // A staged writer may skip its copy entirely. In that
+                    // case the consumer still owns the correct value. A
+                    // release or catch binding always runs before the skip.
+                    let on_write = staged.slots.contains(&at) && !roots().any(|r| incoming[r].contains(&at));
+                    invalidations.push((at, on_write));
+                    if invalidations.len() > 16 {
+                        break;
                     }
-                    for row in f.releases_at(b.pc) {
-                        let mut mask = row.dead;
-                        while mask != 0 {
-                            changed[row.first as usize + mask.trailing_zeros() as usize] += 2;
-                            mask &= mask - 1;
-                        }
+                    if !on_write {
+                        continue;
                     }
                 }
-                for b in body {
-                    let slot = match b.operation {
-                        V { opcode: 0, a, b, .. } if matches!(p.constants.get(b), Some(Constant::JsonSchema(_))) => a,
-                        V { opcode: 3, a, b, c: 0 } if changed[b] == 0 && !analysis.kinds[b].native() => a,
-                        _ => continue,
-                    };
-                    if changed[slot] == 1 && !analysis.pure[b.pc] && !analysis.kinds[slot].native() {
-                        staged.0.insert(b.pc);
-                        if staged.0.len() == 8 { return staged; }
-                    }
+                successors(f, at, |next| work.push(next));
+                if let Some(catch) = f.blocks[at].catch {
+                    work.push(catch.block);
+                }
+            }
+            if repeat && invalidations.len() <= 16 {
+                staged.slots.insert(pc);
+                for (at, on_write) in invalidations {
+                    let map = if on_write { &mut staged.on_write } else { &mut staged.invalidate };
+                    map.entry(at).or_default().push(pc);
+                }
+                if staged.slots.len() == 8 {
+                    break;
                 }
             }
         }
-        shared_arguments(&mut staged.0, p, f, analysis);
         staged
     }
 
     pub(super) fn entry(&self, out: &mut String) {
-        for pc in &self.0 {
+        for pc in &self.slots {
             writeln!(out, "  %staged_{pc} = alloca i1\n  store i1 false, ptr %staged_{pc}").unwrap();
         }
     }
 
+    pub(super) fn invalidate(&self, out: &mut String, start: usize, end: usize) {
+        for (_, consumers) in self.invalidate.range(start..end) {
+            for pc in consumers {
+                writeln!(out, "  store i1 false, ptr %staged_{pc}").unwrap();
+            }
+        }
+    }
+
     pub(super) fn skip_repeat(&self, out: &mut String, pc: usize, next: &str) {
-        if self.0.contains(&pc) {
+        if self.slots.contains(&pc) {
             // MOVE and CONST can only finish or trap. On failure this local
             // flag dies with the current frame and cannot be observed.
             writeln!(out, "  %already_{pc} = load i1, ptr %staged_{pc}\n  br i1 %already_{pc}, label %{next}, label %stage_{pc}\nstage_{pc}:\n  store i1 true, ptr %staged_{pc}").unwrap();
+            if let Some(consumers) = self.on_write.get(&pc) {
+                for consumer in consumers {
+                    writeln!(out, "  store i1 false, ptr %staged_{consumer}").unwrap();
+                }
+            }
         }
     }
 }

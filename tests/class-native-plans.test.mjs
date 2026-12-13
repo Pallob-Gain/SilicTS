@@ -77,7 +77,7 @@ test('mixed classes retain managed identities and pass one module instance throu
 	}
 });
 
-test('mixed class construction retains ordinary storage outside inline layout bounds', () => {
+test('mixed class construction uses wide bodies and leaves reference-only data in ordinary storage', () => {
 	const { body } = inspect(`
 		class Big {constructor(public one:number,public two:number,public three:number,public four:number,public five:number,public name:string){}}
 		class Many {constructor(public one:number,public a:string,public b:string,public c:string){}}
@@ -86,7 +86,8 @@ test('mixed class construction retains ordinary storage outside inline layout bo
 		function many(){return new Many(1,'a','b','c');}
 		function only(){return new TextOnly('a','b');}
 		console.log(big().name,many().a,only().b);`);
-	for (const name of ['big','many','only']) assert.ok(!body(name).some(i => i.op === OP.STRUCT_NEW));
+	for (const name of ['big','many']) assert.ok(body(name).some(i => i.op === OP.STRUCT_NEW));
+	assert.ok(!body('only').some(i => i.op === OP.STRUCT_NEW));
 });
 
 const dispatch = `
@@ -195,7 +196,7 @@ test('persistent receivers pass through const chains and trace mixed single-scal
 	assert.ok(body('increment').some(i => i.op === OP.VALUE_OP && i.b === VALUE.SET));
 });
 
-test('persistent aliases that cross activations or escape preserve their original storage', () => {
+test('escaping callbacks copy a stable receiver while escaping objects keep checked access', () => {
 	const { body } = inspect(`
 		class Gauge {constructor(public value:number){}}
 		const shared=new Gauge(1), state={total:1, label:'a'};
@@ -203,7 +204,9 @@ test('persistent aliases that cross activations or escape preserve their origina
 		function get(){const first=state; const next=first;next.total++;return next;}
 		const f=capture();
 		console.log(f(), f(), get()===state);`);
-	for (const fn of ['capture','get']) assert.ok(body(fn).some(i => i.op === OP.CELL_GET), fn);
+	assert.ok(!body('capture').some(i => i.op === OP.CELL_GET));
+	assert.ok(body('capture').some(i => i.op === OP.CLOSURE));
+	assert.ok(body('get').some(i => i.op === OP.CELL_GET));
 });
 
 const stableAliases = `
@@ -530,6 +533,9 @@ test('a full receiver table coalesces alternating inherited accessors and mixed 
 	assert.deepEqual(targets('exerciseFamily').filter(name => name.endsWith('_score')).sort(),
 		['Family_score','Family_score','OtherFamily_score','OtherFamily_score']);
 	assert.equal(targets('consumeFamily').length, 16);
+	// The two alternating accessor implementations share a single boolean
+	// selector, independent of the helper's sixteen distinct methods.
+	assert.equal(body('exerciseFamily').filter(i => i.op === OP.LT).length, 0);
 	const calls = body('consumeFamily').filter(i => i.op === OP.CALL);
 	assert.deepEqual([...new Set(calls.map(i => i.argc))].sort(), [3,4]);
 	assert.equal(new Set(calls.map(i => i.start + i.argc)).size, 1);
@@ -537,27 +543,92 @@ test('a full receiver table coalesces alternating inherited accessors and mixed 
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD), name);
 });
 
-test('a seventeenth distinct override never dispatches through a truncated selector', () => {
+const many = (() => {
 	const variants = Array.from({ length: 17 }, (_, i) =>
-		`class V${i} extends Base {override run(){return ${i};}}`).join('\n');
-	const calls = Array.from({ length: 17 }, (_, i) => `consume(new V${i}())`).join(',');
-	const stores = Array.from({ length: 16 }, (_, i) => `if(k===${i+1}) item=new V${i+1}();`).join('\n');
-	const { body } = inspect(`
-		class Base {run(){return -1;} shared(k:number){return k+5;}}
+		`class W${i} extends WideBase {override run(){return ${i};}}`).join('\n');
+	const calls = Array.from({ length: 17 }, (_, i) => `consumeWide(new W${i}())`).join(',');
+	const stores = Array.from({ length: 16 }, (_, i) => `if(k===${i+1}) item=new W${i+1}();`).join('\n');
+	return `
+		class WideBase {run(){return -1;} shared(k:number){return k+5;}}
 		${variants}
-		function consume(v:Base){const n=v.run();return n+1;}
-		function select(k:number){
-			let item:Base=new V0();
+		function consumeWide(v:WideBase){const n=v.run();return n+1;}
+		function selectWide(k:number){
+			let item:WideBase=new W0();
 			${stores}
 			return item.run()+item.shared(k);
 		}
-		console.log(${calls},select(16));`);
-	for (const name of ['consume','select'])
-		assert.equal(body(name).filter(i => i.op === OP.INVOKE_METHOD).length, 1);
+		console.log(${calls},selectWide(16));`;
+})();
+
+test('seventeen distinct overrides keep every target and one inherited implementation', () => {
+	const { body, targets } = inspect(many);
+	for (const name of ['consumeWide','selectWide']) {
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
+		assert.equal(new Set(targets(name).filter(name => name.endsWith('_run'))).size, 17);
+	}
+	assert.equal(targets('selectWide').filter(name => name === 'WideBase_shared').length, 1);
+});
+
+const chain = `
+interface StepOp {run(x:number):number; extra():number}
+class AddOp {run(x:number){return x+1} extra(){return 3}}
+class ScaleOp {run(x:number){return x*3} extra(){return 4}}
+class OffsetOp extends ScaleOp {override run(x:number){return x-1}}
+function finalStep(item:StepOp,x:number){const n=item.run(x);return n+1}
+function relayStep(item:StepOp,x:number){
+	const alias=(item as StepOp);
+	return finalStep(alias,x)+item.extra();
+}
+function enterStep(item:StepOp,x:number){return relayStep(item,x)+1}
+function exchangeStep(flag:boolean){
+	let obj:StepOp=new AddOp();
+	if(flag)obj=new ScaleOp();
+	return enterStep(obj,3);
+}
+function chooseStep(flag:boolean){
+	const obj:StepOp=flag?new ScaleOp():new AddOp();
+	return enterStep(obj,7);
+}
+console.log(exchangeStep(false),exchangeStep(true),chooseStep(false),chooseStep(true),finalStep(new OffsetOp(),5));
+function keepStep(item:StepOp){return item;}
+function makeStep(){return new ScaleOp();}
+function shadowStep(flag:boolean){
+	const item=keepStep((flag?new AddOp():new ScaleOp()) as StepOp);
+	let sum=0;
+	{ const item=makeStep(); sum+=item.run(2); }
+	return sum+item.run(2);
+}
+function changeStep(item:StepOp,next:StepOp){item=next;return item;}
+function changedStep(){return changeStep(new AddOp(),new ScaleOp()).run(2);}
+console.log(shadowStep(true),shadowStep(false),changedStep());`;
+
+test('one selector survives nested calls, aliases, mutable stores and a larger downstream family', () => {
+	const { body, targets } = inspect(chain);
+	assert.deepEqual(targets('finalStep').sort(), ['AddOp_run','OffsetOp_run','ScaleOp_run']);
+	assert.deepEqual(targets('relayStep').sort(), ['AddOp_extra','ScaleOp_extra','finalStep']);
+	assert.deepEqual(targets('shadowStep').filter(name => name.endsWith('_run')).sort(),
+		['AddOp_run','ScaleOp_run','ScaleOp_run']);
+	assert.ok(body('changedStep').some(i => i.op === OP.INVOKE_METHOD));
+	for (const name of ['enterStep','relayStep','finalStep'])
+		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
+	for (const name of ['enterStep','relayStep']) {
+		const calls = body(name).filter(i => i.op === OP.CALL && i.argc === 3);
+		assert.equal(calls.length, 1);
+	}
+});
+
+test('forwarding cannot invent a selector for captured or escaped parameters', () => {
+	const captured = chain.replace('function enterStep', 'let bias=1; function enterStep')
+		.replace('return relayStep(item,x)+1', 'return relayStep(item,x)+bias');
+	const escaped = chain + '\nconst indirect=relayStep; console.log(indirect(new ScaleOp(),2));';
+	for (const source of [captured, escaped]) {
+		const { body } = inspect(source);
+		assert.ok(body('finalStep').some(i => i.op === OP.INVOKE_METHOD));
+	}
 });
 
 test('mixed layout and closed selector execution agree across interpreter and native resets', { timeout: 300000 }, async t => {
-	await compareTyped(t, mixed + dispatch + persistent + remapped + wide, [
+	await compareTyped(t, mixed + dispatch + persistent + remapped + wide + many + chain, [
 		'6 8 new',
 		'idle! 4 true 4',
 		'3 B true',
@@ -569,5 +640,8 @@ test('mixed layout and closed selector execution agree across interpreter and na
 		'34 25',
 		'36 66 21 32 13 11 22 13',
 		...family.map(i => String((123 + i + (i % 2 ? 6 : 0)) * 10 + 4)),
+		'1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 37',
+		'9 15 13 27 5',
+		'9 12 6',
 	], () => {});
 });

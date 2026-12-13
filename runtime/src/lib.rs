@@ -874,6 +874,9 @@ impl Package {
             .any(|value| matches!(value, Value::RecordLayout(_)))
         {
             language_features.push("packed-records");
+            if self.constants().iter().any(|value| matches!(value, Value::RecordLayout(layout) if layout.wide())) {
+                language_features.push("wide-records");
+            }
         }
         #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
         if self

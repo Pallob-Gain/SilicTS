@@ -449,14 +449,32 @@ impl Machine<'_> {
     /// physical frame is required. Only the escaping result gets an owner.
     pub(super) fn forward_ref(&mut self, callee: usize, destination: usize, window: usize, operand: usize) -> i32 {
         let parameter = operand & 255;
-        let return_pc = (operand & (aot::FORWARD_TAKE - 1)) >> aot::FORWARD_PC_SHIFT;
-        let depth = operand >> aot::FORWARD_DEPTH_SHIFT;
-        let (args, _) = match self.checked_arguments(callee, destination, window) {
+        let return_pc = ((operand & (aot::FORWARD_TAKE - 1)) >> aot::FORWARD_PC_SHIFT)
+            | ((operand >> aot::FORWARD_PAGE_SHIFT) << 4);
+        let depth = (operand >> aot::FORWARD_DEPTH_SHIFT) & (aot::FORWARD_LIMIT - 1);
+        let copies = (operand >> aot::FORWARD_SCRATCH_SHIFT) & (aot::FORWARD_LIMIT - 1);
+        let prefix = window >> aot::FORWARD_PREFIX_SHIFT;
+        let roots = window & ((1 << aot::FORWARD_PREFIX_SHIFT) - 1);
+        let (args, argument_strings) = match self.checked_arguments(callee, destination, roots) {
             Ok(input) => input,
+            // A preceding MOVE could have failed before CALL reached a
+            // depth or quota limit. Retry that prefix in its original order.
+            Err(_) if prefix != 0 => return aot::SCALAR_DECLINED,
             Err(error) => return self.trap(error),
         };
-        if depth > 7 || parameter >= args.len() || self.budget != 0 {
+        if return_pc >= aot::FORWARD_LIMIT || depth > return_pc || parameter >= args.len() || self.budget != 0 {
             return self.trap(typed::panic::BAD_PROJECTION);
+        }
+        // Every skipped copy holds at most the string bytes already in
+        // the incoming window. Ignore overwrites and releases for this
+        // upper bound. Near quota, the original code must perform each
+        // assignment in order and report the exact trapping MOVE.
+        if (copies != 0 || prefix != 0) && argument_strings != 0 {
+            let live = *self.live_strings + self.suspended_strings + self.register_strings;
+            let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+            if live + bound + argument_strings * (1 + copies + prefix) > MAX_STRING_STORAGE_BYTES {
+                return aot::SCALAR_DECLINED;
+            }
         }
         #[cfg(feature = "profiling")]
         self.native.profiler.enter(callee, false, self.call_depth() as usize + 1);
@@ -2616,6 +2634,65 @@ mod accounting_tests {
                 assert!(m.suspended.is_empty());
             });
         }
+    }
+
+    #[test]
+    fn virtual_prefix_declines_before_depth_or_copy_limits() {
+        let mut child = function(vec![instruction(16, 0, 0, 0)], 2);
+        child.arity = 2;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 4), child];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[], &functions, |m| {
+            m.assign(0, Value::String("full".into())).unwrap();
+            m.assign(1, Value::String("!".into())).unwrap();
+            let projected = (3 << aot::FORWARD_PREFIX_SHIFT) | (2 << 16);
+            m.set_failure(0, 3);
+            m.base_depth = MAX_CALL_DEPTH - 1;
+            assert_eq!(m.forward_ref(1, 3, projected, 1), aot::SCALAR_DECLINED);
+            m.base_depth = 0;
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            *m.live_strings = room - 24;
+            assert_eq!(m.forward_ref(1, 3, projected, 1), aot::SCALAR_DECLINED);
+            assert_eq!((m.failure_function(), m.failure_pc()), (0, 3));
+            assert_eq!(m.metrics.instructions, 0);
+            assert_eq!(m.register_strings, 5);
+            *m.live_strings = room - 25;
+            assert_eq!(m.forward_ref(1, 3, projected, 1), OK);
+            assert_eq!(m.register_strings, 6);
+            assert_eq!(m.registers[3], Some(Value::String("!".into())));
+            assert_eq!(m.registers[1], m.registers[3]);
+        });
+    }
+
+    #[test]
+    fn aliased_projection_checks_scratch_before_entry_and_preserves_position_on_decline() {
+        let mut child = function(vec![instruction(16, 0, 0, 0); 33], 3);
+        child.arity = 1;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 4), child];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[], &functions, |m| {
+            m.assign(0, Value::String("held".into())).unwrap();
+            m.assign(1, Value::String("old".into())).unwrap();
+            let hint = (2 << aot::FORWARD_PAGE_SHIFT) | (18 << aot::FORWARD_DEPTH_SHIFT)
+                | (2 << aot::FORWARD_SCRATCH_SHIFT) | aot::FORWARD_TAKE;
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            // Seven caller bytes, four parameter bytes, two four-byte temporaries.
+            *m.live_strings = room - 18;
+            m.set_failure(0, 4);
+            assert_eq!(m.forward_ref(1, 1, 1 << 16, hint), aot::SCALAR_DECLINED);
+            assert_eq!((m.failure_function(), m.failure_pc()), (0, 4));
+            assert_eq!(m.metrics.instructions, 0);
+            assert_eq!(m.register_strings, 7);
+            assert_eq!(m.registers[0], Some(Value::String("held".into())));
+            assert_eq!(m.registers[1], Some(Value::String("old".into())));
+            *m.live_strings = room - 19;
+            assert_eq!(m.forward_ref(1, 1, 1 << 16, hint), OK);
+            assert_eq!(m.metrics.instructions, 19);
+            assert_eq!(m.register_strings, 4);
+            assert_eq!(m.failure_pc(), 32);
+            assert!(m.registers[0].is_none());
+            assert_eq!(m.registers[1], Some(Value::String("held".into())));
+        });
     }
 
     #[test]

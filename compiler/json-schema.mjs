@@ -1,6 +1,6 @@
 // SilicTS UVM38 typed JSON schema compiler. Project license not selected.
 import ts from 'typescript';
-import { reserveLayout } from './records.mjs';
+import { fitsRecordBody, reserveLayout } from './records.mjs';
 
 const N = Object.freeze({
 	NULL: 0, BOOL: 1, NUMBER: 2, STRING: 3, PRIMITIVE: 4, ARRAY: 5, OBJECT: 6, RECORD: 7,
@@ -238,17 +238,17 @@ export function literalJsonRecord(compiler, call, nodes) {
 		call.questionDotToken || call.expression.questionDotToken) return;
 	const text = constantJsonText(compiler, call.arguments[0]);
 	if (text === undefined) return;
-	// A 4 KiB input, one container and at most 16 members are strictly
+	// A 4 KiB input, one container and at most 31 members are strictly
 	// inside every relevant input, depth, decoded value and key budget.
 	if (text[0] !== '{' || text.length > 4096 || !text.isWellFormed() || Buffer.byteLength(text) > 4096) return;
 	const root = nodes?.at(-1);
-	if (nodes && (root.tag !== N.OBJECT || root.fields.length > 16 || root.fields.some(f => f.optional))) return;
+	if (nodes && (root.tag !== N.OBJECT || root.fields.length > 31 || root.fields.some(f => f.optional))) return;
 	const fields = [], values = [], seen = new Set();
-	let offset = 1, bytes = 0, managed = 0;
+	let offset = 1;
 	for (;;) {
 		member.lastIndex = offset;
 		const match = member.exec(text);
-		if (!match || fields.length >= 16) return;
+		if (!match || fields.length >= 31) return;
 		offset = member.lastIndex;
 		const [, key, token, delimiter] = match;
 		if (seen.has(key) || key === '__proto__') return;
@@ -267,18 +267,13 @@ export function literalJsonRecord(compiler, call, nodes) {
 			if (bits === undefined) return;
 			value = { primitive: kind, bits };
 		} else if (expected && expected.tag !== tag) return;
-		if (kind === 13) {
-			if (++managed > 2) return;
-		} else {
-			const width = [0,1,1,2,2,4,4,8,8,4,8,8,1][kind];
-			bytes = ((bytes + width - 1) & -width) + width;
-		}
+
 		fields.push([key, kind]);
 		values.push(value);
 		if (delimiter === '}') break;
 	}
 	if (offset !== text.length || (root && fields.length !== root.fields.length) ||
-		(managed && (bytes > 32 || fields.length - managed < 2))) return;
+		!fitsRecordBody(fields, 2)) return;
 	const layout = reserveLayout(compiler, fields);
 	if (layout) return { layout, values };
 }

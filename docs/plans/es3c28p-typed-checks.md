@@ -1234,3 +1234,81 @@ and `--target ES3C28P`. Build firmware with `--console usb --performance-profile
 Check the image with `node tools/verify-firmware.mjs` before flashing. Capture
 the completion markers and the per-round totals from the USB console. Keep
 the board and build profile unchanged for the control.
+
+## Native record arguments and ownership
+
+These runs used an ES3C28P at 240 MHz with the speed profile and USB
+console. The two small probes used 13 rounds of 1,024 iterations per
+loop. Discard the first two rounds, take the median of the remaining
+11 durations and divide by 1,024. These costs include the loop and the
+work in its body. They are not isolated function-call timings.
+
+| Loop, µs per iteration | Earlier control | Specialized |
+|---|---:|---:|
+| [f32 product](../../tests/fixtures/argument-layouts.ts) | 37.417 | 0.146 |
+| f32 weighted product | 47.416 | 0.185 |
+| [Shared input and caught retry](../../tests/fixtures/reference-shared-benchmark.ts) | 10.405 | 0.792 |
+
+All 13 product rounds returned 1,047,552 and 1,571,328. Inspecting the
+LLVM output showed two and three native float arguments respectively,
+with a float result. The specialized application used 536,560 bytes
+of flash versus 598,688. The shared input loop caught one throw in
+each round. A write through the returned alias changed the original
+object to the round index plus two. Application size went from 585,024
+to 547,104 bytes. All four builds used 76,271 bytes of static internal
+RAM. These are paired measurements at the corresponding implementation
+steps. The [wide record fixture](../../tests/fixtures/native-record-owners.ts)
+also reported `RECORDS_OK 2 F 10` on the board.
+
+### General control
+
+The [main benchmark](../../examples/benchmark/main.ts) reports a median
+over 25 rounds after one warm-up. The earlier speed-profile run predates
+several compiler changes. Its comparison with this run describes the
+whole build, not the isolated effect of argument projection.
+
+| Case | Earlier control | Final |
+|---|---:|---:|
+| Method call, µs | 0.067 | 0.067 |
+| Class field read, µs | 0.054 | 0.054 |
+| Class field write, µs | 0.070 | 0.070 |
+| Read-only object field, µs | 0.054 | 0.016 |
+| String equality, µs | 1.584 | 1.254 |
+| String concatenation, µs | 2.163 | 2.101 |
+| Constant JSON assignment, µs | 22.993 | 1.335 |
+| Typed constant JSON assignment, µs | 22.547 | 0.045 |
+| Map lookup, µs | 0.023 | 0.026 |
+| Full round, ms | 1,494.065 | 1,391.510 |
+| Application flash, bytes | 812,592 | 769,264 |
+| Static internal RAM, bytes | 76,271 | 76,271 |
+
+The small per-operation results subtract a loop control. Treat values
+near zero as noisy. In particular the Map delta needs a dedicated
+varying-key control before drawing conclusions. A first version kept
+the read-only holder in a wide allocation and took 2.688 µs for string
+concatenation. Folding its immutable fields removed that allocation.
+The next build spent about 42 µs repeatedly constructing an identical
+literal JSON object. After the ownership proof, the typed case can
+reuse the initial object, and the initially null case materializes it
+only on first assignment. These numbers do **not** measure parsing
+unknown inputs. Use the [telemetry controls](#native-receivers-and-telemetry)
+for actual decoding.
+
+### Playback and linking
+
+The same muted, offline [Music setup](#music-playback-memory) produced
+Ready, Playing at 0:05 and Paused at 0:09 via console events. At the
+12-second sample, minimum free internal memory stayed at 92,727 bytes
+and the largest block stayed at 102,400 bytes. Free internal memory was
+102,611 bytes (68 fewer), PSRAM free was 7,809,716 bytes (14,536 more)
+and minimum free main stack was 35,628 bytes (56 fewer). Static internal
+RAM dropped from 166,939 to 165,867 bytes. Application flash dropped
+from 2,773,008 to 2,716,272 bytes with 1,810,920 asset bytes unchanged.
+This check covered the ownership changes before the final immutable
+literal pass. It did not exercise a live service, speaker or touch sensor.
+
+The [mixed SDK firmware](../../tests/fixtures/firmware-mixed.ts) retained
+physical GPIO and omitted LVGL, GUI, SPI, I²C and UART drivers in the
+link audit. It was built and verified without flashing it. The board
+was returned to the saved Display image and a snapshot confirmed zero
+taps and 100% brightness.

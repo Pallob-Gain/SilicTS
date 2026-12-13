@@ -1,11 +1,13 @@
 // SilicTS closed scalar field proofs for UVM38. Project license not selected.
 import ts from 'typescript';
 import { reserveLayout } from './records.mjs';
+import { argumentLayouts } from './argument-layouts.mjs';
 import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
 import { constructorPlans } from './class-layouts.mjs';
 import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
 import { retainedClasses } from './retained-classes.mjs';
+import { moduleOwner } from './module-owners.mjs';
 import { directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 
@@ -72,78 +74,53 @@ function inert(node) {
 
 // Account for every runtime reference to the class itself, in addition to
 // the alias proof for each instance. A single escape keeps all prototypes.
-function eraseDataClasses(compiler, uses, constructors, closed) {
+function eraseDataClasses(compiler, uses, constructors, closed, classes) {
 	const erased = new Set(), layouts = new Map();
 	if (compiler.prune !== false) for (const file of compiler.graph.files) {
+		const families = new Map();
 		for (const statement of file.statements) {
-			if (!inert(statement)) break;
-			if (!dataClass(statement)) continue;
-			const symbol = compiler.resolveSymbol(statement.name);
-			if (symbol?.declarations?.length !== 1) continue;
-			const refs = uses.get(statement);
-			if (!refs?.length || !refs.every(id => id.getSourceFile() === file && ts.isNewExpression(id.parent) &&
-				id.parent.expression === id && constructors.has(id.parent) && closed.has(id.parent))) continue;
-			// Reserve before dropping the binding. The optional layout budget
-			// may be exhausted by other allocations before a deferred function.
-			const layout = reserveLayout(compiler, constructors.get(refs[0].parent));
-			if (!layout) continue;
-			erased.add(statement);
-			for (const id of refs) layouts.set(id.parent, layout);
+			if (!ts.isClassDeclaration(statement)) {
+				if (!inert(statement)) break;
+				continue;
+			}
+			// Class initialization itself must be inert. An extends edge
+			// may only read an earlier, already initialized local binding.
+			const record = classes.records.get(statement);
+			if (!statement.name || statement.modifiers?.length || !record?.plain ||
+				compiler.resolveSymbol(statement.name)?.declarations?.length !== 1 ||
+				statement.members.some(m => ts.isClassStaticBlockDeclaration(m) ||
+					m.name && !ts.isIdentifier(m.name) || m.modifiers?.some(mod =>
+						mod.kind === K.StaticKeyword || ts.isDecorator(mod)))) break;
+			const family = record.base ? ts.isIdentifier(record.base) &&
+				families.get(compiler.resolveSymbol(record.base)?.valueDeclaration) : [];
+			if (!family) break;
+			family.push(statement);
+			families.set(statement, family);
+		}
+		// Drop the prototype chain as a unit. No retained subclass,
+		// instanceof, escaped instance or class value may need it.
+		family: for (const group of new Set(families.values())) {
+			const bases = new Set(group.map(node => classes.records.get(node).base));
+			const sites = [];
+			for (const statement of group) {
+				for (const id of uses.get(statement) ?? []) {
+					if (bases.has(id)) continue;
+					const site = id.parent;
+					if (id.getSourceFile() !== file || !ts.isNewExpression(site) || site.expression !== id ||
+						!constructors.has(site) || !closed.has(site)) continue family;
+					sites.push(site);
+				}
+			}
+			if (!sites.length) continue;
+			// Reserve every layout before removing any class. Deferred
+			// functions can otherwise hit the descriptor budget later.
+			const reserved = sites.map(site => reserveLayout(compiler, constructors.get(site)));
+			if (!reserved.every(Boolean)) continue;
+			for (const statement of group) erased.add(statement);
+			for (const [i, site] of sites.entries()) layouts.set(site, reserved[i]);
 		}
 	}
 	return { erased, layouts };
-}
-
-// A const module binding can carry mutable fields. Pass the same instance
-// to private consumers if the entire call chain starts after initialization.
-// A reference as a value, a deferred callback or an earlier call would need
-// the original cell, including its temporal-dead-zone check.
-function moduleConsumers(compiler, root, pending, sites, uses) {
-	const source = root.getSourceFile(), consumers = new Set();
-	const owner = node => ts.findAncestor(node, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent));
-	const symbol = compiler.resolveSymbol(root.name);
-	let references = uses.get(symbol)?.length ?? 0;
-	// Aliases were discovered from the root outwards. Every link must
-	// read an earlier immutable binding in this activation. A deferred or
-	// captured read would require an independently rooted reference.
-	const locals = new Map();
-	for (const alias of pending.slice(1)) {
-		const fn = owner(alias), local = compiler.resolveSymbol(alias.name), reads = uses.get(local);
-		const init = inner(alias.initializer);
-		if (!fn || !ts.isVariableStatement(alias.parent.parent) ||
-			!ts.isIdentifier(init) || !reads?.length || compiler.asyncLanguage.captured.has(local) ||
-			reads.some(read => read.pos < alias.end || ts.isAssignmentTarget(outer(read)) || owner(read) !== fn)) return;
-		const from = compiler.resolveSymbol(init);
-		if (from !== symbol && locals.get(from) !== fn) return;
-		locals.set(local, fn);
-		references += reads.length;
-	}
-	if (references !== sites.length + pending.length - 1) return;
-	function reachedAfterInit(node) {
-		if (node.getSourceFile() !== source) return false;
-		const fn = owner(node);
-		if (!fn) return node.pos >= root.end;
-		if (!ts.isFunctionDeclaration(fn) || fn.parent !== source || !fn.name || !fn.body ||
-			fn.modifiers?.length || fn.asteriskToken || fn.typeParameters || !compiler.graph.functions.has(fn) ||
-			compiler.asyncLanguage.namedValues.has(fn) || fn.parameters.some(p =>
-				!ts.isIdentifier(p.name) || p.name.text === 'this' || p.initializer || p.questionToken || p.dotDotDotToken)) return false;
-		consumers.add(fn);
-		return true;
-	}
-	for (const [site] of sites) if (!ts.isIdentifier(site.expression) || !reachedAfterInit(site)) return;
-	let startup = false;
-	for (const fn of consumers) {
-		const symbol = compiler.resolveSymbol(fn.name), calls = uses.get(symbol);
-		if (symbol?.declarations?.length !== 1 || !calls?.length) return;
-		for (const id of calls) {
-			const call = id.parent;
-			if (!ts.isCallExpression(call) || call.expression !== id || chainRead(call) ||
-				call.arguments.some(ts.isSpreadElement) || compiler.graph.functionDeclaration(id) !== fn ||
-				!reachedAfterInit(call)) return;
-			if (!owner(call)) startup = true;
-		}
-	}
-	if (startup) return consumers;
 }
 
 // A one-argument data projection can be replaced at a closed call site.
@@ -247,7 +224,7 @@ export function typedHeapSites(compiler, classes) {
 				if (!classUses.has(decl)) classUses.set(decl, []);
 				classUses.get(decl).push(node);
 			}
-			if (decl && decl.name !== node && (binding(decl) ||
+			if (decl && decl.name !== node && (binding(decl) || ts.isParameter(decl) ||
 				ts.isFunctionDeclaration(decl) && compiler.graph.functions.has(decl))) {
 				if (!uses.has(symbol)) uses.set(symbol, []);
 				uses.get(symbol).push(node);
@@ -348,11 +325,28 @@ export function typedHeapSites(compiler, classes) {
 					refs.set(field.name.text, 'object');
 			}
 		}
-		// A closed module literal has the same own data descriptors as a
-		// copy-only constructor. Keep references traced in the mixed body.
-		const sharedLiteral = ts.isObjectLiteralExpression(literal) && ts.isVariableStatement(root.parent.parent) &&
-			ts.isSourceFile(root.parent.parent.parent) && compiler.asyncLanguage.captured.has(compiler.resolveSymbol(root.name));
-		if (sharedLiteral && refs.size < own.size) for (const key of refs.keys()) managed.add(key);
+		// A private module owner can keep references to existing values,
+		// including shorthand fields. A managed slot always holds the
+		// original Value, even if it came from a call or an alias.
+		const rootSymbol = compiler.resolveSymbol(root.name);
+		const shared = own.size <= 31 && root.parent.flags & ts.NodeFlags.Const &&
+			ts.isVariableStatement(root.parent.parent) && ts.isSourceFile(root.parent.parent.parent) &&
+			(compiler.asyncLanguage.captured.has(rootSymbol) || uses.get(rootSymbol)?.some(read => {
+				const alias = outer(read).parent;
+				return binding(alias) && ts.isSourceFile(alias.parent.parent.parent);
+			}));
+		const checked = new Set();
+		if (shared) for (const [key, kind] of constructors.get(literal) ?? []) {
+			if (kind !== 13 && !own.get(key)) checked.add(key);
+		}
+		if (shared && ts.isObjectLiteralExpression(literal)) for (const field of literal.properties) {
+			const key = field.name.text;
+			if (own.get(key)) continue;
+			const value = ts.isPropertyAssignment(field) ? field.initializer : field.name;
+			const type = checker.getTypeAtLocation(value);
+			if (kindOf(type)) checked.add(key);
+			else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.StringLike)) managed.add(key);
+		}
 		let observesPrototype = false;
 		let exact = [...own.values()].every(Boolean);
 		for (const decl of pending) {
@@ -405,7 +399,7 @@ export function typedHeapSites(compiler, classes) {
 					ts.isTaggedTemplateExpression(parent) && parent.tag === property) return;
 				const kind = own.get(key);
 				if (!kind) {
-					const managedField = managed.has(key);
+					const managedField = managed.has(key) || checked.has(key);
 					const ref = refs.get(key);
 					if ((managedField || ref && !ts.isAssignmentTarget(property)) && !chainRead(access)) {
 						const type = checker.getTypeAtLocation(target), field = checker.getPropertyOfType(type, key);
@@ -413,7 +407,7 @@ export function typedHeapSites(compiler, classes) {
 							field && !(field.flags & ts.SymbolFlags.Optional)) {
 							const actual = checker.getTypeOfSymbolAtLocation(field, field.valueDeclaration ?? access);
 							if (managedField) {
-								if (!kindOf(actual) && actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))
+								if (checked.has(key) ? kindOf(actual) : !kindOf(actual) && actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))
 									managedSites.push([access, { key }]);
 							} else if (actual.flags & (ref === 'text' ? ts.TypeFlags.StringLike : ts.TypeFlags.Object))
 								localReads.push([access, { key }]);
@@ -421,7 +415,15 @@ export function typedHeapSites(compiler, classes) {
 					}
 					continue;
 				}
-				if (ts.isAssignmentTarget(property) && !stableWrite(property, kind)) return;
+				if (ts.isAssignmentTarget(property) && !stableWrite(property, kind)) {
+					// A parameter or a call may supply a value that has only
+					// an annotation. Keep this key checked on every path,
+					// including earlier reads that a callback could repeat.
+					if (!shared || !ts.isBinaryExpression(parent) || parent.left !== property ||
+						ts.isAssignmentTarget(parent)) return;
+					checked.add(key);
+					exact = false;
+				}
 				const type = checker.getTypeAtLocation(target), field = checker.getPropertyOfType(type, key);
 				if (chainRead(access) || type.isUnion() || !field || field.flags & ts.SymbolFlags.Optional ||
 					!compiler.libraryLanguage.object(type) || compiler.libraryLanguage.array(type) ||
@@ -431,6 +433,16 @@ export function typedHeapSites(compiler, classes) {
 				}
 				sites.push([access, { key, kind }]);
 			}
+		}
+		if (checked.size) {
+			if (instances.length !== 1 || projected.length || observesPrototype) return;
+			let remaining = 0;
+			for (const site of sites) {
+				const [access, { key }] = site;
+				if (checked.has(key)) managedSites.push([access, { key }]);
+				else sites[remaining++] = site;
+			}
+			sites.length = remaining;
 		}
 		for (const [access, field] of sites) fields.set(access, field);
 		for (const [call, plan] of projected) {
@@ -450,17 +462,17 @@ export function typedHeapSites(compiler, classes) {
 		// A mixed constructor can use ordinary rooted registers as long
 		// as every actual use is accounted for. The managed fields stay
 		// in their original slots, even when a later assignment replaces one.
-		const mixedClass = managed.size && [...own].every(([key, kind]) => kind || managed.has(key));
+		const mixedClass = (managed.size || checked.size) &&
+			[...own].every(([key, kind]) => kind || managed.has(key) || checked.has(key));
 		const directSites = mixedClass ? [...sites, ...managedSites] : sites;
 		const hasWrites = directSites.some(([site]) => ts.isAssignmentTarget(outer(site)));
-		if (!startupSuspends && (exact || mixedClass) && !observesPrototype && instances.length === 1 &&
-			own.size <= 8 && directSites.length && root.parent.flags & ts.NodeFlags.Const &&
+		if ((exact || mixedClass) && !observesPrototype && instances.length === 1 &&
+			directSites.length && root.parent.flags & ts.NodeFlags.Const &&
 			ts.isVariableStatement(root.parent.parent) && ts.isSourceFile(root.parent.parent.parent)) {
-			if (compiler.asyncLanguage.captured.has(compiler.resolveSymbol(root.name))) {
-				// Immutable module literals are handled separately by moduleLiterals.
-				if (ts.isNewExpression(literal) || sharedLiteral && hasWrites)
-					sharedInstances.set(root, { node: literal, pending, directSites, managedSites, mixedClass });
-			} else if (hasWrites && pending.length === 1 && references.length === directSites.length &&
+			if (shared && pending.some(decl => compiler.asyncLanguage.captured.has(compiler.resolveSymbol(decl.name)))) {
+				sharedInstances.set(root, { node: literal, pending, directSites, managedSites, mixedClass });
+			} else if (!startupSuspends && own.size <= 8 && hasWrites && pending.length === 1 &&
+				references.length === directSites.length &&
 				directSites.every(([access]) => access.getSourceFile() === root.getSourceFile() && access.pos >= root.end &&
 				ts.isIdentifier(access.expression) && !ts.findAncestor(access, parent =>
 					ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isTryStatement(parent))))
@@ -537,7 +549,21 @@ export function typedHeapSites(compiler, classes) {
 	const numberProducer = node => scalar(node) === NUMBER;
 	const methodSites = directMethodSites(compiler, classes.records, numberProducer);
 	for (const root of roots) prove(root);
+	const { signatures, caches } = argumentLayouts(compiler, {
+		uses, fields, sealed, constructors, closed, localRecords, projections, methodSites, binding, inner, outer,
+		keyOf, shape, scalar, kindOf, chainRead, asserted, stableWrite, inputs,
+		constructorFor: producer => constructorPlans(compiler, classes, classUses, kindOf, producer, validKey),
+	});
+	const managedFields = new Map(), moduleReceivers = new Map();
+	function shareOwner(symbol, direct) {
+		copiedCaptures.add(symbol);
+		for (const fn of direct) {
+			if (!moduleReceivers.has(fn)) moduleReceivers.set(fn, new Set());
+			moduleReceivers.get(fn).add(symbol);
+		}
+	}
 	if (constructors.size) retainedClasses(compiler, roots, {
+		constructors, managedFields, shareOwner,
 		inner, outer, asserted, keyOf, chainRead, kindOf, stableWrite, shape, uses, fields, closed, sealed,
 	});
 	// Only unobservable storage may lose Array's holes and named properties.
@@ -645,27 +671,35 @@ export function typedHeapSites(compiler, classes) {
 		}
 	}
 	for (const root of roots) proveNumberList(root);
-	const heap = { constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
-		...eraseDataClasses(compiler, classUses, constructors, closed) };
-	heap.moduleReceivers = new Map();
+	const heap = { signatures, caches, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
+		...eraseDataClasses(compiler, classUses, constructors, closed, classes) };
+	heap.repeatedOwners = repeatedOwners(compiler, uses);
+	heap.moduleReceivers = moduleReceivers;
 	heap.moduleRecords = new Set();
+	heap.literalOwners = [];
 	heap.moduleAliases = new Map();
-	heap.managedFields = new Map();
+	heap.managedFields = managedFields;
 	for (const [root, { node, pending, directSites, managedSites, mixedClass }] of sharedInstances) {
 		if (!sealed.has(node) && !mixedClass) continue;
-		const consumers = moduleConsumers(compiler, root, pending, directSites, uses);
-		if (!consumers) continue;
-		if (ts.isObjectLiteralExpression(node)) heap.moduleRecords.add(node);
+		const owner = moduleOwner(compiler, root, pending, directSites, uses, { inner, outer, chainRead });
+		if (!owner) continue;
+		if (ts.isObjectLiteralExpression(node)) {
+			heap.moduleRecords.add(node);
+			if (mixedClass && node === root.initializer && pending.slice(1).every(decl =>
+				(decl.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(decl.initializer)))
+				heap.literalOwners.push({ root, pending, sites: directSites });
+		}
 		// A class may keep its prototype for other instances. Reserve this
 		// constructor's ordinary layout without erasing the class binding.
 		else if (!heap.layouts.has(node) && !reserveLayout(compiler, constructors.get(node))) continue;
 		const symbol = compiler.resolveSymbol(root.name);
 		for (const [site, field] of managedSites) heap.managedFields.set(site, field);
-		copiedCaptures.add(symbol);
-		for (const alias of pending.slice(1)) heap.moduleAliases.set(alias, symbol);
-		for (const fn of consumers) {
-			if (!heap.moduleReceivers.has(fn)) heap.moduleReceivers.set(fn, new Set());
-			heap.moduleReceivers.get(fn).add(symbol);
+		shareOwner(symbol, owner.direct);
+		for (const alias of pending.slice(1))
+			heap.moduleAliases.set(alias, compiler.resolveSymbol(inner(alias.initializer)));
+		for (const local of owner.copied) {
+			if (ts.isSourceFile(local.valueDeclaration.parent.parent.parent)) shareOwner(local, owner.direct);
+			else copiedCaptures.add(local);
 		}
 	}
 	heap.projections = projectClasses(compiler, heap, {
@@ -673,4 +707,49 @@ export function typedHeapSites(compiler, classes) {
 	});
 	heap.scalarReceivers = scalarReceivers(compiler, heap, roots, uses, { scalar, kindOf, chainRead, planFor, outer, asserted });
 	return heap;
+}
+
+// A repeated assignment may preserve its current owner only when no read
+// can expose the object itself. The initializer and RHS must separately
+// prove identical flat data. Never reason from the declared interface.
+function repeatedOwners(compiler, uses) {
+	const candidates = new Map();
+	for (const [symbol, refs] of uses) {
+		const decl = symbol.valueDeclaration;
+		if (!binding(decl) || !(decl.parent.flags & ts.NodeFlags.Let) || !decl.initializer ||
+			(!ts.isCallExpression(decl.initializer) && decl.initializer.kind !== K.NullKeyword) ||
+			!ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent) ||
+			compiler.asyncLanguage.captured.has(symbol) || symbol.declarations?.length !== 1) continue;
+		const scope = decl.parent.parent.parent, fn = ts.findAncestor(scope, ts.isFunctionLike);
+		if (!fn) continue;
+		let rhs;
+		const keys = new Set();
+		function safe(id) {
+			if (id.pos < decl.end || ts.findAncestor(id, ts.isFunctionLike) !== fn) return false;
+			const use = id.parent;
+			if (ts.isBinaryExpression(use)) {
+				const op = use.operatorToken.kind;
+				if (op === K.InKeyword) return use.right === id && ts.isStringLiteralLike(use.left);
+				if (op === K.EqualsEqualsEqualsToken || op === K.ExclamationEqualsEqualsToken)
+					return (use.left === id ? use.right : use.left).kind === K.NullKeyword;
+				if (rhs || use.left !== id || op !== K.EqualsToken || !ts.isExpressionStatement(use.parent) ||
+					!ts.isCallExpression(use.right)) return false;
+				const parent = ts.findAncestor(use, n => n === scope || ts.isIterationStatement(n));
+				if (!parent || parent === scope) return false;
+				rhs = use.right;
+				return true;
+			}
+			if (ts.isTypeOfExpression(use)) return true;
+			const key = keyOf(use);
+			if (!key || use.expression !== id || ts.isOptionalChain(use)) return false;
+			const field = outer(use);
+			if (ts.isAssignmentTarget(field) || asserted(field.parent) || ts.isDeleteExpression(field.parent) ||
+				(ts.isCallExpression(field.parent) && field.parent.expression === field) ||
+				(ts.isTaggedTemplateExpression(field.parent) && field.parent.tag === field)) return false;
+			keys.add(key);
+			return true;
+		}
+		if (refs.every(safe) && rhs) candidates.set(rhs, { init: decl.initializer, keys: [...keys] });
+	}
+	return candidates;
 }

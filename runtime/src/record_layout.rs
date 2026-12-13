@@ -69,8 +69,12 @@ impl Layout {
         if byte_len > 512 {
             return Err("packed record storage exceeds 512 bytes".into());
         }
-        if roots > 0 && !(1..=32).contains(&bytes) {
-            return Err("mixed record requires 1 through 32 numeric bytes".into());
+        if bytes == 0 {
+            return Err("mixed record requires a scalar field".into());
+        }
+        #[cfg(all(target_os = "espidf", not(feature = "wide-records")))]
+        if Field::wide(bytes, roots) {
+            return Err("wide record support is not linked".into());
         }
         let storage_bytes = std::mem::size_of::<Self>()
             + output.len() * std::mem::size_of::<Field>()
@@ -93,6 +97,9 @@ impl Layout {
     }
     pub fn byte_len(&self) -> usize {
         self.byte_len as usize
+    }
+    pub fn wide(&self) -> bool {
+        Field::wide(self.byte_len(), self.roots)
     }
     pub fn mixed(&self) -> bool {
         self.roots != 0
@@ -285,7 +292,103 @@ struct Body<const N: usize, const R: usize> {
 enum Payload {
     Small(Box<Body<2, 1>>),
     Regular(Box<Body<4, 2>>),
+    // The lengths fit beside the discriminant, including on 32-bit targets.
+    // Only wide() builds this variant. It owns one aligned allocation.
+    #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
+    Wide {
+        base: std::ptr::NonNull<std::mem::MaybeUninit<u64>>,
+        words: u8,
+        roots: u8,
+    },
 }
+
+const _: () = assert!(std::mem::size_of::<Payload>() == 2 * std::mem::size_of::<usize>());
+
+#[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
+impl Payload {
+    fn units(words: u8, roots: u8) -> usize {
+        usize::from(words) + (usize::from(roots) * std::mem::size_of::<Value>()).div_ceil(8)
+    }
+
+    fn wide(layout: &Layout) -> Self {
+        const _: () = assert!(std::mem::align_of::<Value>() <= std::mem::align_of::<u64>());
+        // Layout::new and FixedLayout::new bound both counts by 64.
+        let words = (layout.byte_len() / 8) as u8;
+        let roots = layout.roots;
+        let mut storage = Box::<[u64]>::new_uninit_slice(Self::units(words, roots));
+        for word in &mut storage[..usize::from(words)] {
+            word.write(0);
+        }
+        let base = std::ptr::NonNull::from(Box::leak(storage)).cast::<std::mem::MaybeUninit<u64>>();
+        // SAFETY: The numeric prefix ends on a Value-aligned boundary.
+        // units() reserves space for every root and any final padding. Write
+        // each root once before publishing, with no intervening fallible work.
+        unsafe {
+            let first = base.as_ptr().add(usize::from(words)).cast::<Value>();
+            for i in 0..usize::from(roots) {
+                first.add(i).write(Value::Undefined);
+            }
+        }
+        Self::Wide { base, words, roots }
+    }
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
+impl Drop for Payload {
+    fn drop(&mut self) {
+        if let Self::Wide { base, words, roots } = self {
+            // SAFETY: This is the sole owner of the allocation leaked by
+            // wide(). Drop the initialized Values once, then recover the
+            // original allocation with its exact length and alignment.
+            unsafe {
+                let first = base.as_ptr().add(usize::from(*words)).cast::<Value>();
+                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(first, usize::from(*roots)));
+                let storage = std::ptr::slice_from_raw_parts_mut(base.as_ptr(), Self::units(*words, *roots));
+                drop(Box::from_raw(storage));
+            }
+        }
+    }
+}
+
+impl Payload {
+    #[inline]
+    fn parts(&self) -> (&[u64], &[Value]) {
+        match self {
+            Self::Small(data) => (&data.words, &data.roots),
+            Self::Regular(data) => (&data.words, &data.roots),
+            #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
+            Self::Wide { base, words, roots } => {
+                // SAFETY: wide() initialized both disjoint regions. Their
+                // slices borrow only the lifetime of this shared owner.
+                unsafe {
+                    let start = base.as_ptr().cast::<u64>();
+                    let n = usize::from(*words);
+                    (std::slice::from_raw_parts(start, n),
+                     std::slice::from_raw_parts(start.add(n).cast(), usize::from(*roots)))
+                }
+            }
+        }
+    }
+    #[inline]
+    fn parts_mut(&mut self) -> (&mut [u64], &mut [Value]) {
+        match self {
+            Self::Small(data) => (&mut data.words, &mut data.roots),
+            Self::Regular(data) => (&mut data.words, &mut data.roots),
+            #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
+            Self::Wide { base, words, roots } => {
+                // SAFETY: Same disjoint regions as parts(), with exclusive
+                // access to the owner for both returned lifetimes.
+                unsafe {
+                    let start = base.as_ptr().cast::<u64>();
+                    let n = usize::from(*words);
+                    (std::slice::from_raw_parts_mut(start, n),
+                     std::slice::from_raw_parts_mut(start.add(n).cast(), usize::from(*roots)))
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Mixed {
     pub layout: LayoutRef,
@@ -298,33 +401,23 @@ impl Mixed {
         let data = if layout.roots == 1 && layout.byte_len() <= 16 {
             Payload::Small(Box::new(Body { words: [0; 2], roots: [Value::Undefined] }))
         } else {
+            #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
+            if layout.wide() {
+                return Self { data: Payload::wide(&layout), layout };
+            }
             Payload::Regular(Box::new(Body { words: [0; 4], roots: [Value::Undefined, Value::Undefined] }))
         };
         Self { layout, data }
     }
-    #[inline]
-    fn parts(&self) -> (&[u64], &[Value]) {
-        match &self.data {
-            Payload::Small(data) => (&data.words, &data.roots),
-            Payload::Regular(data) => (&data.words, &data.roots),
-        }
-    }
-    #[inline]
-    fn parts_mut(&mut self) -> (&mut [u64], &mut [Value]) {
-        match &mut self.data {
-            Payload::Small(data) => (&mut data.words, &mut data.roots),
-            Payload::Regular(data) => (&mut data.words, &mut data.roots),
-        }
-    }
     pub fn storage_bytes(&self) -> usize {
         self.layout.len() * 3 * std::mem::size_of::<Value>()
             + self.layout.fields.iter().map(|field| field.key.len()).sum::<usize>()
-            + self.parts().1.iter().map(Value::string_bytes).sum::<usize>()
+            + self.data.parts().1.iter().map(Value::string_bytes).sum::<usize>()
     }
     pub fn get(&self, index: usize) -> crate::object_shapes::PropertyValue<'_> {
         use crate::object_shapes::PropertyValue;
         let field = &self.layout.fields[index];
-        let (words, roots) = self.parts();
+        let (words, roots) = self.data.parts();
         if field.kind == 13 {
             return PropertyValue::Borrowed(&roots[field.offset as usize]);
         }
@@ -339,7 +432,7 @@ impl Mixed {
         let field = &self.layout.fields[index];
         if field.kind == 13 {
             let root = field.offset as usize;
-            self.parts_mut().1[root] = value.clone();
+            self.data.parts_mut().1[root] = value.clone();
             return true;
         }
         let Some(bits) = value_bits(value, field.kind) else { return false };
@@ -350,21 +443,18 @@ impl Mixed {
     }
     pub fn native_scalar_at(&self, index: usize, kind: u8) -> Option<u64> {
         self.scalar_kind_at(index, kind)
-            .then(|| Packed::read_field(self.parts().0, &self.layout.fields[index]))
+            .then(|| Packed::read_field(self.data.parts().0, &self.layout.fields[index]))
     }
     pub fn set_native_scalar_at(&mut self, index: usize, kind: u8, bits: u64) -> bool {
         if !canonical_bits(kind, bits) || !self.scalar_kind_at(index, kind) { return false; }
         let field = &self.layout.fields[index];
-        match &mut self.data {
-            Payload::Small(data) => Packed::write_field(&mut data.words, field, bits),
-            Payload::Regular(data) => Packed::write_field(&mut data.words, field, bits),
-        }
+        Packed::write_field(self.data.parts_mut().0, field, bits);
         true
     }
     pub(crate) fn scalar_slot(&mut self, index: usize, kind: u8) -> Option<*mut u8> {
         if !self.scalar_kind_at(index, kind) { return None; }
         let offset = self.layout.fields[index].offset as usize;
-        Some(self.parts_mut().0.as_mut_ptr().cast::<u8>().wrapping_add(offset))
+        Some(self.data.parts_mut().0.as_mut_ptr().cast::<u8>().wrapping_add(offset))
     }
 }
 
@@ -490,8 +580,88 @@ mod tests {
             assert_eq!(*mixed.get(3), Value::String("two".into()));
         }
         assert!(Layout::new(vec![("a".into(), 13)]).is_err());
-        assert!(Layout::new(vec![("a".into(), 13), ("b".into(), 11), ("c".into(), 13), ("d".into(), 13)]).is_err());
-        assert!(Layout::new((0..6).map(|i| (i.to_string(), if i == 0 { 13 } else { 11 })).collect()).is_err());
+    }
+    #[test]
+    fn wide_mixed_record_matches_checked_and_linked_storage() {
+        use crate::aot::FixedLayout;
+        static FIELDS: &[Field] = &[
+            Field::new("first", 13, 0), Field::new("byte", 1, 0),
+            Field::new("word", 7, 8), Field::new("second", 13, 1),
+            Field::new("flag", 12, 16), Field::new("f", 9, 20),
+            Field::new("n", 11, 24), Field::new("last", 13, 2),
+            Field::new("tail", 11, 32),
+        ];
+        static FIXED: FixedLayout = FixedLayout::new(FIELDS);
+        let fields = FIELDS.iter().map(|f| (f.key.to_string(), f.kind)).collect();
+        for layout in [LayoutRef::new(Layout::new(fields).unwrap()), LayoutRef::Fixed(&FIXED.layout)] {
+            assert!(layout.wide());
+            assert_eq!(layout.byte_len(), 40);
+            let mut mixed = Mixed::new(layout);
+            assert!(matches!(&mixed.data, Payload::Wide { .. }));
+            let empty = mixed.storage_bytes();
+            for (index, value) in [(0, "one"), (3, "two"), (7, "three")] {
+                assert_eq!(*mixed.get(index), Value::Undefined);
+                assert!(mixed.set(index, &Value::String(value.into())));
+                assert!(mixed.scalar_slot(index, 13).is_none());
+                assert!(mixed.scalar_slot(index, 11).is_none());
+            }
+            assert_eq!(mixed.storage_bytes(), empty + 11);
+            for (index, kind, bits) in [
+                (1, 1, 255), (2, 7, u64::MAX), (4, 12, 1),
+                (5, 9, 0xffc0_1234), (6, 11, (-0.0f64).to_bits()), (8, 11, 42f64.to_bits()),
+            ] {
+                assert!(mixed.set_native_scalar_at(index, kind, bits));
+                assert_eq!(mixed.native_scalar_at(index, kind), Some(bits));
+                let address = mixed.scalar_slot(index, kind).unwrap() as usize;
+                assert_eq!(address % Field::width(kind).unwrap(), 0);
+            }
+            assert!(!mixed.set_native_scalar_at(1, 1, 256));
+            assert!(!mixed.set_native_scalar_at(4, 12, 2));
+            assert!(!mixed.set_native_scalar_at(7, 11, 0));
+            assert_eq!(*mixed.get(0), Value::String("one".into()));
+            assert_eq!(*mixed.get(3), Value::String("two".into()));
+            assert_eq!(*mixed.get(7), Value::String("three".into()));
+            assert!(mixed.set(7, &Value::Null));
+            assert_eq!(mixed.storage_bytes(), empty + 6);
+        }
+    }
+    #[test]
+    fn wide_mixed_record_preserves_small_allocations_and_allows_boundaries() {
+        for (scalars, roots) in [(2, 1), (4, 2), (5, 1), (1, 3), (30, 1), (1, 30), (63, 1), (1, 63)] {
+            let fields = (0..scalars + roots)
+                .map(|i| (i.to_string(), if i < scalars { 11 } else { 13 }))
+                .collect();
+            let layout = LayoutRef::new(Layout::new(fields).unwrap());
+            assert_eq!(layout.wide(), scalars > 4 || roots > 2);
+            let mut mixed = Mixed::new(layout);
+            match &mixed.data {
+                Payload::Small(_) => assert_eq!((scalars, roots), (2, 1)),
+                Payload::Regular(_) => assert_eq!((scalars, roots), (4, 2)),
+                Payload::Wide { .. } => assert!(scalars > 4 || roots > 2),
+            }
+            for i in 0..scalars {
+                assert!(mixed.set(i, &Value::Number(i as f64)));
+            }
+            for i in scalars..scalars + roots {
+                assert!(mixed.set(i, &Value::String(i.to_string().into())));
+            }
+            assert_eq!(*mixed.get(scalars - 1), Value::Number((scalars - 1) as f64));
+            let last = scalars + roots - 1;
+            assert_eq!(*mixed.get(last), Value::String(last.to_string().into()));
+        }
+    }
+    #[test]
+    fn wide_mixed_record_feature_follows_only_verified_payload_needs() {
+        for (scalars, roots, expected) in [(64, 0, false), (4, 2, false), (1, 3, true), (5, 1, true)] {
+            let fields = (0..scalars + roots)
+                .map(|i| (i.to_string(), if i < scalars { 11 } else { 13 }))
+                .collect();
+            let mut package = crate::tests_v3::serial_package();
+            package.constants.push(Value::RecordLayout(LayoutRef::new(Layout::new(fields).unwrap())));
+            let description = package.description_json();
+            assert!(description.contains("\"packed-records\""));
+            assert_eq!(description.contains("\"wide-records\""), expected);
+        }
     }
     #[test]
     fn layout_rejects_unbounded_or_ambiguous_metadata() {

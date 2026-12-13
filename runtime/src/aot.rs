@@ -214,12 +214,16 @@ impl FixedField {
     // It is never a native byte offset, scalar opcode kind, or raw pointer.
     pub(crate) const fn place(kind: u8, bytes: usize, roots: u8) -> Option<(u16, usize, u8)> {
         if kind == 13 {
-            if roots >= 2 { return None; }
+            if roots >= 64 { return None; }
             return Some((roots as u16, bytes, roots + 1));
         }
         let Some(width) = Self::width(kind) else { return None };
         let offset = (bytes + width - 1) & !(width - 1);
         Some((offset as u16, offset + width, roots))
+    }
+
+    pub(crate) const fn wide(bytes: usize, roots: u8) -> bool {
+        roots > 2 || (roots != 0 && bytes > 32)
     }
 
     pub(crate) const fn width(kind: u8) -> Option<usize> {
@@ -255,7 +259,9 @@ impl FixedLayout {
             roots = count;
             i += 1;
         }
-        assert!(bytes <= 512 && (roots == 0 || bytes > 0 && bytes <= 32));
+        assert!(bytes > 0 && bytes <= 512);
+        #[cfg(all(target_os = "espidf", not(feature = "wide-records")))]
+        assert!(!FixedField::wide(bytes, roots));
         Self {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             layout: super::record_layout::Layout::linked(fields, ((bytes + 7) & !7) as u16, roots),
@@ -1603,17 +1609,28 @@ pub unsafe extern "C" fn uvm_aot_prepare_call(
     machine(ctx).prepare_call(callee as usize, destination as usize, window as usize)
 }
 
-/// Fixed ABI 9 projection operand. The low byte selects a parameter, then
-/// four bits for the RETURN PC, one ownership bit and three for branch depth.
+/// Fixed ABI 9 projection operand. Keep the compact direct-return fields.
+/// Longer paths carry the high two bits of the return PC above the scratch
+/// bound. Depth counts the instructions before RETURN on the selected path.
 pub const FORWARD_PC_SHIFT: usize = 8;
 pub const FORWARD_TAKE: usize = 1 << 12;
 pub const FORWARD_DEPTH_SHIFT: usize = 13;
+pub const FORWARD_SCRATCH_SHIFT: usize = 19;
+pub const FORWARD_PAGE_SHIFT: usize = 25;
+pub const FORWARD_LIMIT: usize = 64;
+/// Nonzero high byte of a projected input window. The actual window
+/// contains original caller roots. Count virtual moves plus input copies
+/// minus one, whose bytes are already reserved by checked_arguments.
+pub const FORWARD_PREFIX_SHIFT: usize = 24;
+const _: () = assert!(FORWARD_LIMIT as u32 <= MAX_CHECKPOINT_INSTRUCTIONS);
 
 /// Return a verified parameter directly, preserving the logical call.
 /// # Safety
-/// A direct return or a verified tree of up to seven Boolean branches
-/// returning parameters. The caller materialized the arguments and has unlimited
-/// budget. FORWARD_TAKE requires the successor to retire the source.
+/// A verified acyclic graph of parameter copies, Boolean branches, jumps and
+/// returns. The caller materialized the argument roots and has unlimited
+/// budget. FORWARD_TAKE requires the successor to retire the source. Any
+/// scratch bound or projected terminal prefix requires a normal retry from
+/// the original first instruction on SCALAR_DECLINED, before effects.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_forward_ref(
     ctx: *mut Context, callee: u32, destination: u32, window: u32, parameter: u32,

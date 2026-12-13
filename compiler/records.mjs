@@ -4,17 +4,20 @@ import ts from 'typescript';
 // not consume numeric bytes. Never emit an unsupported mixed body even
 // when a constructor adds fields after an inherited prefix.
 export function fitsRecordBody(fields, minimumScalars = 1) {
+	if (!fields.length || fields.length > 64) return false;
 	let numeric = 0, roots = 0;
 	for (const [, kind] of fields) {
 		if (kind === 13) {
-			if (++roots > 2) return false;
+			roots++;
 			continue;
 		}
 		const width = [0,1,1,2,2,4,4,8,8,4,8,8,1][kind];
 		if (!width) return false;
 		numeric = ((numeric + width - 1) & -width) + width;
 	}
-	return !roots || (fields.length - roots >= minimumScalars && numeric <= 32);
+	// A mixed record needs a complete STRUCT_NEW window, including one
+	// prototype slot. The scalar-only incremental builder still accepts 64.
+	return numeric <= 512 && (!roots || (fields.length <= 31 && fields.length - roots >= minimumScalars));
 }
 
 export function recordLayout(compiler, node, allowMixed = false) {
@@ -39,8 +42,8 @@ export function recordLayout(compiler, node, allowMixed = false) {
 			fields.push([key, 13]);
 		} else fields.push([key, kind]);
 	}
-	// Keep small mixed payloads in a single allocation. Other objects
-	// retain ordinary shapes and the existing checked field paths.
+	// All eligible mixed payloads keep numeric words and traced roots
+	// in one allocation. Reference-only literals retain ordinary shapes.
 	// A persistent module record is shared across calls, so a single
 	// proven scalar is enough to justify the mixed payload.
 	if (!fitsRecordBody(fields, compiler.typedHeap?.moduleRecords?.has(node) ? 1 : 2)) return;
@@ -60,4 +63,15 @@ export function reserveLayout(compiler, fields, bytes = fields.reduce((n, [key])
 		compiler.recordLayoutBytes = total; layouts.set(signature, storage);
 	}
 	return { recordLayout: fields };
+}
+
+// Compare already validated flat plans. Preserve -0, field order, primitive
+// widths and exact bits even when both inputs are annotated with the same type.
+export function sameLiteralRecord(a, b) {
+	return a?.values.length === b.values.length && a.values.every((left, i) => {
+		const [key, kind] = a.layout.recordLayout[i], [name, type] = b.layout.recordLayout[i];
+		const right = b.values[i];
+		return key === name && kind === type && (Object.is(left, right) ||
+			(left?.primitive !== undefined && left.primitive === right?.primitive && left.bits === right.bits));
+	});
 }

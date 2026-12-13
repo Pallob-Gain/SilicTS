@@ -4,6 +4,7 @@ import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice } from './class-choices.mjs';
+import { prepareReceiverTables } from './receiver-tables.mjs';
 import { emitReceiver } from './scalar-dispatch.mjs';
 import { typedHeapSites } from './typed-heap.mjs';
 import { reserveLayout } from './records.mjs';
@@ -82,20 +83,29 @@ export class ClassLanguage {
 			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
 			this.selectors = new Map();
 			this.receiverStores = new Map();
+			prepareReceiverTables(this.compiler);
+			const registerSources = tags => {
+				// The caller can evaluate a local alias before the callee is
+				// compiled. Preserve its actual branch until argument binding.
+				for (const source of tags.values()) {
+					if (typeof source !== 'object' || source.relay) continue;
+					const list = this.selectors.get(source.selector) ?? [];
+					if (!list.some(plan => plan.required === source)) list.push({ required: source });
+					this.selectors.set(source.selector, list);
+				}
+			};
+			for (const [selector, tags] of this.compiler.receiverRelays) {
+				if (ts.isParameter(selector)) registerSources(tags);
+				else for (const [node, tag] of tags) this.receiverStores.set(node, { selector, tag });
+			}
 			const register = choice => {
+				if (choice.disabled) return;
 				const plans = this.selectors.get(choice.selector) ?? [];
 				plans.push(choice);
 				this.selectors.set(choice.selector, plans);
 				if (choice.stores) for (const [node, tag] of choice.stores)
 					this.receiverStores.set(node, { selector: choice.selector, tag });
-				// The caller can evaluate a local alias before the callee is
-				// compiled. Preserve its actual branch until argument binding.
-				if (choice.tag) for (const source of choice.tag.values()) {
-					if (typeof source !== 'object') continue;
-					const list = this.selectors.get(source.selector) ?? [];
-					if (!list.some(plan => plan.required === source)) list.push({ required: source });
-					this.selectors.set(source.selector, list);
-				}
+				if (choice.tag) registerSources(choice.tag);
 				for (const slot of choice.arms)
 					this.directOwners.add((slot.method ?? slot.get).parent);
 			};
@@ -942,7 +952,8 @@ export class ClassLanguage {
 			if (slots.length + declaration.parameters.length >= 32) break;
 			const choice = this.selectors.get(selector)?.find(plan => plan.tag &&
 				(this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get')));
-			if (choice) slots.push({ selector, tag: choice.tag });
+			const tag = choice?.tag ?? this.compiler.receiverRelays.get(selector);
+			if (tag) slots.push({ selector, tag });
 		}
 		if (slots.length) return slots;
 	}
@@ -950,7 +961,7 @@ export class ClassLanguage {
 		const tag = dispatch.tag.get(node);
 		if (tag === undefined) fn.fail(node, 'Missing closed receiver selector for direct call');
 		if (typeof tag !== 'object') return fn.loadConstant(tag, node);
-		const value = fn.receiverTags?.get(tag);
+		const value = fn.receiverTags?.get(tag.relay ?? tag);
 		if (value === undefined) fn.fail(node, 'Missing branch selector for direct call');
 		return value;
 	}
@@ -959,7 +970,7 @@ export class ClassLanguage {
 		if (!store || fn.fixedRegisters) return;
 		const { selector, tag } = store;
 		if (node === selector) {
-			if (!this.selectors.get(selector).some(plan =>
+			if (!this.compiler.receiverRelays.has(selector) && !this.selectors.get(selector).some(plan =>
 				this.choiceTargets(plan, 'method') || this.choiceTargets(plan, 'get'))) return;
 			(fn.receiverTags ??= new Map()).set(selector, fn.register(node));
 		}
@@ -967,7 +978,7 @@ export class ClassLanguage {
 		if (slot !== undefined) fn.emit(OP.CONST, slot, this.compiler.constant(tag, node), 0, node);
 	}
 	choiceTargets(choice, slot) {
-		if (!choice) return;
+		if (!choice || choice.disabled) return;
 		const targets = choice.arms.map(arm => this.directTargets.get(arm[slot]));
 		if (targets.every(Boolean)) return targets;
 	}

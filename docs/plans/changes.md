@@ -2233,3 +2233,25 @@ cover the three firmware probes flashed in this pass.
 ### S3a · Linked strings in worker messages
 
 Immutable strings already stored in the linked image keep their static descriptor when crossing a worker boundary. Heap strings still copy into owned message storage. The focused Rust test checks pointer identity in a real worker, Unicode metrics and message size limits. Native async provider ownership is separate.
+
+### Native records across private calls
+
+Combined S2a and S3a work on `dev`. The compiler follows allocations, aliases,
+arguments and returns. Eligible field formulas use native scalar parameters.
+A closed class family can share a bounded dispatch tree. Retained module
+objects have initialization and capture checks. Larger mixed layouts use
+one aligned storage block with the wide path selected only when needed.
+
+The AOT emitter carries proven reference selections through joins and
+terminal calls, with per-path costs and ownership checks. Fresh owners can
+cache hot fields with write-through, including the retry path. Separate
+recursive activations stay separate. Observable identities and unresolved
+call sites retain checked execution. Immutable mixed constants and private
+repeated JSON literals can avoid allocation under the same escape rules.
+
+The [hardware report](es3c28p-typed-checks.md#native-record-arguments-and-ownership)
+covers the product and retry controls, a wide record, the general benchmark,
+muted Music and the driver link audit. Strict type checking, the Rust workspace,
+the new argument tests and differential seed 5359416 passed. The single
+integration run is recorded separately. See the [stage table](roadmap.md#remaining-work-from-s2a-to-s5)
+for remaining bounds and follow-up work.

@@ -46,10 +46,17 @@ export function inlineGuardedReference(fn, callee, declaration, args, call) {
 	}
 	const selected = bindings.get(compiler.checker.getSymbolAtLocation(result.expression));
 	if (!selected || !bindings.has(compiler.checker.getSymbolAtLocation(left.expression))) return;
+	const index = declaration.parameters.findIndex(p =>
+		compiler.resolveSymbol(p.name) === compiler.resolveSymbol(left.expression));
+	const slot = fn.cachedArguments?.get(call.arguments[index])?.get(left.name.text);
+	if (slot !== undefined) fn.recordSlots.set(left, slot);
 	fn.scopes.push(bindings);
 	try {
 		fn.statement(guard);
-	} finally { fn.scopes.pop(); }
+	} finally {
+		fn.scopes.pop();
+		if (slot !== undefined) fn.recordSlots.delete(left);
+	}
 	callee.inlineSites = (callee.inlineSites ?? 0) + 1;
 	return selected.register;
 }

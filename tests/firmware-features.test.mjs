@@ -6,6 +6,15 @@ import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firm
 import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
+test('wide mixed storage is optional and requires a verified packed layout', () => {
+	const headless = firmwareFeatures({ application: { display: null, touch: null } });
+	const selected = (...languageFeatures) => firmwareComponents(headless, { languageFeatures }).cargoFeatures;
+	assert.ok(!selected().includes('wide-records'));
+	assert.ok(!selected('packed-records').includes('wide-records'));
+	assert.deepEqual(selected('packed-records', 'wide-records'), ['packed-records', 'wide-records']);
+	assert.throws(() => selected('wide-records'), /verified packed layout/);
+});
+
 test('only verified acyclic fixed packages can omit cycle collection', () => {
 	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false, nativeLibraries: [], cycleCollector: 'omitted-acyclic-v1' };
 	const scalar = {
@@ -17,6 +26,7 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 	assert.equal(choose(scalar), fixed.cycleCollector);
 	assert.equal(choose({ ...scalar, valueOperations: [6, 7, 211, 212, 213],
 		languageFeatures: ['packed-records'] }), fixed.cycleCollector);
+	assert.equal(choose({ ...scalar, languageFeatures: ['packed-records', 'wide-records'] }), fixed.cycleCollector);
 	for (const change of [
 		{ collectorProof: undefined }, { collectorProof: { kind: 'scalar-v2', nativeImportCount: 1 } },
 		{ nativeImports: [] }, { widgets: [{}] }, { languageFeatures: ['packed-records', 'generators'] },

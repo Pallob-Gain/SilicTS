@@ -13,6 +13,7 @@ mod lookup;
 mod cursor;
 mod stack_pair;
 mod refs;
+mod aliases;
 
 use crate::ir::{Function, Operation, Program};
 use crate::primitive;
@@ -3224,6 +3225,8 @@ pub(crate) fn emit(
         refs::Staged::default()
     };
     staged.entry(out);
+    // Bound expansion across repeated call sites as well as per projection.
+    let mut alias_budget = 256;
     let has_scalar_calls =
         function.blocks.iter().enumerate().any(|(pc, block)| {
             analysis.pure[pc] && matches!(block.operation, Operation::Call { .. })
@@ -3521,6 +3524,7 @@ pub(crate) fn emit(
         }
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
         dense_lookups.reset(out, start);
+        staged.invalidate(out, start, end);
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold);
         }
@@ -3732,6 +3736,9 @@ pub(crate) fn emit(
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
         let block = &function.blocks[pc];
         let next = format!("pc_{}", pc + 1);
+        if single && pc == 0 {
+            let _ = aliases::terminal(out, program, function, analysis, &sites, &mut alias_budget);
+        }
         let optional = analysis.optional_reads.contains_key(&pc);
         let requested = |kind: Kind| kind.tag() | if optional { uvm_runtime::aot::SCALAR_OPTIONAL } else { 0 };
         let join = || if verified_fixed && !optional && !analysis.read_checks.contains_key(&(pc + 1)) {
@@ -3912,10 +3919,18 @@ pub(crate) fn emit(
             }
             Operation::Call { target, destination, arguments } => {
                 if single && !analysis.kinds[destination].native() {
-                    if let Some(parameter) = refs::projection(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref()) {
+                    let projection = refs::projection(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref())
+                        .map(|operand| (operand, false, false))
+                        .or_else(|| aliases::project(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref(), None, &mut alias_budget));
+                    if let Some((parameter, quota_guard, cold_arm)) = projection {
                         writeln!(out, "  %forward_{pc} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {parameter})").unwrap();
+                        if quota_guard {
+                            writeln!(out, "  %quota_{pc} = icmp eq i32 %forward_{pc}, {}\n  br i1 %quota_{pc}, label %ref_cold_{pc}, label %ref_done_{pc}\nref_done_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
+                        }
                         fast_status(out, &format!("forward_{pc}"), &format!("forward_{pc}"), &next);
-                        continue;
+                        if !quota_guard && !cold_arm { continue; }
+                        // No operation in the callee has run on this edge.
+                        writeln!(out, "ref_cold_{pc}:").unwrap();
                     }
                 }
                 if analysis.property_reads[pc] {
@@ -4981,6 +4996,136 @@ mod tests {
         let mut code = String::new();
         staged.entry(&mut code);
         assert!(!code.contains("%staged_1"));
+    }
+
+    #[test]
+    fn borrowed_aliases_merge_live_roots_and_decline_on_unproven_edges() {
+        use uvm_runtime::aot::{TYPED_ABI_VERSION, SuspendMask};
+        let mut p = guard_program(vec![
+            Operation::Call { target: 1, destination: 3, arguments: 3 << 16 },
+            Operation::Return { register: 3 },
+        ], 4, 3);
+        p.abi_version = TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(2), None, Some(3), None];
+        let mut reader = function(vec![
+            Operation::Branch { register: 0, when_false: 3 },
+            op(3, 3, 1, 0),
+            Operation::Jump { target: 4 },
+            op(3, 3, 2, 0),
+            Operation::Return { register: 3 },
+        ], 4);
+        reader.arity = 3;
+        reader.verified_tags = vec![Some(2), None, Some(3), None];
+        p.functions.push(reader);
+        let fast = fast_body(&p);
+        assert!(fast.contains("%alias_0_4_r3 = phi i32 [ 1, %alias_0_2 ], [ 2, %alias_0_3 ]"), "{fast}");
+        assert!(fast.contains("%alias_0_4_work = phi i32"));
+        assert!(fast.contains("i32 %alias_quota_0)"));
+        assert!(fast.contains("ref_cold_0:"));
+        assert!(fast.contains("call i32 @uvm_aot_prepare_call("));
+        let decline = |p: &Program| {
+            let mut ir = String::new();
+            let mut budget = 256;
+            let result = aliases::project(&mut ir, p, &p.functions[0], &Analysis::plain(&p.functions[0]),
+                0, 1, 3, 3 << 16, None, None, &mut budget);
+            assert!(result.is_none() && ir.is_empty());
+            assert_eq!(budget, 256);
+        };
+        let mut unproven = p.clone();
+        unproven.functions[0].verified_tags[0] = None;
+        decline(&unproven);
+        for op in [
+            Operation::Jump { target: 4 }, // missing operand on one incoming edge
+            Operation::Jump { target: 0 }, // back edge
+        ] {
+            let mut changed = p.clone();
+            changed.functions[1].blocks[3].operation = op;
+            decline(&changed);
+        }
+        let mut mixed = p.clone();
+        mixed.functions[1].blocks[3].operation = Operation::Throw { register: 2 };
+        let fast = fast_body(&mixed);
+        assert!(fast.contains("alias_0_3:\n  br label %ref_cold_0"));
+        assert!(fast.contains("call i32 @uvm_aot_forward_ref("));
+        assert!(fast.contains("call i32 @uvm_aot_prepare_call("));
+        p.functions[1].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 2 });
+        decline(&p);
+    }
+
+    #[test]
+    fn borrowed_terminal_wrappers_remap_aliases_and_preserve_real_retries() {
+        let mut p = guard_program(vec![
+            op(3, 2, 1, 0), op(3, 3, 0, 0),
+            op(3, 4, 2, 0), op(3, 5, 3, 0),
+            Operation::Call { target: 1, destination: 6, arguments: (2 << 16) | 4 },
+            Operation::Return { register: 6 },
+        ], 7, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(3); 7];
+        let mut target = function(vec![Operation::Return { register: 0 }], 2);
+        target.arity = 2;
+        target.verified_tags = vec![Some(3); 2];
+        p.functions.push(target);
+        let window = (5usize << uvm_runtime::aot::FORWARD_PREFIX_SHIFT) | (2 << 16);
+        let fast = fast_body(&p);
+        assert!(fast.contains(&format!("%terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 1, i32 6, i32 {window}, i32 1)")), "{fast}");
+        assert!(fast.contains("%terminal_count = add i32 %counted_0, 4"));
+        assert!(fast.contains("ref_cold_0:\n  store i32 0, ptr %position_pc"));
+        assert!(fast.contains("call i32 @uvm_aot_move("));
+        p.functions[0].blocks[5].operation = Operation::Return { register: 2 };
+        assert!(!fast_body(&p).contains("%terminal_status"));
+    }
+
+    #[test]
+    fn borrowed_argument_chain_invalidates_only_when_a_copy_runs() {
+        let mut p = guard_program(vec![
+            Operation::Poll,
+            op(3, 2, 0, 0),
+            op(3, 3, 2, 0),
+            Operation::Branch { register: 1, when_false: 0 },
+            Operation::Return { register: 3 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![None, Some(2), None, None];
+        let f = &p.functions[0];
+        let stage = refs::Staged::plan(&p, f, &Analysis::plain(f));
+        let mut code = String::new();
+        stage.invalidate(&mut code, 1, 2);
+        assert!(code.is_empty());
+        stage.skip_repeat(&mut code, 1, "pc_2");
+        assert!(code.contains("label %pc_2, label %stage_1"));
+        assert!(code.ends_with("store i1 false, ptr %staged_2\n"));
+        stage.skip_repeat(&mut code, 2, "pc_3");
+        assert!(code.contains("label %pc_3, label %stage_2"));
+    }
+
+    #[test]
+    fn borrowed_loop_reuses_only_while_both_owners_survive() {
+        let mut p = guard_program(vec![
+            Operation::Poll,
+            op(3, 2, 0, 0),
+            Operation::Branch { register: 1, when_false: 0 },
+            op(3, 0, 3, 0),
+            Operation::Jump { target: 0 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![None, Some(2), None, None];
+        let check = |p: &Program| {
+            let f = &p.functions[0];
+            let stage = refs::Staged::plan(p, f, &Analysis::plain(f));
+            let mut code = String::new();
+            stage.invalidate(&mut code, 0, 3);
+            assert!(code.is_empty());
+            stage.invalidate(&mut code, 3, 4);
+            assert!(code.contains("store i1 false, ptr %staged_1"));
+        };
+        check(&p);
+        p.functions[0].blocks[3].operation = Operation::Poll;
+        p.functions[0].blocks[2].catch = Some(CatchTarget { block: 3, register: 0 });
+        check(&p);
+        p.functions[0].blocks[2].catch = None;
+        p.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 3, first: 0, dead: 1 << 2 });
+        check(&p);
     }
 
     #[test]

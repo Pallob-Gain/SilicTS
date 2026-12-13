@@ -136,6 +136,48 @@ application values and do not extend the logical quota charge.
 For external data, use [schema-validated JSON](collections-guide.md#typed-json-input).
 An interface declaration alone supplies no evidence about a wire payload.
 
+A private module record containing only literal fields may disappear
+even after other startup work. The compiler must prove that every alias
+is initialized before use and can only read those fields. An assignment,
+an escaping reference or a branch that can skip initialization retains
+the real owner. Repeated constant JSON records follow the same identity
+rule described under [literal input](spec/package-v38.md#literal-input).
+
+### Passing a record to a private helper
+
+```ts
+interface Sample { temperature: f32; humidity: f32 }
+
+function calculate(sample: Sample): f32 {
+    return sample.temperature * sample.humidity;
+}
+
+function measure(): f32 {
+    const input: Sample = { temperature: f32(22), humidity: f32(0.5) };
+    return calculate(input);
+}
+```
+
+The [argument planner](../compiler/argument-layouts.mjs) follows the
+actual values at every direct call. It accounts for local aliases,
+reassignments, returned references, field writers and calls through other
+private helpers. In this example, the native calculation receives two
+floats and multiplies them. The caller can omit the allocation. There is
+no JSON conversion, property lookup or managed call frame in that calculation.
+
+For a pure helper, distinct fields occupy distinct parameter slots. Repeat
+reads reuse the same slot. Up to eight scalar inputs can cross a rewritten
+signature, including ordinary parameters. The compiler evaluates the
+receivers and other arguments in source order and reads fields after
+argument effects. A helper that can write a field keeps the original object
+when callers can observe the write.
+
+A loop that owns a fresh argument can reuse hot fields through a caught
+exception. A write updates the object before the cached value. An
+unproven writer or an alias returned across recursive activations blocks
+this optimization. A cast, escaped function, dynamic key or effectful
+getter can require checked access. See the [executable cases](../tests/argument-layouts.test.mjs).
+
 ### Local records with scalar and reference fields
 
 For a block-local `const` with up to eight fields, the compiler can put each
@@ -202,17 +244,17 @@ reset creates fresh values. No mutable global is shared between instances.
 
 ### Mutable fields shared by private functions
 
-A module-local instance used by several private synchronous functions can
-keep one sealed body. The compiler checks the callers up to startup,
-including initialization order, then passes the same receiver to each
-direct call. A local `const` alias used only for those own fields can share
-the incoming register. A write in one function is visible to the next.
+A private module binding can own a record or array for the lifetime of
+one application instance. The compiler follows uses back to startup and
+checks the initialization time of each alias. A direct call can receive
+the instance in its argument window. A deferred callback, generator or
+async continuation keeps its own rooted reference. All see the same writes.
 Reset creates a fresh instance.
 
-This proof excludes exported functions, function values, mutable aliases,
-nested captures, identity-sensitive uses and startup suspension. Such
-cases keep ordinary object lifetime and dispatch. There is no global
-mutable record shared between application instances.
+An export, an early read or an unproven capture retains normal ownership
+and initialization checks. A checked field can coexist with a proven
+scalar field. The [module tests](../tests/module-owners.test.mjs) cover
+callbacks, suspension and reset.
 
 ### Private scalar slots and accessors
 
@@ -253,21 +295,20 @@ A default expression with effects or a decorated class retains construction
 through the full class environment. Instances that participate in
 `instanceof` keep the prototype needed for that check.
 
-An interface can refer to several implementations. For a closed set of up
-to sixteen alternatives the compiler can carry a local selector from the
-original conditional or pass one to a private helper. A call then branches
-to the appropriate native method, getter or setter. Shared inherited targets
-collapse to one direct call. A callback escape, dynamic key write or
-unresolved constructor can invalidate that proof.
+For closed families of implementations, the compiler evaluates the receiver
+once and can pass a small selector through private helpers. The
+[table planner](../compiler/receiver-tables.mjs) groups classes by the
+methods, getters and setters the program actually calls. Shared inherited
+implementations need only one target. Distinct targets use a balanced
+branch with direct native calls. A small pure method or getter can instead
+supply arithmetic on the selected fields.
 
-For a local `let` with an initializer and at most 16 subsequent simple
-assignments, the compiler checks every possible receiver. Distinct
-classes can share one selector value if the same declarations supply
-**all** their visible methods and accessors. The actual receiver keeps
-its own fields and identity. A single inherited member common to every
-receiver needs no selector. If more than sixteen different member tables
-remain, calls that need a choice keep ordinary dispatch. The
-[family probe](../tests/fixtures/receiver-families.ts) exercises twelve
+The analysis accepts up to 256 source rows. It limits estimated dispatch
+code to 1,024 instructions per connected family after grouping equivalent
+targets. Open writes, ambiguous returns and oversized plans retain checked
+dispatch. A closed, copy-only inheritance chain can disappear as a unit
+only when every class reference and every allocation is accounted for.
+The [family probe](../tests/fixtures/receiver-families.ts) exercises twelve
 classes, three distinct tables and two different override boundaries.
 
 ### Read-only numeric methods

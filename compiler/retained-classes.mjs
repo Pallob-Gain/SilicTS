@@ -1,12 +1,13 @@
 // SilicTS closed class instances retained by ordinary arrays. Project license not selected.
 import ts from 'typescript';
+import { moduleConsumers } from './module-owners.mjs';
 
 const K = ts.SyntaxKind;
 const same = node => ts.isBinaryExpression(node) &&
 	(node.operatorToken.kind === K.EqualsEqualsEqualsToken || node.operatorToken.kind === K.ExclamationEqualsEqualsToken);
-const local = (decl, owner) => decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) &&
+const local = decl => decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) &&
 	ts.isVariableDeclarationList(decl.parent) && !!(decl.parent.flags & ts.NodeFlags.Const) &&
-	ts.findAncestor(decl, ts.isFunctionLike) === owner;
+	!decl.parent.parent.modifiers?.some(m => m.kind === K.ExportKeyword);
 
 // Keep the array, the identities of its elements, the original construction
 // sites and every quota/bounds check. Only the element layout and its field
@@ -15,12 +16,16 @@ const local = (decl, owner) => decl && ts.isVariableDeclaration(decl) && ts.isId
 export function retainedClasses(compiler, roots, facts) {
 	const { inner, outer, asserted, keyOf, chainRead, kindOf, stableWrite, shape, uses, fields, closed, sealed } = facts;
 	const { checker } = compiler;
+	const { constructors, managedFields, shareOwner } = facts;
 	function prove(root, literal, owner) {
+		const owned = decl => local(decl) && (owner ? ts.findAncestor(decl, ts.isFunctionLike) === owner :
+			decl.getSourceFile() === root.getSourceFile());
 		const arrays = new Set([root]), reads = new Set(), stores = new Set(literal.elements.map(inner));
 		const items = new Set(), loopBindings = new Set(), allocations = new Set(), accesses = new Set();
 		const references = decl => {
 			const symbol = compiler.resolveSymbol(decl.name);
-			if (symbol?.declarations?.length !== 1 || compiler.asyncLanguage.captured.has(symbol)) return;
+			if (symbol?.declarations?.length !== 1 ||
+				(!!owner || decl !== root) && compiler.asyncLanguage.captured.has(symbol)) return;
 			return uses.get(symbol) ?? [];
 		};
 		for (const array of arrays) {
@@ -28,7 +33,7 @@ export function retainedClasses(compiler, roots, facts) {
 			if (!refs || !checker.isArrayType(checker.getTypeAtLocation(array.name))) return;
 			for (const ref of refs) {
 				const id = outer(ref), access = id.parent;
-				if (local(access, owner) && access.initializer === id) {
+				if (owned(access) && access.initializer === id) {
 					arrays.add(access);
 					continue;
 				}
@@ -36,7 +41,7 @@ export function retainedClasses(compiler, roots, facts) {
 				if (ts.isForOfStatement(access) && !access.awaitModifier && access.expression === id &&
 					ts.isVariableDeclarationList(access.initializer) && access.initializer.declarations.length === 1) {
 					const decl = access.initializer.declarations[0];
-					if (!local(decl, owner)) return;
+					if (!owned(decl)) return;
 					loopBindings.add(decl);
 					items.add(decl);
 					continue;
@@ -73,7 +78,7 @@ export function retainedClasses(compiler, roots, facts) {
 			}
 			if (!ts.isIdentifier(node)) return false;
 			const decl = compiler.resolveSymbol(node)?.valueDeclaration;
-			if (!local(decl, owner)) return false;
+			if (!owned(decl)) return false;
 			items.add(decl);
 			return true;
 		}
@@ -81,7 +86,7 @@ export function retainedClasses(compiler, roots, facts) {
 			if (stores.has(node)) return true;
 			const item = outer(node), parent = item.parent;
 			if (same(parent)) return true;
-			if (local(parent, owner) && parent.initializer === item) {
+			if (owned(parent) && parent.initializer === item) {
 				items.add(parent);
 				return true;
 			}
@@ -97,10 +102,14 @@ export function retainedClasses(compiler, roots, facts) {
 			if (!refs || !refs.every(consumer)) return;
 		}
 		let constructor, layout;
+		const managed = new Set();
 		for (const node of allocations) {
 			const symbol = compiler.resolveSymbol(node.expression), own = shape(node);
-			if (!symbol || !own || [...own.values()].some(kind => !kind)) return;
-			if (constructor && constructor !== symbol) return;
+			if (!symbol || !own || constructor && constructor !== symbol) return;
+			if (!constructor) for (const [key, kind] of constructors.get(node)) {
+				if (kind === 13) managed.add(key);
+			}
+			if ([...own].some(([key, kind]) => !kind && !managed.has(key))) return;
 			constructor = symbol;
 			layout = own;
 		}
@@ -109,22 +118,42 @@ export function retainedClasses(compiler, roots, facts) {
 		for (const access of accesses) {
 			const key = keyOf(access), kind = layout.get(key);
 			const target = outer(access), parent = target.parent;
-			if (!kind || kindOf(checker.getTypeAtLocation(access)) !== kind ||
-				asserted(parent) || ts.isDeleteExpression(parent) || ts.isTaggedTemplateExpression(parent) ||
-				ts.isCallExpression(parent) && parent.expression === target ||
-				ts.isAssignmentTarget(target) && !stableWrite(target, kind)) return;
-			proven.push([access, { key, kind }]);
+			if (asserted(parent) || ts.isDeleteExpression(parent) || ts.isTaggedTemplateExpression(parent) ||
+				ts.isCallExpression(parent) && parent.expression === target) return;
+			const actual = checker.getTypeAtLocation(access);
+			if (managed.has(key)) {
+				if (kindOf(actual) || !(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))) return;
+				proven.push([access, { key }]);
+			} else {
+				if (!kind || kindOf(actual) !== kind || ts.isAssignmentTarget(target) && !stableWrite(target, kind)) return;
+				proven.push([access, { key, kind }]);
+			}
 		}
-		for (const [access, field] of proven) fields.set(access, field);
+		// An immutable array binding can outlive startup. The array owns
+		// the instances and each callback retains the original array.
+		// Capturing an individual element or alias needs a separate proof.
+		if (!owner) {
+			const symbol = compiler.resolveSymbol(root.name);
+			if (compiler.asyncLanguage.captured.has(symbol)) {
+				const consumers = moduleConsumers(compiler, root, uses.get(symbol), uses, chainRead);
+				if (!consumers) return;
+				shareOwner(symbol, consumers);
+			}
+		}
+		for (const [access, field] of proven) {
+			if (field.kind) fields.set(access, field);
+			else managedFields.set(access, field);
+		}
 		for (const node of allocations) {
 			closed.add(node);
-			sealed.add(node);
+			if (!managed.size) sealed.add(node);
 		}
 	}
 	for (const root of roots) {
 		const literal = inner(root.initializer);
 		if (!ts.isArrayLiteralExpression(literal)) continue;
 		const owner = ts.findAncestor(root, ts.isFunctionLike);
-		if (owner && !ts.isClassElement(owner) && local(root, owner)) prove(root, literal, owner);
+		if (local(root) && (owner ? !ts.isClassElement(owner) : ts.isSourceFile(root.parent.parent.parent)))
+			prove(root, literal, owner);
 	}
 }

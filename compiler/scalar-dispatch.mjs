@@ -51,6 +51,26 @@ function formula(compiler, method, args, fields, scalar, kindOf) {
 	if (tree) return { kind, tree };
 }
 
+// A private consumer can accept the operands of a statically resolved
+// method or getter instead of the object. Require the same physical fields
+// at every allocation, independent of offsets in derived layouts.
+export function memberOperands(compiler, site, member, origins, scalar, kindOf) {
+	const args = ts.isCallExpression(site) ? site.arguments : [];
+	const fields = [...origins.values().next().value];
+	const result = formula(compiler, member, args, fields, scalar, kindOf);
+	if (!result || result.kind !== kindOf(compiler.checker.getTypeAtLocation(site))) return;
+	if (ts.isCallExpression(site)) {
+		const sig = compiler.checker.getResolvedSignature(site);
+		if (!sig || sig.parameters.length !== args.length || sig.parameters.some(p =>
+			kindOf(compiler.checker.getTypeOfSymbolAtLocation(p, site)) !== result.kind)) return;
+	}
+	const lanes = [], tree = combine([result.tree], result.kind, lanes);
+	if (!tree || !lanes.length) return;
+	const keys = lanes.map(([lane]) => fields[lane.field]);
+	for (const [key, kind] of keys) for (const own of origins.values()) if (own.get(key) !== kind) return;
+	return { site, tree, kind: result.kind, args, keys };
+}
+
 // Share operands and arithmetic across overrides with compatible trees.
 // Select it at construction, including replacements in a loop. Preserve
 // floating-point grouping, and use -0 for an absent trailing addition so

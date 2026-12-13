@@ -8,14 +8,13 @@ Continue through the final roadmap stage and its verification unless the user as
 
 ## Current work on dev
 
-The published `dev` checkpoint for this pass is `2ab92118e`. Follow
-the local history through `41513a3c0` for the compiler, emitter and
-firmware changes. The [receiver and JSON measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry)
-cover scalar selection, numeric decoding, inline text and guarded calls. Start with the [S2a through S5 status](roadmap.md#remaining-work-from-s2a-to-s5),
-[change log](changes.md#native-ownership-and-specialization-follow-up)
-and [ES3C28P checks](es3c28p-typed-checks.md#ownership-and-specialization).
-The [final integration run](changes.md#native-receiver-integration-results)
-passed the strict source check, Rust workspace and JavaScript tests.
+The last published checkpoint for this pass is `7be2701c2`. The local
+S2a and S3a changes extend record layout proofs and native calls together.
+Start with the [stage table](roadmap.md#remaining-work-from-s2a-to-s5),
+[change log](changes.md#native-records-across-private-calls)
+and [ES3C28P checks](es3c28p-typed-checks.md#native-record-arguments-and-ownership).
+The earlier [receiver and JSON measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry)
+provide separate controls.
 Earlier sections below are historical. Do not replay old patches or
 merge former worktrees again.
 
@@ -25,17 +24,21 @@ control. For symbol removal use the [linked class and inheritance audit](../firm
 The tracked tests and reports contain the reproduction steps. Keep raw
 captures, machine-specific workflow output and private configuration local.
 
-- S2a and S2b include sixteen distinct method tables and up to 64
-  optional or required flat JSON fields. Use matching compiler and
-  runtime builds for the optional flags and run lengths. Compare the
-  twelve-override and interleaved JSON fixtures with their controls.
+- S2a groups up to 256 rows of proven receivers within a code budget.
+  Check fixed storage, immutable aliases, mutable factory returns and
+  callbacks with the [record argument](../../tests/argument-layouts.test.mjs)
+  and [module owner](../../tests/module-owners.test.mjs) tests.
+  S2b covers up to 64 required or optional flat fields. Keep the matching
+  decoder and compiler together for optional flags and run lengths.
 - S2c and S2d cover typed packed callbacks, stable manual cursor windows,
   three-level overrides and direct-only registrations. Preserve insertion
   order, aliases and indirect entries, including timers and board events.
-- S3a and S3b cover shared reference tails, exact per-edge charges and
-  nested callbacks. The shared-owner loop proof includes return
-  and catch edges. The [next proof](roadmap.md#suggested-next-implementation)
-  concerns remaining managed boundaries at known targets.
+- S3a can split a read-only parameter into native fields. Check the
+  [borrowed return](../spec/aot-abi-v9.md#projecting-a-borrowed-return)
+  and alias join tests when extending terminal windows. Preserve the
+  original charge and release order on failure. S3b includes nested
+  callbacks. The [next proof](roadmap.md#suggested-next-implementation)
+  concerns owners crossing nonterminal joins.
 - S4 covers private iterator factories with live parameters, scalar writebacks at
   suspension and idle service after CPU-intensive work. Measure first
   response and sustained throughput separately from post-load delays.

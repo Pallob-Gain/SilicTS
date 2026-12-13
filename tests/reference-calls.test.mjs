@@ -113,6 +113,10 @@ test('mutable and throwing arms do not become eager borrowed projections', async
 		console.log(mutate(false,true,a,b)===b,b[0]);
 	`, ['2 4','caught 4','true 5'], ir => {
 		assert.doesNotMatch(ir, /%ref_slot_\d+ = select/);
+		const miss = ir.match(/alias_(\d+)_\d+:\r?\n  br label %ref_cold_\1\b/);
+		assert.ok(miss, 'the unprojected arm must enter the original function');
+		assert.ok(ir.includes('%forward_' + miss[1] + ' = call i32 @uvm_aot_forward_ref('));
+		assert.ok(ir.includes('%prepare_' + miss[1] + ' = call i32 @uvm_aot_prepare_call('));
 	});
 });
 
@@ -171,6 +175,40 @@ test('multiple shared suffixes compose path costs without duplicating the tails'
 	});
 });
 
+test('borrowed terminal wrappers forward reordered and duplicate parameters without entering their copies', async t => {
+	await compareTyped(t, `
+		function choose(a:string,b:string) { return b; }
+		function swap(a:string,b:string) { return choose(b,a); }
+		function twice(a:string,b:string) { return choose(b,b); }
+		console.log(swap('A','B'), twice('A','B'));
+	`, ['A B'], ir => {
+		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 2);
+		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
+		assert.match(ir, /%terminal_count = add i32 %counted_0, 4/);
+	});
+});
+
+test('borrowed aliases choose actual roots with partial overwrites at consecutive joins', async t => {
+	await compareTyped(t, `
+		function alias(x:boolean,y:boolean,a:number[],b:number[],c:number[]) {
+			let selected=a;
+			if (x) selected=b;
+			if (y) selected=c;
+			return selected;
+		}
+		const a=[0], b=[0], c=[0];
+		for (let i=0; i<4; i++) {
+			const selected = alias((i&1)===0, (i&2)===0, a, b, c);
+			selected[0]++;
+		}
+		console.log(a[0],b[0],c[0]);
+	`, ['1 1 2'], ir => {
+		assert.match(ir, /%alias_\d+_\d+_r\d+ = phi i32/);
+		assert.match(ir, /%alias_\d+_\d+_work = phi i32/);
+		assert.match(ir, /call i32 @uvm_aot_forward_ref\(ptr %ctx,[^\n]*%alias_(?:selected|quota)_\d+\)/);
+	});
+});
+
 test('shared call arguments keep their owner across a thrown read and a retry', async t => {
 	await compareTyped(t, `
 		interface Box { count: number }
@@ -203,7 +241,7 @@ test('shared call arguments keep their owner across a thrown read and a retry', 
 		change({ count: 0 }, { count: 10 });
 	`, ['caught true', 'true 5', 'true 14'], ir => {
 		// Find the two argument copies by their source and window rather than
-		// fixing register IDs. Only the stable loop may skip repeated copies.
+		// fixing register IDs. A changed root invalidates both staged arguments.
 		const staged = [];
 		for (const body of ir.split('define i32 @uvm_aot_fn_').slice(1)) {
 			const moves = new Map(Array.from(body.matchAll(/%value_(\d+) = call i32 @uvm_aot_move\(ptr %ctx, i32 (\d+), i32 (\d+), i32 0\)/g),
@@ -214,6 +252,6 @@ test('shared call arguments keep their owner across a thrown read and a retry', 
 				staged.push([pc - 2, pc - 1].filter(index => body.includes('%already_' + index + ' = load i1')).length);
 			}
 		}
-		assert.deepEqual(staged.sort(), [0, 2]);
+		assert.deepEqual(staged.sort(), [2, 2]);
 	});
 });

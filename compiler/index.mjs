@@ -844,14 +844,37 @@ class BootstrapCompiler extends Compiler {
 				parameters.push({ parameter, register });
 			}
 			fn.scalarParameters(declaration);
+			if (fn.recordSignature) {
+				fn.recordSlots = new Map();
+				fn.promotedAliases = new Set(fn.recordSignature.aliases);
+				const argumentsByIndex = [];
+				for (const [index, fields] of fn.recordSignature.params) {
+					const slots = new Map();
+					for (const field of fields) {
+						const register = field.index === index ? parameters[index].register : fn.register(parameters[index].parameter);
+						argumentsByIndex[field.index] = register;
+						slots.set(field.key, register);
+						for (const site of field.sites) fn.recordSlots.set(site, register);
+						const rep = field.kind === 11 ? REP.NUMBER : field.kind === 12 ? REP.BOOL : undefined;
+						if (rep !== undefined) (fn.scalarInputs ??= []).push({ register, rep, node: field.sites[0] });
+					}
+					for (const [arg, position] of fn.recordSignature.forwarded)
+						if (position === index) fn.recordSlots.set(arg, slots);
+				}
+				for (const [site, { computed, operands }] of fn.recordSignature.members)
+					(fn.scalarMethods ??= new Map()).set(site, { ...computed, slots: operands.map(f => argumentsByIndex[f.index]) });
+			}
 			if (fn.parameterDispatch) {
 				fn.receiverTags = new Map(fn.parameterDispatch.map(({ selector }) => [selector, fn.register(selector)]));
 			}
 			if(capturedThisCell!==undefined){fn.thisRegister=fn.register(declaration);fn.emit(OP.CELL_GET,fn.thisRegister,capturedThisCell);}
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
-			for (const { parameter, register } of parameters) {
+			for (const [index, { parameter, register }] of parameters.entries()) {
+				if (fn.recordSignature?.params.has(index)) continue;
 				const value = parameter.initializer ? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
 				this.libraryLanguage.bindPattern(fn,parameter.name,value,false,parameter);
+				const cache = this.typedHeap?.caches.get(parameter);
+				if (cache && !fn.fixedRegisters) this.libraryLanguage.cacheFields(fn, register, cache);
 			}
 			const type = this.checker.getReturnTypeOfSignature(this.checker.getSignatureFromDeclaration(declaration));
 			this.assertValueType(type, declaration, true);
@@ -925,10 +948,13 @@ class BootstrapCompiler extends Compiler {
 			const prefix = callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
 			callee.captureCount = 0;
 			const args = this.libraryLanguage.arguments(fn, node.arguments, declaration, node);
-			return fn.callValues(OP.CALL, callee.id, [...prefix, ...args], node);
+			const op = callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL;
+			return fn.callValues(op, callee.id, [...prefix, ...args], node);
 		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
-		const args = this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
+		const args = callee.recordSignature
+			? this.libraryLanguage.recordArguments(fn, node, callee.recordSignature)
+			: this.libraryLanguage.arguments(fn,node.arguments,declaration,node);
 		for (const dispatch of callee.parameterDispatch ?? [])
 			args.push(this.classes.argumentSelector(fn, dispatch, node));
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
@@ -1825,7 +1851,9 @@ class FunctionCompiler {
 		if (ts.isIdentifier(node)) {
 			const local = this.local(node);
 			if (local && local.mutable) {
-				this.emit(local.cell ? OP.CELL_SET : OP.MOVE, local.register, value);
+				// A repeated literal owner may already occupy the destination.
+				if (local.cell || local.register !== value)
+					this.emit(local.cell ? OP.CELL_SET : OP.MOVE, local.register, value);
 				this.compiler.classes?.storeReceiverTag(this, node);
 				return;
 			}
@@ -2000,6 +2028,7 @@ class FunctionCompiler {
 			this.compiler.libraryLanguage.bindPattern(this,declaration.name,value,constant,declaration);return;
 		}
 		if (!ts.isIdentifier(declaration.name) || !declaration.initializer) this.fail(declaration, 'Local variables need a scalar initializer and simple name');
+		if (constant && this.compiler.moduleObjects?.has(this.compiler.resolveSymbol(declaration.name))) return;
 		if (constant && this.compiler.asyncLanguage?.bindLocalArrow(this, declaration)) return;
 		if (constant && this.compiler.controlFlowLanguage?.bindStringChoice(this, declaration)) return;
 		if (this.compiler.classes?.promoteModuleFields(this, declaration)) return;
