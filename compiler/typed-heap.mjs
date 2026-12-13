@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
+import { privateDataField } from './private-slots.mjs';
 import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
 import { constructorPlans } from './class-layouts.mjs';
@@ -90,7 +91,7 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes, brands,
 			if (!statement.name || statement.modifiers?.length || !record?.plain ||
 				compiler.resolveSymbol(statement.name)?.declarations?.length !== 1 ||
 				statement.members.some(m => ts.isClassStaticBlockDeclaration(m) ||
-					m.name && !ts.isIdentifier(m.name) || m.modifiers?.some(mod =>
+					m.name && !ts.isIdentifier(m.name) && !privateDataField(m) || m.modifiers?.some(mod =>
 						mod.kind === K.StaticKeyword || ts.isDecorator(mod)))) {
 				prefix = false;
 				continue;
@@ -636,7 +637,7 @@ export function typedHeapSites(compiler, classes) {
 	}
 	for (const root of roots) prove(root);
 	const managedFields = new Map(), moduleReceivers = new Map(), sharedRecords = new Set();
-	const { signatures, caches, fieldMethods } = argumentLayouts(compiler, {
+	const { signatures, caches, fieldMethods, privateScalar } = argumentLayouts(compiler, {
 		uses, fields, managedFields, sharedRecords, sealed, constructors, closed, markBranded, localRecords, projections, methodSites, binding, inner, outer,
 		keyOf, shape, scalar, kindOf, chainRead, asserted, stableWrite, inputs,
 		constructorFor: producer => constructorPlans(compiler, classes, classUses, kindOf, producer, validKey),
@@ -761,7 +762,7 @@ export function typedHeapSites(compiler, classes) {
 	// uncaptured local in a top-level synchronous function is guaranteed to
 	// use promoteRecord. Other owners may need the original class binding.
 	const receivers = scalarReceivers(compiler, { localRecords, methodSites }, roots, uses,
-		{ scalar, kindOf, chainRead, planFor, outer, asserted });
+		{ scalar, privateScalar, kindOf, chainRead, planFor, outer, asserted });
 	const projected = new Set();
 	for (const [root, plan] of receivers) {
 		const block = root.parent.parent.parent;

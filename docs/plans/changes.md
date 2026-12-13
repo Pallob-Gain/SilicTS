@@ -2734,3 +2734,7 @@ Trace reaching definitions through copies of the same native kind. A fixed conti
 ### Projected native argument reads
 
 A private direct wrapper can read a scalar field or string length from the actual caller root across control-flow joins. Preflight argument copies, depth, quota and accounting before taking the direct path. Observable operations retain their frames. The depth-limit test and linked parity test passed with exact u64 values and a non-BMP string.
+
+### Lexical private slots
+
+Identify each private data field by declaration. A small closed instance and its local immutable aliases can stay in registers across method calls. Private names never enter public string descriptors. Separate base and derived fields of the same spelling. Keep the object when the brand is observable or initialization can run external code. Five private-slot cases passed, including reset.

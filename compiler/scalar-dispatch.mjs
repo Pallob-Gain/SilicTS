@@ -2,6 +2,7 @@
 // Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { constructorFieldKey, receiverReferences } from './private-slots.mjs';
 
 const K = ts.SyntaxKind, NUMBER = 11;
 const arithmetic = new Map([[K.PlusToken, OP.ADD], [K.MinusToken, OP.SUB], [K.AsteriskToken, OP.MUL]]);
@@ -40,8 +41,9 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 			const literal = kind === NUMBER ? Number(node.text) : primitiveLanguage.constantValue(node, kind);
 			if (literal !== undefined) return { literal };
 		} else if (ts.isPropertyAccessExpression(node) && node.expression.kind === K.ThisKeyword &&
-			!node.questionDotToken && ts.isIdentifier(node.name)) {
-			const field = fields.findIndex(([key, type]) => key === node.name.text && type === kind);
+			!node.questionDotToken) {
+			const name = constructorFieldKey(checker, node.name);
+			const field = fields.findIndex(([key, type]) => key === name && type === kind);
 			if (field >= 0 && kindOf(checker.getTypeAtLocation(node)) === kind) return { field };
 		} else if (ts.isBinaryExpression(node) && ++operations <= 4) {
 			const op = arithmetic.get(node.operatorToken.kind);
@@ -152,12 +154,10 @@ function combine(rows, kind, lanes) {
 	return merge(rows.map(row => trailing(row) ? row : { op: OP.ADD, left: row, right: { literal: -0 } }));
 }
 
-function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor, outer, asserted }) {
-	const symbol = compiler.resolveSymbol(root.name);
+function prove(compiler, heap, root, uses, { scalar, privateScalar, kindOf, chainRead, planFor, outer, asserted }) {
 	const owner = ts.findAncestor(root, ts.isFunctionLike);
 	if (!owner || owner.asteriskToken || owner.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
 		!ts.isVariableStatement(root.parent.parent) || !ts.isBlock(root.parent.parent.parent) ||
-		symbol?.declarations?.length !== 1 || compiler.asyncLanguage.captured.has(symbol) ||
 		heap.localRecords.has(root)) return;
 	const stores = new Map(), sites = [], guards = [];
 	const conditional = ts.isConditionalExpression(root.initializer);
@@ -170,8 +170,9 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 	if (conditional) {
 		if (!collect(root.initializer)) return;
 	} else stores.set(root, root.initializer);
-	for (const id of uses.get(symbol) ?? []) {
-		if (id.pos < root.end || ts.findAncestor(id, ts.isFunctionLike) !== owner) return;
+	const refs = receiverReferences(compiler, root, uses, owner);
+	if (!refs) return;
+	for (const id of refs.ids) {
 		const access = id.parent;
 		if (ts.isBinaryExpression(access) && access.left === id && access.operatorToken.kind === K.EqualsToken &&
 			ts.isExpressionStatement(access.parent) && ts.isNewExpression(access.right)) {
@@ -210,8 +211,11 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 	const layouts = new Map();
 	for (const node of stores.values()) {
 		const layout = planFor(node, true);
-		if (!layout || layout.fields.length > 8 || layout.fields.some(([, kind], i) =>
-			kind > NUMBER || scalar(layout.inputs[i]) !== kind)) return;
+		if (!layout || layout.fields.length > 8 || refs.aliases.length && !layout.privateFields) return;
+		// A private slot has no materialized fallback inside this function.
+		// Follow parameters back to every caller before accepting their kind.
+		const inputKind = layout.privateFields ? privateScalar : scalar;
+		if (layout.fields.some(([, kind], i) => kind > NUMBER || inputKind(layout.inputs[i]) !== kind)) return;
 		layouts.set(node, layout);
 	}
 	const lanes = [], reads = new Map(), written = new Set();
@@ -230,7 +234,7 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 		}
 		const rows = [], updates = [];
 		for (const [store, node] of stores) {
-			const fields = layouts.get(node).fields;
+			const { fields, privateFields } = layouts.get(node);
 			if (!direct && !choice) {
 				// An additional own-field read must agree with the concrete
 				// storage in every variant. Never bypass an accessor.
@@ -242,7 +246,7 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 			const tag = conditional ? rows.length : choice?.stores.get(store);
 			const member = direct ?? choice.arms[typeof tag === 'boolean' ? (tag ? 0 : 1) : tag];
 			const body = method ? member?.method : setter ? member?.set : member?.get;
-			const result = formula(compiler, body, args, fields, scalar, kindOf, true);
+			const result = formula(compiler, body, args, fields, privateFields ? privateScalar : scalar, kindOf, true);
 			if (!result || kind !== result.kind) return;
 			if (result.store) updates.push({ field: fields.indexOf(result.store) });
 			rows.push(result.tree);
@@ -297,7 +301,7 @@ function prove(compiler, heap, root, uses, { scalar, kindOf, chainRead, planFor,
 		if (!tree || lanes.length > 6) return;
 		reads.set(site, { tree, args: [] });
 	}
-	return { lanes, stores, reads, layouts };
+	return { lanes, stores, reads, layouts, aliases: refs.aliases };
 }
 
 export function scalarReceivers(compiler, heap, roots, uses, facts) {
@@ -344,6 +348,7 @@ export function bindReceiver(fn, root, plan) {
 			(fn.recordAssignments ??= new Map()).set(target.parent, () => store(node, i));
 		}
 	}
+	for (const alias of plan.aliases) (fn.promotedAliases ??= new Set()).add(alias);
 	for (const [site, read] of plan.reads)
 		(fn.scalarMethods ??= new Map()).set(site, { ...read, slots });
 	return true;

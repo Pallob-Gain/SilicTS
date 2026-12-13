@@ -1,6 +1,7 @@
 // SilicTS ordered constructor plans for native scalar fields. Project license not selected.
 import ts from 'typescript';
 import { fitsRecordBody } from './records.mjs';
+import { constructorFieldKey, privateDataField } from './private-slots.mjs';
 
 const K = ts.SyntaxKind;
 const has = (node, kind) => node.modifiers?.some(modifier => modifier.kind === kind);
@@ -24,7 +25,13 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		if (cache.has(node)) return cache.get(node);
 		cache.set(node, undefined);
 		const record = classes.records.get(node);
-		if (!record?.plain || record.table && (!record.base || record.slots.size !== 1)) return;
+		if (!record?.plain) return;
+		for (const slot of record.slots.keys()) {
+			if (slot === 'base') continue;
+			const match = /^brand(\d+)$/.exec(slot);
+			const member = match && record.members[Number(match[1])];
+			if (!member || !privateDataField(member)) return;
+		}
 		for (let use of classUses.get(node) ?? []) {
 			while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) ||
 				ts.isTypeAssertionExpression(use.parent) || ts.isNonNullExpression(use.parent) ||
@@ -38,13 +45,14 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		const params = base ? base.params.slice() : [];
 		const ctor = record.constructor;
 		const add = (name, expression) => {
-			if (!ts.isIdentifier(name) || !validKey(name.text) || keys.has(name.text)) return false;
+			const key = constructorFieldKey(checker, name);
+			if (!key || typeof key === 'string' && !validKey(key) || keys.has(key)) return false;
 			const type = checker.getTypeAtLocation(name);
 			// A copied string or object is an ordinary managed Value. Keep it
 			// outside the scalar words and retain the caller's exact identity.
 			const kind = kindOf(type) || (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object) ? 13 : 0);
 			if (!kind) return false;
-			const field = { key: name.text, kind };
+			const field = { key, kind };
 			if (literal(expression)) {
 				if (ts.isStringLiteralLike(expression) ? kind !== 13 : scalar(expression) !== kind) return false;
 				field.initializer = expression;
@@ -57,7 +65,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				params.push(type);
 			}
 			fields.push(field);
-			keys.add(name.text);
+			keys.add(key);
 			return true;
 		};
 		const body = ctor?.body?.statements ?? [];
@@ -88,8 +96,17 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			}
 			if (!ts.isPropertyDeclaration(member) || has(member, K.StaticKeyword)) continue;
 			if (member.questionToken || has(member, K.AccessorKeyword) || has(member, K.DeclareKeyword) ||
-				has(member, K.AbstractKeyword) || !ts.isIdentifier(member.name)) return;
-			if (member.initializer) {
+				has(member, K.AbstractKeyword) || !constructorFieldKey(checker, member.name)) return;
+			// A private numeric literal followed by an unconditional copy
+			// has no observer between the two writes. A nonliteral initializer
+			// can run arbitrary code, including a private brand check.
+			const next = body[statement];
+			const expr = next && ts.isExpressionStatement(next) && next.expression;
+			const replaced = ts.isPrivateIdentifier(member.name) && member.initializer &&
+				ts.isNumericLiteral(member.initializer) && scalar(member.initializer) === 11 &&
+				expr && ts.isBinaryExpression(expr) && ts.isPropertyAccessExpression(expr.left) &&
+				constructorFieldKey(checker, expr.left.name) === member;
+			if (member.initializer && !replaced) {
 				if (!literal(member.initializer) || !add(member.name, member.initializer)) return;
 				continue;
 			}
@@ -97,24 +114,25 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			if (!stmt || !ts.isExpressionStatement(stmt) || !ts.isBinaryExpression(stmt.expression)) return;
 			const { left, right, operatorToken } = stmt.expression;
 			if (operatorToken.kind !== K.EqualsToken || !ts.isPropertyAccessExpression(left) ||
-				left.expression.kind !== K.ThisKeyword || left.name.text !== member.name.text ||
+				left.expression.kind !== K.ThisKeyword ||
+				constructorFieldKey(checker, left.name) !== constructorFieldKey(checker, member.name) ||
 				!add(member.name, right)) return;
 		}
 		if (statement !== body.length || ctor && ctor.parameters.length !== params.length ||
 			fields.length > 64) return;
-		const plan = { fields, params };
+		const plan = { fields, params, privateFields: fields.some(field => typeof field.key !== 'string') };
 		cache.set(node, plan);
 		return plan;
 	}
 
-	return (node, allowEmpty = false) => {
+	return (node, projection = false) => {
 		const args = node.arguments ?? [];
 		if (args.length > 31 || args.some(ts.isSpreadElement)) return;
 		const plan = describe(node.expression);
-		if (!plan || plan.params.length !== args.length) return;
+		if (!plan || plan.params.length !== args.length || plan.privateFields && !projection) return;
 		// A stateless class has no layout to encode but can be a proven
 		// receiver when all its methods reduce to scalar operations.
-		if (!plan.fields.length) return allowEmpty ? { fields: [], inputs: [] } : undefined;
+		if (!plan.fields.length) return projection ? { fields: [], inputs: [] } : undefined;
 		const fields = [], inputs = [];
 		for (const { key, kind, arg, initializer } of plan.fields) {
 			const value = initializer ?? args[arg];
@@ -124,6 +142,6 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			fields.push([key, kind]);
 			inputs.push(value);
 		}
-		if (fitsRecordBody(fields)) return { fields, inputs };
+		if (fitsRecordBody(fields)) return { fields, inputs, privateFields: plan.privateFields };
 	};
 }
