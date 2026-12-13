@@ -6,6 +6,81 @@
 
 Continue through the final roadmap stage and its verification unless the user asks to pause or a genuine blocker requires their input. Progress reports, passing checkpoints and local commits are intermediate steps. Keep updates brief and reserve the full `npm test` run for the final stage. Prefer compile-time proofs and prioritize MCU performance, then RAM, then flash.
 
+## Start here on dev
+
+Use the tip of `dev` in [Pallob-Gain/SilicTS](https://github.com/Pallob-Gain/SilicTS/tree/dev).
+The last implementation commit at handoff is
+[`cee3c84a5`](https://github.com/Pallob-Gain/SilicTS/commit/cee3c84a5306682533f903f49f2cb87e4b0d526e).
+The handoff itself follows that commit. Use a descendant of this baseline.
+The old `uVM` path, phase patches and separate S1 and P3 checkouts are historical.
+
+```powershell
+# On the original Windows machine. Elsewhere, use the root of your dev checkout.
+Set-Location -LiteralPath 'E:\Software projects\Other projects\SilicTS'
+git status --short --branch
+git log -3 --oneline
+git merge-base --is-ancestor cee3c84a5 HEAD
+if ($LASTEXITCODE -ne 0) { throw 'Check your branch and fetch dev before proceeding.' }
+```
+
+Preserve existing local edits. At handoff the original PC had an unrelated edit to
+`examples/packed-memory/main.ts` and local evidence under `docs/plans/design/`
+and `docs/plans/status/`. No pending compiler patch depends on those files.
+Keep private configs, machine logs and raw reports out of commits. Follow
+[the contributor rules](../../AGENTS.md) and [the safety and build notes](README.md#rules-for-whoever-continues).
+
+**First task** — Implement the [joint S2a and S3a fixture and proof](roadmap.md#completion-checklist-for-s2a-to-s5).
+The current compiler can already select a borrowed return for a final scalar read.
+The remaining problem is keeping an escaping mixed record native and alive across
+a call, including when the callee throws. Start with synchronous calls. Follow
+the checklist through S5, using the [status table](roadmap.md#remaining-work-from-s2a-to-s5)
+to avoid repeating finished work. Add evidence to [changes.md](changes.md) as each
+item lands. Older design sections describe proposals, including filenames and
+feature flags that may never have shipped.
+
+### Focused checks for the first task
+
+Use Node 22+, Cargo, the host Rust MSVC toolchain on Windows and LLVM 20.
+The AOT tool also searches `.cache\llvm\20.1.8\bin`. A fresh checkout needs
+the dependencies in [the project setup](../../README.md). In PowerShell run
+these commands one at a time and resolve any failure before proceeding.
+
+```powershell
+$env:UVM_REQUIRE_LLVM = '1'
+Remove-Item Env:UVM_TEST_AOT_NO_BUILD -ErrorAction SilentlyContinue
+node tools/aot-probe.mjs
+cargo build -p uvm-runtime -p uvm-aot
+node --test --test-concurrency=1 tests/class-dispatch-budget.test.mjs tests/class-native-plans.test.mjs tests/argument-layouts.test.mjs tests/module-owners.test.mjs tests/retained-inheritance-aot.test.mjs tests/reference-calls.test.mjs
+```
+
+Keep LLVM required so a missing toolchain cannot silently skip comparisons.
+The module checks need the debug runtime. Allow typed tests to build their
+release artifacts too. Run one AOT-heavy suite at a time. Give incompatible
+LTO profiles separate Cargo target directories, or finish and rebuild with one
+profile before switching. Rebuild packages, sidecars and fixed images together
+for [UVM38](../spec/package-v38.md), [AOT ABI v9](../spec/aot-abi-v9.md) and
+fixed-image version 4.
+
+### Verification boundary
+
+- The [last workspace run](changes.md#verification-across-s2a-to-s5) passed
+  TypeScript and 1,192 Rust tests with three opt-in tests ignored. Node passed
+  2,039 of 2,043. The stale resume-mask expectation was corrected and the
+  three archive-link failures passed with isolated artifacts. All four passed
+  on rerun. **A clean full run at the handoff commit is still outstanding.**
+- Subsequent checks covered [shared override reachability](changes.md#overrides-at-a-shared-call-site),
+  [16 worker-stack tests](changes.md#s3a-worker-stack-accounting) and
+  [indexed records, captures and startup tables](changes.md#indexed-records-callbacks-and-startup-tables).
+  The last focused groups passed 117 Rust, 52 feature/pruning and 68 type-flow,
+  inheritance and JSON checks. The 42-example Xtensa matrix emitted objects
+  for 1,415 registered bodies. Only a subset was linked and run on hardware.
+- The [last board check](es3c28p-typed-checks.md#worker-stacks-and-open-keys)
+  used the ES3C28P on COM46 and restored Display. Confirm the board and port
+  before flashing again. Physical taps and live service behavior remain unverified
+  in this run. Use public configuration templates for offline builds. Never run
+  the billed Voice Assistant simulator smoke or replace the saved reference build.
+  Voice Assistant and Echo Bot board runs require the user present.
+
 ## Current work on dev
 
 The latest [verification across S2a to S5](changes.md#verification-across-s2a-to-s5)
@@ -31,8 +106,8 @@ observable initialization, decorators, escapes and unresolved lookup on
 checked paths. Preserve the order of iterator close, peer microtasks and
 catch handlers when an async loop consumes synchronous input.
 
-The published [checkpoint](changes.md#native-integration-and-linked-image)
-on `dev` is `51223acf0`. The [follow-up](changes.md#combined-native-path-verification)
+The previous [integration checkpoint](changes.md#native-integration-and-linked-image)
+on `dev` was `51223acf0`. The [follow-up](changes.md#combined-native-path-verification)
 covers the eight rows of the [stage table](roadmap.md#remaining-work-from-s2a-to-s5).
 The [paired board run](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p)
 includes the fixed-width index correction in `ff3b462c6`. Display was

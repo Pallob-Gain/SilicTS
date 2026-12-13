@@ -4,7 +4,7 @@
 
 This folder tracks SilicTS native performance. It covers the compiler, native execution, firmware size and measured results since December 2026.
 
-**Start with [NEXT.md](NEXT.md)** and the [remaining work for S2a through S5](roadmap.md#remaining-work-from-s2a-to-s5). These sections supersede the old worktree and workflow instructions. See the [ownership and specialization log](changes.md#native-ownership-and-specialization-follow-up) and [ES3C28P measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry) for the latest implementation and timing evidence.
+**Start with [NEXT.md](NEXT.md#start-here-on-dev)** for the published code baseline, local setup and verification limits. Follow the [S2a to S5 completion checklist](roadmap.md#completion-checklist-for-s2a-to-s5) alongside the [stage table](roadmap.md#remaining-work-from-s2a-to-s5). These supersede the old worktree and workflow instructions. See the [integration results](changes.md#verification-across-s2a-to-s5) and [latest board check](es3c28p-typed-checks.md#worker-stacks-and-open-keys).
 
 Read the files in this order:
 1. **This README:** direction, decisions, rules, and where the work stands.

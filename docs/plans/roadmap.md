@@ -36,7 +36,7 @@ The compiler and AOT pass specialize only uses they can prove. A dynamic receive
 can require code that one particular run never reaches. The final linked
 image is the acceptance check for removal of unused firmware code and data.
 
-[Current checkout](NEXT.md) · [combined checks](changes.md#combined-native-path-verification)
+[Current checkout](NEXT.md#start-here-on-dev) · [completion checklist](#completion-checklist-for-s2a-to-s5) · [combined checks](changes.md#combined-native-path-verification)
 · [paired device timings](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p)
 · [device measurements](es3c28p-typed-checks.md#ownership-and-specialization)
 · [linked class audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image).
@@ -52,20 +52,130 @@ image is the acceptance check for removal of unused firmware code and data.
 | S4 · async and generators | [Stepped ranges](../../tests/iterator-generator-ranges.test.mjs) preserve argument order, waits and exits. Eligible filtered generators feed values and completion directly to async loops. Private awaits can retain buffers, typed records, collections and iterators in their existing owner. [Failures](../../tests/iterator-generator-cursors.test.mjs) respect close and rejection order. Sparse frames pack numeric slots, defer spills and cache direct byte charges. Copies survive resume only when both owners remain live across the relevant edges. [Eight yielded promises](es3c28p-typed-checks.md#sequence-results) took 1,634 µs, down from 12,181.5. | Delegation, observable completion, accessors and cancellation need protocol handling. Live Voice Assistant and Echo Bot tests require the owner. |
 | S5 · memory and flash | Linked constants, state and function header rows, RegExp instructions and schema plans can live in flash. Retired scalar pages share the bounded owner pool. Private string choices can branch directly or use ordinals. Eligible ESP mixed records store a numeric word and traced slot inline. Batched weak cleanup still checks exact capacity before a limit failure. [The field and sequence images](es3c28p-typed-checks.md#local-fields-typed-json-and-async-iteration-on-es3c28p) saved 70,800 and 17,504 bytes with unchanged static internal RAM. | Larger size-class pools, stack allocation for addressable records, composite constant tables and broader host panic mapping need separate proofs and measurements. Timed tests do not measure every short-lived PSRAM peak. |
 
-### Suggested next implementation
+### Completion checklist for S2a to S5
 
-The [conditional return proof](../spec/aot-abi-v9.md#projecting-a-borrowed-return)
-now covers a final scalar load and chains of private selectors. A dynamic
-string-length wrapper can also select its source in the caller. Check the
-[paired measurements](es3c28p-typed-checks.md#combined-workload) before
-changing the read or ownership protocols.
+Start from [the published code checkpoint and focused commands](NEXT.md#start-here-on-dev).
+The table above records what works. The checklist below covers the gaps between
+those proofs and the original goals in sections 6 to 10. Keep a case open until
+both its behavior and its generated code have been checked.
 
-The next representation work is to give more escaping references stable
-descriptors and to keep their lifetimes in native registers across calls.
-Start with non-resumable frames and prove both exits, including exceptions,
-before extending that proof to reentry. Preserve the same failure PC,
-quota release and instruction count. Use the [stack planner](../../tests/thread-stacks.test.mjs)
-and [device gates](#gate-rules).
+#### First change together for S2a and S3a
+
+1. Extend [retained inheritance](../../tests/retained-inheritance-aot.test.mjs)
+   and [reference calls](../../tests/reference-calls.test.mjs) with a mixed
+   numeric and string record that escapes a private helper. Keep an alias to
+   the original, select one of two instances through a base-typed parameter,
+   reassign the input, then read the returned field. Exercise an inherited
+   method, a real override, `super`, a throwing exit through `finally` and a
+   caller that catches and reuses the alias. Add a negative case with an
+   intervening mutation or reentrant callback. Establish the current IR and
+   the expected result before changing lowering.
+2. Trace [argument layouts](../../compiler/argument-layouts.mjs),
+   [retained classes](../../compiler/retained-classes.mjs),
+   [class IDs](../../compiler/class-tags.mjs) and
+   [field selection](../../compiler/field-dispatch.mjs). Prove the layout,
+   actual receiver and owner at every incoming edge. Give the escaping
+   instance a stable descriptor. Keep the same object identity across calls.
+   Independently derive each new result rule in [the compiler](../../compiler/types.mjs)
+   and [the verifier](../../runtime/src/typed/verify.rs).
+3. Use [liveness](../../runtime/src/typed/liveness.rs),
+   [typed heap storage](../../runtime/src/typed/heap.rs),
+   [reference lowering](../../aot/src/refs.rs) and
+   [scalar reads](../../aot/src/scalar/refs.rs) to carry the borrowed reference
+   in LLVM SSA across a synchronous call. Transfer ownership only where the
+   source dies. Generate cleanup for normal and exceptional exits. Preserve
+   owners across possible invalidation until a separate proof allows borrowing.
+4. Use [compareTyped](../../tests/typed-executors.mjs) for the checked
+   interpreter, fixed AOT and budgeted AOT on the same package. Its inspection
+   callback receives fixed IR. Use `--legacy-lowering` separately for an ABI v8
+   control if needed. Check for a fixed-offset load and a correctly dispatched
+   call. Show which redundant frame, move and retain/release calls disappeared.
+   Assert identity, one evaluation of each accessor, release order, quota traps,
+   failure PC and instruction charges. Include [heap](../../tests/typed-heap-aot.test.mjs),
+   [quota](../../tests/quota-parity.test.mjs) and
+   [stack](../../tests/thread-stacks.test.mjs) cases. Expand sanitizer coverage
+   beyond [the five generated loads](../../tools/check-reference-asan.mjs)
+   to cover Rust-side storage and teardown.
+
+#### Remaining implementation in dependency order
+
+- [ ] **S2a — object storage and dispatch.** Extend shared typed descriptors
+  to escaping mixed, optional, private and traced fields, module statics and
+  errors. Check header size and alignment on 32-bit targets. Keep ID-range
+  `instanceof` checks for proven hierarchies. For open receiver sets, use
+  native virtual or interface slots where valid and writable entries where
+  decorators require them. Preserve overrides, construction effects and dynamic
+  keys beyond the current bounded receiver proofs. Extend
+  [ordered dictionaries](../../runtime/src/record_dict.rs) beyond typed JSON
+  where descriptor semantics permit.
+- [ ] **S3a — calls and lifetime.** Generalize the first proof to native
+  argument and return conventions, branch joins, inline reference counting
+  and per-function cleanup on throws and panics. Apply the verifier's last-use
+  rules consistently. Measure allocation separately from dispatch. Keep large
+  or widely shared bodies as native calls. Recheck depth, polls and
+  [worker stack planning](../../tools/firmware-thread-stacks.mjs). Opcode 55
+  is charged once because it cannot reenter. Revisit that assumption if its
+  behavior changes.
+- [ ] **S2b — typed JSON.** Extend [projection](../../tests/json-projection.test.mjs)
+  to more multi-use results, unions and known subsets of open keys. Measure
+  whole-result allocation and changing service payloads under memory pressure.
+  Validate skipped values, numeric ranges, duplicate error priority, key order
+  and array positions. Keep full values when observed. Check both sides of
+  the eight-key dictionary threshold.
+- [ ] **S2c — sequences and collections.** Broaden dense native lists and
+  [packed transforms](../../tests/view-mix-aot.test.mjs), including callbacks
+  and overlapping aliases. Hoist bounds and backing checks only across stable
+  windows. Optimize Map reads, observable iterator results and dynamic string
+  joins. Check growth, insertion order, mutation and reentry. Separate first
+  use from sustained throughput.
+- [ ] **S3b — closures and bindings.** Extend the single scalar capture to
+  multiple captures, mutable shared cells and escaping closures. Broaden typed
+  ABI2 entry shims for timer, GPIO, UI, data and Promise callbacks. Check
+  per-iteration captures, nested invocation, suspension, reset and disposal.
+  Retain separate closure identities and bound owner-local frame reuse.
+- [ ] **S4 — suspension.** Generalize sparse typed frames and typed Promise
+  results to escaping async functions, custom iterators and delegated
+  generators. Avoid iterator-result allocation where unobservable. Verify
+  true suspension, peer microtasks, cancellation, rejection, `finally` and
+  iterator close precedence. Keep async work separate from real threads.
+- [ ] **S5 — storage and startup.** Evaluate bounded per-owner size classes
+  with internal RAM limits and PSRAM spill, stack storage for addressable
+  nonescaping records, literal-union ordinals and host panic symbols. Move
+  remaining fixed widget, binding, resource and import metadata to immutable
+  tables where profitable. Keep mutable caches owner-local. Extend
+  [cycle analysis](../memory-stability.md#proving-that-a-collector-can-be-omitted)
+  to track candidates only, retaining deterministic release. Weak-reference
+  semantics remain a separate API decision.
+- [ ] **S2d — verify removal throughout and at final link.** Follow constructor
+  effects, decorators, indirect registrations, inherited overrides and callback
+  roots through the [pruning checks](../../tests/firmware-pruning.test.mjs).
+  Audit optional LVGL formats, fonts, network roles, storage and hardware drivers
+  in paired minimal and enabled builds. Check symbols, section sizes and assets
+  in the [linked firmware](../firmware-size-audit.md#checking-reachability-in-the-linked-image).
+  Package counts alone cannot establish absence of unused data.
+
+#### Acceptance for the combined change
+
+Move work into the compiler whenever sound. Keep fixed MCU paths free of
+interpreter dispatch. Preserve strict source typing, explicit `number` as
+binary64, wrapping fixed widths, `f32` rounding, signed zero and NaN. If a
+format must change, update the simulator, independent verifier, AOT, builder,
+specification and fixtures together. No older package compatibility is required.
+
+Use focused tests during development and run `npm.cmd test` once at final
+integration. Save failures and distinguish isolated reruns from a clean run.
+Compare a freshly built control with the candidate using the
+[benchmark commands](../../examples/benchmark/README.md) and [gate rules](#gate-rules).
+The [historical comparison](es3c28p-typed-checks.md#extended-workloads-and-owner-jobs)
+from `8aa138940` to `c7519a27e` went from 105.760 to 100.512 ms per round.
+Map get at 256 entries slowed 2.55%. Recheck this case on the new baseline.
+Use the same ES3C28P, USB, 240 MHz, speed profile, 32 KiB I-cache and Rust
+opt-level 2. Compare medians of rounds 2 through 26 per operation. Investigate
+any slowdown and keep the 3% per-case gate. Record responsiveness and audio
+underruns first, minimum free internal RAM, peak PSRAM and per-thread stack
+headroom second, then flash including external assets. Report any unmeasured
+items explicitly. Update the stage table, [log](changes.md) and
+[device results](es3c28p-typed-checks.md) with reproducible evidence.
 
 ### Candidates to measure next
 

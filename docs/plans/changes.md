@@ -3245,3 +3245,11 @@ The focused Rust run passed 117 checks, the feature and pruning group
 passed 52, and type flow, inheritance and typed JSON passed 68. The
 Xtensa matrix again emitted 1,415 registered bodies across all 42
 examples. These are focused checks after the earlier workspace run.
+
+### S2 to S5 handoff on dev
+
+The [restart instructions](NEXT.md#start-here-on-dev) identify `cee3c84a5` as
+the last code commit. The [completion checklist](roadmap.md#completion-checklist-for-s2a-to-s5)
+pairs escaping object layouts with synchronous ownership first. It separates
+the remaining compiler, runtime and firmware work from the historical board
+timings and isolated test reruns. This handoff changes documentation only.
