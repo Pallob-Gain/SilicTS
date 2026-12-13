@@ -2671,3 +2671,8 @@ The class planner, dispatch budget, typed heap and inherited field suites passed
 - Keep nominal identity in UVM38 scalar layouts when the entire alias group is known. Preserve IDs across the simulator, fixed images and worker transfers. Compare integer IDs directly in AOT and allow firmware to omit class construction independently.
 - Read a field of a selected argument in the caller. Preserve alias order, control checks, exact bits and failure PCs. Effectful selectors still run normally.
 - Host tests cover layout and fingerprint validation, switching factories, alias snapshots and exact-width field returns. A combined ES3C28P probe linked at 586,176 application bytes and 76,239 static internal RAM bytes. No timing measurement was taken for this build.
+
+### Borrowed calls with an effectful alternative
+
+- Project a pure early return even if a sibling path has a handler, loop or effect. A wrapped selector retries before either logical entry. A leaf can return a dead argument while unrelated loans remain live.
+- Verified both outcomes of the same selector call sites in native and interpreted runs. Only the effectful branch logged a message. The Rust loan tests include alternate handler returns and nested-call rejection.

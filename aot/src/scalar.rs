@@ -5433,20 +5433,17 @@ mod tests {
         let mut unproven = p.clone();
         unproven.functions[0].verified_tags[0] = None;
         decline(&unproven);
-        for op in [
-            Operation::Jump { target: 4 }, // missing operand on one incoming edge
-            Operation::Jump { target: 0 }, // back edge
-        ] {
-            let mut changed = p.clone();
-            changed.functions[1].blocks[3].operation = op;
-            decline(&changed);
+        let mut changed = p.clone();
+        changed.functions[1].blocks[3].operation = Operation::Jump { target: 4 };
+        decline(&changed); // missing operand on one incoming edge
+        for op in [Operation::Jump { target: 0 }, Operation::Throw { register: 2 }] {
+            let mut mixed = p.clone();
+            mixed.functions[1].blocks[3].operation = op;
+            let fast = fast_body(&mixed);
+            assert!(fast.contains("alias_0_3:\n  br label %ref_cold_0"));
+            assert!(fast.contains("call i32 @uvm_aot_forward_ref("));
+            assert!(fast.contains("call i32 @uvm_aot_prepare_call("));
         }
-        let mut mixed = p.clone();
-        mixed.functions[1].blocks[3].operation = Operation::Throw { register: 2 };
-        let fast = fast_body(&mixed);
-        assert!(fast.contains("alias_0_3:\n  br label %ref_cold_0"));
-        assert!(fast.contains("call i32 @uvm_aot_forward_ref("));
-        assert!(fast.contains("call i32 @uvm_aot_prepare_call("));
         p.functions[1].releases.push(SuspendMask { pc: 3, first: 0, dead: 1 << 2 });
         decline(&p);
     }
@@ -5571,7 +5568,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_length_projects_only_complete_regions_with_room_for_both_calls() {
+    fn borrowed_length_retries_cold_selectors_before_entering_either_frame() {
         let mut p = guard_program(vec![call(1, 4, 1, 3), Operation::Return { register: 4 }], 5, 4);
         p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
         p.functions[0].verified_tags = vec![None, Some(2), Some(3), Some(3), None];
@@ -5606,7 +5603,7 @@ mod tests {
         for (target, pc, changed) in [
             (1, 1, op(84, 4, 3, 2)), // mutates the sequence
             (1, 2, Operation::Return { register: 3 }), // returns an owner
-            (2, 2, Operation::Throw { register: 2 }), // selector may retry
+            (2, 0, Operation::Throw { register: 2 }), // effect before any pure arm
         ] {
             let mut other = p.clone();
             other.functions[target].blocks[pc].operation = changed;
@@ -5614,6 +5611,18 @@ mod tests {
             assert!(emit(&other, &mut budget).is_empty());
             assert_eq!(budget, 256);
         }
+        let selector = &mut p.functions[2];
+        selector.blocks[2].operation = Operation::Throw { register: 2 };
+        selector.blocks[2].catch = Some(crate::ir::CatchTarget { block: 3, register: 2 });
+        selector.handlers.push(uvm_runtime::aot::Handler { start: 2, end: 3, catch_pc: 3, register: 2 });
+        selector.blocks.push(crate::ir::Block {
+            pc: 3, operation: Operation::Return { register: 2 }, catch: None,
+        });
+        let ir = emit(&p, &mut 256);
+        assert!(ir.contains("alias_0_2:\n  br label %length_slow_0"), "{ir}");
+        assert!(!ir.contains("alias_0_3:"));
+        assert!(ir.contains("call i32 @uvm_aot_try_length_call("));
+        assert!(ir.ends_with("length_slow_0:\n"));
         p.functions[0].verified_tags[1] = None;
         assert!(emit(&p, &mut 256).is_empty());
     }

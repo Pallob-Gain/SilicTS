@@ -162,8 +162,11 @@ With bit 31 set the whole window is lent, and those seven bits instead
 identify returned owners the caller can transfer after success. A transfer
 needs the same destination or a release on the normal successor. It cannot
 consume an ancestor's loan. With partial loans the mask grants transfer
-only when prepare-call bit 23 is set. This requires every selected input
-to be dead on the normal successor and distinct from the destination.
+only when prepare-call bit 23 is set. Every loan that could actually
+be returned must be eligible for transfer. A leaf can keep unrelated
+loans live if all returns, including handler returns, name only eligible
+loans or ordinary owned locals. For bodies with nested call remapping the
+compiler requires all selected loans to be eligible.
 Otherwise all partial loans are restored without consuming their owners.
 Bit 23 is invalid with bit 31 or an empty loan mask. This encoding is
 private to prepare-call. A throw that escapes the frame can transfer
@@ -215,8 +218,11 @@ read of the selected frame slot.
 
 An alternate path that needs an effect or a throw executes the original
 callee from its entry. Selection only inspected materialized Boolean
-arguments, so no effect has to be replayed. Back edges, suspension,
-callee exception handlers and unresolved inputs exclude projection.
+arguments, so no effect has to be replayed. A back edge, protected
+instruction or unverified condition on one arm can force just that arm
+to retry from the original entry. A wrapper retries before either of
+its two logical calls. The projected path stays strictly forward and
+cannot cross suspension or a handler.
 General projections are bounded at 64 instructions
 and 64 alias joins each, with a 256-instruction expansion budget per caller.
 

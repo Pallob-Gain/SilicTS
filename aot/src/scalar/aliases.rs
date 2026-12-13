@@ -74,7 +74,7 @@ pub(super) fn project(
     destination: usize,
     arguments: usize,
     native_uses: Option<&NativeUses>,
-    remap: Option<&[Root]>,
+    remap: Option<(&[Root], &str)>,
     budget: &mut usize,
 ) -> Option<(String, usize, bool)> {
     let callee = &program.functions[target];
@@ -96,20 +96,21 @@ pub(super) fn project(
         || callee.is_async
         || callee.is_generator
         || callee.rest_index.is_some()
-        || !callee.handlers.is_empty()
         || !callee.suspensions.is_empty()
         || !(2..=aot::FORWARD_LIMIT).contains(&size)
         || size > *budget
-        || callee.blocks.iter().any(|b| b.catch.is_some())
     {
         return None;
     }
 
     // Only follow prefixes that can still return a borrowed value. Any
     // other outgoing path re-enters the original function *before* any
-    // effects. Reading a verified Boolean here changes no machine state.
+    // effects. Never cross a protected instruction or back edge. In
+    // particular a loop or handler on a sibling path need not defeat an
+    // early return. The projected subgraph is still strictly forward.
     let mut eligible = [false; aot::FORWARD_LIMIT];
     for (index, block) in callee.blocks.iter().enumerate().rev() {
+        if block.catch.is_some() { continue; }
         let next = || eligible.get(index + 1).copied().unwrap_or(false);
         eligible[index] = match block.operation {
             Operation::Return { .. } => true,
@@ -118,7 +119,6 @@ pub(super) fn project(
             Operation::Branch { when_false, .. } if when_false > index + 1 => {
                 next() || *eligible.get(when_false)?
             }
-            Operation::Jump { .. } | Operation::Branch { .. } => return None,
             _ => false,
         };
     }
@@ -137,7 +137,7 @@ pub(super) fn project(
         // distinct dynamic roots even if they share a physical register.
         let source = 1u32.checked_shl(param as u32)?;
         let selected = match remap {
-            Some(indices) => match *indices.get(param)? {
+            Some((indices, _)) => match *indices.get(param)? {
                 Root::Argument(index) => index,
                 owner @ Root::Returned(_) => {
                     // It may carry storage, but can never prove a Boolean.
@@ -187,6 +187,16 @@ pub(super) fn project(
     let mut copies = 0;
     let mut joins = 0;
     let mut cold_arm = false;
+    // A remapped selector runs before the enclosing region's first
+    // effect. Retry the original region, including any wrapper prefix.
+    let mut retry = |ir: &mut String| {
+        cold_arm = true;
+        if let Some((_, target)) = remap {
+            writeln!(ir, "  br label %{target}").unwrap();
+        } else {
+            writeln!(ir, "  br label %ref_cold_{pc}").unwrap();
+        }
+    };
     writeln!(ir, "  br label %alias_{pc}_0").unwrap();
     for (index, block) in callee.blocks.iter().enumerate() {
         if index > 0 && incoming[index].is_empty() {
@@ -195,11 +205,7 @@ pub(super) fn project(
         let label = format!("alias_{pc}_{index}");
         writeln!(ir, "{label}:").unwrap();
         if !eligible[index] {
-            cold_arm = true;
-            // A terminal region selects every root before entering any
-            // call, so even its last cold arm can retry from the prefix.
-            let cold = if remap.is_some() { terminal_cold(caller).to_owned() } else { format!("ref_cold_{pc}") };
-            writeln!(ir, "  br label %{cold}").unwrap();
+            retry(&mut ir);
             continue;
         }
         let (mut slots, cost, mut path_copies) = if index == 0 {
@@ -309,8 +315,9 @@ pub(super) fn project(
                 when_false,
             } => {
                 let cond = source(register)?;
-                if cond.origins & !booleans != 0 || when_false <= index + 1 {
-                    return None;
+                if cond.origins & !booleans != 0 {
+                    retry(&mut ir);
+                    continue;
                 }
                 edge(index + 1)?;
                 edge(when_false)?;
@@ -625,8 +632,8 @@ fn region_calls(program: &Program, f: &Function) -> Option<Vec<usize>> {
 }
 
 /// A bounded wrapper can select a sequence or record in its caller.
-/// No inner cold edge can run after either logical entry. The runtime
-/// preflights both frames before the first control check.
+/// All selector retries branch to the original call before either logical
+/// entry. The runtime preflights both frames before the first control check.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn read_call(
     out: &mut String, program: &Program, caller: &Function, analysis: &Analysis,
@@ -659,18 +666,6 @@ pub(super) fn read_call(
     }
     let start = args & 0xffff;
     let remap = roots.get(start..start + count)?.iter().copied().collect::<Option<Vec<_>>>()?;
-    let mut ir = String::new();
-    let (operand, scratch) = if let Some(arg) = program.reference_result(f, selector, args) {
-        remaining = remaining.checked_sub(1)?;
-        (remap[arg].slot(), 0)
-    } else {
-        let (operand, scratch, cold) = project(
-            &mut ir, program, caller, analysis, pc, selector, destination, (count << 16) | first,
-            uses, Some(&remap), &mut remaining,
-        )?;
-        if cold { return None; }
-        (operand, scratch)
-    };
     let last = Root::Returned(pc + 1);
     *roots.get_mut(result)? = Some(last);
     let mut continuation = Continuation {
@@ -696,6 +691,18 @@ pub(super) fn read_call(
             ("field", format!(", i32 {}, ptr {bits}", exit.rhs), success)
         }
         _ => return None,
+    };
+    let mut ir = String::new();
+    let (operand, scratch) = if let Some(arg) = program.reference_result(f, selector, args) {
+        remaining = remaining.checked_sub(1)?;
+        (remap[arg].slot(), 0)
+    } else {
+        let retry = format!("{name}_slow_{pc}");
+        let (operand, scratch, _) = project(
+            &mut ir, program, caller, analysis, pc, selector, destination, (count << 16) | first,
+            uses, Some((&remap, &retry)), &mut remaining,
+        )?;
+        (operand, scratch)
     };
     // Every earlier instruction could hold a copy, including the result.
     // The original window itself is charged by checked_arguments.
@@ -769,7 +776,7 @@ pub(super) fn terminal(
         } else {
             let (parameter, scratch, _) = project(
                 &mut selections, program, f, analysis, label, target, destination, count << 16,
-                None, Some(&remap), &mut remaining,
+                None, Some((&remap, terminal_cold(f))), &mut remaining,
             )?;
             (parameter, scratch)
         };

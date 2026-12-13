@@ -294,11 +294,13 @@ test('nested length calls select caller roots and leave effectful wrappers on re
 		function retry(x: boolean, a: string, b: string) { return noisy(x, a, b).length; }
 		const strings = ['x', 'a🚀', 'abcdef', ''];
 		for (let i = 0; i < 2; i++) {
-			console.log(size(i === 0, strings[0], strings[1]), size(i !== 0, strings[2], strings[3]));
+			console.log(size(i === 0, strings[0], strings[1]), size(i !== 0, strings[2], strings[3]),
+				retry(i === 0, strings[2], strings[1]));
 		}
-		console.log(observed(true, 'x', 'test'), retry(false, 'a', 'xy'));
-	`, ['3 6', '1 0', 'test', 'side', '4 2'], ir => {
-		assert.equal(ir.match(/call i32 @uvm_aot_try_length_call\(/g)?.length, 2);
+		console.log(observed(true, 'x', 'test'));
+	`, ['3 6 6', 'side', '1 0 3', 'test', '4'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_try_length_call\(/g)?.length, 3);
+		assert.match(ir, /alias_(\d+)_\d+:\r?\n  br label %length_slow_\1\b/);
 		assert.match(ir, /%joined_slot_call_\d+_0 = select i1 %joined_flag_call_\d+_0, i32 %terminal_owner_\d+, i32 1/);
 		assert.match(ir, /%wrapper_work_\d+ = add i32 %selector_work_\d+, %joined_cost_call_/);
 		assert.match(ir, /br i1 %length_retry_\d+, label %length_slow_\d+, label %length_done_/);
@@ -524,15 +526,22 @@ test('selector wrappers read fields on caller roots and leave noisy selectors al
 		function enabled(x: boolean, a: Reading, b: Reading) { return choose(x, a, b).ok; }
 		function noisy(x: boolean, a: Reading, b: Reading) { console.log('choose'); return x ? a : b; }
 		function observed(x: boolean, a: Reading, b: Reading) { return noisy(x, a, b).count; }
+		function maybe(x: boolean, a: Reading, b: Reading) {
+			if (x) return a;
+			console.log('fallback');
+			return b;
+		}
+		function read(x: boolean, a: Reading, b: Reading) { return maybe(x, a, b).count; }
 		const a: Reading = { count: 3, ok: false, ticks: u64(9) };
 		const b: Reading = { ok: true, ticks: u64(21), count: 8 };
 		for (let i = 0; i < 2; i++) {
 			const on = i === 0;
-			console.log(count(on, a, b) + 1, exact(on, a, b), enabled(on, a, b), count(on, a, a));
+			console.log(count(on, a, b) + 1, exact(on, a, b), enabled(on, a, b), count(on, a, a), read(on, a, b) + 1);
 		}
 		console.log(observed(true, b, a));
-	`, ['4 9 true 3', '9 21 false 3', 'choose', '8'], ir => {
-		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 4);
+	`, ['4 9 true 3 4', 'fallback', '9 21 false 3 9', 'choose', '8'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 5);
+		assert.match(ir, /alias_(\d+)_\d+:\r?\n  br label %field_slow_\1\b/);
 		assert.match(ir, /br i1 %field_retry_\d+, label %field_slow_\d+, label %field_done_/);
 		assert.match(ir, /field_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_prepare_call/);
 	});

@@ -95,13 +95,35 @@ impl Program {
         }
         if window & BORROW_SUFFIX != 0 {
             window | (take << CALL_OWNER_SHIFT)
-        } else if loans & !take == 0 {
-            // A mixed window already uses the mask to select read-only
-            // slots. Reuse it only when every loan dies on success.
+        } else if loans & !take == 0
+            || (loans & take != 0 && self.functions[target].can_take_returned_loans(loans, take))
+        {
+            // The mixed mask selects owners on entry. On exit it only
+            // affects the returned slot. All other loans are restored.
             window | aot::CALL_TAKE_MIXED
         } else {
             window
         }
+    }
+}
+
+impl Function {
+    /// The only way a leaf returns a borrowed owner is a RETURN naming
+    /// that physical parameter. A MOVE into a local returns its own copy.
+    /// Inspect all returns, including catches. A terminal call region can
+    /// instead return an SSA-selected argument, so decline those bodies.
+    fn can_take_returned_loans(&self, loans: usize, take: usize) -> bool {
+        let mut returned = 0;
+        for block in &self.blocks {
+            match block.operation {
+                Operation::Call { .. } => return false,
+                Operation::Return { register } if register < CALL_OWNER_BITS => {
+                    returned |= loans & (1 << register);
+                }
+                _ => {}
+            }
+        }
+        returned != 0 && returned & !take == 0
     }
 }
 
@@ -183,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_take_requires_every_loan_to_die_on_the_normal_edge() {
+    fn mixed_take_without_a_return_proof_requires_all_loans_to_die_on_success() {
         let mut p = fixture(3);
         let args = (3 << 16) | 31;
         // Mutable scalar between two read-only references, crossing mask words.
@@ -203,6 +225,30 @@ mod tests {
         assert_eq!(plan(&p, 0), take);
         assert_eq!(p.functions[0].storage_window(take),
             take | aot::CALL_STORAGE_PROOF | (0b101 << aot::CALL_STORAGE_SHIFT));
+    }
+
+    #[test]
+    fn mixed_take_can_keep_a_live_unreturned_owner() {
+        let mut p = fixture(3);
+        let args = (3 << 16) | 31;
+        let mixed = args | (0b101 << CALL_OWNER_SHIFT);
+        let plan = |p: &Program| p.prepared_window(&p.functions[0], 1, args, 0, 0);
+        // r31 stays live. r32 is copied and overwritten. Only r33 dies.
+        p.functions[0].releases.push(SuspendMask { pc: 1, first: 32, dead: 2 });
+        p.functions[1].blocks[0].operation = KnownTagTest { destination: 1, result: true };
+        p.functions[1].blocks.push(Block { pc: 1, operation: Return { register: 2 }, catch: None });
+        assert_eq!(plan(&p), mixed | aot::CALL_TAKE_MIXED);
+        p.functions[1].blocks[0].operation = Branch { register: 1, when_false: 2 };
+        p.functions[1].blocks.push(Block {
+            pc: 2, operation: Throw { register: 0 },
+            catch: Some(CatchTarget { block: 3, register: 1 }),
+        });
+        p.functions[1].blocks.push(Block { pc: 3, operation: Return { register: 0 }, catch: None });
+        assert_eq!(plan(&p), mixed); // handler can return the live loan
+        p.functions[1].blocks[3].operation = Return { register: 2 };
+        assert_eq!(plan(&p), mixed | aot::CALL_TAKE_MIXED);
+        p.functions[1].blocks[0].operation = Call { target: 1, destination: 1, arguments: 3 << 16 };
+        assert_eq!(plan(&p), mixed); // a projected call could remap the result
     }
 
     #[test]
