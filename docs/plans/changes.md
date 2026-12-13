@@ -2285,3 +2285,9 @@ distinguishes validating incoming JSON from saving storage for unused fields.
 Mixed layouts precompute key and slot charges. Initialization counts variable string bytes while storing each root. Failed specialization still discards its private body and takes the checked path. The speed profile can keep a single cleared typed JSON slot vector of up to 512 bytes, enough for a 22-field Reading on ESP32-S3. Raw-only firmware keeps the 256-byte bound. Uniqueness, alias, quota and pressure checks remain in force.
 
 Focused mixed layout and reuse checks passed, including exact quota, fallback, weak-reference behavior and the wider capacity boundary. Timing comparisons are tracked in the device notes.
+
+### S3a and S3b · Native argument and callback boundaries
+
+AOT keeps verified Boolean joins in native SSA and encodes a sparse argument mask for fixed calls. Only slots proven free of storage charges can leave the scan. An acyclic pure scalar callback with one return location can now reuse a branchy native kernel. The version 3 adapter reports the work actually executed, including called children. Unproved operands, explicit instruction budgets and ambiguous return locations retain the checked paths.
+
+Focused checks covered verifier masks, argument quotas, borrowed aliases, conditional joins, the callback ABI and a branchy Array.map through the interpreter, fixed executable and budgeted executable. This establishes code generation and parity without claiming a device timing gain.

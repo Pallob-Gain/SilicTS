@@ -13,6 +13,7 @@ use uvm_runtime::aot;
 struct Alias {
     origins: u32,
     value: String,
+    predicate: Option<String>,
 }
 
 struct Edge {
@@ -24,6 +25,7 @@ struct Edge {
 fn merge(
     ir: &mut String,
     name: &str,
+    kind: &str,
     predecessors: &[&Edge],
     input: impl Fn(&Edge) -> &str,
 ) -> String {
@@ -31,7 +33,7 @@ fn merge(
     if predecessors.iter().all(|pred| input(pred) == first) {
         return first.to_owned();
     }
-    write!(ir, "  %{name} = phi i32 ").unwrap();
+    write!(ir, "  %{name} = phi {kind} ").unwrap();
     for (i, pred) in predecessors.iter().enumerate() {
         if i != 0 {
             ir.push_str(", ");
@@ -111,6 +113,8 @@ pub(super) fn project(
     let mut initial = vec![Alias::default(); callee.registers];
     let mut booleans = 0u32;
     let mut may_charge = 0u32;
+    let mut loaded = 0u32;
+    let mut ir = String::new();
     for (param, slot) in initial[..count].iter_mut().enumerate() {
         let selected = match remap {
             Some(indices) => *indices.get(param)?,
@@ -128,15 +132,25 @@ pub(super) fn project(
         } else {
             super::refs::retire(caller, pc, destination, id)
         };
+        let predicate = if super::refs::native_boolean(caller, analysis, native_uses, pc, id) {
+            let name = format!("%alias_input_{pc}_{id}");
+            if loaded & source == 0 {
+                writeln!(ir, "  {name} = load i1, ptr %r{id}").unwrap();
+                loaded |= source;
+            }
+            Some(name)
+        } else {
+            None
+        };
         *slot = Alias {
             origins: source,
             value: (selected | take).to_string(),
+            predicate,
         };
     }
 
     // Build privately. A late failure (including an input missing from
     // just one predecessor) must not leak a partial graph into the caller.
-    let mut ir = String::new();
     let mut incoming = vec![Vec::<usize>::new(); size];
     let mut edges = Vec::<Edge>::new();
     let mut returns = Vec::new();
@@ -174,9 +188,28 @@ pub(super) fn project(
                         }
                         slot.origins |= other.origins;
                     }
-                    slot.value = merge(&mut ir, &format!("{label}_r{reg}"), &pred, |e| {
+                    slot.value = merge(&mut ir, &format!("{label}_r{reg}"), "i32", &pred, |e| {
                         &e.slots[reg].value
                     });
+                    // Carry the predicate in parallel with the selected slot
+                    // index. One missing shadow keeps the checked frame read.
+                    slot.predicate = if pred.iter().all(|edge| edge.slots[reg].predicate.is_some())
+                    {
+                        Some(merge(
+                            &mut ir,
+                            &format!("{label}_bool{reg}"),
+                            "i1",
+                            &pred,
+                            |edge| {
+                                edge.slots[reg]
+                                    .predicate
+                                    .as_deref()
+                                    .expect("verified native predicate")
+                            },
+                        ))
+                    } else {
+                        None
+                    };
                     if slot.value.starts_with('%') {
                         joins += 1;
                         if joins > 64 {
@@ -185,7 +218,7 @@ pub(super) fn project(
                     }
                 }
             }
-            let cost = merge(&mut ir, &format!("{label}_work"), &pred, |e| &e.cost);
+            let cost = merge(&mut ir, &format!("{label}_work"), "i32", &pred, |e| &e.cost);
             (slots, cost)
         };
         for row in callee.releases_at(index) {
@@ -244,21 +277,17 @@ pub(super) fn project(
                 }
                 edge(index + 1)?;
                 edge(when_false)?;
-                let reg = first + cond.origins.trailing_zeros() as usize;
-                if remap.is_none()
-                    && cond.origins.is_power_of_two()
-                    && analysis.kinds[reg] == Kind::Bool
-                    && native_uses.is_none_or(|uses| uses.needs(pc, reg))
-                {
-                    writeln!(ir, "  %{label}_test = load i1, ptr %r{reg}").unwrap();
+                let test = if let Some(pred) = &cond.predicate {
+                    pred.clone()
                 } else {
                     // At a join the Boolean argument itself can vary. Read
                     // the already-flushed frame at that selected index.
                     writeln!(ir, "  %{label}_offset = and i32 {}, 255\n  %{label}_arg = add i32 %{label}_offset, {first}\n  %{label}_flag = call i32 @uvm_aot_condition(ptr %ctx, i32 %{label}_arg)\n  %{label}_test = icmp eq i32 %{label}_flag, 1", cond.value).unwrap();
-                }
+                    format!("%{label}_test")
+                };
                 writeln!(
                     ir,
-                    "  br i1 %{label}_test, label %alias_{pc}_{}, label %alias_{pc}_{when_false}",
+                    "  br i1 {test}, label %alias_{pc}_{}, label %alias_{pc}_{when_false}",
                     index + 1
                 )
                 .unwrap();
@@ -389,7 +418,8 @@ pub(super) fn terminal(
         )?
         .0
     };
-    let window = (f.arity << 16) | ((call + count - 1) << aot::FORWARD_PREFIX_SHIFT);
+    let window =
+        f.storage_window((f.arity << 16) | ((call + count - 1) << aot::FORWARD_PREFIX_SHIFT));
     // PC 0 has already been charged. Keep the normal prefix intact for
     // near-limit inputs, unprojected paths, depth failures and diagnostics.
     // This edge never duplicates an executed call.

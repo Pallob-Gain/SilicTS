@@ -169,6 +169,18 @@ impl Kernel {
     fn convention(&self) -> &'static str {
         if self.shared { "fastcc " } else { "" }
     }
+    /// A counted adapter also needs an unambiguous diagnostic location.
+    /// A child may return through several blocks since its work is already
+    /// included in the caller's native counter.
+    pub(crate) fn adapter_version(&self, function: &Function) -> Option<u32> {
+        if !self.branching {
+            return Some(uvm_runtime::aot::SCALAR_KERNEL_VERSION);
+        }
+        let single_return = !function.blocks[..self.return_pc].iter()
+            .any(|block| matches!(block.operation, Operation::Return { .. }));
+        single_return.then_some(uvm_runtime::aot::SCALAR_COUNTED_KERNEL_VERSION)
+    }
+
     pub(crate) fn parameter_tags(&self) -> Vec<u32> {
         self.parameters.iter().map(|kind| kind.tag()).collect()
     }
@@ -378,54 +390,54 @@ pub(crate) fn emit_kernels(
                     &kernel.kinds, kernel.result, kernels,
                 );
                 if out.len() > limit { return Err(crate::LLVM_SIZE_ERROR.into()); }
-                continue;
-            }
-            for block in &program.functions[id].blocks[..kernel.return_pc] {
-                if matches!(block.operation, Operation::Value { opcode: 70, .. }) {
-                    // prove_kernel accepts only the exact checked prefix.
-                    writeln!(out, "  ; silicts-pc {}", block.pc).unwrap();
-                    continue;
-                }
-                if let Operation::Call {
-                    target,
-                    destination,
-                    arguments,
-                } = block.operation
-                {
-                    emit_kernel_call(
-                        out,
-                        block.pc,
+            } else {
+                for block in &program.functions[id].blocks[..kernel.return_pc] {
+                    if matches!(block.operation, Operation::Value { opcode: 70, .. }) {
+                        // prove_kernel accepts only the exact checked prefix.
+                        writeln!(out, "  ; silicts-pc {}", block.pc).unwrap();
+                        continue;
+                    }
+                    if let Operation::Call {
                         target,
                         destination,
                         arguments,
+                    } = block.operation
+                    {
+                        emit_kernel_call(
+                            out,
+                            block.pc,
+                            target,
+                            destination,
+                            arguments,
+                            &kernel.kinds,
+                            kernels[target].as_ref().unwrap(),
+                        );
+                        continue;
+                    }
+                    emit_scalar(
+                        out,
+                        block.operation,
                         &kernel.kinds,
-                        kernels[target].as_ref().unwrap(),
+                        &program.constants,
+                        block.pc,
+                        None,
+                        &program.functions[id].blocks[..block.pc],
                     );
-                    continue;
                 }
-                emit_scalar(
+                let Operation::Return { register } =
+                    program.functions[id].blocks[kernel.return_pc].operation
+                else {
+                    unreachable!()
+                };
+                writeln!(out, "  ; silicts-pc {}", kernel.return_pc).unwrap();
+                writeln!(
                     out,
-                    block.operation,
-                    &kernel.kinds,
-                    &program.constants,
-                    block.pc,
-                    None,
-                    &program.functions[id].blocks[..block.pc],
-                );
+                    "  %result = load {result_type}, ptr %r{register}\n  ret {result_type} %result\n}}"
+                )
+                .unwrap();
             }
-            let Operation::Return { register } =
-                program.functions[id].blocks[kernel.return_pc].operation
-            else {
-                unreachable!()
-            };
-            writeln!(out, "  ; silicts-pc {}", kernel.return_pc).unwrap();
-            writeln!(
-                out,
-                "  %result = load {result_type}, ptr %r{register}\n  ret {result_type} %result\n}}"
-            )
-            .unwrap();
         }
-        if kernel.branching { continue; }
+        if kernel.adapter_version(&program.functions[id]).is_none() { continue; }
         writeln!(out, "define i32 @uvm_aot_scalar_adapter_{id}(ptr %arguments, ptr %result) strictfp {{\nentry:").unwrap();
         if !optimize {
             out.push_str("  ret i32 4\n}\n");
@@ -457,6 +469,10 @@ pub(crate) fn emit_kernels(
             };
             arguments.push(format!("{} {value}", kind.llvm()));
         }
+        if kernel.branching {
+            out.push_str("  %callback_work = alloca i32\n  store i32 0, ptr %callback_work\n");
+            arguments.push("ptr %callback_work".to_owned());
+        }
         writeln!(
             out,
             "  %value = call {}{result_type} @uvm_aot_scalar_kernel_{id}({})",
@@ -475,7 +491,11 @@ pub(crate) fn emit_kernels(
             }
             _ => unreachable!(),
         };
-        writeln!(out, "  store i64 {bits}, ptr %result, align 8\n  %tag = getelementptr {{ i64, i32, i32 }}, ptr %result, i32 0, i32 1\n  store i32 {}, ptr %tag, align 4\n  %reserved = getelementptr {{ i64, i32, i32 }}, ptr %result, i32 0, i32 2\n  store i32 0, ptr %reserved, align 4\n  ret i32 0\n}}", kernel.result.tag()).unwrap();
+        let work = if kernel.branching {
+            out.push_str("  %charged = load i32, ptr %callback_work\n");
+            "%charged"
+        } else { "0" };
+        writeln!(out, "  store i64 {bits}, ptr %result, align 8\n  %tag = getelementptr {{ i64, i32, i32 }}, ptr %result, i32 0, i32 1\n  store i32 {}, ptr %tag, align 4\n  %reserved = getelementptr {{ i64, i32, i32 }}, ptr %result, i32 0, i32 2\n  store i32 {work}, ptr %reserved, align 4\n  ret i32 0\n}}", kernel.result.tag()).unwrap();
         if out.len() > limit {
             return Err(crate::LLVM_SIZE_ERROR.into());
         }
@@ -3923,6 +3943,7 @@ pub(crate) fn emit(
                         .map(|operand| (operand, false, false))
                         .or_else(|| aliases::project(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref(), None, &mut alias_budget));
                     if let Some((parameter, quota_guard, cold_arm)) = projection {
+                        let arguments = function.storage_window(arguments);
                         writeln!(out, "  %forward_{pc} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {parameter})").unwrap();
                         if quota_guard {
                             writeln!(out, "  %quota_{pc} = icmp eq i32 %forward_{pc}, {}\n  br i1 %quota_{pc}, label %ref_cold_{pc}, label %ref_done_{pc}\nref_done_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
@@ -3942,6 +3963,7 @@ pub(crate) fn emit(
                     crate::property::emit_try(out, pc, target, destination, arguments, &next, true);
                 }
                 let arguments = program.call_window(function, target, arguments);
+                let arguments = if single { function.storage_window(arguments) } else { arguments };
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                 fast_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
                 writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)").unwrap();
@@ -4411,6 +4433,40 @@ mod tests {
         };
         assert!(kernels(&program).iter().all(Option::is_none));
     }
+    #[test]
+    fn counted_callback_adapters_share_branch_kernels_and_preserve_single_return_pcs() {
+        let mut p = guard_program(vec![
+            Operation::Branch { register: 0, when_false: 3 },
+            op(13, 2, 1, 0),
+            Operation::Jump { target: 4 },
+            op(3, 2, 1, 0),
+            Operation::Return { register: 2 },
+        ], 3, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(2), Some(1), Some(1)];
+        let mut wrapped = function(vec![call(0, 2, 0, 2), Operation::Return { register: 2 }], 3);
+        wrapped.arity = 2;
+        wrapped.verified_tags = p.functions[0].verified_tags.clone();
+        p.functions.push(wrapped);
+        let proof = kernels(&p);
+        let mut ir = String::new();
+        emit_kernels(&mut ir, &p, &proof, true, usize::MAX).unwrap();
+        for (id, f) in p.functions.iter().enumerate() {
+            let kernel = proof[id].as_ref().unwrap();
+            assert_eq!(kernel.adapter_version(f), Some(uvm_runtime::aot::SCALAR_COUNTED_KERNEL_VERSION));
+            let body = ir.split(&format!("define i32 @uvm_aot_scalar_adapter_{id}(")).nth(1).unwrap()
+                .split("\n}").next().unwrap();
+            assert!(body.contains("ptr %callback_work)"));
+            assert!(body.contains("store i32 %charged, ptr %reserved"));
+        }
+        // Early returns can leave different failure PCs. Keep this function
+        // private even though a wrapper with one final RETURN can adapt.
+        p.functions[0].blocks[2].operation = Operation::Return { register: 2 };
+        let proof = kernels(&p);
+        assert_eq!(proof[0].as_ref().unwrap().adapter_version(&p.functions[0]), None);
+        assert!(proof[1].as_ref().unwrap().adapter_version(&p.functions[1]).is_some());
+    }
+
     #[test]
     fn nested_forward_calls_require_initialized_arguments_and_bound_the_entire_dag() {
         let mut p = guard_program(
@@ -4996,6 +5052,69 @@ mod tests {
         let mut code = String::new();
         staged.entry(&mut code);
         assert!(!code.contains("%staged_1"));
+    }
+
+    #[test]
+    fn borrowed_storage_scan_uses_only_verified_physical_facts() {
+        use uvm_runtime::aot::{BORROW_SUFFIX, CALL_STORAGE_PROOF, CALL_STORAGE_SHIFT, FORWARD_PREFIX_SHIFT};
+        let mut f = function(vec![Operation::Return { register: 0 }], 32);
+        let args = (8 << 16) | 1;
+        assert_eq!(f.storage_window(args), args);
+        f.verified_tags = vec![Some(1); 32];
+        assert_eq!(f.storage_window(32 << 16), (32 << 16) | CALL_STORAGE_PROOF);
+        f.verified_tags[1..=8].copy_from_slice(&[
+            Some(1), Some(2), Some(3), None, Some(4), Some(5), Some(6), Some(15),
+        ]);
+        for flags in [0, BORROW_SUFFIX, 3 << FORWARD_PREFIX_SHIFT] {
+            assert_eq!(f.storage_window(args | flags), args | flags | CALL_STORAGE_PROOF | (12 << CALL_STORAGE_SHIFT));
+        }
+        f.verified_tags[9] = None; // ninth argument cannot be represented by the mask
+        assert_eq!(f.storage_window((9 << 16) | 1), (9 << 16) | 1);
+        f.verified_tags.fill(None);
+        assert_eq!(f.storage_window(args), args);
+    }
+
+    #[test]
+    fn borrowed_selectors_merge_only_live_boolean_shadows() {
+        let args = 5 << 16;
+        let mut p = guard_program(vec![
+            Operation::Call { target: 1, destination: 5, arguments: args },
+            Operation::Return { register: 5 },
+        ], 6, 5);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(2), Some(2), Some(2), None, None, None];
+        let mut reader = function(vec![
+            Operation::Branch { register: 0, when_false: 3 },
+            op(3, 5, 1, 0),
+            Operation::Jump { target: 4 },
+            op(3, 5, 2, 0),
+            Operation::Branch { register: 5, when_false: 6 },
+            Operation::Return { register: 3 },
+            Operation::Return { register: 4 },
+        ], 6);
+        reader.arity = 5;
+        reader.verified_tags = vec![Some(2), Some(2), Some(2), None, None, Some(2)];
+        p.functions.push(reader);
+        let mut analysis = Analysis::plain(&p.functions[0]);
+        analysis.kinds[..3].fill(Kind::Bool);
+        let emit = |analysis: &Analysis| {
+            let mut ir = String::new();
+            let live = NativeUses::new(&p.functions[0], &analysis.pure).unwrap();
+            aliases::project(&mut ir, &p, &p.functions[0], analysis, 0, 1, 5, args,
+                Some(&live), None, &mut 256).unwrap();
+            ir
+        };
+        let ir = emit(&analysis);
+        assert!(ir.contains("%alias_0_4_bool5 = phi i1"), "{ir}");
+        assert!(ir.contains("br i1 %alias_0_4_bool5"));
+        assert!(!ir.contains("@uvm_aot_condition"));
+        analysis.suspends = true;
+        assert!(emit(&analysis).contains("@uvm_aot_condition"));
+        analysis.suspends = false;
+        analysis.kinds[2] = Kind::Dynamic;
+        let ir = emit(&analysis);
+        assert!(ir.contains("@uvm_aot_condition"));
+        assert!(!ir.contains("%alias_input_0_2 = load i1"));
     }
 
     #[test]

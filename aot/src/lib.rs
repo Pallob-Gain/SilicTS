@@ -1166,8 +1166,8 @@ fn emit_registration_impl(
         Registration::Firmware(image) => (Some(image), Dispatch::FastOnly),
     };
     let package_path = package_path.to_str().ok_or("package path is not UTF-8")?;
-    // Branching kernels are private native calls. Their path-dependent
-    // instruction charge cannot be represented by a fixed-cost adapter.
+    // A single-return branch kernel can report exact path cost through
+    // the counted adapter. Multiple return PCs still stay private.
     // A direct LLVM call keeps its own body alive. Do not let the
     // registration table pin unused copies after scalar specialization,
     // inlining or reference forwarding. Preserve IDs for fault locations.
@@ -1175,7 +1175,8 @@ fn emit_registration_impl(
         && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
         && program.functions[id].bindings.direct_only;
     let kernels: Vec<_> = scalar::kernels(program).into_iter().enumerate()
-        .map(|(id, kernel)| kernel.filter(|k| !k.branching && !direct(id))).collect();
+        .map(|(id, kernel)| kernel.filter(|k| !direct(id)
+            && k.adapter_version(&program.functions[id]).is_some())).collect();
     let property_kernels = property::kernels(program);
     // Every scalar kernel ends at its original RETURN. Checked here, so fixed
     // firmware, which carries no instruction bytes, never has to re-read it.
@@ -1344,7 +1345,8 @@ fn emit_registration_impl(
     };
     for (id, kernel) in kernels[..count].iter().enumerate() {
         if let Some(kernel) = kernel {
-            writeln!(out, "        Some({borrow}ScalarKernel {{ version: 2, parameters: &{:?}, result: {}, instructions: {}, return_pc: {}, depth: {}, invoke: uvm_aot_scalar_adapter_{id} }}),", kernel.parameter_tags(), kernel.result_tag(), kernel.instructions, kernel.return_pc, kernel.depth).unwrap();
+            let version = kernel.adapter_version(&program.functions[id]).expect("eligible scalar callback");
+            writeln!(out, "        Some({borrow}ScalarKernel {{ version: {version}, parameters: &{:?}, result: {}, instructions: {}, return_pc: {}, depth: {}, invoke: uvm_aot_scalar_adapter_{id} }}),", kernel.parameter_tags(), kernel.result_tag(), kernel.instructions, kernel.return_pc, kernel.depth).unwrap();
         } else {
             out.push_str("        None,\n");
         }

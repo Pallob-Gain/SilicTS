@@ -378,10 +378,15 @@ impl Machine<'_> {
                 .profiler
                 .scalar(function, depth, profile_started);
         }
-        self.metrics.instructions = self
-            .metrics
-            .instructions
-            .saturating_add(u64::from(kernel.instructions));
+        // Untaken branches and their nested calls cost nothing. Version 2
+        // continues to use its compile-time charge and a zero reserved word.
+        let (charge, valid) = if kernel.version == aot::SCALAR_COUNTED_KERNEL_VERSION {
+            let valid = (1..=kernel.instructions).contains(&result.reserved);
+            (if valid { result.reserved } else { 0 }, valid)
+        } else {
+            (kernel.instructions, result.reserved == 0)
+        };
+        self.metrics.instructions = self.metrics.instructions.saturating_add(u64::from(charge));
         // Without a kernel this callback runs on a child Machine, which leaves
         // the caller's position untouched; a completed kernel restores it too.
         let caller = self.failure;
@@ -389,7 +394,7 @@ impl Machine<'_> {
         if let Some(error) = failure(self) {
             return Some(Err(error.into()));
         }
-        if status != OK || result.tag != kernel.result || result.reserved != 0 {
+        if status != OK || result.tag != kernel.result || !valid {
             return Some(Err("invalid native scalar kernel result".into()));
         }
         let value = match result.tag {

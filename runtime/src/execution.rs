@@ -414,14 +414,31 @@ impl Machine<'_> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err("call stack depth exceeds 32 frames".into());
         }
-        let range = arguments(window, self.registers.len()).ok_or("invalid call arguments")?;
+        let filtered = window & aot::CALL_STORAGE_PROOF != 0;
+        let raw = if filtered { window & !(aot::CALL_STORAGE_PROOF | aot::CALL_STORAGE_MASK) } else { window };
+        let range = arguments(raw, self.registers.len()).ok_or("invalid call arguments")?;
         let target = self.functions.get(callee).ok_or("invalid call target")?;
         if destination >= self.registers.len() || range.len() > target.registers {
             return Err("invalid call arguments".into());
         }
         let mut argument_strings = 0;
-        for id in range.clone() {
-            argument_strings += register(&self.registers, id)?.string_bytes();
+        if filtered {
+            // The host independently verified every reaching definition.
+            // Numeric, Boolean and nullish slots cost zero. Only inspect
+            // opaque or string roots, in their original argument order.
+            let mut mask = (window & aot::CALL_STORAGE_MASK) >> aot::CALL_STORAGE_SHIFT;
+            if mask >> range.len().min(8) != 0 {
+                return Err("invalid call arguments".into());
+            }
+            while mask != 0 {
+                let id = range.start + mask.trailing_zeros() as usize;
+                argument_strings += register(&self.registers, id)?.string_bytes();
+                mask &= mask - 1;
+            }
+        } else {
+            for id in range.clone() {
+                argument_strings += register(&self.registers, id)?.string_bytes();
+            }
         }
         if argument_strings > 0 {
             let active = *self.live_strings
@@ -2634,6 +2651,37 @@ mod accounting_tests {
                 assert!(m.suspended.is_empty());
             });
         }
+    }
+
+    #[test]
+    fn verified_argument_storage_preserves_borrowed_values_and_live_quota() {
+        let mut child = function(vec![instruction(16, 1, 0, 0)], 3);
+        child.arity = 3;
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 4), child];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[], &functions, |m| {
+            let root = Value::String("held".into());
+            m.assign(1, Value::Number(123.)).unwrap();
+            m.assign(2, root.clone()).unwrap();
+            m.assign(3, Value::Bool(true)).unwrap();
+            let raw = (3 << 16) | 1;
+            let hint = raw | aot::CALL_STORAGE_PROOF | (2 << aot::CALL_STORAGE_SHIFT);
+            assert_eq!(m.checked_arguments(1, 0, hint).unwrap(), (1..4, 4));
+            assert!(m.checked_arguments(1, 0, hint | (8 << aot::CALL_STORAGE_SHIFT)).is_err());
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            *m.live_strings = room - 7;
+            assert_eq!(m.checked_arguments(1, 0, hint).unwrap_err(), m.checked_arguments(1, 0, raw).unwrap_err());
+            *m.live_strings = room - 8;
+            m.push_frame(1, 0, hint | aot::BORROW_SUFFIX).unwrap();
+            assert_eq!(m.register_strings, 4);
+            assert_eq!(m.registers[0], Some(Value::Number(123.)));
+            assert_eq!(m.registers[2], Some(Value::Bool(true)));
+            assert_eq!(m.return_value(1), OK);
+            assert_eq!(m.finish_call(OK), OK);
+            assert_eq!(m.registers[0], Some(root.clone()));
+            assert_eq!(m.registers[2], Some(root));
+            assert_eq!(m.register_strings, 8);
+        });
     }
 
     #[test]

@@ -908,6 +908,37 @@ fn scalar_table(invoke: ScalarFunction, result: u32) -> CompiledProgram {
 }
 
 #[test]
+fn counted_callback_charges_only_executed_work_and_rejects_invalid_counts() {
+    unsafe extern "C" fn counted(args: *const RawScalar, result: *mut RawScalar) -> i32 {
+        *result = *args;
+        (*result).reserved = (*args).bits as u32;
+        OK
+    }
+    let mut compiled = scalar_table(counted, 7);
+    let kernel = compiled.scalar_kernels.owned_mut()[0].as_mut().unwrap();
+    kernel.version = SCALAR_COUNTED_KERNEL_VERSION;
+    kernel.instructions = 5;
+    kernel.return_pc = 4;
+    let functions = [function(vec![instruction(16, 0, 0, 0); 5], 1)];
+    for work in [0, 3, 5, 6] {
+        with_function_machine(&functions, vec![None], 0, Some(&compiled), |m| {
+            let arg = Value::Primitive(primitives::Primitive::new(7, work).unwrap());
+            let result = m.try_scalar_call(0, std::slice::from_ref(&arg)).unwrap();
+            if work == 0 || work > 5 {
+                assert!(result.is_err());
+                assert_eq!(m.failure_pc(), 4);
+                assert_eq!(m.metrics.instructions, 0);
+            } else {
+                assert_eq!(result.unwrap(), arg);
+                assert_eq!(m.metrics.instructions, work);
+                assert_eq!(m.failure_pc(), 0);
+                assert!(m.suspended.is_empty());
+            }
+        });
+    }
+}
+
+#[test]
 fn raw_scalar_layout_is_stable_and_guards_preserve_exact_bits() {
     assert_eq!(std::mem::size_of::<RawScalar>(), 16);
     assert_eq!(std::mem::align_of::<RawScalar>(), 8);

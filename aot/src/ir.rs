@@ -141,6 +141,30 @@ impl Function {
         self.releases[first..].iter().take_while(move |row| row.pc as usize == pc)
     }
 
+    /// Only emitted for verified fixed calls. The physical frame still
+    /// contains every argument. Keep strings and opaque inputs in the
+    /// logical storage scan, including untyped buffers and BigInts.
+    pub(crate) fn storage_window(&self, window: usize) -> usize {
+        let first = window & 0xffff;
+        let count = (window >> 16) & 0xff;
+        if first > 255 || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&count) {
+            return window;
+        }
+        let Some(tags) = self.verified_tags.get(first..first + count) else { return window };
+        let mut mask = 0usize;
+        for (i, tag) in tags.iter().enumerate() {
+            if !matches!(tag, Some(1 | 2 | 4..=15)) {
+                if i >= 8 { return window; }
+                mask |= 1usize << i;
+            }
+        }
+        // Keep ordinary calls unchanged if no work would be saved.
+        if mask.count_ones() as usize == count {
+            return window;
+        }
+        window | aot::CALL_STORAGE_PROOF | (mask << aot::CALL_STORAGE_SHIFT)
+    }
+
     /// Raw IR has neither verified tags nor the loader-resolved SDK import.
     /// Never classify an external registry entry by its name or return type.
     pub(crate) fn clock_binding(&self, op: Operation) -> Option<&'static str> {

@@ -152,6 +152,17 @@ stores indices so arena growth cannot invalidate a borrowed address.
 The arguments stay rooted and both logical string windows count toward
 the quota. A borrowed argument that escapes the callee needs a new owner.
 
+For both prepared and projected fixed calls, the host can set window bit
+22 to provide a storage scan mask in bits 8–15. Bit 8 selects the first
+physical argument, bit 9 the second, and so on. The base register fits in
+bits 0–7 and the argument count in bits 16–21. The verifier must prove
+that every unmarked slot is initialized and contains a number, Boolean,
+null, undefined or a fixed-width primitive. Strings and every opaque slot
+remain in the scan, including buffers, handles and BigInts. An all-zero
+mask skips the scan entirely. If a potentially charged argument sits beyond
+the eighth slot, use the ordinary full scan. Depth checks and frame bounds
+still cover the whole window. These bits exist only in generated calls.
+
 A synchronous loop can reuse a managed argument copy or a string or
 schema constant. Execute the first assignment in place to establish an
 owner and charge its storage. A path back to the copy can reuse it while
@@ -171,8 +182,14 @@ the shortest entry path. For larger forward graphs, copies, jumps and
 reassigned parameters, a live join uses an LLVM phi to select the actual
 argument index and the executed instruction count. Distinct origins can
 meet. Every incoming value must still be a live argument, and every
-possible origin of a branch condition must be verified Boolean. An
-alternate path that needs an effect or a throw executes the original
+possible origin of a branch condition must be verified Boolean. When all
+origins have current native values, a parallel `i1` phi carries the selected
+predicate. A synchronous function can also reuse a Boolean omitted from
+native liveness when every reaching writer stores its shadow directly.
+A missing shadow, including one unavailable after resume, keeps a checked
+read of the selected frame slot.
+
+An alternate path that needs an effect or a throw executes the original
 callee from its entry. Selection only inspected materialized Boolean
 arguments, so no effect has to be replayed. Back edges, suspension,
 callee exception handlers and unresolved inputs exclude projection.
@@ -214,7 +231,13 @@ and every operation must be nontrapping. The compiler rejects recursion and
 bounds the expanded call graph at 8 levels and 128 instructions. Each
 executed block contributes its actual cost, including the path taken inside a
 nested call. Checkpoint placement reserves the conservative upper bound.
-Variable-cost functions stay out of the fixed-cost callback table.
+The version 2 callback adapter keeps its fixed instruction cost. A branchy
+kernel with a single return PC can use a version 3 adapter. It starts a
+private work counter at zero and returns the executed cost in
+`RawScalar.reserved`. The runtime requires a cost between one and the
+declared upper bound and charges only that cost. Multiple return PCs
+retain the ordinary callback path for precise error locations. Direct calls
+can still use their native kernels.
 
 An eligible, private local arrow can take immutable captures as leading
 scalar arguments. Repeated sites can call the same native body. The call

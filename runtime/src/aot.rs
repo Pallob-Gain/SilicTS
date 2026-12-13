@@ -81,11 +81,14 @@ impl Position {
 pub struct RawScalar {
     pub bits: u64,
     pub tag: u32,
+    /// Zero on input and fixed-cost output. Counted adapters return the
+    /// exact number of executed instructions here.
     pub reserved: u32,
 }
 
 pub type ScalarFunction = unsafe extern "C" fn(*const RawScalar, *mut RawScalar) -> i32;
 pub const SCALAR_KERNEL_VERSION: u32 = 2;
+pub const SCALAR_COUNTED_KERNEL_VERSION: u32 = 3;
 pub const MAX_SCALAR_KERNEL_DEPTH: usize = 8;
 /// A size-limited native module may decline an optional adapter without effects.
 pub const SCALAR_DECLINED: i32 = 4;
@@ -128,13 +131,13 @@ pub(super) fn produced_scalar(value: &super::Value, expected: u32) -> Result<u64
 
 pub const MAX_SCALAR_KERNEL_INSTRUCTIONS: usize = 128;
 
-/// Trusted adapter for a checked, pure, straight-line scalar function prefix.
+/// Trusted adapter for a checked, pure scalar function with a single return PC.
 #[derive(Clone, Copy, Debug)]
 pub struct ScalarKernel {
     pub version: u32,
     pub parameters: &'static [u32],
     pub result: u32,
-    /// Expanded original instruction count, including every nested call body.
+    /// Expanded original instruction count, an upper bound for counted adapters.
     pub instructions: u32,
     /// Original source return instruction; distinct from expanded work.
     pub return_pc: u32,
@@ -686,7 +689,9 @@ impl CompiledProgram {
                 continue;
             };
             let count = kernel.instructions as usize;
-            if kernel.version != SCALAR_KERNEL_VERSION
+            if !matches!(kernel.version, SCALAR_KERNEL_VERSION | SCALAR_COUNTED_KERNEL_VERSION)
+                || (kernel.version == SCALAR_COUNTED_KERNEL_VERSION
+                    && (self.features & FEATURE_TYPED == 0 || count < 2))
                 || kernel.parameters.len() != function.arity
                 || kernel
                     .parameters
@@ -1596,9 +1601,18 @@ pub unsafe extern "C" fn uvm_aot_catch(ctx: *mut Context, register: u32) -> i32 
 /// place, a middle window is restored before return or unwind.
 pub const BORROW_SUFFIX: usize = 1 << 31;
 
+/// Private fixed-call proof. The base fits in one byte, count in six bits.
+/// When present, bits 8..15 mark the arguments still requiring a storage
+/// scan. Never interpret these bits in a package or a generic API window.
+pub const CALL_STORAGE_PROOF: usize = 1 << 22;
+pub const CALL_STORAGE_SHIFT: usize = 8;
+pub const CALL_STORAGE_MASK: usize = 0xff << CALL_STORAGE_SHIFT;
+const _: () = assert!(crate::MAX_CALL_ARGUMENTS < 64);
+
 /// Prepare bounded managed parameters before a direct native function call.
 /// # Safety
-/// See the module's native execution contract.
+/// See the module's native execution contract. CALL_STORAGE_PROOF requires
+/// verified initialization and zero storage for every unmarked register.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_prepare_call(
     ctx: *mut Context,
@@ -1631,6 +1645,7 @@ const _: () = assert!(FORWARD_LIMIT as u32 <= MAX_CHECKPOINT_INSTRUCTIONS);
 /// budget. FORWARD_TAKE requires the successor to retire the source. Any
 /// scratch bound or projected terminal prefix requires a normal retry from
 /// the original first instruction on SCALAR_DECLINED, before effects.
+/// CALL_STORAGE_PROOF covers the physical argument roots, as in prepare_call.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_forward_ref(
     ctx: *mut Context, callee: u32, destination: u32, window: u32, parameter: u32,

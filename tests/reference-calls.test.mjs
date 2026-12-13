@@ -188,6 +188,45 @@ test('borrowed terminal wrappers forward reordered and duplicate parameters with
 	});
 });
 
+test('counted callbacks reuse native control flow and report actual branch work', async t => {
+	await compareTyped(t, `
+		const values = [-3,0,4,9];
+		const adjust = (x:number) => x < 3 ? x * 2 : x + 3;
+		console.log(values.map(adjust).join(','));
+	`, ['-6,0,7,12'], ir => {
+		const adapters = [...ir.matchAll(/define i32 @uvm_aot_scalar_adapter_(\d+)\([^]*?\n\}/g)];
+		const counted = adapters.find(([body]) => body.includes('%callback_work'));
+		assert.ok(counted, 'a single-return scalar callback has a counted adapter');
+		assert.ok(counted[0].includes('@uvm_aot_scalar_kernel_' + counted[1] + '('));
+		assert.ok(counted[0].includes('store i32 %charged, ptr %reserved'));
+	});
+});
+
+test('borrowed selector joins keep native Booleans and scan only the managed arguments', async t => {
+	await compareTyped(t, `
+		function pick(x:boolean,y:boolean,z:boolean,a:number[],b:number[]) {
+			let flag = y;
+			if (x) flag = z;
+			if (flag) return a;
+			return b;
+		}
+		const a=[0], b=[0];
+		for (let i=0; i<8; i++) {
+			const selected = pick((i&1)===0,(i&2)===0,(i&4)===0,a,b);
+			selected[0] += i+1;
+		}
+		console.log(a[0],b[0]);
+	`, ['12 24'], ir => {
+		const join = ir.match(/(%alias_(\d+)_\d+_bool\d+) = phi i1/);
+		assert.ok(join, 'the two possible flag registers supply a native predicate');
+		assert.ok(ir.includes('br i1 ' + join[1] + ','));
+		const call = ir.split('%forward_' + join[2] + ' = call i32 @uvm_aot_forward_ref(')[1];
+		const window = Number(call.match(/^ptr %ctx, i32 \d+, i32 \d+, i32 (\d+),/)[1]);
+		assert.ok(window & (1 << 22));
+		assert.equal((window >>> 8) & 255, 0b11000);
+	});
+});
+
 test('borrowed aliases choose actual roots with partial overwrites at consecutive joins', async t => {
 	await compareTyped(t, `
 		function alias(x:boolean,y:boolean,a:number[],b:number[],c:number[]) {

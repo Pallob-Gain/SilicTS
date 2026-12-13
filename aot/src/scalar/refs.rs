@@ -18,6 +18,36 @@ pub(super) fn retire(caller: &Function, pc: usize, destination: usize, source: u
     }
 }
 
+/// A projected selector can use an existing native shadow. In mixed
+/// functions the regular liveness pass omits managed call operands. A
+/// synchronous, definitely assigned Boolean is still native on every path
+/// if every writer produced it directly. Never revive a resumed, caught
+/// or conditionally reloaded slot based on its representation alone.
+pub(super) fn native_boolean(
+    f: &Function, analysis: &Analysis, uses: Option<&crate::values::NativeUses>,
+    pc: usize, reg: usize,
+) -> bool {
+    if analysis.kinds[reg] != super::Kind::Bool || super::verified_kind(f, reg) != Some(super::Kind::Bool) {
+        return false;
+    }
+    if uses.is_none_or(|live| live.needs(pc, reg)) { return true; }
+    if analysis.suspends || f.is_async || f.is_generator || !f.suspensions.is_empty()
+        || !analysis.optional_reads.is_empty() || f.blocks.len() > 256
+    {
+        return false;
+    }
+    let mut defined = reg < f.arity;
+    for block in &f.blocks {
+        if block.catch.is_some_and(|catch| catch.register == reg) { return false; }
+        if !writes(block.operation).contains(&Some(reg)) { continue; }
+        if !analysis.pure[block.pc] || !matches!(block.operation, Operation::Value { opcode: 0 | 3 | 9..=12, .. }) {
+            return false;
+        }
+        defined = true;
+    }
+    defined
+}
+
 /// Keep a borrowed result as an SSA slot index, never a pointer into the
 /// relocatable register arena. Charge the executed arm and preserve the
 /// selected RETURN PC for diagnostics.
@@ -95,9 +125,7 @@ pub(super) fn projection(
                 // A verified Boolean need not have an SSA shadow. In particular,
                 // a managed equality can feed a call directly after a suspension.
                 // Only load a native shadow when it is live on every incoming path.
-                if analysis.kinds[cond] == super::Kind::Bool
-                    && native_uses.is_none_or(|uses| uses.needs(pc, cond))
-                {
+                if native_boolean(caller, analysis, native_uses, pc, cond) {
                     writeln!(ir, "  %ref_test_{name} = load i1, ptr %r{cond}").unwrap();
                 } else {
                     writeln!(ir, "  %ref_bool_{name} = call i32 @uvm_aot_condition(ptr %ctx, i32 {cond})\n  %ref_test_{name} = icmp eq i32 %ref_bool_{name}, 1").unwrap();
