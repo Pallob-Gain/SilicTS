@@ -1634,7 +1634,7 @@ class FunctionCompiler {
 		for (const site of sites) this.jsonScalarSites.add(site);
 		// Nested paths list their leaf first. Check its declared owner,
 		// which can have a different same-named field than the root.
-		const owner = ts.isBindingElement(sites[0]) ? call : sites[0].expression;
+		const owner = ts.isBindingElement(sites[0]) ? sites[0].parent : sites[0].expression;
 		this.checkScalarRead(sites[0], value, this.compiler.checker.getTypeAtLocation(owner));
 	}
 	// Keep the read and its check adjacent. Only use the declared type of a

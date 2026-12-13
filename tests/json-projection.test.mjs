@@ -235,18 +235,27 @@ test('nested required scalar paths bypass every intermediate property and inspec
 		function child(text:string) { const meta = JSON.parse<Message>(text).meta; return meta.sensor.id; }
 		function deep(text:string) { const x = JSON.parse<Message>(text).meta.sensor; return x.id + x.id; }
 		function pair(text:string) { const p=JSON.parse<Message>(text); return p.meta.sensor.id+p.id.length; }
-		function destructure(text:string) { const { meta:{sensor:{id}} } = JSON.parse<Message>(text); return id; }
+		function destructure(text:string) { const { meta:{sensor:{id}} } = JSON.parse<Message>(text); return id+1; }
+		function split(text:string) {
+			const {meta:m}=JSON.parse<Message>(text), {sensor}=m;
+			return sensor.id + 1;
+		}
+		function named(text:string) {
+			const p=JSON.parse<Message>(text), {meta:{sensor:s}}=p;
+			const {id:code}=s;
+			return code + 1;
+		}
 		let input='{}';
-		scalar(input); direct(input); child(input); deep(input); pair(input); destructure(input);
+		scalar(input); direct(input); child(input); deep(input); pair(input); destructure(input); split(input); named(input);
 	`);
 	assert.deepEqual(schemas.map(s => [s[0], s[4], ...s.subarray(-3)]).sort(), [
-		[4, 44, 1, 1, 2], [4, 44, 1, 1, 3], [5, 44, 1, 1, 2],
+		[4, 44, 1, 1, 3], [5, 44, 1, 1, 2],
 	]);
-	for (const name of ['scalar','direct','child','deep']) {
+	for (const name of ['scalar','direct','child','deep','destructure','split','named']) {
 		const body = code(name);
 		assert.deepEqual(body.filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
 		assert.ok(!body.some(i => i.op === OP.CALL || i.op === OP.FIELD_GET));
-		// Only the three arithmetic consumers require a scalar check.
+		// Only the arithmetic consumers require a scalar check.
 		assert.equal(body.filter(i => i.op === OP.UNBOX).length, name === 'child' ? 0 : 1);
 	}
 });
@@ -459,6 +468,66 @@ test('private JSON consumers keep escaping subtrees and stop at recursive or dee
 	`);
 	assert.deepEqual(schemas.map(s => s[0]).sort(), [1,2]);
 	assert.equal(schemas.find(s => s[0] === 2).at(-1), 1);
+});
+
+test('private decoders combine all callers and retain objects for named bindings and helper calls', () => {
+	const { schemas, code } = emitted(packetTypes + `
+		function parse(s:string) { const p=JSON.parse<Packet>(s); return p; }
+		function detail(s:string) {
+			const { head:{id} }=parse(s);
+			const copy=parse(s), {head:h}=copy;
+			return id+h.label.length;
+		}
+		function one(s:string) { return JSON.parse<Packet>(s); }
+		function consume(p:Packet) { const { head:h }=p; return h.id; }
+		function nested(p:Packet) { const { head:{label} }=p; return label.length; }
+		function read(s:string) { return nested(JSON.parse<Packet>(s)); }
+		function ready(s:string) { return JSON.parse<Packet>(s); }
+		let s='{}';
+		detail(s); parse(s).ok;
+		consume(one(s)); read(s);
+		console.log(ready(s).ok);
+	`);
+	assert.deepEqual(schemas.map(s => [s[0], ...s.subarray(s[0] === 4 ? -2 : -1)]).sort(),
+		[[2,2],[4,1,1],[4,2,1],[4,3,3]]);
+	for (const fn of ['parse','one','ready'])
+		assert.deepEqual(code(fn).filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
+});
+
+test('one unsafe decoder caller prevents narrowing the shared result', () => {
+	const consumers = [
+		'return p;', 'return {p};', 'return p.head;', 'p.head.id=7; return p.ok;',
+		'return () => p.head.id;', 'const {head:h}=p; return {h};', 'return p[k];',
+		'const {head:{id=0}}=p; return id;', 'return JSON.stringify(p);',
+	];
+	const cases = consumers.map((body,i) => `
+		function decode${i}(s:string) { return JSON.parse<Packet>(s); }
+		function bad${i}(s:string,k:"ok"|"unused") { const p=decode${i}(s); ${body} }
+		console.log(decode${i}(s).head.id); bad${i}(s,"ok");
+	`).join('\n');
+	const { schemas } = emitted(packetTypes + `
+		let s='{}';
+		function decode(s:string) { return JSON.parse<Packet>(s); }
+		const alias=decode;
+		console.log(decode(s).head.id, alias(s));
+		${cases}
+	`);
+	assert.deepEqual(schemas.map(s => s[0]), [1]);
+});
+
+test('private decoder fan-out abandons the entire projection when cumulative uses exhaust the budget', () => {
+	const { schemas } = emitted(packetTypes + `
+		function small(s:string) { return JSON.parse<Packet>(s); }
+		function large(s:string) { return JSON.parse<Packet>(s); }
+		function one(p:Packet) { return p.head.id+p.head.id+p.head.id+p.head.id; }
+		function two(p:Packet) { return one(p)+one(p)+one(p)+one(p)+one(p)+one(p); }
+		function few(p:Packet) { return two(p); }
+		function many(p:Packet) { return two(p)+two(p)+two(p)+two(p)+two(p); }
+		let s='{}';
+		console.log(few(small(s)), many(large(s)));
+	`);
+	assert.deepEqual(schemas.map(s => s[0]).sort(), [1,4]);
+	assert.deepEqual([...schemas.find(s => s[0] === 4).subarray(-2)], [1,1]);
 });
 
 test('hot scalar decoder calls retain the complete schema and a bounded inline budget', () => {

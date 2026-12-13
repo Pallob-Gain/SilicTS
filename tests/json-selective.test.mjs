@@ -77,6 +77,32 @@ test('private JSON consumers observe validated records and ordinary accessor rec
 	`, ['9007199254740993 2 true','invalid','invalid','invalid','getter','7 3 false'], () => {});
 });
 
+test('private decoder results and nested bindings validate omitted fields and retain the leaf type', async t => {
+	await compareTyped(t, `
+		interface Packet { id:boolean; head:{id:number; label:string; omitted:number}; unused:string }
+		function decode(s:string) { return JSON.parse<Packet>(s); }
+		function label(p:Packet) {
+			const { head:h }=p;
+			return h.label;
+		}
+		function report(s:string) {
+			try {
+				const { head:{id:n} }=decode(s);
+				console.log(n, label(decode(s)));
+			} catch(e) { console.log('bad decoder'); }
+			try {
+				const { head:{id} }=JSON.parse<Packet>(s);
+				const { head:h }=JSON.parse<Packet>(s);
+				console.log(id + 1, h.id + 2);
+			} catch(e) { console.log('bad scalar'); }
+		}
+		report('{"id":true,"head":{"id":8,"label":"win","omitted":0},"unused":"ok"}');
+		report('{"id":false,"head":{"id":3,"label":"a","omitted":false},"unused":"ok"}');
+		report('{"head":{"id":3,"label":"a","omitted":7},"unused":"ok"}');
+		report('{"head":{"label":"next","omitted":5,"id":4},"unused":"x","id":false}');
+	`, ['8 win','9 10','bad decoder','bad scalar','bad decoder','bad scalar','4 next','5 6'], () => {});
+});
+
 test('nested scalar and shared-object plans preserve complete typed validation', async t => {
 	await compareTyped(t, `
 		interface Child { id:u64; label:string; note?:string; extra?:string }

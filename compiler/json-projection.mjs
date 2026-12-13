@@ -62,12 +62,12 @@ function read(value) {
 		plain: complete && path.every(part => !ts.isOptionalChain(part.access)) };
 }
 
-function local(compiler, decl) {
-	if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
+function local(compiler, decl, binding = decl) {
+	if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(binding.name) ||
 		!ts.isVariableDeclarationList(decl.parent) || !ts.isVariableStatement(decl.parent.parent) ||
 		!ts.isBlock(decl.parent.parent.parent)) return;
-	const symbol = compiler.resolveSymbol(decl.name);
-	if (symbol?.valueDeclaration === decl && symbol.declarations?.length === 1 &&
+	const symbol = compiler.resolveSymbol(binding.name);
+	if (symbol?.valueDeclaration === binding && symbol.declarations?.length === 1 &&
 		!compiler.asyncLanguage.captured.has(symbol)) return symbol;
 }
 
@@ -87,20 +87,39 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		else scalar = false;
 		return true;
 	}
-	// Object binding reads only the named fields. Keep defaults and nested
-	// bindings on the record path so evaluation order and presence survive.
-	function selectPattern(pattern, prefix = []) {
+	// Only one required, initializer-free binding per level can bypass
+	// its object. Multiple and defaulted bindings still run on records.
+	function selectPattern(pattern, prefix = [], single = true) {
+		single &&= pattern.elements.length === 1;
 		if (!pattern.elements.length) return false;
 		for (const item of pattern.elements) {
 			const key = item.propertyName ?? item.name;
 			if (item.dotDotDotToken || !(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return false;
-			const direct = pattern.elements.length === 1 && ts.isIdentifier(item.name) && !item.initializer;
+			const direct = single && ts.isIdentifier(item.name) && !item.initializer;
 			const path = [...prefix, { key: key.text, access: item }];
 			if (!item.initializer && ts.isObjectBindingPattern(item.name) && path.length < 16) {
-				if (!selectPattern(item.name, path)) return false;
-			} else if (!select({ ...path[0], direct: direct && path.length === 1, path })) return false;
+				if (!selectPattern(item.name, path, single)) return false;
+			} else if (!select({ ...path[0], direct: direct && path.length === 1, path, plain: direct })) return false;
 		}
 		return true;
+	}
+	// A single named binding may itself be an immutable alias of a
+	// required child. Track its actual BindingElement for scalar elision.
+	function boundAlias(decl, prefix = []) {
+		if (decl.type || !(decl.parent.flags & ts.NodeFlags.Const)) return;
+		let name = decl.name;
+		const path = prefix.slice();
+		while (ts.isObjectBindingPattern(name) && name.elements.length === 1 && path.length < 16) {
+			const item = name.elements[0], key = item.propertyName ?? item.name;
+			if (item.initializer || item.dotDotDotToken ||
+				!(ts.isIdentifier(key) || ts.isStringLiteralLike(key))) return;
+			path.push({ key: key.text, access: item });
+			name = item.name;
+			if (ts.isIdentifier(name) && aliasable(path)) {
+				const symbol = local(compiler, decl, item);
+				if (symbol) return { symbol, path };
+			}
+		}
 	}
 	function result() {
 		needed.dataSites = dataSites;
@@ -130,7 +149,8 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		return isLeaf(node);
 	}
 	function pass(value, prefix) {
-		if (!ts.isCallExpression(outer(value).parent)) return false;
+		const parent = outer(value).parent;
+		if (!ts.isCallExpression(parent) && !ts.isReturnStatement(parent)) return false;
 		const paths = privateJsonPaths(compiler, value, prefix, { read, outer, local, leaf, aliasable });
 		if (!paths) return false;
 		// A private consumer still receives an object. Even its sole
@@ -142,15 +162,19 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 	let scalar = true, immutable = true, transferred = false;
 	const expr = outer(call), parent = expr.parent;
 	if (ts.isExpressionStatement(parent)) return needed;
-	if (ts.isVariableDeclaration(parent) && parent.initializer === expr && ts.isObjectBindingPattern(parent.name))
-		return selectPattern(parent.name) ? result() : undefined;
+	const pattern = ts.isVariableDeclaration(parent) && parent.initializer === expr && ts.isObjectBindingPattern(parent.name);
+	const bound = pattern && boundAlias(parent);
+	if (pattern && !bound) return selectPattern(parent.name) ? result() : undefined;
 	if (pass(expr, [])) return result();
 	const immediate = read(call);
 	// A parse can initialize the first alias at any required child,
 	// e.g. const head = JSON.parse<Packet>(s).header. Keep the whole
 	// child if the binding escapes or the path has an optional access.
 	let decl, prefix = [];
-	if (immediate) {
+	if (bound) {
+		decl = parent;
+		prefix = bound.path;
+	} else if (immediate) {
 		const target = outer(immediate.path.at(-1).access);
 		const next = target.parent;
 		if (immediate.plain && aliasable(immediate.path) && pass(target, immediate.path)) return result();
@@ -166,7 +190,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		else if (replacement(context) && context.right === call) decl = compiler.resolveSymbol(context.left)?.valueDeclaration;
 		if (!decl?.initializer || !typedParse(compiler, decl.initializer)) return;
 	}
-	const symbol = local(compiler, decl);
+	const symbol = bound?.symbol ?? local(compiler, decl);
 	if (!symbol || !(decl.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) return;
 	const block = decl.parent.parent.parent;
 	const owner = node => ts.findAncestor(node, part => ts.isFunctionLike(part) || ts.isClassLike(part));
@@ -195,7 +219,8 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 	}
 	const family = new Map([[symbol, prefix]]);
 	for (const [binding, prefix] of family) {
-		const source = binding.valueDeclaration;
+		const source = ts.isBindingElement(binding.valueDeclaration)
+			? ts.findAncestor(binding.valueDeclaration, ts.isVariableDeclaration) : binding.valueDeclaration;
 		// An escape of a child needs its complete subtree. The parent can
 		// still omit unrelated siblings. Even a dead alias may emit a GET.
 		const keepOwner = () => prefix.length && select({ ...prefix[0], path: prefix, direct: false });
@@ -207,6 +232,11 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 			}
 			const use = id.parent;
 			if (ts.isVariableDeclaration(use) && use.initializer === id && ts.isObjectBindingPattern(use.name)) {
+				const child = immutable && boundAlias(use, prefix);
+				if (child && !family.has(child.symbol)) {
+					family.set(child.symbol, child.path);
+					continue;
+				}
 				if (!selectPattern(use.name, prefix)) {
 					if (keepOwner()) break;
 					return;

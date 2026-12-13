@@ -2936,3 +2936,16 @@ budget. Invalid or cyclic proofs keep ordinary evaluation.
 Six compiler and three native cases passed. The combined check on
 ES3C28P and both host paths produced `119 3 next true true` after
 array growth, replacement and inherited dispatch.
+
+### Private decoder exits and conditional retained records
+
+S2a proves both arms of conditional array initializers, pushes and
+replacements while evaluating only the selected arm. An unproved input
+preserves normal prototype dispatch. Seven retained-array cases passed.
+
+S2b merges the paths required by all known callers of a private decoder.
+Nested destructuring checks the immediate owner of the leaf, including
+when an unrelated root field has the same name. Mutable aliases, unknown
+callers, escapes and excessive fan-out preserve complete records.
+Thirty-nine focused projection and schema checks and two private-consumer
+cross-executor checks passed.

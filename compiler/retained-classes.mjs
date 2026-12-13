@@ -112,7 +112,16 @@ export function retainedClasses(compiler, roots, facts) {
 			accesses.add(parent);
 			return true;
 		}
-		for (const value of stores) if (!producer(value)) return;
+		// A conditional selects one existing value or fresh allocation. Follow
+		// both arms through nested choices, never the condition itself. The
+		// original expression still evaluates and stores exactly one reference.
+		// An unproven leaf invalidates the entire array, including older reads.
+		for (const value of stores) {
+			if (ts.isConditionalExpression(value)) {
+				stores.add(inner(value.whenTrue));
+				stores.add(inner(value.whenFalse));
+			} else if (!producer(value)) return;
+		}
 		for (const read of reads) if (!consumer(read)) return;
 		for (const item of items) {
 			if (!loopBindings.has(item) && (!item.initializer || !producer(inner(item.initializer)))) return;

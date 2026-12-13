@@ -147,3 +147,38 @@ test('retained array loops use the latest length and refresh the class ID after 
 	assert.equal(count(OP.SEQ_OP), 1);
 	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG), 1);
 });
+
+test('conditional array stores keep one identity and run only the selected constructor', async t => {
+	const { names, count } = await check(t, `
+		class Base { constructor(public n:number){} read(){return this.n;} }
+		class Scaled extends Base { override read(){return this.n*10;} }
+		function select(flag:boolean, useOld:boolean) {
+			const first = new Base(3);
+			const list:Base[] = [flag ? first : new Scaled(4)];
+			list.push(useOld ? list[0] : flag ? new Scaled(5) : new Base(7));
+			list[0] = flag ? list[1] : first;
+			list[0].n++;
+			let sum=0;
+			for (const entry of list) sum+=entry.read()+(entry instanceof Scaled?100:0);
+			console.log(sum,first.n,list[0]===list[1]);
+		}
+		select(true,false); select(false,true); select(true,true); select(false,false);
+	`, ['320 3 true','144 4 false','8 4 true','11 4 false'], 'select');
+	assert.deepEqual(names, ['startup','select']);
+	assert.equal(count(OP.STRUCT_NEW),4);
+	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG),1);
+	assert.equal(count(OP.INVOKE_METHOD),0);
+});
+
+test('one escaping conditional producer keeps the ordinary prototype', async t => {
+	const { count } = await check(t, `
+		class Base { constructor(public n:number){} read(){return this.n;} }
+		class Scaled extends Base { override read(){return this.n*10;} }
+		function select(flag:boolean, external:Base) {
+			const rows:Base[]=[flag ? new Base(1) : external];
+			for(const row of rows) console.log(row.read());
+		}
+		select(false,new Scaled(4)); select(true,new Base(7));
+	`, ['40','1'], 'select');
+	assert.equal(count(OP.SEQ_OP),0);
+});
