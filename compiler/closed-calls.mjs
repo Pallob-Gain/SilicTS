@@ -1,0 +1,33 @@
+// SilicTS closed private call sites. Project license not selected.
+import ts from 'typescript';
+
+// A single callback, export, alias or indirect invocation opens the input
+// set. Resolve shorthand properties as value references, just like calls.
+export function closedCalls(graph, symbolOf, inspect) {
+	const callers = new Map();
+	for (const fn of graph.functions) {
+		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.length && !fn.asteriskToken &&
+			fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
+				!p.initializer && !p.questionToken && !p.dotDotDotToken) &&
+			symbolOf(fn.name)?.declarations?.length === 1) callers.set(fn, []);
+	}
+	function visit(node) {
+		if (ts.isIdentifier(node)) {
+			const decl = symbolOf(node)?.valueDeclaration;
+			if (decl && decl.name !== node) {
+				const calls = callers.get(decl);
+				if (calls) {
+					const call = node.parent;
+					if (!ts.isCallExpression(call) || call.expression !== node || ts.isOptionalChain(call) ||
+						call.arguments.length !== decl.parameters.length || call.arguments.some(ts.isSpreadElement))
+						callers.delete(decl);
+					else calls.push(call);
+				}
+				inspect?.(node, decl);
+			}
+		}
+		ts.forEachChild(node, visit);
+	}
+	for (const file of graph.files) visit(file);
+	return callers;
+}

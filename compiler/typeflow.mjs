@@ -15,6 +15,11 @@ import { isProjectedCatchBinding } from './exception-types.mjs';
 // flows into the unknown pool, and anything read from an unknown place reads
 // that pool, so the result over-approximates every execution.
 import ts from 'typescript';
+import { closedCalls } from './closed-calls.mjs';
+
+const stringKeyType = type => type.kind === ts.SyntaxKind.StringKeyword ||
+	ts.isLiteralTypeNode(type) && ts.isStringLiteral(type.literal) ||
+	ts.isUnionTypeNode(type) && type.types.every(stringKeyType);
 
 // Member names the compiler or runtime reads without a source property
 // access: iterator/generator protocols, ToPrimitive, promise and JSON hooks,
@@ -414,13 +419,14 @@ class TypeFlow {
 			if (ts.isBlock(current.parent) || ts.isSourceFile(current.parent)) return current.parent;
 		}
 	}
-	sourceStringKeys(input, seen = new Set(), depth = 0) {
+	sourceStringKeys(input, seen = new Set(), depth = 0, budget = { left: 256 }) {
+		if (--budget.left < 0) return;
 		const node = unwrap(input);
 		if (!node || depth >= 16) return;
 		if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text];
 		if (ts.isConditionalExpression(node)) {
-			const left = this.sourceStringKeys(node.whenTrue, seen, depth + 1);
-			const right = this.sourceStringKeys(node.whenFalse, seen, depth + 1);
+			const left = this.sourceStringKeys(node.whenTrue, seen, depth + 1, budget);
+			const right = this.sourceStringKeys(node.whenFalse, seen, depth + 1, budget);
 			if (!left || !right) return;
 			const keys = [...new Set([...left, ...right])];
 			return keys.length <= 8 ? keys : undefined;
@@ -431,21 +437,42 @@ class TypeFlow {
 		const declarations = symbol.declarations ?? [];
 		if (declarations.length !== 1) return;
 		const declaration = declarations[0], list = declaration.parent;
+		if (ts.isParameter(declaration)) {
+			// Only follow private, fixed-arity helpers with every call known.
+			// The annotation can restrict the proof, never supply its keys.
+			// Binding aliases, recursive inputs or a single opaque argument
+			// must retain all potential targets.
+			const fn = declaration.parent;
+			if (!ts.isFunctionDeclaration(fn) || !ts.isIdentifier(declaration.name) ||
+				!ts.isSourceFile(fn.parent) || fn.modifiers?.length || fn.typeParameters ||
+				!declaration.type || !stringKeyType(declaration.type)) return;
+			this.keyCallers ??= closedCalls(this.graph, id => this.symbolOf(id));
+			const calls = this.keyCallers.get(fn);
+			if (!calls?.length) return;
+			const index = fn.parameters.indexOf(declaration);
+			seen.add(symbol);
+			const keys = new Set();
+			for (const call of calls) {
+				const values = this.sourceStringKeys(call.arguments[index], seen, depth + 1, budget);
+				if (!values) { seen.delete(symbol); return; }
+				for (const value of values) keys.add(value);
+				if (keys.size > 8) { seen.delete(symbol); return; }
+			}
+			seen.delete(symbol);
+			return [...keys];
+		}
 		if (!ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer ||
 			this.external(declaration) || !ts.isVariableDeclarationList(list) || !(list.flags & ts.NodeFlags.Const) ||
 			!ts.isVariableStatement(list.parent)) return;
 		// Native numeric annotations can convert an initializer at storage.
 		// Only unannotated/string declarations participate in this string proof.
-		const stringType = type => type.kind === ts.SyntaxKind.StringKeyword ||
-			ts.isLiteralTypeNode(type) && ts.isStringLiteral(type.literal) ||
-			ts.isUnionTypeNode(type) && type.types.every(stringType);
-		if (declaration.type && !stringType(declaration.type)) return;
+		if (declaration.type && !stringKeyType(declaration.type)) return;
 		// Same-block order proves initialization before this read. Captured,
 		// imported and before-declaration aliases deliberately remain unknown.
 		const scope = this.keyScope(node);
 		if (!scope || scope !== this.keyScope(declaration) || declaration.end > node.getStart()) return;
 		seen.add(symbol);
-		const keys = this.sourceStringKeys(declaration.initializer, seen, depth + 1);
+		const keys = this.sourceStringKeys(declaration.initializer, seen, depth + 1, budget);
 		seen.delete(symbol);
 		return keys;
 	}

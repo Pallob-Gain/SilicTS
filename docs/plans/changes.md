@@ -2379,3 +2379,16 @@ links the selective JSON, Music, packed-loop and linked class checks.
 These are scoped comparisons. The final integration suite and live service
 verification remain outstanding. Display was restored on COM46 after the
 device checks.
+
+### S2a and S2d · Private factory exits and method keys
+
+The compiler shares a closed call-site index between receiver selection
+and member reachability. A private factory with multiple normal exits can
+prove one inherited method while preserving constructor effects, exceptions
+and the factory call. A distinct override keeps dispatch. Literal key sets
+flow through bounded fixed-arity private calls. Passing a helper as a value,
+mutating a key, or encountering open inputs prevents that pruning.
+
+Focused checks compared package markers with pruning disabled and exercised
+both factory outcomes, a thrown exit and an actual override in the interpreter
+and fixed and budgeted LLVM builds.

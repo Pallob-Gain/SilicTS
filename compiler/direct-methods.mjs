@@ -1,5 +1,6 @@
 // SilicTS exact-instance method analysis. Project license not selected.
 import ts from 'typescript';
+import { closedCalls } from './closed-calls.mjs';
 import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
 import { parameterChoices } from './receiver-tables.mjs';
 
@@ -17,50 +18,56 @@ function substitutesObject(node) {
 	return ts.isReturnStatement(node) && !!node.expression || ts.forEachChild(node, substitutesObject);
 }
 
-// A receiver annotation does not identify an implementation. Track the
-// actual arguments only for private module helpers whose every reference is
-// a direct call. Callback use (including object shorthand) opens the set.
 function closedInputs(compiler) {
-	const callers = new Map(), written = new Set(), stores = new Map();
-	for (const fn of compiler.graph.functions) {
-		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.length && !fn.asteriskToken &&
-			fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
-				!p.initializer && !p.questionToken && !p.dotDotDotToken) &&
-			compiler.resolveSymbol(fn.name)?.declarations?.length === 1) callers.set(fn, []);
-	}
-	function visit(node) {
-		if (ts.isIdentifier(node)) {
-			const decl = compiler.resolveSymbol(node)?.valueDeclaration;
-			if (decl && decl.name !== node) {
-				const calls = callers.get(decl);
-				if (calls) {
-					const call = node.parent;
-					if (!ts.isCallExpression(call) || call.expression !== node || ts.isOptionalChain(call) ||
-						call.arguments.length !== decl.parameters.length || call.arguments.some(ts.isSpreadElement))
-						callers.delete(decl);
-					else calls.push(call);
-				}
-				if (ts.isParameter(decl) || ts.isVariableDeclaration(decl) || ts.isClassDeclaration(decl)) {
-					let target = node;
-					while (wrapper(target.parent)) target = target.parent;
-					if (ts.isAssignmentTarget(target)) {
-						written.add(decl);
-						if (ts.isVariableDeclaration(decl)) {
-							if (!stores.has(decl)) stores.set(decl, []);
-							stores.get(decl).push(target);
-						}
-					}
-				}
-			}
+	const written = new Set(), stores = new Map();
+	const callers = closedCalls(compiler.graph, node => compiler.resolveSymbol(node), (node, decl) => {
+		if (!ts.isParameter(decl) && !ts.isVariableDeclaration(decl) && !ts.isClassDeclaration(decl)) return;
+		let target = node;
+		while (wrapper(target.parent)) target = target.parent;
+		if (!ts.isAssignmentTarget(target)) return;
+		written.add(decl);
+		if (ts.isVariableDeclaration(decl)) {
+			if (!stores.has(decl)) stores.set(decl, []);
+			stores.get(decl).push(target);
 		}
-		ts.forEachChild(node, visit);
-	}
-	for (const file of compiler.graph.files) visit(file);
+	});
 	return { callers, written, stores };
 }
 
 const wrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpression(node) ||
 	ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node) || ts.isSatisfiesExpression(node);
+
+// Prove all normal exits of a small private factory. The call and all
+// effects stay in place. An exceptional path never supplies a receiver.
+// A possible fallthrough, bare return or finally block opens the set.
+function factoryExits(body) {
+	const values = [];
+	let remaining = 64;
+	function walk(node) {
+		if (--remaining < 0) return;
+		if (ts.isBlock(node)) {
+			for (const statement of node.statements) {
+				const fallsThrough = walk(statement);
+				if (!fallsThrough) return fallsThrough;
+			}
+			return true;
+		}
+		if (ts.isReturnStatement(node)) {
+			if (!node.expression) return;
+			let value = node.expression;
+			while (wrapper(value)) value = value.expression;
+			values.push(value);
+			return false;
+		}
+		if (ts.isThrowStatement(node)) return false;
+		if (ts.isIfStatement(node)) {
+			const yes = walk(node.thenStatement), no = node.elseStatement ? walk(node.elseStatement) : true;
+			if (yes !== undefined && no !== undefined) return yes || no;
+		}
+		if (ts.isVariableStatement(node) || ts.isExpressionStatement(node) || ts.isEmptyStatement(node)) return true;
+	}
+	if (walk(body) === false && values.length) return values;
+}
 
 // Strict checking seals declared methods. It does not make a Base annotation
 // an exact class, or a callable data field immutable. Derive the actual target
@@ -95,18 +102,23 @@ export function directMethodSites(compiler, records, numberProducer) {
 	// effects. Only its class provenance and branch selector pass through.
 	// A factory's own expression may prove a common target, never a selector
 	// belonging to a different activation.
+	const exits = new Map();
 	function returned(call) {
 		if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
 		const fn = declaration(call.expression);
-		if (!inputs.callers.has(fn) || fn.typeParameters || fn.body?.statements.length !== 1) return;
-		const statement = fn.body.statements[0];
-		if (!ts.isReturnStatement(statement) || !statement.expression) return;
-		let value = statement.expression;
-		while (wrapper(value)) value = value.expression;
-		const param = declaration(value);
-		if (param && ts.isParameter(param) && param.parent === fn && !inputs.written.has(param))
-			return { argument: call.arguments[fn.parameters.indexOf(param)] };
-		if (ts.isNewExpression(value) || ts.isConditionalExpression(value)) return { factory: value };
+		if (!inputs.callers.has(fn) || fn.typeParameters || !fn.body) return;
+		if (!exits.has(fn)) exits.set(fn, factoryExits(fn.body));
+		const values = exits.get(fn);
+		if (!values) return;
+		const sources = values.map(value => {
+			const param = declaration(value);
+			if (param && ts.isParameter(param) && param.parent === fn && !inputs.written.has(param))
+				return call.arguments[fn.parameters.indexOf(param)];
+			return value;
+		});
+		if (sources.every(source => source === sources[0]) && call.arguments.includes(sources[0]))
+			return { argument: sources[0] };
+		return { sources };
 	}
 	function layout(node) {
 		if (!node || !records.has(node) || inputs.written.has(node)) return;
@@ -186,7 +198,12 @@ export function directMethodSites(compiler, records, numberProducer) {
 			}
 		} else if (ts.isCallExpression(value)) {
 			const result = returned(value);
-			if (result) members = trace(result.argument ?? result.factory);
+			if (result?.argument) members = trace(result.argument);
+			else if (result) {
+				members = trace(result.sources[0]);
+				for (let i = 1; members && i < result.sources.length; i++)
+					members = common(members, trace(result.sources[i]));
+			}
 		} else if (wrapper(value)) members = trace(value.expression);
 		else if (ts.isConditionalExpression(value)) members = common(trace(value.whenTrue), trace(value.whenFalse));
 		cache.set(value, members);

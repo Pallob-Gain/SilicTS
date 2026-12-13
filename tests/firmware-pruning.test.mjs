@@ -19,6 +19,38 @@ function checkBytes(bytes, label, source = fixture) {
 	}
 }
 
+test('private key arguments retain only the reachable inherited and overridden methods', () => {
+	const source = `
+		class Base {
+			read() { return 'SILICTS_ALIVE_READ'; }
+			idle() { return 'SILICTS_UNUSED_IDLE'; }
+			reset() { return 'SILICTS_UNUSED_RESET'; }
+		}
+		class Meter extends Base {
+			override reset() { return 'SILICTS_ALIVE_RESET'; }
+			unused() { return 'SILICTS_UNUSED_DERIVED'; }
+		}
+		function invoke(device:Meter, name:'read'|'reset'|'idle') { return device[name](); }
+		function send(device:Meter, key:'read'|'reset'|'idle') {
+			const alias = key;
+			return invoke(device, alias);
+		}
+		const meter = new Meter();
+		console.log(send(meter,'read'), send(meter,'reset'));
+	`;
+	const pruned = artifact(source).binary;
+	checkBytes(pruned, 'closed inputs', source);
+	const control = artifact(source, {prune:false}).binary;
+	assert.ok(control.includes('SILICTS_UNUSED_DERIVED'));
+	assert.ok(pruned.length < control.length);
+	// An escaped selector or assignment adds another possible runtime key.
+	for (const open of [
+		source + "const table = {send}; console.log(table.send(meter, 'idle'));",
+		source.replace('const alias = key;', "key = 'idle'; const alias = key;"),
+		source.replace('const alias = key;', "const alias = key === 'read' ? 'idle' : key;"),
+	]) assert.ok(artifact(open).binary.includes('SILICTS_UNUSED_IDLE'));
+});
+
 test('two live class methods retain their data and prune dead methods, tables and callback chains', () => {
 	const current = artifact(fixture);
 	const names = current.sourceMap.functions.map(f => f.name).join(' ');

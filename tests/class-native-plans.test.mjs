@@ -24,6 +24,42 @@ function inspect(source) {
 	return { body, targets };
 }
 
+const factorySelections = `
+class BaseMeter {
+	constructor(public label:string) {}
+	read() { return this.label; }
+}
+class Voltage extends BaseMeter {}
+class Current extends BaseMeter {}
+class Alternate extends BaseMeter { override read() { return 'other'; } }
+function meter(kind:number):BaseMeter {
+	console.log('make',kind);
+	if (kind < 0) throw new Error('invalid');
+	if (kind === 0) return new Voltage('voltage');
+	const current = new Current('current');
+	return current;
+}
+function mixedFactory(flag:boolean):BaseMeter {
+	const item = new Voltage('voltage');
+	if (flag) return item;
+	return new Alternate('alternate');
+}
+function direct(kind:number) { return meter(kind).read(); }
+function dynamic(flag:boolean) { return mixedFactory(flag).read(); }
+console.log(direct(0),direct(1),dynamic(true),dynamic(false));
+try { direct(-1); } catch (e) { console.log('caught'); }
+`;
+
+test('private factories share inherited targets only across proven normal exits', async t => {
+	const { body, targets } = inspect(factorySelections);
+	assert.ok(!body('direct').some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(targets('direct').includes('BaseMeter_read'));
+	assert.ok(body('dynamic').some(i => i.op === OP.INVOKE_METHOD));
+	await compareTyped(t, factorySelections, [
+		'make 0', 'make 1', 'voltage current voltage other', 'make -1', 'caught',
+	], () => {});
+});
+
 const mixed = `
 class Sample {label='idle'; constructor(public x:number, public values:number[]){}}
 class Meter {
