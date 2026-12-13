@@ -937,3 +937,186 @@ batches of 64 decodes each moved from 39.984 to 39.844 µs in schema order,
 escaped text. Treat these differences as timing noise. Flash in this
 smaller image grew from 662,928 to 663,872 bytes. Static internal RAM
 remained at 76,711 bytes.
+
+## Ownership and specialization
+
+All measurements in this section used an ES3C28P at 240 MHz, the speed
+profile, 32 KiB instruction cache and USB console. None of these tests has
+external assets. Application sizes below cover the app partition payload.
+Static internal RAM is the linker's figure. Only the JSON probe measured
+temporary heap use.
+
+### Private iterator state
+
+The [private iterator](../../tests/fixtures/private-iterator-benchmark.ts)
+keeps the counters inside its iterator factories. Compile this same file
+with the compiler at `2ab92118e` and the updated compiler. Build both
+packages against the same updated backend. Check the sums in the
+benchmark, then take the median of each case over rounds 2–26.
+The large improvement is specific to a previously unspecialized case.
+
+| Case | Earlier compiler | Updated compiler |
+|---|---:|---:|
+| Empty stream including first await, µs | 1,118 | 103 |
+| 16 values, µs per value | 322.125 | 5.063 |
+| 512 values, µs per value | 314.227 | 2.750 |
+| Package bytes | 4,046 | 2,669 |
+| Functions | 9 | 3 |
+| Application bytes | 675,280 | 593,440 |
+| Static internal RAM bytes | 76,271 | 76,271 |
+
+The three factory and three next functions disappeared. The generated
+LLVM still has the await sites. The control with [externally observed counters](../../examples/benchmark/async.ts)
+compiled to the same package as before and measured 107 versus 106 µs,
+5.125 versus 5.125 µs and 2.742 versus 2.742 µs, respectively. Pending
+I/O or user-defined iterator cleanup can take additional time.
+
+### Nested and short telemetry
+
+The [expanded probe](../../tests/fixtures/typed-json-benchmark/psram/README.md)
+checks a previous live result, optional keys, Unicode contents and length,
+an exact unsigned 64-bit ID and the input memory region. These figures
+compare the same source across both compiler and runtime revisions. They
+use the median of three warmed batches of four parses each. A separate
+loop measured the additional internal heap. Both loops exclude logging.
+
+| Source and input region | Earlier µs | Updated µs | Earlier heap B | Updated heap B |
+|---|---:|---:|---:|---:|
+| Escaped ASCII, 131 B, internal | 96.75 | 75.25 | 232 | 192 |
+| Escaped ASCII, 18,664 B, PSRAM | 2,437.00 | 2,432.75 | 14,228 | 14,220 |
+| Nested Unicode, 123 B, internal | 178.75 | 165.25 | 384 | 384 |
+| Nested Unicode, 18,531 B, PSRAM | 4,304.75 | 3,606.75 | 18,276 | 8,168 |
+
+The large nested case used 10,108 fewer internal heap bytes and 16.2%
+less time. No extra PSRAM allocation was observed in the measurement
+windows. The input was already live before each window. Static internal
+RAM stayed at 88,163 bytes. Application size increased from 804,080 to
+805,440 bytes. A reset and repeat measured 3,606.75 µs on the same large
+nested input and 165.50 µs on the short one.
+
+The first implementation validated the escape stream twice and took
+about 5,197 µs. A later version improved the large case but slowed short
+packets. The accepted decoder predicts space, validates escapes when
+writing the final value and finishes the hash immediately for short text.
+A malformed string falls back at the original cursor for error reporting.
+
+### Reference calls, liveness and stack
+
+The [reference probe](../../tests/fixtures/reference-ownership-benchmark.ts)
+runs 1,024 operations per batch and checks both the selected array
+contents and the state of a local callback. These are medians of three
+captures of rounds 2–12. The control precedes reference tree forwarding
+and nested callback specialization. The shared-tail row uses the
+[separate join probe](../../tests/fixtures/reference-join-benchmark.ts),
+25 warmed batches of 1,024 calls and a control before the shared-tail change.
+
+| Case | Earlier µs/op | Updated µs/op |
+|---|---:|---:|
+| Two-way selection | 19.531 | 15.987 |
+| Four-way selection | 53.315 | 41.017 |
+| Block-local counter | 26.521 | 10.780 |
+| Shared return path | 48.182 | 38.974 |
+
+The three-case application went from 573,280 to 566,528 bytes. The join
+probe grew from 563,680 to 564,848 bytes when it first used reference
+forwarding. Removing an unnecessary registration root brought it back
+to 564,544 bytes. The ELF no longer contains a text symbol for function 2.
+Static internal RAM stayed at 76,271 bytes in both probes.
+
+The [depth probe](../../tests/fixtures/reference-depth.ts) verifies identity
+and a write through a selected result at 32 logical frames. The console
+reported `Depth result true 1 3 3` and `Depth callback` twice. The callback
+remained callable by timer as well as by direct call. In this diagnostic
+build the owner had 55,064 bytes free at its low point out of 65,536.
+Minimum internal heap free was 254,359 bytes. Free PSRAM in the snapshot
+was 8,386,192 bytes. These measurements apply to this test and stack
+configuration only.
+
+### Wider local receiver sets
+
+The [family probe](../../tests/fixtures/receiver-families.ts) uses twelve
+classes. Four inherit both base members, four override only the method
+and four also override the getter. Their distinct field values and two
+override boundaries make the program check every case. Build this same
+fixture with `5c0cb6630` and the updated compiler. Each round times 64
+method and getter pairs on each of twelve receivers and excludes receiver
+construction. Discard round 0 and divide the median of rounds 1–13 by 768.
+
+| Result | Earlier | Updated |
+|---|---:|---:|
+| Method and getter pair, µs | 156.245 | 40.201 |
+| Package bytes | 9,909 | 10,088 |
+| Application bytes | 599,840 | 600,096 |
+| Static internal RAM bytes | 76,271 | 76,271 |
+
+The compiler reduced the twelve choices to three distinct member tables.
+The loop has two direct targets for the method and two for the getter.
+Each access needs one comparison. An intermediate version split a shared
+getter at the midpoint, used a fifth call site and took 10,140 package
+bytes. Keeping equal adjacent targets together removed that duplication.
+This workload measures polymorphic dispatch and does not represent a
+single known class or the cost of allocation.
+
+### Final combined checks
+
+Use the [benchmark entries](../../examples/benchmark/README.md) with
+`--console usb --performance-profile speed`. The earlier results are the
+previous milestone controls, including a fresh extended control built
+from `2ab92118e`. Each case uses its own median of rounds 2–26. Main
+reports most operations after subtracting an empty loop. Add back each
+round's loop time before taking the median for those cases. Array map
+already includes loop time. All extended and async times are inclusive.
+
+| Workload | Earlier | Updated |
+|---|---:|---:|
+| Main method call, µs | 0.716 | 0.716 |
+| Main local class allocation, µs | 0.650 | 0.650 |
+| Main typed JSON, µs | 23.305 | 23.196 |
+| Main array map, µs per element | 1.930 | 1.984 |
+| Main round, ms | 1,494.907 | 1,494.065 |
+| Extended Map key next, 8 keys, µs/key | 10.625 | 9.250 |
+| Extended Map key next, 64 keys, µs/key | 5.594 | 3.781 |
+| Extended Map key next, 256 keys, µs/key | 5.148 | 3.191 |
+| Extended Map get, 256 keys, µs | 1.152 | 1.139 |
+| Extended local field read, µs | 0.445 | 0.434 |
+| Extended escaping store, µs | 9.770 | 9.719 |
+| Extended typed JSON, 1,024 B, µs | 48.563 | 48.219 |
+| Extended counted generator, µs/value | 0.328 | 0.188 |
+| Extended async after CPU work, µs/value | 53.188 | 31.000 |
+| Extended round, ms | 105.001 | 104.031 |
+| Public async first response, µs | 106 | 97 |
+| Public async 16 values, µs/value | 5.125 | 4.563 |
+| Public async 512 values, µs/value | 2.742 | 2.725 |
+| Private async first response, µs | 1,118 | 99 |
+| Private async 16 values, µs/value | 322.125 | 4.750 |
+| Private async 512 values, µs/value | 314.227 | 2.703 |
+
+The extended async case immediately follows CPU-heavy work. The old
+owner could wait a full RTOS tick for idle service. The range of warmed
+measurements went from 39.500–71.750 to 30.500–32.875 µs/value.
+The standalone async benchmark already waits between samples, so it
+isolates a different cost. The compiler reduced fixed LLVM number writes
+in that public entry from 62 to 17 call sites. These counts are static.
+The private comparison above includes both the frontend and backend
+changes. The earlier private table isolates just the frontend.
+
+| Firmware | Earlier application B | Updated application B | Earlier static RAM B | Updated static RAM B |
+|---|---:|---:|---:|---:|
+| Main | 810,432 | 812,592 | 76,271 | 76,271 |
+| Extended | 739,696 | 739,488 | 76,271 | 76,451 |
+| Public async | 594,496 | 592,736 | 76,271 | 76,451 |
+| Private async | 675,280 | 592,752 | 76,271 | 76,451 |
+| Synchronous pruning control | 549,424 | 549,424 | 76,239 | 76,239 |
+
+No median in the main, extended or standalone async suites exceeded the
+3% slowdown threshold against these controls. Array map measured 2.8%
+slower. The extra 180 static bytes in the async cases include the dedicated
+idle acknowledgement. The synchronous control linked neither that hook
+nor its storage. The main image grew by 2,160 bytes. Final main LLVM
+matched the measured image after the last scalar and cursor refinements.
+These checks do not measure live network, microphone or audio latency.
+
+The board was restored to the Display test with 100% brightness. Console
+injection incremented and reset the count and changed brightness to 80%
+and back. All four snapshots reported no fault. This checks dispatch
+and application logic independently of physical sensor input.

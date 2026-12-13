@@ -1964,3 +1964,22 @@ bytes rose from 599,840 to 600,096. Static internal RAM stayed at 76,271
 bytes. All 90 class, inheritance and typed heap checks passed. Compiling
 42 existing examples again produced byte-identical packages using public
 configuration templates.
+
+### Handoff after the ownership and specialization pass
+
+The [roadmap](roadmap.md#remaining-work-from-s2a-to-s5) separates the
+implemented cases in all eight stages from the proofs and live tests
+still needed to broaden them. See the [hardware measurements](es3c28p-typed-checks.md#ownership-and-specialization)
+for the controls, time per operation, stack and memory scope, and where
+the firmware grew. The final main and extended benchmark medians stayed
+within the 3% timing gate. Main array map rose 2.8%. The extended and
+standalone async workloads improved.
+
+One full `npm test` run found the owner timing race described above.
+The corrected suite passed separately. Subsequent changes were checked
+using the targeted Rust, LLVM, interpreter and firmware tests recorded
+with each change. The final 42-example compilation used public templates
+and reproduced the package bytes checked by the fixed-registration pass.
+No live service, audio stream or microphone was required. The ES3C28P
+was left on the Display application at 100% brightness after four
+fault-free console-driven snapshots.

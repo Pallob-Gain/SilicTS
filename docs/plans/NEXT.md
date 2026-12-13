@@ -8,16 +8,39 @@ Continue through the final roadmap stage and its verification unless the user as
 
 ## Current work on dev
 
-Resume on `dev` with the local changes through `a53594699`. See the [S2a through S5 status and acceptance checks](roadmap.md#remaining-work-from-s2a-to-s5) and the [linked class and inheritance audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image). The next candidate is [multi-branch reference ownership](roadmap.md#suggested-next-implementation). Sections below this handoff record earlier work. Do not replay old patches or merge the former worktrees again.
+The published `dev` checkpoint for this pass is `2ab92118e`. Follow
+the local history through `2aad6b305` for the compiler, emitter and
+firmware changes. Start with the [S2a through S5 status](roadmap.md#remaining-work-from-s2a-to-s5),
+[change log](changes.md#native-ownership-and-specialization-follow-up)
+and [ES3C28P checks](es3c28p-typed-checks.md#ownership-and-specialization).
+Earlier sections below are historical. Do not replay old patches or
+merge former worktrees again.
 
-Rebuild the compiler, runtime, sidecars and firmware together. Compare [the three benchmark entries](../../examples/benchmark/README.md) against their own baselines. See [the ES3C28P results](es3c28p-typed-checks.md#compiler-reachability-and-numeric-loops) and [verification log](changes.md#native-performance-follow-up). The tracked documents and tests are sufficient to resume from a fresh clone. Raw captures, local workflow output and private configuration stay outside the handoff.
+Rebuild the compiler, runtime, sidecars and firmware together. Compare
+[each benchmark](../../examples/benchmark/README.md) with its own
+control. For symbol removal use the [linked class and inheritance audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image).
+The tracked tests and reports contain the reproduction steps. Keep raw
+captures, machine-specific workflow output and private configuration local.
 
-- S2a–S2b cover persistent receivers, direct class and accessor calls, shared override selectors, eligible mixed layouts, scalar replacement, native stores and transfers into retained arrays. JSON uses compile-time schemas, checked transaction bounds, flat result storage reuse, reordered keys, short decimals and aligned string scans.
-- S2c–S2d cover numeric windows and nested loop proofs, guarded stack forwarding, ordered Map and Set cursors, dense numeric lookups, private steps, pure callback projections, whole-program reachability and selective platform linkage. Preserve subview bounds, object identity and mutation order.
-- S3a–S3b cover conditional reference selection and transfer, shared unwind paths, synchronous callback arena reuse, borrowed mutable cells and direct ABI2 shims. Escaping closures and arbitrary asynchronous callbacks still require independent lifetimes.
-- S4 specializes private iterator factories and cleanup while keeping observable getters and real Promise turns. Verified scalar awaits can discard dead results and retain native locals. Guarded timer callbacks can resume on the owner. Measure first response, short loops and steady throughput separately from the scheduler delay after CPU-bound work.
-- S5 includes static call tables, flash pools for small BigInts, bounded reuse, compact exact values, grouped scalar records, loop-invariant string dispatch and optional host panic symbols. Retain the distinction between static linker RAM and runtime peaks. [Muted Music](es3c28p-typed-checks.md#music-playback-memory) documents the earlier playback check.
-- Track cycle detection and candidate-only collection separately. Use public configuration templates for unattended compilation. Live Voice Assistant and Echo Bot tests need the user present. Never put credentials in logs.
+- S2a and S2b cover stable aliases, grouped inherited targets and accessors,
+  fixed layouts, required JSON prefixes, exact escaped text storage and
+  nested Unicode data in PSRAM. Test separately with retained results.
+- S2c and S2d cover typed packed callbacks, stable manual cursor windows,
+  three-level overrides and direct-only registrations. Preserve insertion
+  order, aliases and indirect entries, including timers and board events.
+- S3a and S3b cover shared reference tails, exact per-edge charges and
+  nested callbacks. The [next proof](roadmap.md#suggested-next-implementation)
+  concerns arguments that share an owner and remain live on exceptional exits.
+- S4 covers iterator factories with private state, scalar writebacks at
+  suspension and idle service after CPU-intensive work. Measure first
+  response and sustained throughput separately from post-load delays.
+- S5 covers literal switch choices, immutable tables, bounded reuse and
+  optional host panic symbols. [Muted Music](es3c28p-typed-checks.md#music-playback-memory)
+  documents an earlier playback check. Keep linker RAM separate from peak
+  heap and stack measurements.
+- Track cycle detection and candidate-only collection separately. Use public
+  configuration templates for unattended compilation. Live Voice Assistant
+  and Echo Bot tests need the user present. Never put credentials in logs.
 
 ## S1c on the main checkout
 

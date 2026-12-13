@@ -4,7 +4,7 @@
 
 This folder holds the plans and the change log for the SilicTS native-performance work started in December 2026. It is written so that another agent (for example Codex) or a person can continue it without the original conversation.
 
-**Start with [NEXT.md](NEXT.md)** and the [remaining work for S2a through S5](roadmap.md#remaining-work-from-s2a-to-s5). These sections supersede the old worktree and workflow instructions. The tracked checkout contains the current plan, design notes, tests and hardware measurements.
+**Start with [NEXT.md](NEXT.md)** and the [remaining work for S2a through S5](roadmap.md#remaining-work-from-s2a-to-s5). These sections supersede the old worktree and workflow instructions. See the [ownership and specialization log](changes.md#native-ownership-and-specialization-follow-up) and [ES3C28P measurements](es3c28p-typed-checks.md#ownership-and-specialization) for the latest implementation and timing evidence.
 
 Read the files in this order:
 1. **This README:** direction, decisions, rules, and where the work stands.
