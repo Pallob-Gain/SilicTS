@@ -41,58 +41,45 @@ image is the acceptance check for removal of unused firmware code and data.
 
 | Stage | Implemented and checked | What still needs evidence or a stronger proof |
 |---|---|---|
-| S2a · classes and objects | [Private call graphs](../../compiler/argument-layouts.mjs) propagate layouts through arguments, aliases and factories. Private module owners survive callbacks and suspension. Mixed layouts can hold up to 31 fields in one allocation. Up to 256 receiver rows share a bounded dispatch plan. | A closed receiver needs proof at every call. Dynamic writes, escaping identities, open prototypes and oversized dispatch groups retain checked access or dispatch. A universal replacement heap and general decorated vtables are separate design work. |
-| S2b · typed JSON | Required, optional and reordered flat fields use explicit leaf actions, a bounded 64-key permutation and exact storage for escaped strings. [Mixed payload](../../tests/fixtures/typed-json-benchmark/mixed/main.ts) uses compiled runs, an alternate order cache and inline text. Full records measured 81.547 µs. | Larger or nested records keep general decoding. A mismatch replays the checked decoder for exact errors. Live service measurements still need the device owner. |
-| S2c · sequences and collections | Stable cursor aliases can avoid setup copies. Dense numeric callbacks use native masks and shifts. [Single-use packed mappers](../../tests/packed-blocks.test.mjs) can share argument registers with up to three computed locals and bounded aliases. | Escape, reentry, mutation and overlapping writes still prevent borrowing across callbacks. Continue invalidating any span that can move. |
-| S2d · firmware dependencies | Direct-only registration, post-lowering pruning and inherited override selection have linked marker checks. [Mixed SDK test](../../tests/firmware-pruning.test.mjs) retains GPIO and excludes inactive GUI, network, audio and filesystem imports. | Preserve effectful initializers, open dynamic lookup, indirect event targets and unknown native dependencies. Check markers for each new driver family. |
-| S3a · calls and references | Read-only record arguments become native parameters. Verified alias joins use SSA, terminal calls can forward reordered or repeated owners and shared tails retain exact charges. [Exception retry loop](../../tests/fixtures/reference-shared-benchmark.ts) measured 0.792 µs per iteration on ES3C28P. | Reentry, suspension, unproved liveness and observable mutations still require owners. The native alias proof is bounded. General reference-count inlining and unrestricted cross-frame borrowing remain open. |
-| S3b · closures and bindings | Selected ABI2 signatures use direct shims. Numeric helpers in methods, nested events and async activations can reuse local slots. [Reset and disposal](../../tests/async-host.test.mjs) exercise separate live callback cells. | Retained callbacks keep their own lifetime. Arbitrary native reentry, mutable shared captures and general event entry points retain managed boundaries. |
-| S4 · async and generators | Private async factories can use required owner parameters, masks and shifts, retaining a live binding across queued mutations. Counted ranges, suspension masks and idle wakeups remain enabled. | Escaping protocols, observable accessors and arbitrary cancellation keep full protocol handling. Live Voice Assistant and Echo Bot tests require the owner. |
-| S5 · memory and flash | Private string choices reuse an ordinal across reordered or partially overlapping switches. Mixed record and list sizes reuse compatible blocks within the existing two-slot cap. Immutable tables and opt-in host panic symbols remain available. | Larger pools and stack records still require evidence of lifetime, stack bounds, throughput and memory. Dynamic values remain owner-local. |
+| S2a · classes and objects | [Private call graphs](../../compiler/argument-layouts.mjs) propagate layouts through arguments, aliases and factories. A private factory can supply an owner across callbacks and suspension. [Music drawing](es3c28p-typed-checks.md#private-factory-views-during-music-playback) took 30.0 ms at the median, down from 42.2 ms. A hot private call can take stable typed views as extra arguments. Mixed layouts can hold up to 31 fields in one allocation. Up to 256 receiver rows share a bounded dispatch plan. | A closed receiver needs proof at every call. Dynamic writes, escaping identities, open prototypes and oversized dispatch groups retain checked access or dispatch. A universal replacement heap and general decorated vtables are separate design work. |
+| S2b · typed JSON | Required, optional and reordered flat fields use explicit leaf actions, a bounded 64-key permutation and exact storage for escaped strings. [Mixed payload](../../tests/fixtures/typed-json-benchmark/mixed/main.ts) uses compiled runs, an alternate order cache and inline text. [Selective parsing](es3c28p-typed-checks.md#selective-json-on-es3c28p) validates every declared value and keeps only observable root fields, including named [destructured bindings](../../tests/json-projection.test.mjs). The same 22-field input measured 65.33 µs in full and 47.70 µs for one field. | Over 64 root keys, unsafe aliases and escaping objects keep full decoding. A retained nested field keeps its complete subtree. A mismatch replays the checked decoder for exact errors. Live service measurements still need the device owner. |
+| S2c · sequences and collections | A proven typed `.map()` borrows separate native windows for its source and fresh result. Seeded reductions preserve ordered arithmetic. [Explicit packed transforms](es3c28p-typed-checks.md#packed-loops-with-yields-outside-the-timer) use independent bounds checks. Stable cursor aliases can avoid setup copies. Dense numeric callbacks use native masks and shifts. [Single-use packed mappers](../../tests/packed-blocks.test.mjs) can share argument registers with up to three computed locals and bounded aliases. | Escape, reentry, mutation and overlapping writes still prevent borrowing across callbacks. Continue invalidating any span that can move. |
+| S2d · firmware dependencies | Direct-only registration and inherited override selection have linked marker checks. The [linked sibling audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image) confirms separate live getter and setter receivers through a super call. [Mixed SDK test](../../tests/firmware-pruning.test.mjs) retains GPIO and excludes inactive GUI, network, audio and filesystem imports. | Preserve effectful initializers, open dynamic lookup, indirect event targets and unknown native dependencies. Check markers for each new driver family. |
+| S3a · calls and references | Read-only record arguments become native parameters. Verified Boolean joins use SSA. Calls skip uncharged argument slots. A join uses the maximum temporary copy count across its incoming paths. Terminal calls can forward reordered or repeated owners directly through [named returns](../../tests/reference-calls.test.mjs). [Exception retry loop](../../tests/fixtures/reference-shared-benchmark.ts) measured 0.792 µs per iteration on ES3C28P. | Reentry, suspension, unproved liveness and observable mutations still require owners. The native alias proof is bounded. General reference-count inlining and unrestricted cross-frame borrowing remain open. |
+| S3b · closures and bindings | Selected ABI2 signatures use direct shims. Branching scalar callbacks can report exact path charges through an adapter. Numeric helpers in methods, nested events and async activations can reuse local slots. [Reset and disposal](../../tests/async-host.test.mjs) exercise separate live callback cells. | Retained callbacks keep their own lifetime. Arbitrary native reentry, mutable shared captures and general event entry points retain managed boundaries. |
+| S4 · async and generators | Private async factories can use required owner parameters, masks and shifts, retaining a live binding across queued mutations. [Ready scalar results](es3c28p-typed-checks.md#ready-scalar-awaits-and-conditional-callbacks) feed verified native operands directly. Resume entries can rebuild proven literal bits. Counted ranges and suspension masks remain enabled. | Escaping protocols, observable accessors and arbitrary cancellation keep full protocol handling. Live Voice Assistant and Echo Bot tests require the owner. |
+| S5 · memory and flash | Private string choices reuse an ordinal across reordered or partially overlapping switches. Mixed record initialization accounts for managed values during stores. Typed JSON can recycle one cleared vector up to 512 bytes in the speed profile. Immutable tables and opt-in host panic symbols remain available. | Larger pools and stack records still require evidence of lifetime, stack bounds, throughput and memory. Dynamic values remain owner-local. |
 
 ### Suggested next implementation
 
 Use the [record argument and ownership controls](es3c28p-typed-checks.md#native-record-arguments-and-ownership)
-for call-boundary work. Extend only the cases that still need managed slots,
-starting with mixed references on nonterminal joins. Check allocation failure,
-recursion, catch paths, instruction charges and the [stack planner](../../tests/thread-stacks.test.mjs)
-before widening any proof. Compare a genuinely escaping class with a local
-instance whose allocation disappears. Preserve the [device gates](#gate-rules).
+to extend borrowing through nonterminal joins. Require a single live owner
+on every predecessor and prove that effects cannot expose an old value.
+Check allocation failure, recursion, caught faults, instruction charges and
+the [stack planner](../../tests/thread-stacks.test.mjs) before widening the
+proof. Compare an escaping class with a local instance whose allocation
+disappears. Preserve the [device gates](#gate-rules).
 
 ### Candidates to measure next
 
-1. The [22-field Reading](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
-   requests 22 slots for both the full and partial payloads in
-   [flat_object](../../runtime/src/typed/decode.rs). At 16 bytes per slot
-   on ESP-IDF without BigInt this needs 352 bytes, above the 256-byte
-   [recycling limit](../../runtime/src/values.rs). Compare one cleared
-   schema-sized spare against the current speed profile. Preserve the
-   sole-owner, weak-reference and memory-pressure checks. Use changing
-   inputs and compare full, partial and reversed payloads, including peak
-   internal heap. Constant JSON assignment cannot measure this work.
+1. [Selective typed JSON](es3c28p-typed-checks.md#selective-json-on-es3c28p)
+   keeps only observable root fields. Profile nested selection on changing,
+   reordered and partial payloads. Keep full validation, first-error parity
+   and escape analysis. Measure the 512-byte spare separately under memory
+   pressure before changing its bound.
+2. [Music](es3c28p-typed-checks.md#private-factory-views-during-music-playback)
+   exercises private factory views. Separate arithmetic from intentional
+   async delays. Verify queue latency and audio underruns during playback
+   before broadening the optimization to mutable captures or reentry.
+3. Extend the [packed loop comparison](es3c28p-typed-checks.md#packed-loops-with-yields-outside-the-timer)
+   to short inputs and different numeric widths. Isolate the first checked
+   access from subsequent iterations. Prove whether multiple inputs can
+   share a backing allocation before widening the transform proof.
+4. Test mixed record allocation, conditional calls and ready-await loops
+   independently before assigning a speedup to any of them. Repeat with
+   cancellation, exception edges, overflow and aliased inputs.
 
-   For a second comparison, derive a set of required output fields from
-   every use and alias of a private typed parse. Validate the entire input
-   and schema, including unused values, duplicate keys, numeric ranges,
-   limits and malformed suffixes. Materialize only the fields consumers
-   can observe. An escape, mutation, dynamic lookup, enumeration or
-   serialization must preserve the full object. Test zero, one and all
-   fields used with the same changing payload. Measure allocations and
-   execution time separately.
-2. The [mixed storage path](../../runtime/src/record_layout.rs) revisits
-   keys and roots for storage accounting. Precompute the fixed key charge
-   on each trusted layout. Accumulate variable string charges as stores
-   succeed. Verify mutation, fallback and quota parity before enabling it.
-3. In [Music](../../examples/music/canvas.ts), `updateSide` still has four
-   property-call sites for the data and motion arrays in the emitted LLVM
-   IR. These occur before the pair loop. Test propagating verified private
-   factory return layouts to module owners. Check frame time under playback
-   before broadening specialization. Static site counts are not a timing
-   profile. For remaining direct calls, prove which arguments cannot hold
-   strings before skipping any runtime storage accounting.
-
-These are hypotheses. Measure each with a focused control before grouping
-accepted changes for a single workspace integration run.
+Group accepted changes for one workspace integration run.
 
 Track the [cycle collector](#7-hybrid-cycle-collection) separately.
 Preserve deterministic releases and prove acyclic programs can omit it.
@@ -1034,7 +1021,7 @@ The design's own "today" figures (a 37 µs scalar field read, a ≥40 µs method
 
 ### 6.6 S2b: typed JSON decode
 
-**Status** — The [typed decoder](../collections-guide.md#typed-json-input) accepts UTF-8 views, exact integers, tuples, unions, Base64 and HTTP bodies. The compiler shares schemas, selects ordered direct stores for eligible records and prebuilds bounded flat literal records. Flat records can stage unchanged arguments and charge one bounded transaction. Long plain strings use aligned four-byte scans and defer the rest of their fingerprint until it is needed. The decoder checks ordered keys against the actual input before publishing fresh results. The speed profile can reuse an unobserved previous result after assignment. A shared required prefix can precede optional keys. Eligible escaped strings decode into exact final storage. Byte, shape and quota checks still apply. Live service measurements remain open.
+**Status** — The [typed decoder](../collections-guide.md#typed-json-input) accepts UTF-8 views, exact integers, tuples, unions, Base64 and HTTP bodies. The compiler shares schemas, selects ordered direct stores for eligible records and prebuilds bounded flat literal records. Flat records can stage unchanged arguments and charge one bounded transaction. Long plain strings use aligned four-byte scans and defer the rest of their fingerprint until it is needed. The decoder checks ordered keys against the actual input before publishing fresh results. The speed profile can reuse an unobserved previous result after assignment. A shared required prefix can precede optional keys. Eligible escaped strings decode into exact final storage. Direct reads and object bindings can return a required scalar or project a subset of up to 64 root fields. Byte, shape and quota checks still apply. Live service measurements remain open.
 
 ### 6.7 S2c: native lists, bytes, strings, loops
 

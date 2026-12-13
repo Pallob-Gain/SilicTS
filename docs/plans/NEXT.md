@@ -8,15 +8,17 @@ Continue through the final roadmap stage and its verification unless the user as
 
 ## Current work on dev
 
-The last published checkpoint for this pass is `7be2701c2`. The local
-S2a and S3a changes in `888facd76` extend record layout proofs and native
-calls together. See the [integration results](changes.md#record-and-call-integration-results)
-and [next measurements](roadmap.md#candidates-to-measure-next).
-Start with the [stage table](roadmap.md#remaining-work-from-s2a-to-s5),
-[change log](changes.md#native-records-across-private-calls)
-and [ES3C28P checks](es3c28p-typed-checks.md#native-record-arguments-and-ownership).
-The earlier [receiver and JSON measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry)
-provide separate controls.
+The last published checkpoint for this pass is `7be2701c2`. Local work on
+`dev` spans all eight rows of the [stage table](roadmap.md#remaining-work-from-s2a-to-s5).
+Read the [change log](changes.md#native-records-across-private-calls)
+and [next measurements](roadmap.md#candidates-to-measure-next) before extending
+the proofs. The [JSON](es3c28p-typed-checks.md#selective-json-on-es3c28p),
+[Music](es3c28p-typed-checks.md#private-factory-views-during-music-playback)
+and [linked inheritance](../firmware-size-audit.md#checking-reachability-in-the-linked-image)
+checks record separate controls. See the [packed loop measurements](es3c28p-typed-checks.md#packed-loops-with-yields-outside-the-timer)
+for timings with the scheduler waits excluded. Focused checks do not replace
+final integration.
+
 Earlier sections below are historical. Do not replay old patches or
 merge former worktrees again.
 
@@ -30,14 +32,15 @@ captures, machine-specific workflow output and private configuration local.
   Check fixed storage, immutable aliases, mutable factory returns and
   callbacks with the [record argument](../../tests/argument-layouts.test.mjs)
   and [module owner](../../tests/module-owners.test.mjs) tests.
-  S2b covers up to 64 required or optional flat fields. Keep the matching
-  decoder and compiler together for optional flags and run lengths.
+  S2b can select root fields from [typed object bindings](../../tests/json-projection.test.mjs)
+  in schemas with up to 64 root keys. Keep the matching decoder and
+  compiler together for optional flags and run lengths.
 - S2c and S2d cover typed packed callbacks, stable manual cursor windows,
   three-level overrides and direct-only registrations. Preserve insertion
   order, aliases and indirect entries, including timers and board events.
 - S3a can split a read-only parameter into native fields. Check the
   [borrowed return](../spec/aot-abi-v9.md#projecting-a-borrowed-return)
-  and alias join tests when extending terminal windows. Preserve the
+  and [named return tests](../../tests/reference-calls.test.mjs) when extending terminal windows. Preserve the
   original charge and release order on failure. S3b includes nested
   callbacks. The [next proof](roadmap.md#suggested-next-implementation)
   concerns owners crossing nonterminal joins.

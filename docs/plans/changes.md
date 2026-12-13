@@ -2370,3 +2370,12 @@ return still uses the original continuation.
 Ten Rust ownership tests and both focused reference-call checks passed,
 including fixed and budgeted LLVM comparison with the interpreter. The
 copy count is from generated LLVM. No device speedup is inferred.
+
+### Native performance integration handoff
+
+The [stage table](roadmap.md#remaining-work-from-s2a-to-s5) separates
+verified cases from remaining proof obligations. The [handoff](NEXT.md)
+links the selective JSON, Music, packed-loop and linked class checks.
+These are scoped comparisons. The final integration suite and live service
+verification remain outstanding. Display was restored on COM46 after the
+device checks.
