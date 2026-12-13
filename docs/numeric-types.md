@@ -22,6 +22,38 @@ The interpreter uses the **compiled target's** width for `usize` and `isize`, ev
 when the simulator runs on a different machine. Ordinary `number` retains its
 existing binary64 semantics and automatic safe integer optimization.
 
+## Inferring ordinary numbers
+
+The source checker follows literals, branches, arithmetic and later writes,
+including writes in closures and methods. When an unannotated numeric
+binding mixes integer and fractional alternatives, SilicTS reports
+`98016` at the declaration. Choose an explicit type to resolve it.
+
+```ts
+function choose(flag: boolean) {
+    let count = flag ? 10 : 20;            // integer
+    let gain = flag ? 0.25 : 0.75;         // floating point
+    // let value = flag ? 10 : 10.5;      // error 98016
+    let value: number = flag ? 10 : 10.5;  // explicit binary64
+    count += 1;
+    // count += 0.5;                      // error at count's declaration
+    return value + count * gain;
+}
+```
+
+A declared `number` input or return type already provides a binary64
+contract. Copies can use it. The checker can fold `8 / 2` exactly.
+When integer division could produce either family, annotate the result.
+For example, write `const half: number = count / 2` if count may be odd.
+Choose `i32`, `f32` or another native type when a particular width,
+rounding or wraparound is part of your contract.
+
+This check runs at build time. The AOT compiler separately proves the
+range and behavior of each operation before using integer instructions.
+Ordinary numbers retain binary64 semantics where narrowing could change
+the result. Proven Number masks and shifts use native 32-bit operations
+with the shift count masked to five bits. BigInt uses separate semantics.
+
 ## Arithmetic and conversions
 
 Integer addition, subtraction, multiplication, negation and increment/decrement

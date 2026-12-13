@@ -368,7 +368,7 @@ async function reply(session: Call, audio: AudioDevice): Promise<void> {
 	pose.envelope = envelope;
 	pose.blocks = 0;
 	let written = 0;
-	let queuedUntil = 0;
+	let queuedUntil: number = 0;
 	let starts = 0;
 	// Bytes of quiet output written since the last speech.
 	let quiet = 0;

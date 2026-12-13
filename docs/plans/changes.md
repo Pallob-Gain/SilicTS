@@ -1995,3 +1995,14 @@ sites keep their own operations. Fixed firmware drops the managed bitwise
 path only with an emitter proof covering every site. Five new simulator
 and LLVM comparisons passed. The [ES3C28P probe](es3c28p-typed-checks.md#native-bitwise-operations-in-calls)
 measured the callback at 0.142 µs/op, down from 10.780.
+
+### Strict ordinary number inference
+
+The checker joins numeric evidence across assignments, captures,
+destructuring, unannotated function results and class field writes.
+Diagnostic 98016 asks for a numeric annotation where the representation
+is ambiguous. Explicit number stays binary64. The source check adds
+no MCU decision or tag. Mixed animation, audio and numeric test values
+now state their contract. Checked the project, acceptance and rejection
+cases and the compiler entry point, including a bare let with two
+proved numeric stores.

@@ -59,13 +59,13 @@ Evidence: [scalar execution contract](spec/package-v1.md), [compiler expressions
 
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
-| Numbers, strings, booleans, `null` | Implemented | Ordinary `number` uses binary64; explicit native numeric types are listed below. String/number formatting is not complete ECMAScript conformance. |
+| Numbers, strings, booleans, `null` | Implemented | Explicit `number` uses binary64. [Mixed inferred integer and fractional values](numeric-types.md#inferring-ordinary-numbers) require an annotation. String/number formatting is not complete ECMAScript conformance. |
 | Global native numeric types (`u8`/`i8` through `u64`/`i64`, `f32`/`f64`, `usize`/`isize`) | Implemented | Exact values, wrapping integer arithmetic, checked conversions, typed calls/containers/async/thread transfer and native LLVM arithmetic. Ordinary `number` remains binary64. See [numeric types](numeric-types.md) and [conformance tests](../tests/primitives.test.mjs). |
 | `undefined` | Implemented | Distinct from null in UVM13, including absent properties/arguments/results. Older packages retain their prior representation. |
 | Arithmetic, comparisons, strict equality, assignments | Implemented | Supported scalar `+`, `-`, `*`, `/`, `%`, comparisons, `===`/`!==`, compound arithmetic assignments, and increment/decrement. |
 | Template literals | Implemented | Includes interpolation of supported values. |
 | Boolean `!`, `&&`, `\|\|`, nullish `??` | Implemented | Truthiness, operand-returning short circuit, and logical/nullish assignments. |
-| Bitwise operators, shifts, exponentiation | Implemented | Ordinary `number` supports `&`, `\|`, `^`, `~`, `<<`, `>>`, `>>>`, `**`, and compound assignments with JavaScript 32-bit bitwise conversions. Native integer operators retain their declared width; primitive `>>>` and `**` remain unsupported. |
+| Bitwise operators, shifts, exponentiation | Implemented | Ordinary `number` supports `&`, `\|`, `^`, `~`, `<<`, `>>`, `>>>`, `**`, and compound assignments with JavaScript 32-bit bitwise conversions. Verified numeric masks and shifts lower to native integer instructions. Native integer operators retain their declared width; primitive `>>>` and `**` remain unsupported. |
 | Loose equality | Partial | `==`/`!=`, scalar coercion, object hooks and identity, nullish comparison, exact native-number comparison. Function-source/opaque-handle coercion, reentrant cyclic-array conversion, and some numeric-to-string formatting remain limited; see [semantics and limits](loose-equality.md). |
 | Optional chaining | Partial | Supported object property/index/call chains skip unevaluated keys/arguments. Opaque hardware native calls retain stricter direct-call rules. |
 | Runtime `typeof` and `instanceof` | Partial | Supported values and user classes; Error/AggregateError checks. No custom Symbol.hasInstance or arbitrary host constructors. |

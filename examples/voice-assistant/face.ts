@@ -199,7 +199,7 @@ function lipLevel(): number {
 function render(context: CanvasRenderingContext2D, mood: number): void {
 	const x = Math.round(motion.lookX);
 	const y = Math.round(motion.lookY);
-	const open = motion.blink === 2 ? 0.12 : motion.blink > 0 ? 0.55 : 1;
+	const open: number = motion.blink === 2 ? 0.12 : motion.blink > 0 ? 0.55 : 1;
 	const eyes = ((mood * 64 + x + 32) * 64 + y + 32) * 10 + open * 8;
 	if (eyes !== motion.eyes) {
 		motion.eyes = eyes;

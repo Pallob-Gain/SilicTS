@@ -248,7 +248,7 @@ export function giggleSound(sampleRate: number): Buffer {
 	const total = Math.floor(sampleRate * 0.42);
 	const output = Buffer.alloc(total * 2);
 	const view = new Int16Array(output.buffer, output.byteOffset, total);
-	let phase = 0;
+	let phase: number = 0;
 	for (let index = 0; index < total; index++) {
 		const time = index / sampleRate;
 		const note = Math.floor(time / 0.14);
@@ -267,7 +267,7 @@ export function syntheticSpeech(sampleRate: number): Buffer {
 	const view = new Int16Array(output.buffer, output.byteOffset, samples);
 	for (let index = 0; index < samples; index++) {
 		const time = index / sampleRate;
-		const position = time < 0.4 ? time / 0.4 : time >= 0.5 && time < 0.9 ? (time - 0.5) / 0.4 : -1;
+		const position: number = time < 0.4 ? time / 0.4 : time >= 0.5 && time < 0.9 ? (time - 0.5) / 0.4 : -1;
 		if (position < 0) continue;
 		const phase = 2 * Math.PI * (170 * time + 40 * position * position);
 		view[index] = Math.round(7000 * Math.sin(Math.PI * position) * (Math.sin(phase) + 0.4 * Math.sin(2 * phase)));

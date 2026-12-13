@@ -271,7 +271,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 					return value+1;
 				}
 				function exercise():number {
-					let total=0;let captured=4;const mutate=()=>{captured+=7;};
+					let total:number=0;let captured=4;const mutate=()=>{captured+=7;};
 					for(let i=0;i<6;i++){
 						try{total+=leaf(i);if(i===3)mutate();}
 						catch(error){total-=3;console.log('caught',error.message,total);}
@@ -329,7 +329,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('every explicit budget boundary retains strict effects and diagnostics', async () => {
 			const app = await compile(`
-				let total=0;console.log('start');
+				let total:number=0;console.log('start');
 				try{for(let i=0;i<5;i++){total+=i*0.5;if(i===2)console.log('middle',total);}}
 				finally{console.log('finally',total);}
 				console.log('end',total);

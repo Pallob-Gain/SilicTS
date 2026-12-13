@@ -1,13 +1,14 @@
 // SilicTS compile-time sound-subset validation. Project license not selected.
 import ts from 'typescript';
 import { SoundTypes } from './sound-types.mjs';
+import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
 
 export const SOUND_CODES = Object.freeze({
 	any: 98001, assignment: 98002, assertion: 98003, narrowing: 98004, void: 98005,
 	predicate: 98006, overload: 98007, initialization: 98008, holes: 98009,
-	thenable: 98010, receiver: 98011, prototype: 98012, unsupported: 98013, unknown: 98014, exception: 98015,
+	thenable: 98010, receiver: 98011, prototype: 98012, unsupported: 98013, unknown: 98014, exception: 98015, numeric: 98016,
 });
 const hasModifier = (node, kind) => node?.modifiers?.some(item => item.kind === kind) ?? false;
 const isWrite = node => ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
@@ -66,7 +67,10 @@ class SoundValidator {
 		const issue = this.types.assignable(this.types.expression(sourceNode), target);
 		if (issue) this.error(at, SOUND_CODES.assignment, (message ? message + ': ' : '') + issue);
 	}
-	typeAt(node) { return this.types.type(this.checker.getTypeAtLocation(node)); }
+	typeAt(node) {
+		if (this.numericDestinations?.has(node)) return this.types.type(this.checker.getNumberType());
+		return this.types.type(this.checker.getTypeAtLocation(node));
+	}
 	run() {
 		// No file path, SDK import or trusted implementation is an any exemption.
 		for (const file of this.program.getSourceFiles()) walk(file, node => {
@@ -79,7 +83,11 @@ class SoundValidator {
 					this.error(child, SOUND_CODES.any, 'JSDoc catch-all types are not supported; provide a concrete type or an explicit union');
 			});
 		});
+		const numericBindings = [];
 		for (const file of this.files) walk(file, node => {
+			if (!file.isDeclarationFile && (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) ||
+				ts.isParameter(node) && node.initializer || ts.isBindingElement(node)))
+				numericBindings.push(node);
 			if (isWrite(node)) this.recordWrite(node.left, node);
 			if (ts.isDeleteExpression(node)) this.recordWrite(node.expression, node);
 			if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && !ts.isVariableDeclarationList(node.initializer)) this.recordWrite(node.initializer,node);
@@ -93,6 +101,8 @@ class SoundValidator {
 			if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
 			ts.forEachChild(node, visitSource);
 		};
+		this.numericDestinations = checkNumericBindings(this, numericBindings, name => this.error(name, SOUND_CODES.numeric,
+			`Cannot infer a single integer or floating-point representation for '${name.text}'. Declare '${name.text}: number' for binary64 or choose an explicit numeric type such as i32 or f64.`));
 		for (const file of this.files) visitSource(file);
 		this.diagnostics.sort((a, b) => a.file.fileName.localeCompare(b.file.fileName) || a.start - b.start || a.code - b.code);
 		return this.diagnostics;
@@ -195,9 +205,13 @@ class SoundValidator {
 		}
 		if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) this.writeMember(target);
 		if(ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return this.recordWrite(target.expression,node);
-		const symbol = this.types.symbol(target);
+		const symbol = ts.isShorthandPropertyAssignment(target.parent) && target.parent.name === target
+			? this.checker.getShorthandAssignmentValueSymbol(target.parent)
+			: ts.isElementAccessExpression(target) ? this.memberSymbol(target) : this.types.symbol(target);
 		if (symbol) { if (!this.assignments.has(symbol)) this.assignments.set(symbol, []); this.assignments.get(symbol).push(node); }
 		if (ts.isArrayLiteralExpression(target)) for (const child of target.elements) this.recordWrite(child, node);
+		if (target !== node && ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken)
+			this.recordWrite(target.left, node);
 		if (ts.isObjectLiteralExpression(target)) for (const child of target.properties) {
 			if (ts.isPropertyAssignment(child)) this.recordWrite(child.initializer, node);
 			else if (ts.isShorthandPropertyAssignment(child)) this.recordWrite(child.name, node);

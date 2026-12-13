@@ -44,6 +44,62 @@ function accepts(source) {
 	assert.deepEqual(result.messages, []);
 }
 const C = SOUND_CODES;
+test('unannotated ordinary numbers require a single inferred numeric family', () => {
+	for (const source of [
+		'function f(flag:boolean) {let x = flag ? 10 : 10.5;}',
+		'function f(flag:boolean) {let x; if (flag) x = 10; else x = 10.5;}',
+		'function f(){ let x = 10; x = -0.25; }',
+		'let x = 10; function update(){ x += 0.5; }',
+		'let x = 1.5; x |= 0;',
+		'function f(flag:boolean) {let x = (flag ? 1 : 1.5) + 2;}',
+		'let x = 10; [x] = [2.5];',
+		'let x = 10; ({x} = {x:2.5});',
+		'let x = 10; for (x of [2, 3.5]) {}',
+		'const delta = 1 / 2; let x = 10; x -= delta;',
+		'function pick(flag:boolean) {if (flag) return 1; return 1.5;} const x = pick(false);',
+		'function f(flag:boolean){ const x = (flag ? 1 : 2.5) as number; }',
+		'class C { x = 10; update() { this.x = 0.25; } }',
+		"class C { x = 10; update() { this['x'] = 0.25; } }",
+		'class C { x = 10; } const c = new C(); c.x = 0.25;',
+		'class C { x = 10; } class D extends C { update() { this.x = 0.25; } }',
+		'function f(i:number) {const a = [1, 2.5]; const x = a[i];}',
+		'function f(flag:boolean, x = flag ? 1 : 1.5) {}',
+		'function f(flag:boolean) { const [x] = [flag ? 1 : 1.5]; }',
+		'function f(flag:boolean) { const {x} = {x: flag ? 1 : 1.5}; }',
+		'function f(flag:boolean) { let n = flag ? 1 : 2; const x = n / 2; }',
+	]) rejects(source, C.numeric, /Declare 'x: number'/);
+});
+
+test('explicit numeric choices and stable inferred values need no runtime type decision', () => {
+	accepts(`
+		function f(flag:boolean, input:number) {
+			let steps = flag ? 2 : -4;
+			for(let i=0;i<4;i++) steps += i;
+			let angle = flag ? 0.25 : -0.75;
+			angle += 0.5;
+			let mixed: number = flag ? 10 : 10.5;
+			mixed += 1;
+			let assigned;
+			if (flag) assigned = 10; else assigned = 12;
+			const doubled = assigned * 2;
+			let half = 10;
+			half /= 2;
+			const quotient = 8 / 2;
+			[steps, angle] = [2, 0.25];
+			({ steps, angle } = { steps: 2, angle: 0.25 });
+			for (steps of [1, 2]) {}
+			const mask = (flag ? 9 : 9.75) & 255;
+			let exact: i32 = 10;
+			let gain: f32 = 0.5;
+			const copy = input;
+			const inferred = [1, 2.5];
+			const second = inferred[1];
+			const values: number[] = [1, 2.5];
+			const selected = values[steps];
+			return steps + angle + mixed + quotient + mask + copy;
+		}
+	`);
+});
 const rejections = [
 	['explicit any', 'let x: any = 1;', C.any],
 	['inferred any from absent return annotation', 'function f(x) { return x; } const y = f(1);', C.any],
