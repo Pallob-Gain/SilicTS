@@ -677,6 +677,12 @@ pub(crate) fn unsigned_registers(program: &Program, function: &Function) -> Vec<
         if let Some(catch) = block.catch {
             ranges[catch.register] = Range::Unknown;
         }
+        // YIELD also assigns the next/return/throw discriminator. Its
+        // implicit resume write is absent from destination(), so neither
+        // a previous constant nor an unseeded slot may narrow its users.
+        if let Operation::Value { opcode: 63, c, .. } = block.operation {
+            ranges[c & 0xffff] = Range::Unknown;
+        }
     }
     // A loop-carried sum can grow long after an independent induction
     // variable has converged. Widen only still-changing slots and propagate

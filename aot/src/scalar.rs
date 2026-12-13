@@ -1238,6 +1238,19 @@ fn infer_values(
             kinds[catch.register] = Kind::Dynamic;
         }
     }
+    if function.is_generator {
+        // generator_step supplies two distinct writes on every re-entry after
+        // YIELD, including delegated yields. next/throw/return payloads may be
+        // arbitrary objects. The resume reason is exactly Number(0 | 1 | 2).
+        // Join with every other definition, including parameters and catches.
+        for block in &function.blocks {
+            if let Operation::Value { opcode: 63, a, c, .. } = block.operation {
+                kinds[a] = Kind::Dynamic;
+                let reason = c & 0xffff;
+                kinds[reason] = kinds[reason].join(Kind::Number);
+            }
+        }
+    }
     let defaults: Vec<_> = prologues
         .into_iter()
         .filter(|default| {
@@ -1525,6 +1538,11 @@ pub(crate) struct Analysis {
     omitted: Vec<Option<usize>>,
 }
 
+// AOT-only site classification. The runtime receives AWAIT_READY_DISCARD
+// because the managed destination is dead until its next writeback. The
+// immediate continuation takes the original native bits instead.
+const NATIVE_AWAIT: usize = usize::MAX;
+
 /// On a loop back edge a scalar await can often resume without changing
 /// frames. Restrict the probe to typed, non-catching sites. Other awaits
 /// retain the single normal bridge and its exact exceptional spill set.
@@ -1639,7 +1657,9 @@ fn dirty_flow(
             live[a] = false;
             // The discard probe never reads its scalar operand. It can
             // still be live on the continuation (e.g. a loop's done flag).
-            if ready[pc] != uvm_runtime::aot::AWAIT_READY_DISCARD { live[b] = false; }
+            if !matches!(ready[pc], uvm_runtime::aot::AWAIT_READY_DISCARD | NATIVE_AWAIT) {
+                live[b] = false;
+            }
             let masks = &function.suspensions;
             let start = masks.partition_point(|mask| (mask.pc as usize) < pc);
             for mask in masks[start..].iter().take_while(|mask| mask.pc as usize == pc) {
@@ -1650,6 +1670,10 @@ fn dirty_flow(
                     dead &= dead - 1;
                 }
             }
+            // Release masks concern the old value. The result of an immediate
+            // native await is new, and must reach any later managed consumer
+            // (including a return or another suspension) even when a == b.
+            if ready[pc] == NATIVE_AWAIT { live[a] = true; }
             live
         } else {
             vec![false; function.registers]
@@ -2239,13 +2263,16 @@ impl Analysis {
         optional: &OptionalReads,
         evidence: NumericEvidence,
     ) -> Option<Self> {
-        if function.is_generator {
+        // Only verified synchronous generators have the two-write resume
+        // contract. Their driver, phase checks and result ownership stay
+        // managed. Optimize the arithmetic between these boundaries.
+        if function.is_generator && (function.is_async || function.verified_tags.is_empty()
+            || program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
+            || !function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 62, .. })))
+        {
             return None;
         }
-        let suspends = function
-            .blocks
-            .iter()
-            .any(|block| matches!(block.operation, Operation::Value { opcode: 42, .. }));
+        let (resumes, suspends) = continuations(function);
         let properties = crate::property::kernels(program);
         let Inference {
             mut kinds,
@@ -2316,7 +2343,21 @@ impl Analysis {
         if !pure.iter().any(|value| *value) {
             return None;
         }
-        let ready_awaits = ready_awaits(function, &pure);
+        let mut ready_awaits = ready_awaits(function, &pure);
+        if ready_awaits.contains(&uvm_runtime::aot::AWAIT_READY_REPEAT) {
+            // No transfer to the VM on success. Restrict this to exact
+            // scalars with a native consumer. Ordinary managed consumers
+            // keep the cheaper direct write of the REPEAT mode.
+            if let Some(uses) = NativeUses::new(function, &pure) {
+                for (pc, mode) in ready_awaits.iter_mut().enumerate() {
+                    if *mode != uvm_runtime::aot::AWAIT_READY_REPEAT { continue; }
+                    let Operation::Value { a, b, .. } = function.blocks[pc].operation else { unreachable!() };
+                    if kinds[a].native() && kinds[b].native() && uses.needs(pc + 1, a) {
+                        *mode = NATIVE_AWAIT;
+                    }
+                }
+            }
+        }
         let mut dirty_at = dirty_flow(function, &pure, &property_reads, &ready_awaits);
         prune_dead_scalar_temporaries(function, &kinds, &pure, &property_reads, &mut dirty_at);
         // UVM38 verification computes the union of the success and exceptional
@@ -2351,22 +2392,14 @@ impl Analysis {
             return None;
         }
         let mut starts = vec![false; function.blocks.len()];
-        let mut resumes = vec![0];
-        starts[0] = true;
+        // A resumed generator starts with new native slots. Never enter
+        // a fused scalar region partway through one of its definitions.
+        for &pc in &resumes { starts[pc] = true; }
         for block in &function.blocks {
             match block.operation {
                 Operation::Poll => starts[block.pc] = true,
                 Operation::Jump { target } => starts[target] = true,
                 Operation::Branch { when_false, .. } => starts[when_false] = true,
-                Operation::Value { opcode: 42, .. } => {
-                    if block.pc + 1 < starts.len() {
-                        starts[block.pc + 1] = true;
-                        resumes.push(block.pc + 1);
-                    }
-                    if let Some(catch) = block.catch {
-                        resumes.push(catch.block);
-                    }
-                }
                 _ => {}
             }
             if let Some(catch) = block.catch {
@@ -2402,11 +2435,7 @@ impl Analysis {
             checked_defaults,
             pure,
             groups,
-            resumes: {
-                resumes.sort_unstable();
-                resumes.dedup();
-                resumes
-            },
+            resumes,
             suspends,
             dirty_at,
             ready_awaits,
@@ -2422,7 +2451,7 @@ impl Analysis {
     /// Fast lowering without scalar specialization: every register stays
     /// managed and only jumps and verified no-ops are pure. It replaces ticks
     /// with stored positions and deferred charges, so functions with nothing to
-    /// specialize (and generators, which scalar analysis excludes) run without
+    /// specialize (including unverified generators) run without
     /// the explicit-budget strict path.
     pub(crate) fn plain(function: &Function) -> Self {
         let count = function.blocks.len();
@@ -2629,11 +2658,11 @@ fn fast_status(out: &mut String, status: &str, suffix: &str, next: &str) {
     writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}\nfail_{suffix}:\n  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
 }
 
-// Only reached after an immediately successful scalar await. The runtime
-// has written the same result to the destination already. Do not dirty it,
-// charge a MOVE or issue a second runtime read. A suspended task returns
-// before this block and reloads its own result through the resume entry.
-fn forward_await(out: &mut String, pc: usize, a: usize, b: usize, analysis: &Analysis) {
+// Only reached after an immediately successful scalar await. No MOVE
+// charge or managed reload. Only the native-only transfer needs a deferred
+// writeback. A suspended task returns before this block and reloads its
+// own result through the resume entry.
+fn forward_await(out: &mut String, pc: usize, a: usize, b: usize, analysis: &Analysis, dirty: bool) {
     let kinds = &analysis.kinds;
     debug_assert!(kinds[a] == kinds[b] || kinds[a] == Kind::Number && kinds[b] == Kind::UInt32);
     writeln!(out, "await_copy_{pc}:\n  ; silicts-internal\n  %await_bits_{pc} = load {}, ptr %r{b}", kinds[b].llvm()).unwrap();
@@ -2643,7 +2672,7 @@ fn forward_await(out: &mut String, pc: usize, a: usize, b: usize, analysis: &Ana
         writeln!(out, "  %await_number_{pc} = uitofp i32 %await_bits_{pc} to double").unwrap();
         format!("%await_number_{pc}")
     };
-    writeln!(out, "  store {} {value}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %pc_{}", kinds[a].llvm(), pc + 1).unwrap();
+    writeln!(out, "  store {} {value}, ptr %r{a}\n  store i1 {dirty}, ptr %dirty_{a}\n  br label %pc_{}", kinds[a].llvm(), pc + 1).unwrap();
 }
 
 fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
@@ -3636,6 +3665,11 @@ pub(crate) fn emit(
         crate::emit_releases(out, function, start);
         stack_pairs.emit(out, start, &analysis.kinds);
         if analysis.pure[start] {
+            // A Boolean input may be staged in the first native group.
+            // Inspect the original roots before any staging instructions.
+            if single && start == 0 {
+                let _ = aliases::terminal(out, program, function, analysis, &sites, &mut alias_budget);
+            }
             if let Some(read) = start.checked_sub(5).and_then(|pc| analysis.optional_reads.get(&pc)) {
                 optional_arm(out, start, *read);
             }
@@ -3803,6 +3837,8 @@ pub(crate) fn emit(
         };
         let direct_input = direct_store.or_else(|| number_keys.get(&pc).copied());
         let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
+        let native_await = await_mode == NATIVE_AWAIT;
+        let await_mode = if native_await { uvm_runtime::aot::AWAIT_READY_DISCARD } else { await_mode };
         let discard = await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD;
         let repeat = await_mode == uvm_runtime::aot::AWAIT_READY_REPEAT;
         if single && await_mode != 0 && (discard || repeat || analysis.dirty_at[pc].len() >= 2)
@@ -3817,7 +3853,7 @@ pub(crate) fn emit(
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
-            let forward = !discard && analysis.kinds[a].native() && needs_copy(pc, a);
+            let forward = native_await || !discard && analysis.kinds[a].native() && needs_copy(pc, a);
             let next = if forward {
                 format!("await_copy_{pc}")
             } else {
@@ -3832,7 +3868,7 @@ pub(crate) fn emit(
             writeln!(out, "  %{} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 0)", status).unwrap();
             fast_status(out, &status, &status, &next);
             if forward {
-                forward_await(out, pc, a, b, analysis);
+                forward_await(out, pc, a, b, analysis, native_await);
             }
             continue;
         }
@@ -3996,7 +4032,7 @@ pub(crate) fn emit(
                 if opcode == 42 && analysis.kinds[a].native() && needs_copy(pc, a) {
                     let status = format!("value_{pc}");
                     fast_status(out, &status, &status, &format!("await_copy_{pc}"));
-                    forward_await(out, pc, a, b, analysis);
+                    forward_await(out, pc, a, b, analysis, false);
                 } else if opcode == 60 && analysis.kinds[a].native() {
                     // A checked primitive conversion/operation can establish a
                     // native result even when its input was dynamically typed.
@@ -4093,7 +4129,7 @@ pub(crate) fn emit(
                 }
             }
             Operation::KnownTagTest { destination, result } => {
-                // A generator or mixed-kind register stays in the managed frame.
+                // An unspecialized or mixed-kind register stays in the managed frame.
                 writeln!(out, "  %value_{pc} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {destination}, i32 {})", u32::from(result)).unwrap();
                 fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
             }
@@ -5583,6 +5619,84 @@ mod tests {
     }
 
     #[test]
+    fn generator_resume_restores_numeric_state_and_keeps_the_injected_value_managed() {
+        let mut program = guard_program(vec![
+            op(62, 0, 0, 0), constant(1), op(4, 2, 0, 1), op(63, 3, 2, 4),
+            constant(5), op(9, 6, 4, 5), Operation::Branch { register: 6, when_false: 8 },
+            Operation::Return { register: 3 }, op(4, 7, 2, 1), Operation::Return { register: 7 },
+        ], 8, 1);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_generator = true;
+        f.verified_tags = vec![Some(1), Some(1), Some(1), None, None, Some(1), Some(2), Some(1)];
+        f.suspensions.extend([
+            uvm_runtime::aot::SuspendMask { pc: 0, first: 0, dead: 0xfe },
+            uvm_runtime::aot::SuspendMask { pc: 3, first: 0, dead: 0xf9 },
+        ]);
+        let a = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        assert!(a.suspends);
+        assert_eq!(a.resumes, [0, 1, 4]);
+        assert_eq!(a.kinds[3], Kind::Dynamic);
+        assert_eq!(a.kinds[4], Kind::Number);
+        assert!(a.pure[2] && a.pure[5] && a.pure[8]);
+        assert_eq!(a.dirty_at[3], [1, 2]);
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(fixed.contains("call i32 @uvm_aot_generator_start("));
+        assert!(fixed.contains("call i32 @uvm_aot_generator_yield("));
+        assert!(fixed.contains("%restore_2_") && fixed.contains("%restore_4_"));
+        assert!(!fixed.contains("%restore_3_"));
+        assert!(fixed.contains("%scalar_5 = fcmp oeq double"));
+        assert!(!fixed.contains("call i32 @uvm_aot_add("));
+
+        // A shared catch binding or arbitrary next() payload revokes a
+        // numeric reason register even if a different yield wrote it.
+        program.functions[0].blocks[3].catch = Some(CatchTarget { block: 8, register: 4 });
+        let caught = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        assert_eq!(caught.kinds[4], Kind::Dynamic);
+        assert!(!caught.pure[5]);
+        program.functions[0].verified_tags.clear();
+        assert!(Analysis::with_kernels(&program, &program.functions[0], &[]).is_none());
+    }
+
+    #[test]
+    fn generator_resume_reason_invalidates_an_earlier_unsigned_range() {
+        let mut program = guard_program(vec![
+            op(62, 0, 0, 0), op(0, 1, 4, 0), op(63, 2, 1, 1),
+            constant(3), op(5, 4, 1, 3), Operation::Return { register: 4 },
+        ], 5, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_generator = true;
+        f.verified_tags = vec![None, None, None, Some(1), None];
+        let a = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        // The old value was 2, but next() resumes with 0. 0 - 1 is -1.
+        assert_eq!(a.kinds[1], Kind::Number);
+        assert_eq!(a.kinds[4], Kind::Number);
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(fixed.contains("%scalar_4 = fsub double"));
+    }
+
+    #[test]
+    fn generator_resume_spills_a_dead_yield_operand_and_never_reuses_a_payload_as_a_scalar() {
+        let mut program = guard_program(vec![
+            op(62, 0, 0, 0), constant(0), op(63, 1, 0, 2),
+            constant(3), op(4, 4, 3, 2), op(63, 2, 4, (1 << 16) | 1),
+            Operation::Return { register: 2 },
+        ], 5, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_generator = true;
+        f.verified_tags = vec![Some(1), None, None, Some(1), None];
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 2, first: 0, dead: 31 });
+        let a = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        assert_eq!(a.resumes, [0, 1, 3, 6]);
+        assert_eq!(a.dirty_at[2], [0]);
+        assert_eq!(a.kinds[1], Kind::Dynamic);
+        assert_eq!(a.kinds[2], Kind::Dynamic);
+        assert!(!a.pure[4]);
+    }
+
+    #[test]
     fn immediate_loop_await_forwards_live_verified_scalars_on_success_only() {
         let mut program = guard_program(vec![
             op(0, 0, 5, 0), op(42, 1, 0, 0), op(12, 2, 1, 0),
@@ -5595,11 +5709,13 @@ mod tests {
         f.verified_tags = vec![Some(2), None, None];
         f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 4 });
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
-        let probe = fixed.find("%ready_1 = call i32 @uvm_aot_await(ptr %ctx, i32 1, i32 0, i32 3)").unwrap();
-        assert!(fixed.find("%flushed_status_1_0").unwrap() < probe);
+        let probe = fixed.find("%ready_1 = call i32 @uvm_aot_await(ptr %ctx, i32 1, i32 0, i32 2)").unwrap();
+        let slow = fixed.find("spill_1:").unwrap();
+        assert!(probe < slow && slow < fixed.find("%flushed_status_1_0").unwrap());
         assert_eq!(fixed.matches("label %await_copy_1,").count(), 2);
         assert!(fixed.contains("%await_bits_1 = load i1, ptr %r0"));
-        assert!(fixed.contains("store i1 %await_bits_1, ptr %r1\n  store i1 false, ptr %dirty_1"));
+        assert!(fixed.contains("store i1 %await_bits_1, ptr %r1\n  store i1 true, ptr %dirty_1"));
+        assert!(fixed.contains("%flushed_status_4_1"));
         assert!(fixed.contains("%scalar_2 = xor i1"));
         // A Promise or unknown operand may resume with an entirely different
         // type. A handler may write a different register on the exceptional edge.
@@ -5610,6 +5726,27 @@ mod tests {
         program.functions[0].blocks[1].catch = Some(CatchTarget { block: 4, register: 1 });
         let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(!caught.contains("await_copy_1"));
+    }
+
+    #[test]
+    fn immediate_loop_await_preserves_an_aliased_result_across_an_old_slot_release() {
+        let mut program = guard_program(vec![
+            op(0, 0, 5, 0), op(42, 0, 0, 0), op(12, 1, 0, 0),
+            Operation::Branch { register: 1, when_false: 1 },
+            Operation::Return { register: 0 },
+        ], 2, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![Some(2), Some(2)];
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 3 });
+        let a = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        assert_eq!(a.ready_awaits[1], NATIVE_AWAIT);
+        assert!(a.dirty_at[1].contains(&0));
+        assert!(a.dirty_at[4].contains(&0));
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(fixed.contains("store i1 %await_bits_1, ptr %r0\n  store i1 true, ptr %dirty_0"));
+        assert!(fixed.contains("%flushed_status_4_0"));
     }
 
     #[test]

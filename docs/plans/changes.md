@@ -2417,3 +2417,19 @@ the same activation, reading captures at each use. Longer bodies, mutation,
 escape and a third use retain the closure. The [host checks](../../tests/view-overlap-aot.test.mjs)
 cover both overlap directions, in-place and independent storage, a shorter
 output fault, reset and a gain change between two audio channels.
+
+### S3a and S4 · Return paths, generator arithmetic and ready awaits
+
+A forwarding wrapper can select an original owner after one verified
+Boolean branch. It selects the executed PC and instruction charge with
+the owner and reserves the greater temporary storage of the two paths.
+The [return tests](../../tests/reference-calls.test.mjs) compare native
+and interpreted execution and preserve the checked path for effects.
+
+Verified synchronous generators can restore numeric locals into native
+slots and run scalar operations between yields. The resume payload stays
+dynamic. The implicit reason write invalidates any earlier integer range.
+A ready, repeated scalar await with a native consumer keeps the returned
+bits on the immediate edge. A decline spills before ordinary suspension.
+[Continuation tests](../../tests/iterator-inline-async.test.mjs) cover
+job order, injection, return, throw, finally and live numeric results.

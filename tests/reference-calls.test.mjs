@@ -188,6 +188,30 @@ test('borrowed terminal wrappers forward reordered and duplicate parameters with
 	});
 });
 
+test('post-call reference joins select real owners and charge only the chosen path', async t => {
+	await compareTyped(t, `
+		function choose(flag:boolean, a:string, b:string) { if (flag) return a; return b; }
+		function select(flag:boolean, a:string, b:string) {
+			const reply = choose(flag,b,a);
+			let result = a;
+			if (flag) result = reply;
+			return result;
+		}
+		function changed(flag:boolean, a:string, b:string) {
+			const reply = choose(flag,b,a);
+			if (flag) console.log('changed');
+			return reply;
+		}
+		console.log(select(true,'red','green'),select(false,'red','green'));
+		console.log(changed(true,'one','two'));
+	`, ['green red','changed','two'], ir => {
+		assert.equal(ir.match(/%joined_return = call i32 @uvm_aot_return_counted/g)?.length, 1);
+		assert.match(ir, /%joined_slot = select i1 %joined_flag, i32 (\d+), i32 (?!\1\b)\d+/);
+		const costs = ir.match(/%joined_cost = select i1 %joined_flag, i32 (\d+), i32 (\d+)/);
+		assert.equal(+costs[1] - +costs[2], 2);
+	});
+});
+
 test('borrowed named returns skip the local copies on success and keep real continuation effects', async t => {
 	await compareTyped(t, `
 		function choose(a:string,b:string) { return b; }

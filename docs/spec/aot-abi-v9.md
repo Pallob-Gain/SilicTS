@@ -210,12 +210,16 @@ parameter window instead. Resolve reordered and duplicate arguments to
 their original indices. A return through a chain of local copies qualifies
 when each copy reads the previous result and writes a managed local.
 Publish directly into the final return slot. Charge post-call copies only
-on success. Any intervening check, side effect, branch, checkpoint or
-release excludes this optimization.
+on success. One post-call branch may select the result or an original
+parameter if its predicate is a verified Boolean available at entry.
+Both paths must end in a return after only copies and forward jumps. The
+emitter selects the physical owner, return PC and executed instruction
+count together. An intervening check, effect, checkpoint or unproved
+owner requires the original code.
 
 In this case only, bits 24–31 of the window hold the total number of
 skipped copies before and after the call plus the logical callee arity
-minus one. The physical window already accounts for one copy. Suppress
+minus one. Use the longer copy path for a conditional return. The physical window already accounts for one copy. Suppress
 transfers and preserve the original charge for each skipped instruction.
 
 Check call depth and argument quota before entry. For possible temporary
@@ -668,6 +672,13 @@ without a second managed read. A genuine suspension reloads the result from
 its own continuation. Catching awaits and unknown inputs keep the normal
 result transfer.
 
+For a repeated await with a live native scalar consumer, the compiler
+can use the discard checkpoint and retain the result in a native slot.
+The previous value's release mask never applies to that new result, even
+when the input and output share a register. A later managed read or
+suspension receives a writeback. A decline spills the original operand
+before the ordinary await.
+
 An async iterator adapted from a synchronous iterator still observes both
 checkpoints. The compiler may omit a release only for a slot proven empty
 on every incoming path.
@@ -680,6 +691,13 @@ keeps the native value, and the slow edge retains that writeback.
 An await operand remains an explicit input, even if dead afterwards.
 A missing proof, managed write, catch destination, generator or mixed
 continuation prevents this optimization.
+
+In a verified synchronous generator each start or yield continuation
+begins a separate native region. The compiler restores live numeric
+locals and spills the yielded operand before suspension. It treats the
+injected payload as dynamic and accounts for the implicit write to the
+resume reason. A pre-yield integer range cannot narrow a later reason.
+The driver retains control over next, throw and return.
 
 A native continuation can rematerialize a local literal when all definitions
 reaching its live resumes provide identical bits of the same kind. This

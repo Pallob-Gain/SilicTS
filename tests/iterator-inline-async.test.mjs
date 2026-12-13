@@ -182,6 +182,36 @@ console.log('end');
 		OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET, OP.VALUE_OP]) assert.ok(!ops.includes(op), 'unexpected opcode ' + op);
 });
 
+test('typed generator arithmetic resumes natively with return, throw and finally semantics',
+	{ timeout: 360000 }, t => compareTyped(t, `
+function* totals(initial:number): Generator<number, number, undefined> {
+	let total = initial;
+	try {
+		for (let i = 0; i < 4; i++) {
+			total += i + 0.25;
+			yield total;
+		}
+	} finally {
+		console.log('cleanup', total);
+	}
+	return total;
+}
+const cursor = totals(1);
+console.log(cursor.next().value);
+console.log(cursor.next().value);
+console.log(cursor.return(55).value);
+const alternate = totals(2);
+console.log(alternate.next().value);
+try { alternate.throw(new Error('stop')); } catch(e) { console.log(e.message); }
+`, ['1.25', '2.5', 'cleanup 2.5', '55', '2.25', 'cleanup 2.25', 'stop'], ir => {
+	const generator = ir.split(/\ndefine /).find(body => body.includes('call i32 @uvm_aot_generator_yield('));
+	assert.ok(generator);
+	assert.match(generator, /call i32 @uvm_aot_generator_start\(/);
+	assert.match(generator, /%scalar_\d+ = fadd double /);
+	assert.match(generator, /%scalar_\d+ = fcmp oeq double /);
+	assert.match(generator, /%restore_\d+_/);
+}));
+
 test('live scalar awaits forward native operands after a queued peer and preserve every job',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function consume() {
@@ -200,9 +230,13 @@ await work;
 await other;
 console.log('end');
 `, ['start', 'peer', '32640', 'end'], ir => {
-	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 3\)/.exec(ir);
-	assert.ok(probe, 'expected a pure scalar repeat with a live result');
+	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 2\)/.exec(ir);
+	assert.ok(probe, 'expected a native scalar transfer across a real await');
 	const [, pc, result, input] = probe;
+	const spill = ir.indexOf('spill_' + pc + ':', probe.index);
+	assert.ok(spill > probe.index);
+	assert.ok(ir.indexOf('%flushed_status_' + pc + '_' + input + ' =', spill) > spill);
+	assert.ok(ir.includes('store i1 true, ptr %dirty_' + result));
 	assert.match(ir, new RegExp('%await_bits_' + pc + ' = load (double|i32), ptr %r' + input + '\\b'));
 	assert.match(ir, new RegExp('store double %await_(?:bits|number)_' + pc + ', ptr %r' + result + '\\b'));
 }));
