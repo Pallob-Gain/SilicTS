@@ -610,25 +610,8 @@ terminal_done:", aot::SCALAR_DECLINED).unwrap();
 }
 
 fn region_calls(program: &Program, f: &Function) -> Option<Vec<usize>> {
-    if program.abi_version != aot::TYPED_ABI_VERSION
-        || f.verified_tags.is_empty()
-        || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&f.arity)
-        || !(2..=aot::FORWARD_LIMIT).contains(&f.blocks.len())
-        || f.is_async
-        || f.is_generator
-        || f.rest_index.is_some()
-        || !f.handlers.is_empty()
-        || !f.suspensions.is_empty()
-        || !f.releases.is_empty()
-        || f.blocks.iter().any(|b| b.catch.is_some())
-    {
-        return None;
-    }
-    let calls: Vec<_> = f.blocks.iter().filter_map(|block| match block.operation {
-        Operation::Call { .. } => Some(block.pc),
-        _ => None,
-    }).collect();
-    Some(calls)
+    if program.abi_version != aot::TYPED_ABI_VERSION { return None; }
+    f.forward_calls()
 }
 
 /// A bounded wrapper can select a sequence or record in its caller.

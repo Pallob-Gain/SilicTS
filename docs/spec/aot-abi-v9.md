@@ -163,10 +163,12 @@ identify returned owners the caller can transfer after success. A transfer
 needs the same destination or a release on the normal successor. It cannot
 consume an ancestor's loan. With partial loans the mask grants transfer
 only when prepare-call bit 23 is set. Every loan that could actually
-be returned must be eligible for transfer. A leaf can keep unrelated
+be returned must be eligible for transfer. The caller can keep unrelated
 loans live if all returns, including handler returns, name only eligible
-loans or ordinary owned locals. For bodies with nested call remapping the
-compiler requires all selected loans to be eligible.
+loans or ordinary owned locals. For a terminal selector that can replace
+a physical return, the compiler checks the union of reachable argument
+roots through copies and nested calls. Publishing to the original slot
+leaves its owner in place.
 Otherwise all partial loans are restored without consuming their owners.
 Bit 23 is invalid with bit 31 or an empty loan mask. This encoding is
 private to prepare-call. A throw that escapes the frame can transfer

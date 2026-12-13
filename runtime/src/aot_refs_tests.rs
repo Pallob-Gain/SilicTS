@@ -118,6 +118,30 @@ fn mixed_take_only_moves_the_returned_loan_and_restores_both_on_unwind() {
 }
 
 #[test]
+fn mixed_take_with_an_overlapping_destination_consumes_only_a_distinct_source() {
+    for slot in [0, 2] {
+        with_frames(|m| {
+            let left = Rc::<[u8]>::from(&b"left"[..]);
+            let right = Rc::<[u8]>::from(&b"end"[..]);
+            m.assign(0, Value::Buffer(left.clone())).unwrap();
+            m.assign(1, Value::Bool(false)).unwrap();
+            m.assign(2, Value::Buffer(right.clone())).unwrap();
+            m.push_frame(1, 0, TAKE_MIXED).unwrap();
+            m.assign(1, Value::Bool(true)).unwrap();
+            assert_eq!(m.return_value(slot), OK);
+            assert_eq!(m.finish_call(OK), OK);
+            let owner = if slot == 0 { &left } else { &right };
+            assert!(matches!(&m.registers[0], Some(Value::Buffer(b)) if Rc::ptr_eq(b, owner)));
+            assert_eq!(m.registers[1], Some(Value::Bool(false)));
+            assert_eq!(m.registers[2].is_none(), slot != 0);
+            assert_eq!(Rc::strong_count(&left), if slot == 0 { 2 } else { 1 });
+            assert_eq!(Rc::strong_count(&right), 2);
+            assert_eq!((m.register_strings, m.suspended_strings), (if slot == 0 { 7 } else { 3 }, 0));
+        });
+    }
+}
+
+#[test]
 fn borrowed_returns_keep_scalar_bits_and_restore_inputs_on_quota_failure() {
     with_frames(|m| {
         for slot in 0..3 { m.assign(slot, Value::Number(-0.0)).unwrap(); }

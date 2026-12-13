@@ -2754,3 +2754,7 @@ Small local numeric functions can follow immutable aliases in a single activatio
 ### Selective typed JSON across collections
 
 Extend projection masks to 256 fields, preserving the compact 64-field plan. Ordered keys count as a prefix until the first reordered key. Trace immutable nested aliases and literal element reads across arrays and tuples while retaining every index check. Validate all declared values before exposing a result. Rust masks and linked array, tuple, missing-index and malformed-input checks passed.
+
+### Mixed borrowed and transferred arguments
+
+Account for the actual roots of a terminal selector even when its physical return names a local. Preserve unrelated loans and let an overlapping destination keep its owner. Six AOT ownership tests and two targeted runtime transfer tests passed.

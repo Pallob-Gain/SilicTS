@@ -94,12 +94,14 @@ impl Program {
             }
         }
         if window & BORROW_SUFFIX != 0 {
-            window | (take << CALL_OWNER_SHIFT)
-        } else if loans & !take == 0
-            || (loans & take != 0 && self.functions[target].can_take_returned_loans(loans, take))
-        {
-            // The mixed mask selects owners on entry. On exit it only
-            // affects the returned slot. All other loans are restored.
+            return window | (take << CALL_OWNER_SHIFT);
+        }
+        if loans & take == 0 { return window; }
+        // Publishing back into the very same slot is a no-op, even with
+        // TAKE set. All other returned loans must die on this edge.
+        let same = destination.wrapping_sub(first);
+        let safe = take | if same < CALL_OWNER_BITS { 1 << same } else { 0 };
+        if loans & !safe == 0 || self.functions[target].can_take_returned_loans(loans, safe) {
             window | aot::CALL_TAKE_MIXED
         } else {
             window
@@ -108,22 +110,76 @@ impl Program {
 }
 
 impl Function {
-    /// The only way a leaf returns a borrowed owner is a RETURN naming
-    /// that physical parameter. A MOVE into a local returns its own copy.
-    /// Inspect all returns, including catches. A terminal call region can
-    /// instead return an SSA-selected argument, so decline those bodies.
-    fn can_take_returned_loans(&self, loans: usize, take: usize) -> bool {
+    /// Shared with the alias emitter. Only a straight prefix of MOVEs
+    /// and calls into locals can replace a physical RETURN operand.
+    pub(crate) fn forward_calls(&self) -> Option<Vec<usize>> {
+        if self.verified_tags.is_empty()
+            || !(1..=uvm_runtime::MAX_CALL_ARGUMENTS).contains(&self.arity)
+            || !(2..=aot::FORWARD_LIMIT).contains(&self.blocks.len())
+            || self.is_async || self.is_generator || self.rest_index.is_some()
+            || !self.handlers.is_empty() || !self.suspensions.is_empty() || !self.releases.is_empty()
+        {
+            return None;
+        }
+        let mut calls = Vec::new();
+        let mut prefix = true;
+        for block in &self.blocks {
+            if block.catch.is_some() { return None; }
+            match block.operation {
+                Operation::Call { destination, .. } => {
+                    if !prefix || destination < self.arity { return None; }
+                    calls.push(block.pc);
+                }
+                Operation::Value { opcode: 3, .. } => {}
+                _ => prefix = false,
+            }
+        }
+        Some(calls)
+    }
+
+    /// Ordinary nested calls publish into physical slots. Only a RETURN
+    /// naming a parameter can consume its loan, including through a catch.
+    /// A terminal region can also return a selected argument directly.
+    /// Include the cold and fast paths regardless of projection budget.
+    fn can_take_returned_loans(&self, loans: usize, safe: usize) -> bool {
         let mut returned = 0;
+        let mut nested = false;
         for block in &self.blocks {
             match block.operation {
-                Operation::Call { .. } => return false,
+                Operation::Call { .. } => nested = true,
                 Operation::Return { register } if register < CALL_OWNER_BITS => {
                     returned |= loans & (1 << register);
                 }
                 _ => {}
             }
         }
-        returned != 0 && returned & !take == 0
+        if returned & !safe != 0 { return false; }
+        if nested && self.forward_calls().is_some() {
+            // All terminal arms are forward-only. Union through MOVEs
+            // (including untaken arms) and every possible selector input.
+            // No nested callee can introduce a new physical caller root.
+            let mut roots = vec![0; self.registers];
+            for (i, root) in roots.iter_mut().take(CALL_OWNER_BITS).enumerate() {
+                *root = loans & (1 << i);
+            }
+            for block in &self.blocks {
+                match block.operation {
+                    Operation::Call { destination, arguments, .. } => {
+                        let first = arguments & 0xffff;
+                        let Some(args) = roots.get(first..first + (arguments >> 16)) else { return false };
+                        let owners = args.iter().fold(0, |mask, &arg| mask | arg);
+                        roots[destination] |= owners;
+                    }
+                    Operation::Value { opcode: 3, a, b, .. } => {
+                        let owners = roots[b];
+                        roots[a] |= owners;
+                    }
+                    Operation::Return { register } => returned |= roots[register],
+                    _ => {}
+                }
+            }
+        }
+        returned != 0 && returned & !safe == 0
     }
 }
 
@@ -205,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_take_without_a_return_proof_requires_all_loans_to_die_on_success() {
+    fn mixed_take_without_a_return_proof_needs_dead_or_same_destination_loans() {
         let mut p = fixture(3);
         let args = (3 << 16) | 31;
         // Mutable scalar between two read-only references, crossing mask words.
@@ -218,10 +274,12 @@ mod tests {
             SuspendMask { pc: 2, first: 32, dead: 2 },
         ];
         assert_eq!(plan(&p, 0), mixed);
-        p.functions[0].releases[1].pc = 1;
-        assert_eq!(plan(&p, 33), mixed);
-        assert_eq!(plan(&p, 31), mixed);
         let take = mixed | aot::CALL_TAKE_MIXED;
+        assert_eq!(plan(&p, 33), take); // returning r33 to itself never moves it
+        assert_eq!(plan(&p, 31), mixed); // no other loan is dead
+        p.functions[0].releases[1].pc = 1;
+        assert_eq!(plan(&p, 33), take);
+        assert_eq!(plan(&p, 31), take);
         assert_eq!(plan(&p, 0), take);
         assert_eq!(p.functions[0].storage_window(take),
             take | aot::CALL_STORAGE_PROOF | (0b101 << aot::CALL_STORAGE_SHIFT));
@@ -248,7 +306,39 @@ mod tests {
         p.functions[1].blocks[3].operation = Return { register: 2 };
         assert_eq!(plan(&p), mixed | aot::CALL_TAKE_MIXED);
         p.functions[1].blocks[0].operation = Call { target: 1, destination: 1, arguments: 3 << 16 };
-        assert_eq!(plan(&p), mixed); // a projected call could remap the result
+        assert_eq!(plan(&p), mixed | aot::CALL_TAKE_MIXED); // nested call, no remapping
+        p.functions[1].blocks[3].operation = Return { register: 0 };
+        assert_eq!(plan(&p), mixed); // caught path still returns a live loan
+    }
+
+    #[test]
+    fn mixed_take_checks_all_forwarded_roots_and_the_physical_return() {
+        let mut p = fixture(3);
+        let args = (3 << 16) | 31;
+        let mixed = args | (0b101 << CALL_OWNER_SHIFT);
+        let take = mixed | aot::CALL_TAKE_MIXED;
+        let plan = |p: &Program| p.prepared_window(&p.functions[0], 1, args, 0, 0);
+        p.functions[0].releases.push(SuspendMask { pc: 1, first: 32, dead: 2 });
+        p.functions.push(fixture(1).functions.pop().unwrap()); // identity selector
+        // Only r2 dies. Eliding the copies in a terminal projection
+        // can return the original loan even though RETURN names r5.
+        let copy = |a, b| Value { opcode: 3, a, b, c: 0 };
+        p.functions[1].blocks = vec![
+            copy(1, 0),
+            copy(3, 1),
+            Call { target: 2, destination: 4, arguments: (1 << 16) | 3 },
+            copy(5, 4),
+            Return { register: 5 },
+        ].into_iter().enumerate().map(|(pc, operation)| Block { pc, operation, catch: None }).collect();
+        assert_eq!(plan(&p), mixed);
+        p.functions[1].blocks[1].operation = copy(3, 2);
+        assert_eq!(plan(&p), take); // the live owner never reaches r5
+        p.functions[1].blocks[4].operation = Return { register: 0 };
+        assert_eq!(plan(&p), mixed);
+        p.functions[1].blocks[4].operation = Return { register: 2 };
+        p.functions[1].blocks[1].operation = copy(3, 0);
+        p.functions[1].releases.push(SuspendMask { pc: 4, first: 0, dead: 1 << 5 });
+        assert_eq!(plan(&p), take); // cleanup disallows physical return remapping
     }
 
     #[test]
