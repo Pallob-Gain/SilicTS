@@ -2902,3 +2902,12 @@ USB speed builds used 76,239 static internal bytes each. The verification
 covered malformed descriptors, limits, distinct matcher state, optional
 linking, generated code and an on-board match and reset. This comparison
 measures size. It does not establish a timing improvement.
+
+### Typed JSON consumers across private calls
+
+S2b follows private read-only parameters across four call edges, up to
+128 references per transfer and 16 path components. Aliases, escaping
+subtrees and dynamic use keep all required fields. Unused fields still
+undergo validation. The compiler cases passed 19 checks and the focused
+native projection run passed nine, including exact integers, malformed
+siblings, empty arrays and repeated payloads.

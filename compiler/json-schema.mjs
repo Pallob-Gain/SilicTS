@@ -8,6 +8,7 @@ const N = Object.freeze({
 	TEXT: 8, UNION: 9, DYNAMIC: 10, TUPLE: 11, BOOLEAN: 12, NUMERIC: 13, BASE64: 14, PLANNED_OBJECT: 15,
 });
 const MAX_NODES = 256, MAX_DEPTH = 32, MAX_BYTES = 65536;
+const scalarLeaf = node => [N.NULL, N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE, N.TEXT, N.BOOLEAN, N.NUMERIC].includes(node?.tag);
 const collection = node => node?.tag === N.ARRAY || node?.tag === N.TUPLE;
 const token = [N.NULL, N.BOOL, N.NUMBER, N.STRING, N.NUMBER, N.ARRAY, N.OBJECT, N.OBJECT,
 	N.STRING, N.UNION, N.DYNAMIC, N.ARRAY, N.BOOL, N.NUMBER, N.STRING];
@@ -107,7 +108,7 @@ function nestedProjection(nodes, schema, kept) {
 			if (!requests.has(id)) requests.set(id, new Set());
 			const selected = requests.get(id);
 			selected.add(index);
-			dataSites.push({ id, access });
+			if (access) dataSites.push({ id, access });
 			scalar &&= selected.size === 1 && !fields[index].optional;
 			id = fields[index].id;
 		}
@@ -171,7 +172,7 @@ export function projectJsonSchema(compiler, call, { schema, nodes }) {
 	if (root.tag !== N.OBJECT || !root.fields.length) return;
 	const fields = root.fields, size = Math.ceil(fields.length / 8);
 	if (schema.jsonSchema.length + size > MAX_BYTES || constantJsonText(compiler, call.arguments[0]) !== undefined) return;
-	const kept = jsonProjection(compiler, call, nodes, collection);
+	const kept = jsonProjection(compiler, call, nodes, collection, scalarLeaf);
 	if (!kept) return;
 	if (kept.paths) {
 		const nested = nestedProjection(nodes, schema, kept);

@@ -1,5 +1,6 @@
 // SilicTS typed JSON root-field selection. Project license not selected.
 import ts from 'typescript';
+import { jsonUses, privateJsonPaths } from './json-consumers.mjs';
 
 export function typedParse(compiler, call) {
 	return ts.isCallExpression(call) && !call.questionDotToken && call.typeArguments?.length === 1 &&
@@ -72,7 +73,7 @@ function local(compiler, decl) {
 
 // This proof only limits materialization. The decoder must still validate
 // every key and value against the complete schema, in original input order.
-export function jsonProjection(compiler, call, nodes, isCollection = () => false) {
+export function jsonProjection(compiler, call, nodes, isCollection = () => false, isLeaf = () => false) {
 	const fields = nodes?.at(-1)?.fields;
 	if (!fields || !typedParse(compiler, call)) return;
 	const known = new Set(fields.map(field => field.key)), needed = new Set(), sites = [], dataSites = [];
@@ -81,7 +82,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		if (!known.has(key)) return false;
 		needed.add(key);
 		paths.push({ path, plain });
-		dataSites.push(access);
+		if (access) dataSites.push(access);
 		if (direct) sites.push(access);
 		else scalar = false;
 		return true;
@@ -110,16 +111,40 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 			return child?.fields || isCollection(child);
 		})) {
 			needed.paths = paths;
-			needed.immutable = immutable;
+			needed.immutable = immutable && !transferred;
 		}
 		if (needed.size && (needed.sites || needed.paths || needed.size < known.size)) return needed;
 	}
 
-	let scalar = true, immutable = true;
+	function leaf(path) {
+		let node = nodes.at(-1);
+		for (const part of path) {
+			const { key } = part;
+			if (isLeaf(node)) return key === 'length' && part === path.at(-1);
+			if (isCollection(node)) {
+				if (key === 'length') return part === path.at(-1);
+				node = nodes[collectionElement(node, key)];
+			} else node = nodes[node.fields?.find(field => field.key === key)?.id];
+			if (!node) return false;
+		}
+		return isLeaf(node);
+	}
+	function pass(value, prefix) {
+		if (!ts.isCallExpression(outer(value).parent)) return false;
+		const paths = privateJsonPaths(compiler, value, prefix, { read, outer, local, leaf, aliasable });
+		if (!paths) return false;
+		// A private consumer still receives an object. Even its sole
+		// required scalar key must stay in the projected record.
+		transferred = true;
+		for (const path of paths) select({ ...path[0], path, direct: false });
+		return true;
+	}
+	let scalar = true, immutable = true, transferred = false;
 	const expr = outer(call), parent = expr.parent;
 	if (ts.isExpressionStatement(parent)) return needed;
 	if (ts.isVariableDeclaration(parent) && parent.initializer === expr && ts.isObjectBindingPattern(parent.name))
 		return selectPattern(parent.name) ? result() : undefined;
+	if (pass(expr, [])) return result();
 	const immediate = read(call);
 	// A parse can initialize the first alias at any required child,
 	// e.g. const head = JSON.parse<Packet>(s).header. Keep the whole
@@ -128,6 +153,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 	if (immediate) {
 		const target = outer(immediate.path.at(-1).access);
 		const next = target.parent;
+		if (immediate.plain && aliasable(immediate.path) && pass(target, immediate.path)) return result();
 		if (!immediate.plain || immediate.path.length >= 16 || !ts.isVariableDeclaration(next) ||
 			next.initializer !== target || next.type || !(next.parent.flags & ts.NodeFlags.Const) ||
 			!local(compiler, next) || !aliasable(immediate.path))
@@ -149,18 +175,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 	scalar = immutable = !!(decl.parent.flags & ts.NodeFlags.Const);
 	const schemaType = parse => compiler.checker.getTypeFromTypeNode(parse.typeArguments[0]);
 
-	// Index the entire lexical scope before following any aliases. This
-	// also catches reads before an alias declaration and nested captures.
-	const uses = new Map();
-	function collect(node) {
-		if (!ts.isIdentifier(node)) return ts.forEachChild(node, collect);
-		// resolveSymbol follows the value side of { shorthand } as well.
-		const binding = compiler.resolveSymbol(node);
-		if (!binding?.valueDeclaration || binding.valueDeclaration.name === node) return;
-		if (!uses.has(binding)) uses.set(binding, []);
-		uses.get(binding).push(node);
-	}
-	collect(block);
+	const uses = jsonUses(compiler, block);
 	// A const binding of a required object field can continue a path.
 	// Keep the original access nodes so a scalar parse can replace every
 	// intermediate read, including those in separate declarations.
@@ -211,6 +226,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 			// structural types can still order their fields differently.
 			if (replacement(use) && use.left === id && (source.parent.flags & ts.NodeFlags.Let) &&
 				typedParse(compiler, use.right) && schemaType(use.right) === schemaType(decl.initializer)) continue;
+			if (immutable && pass(id, prefix)) continue;
 			const member = read(id);
 			if (!member || prefix.length + member.path.length > 16) {
 				if (keepOwner()) break;
@@ -219,6 +235,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 			const path = prefix.concat(member.path);
 			if (immutable && member.plain && path.length < 16) {
 				const target = outer(path.at(-1).access), next = target.parent;
+				if (aliasable(path) && pass(target, path)) continue;
 				if (ts.isVariableDeclaration(next) && next.initializer === target &&
 					!next.type && (next.parent.flags & ts.NodeFlags.Const) && aliasable(path)) {
 					const alias = local(compiler, next);

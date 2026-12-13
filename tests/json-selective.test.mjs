@@ -55,6 +55,28 @@ test('projected fields survive native aliases and throw on malformed siblings', 
 	], () => {});
 });
 
+test('private JSON consumers observe validated records and ordinary accessor receivers', async t => {
+	await compareTyped(t, `
+		interface Head { id:u64; label:string; drop:number }
+		interface Packet { readonly head:Head; ok:boolean; unused:string }
+		function report(p:Packet) {
+			const head=p.head;
+			console.log(head.id, head.label.length, p.ok);
+		}
+		function decode(s:string) {
+			try { report(JSON.parse<Packet>(s)); }
+			catch (e) { console.log('invalid'); }
+		}
+		decode('{"head":{"id":9007199254740993,"label":"ok","drop":0},"ok":true,"unused":"x"}');
+		decode('{"head":{"id":1,"label":"ok","drop":false},"ok":true,"unused":"x"}');
+		decode('{"head":{"id":2,"label":"ok","drop":0},"ok":true}');
+		decode('{"head":{"id":3,"label":"ok","drop":0},"ok":true,"unused":"","unused":"x"}');
+		const obj={ get head(){ console.log('getter'); return {id:u64(7),label:'abc',drop:0}; },
+			ok:false,unused:"x" };
+		report(obj);
+	`, ['9007199254740993 2 true','invalid','invalid','invalid','getter','7 3 false'], () => {});
+});
+
 test('nested scalar and shared-object plans preserve complete typed validation', async t => {
 	await compareTyped(t, `
 		interface Child { id:u64; label:string; note?:string; extra?:string }

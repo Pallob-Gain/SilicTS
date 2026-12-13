@@ -379,6 +379,88 @@ test('real shorthand escapes and structurally compatible replacements keep their
 });
 
 
+const packetTypes = `
+	interface Head { id:number; label:string; drop:number }
+	interface Packet { head:Head; ok:boolean; unused:string }
+`;
+
+test('private JSON consumers retain object calls and combine fields through aliases and forwarding', () => {
+	const { schemas, code } = emitted(packetTypes + `
+		function id(p:Packet) { return p.head.id; }
+		function ready(p:Packet) { return p.ok; }
+		function label(h:Head) { return h.label.length; }
+		function forwarded(p:Packet) { const alias=p, h=alias.head; return label(h); }
+		function score(p:Packet) { return p.ok ? p.head.id + p.head.label.length : 0; }
+		function parse(s:string) {
+			const p=JSON.parse<Packet>(s), copy=p;
+			return id(copy) + forwarded(copy) + (p.ok ? 1 : 0);
+		}
+		let s='{}';
+		console.log(JSON.parse<Packet>(s));
+		id(JSON.parse<Packet>(s));
+		ready(JSON.parse<Packet>(s));
+		label(JSON.parse<Packet>(s).head);
+		forwarded(JSON.parse<Packet>(s));
+		score(JSON.parse<Packet>(s));
+		parse(s);
+	`);
+	const full = schemas.find(s => s[0] === 1);
+	assert.ok(full);
+	assert.deepEqual(schemas.filter(s => s[0] === 2).map(s => s.at(-1)), [2]);
+	const nested = schemas.filter(s => s[0] === 4);
+	assert.deepEqual(nested.map(s => [...s.subarray(-2)]).sort(), [[1,1],[2,1],[3,3]]);
+	assert.equal(schemas.length, 5);
+	for (const schema of nested) {
+		assert.deepEqual(schema.subarray(1,4), full.subarray(1,4));
+		assert.deepEqual(schema.subarray(5,-2), full.subarray(4));
+	}
+	assert.equal(code('parse').filter(i => i.op === OP.CALL).length, 2);
+});
+
+test('private JSON consumers reject partial escapes, writes, computed keys, closures and open calls', () => {
+	const { schemas } = emitted(packetTypes + `
+		function mutate(p:Packet) { p.head.id++; return p.ok; }
+		function expose(p:Packet) { return { id:p.head.id, p }; }
+		function capture(p:Packet) { return () => p.head.id; }
+		function child(p:Packet) { const h=p.head; return { id:h.id, h }; }
+		function computed(p:Packet,k:'ok'|'unused') { return p[k]; }
+		function open(p:Packet) { return p.head.id; }
+		function relay(p:Packet) { return expose(p); }
+		const other=open;
+		let s='{}';
+		mutate(JSON.parse<Packet>(s));
+		expose(JSON.parse<Packet>(s));
+		capture(JSON.parse<Packet>(s));
+		child(JSON.parse<Packet>(s));
+		computed(JSON.parse<Packet>(s),'ok');
+		open(JSON.parse<Packet>(s));
+		relay(JSON.parse<Packet>(s));
+	`);
+	assert.deepEqual(schemas.map(s => s[0]), [1]);
+});
+
+test('private JSON consumers keep escaping subtrees and stop at recursive or deep forwarding', () => {
+	const { schemas } = emitted(packetTypes + `
+		function id(p:Packet) { return p.head.id; }
+		function keep(s:string) {
+			const p=JSON.parse<Packet>(s);
+			id(p);
+			return p.head;
+		}
+		function loop(p:Packet):number { return p.ok ? p.head.id : loop(p); }
+		function relay1(p:Packet) { return id(p); }
+		function relay2(p:Packet) { return relay1(p); }
+		function relay3(p:Packet) { return relay2(p); }
+		function relay4(p:Packet) { return relay3(p); }
+		let s='{}';
+		keep(s);
+		loop(JSON.parse<Packet>(s));
+		relay4(JSON.parse<Packet>(s));
+	`);
+	assert.deepEqual(schemas.map(s => s[0]).sort(), [1,2]);
+	assert.equal(schemas.find(s => s[0] === 2).at(-1), 1);
+});
+
 test('hot scalar decoder calls retain the complete schema and a bounded inline budget', () => {
 	const { schemas, code, sourceMap } = emitted(`
 		interface Packet { event: { reading: number }; tag: string }
