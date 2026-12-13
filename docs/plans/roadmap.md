@@ -41,25 +41,29 @@ image is the acceptance check for removal of unused firmware code and data.
 
 | Stage | Implemented and checked | What still needs evidence or a stronger proof |
 |---|---|---|
-| S2a · classes and objects | Stable local aliases retain field registers. A selector covers up to sixteen distinct tables, sharing one evaluated argument window. [Twelve distinct overrides](../../tests/fixtures/receiver-distinct.ts) took 24.874 µs per call on ES3C28P. | Larger sets can still share one inherited target. Varying targets above the limit use checked dispatch. Escaping objects retain identity. General mixed layouts and persistent module storage still need ownership proofs. |
-| S2b · typed JSON | Required, optional and reordered flat fields use explicit leaf actions, a bounded 64-key permutation and exact storage for escaped strings. [Mixed payload](../../tests/fixtures/typed-json-benchmark/mixed/main.ts) covers optional fields among required keys and retained results. | Larger or nested records keep general decoding. A mismatch replays the checked decoder for exact errors. Live service measurements still need the device owner. |
+| S2a · classes and objects | Stable local aliases retain field registers. A selector covers up to sixteen distinct tables, sharing one evaluated argument window. [Twelve read-only overrides](../../tests/fixtures/receiver-distinct.ts) now share arithmetic over scalar slots. ES3C28P measured 0.744 µs per call after selection. | Larger sets can still share one inherited target. Varying targets above the limit use checked dispatch. Escaping objects retain identity. General mixed layouts and persistent module storage still need ownership proofs. |
+| S2b · typed JSON | Required, optional and reordered flat fields use explicit leaf actions, a bounded 64-key permutation and exact storage for escaped strings. [Mixed payload](../../tests/fixtures/typed-json-benchmark/mixed/main.ts) uses compiled runs, an alternate order cache and inline text. Full records measured 81.547 µs. | Larger or nested records keep general decoding. A mismatch replays the checked decoder for exact errors. Live service measurements still need the device owner. |
 | S2c · sequences and collections | Stable cursor aliases can avoid setup copies. Dense numeric callbacks use native masks and shifts. [Single-use packed mappers](../../tests/packed-blocks.test.mjs) can share argument registers with up to three computed locals and bounded aliases. | Escape, reentry, mutation and overlapping writes still prevent borrowing across callbacks. Continue invalidating any span that can move. |
 | S2d · firmware dependencies | Direct-only registration, post-lowering pruning and inherited override selection have linked marker checks. [Mixed SDK test](../../tests/firmware-pruning.test.mjs) retains GPIO and excludes inactive GUI, network, audio and filesystem imports. | Preserve effectful initializers, open dynamic lookup, indirect event targets and unknown native dependencies. Check markers for each new driver family. |
-| S3a · calls and references | Shared tails have exact per-edge charges. [Repeated calls](../../tests/fixtures/reference-shared-benchmark.ts) can stage two argument roots from one owner after last-use checks on return and exception paths. | Other joins and changing roots need their own liveness proof. General reference SSA and unrestricted borrowing remain open. |
+| S3a · calls and references | Shared tails have exact per-edge charges. [Repeated calls](../../tests/fixtures/reference-shared-benchmark.ts) can stage two argument roots from one owner after last-use checks on return and exception paths. Small guarded returns can inline and preserve both owners. Proven numeric conversions stay native across scalar calls. | Other joins and changing roots need their own liveness proof. General reference SSA and unrestricted borrowing remain open. |
 | S3b · closures and bindings | Selected ABI2 signatures use direct shims. Numeric helpers in methods, nested events and async activations can reuse local slots. [Reset and disposal](../../tests/async-host.test.mjs) exercise separate live callback cells. | Retained callbacks keep their own lifetime. Arbitrary native reentry, mutable shared captures and general event entry points retain managed boundaries. |
 | S4 · async and generators | Private async factories can use required owner parameters, masks and shifts, retaining a live binding across queued mutations. Counted ranges, suspension masks and idle wakeups remain enabled. | Escaping protocols, observable accessors and arbitrary cancellation keep full protocol handling. Live Voice Assistant and Echo Bot tests require the owner. |
 | S5 · memory and flash | Private string choices reuse an ordinal across reordered or partially overlapping switches. Mixed record and list sizes reuse compatible blocks within the existing two-slot cap. Immutable tables and opt-in host panic symbols remain available. | Larger pools and stack records still require evidence of lifetime, stack bounds, throughput and memory. Dynamic values remain owner-local. |
 
 ### Suggested next implementation
 
-Use the [shared-owner probe](../../tests/fixtures/reference-shared-benchmark.ts)
-and [dispatch fixture](../../tests/fixtures/receiver-distinct.ts) as controls
-for removing the remaining managed entry boundaries at known targets.
-Keep the callee's observable throws, mutations, checkpoints and instruction
-charges. Require the [stack planner](../../tests/thread-stacks.test.mjs)
-and [hardware gates](#gate-rules) before expanding inline budgets.
-Use the [mixed JSON fixture](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
-to compare ordered, missing and reversed keys separately.
+Build on the [native receiver and telemetry controls](es3c28p-typed-checks.md#native-receivers-and-telemetry).
+The next proof should transfer the exact layout of an argument across every
+known call edge, including aliases. A guard like `read.count` can then use a
+fixed slot when the field is always an own data property. Preserve observable
+getters, throws, mutations, checkpoints and instruction charges. Require the
+[stack planner](../../tests/thread-stacks.test.mjs) and [hardware gates](#gate-rules)
+before expanding inline budgets. Measure escaping receivers with different
+method bodies separately from receivers that disappear.
+
+For JSON, compare alternating key orders and nested records with stable
+telemetry. Keep the existing full, partial and reversed probes. Measure
+the extra flash and peak heap of any new specialization.
 
 Track the [cycle collector](#7-hybrid-cycle-collection) separately.
 Preserve deterministic releases and prove acyclic programs can omit it.

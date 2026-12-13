@@ -80,6 +80,13 @@ const wide: u64 = u64(byte);     // checked conversion
 const exact: u64 = u64('18446744073709551615');
 ```
 
+The native compiler can lower a conversion to LLVM instructions if it proves
+that every possible input fits the destination. For example, converting a
+`u8` to `u32` can use zero extension, and converting an `i8` to `i32` can use
+sign extension. An `i16` going to `u32` still needs a check for negative
+values. Explicit `Number(value)` permits a lossy conversion. Converting
+a 64-bit integer to `f32` first rounds it to binary64, then to binary32.
+
 Use decimal strings for exact large 64-bit constants, especially when the text
 also passes through ordinary JavaScript tooling. Integer literals directly in a
 native typed context are parsed from their source text without first rounding

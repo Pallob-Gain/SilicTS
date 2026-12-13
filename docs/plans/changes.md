@@ -2183,3 +2183,11 @@ existing shared-window test uses a local statement to keep a real call.
 The ES3C28P shared-owner fixture improved from 17.754 to 10.405 µs per call
 including one throw per 1,024 iterations. The guard still needs a property
 read if the underlying record layout cannot be proved.
+
+### Device measurements and next proofs
+
+Updated the main benchmark table, [measurement details](es3c28p-typed-checks.md#native-receivers-and-telemetry),
+numeric guide and [remaining milestones](roadmap.md#remaining-work-from-s2a-to-s5).
+All three final benchmark packages matched their measured inputs byte for byte.
+The Display firmware was verified and restored on ES3C28P. Its USB console
+reported the touch counter and 100% brightness after restoration.

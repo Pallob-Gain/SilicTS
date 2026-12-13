@@ -65,14 +65,15 @@ a goal to measure separately for each workload.
 | Workload | Optimization | Before | After |
 | --- | --- | ---: | ---: |
 | [Local callback counter](docs/plans/es3c28p-typed-checks.md#native-bitwise-operations-in-calls) | Native bit masks with callback inlining | 10.780 µs | 0.142 µs |
-| [Method call with 12 possible overrides](docs/plans/es3c28p-typed-checks.md#class-dispatch-optional-json-and-shared-arguments) | Compiler-generated target selection | 75.984 µs | 24.874 µs |
-| [Parse a complete 22-field JSON record](docs/plans/es3c28p-typed-checks.md#class-dispatch-optional-json-and-shared-arguments) | Field decoding planned at build time | 209.938 µs | 112.563 µs |
+| [Read-only method with 12 possible overrides](docs/plans/es3c28p-typed-checks.md#native-receivers-and-telemetry) | Select the arithmetic inputs at construction | 24.874 µs | 0.744 µs |
+| [Parse a complete 22-field JSON record](docs/plans/es3c28p-typed-checks.md#native-receivers-and-telemetry) | Compiled field runs, numeric conversion and inline short strings | 112.563 µs | 81.547 µs |
+| [Guard and return an object](docs/plans/es3c28p-typed-checks.md#native-receivers-and-telemetry) | Inline the guard and reuse the caller's arguments | 17.754 µs | 10.405 µs |
 
-Static internal RAM was unchanged in these comparisons. The callback firmware
-shrank by 6,672 bytes, the method benchmark grew by 752 bytes and the JSON
-firmware stayed the same size. See the [measurement notes](docs/plans/es3c28p-typed-checks.md#native-bitwise-operations-in-calls)
-for the controls, sample counts and limitations. Use the simulator to check
-behavior and the target board to measure speed.
+Static internal RAM stayed the same in these comparisons. The method
+benchmark used 17,728 fewer flash bytes. The JSON firmware grew by 10,176
+bytes. See the [measurement notes](docs/plans/es3c28p-typed-checks.md#native-receivers-and-telemetry)
+for the workloads and limits. Use the simulator to check behavior and the
+target board to measure speed.
 
 ## What you can build
 

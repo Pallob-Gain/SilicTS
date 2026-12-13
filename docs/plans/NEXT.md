@@ -9,8 +9,9 @@ Continue through the final roadmap stage and its verification unless the user as
 ## Current work on dev
 
 The published `dev` checkpoint for this pass is `2ab92118e`. Follow
-the local history through `e29a5060c` for the compiler, emitter and
-firmware changes. Start with the [S2a through S5 status](roadmap.md#remaining-work-from-s2a-to-s5),
+the local history through `7ff25e6d0` for the compiler, emitter and
+firmware changes. The [receiver and JSON measurements](es3c28p-typed-checks.md#native-receivers-and-telemetry)
+cover scalar selection, numeric decoding, inline text and guarded calls. Start with the [S2a through S5 status](roadmap.md#remaining-work-from-s2a-to-s5),
 [change log](changes.md#native-ownership-and-specialization-follow-up)
 and [ES3C28P checks](es3c28p-typed-checks.md#ownership-and-specialization).
 Earlier sections below are historical. Do not replay old patches or
@@ -24,7 +25,7 @@ captures, machine-specific workflow output and private configuration local.
 
 - S2a and S2b include sixteen distinct method tables and up to 64
   optional or required flat JSON fields. Use matching compiler and
-  runtime builds for the high-bit optional leaf actions. Compare the
+  runtime builds for the optional flags and run lengths. Compare the
   twelve-override and interleaved JSON fixtures with their controls.
 - S2c and S2d cover typed packed callbacks, stable manual cursor windows,
   three-level overrides and direct-only registrations. Preserve insertion

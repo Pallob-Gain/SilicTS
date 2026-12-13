@@ -1186,3 +1186,51 @@ firmware directory and run `node --test --test-name-pattern=mixed tests/firmware
 The package shrank from 23,366 to 2,435 bytes with pruning. The linked
 checks confirmed the two live markers and GPIO selection. The unused
 class markers and GUI, networking, audio and filesystem features were absent.
+
+### Native receivers and telemetry
+
+These are successive builds of the three [earlier probes](#class-dispatch-optional-json-and-shared-arguments)
+on the same ES3C28P at 240 MHz with the speed profile, 32 KiB instruction
+cache and USB console. Each control is the last measured image for that
+workload. Each image has one capture. The measurements include loop
+overhead. They do not establish parity with C++ or Rust.
+
+| Workload | Control µs/op | Updated µs/op | Application bytes, control → updated | Static internal RAM |
+|---|---:|---:|---:|---:|
+| Read-only method, twelve alternatives | 24.874 | 0.744 | 593,248 → 575,520 | 76,271 |
+| Guard and return a reference | 17.754 | 10.405 | 585,360 → 585,024 | 76,271 |
+| Complete 22-field JSON record | 112.563 | 81.547 | 689,040 → 699,216 | 76,711 |
+| Four optional keys absent | 153.172 | 76.781 | 689,040 → 699,216 | 76,711 |
+| Remaining 18 keys reversed | 196.266 | 76.578 | 689,040 → 699,216 | 76,711 |
+
+- [Receiver selection](../../tests/fixtures/receiver-distinct.ts) uses
+  the median of rounds 2–13 divided by 768. Each group selects a receiver
+  before timing 64 calls. The overrides differ in data and share the
+  arithmetic. The compiler can erase the receiver and the call. All 14
+  rounds reached their checksums. Selection time, construction cost and
+  cases that must keep the object are outside this result.
+- [Reference forwarding](../../tests/fixtures/reference-shared-benchmark.ts)
+  uses the median of rounds 2–12 divided by 1,024. Each round caught one
+  throw and observed the correct update through both aliases. The guard
+  is inlined. Checking the field can still require a managed read.
+- [Typed JSON](../../tests/fixtures/typed-json-benchmark/mixed/main.ts)
+  uses the median of rounds 1–3 divided by 64 for each layout. Each group
+  warms its layout before timing. Decodes produce fresh objects, verify
+  keys and preserve the exact u64. A single cached alternate permutation
+  helps repeated input order. Cold and continuously changing layouts
+  need separate measurements.
+
+A hardware check of compiled field runs and numeric conversions alone
+measured 116.297, 94.953 and 95.469 µs respectively. The complete case
+regressed. Storing short text in the string handle removed the allocations
+for all four short labels in the full input. The final combination above
+improved all three cases. The JSON application costs 10,176 additional
+flash bytes. None of these probes uses external assets. Static RAM stayed
+constant for each pair. The cache needs additional runtime memory per
+eligible plan. Peak heap, stack and PSRAM were not measured in this run.
+
+To reproduce, compile each linked fixture with `node tools/silicts.mjs build`
+and `--target ES3C28P`. Build firmware with `--console usb --performance-profile speed`.
+Check the image with `node tools/verify-firmware.mjs` before flashing. Capture
+the completion markers and the per-round totals from the USB console. Keep
+the board and build profile unchanged for the control.
