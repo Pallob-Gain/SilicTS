@@ -43,14 +43,32 @@ const wrapper = node => ts.isParenthesizedExpression(node) || ts.isAsExpression(
 function factoryExits(body) {
 	const values = [];
 	let remaining = 64;
-	function walk(node) {
+	function statements(list, current) {
+		for (const statement of list) {
+			const fallsThrough = walk(statement, current);
+			if (!fallsThrough) return fallsThrough;
+		}
+		return true;
+	}
+	function walk(node, current) {
 		if (--remaining < 0) return;
-		if (ts.isBlock(node)) {
-			for (const statement of node.statements) {
-				const fallsThrough = walk(statement);
-				if (!fallsThrough) return fallsThrough;
+		if (ts.isBlock(node)) return statements(node.statements, current);
+		if (ts.isSwitchStatement(node)) {
+			// Every clause is a possible entry. Only the last clause can
+			// fall off the end, but any local break can leave the switch.
+			const context = { exits: false };
+			let hasDefault = false, fallsThrough = true;
+			for (const clause of node.caseBlock.clauses) {
+				if (--remaining < 0) return;
+				hasDefault ||= ts.isDefaultClause(clause);
+				fallsThrough = statements(clause.statements, context);
+				if (fallsThrough === undefined) return;
 			}
-			return true;
+			return !hasDefault || context.exits || fallsThrough;
+		}
+		if (ts.isBreakStatement(node) && !node.label && current) {
+			current.exits = true;
+			return false;
 		}
 		if (ts.isReturnStatement(node)) {
 			if (!node.expression) return;
@@ -61,7 +79,7 @@ function factoryExits(body) {
 		}
 		if (ts.isThrowStatement(node)) return false;
 		if (ts.isIfStatement(node)) {
-			const yes = walk(node.thenStatement), no = node.elseStatement ? walk(node.elseStatement) : true;
+			const yes = walk(node.thenStatement, current), no = node.elseStatement ? walk(node.elseStatement, current) : true;
 			if (yes !== undefined && no !== undefined) return yes || no;
 		}
 		if (ts.isVariableStatement(node) || ts.isExpressionStatement(node) || ts.isEmptyStatement(node)) return true;
@@ -210,6 +228,26 @@ export function directMethodSites(compiler, records, numberProducer) {
 		return members;
 	}
 
+	const guardIndex = new WeakMap();
+	function precedingGuard(block, statement) {
+		if (!guardIndex.has(block)) {
+			const before = new Map();
+			let prior;
+			function exits(node) {
+				if (node && ts.isBlock(node)) node = node.statements.at(-1);
+				return !!node && (ts.isReturnStatement(node) || ts.isThrowStatement(node));
+			}
+			for (const item of block.statements) {
+				if (prior) before.set(item, prior);
+				if (!ts.isIfStatement(item)) continue;
+				const yes = exits(item.thenStatement), no = exits(item.elseStatement);
+				if (yes !== no) prior = { test: item.expression, yes: no, prior };
+			}
+			guardIndex.set(block, before);
+		}
+		return guardIndex.get(block).get(statement);
+	}
+
 	// Reuse an existing branch. No extra type test is emitted and an
 	// annotation alone (including a narrowed Base) is never an exact target.
 	function guarded(receiver, name, members) {
@@ -217,12 +255,12 @@ export function directMethodSites(compiler, records, numberProducer) {
 		if (!binding || inputs.written.has(binding) ||
 			!(ts.isParameter(binding) || lexical(binding))) return;
 		let variants = choices.get(members);
-		for (let child = receiver, parent = child.parent; parent; child = parent, parent = parent.parent) {
-			if (ts.isFunctionLike(parent) || ts.isClassLike(parent)) break;
-			if (!ts.isIfStatement(parent) && !ts.isConditionalExpression(parent)) continue;
-			const test = parent.expression ?? parent.condition;
-			if (test === child || !ts.isBinaryExpression(test)) continue;
-			const yes = (parent.thenStatement ?? parent.whenTrue) === child;
+		function narrow(test, yes) {
+			while (wrapper(test) || ts.isPrefixUnaryExpression(test) && test.operator === ts.SyntaxKind.ExclamationToken) {
+				if (ts.isPrefixUnaryExpression(test)) { yes = !yes; test = test.operand; }
+				else test = test.expression;
+			}
+			if (!ts.isBinaryExpression(test)) return;
 			const left = declaration(test.left), op = test.operatorToken.kind;
 			if (op === (yes ? ts.SyntaxKind.EqualsEqualsEqualsToken : ts.SyntaxKind.ExclamationEqualsEqualsToken)) {
 				// The other operand must itself have a proven object origin.
@@ -231,13 +269,34 @@ export function directMethodSites(compiler, records, numberProducer) {
 				if (slot) return slot;
 			} else if (variants && op === ts.SyntaxKind.InstanceOfKeyword && left === binding) {
 				const target = layout(declaration(test.right));
-				if (!target) continue;
+				if (!target) return;
 				variants = variants.filter(variant => {
 					for (let current = variant; current; current = current.base) if (current === target) return yes;
 					return !yes;
 				});
 				const slot = variants[0]?.members.get(name);
 				if (slot && variants.every(v => v.members.get(name) === slot)) return slot;
+			}
+		}
+		for (let child = receiver, parent = child.parent; parent; child = parent, parent = parent.parent) {
+			if (ts.isFunctionLike(parent) || ts.isClassLike(parent)) break;
+			if (ts.isBlock(parent)) {
+				// A guard that returned or threw cannot reach this sibling.
+				// Only use tests from the same block and activation.
+				for (let guard = precedingGuard(parent, child), limit = 32; guard && limit--; guard = guard.prior) {
+					const slot = narrow(guard.test, guard.yes);
+					if (slot) return slot;
+				}
+			} else if (ts.isIfStatement(parent) || ts.isConditionalExpression(parent)) {
+				const test = parent.expression ?? parent.condition;
+				if (child === test) continue;
+				const slot = narrow(test, (parent.thenStatement ?? parent.whenTrue) === child);
+				if (slot) return slot;
+			} else if (ts.isBinaryExpression(parent) && parent.right === child) {
+				const op = parent.operatorToken.kind;
+				if (op !== ts.SyntaxKind.AmpersandAmpersandToken && op !== ts.SyntaxKind.BarBarToken) continue;
+				const slot = narrow(parent.left, op === ts.SyntaxKind.AmpersandAmpersandToken);
+				if (slot) return slot;
 			}
 		}
 	}

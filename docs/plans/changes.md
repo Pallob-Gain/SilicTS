@@ -2494,3 +2494,15 @@ skip registry accounting scans. The register still charges returned text.
 Discarded floats keep range checks where the token length or exponent
 could allow overflow. The 38 focused typed decoder tests cover a duplicate
 after 64 keys, float-array limits, permutations and original error paths.
+
+### S2a and S5 · Guarded receivers and grouped records
+
+Switch factories account for local breaks and normal exits. A stable
+receiver can use an existing early return, throw or short-circuit guard
+to select an inherited implementation. A possible override keeps normal
+dispatch. The release LLVM comparison covers both choices.
+
+On a grouped scalar allocation, a matching live page supplies its own
+slot descriptor without a temporary owner or displacement of the two
+ordinary cached layouts. Seven speed-feature heap tests passed, including
+three interleaved layouts, aliases, sparse releases and cleanup.

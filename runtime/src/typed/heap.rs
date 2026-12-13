@@ -149,6 +149,22 @@ impl Heap {
     }
 
     pub(crate) fn reserve_for(&mut self, layout: &LayoutRef, _batch: bool) -> ObjRef {
+        // A grouped page owns its descriptors. Take the common path before
+        // touching the independent two-layout cache or cloning a single-slot
+        // descriptor. An interleaved layout must not evict a live partial page.
+        #[cfg(feature = "reuse-scalar-block")]
+        let start_batch = _batch && match self.2.as_mut() {
+            Some(batch) if batch.slots[0].layout.same(layout) => {
+                if batch.slots[0].totals.live.get() >= GROUP {
+                    if let Some(value) = batch.take(charge(layout)) {
+                        return value;
+                    }
+                }
+                false
+            }
+            Some(batch) => batch.next == GROUP || batch.current.strong_count() == 0,
+            None => true,
+        };
         if self.0.as_ref().is_none_or(|d| !d.layout.same(layout)) {
             #[cfg(feature = "reuse-scalar-block")]
             std::mem::swap(&mut self.0, &mut self.1);
@@ -165,20 +181,13 @@ impl Heap {
                 }));
             }
         }
-        let descriptor = self.0.as_ref().unwrap().clone();
+        let descriptor = self.0.as_ref().unwrap();
         let totals = &descriptor.totals;
         let count = layout.byte_len() / 8;
         #[cfg(feature = "reuse-scalar-block")]
-        // Interleaved layouts can finish the current page without churning
-        // its descriptors. Once full, let the next layout claim the batch.
-        if _batch && count <= 6 && totals.live.get() >= GROUP
-            && self.2.as_ref().is_none_or(|b| b.next == GROUP
-                || b.slots[0].layout.same(layout) || b.current.strong_count() == 0)
-        {
-            if self.2.as_ref().is_none_or(|b| !b.slots[0].layout.same(layout)) {
-                self.2 = Some(Box::new(Batch::new(&descriptor)));
-            }
-            if let Some(value) = self.2.as_mut().unwrap().take(charge(layout)) {
+        if start_batch && count <= 6 && totals.live.get() >= GROUP {
+            let batch = self.2.insert(Box::new(Batch::new(descriptor)));
+            if let Some(value) = batch.take(charge(layout)) {
                 return value;
             }
         }
@@ -191,7 +200,7 @@ impl Heap {
         // change. Padding is never copied to a caller or used for equality.
         totals.bytes.set(totals.bytes.get() + charge(layout));
         totals.live.set(totals.live.get() + 1);
-        ObjRef { words, descriptor }
+        ObjRef { words, descriptor: descriptor.clone() }
     }
 }
 
@@ -457,6 +466,23 @@ mod tests {
         assert_eq!(owner.unused.get(), all.len() * (GROUP - 1) * 32);
         drop(all);
         assert_eq!((owner.reserved_slack.get(), owner.unused.get()), (0, 0));
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn grouped_hits_preserve_both_interleaved_layout_descriptors() {
+        let mut heap = Heap::default();
+        let shape = |name: &str| LayoutRef::new(Layout::new(vec![(name.into(), 11)]).unwrap());
+        let (a, b, c) = (shape("a"), shape("b"), shape("c"));
+        let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&a)).collect();
+        let first = heap.reserve_for(&a, true);
+        let other = [heap.reserve_for(&b, true), heap.reserve_for(&c, true)];
+        let next = heap.reserve_for(&a, true);
+        assert!(Rc::ptr_eq(&first.words, &next.words));
+        assert!(Rc::ptr_eq(heap.0.as_ref().unwrap(), &other[1].descriptor));
+        assert!(Rc::ptr_eq(heap.1.as_ref().unwrap(), &other[0].descriptor));
+        drop((warm, first, next, other));
+        assert_eq!((heap.live(), heap.bytes()), (0, 0));
     }
 
     #[cfg(feature = "reuse-scalar-block")]

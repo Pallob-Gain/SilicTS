@@ -60,6 +60,56 @@ test('private factories share inherited targets only across proven normal exits'
 	], () => {});
 });
 
+const guardedFactories = `
+class Sensor { read() { return 'base'; } }
+class A extends Sensor {}
+class B extends Sensor {}
+class C extends Sensor { override read() { return 'override'; } }
+function selectSensor(i:number):Sensor {
+	switch (i) {
+		case 0: case 1: return new A();
+		case 2: break;
+		default: throw new Error('no sensor');
+	}
+	return new B();
+}
+function shared(i:number) { return selectSensor(i).read(); }
+function withBreak(i:number):Sensor {
+	switch (i) {
+		case 0: if (i === 0) break;
+		default: return new A();
+	}
+	return new C();
+}
+function uncertain(i:number) { return withBreak(i).read(); }
+function guarded(sensor:Sensor) {
+	if (!(sensor instanceof C)) return sensor.read();
+	return sensor.read();
+}
+function combined(sensor:Sensor) {
+	return sensor instanceof C && sensor.read() === 'override';
+}
+function fallsThrough(sensor:Sensor) {
+	if (sensor instanceof C) { console.log('fallthrough'); }
+	return sensor.read();
+}
+console.log(shared(1), shared(2), uncertain(0), uncertain(1));
+console.log(guarded(new A()), guarded(new C()), combined(new B()), combined(new C()));
+console.log(fallsThrough(new A()), fallsThrough(new C()));
+`;
+
+test('switch exits, early returns and short-circuit guards prove direct receiver targets', async t => {
+	const {body, targets} = inspect(guardedFactories);
+	assert.ok(targets('shared').includes('Sensor_read'));
+	assert.ok(body('uncertain').some(i => i.op === OP.INVOKE_METHOD));
+	assert.deepEqual(targets('guarded').filter(name => name.endsWith('_read')), ['Sensor_read', 'C_read']);
+	assert.ok(!body('guarded').some(i => i.op === OP.INVOKE_METHOD));
+	assert.deepEqual(targets('combined').filter(name => name.endsWith('_read')), ['C_read']);
+	await compareTyped(t, guardedFactories, [
+		'base base override base', 'base override false true', 'fallthrough', 'base override',
+	], () => {});
+});
+
 const mixed = `
 class Sample {label='idle'; constructor(public x:number, public values:number[]){}}
 class Meter {
