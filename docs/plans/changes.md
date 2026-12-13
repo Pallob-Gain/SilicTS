@@ -2778,3 +2778,7 @@ Successful synchronous callbacks and binding entries may return cleared register
 ### Required scalar through nested aliases
 
 Direct child bindings can collapse to a required scalar. A hot private decoder can inline a chain of up to four immutable bindings only when the return site is the exact selected leaf. Validation still covers unselected fields. Number runs in discarded subtrees reuse the validated mantissa prefix. The focused Rust decoder tests, 49 combined checks and 16 projection tests passed. The first device run with alias projection measured 813.5 µs per eight validated messages, before expanding private wrappers.
+
+### S4 private cursor and range extensions
+
+Inline eligible stepped ranges while preserving argument snapshots, end tests, induction order, breaks and async turns. A direct synchronous generator with unobservable completion can feed a for-await loop through its value/done pair. Keep the complete protocol for delegation, aliases and observable returns. All 16 focused range, cursor and state tests passed, including native rejection and abrupt-close handling.

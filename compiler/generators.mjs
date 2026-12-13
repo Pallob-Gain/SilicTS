@@ -2,12 +2,184 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { ITERATION } from './iterators.mjs';
+
+// Only a private numeric induction variable, immutable argument snapshots and
+// finite numeric literals are permitted here. Never infer purity from the
+// declared Generator type. Public cursors, captures and cleanup keep the
+// ordinary suspension protocol.
+function rangePlan(compiler, decl) {
+    const k = ts.SyntaxKind, parameters = decl.parameters;
+    if (!parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
+        !p.initializer && !p.dotDotDotToken && !p.questionToken && p.type?.kind === k.NumberKeyword)) return;
+    const symbols = parameters.map(p => compiler.resolveSymbol(p.name));
+    if (symbols.some(s => !s) || new Set(symbols).size !== symbols.length) return;
+    const strip = expr => {
+        while (expr && ts.isParenthesizedExpression(expr)) expr = expr.expression;
+        return expr;
+    };
+    const symbol = expr => ts.isIdentifier(expr) ? compiler.resolveSymbol(expr) : undefined;
+    const statements = decl.body.statements;
+    const loop = statements.at(-1);
+    if (!loop || !(ts.isForStatement(loop) || ts.isWhileStatement(loop))) return;
+    const parts = ts.isBlock(loop.statement) ? loop.statement.statements : [loop.statement];
+    if (!parts.length || !ts.isExpressionStatement(parts[0])) return;
+    const item = strip(parts[0].expression);
+    if (!ts.isYieldExpression(item) || item.asteriskToken || !item.expression) return;
+    let yielded = item.expression, advanceFirst = false;
+    let initializer, condition, update;
+    if (ts.isForStatement(loop)) {
+        if (statements.length !== 1 || parts.length !== 1) return;
+        ({ initializer, condition, incrementor: update } = loop);
+    } else {
+        if (statements.length === 2 && ts.isVariableStatement(statements[0])) {
+            initializer = statements[0].declarationList;
+        } else if (statements.length !== 1) return;
+        condition = loop.expression;
+        if (parts.length === 2 && ts.isExpressionStatement(parts[1])) {
+            update = parts[1].expression;
+        } else if (parts.length === 1) {
+            // while (n > 0) yield n--; and while (i < end) yield ++i;
+            update = strip(yielded);
+            if (!ts.isPostfixUnaryExpression(update) && !ts.isPrefixUnaryExpression(update)) return;
+            advanceFirst = ts.isPrefixUnaryExpression(update);
+            yielded = update.operand;
+        } else return;
+    }
+    condition = strip(condition);
+    update = strip(update);
+    if (!condition || !ts.isBinaryExpression(condition) || !update) return;
+    const comparison = condition.operatorToken.kind;
+    if (![k.LessThanToken, k.LessThanEqualsToken, k.GreaterThanToken, k.GreaterThanEqualsToken].includes(comparison)) return;
+    const target = ts.isBinaryExpression(update) ? strip(update.left) :
+        ts.isPrefixUnaryExpression(update) || ts.isPostfixUnaryExpression(update) ? strip(update.operand) : undefined;
+    if (!target) return;
+    const index = symbol(target);
+    if (!index) return;
+    let name, initial;
+    if (initializer) {
+        if (!ts.isVariableDeclarationList(initializer) || !(initializer.flags & ts.NodeFlags.Let) ||
+            initializer.declarations.length !== 1) return;
+        const variable = initializer.declarations[0];
+        if (!ts.isIdentifier(variable.name) || symbol(variable.name) !== index ||
+            (variable.type && variable.type.kind !== k.NumberKeyword) || !variable.initializer) return;
+        name = variable.name;
+        initial = strip(variable.initializer);
+    } else {
+        // The sole writable parameter also needs a private induction slot.
+        if (!ts.isWhileStatement(loop) || !symbols.includes(index)) return;
+        name = parameters[symbols.indexOf(index)].name;
+        initial = name;
+    }
+    const operand = expr => {
+        expr = strip(expr);
+        const parameter = symbols.indexOf(symbol(expr));
+        if (parameter !== -1 && symbols[parameter] !== index) return { parameter };
+        let sign = 1;
+        if (ts.isPrefixUnaryExpression(expr) && [k.MinusToken, k.PlusToken].includes(expr.operator)) {
+            sign = expr.operator === k.MinusToken ? -1 : 1;
+            expr = strip(expr.operand);
+        }
+        if (ts.isNumericLiteral(expr) && Number.isFinite(Number(expr.text))) return { literal: sign * Number(expr.text) };
+    };
+    const begin = initializer ? operand(initial) : { parameter: symbols.indexOf(index) };
+    const indexLeft = symbol(strip(condition.left)) === index;
+    if (!indexLeft && symbol(strip(condition.right)) !== index) return;
+    const limit = operand(indexLeft ? condition.right : condition.left);
+    if (!begin || !limit) return;
+    let addition, stride;
+    if (ts.isBinaryExpression(update)) {
+        const op = update.operatorToken.kind;
+        if (op === k.EqualsToken) {
+            const rhs = strip(update.right);
+            if (!ts.isBinaryExpression(rhs) || symbol(strip(rhs.left)) !== index ||
+                ![k.PlusToken, k.MinusToken].includes(rhs.operatorToken.kind)) return;
+            addition = rhs.operatorToken.kind === k.PlusToken;
+            stride = operand(rhs.right);
+        } else {
+            if (op !== k.PlusEqualsToken && op !== k.MinusEqualsToken) return;
+            addition = op === k.PlusEqualsToken;
+            stride = operand(update.right);
+        }
+    } else {
+        if (update.operator !== k.PlusPlusToken && update.operator !== k.MinusMinusToken) return;
+        addition = update.operator === k.PlusPlusToken;
+        stride = { literal: 1 };
+    }
+    if (!stride) return;
+    // Bound source duplication. In particular no call, property, assignment
+    // or secondary suspension may be moved into the consuming loop.
+    let budget = 9;
+    const projection = expr => {
+        if (--budget < 0) return false;
+        expr = strip(expr);
+        if (ts.isNumericLiteral(expr) || symbol(expr) === index || symbols.includes(symbol(expr))) return true;
+        if (ts.isPrefixUnaryExpression(expr) && [k.TildeToken, k.PlusToken, k.MinusToken].includes(expr.operator))
+            return projection(expr.operand);
+        return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken,
+            k.AmpersandToken, k.BarToken, k.CaretToken, k.LessThanLessThanToken,
+            k.GreaterThanGreaterThanToken, k.GreaterThanGreaterThanGreaterThanToken].includes(expr.operatorToken.kind) &&
+            projection(expr.left) && projection(expr.right);
+    };
+    if (!projection(yielded)) return;
+    // Preserve the comparison independently of the step. Zero, signed and
+    // fractional steps must use the source arithmetic, never a trip count.
+    const reversed = comparison === k.GreaterThanToken || comparison === k.GreaterThanEqualsToken;
+    const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
+    return { name, begin, limit, stride, addition, advanceFirst, yielded, condition, update,
+        indexFirst: indexLeft !== reversed, inclusive };
+}
+
 export class GeneratorLanguage {
     constructor(compiler){this.compiler=compiler;}
     get protocol(){return this.compiler.collectionLanguage.protocol;}
     get lib(){return this.compiler.libraryLanguage;}
     equal(fn,value,constant,node){const result=fn.register(node);fn.emit(OP.EQ,result,value,fn.loadConstant(constant,node));return result;}
     suspend(fn,value,node,raw=false){const sent=fn.register(node),kind=fn.register(node);fn.emit(OP.GENERATOR_YIELD,sent,value,kind|(raw?65536:0));return {sent,kind};}
+    rangeLoop(fn, node, source) {
+        if (this.compiler.packageVersion !== 38 || fn.fixedRegisters) return;
+        const op = fn.instructions.at(-1);
+        let call = node.expression;
+        while (ts.isParenthesizedExpression(call)) call = call.expression;
+        if (op?.[0] !== OP.GENERATOR_CALL || op[1] !== source ||
+            !ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isIdentifier(call.expression) ||
+            call.arguments.length > 4 || (op[3] >>> 16) !== call.arguments.length ||
+            call.arguments.some(ts.isSpreadElement)) return;
+        const decl = this.compiler.graph.functionDeclaration(call.expression);
+        if (!decl?.asteriskToken || !ts.isFunctionDeclaration(decl) || !ts.isSourceFile(decl.parent) ||
+            decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) || !decl.body ||
+            decl.parameters.length !== call.arguments.length) return;
+        const plan = rangePlan(this.compiler, decl);
+        if (!plan) return;
+        const { name, begin, limit, stride, addition, advanceFirst, yielded, condition, update, indexFirst, inclusive } = plan;
+        // All arguments have already run in source order. Keep the original
+        // instruction position and copy the index into the former result slot.
+        const args = op[3] & 0xffff, index = source;
+        fn.instructions[fn.instructions.length - 1] = begin.parameter === undefined
+            ? [OP.CONST, index, this.compiler.constant(begin.literal, node), 0]
+            : [OP.MOVE, index, args + begin.parameter, 0];
+        const read = input => input.parameter === undefined ? fn.loadConstant(input.literal, node) : args + input.parameter;
+        const bound = read(limit), amount = read(stride);
+        const more = fn.register(node), start = fn.instructions.length;
+        fn.emit(inclusive ? OP.LE : OP.LT, more, indexFirst ? index : bound, indexFirst ? bound : index, condition);
+        const exhausted = fn.emit(OP.JUMP_FALSE, more);
+        const advance = () => fn.emit(addition ? OP.ADD : OP.SUB, index, index, amount, update);
+        if (advanceFirst) advance();
+        fn.scopes.push(new Map());
+        decl.parameters.forEach((parameter, i) => fn.bind(parameter.name, { register: args + i }));
+        fn.bind(name, { register: index });
+        const value = fn.expression(yielded);
+        fn.scopes.pop();
+        if (!advanceFirst) advance();
+        if (!node.awaitModifier) return { record: { builtin: true }, start, value, exits: [exhausted] };
+        // AsyncFromSync also runs both jobs on exhaustion. Define the dead
+        // value on that edge without evaluating the source yield expression.
+        const ready = fn.emit(OP.JUMP);
+        fn.patch(exhausted);
+        fn.emit(OP.CONST, value, this.compiler.constant(0, node));
+        fn.patch(ready);
+        this.protocol.awaitScalarPair(fn, value, more, node);
+        return { record: { builtin: true, awaiting: true, range: true }, start, value, exits: [fn.emit(OP.JUMP_FALSE, more)] };
+    }
     expression(fn,node){
         if(ts.isPropertyAccessExpression(node)&&['iterator','asyncIterator'].includes(node.name.text)&&this.lib.global(node.expression,'Symbol'))return this.protocol.symbol(fn,node.name.text==='iterator'?1:2,node);
         if(ts.isElementAccessExpression(node)&&(this.compiler.checker.getTypeAtLocation(node.argumentExpression).flags&ts.TypeFlags.ESSymbolLike))return this.lib.get(fn,fn.expression(node.expression),fn.expression(node.argumentExpression),node);

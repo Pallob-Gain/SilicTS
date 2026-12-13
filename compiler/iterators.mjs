@@ -315,7 +315,13 @@ export class IteratorLanguage {
 	}
 	unwrapSync(fn,result,node,record){
 		const done=this.lib.truthy(fn,this.lib.get(fn,result,fn.loadConstant('done',node),node),node);
-		const value=this.lib.get(fn,result,fn.loadConstant('value',node),node),promise=fn.register(node);fn.emit(OP.PROMISE_RESOLVE,promise,value);
+		const value=this.lib.get(fn,result,fn.loadConstant('value',node),node);
+		return this.unwrapSyncStep(fn, value, done, node, record);
+	}
+	// A direct synchronous generator cursor already snapshots both slots.
+	// Keep the original promise reaction, rejection cleanup and job order.
+	unwrapSyncStep(fn, value, done, node, record) {
+		const promise=fn.register(node);fn.emit(OP.PROMISE_RESOLVE,promise,value);
 		const missing=this.lib.undefined(fn,node),pending=this.compiler.asyncLanguage.promiseOperation(fn,0,[promise,missing,missing],node),unwrapped=fn.register(node);
 		if(record&&!record.builtin){
             const error=fn.register(node),handler=fn.beginHandler(node,error);fn.emit(OP.AWAIT,unwrapped,pending);handler.end=fn.instructions.length;fn.tryDepth--;const success=fn.emit(OP.JUMP);handler.catchPC=fn.instructions.length;
