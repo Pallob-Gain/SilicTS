@@ -2746,3 +2746,7 @@ Let the first executed write obtain one checked pointer. Later operations can re
 ### Two-input native view operations
 
 Use explicit internal tags for ordinary byte and numeric views. Prove window lengths independently, compare a shared index once and retain the source order for aliases. Test ordered overlapping writes, clamped bytes, Float32 and Uint16 inputs, Float64 output and a shorter destination. Runtime and linked transform checks passed.
+
+### Local callback reachability
+
+Small local numeric functions can follow immutable aliases in a single activation. Share the expansion budget across all calls. Exclude unreachable captures from cell planning and omit inert unused callbacks, including dependencies used only by their bodies. The three-callback control package went from 1,293 to 645 bytes. Fourteen local callback tests passed.

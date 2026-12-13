@@ -10,6 +10,19 @@ const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(
 const ancestor = (node, parent) => { for (let current = node; current; current = current.parent) if (current === parent) return true; return false; };
 const owner = node => { for (let current = node.parent; current; current = current.parent) if (isFunction(current) || ts.isSourceFile(current)) return current; };
 
+// Match the statements and declarations emitted by the compiler. A name
+// seen solely in a discarded callback or build-time branch must not give
+// the live owner an extra captured cell or a receiver argument.
+function compiledNode(compiler, node) {
+	while (node && ts.isIfStatement(node)) {
+		const selected = compiler.typeFlow?.selectedBranches.get(node);
+		if (selected === undefined) break;
+		node = selected;
+	}
+	if (node && !compiler.unusedClassMembers?.has(node) && !compiler.unusedClasses?.has(node) &&
+		!compiler.unusedModuleValues?.has(node)) return node;
+}
+
 export class AsyncLanguage {
 	constructor(compiler) {
 		this.compiler = compiler;
@@ -63,11 +76,11 @@ export class AsyncLanguage {
 	scanCaptures(root) {
 		const reachable = new Set();
 		const visit = node => {
+			node = compiledNode(this.compiler, node);
+			if (!node) return;
 			if (ts.isExpressionWithTypeArguments(node)) return visit(node.expression);
 			if (this.compiler.graph.namespaces.has(node)) return;
 			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
-			// Pruned classes and members are never compiled.
-			if(this.compiler.unusedClassMembers?.has(node)||this.compiler.unusedClasses?.has(node)||this.compiler.unusedModuleValues?.has(node))return;
 			if (this.compiler.packageVersion === 38 && ts.isVariableDeclaration(node) && !this.localArrows.has(node)) {
 				const plan = localArrow(this.compiler, node);
 				if (plan) {
@@ -159,7 +172,12 @@ export class AsyncLanguage {
 			fn.fail(declaration, 'Callbacks require a supported function body');
 		const parameters=[...declaration.parameters].filter(parameter=>parameter.name?.text!=='this');
 		let thisUsed=false;
-		const scanThis=item=>{if(item!==declaration.body&&isFunction(item)&&!ts.isArrowFunction(item))return;if(item.kind===ts.SyntaxKind.ThisKeyword||item.kind===ts.SyntaxKind.SuperKeyword)thisUsed=true;ts.forEachChild(item,scanThis);};
+		const scanThis = item => {
+			item = compiledNode(compiler, item);
+			if (!item || item !== declaration.body && isFunction(item) && !ts.isArrowFunction(item)) return;
+			if (item.kind === ts.SyntaxKind.ThisKeyword || item.kind === ts.SyntaxKind.SuperKeyword) thisUsed = true;
+			ts.forEachChild(item, scanThis);
+		};
 		scanThis(declaration.body);
 		const captureThis=ts.isArrowFunction(declaration)&&thisUsed&&fn.thisRegister!==undefined;
 		const receivesThis=!ts.isArrowFunction(declaration)&&(thisUsed||declaration.parameters.some(parameter=>parameter.name?.text==='this'));
@@ -167,12 +185,12 @@ export class AsyncLanguage {
 		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
 		if(lexicalClass&&compiler.classes.needsEnvironment(lexicalClass,declaration)){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
 		const visit = item => {
+			item = compiledNode(compiler, item);
+			if (!item) return;
 			// Match scanCaptures: a decorator's nested this: Class annotation
 			// names a type only. Its closure never reads the class cell.
 			if (ts.isExpressionWithTypeArguments(item)) return visit(item.expression);
 			if (ts.isTypeNode(item) || ts.isInterfaceDeclaration(item) || ts.isTypeAliasDeclaration(item)) return;
-			// Pruned classes and members capture nothing: they are never compiled.
-			if (compiler.unusedClassMembers?.has(item) || compiler.unusedClasses?.has(item)) return;
 			// A proven class test consumes the receiver's selector or tag.
 			// No constructor reference crosses this call boundary.
 			if (compiler.classGuards?.has(item)) { visit(item.left); return; }
@@ -227,8 +245,19 @@ export class AsyncLanguage {
 		return callee;
 	}
 	bindLocalArrow(fn, declaration) {
+		if (this.compiler.unusedModuleValues?.has(declaration)) return true;
 		const plan = this.localArrows.get(declaration);
 		if (!plan) {
+			// An alias only inherits an already bound plan. A failed capture
+			// proof at the original declaration keeps ordinary closure identity.
+			const init = declaration.initializer;
+			if (init && ts.isIdentifier(init)) {
+				const directArrow = fn.local(init)?.directArrow;
+				if (directArrow?.aliases.has(declaration)) {
+					fn.bind(declaration.name, { mutable: false, directArrow });
+					return true;
+				}
+			}
 			const packed = this.compiler.packageVersion === 38 && namedPackedCallback(this.compiler, declaration);
 			if (!packed) return false;
 			for (const entry of packed) this.packedCallbacks.set(entry.argument, entry);
@@ -262,7 +291,7 @@ export class AsyncLanguage {
 			callee.captureCount = 0;
 		}
 		this.use(fn, declaration);
-		fn.bind(declaration.name, { mutable: false, directArrow: { callee, prefix, inline: plan.inline } });
+		fn.bind(declaration.name, { mutable: false, directArrow: { callee, prefix, inline: plan.inline, aliases: plan.aliases } });
 		return true;
 	}
 	closure(fn, declaration, node = declaration) {

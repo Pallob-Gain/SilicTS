@@ -96,9 +96,32 @@ function inlineOf(compiler, declaration, calls, owner) {
 		return { expression, captures, argumentsUsed };
 }
 
+// Gather same-block, inferred const aliases before inspecting references.
+// An earlier nested callback can capture a later alias, so extending the
+// set while visiting uses in source order would miss a real escape.
+function arrowBindings(compiler, declaration, symbol, block) {
+	const bindings = new Map([[symbol, declaration]]);
+	const names = new Set([declaration.name.text]), aliases = new Set();
+	if (declaration.initializer.parameters.length) for (const statement of block.statements) {
+		if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+		for (const item of statement.declarationList.declarations) {
+			const init = item.initializer;
+			if (!init || !ts.isIdentifier(init) || !names.has(init.text) || item.type || !ts.isIdentifier(item.name)) continue;
+			const origin = bindings.get(compiler.resolveSymbol(init));
+			if (!origin || origin.end > item.pos) continue;
+			const alias = compiler.resolveSymbol(item.name);
+			if (bindings.size >= 8 || alias?.declarations?.length !== 1 || bindings.has(alias)) return;
+			names.add(item.name.text);
+			bindings.set(alias, item);
+			aliases.add(item);
+		}
+	}
+	return { bindings, names, aliases };
+}
+
 // Inspect every reference, including shorthand escapes and unreachable code.
 // The declaration must dominate every call in the same ordinary activation.
-// Keep aliases, deferred scopes, optional chains and spread on the closure path.
+// Keep deferred scopes, optional chains and spread on the closure path.
 export function localArrow(compiler, declaration) {
 	const arrow = declaration.initializer, statement = declaration.parent.parent;
 	if (!arrow || !ts.isArrowFunction(arrow) || !(declaration.parent.flags & ts.NodeFlags.Const) ||
@@ -112,12 +135,16 @@ export function localArrow(compiler, declaration) {
 		arrow.parameters.some(p => !ts.isIdentifier(p.name) || p.type?.kind !== ts.SyntaxKind.NumberKeyword ||
 			p.initializer || p.dotDotDotToken || p.questionToken)) return;
 	const symbol = compiler.resolveSymbol(declaration.name), calls = [];
-	if (!symbol) return;
+	if (symbol?.declarations?.length !== 1) return;
+	const group = arrowBindings(compiler, declaration, symbol, block);
+	if (!group) return;
+	const { bindings, names, aliases } = group;
 	function invalid(node) {
-		if (ts.isIdentifier(node) && node !== declaration.name && node.text === declaration.name.text &&
-			compiler.resolveSymbol(node) === symbol) {
+		if (ts.isIdentifier(node) && names.has(node.text)) {
+			const origin = bindings.get(compiler.resolveSymbol(node));
+			if (!origin || origin.name === node || aliases.has(node.parent) && node.parent.initializer === node) return;
 			const call = node.parent;
-			if (node.pos < declaration.end || !ts.isCallExpression(call) || call.expression !== node ||
+			if (node.pos < origin.end || !ts.isCallExpression(call) || call.expression !== node ||
 				call.questionDotToken || call.typeArguments || call.arguments.length !== arrow.parameters.length ||
 				call.arguments.some(ts.isSpreadElement)) return true;
 			for (let parent = call.parent; parent !== block; parent = parent.parent) {
@@ -135,7 +162,7 @@ export function localArrow(compiler, declaration) {
 	if (!inline && (!arrow.parameters.length || owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
 		!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
 		owner.parent.languageVariant === ts.LanguageVariant.JSX)) return;
-	return { arrow, inline };
+	return { arrow, inline, aliases };
 }
 
 export function callLocalArrow(fn, node, local) {

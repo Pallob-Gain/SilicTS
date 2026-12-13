@@ -54,6 +54,24 @@ export function inertModuleValues(compiler) {
 			ts.isPropertyAssignment(p) && !ts.isComputedPropertyName(p.name) &&
 			p.name.text !== '__proto__' && inert(p.initializer));
 	}
+	// A block-local closure has no effects until it is called. Include its
+	// declaration in the same reachability traversal as module data, so a
+	// discarded callback chain cannot keep imports or captured tables alive.
+	// Only plain function expressions are inert here. Never move a read or
+	// omit an initializer that may execute application code.
+	const visit = node => {
+		if (ts.isVariableStatement(node) && ts.isBlock(node.parent) &&
+			node.declarationList.flags & ts.NodeFlags.Const) {
+			for (const decl of node.declarationList.declarations) {
+				if (!ts.isIdentifier(decl.name) || !decl.initializer || decl.type) continue;
+				const init = unparen(decl.initializer);
+				if ((ts.isArrowFunction(init) || ts.isFunctionExpression(init)) &&
+					compiler.resolveSymbol(decl.name)?.declarations?.length === 1) candidates.add(decl);
+			}
+		}
+		ts.forEachChild(node, visit);
+	};
+	for (const source of compiler.graph.files) visit(source);
 	for (const decl of compiler.graph.constants.values()) {
 		if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer &&
 			ts.isVariableDeclarationList(decl.parent) && (decl.parent.flags & ts.NodeFlags.Const) &&

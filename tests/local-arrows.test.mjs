@@ -280,3 +280,128 @@ test('retained callbacks keep separate iteration captures and late mutation', as
 	assert.ok(body('retain').some(i => i.op === OP.CLOSURE));
 	await check(t, binary, '15');
 });
+
+test('closed numeric callback aliases share one expansion budget and current mutable bindings', async t => {
+	const { binary, body, functions } = compile(`
+		function twice(seed:number) {
+			let sum = seed;
+			const update = (n:number) => { sum += n; return sum; };
+			const first = update, other = first;
+			const old = first(++sum);
+			{ const sum = 3; return old + other(sum); }
+		}
+		function repeated() {
+			let n = 1;
+			const add = (x:number) => n += x;
+			const a = add, b = a;
+			return add(1) + a(2) + b(3);
+		}
+		console.log(twice(2), repeated());`);
+	assert.ok(!body('twice').some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE, OP.CALL].includes(i.op)));
+	assert.ok(!body('repeated').some(i => [OP.CLOSURE, OP.INVOKE].includes(i.op)));
+	assert.equal(body('repeated').filter(i => i.op === OP.CALL).length, 3);
+	assert.equal(functions.filter(f => f.name.startsWith('callback_')).length, 1);
+	await check(t, binary, '15 13');
+});
+
+test('earlier nested observers, escaped aliases and late captures preserve closure identity', async t => {
+	const { binary, body } = compile(`
+		function ahead() {
+			const observe = () => relay(2);
+			const f = (n:number) => n * 3;
+			const relay = f;
+			return relay(1) + observe();
+		}
+		function escaped() {
+			const f = (n:number) => n * 4;
+			const alias = f;
+			const table = { alias };
+			return table.alias === f ? alias(2) + table.alias(1) : -1;
+		}
+		function late() {
+			const f = (n:number) => n + offset;
+			const alias = f;
+			let offset = 7;
+			return alias(1);
+		}
+		console.log(ahead(), escaped(), late());`);
+	for (const name of ['ahead', 'escaped', 'late']) {
+		assert.ok(body(name).some(i => i.op === OP.CLOSURE), name);
+		assert.ok(body(name).some(i => i.op === OP.INVOKE), name);
+	}
+	await check(t, binary, '9 12 8');
+});
+
+test('a discarded local callback chain drops its tables, captures and native import', async t => {
+	const source = `
+		import { setBrightness } from '@silicts/display';
+		const data = ['EXTRA_PAYLOAD'];
+		function dark() { setBrightness(60); return data[0]; }
+		function read(start:number) {
+			const inspect = () => dark() + start;
+			const hidden = function() { return inspect() + 'EXTRA_FUNCTION'; };
+			const add = (n:number) => start + n;
+			const alias = add;
+			const relay = alias;
+			return relay(2) + alias(3);
+		}
+		console.log(read(4));`;
+	const options = { fileName: 'prune.ts', packageVersion: 38, target: 'ES3C28P' };
+	const current = compileSourceArtifact(source, options);
+	const control = compileSourceArtifact(source, { ...options, prune: false });
+	for (const marker of ['EXTRA_PAYLOAD', 'EXTRA_FUNCTION', 'uvm.display.brightness.set']) {
+		assert.ok(control.binary.includes(marker), marker);
+		assert.ok(!current.binary.includes(marker), marker);
+	}
+	assert.deepEqual(current.sourceMap.functions.map(fn => fn.name).sort(), ['read', 'startup']);
+	assert.ok(current.binary.length < control.binary.length);
+	await check(t, current.binary, '13');
+});
+
+test('local closure pruning follows shorthand uses, default arguments and observable factories', async t => {
+	const { binary } = compile(`
+		function make() { console.log('factory'); return () => 4; }
+		function setup(seed:number) {
+			const unused = make();
+			const dead = () => 'EXTRA_CALLBACK';
+			const read = () => seed++;
+			const observer = (n = read()) => n;
+			return { observer };
+		}
+		const table = setup(5);
+		console.log(table.observer(), table.observer(12), table.observer());`);
+	assert.ok(!binary.includes('EXTRA_CALLBACK'));
+	await check(t, binary, 'factory', '5 12 6');
+});
+
+test('a disabled callback reference cannot force a cell or closure in its live owner', async t => {
+	const { binary, body, functions } = compile(`
+		let counter = 1;
+		function diagnostic(n:number) { return n + counter; }
+		function read(start:number) {
+			if (false) {
+				const alias = diagnostic;
+				console.log(alias(3));
+			} else if (true) return start + 2;
+			return -1;
+		}
+		console.log(read(4));`);
+	assert.deepEqual(functions.map(f => f.name).sort(), ['read', 'startup']);
+	assert.ok(!body('startup').some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE].includes(i.op)));
+	assert.equal(body('startup').filter(i => i.op === OP.CALL).length, 1);
+	await check(t, binary, '6');
+});
+
+test('a forwarded numeric call keeps its argument check after a widening write', () => {
+	const { body } = compile(`
+		function checked() {
+			const f = (n:number) => n + 2;
+			const relay = f;
+			let value:number = 1;
+			(value as number|string) = 'changed';
+			return relay(value);
+		}
+		console.log(checked());`);
+	assert.ok(!body('checked').some(i => [OP.CLOSURE, OP.INVOKE].includes(i.op)));
+	assert.ok(body('checked').some(i => i.op === OP.UNBOX && i.c === REP.NUMBER));
+});
