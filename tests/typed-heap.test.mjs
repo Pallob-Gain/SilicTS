@@ -405,20 +405,27 @@ test('local arrows use direct calls and preserve argument order, shadowing and s
 			{ let sum = 30; add(double(sum)); }
 			return sum;
 		}
+		function reused() {
+			const double = (value: number) => value * 2;
+			return double(1) + double(2) + double(3);
+		}
 		function shared() {
 			let total = 2;
 			const add = (value: number) => { total += value; };
 			const read = () => total;
+			const observe = read;
 			add(3);
-			return read();
+			return observe();
 		}
-		console.log(run(), shared());`;
+		console.log(run(), shared(), reused());`;
 	const result = compile(source);
-	assert.deepEqual(directNames(result, 'run'), ['callback']);
+	assert.deepEqual(directNames(result, 'run'), []);
+	assert.ok(result.body('run').some(i => i.op === OP.MUL));
+	assert.deepEqual(directNames(result, 'reused'), ['callback', 'callback', 'callback']);
 	assert.ok(!result.body('run').some(i => [OP.CLOSURE, OP.CELL, OP.INVOKE].includes(i.op)));
 	assert.ok(result.body('shared').some(i => i.op === OP.CELL));
 	assert.ok(compile(source, 37).body('run').some(i => i.op === OP.INVOKE));
-	await checkOutput(t, result.binary, ['64 5']);
+	await checkOutput(t, result.binary, ['64 5 12']);
 });
 
 test('small numeric arrows specialize while aliases, later bindings and deferred scopes stay indirect', async t => {

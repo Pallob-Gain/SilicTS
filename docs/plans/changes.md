@@ -2100,3 +2100,21 @@ declare `number`, preserving the original runtime checks under diagnostic
 The local arrow tests use observer aliases to keep a closure visible after
 a captured write. They also check two inline additions for the single-use
 sum and three direct calls for the reused sum. All eight cases passed.
+
+### Final S2a–S5 integration pass
+
+The typed heap fixture checks the single-use multiply in place, a callable
+body for three uses and a shared observer through an alias. The startup
+test explicitly types the deliberately failing `null! + 1` initializer.
+It still requires both unwrap checks. The affected heap test and all six
+unwrap compiler tests passed on rerun.
+
+The combined `npm test` ran once with LLVM required and the mixed ES3C28P
+image available. Type checking passed. Rust reported 1,088 passes and
+three opt-in host microphone and speaker checks ignored. Node reported
+1,833 passes and nine failures, including the parent of the failed numeric
+subtest. The eight distinct cases were in components, local arrows, native
+numeric lowering, typed heap and unwrap compilation. Each passed on focused
+rerun after the fixture changes described above. The original aggregate
+run exited with errors. No second full run was performed. The linked
+mixed firmware checks passed during the aggregate run.

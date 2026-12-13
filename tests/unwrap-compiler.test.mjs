@@ -45,7 +45,7 @@ console.log(read());`;
 test('discarding values, folding startup constants and lowering primitive operations preserve checks', () => {
 	const program = compile(`
 		const missing = null!;
-		const folded = null! + 1;
+		const folded: number = null! + 1;
 		function bump(n?: u8) { n!++; }
 		function read(x?: number) {
 			x!;
