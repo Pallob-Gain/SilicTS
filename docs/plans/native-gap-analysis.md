@@ -843,6 +843,15 @@ progress on the branch `ng1-integer-loops` (not merged).
   by the benchmark, with sizes and key orders that change per iteration).
 - **Simulator parity:** desktop keeps the system allocator, and logical quotas are
   unchanged.
+- **Decision D2.** Decided by the user on 2026-12-14, with these conditions:
+  1. **Budget.** At most 16 KiB of internal RAM for all pools together, shared across every size class and thread. Slabs are allocated lazily, with no upfront reservation, and completely unused slabs are reclaimed under memory pressure.
+  2. **Placement.** Slabs follow the image's existing memory placement policy and preserve the internal-RAM reserves for task stacks, Wi-Fi and DMA. Threading builds keep preferring PSRAM.
+  3. **Growth.** Entry tables grow 2x until they reach 32 KiB, then preferably 1.5x, subject to available memory and the transient old-plus-new peak. When that fails, growth falls back to the exact required capacity. Hash indexes stay power-of-two.
+  4. **Quotas and failures.** Allocation-failure behaviour and logical memory quotas are preserved. `Table::storage_bytes()` today charges the allocated capacity, so geometric growth must not change what it charges.
+  5. **Configuration.** The pool budget is a build-time setting, so boards with other internal-RAM and PSRAM sizes can choose their own.
+  6. **Validation.** Cross-thread release, fragmentation, allocation latency and memory stability are verified, including constrained-memory tests for targets with 2 MiB of PSRAM.
+  
+  The priority stays speed, then RAM, then flash.
 - **Effort:** 2 weeks.
 - **Risk:** medium.
 
@@ -1692,7 +1701,7 @@ Ask before the stage that needs each decision. Do not guess.
 | ID | Needed before | Status | Question |
 |---|---|---|---|
 | D1 | NG1 | **Decided: yes**, on condition that both versions remain genuinely native and preserve observable behaviour (external review, 2026-12-14). Observable behaviour covers results, live-outs, exceptions and trap PCs, instruction charges wherever readable, checkpoint cadence, cancellation and watchdog observation. A proven nest has only one version and needs no selection. AGENTS.md changes with NG1 (6.6). | May fixed firmware contain an integer version of a loop nest, selected once at the preheader, within the registration's native code: inline in the registered body, or in an internal `fastcc` function called only from that body? It has no mid-loop transfer and no per-instruction strict copy. The ABI document would say it is not a strict continuation. |
-| D2 | NG2 | Open | What internal-RAM budget may the pool use (proposed: 16 KiB)? Should its slabs follow the network and threading PSRAM policies, with internal slabs only up to that budget? What cap applies to one doubling step of a large table? |
+| D2 | NG2 | **Decided: yes, with conditions** (user, 2026-12-14; see [NG2](#ng2-allocator-and-table-growth-runtime-and-platform-parallel-with-ng1)): 16 KiB internal budget shared by all classes and threads, lazy slabs reclaimed under pressure, the image's placement policy, 2x growth to 32 KiB then 1.5x with exact fallback, quotas and failures unchanged, budget set at build time, 2 MiB PSRAM tests. | What internal-RAM budget may the pool use (proposed: 16 KiB)? Should its slabs follow the network and threading PSRAM policies, with internal slabs only up to that budget? What cap applies to one doubling step of a large table? |
 | D3 | NG3 | Open | May `strictfp` be dropped after the constrained FP intrinsics are replaced with plain IEEE operations and the f32 and NaN-payload tests pass? |
 | D4 | NG4 | Open | How much IRAM may the await and scheduler hot path use (proposed: at most 4 KiB, measured first)? Is inline continuation accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough)? |
 | D5 | NG5 | Open | May generated code read documented `repr(C)` kernel object headers defined in the AOT ABI v10 spec? This amends the AGENTS.md sentence about not exposing Rust managed-value layouts: the layouts become a documented ABI with static asserts. |

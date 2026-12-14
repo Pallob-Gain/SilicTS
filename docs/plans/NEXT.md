@@ -216,8 +216,13 @@ are in [the roadmap](roadmap.md#requirements-from-the-external-review).
    - NG1's builder report, `verify-firmware` checks and ABI section touch files the
      S2d work also changes (`tools/firmware.mjs`, `tools/verify-firmware.mjs`,
      `docs/spec/aot-abi-v9.md`). Reconcile them when NG1 merges.
-2. **NG2: allocator and table growth.** It may run in parallel with NG1 and needs
-   decision D2. Validate:
+2. **NG2: allocator and table growth.** It runs in parallel with NG1. Decision D2
+   was taken on 2026-12-14 with conditions
+   ([NG2](native-gap-analysis.md#ng2-allocator-and-table-growth-runtime-and-platform-parallel-with-ng1)):
+   a 16 KiB internal budget shared by every class and thread, lazy slabs reclaimed
+   under pressure, the existing placement policy, 2x growth to 32 KiB then 1.5x with
+   exact fallback, unchanged quotas and failures, a build-time budget, and 2 MiB PSRAM
+   tests. Validate:
    - ordinary four-byte-aligned requests kept apart from requests that need
      eight-byte alignment;
    - geometric Map and Set growth with unchanged logical quotas,
