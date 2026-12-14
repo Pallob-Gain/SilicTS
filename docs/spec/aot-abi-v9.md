@@ -816,6 +816,134 @@ success, throw and trap. New asynchronous and generator activations keep
 separate storage. If the contiguous reservation fails, the ordinary
 independent allocation remains available.
 
+## Integer loop versions
+
+An unlimited-budget fast body may lower a counted loop nest with exact
+integer locals (`i32` or `i64`) in place of binary64 locals: the fast-only
+body of fixed firmware and `--fixed-shape` hosts, and the fast body of dual
+desktop builds. This is decision D1 of
+[the native gap analysis](../plans/native-gap-analysis.md):
+
+- The integer version and the binary64 version belong to the same
+  registered function body. The version is selected once, at the nest's
+  preheader. Nothing transfers between versions in the middle of the loop,
+  nothing resumes or replays, and no read is speculative. An integer
+  version is not a strict continuation and never dispatches to the
+  interpreter.
+- When every fact is proven at compile time (a *static* nest), only the
+  integer version is emitted, in place of the binary64 lowering.
+- Otherwise (a *guarded* nest) a preheader guard over values available at
+  nest entry chooses one version before the nest's first instruction runs.
+  The choice holds until the nest exits. A failed guard runs the binary64
+  loop that the body would contain without integer versions, unchanged.
+- The guard charges nothing, stores no position and calls no helper except
+  the read-only `uvm_aot_byte_window(ctx, r, &len)` query, at most once per
+  `window(r, kinds)` leaf (byte views 1, 2, 9 and 10 only; packed kinds are
+  rejected as `window-kind`). The query changes neither the frame, the trap
+  position nor the backing, and the guard never loads through the returned
+  pointer: a non-null result only proves the receiver's view kind, and so
+  the element range, for the nest. Its other leaves are computed from the
+  IEEE bits of binary64 locals: `integer(r)` (finite, integral, not -0,
+  magnitude at most 2^53 - 1), `ceil(r)` or `floor(r)` of a bound that is
+  only compared (-0 becomes 0; NaN, infinities and magnitudes from 2^53
+  fail) and `u32(r)` (a UInt32 local, never fails). An invariant Number
+  compared with a kept integer (`i === n`, `bytes[i] === value`) is an
+  `integer(r)` leaf. Conditions are evaluated in checked `i64` arithmetic,
+  and any overflow fails the guard rather than wrapping.
+- The compiler emits no test for a condition that the leaves' domains
+  decide (`-(2^53 - 1) <= integer(r)` always holds). A condition that
+  never holds rejects the nest or selects a wider local. It also drops a
+  condition that the guard's other conditions imply, and omits the
+  overflow check of an operation whose operands those conditions bound so
+  that the result fits `i64` (if the guard passes, the operands are exact).
+  The guard still checks every leaf that a folded or dropped condition
+  names, so view kinds and integral values remain proven.
+
+Every kept value is an exact integer without -0, within +-(2^53 - 1) and
+within its width. The proof covers:
+
+- trip counts: `distance = bound + inclusive - offset - begin` and
+  `iterations = ceil(distance / step)`, at most 2^31 - 1 per loop, with the
+  product of the trip counts of a nest checked rather than assumed;
+- inclusive and descending bounds, and the final update of the induction
+  variable. For example, `i <= 2147483647` ends with `i` at 2^31, so `i`
+  needs an `i64` local or the nest is rejected;
+- conditional and monotone increments, with each increment's interval;
+- every other write of a counted variable inside its own loops: a value
+  stored before `break` or `return`, a temporary value that a later write
+  restores, and an update that runs before the test that ends the loop
+  (`while (--i > n)`);
+- an enclosing counter that an inner loop reads, at the value it holds
+  when the inner loop starts, which may be past the enclosing test;
+- `!==` tests, only when the bound is reachable from the start by the step;
+- every arithmetic intermediate, accumulators included:
+  `|acc0| + T * max(|lo|, |hi|) <= 2^53 - 1`;
+- register steps, which must be at least 1 (or at most -1 for descending
+  loops). A zero, negative-for-ascending, fractional or NaN step fails the
+  guard.
+
+Each version executes the same instructions with the same charges at the
+same PCs. It also keeps the same checkpoints (every loop, at most 256
+instructions apart, with the same function ID and PC), the same position
+stores before effectful helpers, the same polls at back-edge destinations,
+the same helper calls, and the same traps and error order. The invocation's
+position record and native instruction counter are shared, so
+`uvm_aot_checkpoint`, `uvm_aot_account` and `uvm_aot_return_counted`
+settle the same counts. `metrics.instructions` therefore matches the
+interpreter. In an integer version, the branch that decides whether a
+checkpoint is due carries branch weights that mark it unlikely; they are
+metadata and change no value, charge or site. A panic, a fatal native trap,
+cancellation or watchdog expiry
+inside an integer nest reports the same function and PC and bypasses
+application `catch` and `finally` as before.
+
+On every normal exit edge, the kept values live at the destination are
+converted with exact `sitofp` into their binary64 locals. A binary64 use
+inside the nest (the report's `conversions`) converts at that use. Since
+the kept value is an exact integer within +-(2^53 - 1), each conversion
+gives the binary64 value the original loop would hold, never -0. A helper
+result that the nest keeps as an integer (an element read whose view kind
+the guard proved) is converted with `fptosi`, which is exact for the same
+reason. A version is rejected (`binary64-remains`) when any binary64
+addition, subtraction or comparison, `===` included, would remain in it,
+when it would convert more values than its `conversions`, or when its
+other binary64 work would not be smaller than the loop's.
+
+Integer versions apply only to the fast bodies of ABI v9. A body with a
+strict continuation is rejected (`strict-continuation`), and the strict
+per-instruction path of desktop builds with an explicit budget never uses
+them. LLVM may still outline a version into an internal function of the
+same body. Such a function is never exported or registered, and only its
+registered body calls it. Guarded nests are limited to 512 instructions,
+and each function to 1,024 duplicated instructions and 24 KiB of
+duplicated IR text (`byte-cap`). If the module still exceeds the emitter's
+size limit, it is emitted again without integer versions.
+
+`uvm-aot --no-integer-loops` emits only the binary64 lowering (the board
+A/B control), and `--emit-loop-report` (fast-only IR) writes the
+`silicts-loop-coverage-v1` report. It lists, per function, each static and
+guarded nest with its loops, integer locals, guard and duplicated
+instructions, and each rejected nest with its first reason.
+`silicts aot --fixed-shape` and `silicts firmware` always write the report
+(firmware: `application.loops.json`) and record its summary as
+`integerLoops` in the manifest; dual `silicts aot` builds record only
+`integerLoops.enabled`. All of them accept `--integer-loops on|off`; with no
+option, `UVM_AOT_INTEGER_LOOPS=0` selects off. `verify-firmware` re-derives the `--no-integer-loops` control from the
+verified package and checks the following:
+
+- the report matches the IR's fingerprint and the manifest;
+- functions without versions are unchanged;
+- versioned bodies call no helper that their binary64 code does not call,
+  except the guard's `uvm_aot_byte_window` query (only in the preheader
+  block, once per window leaf), and use no tick, budget dispatch, strict
+  copy or speculative read;
+- checkpoints, position stores and charges appear once per version;
+- per iteration, the integer versions perform no binary64 addition,
+  subtraction or ordered comparison (`__adddf3`, `__subdf3`, `__ltdf2`,
+  `__ledf2`, `__gtdf2` or `__gedf2` on Xtensa), convert to binary64
+  (`__floatsidf`) only for the reported uses, and perform fewer binary64
+  operations in total than the loops they replace.
+
 ## Fixed native call sites
 
 Code generated from a verified import can call a dedicated

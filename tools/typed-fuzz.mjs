@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import ts from 'typescript';
 import { compareTyped } from '../tests/typed-executors.mjs';
+import { loopFixture } from '../tests/integer-loop-fixtures.mjs';
 
 const seed = Number(process.env.SILICTS_FUZZ_SEED ?? 0x51c738);
 assert.ok(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff, 'Expected a 32-bit unsigned seed');
@@ -95,5 +96,20 @@ test(`typed differential seed ${seed}`, { timeout: 360000 }, async t => {
 	assert.equal(oracle.status, 0, oracle.stderr);
 	await compareTyped(t, source, oracle.stdout.trimEnd().split(/\r?\n/), ir => {
 		assert.match(ir, /call i32 @uvm_aot_await\(/);
+	});
+});
+
+test(`integer loop shapes seed ${seed}`, { timeout: 360000 }, async t => {
+	const source = loopFixture(seed);
+	const { outputText } = ts.transpileModule(source, {
+		compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+	});
+	const oracle = spawnSync(process.execPath, ['--input-type=module'], {
+		input: outputText, encoding: 'utf8', windowsHide: true, timeout: 10000,
+	});
+	assert.ifError(oracle.error);
+	assert.equal(oracle.status, 0, oracle.stderr);
+	await compareTyped(t, source, oracle.stdout.trimEnd().split(/\r?\n/), ir => {
+		assert.match(ir, /^define i32 @uvm_aot_fn_\d+\(ptr %ctx\)/m);
 	});
 });

@@ -575,3 +575,314 @@ fn llvm_verifies_all_opcode_lowerings_and_exception_paths() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+// -- Integer loop versions (NG1) --------------------------------------------
+
+/// Compile TypeScript to a verified UVM38 package (typed ABI v9).
+fn typed_program(name: &str, source: Option<&str>) -> Program {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let directory = std::env::temp_dir().join(format!("uvm-aot-ng1-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let input = match source {
+        Some(text) => {
+            let path = directory.join(format!("{name}.ts"));
+            std::fs::write(&path, text).unwrap();
+            path
+        }
+        None => root.join(name),
+    };
+    let output = directory.join(format!("{}.uvm", name.replace(['/', '\\'], "_")));
+    let mut command = Command::new("node");
+    command
+        .current_dir(&root)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+            import fs from 'node:fs';
+            import {compileSource} from './compiler/index.mjs';
+            const [input, output] = process.argv.slice(1);
+            fs.writeFileSync(output, compileSource(fs.readFileSync(input, 'utf8'),
+                {fileName: input, target: 'uvm-esp32s3-reference', packageVersion: 38}));
+        "#,
+        ])
+        .arg(&input)
+        .arg(&output);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let compiled = command.output().unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let bytes = std::fs::read(&output).unwrap();
+    let package = uvm_runtime::Package::from_bytes(&bytes).unwrap();
+    let program = Program::from_package(&package).unwrap();
+    assert_eq!(program.abi_version, aot::TYPED_ABI_VERSION);
+    program
+}
+
+/// (id, class, header, end) of each versioned nest of a named function in a
+/// `silicts-loop-coverage-v1` report.
+fn versions(report: &str, name: &str) -> (usize, Vec<(String, usize, usize)>) {
+    let at = report
+        .find(&format!("\"name\": \"{name}\", \"nests\": ["))
+        .unwrap_or_else(|| panic!("{name} is not in the report"));
+    let id: usize = report[..at]
+        .rsplit("\"id\": ")
+        .next()
+        .unwrap()
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let nests = &report[at..at + report[at..].find("]}").unwrap()];
+    let number = |nest: &str, key: &str| -> usize {
+        nest.split(&format!("\"{key}\": "))
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let mut found = Vec::new();
+    for nest in nests.split("\n\t\t\t{").skip(1) {
+        let class = nest
+            .split("\"class\": \"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        if class != "rejected" {
+            found.push((
+                class.to_string(),
+                number(nest, "header"),
+                number(nest, "end"),
+            ));
+        }
+    }
+    (id, found)
+}
+
+fn function_body<'a>(llvm: &'a str, id: usize) -> &'a str {
+    let start = llvm
+        .find(&format!("define i32 @uvm_aot_fn_{id}(ptr %ctx)"))
+        .unwrap_or_else(|| panic!("fn {id} missing"));
+    &llvm[start..start + llvm[start..].find("\n}\n").unwrap() + 3]
+}
+
+/// The binary64 nest text of the control build: from the header label to
+/// the first block of the next group.
+fn control_nest(body: &str, header: usize, end: usize) -> &str {
+    let start = body.find(&format!("\npc_{header}:\n")).unwrap() + 1;
+    let mut stop = body.len();
+    for (offset, _) in body[start..].match_indices('\n') {
+        let label = body[start + offset + 1..].split(":\n").next().unwrap_or("");
+        let pc = label
+            .strip_prefix("pc_")
+            .or_else(|| label.strip_prefix("read_trap_"))
+            .and_then(|pc| pc.parse::<usize>().ok());
+        if pc.is_some_and(|pc| pc > end) {
+            stop = start + offset + 1;
+            break;
+        }
+    }
+    &body[start..stop]
+}
+
+/// Binary64 arithmetic, compares and integer-to-binary64 conversions. A
+/// UInt32 local flushed to the frame before a helper call converts exactly
+/// as in the binary64 loop; that is not binary64 work of the version.
+fn binary64_lines(text: &str) -> Vec<&str> {
+    text.lines()
+        .filter(|line| {
+            let code = line.split(';').next().unwrap();
+            if code.trim_start().starts_with("%flush_number_") {
+                return false;
+            }
+            [
+                " fadd ",
+                " fsub ",
+                " fmul ",
+                " fdiv ",
+                " fcmp ",
+                " sitofp ",
+                " uitofp ",
+                "constrained.f",
+            ]
+            .iter()
+            .any(|op| code.contains(op))
+        })
+        .collect()
+}
+
+/// Checks one versioned function against its control body and returns the
+/// integer copy's text (without exit blocks).
+fn check_version(on: &str, off: &str, id: usize, class: &str, header: usize, end: usize) -> String {
+    let body = function_body(on, id);
+    let control = function_body(off, id);
+    let pre = body
+        .find(&format!("\nng1_pre_{header}:\n"))
+        .expect("preheader")
+        + 1;
+    let exits = body[pre..]
+        .find(&format!("\nng1_x{header}_"))
+        .map_or(body.len(), |at| pre + at + 1);
+    let original = control_nest(control, header, end);
+    let integer = if class == "guarded" {
+        // The binary64 loop is byte-identical to the control build's.
+        let fallback = body.find(&format!("\npc_{header}:\n")).unwrap() + 1;
+        assert!(fallback > exits, "fallback follows the integer copy");
+        assert_eq!(&body[fallback..fallback + original.len()], original);
+        let start = body
+            .find(&format!("\nng1_init_{header}:\n"))
+            .expect("guard selects a copy")
+            + 1;
+        assert!(body.contains(&format!("label %ng1_init_{header}, label %pc_{header}")));
+        assert!(body.contains(&format!("\npc_{header}.i:\n")));
+        body[start..exits].to_string()
+    } else {
+        // One copy only: no guard, no renamed blocks, no fallback.
+        assert!(!body.contains(&format!("ng1_init_{header}")));
+        assert!(!body.contains(&format!("pc_{header}.i")));
+        assert_eq!(body.matches(&format!("\npc_{header}:\n")).count(), 1);
+        let guard = &body[pre..body.find(&format!("\npc_{header}:\n")).unwrap()];
+        assert!(
+            !guard.contains(" icmp ") && !guard.contains("call "),
+            "{guard}"
+        );
+        body[pre..exits].to_string()
+    };
+    // No binary64 add, subtract, compare or conversion inside the version.
+    assert!(
+        binary64_lines(&integer).is_empty(),
+        "fn {id}: {:?}",
+        binary64_lines(&integer)
+    );
+    assert!(!binary64_lines(original).is_empty());
+    // Checkpoints and position stores keep their sites in every version.
+    let sites = |text: &str, pattern: &str| text.matches(pattern).count();
+    for pattern in ["call i32 @uvm_aot_checkpoint(", "ptr %position_pc"] {
+        assert_eq!(
+            sites(&integer, pattern),
+            sites(original, pattern),
+            "{pattern} in fn {id}"
+        );
+    }
+    // Everything outside the nest is unchanged, except entry edges that now
+    // reach the preheader and the shadow allocas in the entry block.
+    // Each exit block ends with its branch to the original target.
+    let mut after_exits = exits;
+    while body[after_exits..].starts_with(&format!("ng1_x{header}_")) {
+        after_exits += body[after_exits..].find("  br label %pc_").unwrap();
+        after_exits += body[after_exits..].find('\n').unwrap() + 1;
+    }
+    let mut rebuilt = body[..pre].to_string();
+    if class == "guarded" {
+        rebuilt.push_str(&body[body.find(&format!("\npc_{header}:\n")).unwrap() + 1..]);
+    } else {
+        rebuilt.push_str(original);
+        rebuilt.push_str(&body[after_exits..]);
+    }
+    let rebuilt: String = rebuilt
+        .replace(&format!("%ng1_pre_{header}"), &format!("%pc_{header}"))
+        .lines()
+        .filter(|line| !line.starts_with("  %ng1_s") && !line.starts_with("  %ng1_len"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(
+        rebuilt, control,
+        "fn {id} changed outside nest {header}-{end}"
+    );
+    integer
+}
+
+#[test]
+fn integer_loop_versions_keep_the_binary64_fallback_and_the_benchmark_loops() {
+    let program = typed_program("examples/benchmark/main.ts", None);
+    let triple = "xtensa-esp-elf";
+    let (on, report) = uvm_aot::emit_fixed_llvm_with_loop_report(&program, triple, true).unwrap();
+    let off = uvm_aot::emit_fixed_llvm_configured(&program, triple, false).unwrap();
+    assert_eq!(on, uvm_aot::emit_fixed_llvm(&program, triple).unwrap());
+    let (control, disabled) =
+        uvm_aot::emit_fixed_llvm_with_loop_report(&program, triple, false).unwrap();
+    assert_eq!(control, off);
+    assert!(disabled.contains("\"integerLoops\": false"));
+    assert!(!disabled.contains("\"class\": \"guarded\""));
+    assert!(!off.contains("ng1_"));
+    for name in ["emptyLoop", "directCall", "bufferIndexRead"] {
+        let (id, nests) = versions(&report, name);
+        assert_eq!(nests.len(), 1, "{name}: {nests:?}");
+        let (class, header, end) = &nests[0];
+        assert_eq!(class, "guarded", "{name}");
+        let integer = check_version(&on, &off, id, class, *header, *end);
+        assert!(
+            integer.contains(" add nsw i64 ") || integer.contains(" add i64 "),
+            "{name}"
+        );
+        assert!(integer.contains(" icmp slt i32 "), "{name}");
+    }
+    // Functions without a version are unchanged.
+    for id in 0..program.functions.len() {
+        let body = function_body(&on, id);
+        if !body.contains("ng1_pre_") {
+            assert_eq!(body, function_body(&off, id), "fn {id}");
+        }
+    }
+    // LLVM accepts the versions (host triple; the firmware compiler takes
+    // the same text for Xtensa).
+    let Some(clang) = std::env::var_os("UVM_CLANG") else {
+        return;
+    };
+    let host = if cfg!(windows) {
+        "x86_64-pc-windows-msvc"
+    } else if cfg!(target_os = "macos") {
+        "aarch64-apple-darwin"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let llvm = uvm_aot::emit_fixed_llvm(&program, host).unwrap();
+    assert!(llvm.contains("ng1_pre_"));
+    let directory = std::env::temp_dir().join(format!("uvm-aot-ng1-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("benchmark.ll");
+    std::fs::write(&source, llvm).unwrap();
+    let output = Command::new(clang)
+        .args(["-Wno-override-module", "-x", "ir", "-O2", "-c"])
+        .arg(&source)
+        .arg("-o")
+        .arg(directory.join("benchmark.o"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "LLVM rejected the module:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn static_integer_loops_have_no_guard_and_no_duplicate() {
+    // Literal bounds and a literal step: the trip count (500) and every
+    // value are known at compile time.
+    let source = "function fixed(): number {\n\tlet sum = 0;\n\tfor (let i = 0; i < 1000; i += 2) sum += i - 7;\n\treturn sum;\n}\nconsole.log('sum ' + fixed());\n";
+    let program = typed_program("static-loop", Some(source));
+    let triple = "xtensa-esp-elf";
+    let (on, report) = uvm_aot::emit_fixed_llvm_with_loop_report(&program, triple, true).unwrap();
+    let off = uvm_aot::emit_fixed_llvm_configured(&program, triple, false).unwrap();
+    let (id, nests) = versions(&report, "fixed");
+    assert_eq!(nests.len(), 1, "{report}");
+    let (class, header, end) = &nests[0];
+    assert_eq!(class, "static", "{report}");
+    let integer = check_version(&on, &off, id, class, *header, *end);
+    assert!(integer.contains(" add nsw i32 "), "{integer}");
+    assert!(report.contains("\"trip\": 500"));
+}

@@ -30,6 +30,7 @@ import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 import { aotLoweringArgs, readAotLowering } from './aot-lowering.mjs';
+import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
 import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
@@ -67,7 +68,7 @@ function firmwarePanicSites({panicSites='device',mode='aot'}) {
 }
 export function parseFirmware(args) {
 	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false,panicSites:'device'};
-	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites'};
+	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites','--integer-loops':'integerLoops'};
 	const switches={'--setup':'setup','--profile':'profile','--test-mode':'testMode','--legacy-lowering':'legacyLowering'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
@@ -82,6 +83,10 @@ export function parseFirmware(args) {
 	if(!['aot','vm'].includes(options.mode))throw new Error('--mode must be aot or vm');
 	firmwarePanicSites(options);
 	aotLoweringArgs(options,options.mode);
+	if(options.integerLoops!==undefined) {
+		if(!['on','off'].includes(options.integerLoops))throw new Error('--integer-loops must be on or off');
+		if(options.mode!=='aot'||options.legacyLowering)throw new Error('--integer-loops requires --mode aot without --legacy-lowering');
+	}
 	if(!['0','1','2','3','s','z'].includes(options.opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(!['uart','usb','none'].includes(options.console))throw new Error('--console must be uart, usb, or none');
 	if(!CORE_DEBUG_LEVELS.includes(options.coreDebugLevel))throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
@@ -213,6 +218,12 @@ export async function buildFirmware(options) {
 	if(!['0','1','2','3','s','z'].includes(opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(extname(input).toLowerCase()!=='.uvm'||!['aot','vm'].includes(mode))throw new Error('Invalid firmware input or mode');
 	const loweringArgs=aotLoweringArgs(options,mode);
+	// Fast-only ABI v9 bodies carry integer loop versions. The builder always
+	// records the coverage report; --integer-loops off or UVM_AOT_INTEGER_LOOPS=0
+	// keeps the binary64 loops for the board A/B comparison.
+	const fastOnly=mode==='aot'&&!options.legacyLowering;
+	if(!fastOnly&&options.integerLoops!==undefined)throw new Error('--integer-loops requires --mode aot without --legacy-lowering');
+	const integerLoops=fastOnly?integerLoopsEnabled(options.integerLoops):undefined;
 	const panicSites=firmwarePanicSites(options);
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['uart','usb','none'].includes(consoleMode))throw new Error('--console must be uart, usb, or none');
@@ -315,10 +326,13 @@ export async function buildFirmware(options) {
 	const fixedImage=join(directory,'application.fixed');
 	if(mode!=='aot')await unlink(fixedImage).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
-	let lowering;
+	const loopsFile=join(directory,'application.loops.json');
+	if(!fastOnly)await unlink(loopsFile).catch(error=>{if(error.code!=='ENOENT')throw error;});
+	let lowering,loopReport;
 	if(mode==='aot'||features.threading) {
-		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary,options);
+		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,sourceMap);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
@@ -407,6 +421,8 @@ export async function buildFirmware(options) {
 	manifest.runtimeExecution=mode==='aot'?'native-only':'interpreter';
 	// `--fixed-firmware` emits fast-only native code; explicit budgets are rejected at mount.
 	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only'},lowering);
+	// verify-firmware re-derives the --no-integer-loops control from application.uvm.
+	if(loopReport)manifest.integerLoops=integerLoopSummary(loopReport);
 	manifest.buildOptions=buildOptions;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
 	if(panicSites==='host')manifest.debug.panicSites='host-v1';
@@ -441,6 +457,7 @@ export async function buildFirmware(options) {
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	console.log(formatFirmwareSizeReport(manifest.sizeReport));
+	if(loopReport)console.log(formatLoopReport(loopReport));
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	const performance=buildOptions.performance;
 	console.log(`Performance profile: ${performance.profile}; I-cache: ${performance.instructionCacheKiB} KiB; heap -O${performance.heapOptLevel}; Rust opt-level ${performance.rustOptLevel}`);

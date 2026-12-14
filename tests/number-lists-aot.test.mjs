@@ -110,7 +110,11 @@ test('dense lists preserve aliasing, iteration growth and last-element reads acr
 		assert.match(weighted, /call ptr @uvm_aot_number_window\(/);
 		assert.match(weighted, /load double, ptr %list_addr_/);
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 3);
-		assert.match(ir, /%raw_value_\d+ = sitofp i16/);
+		// readBytes' loop is a static integer nest (AOT ABI v9, "Integer loop
+		// versions"): its signed 16-bit read sign-extends into the exact i32
+		// accumulator in place, with no binary64 copy of the loop.
+		assert.match(ir, /%ng1_t\d+_\d+ = sext i16 %raw_\d+_1_or to i32/);
+		assert.doesNotMatch(ir, /%raw_value_\d+ = sitofp i16/);
 		assert.match(ir, /%raw_value_\d+ = uitofp i16/);
 		assert.match(ir, /%raw_float_\d+ = bitcast i32/);
 		// The returned offset in retainedOffset remains observable.
