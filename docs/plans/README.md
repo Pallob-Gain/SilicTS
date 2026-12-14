@@ -4,13 +4,14 @@
 
 This folder tracks SilicTS native performance. It covers the compiler, native execution, firmware size and measured results since December 2026.
 
-**Start with [NEXT.md](NEXT.md#start-here-on-dev)** for the published code baseline, local setup and verification limits. Follow the [S2a to S5 completion checklist](roadmap.md#completion-checklist-for-s2a-to-s5) alongside the [stage table](roadmap.md#remaining-work-from-s2a-to-s5). These supersede the old worktree and workflow instructions. See the [integration results](changes.md#verification-across-s2a-to-s5) and [latest board check](es3c28p-typed-checks.md#worker-stacks-and-open-keys).
+**Start with [NEXT.md](NEXT.md#start-here-on-dev)** for the published code baseline, the current task (NG1), local setup and verification limits. Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-gap analysis](native-gap-analysis.md), adopted in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10) with the external review of the same day. The roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) maps every open item of the [S2a to S5 checklist](roadmap.md#completion-checklist-for-s2a-to-s5) and [stage table](roadmap.md#remaining-work-from-s2a-to-s5) to the stage that now carries it. These supersede the old worktree and workflow instructions. See the [integration results](changes.md#verification-across-s2a-to-s5) and [latest board check](es3c28p-typed-checks.md#worker-stacks-and-open-keys).
 
 Read the files in this order:
 1. **This README:** direction, decisions, rules, and where the work stands.
 2. **[roadmap.md](roadmap.md):** every planned stage, in order, with files, tests and expected wins.
-3. **[changes.md](changes.md):** what has been changed so far, where, and how it was verified.
-4. **[design/](design/):** the full design and the evidence behind it. Start with [design/README.md](design/README.md), which maps the scratch paths in the workflow scripts to their copies and lists the superseded design figures.
+3. **[native-gap-analysis.md](native-gap-analysis.md):** the board-measured gap to C and C++, and the NG1 to NG10 plan: the [external review](native-gap-analysis.md#external-review-2026-12-14) and how it changed the plan, sections 1, 5 and 7, and [section 6](native-gap-analysis.md#6-stage-ng1-implementation-brief), the brief of the current task (NG1). The main checkout's copy is authoritative.
+4. **[changes.md](changes.md):** what has been changed so far, where, and how it was verified.
+5. **[design/](design/):** the full design and the evidence behind it. Start with [design/README.md](design/README.md), which maps the scratch paths in the workflow scripts to their copies and lists the superseded design figures.
 
 [AGENTS.md](../../AGENTS.md) still applies to all work. Where a plan here contradicts AGENTS.md, AGENTS.md describes the current code, and the plan describes what the stage will change; that stage must update AGENTS.md together with the code.
 
@@ -27,12 +28,16 @@ Read the files in this order:
 - Every language operation compiles to direct machine code with no run-time lookup or search: property access, method calls, `new`, array indexing, strings and arithmetic.
 - The runtime is only a kernel: allocator and reference-count frees, the scheduler (timers, async, threads), drivers, LVGL and logging.
 - The firmware verifies nothing at run time that the builder can prove. The builder verifies; the ESP-IDF bootloader's SHA-256 check protects the image. What the builder cannot prove stays as a cheap native check: `a[i]` range checks and `x!` unwraps that panic, checked integer conversions, and the bounded checkpoints (in every loop, at most 256 instructions apart) that observe cancellation and the watchdog.
+- The linked firmware contains no unused code, data or function. The S2d removals continue alongside every stage, and the final linked image is the acceptance check.
+- **Proof before guards:** guarded or managed execution is never the permanent solution for an operation the compiler can prove statically. Prefer complete compile-time proof and guard only where the proof is insufficient.
 - **Priorities:** performance first, then RAM, then flash.
+- **Performance gate (2026-12-14):** the overall improvement of each suite decides, by geometric mean of candidate/control medians and by round time. A small absolute change, about 0.1 µs/op or within noise, is acceptable. A suite-wide improvement must not conceal a significant regression in a frequently executed operation, and every large absolute regression is explained. Results are reported against optimized C, C++ with integer counters and C++ with `double` counters separately, changing inputs and realistic workloads are measured alongside the synthetic cases, and first use is reported apart from sustained throughput. See the [gate rules](roadmap.md#gate-rules).
+- **Plan:** the [native-gap analysis](native-gap-analysis.md#5-the-final-plan) measured fixed firmware at a geometric mean of 18.3x of C over 59 cases on the ES3C28P. Its stages NG1 to NG10 are the execution order from 2026-12-14.
 - **Desktop simulator:** it enforces the same language rules as the board. It uses the same compiler, and a checked typed-register mode is on by default *(lead, 01:55)*.
 
 ## Settled decisions
 
-These were decided by the user, except the items marked *(lead, 01:55)*: the lead agent decided those at 01:55 under the user's priorities, and they are recorded in [status/overnight-report.md](status/overnight-report.md). Treat both kinds as settled, and ask the user before reopening either. The same 01:55 list put device ticks only at function entries and loop back-edges; phase 2 replaced that with checkpoints in every loop and at most 256 instructions apart.
+These were decided by the user, except the items marked *(lead, 01:55)*: the lead agent decided those at 01:55 under the user's priorities, and they are recorded in [status/overnight-report.md](status/overnight-report.md). Treat both kinds as settled, and ask the user before reopening either. Decision D1 of the NG plan was also taken by the lead agent; it is marked with its own condition below. The same 01:55 list put device ticks only at function entries and loop back-edges; phase 2 replaced that with checkpoints in every loop and at most 256 instructions apart.
 
 ### Strict typing (Rust-like; enforced by the compiler)
 
@@ -90,6 +95,7 @@ independent of Stage P; its incomplete analysis is not soundness evidence.
   - 32 KB instruction cache, Rust opt-level 2, ESP-IDF heap at -O2.
   - It is measured to help every benchmark case (see changes.md).
   - Adopt it as a builder setting, possibly chosen per application from its RAM headroom.
+- **Integer loop versions (decision D1)** *(lead; accepted by the external review on 2026-12-14 with a condition)*: fixed firmware may contain an integer version of a loop nest, selected once at the preheader, within the registration's native code (inline in the registered body, or in an internal `fastcc` function called only from that body), with no mid-loop transfer. Both versions must remain genuinely native and preserve observable behaviour. A nest whose integer execution is fully proven at compile time gets only the integer version. AGENTS.md ("one function body per registration" and the fixed AOT paragraph) changes with NG1. Name D1 in the next report to the user, who may reopen it.
 
 ### Questions still open for the user
 
@@ -103,6 +109,7 @@ Ask before deciding; do not guess. The full list, with context, is in [roadmap.m
 - **f4:** the free-heap floor below which the builder falls back to the 16 KB I-cache, and whether the voice assistant gets Rust O2 now or after the S1c flash cuts.
 - **Silent ESP-IDF assertions** (`ASSERTIONS_SILENT`): flash and RAM against assert diagnostics.
 - **Interim dynamic-path items** (#7a, lean INVOKE, #1b): whether to do any, given the typed route.
+- **NG decisions D2 to D7** ([table](roadmap.md#decisions-for-the-ng-stages)): the allocator's internal-RAM budget, slab placement and the cap on one doubling step of a large table; dropping `strictfp`; async IRAM and inline continuation where the NG4 proof shows no other job can observe it; documented object headers in AOT ABI v10; signature derivation; and drop elision. Ask before the stage that needs each one.
 
 The design's §14 item 1 (flash before RAM) is settled by the priority order: performance, then RAM, then flash.
 
@@ -133,7 +140,7 @@ The design's §14 item 1 (flash before RAM) is settled by the priority order: pe
 - Hold `out/com46.lock` while flashing; wait if a lock younger than 15 minutes exists.
 - Confirm the upload log says `Board: ES3C28P`.
 - Leave the board on a benchmark or timers firmware.
-- Judge each stage by the [gate rules](roadmap.md#gate-rules): compare with the previous stage on the same configuration. No case may regress more than 3% on a 32 KB I-cache build; default-cache timing is reported but not gated.
+- Judge each stage by the [gate rules](roadmap.md#gate-rules): compare a same-day control and candidate on the same configuration. The overall improvement of each suite decides; small absolute changes within noise are acceptable; explain every large absolute regression and do not let a suite-wide gain hide one in a frequently executed operation. Default-cache timing is reported but not gated.
 
 **Builds:**
 - Run ESP-IDF builds from PowerShell with `npm.cmd`.
@@ -141,8 +148,8 @@ The design's §14 item 1 (flash before RAM) is settled by the priority order: pe
 - Never commit `out/`, `target/`, binaries or `node_modules`.
 
 **Testing:**
-- **Per stage:** `cargo test --workspace`, `UVM_REQUIRE_LLVM=1 npm.cmd run test:aot`, the related node tests, and board checks when available.
-- **Full `npm test`:** once at the end of a sequence of stages, not after every stage.
+- **Per stage:** the focused tests the stage lists, with `UVM_REQUIRE_LLVM=1` and one AOT-heavy suite at a time, crate tests for the touched crates, and board checks when available.
+- **Full `npm test` and `cargo test --workspace`:** once, at the end of the NG sequence (NG10), not after every stage. The user ordered this; it departs from the AGENTS.md sentence requiring both for changes crossing the compiler/runtime boundary, which NG1's AGENTS.md update amends ([principles](roadmap.md#principles-for-the-ng-stages)).
 
 **Code style:**
 - Tabs in JS/TS/JSON.
@@ -186,6 +193,9 @@ See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es
 | Cycle collection | main checkout | Verified omission for acyclic programs and advisory field and capture diagnostics. Mixed-graph analysis remains open. | [Memory](../memory-stability.md#proving-that-a-collector-can-be-omitted) |
 | S1c typed native generation | main checkout | ABI v9 for verified UVM38, one fixed body per function, ES3C28P checks complete | [ABI](../spec/aot-abi-v9.md) and [measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |
+| S2d linked-image removals (size-audit mechanisms M1 to M6) | main checkout | In progress and uncommitted on 2026-12-14: M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 driver declarations, M5.3, M5.4, M1.5 with M5.5, M6.1. Pending: M4.2, M4.3, M5.1, M6.2/M6.3 (the last two await the user's release-profile decision) | local `out/size-audit/removal-plan.md`; [NG table](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10) |
+| NG1 integer loop nests | the NG1 worktree, branch `ng1-integer-loops` | In progress, not merged. It merges after its board A/B gate. | [brief](native-gap-analysis.md#6-stage-ng1-implementation-brief) and [NEXT.md](NEXT.md#current-task-ng1-integer-loop-nests) |
+| NG2–NG10 | — | Planned | [plan](native-gap-analysis.md#5-the-final-plan) and [traceability](roadmap.md#where-the-s2a-to-s5-work-now-lives) |
 
 The [combined workspace run and focused reruns](changes.md#combined-native-path-verification) and [paired ES3C28P measurements](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p) record the current results. Live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
 

@@ -4,7 +4,9 @@
 
 ## Working agreement
 
-Continue through the final roadmap stage and its verification unless the user asks to pause or a genuine blocker requires their input. Progress reports, passing checkpoints and local commits are intermediate steps. Keep updates brief and reserve the full `npm test` run for the final stage. Prefer compile-time proofs and prioritize MCU performance, then RAM, then flash.
+Continue through the final roadmap stage and its verification unless the user asks to pause or a genuine blocker requires their input. Progress reports, passing checkpoints and local commits are intermediate steps. Keep updates brief and reserve the full `npm test` and `cargo test --workspace` runs for the final stage (NG10), as the user ordered. That departs from the AGENTS.md sentence requiring both for changes crossing the compiler/runtime boundary; NG1's AGENTS.md update amends it ([principles](roadmap.md#principles-for-the-ng-stages)). Prefer compile-time proofs and prioritize MCU performance, then RAM, then flash.
+
+Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-gap analysis](native-gap-analysis.md#5-the-final-plan), adopted in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10) together with the external review of the same day. The roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) shows which stage carries each open S2a to S5 item. Judge every stage by the [gate rules](roadmap.md#gate-rules): the overall improvement of each suite decides, small absolute changes within noise are acceptable, and no significant regression in a frequently executed operation may hide behind a suite-wide gain.
 
 ## Start here on dev
 
@@ -26,24 +28,100 @@ if ($LASTEXITCODE -ne 0) { throw 'Check your branch and fetch dev before proceed
 Preserve existing local edits. At handoff the original PC had an unrelated edit to
 `examples/packed-memory/main.ts` and local evidence under `docs/plans/design/`
 and `docs/plans/status/`. No pending compiler patch depends on those files.
+On 2026-12-14 the main checkout also holds the uncommitted S2d removal work, and
+NG1 is in its own worktree (below). Keep the two changes separate until NG1 merges.
 Keep private configs, machine logs and raw reports out of commits. Follow
 [the contributor rules](../../AGENTS.md) and [the safety and build notes](README.md#rules-for-whoever-continues).
 
-**First task** — Implement the [joint S2a and S3a fixture and proof](roadmap.md#completion-checklist-for-s2a-to-s5).
-The current compiler can already select a borrowed return for a final scalar read.
-The remaining problem is keeping an escaping mixed record native and alive across
-a call, including when the callee throws. Start with synchronous calls. Follow
-the checklist through S5, using the [status table](roadmap.md#remaining-work-from-s2a-to-s5)
-to avoid repeating finished work. Add evidence to [changes.md](changes.md) as each
-item lands. Older design sections describe proposals, including filenames and
-feature flags that may never have shipped.
+### Current task: NG1 integer loop nests
 
-### Focused checks for the first task
+NG1 is in progress on branch `ng1-integer-loops` in the NG1 worktree, based on
+`4908aadab`. Its work is not yet committed or merged. It merges into `dev` only after
+its board A/B gate passes. The
+[implementation brief](native-gap-analysis.md#6-stage-ng1-implementation-brief) gives
+the design, files, tests and board checks, and the analysis's
+[external review](native-gap-analysis.md#external-review-2026-12-14) section records
+how the review changed it. The review's requirements below take precedence where any
+text still differs.
+
+**Use the main checkout's brief.** `docs/plans/native-gap-analysis.md` in the main
+checkout is authoritative. The NG1 worktree holds an untracked copy of the pre-review
+brief (1,174 lines, written on 2026-12-13): it still has the old trip-count formula,
+no proven class and the older D1. Replace that copy with the main checkout's file or
+delete it before continuing, then check the NG1 code against sections 6.1 to 6.3 of
+the main copy.
+
+**Requirements (external review, 2026-12-14):**
+- Prefer completely compile-time-proven integer execution. When the proof is complete,
+  emit only the integer loop. Generate a guarded version next to the binary64 loop
+  only when static proof is insufficient, and do not duplicate a loop unnecessarily.
+- The trip count in [section 6.3 of the brief](native-gap-analysis.md#63-the-preheader-guard)
+  was corrected on 2026-12-14, and the implementation must use the corrected form. The
+  formula first given there gave zero iterations for `for (let i = 0; i <= 0; i++)`,
+  which executes once. An inclusive test also counts the bound itself, as the distance
+  `bound + inclusive − offset − begin` in `aot/src/integer.rs` already does.
+- Prove inclusive boundaries, descending loops, conditional increments, that a
+  `!==` exit is reached, overflow of nested trip-count products and of every
+  multiplication, the final induction update after the last iteration, and every
+  arithmetic intermediate.
+- Reuse the existing analysis in `aot/src/integer.rs`, particularly lines 325–358 at
+  `4908aadab` (trip count, affine header ranges and the ±(2^53 − 1) check on every
+  affine intermediate).
+- Decision D1 holds on the reviewer's condition: both versions remain genuinely
+  native and preserve observable behaviour, including values and live-outs, −0 and
+  NaN, exceptions and trap PCs, instruction charges where a host can read them,
+  checkpoint cadence, cancellation and watchdog observation. Both live in the
+  registration's native code: inline in its body, or in an internal `fastcc` function
+  called only from that body.
+
+**Done when:**
+- the focused checks below and the brief's new integer-loop tests
+  ([section 6.7](native-gap-analysis.md#67-tests)) pass, including
+  `metrics.instructions` and trap PCs equal to the interpreter's wherever a host can
+  read them;
+- the board A/B against a control of the same commit (`--no-integer-loops`) meets the
+  [gate rules](roadmap.md#gate-rules) on the main, extended and async suites, reported
+  against C, C++ with integer counters and C++ with `double` counters, with first use
+  reported apart and changing inputs and realistic workloads measured alongside the
+  synthetic cases: the byte scan, the stepped `readInt16LE` sum and the PCM level loop
+  (all three modeled on Voice Assistant loops), and Music (muted, offline) and Widgets
+  page switching;
+- each gated case meets its threshold in cycles per operation from the
+  [NG1 table](native-gap-analysis.md#ng1-integer-loop-nests-aot-only), or the miss is
+  reported with its cause;
+- the application flash change is recorded per image; growth above 2% is reported
+  with the speed gain that justifies it;
+- worker stacks and the 42-example loop-coverage report (proven, guarded and rejected
+  nests, duplicated bytes, first rejection reasons) are recorded;
+- the new "Integer loop versions" section of [AOT ABI v9](../spec/aot-abi-v9.md) and the
+  AGENTS.md update (the S1c sentence on one function body per registration, the fixed
+  AOT paragraph's permitted internal functions, and the full-test sentence) are in the
+  same change ([section 6.6](native-gap-analysis.md#66-files));
+- [changes.md](changes.md) and the roadmap stage table are updated.
+
+Add evidence to [changes.md](changes.md) as each item lands. Older design sections
+describe proposals, including filenames and feature flags that may never have shipped.
+
+### Focused checks
 
 Use Node 22+, Cargo, the host Rust MSVC toolchain on Windows and LLVM 20.
 The AOT tool also searches `.cache\llvm\20.1.8\bin`. A fresh checkout needs
 the dependencies in [the project setup](../../README.md). In PowerShell run
 these commands one at a time and resolve any failure before proceeding.
+
+For NG1, in its worktree (add the brief's new integer-loop test file once it exists):
+
+```powershell
+$env:UVM_REQUIRE_LLVM = '1'
+Remove-Item Env:UVM_TEST_AOT_NO_BUILD -ErrorAction SilentlyContinue
+node tools/aot-probe.mjs
+cargo test -p uvm-aot
+node --test --test-concurrency=1 tests/native-aot-numeric.test.mjs tests/native-numerics.test.mjs tests/loops.test.mjs tests/differential.test.mjs
+node --test --test-concurrency=1 tests/typed-panic-aot.test.mjs tests/typed-polls.test.mjs tests/register-allocation.test.mjs
+node --test --test-concurrency=1 tests/native-buffers.test.mjs tests/view-map-aot.test.mjs tests/view-mix-aot.test.mjs tests/view-overlap-aot.test.mjs tests/view-reduce-aot.test.mjs
+```
+
+For the [NG6 parity gate](#ng6-parity-gate-the-escaping-mixed-record-fixture):
 
 ```powershell
 $env:UVM_REQUIRE_LLVM = '1'
@@ -63,6 +141,19 @@ fixed-image version 4.
 
 ### Verification boundary
 
+- NG1 on branch `ng1-integer-loops` is in progress and no run recorded below
+  covers it. Record its focused tests, linked-image audit and board A/B in
+  [changes.md](changes.md) when it lands.
+- The S2d linked-image removals in the main checkout are not committed. Their
+  [final verification](changes.md#s2d-linked-image-removals) on 2026-12-14 covered
+  the uncommitted tree at `4908aadab`:
+  - focused Rust and Node suites;
+  - all 11 audit images rebuilt and passed by `verify-firmware`;
+  - a board A/B against the same-day control in `out/native-gap/board/`;
+  - the M2.2/M2.3 merge-gate checks on the ES3C28P.
+
+  That run did not include the full `npm test`, `cargo test --workspace` or a
+  profiling image. Rerun the focused suites if anything changes before the commit.
 - The [last workspace run](changes.md#verification-across-s2a-to-s5) passed
   TypeScript and 1,192 Rust tests with three opt-in tests ignored. Node passed
   2,039 of 2,043. The stale resume-mask expectation was corrected and the
@@ -74,14 +165,128 @@ fixed-image version 4.
   The last focused groups passed 117 Rust, 52 feature/pruning and 68 type-flow,
   inheritance and JSON checks. The 42-example Xtensa matrix emitted objects
   for 1,415 registered bodies. Only a subset was linked and run on hardware.
-- The [last board check](es3c28p-typed-checks.md#worker-stacks-and-open-keys)
-  used the ES3C28P on COM46 and restored Display. Confirm the board and port
+- The last board check was the [S2d verification](changes.md#s2d-linked-image-removals)
+  on 2026-12-14. It used the ES3C28P on COM46 and restored Display from a verified
+  flash backup. Confirm the board and port
   before flashing again. Physical taps and live service behavior remain unverified
   in this run. Use public configuration templates for offline builds. Never run
   the billed Voice Assistant simulator smoke or replace the saved reference build.
   Voice Assistant and Echo Bot board runs require the user present.
 
+### Next steps after NG1
+
+Ask for each stage's open decision before starting it ([D2 to D7](roadmap.md#decisions-for-the-ng-stages)).
+Each stage's contents, gates and expected effects (est.) are in
+[the analysis](native-gap-analysis.md#5-the-final-plan); the review's requirements
+are in [the roadmap](roadmap.md#requirements-from-the-external-review).
+
+1. **Finish and merge the S2d removals** (continuous S2d work). The linked-image
+   removals from the local size audit `out/size-audit/removal-plan.md` are in
+   progress in the main checkout and uncommitted: M2.1–M2.8, M3.1–M3.4, M4.1, the
+   M5.2 driver declarations, M5.3, M5.4, M1.5 with M5.5, and M6.1.
+   - **Merge gate.** M2.2 (control flags read inline) and M2.3
+     (`fixed-no-instruction-count`) change checkpoint code, so before they land run
+     the board checks of the inline control-flag loads (dual-core cancellation,
+     watchdog expiry alone and racing a cancellation, worker failure, the control
+     word under PSRAM traffic) and instruction-count parity with accounting enabled
+     on test-mode, profiling and desktop AOT builds. If these cannot run first, hold
+     M2.2 and `fixed-no-instruction-count` back until they do. Judge the board A/B by
+     the [gate rules](roadmap.md#gate-rules), with owner-turn time for M2.1 and M2.2
+     ([analysis](native-gap-analysis.md#s2d-alongside-the-ng-stages)).
+     Status on 2026-12-14: these checks and the board A/B passed
+     ([S2d verification](changes.md#s2d-linked-image-removals)), so the removals are
+     ready to commit. Two parts are not covered. Profiling firmware has no console
+     command that reports the count. The race between expiry and cancellation is
+     tested only on the desktop, because the firmware watchdog is the hardware task
+     watchdog. Owner-turn time was not measured separately.
+   - The two review points are addressed in the uncommitted change: the IPv6 (M3.1)
+     and LVGL format and grid (M3.2, M3.3) exclusions follow the `platformNeeds`
+     declarations of linked native libraries, and the control-dependent tests in
+     `platforms/lvgl/src/lib.rs` are registered only with the `native-controls`
+     feature. Check both when the change lands: a paired build with a library that
+     declares each need, and `uvm-lvgl` built and tested with the feature off as well
+     as on.
+   - Still pending in S2d: M4.2 (with an owner-turn board measurement), M4.3,
+     M5.1 station-only Wi-Fi (using M1.5's station-only operation), M6.2/M6.3 after
+     the user's release-profile decision, and the M3.5 candidate (`LV_COLOR_DEPTH 16`,
+     only after a firmware-to-simulator pixel comparison). M1.1 to M1.4 move to NG3
+     and NG6 ([traceability](roadmap.md#where-the-s2a-to-s5-work-now-lives)).
+   - Check the result with the [linked-image audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image)
+     and record it in [changes.md](changes.md).
+   - NG1's builder report, `verify-firmware` checks and ABI section touch files the
+     S2d work also changes (`tools/firmware.mjs`, `tools/verify-firmware.mjs`,
+     `docs/spec/aot-abi-v9.md`). Reconcile them when NG1 merges.
+2. **NG2: allocator and table growth.** It may run in parallel with NG1 and needs
+   decision D2. Validate:
+   - ordinary four-byte-aligned requests kept apart from requests that need
+     eight-byte alignment;
+   - geometric Map and Set growth with unchanged logical quotas,
+     allocation-failure semantics and physical RAM limits;
+   - allocation and release across threads, including frozen blocks released by
+     another thread and worker allocations;
+   - PSRAM placement under the network and threading overlays;
+   - fragmentation and long-running memory stability;
+   - muted Music's minimum free internal heap.
+
+   The stage also takes the dynamic profile of muted Music and Smart Hub page
+   switching, which replaces the static application weights.
+3. **NG3: kernel-path trims**, after the parallel `fixed-no-*` work (size-audit
+   M2.1–M2.3 and M2.5) is committed; decision D3 covers `strictfp`. Repeat the S2d
+   merge-gate checks after NG3's own checkpoint and charge changes: the Xtensa inline
+   atomic loads in `runtime/src/system.rs` under dual-core cancellation, watchdog
+   expiry, worker failure and PSRAM workloads, and instruction-count parity with
+   accounting enabled (the in-progress S2d work adds the option to omit it in
+   production firmware). Update the quota-parity expectations together with the poll
+   move. NG3 also takes size-audit M1.1 for scalars, M1.3 and M1.4; M1.4 changes the
+   AGENTS.md rule that the PC is stored before every effectful helper.
+4. **NG4: async ready paths** (decision D4). Preserve observable microtask
+   ordering. An empty microtask queue alone does not prove that removing an
+   asynchronous boundary is safe. Compare microtask-order traces with Node, and run
+   the IDLE-watchdog soak and a reset in mid-stream.
+5. **Before NG5: the fixture's step 1.** Land the escaping mixed-record test and its
+   current-IR baseline ([below](#ng6-parity-gate-the-escaping-mixed-record-fixture))
+   with no lowering change, so that it gates every stage from NG5.
+6. **NG5 to NG10** in order, with decisions D5 (NG5), D6 (NG6) and D7 (NG10). Each
+   stage carries its rows of the roadmap's
+   [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) and changes
+   AGENTS.md and the specifications with its code (NG5: AOT ABI v10; NG6: UVM39;
+   NG10: the whole-package collector rules). NG6 passes the parity gate below with
+   native records. NG10 ends with the single full `npm.cmd test` and
+   `cargo test --workspace` run and the full board matrix.
+
+### NG6 parity gate: the escaping mixed-record fixture
+
+This was the first task until 2026-12-14. It is now the parity gate of NG6, not
+dropped. [Steps 1 to 4](roadmap.md#first-change-together-for-s2a-and-s3a) and the
+[checklist](roadmap.md#completion-checklist-for-s2a-to-s5) still define it; use the
+[status table](roadmap.md#remaining-work-from-s2a-to-s5) to avoid repeating finished
+work.
+
+The current compiler can already select a borrowed return for a final scalar read.
+The remaining problem is keeping an escaping mixed record native and alive across
+a call, including when the callee throws. Start with synchronous calls.
+
+- **Fixture:** a mixed numeric and string record that escapes a private helper. Keep
+  an alias to the original, select one of two instances through a base-typed
+  parameter, reassign the input, then read the returned field. Exercise an
+  inherited method, a real override, `super`, a throwing exit through `finally` and
+  a caller that catches and reuses the alias.
+- **Negative cases:** an intervening mutation and a reentrant callback.
+- **Preserve** inherited dispatch, exceptional cleanup and the ownership proofs.
+- **Order:** the fixture and its current IR (step 1, no lowering change) must be
+  recorded against the current lowering before NG5 starts, and every stage from NG5
+  keeps passing its assertions. NG6 must then pass it with native records (steps 2
+  to 4), checked with `compareTyped` across the checked interpreter, fixed AOT and
+  budgeted AOT.
+
+The second command block under [focused checks](#focused-checks) covers its
+existing tests.
+
 ## Current work on dev
+
+This section describes the S2a to S5 state that the NG stages start from. The
+roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives)
+names the stage that now carries each open item below.
 
 The latest [verification across S2a to S5](changes.md#verification-across-s2a-to-s5)
 covers the changes after `51223acf0`, including a combined ES3C28P run.
@@ -197,7 +402,8 @@ The [ES3C28P results](es3c28p-typed-checks.md#s1c-typed-native-firmware)
 record the speed-profile timing, stack check and Voice Assistant build
 comparison. Direct calls changed from 0.260 to 0.275 µs after loop subtraction,
 a 15 ns difference the user treats as equivalent. The other cases remained
-within the timing limit. Keep the 3% threshold for subsequent work.
+within the timing limit then in force. The [gate rules](roadmap.md#gate-rules)
+of 2026-12-14 replace the 3% threshold.
 
 1. The first follow-up was [S2a](roadmap.md#65-s2a-typed-heap-structs-classes-interfaces-methods).
    The next work covers fixed field layouts, heap ownership, and native method
