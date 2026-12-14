@@ -34,6 +34,8 @@ fn text(reader: &mut Reader<'_>, strings: &mut usize, max: usize) -> Result<Stri
     add_string_storage(strings, value.len())?;
     Ok(value)
 }
+// Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+#[cfg_attr(target_os = "espidf", inline(never))]
 pub(crate) fn read(reader: &mut Reader<'_>, strings: &mut usize) -> Result<Vec<DriveConfig>> {
     let mut result = Vec::new();
     for _ in 0..reader.count(4, "storage drives")? {

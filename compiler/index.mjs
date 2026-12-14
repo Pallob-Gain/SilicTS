@@ -35,7 +35,7 @@ import { CallbackContracts } from './callback-contracts.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { FontAssets, fontSourceBrand } from './fonts.mjs';
 import { compilerLibraries } from './libraries.mjs';
-import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode } from './widget-records.mjs';
+import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode, styleSelectsBold } from './widget-records.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
 import { analyzeTypeFlow } from './typeflow.mjs';
@@ -912,7 +912,10 @@ class BootstrapCompiler extends Compiler {
 		try {
 			this.application = validateHardwareConfig({ target: this.profile, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });
 			this.application.boardPolicy = createBoardPolicy(this.profile, this.application);
-			this.fonts = this.fontAssets.finish(this.widgets);
+			// Package a bold face only when a static style or a style binding can select it.
+			const bold = this.widgets.some(widget => widget.styleRecord && styleSelectsBold(widget.styleRecord))
+				|| this.propertyBindings.some(binding => binding.property === styleBindingCode('fontWeight'));
+			this.fonts = this.fontAssets.finish(this.widgets, { bold });
 		} catch (error) { this.fail(this.sourceFile, error.message); }
 		pruneLoweredProgram(this);
 		allocateRegisters(this);

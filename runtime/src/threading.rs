@@ -3,7 +3,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -549,7 +549,7 @@ struct Group {
     logs: Mutex<VecDeque<(&'static str, String)>>,
     log_bytes: AtomicUsize,
     fatal: Mutex<Option<String>>,
-    has_fatal: AtomicBool,
+    has_fatal: AtomicU32,
     /// The host's owner wake-up, and how many joins and Promise waits the
     /// owner has pending. Workers wake it for their changes while that count
     /// is nonzero, and always for a log line, a fatal failure or a worker's
@@ -571,7 +571,7 @@ impl Group {
             logs: Mutex::new(VecDeque::new()),
             log_bytes: AtomicUsize::new(0),
             fatal: Mutex::new(None),
-            has_fatal: AtomicBool::new(false),
+            has_fatal: AtomicU32::new(0),
             wake: std::sync::OnceLock::new(),
             owner_waits: AtomicUsize::new(0),
         }
@@ -580,7 +580,9 @@ impl Group {
     /// the owner settles it now instead of at its next idle poll. A fatal
     /// worker failure always wakes it: the owner faults the application.
     fn wake_owner(&self) {
-        if self.owner_waits.load(Ordering::Acquire) != 0 || self.has_fatal.load(Ordering::Acquire) {
+        if self.owner_waits.load(Ordering::Acquire) != 0
+            || crate::system::acquire_word(&self.has_fatal) != 0
+        {
             self.wake_now();
         }
     }
@@ -646,7 +648,7 @@ impl Worker {
         };
         if let Err(error) = group.resize(0, bytes) {
             *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
-            group.has_fatal.store(true, Ordering::Release);
+            group.has_fatal.store(1, Ordering::Release);
             outcome = Outcome::Fatal(error);
         } else {
             self.outcome_bytes.store(bytes, Ordering::Release);
@@ -836,7 +838,7 @@ impl State {
         self.waits.iter().any(Wait::ready)
             || self.owner == 0
                 && self.group.as_ref().is_some_and(|g| {
-                    g.has_fatal.load(Ordering::Acquire)
+                    crate::system::acquire_word(&g.has_fatal) != 0
                         || !g.logs.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
                 })
     }
@@ -851,10 +853,19 @@ impl State {
                 .store(self.joins.len() + self.waits.len(), Ordering::Release);
         }
     }
+    /// Configure an owner group that already holds a fatal worker failure.
+    #[cfg(test)]
+    pub(crate) fn fail_for_test(&mut self, message: &str) {
+        let group = Arc::new(Group::new());
+        *group.fatal.lock().unwrap() = Some(message.into());
+        group.has_fatal.store(1, Ordering::Release);
+        self.group = Some(group);
+        self.owner = 0;
+    }
     pub fn fatal(&self) -> Option<String> {
         self.group
             .as_ref()
-            .filter(|g| g.has_fatal.load(Ordering::Acquire))
+            .filter(|g| crate::system::acquire_word(&g.has_fatal) != 0)
             .and_then(|g| g.fatal.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
     fn group(&self) -> Result<Arc<Group>> {
@@ -865,7 +876,7 @@ impl State {
         if group.closed.load(Ordering::Acquire) {
             return Err("thread capability belongs to a disposed application".into());
         }
-        if group.has_fatal.load(Ordering::Acquire) {
+        if crate::system::acquire_word(&group.has_fatal) != 0 {
             return Err(group
                 .fatal
                 .lock()
@@ -1008,7 +1019,7 @@ impl State {
                         group.log("error", format!("Unjoined worker failed: {message}"))
                     {
                         *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-                        group.has_fatal.store(true, Ordering::Release);
+                        group.has_fatal.store(1, Ordering::Release);
                     }
                 }
             }
@@ -1624,7 +1635,7 @@ fn launch(
                     let error = "native application worker panicked".to_string();
                     *failed_group.fatal.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(error.clone());
-                    failed_group.has_fatal.store(true, Ordering::Release);
+                    failed_group.has_fatal.store(1, Ordering::Release);
                     failed_worker.finish(Outcome::Fatal(error), &failed_group);
                 }
             }
@@ -1754,7 +1765,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
             .unwrap_or_else(|_| Outcome::Error(value.display())),
         Err(ExecutionError::Trap(error)) => {
             *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
-            group.has_fatal.store(true, Ordering::Release);
+            group.has_fatal.store(1, Ordering::Release);
             Outcome::Fatal(error)
         }
     };
@@ -2474,7 +2485,7 @@ mod tests {
         }
         let group = Arc::new(Group::new());
         *group.fatal.lock().unwrap() = Some("worker failed before native entry".into());
-        group.has_fatal.store(true, Ordering::Release);
+        group.has_fatal.store(1, Ordering::Release);
         let mut native = owner(group, 0);
         let functions = [crate::tests::function(
             vec![crate::tests::instruction(16, 0, 0, 0)],
@@ -2605,7 +2616,7 @@ mod tests {
         });
         ready_rx.recv().unwrap();
         *group.fatal.lock().unwrap() = Some("worker failure".into());
-        group.has_fatal.store(true, Ordering::Release);
+        group.has_fatal.store(1, Ordering::Release);
         group.wake_all();
         let result = result_rx.recv_timeout(Duration::from_secs(1));
         control.cancel();

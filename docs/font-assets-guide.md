@@ -19,6 +19,8 @@ Use the normal `main.ts` bootstrap with `createDisplay` and `render`. Direct leg
 
 `fontFamily: regular` also works. That exact face serves both normal and bold text, without synthetic emboldening. With a two-face family, missing bold glyphs fall back to its normal face. An omitted family inherits its parent's family. An application without a root custom family retains the existing DejaVu Sans regular and Montserrat Bold defaults. Setting a root family removes those default faces unless another explicit reference needs their bytes. Imported faces are deduplicated by content; unused imports do not load or package a file.
 
+A bold face is packaged only when text can be bold: some static style sets `fontWeight: 'bold'`, or a reactive style computes `fontWeight`. Otherwise every family uses its normal face for both weights, which renders the same text, and the bold faces (including the default Montserrat Bold) are left out of the package and its external assets. Families that then name the same face share one table entry. The firmware builder and `verify-firmware` reject a package whose font table holds a face that no style can select (`firmware.json` `fontSelection`); rebuild such a package from source.
+
 ## Storage
 
 The default faces come from the pinned LVGL setup. Run `python platforms/lvgl/setup.py`

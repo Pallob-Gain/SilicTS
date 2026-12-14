@@ -75,16 +75,28 @@ export function validateFirmwareMemoryConfig(config, board) {
 	}
 }
 
-// `selection` is the manifest's network selection; only version 2 decides
-// whether the HTTP server, and so its sdkconfig overlay, is present.
+// `selection` is the manifest's network selection; only version 2 and later
+// decide whether the HTTP server, and so its sdkconfig overlay, is present.
+// Version 3 also decides the mbedTLS roles and whether lwIP keeps IPv6 (only
+// for native libraries that need it); earlier selections linked both TLS roles
+// and IPv6.
 export function validateFirmwareProtocolConfig(config, features, selection) {
 	if (selection?.httpServer && (config.HTTPD_MAX_REQ_HDR_LEN !== 4096 || config.HTTPD_MAX_URI_LEN !== 1024
 		|| config.HTTPD_QUEUE_WORK_BLOCKING === true)) {
 		throw new Error('Generated HTTP server configuration must allow 4 KiB request headers, 1 KiB URIs and nonblocking control work');
 	}
+	const roles = selection?.version >= 3;
 	if (features.networkApis.includes('tls') && (config.MBEDTLS_HAVE_TIME_DATE !== true
-		|| config.MBEDTLS_EXTERNAL_MEM_ALLOC !== true || config.MBEDTLS_TLS_SERVER !== true)) {
-		throw new Error('Generated TLS configuration must enable certificate-date checks, server support and PSRAM allocation');
+		|| config.MBEDTLS_EXTERNAL_MEM_ALLOC !== true || config.MBEDTLS_TLS_CLIENT === false
+		|| Boolean(config.MBEDTLS_TLS_SERVER) !== (roles ? selection.tlsServer === true : true) || (roles && config.MBEDTLS_TLS_CLIENT !== true))) {
+		throw new Error('Generated TLS configuration must enable certificate-date checks, the client role, the server role exactly when a TLS listener is linked, and PSRAM allocation');
+	}
+	if (roles && selection.httpsServer && config.ESP_HTTPS_SERVER_ENABLE !== true) {
+		throw new Error('Generated HTTPS listener configuration must enable esp_https_server');
+	}
+	if (roles && features.network && config.LWIP_IPV6 !== (selection.ipv6 === true)) {
+		throw new Error(selection.ipv6 ? 'Generated network configuration must keep IPv6 for the native libraries that need it'
+			: 'Generated network configuration must omit IPv6 from the IPv4-only network stack');
 	}
 	if (features.networkApis.includes('udp') && (config.LWIP_IP4_FRAG !== true
 		|| config.LWIP_IP4_REASSEMBLY !== true || config.LWIP_IP_REASS_MAX_PBUFS !== 10)) {

@@ -260,6 +260,14 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         || cfg!(all(target_os = "espidf", feature = "fixed-no-pow")) && op == 44
         || cfg!(all(target_os = "espidf", feature = "fixed-no-string-methods")) && (64..=79).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-math")) && (96..=115).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-rounding")) && (97..=100).contains(&op)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-sqrt")) && op == 103
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-trig")) && matches!(op, 105 | 106)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-tan")) && op == 107
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-log")) && op == 108
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-exp")) && op == 109
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-parse-int")) && op == 114
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-math-parse-float")) && op == 115
         || cfg!(all(target_os = "espidf", feature = "fixed-no-collections")) && matches!(op, 160..=179 | 214..=217)
         || (200..=207).contains(&op)
         && !cfg!(any(not(target_os = "espidf"), feature = "regexp-strings"))
@@ -2823,6 +2831,10 @@ impl Registry {
         })
     }
 }
+// Selectors 97..=100, 103, 105..=109, 114 and 115 run in their own functions.
+// Fixed firmware omits each group its verified package never selects; these
+// arms stay out of line there so the linked Rust names show what remains.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math")))]
 fn math(op: usize, args: &[&Value]) -> Result<Value> {
     if op == 112 {
         return Ok(Value::Bool(match args[0] {
@@ -2834,36 +2846,20 @@ fn math(op: usize, args: &[&Value]) -> Result<Value> {
     if op == 113 {
         return Ok(Value::Bool(super::primitives::is_nan(args[0])));
     }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-int")))]
     if op == 114 {
-        return Ok(Value::Number(parse_int(
-            string(args[0])?,
-            uint32(args[1])? as i32,
-        )));
+        return math_parse_int(args);
     }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-float")))]
     if op == 115 {
-        return Ok(Value::Number(parse_float(string(args[0])?)));
+        return math_parse_float(args);
     }
     // Unary operations and min/max need no heap-allocated argument copy.
     let a = if matches!(op, 101 | 102 | 110 | 111) { 0.0 } else { number(args[0])? };
     Ok(Value::Number(match op {
         96 => a.abs(),
-        97 => a.floor(),
-        98 => a.ceil(),
-        99 => {
-            if a.fract() == 0.0 || !a.is_finite() {
-                a
-            } else if a >= -0.5 && a < 0.0 {
-                -0.0
-            } else {
-                let lower = a.floor();
-                if a - lower >= 0.5 {
-                    lower + 1.0
-                } else {
-                    lower
-                }
-            }
-        }
-        100 => a.trunc(),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-rounding")))]
+        97..=100 => math_rounding(op, a),
         101 | 102 => {
             let mut result = if op == 101 {
                 f64::INFINITY
@@ -2890,7 +2886,8 @@ fn math(op: usize, args: &[&Value]) -> Result<Value> {
             }
             result
         }
-        103 => a.sqrt(),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-sqrt")))]
+        103 => math_sqrt(a),
         104 => {
             if a.is_nan() || a == 0.0 {
                 a
@@ -2898,16 +2895,87 @@ fn math(op: usize, args: &[&Value]) -> Result<Value> {
                 a.signum()
             }
         }
-        105 => a.sin(),
-        106 => a.cos(),
-        107 => a.tan(),
-        108 => a.ln(),
-        109 => a.exp(),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-trig")))]
+        105 | 106 => math_trig(op, a),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-tan")))]
+        107 => math_tan(a),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-log")))]
+        108 => math_log(a),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-exp")))]
+        109 => math_exp(a),
         110 => uint32(args[0])?.wrapping_mul(uint32(args[1])?) as i32 as f64,
         111 => uint32(args[0])?.leading_zeros() as f64,
         _ => return Err("unknown Math operation".into()),
     }))
 }
+// Math.floor, ceil, round and trunc.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-rounding")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_rounding(op: usize, a: f64) -> f64 {
+    match op {
+        97 => a.floor(),
+        98 => a.ceil(),
+        99 => {
+            if a.fract() == 0.0 || !a.is_finite() {
+                a
+            } else if a >= -0.5 && a < 0.0 {
+                -0.0
+            } else {
+                let lower = a.floor();
+                if a - lower >= 0.5 {
+                    lower + 1.0
+                } else {
+                    lower
+                }
+            }
+        }
+        _ => a.trunc(),
+    }
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-sqrt")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_sqrt(a: f64) -> f64 {
+    a.sqrt()
+}
+// Math.sin and Math.cos share the libm argument reduction.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-trig")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_trig(op: usize, a: f64) -> f64 {
+    if op == 105 {
+        a.sin()
+    } else {
+        a.cos()
+    }
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-tan")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_tan(a: f64) -> f64 {
+    a.tan()
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-log")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_log(a: f64) -> f64 {
+    a.ln()
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-exp")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_exp(a: f64) -> f64 {
+    a.exp()
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-int")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_parse_int(args: &[&Value]) -> Result<Value> {
+    Ok(Value::Number(parse_int(
+        string(args[0])?,
+        uint32(args[1])? as i32,
+    )))
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-float")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn math_parse_float(args: &[&Value]) -> Result<Value> {
+    Ok(Value::Number(parse_float(string(args[0])?)))
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-int")))]
 fn parse_int(input: &str, mut radix: i32) -> f64 {
     let mut text = input.trim_start();
     let mut sign = 1.0;
@@ -2941,6 +3009,7 @@ fn parse_int(input: &str, mut radix: i32) -> f64 {
         value * sign
     }
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-float")))]
 fn parse_float(input: &str) -> f64 {
     let text = input.trim_start();
     if text.starts_with("Infinity") || text.starts_with("+Infinity") {

@@ -7,6 +7,12 @@ import { spawnSync } from 'node:child_process';
 import { findClang } from '../tools/aot.mjs';
 
 const root = resolve(import.meta.dirname, '..');
+// The TLS configuration slice ends inside the TLS server group, whose
+// tls_config_copy serves accepted sessions; compile it with that group.
+function serverGroup(configuration) {
+	assert.equal(configuration.match(/^#ifdef UVM_WITH_TLS_SERVER$/gm)?.length, 1, 'TLS server group must open once in the configuration block');
+	return `#define UVM_WITH_TLS_SERVER 1\n${configuration}\n#endif\n`;
+}
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
@@ -123,7 +129,7 @@ static int esp_tls_conn_new_async(const char *host,size_t size,int port,const es
 static void esp_tls_get_conn_sockfd(void *tls,int *fd){assert(tls==&session);*fd=42;}
 static void wait_socket(job_t *j,int fd,bool writing){assert(!writing);j->wait_fd=fd;}
 static void handle_result(job_t *j,resource_t *resource){assert(resource==&session);j->done=true;}
-` + configuration + String.raw`
+` + serverGroup(configuration) + String.raw`
 static void tls_connect(job_t *j){int op=UVM_NET_TLS_CONNECT;
 ` + connect + String.raw`
 }
@@ -219,7 +225,7 @@ test('ESP TLS configuration copies typed trust and identity strings within their
 typedef struct { const char *first,*second; bool failed; } job_t;
 static const char *text_arg(job_t *j,int index){assert(index==2||index==3);return index==2?j->first:j->second;}
 static void fail(job_t *j,const char *message){assert(message);j->failed=true;}
-` + configuration + String.raw`
+` + serverGroup(configuration) + String.raw`
 static char large[8194],other[8194];
 int main(void){
     job_t client={"CA","",false};char *config=tls_configuration(&client,false);

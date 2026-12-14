@@ -438,7 +438,10 @@ impl Hardware {
     }
 }
 impl PlatformHardware for Hardware {
-    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio, uvm_video))]
+    #[cfg(all(
+        any(uvm_network, uvm_filesystem, uvm_audio, uvm_video),
+        not(feature = "fixed-no-native-async")
+    ))]
     fn native_async_start(
         &mut self,
         request: uvm_runtime::native_async::Request,
@@ -462,7 +465,10 @@ impl PlatformHardware for Hardware {
             "ENOTSUP: native provider is not linked".into(),
         ))
     }
-    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio, uvm_video))]
+    #[cfg(all(
+        any(uvm_network, uvm_filesystem, uvm_audio, uvm_video),
+        not(feature = "fixed-no-native-async")
+    ))]
     fn native_async_cancel(&mut self, id: uvm_runtime::native_async::OperationId) {
         #[cfg(uvm_audio)]
         self.0.borrow_mut().audio.cancel(id);
@@ -473,7 +479,10 @@ impl PlatformHardware for Hardware {
         #[cfg(uvm_network)]
         self.0.borrow_mut().network.cancel(id);
     }
-    #[cfg(any(uvm_network, uvm_filesystem, uvm_audio, uvm_video))]
+    #[cfg(all(
+        any(uvm_network, uvm_filesystem, uvm_audio, uvm_video),
+        not(feature = "fixed-no-native-async")
+    ))]
     fn native_async_poll(&mut self) -> Result<(), String> {
         #[cfg(uvm_audio)]
         self.0.borrow_mut().audio.poll()?;
@@ -1848,9 +1857,8 @@ fn run() -> Result<(), String> {
         // interrupts, UART input (and console input in test and profiling
         // builds), native completions and worker threads wake the owner
         // sooner. Nothing is polled on a fixed period.
-        let mut wait = runtime
-            .idle_timeout()
-            .map(|timeout| timeout.as_nanos().div_ceil(1000).min(u128::from(u64::MAX)) as u64);
+        // u64 microseconds: no software 128-bit division on each owner turn.
+        let mut wait = runtime.idle_timeout().map(uvm_runtime::ceil_micros);
         let mut sooner = |micros: u64| wait = Some(wait.map_or(micros, |wait| wait.min(micros)));
         // Native service backlogs drain only while the runtime polls them.
         if more || runtime.is_live() && device.borrow().backlog() {

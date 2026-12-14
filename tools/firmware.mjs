@@ -18,7 +18,9 @@ import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
+import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -43,7 +45,7 @@ function run(command,args,{env=process.env,cwd=root,capture=false}={}) {
 	if(/ignoring invalid debug info/.test(result.stderr??''))throw new Error(`LLVM rejected source locations:\n${result.stderr}`);
 	return result.stdout;
 }
-export function firmwareRustEnvironment(environment,{threading=false,performance}={}) {
+export function firmwareRustEnvironment(environment,{threading=false,performance,pathPrefixes=[]}={}) {
 	const env={...environment};
 	if(performance) {
 		// Set this variable only for the firmware cross-build, including build-std.
@@ -55,6 +57,14 @@ export function firmwareRustEnvironment(environment,{threading=false,performance
 	// __atomic helpers for Rust and build-std, including ordinary Arc allocations.
 	// Append last so inherited target-feature flags cannot re-enable hardware CAS.
 	const flags=['-Ctarget-feature=-s32c1i',...(threading?['-Zemit-stack-sizes']:[])];
+	// Remap only macro expansions (panic locations, file!()); compiler
+	// diagnostics keep real paths. Paths may contain spaces, so these flags
+	// need the 0x1f-separated variable.
+	if(pathPrefixes.length) {
+		flags.push(...pathPrefixes.map(({path,virtual})=>`--remap-path-prefix=${path}=${virtual}`),'--remap-path-scope=macro');
+		if(env.CARGO_ENCODED_RUSTFLAGS===undefined)env.CARGO_ENCODED_RUSTFLAGS=(env.RUSTFLAGS??'').split(/\s+/).filter(Boolean).join('\x1f');
+		delete env.RUSTFLAGS;
+	}
 	if(env.CARGO_ENCODED_RUSTFLAGS!==undefined)
 		env.CARGO_ENCODED_RUSTFLAGS=[...(env.CARGO_ENCODED_RUSTFLAGS?[env.CARGO_ENCODED_RUSTFLAGS]:[]),...flags].join('\x1f');
 	else env.RUSTFLAGS=[...(env.RUSTFLAGS?[env.RUSTFLAGS]:[]),...flags].join(' ');
@@ -136,7 +146,7 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,nativeImports) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,nativeImports,pathPrefixes=[]) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
@@ -145,12 +155,12 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	// libraries or execution mode instead of retaining stale Arduino settings.
 	await unlink(join(project,'sdkconfig')).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	let defaults=await readFile(join(root,'platforms/esp32s3/sdkconfig.defaults'),'utf8');
-	const cxx=firmwareCxxPolicy({nativeLibraries:projectLibraryIds(native.libraries),driverPackages:firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies}),arduino:native.needsArduino});
+	const cxx=firmwareCxxPolicy({nativeLibraries:projectLibraryIds(native.libraries),driverPackages:firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies}),arduino:native.needsArduino,canvas2d:guiWidgets?.canvas2d===true});
 	defaults=mergeFirmwareSdkconfig(defaults,firmwareCxxSdkconfig(cxx));
 	if(network)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.network.defaults'),'utf8'));
 	if(features.filesystem)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.filesystem.defaults'),'utf8'));
 	if(features.threading)defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3/sdkconfig.threading.defaults'),'utf8'));
-	for(const overlay of firmwareNetworkSdkconfigOverlays(features,nativeImports))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3',overlay),'utf8'));
+	for(const overlay of firmwareNetworkSdkconfigOverlays(features,nativeImports,native.platformNeeds))defaults=mergeFirmwareSdkconfig(defaults,await readFile(join(root,'platforms/esp32s3',overlay),'utf8'));
 	defaults=mergeFirmwareSdkconfig(defaults,firmwareBoardSdkconfig(board,console,buildOptions));
 	if(native.needsArduino) {
 		defaults=mergeFirmwareSdkconfig(defaults,CORE_DEBUG_LEVELS.map(level=>`CONFIG_ARDUHAL_LOG_DEFAULT_LEVEL_${level.toUpperCase()}=${level===buildOptions.coreDebugLevel?'y':'n'}`).join('\n')+'\nCONFIG_ARDUHAL_ESP_LOG=n\n');
@@ -178,7 +188,7 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	const components=[...(native.needsArduino?[tools.arduino]:[]),...(usbDfu?[usbDfu.componentDirectory]:[])];
 	const extra=components.length?`set(EXTRA_COMPONENT_DIRS ${components.map(quote).join(' ')})\n`:'';
 	const pthreadCompatibility=await preparePthreadCompatibility(tools.env.IDF_PATH,project);
-	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\nproject(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
+	await writeFile(join(project,'CMakeLists.txt'),`# uVM generated ESP-IDF project.\ncmake_minimum_required(VERSION 3.16)\n${extra}set(COMPONENTS main)\ninclude($ENV{IDF_PATH}/tools/cmake/project.cmake)\n${firmwareMacroPrefixCmake(pathPrefixes)}project(uvm_firmware)\n${pthreadCompatibility}${firmwareHeapCmake(buildOptions.performance)}`);
 	const lvgl=join(root,'.cache/vendor/lvgl');
 	const sources=[...component.sources.map(file=>isAbsolute(file)?file:join(root,'platforms/esp32s3/main',file)),...native.sources,...(audioCodec?.sources??[])];
 	if(gui) {
@@ -238,8 +248,8 @@ export async function buildFirmware(options) {
 	const buildOptions=resolveFirmwareOptions({...options,console:consoleMode},board);
 	if(options.target!==undefined&&options.target!==board.id)throw new Error('Firmware --target must match the compiled package target; rebuild the .uvm package for that board');
 	const features=firmwareFeatures(description),{gui,network}=features;
-	// Selected native transports, including whether the HTTP server is linked.
-	const networkSelection=network?firmwareNetworkSelection(features,description.nativeImports??[]):undefined;
+	// Link exactly the font faces a style can select (a bold face only for bold styles).
+	const fontSelection=validateFirmwareFontSelection(description);
 	const audioDecoders=firmwareAudioDecoders(description);
 	const videoDecoder=firmwareVideoDecoder(description);
 	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024);
@@ -290,13 +300,18 @@ export async function buildFirmware(options) {
 	}
 	const layout=selectFirmwareFlashLayout(features,{audioDecoders,videoDecoder});
 	const native=await prepareNativeBuild(projectRoot,{target:'esp32s3',directory:join(directory,'native'),usedImports:(description.nativeImports??[]).map(binding=>binding.name)});
+	// Selected native transports, including whether the HTTP server is linked
+	// and whether a linked native library keeps lwIP's IPv6.
+	const networkSelection=network?firmwareNetworkSelection(features,description.nativeImports??[],native.platformNeeds):undefined;
 	if(options.profile)native.defines.push('UVM_PROFILE');
 	if(mode==='aot'&&description.asyncCheckpoints===true) {
 		cargoFeatures.push('async-idle-ack');
 		native.defines.push('UVM_ASYNC_IDLE_ACK');
 	}
-	const guiWidgets=firmwareWidgets(description,{nativeLibraries:projectLibraryIds(native.libraries)});
+	const guiWidgets=firmwareWidgets(description,{nativeLibraries:projectLibraryIds(native.libraries),libraryNeeds:native.platformNeeds});
 	if(guiWidgets?.canvas2d)cargoFeatures.push('canvas2d');
+	// Native control configuration is decoded only for packages that have one.
+	if(guiWidgets?.nativeControls)cargoFeatures.push('native-controls');
 	if(buildOptions.usbDfuOnBoot&&native.needsArduino)throw new Error('USB DFU on boot cannot currently be combined with Arduino native libraries; use --usb-dfu-on-boot disable');
 	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true}));
 	validateFirmwareHardware(description,native,consoleMode);
@@ -334,18 +349,30 @@ export async function buildFirmware(options) {
 	cargoFeatures.push(...firmwareFixedValueFeatures(lowering,description.valueOperations,description.languageFeatures));
 	const cycleCollector=firmwareCycleCollector(lowering,description,native.libraries);
 	if(cycleCollector==='omitted-acyclic-v1')cargoFeatures.push('fixed-no-cycle-collector');
+	// Readers of package sections the verified image proves absent accept only
+	// that absence (runtime/src/fixed_sections.rs).
+	const fixedSections=firmwareFixedSections(lowering,description);
+	cargoFeatures.push(...firmwareFixedSectionFeatures(fixedSections));
 	const packageValidation=firmwarePackageValidation(mode,binary,mode==='aot'?await readFile(fixedImage):undefined);
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
 	}
 	const cargoTarget=process.env.UVM_FIRMWARE_CARGO_TARGET_DIR?resolve(root,process.env.UVM_FIRMWARE_CARGO_TARGET_DIR):join(root,'.cache/esp/target');
-	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_AUDIO:features.audio?'1':'0',UVM_FIRMWARE_VIDEO:videoDecoder.jpeg?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none',UVM_FIRMWARE_DISPLAY_DRIVER:features.displayDriver??'none',UVM_FIRMWARE_DISPLAY_SELECTOR:String(selectedDisplay?.native.selector??0),UVM_FIRMWARE_TOUCH_PROFILE:selectedTouch?.native.profiling?'1':'0'},{threading:features.threading,performance:buildOptions.performance});
+	// Panic locations and C __FILE__ strings name build prefixes only by
+	// virtual root. Stable flags keep the shared cargo cache valid.
+	const pathPrefixes=firmwarePathPrefixes({cargoHome:tools.env.CARGO_HOME,sysroot:run(tools.rustc,['--print','sysroot'],{env:tools.env,capture:true}).trim()});
+	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_AUDIO:features.audio?'1':'0',UVM_FIRMWARE_VIDEO:videoDecoder.jpeg?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none',UVM_FIRMWARE_DISPLAY_DRIVER:features.displayDriver??'none',UVM_FIRMWARE_DISPLAY_SELECTOR:String(selectedDisplay?.native.selector??0),UVM_FIRMWARE_TOUCH_PROFILE:selectedTouch?.native.profiling?'1':'0'},{threading:features.threading,performance:buildOptions.performance,pathPrefixes});
 	const ioSelection=firmwareIoSelection(lowering,description,native.libraries);
 	const ownerJobs=firmwareOwnerJobs(lowering,description);
 	if(ownerJobs?.timers===false)cargoFeatures.push('fixed-no-timer-jobs');
 	if(ownerJobs?.reactions===false)cargoFeatures.push('fixed-no-reactions');
 	const entryScratch=firmwareEntryScratch(ioSelection,description);
 	if(!entryScratch)cargoFeatures.push('fixed-no-entry-scratch');
+	// Owner-turn paths (native completions, bindings, event callbacks and
+	// instruction counting) are linked only when the verified package or a
+	// console reader can use them.
+	const ownerTurn=firmwareOwnerTurn(lowering,description,native.libraries,consoleInput);
+	cargoFeatures.push(...firmwareOwnerTurnFeatures(ownerTurn));
 	for(const kind of ['gpio','uart','spi','i2c']) {
 		const omit=ioSelection?.[kind]===false;
 		env[`UVM_FIRMWARE_APP_${kind.toUpperCase()}`]=omit?'0':'1';
@@ -371,7 +398,7 @@ export async function buildFirmware(options) {
 		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,description.nativeImports??[]);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,description.nativeImports??[],pathPrefixes);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -379,7 +406,7 @@ export async function buildFirmware(options) {
 	run(tools.cmake,['-S',project,'-B',build,'-G','Ninja','-DIDF_TARGET=esp32s3','-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',`-DPYTHON=${tools.python}`,`-DCMAKE_MAKE_PROGRAM=${tools.ninja}`],{env:buildEnv});
 	const resolvedConfig=JSON.parse(await readFile(join(build,'config/sdkconfig.json'),'utf8'));
 	validateFirmwareMemoryConfig(resolvedConfig,board);
-	const cxxDependencies={nativeLibraries:projectLibraryIds(native.libraries),driverPackages:selectedDrivers,arduino:native.needsArduino};
+	const cxxDependencies={nativeLibraries:projectLibraryIds(native.libraries),driverPackages:selectedDrivers,arduino:native.needsArduino,canvas2d:guiWidgets?.canvas2d===true};
 	const cxxRuntime=firmwareCxxPolicy(cxxDependencies);
 	validateFirmwareCxxConfig(resolvedConfig,cxxRuntime,cxxDependencies);
 	validateFirmwareProtocolConfig(resolvedConfig,features,networkSelection);
@@ -408,7 +435,7 @@ export async function buildFirmware(options) {
 	// `--fixed-firmware` emits fast-only native code; explicit budgets are rejected at mount.
 	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only'},lowering);
 	manifest.buildOptions=buildOptions;
-	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf))};
+	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf)),pathPrefixes:firmwarePathPrefixRecord(pathPrefixes)};
 	if(panicSites==='host')manifest.debug.panicSites='host-v1';
 	manifest.profiling=Boolean(options.profile);
 	manifest.testMode=Boolean(options.testMode);
@@ -420,6 +447,11 @@ export async function buildFirmware(options) {
 	manifest.cycleCollector=cycleCollector;
 	if(ownerJobs)manifest.ownerJobs=ownerJobs;
 	manifest.entryScratch=entryScratch;
+	manifest.ownerTurn=ownerTurn;
+	manifest.fixedSections=fixedSections;
+	// Each linked library's platform needs (IPv6, LVGL grid and blend formats);
+	// networkSelection and guiWidgets name the libraries that kept each one.
+	manifest.nativeLibraryNeeds=native.platformNeeds;
 	if(ioSelection)manifest.ioSelection=ioSelection;
 	manifest.nativeData=cargoFeatures.includes('native-data');
 	manifest.audioDecoders={...audioDecoders,...(decoderDependency?{vendorVersion:decoderDependency.version,vendorSha256:decoderDependency.sha256}:{} )};
@@ -427,6 +459,7 @@ export async function buildFirmware(options) {
 	if(networkSelection)manifest.networkSelection=networkSelection;
 	manifest.guiWidgets=guiWidgets;
 	manifest.fonts=description.fonts??[];
+	if(fontSelection)manifest.fontSelection=fontSelection;
 	manifest.fontValidation=mode==='aot'?'build-time':'load-time';
 	manifest.fontCacheBytesPerInstance=features.gui?Number(process.env.UVM_TTF_CACHE_BYTES??8192):0;
 	manifest.storage=storage;

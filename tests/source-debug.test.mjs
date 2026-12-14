@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { packageHash, validateSourceMap, sourceLocation, annotateLlvm, readSourceMap } from '../tools/aot-debug.mjs';
 import { findClang } from '../tools/aot.mjs';
@@ -128,6 +129,24 @@ test('firmware decoder verifies package identity and maps runtime error logs', a
 	assert.equal((await readSourceMap(input, binary)).functions[0].name, 'sum');
 	writeFileSync(input, 'changed');
 	await assert.rejects(debugFirmware([directory, '--function', '0', '--pc', '2']), /do not match/);
+});
+
+test('remapped Rust panic locations resolve to local repository paths', async t => {
+	mkdirSync('out', { recursive: true });
+	const directory = mkdtempSync(resolve('out', 'path-debug-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	writeFileSync(join(directory, 'application.uvm'), binary);
+	const prefixes = [['silicts', 'repository'], ['cargo-home', 'cargo-home'], ['cargo', 'cargo-registry'], ['rust', 'rust-src']];
+	const manifest = { packageSha256: packageHash(binary), debug: { pathPrefixes: { version: 1, prefixes: prefixes.map(([virtual, kind]) => ({ virtual, kind })) } } };
+	writeFileSync(join(directory, 'firmware.json'), JSON.stringify(manifest));
+	const trace = join(directory, 'serial.log');
+	writeFileSync(trace, "thread 'main' panicked at silicts\\runtime\\src\\lib.rs:12:5:\n");
+	const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+	assert.equal(await debugFirmware([directory, '--trace', trace]), `Rust panic at ${root}\\runtime\\src\\lib.rs:12:5:`);
+	// Firmware without the record keeps the reported text.
+	delete manifest.debug;
+	writeFileSync(join(directory, 'firmware.json'), JSON.stringify(manifest));
+	assert.equal(await debugFirmware([directory, '--trace', trace]), 'Rust panic at silicts\\runtime\\src\\lib.rs:12:5:');
 });
 
 test('a real runtime failure maps its reported function and PC to the failing TS expression', async () => {

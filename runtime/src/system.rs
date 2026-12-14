@@ -2,15 +2,74 @@
 // The desktop monitor owns only a clock and atomics, never VM values or callbacks.
 use super::{NativeState, Result, Value};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Acquire-load a 32-bit flag or counter word without an atomic libcall.
+///
+/// ESP-IDF firmware compiles Rust with `-s32c1i`, which turns every atomic
+/// operation, even a load, into an `__atomic_*_N` call to ESP-IDF's
+/// address-aware helpers. A naturally aligned 32-bit `l32i` is single-copy
+/// atomic in internal RAM and PSRAM alike, and `memw` after it orders the
+/// later accesses (acquire). Only read-modify-write operations need `s32c1i`
+/// or the helpers' critical section, so writers keep the atomic methods.
+#[inline(always)]
+pub(crate) fn acquire_word(word: &AtomicU32) -> u32 {
+    #[cfg(target_arch = "xtensa")]
+    // SAFETY: `word` is a live, aligned AtomicU32. The block performs one
+    // hardware-atomic 32-bit load followed by a memory barrier and writes no
+    // memory. It omits `nomem`/`readonly`, so it is also a compiler barrier.
+    unsafe {
+        let value: u32;
+        core::arch::asm!(
+            "l32i {0}, {1}, 0",
+            "memw",
+            out(reg) value,
+            in(reg) word.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+        value
+    }
+    #[cfg(not(target_arch = "xtensa"))]
+    word.load(Ordering::Acquire)
+}
+
+const CANCELLED: u32 = 1;
+const EXPIRED: u32 = 2;
+
 #[derive(Default, Debug)]
 struct Control {
-    cancelled: AtomicBool,
-    expired: AtomicBool,
+    /// `CANCELLED | EXPIRED`. One word, so every checkpoint observes both
+    /// flags with a single inline load. Writers update it with a
+    /// compare-exchange loop (Release), so a cancellation and a watchdog
+    /// expiry racing from different threads never overwrite each other.
+    flags: AtomicU32,
+}
+
+impl Control {
+    /// Set and clear flag bits atomically. The writers (cancel, reset,
+    /// watchdog expiry) are cold, so they use a compare-exchange loop: on
+    /// ESP-IDF it calls the `__atomic_compare_exchange_4` helper every image
+    /// already links, where `fetch_or`/`fetch_and` would each link two more
+    /// IRAM helpers. One out-of-line copy serves every writer.
+    #[inline(never)]
+    fn update(&self, set: u32, clear: u32) {
+        let mut current = acquire_word(&self.flags);
+        loop {
+            let next = (current | set) & !clear;
+            match self.flags.compare_exchange_weak(
+                current,
+                next,
+                Ordering::Release,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }
 
 /// A host may cancel running interpreted or AOT code from another thread.
@@ -20,15 +79,18 @@ pub struct ExecutionControl(Arc<Control>);
 
 impl ExecutionControl {
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release);
+        self.0.update(CANCELLED, 0);
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.load(Ordering::Acquire)
+        acquire_word(&self.0.flags) & CANCELLED != 0
     }
+    /// A watchdog expiry takes precedence over cancellation.
+    #[inline]
     pub fn failure(&self) -> Option<&'static str> {
-        if self.0.expired.load(Ordering::Acquire) {
+        let flags = acquire_word(&self.0.flags);
+        if flags & EXPIRED != 0 {
             Some("application watchdog timeout")
-        } else if self.is_cancelled() {
+        } else if flags & CANCELLED != 0 {
             Some("application execution cancelled")
         } else {
             None
@@ -38,10 +100,14 @@ impl ExecutionControl {
     /// stopped and immediately before an explicit reset. Other hosts should
     /// replace the token so delayed cancellation cannot affect the next run.
     pub fn clear_cancelled(&self) {
-        self.0.cancelled.store(false, Ordering::Release);
+        self.0.update(0, CANCELLED);
     }
     pub(super) fn clear_watchdog(&self) {
-        self.0.expired.store(false, Ordering::Release);
+        self.0.update(0, EXPIRED);
+    }
+    /// The watchdog writer: the desktop monitor thread or an owner check.
+    pub(crate) fn expire(&self) {
+        self.0.update(EXPIRED, 0);
     }
 }
 
@@ -83,7 +149,7 @@ impl Monitor {
                     }
                     let now = Instant::now();
                     if now >= state.deadline {
-                        worker_control.0.expired.store(true, Ordering::Release);
+                        worker_control.expire();
                         break;
                     }
                     let wait = state.deadline - now;
@@ -108,7 +174,7 @@ impl Monitor {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if Instant::now() >= state.deadline {
-            self.control.0.expired.store(true, Ordering::Release);
+            self.control.expire();
         }
         self.control
             .failure()
@@ -119,7 +185,7 @@ impl Monitor {
         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
         let now = Instant::now();
         if now >= state.deadline {
-            self.control.0.expired.store(true, Ordering::Release);
+            self.control.expire();
         }
         if let Some(error) = self.control.failure() {
             return Err(error.into());
@@ -132,7 +198,7 @@ impl Monitor {
         let (lock, wake) = &*self.clock;
         let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
         if Instant::now() >= state.deadline {
-            self.control.0.expired.store(true, Ordering::Release);
+            self.control.expire();
         }
         if let Some(error) = self.control.failure() {
             return Err(error.into());
@@ -264,6 +330,77 @@ impl NativeState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_control_word_keeps_watchdog_precedence_and_independent_clears() {
+        let control = ExecutionControl::default();
+        assert_eq!(control.failure(), None);
+        control.cancel();
+        assert!(control.is_cancelled());
+        assert_eq!(control.failure(), Some("application execution cancelled"));
+        control.expire();
+        assert_eq!(control.failure(), Some("application watchdog timeout"));
+        // Clearing one flag leaves the other observable.
+        control.clear_cancelled();
+        assert!(!control.is_cancelled());
+        assert_eq!(control.failure(), Some("application watchdog timeout"));
+        control.cancel();
+        control.clear_watchdog();
+        assert_eq!(control.failure(), Some("application execution cancelled"));
+        control.clear_cancelled();
+        assert_eq!(control.failure(), None);
+        let word = AtomicU32::new(7);
+        assert_eq!(acquire_word(&word), 7);
+    }
+
+    #[test]
+    fn concurrent_cancellation_and_watchdog_expiry_are_both_observed() {
+        // Writers use read-modify-write on the shared word, so neither
+        // thread's flag can overwrite the other's, in either order.
+        for _ in 0..64 {
+            let control = ExecutionControl::default();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let (watchdog, gate) = (control.clone(), barrier.clone());
+            let expire = std::thread::spawn(move || {
+                gate.wait();
+                watchdog.expire();
+            });
+            barrier.wait();
+            control.cancel();
+            expire.join().unwrap();
+            assert!(control.is_cancelled());
+            assert_eq!(control.failure(), Some("application watchdog timeout"));
+            control.clear_watchdog();
+            assert_eq!(control.failure(), Some("application execution cancelled"));
+        }
+    }
+
+    #[test]
+    fn compare_exchange_writers_never_lose_the_other_flag() {
+        // Each thread sets and clears only its own bit; the loop must retry
+        // when the other thread changed the word, so both final sets remain.
+        for _ in 0..16 {
+            let control = ExecutionControl::default();
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let (watchdog, gate) = (control.clone(), barrier.clone());
+            let expire = std::thread::spawn(move || {
+                gate.wait();
+                for _ in 0..2_000 {
+                    watchdog.expire();
+                    watchdog.clear_watchdog();
+                }
+                watchdog.expire();
+            });
+            barrier.wait();
+            for _ in 0..2_000 {
+                control.cancel();
+                control.clear_cancelled();
+            }
+            control.cancel();
+            expire.join().unwrap();
+            assert_eq!(acquire_word(&control.0.flags), CANCELLED | EXPIRED);
+        }
+    }
 
     #[test]
     fn monitor_expires_without_vm_execution_and_cannot_be_fed_late() {

@@ -100,14 +100,38 @@ export class FontAssets {
 		this.families.push({ normal, bold });
 		return this.families.length - 1;
 	}
-	finish(widgets) {
+	/**
+	 * The font table: `bold` says whether any static style or style binding can
+	 * select fontWeight bold. The renderer picks a family's bold face only then,
+	 * so otherwise each family uses its normal face for both and the unused bold
+	 * faces (including the default Montserrat-Bold) are not packaged.
+	 */
+	finish(widgets, { bold = true } = {}) {
 		if (!widgets.length) return undefined;
 		let family = this.refs.find(ref => ref.widget === 0)?.family;
 		if (family === undefined) {
 			const directory = path.join(process.env.UVM_LVGL_SOURCE ? path.resolve(process.env.UVM_LVGL_SOURCE) : path.join(root, '.cache/vendor/lvgl'), 'fonts');
-			try { family = this.pair(this.add(path.join(directory, 'DejaVuSans.ttf')), this.add(path.join(directory, 'Montserrat-Bold.ttf'))); }
-			catch (error) { throw new Error(`Cannot compile default display fonts: ${error.message}. Run python platforms/lvgl/setup.py or set UVM_LVGL_SOURCE`); }
+			try {
+				const normal = this.add(path.join(directory, 'DejaVuSans.ttf'));
+				family = this.pair(normal, bold ? this.add(path.join(directory, 'Montserrat-Bold.ttf')) : normal);
+			} catch (error) { throw new Error(`Cannot compile default display fonts: ${error.message}. Run python platforms/lvgl/setup.py or set UVM_LVGL_SOURCE`); }
 		}
-		return { faces: this.faces, families: this.families, defaultFamily: family, refs: this.refs };
+		return this.selectable(family, bold);
+	}
+	// Keep the faces a style can select, renumbered in their original order;
+	// families that become identical share one entry.
+	selectable(defaultFamily, bold) {
+		const pairs = this.families.map(family => ({ normal: family.normal, bold: bold ? family.bold : family.normal }));
+		const used = [...new Set(pairs.flatMap(pair => [pair.normal, pair.bold]))].sort((a, b) => a - b);
+		const face = new Map(used.map((id, index) => [id, index]));
+		const families = [], renumbered = pairs.map(pair => {
+			const mapped = { normal: face.get(pair.normal), bold: face.get(pair.bold) };
+			const found = families.findIndex(family => family.normal === mapped.normal && family.bold === mapped.bold);
+			return found >= 0 ? found : families.push(mapped) - 1;
+		});
+		return {
+			faces: used.map(id => this.faces[id]), families, defaultFamily: renumbered[defaultFamily],
+			refs: this.refs.map(ref => ({ ...ref, family: renumbered[ref.family] })),
+		};
 	}
 }

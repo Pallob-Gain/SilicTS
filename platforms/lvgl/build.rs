@@ -157,6 +157,13 @@ fn main() {
     );
     let mut build = cc::Build::new();
     build.define("UVM_TTF_CACHE_BYTES", Some(cache_bytes.as_str()));
+    // Test-only: compile firmware's LVGL omissions (no grid layout, no L8,
+    // AL88 or I1 blending) so the pixel tests show the simulator never uses them.
+    println!("cargo:rerun-if-env-changed=UVM_LVGL_OMIT_UNUSED_DRAW");
+    let omit_unused_draw = env::var("UVM_LVGL_OMIT_UNUSED_DRAW").is_ok_and(|value| value == "1");
+    if omit_unused_draw {
+        build.define("UVM_LVGL_OMIT_UNUSED_DRAW", None);
+    }
     build
         .files(files)
         .file(root.join("native/uvm_lvgl.c"))
@@ -178,6 +185,9 @@ fn main() {
         .define("LV_KCONFIG_IGNORE", None)
         .define("TVG_STATIC", None)
         .flag_if_supported("-std=c++14");
+    if omit_unused_draw {
+        vector.define("UVM_LVGL_OMIT_UNUSED_DRAW", None);
+    }
     let policy = root.join("native/thorvg_config.h");
     if vector.get_compiler().is_like_msvc() {
         vector.flag(format!("/FI{}", policy.display()));

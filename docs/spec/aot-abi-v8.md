@@ -145,6 +145,17 @@ more than 256 charges; `uvm_aot_enter` traps with a nonzero budget or an invalid
 function/PC. A failed checkpoint or counted return has settled its own charges
 before observing control.
 
+Fixed ESP-IDF firmware (`fixed-aot`) omits those three traps: its mount rejects
+every nonzero budget before native code runs, and the trusted builder verified
+each emitted function, PC and charge bound. Its checkpoints still store the
+position, charge the instructions and observe thread failure, watchdog expiry and
+cancellation (watchdog first), reading cancellation and expiry from one control
+word with a single inline load. Fixed firmware that reads no console input (no
+`--test-mode`, `--profile` or touch profiling) has no reader of
+`metrics.instructions`, so it keeps no count: the builder selects
+`fixed-no-instruction-count` and records `ownerTurn.instructionCount: false` in
+`firmware.json`.
+
 Desktop and test native code keeps dual dispatch: the exported `uvm_aot_fn_N`
 calls `uvm_aot_fast_enabled` and enters `uvm_aot_fn_N_fast` (budget 0) or
 `uvm_aot_fn_N_strict`. A module whose specialized text would exceed the LLVM

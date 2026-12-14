@@ -18,6 +18,7 @@
 	"defines": [],
 	"revision": "2721ce12637682d81f68faea6f39444a9c82893f70eaf0059265beadbc6e0207",
 	"rejected": [],
+	"platformNeeds": [],
 	"exports": [
 		{
 			"name": "clientFrame",

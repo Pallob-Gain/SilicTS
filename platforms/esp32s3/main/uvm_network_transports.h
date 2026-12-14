@@ -65,6 +65,9 @@ static char *tls_configuration(job_t *j,bool server) {
     return config;
 }
 static const char *tls_second(const char *config) { return config+strlen(config)+1; }
+#ifdef UVM_WITH_TLS_SERVER
+/* TLS listeners, accepted sessions and HTTPS listeners need mbedTLS's server
+ * role; client-only firmware selects CONFIG_MBEDTLS_TLS_CLIENT_ONLY. */
 static char *tls_config_copy(const char *config) {
     size_t size=strlen(config)+1;size+=strlen(config+size)+1;
     char *copy=malloc(size);if(copy)memcpy(copy,config,size);
@@ -75,7 +78,8 @@ static void tls_server_config(resource_t *r) {
     r->tls_server=(esp_tls_cfg_server_t){.servercert_buf=(const unsigned char *)certificate,.servercert_bytes=strlen(certificate)+1,
         .serverkey_buf=(const unsigned char *)key,.serverkey_bytes=strlen(key)+1,.tls_handshake_timeout_ms=5000};
 }
-#ifdef UVM_WITH_HTTP_SERVER
+#endif
+#ifdef UVM_WITH_HTTPS_SERVER
 /* HTTPS listeners (UVM_NET_TLS_HTTP_LISTEN, dispatched to listen_http) belong
  * to the HTTP server group; TLS streams alone link no esp_https_server. */
 esp_err_t tls_http_start(job_t *j,resource_t *r,httpd_config_t *http) {
@@ -98,12 +102,16 @@ static void tls_operation(job_t *j,int op) {
         struct timeval time={.tv_sec=(time_t)(milliseconds/1000),.tv_usec=((long long)milliseconds%1000)*1000};
         if(settimeofday(&time,NULL))fail_errno(j,"TLS clock update");else void_result(j);return;
     }
+#ifndef UVM_WITH_TLS_SERVER
+    if(op==UVM_NET_TLS_LISTEN||op==UVM_NET_TLS_ACCEPT){fail(j,"TLS server support is not linked");return;}
+#else
     if(op==UVM_NET_TLS_LISTEN) {
         char *config=tls_configuration(j,true);if(!config)return;
         stream_listen(j,"TLS listen requires an IPv4 address and port 0..65535");resource_t *r=j->created?by_id(j->created):NULL;
         if(!r){free(config);return;}
         free(j->output);j->output=NULL;j->output_len=0;j->phase=0;r->kind=TLS_LISTENER;r->tls_config=config;r->secure=true;tls_server_config(r);handle_result(j,r);return;
     }
+#endif
     if(op==UVM_NET_TLS_CONNECT) {
         if(j->phase==0) {
             const char *host=text_arg(j,0);double port=number_arg(j,1);char literal[16];
@@ -175,6 +183,7 @@ static void tls_operation(job_t *j,int op) {
     }
     if(op==UVM_NET_TLS_INFO){socket_info(j,r,r->kind==TLS_SOCKET);return;}
     if(j->phase==0){deadline(j,op==UVM_NET_TLS_ACCEPT?1:2,0);if(j->phase==-1)return;j->phase=1;}
+#ifdef UVM_WITH_TLS_SERVER
     if(op==UVM_NET_TLS_ACCEPT) {
         if(!j->created) {
             if(transport_connections()>=CLIENTS){fail(j,"Network connection capacity reached");return;}
@@ -193,6 +202,7 @@ static void tls_operation(job_t *j,int op) {
         if(!tls_pending(status)||expired(j)){release(r);j->created=0;fail(j,"TLS server handshake failed or timed out");return;}
         tls_wait(j,r,status);return;
     }
+#endif
     bool reading=op==UVM_NET_TLS_READ,writing=op==UVM_NET_TLS_WRITE;
     if(!reading&&!writing){fail(j,"Unknown TLS operation");return;}
     if(r->tls_closing){fail(j,"TLS socket is closing");return;}

@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { nativeDriver } from '../hardware/drivers.mjs';
 import { validateAudioDecoderSelection } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderSelection } from './firmware-video.mjs';
+import { PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
 
 export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
@@ -129,27 +131,79 @@ export function validateFirmwareFeatures(features, description) {
 // upgrades of their requests (`ws`) or an HTTPS listener (`tls.httpListen`)
 // select the esp_http_server group. TLS streams alone do not. Version 1
 // manifests predate the choice; their firmware always linked the server.
-export function firmwareNetworkSelection(features, nativeImports = []) {
+// Version 3 adds the TLS server role and IPv6: `tlsServer` (tls.listen,
+// tls.accept or tls.httpListen) selects mbedTLS's server role, `httpsServer`
+// (tls.httpListen) esp_https_server. The SDK network API is IPv4-only, so lwIP
+// omits IPv6 unless a linked native library needs it; `ipv6NeededBy` names
+// those libraries (`libraryNeeds` from platformNeededBy's input), which is the
+// reason `ipv6` is true. Version 2 firmware linked both TLS roles and IPv6.
+export function firmwareNetworkSelection(features, nativeImports = [], libraryNeeds = []) {
 	const apis = features.networkApis ?? [];
+	const imported = name => nativeImports.some(binding => binding.name === name);
+	const httpsServer = imported('silicts.tls.httpListen');
+	const ipv6NeededBy = platformNeededBy(libraryNeeds, 'lwip-ipv6');
 	return {
-		version: 2,
+		version: 3,
 		tcp: apis.includes('tcp'),
-		httpServer: apis.includes('http') || apis.includes('ws')
-			|| nativeImports.some(binding => binding.name === 'silicts.tls.httpListen'),
+		httpServer: apis.includes('http') || apis.includes('ws') || httpsServer,
+		tlsServer: httpsServer || imported('silicts.tls.listen') || imported('silicts.tls.accept'),
+		httpsServer,
+		ipv6: ipv6NeededBy.length > 0,
+		ipv6NeededBy,
 	};
 }
 
+// Platform features that only native libraries may use directly (lwIP IPv6,
+// LVGL grid layout, L8/AL88/I1 blending; compiler/libraries.mjs). `libraryNeeds`
+// holds one { id, declared, needs } record per linked library, project or SDK;
+// this returns the ids of the libraries that keep `need`.
+export function platformNeededBy(libraryNeeds, need) {
+	if (!PLATFORM_NEEDS.includes(need) || !Array.isArray(libraryNeeds)) throw new Error('Invalid native library platform needs');
+	return libraryNeeds.filter(library => library.needs.includes(need)).map(library => library.id).sort();
+}
+
+// Check the manifest's per-library platform needs (`nativeLibraryNeeds`)
+// against the linked libraries. An undeclared library must keep everything.
+// SDK libraries are compared with the repository catalog; a project library's
+// declaration is recorded from its binding manifest, like driver snapshots.
+// Manifests from before the record treat every library as undeclared.
+export function validateFirmwareNativeLibraryNeeds(records, nativeLibraries, { sdk, arduino = false } = {}) {
+	if (!Array.isArray(nativeLibraries) || nativeLibraries.some(id => typeof id !== 'string')) throw new Error('Invalid linked native libraries');
+	const ids = [...new Set(nativeLibraries)].sort();
+	if (records === undefined) return ids.map(id => ({ id, declared: false, needs: [...PLATFORM_NEEDS] }));
+	if (!Array.isArray(records) || records.length !== ids.length || records.some((record, index) => record?.id !== ids[index]
+		|| Object.keys(record).length !== 3 || typeof record.declared !== 'boolean' || !Array.isArray(record.needs)
+		|| record.needs.some(need => !PLATFORM_NEEDS.includes(need)) || new Set(record.needs).size !== record.needs.length
+		|| JSON.stringify(record.needs) !== JSON.stringify([...record.needs].sort())
+		|| (!record.declared && record.needs.length !== PLATFORM_NEEDS.length)))
+		throw new Error('Native library platform needs disagree with the linked libraries');
+	// The Arduino core may use lwIP's IPv6 API, so the library that links it keeps IPv6.
+	if (arduino && !records.some(record => record.needs.includes('lwip-ipv6')))
+		throw new Error('Firmware links the Arduino core but no native library keeps lwIP IPv6');
+	const catalog = records.some(record => record.id.startsWith(SDK_LIBRARY_PREFIX)) ? sdk ?? sdkLibraries() : [];
+	for (const record of records.filter(record => record.id.startsWith(SDK_LIBRARY_PREFIX))) {
+		const library = catalog.find(library => library.id === record.id);
+		if (!library || JSON.stringify(libraryPlatformNeeds(library)) !== JSON.stringify(record))
+			throw new Error(`SDK native library ${record.id} platform needs disagree with the repository catalog`);
+	}
+	return records;
+}
+
 // Protocol sdkconfig overlays (platforms/esp32s3), merged in this order after
-// sdkconfig.network.defaults. HTTP server limits configure esp_http_server and
-// the HTTPS overlay esp_https_server; neither component exists in the minimal
-// IDF build unless the HTTP server group is selected.
-export function firmwareNetworkSdkconfigOverlays(features, nativeImports = []) {
+// sdkconfig.network.defaults. The IPv4-only overlay omits lwIP's IPv6 unless a
+// linked native library needs it. HTTP server limits configure esp_http_server
+// and the HTTPS overlay esp_https_server; neither component exists in the
+// minimal IDF build unless the HTTP server group is selected. The TLS overlay
+// selects a client-only mbedTLS; the TLS server overlay restores both roles.
+export function firmwareNetworkSdkconfigOverlays(features, nativeImports = [], libraryNeeds = []) {
 	if (!features.network) return [];
-	const apis = features.networkApis, { httpServer } = firmwareNetworkSelection(features, nativeImports);
+	const apis = features.networkApis, { httpServer, tlsServer, httpsServer, ipv6 } = firmwareNetworkSelection(features, nativeImports, libraryNeeds);
 	return [
+		...(ipv6 ? [] : ['sdkconfig.ipv4-only.defaults']),
 		...(httpServer ? ['sdkconfig.http-server.defaults'] : []),
 		...(apis.includes('tls') ? ['sdkconfig.tls.defaults'] : []),
-		...(apis.includes('tls') && httpServer ? ['sdkconfig.https-server.defaults'] : []),
+		...(tlsServer ? ['sdkconfig.tls-server.defaults'] : []),
+		...(httpsServer ? ['sdkconfig.https-server.defaults'] : []),
 		...(apis.includes('udp') ? ['sdkconfig.udp.defaults'] : []),
 		...(apis.includes('ws') ? ['sdkconfig.websocket.defaults'] : []),
 	];
@@ -287,6 +341,96 @@ export function validateFirmwareEntryScratch(manifest, description, symbols) {
 		throw new Error('Unused synchronous callback storage linked into fixed firmware');
 }
 
+// Every owner turn polls native completions and flushes reactive bindings,
+// and every external callback (widget event, GPIO interrupt, serial data)
+// enters through one event path. The checked UVM38 description counts what
+// can use each (ownerTurn: async and thread imports, bindings, callbacks).
+// Native libraries may register asynchronous bindings, so any library keeps
+// the completion bridge. Missing counts, VM builds and legacy lowering keep
+// everything. Fixed firmware charges instructions only for a reader: the
+// test-mode snapshot and profiling, which both read console input.
+export function firmwareOwnerTurn(lowering, description, nativeLibraries, consoleInput) {
+	const turn = description?.ownerTurn;
+	const fixed = lowering?.aotAbiVersion === 9 && lowering.legacyLowering === false;
+	const counted = fixed && turn?.version === 1 &&
+		['bindings', 'events', 'asyncImports'].every(key => Number.isSafeInteger(turn[key]) && turn[key] >= 0);
+	return {
+		version: 1,
+		nativeAsync: !counted || turn.asyncImports > 0 || !Array.isArray(nativeLibraries) || nativeLibraries.length > 0,
+		bindings: !counted || turn.bindings > 0,
+		events: !counted || turn.events > 0,
+		instructionCount: !fixed || consoleInput !== false,
+	};
+}
+
+export function firmwareOwnerTurnFeatures(turn) {
+	return [
+		...(turn.nativeAsync ? [] : ['fixed-no-native-async']),
+		...(turn.bindings ? [] : ['fixed-no-bindings']),
+		...(turn.events ? [] : ['fixed-no-events']),
+		...(turn.instructionCount ? [] : ['fixed-no-instruction-count']),
+	];
+}
+
+// Identical-code folding can give an unrelated body (for example a generic
+// vector helper) the name of a gated type, so a gated name counts only when
+// every function name at its address belongs to the gated code.
+function linkedSymbol(symbols, pattern) {
+	const names = new Map();
+	for (const line of symbols.split('\n')) {
+		const match = /^\s*([0-9a-fA-F]+)\s+[TtWw]\s+(.*?)\r?$/.exec(line);
+		if (match) names.set(match[1], [...(names.get(match[1]) ?? []), match[2]]);
+	}
+	return [...names.values()].some(list => list.every(name => pattern.test(name)));
+}
+// Any code of the completion bridge: its operation table, queue, requests,
+// owned completion data, binding lookup, owner poll and the platform
+// provider methods. Only the mount identities of owner-local capabilities
+// (`ManagedHandle`, `NativeHandle`, the mount counter and its state) remain
+// in a build without it.
+const nativeAsyncBridge = /\buvm_runtime::native_async::(?!(?:ManagedHandle|NativeHandle|State|next_mount|NEXT_MOUNT)\b)\w|\b(?:native_async_(?:start|poll|cancel)|poll_native_async|cancel_accepted_native_operation)\b/;
+// Both are kept out of line so their names show whether they were linked.
+const bindingFlush = /<uvm_runtime::Runtime>::evaluate_bindings\b/;
+const eventDelivery = /<uvm_runtime::Runtime>::event_arguments\b/;
+// Only bindings and native widget input convert widget values.
+const widgetValue = /<uvm_runtime::widgets::Control>::value\b/;
+// Hot owner and checkpoint paths read control/counter words with one
+// inline load; RMW writers keep ESP-IDF's PSRAM-safe atomic helpers.
+const inlineLoadFunctions = ['uvm_aot_enter', 'uvm_aot_checkpoint', '<uvm_runtime::execution::Machine>::checkpoint', '<uvm_runtime::Runtime>::poll_system'];
+
+// `disassemble(name)` returns objdump text for a defined function, or
+// undefined when the linker kept no such symbol (it was inlined).
+export function validateFirmwareOwnerTurn(manifest, description, symbols, disassemble) {
+	const turn = manifest.ownerTurn;
+	const expected = firmwareOwnerTurn(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries, manifest.consoleInput);
+	if (JSON.stringify(turn) !== JSON.stringify(expected))
+		throw new Error('Owner-turn selection disagrees with the verified package');
+	if (typeof symbols !== 'string' || typeof disassemble !== 'function') throw new Error('Owner-turn validation requires linked symbols');
+	for (const [linked, pattern, name] of [
+		[turn.nativeAsync, nativeAsyncBridge, 'asynchronous native completion bridge'],
+		[turn.bindings, bindingFlush, 'reactive binding evaluation'],
+		[turn.events, eventDelivery, 'event callback delivery'],
+	]) {
+		// A disabled gate (the positive control) keeps the code linked.
+		if (linkedSymbol(symbols, pattern) !== linked)
+			throw new Error(linked ? `Missing ${name} in firmware` : `Unused ${name} linked into fixed firmware`);
+	}
+	if (!turn.bindings && !turn.events && linkedSymbol(symbols, widgetValue))
+		throw new Error('Unused widget value conversion linked into fixed firmware');
+	if (manifest.mode !== 'aot') return;
+	// Deferred charges store the 64-bit count only when something reads it.
+	const account = disassemble('uvm_aot_account');
+	if (account === undefined || /\bs32i(?:\.n)?\b/.test(account) !== turn.instructionCount)
+		throw new Error(turn.instructionCount ? 'Firmware with a console reader must count instructions' : 'Fixed firmware without a reader must not count instructions');
+	for (const name of inlineLoadFunctions) {
+		if (/<__atomic_load_\d>/.test(disassemble(name) ?? ''))
+			throw new Error(`${name} must read control words with an inline load`);
+	}
+	// The owner loop converts sleep timeouts with 64-bit arithmetic.
+	const owner = disassemble('uvm_firmware_main');
+	if (owner === undefined || /<__udivti3>/.test(owner)) throw new Error('Firmware owner sleep must not use 128-bit division');
+}
+
 // Keep the aggregate Cargo feature for images using none of a family. A
 // single retained operation must not pull in every sibling dispatch arm.
 function exclusions(operations, aggregate, groups) {
@@ -305,6 +449,73 @@ export function firmwareFixedObjectFeatures(lowering, valueOperations) {
 		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28], ['class-id', 218],
 		['private-slots', 30, 31, 45, 46], ['object-create', 132],
 	]);
+}
+
+// Math selector groups with their own out-of-line runtime function
+// (`uvm_runtime::values::math_<name>`) and `fixed-no-math-<name>` feature.
+// Abs, min/max, sign, imul, clz32, isFinite and isNaN stay in `math` itself.
+export const MATH_GROUPS = Object.freeze([
+	['rounding', 97, 98, 99, 100], ['sqrt', 103], ['trig', 105, 106], ['tan', 107],
+	['log', 108], ['exp', 109], ['parse-int', 114], ['parse-float', 115],
+]);
+
+// The math selection of the verified fixed dispatcher: `core` keeps `math`,
+// `groups` the out-of-line groups its package selects. Missing metadata, VM
+// builds and legacy lowering keep every group.
+export function firmwareFixedMath(lowering, operations) {
+	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || !validSelectors(operations))
+		return { core: true, groups: MATH_GROUPS.map(([name]) => name) };
+	return {
+		core: operations.some(op => op >= 96 && op <= 115),
+		groups: MATH_GROUPS.filter(([, ...selectors]) => selectors.some(op => operations.includes(op))).map(([name]) => name),
+	};
+}
+
+// Package sections a fixed image can prove absent, each with the full reader
+// it omits (runtime/src/fixed_sections.rs) and the test of the verified
+// host description's `fixedSections` counts.
+const FIXED_SECTIONS = Object.freeze([
+	['assets', /^<uvm_runtime::assets::Assets>::read::<false>$/, s => s.assets === 0 && s.imageReferences === 0],
+	['resources', /^<uvm_runtime::resources::Resource>::read_table::<false>$/, s => s.resources === 0],
+	['storage', /^uvm_runtime::storage_config::read$/, s => s.drives === 0],
+	['fonts', /^<uvm_runtime::fonts::Fonts>::read::<false>$/, s => s.fontFaces === 0 && s.widgets === 0],
+	['audio-config', /^<uvm_runtime::audio::Config>::read$/, s => s.audio === false],
+	['peripherals', /^uvm_runtime::peripherals::read$/, s => s.peripherals === 0 && s.interrupts === 0],
+	['widget-records', /^(?:<uvm_runtime::widget_records::StyleRecord>::new|uvm_runtime::widgets::validate_tree)$/, s => s.widgets === 0],
+	['touch', /^<uvm_runtime::hardware::Hardware>::read_touch(?:_orientation)?$/, s => s.touch === false],
+	['display-orientation', /^<uvm_runtime::hardware::Hardware>::read_display_orientation$/, s => s.display === false],
+]);
+const SECTION_COUNTS = ['assets', 'imageReferences', 'resources', 'drives', 'fontFaces', 'peripherals', 'interrupts', 'widgets'];
+
+// The sections the verified fixed image omits, in FIXED_SECTIONS order.
+// Missing or malformed counts, VM builds and legacy lowering keep every reader.
+export function firmwareFixedSections(lowering, description) {
+	const counts = description?.fixedSections;
+	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || counts?.version !== 1 ||
+		SECTION_COUNTS.some(key => !Number.isSafeInteger(counts[key]) || counts[key] < 0) ||
+		['audio', 'touch', 'display'].some(key => typeof counts[key] !== 'boolean')) return { version: 1, omitted: [] };
+	return { version: 1, omitted: FIXED_SECTIONS.filter(([, , absent]) => absent(counts)).map(([name]) => name) };
+}
+
+export function firmwareFixedSectionFeatures(sections) {
+	return sections.omitted.map(name => 'fixed-no-' + name);
+}
+
+// Each omitted reader must be gone, and each retained one linked: the
+// readers stay out of line, so the retained ones are the positive control.
+export function validateFirmwareFixedSections(manifest, description, symbols) {
+	const expected = firmwareFixedSections(manifest.mode === 'aot' ? manifest : undefined, description);
+	if (JSON.stringify(manifest.fixedSections ?? { version: 1, omitted: [] }) !== JSON.stringify(expected))
+		throw new Error('Fixed section readers disagree with the verified package');
+	if (manifest.mode !== 'aot') return expected;
+	if (typeof symbols !== 'string') throw new Error('Fixed section validation requires linked symbols');
+	const names = symbols.split('\n').map(line => /^\s*[0-9a-fA-F]+\s+[TtWw]\s+(.*?)\r?$/.exec(line)?.[1]).filter(Boolean);
+	for (const [name, reader] of FIXED_SECTIONS) {
+		const omitted = expected.omitted.includes(name);
+		if (names.some(symbol => reader.test(symbol)) === omitted)
+			throw new Error(omitted ? `Omitted ${name} section reader linked into fixed firmware` : `Missing ${name} section reader in firmware`);
+	}
+	return expected;
 }
 
 // All platform sources/dependencies added to the generated IDF component live
@@ -334,7 +545,9 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 	]));
 	if (!operations.includes(44)) disabled.push('fixed-no-pow');
 	if (!uses(64, 79)) disabled.push('fixed-no-string-methods');
-	if (!uses(96, 115)) disabled.push('fixed-no-math');
+	const math = firmwareFixedMath(lowering, operations);
+	if (!math.core) disabled.push('fixed-no-math');
+	else disabled.push(...MATH_GROUPS.filter(([name]) => !math.groups.includes(name)).map(([name]) => 'fixed-no-math-' + name));
 	if (!uses(160, 179) && !uses(214, 217) && !uses(220, 229) && !languageFeatures.includes('iterator-protocols'))
 		disabled.push('fixed-no-collections');
 	return disabled;
@@ -358,9 +571,21 @@ export function validateFirmwareFixedValueSymbols(manifest, description, symbols
 		unused.add('join');
 		unused.add('to_string');
 	}
+	// Each math group is one out-of-line function, linked exactly when the
+	// package selects one of its selectors (the used groups are the control).
+	const math = firmwareFixedMath(manifest, ops);
+	const linked = new Set();
 	const definitions = /^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_runtime::values::(\w+)(?:::h[\da-f]+)?\s*$/gm;
-	for (const [, name] of symbols.matchAll(definitions))
+	for (const [, name] of symbols.matchAll(definitions)) {
 		if (unused.has(name)) throw new Error('Unused fixed value helper linked into firmware: ' + name);
+		linked.add(name);
+	}
+	if (!math.core && linked.has('math')) throw new Error('Unused fixed value helper linked into firmware: math');
+	for (const [name] of MATH_GROUPS) {
+		const symbol = 'math_' + name.replaceAll('-', '_');
+		if (linked.has(symbol) !== math.groups.includes(name))
+			throw new Error(math.groups.includes(name) ? 'Missing math helper in firmware: ' + symbol : 'Unused fixed value helper linked into firmware: ' + symbol);
+	}
 }
 
 // Scalar, handle and buffer replies need no owned metadata tree. The proof
@@ -381,6 +606,48 @@ export function validateFirmwareNativeData(manifest, description, symbols) {
 	if (!required && (typeof symbols !== 'string' ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+.*\b(?:uvm_runtime::native_data::(?:Reader\b|OwnedData>?::(?:materialize|measure)\b)|uvm_esp32s3::audio::decode_status\b)/m.test(symbols)))
 		throw new Error('Unused native metadata decoder was linked');
+}
+
+// Records the current builder writes into every firmware.json. Each is the
+// input of a check in verify-firmware that an older manifest omits.
+const CURRENT_FIRMWARE_RECORDS = Object.freeze([
+	'flashLayout', 'console', 'driverPackages', 'packageValidation', 'cxxRuntime', 'runtimeExecution', 'buildOptions',
+	'testMode', 'consoleInput', 'features', 'cycleCollector', 'entryScratch', 'ownerTurn', 'fixedSections',
+	'nativeLibraryNeeds', 'nativeData', 'audioDecoders', 'videoDecoder', 'guiWidgets', 'fonts', 'fontValidation',
+	'fontCacheBytesPerInstance', 'storage',
+]);
+
+/**
+ * Firmware built from a current-version package carries every selection
+ * record the current builder writes, at its current version. verify-firmware
+ * reads an absent or older record as an older manifest and skips the proof
+ * that the linked image matches the verified package, so a missing or
+ * downgraded record is rejected instead. Records written only for some
+ * packages are required exactly when the verified description selects them.
+ * Older package versions keep their optional records. Returns whether the
+ * current rules applied.
+ */
+export function validateFirmwareManifestRecords(manifest, packageVersion, description) {
+	if (packageVersion !== CURRENT_PACKAGE_VERSION) return false;
+	if (!manifest || typeof manifest !== 'object' || !description || typeof description !== 'object')
+		throw new Error('Current firmware verification requires the verified package description');
+	const aot = manifest.mode === 'aot', lowering = aot ? manifest : undefined, features = firmwareFeatures(description);
+	const required = [...CURRENT_FIRMWARE_RECORDS];
+	if (aot) required.push('nativeDispatch', 'aotAbiVersion', 'legacyLowering');
+	if (description.application?.boardPolicy) required.push('hardware');
+	if (firmwareOwnerJobs(lowering, description)) required.push('ownerJobs');
+	if (firmwareIoSelection(lowering, description, manifest.nativeLibraries)) required.push('ioSelection');
+	if (features.network) required.push('networkSelection');
+	if (description.fonts?.length) required.push('fontSelection');
+	const missing = required.filter(name => manifest[name] === undefined);
+	if (manifest.debug?.pathPrefixes === undefined) missing.push('debug.pathPrefixes');
+	// Versioned records whose verifiers still accept an older layout.
+	if (manifest.packageValidation !== undefined && manifest.packageValidation?.version !== (aot ? 3 : 2)) missing.push('packageValidation version ' + (aot ? 3 : 2));
+	if (manifest.networkSelection !== undefined && manifest.networkSelection?.version !== 3) missing.push('networkSelection version 3');
+	if (manifest.guiWidgets !== undefined && manifest.guiWidgets !== null && manifest.guiWidgets?.version !== 2) missing.push('guiWidgets version 2');
+	if (missing.length)
+		throw new Error(`Firmware manifest lacks current selection records (${missing.join(', ')}); rebuild the firmware`);
+	return true;
 }
 
 export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
@@ -470,7 +737,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		defines.push('UVM_WITH_GUI', 'UVM_LVGL_FIRMWARE_WIDGETS', 'LV_CONF_INCLUDE_SIMPLE', 'LV_KCONFIG_IGNORE');
 		cargoFeatures.push('gui');
 	}
-	const network = features.network ? firmwareNetworkSelection(features, nativeImports) : { tcp: false, httpServer: false };
+	const network = features.network ? firmwareNetworkSelection(features, nativeImports) : { tcp: false, httpServer: false, tlsServer: false, httpsServer: false };
 	if (features.network) {
 		sources.push('uvm_network.c');
 		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'lwip');
@@ -493,9 +760,10 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		}
 	}
 	if (features.networkApis?.includes('tls')) {
-		// An HTTPS listener is the HTTP server group over TLS sessions.
-		requires.push('esp-tls', ...(network.httpServer ? ['esp_https_server'] : []), 'mbedtls');
-		defines.push('UVM_WITH_TLS');
+		// An HTTPS listener is the HTTP server group over TLS server sessions;
+		// TLS clients link neither server sessions nor esp_https_server.
+		requires.push('esp-tls', ...(network.httpsServer ? ['esp_https_server'] : []), 'mbedtls');
+		defines.push('UVM_WITH_TLS', ...(network.tlsServer ? ['UVM_WITH_TLS_SERVER'] : []), ...(network.httpsServer ? ['UVM_WITH_HTTPS_SERVER'] : []));
 	}
 	if (features.networkApis?.includes('ws')) {
 		requires.push('mbedtls');

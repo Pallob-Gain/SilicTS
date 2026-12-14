@@ -59,8 +59,9 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	validateSourceMap(artifact.sourceMap, artifact.binary);
 	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMb');
 	assert.equal(artifact.binary.readUInt16LE(4), 37); assert.equal(artifact.binary.readUInt16LE(6), 37);
-	assert.equal(artifact.assets.length, 3);
-	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 2);
+	// The image and the default normal face: no style selects the bold face.
+	assert.equal(artifact.assets.length, 2);
+	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 1);
 	const dimensions = Buffer.from([2, 0, 1, 0]);
 	const path = `assets/${createHash('sha256').update(dimensions).update(pixels).digest('hex')}.rgba8`;
 	assert.deepEqual(artifact.assets[0], { format: 'rgba8', width: 2, height: 1, data: pixels, path, crc32: crc32(pixels) });

@@ -1,0 +1,7 @@
+# SilicTS IPv4-only lwIP. Project license not selected.
+# The SDK network API is IPv4-only (addresses, DNS results, listeners and
+# datagram senders). Merged after sdkconfig.network.defaults unless a linked
+# native library needs IPv6 (platformNeeds "lwip-ipv6"). lwIP then omits its
+# IPv6 input path, neighbour discovery timer and MLD/RA processing. The device
+# does not answer IPv6 neighbour discovery or ping.
+CONFIG_LWIP_IPV6=n

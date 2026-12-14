@@ -1,19 +1,30 @@
 // SilicTS conservative C++ runtime selection. Project license not selected.
 // TypeScript exceptions use the portable runtime, not C++ exception unwinding.
-export function firmwareCxxPolicy({ nativeLibraries = [], driverPackages = [], arduino = false } = {}) {
-	if (!Array.isArray(nativeLibraries) || !Array.isArray(driverPackages) || typeof arduino !== 'boolean')
+// A driver's C++ runtime needs come from an explicit `cxxRuntime` declaration
+// in the esp32s3 platform of driver.json, or else from its sources: a driver
+// whose translation units are all C (`.c`) cannot throw, catch or inspect C++
+// types. Its declared headers are included only by its own C sources and the
+// C adapter (uvm_platform.c), and the ESP-IDF components it requires already
+// build with exceptions and RTTI off. Deriving this keeps built-in driver
+// manifests, and so their identities and the packages that embed them,
+// unchanged. Any other source (C++, assembly) or a missing source list keeps
+// both enabled. Canvas2D links the pinned ThorVG rasterizer, which has no
+// declaration yet, so it keeps them too.
+function driverNeedsCxx(item) {
+	const native = item.native ?? item.driver?.platforms?.esp32s3 ?? item.manifest?.platforms?.esp32s3;
+	const claim = native?.cxxRuntime;
+	if (claim === undefined)
+		return !Array.isArray(native?.sources) || !native.sources.every(source => typeof source === 'string' && /\.c$/.test(source));
+	if (!claim || Object.keys(claim).length !== 2 || typeof claim.exceptions !== 'boolean' || typeof claim.rtti !== 'boolean')
+		throw new Error('Invalid native driver C++ runtime declaration');
+	return claim.exceptions || claim.rtti;
+}
+
+export function firmwareCxxPolicy({ nativeLibraries = [], driverPackages = [], arduino = false, canvas2d = false } = {}) {
+	if (!Array.isArray(nativeLibraries) || !Array.isArray(driverPackages) || typeof arduino !== 'boolean' || typeof canvas2d !== 'boolean')
 		throw new Error('Invalid C++ dependency selection');
-	// Existing integrations have no explicit C++ runtime requirements. Preserve
-	// their former behavior, even for adapters exposing a C entry point.
-	const requiresCxx = driverPackages.some(item => {
-		const native = item.native ?? item.driver?.platforms?.esp32s3 ?? item.manifest?.platforms?.esp32s3;
-		const claim = native?.cxxRuntime;
-		if (claim === undefined) return true;
-		if (!claim || Object.keys(claim).length !== 2 || typeof claim.exceptions !== 'boolean' || typeof claim.rtti !== 'boolean')
-			throw new Error('Invalid native driver C++ runtime declaration');
-		return claim.exceptions || claim.rtti;
-	});
-	const enabled = arduino || nativeLibraries.length > 0 || requiresCxx;
+	const requiresCxx = driverPackages.some(driverNeedsCxx);
+	const enabled = arduino || canvas2d || nativeLibraries.length > 0 || requiresCxx;
 	return { version: 1, exceptions: enabled, rtti: enabled };
 }
 
@@ -21,6 +32,15 @@ export function firmwareCxxSdkconfig(policy) {
 	if (policy?.version !== 1 || typeof policy.exceptions !== 'boolean' || typeof policy.rtti !== 'boolean')
 		throw new Error('Invalid C++ runtime policy');
 	return `CONFIG_COMPILER_CXX_EXCEPTIONS=${policy.exceptions ? 'y' : 'n'}\nCONFIG_COMPILER_CXX_RTTI=${policy.rtti ? 'y' : 'n'}\n`;
+}
+
+// C++ exception support links the unwinder personality; with exceptions off
+// ESP-IDF wraps it with an aborting stub, so neither symbol may be defined.
+export function validateFirmwareCxxSymbols(symbols, policy) {
+	const linked = ['__gxx_personality_v0', '_Unwind_RaiseException']
+		.filter(name => new RegExp(`^\\s*[0-9a-fA-F]+\\s+[TtWw]\\s+${name}\\s*$`, 'm').test(symbols));
+	if (!policy.exceptions && linked.length) throw new Error(`Firmware without C++ exceptions linked ${linked[0]}`);
+	return { exceptionRuntimeLinked: linked.length > 0 };
 }
 
 export function validateFirmwareCxxConfig(config, policy, dependencies) {

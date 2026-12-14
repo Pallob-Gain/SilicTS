@@ -304,6 +304,18 @@ impl Import {
         }
     }
 
+    /// Operations that start provider work completed later on the owner:
+    /// asynchronous bindings and (conservatively) every thread operation.
+    #[cfg(not(target_os = "espidf"))]
+    pub(super) fn is_asynchronous(&self) -> bool {
+        match self {
+            Self::Async(_) => true,
+            #[cfg(feature = "threading")]
+            Self::Thread(_) => true,
+            _ => false,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::GpioRead => "uvm.gpio.read",
@@ -391,6 +403,21 @@ impl Import {
     }
 }
 
+/// The built-in asynchronous bindings (network, filesystem, audio, video).
+/// Firmware without the completion bridge cannot resolve any of them, so it
+/// links neither the tables nor their names; its builder also selected no
+/// native library whose registry could shadow one.
+fn builtin_async() -> impl Iterator<Item = &'static super::native_async::Binding> + Clone {
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+    return super::network::BINDINGS
+        .iter()
+        .chain(super::filesystem::BINDINGS.iter())
+        .chain(super::audio::BINDINGS.iter())
+        .chain(super::video::BINDINGS.iter());
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+    return [].iter();
+}
+
 pub(super) fn read_imports(
     reader: &mut Reader<'_>,
     registry: &'static [Binding],
@@ -399,6 +426,13 @@ pub(super) fn read_imports(
     if registry.len() + async_registry.len() > 256 {
         return Err("native registry exceeds 256 bindings".into());
     }
+    // Fixed firmware without the completion bridge links no native library,
+    // so its registry has no asynchronous binding to validate or resolve.
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+    if !async_registry.is_empty() {
+        return Err("asynchronous native operations were not linked".into());
+    }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     for (index, binding) in async_registry.iter().enumerate() {
         if binding.name.is_empty()
             || binding.name.len() > 128
@@ -420,12 +454,7 @@ pub(super) fn read_imports(
             || binding.name.starts_with("silicts.video.")
             || binding.name == "silicts.ui.bindEvent"
             || binding.name == "silicts.audio.isSimulated"
-            || super::network::BINDINGS
-                .iter()
-                .chain(super::filesystem::BINDINGS.iter())
-                .chain(super::audio::BINDINGS.iter())
-                .chain(super::video::BINDINGS.iter())
-                .any(|item| item.name == binding.name)
+            || builtin_async().any(|item| item.name == binding.name)
             || registry
                 .iter()
                 .any(|item| item.name == binding.name && item.version == binding.version)
@@ -455,12 +484,7 @@ pub(super) fn read_imports(
             || binding.name.starts_with("silicts.video.")
             || binding.name == "silicts.ui.bindEvent"
             || binding.name == "silicts.audio.isSimulated"
-            || super::network::BINDINGS
-                .iter()
-                .chain(super::filesystem::BINDINGS.iter())
-                .chain(super::audio::BINDINGS.iter())
-                    .chain(super::video::BINDINGS.iter())
-                .any(|item| item.name == binding.name)
+            || builtin_async().any(|item| item.name == binding.name)
             || registry[..index]
                 .iter()
                 .any(|item| item.name == binding.name && item.version == binding.version)
@@ -527,12 +551,20 @@ pub(super) fn read_imports(
                 .find(|binding| binding.name == name && usize::from(binding.version) == version)
             {
                 Some(binding) => Import::External(binding),
+                // Fixed firmware built for a package without asynchronous
+                // imports links no operation table, completion queue or async
+                // binding names, so an asynchronous import is unknown here.
+                #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+                None => {
+                    return Err(
+                        "unsupported native import name or version (asynchronous operations were not linked)"
+                            .into(),
+                    )
+                }
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
                 None => match async_registry
                     .iter()
-                    .chain(super::network::BINDINGS.iter())
-                    .chain(super::filesystem::BINDINGS.iter())
-                    .chain(super::audio::BINDINGS.iter())
-                    .chain(super::video::BINDINGS.iter())
+                    .chain(builtin_async())
                     .find(|binding| binding.name == name && usize::from(binding.version) == version)
                 {
                     Some(binding)
@@ -610,8 +642,14 @@ pub(super) fn invoke(
     if let Import::External(binding) = import {
         return external(binding, arguments, &mut native.external_states);
     }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     if let Import::Async(binding) = import {
         return super::native_async::start(binding, arguments, native);
+    }
+    // read_imports never resolves one in this build.
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+    if let Import::Async(_) = import {
+        return Err("asynchronous native operations were not linked".into());
     }
     match import {
         #[cfg(feature = "threading")]

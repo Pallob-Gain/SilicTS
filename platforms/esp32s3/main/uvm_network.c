@@ -36,12 +36,18 @@
 #if defined(UVM_WITH_WEBSOCKET) && !defined(UVM_WITH_HTTP_SERVER)
 #error "WebSocket upgrades take HTTP server requests; select UVM_WITH_HTTP_SERVER too"
 #endif
+#if defined(UVM_WITH_TLS_SERVER) && !defined(UVM_WITH_TLS)
+#error "TLS listeners are TLS streams; select UVM_WITH_TLS too"
+#endif
+#if defined(UVM_WITH_HTTPS_SERVER) && !(defined(UVM_WITH_HTTP_SERVER) && defined(UVM_WITH_TLS_SERVER))
+#error "An HTTPS listener is the HTTP server over TLS server sessions; select UVM_WITH_HTTP_SERVER and UVM_WITH_TLS_SERVER too"
+#endif
 #ifdef UVM_WITH_HTTP_SERVER
 #include "esp_http_server.h"
 #endif
 #ifdef UVM_WITH_TLS
 #include "esp_tls.h"
-#ifdef UVM_WITH_HTTP_SERVER
+#ifdef UVM_WITH_HTTPS_SERVER
 #include "esp_https_server.h"
 #endif
 #include "mbedtls/ssl.h"
@@ -117,7 +123,11 @@ typedef struct {
     /* Owned PEM/name copies: "certificate\0key\0" or "ca\0serverName\0". */
     char *tls_config;
     esp_tls_cfg_t tls_client;
+#ifdef UVM_WITH_TLS_SERVER
+    /* Client-only firmware (no tls.listen, accept or httpListen) links mbedTLS
+       without its server role and keeps no server configuration. */
     esp_tls_cfg_server_t tls_server;
+#endif
 #endif
 } resource_t;
 typedef struct {
@@ -170,7 +180,10 @@ static int64_t wifi_retry_at;
 static bool wifi_ap;
 static char wifi_ssid[33];
 static uint64_t wifi_owner_token;
-static char wifi_events[16][256];
+/* Queued Wi-Fi states are one-byte indices into wifi_states; the reader maps
+   them back to the same strings, so applications observe identical values. */
+static const char *const wifi_states[]={"connected","disconnected","stopped"};
+static uint8_t wifi_events[16];
 static unsigned event_head, event_count;
 
 static void memory_diagnostics(const char *stage) {
@@ -370,19 +383,25 @@ static void release(resource_t *r) {
         cancel_http_wakeup(server);
         /* A handler may be waiting for this mutex; stop must not hold it. */
         unlock();
-#ifdef UVM_WITH_TLS
-        if(secure)httpd_ssl_stop(server);else httpd_stop(server);
-        free(configuration);
+#ifdef UVM_WITH_HTTPS_SERVER
+        if(secure)httpd_ssl_stop(server);else
 #else
-        (void)secure;httpd_stop(server);
+        (void)secure;
+#endif
+        httpd_stop(server);
+#ifdef UVM_WITH_TLS
+        free(configuration);
 #endif
         lock();return;
     }
 #endif /* UVM_WITH_HTTP_SERVER */
 #ifdef UVM_WITH_TLS
     if(r->tls){
+#ifdef UVM_WITH_TLS_SERVER
         if(r->tls_server_side)esp_tls_server_session_delete(r->tls);
-        else {esp_tls_conn_destroy(r->tls);r->fd=-1;}
+        else
+#endif
+        {esp_tls_conn_destroy(r->tls);r->fd=-1;}
     }
     free(r->tls_config);
 #endif
@@ -402,9 +421,10 @@ static void network_info(job_t *j,const char *event) {
     data_result(j,&w);
 }
 static void push_wifi_event(const char *state) {
+    uint8_t code=0;while(code<2&&strcmp(state,wifi_states[code]))code++;
     portENTER_CRITICAL(&job_mux);
     if(event_count==16){event_head=(event_head+1)%16;event_count--;}
-    snprintf(wifi_events[(event_head+event_count)%16],256,"%s",state);event_count++;
+    wifi_events[(event_head+event_count)%16]=code;event_count++;
     portEXIT_CRITICAL(&job_mux);
     wake_workers();
 }
@@ -602,7 +622,7 @@ static void listen_http(job_t *j) {
      * distinct even when a listener is closed and reopened out of order. */
     cfg.ctrl_port+=(uint16_t)(r-resources);
     esp_err_t err;
-#ifdef UVM_WITH_TLS
+#ifdef UVM_WITH_HTTPS_SERVER
     esp_err_t tls_http_start(job_t *,resource_t *,httpd_config_t *);
     if(j->op==UVM_NET_TLS_HTTP_LISTEN)err=tls_http_start(j,r,&cfg);
     else
@@ -629,7 +649,7 @@ __attribute__((unused)) static void socket_info(job_t *j,resource_t *r,bool peer
     if(has_remote){inet_ntop(AF_INET,&remote.sin_addr,ip,sizeof(ip));uvm_data_field_string(&w,"remoteAddress",ip);uvm_data_field_number(&w,"remotePort",ntohs(remote.sin_port));}
     data_result(j,&w);
 }
-#if defined(UVM_WITH_TCP) || defined(UVM_WITH_TLS)
+#if defined(UVM_WITH_TCP) || defined(UVM_WITH_TLS_SERVER)
 /* A nonblocking IPv4 stream listener shared by the direct TCP and TLS servers,
    so TLS-only firmware links no direct TCP adapter. */
 static void stream_listen(job_t *j,const char *invalid) {
@@ -823,7 +843,7 @@ static void step(job_t *j) {
     else if(op==UVM_NET_LOOKUP)net_lookup(j);
     else if(op==UVM_NET_WIFI_WAIT) {
         if(j->phase==0){deadline(j,0,0);if(j->phase!=-1)j->phase=1;}
-        if(j->phase!=-1){char event[256]={0};portENTER_CRITICAL(&job_mux);if(event_count){strcpy(event,wifi_events[event_head]);event_head=(event_head+1)%16;event_count--;}portEXIT_CRITICAL(&job_mux);if(*event)network_info(j,event);else if(expired(j)){const uint8_t empty[]={85,77,68,1,0};result(j,RESULT_DATA,empty,sizeof(empty));}}
+        if(j->phase!=-1){const char *event=NULL;portENTER_CRITICAL(&job_mux);if(event_count){event=wifi_states[wifi_events[event_head]];event_head=(event_head+1)%16;event_count--;}portEXIT_CRITICAL(&job_mux);if(event)network_info(j,event);else if(expired(j)){const uint8_t empty[]={85,77,68,1,0};result(j,RESULT_DATA,empty,sizeof(empty));}}
     }
 #ifdef UVM_WITH_TCP
     else if(op>=UVM_NET_TCP_LISTEN && op<=UVM_NET_TCP_INFO)direct_tcp_operation(j,op);
@@ -836,7 +856,7 @@ static void step(job_t *j) {
 #endif
 #ifdef UVM_WITH_TLS
     else if(op>=UVM_NET_TLS_SET_TIME && op<=UVM_NET_TLS_CLOSE)tls_operation(j,op);
-#ifdef UVM_WITH_HTTP_SERVER
+#ifdef UVM_WITH_HTTPS_SERVER
     /* An HTTPS listener is an HTTP server with a TLS session per connection. */
     else if(op==UVM_NET_TLS_HTTP_LISTEN)listen_http(j);
 #endif

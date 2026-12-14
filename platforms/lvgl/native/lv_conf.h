@@ -6,6 +6,8 @@
 #ifdef UVM_LVGL_FIRMWARE_WIDGETS
 #include "uvm_lvgl_widgets.h"
 #else
+#define UVM_LVGL_USE_ARC 1
+#define UVM_LVGL_USE_BAR 1
 #define UVM_LVGL_USE_BUTTONMATRIX 1
 #define UVM_LVGL_USE_CALENDAR 1
 #define UVM_LVGL_USE_CALENDAR_HEADER_DROPDOWN 1
@@ -13,10 +15,25 @@
 #define UVM_LVGL_USE_CHECKBOX 1
 #define UVM_LVGL_USE_DROPDOWN 1
 #define UVM_LVGL_USE_KEYBOARD 1
+#define UVM_LVGL_USE_SLIDER 1
 #define UVM_LVGL_USE_SWITCH 1
 #define UVM_LVGL_USE_TABVIEW 1
 #define UVM_LVGL_USE_TEXTAREA 1
 #define UVM_LVGL_USE_CANVAS2D 1
+/* Desktop hosts keep LVGL's grid layout and L8, AL88 and I1 blending. The
+ * renderer tests can build firmware's omissions instead (build.rs,
+ * UVM_LVGL_OMIT_UNUSED_DRAW=1) to show that their pixels do not change. */
+#ifdef UVM_LVGL_OMIT_UNUSED_DRAW
+#define UVM_LVGL_USE_GRID 0
+#define UVM_LVGL_DRAW_SW_AL88 0
+#define UVM_LVGL_DRAW_SW_I1 0
+#define UVM_LVGL_DRAW_SW_L8 0
+#else
+#define UVM_LVGL_USE_GRID 1
+#define UVM_LVGL_DRAW_SW_AL88 1
+#define UVM_LVGL_DRAW_SW_I1 1
+#define UVM_LVGL_DRAW_SW_L8 1
+#endif
 #endif
 #define LV_COLOR_DEPTH 32
 #define LV_USE_OS LV_OS_NONE
@@ -31,6 +48,14 @@
 #define LV_USE_ASSERT_MEM_INTEGRITY 0
 #define LV_USE_DRAW_SW 1
 #define LV_DRAW_SW_DRAW_UNIT_CNT 1
+/* Displays, layers, images and Canvas2D use RGB565, RGB565A8, ARGB8888 or
+ * XRGB8888; TinyTTF glyphs and masks are A8, and SilicTS lays out with flex
+ * only. Firmware omits L8, AL88 and I1 blending and grid layout unless a
+ * linked native library needs them (tools/firmware-widgets.mjs). */
+#define LV_DRAW_SW_SUPPORT_L8 UVM_LVGL_DRAW_SW_L8
+#define LV_DRAW_SW_SUPPORT_AL88 UVM_LVGL_DRAW_SW_AL88
+#define LV_DRAW_SW_SUPPORT_I1 UVM_LVGL_DRAW_SW_I1
+#define LV_USE_GRID UVM_LVGL_USE_GRID
 #define LV_CACHE_DEF_SIZE 0
 #define LV_IMAGE_HEADER_CACHE_DEF_CNT 0
 #define LV_USE_TINY_TTF 1
@@ -41,6 +66,8 @@
 #define LV_USE_THEME_SIMPLE 0
 #define LV_USE_THEME_MONO 0
 #define LV_USE_ANIMIMG 0
+#define LV_USE_ARC UVM_LVGL_USE_ARC
+#define LV_USE_BAR UVM_LVGL_USE_BAR
 #define LV_USE_BUTTONMATRIX UVM_LVGL_USE_BUTTONMATRIX
 #define LV_USE_CALENDAR UVM_LVGL_USE_CALENDAR
 #define LV_USE_CALENDAR_HEADER_DROPDOWN UVM_LVGL_USE_CALENDAR_HEADER_DROPDOWN
@@ -64,7 +91,7 @@
 #define LV_USE_MSGBOX 0
 #define LV_USE_ROLLER 0
 #define LV_USE_SCALE 0
-#define LV_USE_SLIDER 1
+#define LV_USE_SLIDER UVM_LVGL_USE_SLIDER
 #define LV_USE_SPAN 0
 #define LV_USE_SPINBOX 0
 #define LV_USE_SPINNER 0

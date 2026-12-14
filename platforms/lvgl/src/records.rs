@@ -221,7 +221,9 @@ impl Default for ControlConfig {
     }
 }
 
+#[cfg(feature = "native-controls")]
 struct Cursor<'a>(&'a [u8]);
+#[cfg(feature = "native-controls")]
 impl<'a> Cursor<'a> {
     fn take(&mut self, count: usize) -> Result<&'a [u8], String> {
         if self.0.len() < count {
@@ -256,7 +258,17 @@ impl<'a> Cursor<'a> {
 }
 
 impl ControlConfig {
+    /// Firmware without native controls rejects every configuration record.
+    #[cfg(not(feature = "native-controls"))]
+    #[inline(always)]
+    pub(crate) fn decode(_kind: &str, _record: &[u8]) -> Result<Self, String> {
+        Err("Native controls are not linked in this firmware".into())
+    }
+
     /// Decode one compiled configuration record for a native control kind.
+    /// Never inlined, so firmware verification can see whether it is linked.
+    #[cfg(feature = "native-controls")]
+    #[inline(never)]
     pub(crate) fn decode(kind: &str, record: &[u8]) -> Result<Self, String> {
         let mut input = Cursor(record);
         let mut config = Self::default();
@@ -335,6 +347,7 @@ impl ControlConfig {
     }
 
     /// Kind-specific bounds shared by the record and JSON decoders.
+    #[cfg(any(test, feature = "native-controls"))]
     fn check(&self, kind: &str) -> Result<(), String> {
         let valid = match kind {
             "TextInput" => (1..=1024).contains(&self.max_length),
@@ -386,6 +399,7 @@ pub(crate) enum ControlValue {
 }
 
 impl ControlValue {
+    #[cfg(feature = "native-controls")]
     pub(crate) fn text(&self) -> &str {
         match self {
             Self::Text(text) => text,

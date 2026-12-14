@@ -14,6 +14,36 @@ export function validateFirmwareFontValidation(manifest, description) {
 	return expected;
 }
 
+/**
+ * The faces a style can select: each referenced family's normal face (the
+ * default family and every widget `fontFamily`), plus its bold face when a
+ * static style or style binding can select fontWeight bold (`fontSelection`).
+ */
+export function firmwareSelectableFontFaces(description) {
+	const families = description.fontFamilies ?? [];
+	const referenced = new Set([description.defaultFontFamily, ...(description.widgets ?? []).map(widget => widget.fontFamily)]
+		.filter(family => family !== undefined && family !== null));
+	const faces = new Set();
+	for (const id of referenced) {
+		const family = families[id];
+		if (!family) throw new Error('Font reference names no family');
+		faces.add(family.normal);
+		if (description.fontSelection.bold) faces.add(family.bold);
+	}
+	return [...faces].sort((a, b) => a - b);
+}
+
+/** Firmware links exactly the faces a style can select. */
+export function validateFirmwareFontSelection(description) {
+	if (!(description.fonts?.length)) return undefined;
+	const selection = description.fontSelection;
+	if (selection?.version !== 1 || typeof selection.bold !== 'boolean') throw new Error('Package font selection is missing; rebuild the .uvm package');
+	const faces = firmwareSelectableFontFaces(description);
+	if (faces.length !== description.fonts.length || faces.some((face, index) => face !== index))
+		throw new Error('Package font table carries faces no style can select; rebuild the .uvm package');
+	return { version: 1, bold: selection.bold, faces: faces.length };
+}
+
 export function validateFirmwareFontCacheBytes(value, features) {
 	if (value === undefined) return undefined;
 	if (!Number.isInteger(value) || value < 0 || value > 65536)

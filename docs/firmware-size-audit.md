@@ -572,6 +572,276 @@ individual-drive selection, AOT-only dispatch and finer network grouping remain
 unfinished. `optimize_for_size` standard-library algorithms and LTO were not
 changed by this experiment.
 
+## Implemented follow-up: owner-turn gates (2026-12-13)
+
+Fixed AOT firmware now selects the owner-turn paths from the verified package (see
+[owner-turn paths](firmware-features.md#owner-turn-paths)). `uvm-aot --describe`
+counts reactive bindings, external callbacks (widget events, UART `onData` and
+`onReadable`, GPIO interrupts) and asynchronous or thread imports. The builder
+derives `firmware.json` `ownerTurn` from those counts and links only the paths with
+a nonzero count. It also drops the instruction count when no console reader exists.
+The fixed loader rejects a package that needs an omitted path.
+`verify-firmware` re-derives the selection, checks the gated symbols and inspects
+the hot functions' disassembly.
+
+Four other changes apply to all fixed firmware:
+
+- Cancellation and watchdog expiry share one 32-bit control word. Each checkpoint
+  reads it once with an inline `l32i` plus `memw`. Firmware Rust is built with
+  `-s32c1i`, which turns every Rust atomic into an `__atomic_*` call, loads
+  included. The earlier checkpoint therefore made two `__atomic_load_1` calls, and
+  a plain `AtomicU32` acquire load would still be a call. An aligned 32-bit load is
+  single-copy atomic in internal RAM and PSRAM, so only the writers keep an
+  atomic helper. The cold writers (cancel, reset, watchdog expiry) use a
+  compare-exchange loop on `__atomic_compare_exchange_4`, which every image
+  already links, so they add no `__atomic_fetch_or_4`/`__atomic_fetch_and_4`
+  IRAM helpers. Worker-failure and completion-count flags use the
+  same load. The minimal headless image calls `__atomic_load_1`/`__atomic_load_4`
+  from 9/38 sites, down from 17/53.
+- Fixed checkpoints and counted returns omit the budget, 256-charge and invalid-PC
+  traps. Mount and the trusted builder already exclude those conditions. The
+  checkpoint still stores the position, charges the instructions and observes
+  thread failure, watchdog expiry and cancellation in that order.
+  `Machine::checkpoint` fell from 229 to 90 bytes.
+- The owner sleeps for a whole number of microseconds computed in `u64`, and
+  native integers print without 128-bit formatting. This removed `u128`
+  formatting (2,001 bytes) from every image. Where nothing else divides 128-bit
+  values, it also removed `__udivti3` and its 2,341-byte helper. An image that
+  links `fmod` keeps that helper. `fmod` is linked by `%` on `number` in native
+  code and by the runtime's 32-bit integer conversions.
+- An application with asynchronous imports checks its completion queue with one
+  load of a published count. The owner locks the queue only when that count is
+  nonzero.
+
+Application image bytes. The baselines are the audit's HEAD builds, and the new
+builds use the same packages and commands. The gates are listed as native async /
+bindings / events / instruction count, where "off" means the path is omitted.
+
+| Image | Audit | Now | Change | Gates |
+| --- | ---: | ---: | ---: | --- |
+| minimal-headless | 446,208 | 408,272 | -37,936 (-8.50%) | off/off/off/off |
+| minimal-headless, speed | 468,928 | 429,808 | -39,120 (-8.34%) | off/off/off/off |
+| timers | 514,368 | 476,544 | -37,824 (-7.35%) | off/off/off/off |
+| benchmark-extended | 694,320 | 658,832 | -35,488 (-5.11%) | off/off/off/off |
+| benchmark-extended, speed | 752,544 | 712,976 | -39,568 (-5.26%) | off/off/off/off |
+| minimal-gui | 823,488 | 784,240 | -39,248 (-4.77%) | off/off/off/off |
+| widgets | 914,512 | 891,904 | -22,608 (-2.47%) | off/on/on/off |
+| smart-hub | 928,064 | 907,600 | -20,464 (-2.21%) | off/on/on/off |
+| wifi-server | 1,750,640 | 1,732,336 | -18,304 (-1.05%) | on/off/off/off |
+| music | 2,602,800 | 2,598,832 | -3,968 (-0.15%) | on/on/on/off |
+| voice-assistant | 2,479,136 | 2,475,104 | -4,032 (-0.16%) | on/on/on/off |
+
+To attribute the savings, the Rust runtime was rebuilt with gates removed and the
+same generated ESP-IDF project was relinked. The table shows the bytes each gate
+saves:
+
+| Gate | minimal-headless | minimal-gui | widgets | wifi-server |
+| --- | ---: | ---: | ---: | ---: |
+| Native async bridge | 17,152 | 16,608 | 18,080 | kept |
+| Binding flush | 14,208 | | kept | |
+| Event path alone | 336 | | kept | |
+| Bindings and events | 14,528 | 16,592 | kept | 14,336 |
+| Instruction count | 128 | 176 | | 352 |
+| All four gates | 31,840 | | | |
+
+On minimal-headless the changes that apply to every build save the remaining
+6,096 bytes, about 4,800 of them from the 128-bit removal. Rust symbol renames
+were matched before the sizes were compared. Evidence is in ignored
+`out/s2d-quick/` (`images/*/verify*.json`, `logs/A-relink.log` and the
+`nm-*.txt` symbol lists). These are link measurements. The checkpoint and
+owner-turn changes remove calls and locks from per-iteration paths, but their
+speed on the board has not been measured.
+
+## Implemented follow-up: configuration, GUI and data layout (2026-12-14)
+
+The builder now also selects these from the verified package and the linked
+native libraries. `verify-firmware` re-derives each selection, compares it with
+`firmware.json`, checks the resolved `sdkconfig.json` and checks the linked
+symbols (see [firmware feature selection](firmware-features.md)):
+
+- lwIP without IPv6 (`sdkconfig.ipv4-only.defaults`). The SDK network API is
+  IPv4-only, so the device no longer answers IPv6 neighbour discovery or ping.
+- LVGL without L8, AL88 and I1 blending and without grid layout. SilicTS draws
+  only RGB565, RGB565A8, ARGB8888, XRGB8888 and A8, and lays out with flex. The
+  desktop renderer built with the same omissions produced byte-identical frames
+  for the firmware, widgets, smart-hub, round-display, display, counter and
+  music-cover fixtures in RGB565 and BGRA8888.
+- A native library that uses lwIP IPv6, LVGL grid or those color formats keeps
+  them by declaring `platformNeeds` (see
+  [platform needs](native-libraries-guide.md#platform-needs)). A library that
+  declares nothing keeps all of them. `nativeLibraryNeeds`,
+  `networkSelection.ipv6NeededBy` and `guiWidgets.lvglNeededBy` record the
+  decision and the libraries behind it.
+- The Gauge label is joined without `lv_label_set_text_fmt`. Where nothing else
+  formats into a string, this also drops `lv_vsnprintf`, `vsnprintf` and
+  newlib's `_svfprintf_r`. `_vfprintf_r`, `_vfiprintf_r` and `_svfiprintf_r`
+  stay for ESP-IDF logging (`vprintf`, `printf`): `_svfiprintf_r` shares one
+  read-only section, the format state tables, with the code `_vfprintf_r`
+  reads, so `--gc-sections` keeps its 9.9 KB. Only a newlib built with
+  `-ffunction-sections` can drop it (M4.3).
+- `lv_arc`, `lv_bar` and `lv_slider` are linked only for the widgets that use
+  them. The renderer's control decoder (`uvm-lvgl` feature `native-controls`) is
+  linked only when the package has a native control.
+- The built-in panel and touch drivers have only C sources, from which the
+  builder derives that they need no C++ exceptions or RTTI, so GUI firmware
+  without Canvas2D, Arduino or project native libraries builds without them.
+  Their manifests are unchanged, so driver identities and compiled packages
+  stay valid.
+- mbedTLS is client-only unless `tls.listen`, `tls.accept` or `tls.httpListen`
+  is linked.
+- The Wi-Fi event queue stores one-byte state codes instead of 256-byte strings.
+
+Application image bytes, against the owner-turn builds above (GUI packages
+recompiled with the same command):
+
+| Image | Before | Now | Change |
+| --- | ---: | ---: | ---: |
+| minimal-gui | 784,240 | 706,688 | -77,552 (-9.89%) |
+| smart-hub | 907,600 | 838,624 | -68,976 (-7.60%) |
+| widgets | 891,904 | 851,616 | -40,288 (-4.52%) |
+| voice-assistant | 2,475,104 | 2,405,680 | -69,424 (-2.80%) |
+| music | 2,598,832 | 2,546,784 | -52,048 (-2.00%) |
+| wifi-server | 1,732,336 | 1,707,424 | -24,912 (-1.44%) |
+
+Linker-map input sections by component (bytes in the image; `.bss` RAM in
+parentheses). Music and voice-assistant use Canvas2D, whose ThorVG rasterizer
+keeps C++ exceptions and RTTI; wifi-server already had them off.
+
+| Change | minimal-gui | smart-hub | widgets | voice-assistant | music | wifi-server |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| lwIP IPv6 | | | | -27,756 (-2,193) | -25,567 (-2,193) | -24,503 (-2,193) |
+| LVGL L8/AL88/I1 blending | -18,580 | -18,576 | -18,584 | -18,968 | -18,960 | |
+| LVGL grid | -2,651 | -2,651 | -2,651 | -2,719 | -2,719 | |
+| Arc, bar, slider (with theme styles) | -9,005 | -2,480 | used | -9,978 | -5,266 | |
+| Gauge label and printf | -13,400 | -13,208 | -173 | -177 | -177 | |
+| C++ exceptions and RTTI | -20,074 (-57) | -20,102 (-57) | -20,098 (-57) | kept | kept | already off |
+| Renderer control decoder | -10,885 | -11,065 | used | used | used | |
+| TLS server role | | | | -7,612 (-1,536) | no TLS | no TLS |
+| Wi-Fi event queue | | | | (-4,080) | (-4,080) | (-4,080) |
+
+The printf row counts `lv_label_set_text_fmt`, `lv_vsnprintf`, `vsnprintf`
+and newlib's `_svfprintf_r`, which go only where nothing else formats into a
+string (minimal-gui and smart-hub, where the C++ runtime is off too);
+`_vfprintf_r`, `_vfiprintf_r` and `_svfiprintf_r` remain in every GUI image. The TLS row's RAM is
+the server configuration that each network resource no longer carries. Images
+with native controls also show about 1.9 KB of growth in the Rust runtime from
+unrelated runtime edits made after the owner-turn builds. Evidence is in ignored
+`out/s2d-quick/` (`images-B/*/verify.json`, `logs/B-map-attribution.log`,
+`logs/B-attribution.log`, `logs/B-pixel-parity.log` and `notes-B.md`). These are
+link measurements; board speed was not measured.
+
+## Implemented follow-up: math groups, absent sections, build paths and font faces (2026-12-14)
+
+Four more selections come from the verified package (see
+[firmware feature selection](firmware-features.md#math-helpers)):
+
+- Each group of `Math` and number-parsing helpers (rounding, `sqrt`, `sin`/`cos`,
+  `tan`, `log`, `exp`, `parseInt`, `parseFloat`) is its own out-of-line Rust
+  function behind its own Cargo feature. A package that calls only `Math.floor`
+  no longer links the trigonometric, logarithm and exponential code from newlib's
+  libm.
+- A configuration section that the package leaves empty (image assets, web
+  resources, drives, fonts, audio configuration, peripherals, widgets, touch,
+  display orientation) gets a stub that accepts only the empty encoding instead
+  of the full reader (`firmware.json` `fixedSections`).
+- Firmware strings no longer contain build-machine directories. Rust panic
+  locations use the virtual roots `silicts`, `cargo` and `rust`, and SilicTS C
+  files use `silicts` in `__FILE__`. `verify-firmware` rejects an image that still
+  names the repository, Cargo, Rust or toolchain directory, and `silicts debug`
+  maps the roots back.
+- A font family's bold face is packaged only when a style can select bold. For
+  applications with no bold text this drops the default Montserrat Bold face
+  (109,780 bytes) from the external asset partition. The loader also no longer
+  maps that face or checks its CRC at startup.
+
+Application image bytes. The baselines are the configuration builds above for
+the GUI images and wifi-server, and the owner-turn builds for the rest; both use
+the same packages and command. minimal-gui and voice-assistant were recompiled
+for the font selection, and their asset partitions shrank from 865,852 to
+756,072 bytes. Static internal RAM is unchanged in every image.
+
+| Image | Before | Now | Change | Math groups | Absent sections | Build paths (estimate) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| minimal-headless | 408,272 | 376,704 | -31,568 (-7.73%) | no math | -22,160 (9) | -9,720 |
+| minimal-headless, speed | 429,808 | 394,896 | -34,912 (-8.12%) | no math | not relinked (9) | -8,704 |
+| timers | 476,544 | 444,544 | -32,000 (-6.72%) | no math | -22,016 (9) | -9,788 |
+| benchmark-extended | 658,832 | 616,208 | -42,624 (-6.47%) | -11,456 | -21,456 (9) | -10,048 |
+| benchmark-extended, speed | 712,976 | 666,704 | -46,272 (-6.49%) | not relinked | not relinked (9) | -9,032 |
+| wifi-server | 1,707,424 | 1,667,040 | -40,384 (-2.37%) | -11,344 | -19,136 (8) | -10,420 |
+| minimal-gui | 706,688 | 686,064 | -20,624 (-2.92%) | no math | -10,368 (6) | -10,264 |
+| smart-hub | 838,624 | 821,776 | -16,848 (-2.01%) | no math | -6,800 (4) | -10,264 |
+| widgets | 851,616 | 834,656 | -16,960 (-1.99%) | no math | -6,560 (4) | -10,264 |
+| voice-assistant | 2,405,680 | 2,377,360 | -28,320 (-1.18%) | -9,664 | -9,808 (4) | -10,816 |
+| music | 2,546,784 | 2,532,240 | -14,544 (-0.57%) | -3,392 | -992 (1) | -10,664 |
+
+The math and section columns come from relinking the same generated project with
+those Cargo features removed. The number in parentheses is the count of omitted
+sections. "No math" images already omitted the whole math helper. The build-path
+column multiplies each virtual root left in the image by the length of the
+directory it replaced. In each relinked image the three columns match the
+measured change to within 516 bytes, except in voice-assistant. There, the attributed savings exceed
+the change by 1,968 bytes, because every retained math group and section reader
+is now a separate out-of-line function. Most of the math savings are libm:
+`__kernel_rem_pio2`, `__kernel_tan`, `__ieee754_rem_pio2`, `__ieee754_log` and
+`__ieee754_exp` are 5,607 bytes in benchmark-extended. The headless section
+savings are mainly the asset, font, resource, storage, audio, peripheral and
+widget-record readers plus the loader code that called them. Evidence is in
+ignored `out/s2d-quick/` (`images-C/*/verify.json`, `logs/C-relink.log`,
+`images-C/*/nm-*.txt` and `notes-C.md`). These are link measurements; board
+speed was not measured.
+
+Three review corrections were then rebuilt with the same packages and command.
+The native async gate also omits the platform provider methods, the owned
+completion data and the loader's asynchronous binding lookup. The flag writers
+use compare-exchange in place of `fetch_or`/`fetch_and`. The built-in driver
+manifests are unchanged, so packages compiled before these changes still load.
+Every image with the gate off shrank by another 1,200 to 1,408 bytes
+(minimal-headless 376,704 to 375,344). The headless, timers and benchmark images
+also lost 104 bytes of static internal RAM, the `__atomic_fetch_and_4` IRAM
+helper. wifi-server lost 208 bytes of IRAM and 176 application bytes. music and
+voice-assistant link both helpers for other code, so they grew by 80 and 16
+bytes for the 48-byte out-of-line writer. Gated images keep only the mount
+counter and the `ManagedHandle` release (31 bytes of code), plus, with a GUI,
+the video capability's drop glue (57 bytes). Evidence is in
+`out/s2d-quick/images-F/` and `notes-F.md`.
+
+## S2d final verification: audit totals and board results (2026-12-14)
+
+All 11 audit images were rebuilt from the final tree with the audit's packages
+and command, and each passed `verify-firmware`. minimal-gui and voice-assistant
+were recompiled for the font selection. The application images are byte-identical
+to the review-correction builds above. The table compares them with the original
+audit (`out/size-audit` totals). Static RAM is the builder's static internal RAM from the linker regions (`esp_idf_size`); heap and stacks are not included.
+
+| Image | Audit app.bin | Final app.bin | Change | Static RAM audit | Static RAM final | External assets audit / final |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| minimal-headless | 446,208 | 375,344 | -70,864 (-15.88%) | 75,591 | 75,591 | 0 / 0 |
+| minimal-headless, speed | 468,928 | 393,536 | -75,392 (-16.08%) | 76,239 | 76,239 | 0 / 0 |
+| benchmark-extended | 694,320 | 614,816 | -79,504 (-11.45%) | 75,803 | 75,803 | 0 / 0 |
+| benchmark-extended, speed | 752,544 | 665,456 | -87,088 (-11.57%) | 76,451 | 76,451 | 0 / 0 |
+| timers | 514,368 | 443,136 | -71,232 (-13.85%) | 75,803 | 75,803 | 0 / 0 |
+| minimal-gui | 823,488 | 684,800 | -138,688 (-16.84%) | 90,299 | 90,075 | 865,852 / 756,072 |
+| widgets | 914,512 | 833,456 | -81,056 (-8.86%) | 91,963 | 91,747 | 949,180 / 949,180 |
+| smart-hub | 928,064 | 820,464 | -107,600 (-11.59%) | 91,883 | 91,659 | 1,274,644 / 1,274,644 |
+| wifi-server | 1,750,640 | 1,666,864 | -83,776 (-4.79%) | 145,199 | 138,839 | 13,050 / 13,050 |
+| music | 2,602,800 | 2,532,320 | -70,480 (-2.71%) | 165,083 | 158,747 | 1,810,920 / 1,810,920 |
+| voice-assistant | 2,479,136 | 2,377,376 | -101,760 (-4.10%) | 165,559 | 157,687 | 865,852 / 756,072 |
+
+The board speed that the sections above left unmeasured was measured on the
+ES3C28P on COM46. The three benchmark speed images were built from the control's
+packages. They were compared with the same-day HEAD control in
+`out/native-gap/board/`, using medians of rounds 2 to 26.
+
+- Main: the geometric mean of candidate/control is 0.945, and round time fell from
+  1,405.8 to 1,385.7 ms.
+- Extended: 0.948, and round time fell from 101.4 to 96.6 ms.
+- Async: 0.901. The async-steady case fell from 2.72 to 2.22 µs.
+
+The empty loop with its checkpoint fell from 0.649 to 0.618 µs. This run did not
+measure how much each mechanism contributed. Over all 59 cases the geometric mean against optimized C moved from
+18.3x to 17.3x. The A/B tables and the device checks are in the
+[change log](plans/changes.md#s2d-linked-image-removals).
+
 ## What is already excluded
 
 - Bluetooth is absent from the inspected filesystem, Widgets and Wi-Fi dashboard builds: no `bt` component, enabled Bluetooth stack, controller archive or initialization symbol was found. Chip capability flags and Bluetooth ROM linker-script names do not mean a Bluetooth stack is included in the flash image.

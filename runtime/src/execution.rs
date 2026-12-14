@@ -35,6 +35,10 @@ const RETURN_LOAN: u8 = 1 << aot::CALL_OWNER_BITS;
 const RETURN_TAKE: u8 = RETURN_LOAN >> 1;
 const _: () = assert!(MAX_CALL_ARGUMENTS <= RETURN_TAKE as usize);
 
+/// Fixed ESP-IDF firmware runs only fast native code and has no explicit
+/// instruction budget: mount rejects one (`Runtime::mount`).
+pub(super) const FIXED_FIRMWARE: bool = cfg!(all(target_os = "espidf", feature = "fixed-aot"));
+
 impl SuspendedFrame {
     #[inline]
     fn returned_parameter(&self) -> Option<usize> {
@@ -133,20 +137,19 @@ impl Machine<'_> {
     /// deferred. This observes nothing and cannot fail: it runs on exit paths
     /// after a status was already decided, and before strict continuations.
     pub(super) fn account(&mut self, executed: u32) {
-        self.metrics.instructions = self
-            .metrics
-            .instructions
-            .saturating_add(u64::from(executed));
+        self.metrics.charge(u64::from(executed));
     }
 
     /// Charge the deferred instructions of an unlimited-budget native frame,
     /// including its RETURN. Both representations have the same limits.
     fn charge_return(&mut self, executed: u32) -> i32 {
-        if self.budget != 0 {
-            return self.trap(typed::panic::CHECKPOINT_BUDGET);
-        }
-        if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
-            return self.trap(typed::panic::CHECKPOINT_SIZE);
+        if !FIXED_FIRMWARE {
+            if self.budget != 0 {
+                return self.trap(typed::panic::CHECKPOINT_BUDGET);
+            }
+            if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
+                return self.trap(typed::panic::CHECKPOINT_SIZE);
+            }
         }
         self.account(executed);
         OK
@@ -186,24 +189,39 @@ impl Machine<'_> {
     }
 
     pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
+        self.checkpoint_as::<FIXED_FIRMWARE>(function, pc, executed)
+    }
+
+    /// `FIXED` is the fixed ESP-IDF firmware path. Mount rejects explicit
+    /// budgets there, the builder-verified code passes constant counts of at
+    /// most MAX_CHECKPOINT_INSTRUCTIONS and its own function and verified PCs,
+    /// so only the position, the charge and the control check remain. The
+    /// checkpoint cadence and every failure observation are unchanged.
+    #[inline(always)]
+    pub(super) fn checkpoint_as<const FIXED: bool>(
+        &mut self,
+        function: usize,
+        pc: usize,
+        executed: u32,
+    ) -> i32 {
         self.set_failure(self.function_id, pc);
-        if self.budget != 0 {
-            return self.trap(typed::panic::CHECKPOINT_BUDGET);
-        }
-        if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
-            return self.trap(typed::panic::CHECKPOINT_SIZE);
-        }
-        if function != self.function_id || pc >= self.functions[self.function_id].instruction_count
-        {
-            return self.trap(typed::panic::BAD_PC);
+        if !FIXED {
+            if self.budget != 0 {
+                return self.trap(typed::panic::CHECKPOINT_BUDGET);
+            }
+            if executed > aot::MAX_CHECKPOINT_INSTRUCTIONS {
+                return self.trap(typed::panic::CHECKPOINT_SIZE);
+            }
+            if function != self.function_id
+                || pc >= self.functions[self.function_id].instruction_count
+            {
+                return self.trap(typed::panic::BAD_PC);
+            }
         }
         // This is retrospective accounting: these pure operations have already
         // completed. The next operation/effect must not begin after a failed
         // checkpoint. A bounded explicit-budget invocation takes the strict path.
-        self.metrics.instructions = self
-            .metrics
-            .instructions
-            .saturating_add(u64::from(executed));
+        self.metrics.charge(u64::from(executed));
         self.check_control()
     }
 
@@ -327,7 +345,7 @@ impl Machine<'_> {
         {
             return self.trap(typed::panic::BAD_PC);
         }
-        self.metrics.instructions = self.metrics.instructions.saturating_add(1);
+        self.metrics.charge(1);
         OK
     }
 
@@ -5112,6 +5130,62 @@ mod accounting_tests {
                 matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB"))
             );
         }
+    }
+
+    #[test]
+    fn fixed_checkpoints_keep_position_charge_and_failure_observation() {
+        let functions = [function(vec![instruction(16, 0, 0, 0); 4], 16)];
+        let mut native = NativeState::default();
+        with_function(&mut native, &[], &[], &functions, |m| {
+            // The fixed path records the position and charges exactly.
+            assert_eq!(m.checkpoint_as::<true>(0, 3, 7), OK);
+            assert_eq!((m.failure.function, m.failure.pc), (0, 3));
+            assert_eq!(m.metrics.instructions, 7);
+            assert_eq!(m.charge_return(2), OK);
+            assert_eq!(m.metrics.instructions, 9);
+            // The checked path still rejects what verified fixed code and
+            // fixed mount rule out: oversized counts, foreign PCs, budgets.
+            assert_eq!(
+                m.checkpoint_as::<false>(0, 3, aot::MAX_CHECKPOINT_INSTRUCTIONS + 1),
+                TRAP
+            );
+            assert_eq!(m.checkpoint_as::<false>(0, 4, 1), TRAP);
+            m.budget = 5;
+            assert_eq!(m.checkpoint_as::<false>(0, 0, 1), TRAP);
+            m.budget = 0;
+            m.error = None;
+            assert_eq!(m.metrics.instructions, 9);
+            // Cancellation and watchdog expiry are observed at every fixed
+            // checkpoint, at the checkpoint's own position, watchdog first.
+            m.native.system.control.cancel();
+            assert_eq!(m.checkpoint_as::<true>(0, 2, 1), TRAP);
+            assert_eq!(m.failure.pc, 2);
+            assert!(
+                matches!(m.error.take(), Some(ExecutionError::Trap(message)) if message == "application execution cancelled")
+            );
+            m.native.system.control.expire();
+            assert_eq!(m.checkpoint_as::<true>(0, 1, 1), TRAP);
+            assert!(
+                matches!(m.error.take(), Some(ExecutionError::Trap(message)) if message == "application watchdog timeout")
+            );
+            m.native.system.control.clear_watchdog();
+            m.native.system.control.clear_cancelled();
+            assert_eq!(m.checkpoint_as::<true>(0, 1, 1), OK);
+        });
+    }
+
+    #[cfg(feature = "threading")]
+    #[test]
+    fn fixed_checkpoints_observe_fatal_worker_failures() {
+        let functions = [function(vec![instruction(16, 0, 0, 0)], 16)];
+        let mut native = NativeState::default();
+        native.threading.fail_for_test("worker failed");
+        with_function(&mut native, &[], &[], &functions, |m| {
+            assert_eq!(m.checkpoint_as::<true>(0, 0, 0), TRAP);
+            assert!(
+                matches!(m.error.take(), Some(ExecutionError::Trap(message)) if message == "worker failed")
+            );
+        });
     }
 
     #[test]

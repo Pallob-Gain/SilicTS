@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { compileSource } from '../compiler/index.mjs';
-import { compilerLibraries, nativeLibraries, overrideSdkLibraries, projectLibraryIds, sdkLibraries } from '../compiler/libraries.mjs';
+import { compilerLibraries, libraryPlatformNeeds, nativeLibraries, overrideSdkLibraries, PLATFORM_NEEDS, projectLibraryIds, sdkLibraries } from '../compiler/libraries.mjs';
 import { findClang } from '../tools/aot.mjs';
 import { bindLibrary, bindSdkLibrary, libraryCommand, nativeRegistryForProject, prepareNativeBuild } from '../tools/libraries.mjs';
 import { buildHostNatives, dependencyPaths, hostLibraryName, hostLinkArguments, hostRegistryText, writeNativeMetadata } from '../tools/native-host.mjs';
@@ -42,9 +42,9 @@ function sdkFixture(directory, { id = 'silicts-demo', exports, ...settings } = {
 }
 
 // A hand-written project library installed as bind would install it.
-function projectFixture(project, { id = 'sample', exportId = `native.${id}.add.0123456789abcdef` } = {}) {
+function projectFixture(project, { id = 'sample', exportId = `native.${id}.add.0123456789abcdef`, targets = ['host'], ...settings } = {}) {
 	const directory = path.join(project, '.uvm', 'libraries', id);
-	writeJson(path.join(directory, 'binding.json'), { format: 'uvm-native-binding-v1', id, module: `@silicts-libs/${id}`, language: 'c++', targets: ['host'],
+	writeJson(path.join(directory, 'binding.json'), { format: 'uvm-native-binding-v1', id, module: `@silicts-libs/${id}`, language: 'c++', targets, ...settings,
 		header: path.join(project, 'sample.h'), abiVersion: 2, sources: [], includeDirectories: [project], defines: [], revision: 'fixture',
 		exports: [{ name: 'add', cName: 'add', method: false, parameters: [{ name: 'left', type: 'f64', cType: 'double' }, { name: 'right', type: 'f64', cType: 'double' }],
 			result: { type: 'f64', cType: 'double' }, id: exportId, version: 1 }] });
@@ -172,6 +172,40 @@ test('SDK native declarations compile for every package and link only when impor
 	} finally { remove(directory); }
 });
 
+test('native libraries declare platform needs; undeclared libraries keep every platform feature', async () => {
+	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+	assert.deepEqual(PLATFORM_NEEDS, all);
+	assert.deepEqual(libraryPlatformNeeds({ id: 'quiet', platformNeeds: [] }), { id: 'quiet', declared: true, needs: [] });
+	assert.deepEqual(libraryPlatformNeeds({ id: 'grid', platformNeeds: ['lvgl-grid', 'lvgl-draw-l8'] }), { id: 'grid', declared: true, needs: ['lvgl-draw-l8', 'lvgl-grid'] });
+	assert.deepEqual(libraryPlatformNeeds({ id: 'legacy' }), { id: 'legacy', declared: false, needs: all });
+	// The Arduino core may use lwIP's IPv6 API whatever the library declares.
+	assert.deepEqual(libraryPlatformNeeds({ id: 'tft', needsArduino: true, platformNeeds: [] }).needs, ['lwip-ipv6']);
+	for (const platformNeeds of ['lwip-ipv6', ['ipv6'], ['lvgl-grid', 'lvgl-grid'], [null]])
+		assert.throws(() => libraryPlatformNeeds({ id: 'bad', platformNeeds }), /platformNeeds must be a list of distinct values/, JSON.stringify(platformNeeds));
+	// The repository's WebSocket framing library includes neither lwIP nor LVGL headers.
+	assert.deepEqual(sdkLibraries().map(libraryPlatformNeeds), [{ id: 'silicts-websocket', declared: true, needs: [] }]);
+	const directory = temporary();
+	try {
+		const sdk = sdkFixture(path.join(directory, 'sdk', 'demo', 'native'), { platformNeeds: ['lvgl-grid'] });
+		assert.deepEqual(sdkLibraries([sdk]).map(libraryPlatformNeeds), [{ id: 'silicts-demo', declared: true, needs: ['lvgl-grid'] }]);
+		assert.throws(() => sdkLibraries([sdkFixture(path.join(directory, 'invalid'), { platformNeeds: ['grid'] })]), /SDK native library silicts-demo platformNeeds/);
+		// Project manifests carry the declaration into the firmware build inputs.
+		for (const [platformNeeds, expected] of [[undefined, { declared: false, needs: all }], [[], { declared: true, needs: [] }], [['lwip-ipv6'], { declared: true, needs: ['lwip-ipv6'] }]]) {
+			const project = path.join(directory, `project-${expected.needs.length}-${expected.declared}`);
+			projectFixture(project, { targets: ['esp32s3'], ...(platformNeeds ? { platformNeeds } : {}) });
+			overrideSdkLibraries([sdk]);
+			const build = await prepareNativeBuild(project, { target: 'esp32s3', directory: path.join(project, 'native'),
+				usedImports: ['native.sample.add.0123456789abcdef', 'native.silicts-demo.twice.0123456789abcdef'] });
+			assert.deepEqual(build.platformNeeds, [{ id: 'sample', ...expected }, { id: 'silicts-demo', declared: true, needs: ['lvgl-grid'] }]);
+		}
+		const invalid = path.join(directory, 'invalid-project');
+		projectFixture(invalid, { platformNeeds: ['ipv6'] });
+		assert.throws(() => nativeLibraries(invalid, { sdk: [] }), /Native library sample platformNeeds/);
+		// Only bind accepts the option; Arduino libraries declare it in their recipe.
+		await assert.rejects(libraryCommand(['add', 'arduino', 'TFT_eSPI', '--platform-needs', 'none'], directory), /supported by bind/);
+	} finally { remove(directory); }
+});
+
 // Copy a std module's native sources into a throwaway SDK tree.
 function sdkSources(directory) {
 	const native = path.join(directory, 'sdk', 'demo', 'native');
@@ -199,15 +233,20 @@ test('bind --sdk writes a relative self-contained SDK manifest without project s
 		assert.deepEqual(manifest.exports.map(item => item.name), ['twice', 'scaled']);
 		assert.ok(manifest.exports.every(item => item.id.startsWith('native.silicts-demo.')));
 		assert.ok(!JSON.stringify(manifest).includes(directory.replaceAll('\\', '\\\\')), 'SDK manifests contain no absolute paths');
+		// Without --platform-needs the manifest declares nothing, so firmware keeps every platform feature.
+		assert.equal(manifest.platformNeeds, undefined);
 		assert.match(fs.readFileSync(path.join(native, 'wrapper.cpp'), 'utf8'), /#include "demo\.h"/);
 		assert.match(fs.readFileSync(path.join(native, 'index.d.ts'), 'utf8'), /export declare function twice\(value: i32\): i32;/);
 		assert.deepEqual(bound.exports.map(item => item.id), manifest.exports.map(item => item.id));
 		for (const file of ['uvm.lock.json', 'node_modules', '.uvm']) assert.ok(!fs.existsSync(path.join(directory, file)), file);
 		// Identities depend on SDK-relative paths and LF-normalized contents only.
 		for (const file of ['demo.h', 'demo.cpp']) fs.writeFileSync(path.join(native, file), fs.readFileSync(path.join(native, file), 'utf8').replaceAll('\n', '\r\n'));
-		const again = await bindSdkLibrary(directory, options);
+		const again = await bindSdkLibrary(directory, { ...options, platformNeeds: ['lwip-ipv6', 'lvgl-grid'] });
 		assert.deepEqual(again.exports.map(item => item.id), manifest.exports.map(item => item.id));
 		assert.equal(again.revision, manifest.revision);
+		// A declaration is sorted and stays outside the binding identities.
+		assert.deepEqual(JSON.parse(fs.readFileSync(path.join(native, 'binding.json'), 'utf8')).platformNeeds, ['lvgl-grid', 'lwip-ipv6']);
+		await assert.rejects(bindSdkLibrary(directory, { ...options, platformNeeds: ['ipv6'] }), /platformNeeds must be a list/);
 		const [loaded] = sdkLibraries([path.join(native, 'binding.json')]);
 		assert.equal(loaded.header, path.join(native, 'demo.h'));
 		// The command-line form uses the repository's sdk/ tree and refuses other locations.

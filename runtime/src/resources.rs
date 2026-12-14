@@ -42,6 +42,8 @@ fn valid_route(route: &str) -> bool {
 
 impl Resource {
     /// `CHECKED` as in `Assets::read`: fixed images skip embedded payloads.
+    // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+    #[cfg_attr(target_os = "espidf", inline(never))]
     pub(super) fn read_table<const CHECKED: bool>(reader: &mut Reader<'_>) -> Result<Vec<Self>> {
         let mut resources: Vec<Self> = Vec::new();
         let mut total = 0usize;

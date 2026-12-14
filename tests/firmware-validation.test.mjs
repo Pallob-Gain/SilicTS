@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { prepareFirmwareDirectory, assertFirmwareOutputPath, readFirmwarePackage, validateFirmwareHardware, MAX_FIRMWARE_PACKAGE_BYTES } from '../tools/firmware-validation.mjs';
 import { firmwareRustEnvironment, packFirmwareAssets } from '../tools/firmware.mjs';
 import { mergeFirmwareSdkconfig } from '../tools/firmware-config.mjs';
+import { FIRMWARE_PATH_PREFIXES, firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake, validateFirmwarePathPrefixes, localPathPrefixes, mapFirmwarePaths } from '../tools/firmware-paths.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
@@ -28,6 +29,43 @@ test('firmware Rust and build-std disable PSRAM-unsafe hardware atomics after in
 	assert.deepEqual(firmwareRustEnvironment({CARGO_ENCODED_RUSTFLAGS:'',RUSTFLAGS:'also ignored'},{threading:true}),{
 		CARGO_ENCODED_RUSTFLAGS:safe+'\x1f-Zemit-stack-sizes',RUSTFLAGS:'also ignored',
 	});
+});
+
+test('firmware build paths become virtual roots in Rust and C strings and are rejected in the image',()=>{
+	const cargoHome=join(root,'.cache','esp','cargo'),sysroot=join(root,'.cache','esp','rust','esp');
+	const prefixes=firmwarePathPrefixes({cargoHome,sysroot});
+	// General first: rustc and GCC apply the last matching map.
+	assert.deepEqual(prefixes.map(({virtual,kind,path})=>[virtual,kind,path]),[
+		['silicts','repository',root],['cargo-home','cargo-home',cargoHome],
+		['cargo','cargo-registry',join(cargoHome,'registry','src')],['rust','rust-src',join(sysroot,'lib','rustlib','src','rust')],
+	]);
+	assert.deepEqual(firmwarePathPrefixRecord(prefixes),{version:1,prefixes:FIRMWARE_PATH_PREFIXES.map(([virtual,kind])=>({virtual,kind}))});
+	assert.doesNotMatch(JSON.stringify(firmwarePathPrefixRecord(prefixes)),/[\\/]/);
+	assert.equal(firmwareMacroPrefixCmake(prefixes),`idf_build_set_property(COMPILE_OPTIONS "-fmacro-prefix-map=${root.replaceAll('\\','/')}=silicts" APPEND)\n`);
+	// Space-containing paths need the encoded variable; RUSTFLAGS moves into it.
+	const env=firmwareRustEnvironment({RUSTFLAGS:'-Copt-level=s  -Cdebuginfo=0',PATH:'kept'},{pathPrefixes:prefixes});
+	assert.equal(env.RUSTFLAGS,undefined);
+	assert.equal(env.PATH,'kept');
+	assert.deepEqual(env.CARGO_ENCODED_RUSTFLAGS.split('\x1f'),['-Copt-level=s','-Cdebuginfo=0','-Ctarget-feature=-s32c1i',
+		...prefixes.map(({path,virtual})=>`--remap-path-prefix=${path}=${virtual}`),'--remap-path-scope=macro']);
+	assert.deepEqual(firmwareRustEnvironment({CARGO_ENCODED_RUSTFLAGS:'--cfg\x1fx'},{pathPrefixes:prefixes.slice(0,1)}).CARGO_ENCODED_RUSTFLAGS.split('\x1f'),
+		['--cfg','x','-Ctarget-feature=-s32c1i',`--remap-path-prefix=${root}=silicts`,'--remap-path-scope=macro']);
+	// The image: any spelling of an absolute prefix is rejected; the remapped
+	// runtime location is the positive control.
+	const record=firmwarePathPrefixRecord(prefixes),absolute=[root,cargoHome,sysroot];
+	const image=text=>Buffer.from(`\xe9header\0${text}\0`,'latin1');
+	const remapped='silicts\\runtime\\src\\lib.rs\0rust\\library\\core\\src\\fmt.rs';
+	assert.deepEqual(validateFirmwarePathPrefixes(record,image(remapped),absolute),record);
+	for(const leaked of [join(root,'runtime','src','lib.rs'),root.replaceAll('\\','/')+'/platforms/esp32s3/main/uvm_owner.c','/'+root.replaceAll('\\','/').toUpperCase()+'/x.c',join(cargoHome,'registry','src','x.rs')])
+		assert.throws(()=>validateFirmwarePathPrefixes(record,image(remapped+'\0'+leaked),absolute),/absolute build path/,leaked);
+	assert.throws(()=>validateFirmwarePathPrefixes(record,image('rust/library/core/src/fmt.rs'),absolute),/no remapped runtime/);
+	assert.throws(()=>validateFirmwarePathPrefixes({version:1,prefixes:[]},image(remapped),absolute),/path prefix record/);
+	// The debugger maps each virtual root back, most specific name first.
+	const local=localPathPrefixes(record,{cargoHome,sysroot});
+	assert.equal(mapFirmwarePaths('panicked at silicts\\runtime\\src\\lib.rs:12:5:',local),`panicked at ${root}\\runtime\\src\\lib.rs:12:5:`);
+	assert.equal(mapFirmwarePaths('(cargo/index.crates.io-1/foo-1.0/src/lib.rs) cargo-home/git/x.rs rust/library/core/src/x.rs @silicts/ui',local),
+		`(${join(cargoHome,'registry','src')}/index.crates.io-1/foo-1.0/src/lib.rs) ${cargoHome}/git/x.rs ${join(sysroot,'lib','rustlib','src','rust')}/library/core/src/x.rs @silicts/ui`);
+	assert.deepEqual(localPathPrefixes(undefined,{cargoHome,sysroot}),[]);
 });
 
 test('network firmware replaces conflicting memory settings while preserving the board and main stack',async()=>{

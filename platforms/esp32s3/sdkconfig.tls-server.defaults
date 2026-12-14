@@ -1,0 +1,6 @@
+# SilicTS TLS server role. Project license not selected.
+# Merged after sdkconfig.tls.defaults only when tls.listen, tls.accept or the
+# HTTPS listener (tls.httpListen) is linked; TLS clients keep mbedTLS
+# client-only.
+CONFIG_MBEDTLS_TLS_CLIENT_ONLY=n
+CONFIG_MBEDTLS_TLS_SERVER_AND_CLIENT=y

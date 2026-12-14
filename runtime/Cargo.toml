@@ -79,13 +79,41 @@ fixed-no-property-assign = ["fixed-aot"]
 fixed-no-property-has-own = ["fixed-aot"]
 fixed-no-pow = ["fixed-aot"]
 fixed-no-string-methods = ["fixed-aot"]
-fixed-no-math = ["fixed-aot"]
+# Math selectors 96..=115; a partial image omits only the unused groups.
+fixed-no-math = ["fixed-no-math-rounding", "fixed-no-math-sqrt", "fixed-no-math-trig", "fixed-no-math-tan", "fixed-no-math-log", "fixed-no-math-exp", "fixed-no-math-parse-int", "fixed-no-math-parse-float"]
+fixed-no-math-rounding = ["fixed-aot"]
+fixed-no-math-sqrt = ["fixed-aot"]
+fixed-no-math-trig = ["fixed-aot"]
+fixed-no-math-tan = ["fixed-aot"]
+fixed-no-math-log = ["fixed-aot"]
+fixed-no-math-exp = ["fixed-aot"]
+fixed-no-math-parse-int = ["fixed-aot"]
+fixed-no-math-parse-float = ["fixed-aot"]
+# Package sections a verified fixed image proves absent (runtime/src/fixed_sections.rs).
+fixed-no-assets = ["fixed-aot"]
+fixed-no-resources = ["fixed-aot"]
+fixed-no-storage = ["fixed-aot"]
+fixed-no-fonts = ["fixed-aot"]
+fixed-no-audio-config = ["fixed-aot"]
+fixed-no-peripherals = ["fixed-aot"]
+fixed-no-widget-records = ["fixed-aot"]
+fixed-no-touch = ["fixed-aot"]
+fixed-no-display-orientation = ["fixed-aot"]
 fixed-no-collections = ["fixed-aot"]
 # Only selected from host-verified scalar-v1 fixed packages on ESP-IDF.
 fixed-no-cycle-collector = ["fixed-aot"]
 fixed-no-entry-scratch = ["fixed-aot"]
 fixed-no-timer-jobs = ["fixed-aot"]
 fixed-no-reactions = ["fixed-aot"]
+# Verified packages that resolve no asynchronous native or thread import.
+fixed-no-native-async = ["fixed-aot"]
+# Fixed firmware with no console reader (test-mode/profiling) keeps no
+# instruction count; explicit budgets are rejected there anyway.
+fixed-no-instruction-count = ["fixed-aot"]
+# Verified packages with no reactive bindings, and with no widget events, GPIO
+# interrupts or serial data callbacks.
+fixed-no-bindings = ["fixed-aot"]
+fixed-no-events = ["fixed-aot"]
 
 [dependencies]
 num-bigint = { version = "=0.4.6", optional = true }

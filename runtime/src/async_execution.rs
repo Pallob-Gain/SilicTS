@@ -220,10 +220,7 @@ impl Machine<'_> {
         } else if let Some(next) = next {
             object.borrow_mut().properties.set_value(slot, next);
         }
-        self.metrics.instructions = self
-            .metrics
-            .instructions
-            .saturating_add(u64::from(kernel.instructions));
+        self.metrics.charge(u64::from(kernel.instructions));
         self.set_failure(function, kernel.return_pc as usize);
         #[cfg(feature = "profiling")]
         self.native
@@ -403,7 +400,7 @@ impl Machine<'_> {
         } else {
             (kernel.instructions, result.reserved == 0)
         };
-        self.metrics.instructions = self.metrics.instructions.saturating_add(u64::from(charge));
+        self.metrics.charge(u64::from(charge));
         // Without a kernel this callback runs on a child Machine, which leaves
         // the caller's position untouched; a completed kernel restores it too.
         let caller = self.failure;

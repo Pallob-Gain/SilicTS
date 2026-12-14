@@ -5,12 +5,19 @@
 //! bytes until completion/cancellation and must implement bounded nonblocking
 //! start/cancel operations. No worker thread is created by this bridge.
 
-use super::{async_state, native::Type, platform::SharedHardware, NativeState, Runtime, Value};
-use std::cell::RefCell;
-use std::collections::{BTreeMap, VecDeque};
+use super::{native::Type, platform::SharedHardware, Runtime, Value};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+// The operation table, completion queue and Promise settlement. Firmware
+// built for a package without asynchronous imports links none of them.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+use {
+    super::{async_state, system::acquire_word, NativeState},
+    std::cell::RefCell,
+    std::collections::{BTreeMap, VecDeque},
+    std::sync::atomic::AtomicU32,
+    std::sync::{Arc, Mutex},
+};
 
 pub const MAX_PENDING: usize = 64;
 pub const MAX_PAYLOAD_BYTES: usize = 65536;
@@ -162,31 +169,46 @@ pub struct SendError {
     pub outcome: Outcome,
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 #[derive(Default)]
 struct Queue {
     closed: bool,
     active: BTreeMap<OperationId, bool>,
     completions: VecDeque<(OperationId, Outcome)>,
-    /// Queued payload bytes. Changed only while the queue is locked; the owner
-    /// reads it without the lock for its storage quota, which is a snapshot
-    /// either way because producers may complete right after any read.
-    bytes: Arc<AtomicUsize>,
+    /// Queued payload bytes, at most MAX_QUEUED_BYTES. Changed only while the
+    /// queue is locked; the owner reads it without the lock for its storage
+    /// quota, which is a snapshot either way because producers may complete
+    /// right after any read.
+    bytes: Arc<AtomicU32>,
+    /// The number of queued completions, published under the lock after
+    /// every change. A provider's `complete` returns only after publishing,
+    /// and it wakes the owner afterwards, so an idle owner turn reads zero
+    /// without locking the queue and a nonzero count is never missed.
+    ready: Arc<AtomicU32>,
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 impl Queue {
     fn bytes(&self) -> usize {
-        self.bytes.load(Ordering::Acquire)
+        acquire_word(&self.bytes) as usize
     }
     fn add_bytes(&self, bytes: usize) {
-        self.bytes.store(self.bytes() + bytes, Ordering::Release);
+        self.bytes
+            .store((self.bytes() + bytes) as u32, Ordering::Release);
     }
     fn remove_bytes(&self, bytes: usize) {
-        self.bytes.store(self.bytes() - bytes, Ordering::Release);
+        self.bytes
+            .store((self.bytes() - bytes) as u32, Ordering::Release);
+    }
+    fn publish_ready(&self) {
+        self.ready
+            .store(self.completions.len() as u32, Ordering::Release);
     }
     fn remove(&mut self, id: OperationId) {
         self.active.remove(&id);
         if let Some(index) = self.completions.iter().position(|(key, _)| *key == id) {
             let (_, outcome) = self.completions.remove(index).unwrap();
             self.remove_bytes(outcome.bytes());
+            self.publish_ready();
         }
     }
     fn close(&mut self) {
@@ -194,6 +216,7 @@ impl Queue {
         self.active.clear();
         self.completions.clear();
         self.bytes.store(0, Ordering::Release);
+        self.publish_ready();
     }
 }
 
@@ -202,6 +225,7 @@ impl Queue {
 #[derive(Clone)]
 pub struct CompletionSender {
     id: OperationId,
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     queue: Arc<Mutex<Queue>>,
 }
 impl std::fmt::Debug for CompletionSender {
@@ -215,6 +239,16 @@ impl CompletionSender {
     pub fn id(&self) -> OperationId {
         self.id
     }
+    /// Firmware without the completion bridge starts no operation, so no
+    /// provider holds a sender; one could only report the closed queue.
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+    pub fn complete(&self, outcome: Outcome) -> Result<(), SendError> {
+        Err(SendError {
+            kind: SendErrorKind::Closed,
+            outcome,
+        })
+    }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     pub fn complete(&self, outcome: Outcome) -> Result<(), SendError> {
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let error = if queue.closed {
@@ -238,47 +272,87 @@ impl CompletionSender {
         queue.add_bytes(outcome.bytes());
         queue.active.insert(self.id, true);
         queue.completions.push_back((self.id, outcome));
+        queue.publish_ready();
         Ok(())
     }
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 struct Pending {
     promise: Rc<RefCell<async_state::Promise>>,
     result: Type,
     request_bytes: usize,
 }
+/// Exhaustion fails closed instead of wrapping and reusing an identity.
+fn next_mount() -> usize {
+    NEXT_MOUNT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .unwrap_or(0)
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 pub(super) struct State {
     mount: usize,
     next_operation: u64,
     queue: Arc<Mutex<Queue>>,
     /// The queue's byte count, read without locking it.
-    queued: Arc<AtomicUsize>,
+    queued: Arc<AtomicU32>,
+    /// The queue's completion count, read without locking it.
+    ready: Arc<AtomicU32>,
     pending: BTreeMap<OperationId, Pending>,
     request_bytes: usize,
 }
+/// Fixed firmware whose verified package resolves no asynchronous import
+/// (`fixed-no-native-async`). Mount identities remain for owner-local
+/// capabilities; there is no operation table, completion queue or provider
+/// poll, and the loader rejects every asynchronous import in this build.
+#[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+pub(super) struct State {
+    mount: usize,
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 impl Default for State {
     fn default() -> Self {
-        // Exhaustion fails closed instead of wrapping and reusing an identity.
-        let mount = NEXT_MOUNT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .unwrap_or(0);
         let queue = Queue::default();
-        let queued = queue.bytes.clone();
+        let (queued, ready) = (queue.bytes.clone(), queue.ready.clone());
         Self {
-            mount,
+            mount: next_mount(),
             next_operation: 0,
             queue: Arc::new(Mutex::new(queue)),
             queued,
+            ready,
             pending: BTreeMap::new(),
             request_bytes: 0,
         }
     }
 }
+#[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            mount: next_mount(),
+        }
+    }
+}
+#[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+impl State {
+    pub(super) fn pending(&self) -> bool {
+        false
+    }
+    pub(super) fn has_completions(&self) -> bool {
+        false
+    }
+    pub(super) fn storage_bytes(&self) -> usize {
+        0
+    }
+    pub(super) fn shutdown(&mut self, _: Option<&SharedHardware>) {}
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 impl Drop for State {
     fn drop(&mut self) {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).close();
     }
 }
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 fn rejection(message: String) -> Value {
     Value::Error(Rc::new(super::ErrorValue {
         name: "Error",
@@ -313,27 +387,31 @@ impl State {
         }
         Ok(handle.token)
     }
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+impl State {
     pub(super) fn pending(&self) -> bool {
         !self.pending.is_empty()
     }
     /// True while delivered completions wait for the owner, including those
-    /// left over after one bounded host turn.
+    /// left over after one bounded host turn. Reads the published count
+    /// without locking the queue.
     pub(super) fn has_completions(&self) -> bool {
-        !self
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .completions
-            .is_empty()
+        acquire_word(&self.ready) != 0
     }
     pub(super) fn storage_bytes(&self) -> usize {
-        self.request_bytes + self.queued.load(Ordering::Acquire)
+        self.request_bytes + acquire_word(&self.queued) as usize
     }
     fn remove(&mut self, id: OperationId) -> Option<Pending> {
         self.queue
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(id);
+        self.retire(id)
+    }
+    /// Forget an operation whose completion `take_completion` already removed
+    /// from the queue, together with its sender identity.
+    fn retire(&mut self, id: OperationId) -> Option<Pending> {
         let pending = self.pending.remove(&id)?;
         self.request_bytes -= pending.request_bytes;
         Some(pending)
@@ -378,14 +456,20 @@ impl State {
         }
     }
     fn take_completion(&mut self) -> Option<(OperationId, Outcome)> {
+        // An idle owner turn needs no lock: see Queue::ready.
+        if acquire_word(&self.ready) == 0 {
+            return None;
+        }
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let (id, outcome) = queue.completions.pop_front()?;
         queue.remove_bytes(outcome.bytes());
         queue.active.remove(&id);
+        queue.publish_ready();
         Some((id, outcome))
     }
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 fn arguments(
     values: &[&Value],
     types: &[Type],
@@ -451,6 +535,7 @@ fn primitive_async_arguments_check_precision_before_copying() {
         .contains("precision loss"));
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
 pub(super) fn start(
     binding: &'static Binding,
     values: &[&Value],
@@ -575,6 +660,17 @@ impl Runtime {
     /// Cancel an accepted operation on the runtime owner thread. Returns false
     /// for an already completed/cancelled operation or an earlier mount identity.
     pub fn cancel_native_operation(&mut self, id: OperationId) -> bool {
+        // This firmware accepted no asynchronous operation to cancel.
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+        {
+            let _ = id;
+            false
+        }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+        self.cancel_accepted_native_operation(id)
+    }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+    fn cancel_accepted_native_operation(&mut self, id: OperationId) -> bool {
         if self.disposed || self.faulted {
             return false;
         }
@@ -593,6 +689,12 @@ impl Runtime {
         }
         cancelled
     }
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+    #[inline(always)]
+    pub(super) fn poll_native_async(&mut self) -> bool {
+        false
+    }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     pub(super) fn poll_native_async(&mut self) -> bool {
         if self.disposed || self.faulted {
             return false;
@@ -604,7 +706,8 @@ impl Runtime {
             let Some((id, outcome)) = self.native.native_async.take_completion() else {
                 break;
             };
-            let Some(pending) = self.native.native_async.remove(id) else {
+            // take_completion already removed the queue entry and identity.
+            let Some(pending) = self.native.native_async.retire(id) else {
                 continue;
             };
             if !changed {
@@ -1027,6 +1130,7 @@ mod tests {
                         let (_, outcome) = queue.completions.remove(index).unwrap();
                         queue.remove_bytes(outcome.bytes());
                         queue.active.remove(&id);
+                        queue.publish_ready();
                         return outcome;
                     }
                 }
@@ -1067,7 +1171,12 @@ mod tests {
         }
         // Backpressure belongs to the provider worker. The owner can still
         // enqueue/cancel and reset without waiting for a completion queue slot.
-        state.queue.lock().unwrap().bytes.store(MAX_QUEUED_BYTES, Ordering::Release);
+        state
+            .queue
+            .lock()
+            .unwrap()
+            .bytes
+            .store(MAX_QUEUED_BYTES as u32, Ordering::Release);
         let mut pending = Vec::new();
         for index in 0..16 {
             pending.push(
@@ -1334,6 +1443,59 @@ mod tests {
             assert!(observed.borrow().cancelled.is_empty());
             assert_eq!(observed.borrow().shutdowns, 1);
         }
+    }
+    #[test]
+    fn published_ready_count_tracks_the_queue_without_owner_locks() {
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut runtime = mount(observed.clone(), false);
+        let state = &runtime.native.native_async;
+        assert!(!state.has_completions());
+        let sender = observed.borrow().requests[0].1.clone();
+        // A completion published from another thread is visible before the
+        // owner's lock-free check, so an idle turn cannot miss it.
+        std::thread::spawn(move || {
+            sender
+                .complete(Outcome::Resolved(OwnedValue::Number(42.0)))
+                .unwrap()
+        })
+        .join()
+        .unwrap();
+        let state = &runtime.native.native_async;
+        assert_eq!(acquire_word(&state.ready), 1);
+        assert!(state.has_completions());
+        assert_eq!(runtime.idle_timeout(), Some(std::time::Duration::ZERO));
+        assert!(runtime.poll_events());
+        assert_eq!(runtime.native.logs, vec!["42"]);
+        let state = &mut runtime.native.native_async;
+        assert_eq!(acquire_word(&state.ready), 0);
+        assert!(!state.has_completions());
+        assert!(state.take_completion().is_none());
+        // Removal and closing publish the new count too.
+        let queued = |state: &State, sequence| {
+            let mut queue = state.queue.lock().unwrap();
+            let outcome = Outcome::Rejected("x".into());
+            queue.add_bytes(outcome.bytes());
+            queue.completions.push_back((
+                OperationId {
+                    mount: state.mount,
+                    sequence,
+                },
+                outcome,
+            ));
+            queue.publish_ready();
+        };
+        queued(state, 99);
+        assert!(state.has_completions());
+        state.queue.lock().unwrap().remove(OperationId {
+            mount: state.mount,
+            sequence: 99,
+        });
+        assert!(!state.has_completions());
+        assert_eq!(state.storage_bytes(), 0);
+        queued(state, 100);
+        assert!(state.has_completions());
+        state.queue.lock().unwrap().close();
+        assert!(!state.has_completions());
     }
     #[test]
     fn expected_rejections_and_cancellation_follow_await_catch_in_both_engines() {

@@ -113,6 +113,11 @@ export function encodeStyle(style) {
 	return out.finish();
 }
 
+/** Whether a compiled static style selects the bold face (fontWeight bold). */
+export function styleSelectsBold(record) {
+	return decodeStyle(record).style.fontWeight === 'bold';
+}
+
 /**
  * Decode one compiled style record starting at `offset` for tools and tests.
  * Colors return as #rrggbb, or #rrggbbaa when translucent, matching runtime snapshots.

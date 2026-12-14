@@ -2,8 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareFixedValueSymbols, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources } from '../tools/firmware-features.mjs';
-import { validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
+import { mergeFirmwareSdkconfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
 test('wide mixed storage is optional and requires a verified packed layout', () => {
@@ -66,6 +66,90 @@ test('fixed builds keep synchronous entry storage only with a possible event or 
 	}
 	for (const config of [{ mode: 'vm' }, { aotAbiVersion: 8 }, { legacyLowering: true }, { nativeLibraries: ['custom'] }])
 		assert.throws(() => validateFirmwareEntryScratch({ ...manifest, ...config }, source, ''), /selection/);
+});
+
+test('owner-turn paths follow verified counts, native libraries and console readers', () => {
+	const lowering = { aotAbiVersion: 9, legacyLowering: false };
+	const counts = (bindings, events, asyncImports) => ({ ownerTurn: { version: 1, bindings, events, asyncImports } });
+	const all = { version: 1, nativeAsync: true, bindings: true, events: true, instructionCount: true };
+	assert.deepEqual(firmwareOwnerTurn(lowering, counts(0, 0, 0), [], false),
+		{ version: 1, nativeAsync: false, bindings: false, events: false, instructionCount: false });
+	assert.deepEqual(firmwareOwnerTurnFeatures(firmwareOwnerTurn(lowering, counts(0, 0, 0), [], false)),
+		['fixed-no-native-async', 'fixed-no-bindings', 'fixed-no-events', 'fixed-no-instruction-count']);
+	assert.deepEqual(firmwareOwnerTurn(lowering, counts(3, 0, 0), [], false),
+		{ version: 1, nativeAsync: false, bindings: true, events: false, instructionCount: false });
+	assert.deepEqual(firmwareOwnerTurn(lowering, counts(0, 2, 0), [], false),
+		{ version: 1, nativeAsync: false, bindings: false, events: true, instructionCount: false });
+	assert.deepEqual(firmwareOwnerTurn(lowering, counts(0, 0, 1), [], false),
+		{ version: 1, nativeAsync: true, bindings: false, events: false, instructionCount: false });
+	// Libraries may register asynchronous bindings; console readers count.
+	assert.equal(firmwareOwnerTurn(lowering, counts(0, 0, 0), [{ id: 'custom' }], false).nativeAsync, true);
+	assert.equal(firmwareOwnerTurn(lowering, counts(0, 0, 0), [], true).instructionCount, true);
+	// Missing or malformed counts, VM builds and legacy lowering keep everything.
+	for (const [mode, info] of [
+		[lowering, {}], [lowering, { ownerTurn: { version: 2, bindings: 0, events: 0, asyncImports: 0 } }],
+		[lowering, counts(0, -1, 0)], [lowering, counts(0, 0, 0.5)], [lowering, counts('0', 0, 0)],
+		[undefined, counts(0, 0, 0)], [{ ...lowering, legacyLowering: true }, counts(0, 0, 0)], [{ aotAbiVersion: 8, legacyLowering: false }, counts(0, 0, 0)],
+	]) {
+		const turn = firmwareOwnerTurn(mode, info, [], false);
+		assert.deepEqual({ ...turn, instructionCount: true }, all);
+		assert.equal(turn.instructionCount, mode !== lowering);
+	}
+	assert.deepEqual(firmwareOwnerTurnFeatures(all), []);
+});
+
+test('owner-turn verification re-derives gates and checks linked code', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false, nativeLibraries: [], consoleInput: false };
+	const description = { ownerTurn: { version: 1, bindings: 0, events: 0, asyncImports: 0 } };
+	const omitted = { version: 1, nativeAsync: false, bindings: false, events: false, instructionCount: false };
+	const manifest = { ...fixed, ownerTurn: omitted };
+	const bridge = '42019688 T <std::sync::poison::mutex::Mutex<uvm_runtime::native_async::Queue>>::lock';
+	const binding = '42015acc t <uvm_runtime::Runtime>::evaluate_bindings';
+	const event = '42015b00 t <uvm_runtime::Runtime>::event_arguments';
+	// Mount identities of owner-local capabilities remain without the bridge.
+	const base = '42000090 T uvm_runtime::execution::poll\n3fc93408 d uvm_runtime::native_async::NEXT_MOUNT\n' +
+		'420137d4 T <alloc::rc::Rc<uvm_runtime::native_async::ManagedHandle>>::drop_slow\n' +
+		'4201b44c t core::ptr::drop_glue::<core::option::Option<(uvm_runtime::native_async::NativeHandle, uvm_runtime::video::framing::Framer)>>';
+	const code = { uvm_aot_account: ' entry\ta1, 32\n retw.n', uvm_firmware_main: ' call8\t42000000 <uvm_owner_sleep>',
+		uvm_aot_checkpoint: ' l32i\ta8, a8, 0\n memw', '<uvm_runtime::Runtime>::poll_system': ' memw' };
+	const disassemble = (overrides = {}) => name => ({ ...code, ...overrides })[name];
+	validateFirmwareOwnerTurn(manifest, description, base, disassemble());
+	// Identical-code folding may name a shared helper after a gated type.
+	validateFirmwareOwnerTurn(manifest, description, base +
+		'\n42015f8c T <alloc::raw_vec::RawVec<uvm_runtime::fonts::Face>>::grow_one' +
+		'\n42015f8c T <alloc::raw_vec::RawVec<(uvm_runtime::native_async::OperationId, uvm_runtime::native_async::Outcome)>>::grow_one', disassemble());
+	// Gated code must be absent, including the provider methods, completion
+	// data and async binding lookup the platform vtable and loader once kept.
+	for (const symbol of [bridge, binding, event, '42010000 T <uvm_runtime::Runtime>::poll_native_async',
+		'42010000 T uvm_runtime::native_async::start', '42010000 t <uvm_runtime::widgets::Control>::value',
+		'42041258 t <uvm_esp32s3::Hardware as uvm_runtime::platform::PlatformHardware>::native_async_poll',
+		'4200d168 t <uvm_esp32s3::Hardware as uvm_runtime::platform::PlatformHardware>::native_async_start',
+		'4200c5e0 t core::ptr::drop_glue::<uvm_runtime::native_async::data::OwnedData>',
+		'42010ed0 t <core::iter::adapters::chain::Chain<core::slice::iter::Iter<uvm_runtime::native_async::Binding>, core::slice::iter::Iter<uvm_runtime::native_async::Binding>> as core::iter::traits::iterator::Iterator>::find::<uvm_runtime::native::read_imports::{closure#10}>'])
+		assert.throws(() => validateFirmwareOwnerTurn(manifest, description, `${base}\n${symbol}`, disassemble()), /Unused .* linked/);
+	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base,
+		disassemble({ uvm_aot_account: ' s32i\ta8, a2, 0' })), /must not count instructions/);
+	// Hot paths read control words inline and the owner loop needs no u128 division.
+	for (const name of ['uvm_aot_enter', 'uvm_aot_checkpoint', '<uvm_runtime::execution::Machine>::checkpoint', '<uvm_runtime::Runtime>::poll_system'])
+		assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base,
+			disassemble({ [name]: ' call8\t42000000 <__atomic_load_4>' })), /inline load/);
+	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base,
+		disassemble({ uvm_firmware_main: ' call8\t42000000 <__udivti3>' })), /128-bit division/);
+	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base, disassemble({ uvm_firmware_main: undefined })), /128-bit/);
+	// The positive control: every path linked and the count stored.
+	const linked = { ...fixed, consoleInput: true, ownerTurn: { version: 1, nativeAsync: true, bindings: true, events: true, instructionCount: true } };
+	const used = { ownerTurn: { version: 1, bindings: 1, events: 1, asyncImports: 1 } };
+	const all = [base, bridge, binding, event].join('\n');
+	const counted = disassemble({ uvm_aot_account: ' s32i.n\ta8, a2, 0' });
+	validateFirmwareOwnerTurn(linked, used, all, counted);
+	for (const symbol of [bridge, binding, event])
+		assert.throws(() => validateFirmwareOwnerTurn(linked, used, all.replace(symbol, ''), counted), /Missing/);
+	assert.throws(() => validateFirmwareOwnerTurn(linked, used, all, disassemble()), /must count instructions/);
+	// The manifest must match the selection derived from the verified package.
+	for (const [config, info] of [[{}, used], [{ consoleInput: true }, description], [{ nativeLibraries: ['custom'] }, description], [{ mode: 'vm' }, description]])
+		assert.throws(() => validateFirmwareOwnerTurn({ ...manifest, ...config }, info, base, disassemble()), /selection/);
+	assert.throws(() => validateFirmwareOwnerTurn({ ...manifest, ownerTurn: { ...omitted, events: true } }, description, base, disassemble()), /selection/);
+	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, undefined, disassemble()), /linked symbols/);
 });
 
 test('only verified acyclic fixed packages can omit cycle collection', () => {
@@ -147,6 +231,69 @@ test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagr
 	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, { networkApis: ['tcp', 'wifi'] }, { version: 2, tcp: true, httpServer: false }));
 	// Version 1 selections predate the overlay; their builds are not rechecked.
 	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, http, { version: 1, tcp: false }));
+});
+
+test('version 3 resolved settings keep mbedTLS client-only without a TLS listener and omit IPv6 unless a library needs it', () => {
+	const network = { network: true, networkApis: ['tls', 'wifi'] };
+	const client = firmwareNetworkSelection(network);
+	const config = { MBEDTLS_HAVE_TIME_DATE: true, MBEDTLS_EXTERNAL_MEM_ALLOC: true, MBEDTLS_TLS_CLIENT: true, MBEDTLS_TLS_SERVER: false, LWIP_IPV6: false };
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig(config, network, client));
+	assert.throws(() => validateFirmwareProtocolConfig({ ...config, MBEDTLS_TLS_SERVER: true }, network, client), /server role exactly when a TLS listener/);
+	assert.throws(() => validateFirmwareProtocolConfig({ ...config, MBEDTLS_TLS_CLIENT: false }, network, client), /client role/);
+	for (const value of [true, undefined])
+		assert.throws(() => validateFirmwareProtocolConfig({ ...config, LWIP_IPV6: value }, network, client), /omit IPv6/);
+	const listen = [{ name: 'silicts.tls.listen' }], server = firmwareNetworkSelection(network, listen);
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig({ ...config, MBEDTLS_TLS_SERVER: true }, network, server));
+	assert.throws(() => validateFirmwareProtocolConfig(config, network, server), /server role exactly when a TLS listener/);
+	const https = firmwareNetworkSelection(network, [{ name: 'silicts.tls.httpListen' }]);
+	const httpd = { HTTPD_MAX_REQ_HDR_LEN: 4096, HTTPD_MAX_URI_LEN: 1024, HTTPD_QUEUE_WORK_BLOCKING: false };
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig({ ...config, ...httpd, MBEDTLS_TLS_SERVER: true, ESP_HTTPS_SERVER_ENABLE: true }, network, https));
+	assert.throws(() => validateFirmwareProtocolConfig({ ...config, ...httpd, MBEDTLS_TLS_SERVER: true }, network, https), /esp_https_server/);
+	// The overlays produce exactly these settings when merged in builder order.
+	const directory = new URL('../platforms/esp32s3/', import.meta.url);
+	const merged = overlays => overlays.reduce((text, name) => mergeFirmwareSdkconfig(text, readFileSync(new URL(name, directory), 'utf8')), '');
+	const value = (text, key) => new RegExp(`^CONFIG_${key}=(.*)$`, 'm').exec(text)?.[1];
+	const clientText = merged(['sdkconfig.network.defaults', ...firmwareNetworkSdkconfigOverlays(network)]);
+	assert.equal(value(clientText, 'LWIP_IPV6'), 'n');
+	assert.equal(value(clientText, 'MBEDTLS_TLS_CLIENT_ONLY'), 'y');
+	assert.equal(value(clientText, 'MBEDTLS_TLS_SERVER_AND_CLIENT'), 'n');
+	const serverText = merged(['sdkconfig.network.defaults', ...firmwareNetworkSdkconfigOverlays(network, listen)]);
+	assert.equal(value(serverText, 'MBEDTLS_TLS_CLIENT_ONLY'), 'n');
+	assert.equal(value(serverText, 'MBEDTLS_TLS_SERVER_AND_CLIENT'), 'y');
+	// A linked library that needs (or does not declare) IPv6 keeps lwIP's default.
+	const declared = [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }], none = [{ id: 'silicts-websocket', declared: true, needs: [] }];
+	const kept = firmwareNetworkSelection(network, [], declared);
+	assert.deepEqual([kept.ipv6, kept.ipv6NeededBy], [true, ['mesh-tool']]);
+	assert.deepEqual(firmwareNetworkSelection(network, [], none).ipv6NeededBy, []);
+	assert.equal(firmwareNetworkSelection(network, [], [{ id: 'legacy', declared: false, needs: ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'] }]).ipv6, true);
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig({ ...config, LWIP_IPV6: true }, network, kept));
+	assert.throws(() => validateFirmwareProtocolConfig(config, network, kept), /keep IPv6 for the native libraries/);
+	const keptText = merged(['sdkconfig.network.defaults', ...firmwareNetworkSdkconfigOverlays(network, [], declared)]);
+	assert.equal(value(keptText, 'LWIP_IPV6'), undefined);
+	assert.ok(!firmwareNetworkSdkconfigOverlays(network, [], declared).includes('sdkconfig.ipv4-only.defaults'));
+});
+
+test('native library platform needs are recorded per library and SDK entries match the catalog', () => {
+	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+	// Earlier manifests treat every linked library as undeclared.
+	assert.deepEqual(validateFirmwareNativeLibraryNeeds(undefined, ['b', 'a']), [{ id: 'a', declared: false, needs: all }, { id: 'b', declared: false, needs: all }]);
+	assert.deepEqual(validateFirmwareNativeLibraryNeeds(undefined, []), []);
+	const project = [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }];
+	assert.deepEqual(validateFirmwareNativeLibraryNeeds(project, ['mesh-tool']), project);
+	for (const records of [[], [{ id: 'other', declared: true, needs: [] }], [{ id: 'mesh-tool', declared: false, needs: ['lwip-ipv6'] }],
+		[{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6', 'lvgl-grid'] }], [{ id: 'mesh-tool', declared: true, needs: ['ipv6'] }], [{ ...project[0], extra: 1 }]])
+		assert.throws(() => validateFirmwareNativeLibraryNeeds(records, ['mesh-tool']), /platform needs disagree/, JSON.stringify(records));
+	// The repository's WebSocket framing library declares no platform needs.
+	const sdk = [{ id: 'silicts-websocket', declared: true, needs: [] }];
+	assert.deepEqual(validateFirmwareNativeLibraryNeeds(sdk, ['silicts-websocket']), sdk);
+	assert.throws(() => validateFirmwareNativeLibraryNeeds([{ id: 'silicts-websocket', declared: false, needs: all }], ['silicts-websocket']), /disagree with the repository catalog/);
+	assert.throws(() => validateFirmwareNativeLibraryNeeds([{ id: 'silicts-missing', declared: true, needs: [] }], ['silicts-missing']), /disagree with the repository catalog/);
+	// The library that links the Arduino core keeps IPv6.
+	assert.deepEqual(validateFirmwareNativeLibraryNeeds(project, ['mesh-tool'], { arduino: true }), project);
+	assert.throws(() => validateFirmwareNativeLibraryNeeds([{ id: 'tft-espi', declared: true, needs: [] }], ['tft-espi'], { arduino: true }), /Arduino core/);
+	assert.deepEqual(platformNeededBy([...project, { id: 'a-lib', declared: false, needs: all }], 'lwip-ipv6'), ['a-lib', 'mesh-tool']);
+	assert.deepEqual(platformNeededBy(project, 'lvgl-grid'), []);
+	assert.throws(() => platformNeededBy(project, 'ipv6'), /Invalid native library platform needs/);
 });
 
 test('a board with a built-in display does not make a headless package link GUI', () => {
@@ -291,7 +438,7 @@ test('linked network bindings select the network group independently of GUI', ()
 		assert.ok(component.sources.includes('uvm_network.c'));
 		// HTTP server operations and WebSocket upgrades of their requests link the server.
 		const server = name === 'http' || name === 'ws';
-		assert.deepEqual(firmwareNetworkSelection(features), { version: 2, tcp: name === 'tcp', httpServer: server });
+		assert.deepEqual(firmwareNetworkSelection(features), { version: 3, tcp: name === 'tcp', httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
 		assert.equal(component.defines.includes('UVM_WITH_TCP'), name === 'tcp');
 		assert.equal(component.defines.includes('UVM_WITH_HTTP_SERVER'), server);
 		assert.equal(component.requires.includes('esp_http_server'), server);
@@ -322,6 +469,14 @@ test('TLS and WebSocket dependencies follow only the linked protocol imports', (
 	assert.equal(secure.requires.includes('esp_http_server'), false);
 	assert.ok(secure.defines.includes('UVM_WITH_TLS'));
 	assert.equal(secure.defines.includes('UVM_WITH_HTTP_SERVER'), false);
+	// TLS clients link no server role; a raw TLS listener does.
+	assert.equal(secure.defines.includes('UVM_WITH_TLS_SERVER'), false);
+	assert.equal(secure.defines.includes('UVM_WITH_HTTPS_SERVER'), false);
+	const rawImports = [{ name: 'silicts.tls.listen' }, { name: 'silicts.tls.accept' }];
+	const raw = firmwareComponents(firmwareFeatures({ nativeImports: rawImports }), { nativeImports: rawImports });
+	assert.ok(raw.defines.includes('UVM_WITH_TLS_SERVER'));
+	assert.equal(raw.defines.includes('UVM_WITH_HTTPS_SERVER'), false);
+	assert.equal(raw.requires.includes('esp_https_server'), false);
 	// An HTTPS listener is the HTTP server over TLS, even before any request
 	// operation is linked.
 	const listenImports = [{ name: 'silicts.tls.httpListen' }];
@@ -329,36 +484,52 @@ test('TLS and WebSocket dependencies follow only the linked protocol imports', (
 	assert.ok(https.requires.includes('esp_https_server'));
 	assert.ok(https.requires.includes('esp_http_server'));
 	assert.ok(https.defines.includes('UVM_WITH_HTTP_SERVER'));
-	assert.deepEqual(firmwareNetworkSelection(firmwareFeatures({ nativeImports: listenImports }), listenImports), { version: 2, tcp: false, httpServer: true });
+	assert.ok(https.defines.includes('UVM_WITH_TLS_SERVER'));
+	assert.ok(https.defines.includes('UVM_WITH_HTTPS_SERVER'));
+	assert.deepEqual(firmwareNetworkSelection(firmwareFeatures({ nativeImports: listenImports }), listenImports), { version: 3, tcp: false, httpServer: true, tlsServer: true, httpsServer: true, ipv6: false, ipv6NeededBy: [] });
 	const websocket = component('http', 'ws');
 	assert.ok(websocket.requires.includes('mbedtls'));
 	assert.ok(websocket.defines.includes('UVM_WITH_WEBSOCKET'));
 	assert.ok(websocket.defines.includes('UVM_WITH_HTTP_SERVER'));
 	assert.equal(websocket.requires.includes('esp_https_server'), false);
+	// A WebSocket server with TLS clients has no HTTPS listener.
 	const wss = component('tls', 'ws');
 	assert.ok(wss.defines.includes('UVM_WITH_TLS'));
 	assert.ok(wss.defines.includes('UVM_WITH_WEBSOCKET'));
-	assert.ok(wss.requires.includes('esp_https_server'));
+	assert.equal(wss.requires.includes('esp_https_server'), false);
+	assert.equal(wss.defines.includes('UVM_WITH_TLS_SERVER'), false);
 	assert.equal(new Set(wss.requires).size, wss.requires.length);
 });
 
 test('protocol sdkconfig overlays follow the selected groups, with server limits only for the HTTP server', () => {
 	const overlays = (...names) => firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: names.map(name => ({ name: `silicts.${name}.operation` })) }));
+	// Without a library that needs IPv6, every network image is IPv4-only.
+	const ipv4 = 'sdkconfig.ipv4-only.defaults';
 	assert.deepEqual(overlays(), []);
-	assert.deepEqual(overlays('wifi', 'net', 'tcp'), []);
-	assert.deepEqual(overlays('wifi', 'net', 'tls', 'udp'), ['sdkconfig.tls.defaults', 'sdkconfig.udp.defaults']);
-	assert.deepEqual(overlays('http', 'wifi'), ['sdkconfig.http-server.defaults']);
-	assert.deepEqual(overlays('http', 'ws'), ['sdkconfig.http-server.defaults', 'sdkconfig.websocket.defaults']);
-	assert.deepEqual(overlays('http', 'tls', 'ws'), ['sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.https-server.defaults', 'sdkconfig.websocket.defaults']);
+	assert.deepEqual(overlays('wifi', 'net', 'tcp'), [ipv4]);
+	assert.deepEqual(overlays('wifi', 'net', 'tls', 'udp'), [ipv4, 'sdkconfig.tls.defaults', 'sdkconfig.udp.defaults']);
+	assert.deepEqual(overlays('http', 'wifi'), [ipv4, 'sdkconfig.http-server.defaults']);
+	assert.deepEqual(overlays('http', 'ws'), [ipv4, 'sdkconfig.http-server.defaults', 'sdkconfig.websocket.defaults']);
+	// TLS clients beside an HTTP server need neither the server role nor esp_https_server.
+	assert.deepEqual(overlays('http', 'tls', 'ws'), [ipv4, 'sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.websocket.defaults']);
 	const listenImports = [{ name: 'silicts.tls.httpListen' }];
 	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: listenImports }), listenImports),
-		['sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.https-server.defaults']);
+		[ipv4, 'sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults', 'sdkconfig.https-server.defaults']);
+	const rawImports = [{ name: 'silicts.tls.listen' }];
+	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: rawImports }), rawImports),
+		[ipv4, 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults']);
+	// A library that needs IPv6 keeps lwIP's default instead.
+	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: rawImports }), rawImports, [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }]),
+		['sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults']);
 	const directory = new URL('../platforms/esp32s3/', import.meta.url);
 	const settings = name => new Set([...readFileSync(new URL(name, directory), 'utf8').matchAll(/^CONFIG_([A-Z0-9_]+)=/gm)].map(match => match[1]));
 	// Each overlay configures only components its group adds to the minimal build.
 	assert.ok([...settings('sdkconfig.http-server.defaults')].every(key => key.startsWith('HTTPD_')));
 	assert.deepEqual([...settings('sdkconfig.https-server.defaults')], ['ESP_HTTPS_SERVER_ENABLE']);
-	for (const name of ['sdkconfig.network.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.udp.defaults'])
+	assert.deepEqual([...settings('sdkconfig.tls-server.defaults')], ['MBEDTLS_TLS_CLIENT_ONLY', 'MBEDTLS_TLS_SERVER_AND_CLIENT']);
+	assert.deepEqual([...settings('sdkconfig.ipv4-only.defaults')], ['LWIP_IPV6']);
+	assert.equal(settings('sdkconfig.network.defaults').has('LWIP_IPV6'), false);
+	for (const name of ['sdkconfig.network.defaults', 'sdkconfig.ipv4-only.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults', 'sdkconfig.udp.defaults'])
 		assert.ok([...settings(name)].every(key => !key.startsWith('HTTPD_') && !key.startsWith('ESP_HTTPS_SERVER')), name);
 });
 
@@ -414,7 +585,7 @@ test('direct TCP and HTTP server selection follow imports independently', () => 
 	for (const names of [[], ['wifi'], ['wifi', 'http', 'ws'], ['udp'], ['tls']]) {
 		const selected = feature(names), component = firmwareComponents(selected);
 		const server = names.includes('http');
-		assert.deepEqual(firmwareNetworkSelection(selected), { version: 2, tcp: false, httpServer: server });
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 3, tcp: false, httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
 		assert.equal(component.defines.includes('UVM_WITH_TCP'), false);
 		assert.equal(component.requires.includes('esp_http_server'), server);
 		if (names.length) assert.ok(component.requires.includes('lwip'));
@@ -422,7 +593,7 @@ test('direct TCP and HTTP server selection follow imports independently', () => 
 	for (const names of [['tcp'], ['wifi', 'tcp'], ['wifi', 'http', 'ws', 'tcp']]) {
 		const selected = feature(names), component = firmwareComponents(selected);
 		const server = names.includes('http');
-		assert.deepEqual(firmwareNetworkSelection(selected), { version: 2, tcp: true, httpServer: server });
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 3, tcp: true, httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
 		assert.ok(component.defines.includes('UVM_WITH_TCP'));
 		assert.ok(component.requires.includes('lwip'));
 		// A TCP client or server never needs the IDF HTTP server.
@@ -553,12 +724,15 @@ test('verified value families are independently removed, preserving implicit ite
 	const divided = {
 		conversions: [[34, 'typeof'], [35, 'to-number'], [36, 'to-string']],
 		'property-reflection': [[3, 'property-has'], [4, 'property-keys'], [17, 'property-assign'], [48, 'property-has-own']],
+		// Abs, min/max, sign, imul, clz32, isFinite and isNaN keep only `math`.
+		math: Array.from({ length: 20 }, (_, i) => [96 + i, MATH_GROUPS.find(([, ...ops]) => ops.includes(96 + i))?.[0] ?? null]),
 	};
 	for (const [key, first, last] of families) {
 		const group = divided[key];
 		const selectors = group?.map(([op]) => op) ?? Array.from({ length: last - first + 1 }, (_, i) => first + i);
 		for (const op of selectors) {
-			const omitted = group?.filter(([id]) => op !== id).map(([, name]) => 'fixed-no-' + name) ?? [];
+			const own = group?.find(([id]) => id === op)[1];
+			const omitted = [...new Set(group?.map(([, name]) => name).filter(name => name !== null && name !== own))].map(name => 'fixed-no-' + (key === 'math' ? 'math-' : '') + name);
 			assert.deepEqual(firmwareFixedValueFeatures(fixed, [op], []),
 				all.flatMap(name => name === 'fixed-no-' + key ? omitted : [name]), 'retain selector ' + op);
 		}
@@ -604,4 +778,33 @@ test('fixed value verification rejects unused symbols but preserves indirect arr
 	}
 	assert.throws(() => verify('has_own', [3]), /Unused fixed value helper/);
 	assert.throws(() => verify('keys', [48]), /Unused fixed value helper/);
+});
+
+test('fixed math groups are separate features checked by their out-of-line Rust names', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const math = ops => firmwareFixedValueFeatures(fixed, ops, []).filter(name => name.startsWith('fixed-no-math'));
+	const groups = MATH_GROUPS.map(([name]) => 'fixed-no-math-' + name);
+	assert.deepEqual(math([]), ['fixed-no-math']);
+	assert.deepEqual(math([96, 101, 102, 104, 110, 111, 112, 113]), groups);
+	// The audit images: benchmark Math.round, wifi-server, music, voice assistant.
+	assert.deepEqual(math([99]), groups.filter(name => name !== 'fixed-no-math-rounding'));
+	assert.deepEqual(math([97, 98, 101, 112]), groups.filter(name => name !== 'fixed-no-math-rounding'));
+	assert.deepEqual(math([97, 98, 99, 101, 105, 106, 112, 114]),
+		['fixed-no-math-sqrt', 'fixed-no-math-tan', 'fixed-no-math-log', 'fixed-no-math-exp', 'fixed-no-math-parse-float']);
+	assert.deepEqual(math([96, 97, 98, 99, 101, 102, 112, 114, 115]),
+		['fixed-no-math-sqrt', 'fixed-no-math-trig', 'fixed-no-math-tan', 'fixed-no-math-log', 'fixed-no-math-exp']);
+	assert.deepEqual(firmwareFixedMath({ ...fixed, legacyLowering: true }, []), { core: true, groups: MATH_GROUPS.map(([name]) => name) });
+	const symbols = names => names.map((name, index) => (0x42000100 + index * 16).toString(16) + ' t uvm_runtime::values::' + name).join('\n');
+	const verify = (ops, names, manifest = fixed) => validateFirmwareFixedValueSymbols(manifest, { languageFeatures: [], valueOperations: ops }, symbols(names));
+	assert.doesNotThrow(() => verify([], []));
+	assert.throws(() => verify([], ['math']), /Unused fixed value helper linked into firmware: math$/);
+	assert.doesNotThrow(() => verify([99], ['math', 'math_rounding']));
+	// A used group is the positive control; a sibling group must be absent.
+	assert.throws(() => verify([99], ['math']), /Missing math helper in firmware: math_rounding/);
+	assert.throws(() => verify([99], ['math', 'math_rounding', 'math_tan']), /Unused fixed value helper linked into firmware: math_tan/);
+	assert.doesNotThrow(() => verify([103, 105, 107, 108, 109, 114, 115], ['math', 'math_sqrt', 'math_trig', 'math_tan', 'math_log', 'math_exp', 'math_parse_int', 'math_parse_float']));
+	assert.throws(() => verify([114], ['math', 'math_parse_int', 'math_parse_float']), /math_parse_float/);
+	// VM and legacy builds keep the whole dispatcher and are not checked.
+	assert.doesNotThrow(() => verify([], ['math', 'math_tan'], { ...fixed, legacyLowering: true }));
+	assert.doesNotThrow(() => verify([], ['math', 'math_tan'], { ...fixed, mode: 'vm' }));
 });

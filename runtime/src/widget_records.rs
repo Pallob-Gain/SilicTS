@@ -182,6 +182,17 @@ pub(crate) fn style_entry(id: u8, n: f64) -> Result<([u8; 9], usize)> {
     }
 }
 
+/// Whether a validated static style selects the bold face (fontWeight id 15,
+/// choice 1). The build tools use it to decide which font faces to link.
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn selects_bold(record: &[u8]) -> bool {
+    let mut bold = false;
+    let _ = for_each_style(record, |index, value| {
+        bold |= index == 14 && matches!(value, StyleValue::Choice(1));
+    });
+    bold
+}
+
 /// Payload size after a style entry tag, or an error for an unknown tag.
 pub(crate) fn style_payload(tag: u8) -> Result<usize> {
     let id = tag & !NUMERIC_F64;

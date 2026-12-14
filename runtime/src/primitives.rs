@@ -94,8 +94,16 @@ impl Primitive {
         }
     }
     pub fn display(self) -> String {
+        // Integer kinds are at most 64 bits wide. Format them as i64/u64 so
+        // firmware links no 128-bit formatting or division.
         if self.kind <= 8 {
-            return self.integer().to_string();
+            let bits = self.bits;
+            return if signed(self.kind) {
+                let shift = 64 - width(self.kind).unwrap();
+                ((bits << shift) as i64 >> shift).to_string()
+            } else {
+                bits.to_string()
+            };
         }
         let value = self.float();
         if value.is_nan() {

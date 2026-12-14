@@ -361,6 +361,7 @@ impl Renderer {
 mod tests {
     use super::*;
     use crate::records::fixtures::{config as record, style};
+    #[cfg(feature = "native-controls")]
     use serde_json::json;
 
     fn state<'a>(id: usize, text: &'a str, value: WidgetValue<'a>) -> WidgetState<'a> {
@@ -399,6 +400,7 @@ mod tests {
         Renderer::with_asset_descriptors([], DEFAULT_CACHE_BYTES).unwrap()
     }
 
+    #[cfg(feature = "native-controls")]
     #[test]
     fn typed_mount_and_dynamic_updates_match_snapshot_validation_without_rebuilding_static_nodes() {
         let mut typed = empty();
@@ -443,6 +445,7 @@ mod tests {
         assert_eq!(typed.nodes[1].text.as_ptr(), text_storage);
     }
 
+    #[cfg(feature = "native-controls")]
     #[test]
     fn invalid_typed_updates_are_atomic_and_validate_sizes_ranges_and_native_values() {
         let mut renderer = empty();
@@ -682,6 +685,7 @@ mod tests {
         assert_eq!(renderer.layout_passes, 7);
     }
 
+    #[cfg(feature = "native-controls")]
     #[test]
     fn canvas_batches_are_applied_and_presented_without_repeating_layout() {
         use crate::canvas::{Command, View};
@@ -768,6 +772,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native-controls")]
     #[test]
     fn native_video_invalidation_survives_unchanged_typed_updates() {
         let mut renderer = empty();
@@ -817,6 +822,7 @@ mod tests {
         assert_eq!(renderer.layout_passes, 1);
     }
 
+    #[cfg(feature = "native-controls")]
     #[test]
     fn unchanged_typed_updates_keep_native_keyboard_focus() {
         let mut renderer = empty();

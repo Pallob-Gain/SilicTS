@@ -168,6 +168,17 @@ Timeouts and close/reset cancel pending operations. UDP offers no delivery or
 ordering guarantee. IPv6, multicast, broadcast configuration, and arbitrary DNS
 resolution are outside this IPv4 unicast API. See the [UDP example](../examples/udp/README.md).
 
+The whole SDK network API is IPv4-only: addresses, DNS results, listeners and
+datagram senders. ESP32 firmware therefore builds lwIP without IPv6
+(`CONFIG_LWIP_IPV6=n`), so the device no longer answers IPv6 neighbour
+discovery or ping and its stack runs no IPv6 timers. A linked native C/C++
+library that uses lwIP's IPv6 API declares `"lwip-ipv6"` in its platform needs
+and keeps IPv6; a library that declares no platform needs, or links the Arduino
+core, keeps it too (see
+[platform needs](native-libraries-guide.md#platform-needs)). `firmware.json`
+`networkSelection.ipv6NeededBy` names those libraries. Desktop hosts use the
+operating system's stack and expose the same IPv4 API.
+
 ## TLS streams
 
 ```ts
@@ -212,7 +223,9 @@ time checking in its [mbedTLS configuration](https://docs.espressif.com/projects
 are PEM strings, owned by the native provider for the lifetime of the listener or
 connection. Keep private keys out of public web resources and version control.
 The current server authenticates itself; mutual client-certificate authentication
-and certificate hot-reload are not implemented.
+and certificate hot-reload are not implemented. ESP32 firmware links mbedTLS's
+server role only when `listen`, `accept` or the HTTPS listener is linked;
+firmware that only connects uses a client-only mbedTLS build.
 
 Each PEM/configuration string is limited to 8192 UTF-8 bytes, and the encoded
 configuration object is limited to 12288 bytes. TLS stream connect/accept
@@ -280,7 +293,8 @@ contain public test keys and must not be used as deployed device credentials.
 TLS/WebSocket dependencies are selected from linked native imports. The ESP-IDF
 HTTP server is linked only for HTTP server operations, WebSocket upgrades or an
 HTTPS listener, and `esp_https_server` only for an HTTPS listener; TLS, UDP and
-TCP clients link neither. A headless network server omits LVGL even when its
+TCP clients link neither. mbedTLS's server role follows TLS listeners the same
+way. A headless network server omits LVGL even when its
 selected board has a display. See
 [firmware feature selection](firmware-features.md).
 

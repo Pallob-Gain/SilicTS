@@ -260,6 +260,8 @@ impl Hardware {
         Ok(hardware)
     }
 
+    // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+    #[cfg_attr(target_os = "espidf", inline(never))]
     pub(super) fn read_touch(
         &mut self,
         reader: &mut Reader<'_>,
@@ -292,6 +294,8 @@ impl Hardware {
         Ok(())
     }
 
+    // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+    #[cfg_attr(target_os = "espidf", inline(never))]
     pub(super) fn read_touch_orientation(
         &mut self,
         reader: &mut Reader<'_>,
@@ -323,6 +327,8 @@ impl Hardware {
         Ok(())
     }
 
+    // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+    #[cfg_attr(target_os = "espidf", inline(never))]
     pub(super) fn read_display_orientation(&mut self, reader: &mut Reader<'_>) -> Result<()> {
         let present = match reader.u8()? {
             0 => false,

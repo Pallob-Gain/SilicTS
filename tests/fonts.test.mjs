@@ -52,10 +52,15 @@ test('GUI37 carries current default faces while headless26 and legacy1 stay comp
 	const result = compile();
 	assert.equal(result.binary.subarray(0, 4).toString(), 'UVMb');
 	assert.equal(result.binary.readUInt16LE(4), 37); assert.equal(result.binary.readUInt16LE(6), 37);
+	// No style can select bold, so the default bold face is not packaged.
 	const metadata = fonts(result.binary);
-	assert.deepEqual(metadata.faces.map(face => face.data), [regular, bold]);
-	assert.deepEqual(metadata.families, [{ normal: 0, bold: 1 }]);
+	assert.deepEqual(metadata.faces.map(face => face.data), [regular]);
+	assert.deepEqual(metadata.families, [{ normal: 0, bold: 0 }]);
 	assert.equal(metadata.defaultFamily, 0); assert.deepEqual(metadata.refs, []); assert.deepEqual(result.assets, []);
+	const heavy = fonts(compile('', { body: '<Text style={{fontWeight:"bold"}}>Heavy</Text>' }).binary);
+	assert.deepEqual(heavy.faces.map(face => face.data), [regular, bold]);
+	assert.deepEqual(heavy.families, [{ normal: 0, bold: 1 }]);
+	assert.deepEqual(fonts(compile('fontWeight:"normal"').binary).faces.map(face => face.data), [regular]);
 	const headless = compileSourceArtifact(`import unused from './missing.ttf'; console.log('No display');`, { fileName: join(temporary, 'main.ts'), assets: 'external' });
 	assert.equal(headless.binary.subarray(0, 4).toString(), 'UVMQ'); assert.deepEqual(headless.assets, []);
 	assert.throws(() => compileSourceArtifact(`import {View,Text} from '@silicts/ui';export function App(){return <View><Text>Legacy</Text></View>;}`), /main\.ts bootstrap/);
@@ -75,7 +80,7 @@ test('default font loading accepts Rust-canonical Windows extended paths', { ski
 	const old = process.env.UVM_LVGL_SOURCE;
 	try {
 		process.env.UVM_LVGL_SOURCE = toNamespacedPath(directory);
-		assert.deepEqual(fonts(compile().binary).faces.map(face => face.data), [regular, bold]);
+		assert.deepEqual(fonts(compile('', { body: '<Text style={{fontWeight:"bold"}}>Heavy</Text>' }).binary).faces.map(face => face.data), [regular, bold]);
 	} finally {
 		if (old === undefined) delete process.env.UVM_LVGL_SOURCE;
 		else process.env.UVM_LVGL_SOURCE = old;
@@ -83,7 +88,7 @@ test('default font loading accepts Rust-canonical Windows extended paths', { ski
 });
 
 test('explicit normal/bold mappings, imported aliases and content deduplication stay static', () => {
-	const result = compile('fontFamily:family', {
+	const result = compile('fontFamily:family,fontWeight:"bold"', {
 		prefix: 'const family={normal:regular,bold};', imports: `import copy from './copy.ttf';`,
 		body: '<Text style={{fontFamily:copy}}>Single</Text><Button style={{fontFamily:{normal:regular,bold}}}>Pair</Button>',
 	});
@@ -97,7 +102,7 @@ test('explicit normal/bold mappings, imported aliases and content deduplication 
 });
 
 test('external font sidecars contain original bounded bytes and full checksums', () => {
-	const result = compile('fontFamily:{normal:regular,bold}', { assets: 'external' });
+	const result = compile('fontFamily:{normal:regular,bold},fontWeight:"bold"', { assets: 'external' });
 	const metadata = fonts(result.binary);
 	assert.equal(result.assets.length, 2); assert.ok(result.binary.length < regular.length);
 	for (const [index, face] of metadata.faces.entries()) {
@@ -105,7 +110,38 @@ test('external font sidecars contain original bounded bytes and full checksums',
 		assert.equal(face.path, result.assets[index].path); assert.equal(face.byteLength, result.assets[index].data.length);
 		assert.equal(face.crc32, crc32(result.assets[index].data));
 	}
-	assertSameArtifact(compile('fontFamily:{normal:regular,bold}', { assets: 'external' }), result);
+	assertSameArtifact(compile('fontFamily:{normal:regular,bold},fontWeight:"bold"', { assets: 'external' }), result);
+	// Without a bold style the bold sidecar is neither referenced nor emitted.
+	const normal = compile('fontFamily:{normal:regular,bold}', { assets: 'external' });
+	assert.deepEqual(normal.assets.map(asset => asset.data), [regular]);
+	assert.deepEqual(fonts(normal.binary).families, [{ normal: 0, bold: 0 }]);
+});
+
+test('bold faces follow static and reactive fontWeight, renumbering the faces kept', () => {
+	// Families whose bold face is unused collapse to their normal face; a family
+	// that then equals another shares its entry.
+	const unused = fonts(compile('fontFamily:{normal:regular,bold}', { body: '<Text style={{fontFamily:regular}}>Same</Text>' }).binary);
+	assert.deepEqual(unused.faces.map(face => face.data), [regular]);
+	assert.deepEqual(unused.families, [{ normal: 0, bold: 0 }]);
+	assert.deepEqual(unused.refs, [{ widget: 0, family: 0 }, { widget: 1, family: 0 }]);
+	// A face referenced only as bold is dropped and the later faces renumber.
+	const later = fonts(compile('fontFamily:{normal:bold,bold:regular}', { body: '<Text style={{fontFamily:bold}}>Bold as normal</Text>' }).binary);
+	assert.deepEqual(later.faces.map(face => face.data), [bold]);
+	assert.deepEqual(later.families, [{ normal: 0, bold: 0 }]);
+	// A style binding can select bold at run time, so it keeps every bold face.
+	const reactive = compileSourceArtifact(`import {View,Text,state,render} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display';
+		const display=createDisplay({driver:'virtual',width:320,height:240});
+		function Screen(){const heavy=state(false);return <View><Text style={{fontWeight:heavy.value?'bold':'normal'}}>Maybe</Text></View>;}
+		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
+	assert.deepEqual(fonts(reactive.binary).faces.map(face => face.data), [regular, bold]);
+	assert.deepEqual(fonts(reactive.binary).families, [{ normal: 0, bold: 1 }]);
+	// The face table itself: without bold, families keep only normal faces.
+	const assets = new FontAssets();
+	const pair = assets.pair(assets.add(join(temporary, 'regular.ttf')), assets.add(join(temporary, 'bold.ttf')));
+	assets.refs.push({ widget: 0, family: pair });
+	assert.deepEqual(assets.finish([{}], { bold: false }).families, [{ normal: 0, bold: 0 }]);
+	assert.deepEqual(assets.finish([{}], { bold: true }).families, [{ normal: 0, bold: 1 }]);
 });
 
 test('native controls accept inherited or explicit font families', () => {

@@ -1,7 +1,11 @@
 // uVM native retained renderer. Project license not yet selected.
 // Application expressions and events execute only in the portable VM.
-pub mod canvas;
 #[cfg(test)]
+mod basic_widget_tests;
+pub mod canvas;
+// Tests of native controls (and the Canvas and Video controls) run only
+// where the renderer decodes control configuration.
+#[cfg(all(test, feature = "native-controls"))]
 mod control_tests;
 mod controls;
 #[cfg(test)]
@@ -9,9 +13,9 @@ mod font_tests;
 mod fonts;
 pub mod host_view;
 mod native;
-#[cfg(test)]
+#[cfg(all(test, feature = "native-controls"))]
 mod video_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "native-controls"))]
 mod incremental_tests;
 // Fixture-scene tests name the crate as integration tests would.
 #[cfg(test)]
@@ -2528,6 +2532,7 @@ mod tests {
         assert_eq!(renderer.pointer_down(5.0, 20.0), Some(InputEvent::Click(1)));
     }
 
+    #[cfg(feature = "native-controls")]
     #[test]
     fn explicit_viewport_transform_maps_native_control_input() {
         let mut renderer = empty();

@@ -35,6 +35,17 @@ addresses from a serial log and invokes the installed ESP32 `addr2line`; stack
 addresses are not treated as code. `--addr2line PATH` selects another compatible
 decoder. No device connection is needed.
 
+Firmware strings carry no build-machine paths. Rust panic locations and the
+debug information of the Rust runtime use virtual roots: `silicts` for the
+repository, `cargo` for the Cargo registry sources, `cargo-home` for the rest of
+`CARGO_HOME` and `rust` for the standard library sources. SilicTS C files use
+`silicts` in `__FILE__`, and ESP-IDF already uses `/IDF`. `firmware.json`
+`debug.pathPrefixes` records the roots, and `verify-firmware` rejects an image
+that still contains the repository, Cargo, Rust or toolchain directory. The
+decoder maps the roots back to this machine's directories when it prints
+`addr2line` output or a `panicked at` line from the trace, so the reported
+paths open locally.
+
 Optimized code can combine, inline or eliminate source operations. An address
 therefore identifies the available source location, not an exact execution
 history. Typed helper kernels carry per-operation locations. Internal

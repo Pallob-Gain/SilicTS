@@ -1,5 +1,8 @@
 // uVM prototype. Project license has not yet been selected.
 //! Verified scalar bytecode, bounded execution, and renderer-independent reactivity.
+// Xtensa firmware loads control and counter words with one inline `l32i`
+// instead of an atomic libcall (system::acquire_word). Other targets are unaffected.
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 use std::collections::VecDeque;
 use std::fmt::Write;
@@ -89,6 +92,7 @@ pub use fonts::{
     valid_font_path, FontBytes, FontDescriptor, FontFamily, FontStorage, ValidatedFont, MAX_FONTS,
     MAX_FONT_BYTES,
 };
+mod fixed_sections;
 mod resources;
 use assets::Assets;
 pub use assets::{
@@ -109,6 +113,37 @@ pub const MAX_CALL_DEPTH: usize = 32;
 pub const MAX_CALL_ARGUMENTS: usize = 32;
 pub const MAX_RECORD_FIELDS: usize = 64;
 type Result<T> = std::result::Result<T, String>;
+
+/// Whole microseconds in `duration`, rounded up and saturated at `u64::MAX`,
+/// exactly like `as_nanos().div_ceil(1000)`. Firmware owners convert sleep
+/// timeouts with this: `as_nanos` needs a software 128-bit division there.
+pub fn ceil_micros(duration: std::time::Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_mul(1_000_000)
+        .saturating_add(u64::from(duration.subsec_nanos().div_ceil(1000)))
+}
+
+#[cfg(test)]
+#[test]
+fn ceil_micros_matches_the_128_bit_conversion() {
+    use std::time::Duration;
+    let reference = |d: Duration| d.as_nanos().div_ceil(1000).min(u128::from(u64::MAX)) as u64;
+    for duration in [
+        Duration::ZERO,
+        Duration::from_nanos(1),
+        Duration::from_nanos(999),
+        Duration::from_nanos(1000),
+        Duration::from_nanos(1001),
+        Duration::new(1, 999_999_999),
+        Duration::new(18_446_744_073_709, 551_615_000),
+        Duration::new(18_446_744_073_709, 551_615_001),
+        Duration::new(u64::MAX / 1_000_000, 999_999_999),
+        Duration::MAX,
+    ] {
+        assert_eq!(ceil_micros(duration), reference(duration), "{duration:?}");
+    }
+}
 
 #[derive(Debug)]
 struct ErrorValue {
@@ -844,6 +879,27 @@ impl Package {
                     function.code.iter().any(|op| op.opcode == code)
                 });
                 let _ = write!(output, ",\"ownerJobs\":{{\"timers\":{},\"reactions\":{}}}", uses(46), uses(59));
+                // Every owner turn polls asynchronous completions and flushes
+                // reactive bindings, and every external callback enters through
+                // one event path. Fixed firmware omits each when its count is 0.
+                let events = self.events.iter().flatten().count()
+                    + self.on_data.iter().flatten().flatten().count()
+                    + self.hardware.as_ref().map_or(0, |hardware| {
+                        hardware
+                            .uarts
+                            .iter()
+                            .filter(|uart| uart.on_readable.is_some())
+                            .count()
+                            + hardware.interrupts.len()
+                    });
+                let asynchronous = self
+                    .native_imports
+                    .iter()
+                    .filter(|import| import.is_asynchronous())
+                    .count();
+                let _ = write!(output, ",\"ownerTurn\":{{\"version\":1,\"bindings\":{},\"events\":{events},\"asyncImports\":{asynchronous}}}",
+                    self.bindings.len());
+                self.fixed_sections_json(&mut output);
             }
             let direct = self.aot_direct_only();
             if direct.contains(&true) {
@@ -973,6 +1029,14 @@ impl Package {
             if let Some(family) = self.assets.fonts.references.get(id).copied().flatten() {
                 let _ = write!(output, ",\"fontFamily\":{family}");
             }
+            // A Progress bar and ring use different native widgets (bar, arc).
+            if let (4, Some(progress)) = (widget.kind, &widget.progress) {
+                output.push_str(if progress.variant == 1 {
+                    ",\"variant\":\"ring\""
+                } else {
+                    ",\"variant\":\"bar\""
+                });
+            }
             output.push('}');
         }
         output.push(']');
@@ -980,6 +1044,13 @@ impl Package {
         self.assets.json(&mut output);
         if self.assets.fonts.default_family.is_some() {
             self.assets.fonts.metadata_json(&mut output);
+            // Faces a style can select: the builder links exactly these.
+            #[cfg(not(target_os = "espidf"))]
+            {
+                let bold = self.widgets.iter().any(|widget| widget_records::selects_bold(widget.style.bytes()))
+                    || self.bindings.iter().any(|binding| binding.property == Property::Style(15));
+                let _ = write!(output, ",\"fontSelection\":{{\"version\":1,\"bold\":{bold}}}");
+            }
         }
         if !self.assets.resources.is_empty() {
             output.push_str(",\"resources\":");
@@ -1016,6 +1087,28 @@ impl Package {
         }
         output.push('}');
         output
+    }
+
+    /// Counts of the sections a fixed image can omit (runtime/src/fixed_sections.rs).
+    /// The trusted builder selects an absent-section reader for each zero.
+    #[cfg(not(target_os = "espidf"))]
+    fn fixed_sections_json(&self, output: &mut String) {
+        let hardware = self.hardware.as_ref();
+        let _ = write!(
+            output,
+            ",\"fixedSections\":{{\"version\":1,\"assets\":{},\"imageReferences\":{},\"resources\":{},\"drives\":{},\"fontFaces\":{},\"audio\":{},\"peripherals\":{},\"interrupts\":{},\"widgets\":{},\"touch\":{},\"display\":{}}}",
+            self.assets.items.len(),
+            self.assets.images.iter().flatten().count(),
+            self.assets.resources.len(),
+            hardware.map_or(0, |hardware| hardware.drives.len()),
+            self.assets.fonts.descriptors().len(),
+            hardware.is_some_and(|hardware| hardware.audio.is_some()),
+            hardware.map_or(0, |hardware| hardware.peripherals.len()),
+            hardware.map_or(0, |hardware| hardware.interrupts.len()),
+            self.widgets.len(),
+            hardware.is_some_and(|hardware| hardware.touch.is_some()),
+            hardware.is_some_and(|hardware| hardware.display.is_some()),
+        );
     }
 
     /// Metadata is always available without loading pixels or executing code.
@@ -1713,6 +1806,11 @@ impl Package {
             functions.push(function);
         }
         let widget_count = reader.count(4096, "widgets")?;
+        // Headless fixed firmware links no style record or widget tree parser.
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-widget-records"))]
+        if widget_count != 0 {
+            return Err("fixed firmware omits widget records".into());
+        }
         if widget_count == 0 && version == 1 {
             return Err("package needs a root View".into());
         }
@@ -1859,7 +1957,7 @@ impl Package {
         reader.limit = length;
         reader.boundary_error = "truncated package";
         let mut assets = if version >= 5 {
-            Assets::read::<CHECK_CODE>(&mut reader, &widgets, version)?
+            fixed_sections::assets::<CHECK_CODE>(&mut reader, &widgets, version)?
         } else {
             Assets::default()
         };
@@ -2047,7 +2145,7 @@ impl Package {
             let description = hardware
                 .as_mut()
                 .ok_or("peripherals require hardware metadata")?;
-            peripherals::read(&mut reader, description, version)?;
+            fixed_sections::peripherals(&mut reader, description, version)?;
             if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
@@ -2154,7 +2252,7 @@ impl Package {
             return Err("asynchronous native imports require UVM14".into());
         }
         if version >= 15 {
-            assets.resources = resources::Resource::read_table::<CHECK_CODE>(&mut reader)?;
+            assets.resources = fixed_sections::resources::<CHECK_CODE>(&mut reader)?;
         } else if native_imports.iter().any(|import| {
             matches!(
                 import,
@@ -2169,7 +2267,7 @@ impl Package {
             let description = hardware
                 .as_mut()
                 .ok_or("touch metadata requires hardware metadata")?;
-            description.read_touch(&mut reader, &mut decoded_strings)?;
+            fixed_sections::touch(description, &mut reader, &mut decoded_strings)?;
             if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
@@ -2178,11 +2276,16 @@ impl Package {
             let description = hardware
                 .as_mut()
                 .ok_or("display orientation requires hardware metadata")?;
-            description.read_display_orientation(&mut reader)?;
+            fixed_sections::display_orientation(description, &mut reader)?;
             if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
         }
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-widget-records"))]
+        if version >= 19 {
+            fixed_sections::absent(&mut reader, "native widget descriptors")?;
+        }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-widget-records")))]
         if version >= 19 {
             let mut storage = 0usize;
             for _ in 0..reader.count(4096, "native widget descriptors")? {
@@ -2259,14 +2362,14 @@ impl Package {
             let description = hardware
                 .as_mut()
                 .ok_or("touch orientation requires hardware metadata")?;
-            description.read_touch_orientation(&mut reader, version >= 26)?;
+            fixed_sections::touch_orientation(description, &mut reader, version >= 26)?;
             if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
         }
         if version >= 21 {
             let description = hardware.as_mut().ok_or("storage requires hardware metadata")?;
-            description.drives = storage_config::read(&mut reader, &mut decoded_strings)?;
+            description.drives = fixed_sections::drives(&mut reader, &mut decoded_strings)?;
             if CHECK_HARDWARE && version < 26 {
                 description.validate(widgets.len(), functions.len())?;
             }
@@ -2294,7 +2397,7 @@ impl Package {
         }
         if version >= 27 {
             assets.fonts =
-                fonts::Fonts::read::<CHECK_CODE>(&mut reader, widgets.len(), version >= 28)?;
+                fixed_sections::fonts::<CHECK_CODE>(&mut reader, widgets.len(), version >= 28)?;
         }
         let uses_audio = native_imports.iter().any(|import| {
             matches!(import, native::Import::AudioIsSimulated)
@@ -2305,7 +2408,7 @@ impl Package {
             let description = hardware
                 .as_mut()
                 .ok_or("audio requires hardware metadata")?;
-            description.audio = audio::Config::read(&mut reader, &mut decoded_strings)?;
+            description.audio = fixed_sections::audio(&mut reader, &mut decoded_strings)?;
             if description.audio.is_some() != uses_audio {
                 return Err("audio metadata must match selected native imports".into());
             }
@@ -2315,6 +2418,8 @@ impl Package {
         } else if uses_audio {
             return Err("audio imports require UVM28 audio metadata".into());
         }
+        // Firmware without the completion bridge resolves no asynchronous import.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
         if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
             return Err("network capabilities require UVM15".into());
         }
@@ -3107,6 +3212,7 @@ fn set_bit(bits: &mut [u64], id: usize) {
     bits[id / 64] |= 1 << (id % 64);
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-bindings")))]
 fn intersects(left: &[u64], right: &[u64]) -> bool {
     left.iter().zip(right).any(|(a, b)| a & b != 0)
 }
@@ -3115,6 +3221,22 @@ fn intersects(left: &[u64], right: &[u64]) -> bool {
 struct Metrics {
     instructions: u64,
     bindings_evaluated: usize,
+}
+
+impl Metrics {
+    /// Charge completed instructions. Only test-mode snapshots and profiling
+    /// read this count on a device. Fixed firmware without console input has
+    /// no reader, so its builder selects `fixed-no-instruction-count` and the
+    /// charge compiles to nothing (explicit budgets are rejected there).
+    #[inline(always)]
+    fn charge(&mut self, instructions: u64) {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-instruction-count")))]
+        {
+            self.instructions = self.instructions.saturating_add(instructions);
+        }
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-instruction-count"))]
+        let _ = instructions;
+    }
 }
 
 #[derive(Default)]
@@ -3457,7 +3579,12 @@ pub struct Runtime {
     entry_scratch: execution::EntryScratch,
     updates: Vec<(usize, Property, Value)>,
     /// Last style revision handed out; never reset, so hosts comparing a
-    /// widget's revision cannot confuse records across resets.
+    /// widget's revision cannot confuse records across resets. Only style
+    /// bindings advance it.
+    #[cfg_attr(
+        all(target_os = "espidf", feature = "fixed-no-bindings"),
+        allow(dead_code)
+    )]
     style_revision: u32,
     metrics: Metrics,
     disposed: bool,
@@ -3581,12 +3708,31 @@ impl Runtime {
         // Fast-only native code has no per-instruction strict
         // path, so it cannot enforce an explicit budget. Workers inherit this
         // budget, so rejecting it here also covers every thread they start.
+        // Fixed ESP-IDF firmware relies on this unconditionally: its native
+        // checkpoints omit the budget trap (execution::FIXED_FIRMWARE).
         if budget != 0
-            && compiled
-                .as_ref()
-                .is_some_and(aot::CompiledProgram::is_fast_only)
+            && (execution::FIXED_FIRMWARE
+                || compiled
+                    .as_ref()
+                    .is_some_and(aot::CompiledProgram::is_fast_only))
         {
             return Err("fast-only AOT requires an unlimited instruction budget (0); explicit budgets need the interpreter or a dual-dispatch desktop AOT build".into());
+        }
+        // The builder selects these from the same verified package. Check
+        // them once here so a mismatched image fails before it executes.
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-bindings"))]
+        if !package.bindings.is_empty() {
+            return Err("firmware omitted reactive bindings that this package uses".into());
+        }
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-events"))]
+        if package.events.iter().any(Option::is_some)
+            || package.on_data.iter().flatten().any(Option::is_some)
+            || package.hardware.as_ref().is_some_and(|hardware| {
+                !hardware.interrupts.is_empty()
+                    || hardware.uarts.iter().any(|uart| uart.on_readable.is_some())
+            })
+        {
+            return Err("firmware omitted event callbacks that this package uses".into());
         }
         let mut runtime = Self {
             #[cfg(not(target_os = "espidf"))]
@@ -3667,14 +3813,18 @@ impl Runtime {
                 return true;
             }
         }
-        let provider_result = self
-            .native
-            .platform
-            .as_ref()
-            .map(|platform| platform.borrow_mut().native_async_poll());
-        if let Some(Err(error)) = provider_result {
-            self.platform_failure(error, "native async");
-            return true;
+        // Firmware without asynchronous imports has no provider to drain.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+        {
+            let provider_result = self
+                .native
+                .platform
+                .as_ref()
+                .map(|platform| platform.borrow_mut().native_async_poll());
+            if let Some(Err(error)) = provider_result {
+                self.platform_failure(error, "native async");
+                return true;
+            }
         }
         let native_events = self.poll_native_async() || peripheral_events;
         if self.disposed || self.faulted {
@@ -4086,6 +4236,25 @@ impl Runtime {
     }
 
     fn flush(&mut self, changed: Option<&[u64]>) -> std::result::Result<(), ExecutionFailure> {
+        // Fixed firmware for a package without reactive bindings omits their
+        // evaluation (mount rejects a package with bindings). Canvas command
+        // publication below is independent of bindings and always runs.
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-bindings"))]
+        let _ = changed;
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-bindings")))]
+        self.evaluate_bindings(changed)?;
+        self.publish_canvases();
+        Ok(())
+    }
+
+    /// Re-evaluate every binding (`None`) or those whose dependencies changed.
+    /// Out of line, so firmware verification can tell whether it was linked.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-bindings")))]
+    #[inline(never)]
+    fn evaluate_bindings(
+        &mut self,
+        changed: Option<&[u64]>,
+    ) -> std::result::Result<(), ExecutionFailure> {
         for (id, binding) in self.package.bindings.iter().enumerate() {
             if changed.is_some_and(|changed| !intersects(&self.dependencies[id], changed)) {
                 continue;
@@ -4253,6 +4422,10 @@ impl Runtime {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn publish_canvases(&mut self) {
         self.native.canvas.publish(|id| {
             if !self
                 .updates
@@ -4262,7 +4435,6 @@ impl Runtime {
                 self.updates.push((id, Property::ChartData, Value::Null));
             }
         });
-        Ok(())
     }
 
     fn click(&mut self, widget: usize) -> Result<()> {
@@ -4379,6 +4551,9 @@ impl Runtime {
                 return Err("native input exceeds 8192 bytes".into());
             }
         }
+        // Without event callbacks every input fails below; firmware that also
+        // omits bindings then links no native value conversion at all.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-events")))]
         item.control
             .as_ref()
             .ok_or("missing native widget configuration")?
@@ -4426,6 +4601,18 @@ impl Runtime {
         bits
     }
 
+    /// Fixed firmware for a package with no widget events, GPIO interrupts or
+    /// serial callbacks has no external callback to deliver: mount rejects a
+    /// package that declares one, so no input can reach this path.
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-events"))]
+    #[inline(always)]
+    fn event_arguments(&mut self, _: usize, phase: &'static str, _: &[Value], _: &[Value]) {
+        self.platform_failure("event callbacks were not linked".into(), phase);
+    }
+
+    /// Out of line, so firmware verification can tell whether it was linked.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-events")))]
+    #[inline(never)]
     fn event_arguments(&mut self, function: usize, phase: &'static str, captures: &[Value], arguments: &[Value]) {
         let mut changed = self.take_change_mask();
         let result = execute_entry(

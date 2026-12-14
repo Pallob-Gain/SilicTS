@@ -6,8 +6,13 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["builtin-fonts"]
+default = ["builtin-fonts", "native-controls"]
 builtin-fonts = []
+# Decode, validate and marshal native control configuration (TextInput,
+# Switch, Checkbox, Dropdown, Calendar, Chart, Gauge, ScrollView, TabView, Tab,
+# Canvas, Video). Firmware without such widgets omits it and rejects them at
+# mount; desktop hosts keep it.
+native-controls = []
 profiling = []
 external-native = []
 

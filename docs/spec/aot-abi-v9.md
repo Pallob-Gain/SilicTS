@@ -975,7 +975,10 @@ full thrown value. Reset severs pending clocks and drops suspended roots.
 
 Fixed code preserves the original instruction counts and diagnostic PCs.
 It stores the PC before effects and settles deferred charges at checkpoints,
-returns and other exits. Conditional checkpoint sites cover loops and bound
+returns and other exits. Firmware that reads no console input discards the
+settled counts, and fixed checkpoints omit the budget, size and PC traps that
+mount and the builder already exclude (see [ABI v8](aot-abi-v8.md)).
+Conditional checkpoint sites cover loops and bound
 pending charges to 256 original instructions per invocation, including expanded
 scalar calls. A failed argument or read assertion reports its own PC. A getter
 that throws reaches its original handler. Resuming an async function does not

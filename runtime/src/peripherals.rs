@@ -34,6 +34,8 @@ pub struct GpioEvent {
     pub timestamp_us: u64,
 }
 
+// Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+#[cfg_attr(target_os = "espidf", inline(never))]
 pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware, version: usize) -> Result<()> {
     for _ in 0..reader.count(32, "peripheral resources")? {
         hardware.peripherals.push(Peripheral {

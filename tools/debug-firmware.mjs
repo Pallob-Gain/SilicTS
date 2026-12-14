@@ -5,6 +5,7 @@ import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { readSourceMap, sourceLocation, packageHash } from './aot-debug.mjs';
+import { firmwarePathLocations, localPathPrefixes, mapFirmwarePaths } from './firmware-paths.mjs';
 
 // host-v1 is emitted only for fatal typed and execution traps (runtime/src/typed/panic.rs).
 // Preserve the runtime's decimal spelling, including i64/u64 and negative zero.
@@ -80,6 +81,14 @@ export async function debugFirmware(args) {
 	if (manifest.packageSha256 !== packageHash(binary)) throw new Error('Firmware manifest and application package do not match');
 	const map = await readSourceMap(join(directory, 'application.uvm'), binary);
 	const results = [];
+	// Remapped build paths (silicts/, cargo/, rust/) back to this machine's
+	// directories. The ESP tools locate cargo and the Rust sources.
+	let local;
+	async function localPaths(text) {
+		if (!manifest.debug?.pathPrefixes) return text;
+		local ??= localPathPrefixes(manifest.debug.pathPrefixes, await firmwarePathLocations());
+		return mapFirmwarePaths(text, local);
+	}
 	function location(fn, pc, panic) {
 		if (panic) results.push(panic);
 		if (!map && panic) {
@@ -104,6 +113,9 @@ export async function debugFirmware(args) {
 				location(match[1], match[2], panic);
 			}
 			if (/Backtrace:/i.test(line)) for (const match of line.matchAll(/(0x[0-9a-fA-F]+):0x[0-9a-fA-F]+/g)) addresses.push(match[1]);
+			// Rust panics name their source location (runtime or std).
+			const rust = /panicked at (.+)$/.exec(line);
+			if (rust) results.push(`Rust panic at ${await localPaths(rust[1])}`);
 		}
 	}
 	if (addresses.length) {
@@ -119,7 +131,7 @@ export async function debugFirmware(args) {
 		}
 		const run = spawnSync(decoder, ['-a', '-f', '-C', '-i', '-e', elf, ...addresses], { windowsHide: true, encoding: 'utf8', timeout: 30000, maxBuffer: 8 * 1024 * 1024 });
 		if (run.error || run.status !== 0) throw new Error(run.error?.message ?? run.stderr);
-		results.push(run.stdout.trim());
+		results.push(await localPaths(run.stdout.trim()));
 	}
 	if (!results.length) throw new Error('Usage: node tools/debug-firmware.mjs DIRECTORY --function ID_OR_NAME --pc PC | --trace SERIAL_LOG | 0xADDRESS ...');
 	return results.join('\n\n');

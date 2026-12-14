@@ -20,6 +20,37 @@ export function projectLibraryIds(ids) {
 	return ids.filter(id => !id.startsWith(SDK_LIBRARY_PREFIX));
 }
 
+/**
+ * Platform features a native library may use directly, outside its bindings:
+ * lwIP's IPv6 stack, LVGL grid layout and LVGL software blending of L8, AL88
+ * and I1 buffers. SilicTS itself needs none of them, so firmware omits each
+ * one unless a linked library (project or SDK) needs it. A library declares
+ * what it needs with `platformNeeds` in its binding manifest (from a recipe or
+ * `bind --platform-needs`). A library without that declaration may include
+ * lwIP or LVGL headers, so it keeps all of them.
+ */
+export const PLATFORM_NEEDS = Object.freeze(['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6']);
+
+/** Validate a declaration (undefined when absent); returns the sorted needs or undefined. */
+export function checkPlatformNeeds(declared, owner) {
+	if (declared === undefined) return undefined;
+	if (!Array.isArray(declared) || declared.some(need => !PLATFORM_NEEDS.includes(need)) || new Set(declared).size !== declared.length)
+		throw new Error(`${owner} platformNeeds must be a list of distinct values from: ${PLATFORM_NEEDS.join(', ')}`);
+	return [...declared].sort();
+}
+
+/**
+ * One linked library's record for firmware selection: undeclared libraries
+ * need everything. An Arduino library also links the arduino-esp32 core, whose
+ * network classes may use lwIP's IPv6 API, so it always keeps IPv6.
+ */
+export function libraryPlatformNeeds(library) {
+	const declared = checkPlatformNeeds(library.platformNeeds, `Native library ${library.id}`);
+	const needs = new Set(declared ?? PLATFORM_NEEDS);
+	if (library.needsArduino) needs.add('lwip-ipv6');
+	return { id: library.id, declared: declared !== undefined, needs: [...needs].sort() };
+}
+
 export function projectDirectory(fileName = process.cwd()) {
 	let directory = fs.existsSync(fileName) && fs.statSync(fileName).isDirectory() ? path.resolve(fileName) : path.dirname(path.resolve(fileName));
 	while (true) {
@@ -65,6 +96,7 @@ export function installedLibraries(directory) {
 		if (binding.format !== 'uvm-native-binding-v1' || binding.id !== entry.id || !Array.isArray(binding.exports) || binding.exports.length > 64
 			|| !/^@(uvm|silicts)-libs\/[a-z0-9][a-z0-9-]{0,63}$/.test(binding.module)) throw new Error('Invalid native binding manifest');
 		checkExports(binding);
+		checkPlatformNeeds(binding.platformNeeds, `Native library ${binding.id}`);
 		return { ...binding, manifest: file, directory: path.dirname(file), project: directory };
 	});
 }
@@ -101,6 +133,7 @@ export function sdkLibraries(manifests = sdkOverride ?? NATIVE_LIBRARIES) {
 		if (ids.has(binding.id)) throw new Error(`SDK native library ${binding.id} is registered more than once`);
 		ids.add(binding.id);
 		checkExports(binding);
+		checkPlatformNeeds(binding.platformNeeds, `SDK native library ${binding.id}`);
 		for (const symbol of binding.exports) if (!symbol.id.startsWith(`native.${binding.id}.`)) throw new Error(`SDK native export ${symbol.id} must use its library's native.${binding.id}. prefix`);
 		return { ...binding, module: `SDK native library ${binding.id}`, header: sdkPath(directory, binding.header, 'header'),
 			sources: binding.sources.map(file => sdkPath(directory, file, 'source')),

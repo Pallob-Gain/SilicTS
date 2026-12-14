@@ -1,6 +1,7 @@
 // SilicTS bounded typed-control to LVGL data. Project license not yet selected.
 use super::records::{ControlConfig, ControlValue};
 use super::{Node, native};
+#[cfg(feature = "native-controls")]
 use std::ffi::CString;
 
 pub(super) fn container(kind: &str) -> bool {
@@ -24,6 +25,7 @@ pub(super) fn kind(kind: &str) -> Option<u32> {
     })
 }
 
+#[cfg(feature = "native-controls")]
 fn valid_date(text: &str, low: f64, high: f64) -> bool {
     let date = text
         .split('-')
@@ -38,6 +40,9 @@ fn valid_date(text: &str, low: f64, high: f64) -> bool {
 
 /// Validate a retained value against its already-validated configuration.
 /// Canvas 2D context commands travel separately as typed batches.
+/// Never inlined, so firmware verification can see whether it is linked.
+#[cfg(feature = "native-controls")]
+#[inline(never)]
 pub(super) fn validate(kind: &str, config: &ControlConfig, value: &ControlValue) -> Result<(), String> {
     let valid = match (kind, value) {
         ("TextInput", ControlValue::Text(s)) => {
@@ -82,6 +87,19 @@ pub(super) fn validate(kind: &str, config: &ControlConfig, value: &ControlValue)
     }
 }
 
+/// Firmware without native controls rejects them at mount; only packages
+/// with View, Text, Button, Image, Progress and Slider widgets reach it.
+#[cfg(not(feature = "native-controls"))]
+#[inline(always)]
+pub(super) fn validate(
+    _kind: &str,
+    _config: &ControlConfig,
+    _value: &ControlValue,
+) -> Result<(), String> {
+    Err("Native controls are not linked in this firmware".into())
+}
+
+#[cfg(feature = "native-controls")]
 pub(super) struct Data {
     value: CString,
     placeholder: CString,
@@ -91,7 +109,9 @@ pub(super) struct Data {
     colors: Vec<u32>,
     pub raw: native::Control,
 }
+#[cfg(feature = "native-controls")]
 impl Data {
+    #[inline(never)]
     pub fn new(node: &Node, native_input: bool, enabled: bool) -> Self {
         let config = &node.config;
         let value = &node.control_value;
@@ -178,5 +198,42 @@ impl Data {
         result.raw.points = result.points.as_ptr();
         result.raw.series_colors = result.colors.as_ptr();
         result
+    }
+}
+
+/// Without native controls the native bridge reads only the input flags of
+/// Button and Slider widgets; every other field stays empty.
+#[cfg(not(feature = "native-controls"))]
+pub(super) struct Data {
+    pub raw: native::Control,
+}
+#[cfg(not(feature = "native-controls"))]
+impl Data {
+    #[inline(always)]
+    pub fn new(node: &Node, native_input: bool, enabled: bool) -> Self {
+        let null = std::ptr::null();
+        Self {
+            raw: native::Control {
+                enabled: enabled.into(),
+                interactive: node.interactive.into(),
+                native_input: native_input.into(),
+                string_value: null,
+                placeholder: null,
+                options: null,
+                label: null,
+                max_length: 0,
+                password: 0,
+                keyboard: 0,
+                minimum: 0,
+                maximum: 0,
+                selected: 0,
+                variant: 0,
+                direction: 0,
+                series_count: 0,
+                point_count: 0,
+                points: std::ptr::null(),
+                series_colors: std::ptr::null(),
+            },
+        }
     }
 }

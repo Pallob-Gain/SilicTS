@@ -70,6 +70,7 @@ fn take_completed(state: &mut State, id: OperationId) -> Outcome {
     let (_, result) = queue.completions.remove(index).unwrap();
     queue.remove_bytes(result.bytes());
     queue.active.remove(&id);
+    queue.publish_ready();
     result
 }
 fn open(service: &mut Service, state: &mut State) -> OwnedValue {
@@ -175,7 +176,12 @@ fn audio_simulator_cancellation_backpressure_and_reset_do_not_leak_device_handle
     let mut state = State::default();
     let mut service = Service::default();
     service.configure(Some(&audio::test_config()));
-    state.queue.lock().unwrap().bytes.store(MAX_QUEUED_BYTES, Ordering::Release);
+    state
+        .queue
+        .lock()
+        .unwrap()
+        .bytes
+        .store(MAX_QUEUED_BYTES as u32, Ordering::Release);
     let id = submit(
         &mut service,
         &mut state,
@@ -355,7 +361,12 @@ fn audio_close_preserves_executed_results_held_by_completion_backpressure() {
     let mut service = Service::default();
     service.configure(Some(&audio::test_config()));
     let handle = open(&mut service, &mut state);
-    state.queue.lock().unwrap().bytes.store(MAX_QUEUED_BYTES, Ordering::Release);
+    state
+        .queue
+        .lock()
+        .unwrap()
+        .bytes
+        .store(MAX_QUEUED_BYTES as u32, Ordering::Release);
     let read = submit(
         &mut service,
         &mut state,

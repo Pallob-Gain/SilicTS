@@ -111,7 +111,7 @@ impl super::Renderer {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "native-controls"))]
 mod tests {
     use super::*;
     use crate::{

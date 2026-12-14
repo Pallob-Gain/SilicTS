@@ -99,6 +99,10 @@ pub trait PlatformHardware {
     /// Start a trusted asynchronous operation without blocking or reentering the
     /// runtime. The request owns its bytes; only the completion sender may cross
     /// to a worker/task. A failed start must release any partially acquired work.
+    ///
+    /// Fixed firmware without the completion bridge (`fixed-no-native-async`)
+    /// has no provider methods, so its platform vtable links none of them.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     fn native_async_start(
         &mut self,
         _request: super::native_async::Request,
@@ -110,9 +114,11 @@ pub trait PlatformHardware {
     }
     /// Cancel an accepted operation exactly once. Release its owned request and
     /// platform resources; late completions are rejected by the closed identity.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     fn native_async_cancel(&mut self, _id: super::native_async::OperationId) {}
 
     /// Drain owned native completions on the runtime owner, never in an ISR.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     fn native_async_poll(&mut self) -> Result<(), String> {
         Ok(())
     }

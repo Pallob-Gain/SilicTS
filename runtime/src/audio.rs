@@ -110,6 +110,8 @@ pub struct Config {
     pub mic_channels: u8,
 }
 impl Config {
+    // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+    #[cfg_attr(target_os = "espidf", inline(never))]
     pub(crate) fn read(reader: &mut Reader<'_>, strings: &mut usize) -> Result<Option<Self>> {
         match reader.u8()? {
             0 => return Ok(None),

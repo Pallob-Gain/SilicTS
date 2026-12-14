@@ -39,8 +39,24 @@ application. Hidden controls and inactive tabs remain included. Advanced LVGL
 controls are enabled only when needed, with dependencies such as Calendar's
 dropdown/buttonmatrix and TextInput's optional keyboard. Generated
 `project/main/uvm_lvgl_widgets.h` and matching renderer guards control compilation.
-The simulator keeps all supported controls. Basic arc/bar/button/image/label/slider
-support remains shared. New UVM27 GUI packages select font assets through inherited
+The simulator keeps all supported controls. Button, image and label support is
+always linked. From `guiWidgets` version 2, `lv_bar` is linked only for a Progress
+bar or a Slider, `lv_slider` only for a Slider, and `lv_arc` only for a Progress
+ring or a Gauge; the verified description records each Progress `variant`. The
+plan's `nativeControls` flag is true when the package has a native control
+(TextInput, Switch, Checkbox, Dropdown, Calendar, Chart, Gauge, ScrollView,
+TabView, Tab, Canvas or Video). Only then does the renderer link its
+configuration decoder (the `native-controls` feature of `uvm-lvgl`, on by
+default for desktop hosts); firmware without it rejects such widgets at mount.
+Firmware `lv_conf.h` omits LVGL's L8, AL88 and I1 blend targets and grid layout,
+which no SilicTS surface, asset or layout uses, unless a linked native library
+declares that it needs them (`platformNeeds`; see
+[platform needs](native-libraries-guide.md#platform-needs)). A library that
+declares nothing keeps all four, because it may include LVGL headers. The plan's
+`lvglNeededBy` names the libraries behind each one that is kept (L8 also keeps
+AL88, which LVGL uses to recolor and transform L8 images). Desktop hosts keep
+LVGL's defaults. The Gauge label joins its two strings without printf-style
+formatting. New UVM27 GUI packages select font assets through inherited
 `style.fontFamily`; only referenced faces are packaged, and `--assets external`
 stores them in the asset partition. The existing regular/bold defaults are selected
 when no root custom family is supplied. Legacy builtin font arrays are omitted from
@@ -84,6 +100,103 @@ and bounded runtime reserves. `thread-stacks.json` records the calculation and
 `firmware.json.threadStacks` records the selected plan. See the
 [thread guide](thread-guide.md#automatic-stack-allocation) for its assumptions.
 
+## Owner-turn paths
+
+Every owner turn of fixed AOT firmware polls asynchronous completions and
+flushes reactive bindings, and every external callback (a widget event, a GPIO
+interrupt, UART `onData`/`onReadable`) enters through one event path. The
+verified package's description counts what can use each (`ownerTurn`: bindings,
+callbacks, and asynchronous or thread imports), and the builder links only the
+paths with a nonzero count:
+
+| `firmware.json` `ownerTurn` | Cargo feature when `false` | Omitted |
+| --- | --- | --- |
+| `nativeAsync` | `fixed-no-native-async` | Operation table, completion queue, Promise settlement, owned completion data, the platform provider methods (start, cancel, poll), the loader's asynchronous binding lookup and the built-in network/filesystem/audio/video binding tables. Any native library keeps it, since a library may register asynchronous bindings |
+| `bindings` | `fixed-no-bindings` | Binding evaluation in each flush (canvas publication stays) |
+| `events` | `fixed-no-events` | The event-callback path; with `bindings` also false, widget value conversion |
+| `instructionCount` | `fixed-no-instruction-count` | Instruction counting, which only test-mode snapshots and profiling read; any build that reads console input keeps it |
+
+The fixed loader rejects a package that would need an omitted path, before
+execution. VM builds, legacy lowering and descriptions without the counts keep
+every path. Verification re-derives the selection from the package and checks the
+linked image: gated paths must be absent (`evaluate_bindings`, `event_arguments`,
+and any `uvm_runtime::native_async::` or `native_async_*` code other than the
+mount identities `ManagedHandle`, `NativeHandle` and the mount counter) and
+present when selected, `uvm_aot_account` stores the
+count exactly when `instructionCount` is true, the checkpoint and
+`poll_system` read the cancellation/watchdog word without an `__atomic_load_*`
+call, and the owner loop computes its sleep without `__udivti3`.
+
+## Math helpers
+
+Fixed AOT firmware links each group of `Math` and number-parsing helpers only
+when the verified package calls a selector of that group. Each group is its own
+out-of-line function, so `verify-firmware` checks it by its Rust name:
+
+| Group | Selectors | Cargo feature when unused | Linked function |
+| --- | --- | --- | --- |
+| rounding | `floor`, `ceil`, `round`, `trunc` | `fixed-no-math-rounding` | `math_rounding` |
+| sqrt | `sqrt` | `fixed-no-math-sqrt` | `math_sqrt` |
+| trig | `sin`, `cos` | `fixed-no-math-trig` | `math_trig` |
+| tan | `tan` | `fixed-no-math-tan` | `math_tan` |
+| log | `log` | `fixed-no-math-log` | `math_log` |
+| exp | `exp` | `fixed-no-math-exp` | `math_exp` |
+| parse-int | `parseInt` | `fixed-no-math-parse-int` | `math_parse_int` |
+| parse-float | `parseFloat` | `fixed-no-math-parse-float` | `math_parse_float` |
+
+`abs`, `min`, `max`, `sign`, `clz32`, `pow` and `imul` stay in the shared `math`
+helper. A package that uses no selector at all omits that helper too
+(`fixed-no-math`). The fixed loader rejects an omitted selector before
+execution. VM builds, legacy lowering and the desktop runtime keep every group.
+
+## Absent configuration sections
+
+A fixed package stores its assets, web resources, storage drives, fonts, audio
+configuration, peripherals, widgets, touch and display orientation in their own
+sections. When the verified package leaves a section empty, the builder selects
+`fixed-no-<section>` and the fixed loader links a stub instead of the reader.
+The stub accepts only the empty encoding (zero counts, or the absent marker) and
+fails the load for anything else:
+
+| `firmware.json` `fixedSections.omitted` | Omitted when the description has | Reader checked by `verify-firmware` |
+| --- | --- | --- |
+| `assets` | no image assets and no image references | `Assets::read` |
+| `resources` | no web resources | `read_table` |
+| `storage` | no drives | `storage_config::read` |
+| `fonts` | no font faces and no widgets | `Fonts::read` |
+| `audio-config` | no audio configuration | `audio::Config::read` |
+| `peripherals` | no peripherals and no GPIO interrupts | `peripherals::read` |
+| `widget-records` | no widgets | `StyleRecord::new`, `validate_tree` |
+| `touch` | no touch controller | `read_touch`, `read_touch_orientation` |
+| `display-orientation` | no display | `read_display_orientation` |
+
+The counts come from `uvm-aot --describe` (`fixedSections`). `verify-firmware`
+re-derives the list, compares it with the manifest and checks that each omitted
+reader is absent and each retained reader is present. VM builds and the
+desktop runtime always link every reader.
+
+## Font faces
+
+GUI packages carry only the font faces a style can select. A family's bold face
+is packaged only when a static style sets `fontWeight: 'bold'` or a reactive
+style computes `fontWeight` (description `fontSelection.bold`). The builder and
+`verify-firmware` require the package's font table to hold exactly the referenced
+normal faces plus, with `bold`, their bold faces, and record the result in
+`firmware.json` `fontSelection`. Older packages that still carry an unused face
+must be rebuilt from source. See [font assets](font-assets-guide.md).
+
+## Build paths
+
+Firmware strings carry virtual roots instead of build-machine directories:
+`silicts` (repository), `cargo` (Cargo registry sources), `cargo-home` and
+`rust` (standard library sources) for Rust, and `silicts` for SilicTS C files.
+The Rust runtime is compiled with `--remap-path-prefix` for each root, and the
+generated ESP-IDF project adds `-fmacro-prefix-map` before IDF's own `/IDF` map.
+`firmware.json` `debug.pathPrefixes` lists the roots; `verify-firmware` rejects an
+image containing the repository, `CARGO_HOME`, Rust sysroot, `IDF_PATH` or
+compiler directory and requires the `silicts` root as a positive control.
+`silicts debug` maps the roots back to local paths.
+
 ## Inspect the build
 
 The build prints whether GUI, networking, filesystem and audio are enabled. The generated
@@ -102,7 +215,8 @@ The build prints whether GUI, networking, filesystem and audio are enabled. The 
     "threading": false
   },
   "guiWidgets": null,
-  "networkSelection": { "version": 2, "tcp": false, "httpServer": true },
+  "networkSelection": { "version": 3, "tcp": false, "httpServer": true, "tlsServer": false, "httpsServer": false, "ipv6": false, "ipv6NeededBy": [] },
+  "nativeLibraryNeeds": [],
   "platformComponents": ["driver", "esp_wifi", "esp_http_server"]
 }
 ```
@@ -113,7 +227,16 @@ component requirements; it is not a list of every transitive linked component.
 the shared networking group. `networkSelection` records the native transports
 pruned within that group: `tcp` for the direct TCP adapter and, from version 2,
 `httpServer` for the ESP-IDF HTTP server. HTTP and WebSocket clients are TypeScript
-over TCP or TLS streams, so they never select the server. The generated `project/main/CMakeLists.txt`, resolved
+over TCP or TLS streams, so they never select the server. Version 3 adds
+`tlsServer` (a linked `tls.listen`, `tls.accept` or `tls.httpListen`), which
+selects mbedTLS's server role (`sdkconfig.tls-server.defaults`); TLS clients get a
+client-only mbedTLS. `httpsServer` (`tls.httpListen`) selects `esp_https_server`.
+The SDK network API is IPv4-only, so lwIP is built without IPv6
+(`sdkconfig.ipv4-only.defaults`, `CONFIG_LWIP_IPV6=n`) and `ipv6` is false. A
+linked native library that declares `lwip-ipv6`, or declares no platform needs,
+keeps lwIP's IPv6; `ipv6NeededBy` lists those libraries. `nativeLibraryNeeds`
+records each linked library's declaration (`declared: false` when it has none,
+which counts as needing every platform feature). The generated `project/main/CMakeLists.txt`, resolved
 `build/project_description.json`, and `build/uvm_firmware.map` provide further build
 and linker evidence. `nativeLibraries` records selected third-party libraries.
 
@@ -121,11 +244,40 @@ and linker evidence. `nativeLibraries` records selected third-party libraries.
 the verified package and checks the corresponding linked renderer/network bridge
 symbols. A version-2 `networkSelection` without `httpServer` must link no
 `httpd_*` symbol (unless a project native library may link the server itself), and
-one with it must link `httpd_start`; version-1 manifests always linked the server. New manifests also record `guiWidgets` with the selected widget kinds
+one with it must link `httpd_start`; version-1 manifests always linked the server.
+A version-3 selection must link `ip4_input`, and `ip6_input` and `nd6_tmr` exactly
+when `ipv6` is set,
+`mbedtls_ssl_handshake_server_step` exactly when `tlsServer` is set (when TLS is
+linked), `httpd_ssl_start` exactly when `httpsServer` is set, and a `wifi_events`
+queue of one-byte state codes (at most 64 bytes in `nm -S`); the resolved
+`sdkconfig.json` must agree. Version-2 manifests linked both TLS roles and IPv6
+and are not rechecked. The C++ runtime policy (`cxxRuntime`) turns exceptions and
+RTTI off when no selected driver needs them, no native library or Arduino is
+linked and Canvas2D is unused (ThorVG has no declaration yet). A driver needs
+neither when its `esp32s3` sources are all C (the built-in ILI9341, ST7789,
+GC9A01, FT6336G and CST816S drivers, whose manifests and identities stay
+unchanged) or when it declares `cxxRuntime: {exceptions: false, rtti: false}`
+(ES8311); an explicit declaration overrides the source-derived value. With exceptions off, verification rejects a
+linked `__gxx_personality_v0` or `_Unwind_RaiseException`. New manifests also record `guiWidgets` with the selected widget kinds
 and LVGL components. Verification rejects missing selected or unexpectedly linked
-panel, touch and advanced-control constructors, allowing independent native-library
-requirements. Older manifest schemas remain supported without retroactively
-requiring their binaries to omit drivers. The uploader runs the same artifact
+panel, touch and advanced-control constructors (including `lv_arc_create`,
+`lv_bar_create` and `lv_slider_create`), allowing independent native-library
+requirements. For a version-2 `guiWidgets` plan it also requires the RGB565 blend
+target and flex layout, requires the blend targets and `lv_grid_init` that
+`lvglNeededBy` keeps and rejects the others, rejects (without project native
+libraries) `lv_label_set_text_fmt`, and checks that the renderer's
+control decoder (`ControlConfig::decode`, `controls::validate`, `Data::new`) is
+linked exactly when `nativeControls` is set. Firmware built from a current
+(UVM38) package must carry every selection record the current builder writes,
+at its current version: `ownerTurn`, `fixedSections`, `debug.pathPrefixes`,
+`cycleCollector`, `entryScratch`, `nativeData`, `cxxRuntime`, `packageValidation`
+(version 3 for AOT, 2 for VM), `guiWidgets` (version 2 or `null`), the feature,
+console, font, decoder and storage records, and, when the verified package
+selects them, `hardware`, `ownerJobs`, `ioSelection`, `networkSelection`
+(version 3) and `fontSelection`. Verification rejects a missing or older record
+instead of skipping the link proof it carries. Firmware from older package
+versions keeps its older manifest schema, without retroactively requiring its
+binary to omit drivers. The uploader runs the same artifact
 verification before flashing.
 
 ## Current granularity

@@ -226,29 +226,54 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
     lv_obj_t *parent=v->parent<0?lv_display_get_screen_active(ctx->display):ctx->widgets[v->parent].obj;
     if(!parent || (slot->obj && (slot->kind!=v->kind || slot->parent!=v->parent))) return 0;
     if(v->kind>=7) return upsert_control(ctx,slot,parent,v);
+    /* Firmware links Progress bars, rings and Sliders only when the verified
+     * package contains them (tools/firmware-widgets.mjs). */
+#if !LV_USE_BAR
+    if(v->kind==4) return 0;
+#endif
+#if !LV_USE_ARC
+    if(v->kind==5) return 0;
+#endif
+#if !LV_USE_SLIDER
+    if(v->kind==6) return 0;
+#endif
     if(!slot->obj) {
         slot->kind=v->kind; slot->parent=v->parent;
         slot->owner=ctx; slot->id=v->id;
         slot->obj=v->kind==2?lv_button_create(parent):
-            v->kind==4?lv_bar_create(parent):v->kind==5?lv_arc_create(parent):lv_obj_create(parent);
+#if LV_USE_BAR
+            v->kind==4?lv_bar_create(parent):
+#endif
+#if LV_USE_ARC
+            v->kind==5?lv_arc_create(parent):
+#endif
+            lv_obj_create(parent);
         if(!slot->obj) return 0;
         lv_obj_remove_style_all(slot->obj);
         lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_SCROLLABLE);
         if(v->kind==1 || v->kind==2 || v->kind==5) slot->child=lv_label_create(slot->obj);
         if(v->kind==3) slot->child=lv_image_create(slot->obj);
+#if LV_USE_SLIDER
         if(v->kind==6) slot->child=lv_slider_create(slot->obj);
+#endif
         if(slot->child) { lv_obj_remove_style_all(slot->child); lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_SCROLLABLE); }
+#if LV_USE_BAR
         if(v->kind==4) { lv_bar_set_range(slot->obj,0,10000); lv_obj_set_style_anim_duration(slot->obj,0,0); }
+#endif
+#if LV_USE_SLIDER
         if(v->kind==6) {
             lv_slider_set_range(slot->child,0,10000);
             lv_obj_set_style_anim_duration(slot->child,0,0);
             /* Input is delivered through verified VM commands, never LVGL callbacks. */
             lv_obj_remove_flag(slot->child,LV_OBJ_FLAG_CLICKABLE);
         }
+#endif
+#if LV_USE_ARC
         if(v->kind==5) {
             lv_arc_set_range(slot->obj,0,10000); lv_arc_set_bg_angles(slot->obj,0,360);
             lv_arc_set_rotation(slot->obj,270); lv_obj_remove_flag(slot->obj,LV_OBJ_FLAG_CLICKABLE);
         }
+#endif
         if(v->kind==2) lv_obj_add_event_cb(slot->obj,control_event,LV_EVENT_CLICKED,slot);
         if(v->kind==6) lv_obj_add_event_cb(slot->child,control_event,LV_EVENT_VALUE_CHANGED,slot);
     }
@@ -263,12 +288,15 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
     lv_obj_set_style_border_opa(obj,v->border>>24,0);
     lv_obj_set_style_radius(obj,v->radius,0);
     if(v->kind<4) colors(obj,v->background,0,0);
+#if LV_USE_BAR
     if(v->kind==4) {
         colors(obj,v->background,LV_PART_MAIN,0); colors(obj,v->foreground,LV_PART_INDICATOR,0);
         lv_obj_set_style_radius(obj,LV_RADIUS_CIRCLE,LV_PART_MAIN|LV_STATE_DEFAULT);
         lv_obj_set_style_radius(obj,LV_RADIUS_CIRCLE,LV_PART_INDICATOR|LV_STATE_DEFAULT);
         lv_bar_set_value(obj,v->value,LV_ANIM_OFF);
     }
+#endif
+#if LV_USE_ARC
     if(v->kind==5) {
         int32_t thickness=(v->width<v->height?v->width:v->height)*85/1000;
         if(thickness<1) thickness=1;
@@ -281,6 +309,8 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_obj_set_style_arc_rounded(obj,1,LV_PART_INDICATOR);
         lv_arc_set_value(obj,v->value);
     }
+#endif
+#if LV_USE_SLIDER
     if(v->kind==6) {
         /* Keep the knob inside the logical hit rectangle, including endpoints. */
         int32_t knob=v->height<v->width?v->height:v->width;
@@ -303,6 +333,7 @@ int uvm_lvgl_upsert(uvm_lvgl *ctx,const uvm_lvgl_widget *v) {
         lv_slider_set_value(slot->child,v->value,LV_ANIM_OFF);
         ctx->updating--;
     }
+#endif
     if(v->kind==1 || v->kind==2 || v->kind==5) {
         const lv_font_t *face=font(ctx,v->kind==5?(v->height*24/100>256?256:v->height*24/100):v->font_size,v->font_face,v->font_fallback);
         if(!face) return 0;

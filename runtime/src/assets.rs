@@ -171,6 +171,8 @@ impl Assets {
     /// `CHECKED` parses a complete `.uvm` package; otherwise the reader holds a
     /// stripped fixed-execution image, whose embedded pixels are stepped over
     /// unchecksummed. A const keeps the checksum path out of fixed firmware.
+    // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+    #[cfg_attr(target_os = "espidf", inline(never))]
     pub fn read<const CHECKED: bool>(
         reader: &mut Reader<'_>,
         widgets: &[Widget],

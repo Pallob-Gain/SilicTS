@@ -1,5 +1,7 @@
 // SilicTS Music spectrum composition regression. Project license not selected.
 // Compile the real Player/Canvas modules, then inspect native RGB565 output.
+// The cover is a native Canvas control, so it needs the renderer's decoder.
+#![cfg(feature = "native-controls")]
 use std::{fs, io::BufReader, path::Path, process::Command};
 use uvm_lvgl::{PixelFormat, Renderer};
 use uvm_runtime::{Package, Runtime};

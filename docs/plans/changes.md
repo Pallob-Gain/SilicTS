@@ -3253,3 +3253,187 @@ the last code commit. The [completion checklist](roadmap.md#completion-checklist
 pairs escaping object layouts with synchronous ownership first. It separates
 the remaining compiler, runtime and firmware work from the historical board
 timings and isolated test reruns. This handoff changes documentation only.
+
+### S2d linked-image removals
+
+Fixed AOT firmware now links fewer paths. Each selection comes from the verified
+package and from the linked native libraries. The builder records it in
+`firmware.json`, and `verify-firmware` re-derives it and checks the linked symbols.
+The mechanism numbers follow the local size audit `out/size-audit/removal-plan.md`.
+Each runtime gate takes effect only on ESP-IDF. Desktop, simulator, VM and
+legacy-lowering builds therefore keep every path
+([feature selection](../firmware-features.md)).
+
+- **Owner turn (M2.1, M2.5).**
+  - `fixed-no-native-async`, `fixed-no-bindings` and `fixed-no-events` remove the
+    native async bridge, the binding flush and the event-argument path from
+    packages that use none of them. The fixed loader rejects a package that needs
+    an omitted path.
+  - Applications with asynchronous imports publish a ready count. The owner then
+    locks the completion queue only when work is waiting.
+  - Files: `runtime/src/native_async.rs`, `native.rs` and `lib.rs`, and
+    `platforms/esp32s3/src/lib.rs`.
+- **Checkpoints (M2.2, M2.3).**
+  - Cancellation and watchdog expiry share one 32-bit control word. Each
+    checkpoint reads it inline with `l32i` and `memw` (`system::acquire_word`).
+    Writers use a compare-exchange loop. The worker-failure flag is read the same way.
+  - Fixed firmware drops the budget, 256-charge and bad-PC traps from checkpoints
+    and rejects nonzero budgets at mount.
+  - `fixed-no-instruction-count` omits the count from images that have no console
+    reader.
+  - Files: `runtime/src/system.rs`, `threading.rs`, `execution.rs` and
+    `async_execution.rs`.
+- **No 128-bit arithmetic on the owner (M2.4).** The owner's sleep time is computed
+  in u64 microseconds with `ceil_micros`, and integer display uses i64 or u64.
+- **Math groups and absent sections (M2.7, M2.8).**
+  - Each group of Math and number-parsing helpers has its own Cargo feature.
+  - An empty configuration section gets a stub that accepts only the empty
+    encoding (`runtime/src/fixed_sections.rs`).
+- **Configuration and GUI (M2.6, M3.1 to M3.4, M4.1, M5.2 to M5.4).**
+  - lwIP is built without IPv6 (`sdkconfig.ipv4-only.defaults`).
+  - LVGL omits L8, AL88 and I1 blending and the grid layout.
+  - Arc, bar and slider are linked only when the widget inventory uses them.
+  - The renderer's control decoder is behind `native-controls`.
+  - The Gauge label no longer uses printf.
+  - Wi-Fi events are stored as one-byte codes.
+  - C++ exceptions and RTTI are omitted when every driver source is C.
+  - TLS is client-only unless a TLS server is used.
+  - IPv6, the formats and grid stay when a linked native library declares them in
+    `platformNeeds` (`compiler/libraries.mjs`).
+  - Files: `platforms/lvgl/`, `platforms/esp32s3/`, `tools/firmware-widgets.mjs`,
+    `firmware-cxx.mjs` and `firmware-network-policy.mjs`.
+- **Build paths and font faces (M6.1, M1.5 with M5.5).**
+  - Images name build directories only through the virtual roots `silicts`,
+    `cargo` and `rust` (`tools/firmware-paths.mjs`).
+  - A bold face is packaged only when a style can select bold (`compiler/fonts.mjs`,
+    `tools/firmware-font-policy.mjs`). GUI packages that contain an unused bold face
+    must be recompiled.
+- **Review fixes.**
+  - Built-in driver manifests keep their identities.
+  - Manifest records must be the current version
+    (`validateFirmwareManifestRecords`).
+  - Leftover async provider code is removed from gated images.
+
+The builder and verifier changes for all of these are in
+`tools/firmware-features.mjs`, `firmware.mjs` and `verify-firmware.mjs`.
+
+The focused tests ran with `UVM_REQUIRE_LLVM=1`, and the AOT suites ran one at a time:
+
+| Run | Passed |
+| --- | --- |
+| `cargo test -p uvm-runtime` | 853 + 19 + 1 |
+| The same `--lib` tests with `fixed-aot` and all 14 gate features | 854 |
+| `cargo test -p uvm-lvgl`: by default, without `native-controls`, and with the firmware's draw omissions | 81 + 4 + 1; 34 + 4 + 0; 81 + 4 + 1 |
+| `cargo check --workspace --tests` | no warnings |
+| 30 Node suites, including firmware-pruning (20), firmware-features (36), threads (24), firmware-options (13) and firmware-widgets (11) | 240 |
+| Linked owner-turn checks on the final minimal-headless and music images | 2 |
+| [`tests/aot.test.mjs`](../../tests/aot.test.mjs) | 22 |
+
+All 11 audit images were rebuilt with the audit's packages and command, and each
+passed `verify-firmware`. The table compares application images with the original
+audit. Static internal RAM fell only in the GUI and network images: by 216 to
+224 bytes in the GUI images and by 6,336 to 7,872 bytes in the network images.
+
+| Image | Audit | Final | Change |
+| --- | ---: | ---: | ---: |
+| minimal-headless | 446,208 | 375,344 | -70,864 (-15.9%) |
+| minimal-headless, speed | 468,928 | 393,536 | -75,392 (-16.1%) |
+| benchmark-extended | 694,320 | 614,816 | -79,504 (-11.5%) |
+| benchmark-extended, speed | 752,544 | 665,456 | -87,088 (-11.6%) |
+| timers | 514,368 | 443,136 | -71,232 (-13.9%) |
+| minimal-gui | 823,488 | 684,800 | -138,688 (-16.8%) |
+| widgets | 914,512 | 833,456 | -81,056 (-8.9%) |
+| smart-hub | 928,064 | 820,464 | -107,600 (-11.6%) |
+| wifi-server | 1,750,640 | 1,666,864 | -83,776 (-4.8%) |
+| music | 2,602,800 | 2,532,320 | -70,480 (-2.7%) |
+| voice-assistant | 2,479,136 | 2,377,376 | -101,760 (-4.1%) |
+
+The minimal-gui and voice-assistant asset partitions also lost the unused bold face,
+falling from 865,852 to 756,072 bytes. The
+[size audit](../firmware-size-audit.md#s2d-final-verification-audit-totals-and-board-results-2026-12-14)
+lists RAM and assets for each image.
+
+**Board A/B on the ES3C28P (COM46, USB, 240 MHz, speed profile).** The candidate's
+benchmark packages are identical to the control's. The control is the same-day HEAD
+run in `out/native-gap/board/`. All values are medians of rounds 2 to 26. The main
+suite's values have the loop subtracted, and its ratios use inclusive time.
+
+| Suite | Geomean candidate/control | Round time (ms) | Against optimized C | Against C++ with integer counters | Against C++ with `double` counters |
+| --- | ---: | --- | ---: | ---: | ---: |
+| main (22 cases) | 0.945 | 1,405.8 → 1,385.7 (0.986) | 16.78x (was 17.76x) | 0.89x | 0.61x |
+| extended (34) | 0.948 | 101.4 → 96.6 (0.953) | 16.63x (was 17.54x) | 1.71x | 1.42x |
+| async (3) | 0.901 | | 33.69x (was 37.40x) | 1.21x | 1.18x |
+| all 59 cases | | | 17.30x (was 18.32x) | 1.32x | 1.03x |
+
+No frequently executed operation got slower:
+
+| Operation | Control (µs) | Candidate (µs) |
+| --- | ---: | ---: |
+| empty-loop (back edge and checkpoint) | 0.649 | 0.618 |
+| direct, method and closure call | 0.067, 0.067, 0.004 | 0.064, 0.063, 0.004 |
+| class field read and write; object field read | 0.054, 0.070; 0.016 | 0.054, 0.064; 0.016 |
+| array index read and write; push and pop | -0.301, -0.080; 0.669 | -0.308, -0.089; 0.493 |
+| string equals | 1.237 | 1.228 |
+| map get; at 8, 64 and 256 entries | 0.026; 1.434, 1.115, 1.082 | 0.025; 1.369, 1.070, 1.033 |
+| buffer index read; clock read | -0.081; 2.285 | -0.087; 2.279 |
+| async-short and async-steady (ready awaits) | 4.938, 2.723 | 4.438, 2.215 |
+
+Only two cases got slower, and both are within the [gate rules](roadmap.md#gate-rules):
+
+- json-parse-1024B: +0.25 µs (+0.5%). Its noise is 0.99 µs.
+- generator-for-of: +0.015 µs (+8%). The change is under 0.1 µs.
+
+The largest gains were set-add-8 (-3.1 µs), async-for-await (-1.6 µs) and
+map-keys-next-8 (-1.25 µs).
+
+First use in round 1:
+
+- Main round time fell from 1,405.6 to 1,386.6 ms.
+- async-first fell from 523 to 421 µs.
+- json-parse-1024B and async-for-await were each about 2.3% slower in round 1
+  only.
+
+**Device checks.** All images were built from the final tree.
+
+- **Widgets, test mode.** Snapshots showed 90 mounted widgets with no fault, and arc,
+  bar and slider came from the inventory. The firmware reported 165 instructions and
+  26 bindings, matching the desktop interpreter.
+- **Instruction count.** A deterministic probe of loops, calls, arrays and strings
+  reported 106,265 instructions and the same log on test-mode firmware, desktop AOT
+  and the interpreter.
+- **Timers, Thread and System examples.** Each produced its normal output.
+  - Thread ran its producer, consumer and cooperative cancellation with 8 MiB of
+    PSRAM in the heap.
+  - System printed its sum and stopped its application watchdog.
+- **Worker failure and dual-core cancellation.**
+  - A probe trapped one worker on core 0 while another spun on core 1. The
+    application faulted with the interpreter's message.
+  - The error is printed only after shutdown has cancelled and joined both workers.
+    The spinning worker therefore saw the cancellation through the inline
+    control-word load.
+  - The board did not hang, and the idle task on core 1 kept the task watchdog
+    satisfied.
+- **Watchdog expiry.** A probe that started a 300 ms application watchdog and never
+  fed it triggered the hardware task watchdog for "uVM application", aborted and
+  rebooted.
+- **Wi-Fi server with the private configuration.**
+  - It joined in station mode and got a private IPv4 address.
+  - The PC fetched the dashboard (200, 2,383 bytes), its stylesheet and its script.
+  - No IPv6 output appeared.
+  - The example uses no TLS, so TLS client-only was not exercised on the device.
+- **Display.** Display was restored from a verified flash backup. Its snapshot
+  matched the pre-test reference, including Tap here, Reset count and Brightness.
+
+**Limits.**
+
+- The change is not committed. The full `npm test` and `cargo test --workspace` were
+  not run.
+- Profiling firmware keeps the instruction count, but no console command reports it.
+- The race between watchdog expiry and cancellation is covered only by a desktop
+  unit test, because firmware expiry is the hardware task watchdog.
+- The control word was not deliberately placed in PSRAM.
+- No image has yet been linked with a real native library that declares IPv6 or grid.
+- Owner-turn time was not measured separately from the suites.
+- When a worker failure faults the application, the headless console prints the
+  application's earlier log lines a second time. `Runtime::fail` keeps those logs for
+  the failure report, and this poll path did not change.

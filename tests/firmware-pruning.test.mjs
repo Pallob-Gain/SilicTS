@@ -1,10 +1,18 @@
 // SilicTS reachable firmware inputs. Project license not selected.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
+import { firmwareFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareFixedValueFeatures, firmwareIoSelection, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareOwnerJobs, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareFixedSections, validateFirmwareFixedValueSymbols, validateFirmwareManifestRecords, validateFirmwareNativeLibraryNeeds, validateFirmwareOwnerTurn } from '../tools/firmware-features.mjs';
+import { firmwareWidgets, firmwareWidgetHeader, validateFirmwareWidgets, validateFirmwareWidgetSymbols } from '../tools/firmware-widgets.mjs';
+import { validateFirmwareNetworkSelection } from '../tools/firmware-network-policy.mjs';
+import { firmwareSelectableFontFaces, validateFirmwareFontSelection } from '../tools/firmware-font-policy.mjs';
+import { prepareNativeBuild } from '../tools/libraries.mjs';
+import { projectLibraryIds } from '../compiler/libraries.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/firmware-pruning.ts', import.meta.url), 'utf8');
 const inheritance = readFileSync(new URL('./fixtures/firmware-inheritance.ts', import.meta.url), 'utf8');
@@ -300,6 +308,325 @@ test('mixed SDK pruning retains GPIO and the live override without dormant drive
 	assert.ok(control.binary.includes('uvm.display.brightness.set'));
 	assert.ok(!current.binary.includes('uvm.display.brightness.set'));
 });
+
+// Paired owner-turn fixtures: the same build path selects each gate from the
+// verified description, and its linked control keeps the code.
+const ownerTurnFixtures = {
+	idle: ["console.log('SILICTS_ALIVE_IDLE');", 'idle.ts'],
+	gui: [`import {View,Text,Button,state,render} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display';
+		const display=createDisplay();render(App,{display});
+		function App(){const count=state(0);return <View><Text>{count.value}</Text>
+			<Button onClick={()=>count.value++}>Tap</Button></View>;}`, 'gui.tsx'],
+	storage: ["import {mount} from '@silicts/fs'; await mount('flash'); console.log('mounted');", 'storage.ts'],
+};
+function describePackage(binary) {
+	const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+	const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target');
+	const name = `uvm-aot${process.platform === 'win32' ? '.exe' : ''}`;
+	// The most recently built profile matches the current sources.
+	const emitter = ['debug', 'release'].map(profile => join(target, profile, name)).filter(existsSync)
+		.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0];
+	assert.ok(emitter, 'build uvm-aot (cargo build -p uvm-aot) before describing fixtures');
+	const scratch = mkdtempSync(join(root, 'out', 'owner-turn-'));
+	try {
+		const input = join(scratch, 'application.uvm');
+		writeFileSync(input, binary);
+		const result = spawnSync(emitter, [input, '--describe'], { encoding: 'utf8', windowsHide: true, timeout: 30000 });
+		assert.equal(result.status, 0, result.stderr);
+		return JSON.parse(result.stdout);
+	} finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
+test('owner-turn gates follow paired fixtures of the verified description', () => {
+	const lowering = { aotAbiVersion: 9, legacyLowering: false };
+	const turns = Object.fromEntries(Object.entries(ownerTurnFixtures).map(([key, [source, fileName]]) =>
+		[key, describePackage(artifact(source, { fileName }).binary).ownerTurn]));
+	assert.deepEqual(turns.idle, { version: 1, bindings: 0, events: 0, asyncImports: 0 });
+	assert.ok(turns.gui.bindings > 0 && turns.gui.events > 0 && turns.gui.asyncImports === 0, JSON.stringify(turns.gui));
+	assert.ok(turns.storage.asyncImports > 0 && turns.storage.bindings === 0 && turns.storage.events === 0, JSON.stringify(turns.storage));
+	const features = key => firmwareOwnerTurnFeatures(firmwareOwnerTurn(lowering, { ownerTurn: turns[key] }, [], false));
+	assert.deepEqual(features('idle'), ['fixed-no-native-async', 'fixed-no-bindings', 'fixed-no-events', 'fixed-no-instruction-count']);
+	assert.deepEqual(features('gui'), ['fixed-no-native-async', 'fixed-no-instruction-count']);
+	assert.deepEqual(features('storage'), ['fixed-no-bindings', 'fixed-no-events', 'fixed-no-instruction-count']);
+	// A console reader (test mode, profiling) keeps the instruction count.
+	assert.ok(firmwareOwnerTurn(lowering, { ownerTurn: turns.idle }, [], true).instructionCount);
+});
+
+// Paired section fixtures: a headless image omits every section reader, a
+// GUI image keeps its widget, font, touch and display readers, and mounting
+// storage keeps the drive reader. Linked evidence is the reader's own name.
+const sectionReaders = {
+	assets: '<uvm_runtime::assets::Assets>::read::<false>',
+	resources: '<uvm_runtime::resources::Resource>::read_table::<false>',
+	storage: 'uvm_runtime::storage_config::read',
+	fonts: '<uvm_runtime::fonts::Fonts>::read::<false>',
+	'audio-config': '<uvm_runtime::audio::Config>::read',
+	peripherals: 'uvm_runtime::peripherals::read',
+	'widget-records': 'uvm_runtime::widgets::validate_tree',
+	touch: '<uvm_runtime::hardware::Hardware>::read_touch',
+	'display-orientation': '<uvm_runtime::hardware::Hardware>::read_display_orientation',
+};
+
+test('fixed section readers follow paired fixtures of the verified description', () => {
+	const lowering = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const all = Object.keys(sectionReaders);
+	const expected = {
+		idle: all,
+		gui: all.filter(name => !['fonts', 'widget-records', 'display-orientation'].includes(name)),
+		storage: all.filter(name => name !== 'storage'),
+	};
+	for (const [key, [source, fileName]] of Object.entries(ownerTurnFixtures)) {
+		const description = describePackage(artifact(source, { fileName }).binary);
+		const sections = firmwareFixedSections(lowering, description);
+		assert.deepEqual(sections, { version: 1, omitted: expected[key] }, key);
+		assert.deepEqual(firmwareFixedSectionFeatures(sections), expected[key].map(name => 'fixed-no-' + name), key);
+		// The retained readers are the positive control.
+		const manifest = { ...lowering, fixedSections: sections };
+		const kept = all.filter(name => !sections.omitted.includes(name)).map(name => `42000000 T ${sectionReaders[name]}`).join('\n');
+		assert.deepEqual(validateFirmwareFixedSections(manifest, description, kept), sections, key);
+		for (const name of all) {
+			const symbols = sections.omitted.includes(name) ? `${kept}\n42000100 T ${sectionReaders[name]}` : kept.replace(`T ${sectionReaders[name]}`, 'T other');
+			assert.throws(() => validateFirmwareFixedSections(manifest, description, symbols), sections.omitted.includes(name) ? /Omitted/ : /Missing/, `${key} ${name}`);
+		}
+		// VM and legacy builds read every section.
+		assert.deepEqual(firmwareFixedSections({ ...lowering, legacyLowering: true }, description).omitted, [], key);
+		assert.throws(() => validateFirmwareFixedSections({ ...manifest, fixedSections: { version: 1, omitted: [] } }, description, kept), /disagree/, key);
+	}
+});
+
+// Paired font fixtures: the same screen without and with a bold style. Only
+// the second can select the default bold face, so only it packages one.
+test('font faces follow paired fixtures of the verified description', () => {
+	const screen = style => [`import {View,Text,render} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display';
+		const display=createDisplay();render(App,{display});
+		function App(){return <View><Text${style}>Title</Text></View>;}`, 'fonts.tsx'];
+	const selections = {};
+	for (const [label, style, bold] of [['normal', '', false], ['bold', ' style={{fontWeight:"bold"}}', true]]) {
+		const [source, fileName] = screen(style);
+		const description = describePackage(artifact(source, { fileName }).binary);
+		assert.deepEqual(description.fontSelection, { version: 1, bold }, label);
+		assert.deepEqual(description.fontFamilies, [{ normal: 0, bold: bold ? 1 : 0 }], label);
+		selections[label] = validateFirmwareFontSelection(description);
+		assert.deepEqual(selections[label], { version: 1, bold, faces: bold ? 2 : 1 }, label);
+		assert.deepEqual(firmwareSelectableFontFaces(description), bold ? [0, 1] : [0], label);
+		// A table with a face no style can select must be rebuilt.
+		const forged = { ...description, fonts: [...description.fonts, description.fonts[0]] };
+		assert.throws(() => validateFirmwareFontSelection(forged), /no style can select/, label);
+		assert.throws(() => validateFirmwareFontSelection({ ...description, fontSelection: undefined }), /rebuild/, label);
+	}
+	assert.equal(validateFirmwareFontSelection({ fonts: [] }), undefined);
+});
+
+// Paired math fixtures: each selector group links its own out-of-line arm.
+test('math groups follow paired fixtures of the verified description', () => {
+	const lowering = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const math = source => {
+		const description = describePackage(artifact(`const n = Number('2.5'); console.log(${source});`).binary);
+		return [description, firmwareFixedValueFeatures(lowering, description.valueOperations, description.languageFeatures).filter(name => name.startsWith('fixed-no-math'))];
+	};
+	const groups = ['rounding', 'sqrt', 'trig', 'tan', 'log', 'exp', 'parse-int', 'parse-float'];
+	const [none, noneFeatures] = math('n');
+	assert.deepEqual(noneFeatures, ['fixed-no-math']);
+	for (const [label, source, used] of [
+		['abs', 'Math.abs(n)', []], ['floor', 'Math.floor(n)', ['rounding']], ['sqrt', 'Math.sqrt(n)', ['sqrt']],
+		['trig', 'Math.sin(n) + Math.cos(n)', ['trig']], ['log', 'Math.log(n) + Math.exp(n)', ['log', 'exp']],
+		['parse', "parseInt('7', 10) + parseFloat('1.5')", ['parse-int', 'parse-float']],
+	]) {
+		const [description, features] = math(source);
+		assert.deepEqual(features, groups.filter(name => !used.includes(name)).map(name => 'fixed-no-math-' + name), label);
+		const linked = ['math', ...used.map(name => 'math_' + name.replace('-', '_'))].map(name => `42000000 t uvm_runtime::values::${name}`).join('\n');
+		const manifest = { ...lowering };
+		assert.doesNotThrow(() => validateFirmwareFixedValueSymbols(manifest, description, linked), label);
+		assert.throws(() => validateFirmwareFixedValueSymbols(manifest, none, linked), /Unused fixed value helper/, label);
+	}
+});
+
+// Paired GUI fixtures: Progress bars, rings, Sliders and Gauges select exactly
+// their LVGL widgets, and only native controls select the renderer's decoder.
+const guiFixture = body => [`import {View,Text,Progress,Slider,state,render} from '@silicts/ui';
+	import {Gauge} from '@silicts/widgets';
+	import {createDisplay} from '@silicts/display';
+	const display=createDisplay();render(App,{display});
+	function App(){const level=state(40);return <View><Text>{level.value}</Text>${body}</View>;}`, 'gui.tsx'];
+const guiSelectionFixtures = {
+	text: [guiFixture(''), [], false],
+	bar: [guiFixture('<Progress value={level.value} />'), ['bar'], false],
+	ring: [guiFixture('<Progress value={level.value} variant="ring" />'), ['arc'], false],
+	slider: [guiFixture('<Slider value={level.value} onChange={value=>level.value=value} />'), ['bar', 'slider'], false],
+	gauge: [guiFixture('<Gauge value={level.value} label="Level" />'), ['arc'], true],
+};
+
+test('arc, bar, slider and the native control decoder follow paired GUI fixtures', () => {
+	for (const [label, [[source, fileName], optional, nativeControls]] of Object.entries(guiSelectionFixtures)) {
+		const description = describePackage(artifact(source, { fileName }).binary);
+		const progress = description.widgets.filter(widget => widget.kind === 'Progress');
+		if (label === 'bar' || label === 'ring') assert.deepEqual(progress.map(widget => widget.variant), [label], label);
+		const plan = firmwareWidgets(description);
+		assert.equal(plan.version, 2, label);
+		assert.deepEqual(plan.components, ['button', 'image', 'label', ...optional].sort(), label);
+		assert.equal(plan.nativeControls, nativeControls, label);
+		const header = firmwareWidgetHeader(plan);
+		for (const component of ['arc', 'bar', 'slider'])
+			assert.match(header, new RegExp(`#define UVM_LVGL_USE_${component.toUpperCase()} ${Number(optional.includes(component))}\\n`), label);
+		// Linked evidence: the selected constructors and nothing else.
+		const linked = ['lv_draw_sw_blend_image_to_rgb565', 'lv_flex_init', ...optional.map(name => `lv_${name}_create`),
+			...(nativeControls ? ['<uvm_lvgl::records::ControlConfig>::decode', 'uvm_lvgl::controls::validate', '<uvm_lvgl::controls::Data>::new'] : [])];
+		const symbols = linked.map(name => `42000000 T ${name}`).join('\n');
+		assert.deepEqual(validateFirmwareWidgetSymbols(symbols, plan).selected, optional, label);
+		for (const extra of ['lv_arc_create', 'lv_bar_create', 'lv_slider_create', 'lv_grid_init', 'lv_label_set_text_fmt'].filter(name => !linked.includes(name)))
+			assert.throws(() => validateFirmwareWidgetSymbols(`${symbols}\n42000000 T ${extra}`, plan), /unused LVGL/, `${label} ${extra}`);
+		assert.throws(() => validateFirmwareWidgetSymbols(`${symbols}\n42000000 T ${nativeControls ? 'lv_draw_sw_blend_color_to_al88' : 'uvm_lvgl::controls::validate'}`, plan), /unused/, label);
+	}
+});
+
+// Paired native-library fixtures: one networked GUI package built with no
+// library, a library that declares no platform needs, one that needs IPv6, grid
+// layout and L8 blending, and one that declares nothing (it may include lwIP
+// or LVGL headers). lwIP IPv6, LVGL grid and the L8, AL88 and I1 blend formats
+// are omitted unless a linked library needs them, and the manifest names it.
+const networkGui = [`import {View,Text,render} from '@silicts/ui';
+	import {createDisplay} from '@silicts/display';
+	import * as wifi from '@silicts/wifi';
+	const display=createDisplay();render(App,{display});
+	function App(){return <View><Text>Network</Text></View>;}
+	await wifi.connect({ssid:'SilicTS'});
+	console.log('connected');`, 'network-gui.tsx'];
+
+test('IPv6, LVGL grid and extra blend formats follow paired native-library fixtures', async () => {
+	const description = describePackage(artifact(networkGui[0], { fileName: networkGui[1] }).binary);
+	const features = firmwareFeatures(description), imports = description.nativeImports ?? [];
+	assert.ok(features.gui && features.network, JSON.stringify(features));
+	const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+	const scratch = mkdtempSync(join(root, 'out', 'platform-needs-'));
+	const exportId = 'native.panel-tool.draw.0123456789abcdef';
+	// A project library installed as bind would install it, for the board only.
+	function project(name, platformNeeds) {
+		const directory = join(scratch, name), library = join(directory, '.uvm', 'libraries', 'panel-tool');
+		mkdirSync(library, { recursive: true });
+		writeFileSync(join(library, 'binding.json'), JSON.stringify({ format: 'uvm-native-binding-v1', id: 'panel-tool', module: '@silicts-libs/panel-tool',
+			language: 'c', targets: ['esp32s3'], header: join(directory, 'panel.h'), abiVersion: 2, sources: [], includeDirectories: [directory], defines: [],
+			revision: 'fixture', ...(platformNeeds ? { platformNeeds } : {}),
+			exports: [{ name: 'draw', cName: 'draw', method: false, parameters: [], result: { type: 'void', cType: 'void' }, id: exportId, version: 1 }] }));
+		writeFileSync(join(directory, 'uvm.lock.json'), JSON.stringify({ format: 'uvm-libraries-v1', libraries: [{ id: 'panel-tool', manifest: '.uvm/libraries/panel-tool/binding.json', provider: 'local' }] }));
+		return directory;
+	}
+	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+	const cases = {
+		// The library is installed but not imported, so it is not linked.
+		none: [project('none', []), [], { declared: null, ipv6: false, grid: false, formats: [] }],
+		declaredNone: [project('declared-none', []), [exportId], { declared: true, needs: [], ipv6: false, grid: false, formats: [] }],
+		needs: [project('needs', ['lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6']), [exportId], { declared: true, needs: ['lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'], ipv6: true, grid: true, formats: ['al88', 'l8'] }],
+		undeclared: [project('undeclared'), [exportId], { declared: false, needs: all, ipv6: true, grid: true, formats: ['al88', 'i1', 'l8'] }],
+	};
+	try {
+		for (const [label, [directory, extra, expected]] of Object.entries(cases)) {
+			const build = await prepareNativeBuild(directory, { target: 'esp32s3', directory: join(directory, 'native'), usedImports: [...imports.map(binding => binding.name), ...extra] });
+			// The verifier accepts exactly the builder's per-library record.
+			const libraryNeeds = validateFirmwareNativeLibraryNeeds(build.platformNeeds, build.libraries);
+			assert.deepEqual(libraryNeeds, expected.declared === null ? [] : [{ id: 'panel-tool', declared: expected.declared, needs: expected.needs }], label);
+			const nativeLibraries = projectLibraryIds(build.libraries), linked = expected.declared === null ? [] : ['panel-tool'];
+			// lwIP: the IPv4-only overlay, the recorded reason and the linked stack.
+			const network = firmwareNetworkSelection(features, imports, libraryNeeds);
+			assert.deepEqual([network.ipv6, network.ipv6NeededBy], [expected.ipv6, expected.ipv6 ? linked : []], label);
+			assert.equal(firmwareNetworkSdkconfigOverlays(features, imports, libraryNeeds).includes('sdkconfig.ipv4-only.defaults'), !expected.ipv6, label);
+			const ip4 = '42000000 T ip4_input\n', ip6 = '42000100 T ip6_input\n42000200 T nd6_tmr\n';
+			const options = { nativeImports: imports, nativeLibraries, libraryNeeds };
+			assert.deepEqual(validateFirmwareNetworkSelection(network, features, ip4 + (expected.ipv6 ? ip6 : ''), options), network, label);
+			assert.throws(() => validateFirmwareNetworkSelection(network, features, ip4 + (expected.ipv6 ? '' : ip6), options), /IPv6/, label);
+			// LVGL: the generated switches and the linked grid and blend functions.
+			const plan = firmwareWidgets(description, { nativeLibraries, libraryNeeds });
+			assert.deepEqual(validateFirmwareWidgets(plan, description, { nativeLibraries, libraryNeeds }), plan, label);
+			assert.deepEqual(plan.lvglNeededBy, { grid: expected.grid ? linked : [], ...Object.fromEntries(['al88', 'i1', 'l8'].map(format => [format, expected.formats.includes(format) ? linked : []])) }, label);
+			const header = firmwareWidgetHeader(plan);
+			assert.match(header, new RegExp(`#define UVM_LVGL_USE_GRID ${Number(expected.grid)}\n`), label);
+			for (const format of ['al88', 'i1', 'l8']) assert.match(header, new RegExp(`#define UVM_LVGL_DRAW_SW_${format.toUpperCase()} ${Number(expected.formats.includes(format))}\n`), label);
+			const optional = plan.components.filter(component => !['button', 'image', 'label'].includes(component));
+			const kept = [...(expected.grid ? ['lv_grid_init'] : []), ...expected.formats.flatMap(format => [`lv_draw_sw_blend_image_to_${format}`, `lv_draw_sw_blend_color_to_${format}`])];
+			const symbols = ['lv_draw_sw_blend_image_to_rgb565', 'lv_flex_init', ...optional.map(name => `lv_${name}_create`), ...kept].map(name => `42000000 T ${name}`).join('\n');
+			assert.doesNotThrow(() => validateFirmwareWidgetSymbols(symbols, plan, { nativeLibraries }), label);
+			if (kept.length) assert.throws(() => validateFirmwareWidgetSymbols(symbols.replace(`T ${kept[0]}`, 'T other'), plan, { nativeLibraries }), /missing LVGL/, label);
+			else assert.throws(() => validateFirmwareWidgetSymbols(`${symbols}\n42000000 T lv_grid_init`, plan, { nativeLibraries }), /unused LVGL code/, label);
+		}
+	} finally { rmSync(scratch, { recursive: true, force: true }); }
+});
+
+// The selection records tools/firmware.mjs writes, built from the same
+// derivations, with placeholders where only presence matters.
+function currentFirmwareRecords(description, mode) {
+	const lowering = mode === 'aot' ? { nativeDispatch: 'fast-only', aotAbiVersion: 9, legacyLowering: false } : {};
+	const features = firmwareFeatures(description), fixed = mode === 'aot' ? lowering : undefined;
+	const manifest = { mode, nativeLibraries: [], flashLayout: 'reference-4m', console: {}, driverPackages: [],
+		packageValidation: { version: mode === 'aot' ? 3 : 2 }, cxxRuntime: {}, runtimeExecution: 'native-only', ...lowering,
+		buildOptions: {}, debug: { pathPrefixes: { version: 1, prefixes: [] } }, testMode: false, consoleInput: false, features,
+		cycleCollector: 'retained', entryScratch: true, ownerTurn: {}, fixedSections: {}, nativeLibraryNeeds: [], nativeData: false,
+		audioDecoders: {}, videoDecoder: {}, guiWidgets: firmwareWidgets(description), fonts: description.fonts ?? [],
+		fontValidation: 'build-time', fontCacheBytesPerInstance: 0, storage: [] };
+	if (description.application?.boardPolicy) manifest.hardware = description.application;
+	const ownerJobs = firmwareOwnerJobs(fixed, description), io = firmwareIoSelection(fixed, description, []);
+	if (ownerJobs) manifest.ownerJobs = ownerJobs;
+	if (io) manifest.ioSelection = io;
+	if (features.network) manifest.networkSelection = firmwareNetworkSelection(features, description.nativeImports ?? [], []);
+	const fonts = validateFirmwareFontSelection(description);
+	if (fonts) manifest.fontSelection = fonts;
+	return manifest;
+}
+
+test('firmware from a current package must carry every current selection record', () => {
+	const cases = { idle: ownerTurnFixtures.idle, gui: ownerTurnFixtures.gui, network: networkGui };
+	const present = {};
+	for (const [label, [source, fileName]] of Object.entries(cases)) {
+		const description = describePackage(artifact(source, { fileName }).binary);
+		for (const mode of ['aot', 'vm']) {
+			const manifest = currentFirmwareRecords(description, mode), tag = `${label} ${mode}`;
+			assert.equal(validateFirmwareManifestRecords(manifest, 38, description), true, tag);
+			// Each absent record would skip its link proof, so each is rejected.
+			const records = Object.keys(manifest).filter(name => name !== 'mode' && name !== 'nativeLibraries' && name !== 'debug');
+			for (const name of records) {
+				const { [name]: _removed, ...rest } = manifest;
+				assert.throws(() => validateFirmwareManifestRecords(rest, 38, description), new RegExp(`records \\(${name}\\)`), `${tag} ${name}`);
+			}
+			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, debug: {} }, 38, description), /debug\.pathPrefixes/, tag);
+			// Older layouts of versioned records skip newer link proofs.
+			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, packageValidation: { version: 1 } }, 38, description), /packageValidation version/, tag);
+			if (manifest.networkSelection) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, networkSelection: { ...manifest.networkSelection, version: 2 } }, 38, description), /networkSelection version 3/, tag);
+			if (manifest.guiWidgets) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, guiWidgets: { ...manifest.guiWidgets, version: 1 } }, 38, description), /guiWidgets version 2/, tag);
+			// Older package versions keep their optional records.
+			assert.equal(validateFirmwareManifestRecords({}, 37, description), false, tag);
+			present[tag] = records;
+		}
+	}
+	// The conditional records follow the verified package.
+	assert.ok(!present['idle aot'].includes('fontSelection') && !present['idle aot'].includes('networkSelection'), present['idle aot'].join());
+	assert.ok(present['gui aot'].includes('fontSelection') && present['gui aot'].includes('hardware'), present['gui aot'].join());
+	assert.ok(present['network aot'].includes('networkSelection'), present['network aot'].join());
+	assert.ok(present['idle aot'].includes('aotAbiVersion') && !present['idle vm'].includes('aotAbiVersion'));
+	assert.throws(() => validateFirmwareManifestRecords({}, 38, undefined), /verified package description/);
+});
+
+// Linked pair: SILICTS_OWNER_TURN_FIRMWARE has every owner-turn gate enabled,
+// SILICTS_OWNER_TURN_CONTROL_FIRMWARE keeps them (for example an async GUI).
+for (const [label, directory] of [
+	['gated', process.env.SILICTS_OWNER_TURN_FIRMWARE],
+	['control', process.env.SILICTS_OWNER_TURN_CONTROL_FIRMWARE],
+]) {
+	if (!directory) continue;
+	test(`owner-turn ${label} firmware links exactly its selected paths`, async () => {
+		const { ensureEspTools } = await import('../tools/setup-esp.mjs');
+		const { firmwareDisassembler } = await import('../tools/verify-firmware.mjs');
+		const manifest = JSON.parse(readFileSync(join(directory, 'firmware.json'), 'utf8'));
+		const description = describePackage(readFileSync(join(directory, 'application.uvm')));
+		const tools = await ensureEspTools();
+		const tool = name => join(dirname(tools.gcc), basename(tools.gcc).replace(/gcc(\.exe)?$/, name + '$1'));
+		const elf = join(directory, 'firmware.elf');
+		const symbols = spawnSync(tool('nm'), ['-C', '--defined-only', elf], { env: tools.env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout;
+		validateFirmwareOwnerTurn(manifest, description, symbols, firmwareDisassembler(tool('nm'), tool('objdump'), elf, tools.env));
+		const gates = ['nativeAsync', 'bindings', 'events', 'instructionCount'].map(key => manifest.ownerTurn[key]);
+		if (label === 'gated') assert.deepEqual(gates, [false, false, false, false]);
+		else assert.ok(gates.some(Boolean), JSON.stringify(manifest.ownerTurn));
+	});
+}
 
 function checkMixedFeatures(directory) {
 	const image = JSON.parse(readFileSync(join(directory, 'firmware.json'), 'utf8'));

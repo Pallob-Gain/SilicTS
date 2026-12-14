@@ -115,6 +115,8 @@ pub fn valid_font_path(path: &str) -> bool {
 
 impl Fonts {
     /// `CHECKED` as in `Assets::read`: fixed images skip embedded faces.
+    // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
+    #[cfg_attr(target_os = "espidf", inline(never))]
     pub(super) fn read<const CHECKED: bool>(
         reader: &mut Reader<'_>,
         widgets: usize,

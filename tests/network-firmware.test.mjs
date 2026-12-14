@@ -545,14 +545,16 @@ test('ESP HTTP server code, state and dispatch are compiled only for the HTTP se
 		assert.match(kept, /fail\(j,"Unknown ESP network operation"\)/);
 		assert.equal(/\btls_operation\b/.test(kept), groups.includes('TLS'));
 	}
-	for (const groups of [['HTTP_SERVER'], ['HTTP_SERVER', 'WEBSOCKET'], ['HTTP_SERVER', 'TLS'], ['HTTP_SERVER', 'TCP', 'TLS', 'UDP', 'WEBSOCKET']]) {
+	for (const groups of [['HTTP_SERVER'], ['HTTP_SERVER', 'WEBSOCKET'], ['HTTP_SERVER', 'TLS'], ['HTTP_SERVER', 'TLS', 'TLS_SERVER', 'HTTPS_SERVER'],
+		['HTTP_SERVER', 'TCP', 'TLS', 'TLS_SERVER', 'HTTPS_SERVER', 'UDP', 'WEBSOCKET']]) {
 		const result = preprocessNetwork(groups), label = groups.join('+');
 		assert.equal(result.status, 0, result.stderr);
 		const kept = result.stdout;
 		for (const name of ['httpd_start', 'httpd_stop', 'http_operation', 'listen_http', 'http_handler', 'request_metadata', 'retry_http_wakeup'])
 			assert.match(kept, new RegExp(`\\b${name}\\b`), `${label} lacks ${name}`);
-		// An HTTPS listener is the HTTP server over TLS; it needs both groups.
-		const https = groups.includes('TLS');
+		// An HTTPS listener is the HTTP server over TLS server sessions; TLS
+		// clients beside an HTTP server link no esp_https_server.
+		const https = groups.includes('HTTPS_SERVER');
 		assert.equal(/\bhttpd_ssl_start\b/.test(kept), https, label);
 		assert.equal(/op==UVM_NET_TLS_HTTP_LISTEN\)listen_http\(j\)/.test(kept), https, label);
 		assert.equal(/\bws_operation\b/.test(kept), groups.includes('WEBSOCKET'), label);
@@ -561,4 +563,28 @@ test('ESP HTTP server code, state and dispatch are compiled only for the HTTP se
 	const orphan = preprocessNetwork(['WEBSOCKET']);
 	assert.notEqual(orphan.status, 0);
 	assert.match(orphan.stderr, /WebSocket upgrades take HTTP server requests/);
+	for (const [groups, message] of [[['TLS_SERVER'], /TLS listeners are TLS streams/], [['TLS', 'HTTP_SERVER', 'HTTPS_SERVER'], /HTTPS listener is the HTTP server over TLS server sessions/]]) {
+		const invalid = preprocessNetwork(groups);
+		assert.notEqual(invalid.status, 0, groups.join('+'));
+		assert.match(invalid.stderr, message);
+	}
+});
+
+test('ESP TLS server sessions and configuration are compiled only for a linked TLS listener', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 30000,
+}, () => {
+	assert.ok(!missing, missing);
+	for (const groups of [['TLS'], ['TLS', 'UDP'], ['TLS', 'TCP'], ['TLS', 'TLS_SERVER'], ['HTTP_SERVER', 'TLS', 'TLS_SERVER', 'HTTPS_SERVER']]) {
+		const result = preprocessNetwork(groups), label = groups.join('+');
+		assert.equal(result.status, 0, result.stderr);
+		const kept = result.stdout, server = groups.includes('TLS_SERVER');
+		for (const name of ['esp_tls_server_session_init', 'esp_tls_server_session_continue_async', 'esp_tls_server_session_delete', 'esp_tls_cfg_server_t', 'tls_server_config', 'tls_config_copy'])
+			assert.equal(new RegExp(`\\b${name}\\b`).test(kept), server, `${label} ${name}`);
+		// Raw TLS listeners share the IPv4 stream listener with direct TCP.
+		assert.equal(/\bstream_listen\b/.test(kept), server || groups.includes('TCP'), label);
+		assert.equal(kept.includes('TLS server support is not linked'), !server, label);
+		// Clients keep connect, read, write, info and close.
+		for (const name of ['esp_tls_conn_new_async', 'esp_tls_conn_destroy', 'tls_operation']) assert.match(kept, new RegExp(`\\b${name}\\b`), `${label} ${name}`);
+	}
 });

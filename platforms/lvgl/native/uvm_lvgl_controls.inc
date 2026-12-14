@@ -110,7 +110,9 @@ static void control_event(lv_event_t *event) {
     if(slot->kind==2 && code==LV_EVENT_CLICKED) queue_event(slot,1,0,NULL);
     if(code!=LV_EVENT_VALUE_CHANGED) return;
     switch(slot->kind) {
+#if LV_USE_SLIDER
         case 6: queue_event(slot,2,(lv_slider_get_value(slot->child)+50)/100,NULL); break;
+#endif
 #if LV_USE_TEXTAREA
         case 7: queue_event(slot,5,0,lv_textarea_get_text(slot->obj)); break;
 #endif
@@ -267,6 +269,19 @@ static void canvas_draw(lv_event_t *event) {
         }
     }
 }
+#if LV_USE_ARC
+/* The Gauge label is "value\nlabel". Join the two validated strings directly
+ * (labels are at most 256 bytes) instead of linking printf-style formatting. */
+static int gauge_label(lv_obj_t *label,const char *value,const char *name) {
+    size_t a=strlen(value),b=strlen(name);
+    char local[320],*text=a+b+2<=sizeof(local)?local:malloc(a+b+2);
+    if(!text) return 0;
+    memcpy(text,value,a); text[a]='\n'; memcpy(text+a+1,name,b+1);
+    lv_label_set_text(label,text);
+    if(text!=local) free(text);
+    return 1;
+}
+#endif
 static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const uvm_lvgl_widget *v) {
     const uvm_lvgl_control *c=v->control;
     if(!c) return 0;
@@ -292,7 +307,9 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
 #if LV_USE_CHART
             case 12: slot->obj=lv_chart_create(parent); break;
 #endif
+#if LV_USE_ARC
             case 13: slot->obj=lv_arc_create(parent); break;
+#endif
             case 14: slot->obj=lv_obj_create(parent); break;
 #if LV_USE_TABVIEW
             case 15: slot->obj=lv_tabview_create(parent); break;
@@ -432,15 +449,17 @@ static int upsert_control(uvm_lvgl *ctx,widget_slot *slot,lv_obj_t *parent,const
             }
             break;
 #endif
+#if LV_USE_ARC
         case 13:
             lv_obj_set_style_arc_color(obj,lv_color_hex(v->foreground&0xffffff),LV_PART_INDICATOR);
             colors(obj,v->foreground,LV_PART_KNOB,0);
             lv_arc_set_range(obj,c->minimum,c->maximum);
             lv_arc_set_value(obj,c->selected);
-            lv_label_set_text_fmt(slot->child,"%s\n%s",c->string_value?c->string_value:"",c->label?c->label:"");
+            if(!gauge_label(slot->child,c->string_value?c->string_value:"",c->label?c->label:"")) { ctx->updating--; return 0; }
             lv_obj_set_style_text_align(slot->child,LV_TEXT_ALIGN_CENTER,0);
             lv_obj_align(slot->child,LV_ALIGN_CENTER,0,0);
             break;
+#endif
 #if LV_USE_TABVIEW
         case 15:
             /* Reapplied after children exist, including the first frame. */
