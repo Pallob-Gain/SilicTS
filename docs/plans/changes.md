@@ -3517,3 +3517,18 @@ and method-call 25.4 (≤ 30), object-field-read 23.0 (≤ 30), buffer-readInt16
 
 **Revert.** Revert the NG1 commit on `ng1-integer-loops`, or build with
 `--integer-loops off` (`UVM_AOT_INTEGER_LOOPS=0`) to keep the binary64 loops.
+
+**Post-review fixes (2026-12-15).** verify-firmware now requires the `integerLoops`
+record for every fast-only ABI v9 firmware and rejects NG1 markers in any other
+`application.ll` (EFF-1). It re-emits the verified package with the host emitter and
+the builder's exact options (recorded switch, font root, native registry, and the
+source map applied by `annotateLlvm`) and requires `application.ll` and
+`application.loops.json` to equal that build byte for byte (EFF-2 to EFF-4), so
+tampered charges, calls, guards or report fields fail; the control-build policy checks
+remain. The emitter is deterministic: all eight `out/ng1/ab` firmware folders re-emit
+identically. The window guard follows an in-nest MOVE of a receiver only when the
+receiver is dead at the nest header (EFF-5; fixture `swappedWindow` is now rejected).
+A `compacted_guards` test evaluates reduced, compacted and emitted guards exactly,
+with undefined trip counts failing their condition (G1, G2). Tests:
+`tests/aot-integer-loops.test.mjs` (re-emission and tampering),
+`tests/integer-loops-aot.test.mjs` (`swappedWindow`), `intloop::compacted_guards`.

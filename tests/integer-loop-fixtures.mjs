@@ -390,6 +390,16 @@ function findByteLocal(data: Buffer, value: number, n: number): string {
 	}
 	return 'missing';
 }
+// The receiver is written in the nest: the first iteration reads first, not
+// the invariant second that the MOVE copies (EFF-5). Never versioned.
+function swappedWindow(first: Buffer, second: Buffer, value: number, n: number): string {
+	let data = first;
+	for (let i = 0; i < n; i++) {
+		if (data[i] === value) return 'found ' + show(i);
+		data = second;
+	}
+	return 'missing';
+}
 function labelled(n: number): string {
 	let hits = 0;
 	let r = 0;
@@ -668,6 +678,7 @@ function runCounterWrites(): void {
 function runExits(): void {
 	console.log('findByte', findByte(25, 64), findByte(99, 64), findByte(32, 0));
 	for (const [value, n] of [[25, 64], [99, 64], [32, 0], [25.5, 64], [-0, 64], [NaN, 64], [2147483648, 64]]) console.log('findByteLocal', show(value), show(n), findByteLocal(bytes, value, n));
+	for (const [value, n] of [[25, 64], [0, 3], [7, 2]]) console.log('swappedWindow', show(value), show(n), swappedWindow(Buffer.alloc(2), bytes, value, n));
 	for (const n of [4, 6, 2]) console.log('labelled', show(n), labelled(n));
 	for (const n of [4, 20]) {
 		try {

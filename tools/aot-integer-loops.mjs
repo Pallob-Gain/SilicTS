@@ -436,17 +436,31 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 }
 
 /**
- * verify-firmware entry: the manifest summary, the builder's report and the
- * firmware IR must agree, and the IR must match the control build.
+ * verify-firmware entry. Every fast-only ABI v9 firmware carries the record
+ * (`required`); others must carry no integer version. The linked IR and the
+ * report must equal, byte for byte, the host emitter's re-emission (`emitted`)
+ * of the verified package with the recorded switch, which covers every guard,
+ * charge, call and report field. The manifest summary must agree with the
+ * report, and the policy checks against the control build still apply.
  */
-export function validateFirmwareIntegerLoops(summary, { report, llvm, control }) {
-	if (summary === undefined) return undefined;
+export const INTEGER_LOOP_MARKERS = /ng1_pre_|ng1_init_|%ng1_s/;
+export function validateFirmwareIntegerLoops(summary, { report, llvm, control, emitted, required = false }) {
+	if (summary === undefined) {
+		if (required) throw new Error('Fast-only ABI v9 firmware requires an integerLoops record; rebuild the firmware');
+		if (typeof llvm === 'string' && INTEGER_LOOP_MARKERS.test(llvm))
+			throw new Error('application.ll contains integer loop versions without an integerLoops record');
+		return undefined;
+	}
 	if (typeof summary !== 'object' || summary === null || typeof summary.enabled !== 'boolean' ||
 		Object.keys(summary).length !== SUMMARY_KEYS.length + 1 || SUMMARY_KEYS.some(key => !Number.isInteger(summary[key])))
 		throw new Error('Invalid firmware integer loop manifest');
 	const parsed = readLoopReport(report, { llvm, enabled: summary.enabled });
 	if (JSON.stringify(integerLoopSummary(parsed)) !== JSON.stringify(summary))
 		throw new Error('Firmware integer loop manifest disagrees with application.loops.json');
+	if (typeof emitted?.llvm !== 'string' || typeof emitted.report !== 'string')
+		throw new Error('Firmware integer loop verification requires a re-emission of the verified package');
+	if (emitted.report !== report) throw new Error('application.loops.json differs from the host emitter\'s re-emission of the verified package');
+	if (emitted.llvm !== llvm) throw new Error('application.ll differs from the host emitter\'s re-emission of the verified package');
 	const checked = validateIntegerLoopIr({ llvm: stripLlvmDebug(llvm), control: stripLlvmDebug(control), report: parsed });
 	return { ...summary, specialized: parsed.specialized, versionedFunctions: checked.functions.length, outlined: checked.outlined,
 		binary64Replaced: checked.functions.reduce((sum, fn) => sum + fn.binary64Replaced, 0),

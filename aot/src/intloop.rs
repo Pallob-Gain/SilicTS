@@ -3094,12 +3094,19 @@ impl<'c, 'a> Nest<'c, 'a> {
         (span, needs)
     }
 
-    /// The nest-invariant register a receiver is copied from.
+    /// The nest-invariant register a receiver is copied from. A receiver
+    /// the nest writes is followed only when every write is a MOVE from one
+    /// register and the receiver is dead at the nest header: a live one could
+    /// hold its entry value when read (on the first iteration, before the
+    /// MOVE), so the window guard would check a different register.
     fn invariant_source(&self, register: usize) -> Option<usize> {
         let mut current = register;
         for _ in 0..8 {
             if !has(&self.written, current) {
                 return Some(current);
+            }
+            if self.live_in(current) {
+                return None;
             }
             let mut source = None;
             for pc in self.h..=self.e {
@@ -6414,5 +6421,536 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+// Reduced, compacted and emitted guards (G1, G2): random guards evaluated
+// exactly, where a trip count with a step below 1 or a failed leaf is
+// undefined and fails the condition that reads it, rather than making the
+// whole guard unknown. The compacted guard is the one production emits.
+#[cfg(test)]
+mod compacted_guards {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum V {
+        Val(i128),
+        /// A trip count whose step is below 1, or a failed leaf.
+        Undef,
+        /// Beyond i128 (inconclusive).
+        Big,
+    }
+
+    fn math(guard: &Guard, leaves: &[Option<i64>]) -> Vec<V> {
+        let mut values: Vec<V> = Vec::with_capacity(guard.nodes.len());
+        for node in &guard.nodes {
+            let get = |id: NodeId| values[id.index()];
+            let bin = |a: NodeId, b: NodeId, f: &dyn Fn(i128, i128) -> Option<i128>| match (
+                get(a),
+                get(b),
+            ) {
+                (V::Undef, _) | (_, V::Undef) => V::Undef,
+                (V::Val(x), V::Val(y)) => f(x, y).map_or(V::Big, V::Val),
+                _ => V::Big,
+            };
+            let value = match *node {
+                Node::Const(value) => V::Val(value.into()),
+                Node::Fail => V::Undef,
+                Node::Leaf(index) => leaves[index as usize].map_or(V::Undef, |v| V::Val(v.into())),
+                Node::Add(a, b) => bin(a, b, &|x, y| x.checked_add(y)),
+                Node::Sub(a, b) => bin(a, b, &|x, y| x.checked_sub(y)),
+                Node::Mul(a, b) => bin(a, b, &|x, y| x.checked_mul(y)),
+                Node::Min(a, b) => bin(a, b, &|x, y| Some(x.min(y))),
+                Node::Max(a, b) => bin(a, b, &|x, y| Some(x.max(y))),
+                Node::Trip { begin, limit, step } => match (get(begin), get(limit), get(step)) {
+                    (V::Undef, _, _) | (_, V::Undef, _) | (_, _, V::Undef) => V::Undef,
+                    (_, _, V::Val(s)) if s < 1 => V::Undef,
+                    (V::Val(b), V::Val(l), V::Val(s)) => trip_range(b, l, s).map_or(V::Big, V::Val),
+                    _ => V::Big,
+                },
+            };
+            values.push(value);
+        }
+        values
+    }
+
+    /// Some(true/false), None when inconclusive (i128 overflow).
+    fn holds(guard: &Guard, values: &[V]) -> Option<bool> {
+        let le = |a: NodeId, b: NodeId| match (values[a.index()], values[b.index()]) {
+            (V::Val(x), V::Val(y)) => Some(x <= y),
+            (V::Undef, _) | (_, V::Undef) => Some(false),
+            _ => None,
+        };
+        let mut unknown = false;
+        for cond in &guard.conditions {
+            let truth = match cond {
+                Cond::Le(a, b) => le(*a, *b),
+                Cond::Any(terms) => {
+                    let mut result = Some(false);
+                    for (a, b) in terms {
+                        match le(*a, *b) {
+                            Some(true) => {
+                                result = Some(true);
+                                break;
+                            }
+                            None => result = None,
+                            Some(false) => {}
+                        }
+                    }
+                    result
+                }
+            };
+            match truth {
+                Some(false) => return Some(false),
+                None => unknown = true,
+                Some(true) => {}
+            }
+        }
+        if unknown {
+            None
+        } else {
+            Some(true)
+        }
+    }
+
+    fn leaf_value(leaf: Leaf, bits: &[u64], windows: &[bool]) -> Option<i64> {
+        match leaf {
+            Leaf::Integer(r) => integer_bits(bits[r]),
+            Leaf::Ceil(r) => ceil_bits(bits[r]),
+            Leaf::Floor(r) => floor_bits(bits[r]),
+            Leaf::Unsigned(r) => Some((bits[r] & 0xffff_ffff) as i64),
+            Leaf::Window { register, .. } => windows[register].then_some(0),
+        }
+    }
+
+    fn referenced(guard: &Guard, cond: &Cond, out: &mut Vec<u16>) {
+        let mut stack: Vec<NodeId> = match cond {
+            Cond::Le(a, b) => vec![*a, *b],
+            Cond::Any(terms) => terms.iter().flat_map(|(a, b)| [*a, *b]).collect(),
+        };
+        while let Some(id) = stack.pop() {
+            match guard.node(id) {
+                Node::Leaf(index) => {
+                    if !out.contains(&index) {
+                        out.push(index)
+                    }
+                }
+                Node::Add(a, b)
+                | Node::Sub(a, b)
+                | Node::Mul(a, b)
+                | Node::Min(a, b)
+                | Node::Max(a, b) => stack.extend([a, b]),
+                Node::Trip { begin, limit, step } => stack.extend([begin, limit, step]),
+                _ => {}
+            }
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+            items[(self.next() % items.len() as u64) as usize]
+        }
+    }
+
+    const CONSTS: [i64; 30] = [
+        0,
+        1,
+        -1,
+        2,
+        -2,
+        3,
+        7,
+        -7,
+        1000,
+        65535,
+        46340,
+        46341,
+        94906265,
+        94906266,
+        3037000499,
+        3037000500,
+        I32_MAX,
+        I32_MIN,
+        1 << 31,
+        1 << 32,
+        1 << 40,
+        1 << 62,
+        -(1 << 62),
+        MAX_EXACT,
+        -MAX_EXACT,
+        MAX_EXACT + 1,
+        i64::MAX,
+        i64::MIN,
+        i64::MIN + 1,
+        i64::MAX - 1,
+    ];
+
+    fn sample_double(rng: &mut Rng) -> f64 {
+        let special = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            -2.5,
+            2.5,
+            1e-310,
+            -1e-310,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            2147483647.0,
+            2147483648.0,
+            2147483646.0,
+            -2147483648.0,
+            -2147483649.0,
+            -2147483647.0,
+            2147483647.5,
+            -2147483648.5,
+            2147483646.5,
+            4294967295.0,
+            4294967296.0,
+            46340.0,
+            46341.0,
+            -46341.0,
+            94906265.0,
+            94906266.0,
+            3037000499.0,
+            3037000500.0,
+            -3037000500.0,
+            9007199254740991.0,
+            9007199254740992.0,
+            -9007199254740991.0,
+            4503599627370495.5,
+            -4503599627370495.5,
+            4503599627370496.0,
+            1073741824.0,
+            -1073741824.0,
+            3.0,
+            7.0,
+            -7.0,
+            1000.0,
+            65535.0,
+            65536.0,
+            4611686018427387904.0,
+            -4611686018427387904.0,
+        ];
+        match rng.next() % 5 {
+            0 => {
+                let magnitude = rng.next() % 54;
+                let value = (rng.next() >> (64 - magnitude.max(1))) as f64;
+                if rng.next() % 2 == 0 {
+                    -value
+                } else {
+                    value
+                }
+            }
+            1 => {
+                let base = rng.pick(&special);
+                let delta = (rng.next() % 7) as f64 - 3.0;
+                let v = base + delta;
+                if rng.next() % 4 == 0 {
+                    v + 0.5
+                } else {
+                    v
+                }
+            }
+            _ => rng.pick(&special),
+        }
+    }
+
+    #[test]
+    fn compacted_guards_keep_their_meaning() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c14);
+        // 300 rounds take about half a minute in debug; round 221 fails
+        // when a trip count with a possibly non-positive step is infallible.
+        let rounds = 300;
+        // r0, r4: Integer; r1: Ceil/Integer; r2: Floor/Integer; r3: UInt32; r5: Number; r6: window
+        let reps = [
+            Rep::Number,
+            Rep::Number,
+            Rep::Number,
+            Rep::UInt32,
+            Rep::Number,
+            Rep::Number,
+            Rep::Other,
+        ];
+        let (mut dropped, mut omitted, mut passed, mut checked_nodes) =
+            (0usize, 0usize, 0usize, 0usize);
+        for round in 0..rounds {
+            let mut g = Guard::default();
+            let mut nodes = vec![
+                g.leaf(Leaf::Integer(0)),
+                g.leaf(Leaf::Ceil(1)),
+                g.leaf(Leaf::Floor(2)),
+                g.leaf(Leaf::Unsigned(3)),
+                g.leaf(Leaf::Integer(4)),
+            ];
+            if rng.next() % 3 == 0 {
+                nodes.push(g.leaf(Leaf::Integer(1)));
+            }
+            if rng.next() % 3 == 0 {
+                nodes.push(g.leaf(Leaf::Floor(1)));
+            }
+            if rng.next() % 4 == 0 {
+                nodes.push(g.leaf(Leaf::Ceil(5)));
+            }
+            let mut steps: Vec<NodeId> = Vec::new();
+            for _ in 0..3 + rng.next() % 10 {
+                let a = rng.pick(&nodes);
+                let b = if rng.next() % 3 == 0 {
+                    g.constant(rng.pick(&CONSTS))
+                } else {
+                    rng.pick(&nodes)
+                };
+                let node = match rng.next() % 12 {
+                    0 | 1 => g.add(a, b),
+                    2 => g.sub(a, b),
+                    3 => g.mul(a, a),
+                    4 => g.mul(a, b),
+                    5 => g.min(a, b),
+                    6 => g.max(a, b),
+                    7 => g.negate(a),
+                    8 => {
+                        let k = rng.pick(&[
+                            1i64,
+                            -1,
+                            2,
+                            -2,
+                            3,
+                            -3,
+                            1 << 31,
+                            -(1 << 31),
+                            i64::MAX,
+                            i64::MIN,
+                            MAX_EXACT,
+                        ]);
+                        g.offset(a, k)
+                    }
+                    9 => {
+                        // An analysis-like step: k * leaf, 1 <= step.
+                        let k = g.constant(rng.pick(&[1i64, -1, 2, -2, 3, 4, -4]));
+                        let leaf = rng.pick(&nodes);
+                        let step = g.mul(k, leaf);
+                        steps.push(step);
+                        step
+                    }
+                    _ => {
+                        let step = match rng.next() % 3 {
+                            0 => g.constant(1 + (rng.next() % 5) as i64),
+                            1 if !steps.is_empty() => rng.pick(&steps),
+                            _ => b,
+                        };
+                        let limit = rng.pick(&nodes);
+                        g.trip(a, limit, step)
+                    }
+                };
+                nodes.push(node);
+            }
+            if rng.next() % 3 == 0 {
+                let w = g.leaf(Leaf::Window {
+                    register: 6,
+                    kinds: BYTE_VIEWS,
+                });
+                let zero = g.constant(0);
+                g.require(&[Cond::Le(w, zero)]);
+            }
+            for &step in &steps {
+                if rng.next() % 2 == 0 {
+                    let one = g.constant(1);
+                    g.require(&[Cond::Le(one, step)]);
+                }
+            }
+            for _ in 0..2 + rng.next() % 8 {
+                let node = rng.pick(&nodes);
+                let k = g.constant(rng.pick(&CONSTS));
+                let other = rng.pick(&nodes);
+                let third = rng.pick(&nodes);
+                let cond = match rng.next() % 8 {
+                    0 | 1 => Cond::Le(node, k),
+                    2 => Cond::Le(k, node),
+                    3 => Cond::Le(node, other),
+                    4 => Cond::Any(vec![(node, k), (other, node)]),
+                    5 => {
+                        let (one, minus, zero) = (g.constant(1), g.constant(-1), g.constant(0));
+                        Cond::Any(vec![(one, node), (other, minus), (zero, third)])
+                    }
+                    6 => {
+                        let max_trip = g.constant(MAX_TRIP);
+                        Cond::Le(node, max_trip)
+                    }
+                    _ => {
+                        let (lo, hi) = [
+                            (I32_MIN, I32_MAX),
+                            (-MAX_EXACT, MAX_EXACT),
+                            (0, 1000),
+                            (0, u32::MAX as i64),
+                        ][(rng.next() % 4) as usize];
+                        let lo = g.constant(lo);
+                        g.require(&[Cond::Le(lo, node)]);
+                        Cond::Le(node, g.constant(hi))
+                    }
+                };
+                g.require(&[cond]);
+            }
+            let original = g.clone();
+            let mut relied: Vec<u16> = original.pinned.clone();
+            for cond in &original.conditions {
+                referenced(&original, cond, &mut relied);
+            }
+            // Leaves the version reads directly.
+            let keep: Vec<u16> = (0..original.leaves.len() as u16)
+                .filter(|_| rng.next() % 4 == 0)
+                .collect();
+            for index in &keep {
+                if !relied.contains(index) {
+                    relied.push(*index);
+                }
+            }
+            g.reduce();
+            dropped += original.conditions.len() - g.conditions.len();
+            let (compact, _) = g.compact(&keep);
+            let exact = compact.exact();
+            omitted += compact
+                .nodes
+                .iter()
+                .zip(&exact)
+                .filter(|(node, exact)| {
+                    **exact
+                        && matches!(
+                            node,
+                            Node::Add(..) | Node::Sub(..) | Node::Mul(..) | Node::Trip { .. }
+                        )
+                })
+                .count();
+            let mut text = String::new();
+            let mut allocas = String::new();
+            let result = crate::loopemit::guard_text(&mut text, &mut allocas, 0, &compact, &reps)
+                .expect("guard text");
+            for _ in 0..120 {
+                let mut bits = [0u64; 7];
+                for r in [0usize, 1, 2, 4, 5] {
+                    bits[r] = sample_double(&mut rng).to_bits();
+                }
+                bits[3] = match rng.next() % 4 {
+                    0 => rng.next() & 0xffff_ffff,
+                    1 => rng.pick(&[
+                        0u64,
+                        1,
+                        2,
+                        0x7fff_ffff,
+                        0x8000_0000,
+                        0xffff_ffff,
+                        0xffff_fffe,
+                        46341,
+                        94906266 & 0xffff_ffff,
+                    ]),
+                    _ => rng.next() >> (rng.next() % 64) & 0xffff_ffff,
+                };
+                let windows = [
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    rng.next() % 4 != 0,
+                ];
+                let values = crate::loopemit::evaluate_guard(&text, &bits, &windows);
+                let emitted = match result.strip_prefix('%') {
+                    Some(name) => values[name] == 1,
+                    None => result == "true",
+                };
+                if !emitted {
+                    continue;
+                }
+                passed += 1;
+                let leaves: Vec<Option<i64>> = original
+                    .leaves
+                    .iter()
+                    .map(|leaf| leaf_value(*leaf, &bits, &windows))
+                    .collect();
+                for &index in &relied {
+                    assert!(
+                        leaves[index as usize].is_some(),
+                        "round {round}: relied leaf {:?} fails but guard passes\noriginal {:?}\nreduced {:?}",
+                        original.leaves[index as usize],
+                        original.conditions.iter().map(|c| original.describe_cond(c)).collect::<Vec<_>>(),
+                        compact.conditions.iter().map(|c| compact.describe_cond(c)).collect::<Vec<_>>()
+                    );
+                }
+                let truth = holds(&original, &math(&original, &leaves));
+                assert_ne!(
+                    truth,
+                    Some(false),
+                    "round {round}: bits {:?}\nleaves {:?}\noriginal {:?}\nreduced {:?}",
+                    bits.iter().map(|b| f64::from_bits(*b)).collect::<Vec<_>>(),
+                    leaves,
+                    original
+                        .conditions
+                        .iter()
+                        .map(|c| original.describe_cond(c))
+                        .collect::<Vec<_>>(),
+                    compact
+                        .conditions
+                        .iter()
+                        .map(|c| compact.describe_cond(c))
+                        .collect::<Vec<_>>()
+                );
+                // Every emitted node value is its exact value.
+                let compact_leaves: Vec<Option<i64>> = compact
+                    .leaves
+                    .iter()
+                    .map(|leaf| leaf_value(*leaf, &bits, &windows))
+                    .collect();
+                let exact_values = math(&compact, &compact_leaves);
+                for (index, node) in compact.nodes.iter().enumerate() {
+                    if !matches!(
+                        node,
+                        Node::Add(..)
+                            | Node::Sub(..)
+                            | Node::Mul(..)
+                            | Node::Min(..)
+                            | Node::Max(..)
+                            | Node::Trip { .. }
+                    ) {
+                        continue;
+                    }
+                    let Some(&raw) = values.get(&format!("ng1_n0_{index}")) else {
+                        continue;
+                    };
+                    if let V::Val(x) = exact_values[index] {
+                        checked_nodes += 1;
+                        assert_eq!(
+                            raw as i64 as i128,
+                            x,
+                            "round {round}: node {} wrong ({:?})",
+                            compact.describe(NodeId(index as u32)),
+                            exact[index]
+                        );
+                    } else {
+                        panic!(
+                            "round {round}: guard passed with node {} = {:?}",
+                            compact.describe(NodeId(index as u32)),
+                            exact_values[index]
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            dropped > 0 && omitted > 0 && passed > 0 && checked_nodes > 0,
+            "{dropped} {omitted} {passed} {checked_nodes}"
+        );
     }
 }

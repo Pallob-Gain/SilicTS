@@ -152,6 +152,9 @@ test('integer loop versions keep Node values, interpreter instruction counts and
 	}
 	for (const [name, reason] of Object.entries(REJECTED))
 		assert.deepEqual(nests(app.report, name).map(nest => nest.reason), [reason], name);
+	// A receiver written in its nest (even by a MOVE from an invariant
+	// register) gets no window guard: it could check the wrong buffer.
+	assert.ok(nests(app.report, 'swappedWindow').every(nest => nest.class === 'rejected'), JSON.stringify(nests(app.report, 'swappedWindow')));
 	// The guard of a variable step requires a positive integral step: zero,
 	// negative and NaN steps take the binary64 loop.
 	const [stepped] = nests(app.report, 'stepped');
