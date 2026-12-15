@@ -1,9 +1,10 @@
 // uVM LLVM AOT build orchestration. Project license not yet selected.
 import { existsSync } from 'node:fs';
 import { constants as fsConstants } from 'node:fs';
-import { mkdir, mkdtemp, open, lstat, realpath, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, open, lstat, realpath, readFile, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
 import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
 import { aotLoweringArgs, readAotLowering } from './aot-lowering.mjs';
+import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, basename, resolve, join, extname } from 'node:path';
@@ -49,7 +50,8 @@ export function findClang(explicit) {
 
 export function parseAot(args) {
 	const result = { command: 'aot', opt: '2' };
-	const names = { '-o': 'output', '--output': 'output', '--clang': 'clang', '--opt': 'opt', '--emit-ir': 'emitIr', '--target': 'target' };
+	const names = { '-o': 'output', '--output': 'output', '--clang': 'clang', '--opt': 'opt', '--emit-ir': 'emitIr', '--target': 'target',
+		'--integer-loops': 'integerLoops', '--loop-report': 'loopReport' };
 	const seen = new Set();
 	for (let i = 0; i < args.length; i++) {
 		const argument = args[i];
@@ -63,7 +65,7 @@ export function parseAot(args) {
 			seen.add(key);
 			const value = args[++i];
 			if (!value || value.startsWith('-')) throw new Error(`Missing value for ${argument}`);
-			result[key] = ['output', 'emitIr'].includes(key) ? resolve(value) : value;
+			result[key] = ['output', 'emitIr', 'loopReport'].includes(key) ? resolve(value) : value;
 		} else if (argument.startsWith('-')) throw new Error(`Unknown AOT option: ${argument}`);
 		else if (result.input) throw new Error(`Unexpected AOT argument: ${argument}`);
 		else result.input = resolve(argument);
@@ -71,6 +73,9 @@ export function parseAot(args) {
 	if (!result.input) throw new Error('aot requires a compiled .uvm package');
 	if (!['0', '1', '2', '3', 's', 'z'].includes(result.opt)) throw new Error('AOT optimization must be 0, 1, 2, 3, s, or z');
 	if (result.target && result.target !== 'host') throw new Error('Use --target host for desktop AOT, or the firmware command for an ESP32-S3 ELF and flash image.');
+	if (result.integerLoops !== undefined && !['on', 'off'].includes(result.integerLoops)) throw new Error('--integer-loops must be on or off');
+	if (result.integerLoops !== undefined && result.legacyLowering) throw new Error('--integer-loops needs ABI v9 lowering, without --legacy-lowering');
+	if (result.loopReport && (!result.fixedShape || result.legacyLowering)) throw new Error('--loop-report needs --fixed-shape without --legacy-lowering');
 	return result;
 }
 
@@ -179,12 +184,21 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (options.target && options.target !== 'host') throw new Error('Linked AOT executables currently support only the host target');
 	if (options.fixedShape !== undefined && typeof options.fixedShape !== 'boolean') throw new Error('fixedShape must be a boolean');
 	const loweringArgs = aotLoweringArgs(options);
+	// Integer loop versions exist in the fast bodies of ABI v9 lowering, both
+	// fast-only and dual. Fast-only builds always record the coverage report;
+	// UVM_AOT_INTEGER_LOOPS=0 or integerLoops off emits the unchanged binary64
+	// loops for A/B comparison.
+	const fastOnly = options.fixedShape === true && !options.legacyLowering;
+	if (options.legacyLowering && options.integerLoops !== undefined) throw new Error('Integer loop options need ABI v9 lowering, without legacyLowering');
+	if (!fastOnly && options.loopReport !== undefined) throw new Error('The loop report needs fixedShape without legacyLowering');
+	const integerLoops = options.legacyLowering ? undefined : integerLoopsEnabled(options.integerLoops);
 	const input = resolve(options.input);
 	if (extname(input).toLowerCase() !== '.uvm') throw new Error('aot takes a compiled .uvm package; use build for TypeScript source');
 	const output = resolve(options.output ?? join(dirname(input), `${basename(input, extname(input))}${executableSuffix || '.native'}`));
 	if (output.toLowerCase() === input.toLowerCase() || extname(output).toLowerCase() === '.uvm') throw new Error('Native output must differ from the .uvm package');
 	if (process.platform === 'win32' && extname(output).toLowerCase() !== '.exe') throw new Error('Windows AOT output must have an .exe extension');
 	if (options.emitIr && [input, output, `${output}.aot.json`].some(path => path.toLowerCase() === resolve(options.emitIr).toLowerCase())) throw new Error('LLVM IR output must differ from package, executable and manifest');
+	if (options.loopReport && [input, output, `${output}.aot.json`, ...(options.emitIr ? [resolve(options.emitIr)] : [])].some(path => path.toLowerCase() === resolve(options.loopReport).toLowerCase())) throw new Error('Loop report output must differ from package, executable, manifest and IR');
 	const opt = options.opt ?? '2';
 	if (!['0', '1', '2', '3', 's', 'z'].includes(opt)) throw new Error('Invalid AOT optimization level');
 	const clang = findClang(options.clang);
@@ -206,10 +220,12 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	await regularDestination(output);
 	await regularDestination(`${output}.aot.json`);
 	if (options.emitIr) { await mkdir(dirname(resolve(options.emitIr)), { recursive: true }); await regularDestination(resolve(options.emitIr)); }
+	if (options.loopReport) { await mkdir(dirname(resolve(options.loopReport)), { recursive: true }); await regularDestination(resolve(options.loopReport)); }
 	const scratch = await mkdtemp(join(dirname(output), '.uvm-aot-'));
 	try {
 		const snapshot = join(scratch, 'application.uvm');
 		const ir = join(scratch, 'application.ll');
+		const loops = join(scratch, 'application.loops.json');
 		const host = join(scratch, 'application.rs');
 		const object = join(scratch, process.platform === 'win32' ? 'application.obj' : 'application.o');
 		const executable = join(scratch, `application${executableSuffix}`);
@@ -225,8 +241,11 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
-			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs, ...nativeArgs]);
+			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs,
+			...integerLoopArgs({ report: fastOnly ? loops : undefined, enabled: integerLoops ?? true, fixed: fastOnly, legacyLowering: options.legacyLowering }),
+			...nativeArgs]);
 		const lowering = await readAotLowering(ir, binary, options);
+		const loopReport = fastOnly ? readLoopReport(await readFile(loops, 'utf8'), { llvm: await readLlvmHeader(ir), enabled: integerLoops }) : undefined;
 		await annotateLlvmFile(ir, sourceMap);
 		const emitted = performance.now();
 		// Clang parses and verifies LLVM IR before optimization and native emission.
@@ -249,6 +268,8 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])]);
 		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
 			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual', ...lowering,
+			// Dual builds have no coverage report; record the A/B selection alone.
+			...(loopReport ? { integerLoops: integerLoopSummary(loopReport) } : integerLoops !== undefined ? { integerLoops: { enabled: integerLoops } } : {}),
 			...(linkMode === 'off' ? { testHostLto: false } : {}),
 			rustc: rustVersion.split(/\r?\n/)[0], packageSha256: createHash('sha256').update(binary).digest('hex'),
 			packageBytes: binary.length, objectBytes: (await stat(object)).size, executableBytes: (await stat(executable)).size,
@@ -259,9 +280,11 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		// the optional IR/manifest/executable set is not a filesystem transaction.
 		await writeFile(join(scratch, 'manifest.json'), JSON.stringify(manifest, null, '\t') + '\n');
 		if (options.emitIr) await rename(ir, resolve(options.emitIr));
+		if (options.loopReport) await rename(loops, resolve(options.loopReport));
 		await rename(executable, output);
 		await rename(join(scratch, 'manifest.json'), `${output}.aot.json`);
 		if (!quiet) console.log(`LLVM AOT compiled ${input}\n${output} (${manifest.executableBytes} bytes, ${triple}, -O${opt})`);
+		if (!quiet && loopReport) console.log(formatLoopReport(loopReport).split('\n')[0]);
 		return { output, runtime, manifest };
 	} finally {
 		// Only remove the exclusively-created directory immediately inside the output directory.

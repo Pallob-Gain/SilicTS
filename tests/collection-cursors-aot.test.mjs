@@ -186,9 +186,12 @@ test('typed map and set lookups and private steps preserve live iteration and pa
 		for (const op of ['map_get', 'map_has', 'set_has']) {
 			const calls = ir.split('\n').filter(line => line.includes('call i32 @uvm_aot_' + op + '_number('));
 			assert.ok(calls.length, op + ' consumes a native numeric key');
+			// A guarded integer loop version (AOT ABI v9, "Integer loop
+			// versions") repeats a lookup in its copy, whose names end in .i;
+			// both versions must consume the key natively.
 			for (const line of calls) {
-				const [, receiver, pc] = /i32 (\d+), double %lookup_key_(\d+),/.exec(line);
-				const start = ir.lastIndexOf('\npc_' + pc + ':', ir.indexOf(line));
+				const [, receiver, pc, copy = ''] = /i32 (\d+), double %lookup_key_(\d+)(\.i)?,/.exec(line);
+				const start = ir.lastIndexOf('\npc_' + pc + copy + ':', ir.indexOf(line));
 				assert.ok(start >= 0);
 				assert.ok(!ir.slice(start, ir.indexOf(line)).includes(
 					'@uvm_aot_set_number(ptr %ctx, i32 ' + (Number(receiver) + 1) + ','));

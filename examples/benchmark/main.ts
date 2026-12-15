@@ -7,11 +7,20 @@ import type { JsonValue } from '@silicts/json';
 // TARGET_MICROS, so a round stays near two seconds on an ESP32-S3 and on a
 // desktop alike. Repeated loop cases subtract the empty loop cost. The fixed
 // map sample reports inclusive time per output element, allocation included.
+// The integer loop cases (byte-scan, stepped-int16-sum, pcm-level) report
+// inclusive time per byte, sample or level() call, loop overhead included,
+// over data, run lengths, offsets and steps that change on every pass.
 const TARGET_MICROS = 50000;
 /** A multiple of ARRAY_SIZE, so array passes always cover whole arrays. */
 const MAX_OPERATIONS = 1048576;
 const ARRAY_SIZE = 256;
 const ROUND_INTERVAL_MS = 3000;
+/** One byte-scan message: a run of spaces ended by a marker that moves every pass. */
+const SCAN_BYTES = 192;
+/** The level() window: 512 16-bit samples, one 32 ms lip-sync chunk at 16 kHz. */
+const PCM_BYTES = 1024;
+/** level() reads about this many spread-out samples, as Voice Assistant does. */
+const LEVEL_SAMPLES = 16;
 
 interface Holder {
 	count: number;
@@ -361,6 +370,101 @@ function jsonTyped(count: number): number {
 	return elapsed;
 }
 
+/**
+ * Integer loop cases fill their buffers before timing. runRound's interval
+ * callback is at the limit of 32 captured values, so these cases use no
+ * module-level buffers and are selected by number rather than passed as
+ * function values (see measureLoopCase).
+ */
+function spaces(): Buffer {
+	const data = Buffer.alloc(SCAN_BYTES);
+	for (let index = 0; index < SCAN_BYTES; index++) data[index] = 32;
+	return data;
+}
+
+/** 16-bit samples with room for the moving start offsets of the stepped and level cases. */
+function samples(): Buffer {
+	const data = Buffer.alloc(PCM_BYTES + 64);
+	for (let index = 0; index + 1 < data.length; index += 2) data.writeInt16LE(((index * 977) & 0x7fff) - 16384, index);
+	return data;
+}
+
+/** Skips leading spaces of messages whose space runs change every pass; count bytes in all. */
+function byteScan(count: number): number {
+	const data = spaces();
+	const n = SCAN_BYTES;
+	let scanned = 0;
+	let pass = 0;
+	const started = timer.getMicroseconds();
+	while (scanned < count) {
+		const run = Math.min(64 + ((pass * 37) & 63), count - scanned);
+		// writeUInt8, not data[run] = 46: an element write with this computed
+		// index currently stops methodCall above from selecting its direct
+		// target (an inlined MUL) in the UVM38 lowering.
+		data.writeUInt8(46, run);
+		let i = 0;
+		while (i < n && data[i] === 32) i++;
+		data.writeUInt8(32, run);
+		scanned += i;
+		pass++;
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += scanned;
+	return elapsed;
+}
+
+/** Sums 64 samples per pass with a start offset and step that change every pass. */
+function steppedInt16Sum(count: number): number {
+	const data = samples();
+	const passes = count / 64;
+	let sum = 0;
+	const started = timer.getMicroseconds();
+	for (let pass = 0; pass < passes; pass++) {
+		const step = 1 + ((pass * 2) & 6);
+		const start = (pass & 15) * 2;
+		const samples = 64 * step;
+		for (let i = 0; i < samples; i += step) sum += data.readInt16LE(start + i * 2);
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += sum;
+	return elapsed;
+}
+
+/** Voice Assistant's level(): mean absolute deviation of about 16 spread-out samples. */
+function level(samplesBuffer: Buffer, start: number, bytes: number): number {
+	const samples = Math.floor(bytes / 2);
+	if (samples < 1) return 0;
+	const step = samples > LEVEL_SAMPLES ? Math.floor(samples / LEVEL_SAMPLES) | 1 : 1;
+	let sum = 0;
+	let count = 0;
+	for (let index = 0; index < samples; index += step) {
+		sum += samplesBuffer.readInt16LE(start + index * 2);
+		count++;
+	}
+	const mean = sum / count;
+	let deviation = 0;
+	for (let index = 0; index < samples; index += step) {
+		const value = samplesBuffer.readInt16LE(start + index * 2) - mean;
+		deviation += value < 0 ? -value : value;
+	}
+	return deviation / count;
+}
+
+/** One level() per call over a window whose first sample, offset and length change every call. */
+function pcmLevel(count: number): number {
+	const data = samples();
+	let total = 0;
+	const started = timer.getMicroseconds();
+	for (let i = 0; i < count; i++) {
+		const start = (i & 15) * 2;
+		data.writeInt16LE(((i * 40503) & 0xffff) - 32768, start);
+		total += level(data, start, PCM_BYTES - (i & 31) * 2);
+	}
+	const elapsed = timer.getMicroseconds() - started;
+	sink += total;
+	return elapsed;
+}
+
 /** Returns microseconds per operation from the first run reaching TARGET_MICROS. */
 function measure(run: (count: number) => number, first: number): number {
 	let count = first;
@@ -378,6 +482,31 @@ let round = 0;
 
 function report(name: string, micros: number): void {
 	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(micros * 1000) / 1000);
+}
+
+function runLoopCase(id: number, count: number): number {
+	if (id === 0) return byteScan(count);
+	if (id === 1) return steppedInt16Sum(count);
+	return pcmLevel(count);
+}
+
+/** measure() for the integer loop cases, which direct calls select by id. */
+function measureLoopCase(id: number, first: number): number {
+	let count = first;
+	while (true) {
+		const elapsed = runLoopCase(id, count);
+		if (elapsed >= TARGET_MICROS || count >= MAX_OPERATIONS) return elapsed / count;
+		let grow = 100;
+		if (elapsed > 0) grow = Math.ceil((TARGET_MICROS * 1.2) / elapsed);
+		grow = Math.max(2, Math.min(100, grow));
+		count = Math.min(count * grow, MAX_OPERATIONS);
+	}
+}
+
+function runIntegerLoopCases(): void {
+	report('byte-scan', measureLoopCase(0, ARRAY_SIZE));
+	report('stepped-int16-sum', measureLoopCase(1, ARRAY_SIZE));
+	report('pcm-level', measureLoopCase(2, 16));
 }
 
 function runRound(): void {
@@ -406,6 +535,7 @@ function runRound(): void {
 	report('json-typed', measure(jsonTyped, 16) - loop);
 	report('array-map-inclusive', arrayMap());
 	report('clock-read', measure(readClock, 16) - loop);
+	runIntegerLoopCases();
 	report('round-ms', (timer.getMicroseconds() - started) / 1000);
 }
 

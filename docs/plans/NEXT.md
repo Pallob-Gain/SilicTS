@@ -33,6 +33,17 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 
 ## Handoff on 2026-12-15 (read this first)
 
+**NG1 is on local `dev`. NG2 is held.** Start with the [gate results](design/wave1-es3c28p.md) and the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10). The instructions below from 08:50 describe the original run. Do not repeat step 3 against those pre-fix images.
+
+1. Keep the accepted integer-loop implementation as the control. Its compiler now skips guarded copies for simple fills that still convert the counter for a boxed collection write. The profile, extended recheck in both orders, test-mode GUI actions and offline Music checks are complete. COM46 was restored and verified. The office COM8 restore in step 6 remains pending until that board is available.
+2. Continue the allocator work from local `wave1-integration` (`a902a06ba`, tested code `53b1a9aa7`), in the `ng2-allocator` worktree. Bring the accepted NG1 cost change and documentation forward before new measurements. Preserve the H1 to H5 fixes and reconcile the change logs. Keep the integration-only allocator options and verifier off `dev` until the failed gates are fixed. Profile the first eight inserts and free internal memory after churn. Rebuild affected images and compare against the accepted NG1 control. Check the three suite ratios, all NG2 targets, memory, the 70-minute run and the interactive gates before merging. Never reuse a session summary as evidence for a changed image.
+3. N1 steps 0 to 3 are prepared independently on local `n1-frontend` (`f7bb5ce30`). This branch includes the comparison model, conversion rules, representation separation and declaration work. It has not switched user programs to the new types. Keep the switch for the scheduled format change. Do not redo these commits on `dev`.
+4. Use [the revised merge order](design/numeric/waves.md#83-merge-order-for-wave-2) for the base pin and T1, then integrate the reviewed N1 preparation. The full test run stays in wave 6. Preserve the local-only policy and private-file restrictions below.
+
+## Original handoff at 08:50 CST
+
+**Archived starting point.** The current handoff above supersedes these original status and restart instructions.
+
 Final state at 08:50 CST. The user stopped the work here and continues with Codex. Nothing runs in the background, no
 board lock is held, and all results named below are on disk.
 
@@ -176,7 +187,7 @@ backup. It may hold credentials too. Hold `out/com8.lock` meanwhile.
   commits. Rewrite those messages before merging either.
 - The [other rules](README.md#rules-for-whoever-continues) and [AGENTS.md](../../AGENTS.md) apply as well.
 
-The sections below are older background. Where they disagree with this handoff, the handoff is right.
+The sections below are older background. Follow the current handoff above for the latest status.
 
 ### NG1 integer loop nests
 

@@ -2526,6 +2526,21 @@ impl Analysis {
 }
 
 impl Analysis {
+    /// Register representations for the integer loop analysis (intloop.rs).
+    /// Read-only: the per-register kinds and the emitted IR are unchanged.
+    pub(crate) fn loop_reps(&self) -> Vec<crate::intloop::Rep> {
+        use crate::intloop::Rep;
+        self.kinds
+            .iter()
+            .map(|kind| match kind {
+                Kind::Number => Rep::Number,
+                Kind::UInt32 => Rep::UInt32,
+                Kind::Bool => Rep::Bool,
+                _ => Rep::Other,
+            })
+            .collect()
+    }
+
     /// Fast lowering without scalar specialization: every register stays
     /// managed and only jumps and verified no-ops are pure. It replaces ticks
     /// with stored positions and deferred charges, so functions with nothing to
@@ -3368,6 +3383,9 @@ fn continuation_spills(
 /// invocation's `Position` record and charge a native counter instead of
 /// calling `uvm_aot_tick`. Returns whether the body continues in the strict
 /// copy (`_strict`), which the caller must then emit.
+///
+/// With `loops`, a verified single body also gets integer versions of its
+/// counted loop nests (`loopemit::apply`; the outcomes stay in `loops`).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
     out: &mut String,
@@ -3381,7 +3399,9 @@ pub(super) fn emit(
     dispatch: crate::Dispatch,
     xtensa: bool,
     definition: &str,
+    loops: Option<&mut crate::loopemit::Request>,
 ) -> bool {
+    let mut layout = crate::loopemit::Layout::default();
     let mut body = String::new();
     let out_final = out;
     let out = &mut body;
@@ -3789,6 +3809,7 @@ pub(super) fn emit(
         writeln!(out, "entry_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc\n  store i32 {}, ptr %pending\n  %entry_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag})\n  store i32 %entry_error_{pc}, ptr %exit_status\n  br label %exit", pc + 1).unwrap();
     }
     for (group, &(start, end)) in analysis.groups.iter().enumerate() {
+        let group_begin = out.len();
         if let Some(&(reg, tag)) = analysis.read_checks.get(&start) {
             // Failed exact load. Observe the same checkpoint as the success
             // edge, then charge just the original UNBOX, never its group.
@@ -3798,6 +3819,7 @@ pub(super) fn emit(
             }
             writeln!(out, "  ; silicts-pc {start}\n  store i32 {start}, ptr %position_pc\n  %read_pending_{start} = load i32, ptr %pending\n  %read_charged_{start} = add i32 %read_pending_{start}, 1\n  store i32 %read_charged_{start}, ptr %pending\n  %read_error_{start} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag})\n  store i32 %read_error_{start}, ptr %exit_status\n  br label %exit").unwrap();
         }
+        layout.group(start, group_begin, out.len());
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
         dense_lookups.reset(out, start);
         staged.invalidate(out, start, end);
@@ -3928,10 +3950,12 @@ pub(super) fn emit(
                     );
                     continue;
                 }
+                let text_start = out.len();
                 if block.pc > start && scale_regions.as_ref().is_some_and(|hot| hot[block.pc])
                     && scaling::emit(out, block.pc, function.blocks[block.pc - 1].operation,
                         block.operation, &analysis.kinds, &program.constants)
                 {
+                    layout.instruction(block.pc, text_start, out.len());
                     continue;
                 }
                 emit_scalar(
@@ -3943,6 +3967,7 @@ pub(super) fn emit(
                     analysis.omitted[block.pc],
                     &function.blocks[start..block.pc],
                 );
+                layout.instruction(block.pc, text_start, out.len());
             }
             writeln!(out, "  ; silicts-internal\n  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();
             if matches!(
@@ -4340,6 +4365,7 @@ class_ready_{pc}:
             Operation::Jump { .. } | Operation::Poll | Operation::ProvenUnwrap => unreachable!(),
         }
     }
+    layout.finish(out.len());
     unwind.emit(out, fast_status);
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
@@ -4362,6 +4388,23 @@ class_ready_{pc}:
     }
     out.push_str("}\n");
     let strict = out.contains(&format!("@uvm_aot_fn_{id}_strict(ptr %ctx)"));
+    if let Some(request) = loops {
+        let reps = analysis.loop_reps();
+        let input = crate::intloop::Input {
+            program,
+            function,
+            reps: &reps,
+            kernels: request.kernels,
+            strict,
+        };
+        request.outcomes = if single {
+            crate::loopemit::apply(out_final, &mut body, &input, &layout, &request.options)
+        } else if request.record {
+            crate::loopemit::unversioned(&input, &request.options)
+        } else {
+            Vec::new()
+        };
+    }
     out_final.push_str(&body);
     strict
 }
@@ -7005,12 +7048,39 @@ mod tests {
         program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
         program.functions[0].verified_tags = vec![None, Some(1), Some(1), Some(1), Some(1), Some(1),
             Some(2), None, Some(1), None, Some(1), Some(1), Some(1), Some(2)];
-        let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
+        // The binary64 lowering itself; integer loop versions (NG1) copy it.
+        let emit = |program: &Program| {
+            crate::emit_fixed_llvm_configured(program, "xtensa-esp-elf", false).unwrap()
+        };
         let fixed = emit(&program);
         assert!(fixed.contains("%byte_inside_11 = icmp ult i32"));
         assert!(fixed.contains("%byte_11 = load i8"));
         assert!(fixed.contains("%scalar_16 = add i32"));
         assert_eq!(fixed.matches("call ptr @uvm_aot_byte_window(").count(), 1);
+        // With them, the guard queries the window once per nest entry and
+        // each version keeps its own cached load.
+        let versioned = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(versioned.contains("ng1_pre_4:"));
+        assert_eq!(
+            versioned.matches("call ptr @uvm_aot_byte_window(").count(),
+            3
+        );
+        assert_eq!(
+            versioned
+                .matches("call ptr @uvm_aot_byte_window(ptr %ctx, i32 0, ptr %ng1_len4_")
+                .count(),
+            1
+        );
+        let copy = versioned
+            .split("ng1_init_4:")
+            .nth(1)
+            .unwrap()
+            .split("\npc_4:")
+            .next()
+            .unwrap();
+        assert!(copy.contains("%byte_11.i = load i8"));
+        assert!(!copy.contains("uitofp i8"));
+        assert!(!copy.contains("fadd double"));
         assert!(fixed.contains("call i32 @uvm_aot_buffer_get_scalar("));
         assert!(fixed.contains("read_trap_12:"));
         let hot = fixed.split("byte_load_11:").nth(1).unwrap().split("byte_checked_11:").next().unwrap();
