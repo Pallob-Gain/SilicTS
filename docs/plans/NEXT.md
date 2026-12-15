@@ -10,19 +10,18 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev
 
-Use the tip of `dev` in [Pallob-Gain/SilicTS](https://github.com/Pallob-Gain/SilicTS/tree/dev).
-The last implementation commit at handoff is
-[`cee3c84a5`](https://github.com/Pallob-Gain/SilicTS/commit/cee3c84a5306682533f903f49f2cb87e4b0d526e).
-The handoff itself follows that commit. Use a descendant of this baseline.
-The old `uVM` path, phase patches and separate S1 and P3 checkouts are historical.
+Work in the checkout on the original Windows machine. The commits listed below are **local**:
+`dev` is ahead of `origin/dev` (`4908aadab`), and the branches `ng1-integer-loops`, `ng2-allocator` and
+`wave1-integration` exist only there. Nothing may be pushed without the user's explicit approval, so on
+another machine ask the user to push first.
 
 ```powershell
-# On the original Windows machine. Elsewhere, use the root of your dev checkout.
 Set-Location -LiteralPath 'E:\Software projects\Other projects\SilicTS'
 git status --short --branch
 git log -3 --oneline
-git merge-base --is-ancestor cee3c84a5 HEAD
-if ($LASTEXITCODE -ne 0) { throw 'Check your branch and fetch dev before proceeding.' }
+git merge-base --is-ancestor 8fd878d6a HEAD
+if ($LASTEXITCODE -ne 0) { throw 'This checkout lacks the local wave 1 and N1 commits.' }
+git worktree list
 ```
 
 Preserve existing local edits. At handoff the original PC had an unrelated edit to
@@ -32,24 +31,37 @@ The S2d removals are committed (`a9794e9fe`).
 Keep private configs, machine logs and raw reports out of commits. Follow
 [the contributor rules](../../AGENTS.md) and [the safety and build notes](README.md#rules-for-whoever-continues).
 
-### State on 2026-12-15: finish wave 1, then wave 2
+## Handoff on 2026-12-15 (read this first)
 
-1. **NG1 and NG2 are merged on branch `wave1-integration`** (`74596ac80`, checked out in
-   `.claude/worktrees/ng2-allocator`), not yet on `dev`. NG1's review findings are fixed (`d49f7e9d5`): verify-firmware
-   re-emits the package and requires identical IR. NG2's independent recheck found one critical defect, a lost retry
-   when another task released the slabs first; it is fixed with regression tests (`c09f45668`).
-2. **Focused suites** on the merged branch: results in `out/wave1/summary.txt` of that worktree. Every line must say
-   `exit=0`.
-3. **ES3C28P session** (COM46) runs unattended from `out/wave1/ab/session.py`: results in `session-summary.json`,
-   `medians-*.json` and `checks/` beside it. The control is the same package with `--integer-loops off --allocator
-   control`. It restores the board's flash and deletes the backup at the end; if `board-backup.bin` still exists there,
-   restore it with esptool, verify it and delete it (it may hold Wi-Fi credentials; never print it). Judge it by the
-   [gate rules](roadmap.md#gate-rules). Widgets and Smart Hub page switching and muted Music are not automated and
-   stay open. When the gates pass, merge `wave1-integration` into `dev` and record the numbers in `changes.md`.
-4. **Wave 2** follows [numeric/waves.md](design/numeric/waves.md) and [wave2-plan.md](design/wave2-plan.md). Decision D8
-   removes `number`; its rules are in the [numeric folder](design/numeric/README.md).
+Written at 08:35 CST while the tests, builds and board session below were still running. Check the result
+files before you trust a status here.
 
-The sections below predate this state where they call S2d or NG1 uncommitted.
+### What is done
+
+| Work | State | Where |
+|---|---|---|
+| S2d linked-image removals | Merged on `dev`, checked on the ES3C28P | `a9794e9fe`, [changes.md](changes.md) |
+| NG1 integer loop nests | Implemented, reviewed, findings fixed. Measured on the COM8 reference board: main suite 0.447, extended 0.954, async 0.996 of the control | `d49f7e9d5` |
+| NG2 pooled allocator and geometric table growth | Implemented with the user's requirements H1 to H5. The independent recheck found a critical lost retry (two tasks failing at once could report out of memory while memory was free) and a missed slab reclaim. Both are fixed and have regression tests | `f88f37b43`, `c09f45668` |
+| Merge of NG1 and NG2 | Done on branch `wave1-integration`, with the AGENTS.md amendments. **Not on `dev`** | `74596ac80` |
+| Decisions | D1 to D6 and D8 taken with conditions; D7 deferred to wave 6 | [table](roadmap.md#decisions-for-the-ng-stages) |
+| N1 (remove `number`) | Specified and reviewed on paper. No code | [design/numeric](design/numeric/README.md) |
+| Wave 2 | Planned in detail. No code | [waves.md](design/numeric/waves.md), [wave2-plan.md](design/wave2-plan.md) |
+
+Until step 5 is done, the detailed NG1 and NG2 entries of `changes.md` and `native-gap-analysis.md` exist only on
+`wave1-integration`.
+
+### What is not finished
+
+1. **The end of wave 1:** the last focused suites, the ES3C28P session and its judgement, then the merge into `dev`.
+2. **Wave 1 checks that nothing automates:** page switching in Widgets and Smart Hub, and Music muted and offline
+   with its minimum free internal heap. The allocator's share of `map-set-256` (gate: at most 12%) needs a profile run.
+3. **NG1's missed gates.** On COM8, `closure-call` (by 0.4 cycles), `class-field-read`, `class-field-write`,
+   `buffer-index-read`, `map-get` and `class-local-read` missed. The causes are in "NG1 measured results" of the
+   branch's `native-gap-analysis.md`. Later stages own them.
+4. **Waves 2 to 6:** NG3 to NG10 and N1. None has code.
+5. **The single full test run** (`npm test`, `cargo test --workspace`) and the full board matrix, both in wave 6.
+6. **The COM8 reference board** still carries a test image; see step 6 below.
 
 **Performance gaps the user wants tracked until resolved.** They are gated in wave 3:
 
@@ -59,23 +71,112 @@ The sections below predate this state where they call S2d or NG1 uncommitted.
 | stepped `Int16Array` sum | 121x | N1 and direct buffer loads (wave 3) |
 | PCM level | 35.1x | N1 typed loops (wave 3) |
 
+### How to complete wave 1
+
+All paths are in the worktree `.claude/worktrees/ng2-allocator`, which has `wave1-integration` checked out (the folder
+keeps its old name). The scripts and results under `out/wave1/` are local and never committed.
+
+**Step 1. Focused suites.** Read `out/wave1/summary.txt`. It is complete when the last line is `done`; every other line
+must say `exit=0`. The log of each suite is in `out/wave1/t/`. At 08:33, 25 of 26 had passed and `firmware-pruning` was
+still running. Rerun one suite like this, never two AOT suites at a time:
+
+```powershell
+$env:UVM_REQUIRE_LLVM = '1'; node --test --test-concurrency=1 tests/firmware-pruning.test.mjs
+```
+
+**Step 2. Images.** `out/wave1/build-status.txt` must list 21 images with `build=0 verify=0` and end with `done`.
+To build them again:
+
+```powershell
+powershell -NoProfile -File out\wave1\build.ps1
+```
+
+**Step 3. Board session.** `out/wave1/ab/session.py` waits for the images, then uses the ES3C28P on COM46 for about
+2.5 hours (est.). `session-summary.json` beside it records each step, and `finished` appears at the end. If it was
+interrupted, run it again from `out/wave1/ab`; finished steps are kept and the rest run:
+
+```powershell
+& (Get-Content ..\python.txt) session.py
+```
+
+- **The board's own flash.** The session first saves 8 MiB to `board-backup.bin`, and at the end restores it, verifies it
+  and deletes the file. While that file exists, the board has **not** been restored. A rerun keeps it. To restore only,
+  add `--restore-only`. The file may hold Wi-Fi credentials: never print, copy or commit it.
+- **Lock.** `out/com46.lock` in the main checkout is held during the session. If the process named in it is gone, delete
+  the file, otherwise the session waits forever.
+
+**Step 4. Judge the results** by the [gate rules](roadmap.md#gate-rules). The control is the same package built with
+`--integer-loops off --allocator control`. From `out/wave1/ab`:
+
+```powershell
+& (Get-Content ..\python.txt) compare.py main-cand main-ctrl
+```
+
+| Question | Compare or read | Pass |
+|---|---|---|
+| Wave 1 as a whole | `main-cand main-ctrl`, `extended-cand extended-ctrl`, `async-cand async-ctrl` | No suite geomean above 1 beyond noise; each `CHECK` case explained |
+| NG2 alone | `main-ng2 main-ctrl`, `extended-ng2 extended-ctrl` | The [NG2 table](native-gap-analysis.md#ng2-allocator-and-table-growth-runtime-and-platform-parallel-with-ng1): `map-set-256`, `set-add-256`, `map-set-8`, `class-escaping-store` and both `json-parse` cases |
+| Known risk | `map-set-8` and `set-add-8` | NG2's first revision was 55% and 31% slower here on COM8. Any remaining regression beyond noise and 0.1 µs is fixed before the merge |
+| Allocator latency, placement, budget | `checks/idle-cand/console.bin` | `bad=0`, `ok=1`, ends with `allocator.bench done` |
+| Release on another core | `checks/threads-cand/console.bin` | `ALLOC threads done` with `failures=0` |
+| Fragmentation | `checks/churn-*/console.bin` | Same checksum in both images; free and largest internal blocks no worse than the control |
+| 2 MiB PSRAM | `checks/churn2m-cand`, `checks/limitmap2m-*` | Churn completes. The two limit images **must** end in a storage failure; a logical failure is identical in both, and a physical one comes no earlier in the candidate |
+| Stability over 70 minutes | `checks/soak-cand/console.bin` | No downward trend in the `profile` samples, no fault; cycles `n` and `n + 16` print the same checksum |
+| Boot and RAM with a display | `checks/widgets-*`, `checks/smarthub-*` | No fault; the candidate's internal minimum is at most the 16 KiB pool budget below the control |
+
+In `session-summary.json`, `faults` must be empty for every check except the two limit images.
+
+**Step 5. Merge.** When the gates pass, do the two manual checks from item 2 above (they need the board and a
+`--test-mode` build), record the numbers and any miss in [changes.md](changes.md), update the NG1 and NG2 rows in
+[roadmap.md](roadmap.md), then merge in the main checkout:
+
+```powershell
+git merge --no-ff wave1-integration
+```
+
+Expect a conflict only in the planning documents. If a gate fails because of one stage, hold that stage back: NG1 and NG2
+are separate merge commits (`dbb31ef65` and `74596ac80`). After the merge remove the scratch worktree
+`.claude/worktrees/ng1-rr-counters`.
+
+**Step 6. COM8 reference board** (at the office, no display). Restore `out/com8-backup/flash-8MiB.bin` of the main
+checkout (SHA-256 `d032be9d279804133d716da9981e66d1246326e4266084a9a7ec9ba21e51a0f0`), verify it, then delete the
+backup. It may hold credentials too. Hold `out/com8.lock` meanwhile.
+
+### How to continue after wave 1
+
+1. **Wave 2.** Start a branch from the merged `dev`. Follow the merge order and lanes in
+   [waves.md section 8](design/numeric/waves.md#8-lanes-merge-order-and-file-ownership); it replaces the order in
+   [wave2-plan.md](design/wave2-plan.md), whose stage details still apply. The first items are the test tooling (T1) and
+   N1 steps 0 to 3 ([migration.md](design/numeric/migration.md#3-steps-in-landing-order)). Those N1 steps touch no
+   NG1 or NG2 source file, so they may start before wave 1 is merged.
+2. **D8 rules are binding** and come from the user: [native-numeric-types.md](design/native-numeric-types.md). Lossy
+   implicit conversions warn and never reject, explicit casts stay, integers wrap, and there are no mandatory overflow
+   panics. AGENTS.md still describes `number`; it changes with N1.
+3. **Waves 3 to 6** follow the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10). Ask the user about D7
+   before NG10.
+4. **Per wave:** independent review of each stage, focused suites, one ES3C28P session, one merge commit per stage. A
+   stage that fails its gate is held back. The accepted build becomes the next control.
+
+### Rules that are easy to miss
+
+- The user approved local checkpoint commits for this work, always without an AI attribution line. Never push without the user's explicit approval.
+- Never read or print the `config.ts` of `wifi-server`, `music` or `voice-assistant`. Never run the Voice Assistant
+  simulator (it makes billed calls), and never flash Voice Assistant or Echo Bot.
+- Leave the user's uncommitted edit of `examples/packed-memory/main.ts` alone.
+- The branches `claude/modest-dhawan-85cc00` and `claude/nice-lamarr-536cca` carry attribution lines in their
+  commits. Rewrite those messages before merging either.
+- The [other rules](README.md#rules-for-whoever-continues) and [AGENTS.md](../../AGENTS.md) apply as well.
+
+The sections below are older background. Where they disagree with this handoff, the handoff is right.
+
 ### NG1 integer loop nests
 
-NG1 is in progress on branch `ng1-integer-loops` in the NG1 worktree, based on
-`4908aadab`. Its work is not yet committed or merged. It merges into `dev` only after
-its board A/B gate passes. The
+NG1 is implemented and merged on `wave1-integration`; see the handoff above. The
 [implementation brief](native-gap-analysis.md#6-stage-ng1-implementation-brief) gives
 the design, files, tests and board checks, and the analysis's
 [external review](native-gap-analysis.md#external-review-2026-12-14) section records
 how the review changed it. The review's requirements below take precedence where any
 text still differs.
-
-**Use the main checkout's brief.** `docs/plans/native-gap-analysis.md` in the main
-checkout is authoritative. The NG1 worktree holds an untracked copy of the pre-review
-brief (1,174 lines, written on 2026-12-13): it still has the old trip-count formula,
-no proven class and the older D1. Replace that copy with the main checkout's file or
-delete it before continuing, then check the NG1 code against sections 6.1 to 6.3 of
-the main copy.
 
 **Requirements (external review, 2026-12-14):**
 - Prefer completely compile-time-proven integer execution. When the proof is complete,
@@ -201,12 +302,12 @@ fixed-image version 4.
 
 ### Next steps after NG1
 
-Decisions D1 to D6 are taken and D7 is deferred to wave 5 ([table](roadmap.md#decisions-for-the-ng-stages)). The stages run in [batched waves](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10): wave 1 is NG1 and NG2 with one combined ES3C28P session; wave 2 is NG3, NG4 and NG5 with the NG1 follow-ups.
+Decisions D1 to D6 are taken and D7 is deferred to wave 6 ([table](roadmap.md#decisions-for-the-ng-stages)). The stages run in [batched waves](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10): wave 1 is NG1 and NG2 with one combined ES3C28P session; wave 2 is NG3, NG4 and NG5 with the NG1 follow-ups.
 Each stage's contents, gates and expected effects (est.) are in
 [the analysis](native-gap-analysis.md#5-the-final-plan); the review's requirements
 are in [the roadmap](roadmap.md#requirements-from-the-external-review).
 
-1. **Finish and merge the S2d removals** (continuous S2d work). The linked-image
+1. **Done on 2026-12-14 (`a9794e9fe`); kept for its check list.** Finish and merge the S2d removals (continuous S2d work). The linked-image
    removals from the local size audit `out/size-audit/removal-plan.md` are in
    progress in the main checkout and uncommitted: M2.1–M2.8, M3.1–M3.4, M4.1, the
    M5.2 driver declarations, M5.3, M5.4, M1.5 with M5.5, and M6.1.
