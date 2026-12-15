@@ -3437,3 +3437,13 @@ First use in round 1:
 - When a worker failure faults the application, the headless console prints the
   application's earlier log lines a second time. `Runtime::fail` keeps those logs for
   the failure report, and this poll path did not change.
+
+## N1 front end on 2026-12-15
+
+### Step 0. Independent references
+
+The integer and rational model and a separate C++20 program provide an oracle for both target widths.
+The full reference test passed all eight checks, including 612,227 comparisons with pinned Clang.
+Review caught a contextual precision error for 64-bit integer Math inputs. Both references now keep
+those inputs in binary64. Exact nontrivial transcendental results await the step 9 library choice.
+This work is isolated on `n1-frontend` until the wave 2 integration.
