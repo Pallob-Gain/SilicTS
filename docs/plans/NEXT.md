@@ -34,13 +34,18 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 
 ### State on 2026-12-15: finish wave 1, then wave 2
 
-1. **NG1** (branch `ng1-integer-loops`): implemented; COM8 A/B passed. Two of three second reviews are complete and
-   about 68,000 random loop programs found no wrong result. The findings left to fix are in the firmware verification,
-   not in generated code.
-2. **NG2** (branch `ng2-allocator`, `f88f37b43`): implemented with H1 to H5, host gates pass, 37 board images built and
-   verified. An independent recheck is required before it merges.
-3. **Then** merge NG1 and NG2 into one integration branch, run the focused suites and one ES3C28P session (COM46) with
-   `dev` at `a4aaa1854` as the control, and fast-forward `dev`.
+1. **NG1 and NG2 are merged on branch `wave1-integration`** (`74596ac80`, checked out in
+   `.claude/worktrees/ng2-allocator`), not yet on `dev`. NG1's review findings are fixed (`d49f7e9d5`): verify-firmware
+   re-emits the package and requires identical IR. NG2's independent recheck found one critical defect, a lost retry
+   when another task released the slabs first; it is fixed with regression tests (`c09f45668`).
+2. **Focused suites** on the merged branch: results in `out/wave1/summary.txt` of that worktree. Every line must say
+   `exit=0`.
+3. **ES3C28P session** (COM46) runs unattended from `out/wave1/ab/session.py`: results in `session-summary.json`,
+   `medians-*.json` and `checks/` beside it. The control is the same package with `--integer-loops off --allocator
+   control`. It restores the board's flash and deletes the backup at the end; if `board-backup.bin` still exists there,
+   restore it with esptool, verify it and delete it (it may hold Wi-Fi credentials; never print it). Judge it by the
+   [gate rules](roadmap.md#gate-rules). Widgets and Smart Hub page switching and muted Music are not automated and
+   stay open. When the gates pass, merge `wave1-integration` into `dev` and record the numbers in `changes.md`.
 4. **Wave 2** follows [numeric/waves.md](design/numeric/waves.md) and [wave2-plan.md](design/wave2-plan.md). Decision D8
    removes `number`; its rules are in the [numeric folder](design/numeric/README.md).
 
