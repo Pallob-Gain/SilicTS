@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
+import { splitIntegerVersions } from '../tools/aot-integer-loops.mjs';
 
 const fixture = `
 function sum(input: PackedArray<f32>) {
@@ -47,7 +48,14 @@ test('fixed seeded reductions keep exact accumulators, offsets, order and fallba
 		'fraction 7',
 		'fallback 6 6 12 1,8,3',
 		'TypeError',
-	], ir => {
+	], full => {
+		// weighted's counted loop has a guarded integer version (AOT ABI v9,
+		// "Integer loop versions"): its preheader queries the byte window once
+		// to prove the view kind, and its integer copy keeps the loop's own
+		// window read. The binary64 lowering keeps the shape checked below.
+		const { binary64: ir, preheaders, copies } = splitIntegerVersions(full);
+		assert.equal((preheaders.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 1);
+		assert.equal((copies.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 1);
 		assert.equal((ir.match(/call ptr @uvm_aot_packed_window\(/g) ?? []).length, 2);
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 1);
 		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 1);

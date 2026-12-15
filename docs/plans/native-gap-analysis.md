@@ -17,9 +17,10 @@ execution order in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-
 and [NEXT.md](NEXT.md#current-task-ng1-integer-loop-nests) makes NG1 the current task.
 The roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) is
 authoritative for which stage carries each original S2a–S5 requirement; each stage in
-section 5 also carries its rows there. NG1 is being implemented on the branch
-`ng1-integer-loops` and is not merged. No other stage is implemented. Decisions D1 to D6
-are taken, with conditions; D7 is deferred to wave 5 ([section 7](#7-decisions-needed-from-the-user)).
+section 5 also carries its rows there. NG1 is implemented; its board A/B ran on the COM8
+reference board ([measured results](#ng1-measured-results-com8-2026-12-14)). NG2 is
+implemented and its board gates are open. No other stage is implemented. Decisions D1 to D6
+and D8 are taken, with conditions; D7 is deferred to wave 6, the last wave ([section 7](#7-decisions-needed-from-the-user)).
 Since 2026-12-14 the stages run in [batched waves](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10).
 The S2d linked-image removals run in parallel ([S2d alongside the NG stages](#s2d-alongside-the-ng-stages)).
 The raw evidence is in the gitignored scratch folder `out/native-gap/` (section 9).
@@ -130,6 +131,7 @@ and changes no package format. Its estimated effect on the 59 cases:
 |---|---:|---:|
 | Today (measured) | 18.3x | 4 |
 | After NG1 | 11.6x | 13 |
+| After NG1 (measured on COM8, section 2.2 floors) | 12.7x | 7 |
 | After the allocator stage instead | 17.5x | 6 |
 
 ## 2. Evidence
@@ -710,8 +712,9 @@ measured.
 
 ### NG1. Integer loop nests (AOT only)
 
-Detailed brief in [section 6](#6-stage-ng1-implementation-brief). Implementation is in
-progress on the branch `ng1-integer-loops` (not merged).
+Detailed brief in [section 6](#6-stage-ng1-implementation-brief). Implemented; see the
+[measured results](#ng1-measured-results-com8-2026-12-14) below and the NG1 entry in
+[changes.md](changes.md#ng1-integer-loop-nests).
 
 - **Removes:** SF in counted loops, and part of LL (binary64 values in register pairs).
 - **Contents:** each nest is classified (section 6.1), preferring compile-time proof:
@@ -777,6 +780,46 @@ progress on the branch `ng1-integer-loops` (not merged).
 - **Effort:** 2.5–3 weeks.
 - **Risk:** medium (edge cases at −0, NaN and 2^53; trip counts and exit values; flash
   growth).
+
+#### NG1 measured results (COM8, 2026-12-14)
+
+Board A/B of the speed images, control (`--integer-loops off`) against candidate from
+the same commit, on the generic reference board on COM8 (`uvm-esp32s3-reference`, same
+chip and clock; its control agrees with the ES3C28P medians of section 2.2 within 0.5%
+per suite). An ES3C28P confirmation run is still to do. Medians of rounds 2–26,
+inclusive cycles per operation; full tables in [changes.md](changes.md#ng1-integer-loop-nests).
+
+| Case | Gate | Control | Candidate | Result | Cause of a miss |
+|---|---:|---:|---:|---|---|
+| empty-loop | ≤ 26 | 156 | 25.2 | met | |
+| closure-call | ≤ 26 | 157 | 26.4 | missed by 0.4 | the call adds 1.2 cycles to the empty loop |
+| direct-call, method-call | ≤ 30 | 172, 172 | 25.4, 25.4 | met | |
+| class-field-read | ≤ 30 | 169 | 169 | missed | nest rejected: the field value keeps the sum in binary64 |
+| object-field-read | ≤ 30 | 160 | 23.0 | met | |
+| class-field-write | ≤ 48 | 173 | 73.9 | missed | `__floatunsidf` per store into the binary64 field; checkpoint every ~15 iterations |
+| buffer-index-read | ≤ 24 | 136 | 62.2 | missed | native byte load, but two position stores, the charge counter and a 64-bit sum per byte (NG3) |
+| buffer-readInt16LE | ≤ 36 | 174 | 34.6 | met | |
+| string-switch-6 | ≤ 50 | 184 | 44.9 | met | |
+| main:map-get | ≤ 32 | 162 | 162 | missed | nest rejected: the `map.get` result keeps the sum in binary64 |
+| class-allocation, json-typed (main) | ≤ 30 | 156, 168 | 27.1, 29.0 | met | |
+| class-local-read | ≤ 16 | 109 | 34.8 | missed | the body folds to a closed form; a checkpoint call about every 9 iterations remains (NG3) |
+| byte scan; stepped Int16 sum; PCM level | ≤ 3x C | 344x, 128x, 35.5x C | 326x, 121x, 35.1x C | missed | per-element `uvm_aot_set_number` and `uvm_aot_buffer_get_scalar` in the integer copies; the `level()` loops are rejected (dynamic induction) |
+
+- **Overall:** geomean candidate / control 0.447 (main, 25 cases), 0.954 (extended, 34;
+  0.955 in a reverse-order repeat), 0.996 (async, 3; identical code). No case regressed
+  beyond noise and 0.1 µs, and no frequent operation regressed. The main round time
+  rises from 1,660 to 1,977 ms only because `measure()` gives faster cases larger
+  batches; the extended round falls from 101.4 to 100.6 ms.
+- **The 59 cases against the section 2.2 floors:** C 18.3x → 12.7x (estimate 11.6x),
+  within 2x of C 4 → 7 (estimate 13), C++ (`int`) 1.40x → 0.97x, C++ (`double`) 1.09x →
+  0.75x. With floors measured again on COM8: 17.1x → 11.9x.
+- **Flash and RAM:** main +12,272 B (+1.57%), extended +368 B, async 0; static RAM
+  unchanged; worker stacks of the Thread example unchanged.
+- **Coverage (42 examples):** 4 proven, 24 guarded, 211 rejected, 550 duplicated
+  instructions. Voice Assistant's `level()` loops and `stringValue` loops are rejected
+  (dynamic induction), so 6.8 item 6 is not met.
+- **Not done:** Music and Widgets workloads (no display or audio on COM8), the ES3C28P
+  run, and the AGENTS.md amendment, which is left to the lead.
 
 ### NG2. Allocator and table growth (runtime and platform; parallel with NG1)
 
@@ -1579,9 +1622,8 @@ soft-float calls. It checks only what the proof lacks.
 
 **Unchanged:** `compiler/types.mjs`, `runtime/src/typed/verify.rs`, the interpreter, the
 package format and `compiler/registers.mjs`. **Authoritative copy:** this file in the
-main checkout. The NG1 worktree holds an untracked copy of the pre-review brief (old
-trip-count formula, no proven class, older D1); replace it with this file or delete it,
-and check the NG1 code against 6.1–6.3 here. Register kinds and dynamic slots are
+main checkout. The NG1 branch replaced its earlier pre-review copy of the brief with
+this file. Register kinds and dynamic slots are
 unchanged; `tests/register-allocation.test.mjs` confirms it.
 
 ### 6.7 Tests
@@ -1708,7 +1750,7 @@ Ask before the stage that needs each decision. Do not guess.
 | D5 | NG5 | **Decided: yes**, with conditions (user, 2026-12-14). AOT ABI v10 documents verified native layouts (`repr(C)` headers with static asserts on both sides), and generated code uses direct memory access wherever it is safe: where a compile-time proof establishes the object kind, liveness and bounds. Guards remain only for facts that only run time can decide. | May generated code read documented `repr(C)` kernel object headers defined in the AOT ABI v10 spec? This amends the AGENTS.md sentence about not exposing Rust managed-value layouts: the layouts become a documented ABI with static asserts. |
 | D6 | NG6 | **Decided: yes** (user, 2026-12-14). Signatures stay derived independently from four simultaneous rounds. Declared signatures checked by the verifier are introduced only if an NG6 case is blocked, and that change is recorded when it happens. | Keep "derive signatures independently from four simultaneous rounds", switching to declared signatures checked by the verifier only if an NG6 case is blocked? |
 | D8 | wave 3 (N1) | **Decided: yes** (user, 2026-12-14; complete guideline given 2026-12-15). The binding requirements and the lead's reading of the open points are in [native-numeric-types.md](design/native-numeric-types.md). Lossy implicit conversions warn and stay legal; warnings the compiler can prove unnecessary are suppressed; integer arithmetic wraps; no mandatory overflow checks; signed and unsigned values compare mathematically. | Remove `number` from strict TypeScript. Every numeric value has a concrete machine type (`u8`–`u64`, `i8`–`i64`, `usize`, `isize`, `int`, `uint`, `f32`, `f64`) with C++-style promotions and implicit conversions, compile-time warnings for potentially lossy ones, explicit casts kept, and defined behaviour where C++ has none. |
-| D7 | NG10 | **Deferred** by the user (2026-12-14) to wave 5, before NG10. Ask then. | Allow derived drop elision in generated code, gated by AddressSanitizer, a shadow refcount and verifier mutation tests? |
+| D7 | NG10 | **Deferred** by the user (2026-12-14) to the last wave (now wave 6), before NG10. Ask then. | Allow derived drop elision in generated code, gated by AddressSanitizer, a shadow refcount and verifier mutation tests? |
 
 The roadmap's existing [open questions 1–12](roadmap.md#open-questions-for-the-user-ask-do-not-guess)
 are unchanged: JSON decode defaults, panic messages, the 1,024 live-container limit,

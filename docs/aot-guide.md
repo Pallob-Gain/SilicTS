@@ -60,6 +60,8 @@ The manifest records `nativeDispatch` as `fast-only` for this build and `dual` f
 
 When using `uvm-aot` directly, combine `--fixed-shape` with `--emit-llvm` and optionally `--emit-host`. The flag cannot be combined with `--fixed-firmware`, `--emit-fixed-image` or `--emit-registration`.
 
+Unlimited-budget native code (fixed-shape hosts, fixed firmware and the fast body of dual desktop builds) can run proven counted loop nests on exact integer locals; see [integer loop versions](spec/aot-abi-v9.md#integer-loop-versions). Fixed-shape builds record the loop coverage summary as `integerLoops` in their manifest. Add `--loop-report out/fast.loops.json` to a `--fixed-shape` build to keep the per-function report, which lists every versioned nest and the first reason for each rejected nest. `--integer-loops off`, or `UVM_AOT_INTEGER_LOOPS=0` when the option is omitted, keeps the binary64 loops of the same package for an A/B comparison, in fixed-shape and dual builds alike. The firmware command accepts the same option and writes `application.loops.json`.
+
 ## Firmware board and console selection
 
 Use `firmware` to link the LLVM output with ESP-IDF for a physical board. The firmware board is inferred from the `.uvm` package's compiled target; passing `--target` explicitly checks that it matches, and does not retarget an existing package. The reference profile selects 8 MiB flash; `hosyond-esp32s3-2.8cap` selects 16 MiB flash. Both profiles declare 8 MiB octal PSRAM.

@@ -3437,3 +3437,282 @@ First use in round 1:
 - When a worker failure faults the application, the headless console prints the
   application's earlier log lines a second time. `Runtime::fail` keeps those logs for
   the failure report, and this poll path did not change.
+
+### NG1 integer loop nests
+
+**2026-12-14, entry written at 16:30.** Stage NG1 of the [native-gap plan](native-gap-analysis.md#ng1-integer-loop-nests-aot-only),
+on the branch `ng1-integer-loops` (worktree `.claude/worktrees/ng1-integer-loops`, base
+`4908aadab`). Committed on that branch, not merged and not pushed.
+
+Fast native bodies now run counted loop nests on exact integer locals. Each nest is
+classed as **static** (proven at compile time; the integer loop replaces the binary64
+loop in place, with no guard and no copy), **guarded** (a preheader guard over values
+known at nest entry selects an inline integer copy or the unchanged binary64 loop) or
+**rejected** (the binary64 loop stays; the builder reports the first reason). The
+integer version keeps the same charges, checkpoints, position stores, polls, helper
+calls, traps and error order, and converts every live value back to binary64 exactly
+at each exit. Both versions are native code of the same registered body (decision
+D1); no version is outlined in the measured images.
+
+**Files**
+- `aot/src/intloop.rs` (new): nest discovery and classification, guard conditions in
+  checked `i64` arithmetic, value ranges, coverage reasons and the
+  `silicts-loop-coverage-v1` report. 35 unit tests.
+- `aot/src/loopemit.rs` (new): the integer emitter, the preheader guard, the inline
+  copy, exact exits and the per-function copy cap (24 KiB).
+- `aot/src/integer.rs`: the shared trip-count derivation (`trip_count`), exact
+  literals, entry constants and `MAX_EXACT`, reused by the nest analysis.
+- `aot/src/scalar.rs`, `aot/src/lib.rs`: emission hooks for static and guarded nests,
+  the switch and the loop report in fixed and fixed-shape IR.
+- `aot/src/main.rs`: `--no-integer-loops` and `--emit-loop-report`.
+- `aot/tests/lowering.rs`: two tests on compiled packages: guarded versions keep the
+  binary64 fallback equal to the control (including the benchmark loops), and static
+  nests have no guard and no duplicate.
+- `tools/aot-integer-loops.mjs` (new): the A/B switch (`--integer-loops on|off`,
+  `UVM_AOT_INTEGER_LOOPS=0`), report reading and the IR checks used by tests and
+  `verify-firmware`.
+- `tools/aot.mjs`, `tools/firmware.mjs`, `tools/silicts.mjs`: pass the switch, write
+  `application.loops.json` and the manifest's `integerLoops` summary.
+- `tools/verify-firmware.mjs`: re-derives the `--no-integer-loops` control from the
+  verified package and checks that the linked IR has no tick, strict copy or
+  outlined version, and that the binary64 operations it replaced match the report.
+- `tests/integer-loops-aot.test.mjs`, `tests/integer-loop-fixtures.mjs`,
+  `tests/aot-integer-loops.test.mjs` (new): Node, checked interpreter and fast-only
+  native parity with instruction counts, traps, panics and watchdog cancellation
+  inside nests, and the report and IR contract.
+- `tools/typed-fuzz.mjs`: a seeded "integer loop shapes" fuzz test against Node.
+- `tests/collection-cursors-aot.test.mjs`, `tests/number-lists-aot.test.mjs`,
+  `tests/view-reduce-aot.test.mjs`: IR assertions accept the integer copy (`.i`
+  names) or the static nest.
+- `examples/benchmark/main.ts` and README: the byte-scan, stepped-int16-sum and
+  pcm-level cases over changing inputs, and `--integer-loops off`.
+- `docs/spec/aot-abi-v9.md` ("Integer loop versions") and `docs/aot-guide.md`.
+- `docs/plans/native-gap-analysis.md`: the plan as committed on `dev` at `a4aaa1854`,
+  with NG1 marked implemented and the measured results below.
+
+**Package, ABI and format.** No package, typed-IR, verifier, interpreter or register
+allocation change. The AOT ABI v9 document gains the "Integer loop versions" section.
+
+**AGENTS.md: not changed.** The plan requires the S1c sentence "Fixed builds emit one
+function body per registration", the fixed AOT paragraph and the full-test sentence to
+name the guarded integer version. That amendment is left to the lead; agents may not
+edit AGENTS.md.
+
+**Tests** (worktree, `UVM_REQUIRE_LLVM=1`, one suite at a time; logs in the gitignored
+`out/ng1/` and `out/ng1/ab/`)
+- `cargo test -p uvm-aot --release`: lib 220 passed, 1 ignored; main 7; fixed_firmware
+  10; lowering 21.
+- node, after the last code change: integer-loops-aot 2/2, aot-integer-loops 6/6,
+  register-allocation 3/3, collection-cursors-aot 2/2, number-lists-aot 2/2,
+  view-reduce-aot 1/1, native-aot-numeric 14/14, loops 10/10, differential 5/5,
+  typed-panic-aot 2/2, typed-polls 9/9.
+- `tools/typed-fuzz.mjs` "integer loop shapes" against Node: the default seed
+  (5359416) and seeds 1–5, 6/6.
+- `rustfmt --check`: the two new files are clean; the changed existing files keep
+  exactly the formatting differences they had at the base.
+
+**Coverage**
+- Benchmark images. main: 18 guarded, 19 rejected, 394 duplicated instructions, 63
+  binary64 operations replaced. extended: 1 static, 2 guarded, 18 rejected, 32
+  duplicated instructions, 5 replaced. async: 3 rejected (suspension).
+- 42 examples (Xtensa, compile only, public config templates): all built. 4 static,
+  24 guarded, 211 rejected, 550 duplicated instructions.
+  - Versioned: benchmark 18 guarded; echo-bot 3 guarded; libraries `crc16` static;
+    music `chunkLength` and `encodedControls` static and `__spread_object` guarded;
+    system startup static; voice-assistant `answer` and `__spread_object` guarded.
+  - Rejection reasons: no counted test 86, suspension 43, catch in nest 38, dynamic
+    induction 21, no Number values 10, binary64 remains 6, overlapping loops 6,
+    variant inner bound 1.
+  - **Not met:** both loops of Voice Assistant's `level()` and the three loops of
+    `stringValue` are rejected as dynamic induction (their counters live in dynamic
+    registers). The benchmark's `level()` port is rejected the same way.
+
+**Sizes** (`--target uvm-esp32s3-reference`, speed profile; `verify-firmware` passed
+for all six)
+
+| Image | Application bytes, control | Candidate | Change | Static internal RAM (both) | AOT `.text`, control → candidate |
+|---|---:|---:|---:|---:|---:|
+| main | 782,304 | 794,576 | +12,272 (+1.57%) | 76,271 | 58,548 → 71,161 |
+| extended | 754,192 | 754,560 | +368 (+0.05%) | 76,451 | 27,087 → 27,473 |
+| async | 582,752 | 582,752 | 0 | 76,451 | 4,766 → 4,766 |
+
+The async objects are identical; the two images differ only in the build time.
+Growth stays below the 2% report threshold.
+
+**Stacks.** The Thread example (control and candidate both 817,968 B and 77,091 B
+static RAM; 3 nests rejected) plans the same worker stacks: 90,880 B per worker,
+longest path 45,280 B. In the main image the largest AOT frame grows from 192 to 208 B,
+and the versioned functions grow by 16–64 B each; the extended frames are unchanged
+(largest 336 B).
+
+**Board A/B (COM8, 2026-12-14 15:56–16:09).** This ran on the generic reference
+board on COM8 (`uvm-esp32s3-reference`, no display or audio), not on the ES3C28P.
+Control and candidate were built from the same commit, uploaded with the board check
+"Board: uvm-esp32s3-reference" and captured back to back at 115200 with DTR and RTS
+off: main and extended 27 rounds each, async 49 (control) and 50 (candidate), no
+faults. Values are medians of rounds 2–26, in µs per operation; main-suite cases are
+inclusive of the empty loop; cycles are µs × 240. The floors are the C, C++ (`int`
+counters) and C++ (`double` counters) ports, measured again on COM8 (their C values
+equal the ES3C28P ones). The COM8 control agrees with the ES3C28P `HEAD` medians
+within 0.5% per suite (largest case difference 2.4%). Raw captures:
+`out/ng1/ab/runs/`, `out/ng1/ab/rep/runs/` (the extended repeat) and
+`out/ng1/ab/cfloor/` in the worktree (gitignored). **An
+ES3C28P confirmation run is still to do.**
+
+| Suite | Cases | Geomean candidate / control | Round time, control → candidate | Candidate / C, C++ (int), C++ (double) | Control / same |
+|---|---:|---:|---|---|---|
+| main | 25 | **0.447** | 1,659.7 → 1,976.8 ms (adaptive; see below) | 10.06x, 0.68x, 0.40x | 22.48x, 1.53x, 0.90x |
+| extended | 34 | **0.954** (repeat in reverse order: 0.955) | 101.41 → 100.61 ms (repeat 101.50 → 100.62) | 15.41x, 1.70x, 1.42x | 16.16x, 1.78x, 1.48x |
+| async | 3 | 0.996 (identical code) | not printed by this suite | 22.61x, 1.28x, 1.25x | 22.70x, 1.29x, 1.26x |
+
+- **All 62 cases:** geomean 0.704. **The plan's 59 cases** against the section 2.2
+  floors (ES3C28P, cross-board): C 18.34x → 12.71x (NG1 estimate 11.6x), cases within
+  2x of C 4 → 7 (estimate 13), C++ (`int`) 1.40x → 0.97x, C++ (`double`) 1.09x →
+  0.75x. With the COM8 floors: 17.11x → 11.86x, 4 → 7, 1.38x → 0.96x, 1.08x → 0.75x.
+- **Main round time.** `measure()` grows each batch until it takes 50 ms, so faster
+  cases run more operations and the round is not fixed work. Replaying the batch rule
+  on the measured medians (`out/ng1/ab/simulate_round.py`) gives 1,589.5 → 1,900.9 ms,
+  311 of the measured 317 ms; for example class-field-write's last batch grows from
+  84,800 to 320,000 operations. At the control's batch sizes the candidate would take
+  911.7 ms instead of 1,589.5 (0.574; derived, not measured).
+- **Regressions.** None beyond noise and 0.1 µs. In the first extended run
+  json-parse-1024B was 0.78 µs slower beyond its spread; the reverse-order repeat gave
+  49.938 µs for both. map-set-8 (+0.75 and +1.0 µs) and map-keys-next-8 (+0.25 and
+  +0.375 µs) are within their spread in both runs; each times only 8 operations with
+  a 1 µs clock. array-map-inclusive +0.035 µs is within noise.
+- **Frequent operations.** main map-get 0.675 → 0.675; extended map-get-8/64/256
+  1.430 → 1.402, 1.111 → 1.100, 1.078 → 1.064; class-local-read 0.453 → 0.145;
+  async-for-await 33.19 → 33.56 (within its 32.8–35.3 spread; 33.00 → 33.69 in the
+  repeat, also within spread); async-short 5.000 → 4.938; async-steady 2.723 → 2.723.
+  None regressed.
+
+Main suite:
+
+| Case | Control (µs) | Candidate (µs) | Change (µs) | Candidate cycles | Gate (cycles) | / C | / C++ (int) | / C++ (double) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| empty-loop | 0.649 | 0.105 | -0.544 | 25.2 | ≤ 26 | 1.94x | 0.28x | 0.17x |
+| direct-call | 0.716 | 0.106 | -0.610 | 25.4 | ≤ 30 | 2.12x | 0.17x | 0.12x |
+| closure-call | 0.653 | 0.110 | -0.543 | 26.4 | ≤ 26 | 2.04x | 0.30x | 0.18x |
+| method-call | 0.716 | 0.106 | -0.610 | 25.4 | ≤ 30 | 2.12x | 0.17x | 0.12x |
+| class-field-read | 0.703 | 0.703 | 0.000 | 168.7 | ≤ 30 | 14.06x | 2.85x | 1.13x |
+| class-field-write | 0.719 | 0.308 | -0.411 | 73.9 | ≤ 48 | 6.16x | 0.81x | 0.50x |
+| object-field-read | 0.665 | 0.096 | -0.569 | 23.0 | ≤ 30 | 1.92x | 0.40x | 0.15x |
+| array-index-read | 0.348 | 0.348 | 0.000 | 83.5 |  | 29.00x | 1.44x | 0.55x |
+| array-index-write | 0.569 | 0.154 | -0.415 | 37.0 |  | 19.25x | 0.40x | 0.24x |
+| array-push-pop | 1.318 | 1.318 | 0.000 | 316.3 |  | 17.57x | 2.98x | 1.91x |
+| array-for-of | 0.428 | 0.427 | -0.001 | 102.5 |  | 35.58x | 1.77x | 1.73x |
+| string-equals | 1.886 | 1.347 | -0.539 | 323.3 |  | 17.96x | 2.07x | 1.53x |
+| string-switch-6 | 0.767 | 0.187 | -0.580 | 44.9 | ≤ 50 | 1.80x | 0.16x | 0.13x |
+| string-concat | 2.755 | 2.195 | -0.560 | 526.8 |  | 43.90x | 1.10x | 0.98x |
+| map-get | 0.675 | 0.675 | 0.000 | 162.0 | ≤ 32 | 10.07x | 0.74x | 0.52x |
+| buffer-index-read | 0.568 | 0.259 | -0.309 | 62.2 | ≤ 24 | 21.58x | 0.68x | 0.34x |
+| buffer-readInt16LE | 0.724 | 0.144 | -0.580 | 34.6 | ≤ 36 | 2.29x | 0.25x | 0.15x |
+| class-allocation | 0.650 | 0.113 | -0.537 | 27.1 | ≤ 30 | 2.26x | 0.016x | 0.016x |
+| json-parse | 1.578 | 1.044 | -0.534 | 250.6 |  | 19.33x | 0.016x | 0.016x |
+| json-typed | 0.698 | 0.121 | -0.577 | 29.0 | ≤ 30 | 2.24x | 0.0017x | 0.0017x |
+| array-map-inclusive | 1.836 | 1.871 | +0.035 | 449.0 |  | 43.51x | 2.51x | 2.51x |
+| clock-read | 2.934 | 2.376 | -0.558 | 570.2 |  | 2.66x | 1.67x | 1.42x |
+| byte-scan | 6.193 | 5.868 | -0.325 | 1,408.3 | ≤ 3x C | 326.00x | 266.73x | 13.46x |
+| stepped-int16-sum | 8.675 | 8.258 | -0.417 | 1,981.9 | ≤ 3x C | 121.44x | 19.03x | 5.68x |
+| pcm-level | 703.552 | 694.969 | -8.583 | 166,792.6 | ≤ 3x C | 35.10x | 26.34x | 10.54x |
+
+Extended suite (class-local-read gate ≤ 16 cycles):
+
+| Case | Control (µs) | Candidate (µs) | Change (µs) | Candidate cycles | / C | / C++ (int) | / C++ (double) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| map-set-8 | 28.000 | 28.750 | +0.750 | 6,900.0 | 16.43x | 4.69x | 3.83x |
+| set-add-8 | 20.250 | 18.500 | -1.750 | 4,440.0 | 14.80x | 2.85x | 2.55x |
+| map-get-8 | 1.430 | 1.402 | -0.028 | 336.5 | 15.93x | 1.08x | 0.82x |
+| map-has-8 | 1.154 | 1.154 | 0.000 | 277.0 | 16.25x | 0.94x | 0.72x |
+| set-has-8 | 1.182 | 1.156 | -0.026 | 277.4 | 15.62x | 1.03x | 0.74x |
+| map-for-of-8 | 5.293 | 5.307 | +0.014 | 1,273.7 | 160.82x | 11.06x | 10.07x |
+| set-for-of-8 | 4.961 | 4.949 | -0.012 | 1,187.8 | 247.45x | 20.45x | 16.66x |
+| map-keys-next-8 | 8.375 | 8.625 | +0.250 | 2,070.0 | 69.00x | 23.00x | 11.50x |
+| map-set-64 | 12.250 | 12.156 | -0.094 | 2,917.4 | 10.65x | 1.79x | 1.72x |
+| set-add-64 | 8.406 | 8.000 | -0.406 | 1,920.0 | 9.31x | 1.19x | 1.11x |
+| map-get-64 | 1.111 | 1.100 | -0.011 | 264.0 | 12.79x | 0.91x | 0.70x |
+| map-has-64 | 1.024 | 1.019 | -0.005 | 244.6 | 14.15x | 0.89x | 0.68x |
+| set-has-64 | 1.040 | 1.020 | -0.020 | 244.8 | 13.42x | 0.98x | 0.71x |
+| map-for-of-64 | 3.184 | 3.184 | 0.000 | 764.2 | 117.93x | 6.39x | 6.32x |
+| set-for-of-64 | 2.863 | 2.871 | +0.008 | 689.0 | 179.44x | 11.77x | 11.21x |
+| map-keys-next-64 | 3.484 | 3.469 | -0.015 | 832.6 | 55.06x | 12.35x | 5.16x |
+| map-set-256 | 11.789 | 11.699 | -0.090 | 2,807.8 | 18.72x | 1.93x | 1.86x |
+| set-add-256 | 8.367 | 8.066 | -0.301 | 1,935.8 | 16.53x | 1.37x | 1.28x |
+| map-get-256 | 1.078 | 1.064 | -0.014 | 255.4 | 12.37x | 0.73x | 0.59x |
+| map-has-256 | 1.009 | 1.000 | -0.009 | 240.0 | 14.49x | 0.69x | 0.56x |
+| set-has-256 | 1.032 | 1.004 | -0.028 | 241.0 | 13.75x | 0.74x | 0.57x |
+| map-for-of-256 | 2.928 | 2.932 | +0.004 | 703.7 | 108.59x | 5.84x | 5.82x |
+| set-for-of-256 | 2.654 | 2.656 | +0.002 | 637.4 | 166.00x | 10.89x | 10.62x |
+| map-keys-next-256 | 2.934 | 2.922 | -0.012 | 701.3 | 53.13x | 10.98x | 4.48x |
+| class-local-read | 0.453 | 0.145 | -0.308 | 34.8 | 3.72x | 0.17x | 0.21x |
+| class-escaping-store | 8.445 | 8.422 | -0.023 | 2,021.3 | 2.50x | 2.15x | 2.01x |
+| json-parse-32B | 21.922 | 22.063 | +0.141 | 5,295.1 | 1.89x | 0.35x | 0.35x |
+| json-typed-32B | 18.953 | 18.891 | -0.062 | 4,533.8 | 1.75x | 0.29x | 0.29x |
+| json-parse-128B | 33.813 | 33.781 | -0.032 | 8,107.4 | 2.14x | 0.47x | 0.47x |
+| json-typed-128B | 30.672 | 30.672 | 0.000 | 7,361.3 | 2.19x | 0.38x | 0.38x |
+| json-parse-1024B | 48.969 | 49.750 | +0.781 | 11,940.0 | 0.94x | 0.31x | 0.31x |
+| json-typed-1024B | 46.672 | 46.641 | -0.031 | 11,193.8 | 1.12x | 0.26x | 0.26x |
+| generator-for-of | 0.188 | 0.148 | -0.040 | 35.5 | 3.79x | 0.37x | 0.23x |
+| async-for-await | 33.188 | 33.563 | +0.375 | 8,055.1 | 76.63x | 3.84x | 3.81x |
+
+Async suite (the COM8 floor files give 240, 90 and 65 cycles for these C ports, where
+section 2.2 lists 69.0, 69.6 and 65.1):
+
+| Case | Control (µs) | Candidate (µs) | Change (µs) | Candidate cycles | / C | / C++ (int) | / C++ (double) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| async-first-us | 88.000 | 88.000 | 0.000 | 21,120.0 | 88.00x | 9.78x | 9.78x |
+| async-short-us | 5.000 | 4.938 | -0.062 | 1,185.1 | 13.17x | 0.59x | 0.57x |
+| async-steady-us | 2.723 | 2.723 | 0.000 | 653.5 | 9.97x | 0.36x | 0.35x |
+
+**NG1 gates (inclusive cycles per operation).** Met: empty-loop 25.2 (≤ 26), direct-call
+and method-call 25.4 (≤ 30), object-field-read 23.0 (≤ 30), buffer-readInt16LE 34.6
+(≤ 36), string-switch-6 44.9 (≤ 50), class-allocation 27.1 (≤ 30), json-typed 29.0
+(≤ 30). Missed, with causes from the emitted IR and disassembly:
+- **closure-call** 26.4 (≤ 26): the empty loop is 25.2 and the call adds 1.2
+  cycles; missed by 0.4 cycles (0.002 µs).
+- **class-field-read** 168.7 (≤ 30) and **main:map-get** 162.0 (≤ 32): rejected,
+  binary64 remains (the field value and the `map.get(i) ?? 0` result are binary64
+  Numbers summed into the accumulator).
+- **class-field-write** 73.9 (≤ 48): the field holds a binary64 Number, so the integer
+  copy calls `__floatunsidf` every iteration to store the counter. The field slot is
+  resolved once; a checkpoint call follows about every 15 iterations.
+- **buffer-index-read** 62.2 (≤ 24): the byte load is native and in bounds, but each
+  iteration also stores two position PCs, updates the deferred charge counter,
+  checks the staged window and adds into a 64-bit accumulator kept partly on the stack.
+- **class-local-read** 34.8 (≤ 16): LLVM folds the integer body to a closed form; the
+  remaining loop only adds 24 charges per iteration and calls `uvm_aot_checkpoint`
+  about every 9 iterations, which is nearly all the cost. NG3 (polls and charges).
+- **byte-scan 326x, stepped-int16-sum 121x, pcm-level 35.1x C (each ≤ 3x C):** NG1 only
+  removed the soft-float counter work, 78 and 100 cycles per element in the first two.
+  The scan's inner loop and the stepped inner loop are guarded, but their integer
+  copies still flush the index with `uvm_aot_set_number` and read each element through
+  `uvm_aot_buffer_get_scalar` (the stepped sum also flushes three call arguments and
+  converts the offset to binary64). The remaining 1,400 and 1,980 cycles per element
+  sit in that helper path, which was not profiled. The outer loops are rejected (no
+  counted test; variant inner bound). In pcm-level no nest is versioned: `pcmLevel`
+  keeps a binary64 accumulator and both `level()` loops have dynamic induction. Its
+  1.2% gain is outside its spread but does not come from a versioned nest.
+
+**Not done**
+- Music (muted, offline) and Widgets page switching: COM8 has no display or audio.
+- The AGENTS.md amendment (above).
+- Voice Assistant `level()` and `stringValue` are not versioned.
+- The ES3C28P confirmation run.
+
+**Revert.** Revert the NG1 commit on `ng1-integer-loops`, or build with
+`--integer-loops off` (`UVM_AOT_INTEGER_LOOPS=0`) to keep the binary64 loops.
+
+**Post-review fixes (2026-12-15).** verify-firmware now requires the `integerLoops`
+record for every fast-only ABI v9 firmware and rejects NG1 markers in any other
+`application.ll` (EFF-1). It re-emits the verified package with the host emitter and
+the builder's exact options (recorded switch, font root, native registry, and the
+source map applied by `annotateLlvm`) and requires `application.ll` and
+`application.loops.json` to equal that build byte for byte (EFF-2 to EFF-4), so
+tampered charges, calls, guards or report fields fail; the control-build policy checks
+remain. The emitter is deterministic: all eight `out/ng1/ab` firmware folders re-emit
+identically. The window guard follows an in-nest MOVE of a receiver only when the
+receiver is dead at the nest header (EFF-5; fixture `swappedWindow` is now rejected).
+A `compacted_guards` test evaluates reduced, compacted and emitted guards exactly,
+with undefined trip counts failing their condition (G1, G2). Tests:
+`tests/aot-integer-loops.test.mjs` (re-emission and tampering),
+`tests/integer-loops-aot.test.mjs` (`swappedWindow`), `intloop::compacted_guards`.

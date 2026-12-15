@@ -5,7 +5,9 @@
 mod bindings;
 mod heap;
 mod integer;
+mod intloop;
 pub mod ir;
+mod loopemit;
 mod primitive;
 mod property;
 mod refs;
@@ -249,7 +251,30 @@ impl<const DEFERRED: bool> Unwind<DEFERRED> {
 /// trusted executable code requires an unmodified `Program::from_package` result
 /// and the matching package; native attachment has a separate unsafe contract.
 pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
-    emit_with_size_limit(program, triple, MAX_LLVM_BYTES, Dispatch::Dual)
+    emit_llvm_configured(program, triple, true)
+}
+
+/// `emit_llvm` with integer loop versions switched on or off
+/// (`--no-integer-loops` passes false). Only the unlimited-budget bodies of
+/// verified typed functions carry them; the explicit-budget bodies are
+/// unchanged either way.
+pub fn emit_llvm_configured(
+    program: &Program,
+    triple: &str,
+    integer_loops: bool,
+) -> Result<String, String> {
+    let options = intloop::Options {
+        enabled: integer_loops,
+        ..Default::default()
+    };
+    emit_with_options(
+        program,
+        triple,
+        MAX_LLVM_BYTES,
+        Dispatch::Dual,
+        options,
+        None,
+    )
 }
 
 /// Emit fast-only LLVM IR for fixed firmware, whose registration declares
@@ -261,7 +286,56 @@ pub fn emit_llvm(program: &Program, triple: &str) -> Result<String, String> {
 /// unsupported; the runtime rejects mounting such a program with one. The same
 /// verification and pairing requirements as `emit_llvm` apply.
 pub fn emit_fixed_llvm(program: &Program, triple: &str) -> Result<String, String> {
-    emit_with_size_limit(program, triple, MAX_LLVM_BYTES, Dispatch::FastOnly)
+    emit_fixed_llvm_configured(program, triple, true)
+}
+
+/// `emit_fixed_llvm` with integer loop versions switched on or off. With
+/// `integer_loops: false` (`--no-integer-loops`, the board A/B control) the
+/// IR is exactly the lowering without NG1.
+pub fn emit_fixed_llvm_configured(
+    program: &Program,
+    triple: &str,
+    integer_loops: bool,
+) -> Result<String, String> {
+    let options = intloop::Options {
+        enabled: integer_loops,
+        ..Default::default()
+    };
+    emit_with_options(
+        program,
+        triple,
+        MAX_LLVM_BYTES,
+        Dispatch::FastOnly,
+        options,
+        None,
+    )
+}
+
+/// `emit_fixed_llvm_configured` plus the integer loop coverage report
+/// (`silicts-loop-coverage-v1` JSON, written by `intloop::Report`): every
+/// loop nest of every fast body as finally emitted, with its class or the
+/// reason it keeps only its binary64 lowering. The IR is identical to
+/// `emit_fixed_llvm_configured`'s. `integer_loops: false` reports every
+/// nest as disabled.
+pub fn emit_fixed_llvm_with_loop_report(
+    program: &Program,
+    triple: &str,
+    integer_loops: bool,
+) -> Result<(String, String), String> {
+    let options = intloop::Options {
+        enabled: integer_loops,
+        ..Default::default()
+    };
+    let mut report = intloop::Report::new(program, options);
+    let llvm = emit_with_options(
+        program,
+        triple,
+        MAX_LLVM_BYTES,
+        Dispatch::FastOnly,
+        options,
+        Some(&mut report),
+    )?;
+    Ok((llvm, report.to_json()))
 }
 
 /// How exported native functions choose between unlimited-budget and
@@ -274,22 +348,65 @@ enum Dispatch {
     FastOnly,
 }
 
+#[cfg(test)]
 fn emit_with_size_limit(
     program: &Program,
     triple: &str,
     limit: usize,
     dispatch: Dispatch,
 ) -> Result<String, String> {
+    emit_with_options(
+        program,
+        triple,
+        limit,
+        dispatch,
+        intloop::Options::default(),
+        None,
+    )
+}
+
+fn emit_with_options(
+    program: &Program,
+    triple: &str,
+    limit: usize,
+    dispatch: Dispatch,
+    options: intloop::Options,
+    mut report: Option<&mut intloop::Report>,
+) -> Result<String, String> {
     program.validate()?;
     checked_triple(triple)?;
-    match emit_llvm_inner(program, triple, true, dispatch, limit) {
+    // Each attempt reports its own outcomes from scratch.
+    let attempt =
+        |optimize: bool, options: intloop::Options, report: Option<&mut intloop::Report>| {
+            let report = report.map(|report| {
+                *report = intloop::Report::new(program, options);
+                report.specialized = optimize;
+                report
+            });
+            emit_llvm_reporting(program, triple, optimize, dispatch, limit, options, report)
+        };
+    match attempt(true, options, report.as_deref_mut()) {
+        Err(error) if error == LLVM_SIZE_ERROR && options.enabled => {
+            // Integer loop copies are optional too: first drop them alone,
+            // then fall back as below.
+            let without = intloop::Options {
+                enabled: false,
+                ..options
+            };
+            match attempt(true, without, report.as_deref_mut()) {
+                Err(error) if error == LLVM_SIZE_ERROR => {
+                    attempt(false, without, report.as_deref_mut())
+                }
+                result => result,
+            }
+        }
         Err(error) if error == LLVM_SIZE_ERROR => {
             // Optional specialization must not make a supported package fail
             // solely because it expanded the generated text. Keep the same
             // hard cap and retry without scalar specialization: dual dispatch
             // keeps only the strict native control flow, fast-only keeps
             // unspecialized fast bodies.
-            emit_llvm_inner(program, triple, false, dispatch, limit)
+            attempt(false, options, report.as_deref_mut())
         }
         result => result,
     }
@@ -543,6 +660,7 @@ mod size_tests {
     }
 }
 
+#[cfg(test)]
 fn emit_llvm_inner(
     program: &Program,
     triple: &str,
@@ -550,6 +668,34 @@ fn emit_llvm_inner(
     dispatch: Dispatch,
     limit: usize,
 ) -> Result<String, String> {
+    emit_llvm_reporting(
+        program,
+        triple,
+        optimize,
+        dispatch,
+        limit,
+        intloop::Options::default(),
+        None,
+    )
+}
+
+/// One emission attempt. `integer_loops` selects integer loop versions in
+/// specialized fast bodies; `loops` also records every function's outcomes
+/// as finally emitted. The report never changes the emitted IR.
+fn emit_llvm_reporting(
+    program: &Program,
+    triple: &str,
+    optimize: bool,
+    dispatch: Dispatch,
+    limit: usize,
+    integer_loops: intloop::Options,
+    mut loops: Option<&mut intloop::Report>,
+) -> Result<String, String> {
+    // Unspecialized bodies have no native numbers to keep in integers.
+    let integer_loops = intloop::Options {
+        enabled: integer_loops.enabled && optimize,
+        ..integer_loops
+    };
     let mut out = format!("; uVM LLVM AOT output. Project license not yet selected.\n; AOT ABI {}, program fingerprint {:016x}.\nsource_filename = \"uvm-aot\"\ntarget triple = \"{triple}\"\n\n", program.abi_version, program.fingerprint);
     if !optimize {
         out.push_str(
@@ -633,11 +779,13 @@ fn emit_llvm_inner(
     }
     let kernels = scalar::kernels(program);
     scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
+    let kernel_mask: Vec<bool> = kernels.iter().map(Option::is_some).collect();
     // Only a final, single-body lowering can discharge the package selectors.
     // A size fallback starts a fresh emission without this proof.
     let mut native_bitwise = typed && optimize && dispatch == Dispatch::FastOnly
         && program.functions.iter().any(scalar::bitwise::present);
     for (id, function) in program.functions.iter().enumerate() {
+        let mut request = loopemit::Request::new(integer_loops, &kernel_mask, loops.is_some());
         let fused;
         let mut fast_function = function;
         let specialized = if !optimize {
@@ -686,7 +834,7 @@ fn emit_llvm_inner(
                 };
                 if dual && !typed {
                     scalar::emit(&mut out, program, fast_function, id, &analysis, &kernels,
-                        &property_kernels, false, dispatch, false, &definition);
+                        &property_kernels, false, dispatch, false, &definition, None);
                     if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
                     continue;
                 }
@@ -717,6 +865,7 @@ fn emit_llvm_inner(
                     dispatch,
                     triple.starts_with("xtensa-"),
                     &definition,
+                    Some(&mut request),
                 );
                 if strict && typed {
                     // The speculative version needs a second body. Rebuild
@@ -734,11 +883,18 @@ fn emit_llvm_inner(
                     closed.keep_native_locals(body);
                     native_bitwise = native_bitwise && scalar::bitwise::all_native(body, &closed);
                     if scalar::emit(&mut out, program, body, id, &closed, &kernels, &property_kernels,
-                        !function.verified_tags.is_empty(), dispatch, triple.starts_with("xtensa-"), &definition)
+                        !function.verified_tags.is_empty(), dispatch, triple.starts_with("xtensa-"), &definition,
+                        Some(&mut request))
                     {
                         return Err(format!("typed function {id} still requires a strict continuation"));
                     }
+                    if let Some(report) = loops.as_deref_mut() {
+                        report.record(function, id, std::mem::take(&mut request.outcomes));
+                    }
                 } else if strict && !dual {
+                    if let Some(report) = loops.as_deref_mut() {
+                        report.record(function, id, std::mem::take(&mut request.outcomes));
+                    }
                     native_bitwise = false;
                     emit_strict(
                         &mut out,
@@ -750,6 +906,9 @@ fn emit_llvm_inner(
                         None,
                     )?;
                 } else {
+                    if let Some(report) = loops.as_deref_mut() {
+                        report.record(function, id, std::mem::take(&mut request.outcomes));
+                    }
                     native_bitwise = native_bitwise && scalar::bitwise::all_native(fast_function, &analysis);
                 }
             }

@@ -32,6 +32,8 @@ import { validateFirmwareFontValidation, validateFirmwareFontValidatorSymbols, v
 import { resolveBoardMemory } from '../hardware/board-packages.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
 import { validateFirmwarePathPrefixes } from './firmware-paths.mjs';
+import { integerLoopArgs, validateFirmwareIntegerLoops } from './aot-integer-loops.mjs';
+import { annotateLlvm, readSourceMap } from './aot-debug.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 
 function run(file,args,env) {
@@ -112,6 +114,39 @@ export function validateLinkedAotReachability(llvm, registration, symbols) {
 	return { registeredBodies, reachableBodies, linkedBodies, foldedAliases: extra.length };
 }
 
+// Integer loop versions: every fast-only ABI v9 firmware records them. Re-emit
+// the verified package with the host emitter and the builder's exact options
+// (the recorded switch, font root, native registry and source map); the linked
+// IR and report must equal that build byte for byte. A --no-integer-loops
+// control build also re-checks the policy (no ticks, dispatch or strict copies).
+export async function verifyIntegerLoops(directory,manifest,description) {
+	const summary=manifest.integerLoops;
+	if(summary===undefined)return validateFirmwareIntegerLoops(undefined,{required:true});
+	check(typeof summary?.enabled==='boolean','Invalid firmware integer loop manifest');
+	const sourceMap=manifest.debug?.sourceMap??null;
+	check(sourceMap===null||sourceMap==='application.uvm.map.json','Invalid firmware source map name');
+	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
+	const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
+	const packaged=join(directory,'application.uvm');
+	const scratch=await mkdtemp(join(tmpdir(),'silicts-loops-'));
+	const emit=(name,enabled)=>run(emitter,[packaged,'--emit-llvm',join(scratch,name+'.ll'),'--emit-registration',join(scratch,name+'.rs'),
+		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
+		...integerLoopArgs({report:join(scratch,name+'.json'),enabled,fixed:true}),'--target-triple','xtensa-esp-elf',
+		'--native-registry',join(directory,'native/native-registry.tsv'),'--native-module',join(directory,'native/native-registry.rs')],process.env);
+	try {
+		emit('control',false);
+		emit('build',summary.enabled);
+		const map=sourceMap?await readSourceMap(packaged,await readFile(packaged)):null;
+		check(!sourceMap||map,'Firmware source map is missing');
+		const emitted=await readFile(join(scratch,'build.ll'),'utf8');
+		return validateFirmwareIntegerLoops(summary,{
+			report:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.loops.json')),'utf8'),
+			llvm:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8'),
+			control:await readFile(join(scratch,'control.ll'),'utf8'),
+			emitted:{llvm:map?annotateLlvm(emitted,map):emitted,report:await readFile(join(scratch,'build.json'),'utf8')},
+		});
+	} finally {await rm(scratch,{recursive:true,force:true});}
+}
 export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
@@ -246,6 +281,13 @@ export async function verifyFirmware(directory,tools) {
 		});
 		if(aotAbiVersion===9)aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
 	}
+	let integerLoops;
+	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===9&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description);
+	else {
+		check(manifest.integerLoops===undefined,'Integer loop versions require fast-only ABI v9 firmware');
+		const llvm=await readFile(join(directory,'application.ll'),'utf8').catch(error=>{if(error.code==='ENOENT')return undefined;throw error;});
+		validateFirmwareIntegerLoops(undefined,{llvm});
+	}
 	if(manifest.cycleCollector!==undefined)validateFirmwareCycleCollector(manifest,description,symbols);
 	if(manifest.ownerJobs!==undefined)validateFirmwareOwnerJobs(manifest,description,symbols);
 	if(manifest.entryScratch!==undefined)validateFirmwareEntryScratch(manifest,description,symbols);
@@ -340,7 +382,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,audioDecoders,videoDecoder,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {

@@ -3,9 +3,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use uvm_aot::{
-    emit_fixed_llvm, emit_fixed_registration_with_registries,
-    emit_fixed_shape_host_with_registries, emit_host_with_registries, emit_llvm,
-    emit_registration_with_registries, ir::Program,
+    emit_fixed_llvm_configured, emit_fixed_llvm_with_loop_report,
+    emit_fixed_registration_with_registries, emit_fixed_shape_host_with_registries,
+    emit_host_with_registries, emit_llvm_configured, emit_registration_with_registries,
+    ir::Program,
 };
 use uvm_runtime::{AssetStorage, FontStorage, Package, MAX_PACKAGE_BYTES};
 #[path = "../../platforms/common/asset_files.rs"]
@@ -31,6 +32,8 @@ struct Options {
     legacy_lowering: bool,
     validate_fonts: bool,
     asset_root: Option<PathBuf>,
+    loop_report: Option<PathBuf>,
+    integer_loops: bool,
 }
 
 fn default_triple() -> Result<&'static str, String> {
@@ -62,7 +65,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes] [--fixed-firmware | --fixed-shape] [--legacy-lowering]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM38 reference releases as JSON without code generation.\n--legacy-lowering selects ABI v8 even for UVM38. Package verification stays enabled.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes] [--fixed-firmware | --fixed-shape] [--legacy-lowering]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM38 reference releases as JSON without code generation.\n--legacy-lowering selects ABI v8 even for UVM38. Package verification stays enabled.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -98,6 +101,8 @@ fn parse() -> Result<Option<Options>, String> {
     let mut legacy_lowering = false;
     let mut validate_fonts = false;
     let mut asset_root = None;
+    let mut loop_report = None;
+    let mut integer_loops = true;
     while let Some(option) = args.next() {
         let option = option.to_str().ok_or("option must be UTF-8")?;
         if option == "--describe" && !describe {
@@ -129,6 +134,13 @@ fn parse() -> Result<Option<Options>, String> {
             legacy_lowering = true;
             continue;
         }
+        if option == "--no-integer-loops" {
+            if !integer_loops {
+                return Err("duplicate AOT option: --no-integer-loops".into());
+            }
+            integer_loops = false;
+            continue;
+        }
         if option == "--fixed-shape" {
             if fixed_shape {
                 return Err("duplicate AOT option: --fixed-shape".into());
@@ -148,6 +160,7 @@ fn parse() -> Result<Option<Options>, String> {
             "--async-native-registry",
             "--async-native-module",
             "--asset-root",
+            "--emit-loop-report",
         ]
         .contains(&option)
         {
@@ -161,6 +174,9 @@ fn parse() -> Result<Option<Options>, String> {
         }
         match option {
             "--asset-root" if asset_root.is_none() => asset_root = Some(PathBuf::from(value)),
+            "--emit-loop-report" if loop_report.is_none() => {
+                loop_report = Some(PathBuf::from(value))
+            }
             "--emit-llvm" if llvm.is_none() => llvm = Some(PathBuf::from(value)),
             "--emit-host" if host.is_none() => host = Some(PathBuf::from(value)),
             "--host-module" if host_module.is_none() => host_module = Some(PathBuf::from(value)),
@@ -198,6 +214,11 @@ fn parse() -> Result<Option<Options>, String> {
         && (llvm.is_none() || fixed_firmware || registration.is_some() || fixed_image.is_some())
     {
         return Err("--fixed-shape requires --emit-llvm and excludes --fixed-firmware, --emit-registration and --emit-fixed-image".into());
+    }
+    if loop_report.is_some()
+        && (llvm.is_none() || !(fixed_firmware || fixed_shape) || legacy_lowering)
+    {
+        return Err("--emit-loop-report requires --emit-llvm with --fixed-firmware or --fixed-shape, and excludes --legacy-lowering".into());
     }
     if describe_lifetimes
         && (describe || llvm.is_some() || fixed_image.is_some() || host.is_some() || registration.is_some())
@@ -315,6 +336,8 @@ fn parse() -> Result<Option<Options>, String> {
         legacy_lowering,
         validate_fonts,
         asset_root,
+        loop_report,
+        integer_loops,
         triple: match triple {
             Some(triple) => triple,
             None => default_triple()?.into(),
@@ -449,10 +472,19 @@ fn run() -> Result<(), String> {
     };
     // The desktop parity host uses the identical fast-only emitter, with the
     // checked package loader and the firmware's budget restriction.
-    let llvm = if options.fixed_firmware || options.fixed_shape {
-        emit_fixed_llvm(&program, &options.triple)?
+    let mut loop_report = None;
+    // Build tools map UVM_AOT_INTEGER_LOOPS to this switch; the emitter reads
+    // only its explicit options.
+    let integer_loops = options.integer_loops;
+    let llvm = if (options.fixed_firmware || options.fixed_shape) && options.loop_report.is_some() {
+        let (llvm, report) =
+            emit_fixed_llvm_with_loop_report(&program, &options.triple, integer_loops)?;
+        loop_report = Some(report);
+        llvm
+    } else if options.fixed_firmware || options.fixed_shape {
+        emit_fixed_llvm_configured(&program, &options.triple, integer_loops)?
     } else {
-        emit_llvm(&program, &options.triple)?
+        emit_llvm_configured(&program, &options.triple, integer_loops)?
     };
     let host = options
         .host
@@ -500,6 +532,9 @@ fn run() -> Result<(), String> {
     publish_image()?;
     if let Some(path) = &options.llvm {
         write_output(path, &llvm)?;
+    }
+    if let (Some(path), Some(text)) = (&options.loop_report, loop_report) {
+        write_output(path, &text)?;
     }
     if let (Some(path), Some(text)) = (&options.host, host) {
         write_output(path, &text)?;

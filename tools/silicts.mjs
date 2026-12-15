@@ -19,8 +19,9 @@ function help() {
   node tools/silicts.mjs targets
   node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version ${CURRENT_PACKAGE_VERSION}] [-o OUTPUT.uvm]
   node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape] [--legacy-lowering]
+                         [--integer-loops on|off] [--loop-report OUTPUT.json]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
-                         [--opt 0|1|2|3|s|z] [--profile] [--test-mode] [--legacy-lowering]
+                         [--opt 0|1|2|3|s|z] [--profile] [--test-mode] [--legacy-lowering] [--integer-loops on|off]
                          [--performance-profile baseline|speed] [--icache 16k|32k] [--panic-sites device|host]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
@@ -46,6 +47,8 @@ Unused classes and members are removed when whole-program type flow proves them 
 --no-prune retains classes, members and module values for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
 AOT uses ABI v9. For comparisons, --legacy-lowering uses ABI v8 on the same verified package.
+AOT and firmware builds version proven integer loop nests in fast bodies; --integer-loops off (or UVM_AOT_INTEGER_LOOPS=0)
+keeps their binary64 loops for A/B comparison, and --loop-report (with --fixed-shape) writes the per-function coverage report.
 Native executables accept --inspect, --typed-debug, --budget N, and --benchmark N [--command "click ID"].
 Execution has no instruction cap by default; --budget opts into a finite per-command limit.
 firmware links ESP-IDF firmware for the package's board; --target, if supplied, must match it.

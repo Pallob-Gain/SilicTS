@@ -37,19 +37,73 @@ impl Range {
     }
 }
 
+/// Largest magnitude whose every integer neighbour is an exact binary64
+/// value (2^53 - 1). Integer facts of ordinary numbers stay within it.
+pub(crate) const MAX_EXACT: i64 = 9_007_199_254_740_991;
+
 fn integer(value: f64) -> Option<i64> {
     (value.is_finite()
         && value.fract() == 0.0
-        && value.abs() <= 9_007_199_254_740_991.0
+        && value.abs() <= MAX_EXACT as f64
         && (value != 0.0 || !value.is_sign_negative()))
     .then_some(value as i64)
 }
 
-fn literal(program: &Program, index: usize) -> Option<Symbol> {
+/// An exact, non-negative-zero integer Number literal within +-(2^53 - 1).
+pub(crate) fn exact_literal(program: &Program, index: usize) -> Option<i64> {
     match program.constants.get(index) {
-        Some(Constant::Number(value)) => integer(*value).map(Symbol::Constant),
+        Some(Constant::Number(value)) => integer(*value),
         _ => None,
     }
+}
+
+fn literal(program: &Program, index: usize) -> Option<Symbol> {
+    exact_literal(program, index).map(Symbol::Constant)
+}
+
+/// Passing tests of `v + offset < bound` (`<=` when inclusive) for the
+/// header values `begin + k * step`, step > 0: ceil(max(distance, 0) / step)
+/// with distance = bound + inclusive - offset - begin. An inclusive test
+/// from its own bound (`i <= 0` from 0) passes once. A descending loop uses
+/// the same formula on negated values. The single derivation shared by the
+/// unsigned-slot proof below and by the integer loop versions (intloop.rs).
+pub(crate) fn trip_count(
+    begin: i128,
+    offset: i128,
+    bound: i128,
+    inclusive: bool,
+    step: i128,
+) -> i128 {
+    debug_assert!(step > 0);
+    let distance = bound + i128::from(inclusive) - offset - begin;
+    if distance <= 0 {
+        0
+    } else {
+        (distance + step - 1) / step
+    }
+}
+
+/// Exact integer constants reaching `header` from every forward entry, in
+/// the prefix that the unsigned-slot proof uses. None if the prefix has a
+/// handler, a second write slot or exceeds its bounded work. Unlike that
+/// proof, a negated nonzero constant (`i = -1`) folds here, so a negative
+/// literal start is known at compile time.
+pub(crate) fn entry_constants(
+    program: &Program,
+    function: &Function,
+    header: usize,
+) -> Option<Vec<Option<i64>>> {
+    let inputs = prefix_states(program, function, header, true)?;
+    let state = inputs.get(header)?.as_ref()?;
+    Some(
+        state
+            .iter()
+            .map(|symbol| match symbol {
+                Some(Symbol::Constant(value)) => Some(*value),
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 pub(crate) fn unsigned_literal(program: &Program, index: usize) -> Option<u32> {
@@ -93,7 +147,7 @@ fn symbol(program: &Program, operation: Operation, state: &[Option<Symbol>]) -> 
             } else {
                 left.checked_sub(right)
             }
-            .filter(|value| value.abs() <= 9_007_199_254_740_991)
+            .filter(|value| value.abs() <= MAX_EXACT)
             .map(Symbol::Constant),
             (Some(Symbol::Affine(register, delta)), Some(Symbol::Constant(right))) => {
                 if opcode == 4 {
@@ -146,6 +200,18 @@ fn symbol(program: &Program, operation: Operation, state: &[Option<Symbol>]) -> 
     }
 }
 
+/// NEG of an exact nonzero integer constant, which is exact too. NEG 0 is
+/// -0, which no integer represents, so it never folds.
+fn negated(operation: Operation, state: &[Option<Symbol>]) -> Option<Symbol> {
+    match operation {
+        Operation::Value { opcode: 13, b, .. } => match state[b] {
+            Some(Symbol::Constant(value)) if value != 0 => Some(Symbol::Constant(-value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn merge(slot: &mut Option<Vec<Option<Symbol>>>, state: &[Option<Symbol>]) -> bool {
     if let Some(previous) = slot {
         let mut changed = false;
@@ -167,6 +233,17 @@ fn merge(slot: &mut Option<Vec<Option<Symbol>>>, state: &[Option<Symbol>]) -> bo
 // and use the converged incoming state for each preheader assignment.
 type PrefixStates = Vec<Option<Vec<Option<Symbol>>>>;
 fn prefix(program: &Program, function: &Function, end: usize) -> Option<PrefixStates> {
+    prefix_states(program, function, end, false)
+}
+
+/// `prefix`, optionally folding negated constants (`negated`). The
+/// unsigned-slot proof keeps `negate` off, so its results are unchanged.
+fn prefix_states(
+    program: &Program,
+    function: &Function,
+    end: usize,
+    negate: bool,
+) -> Option<PrefixStates> {
     let mut inputs = vec![None; end + 1];
     inputs[0] = Some(vec![None; function.registers]);
     let mut work = std::collections::VecDeque::from([0]);
@@ -181,7 +258,8 @@ fn prefix(program: &Program, function: &Function, end: usize) -> Option<PrefixSt
         if block.catch.is_some() { return None; }
         let [first, second] = crate::values::writes(block.operation);
         if let Some(reg) = first {
-            state[reg] = symbol(program, block.operation, &state);
+            state[reg] = symbol(program, block.operation, &state)
+                .or_else(|| negate.then(|| negated(block.operation, &state)).flatten());
         }
         if let Some(reg) = second { state[reg] = None; }
         crate::values::successors(function, pc, |target| {
@@ -325,13 +403,13 @@ fn analyze_loop(
     if updated != variable || step <= 0 {
         return None;
     }
-    let distance =
-        i128::from(bound) + i128::from(inclusive) - i128::from(offset) - i128::from(begin);
-    let iterations = if distance <= 0 {
-        0
-    } else {
-        (distance + i128::from(step) - 1) / i128::from(step)
-    };
+    let iterations = trip_count(
+        i128::from(begin),
+        i128::from(offset),
+        i128::from(bound),
+        inclusive,
+        i128::from(step),
+    );
     if iterations > i128::from(u32::MAX) {
         return None;
     }
@@ -354,8 +432,8 @@ fn analyze_loop(
     for (_, value) in &observed {
         if let Some(Symbol::Affine(base, delta)) = value {
             if let Some((low, high)) = header_ranges[*base] {
-                if low + i128::from(*delta) < -9_007_199_254_740_991
-                    || high + i128::from(*delta) > 9_007_199_254_740_991
+                if low + i128::from(*delta) < -i128::from(MAX_EXACT)
+                    || high + i128::from(*delta) > i128::from(MAX_EXACT)
                 {
                     return None;
                 }
