@@ -117,6 +117,7 @@ interrupted, run it again from `out/wave1/ab`; finished steps are kept and the r
 | Wave 1 as a whole | `main-cand main-ctrl`, `extended-cand extended-ctrl`, `async-cand async-ctrl` | No suite geomean above 1 beyond noise; each `CHECK` case explained |
 | NG2 alone | `main-ng2 main-ctrl`, `extended-ng2 extended-ctrl` | The [NG2 table](native-gap-analysis.md#ng2-allocator-and-table-growth-runtime-and-platform-parallel-with-ng1): `map-set-256`, `set-add-256`, `map-set-8`, `class-escaping-store` and both `json-parse` cases |
 | Known risk | `map-set-8` and `set-add-8` | NG2's first revision was 55% and 31% slower here on COM8. Any remaining regression beyond noise and 0.1 µs is fixed before the merge |
+| Known risk | `json-parse-1024B` | `compare.py` flags it in NG1's COM8 data: 48.97 to 49.75 µs (+1.6%), outside the control's spread. NG1's record does not mention it. Explain it or show that it is gone |
 | Allocator latency, placement, budget | `checks/idle-cand/console.bin` | `bad=0`, `ok=1`, ends with `allocator.bench done` |
 | Release on another core | `checks/threads-cand/console.bin` | `ALLOC threads done` with `failures=0` |
 | Fragmentation | `checks/churn-*/console.bin` | Same checksum in both images; free and largest internal blocks no worse than the control |
