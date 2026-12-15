@@ -3447,3 +3447,11 @@ The full reference test passed all eight checks, including 612,227 comparisons w
 Review caught a contextual precision error for 64-bit integer Math inputs. Both references now keep
 those inputs in binary64. Exact nontrivial transcendental results await the step 9 library choice.
 This work is isolated on `n1-frontend` until the wave 2 integration.
+
+### Step 1. Numeric rules
+
+The pure rules module defines literal typing, constant arithmetic, promotions, conversions and interval
+transfers. Review corrected Math result kinds, restricted contextual typing to the specified branches,
+and kept typed powers out of host constant folding. The 14 focused tests passed with LLVM required,
+including 2,640 C++ type assertions. A separate review checked 267,231 range cases without mismatches.
+Production code generation remains unchanged.
