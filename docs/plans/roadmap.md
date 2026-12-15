@@ -44,19 +44,20 @@ assigns every open item to an NG stage or to the continuous S2d work. Nothing wa
 Efforts, board gates and expected effects (est.) for each stage are in
 [the analysis](native-gap-analysis.md#5-the-final-plan).
 
-| Stage | Content | State on 2026-12-14 | Main original work it carries |
+| Stage | Content | State on 2026-12-15 | Main original work it carries |
 |---|---|---|---|
-| NG1 | Integer loop nests in the AOT. Complete compile-time proof where possible, a guarded integer version selected at the preheader only where proof is insufficient. Changes AGENTS.md (one body per registration, the permitted internal functions, the full-test sentence) and adds an integer-loop section to the AOT ABI v9 document. | In progress on branch `ng1-integer-loops` in the NG1 worktree, uncommitted. It merges only after its board A/B gate. | Packed loop and overflow candidates; bounds hoisting across stable windows |
-| NG2 | ESP-IDF allocator with size classes for 8-aligned requests; geometric Map and Set table growth | Started 2026-12-14, in parallel with NG1. Decision D2 taken with conditions. | S5 size-class pools; short-lived PSRAM peaks |
+| NG1 | Integer loop nests in the AOT. Complete compile-time proof where possible, a guarded integer version selected at the preheader only where proof is insufficient. Changes AGENTS.md (one body per registration, the permitted internal functions, the full-test sentence) and adds an integer-loop section to the AOT ABI v9 document. | Implemented on branch `ng1-integer-loops`, not merged. COM8 A/B: main 0.447, extended 0.954, async 0.996. The last review fixes and the ES3C28P confirmation are open. Not extended further: after N1, the integer versions serve only `f64` code and JavaScript libraries. | Packed loop and overflow candidates; bounds hoisting across stable windows |
+| NG2 | ESP-IDF allocator with size classes for 8-aligned requests; geometric Map and Set table growth | Implemented on branch `ng2-allocator` with the user's requirements H1 to H5, not merged. Host gates pass; the independent recheck and the ES3C28P gates are open. Decision D2 taken with conditions. | S5 size-class pools; short-lived PSRAM peaks |
 | NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 changes the AGENTS.md rule that the PC is stored before every effectful helper. | Not started; wave 2. The `fixed-no-*` work (size-audit M2.1–M2.3 and M2.5) it follows is committed. Decision D3 taken with conditions. | Size-audit M1.1 for scalars, M1.3 and M1.4 |
 | NG4 | Async ready paths and per-await bookkeeping | Not started; wave 2. Decision D4 taken with conditions. | S4 suspension and microtask-order checks; ready awaits |
 | NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | Not started; wave 2. Decision D5 taken with conditions. The fixture's step 1 lands before it. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
-| NG6 | Native records: classes, object literals, interfaces, errors, closures and cells; stack allocation of nonescaping records. A UVM39 typed section: a new package specification, `CURRENT_PACKAGE_VERSION` and the AGENTS.md sentences that pin UVM38. | Not started; wave 3. Decision D6 taken. | S2a, S3a and S3b, including the escaping mixed-record fixture as its parity gate; S5 stack allocation |
-| NG7 | Number-list element kinds first, then typed Map and Set | Not started; wave 3 | S2c |
-| NG8 | Async functions and generators as native state machines | Not started; wave 4 | S4 |
-| NG9 | JSON scanner and generated codecs | Not started; wave 4 | S2b |
-| NG10 | Ownership elision, cycle collector per type, kernel slimming, final link audit, the single full test run and the full board matrix. The per-type collector changes the AGENTS.md rule that `acyclic-v1` and `acyclic-data-v1` each cover a whole package; drop elision needs its own AGENTS.md rule. | Not started; wave 5. Decision D7 deferred to wave 5. | S3a cleanup ladders and last-use rules; S5 remaining startup metadata with generated statics, host panic mapping and cycle candidates; the final S2d audit |
-| S2d (continuous) | Linked-image removals from the local size audit `out/size-audit/removal-plan.md` (mechanisms M1 to M6) | M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 (the C++ runtime is now inferred from C-only driver sources), M5.3, M5.4, M1.5 with M5.5, and M6.1 are implemented in the main checkout but not committed. The final verification on 2026-12-14 passed. It covered focused tests, the 11-image linked audit (each image 2.7% to 16.8% smaller), and the board A/B: geometric means were 0.945 for main, 0.948 for extended and 0.901 for async, and round time improved. It also covered the merge-gate checks for M2.2 and M2.3 ([changes](changes.md#s2d-linked-image-removals)). Remaining: M4.2, M4.3, M5.1 (station-only Wi-Fi) and M6.2/M6.3 (pending the user's release-profile decision), plus the M3.5 candidate. M1.1 to M1.4 move to NG3 and NG6. The merge gate's checks of the M2.2 control word and of instruction-count parity with accounting enabled ([analysis](native-gap-analysis.md#s2d-alongside-the-ng-stages)) passed on test-mode firmware, desktop AOT and the interpreter. Profiling firmware has no console command that reports the count. | The S2d checklist item and the package-driven selection gaps in [item 11](#11-other-planned-work) |
+| N1 | Machine numeric types instead of `number` (decision D8). UVM39, a new AOT ABI version if an entry changes, `docs/numeric-types.md`, and the AGENTS.md changes listed in the [migration plan](design/numeric/migration.md). | Designed and reviewed. Steps 0 to 5, 7a and 8 in wave 2, the rest in wave 3. | Packed loop and overflow candidates on typed values; bounds hoisting across stable windows |
+| NG6 | Native records: classes, object literals, interfaces, errors, closures and cells; stack allocation of nonescaping records. A UVM40 typed section: a new package specification, `CURRENT_PACKAGE_VERSION` and the AGENTS.md sentences that pin UVM38. | Not started; wave 4. Decision D6 taken. | S2a, S3a and S3b, including the escaping mixed-record fixture as its parity gate; S5 stack allocation |
+| NG7 | Lists in the width of their declared element type first, then typed Map and Set | Not started; wave 4 | S2c |
+| NG8 | Async functions and generators as native state machines | Not started; wave 5 | S4 |
+| NG9 | JSON scanner and generated codecs | Not started; wave 5 | S2b |
+| NG10 | Ownership elision, cycle collector per type, kernel slimming, final link audit, the single full test run and the full board matrix. The per-type collector changes the AGENTS.md rule that `acyclic-v1` and `acyclic-data-v1` each cover a whole package; drop elision needs its own AGENTS.md rule. | Not started; wave 6. Decision D7 deferred to wave 6, the last wave. | S3a cleanup ladders and last-use rules; S5 remaining startup metadata with generated statics, host panic mapping and cycle candidates; the final S2d audit |
+| S2d (continuous) | Linked-image removals from the local size audit `out/size-audit/removal-plan.md` (mechanisms M1 to M6) | M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 (the C++ runtime is now inferred from C-only driver sources), M5.3, M5.4, M1.5 with M5.5, and M6.1 are implemented and committed (`a9794e9fe`). The final verification on 2026-12-14 passed. It covered focused tests, the 11-image linked audit (each image 2.7% to 16.8% smaller), and the board A/B: geometric means were 0.945 for main, 0.948 for extended and 0.901 for async, and round time improved. It also covered the merge-gate checks for M2.2 and M2.3 ([changes](changes.md#s2d-linked-image-removals)). Remaining: M4.2, M4.3, M5.1 (station-only Wi-Fi) and M6.2/M6.3 (pending the user's release-profile decision), plus the M3.5 candidate. M1.1 to M1.4 move to NG3 and NG6. The merge gate's checks of the M2.2 control word and of instruction-count parity with accounting enabled ([analysis](native-gap-analysis.md#s2d-alongside-the-ng-stages)) passed on test-mode firmware, desktop AOT and the interpreter. Profiling firmware has no console command that reports the count. | The S2d checklist item and the package-driven selection gaps in [item 11](#11-other-planned-work) |
 
 **Order.** NG1 and NG2 may run in parallel. NG3 follows the `fixed-no-*` work (size-audit
 M2.1–M2.3 and M2.5). Step 1 of the [escaping mixed-record fixture](#first-change-together-for-s2a-and-s3a)
@@ -66,26 +67,33 @@ follows NG6 because Map and Set carry little weight in the real applications; wi
 NG7, number lists come first. NG8 and NG9 build on NG6 records. The S2d removals
 continue alongside every stage, and NG10 runs the final linked-image audit.
 
-**Batched waves (user, 2026-12-14).** To shorten calendar time, the remaining stages run in
-waves instead of strictly one after another. The stages inside a wave are implemented in
-parallel worktrees, with file ownership assigned up front and focused host tests only.
-Every stage still gets its own independent review; correctness is never traded for time.
-A stage enters the wave's integration branch only after its host gates pass; a stage that
-fails is held back without blocking the others. Each wave then has **one board session**
-on the ES3C28P (COM46), normally overnight, which satisfies gate rule 3 for every stage
-in it. When a case regresses, images built from the integration branch's per-stage merge
-commits attribute it to a stage; only that case is bisected. The previous wave's
-candidate is the next wave's control, after a short drift check. On office days COM8 may
-run non-GUI pre-checks; the wave's official A/B stays on the ES3C28P. Decisions are asked
-one wave ahead.
+**Batched waves (user, 2026-12-14; revised 2026-12-15 for decision D8).** To shorten calendar time, the remaining stages run
+in waves instead of strictly one after another. The stages inside a wave are implemented in parallel worktrees by at most
+three implementers, with file ownership assigned up front and focused host tests only. Every stage still gets its own
+independent review; correctness is never traded for time. A review that did not finish does not count as passed. A stage
+enters the wave's integration branch only after its host gates pass; a stage that fails is held back without blocking the
+others. Each wave then has **one board session** on the ES3C28P (COM46), normally overnight, which satisfies gate rule 3 for
+every stage in it. When a case regresses, images built from the integration branch's per-stage merge commits attribute it to
+a stage; only that case is bisected. The previous wave's candidate is the next wave's control, after a short drift check. On
+office days COM8 may run non-GUI pre-checks; the wave's official A/B stays on the ES3C28P. Decisions are asked one wave
+ahead.
+
+N1 removes `number` (decision D8), so counters and indexes become integers by type. Work that only proves integer facts
+about `number` is therefore not started: the mixed and partial loop versions, the clock and pair facts, and the direct loads
+inside guarded loop copies that were planned as NG1 follow-ups. Their reusable parts move into N1. N1's front end and its
+package format run beside NG3 to NG5 in wave 2, and the rest of N1 is wave 3 with its own session, so that a regression can
+be attributed to the change of types and not to NG6 or NG7.
 
 | Wave | Stages | Decisions |
 |---|---|---|
-| 1 | NG1 and NG2; one combined ES3C28P session. NG2's memory-safety and synchronization findings (the user's requirements H1 to H5) are resolved before integration. | D1, D2 |
-| 2 | NG3, NG4 and NG5 (step 1 of the escaping mixed-record fixture lands first), with the NG1 follow-ups for the Voice Assistant's `level()` loops and `pcmLevel`. Tooling first: a content-keyed cache for linked native test programs, seeded worktree build folders, a map from changed files to test suites, and a one-command board kit. | D3, D4, D5 |
-| 3 | N1 first (remove `number`, decision D8; merged before NG6 and NG7 coding starts), then NG6 and NG7 (number lists and direct buffer loads first; typed Map and Set after native records) | D6, D8 |
-| 4 | NG8 and NG9 | none |
-| 5 | NG10, the single full test run and the full board matrix | D7 |
+| 1 | NG1 and NG2; one combined ES3C28P session, which may run at the start of wave 2's session. NG1 merges after its review is complete and is not extended further. NG2's memory-safety and synchronization findings (the user's requirements H1 to H5) are resolved and rechecked before integration. | D1, D2 |
+| 2 | Tooling first: a content-keyed cache for linked native test programs, seeded worktree build folders, a map from changed files to test suites, and a one-command board kit. Then NG3, NG4 and NG5 steps A to D (step 1 of the escaping mixed-record fixture lands first). In parallel, N1 steps 0 to 5, 7a and 8: reference kit, rules, declarations, checker, range warnings, generated SDK copy, and the UVM39 format behind an internal switch. | D3, D4, D5 |
+| 3 | The rest of N1: runtime, lowering, AOT operations and range proofs, fast paths and dense lists for native kinds, loop blocks, the change of all sources, the editor plugin, and removal of dead paths. With it NG5-F (buffer and view headers) and direct typed-array, Buffer and DataView loads. The loops of `level()`, `pcmLevel`, `stepped-int16-sum` and `byte-scan` are gated here. | D8 |
+| 4 | NG6 (UVM40), then NG7: lists in the width of their element type, typed Map and Set after native records; NG5-E and NG5-G. | D6 |
+| 5 | NG8 and NG9 | none |
+| 6 | NG10, the single full test run and the full board matrix | D7 |
+
+The reasons and the merge order are in [waves.md](design/numeric/waves.md).
 
 Priorities for every wave, from the user: correctness, then execution performance, then
 RAM, then flash. Remove runtime overhead through compile-time proofs, not by dropping
@@ -94,8 +102,8 @@ checks.
 **AGENTS.md and specifications.** Several stages change rules that AGENTS.md states for
 the current code: NG1 (one body per registration and its permitted internal functions;
 the full-test sentence), NG3 (M1.4 and the PC store before every effectful helper), NG5
-(AOT ABI v9 references; unexposed managed-value layouts, decision D5), NG6 (UVM38 and
-`CURRENT_PACKAGE_VERSION`) and NG10 (whole-package `acyclic-v1` and `acyclic-data-v1`
+(AOT ABI v9 references; unexposed managed-value layouts, decision D5), N1 (number rules, UVM39 and
+`CURRENT_PACKAGE_VERSION`), NG6 (UVM40) and NG10 (whole-package `acyclic-v1` and `acyclic-data-v1`
 rules; drop elision, decision D7). Each stage changes AGENTS.md and the specifications
 in the same change as its code ([rule 7 of section 6](#6-the-typed-native-route-p-s1a-s1c-s2a-s2d-s3as3b-s4-s5));
 the analysis lists the exact sentences under each stage.

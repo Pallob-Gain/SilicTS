@@ -28,12 +28,33 @@ if ($LASTEXITCODE -ne 0) { throw 'Check your branch and fetch dev before proceed
 Preserve existing local edits. At handoff the original PC had an unrelated edit to
 `examples/packed-memory/main.ts` and local evidence under `docs/plans/design/`
 and `docs/plans/status/`. No pending compiler patch depends on those files.
-On 2026-12-14 the main checkout also holds the uncommitted S2d removal work, and
-NG1 is in its own worktree (below). Keep the two changes separate until NG1 merges.
+The S2d removals are committed (`a9794e9fe`).
 Keep private configs, machine logs and raw reports out of commits. Follow
 [the contributor rules](../../AGENTS.md) and [the safety and build notes](README.md#rules-for-whoever-continues).
 
-### Current task: NG1 integer loop nests
+### State on 2026-12-15: finish wave 1, then wave 2
+
+1. **NG1** (branch `ng1-integer-loops`): implemented; COM8 A/B passed. Two of three second reviews are complete and
+   about 68,000 random loop programs found no wrong result. The findings left to fix are in the firmware verification,
+   not in generated code.
+2. **NG2** (branch `ng2-allocator`, `f88f37b43`): implemented with H1 to H5, host gates pass, 37 board images built and
+   verified. An independent recheck is required before it merges.
+3. **Then** merge NG1 and NG2 into one integration branch, run the focused suites and one ES3C28P session (COM46) with
+   `dev` at `a4aaa1854` as the control, and fast-forward `dev`.
+4. **Wave 2** follows [numeric/waves.md](design/numeric/waves.md) and [wave2-plan.md](design/wave2-plan.md). Decision D8
+   removes `number`; its rules are in the [numeric folder](design/numeric/README.md).
+
+The sections below predate this state where they call S2d or NG1 uncommitted.
+
+**Performance gaps the user wants tracked until resolved.** They are gated in wave 3:
+
+| Case | NG1 against C (COM8) | Owner |
+|---|---:|---|
+| byte scan | 326x | N1 and direct buffer loads (wave 3) |
+| stepped `Int16Array` sum | 121x | N1 and direct buffer loads (wave 3) |
+| PCM level | 35.1x | N1 typed loops (wave 3) |
+
+### NG1 integer loop nests
 
 NG1 is in progress on branch `ng1-integer-loops` in the NG1 worktree, based on
 `4908aadab`. Its work is not yet committed or merged. It merges into `dev` only after
@@ -254,7 +275,7 @@ are in [the roadmap](roadmap.md#requirements-from-the-external-review).
 6. **NG5 to NG10** in order, with decisions D5 (NG5), D6 (NG6) and D7 (NG10). Each
    stage carries its rows of the roadmap's
    [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) and changes
-   AGENTS.md and the specifications with its code (NG5: AOT ABI v10; NG6: UVM39;
+   AGENTS.md and the specifications with its code (NG5: AOT ABI v10; N1: UVM39, NG6: UVM40;
    NG10: the whole-package collector rules). NG6 passes the parity gate below with
    native records. NG10 ends with the single full `npm.cmd test` and
    `cargo test --workspace` run and the full board matrix.

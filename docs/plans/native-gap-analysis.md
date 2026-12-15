@@ -377,7 +377,7 @@ of Music (muted, offline) and Smart Hub to re-weight the later stages.
   - A8 escaping objects;
   - A9 codegen hygiene.
 - **Proposal B, native by default.** The sound type selects a native representation and
-  the runtime becomes a kernel. A UVM39 type section is checked by the verifier, with a
+  the runtime becomes a kernel. A UVM40 type section is checked by the verifier, with a
   second typed-native backend and stages N0–N10, about 35–50 weeks (est.):
   - integer-first numbers;
   - pools and a C prelude;
@@ -685,7 +685,7 @@ Map/Set after.
    AOT-heavy suite at a time. The full `npm.cmd test` and `cargo test --workspace` run
    once, in NG10. The user ordered this single full run for the NG sequence. It departs
    from the AGENTS.md sentence "Run `npm test` and `cargo test --workspace` for changes
-   crossing the compiler/runtime boundary", which NG5 (AOT ABI v10) and NG6 (UVM39,
+   crossing the compiler/runtime boundary", which NG5 (AOT ABI v10) and NG6 (UVM40,
    verifier and `compiler/types.mjs`) would otherwise trigger. NG1's AGENTS.md update
    amends that sentence to name the single end-of-sequence run for staged native work,
    so the deviation is recorded where contributors read the rule.
@@ -1097,7 +1097,7 @@ These apply to every representation stage.
     interface slots where valid, and through writable entries, including writable
     decorated dispatch tables, where decorators require them.
   - **Typed IR.** A `Rep::Record(descriptor)`, derived independently in
-    `compiler/types.mjs` and `runtime/src/typed/verify.rs`. A UVM39 typed section
+    `compiler/types.mjs` and `runtime/src/typed/verify.rs`. A UVM40 typed section
     carries record types. Also the discard destination from A4.
   - **Fallback.** Families with dynamic keys, `delete`, enumeration or incomplete
     type-flow stay on `record_dict`/`Value`, and the builder report lists any site that
@@ -1112,7 +1112,7 @@ These apply to every representation stage.
     and underrun check below (the roadmap's candidate 2).
   - **Stack allocation (S5).** Addressable records that provably do not escape live in
     the native frame, and the worker stack planner counts them.
-- **AGENTS.md and specifications:** the UVM39 typed section needs a new
+- **AGENTS.md and specifications:** the UVM40 typed section needs a new
   `docs/spec/package-v39.md`, a `CURRENT_PACKAGE_VERSION` change and the AGENTS.md
   sentences that pin UVM38 (the S1c paragraph and "The CLI and benchmarks use
   `CURRENT_PACKAGE_VERSION` (UVM38)"). The record rules and the M1.2 calling convention
