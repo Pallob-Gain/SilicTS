@@ -23,6 +23,27 @@ pcm.writeInt16LE(32767, 2);
 const scan = Buffer.alloc(160);
 for (let index = 0; index < 160; index++) scan[index] = 32;
 
+// Inserting a counter with no reduction crosses a boxed boundary on every trip.
+function fillMap(n: number): number {
+	const map = new Map<number, number>();
+	for (let i = 0; i < n; i++) map.set(i, i + 1);
+	return map.size;
+}
+function fillSet(n: number): number {
+	const set = new Set<number>();
+	for (let i = 0; i < n; i++) set.add(i);
+	return set.size;
+}
+function fillAndSum(n: number): number {
+	const map = new Map<number, number>();
+	let sum = 0;
+	for (let i = 0; i < n; i++) {
+		map.set(i, i + 1);
+		sum += i;
+	}
+	return sum + map.size;
+}
+
 // Inclusive and exclusive boundaries.
 function inclusiveZero(): string {
 	let runs = 0;
@@ -600,6 +621,7 @@ function advancedOuter(n: number): string {
 }
 
 function runBoundaries(): void {
+	for (const n of [0, 1, 8, 63.5]) console.log('fill', fillMap(n), fillSet(n), fillAndSum(n));
 	console.log('inclusiveZero', inclusiveZero());
 	console.log('exclusiveZero', exclusiveZero());
 	for (const n of [0, 5, -1, 2.5, -0.5, -0, NaN, -Infinity]) console.log('inclusive', show(n), inclusive(n));

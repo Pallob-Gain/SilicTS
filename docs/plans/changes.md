@@ -3716,3 +3716,13 @@ A `compacted_guards` test evaluates reduced, compacted and emitted guards exactl
 with undefined trip counts failing their condition (G1, G2). Tests:
 `tests/aot-integer-loops.test.mjs` (re-emission and tampering),
 `tests/integer-loops-aot.test.mjs` (`swappedWindow`), `intloop::compacted_guards`.
+
+### Wave 1 ES3C28P decision, 2026-12-15
+
+[Board measurements, first rounds, native references and all missed targets](design/wave1-es3c28p.md).
+
+- Accept NG1 independently. The earlier merge `dbb31ef65` and its boxed-fill cost adjustment exclude all NG2 allocator and table changes. A simple guarded counter feeding a single boxed Map/Set insertion now keeps its original loop. The new `boxed-fill-cost` reason leaves fully proven loops, reductions, lookups and more complex bodies eligible.
+- The first NG1 pair flagged eight-entry Map insertion and key iteration. The adjusted extended image removed two guarded copies, saved 496 bytes and cleared both flags in both run orders. Main, extended and async geometric means were 0.3903, 0.9581 and 1.0038 of their controls. Async executable sections were identical. The remaining 1 KiB JSON parsing shift was 48.844 to 49.781 us. The parser object code was unchanged and its location moved after the local class loop shrank. The report compares the cost and the saving and records outstanding wave 3 targets.
+- Focused checks included the previous 26 suites, independent review, 36 passing integer-loop Rust tests (one opt-in package dump ignored), and nine passing AOT contract and parity tests without skips. The AOT cases compare values and instruction counts with the checked interpreter and exercise traps and watchdog cancellation. The final emitter and verifier checked all twelve NG1 firmware images.
+- Widgets and Smart Hub page changes and offline muted Music were exercised on both variants. The COM46 sessions restored and verified the board's original flash. COM8 remains a separate restoration task.
+- Hold NG2 locally on `wave1-integration`. Allocator sampling met the 12% target at 7.59%. Small Map/Set insertion times and final internal free memory under churn failed. The 70-minute soak matched all 150 comparable checksums. No full test run is due before NG10.

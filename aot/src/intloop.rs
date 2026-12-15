@@ -119,6 +119,7 @@ pub(crate) enum Reason {
     CatchInNest,
     Suspension,
     ManagedEffect,
+    BoxedFillCost,
     SizeCap,
     NoCountedTest,
     ManagedWrite,
@@ -161,6 +162,7 @@ impl Reason {
             Self::CatchInNest => "catch-in-nest",
             Self::Suspension => "suspension",
             Self::ManagedEffect => "managed-effect",
+            Self::BoxedFillCost => "boxed-fill-cost",
             Self::SizeCap => "size-cap",
             Self::NoCountedTest => "no-counted-test",
             Self::ManagedWrite => "managed-write",
@@ -3820,7 +3822,6 @@ impl<'c, 'a> Nest<'c, 'a> {
         if duplicated > self.options.max_nest_instructions || duplicated > *budget {
             return Err((self.h, Reason::SizeCap));
         }
-        *budget -= duplicated;
         // Exits and conversions.
         let mut exits = Vec::new();
         let mut conversions = 0;
@@ -3854,6 +3855,18 @@ impl<'c, 'a> Nest<'c, 'a> {
                 }
             });
         }
+        // A simple Map/Set fill still publishes the key/value as numbers on
+        // every trip. A second body and entry guard can cost more than the
+        // counter arithmetic they replace. Keep static copies and reductions.
+        if class == Class::Guarded
+            && conversions != 0
+            && self.shapes.len() == 1
+            && self.accumulators.is_empty()
+            && boxed_fill(&function.blocks[self.h..=self.e])
+        {
+            return Err((self.h, Reason::BoxedFillCost));
+        }
+        *budget -= duplicated;
         let loops = self
             .shapes
             .iter()
@@ -3883,6 +3896,30 @@ impl<'c, 'a> Nest<'c, 'a> {
             kernels_only,
         })
     }
+}
+
+/// A single insertion, the counter step and at most one additional add.
+fn boxed_fill(blocks: &[crate::ir::Block]) -> bool {
+    let (mut writes, mut adds, mut tests) = (0, 0, 0);
+    for block in blocks {
+        match block.operation {
+            Operation::Value {
+                opcode: 55,
+                b: 162 | 168,
+                ..
+            } => writes += 1,
+            Operation::Value { opcode: 4, .. } => adds += 1,
+            Operation::Branch { .. } => tests += 1,
+            Operation::Value {
+                opcode: 0 | 3 | 9..=12,
+                ..
+            }
+            | Operation::Poll
+            | Operation::Jump { .. } => {}
+            _ => return false,
+        }
+    }
+    writes == 1 && adds <= 2 && tests == 1
 }
 
 /// Operations allowed by `Policy::Kernels`.
@@ -5343,6 +5380,22 @@ mod tests {
     }
 
     // -- Eligibility --------------------------------------------------------
+
+    #[test]
+    fn boxed_fill_cost_only_skips_simple_guarded_writes() {
+        for (selector, count) in [(162, 3), (168, 2)] {
+            let fill = |bound| {
+                let mut p = counted(0.0, bound, Test::Lt, 1.0);
+                p.functions[0].blocks[6].operation = v(55, 5, selector, (count << 16) | 1);
+                p
+            };
+            assert_eq!(rejected(&fill(None)), Reason::BoxedFillCost);
+            assert_eq!(versioned(&fill(Some(8.0))).class, Class::Static);
+            let mut lookup = fill(None);
+            lookup.functions[0].blocks[6].operation = v(55, 5, 161, (2 << 16) | 1);
+            assert_eq!(versioned(&lookup).class, Class::Guarded);
+        }
+    }
 
     #[test]
     fn eligibility_rejections() {

@@ -786,7 +786,7 @@ Detailed brief in [section 6](#6-stage-ng1-implementation-brief). Implemented; s
 Board A/B of the speed images, control (`--integer-loops off`) against candidate from
 the same commit, on the generic reference board on COM8 (`uvm-esp32s3-reference`, same
 chip and clock; its control agrees with the ES3C28P medians of section 2.2 within 0.5%
-per suite). An ES3C28P confirmation run is still to do. Medians of rounds 2–26,
+per suite). See the [ES3C28P confirmation and cost adjustment](design/wave1-es3c28p.md#ng1-alone). Medians of rounds 2–26,
 inclusive cycles per operation; full tables in [changes.md](changes.md#ng1-integer-loop-nests).
 
 | Case | Gate | Control | Candidate | Result | Cause of a miss |

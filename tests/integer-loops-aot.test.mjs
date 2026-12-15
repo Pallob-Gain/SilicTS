@@ -20,6 +20,7 @@ const executable = process.platform === 'win32' ? '.exe' : '';
 // reachable !==, fractional and non-finite bounds, -0 and 2^53 accumulators,
 // variable and negative steps, nests, monotone scans and early exits.
 const VERSIONED = [
+	'fillAndSum',
 	'inclusive', 'offsetInclusive', 'unevenStep', 'finalUpdate', 'nearPowerOf31', 'descendingPastMinimum', 'notEqual',
 	'notEqualDescending', 'fractional', 'fractionalDescending', 'literalFractional', 'nonFinite', 'accumulate',
 	'negativeZeroLiteral', 'bigAccumulator', 'scaledSum', 'intermediates', 'wideProducts', 'countDownLocal',
@@ -48,6 +49,7 @@ const WIDE = { bigOnBreakStatic: 1, preDecrementStatic: 1, preDecStaticSmall: 1,
 // iteration, so a binary64 compare or add would remain (NG7 in the plan);
 // their Local variants above index a local Buffer through the byte window.
 const REJECTED = {
+	fillMap: 'boxed-fill-cost', fillSet: 'boxed-fill-cost',
 	notEqualUnreachable: 'not-equal-unreachable', notEqualNearPowerOf53: 'guard-always-fails',
 	countDown: 'binary64-remains', skipSpaces: 'binary64-remains', countSpaces: 'binary64-remains', findByte: 'binary64-remains',
 };
