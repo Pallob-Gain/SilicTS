@@ -15,6 +15,8 @@ None of the scripts in this folder is part of SilicTS. They are kept so a measur
 
 ## Reading order
 
+The current language decision is separate from the numbered list: **[native-numeric-types.md](native-numeric-types.md)** holds the user's binding guideline for decision D8 (removing `number`, C++-style conversions with compile-time warnings) and the lead's reading of its open points.
+
 1. **[typed-lowering-design.md](typed-lowering-design.md): the approved final design.**
    - Covers UVM38 (`UVMc`) typed IR, AOT ABI v9 and the typed heap.
    - Lists stages S0.1-S0.6, P, S1a-S1c, S2a-S2d, S3a/S3b, S4 and S5 with files, tests, measures and rollback (§12), and its risks (§13).
