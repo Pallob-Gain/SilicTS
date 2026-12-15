@@ -219,8 +219,31 @@ class SoundValidator {
 			else if(ts.isSpreadAssignment(child)) this.recordWrite(child.expression,node);
 		}
 	}
+	// N1 declaration preview. Never lower a namespace member or a new
+	// conversion signature through an older numeric opcode. Use symbols
+	// so that a local object with the same spelling still works.
+	pendingNumericApi(node) {
+		if (!ts.isIdentifier(node) || node.getSourceFile().isDeclarationFile || ts.isPartOfTypeNode(node) || ts.isTypeQueryNode(node.parent)) return;
+		const symbol = ts.isShorthandPropertyAssignment(node.parent)
+			? this.checker.getShorthandAssignmentValueSymbol(node.parent) : this.types.symbol(node);
+		if (!this.types.isPrimitiveSymbol(symbol) || !symbol.declarations.some(ts.isModuleDeclaration)) return;
+		// An indirect call or destructure would erase the trusted identity.
+		let ref = node;
+		while (ts.isParenthesizedExpression(ref.parent)) ref = ref.parent;
+		const call = ref.parent;
+		if (ts.isCallExpression(call) && call.expression === ref && call.arguments.length === 1
+			&& symbol.name !== 'int' && symbol.name !== 'uint' && !ts.isSpreadElement(call.arguments[0])) {
+			const arg = this.checker.getTypeAtLocation(call.arguments[0]);
+			const base = this.checker.getBaseConstraintOfType(arg) ?? arg;
+			if ((base.isUnion() ? base.types : [base]).every(t =>
+				this.checker.isTypeAssignableTo(t, this.checker.getNumberType()) ||
+				this.checker.isTypeAssignableTo(t, this.checker.getStringType()))) return;
+		}
+		this.error(node, SOUND_CODES.unsupported, 'This machine numeric conversion or constant requires runtime support that is not available yet');
+	}
 	visit(node) {
 		const parent = node.parent;
+		if (this.options.numerics === 'machine') this.pendingNumericApi(node);
 		// Validate after gathering writes from every scope, including deferred callbacks.
 		if (this.widenedSelectors.size && ts.isElementAccessExpression(node) && this.widenedSelector(node.argumentExpression)) {
 			if (this.writeTargets.has(node))

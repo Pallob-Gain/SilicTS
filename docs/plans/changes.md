@@ -3466,3 +3466,17 @@ annotation rename in development mode. Two v34 fixtures using `any` retained the
 The comparison uses public templates in an isolated tree. It excludes programs embedded
 in test harnesses. In particular, machine mode still needs a native element selector for
 `PackedArray<f64>` with UVM39 at steps 8 to 10. Iterator annotation sites wait for step 8.
+
+### Step 3. Generated primitive declarations
+
+`machinePrimitiveDeclarations` produces the declaration file for the step 7a SDK copy.
+Each width has a distinct optional symbol key. The trusted literal brand remains
+recoverable after generic instantiation. The file defines int and uint as i32 and u32
+aliases, integer conversion methods, parsers and typed limits. The public SDK and
+command-line defaults stay unchanged until the flip.
+
+The development checker rejects unavailable namespace members, the new checked
+signatures and constructor escapes. Review added tests for destructuring, indirect
+calls, generic bigint inputs, local shadows and declaration files. All 21 focused
+declaration, representation and standard-library tests passed. Implement checked f64
+text parsing and the pending conversions in step 9 before permitting them.
