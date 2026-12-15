@@ -48,14 +48,14 @@ Efforts, board gates and expected effects (est.) for each stage are in
 |---|---|---|---|
 | NG1 | Integer loop nests in the AOT. Complete compile-time proof where possible, a guarded integer version selected at the preheader only where proof is insufficient. Changes AGENTS.md (one body per registration, the permitted internal functions, the full-test sentence) and adds an integer-loop section to the AOT ABI v9 document. | In progress on branch `ng1-integer-loops` in the NG1 worktree, uncommitted. It merges only after its board A/B gate. | Packed loop and overflow candidates; bounds hoisting across stable windows |
 | NG2 | ESP-IDF allocator with size classes for 8-aligned requests; geometric Map and Set table growth | Started 2026-12-14, in parallel with NG1. Decision D2 taken with conditions. | S5 size-class pools; short-lived PSRAM peaks |
-| NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 changes the AGENTS.md rule that the PC is stored before every effectful helper. | Not started. Lands after the parallel `fixed-no-*` work (size-audit M2.1–M2.3 and M2.5). Needs decision D3. | Size-audit M1.1 for scalars, M1.3 and M1.4 |
-| NG4 | Async ready paths and per-await bookkeeping | Not started. Needs decision D4. | S4 suspension and microtask-order checks; ready awaits |
-| NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | Not started. Needs decision D5. The fixture's step 1 lands before it. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
-| NG6 | Native records: classes, object literals, interfaces, errors, closures and cells; stack allocation of nonescaping records. A UVM39 typed section: a new package specification, `CURRENT_PACKAGE_VERSION` and the AGENTS.md sentences that pin UVM38. | Not started. Needs decision D6. | S2a, S3a and S3b, including the escaping mixed-record fixture as its parity gate; S5 stack allocation |
-| NG7 | Number-list element kinds first, then typed Map and Set | Not started | S2c |
-| NG8 | Async functions and generators as native state machines | Not started | S4 |
-| NG9 | JSON scanner and generated codecs | Not started | S2b |
-| NG10 | Ownership elision, cycle collector per type, kernel slimming, final link audit, the single full test run and the full board matrix. The per-type collector changes the AGENTS.md rule that `acyclic-v1` and `acyclic-data-v1` each cover a whole package; drop elision needs its own AGENTS.md rule. | Not started. Needs decision D7. | S3a cleanup ladders and last-use rules; S5 remaining startup metadata with generated statics, host panic mapping and cycle candidates; the final S2d audit |
+| NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 changes the AGENTS.md rule that the PC is stored before every effectful helper. | Not started; wave 2. The `fixed-no-*` work (size-audit M2.1–M2.3 and M2.5) it follows is committed. Decision D3 taken with conditions. | Size-audit M1.1 for scalars, M1.3 and M1.4 |
+| NG4 | Async ready paths and per-await bookkeeping | Not started; wave 2. Decision D4 taken with conditions. | S4 suspension and microtask-order checks; ready awaits |
+| NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | Not started; wave 2. Decision D5 taken with conditions. The fixture's step 1 lands before it. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
+| NG6 | Native records: classes, object literals, interfaces, errors, closures and cells; stack allocation of nonescaping records. A UVM39 typed section: a new package specification, `CURRENT_PACKAGE_VERSION` and the AGENTS.md sentences that pin UVM38. | Not started; wave 3. Decision D6 taken. | S2a, S3a and S3b, including the escaping mixed-record fixture as its parity gate; S5 stack allocation |
+| NG7 | Number-list element kinds first, then typed Map and Set | Not started; wave 3 | S2c |
+| NG8 | Async functions and generators as native state machines | Not started; wave 4 | S4 |
+| NG9 | JSON scanner and generated codecs | Not started; wave 4 | S2b |
+| NG10 | Ownership elision, cycle collector per type, kernel slimming, final link audit, the single full test run and the full board matrix. The per-type collector changes the AGENTS.md rule that `acyclic-v1` and `acyclic-data-v1` each cover a whole package; drop elision needs its own AGENTS.md rule. | Not started; wave 5. Decision D7 deferred to wave 5. | S3a cleanup ladders and last-use rules; S5 remaining startup metadata with generated statics, host panic mapping and cycle candidates; the final S2d audit |
 | S2d (continuous) | Linked-image removals from the local size audit `out/size-audit/removal-plan.md` (mechanisms M1 to M6) | M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 (the C++ runtime is now inferred from C-only driver sources), M5.3, M5.4, M1.5 with M5.5, and M6.1 are implemented in the main checkout but not committed. The final verification on 2026-12-14 passed. It covered focused tests, the 11-image linked audit (each image 2.7% to 16.8% smaller), and the board A/B: geometric means were 0.945 for main, 0.948 for extended and 0.901 for async, and round time improved. It also covered the merge-gate checks for M2.2 and M2.3 ([changes](changes.md#s2d-linked-image-removals)). Remaining: M4.2, M4.3, M5.1 (station-only Wi-Fi) and M6.2/M6.3 (pending the user's release-profile decision), plus the M3.5 candidate. M1.1 to M1.4 move to NG3 and NG6. The merge gate's checks of the M2.2 control word and of instruction-count parity with accounting enabled ([analysis](native-gap-analysis.md#s2d-alongside-the-ng-stages)) passed on test-mode firmware, desktop AOT and the interpreter. Profiling firmware has no console command that reports the count. | The S2d checklist item and the package-driven selection gaps in [item 11](#11-other-planned-work) |
 
 **Order.** NG1 and NG2 may run in parallel. NG3 follows the `fixed-no-*` work (size-audit
@@ -65,6 +65,31 @@ gates every stage from NG5. NG5 precedes NG6 because records need string fields.
 follows NG6 because Map and Set carry little weight in the real applications; within
 NG7, number lists come first. NG8 and NG9 build on NG6 records. The S2d removals
 continue alongside every stage, and NG10 runs the final linked-image audit.
+
+**Batched waves (user, 2026-12-14).** To shorten calendar time, the remaining stages run in
+waves instead of strictly one after another. The stages inside a wave are implemented in
+parallel worktrees, with file ownership assigned up front and focused host tests only.
+Every stage still gets its own independent review; correctness is never traded for time.
+A stage enters the wave's integration branch only after its host gates pass; a stage that
+fails is held back without blocking the others. Each wave then has **one board session**
+on the ES3C28P (COM46), normally overnight, which satisfies gate rule 3 for every stage
+in it. When a case regresses, images built from the integration branch's per-stage merge
+commits attribute it to a stage; only that case is bisected. The previous wave's
+candidate is the next wave's control, after a short drift check. On office days COM8 may
+run non-GUI pre-checks; the wave's official A/B stays on the ES3C28P. Decisions are asked
+one wave ahead.
+
+| Wave | Stages | Decisions |
+|---|---|---|
+| 1 | NG1 and NG2; one combined ES3C28P session. NG2's memory-safety and synchronization findings (the user's requirements H1 to H5) are resolved before integration. | D1, D2 |
+| 2 | NG3, NG4 and NG5 (step 1 of the escaping mixed-record fixture lands first), with the NG1 follow-ups for the Voice Assistant's `level()` loops and `pcmLevel`. Tooling first: a content-keyed cache for linked native test programs, seeded worktree build folders, a map from changed files to test suites, and a one-command board kit. | D3, D4, D5 |
+| 3 | NG6 and NG7 (number lists and direct buffer loads first; typed Map and Set after native records) | D6 |
+| 4 | NG8 and NG9 | none |
+| 5 | NG10, the single full test run and the full board matrix | D7 |
+
+Priorities for every wave, from the user: correctness, then execution performance, then
+RAM, then flash. Remove runtime overhead through compile-time proofs, not by dropping
+checks.
 
 **AGENTS.md and specifications.** Several stages change rules that AGENTS.md states for
 the current code: NG1 (one body per registration and its permitted internal functions;
@@ -2089,21 +2114,21 @@ Every check needs no panic, Guru Meditation, abort or reboot loop. `music` and `
 10. **Interim dynamic-path items** (#7a, lean INVOKE, #1b): do any, given the typed-route direction? #7b/#7c would also need an AGENTS.md amendment; the recommendation is not to start them.
 11. **Provenance of five typing decisions.** Lost narrowing as a compile error, `a[a.length] = v` appending, checked simulator mode on by default, desktop-only budgets and monomorphization by representation were decided by the lead agent at 01:55 under the user's priorities ([status/overnight-report.md](status/overnight-report.md)), not stated individually by the user. Treat them as settled, but name them in the next report to the user so the user can reopen any of them.
 12. **Committing `docs/plans/status/`.** It holds raw agent reports with local Windows paths and session ids, and the main branch is named `public`. Ask before committing that folder.
-13. **NG decisions D2 to D7** (below). Ask before the stage that needs each one.
+13. **NG decisions D2 to D7** (below). D1 to D6 are decided; D7 is asked at wave 5.
 
 ### Decisions for the NG stages
 
-From [native-gap analysis section 7](native-gap-analysis.md#7-decisions-needed-from-the-user). Ask before the stage that needs each open decision; do not guess.
+From [native-gap analysis section 7](native-gap-analysis.md#7-decisions-needed-from-the-user). Ask before the stage that needs each open decision; do not guess. On 2026-12-14 the user took D3 to D6 with the conditions below and deferred D7 to wave 5.
 
 | ID | Needed before | Question | Status on 2026-12-14 |
 |---|---|---|---|
 | D1 | NG1 | May fixed firmware contain an integer version of a loop nest, selected once at the preheader, within the registration's native code (inline in the registered body, or in an internal `fastcc` function called only from that body), with no mid-loop transfer and no per-instruction strict copy, documented in the ABI as not a strict continuation? | **Decided** by the lead agent. The external review accepted it on condition that both versions remain genuinely native and preserve observable behaviour (results, live-outs, exceptions and trap PCs, instruction charges wherever readable, checkpoint cadence, cancellation and watchdog observation). It applies only to nests whose static proof is incomplete; a fully proven nest has one integer version. AGENTS.md changes with NG1. Name it in the next report to the user, who may reopen it. |
 | D2 | NG2 | What internal-RAM budget may the allocator pool use (proposed 16 KiB)? Should its slabs follow the network and threading PSRAM policies, with internal slabs only up to that budget? What cap applies to one doubling step of a large table? | Decided 2026-12-14 with conditions: 16 KiB shared, lazily allocated and reclaimable; existing placement policy; 2x to 32 KiB then 1.5x with exact fallback and power-of-two indexes; unchanged quotas (`Table::storage_bytes()` charges capacity today) and failures; build-time budget; cross-thread, fragmentation, latency, stability and 2 MiB PSRAM tests ([NG2](native-gap-analysis.md#ng2-allocator-and-table-growth-runtime-and-platform-parallel-with-ng1)) |
-| D3 | NG3 | May `strictfp` be dropped after the constrained FP intrinsics are replaced with plain IEEE operations and the `f32` and NaN-payload tests pass? | Open |
-| D4 | NG4 | How much IRAM may the await and scheduler hot path use (proposed at most 4 KiB, measured first)? Is inline continuation accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough)? | Open. The NG4 proof covers host-rooted frames and resumed callees whose completion is their last action and whose Promise has exactly one reaction, the awaiting caller. |
-| D5 | NG5 | May generated code read documented `repr(C)` kernel object headers defined in the AOT ABI v10 specification? This amends the AGENTS.md sentence about not exposing Rust managed-value layouts. | Open |
-| D6 | NG6 | Keep "derive signatures independently from four simultaneous rounds", switching to declared signatures checked by the verifier only if an NG6 case is blocked? | Open |
-| D7 | NG10 | Allow derived drop elision in generated code, gated by AddressSanitizer, a shadow refcount and verifier mutation tests? | Open |
+| D3 | NG3 | May `strictfp` be dropped after the constrained FP intrinsics are replaced with plain IEEE operations and the `f32` and NaN-payload tests pass? | **Decided: yes**, with conditions (user, 2026-12-14). Floating-point correctness is preserved without unrestricted fast-math: no blanket fast-math mode, and a fast-math flag may appear on an individual operation only where a compile-time proof shows it cannot change the result. The `f32`, NaN-payload, signed-zero and rounding tests gate the change. |
+| D4 | NG4 | How much IRAM may the await and scheduler hot path use (proposed at most 4 KiB, measured first)? Is inline continuation accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough)? | **Decided: yes**, with conditions (user, 2026-12-14). IRAM for the await and scheduler hot path (at most 4 KiB) is allocated only where a board measurement shows an improvement and the image keeps its internal-RAM reserves; otherwise the code stays in flash. Inline continuation is accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough). The NG4 proof covers host-rooted frames and resumed callees whose completion is their last action and whose Promise has exactly one reaction, the awaiting caller. |
+| D5 | NG5 | May generated code read documented `repr(C)` kernel object headers defined in the AOT ABI v10 specification? This amends the AGENTS.md sentence about not exposing Rust managed-value layouts. | **Decided: yes**, with conditions (user, 2026-12-14). AOT ABI v10 documents verified native layouts (`repr(C)` headers with static asserts on both sides), and generated code uses direct memory access wherever it is safe: where a compile-time proof establishes the object kind, liveness and bounds. Guards remain only for facts that only run time can decide. |
+| D6 | NG6 | Keep "derive signatures independently from four simultaneous rounds", switching to declared signatures checked by the verifier only if an NG6 case is blocked? | **Decided: yes** (user, 2026-12-14). Signatures stay derived independently from four simultaneous rounds. Declared signatures checked by the verifier are introduced only if an NG6 case is blocked, and that change is recorded when it happens. |
+| D7 | NG10 | Allow derived drop elision in generated code, gated by AddressSanitizer, a shadow refcount and verifier mutation tests? | **Deferred** by the user (2026-12-14) to wave 5, before NG10. Ask then. |
 
 ### Current risks (2026-12-14)
 

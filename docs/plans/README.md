@@ -109,9 +109,9 @@ Ask before deciding; do not guess. The full list, with context, is in [roadmap.m
 - **f4:** the free-heap floor below which the builder falls back to the 16 KB I-cache, and whether the voice assistant gets Rust O2 now or after the S1c flash cuts.
 - **Silent ESP-IDF assertions** (`ASSERTIONS_SILENT`): flash and RAM against assert diagnostics.
 - **Interim dynamic-path items** (#7a, lean INVOKE, #1b): whether to do any, given the typed route.
-- **NG decisions D2 to D7** ([table](roadmap.md#decisions-for-the-ng-stages)): the allocator's internal-RAM budget, slab placement and the cap on one doubling step of a large table; dropping `strictfp`; async IRAM and inline continuation where the NG4 proof shows no other job can observe it; documented object headers in AOT ABI v10; signature derivation; and drop elision. Ask before the stage that needs each one.
+- **NG decision D7** ([table](roadmap.md#decisions-for-the-ng-stages)): derived drop elision, deferred by the user to wave 5 (before NG10). D1 to D6 are decided, with conditions; the stages run in [batched waves](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10).
 
-The design's §14 item 1 (flash before RAM) is settled by the priority order: performance, then RAM, then flash.
+The design's §14 item 1 (flash before RAM) is settled by the priority order: correctness, then performance, then RAM, then flash.
 
 ## Rules for whoever continues
 

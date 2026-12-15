@@ -175,7 +175,7 @@ fixed-image version 4.
 
 ### Next steps after NG1
 
-Ask for each stage's open decision before starting it ([D2 to D7](roadmap.md#decisions-for-the-ng-stages)).
+Decisions D1 to D6 are taken and D7 is deferred to wave 5 ([table](roadmap.md#decisions-for-the-ng-stages)). The stages run in [batched waves](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10): wave 1 is NG1 and NG2 with one combined ES3C28P session; wave 2 is NG3, NG4 and NG5 with the NG1 follow-ups.
 Each stage's contents, gates and expected effects (est.) are in
 [the analysis](native-gap-analysis.md#5-the-final-plan); the review's requirements
 are in [the roadmap](roadmap.md#requirements-from-the-external-review).
