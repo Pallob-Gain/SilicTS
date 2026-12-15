@@ -33,8 +33,11 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 
 ## Handoff on 2026-12-15 (read this first)
 
-Written at 08:35 CST while the tests, builds and board session below were still running. Check the result
-files before you trust a status here.
+Final state at 08:50 CST. The user stopped the work here and continues with Codex. Nothing runs in the background, no
+board lock is held, and all results named below are on disk.
+
+**Start here:** connect the ES3C28P to COM46, then begin with step 3 of "How to complete wave 1". Steps 1 and 2 are
+finished.
 
 ### What is done
 
@@ -53,7 +56,8 @@ Until step 5 is done, the detailed NG1 and NG2 entries of `changes.md` and `nati
 
 ### What is not finished
 
-1. **The end of wave 1:** the ES3C28P session and its judgement, then the merge into `dev`.
+1. **The end of wave 1:** the whole ES3C28P session, its judgement, then the merge into `dev`. The session was stopped
+   while it was still reading the board's flash for the backup, so no image was flashed and there are no results.
 2. **Wave 1 checks that nothing automates:** page switching in Widgets and Smart Hub, and Music muted and offline
    with its minimum free internal heap. The allocator's share of `map-set-256` (gate: at most 12%) needs a profile run.
 3. **NG1's missed gates.** On COM8, `closure-call` (by 0.4 cycles), `class-field-read`, `class-field-write`,
@@ -76,31 +80,33 @@ Until step 5 is done, the detailed NG1 and NG2 entries of `changes.md` and `nati
 All paths are in the worktree `.claude/worktrees/ng2-allocator`, which has `wave1-integration` checked out (the folder
 keeps its old name). The scripts and results under `out/wave1/` are local and never committed.
 
-**Step 1. Focused suites.** Read `out/wave1/summary.txt`. It is complete when the last line is `done`; every other line
-must say `exit=0`. The log of each suite is in `out/wave1/t/`. **Finished at 08:38: all 26 passed.**
+**Step 1. Focused suites: finished.** `out/wave1/summary.txt` ends with `done` and every other line says `exit=0`. The log of each suite is in `out/wave1/t/`. All 26 passed.
 `register-allocation` first skipped its native code comparison because `target/debug/uvm-aot.exe` was missing; after
-`cargo build -p uvm-aot` it ran and passed, so no suite has a skipped test.
+`cargo build -p uvm-aot` it ran and passed, so no suite has a skipped test. NG1's random tests were extended too: 8,000 more generated
+programs (153,336 checks), `typed-fuzz` seeds 2017 to 2047 and generated fixtures 9 to 15, with no failure.
 Rerun one suite like this, never two AOT suites at a time:
 
 ```powershell
 $env:UVM_REQUIRE_LLVM = '1'; node --test --test-concurrency=1 tests/firmware-pruning.test.mjs
 ```
 
-**Step 2. Images.** `out/wave1/build-status.txt` must list 21 images with `build=0 verify=0` and end with `done`.
-To build them again:
+**Step 2. Images: finished.** `out/wave1/build-status.txt` lists 21 images, all with `build=0 verify=0`. Rebuild them only
+if the branch changes:
 
 ```powershell
 powershell -NoProfile -File out\wave1\build.ps1
 ```
 
-**Step 3. Board session.** `out/wave1/ab/session.py` waits for the images, then uses the ES3C28P on COM46 for about
-2.5 hours (est.). `session-summary.json` beside it records each step, and `finished` appears at the end. If it was
-interrupted, run it again from `out/wave1/ab`; finished steps are kept and the rest run:
+**Step 3. Board session: not done, start here.** Run this from `out/wave1/ab` in a terminal that stays open. It uses the
+ES3C28P on COM46 for about 2.5 hours (est.). `session-summary.json` beside it records each step, and `finished`
+appears at the end. If it is interrupted, run the same command again; finished steps are kept and the rest run:
 
 ```powershell
 & (Get-Content ..\python.txt) session.py
 ```
 
+- **First real run.** The script has only run as far as the flash backup; its later steps, its resume and its restore are
+  untested. Watch the backup and the first two images (about 10 minutes, est.) before leaving it alone.
 - **The board's own flash.** The session first saves 8 MiB to `board-backup.bin`, and at the end restores it, verifies it
   and deletes the file. While that file exists, the board has **not** been restored. A rerun keeps it. To restore only,
   add `--restore-only`. The file may hold Wi-Fi credentials: never print, copy or commit it.
