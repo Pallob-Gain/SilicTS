@@ -53,7 +53,7 @@ Until step 5 is done, the detailed NG1 and NG2 entries of `changes.md` and `nati
 
 ### What is not finished
 
-1. **The end of wave 1:** the last focused suites, the ES3C28P session and its judgement, then the merge into `dev`.
+1. **The end of wave 1:** the ES3C28P session and its judgement, then the merge into `dev`.
 2. **Wave 1 checks that nothing automates:** page switching in Widgets and Smart Hub, and Music muted and offline
    with its minimum free internal heap. The allocator's share of `map-set-256` (gate: at most 12%) needs a profile run.
 3. **NG1's missed gates.** On COM8, `closure-call` (by 0.4 cycles), `class-field-read`, `class-field-write`,
@@ -77,8 +77,10 @@ All paths are in the worktree `.claude/worktrees/ng2-allocator`, which has `wave
 keeps its old name). The scripts and results under `out/wave1/` are local and never committed.
 
 **Step 1. Focused suites.** Read `out/wave1/summary.txt`. It is complete when the last line is `done`; every other line
-must say `exit=0`. The log of each suite is in `out/wave1/t/`. At 08:33, 25 of 26 had passed and `firmware-pruning` was
-still running. Rerun one suite like this, never two AOT suites at a time:
+must say `exit=0`. The log of each suite is in `out/wave1/t/`. **Finished at 08:38: all 26 passed.**
+`register-allocation` first skipped its native code comparison because `target/debug/uvm-aot.exe` was missing; after
+`cargo build -p uvm-aot` it ran and passed, so no suite has a skipped test.
+Rerun one suite like this, never two AOT suites at a time:
 
 ```powershell
 $env:UVM_REQUIRE_LLVM = '1'; node --test --test-concurrency=1 tests/firmware-pruning.test.mjs
