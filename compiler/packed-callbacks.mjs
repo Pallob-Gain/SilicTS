@@ -1,5 +1,6 @@
 // SilicTS compiled packed-array callbacks. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 
 const isElementView = kind => kind < 9 || kind === 10 || kind === 12;
@@ -35,7 +36,7 @@ function inlineBody(compiler, literal, reduce, channel = false) {
 	// valueOf/toString. Reusing source[i] after that call would return the
 	// value from before the hook, even if it wrote through a different view.
 	const scalarType = type => type.isUnion() ? type.types.every(scalarType) :
-		!!(type.flags & (ts.TypeFlags.NumberLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike |
+		numericRepresentation(type).like || !!(type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike |
 			ts.TypeFlags.BigIntLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined)) || !!numeric.typeKind(type);
 	function simple(node) {
 		if (--remaining < 0) return false;

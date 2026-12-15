@@ -1,5 +1,6 @@
 // SilicTS trusted callback ownership contracts. Project license not yet selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { unwrapValue } from './library.mjs';
 
 function contains(parent, node) {
@@ -43,7 +44,7 @@ export class CallbackContracts {
 	}
 	captures(root, contract) {
 		const compiler = this.compiler, visited = new Set([root]);
-		const scalarFlags = ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+		const scalarFlags = ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
 		const visit = node => {
 			if (ts.isTypeNode(node)) return;
 			// Static function namespaces lower to direct calls, without reading or
@@ -84,7 +85,7 @@ export class CallbackContracts {
 							} else {
 								const immutable = ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
 									&& !!(declaration.parent.flags & ts.NodeFlags.Const);
-								const scalar = (type.isUnion() ? type.types : [type]).every(item => (item.flags & scalarFlags) || compiler.primitiveLanguage.typeKind(item));
+								const scalar = (type.isUnion() ? type.types : [type]).every(item => numericRepresentation(item).like || (item.flags & scalarFlags) || compiler.primitiveLanguage.typeKind(item));
 								if (!immutable || !scalar) compiler.fail(node, 'An isolated thread may capture const scalars or explicit Shared/Mutex/Signal/Notify/SignalQueue handles; ordinary mutable variables and objects are not shared');
 							}
 						}

@@ -15,6 +15,7 @@ import { isProjectedCatchBinding } from './exception-types.mjs';
 // flows into the unknown pool, and anything read from an unknown place reads
 // that pool, so the result over-approximates every execution.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { closedCalls } from './closed-calls.mjs';
 
 const stringKeyType = type => type.kind === ts.SyntaxKind.StringKeyword ||
@@ -340,9 +341,9 @@ class TypeFlow {
 	}
 	primitive(type) {
 		if (!type || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return false;
-		const flags = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
+		const flags = ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
 			ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Void | ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Never | ts.TypeFlags.EnumLike;
-		return (type.isUnion() ? type.types : [type]).every(item => item.flags & flags);
+		return (type.isUnion() ? type.types : [type]).every(item => numericRepresentation(item).like || (item.flags & flags));
 	}
 	// Values crossing into unknown code.
 	escaped(value) {

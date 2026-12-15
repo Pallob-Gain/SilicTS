@@ -3455,3 +3455,14 @@ transfers. Review corrected Math result kinds, restricted contextual typing to t
 and kept typed powers out of host constant folding. The 14 focused tests passed with LLVM required,
 including 2,640 C++ type assertions. A separate review checked 267,231 range cases without mismatches.
 Production code generation remains unchanged.
+
+### Step 2. Representation and SDK selection
+
+The private development option projects the trusted f64 declaration onto binary64.
+The production compiler still emits the original UVM38 representations. Seven tests passed,
+including a generated SDK with Canvas and Video references. Against dev at f9c27e97c, 73
+tracked programs produced byte-identical packages with the default compiler and with the
+annotation rename in development mode. Two v34 fixtures using `any` retained their errors.
+The comparison uses public templates in an isolated tree. It excludes programs embedded
+in test harnesses. In particular, machine mode still needs a native element selector for
+`PackedArray<f64>` with UVM39 at steps 8 to 10. Iterator annotation sites wait for step 8.

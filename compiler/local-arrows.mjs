@@ -1,5 +1,6 @@
 // SilicTS UVM38 local arrow specialization. Project license not selected.
 import ts from 'typescript';
+import { isNumberAnnotation, numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -51,10 +52,10 @@ function inlineOf(compiler, declaration, calls, owner) {
 		} else discarded = ts.isExpressionStatement(first);
 	}
 	if (discarded && calls.some(call => !ts.isExpressionStatement(call.parent))) return;
-	if (arrow.type && arrow.type.kind !== (discarded ? ts.SyntaxKind.VoidKeyword : ts.SyntaxKind.NumberKeyword)) return;
+	if (arrow.type && (discarded ? arrow.type.kind !== ts.SyntaxKind.VoidKeyword : !isNumberAnnotation(compiler, arrow.type))) return;
 	const captures = [], argumentsUsed = new Map();
 	const ownerNumber = target => target && ts.isParameter(target) && target.parent === owner &&
-		ts.isIdentifier(target.name) && target.type?.kind === ts.SyntaxKind.NumberKeyword &&
+		ts.isIdentifier(target.name) && isNumberAnnotation(compiler, target.type) &&
 		!target.initializer && !target.questionToken && !target.dotDotDotToken;
 	function capture(node, write) {
 		const target = compiler.resolveSymbol(node)?.valueDeclaration;
@@ -68,8 +69,8 @@ function inlineOf(compiler, declaration, calls, owner) {
 			!availableIn(target, declaration, owner) || !(target.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
 			!target.initializer || !(ts.isNumericLiteral(target.initializer) ||
 				ts.isIdentifier(target.initializer) && ownerNumber(compiler.resolveSymbol(target.initializer)?.valueDeclaration)) ||
-			(target.type && target.type.kind !== ts.SyntaxKind.NumberKeyword) ||
-			!(compiler.checker.getTypeAtLocation(target.name).flags & ts.TypeFlags.NumberLike)) return false;
+			(target.type && !isNumberAnnotation(compiler, target.type)) ||
+			!numericRepresentation(compiler.checker.getTypeAtLocation(target.name)).like) return false;
 		captures.push(node);
 		return true;
 	}
@@ -146,7 +147,7 @@ export function localArrow(compiler, declaration) {
 	const owner = ts.findAncestor(block, node => ts.isFunctionLike(node) || ts.isClassLike(node));
 	if (!owner || !(ts.isFunctionDeclaration(owner) || ts.isFunctionExpression(owner) || ts.isArrowFunction(owner) ||
 		ts.isMethodDeclaration(owner)) || owner.asteriskToken ||
-		arrow.parameters.some(p => !ts.isIdentifier(p.name) || p.type?.kind !== ts.SyntaxKind.NumberKeyword ||
+		arrow.parameters.some(p => !ts.isIdentifier(p.name) || !isNumberAnnotation(compiler, p.type) ||
 			p.initializer || p.dotDotDotToken || p.questionToken)) return;
 	const symbol = compiler.resolveSymbol(declaration.name), calls = [];
 	if (symbol?.declarations?.length !== 1) return;

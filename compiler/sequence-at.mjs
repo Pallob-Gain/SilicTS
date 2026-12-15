@@ -1,5 +1,6 @@
 // SilicTS sequence at() lowering. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 
 // Only source-level access to known sequences uses the dense operations.
@@ -18,7 +19,7 @@ export function sequenceReference(library, fn, node, type) {
 	if (!length) {
 		if (!key) return;
 		const numeric = (key.isUnion() ? key.types : [key]).every(item =>
-			(item.flags & ts.TypeFlags.NumberLike) || compiler.primitiveLanguage.typeKind(item) ||
+			numericRepresentation(item).like || compiler.primitiveLanguage.typeKind(item) ||
 			(item.isStringLiteral() && /^(0|[1-9][0-9]*)$/.test(item.value)));
 		if (!numeric) return;
 	}

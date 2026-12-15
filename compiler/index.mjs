@@ -4,7 +4,6 @@ import { GeneratorLanguage } from './generators.mjs';
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
@@ -37,13 +36,13 @@ import { FontAssets, fontSourceBrand } from './fonts.mjs';
 import { compilerLibraries } from './libraries.mjs';
 import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode, styleSelectsBold } from './widget-records.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
-import { SDK_MODULES, NATIVE_BINDINGS, RESOURCE_BINDINGS, STATIC_METHOD_BINDINGS, STATIC_CALLBACK_BINDINGS, CALLBACK_CONTRACTS } from '../sdk/catalog.mjs';
+import { selectSdk } from './sdk-selection.mjs';
+import { installMachineDeclarations, numericRepresentation } from './numeric-representation.mjs';
 import { analyzeTypeFlow } from './typeflow.mjs';
 import { referenceCycleWarnings } from './reference-cycles.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { validateSoundTypes } from './sound.mjs';
 
-const sdkDirectory = fileURLToPath(new URL('../sdk/', import.meta.url));
 const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
 const styleKeys = new Set(['flex', 'flexDirection', 'alignItems', 'justifyContent',
 	'backgroundColor', 'color', 'fontSize', 'padding', 'gap', 'width', 'height',
@@ -63,16 +62,20 @@ export function compileFileArtifact(fileName, options = {}) {
 	return compileSourceArtifact(fs.readFileSync(fileName, 'utf8'), { ...options, fileName });
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion } = {}) {
+export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion, numerics, sdkDirectory: directory } = {}) {
 	if (packageVersion !== undefined && packageVersion !== 37 && packageVersion !== 38)
 		throw new Error('packageVersion must be 37 or 38');
 	assets = assetMode(assets);
 	fileName = path.resolve(fileName);
 	const libraries = compilerLibraries(fileName);
-	const sourceModules = { ...SDK_MODULES, ...libraries.modules };
+	const catalog = selectSdk(numerics, directory), sdkDirectory = catalog.root;
+	if (catalog.generated) {
+		for (const binding of libraries.natives) binding.source = catalog.source(binding.source);
+	}
+	const sourceModules = { ...catalog.sourceModules, ...libraries.modules };
 	const virtualFiles = new Map(Object.entries(files).map(([name, text]) => [path.resolve(path.dirname(fileName), name), text]));
 	virtualFiles.set(fileName, source);
-	rejectTrustedOverrides(virtualFiles);
+	rejectTrustedOverrides(virtualFiles, sdkDirectory);
 	const options = { strict: true, noImplicitOverride: true, noImplicitReturns: true, exactOptionalPropertyTypes: true,
 		noEmit: true, allowJs: true, checkJs: true, maxNodeModuleJsDepth: 32, target: ts.ScriptTarget.ES2022,
 		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -105,6 +108,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 				name.toLowerCase().endsWith('.tsx') ? ts.ScriptKind.TSX : /\.jsx$/i.test(name) ? ts.ScriptKind.JSX : /\.(m?js)$/i.test(name) ? ts.ScriptKind.JS : ts.ScriptKind.TS)
 			: originalGetSourceFile(name, languageVersion, onError, shouldCreateNewSourceFile);
 	installExceptionTypeProjection(host);
+	if (numerics === 'machine') installMachineDeclarations(host, sdkDirectory);
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']);
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
 	const diagnostics = ts.getPreEmitDiagnostics(program);
@@ -120,13 +124,16 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	const legacy = !isHtmlSource(source) && fileName.toLowerCase().endsWith('.tsx') && sourceFile.statements.some(statement =>
 		ts.isFunctionDeclaration(statement) && statement.name?.text === 'App' && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword));
 	if (legacy) throw new Error(`${fileName}: an entry that exports App is a component module; compile its main.ts bootstrap, which calls render(App, { display }). Direct App.tsx packages (UVM1) are no longer produced`);
-	const compiler = new BootstrapCompiler(sourceFile, program.getTypeChecker(), program, target, assets, { sourceModules, natives: [...NATIVE_BINDINGS, ...libraries.natives] });
+	const compiler = new BootstrapCompiler(sourceFile, program.getTypeChecker(), program, target, assets, {
+		...catalog, sourceModules, natives: [...catalog.natives, ...libraries.natives],
+	});
 	// Runtime representations are proved from source and exact binding identities.
 	// Stage P reachability facts alone never authorize removing a native guard.
 	const nativeSymbols = [...compiler.sdk.natives.keys(), ...compiler.sdk.resources.keys(),
 		...compiler.sdk.methods.keys(), ...compiler.sdk.callbacks.keys(), ...compiler.sdk.nativeMethods.keys()];
-	compiler.builtins = createBuiltinRegistry(program, { nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
+	compiler.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics, nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
 	const soundDiagnostics = validateSoundTypes(program, {
+		numerics,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
 	if (soundDiagnostics.length) throw new Error(soundDiagnostics.map(diagnostic => {
@@ -182,9 +189,10 @@ class Compiler {
 	minimumVersion = 1;
 	imports = new Set();
 	apiSymbols = new Map();
-	constructor(sourceFile, checker, program) {
+	constructor(sourceFile, checker, program, { root: sdkDirectory, numerics }) {
 		this.sourceFile = sourceFile; this.checker = checker; this.program = program;
-		this.builtins = createBuiltinRegistry(program);
+		this.numerics = numerics;
+		this.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics });
 		this.primitiveLanguage = new PrimitiveLanguage(this);
 		this.controlFlowLanguage = new ControlFlowLanguage(this);
 		const consoleSource = program.getSourceFile(path.join(sdkDirectory, 'console.d.ts'));
@@ -320,8 +328,8 @@ class Compiler {
 	}
 	assertRuntimeValue(node) {
 		const type = this.checker.getTypeAtLocation(node);
-		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Unknown;
-		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.isErrorType(item) || this.isSerialBufferType(item)))
+		const flags = ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Unknown;
+		if (!(type.isUnion() ? type.types : [type]).every(item => numericRepresentation(item).like || (item.flags & flags) || this.isErrorType(item) || this.isSerialBufferType(item)))
 			this.fail(node, 'Expected a scalar, null, Error or SerialBuffer');
 	}
 	checkStringLiteral(value, node) {
@@ -715,7 +723,7 @@ class Compiler {
 	}
 	isNumberTyped(node) {
 		const type = this.checker.getTypeAtLocation(node);
-		return (type.isUnion() ? type.types : [type]).every(item => item.flags & ts.TypeFlags.NumberLike);
+		return (type.isUnion() ? type.types : [type]).every(item => numericRepresentation(item).like);
 	}
 	// Widgets carry a binary UVM37 style record; no JSON style form exists.
 	setStyle(widget, style, node) {
@@ -736,8 +744,8 @@ class BootstrapCompiler extends Compiler {
 	startupLocals = new Set();
 	renderedComponent = null;
 	renderedTouch = false;
-	constructor(sourceFile, checker, program, target = 'desktop', assets = 'embedded', catalog = { sourceModules: SDK_MODULES, natives: NATIVE_BINDINGS }) {
-		super(sourceFile, checker, program);
+	constructor(sourceFile, checker, program, target = 'desktop', assets = 'embedded', catalog = selectSdk()) {
+		super(sourceFile, checker, program, catalog);
 		this.imageAssets = new ImageAssets(assets);
 		this.assets = this.imageAssets.assets;
 		this.fontAssets = new FontAssets(assets);
@@ -747,10 +755,10 @@ class BootstrapCompiler extends Compiler {
 		// Every firmware display is an RGB565 panel: compile images to its format.
 		this.imageAssets.panel = this.profile.chip !== 'desktop';
 		this.sourceModules = catalog.sourceModules;
+		this.sdkSource = file => program.getSourceFile(catalog.source(file));
 		this.components = new ComponentTemplates(this, (value, node) => decodeEntities(value, node, this));
-		this.sdk = new BindingRegistry(program, checker, { natives: catalog.natives, resources: RESOURCE_BINDINGS,
-			methods: STATIC_METHOD_BINDINGS, callbacks: STATIC_CALLBACK_BINDINGS });
-		this.callbackContracts = new CallbackContracts(this, CALLBACK_CONTRACTS);
+		this.sdk = new BindingRegistry(program, checker, catalog);
+		this.callbackContracts = new CallbackContracts(this, catalog.contracts);
 	}
 	compile() {
 		this.graph = new SourceGraph(this.checker, (node, message) => this.fail(node, message), {
@@ -935,8 +943,8 @@ class BootstrapCompiler extends Compiler {
 			const constraint = this.checker.getBaseConstraintOfType(type);
 			if (constraint && constraint !== type) return this.assertValueType(constraint, node, allowVoid);
 		}
-		const flags = ts.TypeFlags.NumberLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
-		if (!(type.isUnion() ? type.types : [type]).every(item => (item.flags & flags) || this.primitiveLanguage.typeKind(item) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
+		const flags = ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined | ts.TypeFlags.Void | ts.TypeFlags.Unknown | ts.TypeFlags.Never;
+		if (!(type.isUnion() ? type.types : [type]).every(item => numericRepresentation(item).like || (item.flags & flags) || this.primitiveLanguage.typeKind(item) || (allowVoid && (item.flags & ts.TypeFlags.Void)) ||
 			this.isErrorType(item) || this.isSerialBufferType(item) || this.bufferLanguage?.isType(item) || this.isNativeHandleType(item) || this.asyncLanguage?.isPromise(item) || this.asyncLanguage?.isDate(item) || this.asyncLanguage?.isCallable(item) || this.libraryLanguage?.type(item) || this.classes?.type?.(item)))
 			this.fail(node, 'Unsupported runtime value type: ' + this.checker.typeToString(type) + '. Use a concrete scalar, Error, buffer, SDK handle, class or supported record');
 	}
@@ -1116,11 +1124,11 @@ class BootstrapCompiler extends Compiler {
 		return { handle, resource };
 	}
 	matchesBindingType(type, allowed) {
-		const flags = { number: ts.TypeFlags.NumberLike, string: ts.TypeFlags.StringLike, boolean: ts.TypeFlags.BooleanLike, null: ts.TypeFlags.Null };
+		const flags = { string: ts.TypeFlags.StringLike, boolean: ts.TypeFlags.BooleanLike, null: ts.TypeFlags.Null };
 		const alternatives = Array.isArray(allowed) ? allowed : [allowed];
 		return (type.isUnion() ? type.types : [type]).every(item => alternatives.some(kind =>
-			(flags[kind] && (item.flags & flags[kind])) || (kind === 'number' && this.primitiveLanguage.typeKind(item)) ||
-			(this.primitiveLanguage.nameKind(kind) && ((item.flags & ts.TypeFlags.NumberLike) || this.primitiveLanguage.typeKind(item) === this.primitiveLanguage.nameKind(kind))) ||
+			(flags[kind] && (item.flags & flags[kind])) || (kind === 'number' && (numericRepresentation(item).like || this.primitiveLanguage.typeKind(item))) ||
+			(this.primitiveLanguage.nameKind(kind) && (numericRepresentation(item).like || this.primitiveLanguage.typeKind(item) === this.primitiveLanguage.nameKind(kind))) ||
 			(kind === 'SerialBuffer' && this.isSerialBufferType(item)) || (kind === 'buffer' && this.bufferLanguage.isBinary(item))));
 	}
 	registerStaticCallback(node) {
@@ -1390,7 +1398,7 @@ class BootstrapCompiler extends Compiler {
 		const values = arguments_.map((argument, position) => {
 			const type = binding.parameters[position];
 			const actual = this.checker.getTypeAtLocation(argument), actualKind = this.primitiveLanguage.kind(argument);
-			const primitive = Array.isArray(type) ? type.find(name => this.primitiveLanguage.nameKind(name) && (actualKind === this.primitiveLanguage.nameKind(name) || (actual.flags & ts.TypeFlags.NumberLike))) : type;
+			const primitive = Array.isArray(type) ? type.find(name => this.primitiveLanguage.nameKind(name) && (actualKind === this.primitiveLanguage.nameKind(name) || numericRepresentation(actual).like)) : type;
 			return fn.expression(argument, this.primitiveLanguage.nameKind(primitive));
 		});
 		return fn.callValues(OP.NATIVE_CALL, index, values, node);
@@ -1612,7 +1620,7 @@ class FunctionCompiler {
 			const init = p.initializer;
 			if (!init) continue;
 			const type = p.type ? checker.getTypeFromTypeNode(p.type) : checker.getTypeAtLocation(p.name);
-			if (ts.isNumericLiteral(init) && type.flags === ts.TypeFlags.Number)
+			if (ts.isNumericLiteral(init) && numericRepresentation(type).exact)
 				(this.scalarDefaults ??= new Map()).set(p, REP.NUMBER);
 			else if ((init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) &&
 				type === checker.getBooleanType())
@@ -1624,7 +1632,7 @@ class FunctionCompiler {
 		for (const [index, p] of params.entries()) {
 			if (p.initializer || !p.type || this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(p.name))) continue;
 			const type = checker.getTypeAtLocation(p.name);
-			const rep = type.flags === ts.TypeFlags.Number ? REP.NUMBER :
+			const rep = numericRepresentation(type).exact ? REP.NUMBER :
 				type === checker.getBooleanType() ? REP.BOOL : undefined;
 			if (rep !== undefined) (this.scalarInputs ??= []).push({ register: base + index, rep, node: p });
 		}
@@ -1664,7 +1672,7 @@ class FunctionCompiler {
 		if (!type) return;
 		const kind = this.compiler.primitiveLanguage.typeKind(type);
 		const rep = kind ? REP.U8 + kind - 1 :
-			type.flags === ts.TypeFlags.Number ? REP.NUMBER :
+			numericRepresentation(type).exact ? REP.NUMBER :
 			type === checker.getBooleanType() ? REP.BOOL : undefined;
 		if (rep !== undefined) this.recordScalarRead(value, rep);
 	}
@@ -1705,7 +1713,7 @@ class FunctionCompiler {
 		const checker = this.compiler.checker, values = new Map();
 		for (const [i, p] of declaration.parameters.entries()) {
 			if (!ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.questionToken ||
-				checker.getTypeAtLocation(p).flags !== ts.TypeFlags.Number) return;
+				!numericRepresentation(checker.getTypeAtLocation(p)).exact) return;
 			values.set(checker.getSymbolAtLocation(p.name), args[i]);
 		}
 		const parameter = expr => ts.isIdentifier(expr) ? values.get(checker.getSymbolAtLocation(expr)) : undefined;
@@ -1816,9 +1824,9 @@ class FunctionCompiler {
 	}
 	assertType(node, kind) {
 		const type = this.compiler.checker.getTypeAtLocation(node);
-		const flag = kind === 'boolean' ? ts.TypeFlags.BooleanLike : kind === 'string' ? ts.TypeFlags.StringLike : ts.TypeFlags.NumberLike;
+		const flag = kind === 'boolean' ? ts.TypeFlags.BooleanLike : kind === 'string' ? ts.TypeFlags.StringLike : 0;
 		const types = type.isUnion() ? type.types : [type];
-		if (!types.every(item => (item.flags & flag) || (kind === 'number' && this.compiler.primitiveLanguage.typeKind(item)))) this.fail(node, `This operation requires a ${kind}; implicit coercion is unsupported`);
+		if (!types.every(item => (item.flags & flag) || (kind === 'number' && (numericRepresentation(item).like || this.compiler.primitiveLanguage.typeKind(item))))) this.fail(node, `This operation requires a ${kind}; implicit coercion is unsupported`);
 	}
 	condition(node) {
 		if (this.compiler.isStaticHandle?.(node)) return this.loadConstant(true, node);

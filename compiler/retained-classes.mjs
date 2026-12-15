@@ -1,5 +1,6 @@
 // SilicTS closed class instances retained by ordinary arrays. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { closedCalls } from './closed-calls.mjs';
 import { moduleConsumers } from './module-owners.mjs';
 import { memberOperands } from './scalar-dispatch.mjs';
@@ -66,7 +67,7 @@ export function retainedClasses(compiler, roots, facts) {
 				// Require the checked numeric SEQ_GET/SEQ_SET path. Arbitrary
 				// named properties and optional indexing can bypass the bounds trap.
 				const index = checker.getTypeAtLocation(access.argumentExpression);
-				if (!(index.flags & ts.TypeFlags.NumberLike) && !compiler.primitiveLanguage.typeKind(index)) return;
+				if (!numericRepresentation(index).like && !compiler.primitiveLanguage.typeKind(index)) return;
 				if (!ts.isAssignmentTarget(target)) {
 					reads.add(access);
 					continue;

@@ -1,5 +1,6 @@
 // SilicTS source-level numeric inference. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { evaluateStaticScalar, isStaticScalarExpression } from './static-values.mjs';
 
 const K = ts.SyntaxKind;
@@ -197,7 +198,7 @@ export function checkNumericBindings(validator, declarations, report) {
 			return type.types.reduce((bits, t) => bits | literal(t.value), 0);
 		// A numeric parameter, typed method result or collection element
 		// has a binary64 contract. It never grants an integer range proof.
-		return type.flags & ts.TypeFlags.Number ? DECLARED : UNRESOLVED;
+		return numericRepresentation(type).exact ? DECLARED : UNRESOLVED;
 	}
 
 	// Destructuring assigns each target its own element, not the numeric

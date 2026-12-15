@@ -1,5 +1,6 @@
 // SilicTS ordinary values and source-library lowering. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { recordLayout, sameLiteralRecord } from './records.mjs';
 import { bindReceiver } from './scalar-dispatch.mjs';
 import { bindCarried } from './carried-classes.mjs';
@@ -155,7 +156,7 @@ export class LibraryLanguage {
 		const name = arg ? (ts.isStringLiteralLike(arg) || ts.isNumericLiteral(arg) ? arg.text : undefined) : node.name.text;
 		if (name !== undefined && checker.getPropertyOfType(type, name)) return false;
 		const key = arg && checker.getTypeAtLocation(arg);
-		const byNumber = key && (key.flags & ts.TypeFlags.NumberLike);
+		const byNumber = key && numericRepresentation(key).like;
 		const element = (byNumber && checker.getIndexTypeOfType(type, ts.IndexKind.Number)) ||
 			checker.getIndexTypeOfType(type, ts.IndexKind.String);
 		return !!element && !checker.isTypeAssignableTo(checker.getUndefinedType(), element);
@@ -551,7 +552,7 @@ export class LibraryLanguage {
 			if (!checker.isArrayType(owner)) return false;
 			type = checker.getIndexTypeOfType(owner, ts.IndexKind.Number);
 		}
-		if (!type || (numeric ? type.flags !== ts.TypeFlags.Number : type !== checker.getBooleanType())) return false;
+		if (!type || (numeric ? !numericRepresentation(type).exact : type !== checker.getBooleanType())) return false;
 
 		const missing = this.op(fn, VALUE.NULLISH, [source], node, false);
 		const present = fn.emit(OP.JUMP_FALSE, missing);
@@ -831,7 +832,7 @@ export class LibraryLanguage {
 				const symbol=checker.getPropertyOfType(sourceType,String(index));
 				this.checkAssignmentPattern(item,symbol?checker.getTypeOfSymbolAtLocation(symbol,node):element);
 			}
-		}else if(primitive.typeKind(sourceType)&&!primitive.kind(node)&&(checker.getTypeAtLocation(node).flags&ts.TypeFlags.NumberLike))
+		}else if(primitive.typeKind(sourceType)&&!primitive.kind(node)&&numericRepresentation(checker.getTypeAtLocation(node)).like)
 			this.compiler.fail(node,'Use Number(value) explicitly when destructuring a native primitive into ordinary number');
 	}
 	assignmentElement(fn,input,read,initializer) {
@@ -962,7 +963,7 @@ export class LibraryLanguage {
 			this.compiler.resolveSymbol(parse.arguments[0])?.valueDeclaration !== param) return;
 		const checker = this.compiler.checker, leaf = checker.getTypeAtLocation(stmt.expression);
 		if (checker.getTypeAtLocation(param.name).flags !== ts.TypeFlags.String ||
-			!(leaf.flags & (ts.TypeFlags.Number | ts.TypeFlags.String | ts.TypeFlags.Boolean)) ||
+			(!numericRepresentation(leaf).exact && !(leaf.flags & (ts.TypeFlags.String | ts.TypeFlags.Boolean))) ||
 			this.compiler.primitiveLanguage.typeKind(leaf) ||
 			checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(declaration)) !== leaf) return;
 		const plan = projectJsonSchema(this.compiler, parse, jsonSchema(this.compiler, parse, false));
@@ -1034,7 +1035,8 @@ export class LibraryLanguage {
 		};
 		if(ts.isIdentifier(expression)) {
 			const globals={String:[VALUE.STRING,0,1],Number:[VALUE.NUMBER,0,1],Boolean:[VALUE.TRUTHY,0,1],parseInt:[114,1,2],parseFloat:[115,1,1],isFinite:[112,1,1],isNaN:[113,1,1]};
-			for(const [name,[op,min,max]] of Object.entries(globals)) if(this.global(expression,name)) {
+			for(const [name,[op,min,max]] of Object.entries(globals)) if(this.global(expression,name) ||
+				(name === 'Number' && this.compiler.numerics === 'machine' && this.global(expression, 'f64'))) {
 				const defaults=name==='String'?['']:name==='Number'?[0]:[];
 				const input=values(min,max,defaults);
 				if(name==='isFinite'||name==='isNaN')input[0]=this.op(fn,VALUE.NUMBER,[input[0]],node,false);

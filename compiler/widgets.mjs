@@ -1,7 +1,6 @@
 // SilicTS generic native-widget lowering. Project license not selected.
 import ts from 'typescript';
 import { unwrapValue } from './library.mjs';
-import path from 'node:path';
 import { CANVAS_REF_SOURCE } from '../sdk/canvas/bindings.mjs';
 import { VIDEO_REF_SOURCE } from '../sdk/video/bindings.mjs';
 import { OP } from './bytecode.mjs';
@@ -21,9 +20,9 @@ export function canvasReference(compiler, node) {
 	if (!ts.isCallExpression(call) || call.arguments.length) return;
 	const factory = compiler.graph.functionDeclaration(call.expression);
 	if (!factory) return;
-	const source = path.resolve(factory.getSourceFile().fileName);
-	if (!(source === path.resolve(CANVAS_REF_SOURCE) && ['createRef', 'createCanvasRef'].includes(factory.name?.text)) &&
-		!(source === path.resolve(VIDEO_REF_SOURCE) && factory.name?.text === 'createVideoRef')) return;
+	const source = factory.getSourceFile();
+	if (!(source === compiler.sdkSource(CANVAS_REF_SOURCE) && ['createRef', 'createCanvasRef'].includes(factory.name?.text)) &&
+		!(source === compiler.sdkSource(VIDEO_REF_SOURCE) && factory.name?.text === 'createVideoRef')) return;
 	return node;
 }
 export function attachCanvasReferences(compiler) {
@@ -88,7 +87,7 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
         const declaration = compiler.resolveSymbol(reference)?.valueDeclaration;
         const referenceCall = declaration && unwrapValue(declaration.initializer);
         const referenceFactory = referenceCall && compiler.graph.functionDeclaration(referenceCall.expression);
-        const videoRef = referenceFactory && path.resolve(referenceFactory.getSourceFile().fileName) === path.resolve(VIDEO_REF_SOURCE);
+		const videoRef = referenceFactory && referenceFactory.getSourceFile() === compiler.sdkSource(VIDEO_REF_SOURCE);
         if (Boolean(videoRef) !== video) compiler.fail(reference, 'Reference factory does not match the native surface');
         if (video && compiler.widgets.filter(widget => widget.kind === 17).length > 1) compiler.fail(node, 'At most one Video surface is supported');
 		if (!video) config.mode = '2d';

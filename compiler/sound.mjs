@@ -1,5 +1,6 @@
 // SilicTS compile-time sound-subset validation. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { SoundTypes } from './sound-types.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
@@ -1006,7 +1007,7 @@ class SoundValidator {
 		const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
 		if (!declaration) return;
 		let declared = this.checker.getTypeOfSymbolAtLocation(symbol,declaration);const narrowed=this.checker.getTypeAtLocation(node);
-		if(ts.isIndexSignatureDeclaration(declaration)&&(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node))){const base=this.checker.getTypeAtLocation(node.expression),key=ts.isElementAccessExpression(node)&&node.argumentExpression?this.checker.getTypeAtLocation(node.argumentExpression):undefined,kind=key&&(key.flags & ts.TypeFlags.NumberLike || this.types.nativeKind(key))?ts.IndexKind.Number:ts.IndexKind.String;declared=this.checker.getIndexTypeOfType(base,kind) ?? this.checker.getIndexTypeOfType(base,ts.IndexKind.String) ?? declared;}
+		if(ts.isIndexSignatureDeclaration(declaration)&&(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node))){const base=this.checker.getTypeAtLocation(node.expression),key=ts.isElementAccessExpression(node)&&node.argumentExpression?this.checker.getTypeAtLocation(node.argumentExpression):undefined,kind=key&&(numericRepresentation(key).like || this.types.nativeKind(key))?ts.IndexKind.Number:ts.IndexKind.String;declared=this.checker.getIndexTypeOfType(base,kind) ?? this.checker.getIndexTypeOfType(base,ts.IndexKind.String) ?? declared;}
 		const optionalNarrowed = !!(symbol.flags & ts.SymbolFlags.Optional) && !(narrowed.flags & ts.TypeFlags.Undefined) && !(narrowed.isUnion() && narrowed.types.some(item=>item.flags & ts.TypeFlags.Undefined));
 		if (declared === narrowed && !optionalNarrowed || !this.checker.isTypeAssignableTo(narrowed, declared)) return;
 		let declaredDescription = this.types.type(declared);const narrowDescription = this.types.type(narrowed);
