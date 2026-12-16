@@ -131,6 +131,55 @@ test('text arguments use the trusted conversion and optional values pass through
 	assert.equal(run('n').rep, REP.U8);
 });
 
+test('numeric short circuits test before narrowing and materialize only the selected constant arm', () => {
+	const run = fixtures(`const a:u8=256||1; const c:u8=0.5&&3; const e=0&&i++; const g=1||i++;
+		const h=u8.tryFrom(300)??d; const j=u8.tryFrom(25)??d; const k=0.0||i; const l=NaN||i;`);
+	assert.deepEqual(run('a').constants, [scalar(1, '0')]);
+	assert.deepEqual(run('c').constants, [scalar(1, '3')]);
+	for (const id of ['e', 'g']) assert.deepEqual(run(id).stores, []);
+	assert.deepEqual(run('h').reads, ['d']);
+	assert.deepEqual(run('j').reads, []);
+	assert.equal(run('j').rep, REP.NUMBER);
+	for (const id of ['k', 'l']) assert.deepEqual(run(id).reads, ['i']);
+});
+
+test('typed numeric branches select before conversion and preserve nullable fallbacks', () => {
+	const run = fixtures(`const a=i++||d; const c=i&&d; const e=(n??b)+i; const g=u8.tryFrom(i)??d;`);
+	const a = run('a'), c = run('c');
+	assert.deepEqual(a.reads, ['i', 'd']);
+	assert.equal(a.stores.length, 1);
+	assert.deepEqual(a.ops, [[M.ADD, 6], [M.EQ, 6], [M.CONVERT, 0]]);
+	assert.deepEqual(c.ops, [[M.EQ, 6], [M.CONVERT, 0]]);
+	for (const r of [a, c]) {
+		const branch = r.instructions.find(([op]) => op === OP.JUMP_FALSE);
+		assert.equal(r.instructions.indexOf(r.words.at(-1)) >= branch[3], r === a);
+		assert.equal(r.rep, REP.NUMBER);
+	}
+	const e = run('e');
+	assert.ok(e.instructions.some(([op]) => op === OP.UNBOX));
+	assert.equal(e.rep, REP.I32);
+	const g = run('g');
+	assert.deepEqual(g.reads, ['i', 'd']);
+	assert.deepEqual(g.ops, [[M.FITS, 1], [M.CONVERT, 1], [M.CONVERT, 0]]);
+	assert.equal(g.rep, REP.NUMBER);
+});
+
+test('only direct primitive calls can omit receiver evaluation', () => {
+	for (const method of ['wrap', 'tryFrom', 'trunc', 'saturate']) {
+		const r = check('function f(i:i32) { return (i++ ? u8 : u8).' + method + '(i); }');
+		assert.ok(r.codes.includes(98028), method);
+		assert.equal(r.casts.size, 0);
+	}
+	const packed = check('function f(a:PackedArray<f32>,i:i32) { const n=a.at(i); const sum=a.reduce((x,y)=>x+y); }');
+	assert.deepEqual(packed.codes, []);
+	assert.equal(packed.casts.size, 0);
+	assert.equal(packed.bindings.sum, 'f32');
+	const run = fixtures('const a=(u8).wrap(i); const c=(u8.wrap)(i); const e=(i32)(t);');
+	assert.deepEqual(run('a').ops, [[M.WRAP, 1]]);
+	assert.deepEqual(run('c').ops, [[M.WRAP, 1]]);
+	assert.deepEqual(run('e').ops, [[M.CONVERT, 6]]);
+});
+
 test('shifts retain the right width and pointer widths follow the target', () => {
 	for (const pointer of [32, 64]) {
 		const run = fixtures('const a=i>>>u; const c=b<<u; const s=i>>b; const r=p&i;', pointer);
@@ -367,6 +416,47 @@ test('real Math emits the selected hardware width and never folds using host Mat
 	assert.deepEqual(run('r').ops, [[M.SIN, 9]]);
 });
 
+test('Math precision follows the checked result and constant inputs need no runtime cast', () => {
+	const run = fixtures(`const a=Math.sqrt(3); const c:f64=Math.sqrt(3);
+		const e=Math.pow(2,3); const g:f64=Math.pow(i,2); const h=2**x;
+		const j=Math.sin(Math.sqrt(3)); const k:f64=Math.sin(Math.sqrt(3));
+		const l=Math.log(4611686293305294849); const r=Math.exp(0.125);`);
+	for (const [name, k] of [['a',9], ['c',0]]) {
+		assert.deepEqual(run(name).ops, [[M.SQRT, k]]);
+		assert.deepEqual(run(name).constants, [k === 9 ? single(3) : 3]);
+	}
+	assert.deepEqual(run('e').ops, [[M.POW, 9]]);
+	assert.deepEqual(run('e').constants, [single(2), single(3)]);
+	assert.deepEqual(run('g').ops, [[M.CONVERT, 0], [M.POW, 0]]);
+	assert.deepEqual(run('h').ops, [[M.POW, 9]]);
+	assert.deepEqual(run('j').ops, [[M.SQRT, 9], [M.SIN, 9]]);
+	assert.deepEqual(run('k').ops, [[M.SQRT, 0], [M.SIN, 0]]);
+	// 2^62 + 2^38 + 1 rounds up once but down if converted via binary64.
+	assert.deepEqual(run('l').constants, [scalar(9, String(0x5e800001))]);
+	assert.deepEqual(run('r').ops, [[M.EXP, 9]]);
+});
+
+test('declared destinations propagate into Math arguments, writes, fields and returns', () => {
+	const r = check(`function consume(v:f64):void {}
+		function f(i:i32, x:f32, d:f64):f64 {
+			const a=Math.sqrt(i);
+			consume(Math.sin(i));
+			let v:f64=0.0;
+			v=Math.exp(i);
+			const o:{v:f64}={v:Math.log(i)};
+			const samples:f64[]=[Math.tan(i)];
+			const single:f32=Math.cos(d);
+			const wide:f64=Math.cos(x);
+			return Math.sqrt(Math.sin(i));
+		}`);
+	assert.deepEqual(r.codes, []);
+	assert.deepEqual([...r.raw.operations].map(([node, o]) => [node.getText(), o.result]), [
+		['Math.sqrt(i)', 'f32'], ['Math.sin(i)', 'f64'], ['Math.exp(i)', 'f64'], ['Math.log(i)', 'f64'],
+		['Math.tan(i)', 'f64'], ['Math.cos(d)', 'f64'], ['Math.cos(x)', 'f32'],
+		['Math.sin(i)', 'f64'], ['Math.sqrt(Math.sin(i))', 'f64'],
+	]);
+});
+
 test('pow, exponentiation and compound power preserve order, rounding and integer constant powers', () => {
 	const run = fixtures(`const a=Math.pow(x,i); const c=x**i; const e=Math.pow(i,u); const g=d**x;
 		const h:f64=Math.pow(i,b); const j=i**=b; const k=2**8; const l=2.5**0.5; const r=Math.pow(2.5,0.5);`);
@@ -433,7 +523,7 @@ test('typed reads distinguish binary64 storage from a scalar Number', () => {
 });
 
 test('allocation never reads or rewrites a phantom right register for unary selectors', () => {
-	for (const selector of [M.WRAP, M.TRUNC, M.SATURATE, M.FITS, M.ABS, M.FLOOR, M.CEIL, M.TRUNC_FLOAT, M.ROUND, M.SIGN]) {
+	for (const selector of [M.WRAP, M.TRUNC, M.SATURATE, M.FITS, M.ABS, M.FLOOR, M.CEIL, M.TRUNC_FLOAT, M.ROUND, M.SIGN, M.SIN, M.COS, M.TAN, M.SQRT, M.EXP, M.LOG]) {
 		const kind = selector >= M.FLOOR ? 9 : 6;
 		const fn = { id: 0, registers: 5, instructions: [
 			[OP.CONST, 3, 0, 0], [OP.CONST, 0, 0, 0], [OP.PRIMITIVE, 4, 3, selector << 8 | kind], [OP.RETURN, 4, 0, 0],

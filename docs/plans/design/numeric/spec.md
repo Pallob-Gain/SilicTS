@@ -1612,8 +1612,10 @@ length is the constant 1024 and the loop needs no entry test.
 | 98024 | `as` or `satisfies` between different numeric types |
 | 98025 | a constant integer division by zero |
 | 98026 | arithmetic, ordering or implicit conversion of a value whose type is a type parameter ([5.5](#55-generic-code)) |
+| 98027 | invalid numeric project configuration |
+| 98028 | indirect primitive conversion, including a computed namespace receiver. Use a direct call such as `u8.wrap(x)`. |
 
-Codes 98001 to 98016 exist (`compiler/sound.mjs:9-13`). 98017 to 98026 and 98101 to 98123 are
+Codes 98001 to 98016 exist (`compiler/sound.mjs:9-13`). 98017 to 98028 and 98101 to 98123 are
 new. No error is reported for an implicit conversion between two numeric values.
 
 ## Appendix A. Reference algorithms

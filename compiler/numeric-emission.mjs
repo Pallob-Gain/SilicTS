@@ -4,7 +4,7 @@
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
-import { compare, convert, convertConstant, integerLayout, isFloat, machineType, numericTypes, resultType, typedOperation } from './numeric-rules.mjs';
+import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, typedOperation } from './numeric-rules.mjs';
 
 const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
 const arithmetic = new Map([
@@ -224,6 +224,17 @@ export class NumericEmission {
 		return compound ? value : this.coerce(fn, input, value, lane, to);
 	}
 
+	operand(fn, arg, from, to) {
+		const literal = this.report.constant(arg);
+		if (literal) {
+			// Respect the operand's own rounding first, including when the
+			// final operation uses another width. Emit just the target bits.
+			const original = convertConstant(literal, from, this.pointer);
+			return load(fn, arg, this.kind(to), convert(original, to, this.pointer).value);
+		}
+		return this.coerce(fn, arg, fn.expression(arg), from, to);
+	}
+
 	binary(fn, node, { op, left, right, result }, reduced = false) {
 		const comparisonOp = comparison.get(op);
 		const bound = comparisonOp !== undefined ? this.integerBound(fn, node, op, left, right) : undefined;
@@ -245,14 +256,7 @@ export class NumericEmission {
 		}
 		const compound = ts.tokenToString(node.operatorToken.kind) === op + '=';
 		const ref = compound && fn.compiler.primitiveLanguage.reference(fn, node.left);
-		const operand = (arg, from) => {
-			const literal = reduced && this.report.constant(arg);
-			if (literal) {
-				const original = convertConstant(literal, from, this.pointer);
-				return load(fn, arg, this.kind(result), convert(original, result, this.pointer).value);
-			}
-			return this.coerce(fn, arg, fn.expression(arg), from, result);
-		};
+		const operand = (arg, from) => this.operand(fn, arg, from, result);
 		const lhs = ref ? this.coerce(fn, node.left, ref.get(), left, result) : operand(node.left, left);
 		const selector = arithmetic.get(op);
 		// Keep a variable shift count at its original width.
@@ -335,6 +339,55 @@ export class NumericEmission {
 		}
 	}
 
+	// Test the original value. A narrowing conversion can turn 256 into
+	// zero, and a nullable left operand must stay nullable until selected.
+	choice(fn, node, kind, op) {
+		const { left, right } = node;
+		const from = this.report.kinds.get(left);
+		if (!from) return;
+		const literal = this.report.constant(left);
+		if (literal) {
+			const original = literal.family === 'floating'
+				? convertConstant(literal, kind === 'f64' ? 'f64' : 'f32', this.pointer).value : literal.value;
+			const takeLeft = op === '??' || (op === '||' ? !!original : !original);
+			return fn.expression(takeLeft ? left : right);
+		}
+		const value = this.value(fn, left, from) ?? fn.expression(left, 0, true);
+		const shape = this.foldedAttempts.get(ts.skipParentheses(left)) ?? numericShape(fn, left);
+		if (shape === 'absent') return op === '&&' ? value : fn.expression(right);
+		if (op === '??' && shape === 'numeric') return this.coerce(fn, left, value, from, kind);
+
+		let condition, leftFirst;
+		if (op === '??') {
+			condition = fn.register(node);
+			fn.emit(OP.TAG_TEST, condition, value, absentMask, left);
+			leftFirst = false;
+		} else if (shape === 'numeric') {
+			const k = this.kind(from), zero = load(fn, left, k, isFloat(from) ? 0 : 0n);
+			condition = emit(fn, left, k, M.EQ, value, zero);
+			leftFirst = op === '&&';
+		} else {
+			condition = fn.compiler.libraryLanguage.truthy(fn, value, left);
+			leftFirst = op === '||';
+		}
+		const result = fn.register(node);
+		const arm = takeLeft => {
+			if (!takeLeft) return fn.expression(right);
+			if (shape === 'optional' && op !== '&&') {
+				const present = presentValue(fn, left, value, this.kind(from));
+				return this.coerce(fn, left, present, from, kind);
+			}
+			return this.convertMember(fn, left, value, from, kind, shape);
+		};
+		const branch = fn.emit(OP.JUMP_FALSE, condition);
+		fn.emit(OP.MOVE, result, arm(leftFirst));
+		const done = fn.emit(OP.JUMP);
+		fn.patch(branch);
+		fn.emit(OP.MOVE, result, arm(!leftFirst));
+		fn.patch(done);
+		return result;
+	}
+
 	value(fn, node, kind) {
 		const constant = kind && this.report.constant(node);
 		if (constant) return load(fn, node, this.kind(kind), convertConstant(constant, kind, this.pointer).value);
@@ -353,7 +406,7 @@ export class NumericEmission {
 				if (real !== undefined) {
 					// Keep transcendental operations out of the build machine's
 					// Math library. Only the inputs are eligible for conversion.
-					const input = (arg, from) => this.coerce(fn, arg, fn.expression(arg), from, result);
+					const input = (arg, from) => this.operand(fn, arg, from, result);
 					const a = input(node.arguments[0], left);
 					const b = real === M.POW ? input(node.arguments[1], operation.right) : 0;
 					return emit(fn, node, this.kind(result), real, a, b);
@@ -372,6 +425,10 @@ export class NumericEmission {
 			}
 		}
 		if (!kind) return;
+		if (ts.isBinaryExpression(node)) {
+			const op = ts.tokenToString(node.operatorToken.kind);
+			if (op === '??' || op === '&&' || op === '||') return this.choice(fn, node, kind, op);
+		}
 		// Variadic extrema are joined expressions in the source report.
 		if (ts.isCallExpression(node)) {
 			const callee = ts.skipParentheses(node.expression);
@@ -396,17 +453,10 @@ export class NumericEmission {
 			(node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken))
 			return this.update(fn, node, kind);
 		if (ts.isCallExpression(node) && node.arguments.length === 1) {
-			const arg = node.arguments[0], mode = this.report.conversions.get(arg)?.mode;
-			if (conversions.has(mode)) return this.explicit(fn, node, arg, kind, mode);
-			// Text, BigInt and generic arguments have no numeric kind. Trust
-			// only the actual SDK symbol, never a method name in application code.
-			const symbol = fn.compiler.checker.getSymbolAtLocation(node.expression);
-			if (fn.compiler.builtins.isPrimitiveSymbol(symbol)) {
-				const name = symbol.name;
-				if (numericTypes.includes(name) || name === 'int' || name === 'uint')
-					return this.explicit(fn, node, arg, kind, 'checked');
-				if (conversions.has(name)) return this.explicit(fn, node, arg, kind, name);
-			}
+			// The checker proves the receiver as well as the declaration,
+			// including when text or BigInt operands have no numeric kind.
+			const mode = this.report.casts.get(node);
+			if (mode) return this.explicit(fn, node, node.arguments[0], kind, mode);
 		}
 	}
 
@@ -427,14 +477,18 @@ export class NumericEmission {
 		if (boundary.mode === 'common' && ts.isCallExpression(node.parent)) return value;
 		const source = value ?? fn.expression(node, 0, true);
 		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? numericShape(fn, node);
-		if (shape === 'absent') return source;
-		if (shape === 'numeric') return this.coerce(fn, node, source, kind, boundary.to);
+		return this.convertMember(fn, node, source, kind, boundary.to, shape);
+	}
+
+	convertMember(fn, node, source, kind, to, shape) {
+		if (shape === 'absent' || this.kind(kind) === this.kind(to)) return source;
+		if (shape === 'numeric') return this.coerce(fn, node, source, kind, to);
 		// A union conversion applies only to the numeric member.
 		const numeric = fn.register(node), result = fn.register(node);
 		fn.emit(OP.TAG_TEST, numeric, source, 1 << scalarRep(this.kind(kind)), node);
 		const skip = fn.emit(OP.JUMP_FALSE, numeric);
 		const typed = presentValue(fn, node, source, this.kind(kind));
-		fn.emit(OP.MOVE, result, this.coerce(fn, node, typed, kind, boundary.to));
+		fn.emit(OP.MOVE, result, this.coerce(fn, node, typed, kind, to));
 		const done = fn.emit(OP.JUMP);
 		fn.patch(skip);
 		fn.emit(OP.MOVE, result, source);

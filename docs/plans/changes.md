@@ -4162,3 +4162,11 @@ The focused N1 run passed 166 checks and all nine numeric reference tests passed
 Added draft selectors 31–37 to the source emitter, both verifiers and the host executor. Inputs retain the selected precision and source order. Exact constant integer powers still fold. Real operations run at the target width, including the special cases for non-finite exponents. The portable library is a host-only candidate pending native measurements.
 
 All 32 targeted compiler and 11 Rust checks passed. The locked ESP32-S3 dependency tree excludes the host library. No firmware or board results are claimed.
+
+### N1 precision and numeric branches (2026-12-16)
+
+The checked result selects each Math operation's precision. Verified expected types across fields, arrays, writes, function arguments, return values and nested calls. The emitter folds constant operand conversions without passing wide integers through a double. An explicitly typed input still selects its own unary overload before any final store.
+
+Test the original operand for &&, || and ?? before converting a selected numeric result. Only direct primitive calls can skip evaluating a conversion receiver. Diagnostic 98028 rejects an indirect conversion with a potentially observable receiver. Packed array operations retain their normal signatures.
+
+The focused compiler run passed 89 checks, including the generated SDK and inference corpus. Public UVM38 builds remain separate.

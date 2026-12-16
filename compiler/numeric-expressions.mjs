@@ -25,7 +25,7 @@ export function machineExpressions(validator, declarations, options) {
 	const { checker, types, program } = validator;
 	const { pointer = 32, builtins } = options;
 	const constant = createNumericConstantResolver(checker, { builtins });
-	const kinds = new Map(), conversions = new Map(), operations = new Map(), adapters = new Map();
+	const kinds = new Map(), conversions = new Map(), casts = new Map(), operations = new Map(), adapters = new Map();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	const typeAt = node => checker.getTypeAtLocation(node);
 	const symbolOf = node => types.symbol(node);
@@ -296,11 +296,20 @@ export function machineExpressions(validator, declarations, options) {
 			if (name === 'min' || name === 'max') return joined([...args], destination === 'f64' ? destination : undefined, name);
 			return compute(node, name, args[0], args[1], destination);
 		}
-		const symbol = symbolOf(callee);
-		if (types.isPrimitiveSymbol(symbol) && decl && args[0]) {
+		const declaration = decl?.name && ts.isFunctionDeclaration(decl) && symbolOf(decl.name);
+		if (declaration && types.isPrimitiveSymbol(declaration) && args[0]) {
 			const result = annotated(signature.getReturnType());
 			if (result) {
-				const mode = ['wrap', 'saturate', 'trunc', 'tryFrom'].includes(name) ? name : 'checked';
+				const mode = ['wrap', 'saturate', 'trunc', 'tryFrom'].includes(declaration.name) ? declaration.name : 'checked';
+				const receiver = prop ? unwrap(prop.expression) : callee;
+				// A declaration alone cannot prove a direct call. Eliding a computed
+				// receiver would skip its effects or select a different conversion.
+				if (!ts.isIdentifier(receiver) || !types.isPrimitiveSymbol(symbolOf(receiver)) ||
+					(prop ? name !== declaration.name : mode !== 'checked')) {
+					report(callee, 98028, 'Call the conversion directly on a primitive type, for example u8.wrap(x).');
+					return result;
+				}
+				if (declaration.name !== 'parse') casts.set(node, mode);
 				convert(args[0], result, { mode });
 				return result;
 			}
@@ -646,5 +655,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { bindings, kinds, conversions, operations, adapters, facts, constant, diagnostics: validator.diagnostics };
+	return { bindings, kinds, conversions, casts, operations, adapters, facts, constant, diagnostics: validator.diagnostics };
 }
