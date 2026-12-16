@@ -4108,3 +4108,7 @@ Provide C, C++ integer-counter and C++ double-counter versions. Host Clang built
 ### Wave 2 numeric buffer probe (2026-12-16)
 
 The linked main image uses specialized indexed and register entries, so measuring only the general buffer helper would miss the active paths. Diagnostic builds sample the first attempt and every 64th subsequently per path, recording phases only on completed reads. Ordinary builds exclude all counters and clocks. Nine focused profiling checks passed, including signed offsets, trap behavior, aliased results, reset and register reads. Hardware attribution is pending.
+
+### T6 paired handoff and read diagnostics (2026-12-16)
+
+Keep instrumented main, async-controls and async-handoff in their own candidate images. Require 26 rounds and the complete counter set, then recheck the capture, commit and image on replay. Only the isolated handoff case reports the fraction of active cycles spent choosing a waiting task. Neither the probe nor the 10% threshold enables a scheduling change. Twelve focused session and report tests passed on synthetic data. Board measurements remain pending.

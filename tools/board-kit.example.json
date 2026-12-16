@@ -39,6 +39,7 @@
 			"placementTrial": true
 		}
 	],
+	"diagnostics": ["async-handoff", "async-controls", "main"],
 	"noise": {
 		"absoluteUs": 0.1
 	},

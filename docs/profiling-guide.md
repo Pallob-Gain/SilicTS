@@ -24,7 +24,13 @@ With profiling enabled, `profile` reports four native buffer paths. The `index` 
 
 ## Board sessions
 
-Use a private copy of [the session template](../tools/board-kit.example.json) under `out/`. The template covers the main, extended and async suites and an isolated placement comparison. Its full candidate commit, historical control capture and local USB identity must be supplied before a run. The control pin is the tested NG1 revision. The subsequent system-heap decision changed documentation only.
+Use a private copy of [the session template](../tools/board-kit.example.json) under `out/`. The template covers the main, extended and async suites and an isolated placement comparison. Its full candidate commit, historical control capture and local USB identity must be supplied before a run. The optional `diagnostics` list builds three separate candidate images with `--profile`. Each receives a single profile request after its 26th round. The collector waits through the final counter row. The report keeps diagnostic times out of the production comparison.
+
+- `async-handoff` reports the share of active handoff cycles spent selecting the next job. Only consecutive callee and waiter resumes qualify. An absent ratio means there were no measurable pairs. Review the 10% threshold on this entry alone.
+- `async-controls` compares completed repeat paths. Other counters include attempted awaits and retries. Their sum is not the number of source awaits.
+- `main` breaks down sampled buffer reads by path. The memory figures for all three diagnostics include instrumentation. Measure production headroom separately before any IRAM placement decision.
+
+The control pin is the tested NG1 revision. The subsequent system-heap decision changed documentation only.
 
 1. Keep clean Git worktrees available at every pinned revision, including optional stage commits. Assign a new `freeze` name for each experiment. Use a fresh `--session` name for each capture.
 2. Store the USB VID, PID and serial as `vid`, `pid` and `serial` in the named entry of the ignored `boards.local.json` file. Keep that file, firmware and raw logs private. A run on the reference device requires its own configuration and controls.

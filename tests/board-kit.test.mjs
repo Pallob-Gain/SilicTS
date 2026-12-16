@@ -21,6 +21,12 @@ test('plan separates production, placement and restore, pins hardware, rejects u
 	assert.deepEqual(batches[0].images, ['main-control', 'main-candidate', 'main-candidate', 'main-control']);
 	assert.equal(images.get(restore).testMode, true);
 	assert.equal(images.get('async-iram').placement, 'iram');
+	assert.equal(images.get('profile-async-handoff').profile, true);
+	assert.equal(images.get('profile-async-handoff').commit, setup.commits.candidate);
+	assert.equal(images.get('profile-main').source, images.get('main-candidate').source);
+	assert.ok(!images.get('main-candidate').profile);
+	assert.throws(() => plan({ ...setup, diagnostics: ['constructor'] }), /Unknown diagnostic/);
+	assert.throws(() => plan({ ...setup, diagnostics: ['main', 'main'] }), /Repeated/);
 	for (const text of ['VOICE_ASSISTANT', 'echo-bot', 'folder\\config.ts', 'x/voice-assistant/image.bin']) {
 		assert.throws(() => allowed(text), /Forbidden/);
 		assert.throws(() => validateManifest({ ...sample, extra: text }, { target: sample.target }), /Forbidden/);
@@ -71,6 +77,7 @@ test('offline analysis revalidates captures and refuses an unconfirmed session',
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	assert.throws(() => existing(dir, '..'), /outside/);
 	const c = config();
+	c.diagnostics = [];
 	c.suites = c.suites.slice(1, 2);
 	c.gates = [];
 	const { images, batches: [batch] } = plan(c);

@@ -223,6 +223,22 @@ const spread = item => fmt(item.inclusive) + ' (' + fmt(item.p10) + '–' + fmt(
 export function renderReport(report) {
 	const lines = ['# Timing on ' + report.board, '', report.passed ? 'Timing gates passed.' : 'Timing gates need review.'];
 	if (report.board === 'COM8') lines.push('', 'Reference board results cannot be compared with COM46.');
+	if (Object.keys(report.diagnostics ?? {}).length) {
+		lines.push('', '## Diagnostic builds', '', 'These captures are excluded from the speed comparisons.');
+		for (const [name, p] of Object.entries(report.diagnostics)) {
+			lines.push('', '### ' + name, '', 'Minimum free internal RAM ' + p.memory.minimum +
+				' bytes. Minimum free main stack ' + p.memory.stackFree + ' bytes.');
+			if (name === 'async-handoff') lines.push('', p.pickShare === null ? 'No eligible adjacent handoffs.' :
+				'Selection took ' + fmt(p.pickShare * 100) + '% of active handoff cycles across ' +
+				p.phases['handoff-active'].count + ' adjacent resumes. Timer sleep is excluded.');
+			if (name === 'async-controls') lines.push('', 'Repeated ready awaits took the fast path ' +
+				p.outcomes['repeat-fast'] + ' times and the general path ' + p.outcomes['repeat-general'] + ' times.');
+			for (const [path, b] of Object.entries(p.buffers)) if (b.samples)
+				lines.push('', path + ' buffer reads (' + b.samples + ' samples) averaged ' +
+					fmt(b.guard / b.samples) + ' cycles in the guard, ' + fmt(b.read / b.samples) +
+					' in the read and ' + fmt(b.publish / b.samples) + ' in publication.');
+		}
+	}
 	if (report.gates.length) {
 		lines.push('', '| Stage | Case | Limit (cycles) | Expected | Measured | Met |', '|---|---|---:|---:|---:|---|');
 		for (const g of report.gates)
