@@ -151,10 +151,11 @@ async function cargoLock(action) {
 	try {await lock.writeFile(String(process.pid));return await action();}
 	finally {await lock.close();await unlink(path);}
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,nativeImports,pathPrefixes=[]) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[]) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
+	if(diagnosticFeatures.includes('test-control'))component.sources.push('uvm_test_control.c');
 	const project=join(directory,'project'),main=join(project,'main');await mkdir(main,{recursive:true});
 	// This is a generated project. Re-derive configuration when a package changes
 	// libraries or execution mode instead of retaining stale Arduino settings.
@@ -415,7 +416,7 @@ export async function buildFirmware(options) {
 		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,description.nativeImports??[],pathPrefixes);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.

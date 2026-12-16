@@ -33,6 +33,8 @@ mod video;
 mod native_transport;
 #[cfg(uvm_network)]
 mod network;
+#[cfg(feature = "test-control")]
+mod test_control;
 mod application {
     include!(concat!(env!("OUT_DIR"), "/app.rs"));
 }
@@ -1482,6 +1484,11 @@ fn command(
         }
         return;
     }
+    #[cfg(feature = "test-control")]
+    if let Some(args) = line.strip_prefix("test-control ") {
+        test_control::command(runtime, control, device, renderer, args);
+        return;
+    }
     // Hardware never reaches this parser: touch, native controls and UART
     // bytes are delivered to the runtime as typed events. Test builds add
     // console commands that inject the same events for automated board tests.
@@ -1666,6 +1673,9 @@ fn run() -> Result<(), String> {
     let (mut package, compiled) = (application::package()?, None);
     package.set_asset_source(Box::new(FlashAssets::default()));
     let device = Rc::new(RefCell::new(Device::default()));
+    #[cfg(feature = "test-control")]
+    let control = test_control::new_control()?;
+    #[cfg(not(feature = "test-control"))]
     let control = ExecutionControl::default();
     #[cfg(feature = "console-input")]
     let console = Rc::new(RefCell::new(Console::default()));

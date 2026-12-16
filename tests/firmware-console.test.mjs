@@ -7,6 +7,7 @@ import { parseFirmware } from '../tools/firmware.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from '../tools/firmware-boards.mjs';
 import { firmwareBoardSdkconfig, mergeFirmwareSdkconfig, validateFirmwareBuildConfig } from '../tools/firmware-config.mjs';
 import { validateFirmwareHardware } from '../tools/firmware-validation.mjs';
+import { validateTestControlSymbols } from '../tools/verify-firmware.mjs';
 import { firmwareConsoleFeatures } from '../tools/firmware-features.mjs';
 
 const targets = ['uvm-esp32s3-reference', 'hosyond-esp32s3-2.8cap'];
@@ -98,14 +99,27 @@ test('production firmware reads no console input; only test and profiling builds
 	// The builder selects the Cargo features and the C define from one helper.
 	for (const [options, sources, features] of [
 		[{}, [], []],
-		[{ testMode: true }, [], ['test-mode']],
+		[{ testMode: true }, [], ['test-mode', 'test-control']],
 		[{ profile: true }, [], ['profiling']],
 		[{}, ['uvm_touch_ft6336.c'], ['touch-profiling']],
-		[{ profile: true, testMode: true }, ['uvm_touch_ft6336.c'], ['profiling', 'test-mode', 'touch-profiling']],
+		[{ profile: true, testMode: true }, ['uvm_touch_ft6336.c'], ['profiling', 'test-mode', 'test-control', 'touch-profiling']],
 	]) assert.deepEqual(firmwareConsoleFeatures(options, sources), { features, consoleInput: features.length > 0 });
 	assert.match(builder, /firmwareConsoleFeatures\(options,\s*touchProfileSources\)/);
 	assert.match(builder, /if\s*\(\s*consoleInput\s*\)\s*component\.defines\.push\(\s*'UVM_CONSOLE_INPUT'\s*\)/);
 	assert.match(builder, /manifest\.consoleInput\s*=\s*consoleInput/);
+});
+
+test('only a test-mode image contains the cross-core execution control fixture', async () => {
+	const builder = await readFile(new URL('../tools/firmware.mjs', import.meta.url), 'utf8');
+	assert.match(builder, /if\(diagnosticFeatures\.includes\('test-control'\)\)component\.sources\.push\('uvm_test_control\.c'\)/);
+	const symbols = '42000010 T uvm_test_control_begin\n42000020 T uvm_test_control_set\n';
+	validateTestControlSymbols({ testMode: true }, symbols);
+	assert.throws(() => validateTestControlSymbols({ testMode: true }, ''), /missing/);
+	for (const manifest of [{}, { testMode: false }, { consoleInput: true, profile: true, testMode: false }]) {
+		validateTestControlSymbols(manifest, '42000030 T uvm_console_commands\n');
+		assert.throws(() => validateTestControlSymbols(manifest, symbols), /must not link/);
+		assert.throws(() => validateTestControlSymbols(manifest, '42000010 t <uvm_runtime::ExecutionControl>::test_expire'), /must not link/);
+	}
 });
 
 test('board console defaults expose UART0 while generated headers retain board wiring', () => {

@@ -45,7 +45,7 @@ export function firmwareTouchProfileSources(selectedTouch, environment = process
 export function firmwareConsoleFeatures({ profile = false, testMode = false } = {}, touchProfileSources = []) {
 	const features = [];
 	if (profile) features.push('profiling');
-	if (testMode) features.push('test-mode');
+	if (testMode) features.push('test-mode', 'test-control');
 	if (touchProfileSources.length) features.push('touch-profiling');
 	return { features, consoleInput: features.length > 0 };
 }

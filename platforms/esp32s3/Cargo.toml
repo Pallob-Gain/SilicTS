@@ -81,6 +81,7 @@ touch-profiling = ["gui", "console-input"]
 # Console snapshot/click/change/input/touch/serial commands for automated board
 # tests.
 test-mode = ["console-input"]
+test-control = ["test-mode", "uvm-runtime/test-control"]
 legacy-fonts = ["uvm-lvgl/builtin-fonts"]
 threading = ["uvm-runtime/threading"]
 ssr = ["uvm-runtime/ssr"]

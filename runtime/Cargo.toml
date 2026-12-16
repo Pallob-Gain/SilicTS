@@ -110,6 +110,8 @@ fixed-no-native-async = ["fixed-aot"]
 # Fixed firmware with no console reader (test-mode/profiling) keeps no
 # instruction count; explicit budgets are rejected there anyway.
 fixed-no-instruction-count = ["fixed-aot"]
+# ESP-IDF test-mode control-race fixture only.
+test-control = []
 # Verified packages with no reactive bindings, and with no widget events, GPIO
 # interrupts or serial data callbacks.
 fixed-no-bindings = ["fixed-aot"]

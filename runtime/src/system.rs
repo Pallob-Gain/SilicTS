@@ -88,6 +88,15 @@ impl ExecutionControl {
     #[inline]
     pub fn failure(&self) -> Option<&'static str> {
         let flags = acquire_word(&self.0.flags);
+        #[cfg(all(target_os = "espidf", feature = "test-control"))]
+        if flags != 0 {
+            extern "C" {
+                fn uvm_test_control_observe(address: usize, word: u32);
+            }
+            // The test-only observer records the first failing owner read.
+            // It accepts the address as an identity and never dereferences it.
+            unsafe { uvm_test_control_observe(self.test_address(), flags) };
+        }
         if flags & EXPIRED != 0 {
             Some("application watchdog timeout")
         } else if flags & CANCELLED != 0 {
@@ -95,6 +104,18 @@ impl ExecutionControl {
         } else {
             None
         }
+    }
+    #[cfg(feature = "test-control")]
+    pub fn test_expire(&self) {
+        self.expire();
+    }
+    #[cfg(feature = "test-control")]
+    pub fn test_word(&self) -> u32 {
+        acquire_word(&self.0.flags)
+    }
+    #[cfg(feature = "test-control")]
+    pub fn test_address(&self) -> usize {
+        self.0.flags.as_ptr() as usize
     }
     /// Only the execution owner may clear cancellation, after execution has
     /// stopped and immediately before an explicit reset. Other hosts should

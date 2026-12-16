@@ -148,6 +148,14 @@ export async function verifyIntegerLoops(directory,manifest,description) {
 		});
 	} finally {await rm(scratch,{recursive:true,force:true});}
 }
+// Fixture code must never reach production or profiling-only images.
+export function validateTestControlSymbols(manifest, symbols) {
+	const linked = /\buvm_test_control\w*\b|::test_expire\b/.test(symbols);
+	check(linked === (manifest.testMode === true), manifest.testMode
+		? 'Test-mode firmware is missing its execution control fixture'
+		: 'Firmware without test mode must not link the execution control fixture');
+}
+
 export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
@@ -375,6 +383,7 @@ export async function verifyFirmware(directory,tools) {
 		// encoder edges, simulated generators, loopback wires).
 		check(!/ <?uvm_runtime::[^\r\n]*\b(?:rmt_loopback|advance_generators|generator_edges|encoder_edges|encoder_input|peripheral_command|simulate|set_input)\b/.test(symbols),'Firmware must not link simulator peripheral inputs');
 	}
+	validateTestControlSymbols(manifest, symbols);
 	// Only test and profiling builds read console commands; production
 	// firmware links no console reader, command list or console reboot.
 	if(Object.hasOwn(manifest,'consoleInput')) {

@@ -3922,3 +3922,9 @@ Six cursor tests, two countdown unit tests, nine integer-loop checks and four fo
 Add source snapshots across the numeric chapters, 35 assignment cases, 288 ordered machine-kind pairs on the two pointer widths and a corpus of loop and checksum examples. The preview now retains f64 arrays and iteration, JavaScript return kinds, mathematical indexes and Date input handling. Method references no longer take their method result kind.
 
 The 58 focused source checks passed. Of the 26 checker-driven arithmetic examples, 19 match the reference model and seven correctly require explicit type information. These are source and model results, not end-to-end package execution.
+
+### NG3.0 dual-core control fixture (2026-12-15)
+
+Only `--test-mode` builds include the seeded writer, timer race and optional PSRAM traffic. The owner joins both writers before releasing the token. An ordinary application starts no test task. The verifier checks both symbol presence and absence.
+
+The 12 console tests passed. The ES3C28P benchmark package linked and verified in test mode and production with the concurrent NG3 read changes. Neither image was flashed. Physical trials and latency distributions remain part of the combined wave session.
