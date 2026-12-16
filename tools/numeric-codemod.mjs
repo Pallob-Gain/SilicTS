@@ -57,10 +57,10 @@ const rules = {
 	'primitives.d.ts': { int: 'length BYTES_PER_ELEMENT index start end offset target keys entries byteOffset' },
 	resources: { int: 'id byteLength offset maximum', u32: 'checksum' },
 	sntp: { int: 'QueryOptions.port attempts timeoutMs value minimum maximum bounded', i64: 'query sync answer', u16: 'answer.port' },
-	ssr: { NativeNumeric: 'Child value', int: 'index' },
+	ssr: { N: 'Child value', int: 'index' },
 	system: { i64: 'getMicroseconds', int: 'timeoutMs' },
 	tcp: { int: 'port timeoutMs' },
-	thread: { int: 'value timeout milliseconds core priority timeoutMs capacity', NativeNumeric: 'SharedScalar' },
+	thread: { int: 'value timeout milliseconds core priority timeoutMs capacity', N: 'SharedScalar' },
 	'timers.d.ts': { int: 'delayMs', u32: 'setTimeout setInterval id requestAnimationFrame', f64: 'time' },
 	tls: { int: 'port timeoutMs', i64: 'epochMilliseconds' },
 	touch: { u8: 'address reset interrupt' },
@@ -189,6 +189,7 @@ function reason(group, name, kind) {
 	if (kind === 'u64') return 'Exact cumulative audio frame or byte count';
 	if (kind === 'u32' && group === 'timers.d.ts') return 'Opaque timer identifier (S15)';
 	if (kind === 'NativeNumeric') return 'Accept every machine numeric kind';
+	if (kind === 'N') return 'Preserve the numeric kind supplied by the caller';
 	return 'SDK classification for ' + group + '.' + name;
 }
 
@@ -213,8 +214,43 @@ function migrate(file, text, report) {
 		const generated = machinePrimitiveDeclarations(text);
 		edit(start, primitiveEnd, generated.slice(start, generated.indexOf(endMarker)), 'Per-kind TypeScript brands and conversion namespaces (N1 step 3)');
 	}
+	// NativeNumeric is a constraint, never the type of a stored value.
+	// Preserve the incoming kind through text rendering and through each
+	// shared-data leaf. Unparameterized aliases keep the old f64 default.
+	function domainTypes(node) {
+		const ssr = file === 'ssr/index.ts';
+		const name = node.name?.text;
+		if (ts.isTypeAliasDeclaration(node) && (ssr ? name === 'Child' : name === 'SharedScalar' || name === 'SharedValue'))
+			edit(node.name.end, node.name.end, '<N extends NativeNumeric = f64>', 'One numeric kind per stored domain');
+		if (ssr && ts.isFunctionDeclaration(node)) {
+			if (name === 'each')
+				edit(node.typeParameters.end, node.typeParameters.end, ', N extends NativeNumeric = f64', 'Preserve numeric component output');
+			if (name === 'child' || name === 'attribute')
+				edit(node.name.end, node.name.end, '<N extends NativeNumeric>', 'Format numeric inputs at their own width');
+		}
+		if (!ts.isTypeReferenceNode(node)) return;
+		const ref = node.typeName.text;
+		if (ssr && ref === 'Child')
+			edit(node.end, node.end, '<N>', 'Preserve numeric child output');
+		if (ssr) return;
+		if (ref === 'NativeNumeric' && ts.isTypeReferenceNode(node.parent) && node.parent.typeName.text === 'PackedArray')
+			replace(node, 'N', 'Retain the packed element kind');
+		if (ref === 'SharedScalar' || ref === 'SharedValue') {
+			const infer = ts.isConditionalTypeNode(node.parent) && node.parent.extendsType === node;
+			edit(node.end, node.end, infer ? '<infer N>' : '<N>', 'Preserve the numeric kind independently per shared leaf');
+		}
+	}
 	function visit(node) {
 		if (node.end <= primitiveEnd) return;
+		if (file === 'ssr/index.ts' || file === 'thread/types.ts') domainTypes(node);
+		if (file === 'canvas/index.ts' && ts.isParameter(node) && node.parent.name?.text === 'emit' &&
+			!node.type && node.initializer && ts.isNumericLiteral(node.initializer)) {
+			const kind = lookup.get('canvas').get(node.name.text);
+			if (!kind) throw new Error('Missing Canvas command type for ' + node.name.text);
+			edit(node.name.end, node.name.end, ': ' + kind, 'Match the native Canvas command argument despite a zero default');
+		}
+		if (file === 'audio/index.ts' && ts.isPropertyDeclaration(node) && node.name.text === 'channels' && !node.type)
+			edit(node.name.end, node.name.end, ': u8', 'Match the declared AudioDevice channel count storage');
 		if (group === 'lib' && ts.isInterfaceDeclaration(node) && node.name.text === 'Math')
 			edit(node.getStart(), node.getStart(), numericResults.join(text.includes('\r\n') ? '\r\n' : '\n'), 'Widen inferred literals without losing explicit kinds');
 		if (group === 'lib' && ts.isMethodSignature(node) && node.parent.name?.text === 'Math')

@@ -4,7 +4,7 @@
 import ts from 'typescript';
 import { analyzeNumericRanges, numericAccessorNames } from './numeric-ranges.mjs';
 import { createNumericConstantResolver } from './numeric-constants.mjs';
-import { checkNumericConstraint, resolveNumericSignature } from './numeric-overloads.mjs';
+import { admitsNumber, checkNumericConstraint, resolveNumericSignature } from './numeric-overloads.mjs';
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
 import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 
@@ -32,13 +32,14 @@ export function machineExpressions(validator, declarations, options) {
 	const report = (node, code, msg) => validator.error(node, code, msg);
 	// A contextual scalar slot can make TS report the whole constraint
 	// instead of T. Keep the actual parameter identity for 98026.
+	function numericParameter(type) {
+		if (isParam(type) && admitsNumber(type, checker)) return type;
+	}
 	function parameterValue(node) {
 		const type = typeAt(node);
-		if (isParam(type)) return type;
-		if (!type.isUnion()) return;
+		if (!type.isUnion()) return numericParameter(type);
 		const symbol = symbolOf(unwrap(node));
-		const declared = symbol && checker.getTypeOfSymbol(symbol);
-		if (isParam(declared)) return declared;
+		if (symbol) return numericParameter(checker.getTypeOfSymbol(symbol));
 	}
 	const genericError = node => report(node, 98026, 'A type parameter has no machine type here. Use a concrete type or an explicit conversion.');
 	function guarded(node, work) {
@@ -262,7 +263,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		return annotated(indexType(typeAt(node)));
 	}
-	const signatureTools = { checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember };
+	const signatureTools = { checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
 	const projected = new Map();
 	function projectedMember(node, member) {
 		const seen = new Set();
@@ -410,6 +411,38 @@ export function machineExpressions(validator, declarations, options) {
 		try { return record(node, guarded(node, () => infer(node, destination))); }
 		finally { inProgress.delete(node); }
 	}
+	// A TypeScript number inferred for an initializer or function result
+	// is not necessarily f64. Compare these slots using the widths the
+	// expression checker assigned, including when TS types are identical.
+	function memberMismatch(left, right, at, seen) {
+		const type = symbol => checker.getTypeOfSymbolAtLocation(symbol, at);
+		function slot(symbol, actual) {
+			const decl = symbol?.valueDeclaration;
+			if (decl && !decl.type && !js(decl) && (ts.isPropertyDeclaration(decl) ||
+				ts.isParameter(decl) && decl.initializer || ts.isGetAccessorDeclaration(decl)))
+				return binding(decl) ?? annotated(actual);
+			return annotated(actual);
+		}
+		const a = type(left), b = type(right);
+		const x = slot(left, a), y = slot(right, b);
+		if (x && y) return x === y ? undefined : 98019;
+		return mismatch(a, b, at, seen);
+	}
+	function resultMismatch(left, right, at, seen) {
+		const a = left.getReturnType(), b = right.getReturnType();
+		const promise = builtins?.isType(a, 'Promise') && builtins.isType(b, 'Promise');
+		function slot(signature, type) {
+			const decl = signature.declaration;
+			if (decl?.body && !decl.type && !js(decl) && (promise || annotated(type))) {
+				const inferred = returns(decl);
+				if (inferred) return inferred;
+			}
+			return annotated(promise ? checker.getTypeArguments(type)[0] : type);
+		}
+		const x = slot(left, a), y = slot(right, b);
+		if (x && y) return x === y ? undefined : 98020;
+		return mismatch(a, b, at, seen);
+	}
 	// Conversion changes a value, never an existing piece of shared storage.
 	// Compare recursively, memoizing type pairs so recursive records terminate.
 	function mismatch(source, target, at, seen = new Map()) {
@@ -426,10 +459,9 @@ export function machineExpressions(validator, declarations, options) {
 			if (!actual) continue;
 			for (const [i, p] of actual.parameters.entries()) {
 				if (!ref.parameters[i]) continue;
-				if (mismatch(checker.getTypeOfSymbolAtLocation(p, at),
-					checker.getTypeOfSymbolAtLocation(ref.parameters[i], at), at, seen)) return 98020;
+				if (memberMismatch(p, ref.parameters[i], at, seen)) return 98020;
 			}
-			if (mismatch(actual.getReturnType(), ref.getReturnType(), at, seen)) return 98020;
+			if (resultMismatch(actual, ref, at, seen)) return 98020;
 		}
 		if (source.target && target.target && source.target === target.target) {
 			const args = checker.getTypeArguments(source), expected = checker.getTypeArguments(target);
@@ -437,21 +469,24 @@ export function machineExpressions(validator, declarations, options) {
 				const code = mismatch(args[i], type, at, seen);
 				if (code) return code;
 			}
-			return;
+			// A structural alias such as Box<T> = { value: T } can
+			// share a TS target without exposing type arguments.
+			// Compare its instantiated fields below in that case.
+			if (expected.length) return;
 		}
 		const element = type => indexType(type);
 		if (mismatch(element(source), element(target), at, seen)) return 98019;
 		for (const field of target.getProperties()) {
 			const other = source.getProperty(field.name);
 			if (!other || other === field) continue;
-			const code = mismatch(checker.getTypeOfSymbolAtLocation(other, at), checker.getTypeOfSymbolAtLocation(field, at), at, seen);
+			const code = memberMismatch(other, field, at, seen);
 			if (code) return code;
 		}
 	}
 	function matchStorage(node, target, argument = false, ephemeral = false) {
 		if (!target || !node) return;
 		node = unwrap(node);
-		if (isParam(target) && (numeric(typeAt(node)) || types.nativeKind(typeAt(node)))) return genericError(node);
+		if (numericParameter(target) && (numeric(typeAt(node)) || types.nativeKind(typeAt(node)))) return genericError(node);
 		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
 			const callback = target.getCallSignatures()[0];
 			if (!callback) return;
@@ -535,7 +570,9 @@ export function machineExpressions(validator, declarations, options) {
 					if (!member.name || !ts.isIdentifier(member.name)) continue;
 					const slot = checker.getPropertyOfType(parent, member.name.text);
 					if (!slot) continue;
-					const code = mismatch(typeAt(member.name), checker.getTypeOfSymbolAtLocation(slot, member.name), member.name);
+					const symbol = symbolOf(member.name);
+					const code = symbol ? memberMismatch(symbol, slot, member.name) :
+						mismatch(typeAt(member.name), checker.getTypeOfSymbolAtLocation(slot, member.name), member.name);
 					if (code) report(member.name, code, 'Inherited and implemented members must keep their numeric storage and signatures.');
 				}
 			}

@@ -299,6 +299,22 @@ function expressionRules(validator, options) {
 			try {
 				const value = options.constant(expr);
 				if (value) return value;
+				// The Math declarations are editor projections. A TS-widened
+				// arithmetic argument there could turn an integer recurrence
+				// into f64. Use the same operands and kind rules as the final pass.
+				const name = method(expr);
+				if (name === 'imul' || name === 'clz32') return 'i32';
+				if ((name === 'min' || name === 'max') && expr.arguments.length) {
+					const args = expr.arguments.map(infer);
+					if (args.includes(undefined)) return;
+					if (args.includes('open')) return args.includes('f64') ? 'f64' : args.includes('f32') ? 'f32' : 'open';
+					return commonType(args, { pointer, op: name });
+				}
+				if (expr.arguments?.length === 1 && (rounded.has(name) || name === 'abs' || name === 'sign')) {
+					const arg = infer(expr.arguments[0]);
+					if (arg === undefined || arg === 'open') return arg;
+					return resultType(name, typeof arg === 'string' ? arg : constantType(arg), undefined, pointer);
+				}
 				const direct = read(expr) ?? options.typeOf?.(expr, read, pointer)
 					?? types.nativeKind(checker.getTypeAtLocation(expr));
 				if (direct) return direct;
@@ -315,13 +331,6 @@ function expressionRules(validator, options) {
 							&& (decl.parent.flags & ts.NodeFlags.Const || ts.isCallExpression(unparen(decl.initializer))))
 							return infer(decl.initializer);
 					}
-				}
-				const name = method(expr);
-				if (name === 'imul' || name === 'clz32') return 'i32';
-				if (expr.arguments?.length === 1 && (rounded.has(name) || name === 'abs')) {
-					const arg = infer(expr.arguments[0]);
-					if (arg === undefined || arg === 'open') return arg;
-					return resultType(name, typeof arg === 'string' ? arg : constantType(arg), undefined, pointer);
 				}
 				if (ts.isCallExpression(expr)) return inferredCall(expr);
 				if (ts.isPrefixUnaryExpression(expr)) {

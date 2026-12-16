@@ -3964,3 +3964,7 @@ The original speed packages retain their hashes. All 26 first-round fixed and va
 ### NG4.0 ordering and profiling baseline (2026-12-16)
 
 Five fixtures exercise T1 through T12 against Node, the interpreter, O0, O2 and budgeted O2. All six harness tests passed with LLVM required. The profiling-only owner records await outcomes and inclusive phase intervals. Durations are host nanoseconds or ESP core cycles, never mixed. The 35 focused runtime tests passed and the six profile tests passed again after preserving counters across disposal. A physical trace and decisions about conditional optimizations remain open.
+
+### N1 generated SDK expression checks (2026-12-16)
+
+Preserve concrete numeric kinds in generated SSR, shared storage, Math and callbacks. Check projected method signatures and diagnose inferred generic storage that would silently lose its width. The independent preview and TS checks accept the generated SDK. All 130 numeric tests passed, including 320 Clang reference cases. The public SDK, UVM38 and the existing verifier stay unchanged. See NEXT.md for the migration warnings, legacy diagnostics and the open constructor inference requirement.

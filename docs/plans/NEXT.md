@@ -37,7 +37,7 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 
 1. Keep the accepted integer-loop implementation as the control. Its compiler now skips guarded copies for simple fills that still convert the counter for a boxed collection write. The profile, extended recheck in both orders, test-mode GUI actions and offline Music checks are complete. COM46 was restored and verified. The office COM8 restore in step 6 remains pending until that board is available.
 2. Keep `ng2-allocator` and `wave1-integration` as local experimental history. Do not merge them or make their allocator flags, slab code, hooks or 16 KiB budget part of the firmware. Start any Map/Set growth work from `dev` using ordinary system allocations. Preserve quotas, headroom and exact retries. Defer the isolated comparison until wave 6, immediately before the combined suites. Use the [comparison procedure](design/ng2-system-heap.md#independent-map-and-set-work) before adopting a change. The local ng2-system-growth checkout contains only a draft platform headroom check. It has no runtime integration on dev.
-3. Local `dev` includes the N1 preview through `d34b259cf` (steps 0–3, 7a and the source work of 4–5). The 122 numeric tests passed. Keep public checks and UVM38 in place until the new verifier and executors agree. Legacy numeric checks still reject parts of the full generated SDK. The entry-point diagnostic test uses just the generated language declarations. Keep the generated SDK distinct from the tracked one.
+3. Local `dev` includes N1 steps 0–3, 7a and the source work of 4–5. The generated SDK now passes TypeScript and the independent preview checker with 93 migration warnings. All 130 numeric tests passed. The combined compiler still enforces the original UVM38 checks. Keep the generated SDK separate from the tracked one until the UVM39 verifier and executors agree.
 4. Use [the revised merge order](design/numeric/waves.md#83-merge-order-for-wave-2) with the accepted NG1 system-heap base. Check the remaining E1 to E3 obligations and N1 host gates. Neither the retired pool nor the independent table experiment blocks wave 2. T1 and its dependent link cache remain deferred. Preserve firmware verification, local-only commits and private-file restrictions. Run the full suites in wave 6.
 
 ### Local progress on 2026-12-16
@@ -49,6 +49,10 @@ node tools/verify-firmware.mjs out/ng3-main-speed-device out/ng3-async-speed-dev
 ```
 
 The limits apply only to the two pinned package hashes on ES3C28P with ABI 9, integer loops and the speed profile. A changed package needs an explicit comparison and a reviewed budget. The compiled applications have 1,853 and 145 static helper call sites respectively. These are not execution frequencies. The overnight trial driver, race trials, RAM, speed and checkpoint latency remain outstanding. Do not flash a partial candidate for these gates.
+
+The numeric control and async entries in `0803208c0` are separate from the speed baselines. The first 26 host results match the [C++ controls](../../examples/benchmark/floors/numeric.md). The remaining B0 variants, ports, board timings and fractional conversion case are outstanding.
+
+N1 preview limitations include inferred generic class instances. When TS erases an exact width in a constructor, the checker reports 98019 and accepts an explicit type argument such as `new Shared<u64>(hi + 1)`. Complete general inference through aliases before the public switch. The full generated SDK source run through both checkers still encounters 495 legacy 98002 and 21 legacy 98016 errors. Rerun against the version-selected verifier and migrated sources. Do not suppress these checks on UVM38.
 
 Next dependencies in [the wave plan](design/numeric/waves.md#83-merge-order-for-wave-2):
 

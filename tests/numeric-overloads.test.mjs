@@ -46,6 +46,76 @@ test('numeric alternatives are constraints only and concrete type arguments must
 		assert.ok(check(source).codes.includes(98021), source);
 });
 
+test('callback result inference follows input storage irrespective of type parameter order or async bodies', () => {
+	for (const params of ['R,T', 'T,R']) {
+		const r = check('declare function first<' + params + '>(a:T[],f:(v:T)=>R):R;' +
+			'const n=first([1,2],v=>v+1); const p=first([1,2],async x=>x+1);');
+		assert.deepEqual(r.codes, []);
+		assert.equal(r.bindings.n, 'i32');
+		assert.equal(r.bindings.p, undefined);
+	}
+});
+
+test('non-numeric constraints and polymorphic this never require a scalar width', () => {
+	const ok = check('class Socket { same(other:Socket|undefined){return this===other;} }' +
+		'function compare<T extends boolean>(x:T){return x===false;}' +
+		'function equal<T extends NativeNumeric>(x:T,y:T){return x===y;}');
+	assert.deepEqual(ok.codes, []);
+	for (const bound of ['', ' extends NativeNumeric', ' extends boolean | i32'])
+		assert.ok(check('function compare<T' + bound + '>(x:T){return x===0;}').codes.includes(98026));
+});
+
+test('inferred parameters, fields, getters and method results retain their widths in structural checks', () => {
+	const sample = 'class C { value=10; get count(){return 2;} m(x=10){return x;} async n(){return 1;} }';
+	const signature = 'interface F { value:i32; count:i32; m(x?:i32):i32; n():Promise<i32>; }';
+	const direct = sample.replace('class C', 'class C implements F');
+	const indirect = sample + 'function invoke(receiver:F){} invoke(new C());';
+	for (const src of [direct, indirect]) {
+		assert.deepEqual(check(signature + src).codes, []);
+		for (const field of ['value:i32', 'count:i32', 'x?:i32', '):i32', 'Promise<i32>']) {
+			const result = check(signature.replace(field, field.replace('i32', 'f64')) + src);
+			assert.ok(result.codes.includes(field.startsWith('value') || field.startsWith('count') ? 98019 : 98020), field);
+		}
+	}
+});
+
+test('verified Math results inform offset writes without blessing projected or shadowed functions', () => {
+	const body = 'let offset=0;const end=Math.min(10,offset+length);offset=end;';
+	const integer = check('function read(length:i32){' + body + '}');
+	assert.deepEqual(integer.codes, []);
+	assert.equal(integer.bindings.end, 'i32');
+	assert.ok(check('function read(length:f32){' + body + '}').codes.includes(98016));
+	assert.ok(check('function read(Math:{min(a:i32,b:i32):f64},length:i32){' + body + '}').codes.includes(98016));
+});
+
+test('constructor inference diagnoses erased scalar storage, even behind aliases and nested payloads', () => {
+	const base = 'type Leaf<T>=T extends object?{[K in keyof T]:Leaf<T[K]>}:T;' +
+		'class Cell<T>{constructor(public value:Leaf<T>){}} class Box<T>{constructor(public value:T){}}' +
+		'declare const high:u64;const next=high+1;const alias=next;const C=Cell;const name="value";';
+	for (const call of ['new Box(high+1)', 'new C(alias)', 'new Cell({next})', 'new C([high+1])',
+		'new Box({[name]:high+1})', 'const data={n:next};new Cell({...data})']) {
+		const r = check(base + call + ';');
+		assert.deepEqual(r.codes, [98019], call);
+		assert.match(r.diagnostics[0].messageText, /u64.*f64.*constructor type argument/);
+	}
+	const ok = check(base + 'const a=new Cell(high);const b=new Box<u64>(high+1);const ref=b;const exact=ref.value;');
+	assert.deepEqual(ok.codes, []);
+	assert.equal(ok.bindings.exact, 'u64');
+});
+
+test('structural aliases, generic classes and forwarded bounds retain storage constraints', () => {
+	const bar = 'declare function read<U extends i32>(v:U):U;';
+	const box = 'class Box<T extends u8>{constructor(public value:T){}} declare const hi:u64;';
+	for (const program of [
+		box + 'new Box(hi);', box + 'new Box<u64>(hi);',
+		'class Empty<T extends u8>{x?:T;}new Empty<u64>();',
+		'type Field<T>={v:T};type Alias<T>=Field<T>;function f(a:Alias<u64>){const b:Field<i32>=a;}',
+		bar + 'function f<T extends u8|i32>(x:T){return read(x);}',
+		bar + 'function f<T extends u8|i32>(x:T){return read<T>(x);}',
+	]) assert.deepEqual(check(program).codes, [98019], program);
+	assert.deepEqual(check(bar + 'function ok<T extends i32>(v:T){return read(v);}').codes, []);
+});
+
 test('packed-array assignment copies elements, while ordinary shared storage remains exact', () => {
 	const r = check('function f(x:PackedArray<u16>){const a=new PackedArray<u8>(x); a.set(x);}');
 	assert.deepEqual(r.codes, []);

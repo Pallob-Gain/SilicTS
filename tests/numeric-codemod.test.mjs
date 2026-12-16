@@ -1,9 +1,14 @@
 // SilicTS N1 SDK migration tests. Project license not selected.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import { BindingRegistry } from '../compiler/bindings.mjs';
+import { createBuiltinRegistry } from '../compiler/builtins.mjs';
+import { selectSdk } from '../compiler/sdk-selection.mjs';
+import { previewMachineTypes } from '../compiler/sound.mjs';
 import { installExceptionTypeProjection } from '../compiler/exception-types.mjs';
 import { installMachineDeclarations } from '../compiler/numeric-representation.mjs';
 import { commonType, numericTypes } from '../compiler/numeric-rules.mjs';
@@ -117,6 +122,81 @@ test('S10 Math preserves integer and float kinds and the generated SDK binds in 
 	assert.deepEqual(bind(sample.join('\n'), false), expected);
 	const projected = Object.fromEntries(Object.entries(expected).map(([key, value]) => [key, value.replaceAll('f64', 'number')]));
 	assert.deepEqual(bind(sample.join('\n'), true), projected);
+});
+
+test('the complete generated SDK passes machine expression checks and preserves numeric call-site widths', t => {
+	// The binding registry verifies the exact contents on disk. Supply
+	// the generated files under their own SDK root, as in a real build.
+	const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-preview-'));
+	t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+	const sdk = path.join(temp, 'sdk');
+	const entry = path.join(temp, 'main.ts');
+	const sources = [entry];
+	for (const [file, text] of files) {
+		const dest = path.join(sdk, file);
+		fs.mkdirSync(path.dirname(dest), { recursive: true });
+		fs.writeFileSync(dest, text);
+		sources.push(dest);
+	}
+	fs.writeFileSync(entry, `
+		import { child, attribute, each, Writer, Child } from '@silicts/ssr';
+		import { Shared, SharedData, Frozen } from '@silicts/thread';
+		declare const sink: Writer;
+		declare const lo: i32;
+		declare const hi: u64;
+		declare const packed: PackedArray<u64>;
+		const signed: Child<i32> = lo;
+		const wide: Child<u64> = hi;
+		child(sink, lo);
+		child(sink, hi + 1);
+		attribute(sink, 'x', lo + 1, false, false);
+		attribute(sink, 'y', hi, false, false);
+		const values: u64[] = [hi];
+		each(values, value => value + 2);
+		interface Payload { x: i32; y: u64; values: PackedArray<u64>; }
+		const record: SharedData<Payload> = { x: lo, y: hi, values: packed };
+		const frozen: Frozen<Payload> = record;
+		const a = frozen.x, b = frozen.y, c = frozen.values[0];
+		const signedCell = new Shared(lo);
+		const unsignedCell = new Shared<u64>(hi + 1);
+		const alias = unsignedCell;
+		const signedValue = signedCell.value, unsignedValue = alias.value;
+	`);
+	const catalog = selectSdk('machine', sdk);
+	const options = {
+		target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+		paths: Object.fromEntries(Object.entries(catalog.sourceModules).map(([name, file]) => [name, [file]])),
+		noLib: true, noEmit: true, types: [], strict: true, noImplicitOverride: true, exactOptionalPropertyTypes: true,
+		noImplicitReturns: true, jsx: ts.JsxEmit.Preserve,
+	};
+	const host = ts.createCompilerHost(options);
+	installExceptionTypeProjection(host);
+	installMachineDeclarations(host, sdk);
+	const program = ts.createProgram(sources, options, host);
+	assert.deepEqual(ts.getPreEmitDiagnostics(program).map(d => [d.code, d.messageText]), []);
+	const source = program.getSourceFile(entry);
+	const checker = program.getTypeChecker();
+	const registry = new BindingRegistry(program, checker, catalog);
+	const builtins = createBuiltinRegistry(program, {
+		sdk, numerics: 'machine', nativeTypes: registry.nativeTypes,
+		nativeSymbols: [registry.natives, registry.resources, registry.methods, registry.callbacks, registry.nativeMethods]
+			.flatMap(group => [...group.keys()]),
+	});
+	const result = previewMachineTypes(program, { builtins, numerics: 'machine', primitiveFile: path.join(sdk, 'primitives.d.ts') });
+	// Retain SDK migration advisories, but all numeric errors and even a
+	// warning on the caller (such as a lossy u64 -> f64) fail this probe.
+	const failures = result.diagnostics.filter(d => d.file === source || d.category === ts.DiagnosticCategory.Error);
+	assert.deepEqual(failures.map(d => [d.code, d.file?.fileName, d.messageText]), []);
+	assert.ok([...result.kinds.keys()].some(n => n.getSourceFile().fileName.endsWith('/http/client-core.ts')));
+	const calls = [...result.conversions].filter(([arg]) => arg.getSourceFile() === source &&
+		(ts.isCallExpression(arg.parent) || ts.isArrowFunction(arg.parent)));
+	assert.deepEqual(calls.map(([arg, conversion]) => [arg.getText(), conversion.to]), [
+		['lo', 'i32'], ['hi + 1', 'u64'], ['lo + 1', 'i32'], ['hi', 'u64'], ['value + 2', 'u64'],
+	]);
+	const locals = new Map([...result.bindings].filter(([d]) => d.getSourceFile() === source).map(([d, k]) => [d.name.text, k]));
+	for (const [name, kind] of Object.entries({ signed: 'i32', wide: 'u64', value: 'u64', a: 'i32', b: 'u64', c: 'u64',
+		signedValue: 'i32', unsignedValue: 'u64' }))
+		assert.equal(locals.get(name), kind, name);
 });
 
 function members(file, type) {
