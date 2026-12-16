@@ -3553,3 +3553,9 @@ reference evaluator still belongs to the execution stage.
 The isolated machine SDK checker now computes operation widths and conversions from source expressions and assignment history. It checks numeric storage identity in nested containers and callbacks, records eligible direct adapters, and diagnoses ambiguous uninitialized writes and implicit generic arithmetic. Range facts drive conversion and index warnings, including copy warnings for typed-array construction and set. Entry policy comes from silicts.json. The existing source validator still applies. The preview does not switch public declarations, lower adapters or change emitted packages.
 
 All 89 focused numeric cases passed with LLVM required. Further work includes generic constraints, complete per-expression fixture coverage, lowering and independent verification before switching the public SDK.
+
+### N1 generic call projection (2026-12-15)
+
+Keep TypeScript overload selection, then substitute numeric widths for value arguments, rest parameters, fixed containers and promises. Check constraints, copy boundaries and direct seeded synchronous callbacks. Indirect and async callbacks retain the existing checks. No machine operations are emitted from this experimental checker.
+
+The 95 focused numeric cases passed including the Clang reference and both pointer widths.
