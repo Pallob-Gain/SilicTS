@@ -3916,3 +3916,9 @@ The 95 focused numeric cases passed including the Clang reference and both point
 A numeric cursor no longer rechecks external bytes to overwrite an existing numeric slot. The next real growth is still checked. Reader-free typed firmware now uses one shared 256-instruction countdown. The builder, verifier, emitter and registration agree on the policy. Test, profiling and ordinary host execution retain the count.
 
 Six cursor tests, two countdown unit tests, nine integer-loop checks and four focused owner-turn and ABI checks passed. Both fixed ESP32-S3 fixtures compiled with the bundled Xtensa Clang at O2. Application object text changed from 70,059 to 60,752 bytes for main and 16,672 to 13,769 bytes for the escaping-record fixture. They retained 59 and 1 checkpoint calls respectively. These are object sizes, not whole images or speed measurements.
+
+### N1 source inference corpus (2026-12-15)
+
+Add source snapshots across the numeric chapters, 35 assignment cases, 288 ordered machine-kind pairs on the two pointer widths and a corpus of loop and checksum examples. The preview now retains f64 arrays and iteration, JavaScript return kinds, mathematical indexes and Date input handling. Method references no longer take their method result kind.
+
+The 58 focused source checks passed. Of the 26 checker-driven arithmetic examples, 19 match the reference model and seven correctly require explicit type information. These are source and model results, not end-to-end package execution.

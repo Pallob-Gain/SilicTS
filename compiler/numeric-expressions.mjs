@@ -87,6 +87,16 @@ export function machineExpressions(validator, declarations, options) {
 		return annotated(type);
 	}
 	function leaf(node) {
+		// The preview SDK deliberately erases the f64 brand. Recover it
+		// from a declared index signature or the verified typed array,
+		// never from a widened arithmetic result in an untyped array.
+		if (ts.isElementAccessExpression(node)) {
+			const base = unwrap(node.expression);
+			const array = symbolOf(base)?.valueDeclaration;
+			if (array?.type && !ts.isFunctionLike(array))
+				return annotated(indexType(checker.getTypeFromTypeNode(array.type)));
+			if (builtins?.isType(typeAt(base), 'Float64Array')) return 'f64';
+		}
 		const decl = symbolOf(node)?.valueDeclaration;
 		if (decl?.type && !ts.isFunctionLike(decl)) return declared(decl);
 		if (ts.isCallExpression(node)) {
@@ -107,6 +117,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (parameterValue(node) && (!extra?.mode || extra.mode === 'index')) return genericError(node);
 		// An index can lose a fraction. Preserve the original value for 98121.
 		const from = expression(node, extra?.mode === 'index' ? undefined : to);
+		if (extra?.mode === 'index' && !isFloat(from)) return;
 		if (from) conversions.set(node, { to, ...extra });
 	}
 	function signatureResult(decl) {
@@ -142,6 +153,11 @@ export function machineExpressions(validator, declarations, options) {
 		if (contexts.has(decl)) return contexts.get(decl);
 		if (decl.type) return declared(decl);
 		if (ts.isGetAccessorDeclaration(decl)) return returns(decl);
+		if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
+			ts.isForOfStatement(decl.parent.parent)) {
+			const iterable = decl.parent.parent.expression;
+			return arrayElement(iterable) ?? annotated(typeAt(decl.name));
+		}
 		if (decl.initializer) {
 			const kind = expression(decl.initializer);
 			if (kind) bindings.set(decl, kind);
@@ -308,7 +324,9 @@ export function machineExpressions(validator, declarations, options) {
 			const formal = decl?.parameters?.[j];
 			let type = resolved.storage.get(arg) ?? checker.getTypeOfSymbolAtLocation(p, arg);
 			if (formal?.dotDotDotToken) type = indexType(type) ?? type;
-			const to = resolved.destinations.get(arg) ?? annotated(type);
+			const dateValue = i === 0 && ts.isNewExpression(node) && owned && decl.parent?.name?.text === 'DateConstructor'
+				&& (numeric(typeAt(arg)) || types.nativeKind(typeAt(arg)));
+			const to = dateValue ? 'f64' : resolved.destinations.get(arg) ?? annotated(type);
 			if (to && formal?.dotDotDotToken && ts.isSpreadElement(arg)) {
 				const from = arrayElement(arg.expression);
 				if (from) conversions.set(arg, { mode: 'copy', from, to });
@@ -325,7 +343,8 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (resolved.kind) return resolved.kind;
 		if (decl?.body && !decl.type && !js(decl)) return returns(decl);
-		return annotated(signature.getReturnType());
+		const value = annotated(signature.getReturnType());
+		return value && decl && js(decl) ? 'f64' : value;
 	}
 	function infer(node, destination) {
 		if (js(node)) {
@@ -371,7 +390,7 @@ export function machineExpressions(validator, declarations, options) {
 				if (kind) return kind;
 			}
 			const decl = symbolOf(node)?.valueDeclaration;
-			if (decl && !ts.isMethodDeclaration(decl) && !ts.isFunctionDeclaration(decl)) {
+			if (decl && (!ts.isFunctionLike(decl) || ts.isGetAccessorDeclaration(decl))) {
 				const kind = binding(decl);
 				if (kind) return kind;
 			}
@@ -545,7 +564,8 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
 			!expression(node.left)) matchStorage(node.right, typeAt(node.left));
-		if (ts.isExpression(node) && !ts.isDeclarationName(node)) expression(node);
+		if (ts.isExpressionNode(node) && !ts.isDeclarationName(node) &&
+			!(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) expression(node);
 		if (ts.isParameter(node) && node.initializer && !node.type) {
 			const initial = constant(node.initializer);
 			if (!initial || initial.family === 'floating') return;
