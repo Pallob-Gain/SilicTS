@@ -3,6 +3,9 @@
 //! Await suspension and host idle are excluded; synchronous waits and OS
 //! preemption remain included. These are not thread CPU-cycle measurements.
 
+#[cfg(feature = "profiling")]
+pub mod awaits;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FunctionProfile {
     pub function: usize,
@@ -178,7 +181,10 @@ impl super::Runtime {
     /// budgets, pending async tasks, or the watchdog policy.
     pub fn reset_profile(&mut self) {
         #[cfg(feature = "profiling")]
-        self.native.profiler.reset();
+        {
+            self.native.profiler.reset();
+            self.native.asynchronous.await_profile = Default::default();
+        }
     }
 }
 
@@ -280,13 +286,19 @@ mod tests {
         assert!(initial.enabled);
         assert!(!initial.functions.is_empty());
         assert!(initial.inlined_calls_attributed_to_caller);
+        assert!(runtime.native.asynchronous.consume_repeated_discard().unwrap());
+        assert!(runtime.await_profile().outcomes().any(|(_, n)| n != 0));
         runtime.reset_profile();
+        assert!(runtime.await_profile().outcomes().all(|(_, n)| n == 0));
+        assert!(runtime.await_profile().timings().all(|(_, n, ticks)| (n, ticks) == (0, 0)));
         assert!(runtime.profile_snapshot().functions.is_empty());
         runtime.command("click 2").unwrap();
         let clicked = runtime.profile_snapshot();
         assert!(!clicked.functions.is_empty());
         assert!(clicked.functions.iter().all(|function| function.calls > 0));
+        assert!(runtime.native.asynchronous.consume_repeated_discard().unwrap());
         runtime.command("dispose").unwrap();
+        assert!(runtime.await_profile().outcomes().any(|(_, n)| n != 0));
         assert_eq!(runtime.profile_snapshot(), clicked);
         runtime.command("reset").unwrap();
         let reset = runtime.profile_snapshot();

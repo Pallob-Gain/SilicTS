@@ -1,4 +1,7 @@
 // uVM shared resumable execution services. Project license not selected.
+#[cfg(feature = "profiling")]
+use crate::profiling::awaits::{Outcome as AwaitOutcome, Phase as AwaitPhase, Stamp as AwaitStamp};
+
 // Keep arguments in the caller's register window or the event's stack slice.
 // Window indices, never borrows into a running frame, survive a call. Spread
 // and rest still own their materialized arguments and can transfer each root.
@@ -877,12 +880,24 @@ impl Machine<'_> {
         if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
             || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
         {
+            #[cfg(feature = "profiling")]
+            self.native.asynchronous.await_profile.record(if self.turn_jobs == 0 {
+                AwaitOutcome::NoTurn
+            } else if self.completion.is_none() {
+                AwaitOutcome::NoCompletion
+            } else if !self.suspended.is_empty() {
+                AwaitOutcome::Suspended
+            } else {
+                AwaitOutcome::Capacity
+            });
             return Ok(false);
         }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
         let value = if matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME) {
             if self.compiled.is_none() || self.budget != 0 {
+                #[cfg(feature = "profiling")]
+                scheduler.await_profile.record(AwaitOutcome::Budget);
                 return Ok(false);
             }
             // Only a repeat at this exact site has already released all
@@ -900,6 +915,8 @@ impl Machine<'_> {
             // No dead register can hold a string or a managed owner here.
             // A different site still consumes a full job and prunes promises.
             if mode == aot::AWAIT_READY_SCALAR_FRAME {
+                #[cfg(feature = "profiling")]
+                scheduler.await_profile.record(AwaitOutcome::NewSite);
                 self.resume = pc + 1;
                 return self.continue_await(pc);
             }
@@ -928,11 +945,23 @@ impl Machine<'_> {
                     input.clone()
                 }
                 Value::Promise(promise) => {
-                    let async_state::Settlement::Fulfilled(value) = async_state::settlement(promise) else {
+                    let status = async_state::settlement(promise);
+                    let async_state::Settlement::Fulfilled(value) = status else {
+                        #[cfg(feature = "profiling")]
+                        scheduler.await_profile.record(if matches!(status, async_state::Settlement::Pending) {
+                            AwaitOutcome::Pending
+                        } else {
+                            AwaitOutcome::Rejected
+                        });
                         return Ok(false);
                     };
                     // Keep quota-bearing payloads on the normal transfer path.
-                    if value.string_bytes() != 0 || !scheduler.consume_ready_await(Some(promise))? {
+                    if value.string_bytes() != 0 {
+                        #[cfg(feature = "profiling")]
+                        scheduler.await_profile.record(AwaitOutcome::String);
+                        return Ok(false);
+                    }
+                    if !scheduler.consume_ready_await(Some(promise))? {
                         return Ok(false);
                     }
                     value
@@ -944,15 +973,29 @@ impl Machine<'_> {
                     }
                     input.clone()
                 }
-                _ => return Ok(false),
+                _ => {
+                    #[cfg(feature = "profiling")]
+                    scheduler.await_profile.record(if matches!(input, Value::String(_)) {
+                        AwaitOutcome::String
+                    } else {
+                        AwaitOutcome::Unsupported
+                    });
+                    return Ok(false);
+                }
             }
         };
+        #[cfg(feature = "profiling")]
+        scheduler.await_profile.record(AwaitOutcome::NewSite);
+        #[cfg(feature = "profiling")]
+        let start = AwaitStamp::start();
         self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
         self.registers[destination] = Some(value);
         if self.register_strings != 0 {
             // Includes moved-from slots whose charge was held until suspension.
             self.register_strings = self.registers.iter().flatten().map(Value::string_bytes).sum();
         }
+        #[cfg(feature = "profiling")]
+        scheduler.await_profile.finish(AwaitPhase::Release, start);
         // A different immediate await supersedes the last continuation just
         // as a queued suspension would. Never reuse the previous site's proof.
         self.resume = pc + 1;
@@ -977,10 +1020,16 @@ impl Machine<'_> {
         if let Some(error) = self.native.threading.fatal() {
             return Err(error.into());
         }
+        #[cfg(feature = "profiling")]
+        let start = AwaitStamp::start();
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
             self.native.asynchronous.forget_discard_proof();
         }
+        #[cfg(feature = "profiling")]
+        self.native.asynchronous.await_profile.finish(AwaitPhase::Collector, start);
+        #[cfg(feature = "profiling")]
+        let start = AwaitStamp::start();
         let active = *self.live_strings + self.register_strings;
         if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
             && active + self.native.refresh_retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
@@ -989,6 +1038,7 @@ impl Machine<'_> {
         }
         #[cfg(feature = "profiling")]
         {
+            self.native.asynchronous.await_profile.finish(AwaitPhase::Storage, start);
             let depth = self.call_depth() as usize;
             self.native.profiler.enter(self.function_id, true, depth);
         }
@@ -1310,12 +1360,16 @@ impl Machine<'_> {
 
 // Cooperate without polling host events or executing application callbacks.
 fn between_jobs(native: &mut NativeState) -> Result<()> {
+    #[cfg(feature = "profiling")]
+    let start = AwaitStamp::start();
     if let Some(platform) = &native.platform {
         platform.borrow_mut().async_checkpoint()?;
     }
     if let Some(error) = native.system.control.failure() {
         return Err(error.into());
     }
+    #[cfg(feature = "profiling")]
+    native.asynchronous.await_profile.finish(AwaitPhase::BetweenJobs, start);
     Ok(())
 }
 
@@ -1845,6 +1899,8 @@ pub(super) fn poll_with_scratch(
             between_jobs(native).map_err(|error| fail(error.into(), 0, 0))?;
         }
         remaining -= 1;
+        #[cfg(feature = "profiling")]
+        let start = AwaitStamp::start();
         let ready_task = native
             .asynchronous
             .tasks
@@ -1856,7 +1912,10 @@ pub(super) fn poll_with_scratch(
         let ready_reaction = native.asynchronous.reaction_job();
         #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
         let ready_reaction: Option<(usize, (u64, u64))> = None;
-        if let Some((index, key)) = native.asynchronous.adoption_job() {
+        let ready_adoption = native.asynchronous.adoption_job();
+        #[cfg(feature = "profiling")]
+        native.asynchronous.await_profile.finish(AwaitPhase::Pick, start);
+        if let Some((index, key)) = ready_adoption {
             if ready_task.is_none_or(|(_, task_key)| key < task_key)
                 && ready_reaction.is_none_or(|(_, reaction_key)| key < reaction_key)
             {

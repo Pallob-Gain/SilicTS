@@ -43,6 +43,9 @@ int32_t uvm_console_read(uint8_t *bytes, uint32_t length);
 void uvm_scheduler_yield(void);
 int64_t uvm_wall_time_ms_i64(void);
 int64_t uvm_monotonic_us_i64(void);
+#ifdef UVM_PROFILE
+uint32_t uvm_profile_cycle_count(void);
+#endif
 void uvm_memory_profile(uint32_t *values);
 int32_t uvm_watchdog_start(uint32_t timeout_ms);
 int32_t uvm_watchdog_feed(void);

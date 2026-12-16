@@ -1472,6 +1472,15 @@ fn command(
             return;
         }
         println!("console.info: Profile: inclusive active elapsed time (includes synchronous waits/preemption); await idle excluded; inlined helpers charged to caller; max_managed_depth={}", profile.max_call_depth);
+        #[cfg(feature = "profiling")]
+        {
+            for (outcome, count) in runtime.await_profile().outcomes() {
+                println!("console.info: Await outcome={} count={}", outcome, count);
+            }
+            for (phase, count, cycles) in runtime.await_profile().timings() {
+                println!("console.info: Await phase={} count={} cycles={}", phase, count, cycles);
+            }
+        }
         for function in profile.functions {
             println!(
                 "console.info: Function {} {} calls={} segments={} active_us={}",

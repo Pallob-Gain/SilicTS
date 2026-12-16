@@ -42,3 +42,7 @@ Use [numeric.ts](numeric.ts) and [the C++20 reference](floors/numeric.md) for th
 - `async-alternating-us` uses a deterministic length of 8–64 and alternates bare values and fulfilled promises. Compare the same rounds on both builds.
 - `async-steady-vary-us` changes the values of a 512-element stream. Every fourth round includes a real timer suspension, so compare these rounds separately.
 - `async-handoff-us` includes a one-millisecond timer per step over 16 sequential calls. Use it for end-to-end latency. The timer dominates the result. This image has no asynchronous peripheral, so `async-native-rt-us` reports `n/a`.
+
+### Inspecting ready awaits
+
+Build with `--profile` and send `profile reset` over USB before the sample, then `profile` afterwards. The owner reports ready-path attempts by outcome and inclusive intervals in core cycles. A declined attempt can be retried after spilling its frame. A decline count therefore need not equal the number of source awaits. `consume` includes private-wait pruning. `pick` covers task, reaction and adoption selection during polling. `between-jobs` includes scheduler waits. Capture these counters separately from production timing. They include preemption and the cost of measurement. Production builds omit them.

@@ -110,6 +110,13 @@ int64_t uvm_monotonic_us_i64(void) {
     return esp_timer_get_time();
 }
 
+#ifdef UVM_PROFILE
+#include "esp_cpu.h"
+uint32_t uvm_profile_cycle_count(void) {
+    return esp_cpu_get_cycle_count();
+}
+#endif
+
 // Queried on demand; absent from the hot execution/rendering paths.
 void uvm_memory_profile(uint32_t *values) {
     values[0] = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);

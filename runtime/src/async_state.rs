@@ -1,5 +1,7 @@
 // uVM managed async jobs and timers. Project license not selected.
 use super::{Result, Value};
+#[cfg(feature = "profiling")]
+use super::profiling::awaits::{AwaitProfile, Outcome, Phase, Stamp};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
@@ -621,6 +623,8 @@ pub(super) struct Reaction {
 }
 #[derive(Default)]
 pub(super) struct Scheduler {
+    #[cfg(feature = "profiling")]
+    pub await_profile: AwaitProfile,
     pub(super) allocations: u64,
     pub(super) gc_requested: std::cell::Cell<bool>,
     gc_checked_bytes: std::cell::Cell<usize>,
@@ -912,7 +916,14 @@ impl Scheduler {
     // checkpoint only after successful consumption. A decline must not mutate
     // the registry or mark a promise handled before spilling the native frame.
     pub fn consume_ready_await(&mut self, waiting: Option<&RefCell<Promise>>) -> Result<bool> {
+        #[cfg(feature = "profiling")]
+        let start = Stamp::start();
         if self.has_ready_microtask() {
+            #[cfg(feature = "profiling")]
+            {
+                self.await_profile.finish(Phase::Consume, start);
+                self.await_profile.record(Outcome::ReadyJob);
+            }
             return Ok(false);
         }
         if let Some(waiting) = waiting {
@@ -922,6 +933,8 @@ impl Scheduler {
         }
         self.idle_through = self.clock.get();
         self.discard_stable = false;
+        #[cfg(feature = "profiling")]
+        self.await_profile.finish(Phase::Consume, start);
         Ok(true)
     }
 
@@ -930,12 +943,23 @@ impl Scheduler {
     // can make an earlier one collectible on the following pass.
     pub fn consume_repeated_discard(&mut self) -> Result<bool> {
         if self.discard_stable && self.idle_checkpoint() {
+            #[cfg(feature = "profiling")]
+            let start = Stamp::start();
             self.idle_through = self.advance_private_wait()?;
+            #[cfg(feature = "profiling")]
+            {
+                self.await_profile.finish(Phase::Consume, start);
+                self.await_profile.record(Outcome::RepeatFast);
+            }
             return Ok(true);
         }
         let before = self.promises.len();
         let consumed = self.consume_ready_await(None)?;
         self.discard_stable = consumed && self.promises.len() == before;
+        #[cfg(feature = "profiling")]
+        if consumed {
+            self.await_profile.record(Outcome::RepeatGeneral);
+        }
         Ok(consumed)
     }
 
@@ -946,7 +970,11 @@ impl Scheduler {
     // A bare operand needs no externally visible Promise or separate payload.
     // Still release unreachable roots and count its settlement and wait.
     pub fn register_private_wait(&mut self) -> Result<u64> {
+        #[cfg(feature = "profiling")]
+        let start = Stamp::start();
         self.prune_promises();
+        #[cfg(feature = "profiling")]
+        self.await_profile.finish(Phase::Prune, start);
         self.advance_private_wait()
     }
 

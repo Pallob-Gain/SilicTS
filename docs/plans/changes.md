@@ -3960,3 +3960,7 @@ The standalone Xtensa probe verified two 32-bit payload accesses for both 16- an
 ### N1 and async measurement controls (2026-12-16)
 
 The original speed packages retain their hashes. All 26 first-round fixed and varying UVM38 results matched the C++ reference on the host. Xtensa GCC accepted the C++ source. Four finite simulator rounds passed the extra async checks including the delayed stream. The native completion control is unavailable in this timer-only image. Fractional implicit conversion requires the later numeric lowering. Board timing and the other B0 ports remain open.
+
+### NG4.0 ordering and profiling baseline (2026-12-16)
+
+Five fixtures exercise T1 through T12 against Node, the interpreter, O0, O2 and budgeted O2. All six harness tests passed with LLVM required. The profiling-only owner records await outcomes and inclusive phase intervals. Durations are host nanoseconds or ESP core cycles, never mixed. The 35 focused runtime tests passed and the six profile tests passed again after preserving counters across disposal. A physical trace and decisions about conditional optimizations remain open.

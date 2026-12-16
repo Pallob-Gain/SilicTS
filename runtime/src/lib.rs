@@ -4068,10 +4068,13 @@ impl Runtime {
         self.live_strings = 0;
         #[cfg(feature = "profiling")]
         let profiler = std::mem::take(&mut self.native.profiler);
+        #[cfg(feature = "profiling")]
+        let awaits = std::mem::take(&mut self.native.asynchronous.await_profile);
         self.native = NativeState::default();
         #[cfg(feature = "profiling")]
         {
             self.native.profiler = profiler;
+            self.native.asynchronous.await_profile = awaits;
         }
         if let Some(platform) = platform {
             platform.borrow_mut().shutdown();
