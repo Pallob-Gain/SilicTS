@@ -758,7 +758,7 @@ impl Program {
                         if opcode == 55 {
                             let count = argument_window(c, function.registers)?;
                             if !function.modern_values
-                                || (!machine && b == 219)
+                                || (!machine && matches!(b, 219 | 225))
                                 || !uvm_runtime::valid_value_operation(b, count)
                             {
                                 return Err(

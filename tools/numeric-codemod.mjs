@@ -254,6 +254,27 @@ function migrate(file, text, report) {
 		}
 		if (file === 'audio/index.ts' && ts.isPropertyDeclaration(node) && node.name.text === 'channels' && !node.type)
 			edit(node.name.end, node.name.end, ': u8', 'Match the declared AudioDevice channel count storage');
+		// Both views and buffers expose byteLength and slice. Without a brand
+		// TypeScript infers new Uint8Array(view) as a shared backing overload.
+		if (group === 'lib' && ts.isInterfaceDeclaration(node) && node.name.text === 'ArrayBuffer') {
+			const newline = text.includes('\r\n') ? '\r\n' : '\n';
+			edit(node.getStart(), node.getStart(), 'declare const __silictsArrayBuffer: unique symbol;' + newline, 'Distinguish native buffers from typed views');
+			edit(node.members.pos, node.members.pos, newline + '\treadonly [__silictsArrayBuffer]: true;', 'Prevent aliasing a view through the buffer overload');
+		}
+		if (ts.isMethodSignature(node) && node.name?.text === 'at' && ts.isInterfaceDeclaration(node.parent)) {
+			const type = node.parent.name.text, methods = [];
+			if (type === 'Array' || type === 'ReadonlyArray' || type === 'PackedArray' ||
+				Object.hasOwn(elements, type.replace(/Array$/, '')) && type.endsWith('Array')) {
+				const element = elements[type.slice(0, -5)] ?? 'T';
+				if (type !== 'Array' && type !== 'ReadonlyArray') {
+					methods.push(`includes(value: ${element}, fromIndex?: int): boolean;`);
+					methods.push(`indexOf(value: ${element}, fromIndex?: int): int;`);
+				}
+				methods.push(`lastIndexOf(value: ${element}, fromIndex?: int): int;`);
+				const newline = text.includes('\r\n') ? '\r\n\t' : '\n\t';
+				edit(node.end, node.end, newline + methods.join(newline), 'Exact numeric search with an optional signed index (S8.2)');
+			}
+		}
 		if (group === 'lib' && ts.isInterfaceDeclaration(node) && node.name.text === 'Math')
 			edit(node.getStart(), node.getStart(), numericResults.join(text.includes('\r\n') ? '\r\n' : '\n'), 'Widen inferred literals without losing explicit kinds');
 		if (group === 'lib' && ts.isMethodSignature(node) && node.parent.name?.text === 'Math')

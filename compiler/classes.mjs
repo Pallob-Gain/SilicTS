@@ -327,6 +327,7 @@ export class ClassLanguage {
 		const visit = child => {
 			child = compiledNode(this.compiler, child);
 			if (!child) return;
+			this.compiler.numericAdapters?.capture(fn, child, result);
 			if (this.compiler.classGuards?.has(child)) { visit(child.left); return; }
 			if (ts.isExpressionWithTypeArguments(child)) return visit(child.expression);
 			if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;

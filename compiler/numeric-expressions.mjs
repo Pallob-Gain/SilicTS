@@ -3,6 +3,7 @@
 // lifetime checks. Never use a TS arithmetic result ("number") as width proof.
 import ts from 'typescript';
 import { analyzeNumericRanges, numericAccessorNames } from './numeric-ranges.mjs';
+import { numericAdapter } from './numeric-adapters.mjs';
 import { createNumericConstantResolver } from './numeric-constants.mjs';
 import { admitsNumber, checkNumericConstraint, resolveNumericSignature } from './numeric-overloads.mjs';
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
@@ -211,19 +212,31 @@ export function machineExpressions(validator, declarations, options) {
 		operations.set(node, { op, left: a, right: b, result });
 		if (result !== 'bool') return result;
 	}
+	function clampedStore(node) {
+		const lhs = unwrap(node);
+		if (!ts.isElementAccessExpression(lhs)) return false;
+		const symbol = typeAt(lhs.expression).getSymbol();
+		return symbol?.name === 'Uint8ClampedArray' &&
+			symbol.declarations?.some(d => builtins?.isOwnedSource(d.getSourceFile()));
+	}
+	function clamp(node) {
+		const from = expression(node);
+		if (from) conversions.set(node, { to: 'u8', from, mode: 'clamp' });
+	}
 	function binary(node, destination) {
 		const op = ts.tokenToString(node.operatorToken.kind);
 		const { left, right } = node;
 		if (choice.has(op)) return joined([left, right], destination, op);
 		if (op === '=') {
 			const target = expression(left);
-			convert(right, target);
+			if (target && clampedStore(left)) clamp(right);
+			else convert(right, target);
 			return target;
 		}
 		if (op?.endsWith('=') && arithmetic.has(op.slice(0, -1))) {
 			const target = expression(left);
 			const from = compute(node, op.slice(0, -1), left, right, target);
-			if (target && from) conversions.set(node, { to: target, from, writeBack: true });
+			if (target && from) conversions.set(node, { to: target, from, writeBack: true, ...(clampedStore(left) && { mode: 'clamp' }) });
 			return target;
 		}
 		if (!arithmetic.has(op) && !relations.has(op)) return;
@@ -346,11 +359,22 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const resolved = resolveNumericSignature(node, signature, signatureTools);
 		if (resolved.awaited || resolved.state) projected.set(node, resolved);
-		if (inline && name === 'map' && numeric(indexType(typeAt(node)))) {
+		if (inline && name === 'map' && !node.typeArguments && numeric(indexType(typeAt(node)))) {
 			const element = returns(arrayCallback);
 			if (element) arrayKinds.set(node, element);
 		}
-		if (resolved.copy) conversions.set(args[0], resolved.copy);
+		if (resolved.copy) {
+			conversions.set(args[0], resolved.copy);
+			const source = ts.skipParentheses(args[0]);
+			if (ts.isArrayLiteralExpression(source)) {
+				arrayKinds.set(source, resolved.copy.to);
+				for (const element of source.elements) {
+					if (ts.isOmittedExpression(element) || ts.isSpreadElement(element)) continue;
+					if (resolved.copy.clamped) clamp(element);
+					else convert(element, resolved.copy.to);
+				}
+			}
+		}
 		const params = signature.getParameters();
 		const owned = decl && builtins?.isOwnedSource(decl.getSourceFile());
 		const search = owned && ['indexOf', 'lastIndexOf', 'includes'].includes(name);
@@ -358,6 +382,10 @@ export function machineExpressions(validator, declarations, options) {
 			const j = Math.min(i, params.length - 1), p = params[j];
 			if (!p) continue;
 			if (i === 0 && conversions.get(arg)?.mode === 'copy') continue;
+			if (i === 0 && owned && name === 'fill' && decl.parent?.name?.text === 'Uint8ClampedArray') {
+				clamp(arg);
+				continue;
+			}
 			if (search && i === 0) {
 				const element = arrayElement(prop.expression);
 				if (element) conversions.set(arg, { to: element, mode: 'search' });
@@ -380,7 +408,13 @@ export function machineExpressions(validator, declarations, options) {
 				}
 				convert(arg, binding(formal));
 			} else if (to) convert(arg, to);
-			else matchStorage(arg, type, true, owned && prop && !!arrayElement(prop.expression));
+			else {
+				const immediate = i === 0 && owned && prop &&
+					['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name) &&
+					!!arrayElement(prop.expression);
+				const clampedMap = immediate && name === 'map' && decl.parent?.name?.text === 'Uint8ClampedArray';
+				matchStorage(arg, type, true, immediate, clampedMap);
+			}
 		}
 		if (resolved.kind) return resolved.kind;
 		if (decl?.body && !decl.type && !js(decl)) return returns(decl);
@@ -413,7 +447,8 @@ export function machineExpressions(validator, declarations, options) {
 			const op = ts.tokenToString(node.operator);
 			if (op === '++' || op === '--') {
 				const to = expression(node.operand);
-				if (to) conversions.set(node, { to, from: resultType(op[0], to, 'i32', pointer), writeBack: true });
+				if (to) conversions.set(node, { to, from: resultType(op[0], to, 'i32', pointer), writeBack: true,
+					...(clampedStore(node.operand) && { mode: 'clamp' }) });
 				return to;
 			}
 			if (op === '+' || op === '-' || op === '~') return compute(node, op, node.operand, undefined, destination);
@@ -526,7 +561,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (code) return code;
 		}
 	}
-	function matchStorage(node, target, argument = false, ephemeral = false) {
+	function matchStorage(node, target, argument = false, ephemeral = false, clampedMap = false) {
 		if (!target || !node) return;
 		node = unwrap(node);
 		if (numericParameter(target) && (numeric(typeAt(node)) || types.nativeKind(typeAt(node)))) return genericError(node);
@@ -535,7 +570,8 @@ export function machineExpressions(validator, declarations, options) {
 			if (!callback) return;
 			const result = annotated(callback.getReturnType());
 			let differs = node.type && mismatch(checker.getTypeFromTypeNode(node.type), callback.getReturnType(), node);
-			if (result && !node.type && !contexts.has(node)) contexts.set(node, result);
+			// A clamped destination rounds the result once, at the store.
+			if (result && !clampedMap && !node.type && !contexts.has(node)) contexts.set(node, result);
 			for (const [i, p] of node.parameters.entries()) {
 				const formal = callback.parameters[i];
 				if (!formal) continue;
@@ -543,6 +579,7 @@ export function machineExpressions(validator, declarations, options) {
 				if (p.type) differs ||= mismatch(checker.getTypeFromTypeNode(p.type), type, p);
 				else if (annotated(type) && !contexts.has(p)) contexts.set(p, annotated(type));
 			}
+			if (clampedMap && !node.type && result && returns(node) && returns(node) !== result) differs = true;
 			if (!differs) return;
 			if (!ephemeral) return report(node, 98020, 'Explicit callback types must match their stored signature.');
 			// A built-in synchronous array call can adapt a numeric callback.
@@ -584,18 +621,11 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const code = mismatch(source, target, node);
 		if (code === 98020 && argument) {
-			const decl = symbolOf(node)?.valueDeclaration;
-			const eligible = ephemeral || decl && (ts.isFunctionDeclaration(decl) && ts.isSourceFile(decl.parent) ||
-				ts.isMethodDeclaration(decl) && decl.modifiers?.some(m => m.kind === ts.SyntaxKind.StaticKeyword));
-			const fn = source.getCallSignatures()[0], expected = target.getCallSignatures()[0];
-			if (fn && expected && eligible && fn.parameters.length <= expected.parameters.length) {
-				const sourceTypes = fn.parameters.map(p => checker.getTypeOfSymbolAtLocation(p, node)).concat(fn.getReturnType());
-				const targetTypes = expected.parameters.slice(0, fn.parameters.length).map(p =>
-					checker.getTypeOfSymbolAtLocation(p, node)).concat(expected.getReturnType());
-				if (sourceTypes.every((t, i) => t === targetTypes[i] || annotated(t) && annotated(targetTypes[i]))) {
-					adapters.set(node, { declaration: decl, signature: expected });
-					return;
-				}
+			const adapter = numericAdapter(node, symbolOf(node)?.valueDeclaration, source, target, ephemeral,
+				{ checker, annotated, returns, types, clampedMap });
+			if (adapter) {
+				adapters.set(node, adapter);
+				return;
 			}
 		}
 		if (code) report(node, code, code === 98020 ? 'Stored functions and overrides must have identical numeric signatures.'
@@ -685,7 +715,7 @@ export function machineExpressions(validator, declarations, options) {
 		for (const file of validator.files) {
 			if (file.isDeclarationFile || js(file) || builtins?.isOwnedSource(file)) continue;
 			const analysis = guarded(file, () => analyzeNumericRanges(file, { ...options, checker, program,
-				accessorNames, constant, kindOf: node => kinds.get(node), conversions }));
+				accessorNames, constant, kindOf: node => kinds.get(node), conversions, adapters }));
 			if (!analysis) continue;
 			for (const [node, fact] of analysis.facts) facts.set(node, fact);
 			validator.diagnostics.push(...analysis.diagnostics);

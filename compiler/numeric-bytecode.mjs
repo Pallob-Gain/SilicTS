@@ -67,7 +67,8 @@ export function machineResult([op, , b, c]) {
 			break;
 		case OP.VALUE_OP:
 			switch (b) {
-				case 6: case 9: case 12: // Array push, unshift and indexOf
+				case 13: return REP.BOOL; // Array includes
+				case 6: case 9: case 12: case 225: // Array push, unshift and searches
 				case 64: case 69: // String length and indexOf
 				case 110: case 111: // imul and clz32
 				case 166: case 172: case 201: return REP.I32; // Map/Set size and search
@@ -78,6 +79,8 @@ export function machineResult([op, , b, c]) {
 			if ((b >= 3 && b <= 5) || b === 19) return REP.I32;
 			if (b >= 58 && b <= 67) return storageRep(b - 57);
 			if (b >= 68 && b <= 77) return storageRep(b - 67);
+			if (b === 78) return REP.BOOL;
+			if (b === 79 || b === 80) return REP.I32;
 			break;
 	}
 }
@@ -100,9 +103,13 @@ function validPrimitive(b, c, reps) {
 
 function validView(b, c, reps) {
 	const base = c & 0xffff, count = c >>> 16;
-	if (b > 77 || count !== (b < 68 ? 2 : 3) || base + count > reps.length || reps[base] !== REP.DYN)
-		return false;
+	if (b > 80 || base + count > reps.length || reps[base] !== REP.DYN) return false;
 	const index = reps[base + 1];
+	if (b >= 78) {
+		if (index !== REP.DYN && !numeric(index)) return false;
+		return count === 2 || count === 3 && [REP.DYN, REP.I32, REP.UNDEFINED].includes(reps[base + 2]);
+	}
+	if (count !== (b < 68 ? 2 : 3)) return false;
 	if (b < 68) return index === REP.DYN || integer(index);
 	const endian = reps[base + 2];
 	return (index === REP.DYN || index === REP.I32) && (endian === REP.DYN || endian === REP.BOOL);

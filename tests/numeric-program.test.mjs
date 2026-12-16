@@ -110,6 +110,27 @@ test('binary width constants and inline array callbacks retain their machine res
 	assert.throws(() => compile('const a:i32[]=[1,2]; const b:u8[]=a.map((v,i)=>v+i); console.log(b);'), /cannot change its numeric element/);
 });
 
+test('dense arrays keep their storage across exact searches and mixed-width copies', () => {
+	const { code } = compile(`
+		function use() {
+			const src:i32[] = [-1,300,257];
+			const a = new Uint8Array((src));
+			const b = Uint8Array.from(new Float32Array([1.5,2.5]));
+			a.set(([300,257]));
+			console.log(src.includes(257),src.indexOf(-1),src.lastIndexOf(257),
+				a.includes(300),b.indexOf(1),a.lastIndexOf(44,undefined));
+		}
+		use();
+	`)('use');
+	const selectors = op => code.filter(ins => ins.op === op).map(ins => ins.b);
+	for (const n of [219, 13, 12, 225]) assert.ok(selectors(OP.VALUE_OP).includes(n), 'VALUE_OP ' + n);
+	for (const n of [2, 12, 78, 79, 80]) assert.ok(selectors(OP.BUFFER_OP).includes(n), 'BUFFER_OP ' + n);
+	assert.equal(code.find(ins => ins.op === OP.VALUE_OP && ins.b === 225).c >>> 16, 2);
+	assert.equal(code.find(ins => ins.op === OP.BUFFER_OP && ins.b === 80).c >>> 16, 3);
+	assert.throws(() => compile('const a:i32[]=[1]; const b:u8[]=a; console.log(b[0]);'),
+		/numeric (?:element type|kinds|storage)/i);
+});
+
 function install(type, abiVersion = 2) {
 	const project = path.join(root, type);
 	const dir = path.join(project, '.uvm', 'libraries', 'fixture');

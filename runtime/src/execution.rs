@@ -1467,7 +1467,14 @@ impl Machine<'_> {
         let base = c & 0xffff;
         match (OP, b) {
             (54, 3) if c >> 16 == 1 => {
-                let length = buffers::element_length(register(slots, base)?)?;
+                let receiver = register(slots, base)?;
+                // The fixed AOT entry bypasses buffer_operation. Keep its length
+                // representation identical to the interpreter for this package.
+                #[cfg(not(target_os = "espidf"))]
+                if self.functions[self.function_id].machine_numbers {
+                    return buffers::numeric_load(typed::numeric_bytecode::VERSION, 3, &[receiver]);
+                }
+                let length = buffers::element_length(receiver)?;
                 let bound = u32::try_from(length).map_err(|_| typed::panic::typed_violation())?;
                 Ok(Value::Number(f64::from(bound)))
             }
@@ -1663,9 +1670,15 @@ impl Machine<'_> {
         }
         let args = &slots[..count];
         #[cfg(not(target_os = "espidf"))]
-        if self.functions[self.function_id].machine_numbers && matches!(operation, 3..=5 | 19 | 58..=77) {
-            let value = buffers::numeric_load(typed::numeric_bytecode::VERSION, operation, args)?;
-            return self.assign(destination, value);
+        if self.functions[self.function_id].machine_numbers {
+            let value = match operation {
+                3..=5 | 19 | 58..=80 => Some(buffers::numeric_load(typed::numeric_bytecode::VERSION, operation, args)?),
+                8 | 37 | 47..=55 | 57 => Some(buffers::numeric_store(operation, args)?),
+                _ => None,
+            };
+            if let Some(value) = value {
+                return self.assign(destination, value);
+            }
         }
         let needs_storage_budget = buffers::Registry::needs_storage_budget(operation, args);
         let value = if needs_storage_budget {
@@ -1689,8 +1702,15 @@ impl Machine<'_> {
                     bytes
                 })
             };
-            let value =
-                registry.operation_with(operation, args, buffers::Other::bounded(bound, &exact));
+            let other = buffers::Other::bounded(bound, &exact);
+            #[cfg(not(target_os = "espidf"))]
+            let value = if self.functions[self.function_id].machine_numbers && matches!(operation, 2 | 11 | 12 | 31) {
+                registry.numeric_copy(operation, args, other)
+            } else {
+                registry.operation_with(operation, args, other)
+            };
+            #[cfg(target_os = "espidf")]
+            let value = registry.operation_with(operation, args, other);
             self.native.buffers = registry;
             value?
         } else {
@@ -2140,6 +2160,11 @@ impl Machine<'_> {
             }
         }
         let args = &slots[..count];
+        #[cfg(not(target_os = "espidf"))]
+        if self.functions[self.function_id].machine_numbers && matches!(operation, 12 | 13 | 225) {
+            let value = values::machine_search(operation, args)?;
+            return self.assign(destination, value);
+        }
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-set")))]
         if operation == 2 {
             let array_store = values::scalar_array_store(args);

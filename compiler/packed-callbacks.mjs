@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
+import { listCounter } from './number-map.mjs';
 
 const isElementView = kind => kind < 9 || kind === 10 || kind === 12;
 
@@ -135,27 +136,42 @@ export function namedPackedCallback(compiler, declaration) {
 
 export function packedCallback(language, fn, name, object, node, expression, viewKind) {
 	const compiler = language.compiler, lib = compiler.libraryLanguage;
-	const reduce = name === 'reduce', typed = compiler.packageVersion === 38;
+	const machine = compiler.machine, reduce = name === 'reduce', typed = compiler.packageVersion >= 38;
 	const args = language.args(fn, node, 1, 2, reduce);
 	const named = compiler.asyncLanguage.packedCallbacks.get(args[0]);
 	const literal = named?.arrow ?? args[0];
-	const inline = named?.inline ?? inlineBody(compiler, literal, reduce, name === 'map');
+	const adapted = compiler.numericAdapters?.nodes.has(ts.skipParentheses(literal));
+	const inline = adapted ? undefined : named?.inline ?? inlineBody(compiler, literal, reduce, name === 'map');
 	const callback = inline ? undefined : fn.expression(literal);
 	const extra = args[1] ? fn.expression(args[1]) : fn.loadConstant(undefined, node);
 	if (!inline) language.op(fn, 35, [callback], node);
-	const length = language.op(fn, 3, [object], node), zero = fn.loadConstant(0, node), one = fn.loadConstant(1, node);
-	const index = fn.register(node); fn.emit(OP.MOVE, index, zero);
+	const length = language.op(fn, 3, [object], node);
+	const counter = machine && listCounter(fn, node, 6);
+	const zero = !machine ? fn.loadConstant(0, node)
+		: name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : undefined;
+	const one = !machine ? fn.loadConstant(1, node) : undefined;
+	const index = counter ? counter.index : fn.register(node);
+	if (!counter) fn.emit(OP.MOVE, index, zero);
 	const result = reduce ? fn.register(node) : language.op(fn, 34, [object, length], node);
-	const used = name === 'filter' ? fn.register(node) : undefined;
-	if (used !== undefined) fn.emit(OP.MOVE, used, zero);
+	const filtered = machine && name === 'filter' && listCounter(fn, node, 6);
+	const used = name === 'filter' ? (filtered ? filtered.index : fn.register(node)) : undefined;
+	if (used !== undefined && !filtered) fn.emit(OP.MOVE, used, zero);
 	const needsFirst = reduce && (!typed || args.length === 1);
 	const seen = needsFirst ? fn.loadConstant(args.length > 1, node) : undefined;
 	if (reduce) fn.emit(OP.MOVE, result, extra);
-	const start = fn.instructions.length, condition = fn.register(node); fn.emit(OP.LT, condition, index, length);
+	const start = fn.instructions.length, condition = fn.register(node);
+	if (counter) counter.test(condition, length);
+	else fn.emit(OP.LT, condition, index, length);
 	const end = fn.emit(OP.JUMP_FALSE, condition);
 	const ref = (array, offset) => Object.assign([array, offset], { viewKind });
-	const direct = typed && inline;
-	const value = direct ? language.indexRead(fn, ref(object, index), expression) : language.op(fn, 7, [object, index], node);
+	const direct = machine || typed && inline;
+	// UVM39 selects storage from the actual receiver, never the callback's
+	// potentially different parameter type. PackedArray carries its own kind.
+	const storage = machine && (viewKind === 12
+		? language.packedKind(compiler.checker.getTypeAtLocation(expression.expression), node)
+		: [2, 1, 1, 4, 3, 6, 5, 9, 10, undefined, 1][viewKind]);
+	const value = machine ? language.op(fn, 57 + storage, [object, index], node)
+		: direct ? language.indexRead(fn, ref(object, index), expression) : language.op(fn, 7, [object, index], node);
 	let first, advance;
 	if (needsFirst) first = fn.emit(OP.JUMP_FALSE, seen);
 	const parameters = reduce ? [result, value, index, object] : [value, index, object];
@@ -196,9 +212,14 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 	} else if (name === 'map') store(index, returned);
 	else {
 		const skip = fn.emit(OP.JUMP_FALSE, lib.truthy(fn, returned, node));
-		store(used, value); fn.emit(OP.ADD, used, used, one); fn.patch(skip);
+		store(used, value);
+		if (filtered) filtered.advance();
+		else fn.emit(OP.ADD, used, used, one);
+		fn.patch(skip);
 	}
-	fn.emit(OP.ADD, index, index, one); fn.emit(OP.JUMP, 0, 0, start); fn.patch(end);
+	if (counter) counter.advance();
+	else fn.emit(OP.ADD, index, index, one);
+	fn.emit(OP.JUMP, 0, 0, start); fn.patch(end);
 	if (needsFirst) {
 		const missing = fn.emit(OP.JUMP_FALSE, seen), done = fn.emit(OP.JUMP); fn.patch(missing);
 		const error = lib.op(fn, 133, [fn.loadConstant('Reduce of empty array with no initial value', node)], node);

@@ -84,7 +84,20 @@ class SoundValidator {
 		this.diagnostics.push({ file, start, length: Math.max(1, node.getEnd() - start), category: ts.DiagnosticCategory.Error, code, source: 'silicts', messageText: message });
 	}
 	compare(sourceNode, target, at = sourceNode, message = '') {
-		const issue = this.types.assignable(this.types.expression(sourceNode), target);
+		const source = this.types.expression(sourceNode);
+		let argument = sourceNode;
+		while (argument.parent && ts.isParenthesizedExpression(argument.parent)) argument = argument.parent;
+		const boundary = this.options.machineReport?.conversions.get(argument);
+		// These checked built-ins consume values. They never publish the source
+		// storage as a mutable alias with a different numeric element type.
+		if (boundary) {
+			const numeric = type => type.kind === 'native' || type.kind === 'number' ||
+				type.kind === 'union' && type.items.every(numeric);
+			if ((boundary.mode === 'search' || boundary.mode === 'clamp') && numeric(source) && numeric(target)) return;
+			if (boundary.mode === 'copy' && target.type?.getSymbol()?.name === 'ArrayLike' &&
+				numeric(this.types.element(source))) return;
+		}
+		const issue = this.types.assignable(source, target);
 		if (issue) this.error(at, SOUND_CODES.assignment, (message ? message + ': ' : '') + issue);
 	}
 	typeAt(node) {
@@ -620,6 +633,8 @@ class SoundValidator {
 	isArray(node) { return ['array', 'tuple'].includes(this.types.expression(node).kind); }
 	expectedReturn(owner) {
 		if (!owner) return;
+		const source = !owner.type && this.options.machineReport?.adapters?.get(owner)?.output.from;
+		if (source) return source === 'f64' ? { kind: 'number' } : { kind: 'native', name: source };
 		if (!owner.type && ts.isCallExpression(owner.parent)) {
 			const call = owner.parent, index = call.arguments.indexOf(owner), declaration = this.checker.getResolvedSignature(call)?.declaration;
 			const parameter = declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'))[index];
@@ -792,7 +807,9 @@ class SoundValidator {
 					});
 					else if (!declaration?.dotDotDotToken) this.error(argument, SOUND_CODES.unsupported, 'A spread call needs a tuple or a matching rest parameter');
 					else { const issue = this.types.assignable(this.types.element(source), target); if (issue) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
-				} else this.compare(argument, target, argument, 'Argument');
+				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument))) {
+					this.compare(argument, target, argument, 'Argument');
+				}
 			}
 		}
 		const declaration = signature.declaration;

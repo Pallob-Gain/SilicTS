@@ -47,6 +47,7 @@ pub(crate) fn numeric_load(version: usize, operation: usize, args: &[&Value]) ->
             numeric_bounds(target, kind + 10, offset)?;
             return read(target, kind, offset, little.boolean()?);
         }
+        (78..=80, [_, _] | [_, _, _]) => return search(operation, args),
         _ => return Err("invalid typed buffer load arguments".into()),
     };
     let count = i32::try_from(count).map_err(|_| "buffer length exceeds i32")?;
@@ -56,7 +57,7 @@ pub(crate) fn numeric_load(version: usize, operation: usize, args: &[&Value]) ->
     }))
 }
 
-fn element_kind(view_kind: usize) -> Option<usize> {
+pub(super) fn element_kind(view_kind: usize) -> Option<usize> {
     Some(match view_kind {
         0 => 2,          // Int8Array
         1 | 2 | 10 => 1, // Uint8Array, Uint8ClampedArray, Buffer
@@ -69,6 +70,55 @@ fn element_kind(view_kind: usize) -> Option<usize> {
         11..=20 => view_kind - 10, // PackedArray
         _ => return None,          // DataView has no bracket indexing.
     })
+}
+
+pub(super) fn word(bytes: &[u8]) -> u64 {
+    match bytes {
+        [a] => u64::from(*a),
+        [a, b] => u64::from(u16::from_le_bytes([*a, *b])),
+        [a, b, c, d] => u64::from(u32::from_le_bytes([*a, *b, *c, *d])),
+        [a, b, c, d, e, f, g, h] => u64::from_le_bytes([*a, *b, *c, *d, *e, *f, *g, *h]),
+        _ => unreachable!("validated numeric element width"),
+    }
+}
+
+fn search(op: usize, args: &[&Value]) -> Result<Value> {
+    use crate::values::sequence::{search_key, search_range};
+
+    let [receiver, needle, rest @ ..] = args else {
+        return Err("invalid typed view search arguments".into());
+    };
+    let target = view(receiver)?;
+    let kind = element_kind(target.kind).ok_or("DataView has no indexed elements")?;
+    let reverse = op == 80;
+    let range = search_range(target.length, rest.first().copied(), reverse)?;
+    let found = if let Some(key) = search_key(kind as u8, needle, op == 78) {
+        let data = target
+            .backing
+            .bytes
+            .try_borrow()
+            .map_err(|_| "buffer is in use")?;
+        let bytes = &data[target.offset..target.offset + target.byte_length()];
+        let mut items = bytes[range.start * target.width()..range.end * target.width()]
+            .chunks_exact(target.width());
+        let hit = |chunk: &[u8]| key.matches(word(chunk));
+        let index = if reverse {
+            items.rposition(hit)
+        } else {
+            items.position(hit)
+        };
+        index.map(|i| range.start + i)
+    } else {
+        None
+    };
+    if op == 78 {
+        Ok(Value::Bool(found.is_some()))
+    } else {
+        Ok(Value::primitive(Primitive {
+            kind: 6,
+            bits: found.map_or(u32::MAX as u64, |index| index as u64),
+        }))
+    }
 }
 
 fn byte_length(value: &Value) -> Result<usize> {
@@ -124,7 +174,7 @@ fn read(target: &View, kind: usize, offset: usize, little: bool) -> Result<Value
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::buffers::{Other, Registry};
+    use crate::buffers::{numeric_store, Other, Registry};
 
     fn p(kind: u8, bits: u64) -> Value {
         Value::primitive(Primitive::new(kind, bits).unwrap())
@@ -148,6 +198,180 @@ mod tests {
             Value::Primitive(k, raw) if kind < 10 => assert_eq!((k as usize, raw.0), (kind, bits)),
             other => panic!("wrong representation for storage kind {kind}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn machine_copies_preserve_integer_width_and_round_f32_once() {
+        let mut registry = Registry::default();
+        let source = registry.owned(17, 2, Other::exact(0)).unwrap(); // PackedArray<u64>
+        let wide = (1u64 << 63) + (1 << 39) + 1;
+        assert_ne!(wide as f32, wide as f64 as f32);
+        for (i, bits) in [wide, u64::MAX].into_iter().enumerate() {
+            numeric_store(37, &[&source, &p(6, i as u64), &p(7, bits)]).unwrap();
+        }
+        let mut copy = |op, kind| {
+            registry
+                .numeric_copy(
+                    op,
+                    &[&p(6, kind), &source, &Value::Null, &Value::Null],
+                    Other::exact(0),
+                )
+                .unwrap()
+        };
+        let bytes = copy(2, 1);
+        let floats = copy(2, 7);
+        let doubles = copy(31, 10);
+        let signed = copy(31, 8);
+        for (i, bits) in [wide, u64::MAX].into_iter().enumerate() {
+            let load =
+                |v, kind: usize| numeric_load(VERSION, 57 + kind, &[v, &p(6, i as u64)]).unwrap();
+            check(load(&bytes, 1), 1, bits & 255);
+            check(load(&floats, 9), 9, (bits as f32).to_bits() as u64);
+            check(load(&doubles, 10), 10, (bits as f64).to_bits());
+            check(load(&signed, 8), 8, bits);
+        }
+        let negative = registry.owned(0, 1, Other::exact(0)).unwrap();
+        numeric_store(47, &[&negative, &p(6, 0), &p(1, 0x80)]).unwrap();
+        registry
+            .numeric_copy(12, &[&signed, &negative, &p(6, 1)], Other::exact(0))
+            .unwrap();
+        check(
+            numeric_load(VERSION, 65, &[&signed, &p(6, 1)]).unwrap(),
+            8,
+            (-128i64) as u64,
+        );
+    }
+
+    #[test]
+    fn machine_stores_saturate_floats_wrap_integers_and_clamp_ties_even() {
+        let mut registry = Registry::default();
+        let bytes = registry.owned(1, 7, Other::exact(0)).unwrap();
+        let clamped = registry.owned(2, 7, Other::exact(0)).unwrap();
+        let packed = registry.owned(11, 7, Other::exact(0)).unwrap();
+        for (i, input) in [
+            p(6, 300),
+            Value::Number(300.7),
+            Value::Number(-1.1),
+            p(6, u32::MAX as u64),
+            Value::Number(1.5),
+            Value::Number(2.5),
+            Value::Number(f64::NAN),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (op, target) in [(8, &bytes), (49, &clamped), (37, &packed)] {
+                let result = numeric_store(op, &[target, &p(6, i as u64), &input]).unwrap();
+                if op == 49 {
+                    check(result, 1, [255, 255, 0, 0, 2, 2, 0][i]);
+                }
+            }
+        }
+        let payload = |v| view(v).unwrap().backing.bytes.borrow().to_vec();
+        assert_eq!(payload(&bytes), [44, 255, 0, 255, 1, 2, 0]);
+        assert_eq!(payload(&packed), payload(&bytes));
+        assert_eq!(payload(&clamped), [255, 255, 0, 0, 2, 2, 0]);
+        registry
+            .numeric_copy(
+                11,
+                &[
+                    &clamped,
+                    &Value::Number(3.5),
+                    &p(6, 1),
+                    &p(6, 3),
+                    &Value::Null,
+                ],
+                Other::exact(0),
+            )
+            .unwrap();
+        assert_eq!(payload(&clamped), [255, 4, 4, 0, 2, 2, 0]);
+        assert!(numeric_store(49, &[&clamped, &p(7, u64::MAX), &p(1, 0)]).is_err());
+        assert!(numeric_store(49, &[&clamped, &p(6, 0), &Value::Bool(true)]).is_err());
+        let mut values = crate::values::Registry::default();
+        let list = values.new_array(vec![Some(p(1, 42)), None], 0).unwrap();
+        assert!(registry
+            .numeric_copy(12, &[&clamped, &list, &Value::Null], Other::exact(0))
+            .is_err());
+        assert_eq!(payload(&clamped), [255, 4, 4, 0, 2, 2, 0]);
+    }
+
+    #[test]
+    fn machine_aliasing_copies_preserve_source_and_reject_over_quota_scratch() {
+        let mut registry = Registry::default();
+        let backing = registry.allocate(12, Other::exact(0)).unwrap();
+        backing.bytes.borrow_mut()[..4].copy_from_slice(&[1, 2, 3, 4]);
+        let source = registry.view(backing.clone(), 1, 0, 4).unwrap();
+        let words = registry.view(backing.clone(), 4, 0, 6).unwrap();
+        let mut copy = |target, offset, budget| {
+            registry.numeric_copy(12, &[target, &source, &p(6, offset)], Other::exact(budget))
+        };
+        let full = crate::MAX_STRING_STORAGE_BYTES - 12;
+        assert!(copy(&words, 1, full).is_err());
+        assert_eq!(&backing.bytes.borrow()[..5], &[1, 2, 3, 4, 0]);
+        copy(&words, 2, full).unwrap(); // adjacent ranges require no scratch
+        copy(&words, 1, full - 4).unwrap();
+        assert_eq!(
+            &backing.bytes.borrow()[..10],
+            &[1, 2, 1, 0, 2, 0, 3, 0, 4, 0]
+        );
+        let target = registry.view(backing.clone(), 0, 0, 6).unwrap();
+        registry
+            .numeric_copy(12, &[&target, &source, &p(6, 1)], Other::exact(full))
+            .unwrap();
+        assert_eq!(&backing.bytes.borrow()[..5], &[1, 1, 2, 1, 0]);
+        assert!(registry
+            .numeric_copy(12, &[&target, &source, &p(6, 3)], Other::exact(0))
+            .is_err());
+        assert!(registry
+            .numeric_copy(
+                2,
+                &[&p(6, 1), &source, &Value::Null, &Value::Null],
+                Other::exact(full)
+            )
+            .is_err());
+        assert_eq!(registry.storage_bytes(), 12);
+    }
+
+    #[test]
+    fn machine_view_search_uses_exact_comparisons_nan_policy_and_relative_indices() {
+        let mut registry = Registry::default();
+        let backing = registry.allocate(20, Other::exact(0)).unwrap();
+        let floats = registry.view(backing.clone(), 7, 4, 3).unwrap();
+        for (i, bits) in [0x8000_0000, 0x7fc0_1234, 0].into_iter().enumerate() {
+            numeric_store(54, &[&floats, &p(6, i as u64), &p(9, bits)]).unwrap();
+        }
+        let search = |op, needle: Value, start: Value| {
+            numeric_load(VERSION, op, &[&floats, &needle, &start]).unwrap()
+        };
+        assert_eq!(
+            search(78, Value::Number(f64::NAN), p(6, 0)),
+            Value::Bool(true)
+        );
+        check(
+            search(79, Value::Number(f64::NAN), p(6, 0)),
+            6,
+            u32::MAX as u64,
+        );
+        check(search(79, Value::Number(0.0), p(6, 0)), 6, 0);
+        check(search(80, p(6, 0), p(6, u32::MAX as u64 - 1)), 6, 0);
+        check(search(80, p(6, 0), p(6, 50)), 6, 2);
+        let bytes = registry.owned(1, 1, Other::exact(0)).unwrap();
+        assert_eq!(
+            numeric_load(VERSION, 78, &[&bytes, &p(6, 256)]).unwrap(),
+            Value::Bool(false)
+        );
+        let words = registry.owned(17, 1, Other::exact(0)).unwrap();
+        numeric_store(37, &[&words, &p(6, 0), &p(7, u64::MAX)]).unwrap();
+        check(
+            numeric_load(VERSION, 79, &[&words, &p(7, u64::MAX)]).unwrap(),
+            6,
+            0,
+        );
+        check(
+            numeric_load(VERSION, 79, &[&words, &Value::Number(u64::MAX as f64)]).unwrap(),
+            6,
+            u32::MAX as u64,
+        );
     }
 
     #[test]

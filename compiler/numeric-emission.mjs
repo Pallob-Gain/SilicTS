@@ -264,6 +264,7 @@ export class NumericEmission {
 			? fn.expression(node.right) : operand(node.right, right);
 		const output = emit(fn, node, this.kind(result), selector, lhs, rhs);
 		if (!ref) return output;
+		if (ref.clamped) return ref.set(output);
 		const stored = this.coerce(fn, node, output, result, left);
 		ref.set(stored);
 		return stored;
@@ -276,8 +277,8 @@ export class NumericEmission {
 		const lhs = this.coerce(fn, node, old, kind, result);
 		const one = load(fn, node, this.kind(result), isFloat(result) ? 1 : 1n);
 		const value = emit(fn, node, this.kind(result), inc ? M.ADD : M.SUB, lhs, one);
-		const stored = this.coerce(fn, node, value, result, kind);
-		ref.set(stored);
+		const stored = ref.clamped ? ref.set(value) : this.coerce(fn, node, value, result, kind);
+		if (!ref.clamped) ref.set(stored);
 		return ts.isPostfixUnaryExpression(node) ? old : stored;
 	}
 
@@ -471,7 +472,7 @@ export class NumericEmission {
 		if (reduced !== undefined) return reduced;
 		const value = this.value(fn, node, kind);
 		if (!kind || !boundary || boundary.writeBack || boundary.mode === 'search' ||
-			boundary.mode === 'copy' || conversions.has(boundary.mode) || this.kind(kind) === this.kind(boundary.to))
+			boundary.mode === 'copy' || boundary.mode === 'clamp' || conversions.has(boundary.mode) || this.kind(kind) === this.kind(boundary.to))
 			return value;
 		// Math.min/max must choose a winner before converting it.
 		if (boundary.mode === 'common' && ts.isCallExpression(node.parent)) return value;

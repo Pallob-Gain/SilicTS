@@ -307,6 +307,11 @@ export function machineListSites(compiler) {
 					loops.push(access);
 					continue;
 				}
+				// The checker marks only built-in element copies. They read this
+				// list synchronously and never retain a reference to its storage.
+				if (machine.report.conversions.get(target)?.mode === 'copy' &&
+					(ts.isNewExpression(access) || ts.isCallExpression(access)) && access.arguments?.[0] === target)
+					continue;
 				if (access.expression !== target || chainRead(access) ||
 					!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return;
 				const key = keyOf(access), prop = outer(access), parent = prop.parent;
@@ -317,7 +322,8 @@ export function machineListSites(compiler) {
 					callbacks.push(parent);
 					continue;
 				}
-				if (key === 'push' || key === 'pop' || key === 'at') {
+				if (key === 'push' || key === 'pop' || key === 'at' ||
+					key === 'indexOf' || key === 'lastIndexOf' || key === 'includes') {
 					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) || parent.expression !== access ||
 						parent.arguments.some(ts.isSpreadElement)) return;
 					if (key === 'push') {

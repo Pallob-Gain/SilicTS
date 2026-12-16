@@ -49,7 +49,9 @@ export class BufferLanguage {
 			return this.compiler.libraryLanguage.array(item) || (kind !== undefined && kind !== 9) ||
 				(allowLength && (numericRepresentation(item).like || this.compiler.primitiveLanguage.typeKind(item)));
 		});
-		if (!supported) this.compiler.fail(node, 'PackedArray sources require an ordinary array, typed array, packed array, or ArrayBuffer; structural ArrayLike objects are unsupported');
+		if (!supported) this.compiler.fail(node, this.compiler.machine
+			? 'Typed array sources require concrete numeric storage. Structural ArrayLike objects are unsupported.'
+			: 'PackedArray sources require an ordinary array, typed array, packed array, or ArrayBuffer; structural ArrayLike objects are unsupported');
 	}
 	isType(type) { return this.kind(type) !== undefined; }
 	isBinary(type) { return (type.isUnion() ? type.types : [type]).every(item => this.isType(item) || this.compiler.isSerialBufferType(item)); }
@@ -98,7 +100,7 @@ export class BufferLanguage {
 		for (let i = 0; i < elements.length; i++) {
 			const element = this.compiler.packageVersion >= 38 ? elements[i] : unwrap(elements[i]);
 			fn.assertType(element, 'number');
-			fn.emit(OP.CONST, index, this.compiler.constant(i, node));
+			fn.emit(OP.CONST, index, this.compiler.constant(this.compiler.machine ? { primitive: 6, bits: String(i) } : i, node));
 			const folded = primitiveKind && !this.compiler.machine ? this.compiler.primitiveLanguage.constantValue(element, primitiveKind) : undefined;
 			if (folded !== undefined) fn.emit(OP.CONST, value, this.compiler.constant(folded, element));
 			else if (!this.compiler.machine && !primitiveKind && ts.isNumericLiteral(element)) fn.emit(OP.CONST, value, this.compiler.constant(Number(element.text), element));
@@ -134,7 +136,8 @@ export class BufferLanguage {
 			if (kind === 9 || args.length !== 1) fn.fail(node, 'Typed array literals require one constructor argument');
 			return this.literal(fn, unwrap(args[0]), kind);
 		}
-		if(args[0]&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
+		if (this.compiler.machine && kind < 9 && args[0]) this.packedSource(args[0], true);
+		if(!this.compiler.machine&&args[0]&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
 		return this.op(fn, 2, [this.constant(fn, kind, node), args[0] ? fn.expression(args[0]) : this.constant(fn, 0, node), this.value(fn, args[1]), this.value(fn, args[2])], node);
 	}
 	byteWidth(fn, width, node) {
@@ -225,7 +228,8 @@ export class BufferLanguage {
 			const old = fn.checkPresent(node.left, this.indexRead(fn, ref, node.left)), right = fn.expression(node.right); value = fn.register(node);
 			fn.emit(compounds.get(kind), value, old, right);
 		}
-		this.indexWrite(fn, ref, value, node); return value;
+		const written = this.indexWrite(fn, ref, value, node);
+		return this.compiler.machine && ref.viewKind === 2 ? written : value;
 	}
 	call(fn, node) {
 		const expression = unwrap(node.expression);
@@ -239,7 +243,8 @@ export class BufferLanguage {
 				if (name === 'of') { this.args(fn, node, 0, 65535); return this.literal(fn, node, staticKind, node.arguments); }
 				const args = this.args(fn, node, 1, 1);
 				if (ts.isArrayLiteralExpression(unwrap(args[0]))) return this.literal(fn, unwrap(args[0]), staticKind);
-				if(this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
+				if (this.compiler.machine) this.packedSource(args[0]);
+				if(!this.compiler.machine&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
 				return this.op(fn, 2, [this.constant(fn, staticKind, node), fn.expression(args[0]), this.constant(fn, null, node), this.constant(fn, null, node)], node);
 			}
 			if (staticKind !== 10) fn.fail(node, `Unsupported ${names[staticKind]}.${name} operation`);
@@ -261,6 +266,13 @@ export class BufferLanguage {
 		this.use(fn, node);
 		if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
 		const object = fn.expression(expression.expression);
+		if (this.compiler.machine && (kind < 9 || kind === 12) &&
+			(name === 'includes' || name === 'indexOf' || name === 'lastIndexOf')) {
+			const args = this.args(fn, node, 1, 2);
+			// Keep the original needle kind and distinguish omitted fromIndex.
+			const selector = name === 'includes' ? 78 : name === 'indexOf' ? 79 : 80;
+			return this.op(fn, selector, [object, ...args.map(arg => fn.expression(arg))], node);
+		}
 		if (['map', 'filter', 'reduce'].includes(name) && (kind < 9 || kind === 10 || kind === 12)) return packedCallback(this, fn, name, object, node, expression, kind);
 		if (kind === 9 || kind === 10) {
 			const exact = kind === 9 ? /^(get|set)(U64|I64)$/.exec(name) : /^(read|write)(UInt64|Int64)(LE|BE)$/.exec(name);
@@ -306,6 +318,14 @@ export class BufferLanguage {
 		if (name === 'set') {
 			const args = this.args(fn, node, 1, 2), primitiveKind = this.packedKind(this.compiler.checker.getTypeAtLocation(expression.expression), node);
 			if (primitiveKind) this.packedSource(args[0]);
+			if (this.compiler.machine && (kind < 9 || kind === 12)) {
+				if (!primitiveKind) this.packedSource(args[0]);
+				const source = unwrap(args[0]);
+				const input = ts.isArrayLiteralExpression(source)
+					? this.literal(fn, source, kind, source.elements, primitiveKind)
+					: fn.expression(args[0]);
+				return this.op(fn, 12, [object, input, this.value(fn, args[1])], node);
+			}
 			return this.op(fn, 12, [object, this.source(fn, args[0], 8, primitiveKind), this.value(fn, args[1])], node);
 		}
 		if (name === 'write' && kind === 10) {

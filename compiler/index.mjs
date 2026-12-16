@@ -43,6 +43,7 @@ import { analyzeTypeFlow } from './typeflow.mjs';
 import { referenceCycleWarnings } from './reference-cycles.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { machineReport } from './source-check.mjs';
+import { NumericAdapters } from './numeric-adapters.mjs';
 import { NumericEmission } from './numeric-emission.mjs';
 import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
@@ -167,13 +168,14 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
 	if (machine) {
 		if (!report?.kinds) throw new Error('UVM39 preview requires the generated machine SDK');
-		for (const node of report.adapters.keys())
-			compiler.fail(node, 'UVM39 preview requires matching callback signatures. Use an explicit adapter function.');
 		for (const [node, conversion] of report.conversions) {
-			if (conversion.mode === 'search' || (conversion.mode === 'copy' && conversion.from !== conversion.to))
-				compiler.fail(node, 'UVM39 preview cannot yet lower this numeric ' + conversion.mode + ' operation');
+			// A spread into a regular array/rest parameter is a separate conversion
+			// from the binary copy performed by a typed constructor or set().
+			if (conversion.mode === 'copy' && conversion.from !== conversion.to && ts.isSpreadElement(node))
+				compiler.fail(node, 'UVM39 preview cannot yet convert a mixed-width numeric spread');
 		}
 		compiler.machine = new NumericEmission(report, pointer);
+		if (report.adapters.size) compiler.numericAdapters = new NumericAdapters(compiler, report.adapters);
 		compiler.minimumVersion = MACHINE_PACKAGE_VERSION;
 	}
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
@@ -836,6 +838,7 @@ class BootstrapCompiler extends Compiler {
 		startup.async = true;
 		for (const source of this.graph.files) this.asyncLanguage.prepareScope(startup, source.statements.filter(statement => !unusedClasses.has(statement)));
 		this.asyncLanguage.prepareNamedValues(startup);
+		this.numericAdapters?.prepare(startup);
 		this.startup = startup.id;
 		for (const source of this.graph.files) for (const statement of source.statements) {
 			if (ts.isImportDeclaration(statement) || ts.isFunctionDeclaration(statement) || ts.isExportDeclaration(statement) ||
@@ -2002,6 +2005,8 @@ class FunctionCompiler {
 	}
 	compileExpression(node, primitiveKind = 0, skipPrimitive = false) {
 		if (!skipPrimitive && this.compiler.machine) {
+			const adapter = this.compiler.numericAdapters?.nodes.get(ts.skipParentheses(node));
+			if (adapter) return this.compiler.numericAdapters.emit(this, node, adapter);
 			const value = this.compiler.machine.expression(this, node);
 			if (value !== undefined) return value;
 		} else if (!skipPrimitive) {

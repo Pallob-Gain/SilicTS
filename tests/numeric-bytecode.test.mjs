@@ -170,7 +170,13 @@ test('typed load selectors bind the element kind and validate the entire input w
 		assert.equal(load(67 + k, 3), expected);
 	}
 	for (const b of [7, 26, 32, 36, 38, 46]) assert.equal(load(b, b === 26 || b === 32 ? 4 : 2), REP.DYN);
-	for (const args of [[56, 2], [78, 3], [58, 3], [68, 2], [58, 2, scalar(9)], [68, 3, scalar(5)],
+	for (const [selector, rep] of [[78, REP.BOOL], [79, REP.I32], [80, REP.I32]]) {
+		assert.equal(load(selector, 2, scalar(7)), rep);
+		assert.equal(load(selector, 3, 1, scalar(6)), rep);
+		assert.throws(() => load(selector, 2, true), bad);
+		assert.throws(() => load(selector, 3, 1, scalar(7)), bad);
+	}
+	for (const args of [[56, 2], [81, 3], [78, 1], [79, 4], [58, 3], [68, 2], [58, 2, scalar(9)], [68, 3, scalar(5)],
 		[68, 3, scalar(6), 1], [68, 3, scalar(6), false, 1], [58, 2, scalar(5), false, 4]])
 		assert.throws(() => load(...args), bad);
 });

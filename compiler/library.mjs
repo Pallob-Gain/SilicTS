@@ -24,7 +24,7 @@ import { emitNumberCallback, listCounter } from './number-map.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
-	INDEX_OF: 12, INCLUDES: 13, JOIN: 14, REVERSE: 15, CONCAT: 16, ASSIGN: 17,
+	INDEX_OF: 12, INCLUDES: 13, LAST_INDEX_OF: 225, JOIN: 14, REVERSE: 15, CONCAT: 16, ASSIGN: 17,
 	GETTER: 18, SETTER: 19, ACCESSOR: 20, GET_PROTO: 21, SET_PROTO: 22, IS_PROTOTYPE: 23,
 	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
 	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44,
@@ -1100,6 +1100,10 @@ export class LibraryLanguage {
 		if(this.array(type)) {
 			const object=fn.expression(receiver);
 			if(name==='at')return sequenceAt(this,fn,object,args,node,'array');
+			if (this.compiler.machine && name === 'lastIndexOf') {
+				// An omitted index starts at the end. Explicit undefined starts at zero.
+				return this.op(fn, VALUE.LAST_INDEX_OF, [object, ...values(1, args.length === 1 ? 1 : 2)], node);
+			}
 			if(['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name))return this.arrayCallback(fn,name,object,args,node);
 			const operations={pop:[VALUE.POP,0,0],shift:[VALUE.SHIFT,0,0],slice:[VALUE.SLICE,0,2,[0]],indexOf:[VALUE.INDEX_OF,1,2,[undefined,0]],includes:[VALUE.INCLUDES,1,2,[undefined,0]],join:[VALUE.JOIN,0,1,[',']],reverse:[VALUE.REVERSE,0,0]};
 			if(operations[name]) {const [op,min,max,defaults]=operations[name];return this.op(fn,op,[object,...values(min,max,defaults)],node);}

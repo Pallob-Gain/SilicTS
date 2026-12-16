@@ -8,6 +8,10 @@ use std::rc::{Rc, Weak};
 mod numeric;
 #[cfg(not(target_os = "espidf"))]
 pub(super) use numeric::numeric_load;
+#[cfg(not(target_os = "espidf"))]
+mod numeric_copy;
+#[cfg(not(target_os = "espidf"))]
+pub(super) use numeric_copy::numeric_store;
 
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_BACKINGS: usize = 256;
@@ -19,6 +23,16 @@ fn primitive_kind(kind: usize) -> Option<u8> {
     (11..=20)
         .contains(&kind)
         .then_some(kind.wrapping_sub(10) as u8)
+}
+
+fn constructor_kind(op: usize, argument: &Value) -> Result<usize> {
+    let supplied = exact_index(argument, 0)?;
+    match op {
+        31 if (1..=10).contains(&supplied) => Ok(supplied + 10),
+        31 => Err("invalid packed primitive kind".into()),
+        _ if supplied <= 10 => Ok(supplied),
+        _ => Err("invalid legacy binary view kind".into()),
+    }
 }
 
 pub fn valid_buffer_operation(operation: usize, arguments: usize) -> bool {
@@ -352,18 +366,7 @@ impl Registry {
                 Ok(Value::ArrayBuffer(result))
             }
             2 | 31 => {
-                let supplied = exact_index(args[0], 0)?;
-                let kind = if op == 31 {
-                    if !(1..=10).contains(&supplied) {
-                        return Err("invalid packed primitive kind".into());
-                    }
-                    supplied + 10
-                } else {
-                    if supplied > 10 {
-                        return Err("invalid legacy binary view kind".into());
-                    }
-                    supplied
-                };
+                let kind = constructor_kind(op, args[0])?;
                 let width = WIDTHS[kind];
                 match args[1] {
                     Value::ArrayBuffer(backing) => {

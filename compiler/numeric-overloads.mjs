@@ -219,10 +219,14 @@ export function resolveNumericSignature(node, signature, tools) {
 	// Typed array constructors and set create a value copy. Do not unify
 	// their element type with the source as we would for shared storage.
 	if (args[0] && holder && /^(?:Uint(?:8|8Clamped|16|32)|Int(?:8|16|32)|Float(?:32|64)|Packed)Array(?:Constructor)?$/.test(holder)
-		&& (ts.isNewExpression(node) || member && member.name.text === 'set')) {
-		const from = arrayElement(args[0]), to = arrayElement(ts.isNewExpression(node) ? node : member.expression);
+		&& (ts.isNewExpression(node) || member && (member.name.text === 'set' || member.name.text === 'from'))) {
+		const source = ts.skipParentheses(args[0]);
+		const to = arrayElement(ts.isNewExpression(node) || member.name.text === 'from' ? node : member.expression);
+		// A literal initializes the destination directly, without building a
+		// temporary array whose common kind could round a wide integer.
+		const from = ts.isArrayLiteralExpression(source) ? to : arrayElement(source);
 		if (from && to) {
-			result.copy = { mode: 'copy', from, to };
+			result.copy = { mode: 'copy', from, to, ...(holder.startsWith('Uint8Clamped') && { clamped: true }) };
 			return result;
 		}
 	}

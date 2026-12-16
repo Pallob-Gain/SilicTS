@@ -1,9 +1,146 @@
-// SilicTS UVM38 dense sequence operations. Project license not selected.
+// SilicTS dense sequence operations. Project license not selected.
 use super::{
     array, array_index, number, unit_at, unit_value, Array, RefCell, Registry, Result, Value, MAX_ITEMS,
     VALUE_BYTES,
 };
 use crate::typed::panic;
+
+// Search keeps the needle in its original numeric domain. Prepare one
+// exact key for a homogeneous view/list, then compare storage bits in-loop.
+#[cfg(not(target_os = "espidf"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SearchKey {
+    Bits(u64),
+    Zero32,
+    Zero64,
+    NaN32,
+    NaN64,
+}
+
+#[cfg(not(target_os = "espidf"))]
+impl SearchKey {
+    #[inline]
+    pub(crate) fn matches(self, bits: u64) -> bool {
+        match self {
+            Self::Bits(key) => bits == key,
+            Self::Zero32 => bits as u32 & 0x7fff_ffff == 0,
+            Self::Zero64 => bits & 0x7fff_ffff_ffff_ffff == 0,
+            Self::NaN32 => f32::from_bits(bits as u32).is_nan(),
+            Self::NaN64 => f64::from_bits(bits).is_nan(),
+        }
+    }
+}
+
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn search_key(kind: u8, needle: &Value, includes: bool) -> Option<SearchKey> {
+    use crate::primitives;
+    let kind = if kind == 0 { 10 } else { kind };
+    if kind <= 8 {
+        return primitives::search_integer_bits(kind, needle).map(SearchKey::Bits);
+    }
+    if kind > 10 || !matches!(needle, Value::Number(_) | Value::Primitive(..)) {
+        return None;
+    }
+    if primitives::is_nan(needle) {
+        return match (includes, kind) {
+            (true, 9) => Some(SearchKey::NaN32),
+            (true, 10) => Some(SearchKey::NaN64),
+            _ => None,
+        };
+    }
+    let bits = match needle {
+        Value::Primitive(k, bits) if *k == kind => bits.0,
+        Value::Number(n) if kind == 10 => n.to_bits(),
+        _ => {
+            // Floating conversion can round, even for an integer needle,
+            // so compare once in the original domains before scanning.
+            let key = primitives::convert(kind, needle).ok()?;
+            if &Value::primitive(key) != needle {
+                return None;
+            }
+            key.bits
+        }
+    };
+    Some(match kind {
+        9 if bits as u32 & 0x7fff_ffff == 0 => SearchKey::Zero32,
+        10 if bits & 0x7fff_ffff_ffff_ffff == 0 => SearchKey::Zero64,
+        _ => SearchKey::Bits(bits),
+    })
+}
+
+// Half-open range. lastIndexOf scans it in reverse and treats explicit
+// undefined as zero, whereas omitting the index starts at the last item.
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn search_range(
+    len: usize,
+    from: Option<&Value>,
+    reverse: bool,
+) -> Result<std::ops::Range<usize>> {
+    let Some(from) = from else { return Ok(0..len) };
+    if len == 0 { return Ok(0..0); }
+    let index = match from {
+        Value::Primitive(6, bits) => bits.0 as i32 as isize,
+        // All supported arrays are much smaller than 2^53. Any rounding
+        // of wider integers is outside the array in the same direction.
+        Value::Primitive(k, bits) => bits.unpack(*k).float() as isize,
+        // Saturating casts truncate, map NaN to zero and clamp infinities.
+        _ => number(from)? as isize,
+    };
+    let position = if index < 0 {
+        let back = index.unsigned_abs();
+        if reverse && back > len { return Ok(0..0); }
+        len.saturating_sub(back)
+    } else {
+        index as usize
+    };
+    Ok(if reverse { 0..len.min(position + 1) } else { position.min(len)..len })
+}
+
+// The private machine package shares the two forward selectors with
+// UVM38. Keep the latter's Number return and behavior in the legacy path.
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn machine_search(op: usize, args: &[&Value]) -> Result<Value> {
+    let reverse = op == 225;
+    let includes = op == 13;
+    let (target, needle, from) = match args {
+        [target, needle, from] if matches!(op, 12 | 13 | 225) => (*target, *needle, Some(*from)),
+        [target, needle] if reverse => (*target, *needle, None),
+        _ => return Err("invalid array search operation".into()),
+    };
+    let range = search_range(len(target)?, from, reverse)?;
+    let nan = includes && crate::primitives::is_nan(needle);
+    let matches = |item: Option<&Value>| match item {
+        None => includes && matches!(needle, Value::Undefined),
+        Some(value) => value == needle || (nan && crate::primitives::is_nan(value)),
+    };
+    let found = match target {
+        Value::List(list) => list.search(range, reverse, needle, includes),
+        Value::PrimitiveList(list) => list.search(range, reverse, needle, includes),
+        Value::Array(array) => {
+            let array = array.borrow();
+            let mut range = range;
+            let test = |i: &usize| matches(array.items[*i].as_ref());
+            if reverse { range.rfind(test) } else { range.find(test) }
+        }
+        #[cfg(feature = "threading")]
+        Value::Frozen(array) if array.is_array() => {
+            if !reverse && !nan {
+                array.find(needle, range.start, includes)
+            } else {
+                let mut range = range;
+                let test = |i: &usize| matches(array.present_item(*i).as_ref());
+                if reverse { range.rfind(test) } else { range.find(test) }
+            }
+        }
+        _ => return Err("array search requires an array".into()),
+    };
+    Ok(if includes {
+        Value::Bool(found.is_some())
+    } else {
+        // Every array length is bounded by MAX_ITEMS; -1 is the only sentinel.
+        Value::Primitive(6, crate::primitives::Bits(found.map_or(u32::MAX as u64, |i| i as u64)))
+    })
+}
 
 pub(crate) fn len(target: &Value) -> Result<usize> {
     match target {
@@ -227,6 +364,98 @@ mod tests {
 
     fn text(s: &str) -> Value {
         Value::String(s.into())
+    }
+
+    fn p(kind: u8, bits: u64) -> Value {
+        Value::primitive(Primitive::new(kind, bits).unwrap())
+    }
+
+    fn index(value: Value) -> i32 {
+        let Value::Primitive(6, bits) = value else { panic!("expected i32 search result") };
+        bits.0 as i32
+    }
+
+    #[test]
+    fn machine_search_numeric_values_never_wrap_or_round_the_needle() {
+        let mut registry = Registry::default();
+        let large = (1u64 << 53) + 1;
+        for (kind, item, equal, different) in [
+            (1, 44, N(44.0), p(6, 300)),
+            (2, 255, p(8, u64::MAX), p(1, 255)),
+            (3, 65535, N(65535.0), p(6, 65536)),
+            (4, 0x8000, N(-32768.0), p(3, 0x8000)),
+            (5, 0xffff_ffff, p(7, 0xffff_ffff), p(8, u64::MAX)),
+            (6, 42, p(9, 42f32.to_bits() as u64), N(42.25)),
+            (7, large, p(8, large), N(large as f64)),
+            (7, u64::MAX, p(7, u64::MAX), N(u64::MAX as f64)),
+            (8, 1 << 63, N(i64::MIN as f64), p(7, 1 << 63)),
+            (9, 16_777_216f32.to_bits() as u64, N(16_777_216.0), p(6, 16_777_217)),
+        ] {
+            let element = p(kind, item);
+            let dense = registry.operation(219, &[&p(kind, 0)], 0).unwrap();
+            registry.operation(6, &[&dense, &element], 0).unwrap();
+            let ordinary = registry.new_array(vec![Some(element)], 0).unwrap();
+            for array in [dense, ordinary] {
+                assert_eq!(index(machine_search(12, &[&array, &equal, &N(0.0)]).unwrap()), 0);
+                assert_eq!(index(machine_search(225, &[&array, &different]).unwrap()), -1);
+                assert_eq!(machine_search(13, &[&array, &different, &N(0.0)]).unwrap(), Value::Bool(false));
+            }
+        }
+        let doubles = registry.operation(212, &[], 0).unwrap();
+        registry.operation(6, &[&doubles, &N(large as f64)], 0).unwrap();
+        assert_eq!(index(machine_search(225, &[&doubles, &p(7, large)]).unwrap()), -1);
+        assert_eq!(index(machine_search(225, &[&doubles, &p(7, large - 1)]).unwrap()), 0);
+    }
+
+    #[test]
+    fn machine_search_uses_same_value_zero_only_for_includes() {
+        let mut registry = Registry::default();
+        let single = registry.operation(219, &[&p(9, 0)], 0).unwrap();
+        let nan = p(9, 0xffa0_0007);
+        registry.operation(6, &[&single, &nan, &p(9, 0x8000_0000), &p(9, 0)], 0).unwrap();
+        let double = registry.operation(212, &[], 0).unwrap();
+        registry.operation(6, &[&double, &N(f64::NAN), &N(-0.0), &N(0.0)], 0).unwrap();
+        let ordinary = registry.new_array(vec![Some(nan.clone()), Some(N(-0.0)), Some(p(1, 0))], 0).unwrap();
+        let arrays = [single, double, ordinary.clone()];
+        #[cfg(feature = "threading")]
+        let arrays = arrays.into_iter().chain([Value::Frozen(crate::frozen::freeze(&ordinary).unwrap().unwrap())]);
+        for array in arrays {
+            for key in [&nan, &N(f64::NAN)] {
+                assert_eq!(machine_search(13, &[&array, key, &N(0.0)]).unwrap(), Value::Bool(true));
+                assert_eq!(index(machine_search(12, &[&array, key, &N(0.0)]).unwrap()), -1);
+                assert_eq!(index(machine_search(225, &[&array, key]).unwrap()), -1);
+            }
+            assert_eq!(index(machine_search(12, &[&array, &N(0.0), &N(0.0)]).unwrap()), 1);
+            assert_eq!(index(machine_search(225, &[&array, &N(-0.0)]).unwrap()), 2);
+        }
+    }
+
+    #[test]
+    fn machine_search_respects_reverse_bounds_holes_and_reference_identity() {
+        let mut registry = Registry::default();
+        let array = registry.new_array(vec![None, Some(N(3.0)), Some(Undefined), Some(N(3.0))], 0).unwrap();
+        assert_eq!(index(machine_search(12, &[&array, &Undefined, &N(0.0)]).unwrap()), 2);
+        assert_eq!(index(machine_search(225, &[&array, &Undefined, &N(1.0)]).unwrap()), -1);
+        assert_eq!(index(machine_search(225, &[&array, &N(3.0)]).unwrap()), 3);
+        for (from, first, last) in [
+            (Undefined, 1, -1), (N(f64::NAN), 1, -1), (N(2.9), 3, 1),
+            (p(6, u32::MAX as u64 - 1), 3, 1), (N(-4.9), 1, -1), (N(-5.0), 1, -1),
+            (N(f64::INFINITY), -1, 3), (N(f64::NEG_INFINITY), 1, -1),
+            (p(7, u64::MAX), -1, 3), (p(8, i64::MIN as u64), 1, -1),
+        ] {
+            assert_eq!(index(machine_search(12, &[&array, &N(3.0), &from]).unwrap()), first);
+            assert_eq!(index(machine_search(225, &[&array, &N(3.0), &from]).unwrap()), last);
+        }
+        let item = registry.new_array(vec![], 0).unwrap();
+        let holder = registry.new_array(vec![None, Some(item.clone())], 0).unwrap();
+        assert_eq!(machine_search(13, &[&holder, &Undefined, &N(0.0)]).unwrap(), Value::Bool(true));
+        assert_eq!(index(machine_search(225, &[&holder, &item]).unwrap()), 1);
+        assert_eq!(index(machine_search(225, &[&holder, &array]).unwrap()), -1);
+        assert_eq!(index(machine_search(225, &[&item, &Undefined]).unwrap()), -1);
+        assert!(!super::super::valid_value_operation(225, 1));
+        assert!(super::super::valid_value_operation(225, 2));
+        assert!(super::super::valid_value_operation(225, 3));
+        assert!(!super::super::valid_value_operation(225, 4));
     }
 
     #[test]

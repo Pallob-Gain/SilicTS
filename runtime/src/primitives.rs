@@ -194,6 +194,27 @@ fn bounds(kind: u8) -> (i128, i128) {
         (0, (1i128 << width) - 1)
     }
 }
+// An unrepresentable search needle is a normal miss. Check it without
+// constructing a conversion error or allocating a diagnostic string.
+#[cfg(not(target_os = "espidf"))]
+pub(super) fn search_integer_bits(kind: u8, needle: &Value) -> Option<u64> {
+    if !(1..=8).contains(&kind) {
+        return None;
+    }
+    if let Value::Primitive(k, bits) = needle {
+        if *k == kind {
+            return Some(bits.0);
+        }
+    }
+    let n = match numeric(needle)? {
+        Numeric::Integer(n) => n,
+        Numeric::Float(x) if x.is_finite() && x.fract() == 0.0 => x as i128,
+        Numeric::Float(_) => return None,
+    };
+    let (min, max) = bounds(kind);
+    (min..=max).contains(&n).then(|| Primitive::wrapped(kind, n as u64).bits)
+}
+
 fn string_integer(text: &str) -> Result<i128> {
     let text = text.trim();
     let (negative, text) = if let Some(t) = text.strip_prefix('-') {

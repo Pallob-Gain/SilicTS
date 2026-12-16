@@ -114,7 +114,7 @@ function explain(code, from, to, pointer) {
 const quotientLoss = ({ op, a, b, result }) => op === '/' && !isFloat(result.kind)
 	&& !(b.lo === b.hi && b.lo !== 0n && a.factor % b.lo === 0n);
 
-export function numericDiagnostics(file, { pointer = 32, constant, conversions, softwareDouble,
+export function numericDiagnostics(file, { pointer = 32, constant, conversions, adapters, softwareDouble,
 	numericWarnings, warningsAsErrors }, { facts, operations, proofs, origins }) {
 	const setting = warningSettings(numericWarnings, warningsAsErrors);
 	const library = /(^|[\\/])node_modules[\\/]/.test(file.fileName);
@@ -253,10 +253,19 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 			warn(node, code, `The value ${c.text ?? c.value} ${effect} '${to}' and becomes ${value}. ${fix}`);
 		} else warn(node, code, explain(code, c && defaultType(c) || from, to, pointer));
 	}
+	for (const [node, adapter] of adapters ?? []) {
+		if (node.getSourceFile() !== file) continue;
+		for (const { from, to } of [...adapter.inputs, adapter.output]) {
+			if (!from || !to || from === to) continue;
+			const code = conversionWarning(typeFact(from, pointer), to, { pointer });
+			if (code) conversionDiagnostic(node, code, from, to);
+		}
+	}
 	for (const node of conversions.keys()) {
 		if (node.getSourceFile() !== file) continue;
 		const item = destination(node);
 		const { to, from, mode } = item;
+		if (item.clamped || mode === 'clamp') continue;
 		const op = operations.get(node) ?? operations.get(ts.skipParentheses(node));
 		const a = mode === 'copy' && from ? typeFact(from, pointer)
 			: op?.write ? op.result : facts.get(node) ?? (from && typeFact(from, pointer));

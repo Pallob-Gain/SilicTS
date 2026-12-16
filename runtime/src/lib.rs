@@ -3089,7 +3089,7 @@ fn verify_function_full(
                 version >= 13
                     && (!(130..=133).contains(&b) || version >= 32)
                     && (!matches!(b, 209..=217) || version >= 38)
-                    && (b != 219 || version == typed::numeric_bytecode::VERSION)
+                    && (!matches!(b, 219 | 225) || version == typed::numeric_bytecode::VERSION)
                     && (!(134..=139).contains(&b) && !(192..=199).contains(&b) || version >= 33)
                     && (b < 200 || version >= 34)
                     && (b < 160 || version >= 14)

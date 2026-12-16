@@ -106,6 +106,65 @@ function fold() {
 fold();
 const b=new Uint8Array([42]);const d=new DataView(new ArrayBuffer(8));
 d.setUint32(0,b[0],true);console.log(d.getUint32(0,true));
+function probe(){
+const narrow:u8[]=[44,9,44];
+console.log(narrow.includes(300),narrow.indexOf(44),narrow.lastIndexOf(44),narrow.lastIndexOf(44,undefined));
+const src:i32[]=[-1,300,257];
+const dst = new Uint8Array(src);
+console.log(dst[0],dst[1],dst[2],dst.indexOf(300),dst.includes(44),dst.lastIndexOf(44));
+const packed = new PackedArray<i16>(src);
+const clamp = new Uint8ClampedArray(4);
+clamp.set(packed,1);
+console.log(clamp[0],clamp[1],clamp[2],clamp[3],packed.indexOf(-1));
+const fractions=new Float32Array([2.5,3.5,-1.1,300.7]);
+clamp.set(fractions);
+console.log(clamp[0],clamp[1],clamp[2],clamp[3]);
+const whole = new Uint8Array(fractions);
+console.log(whole[0],whole[1],whole[2],whole[3]);
+}
+probe();
+function clamped(){const a=new Uint8ClampedArray([2.5,3.5,300,-3]); console.log(a[0],a[1],a[2],a[3]); const x=a[0]=3.5; a.fill(258);const y=++a[1];a[2]-=700; console.log(x,a[0],y,a[1],a[2]);}clamped();
+function exactElements() {
+	const words:u64[] = [9007199254740993,18446744073709551615];
+	const values = new PackedArray<u64>(words);
+	const copy = new Uint8Array(2);
+	copy.set(values);
+	console.log(words.indexOf(9007199254740992),values.includes(9007199254740993),copy[0],copy[1]);
+	const bytes = new Uint8Array([10,20,30,40]);
+	bytes.set(bytes.subarray(0,3),1);
+	console.log(bytes[0],bytes[1],bytes[2],bytes[3]);
+}
+exactElements();
+function twice(x:i32):i32 { return x*2; }
+function run(cb:(x:u8)=>u8):u8 {return cb(230);}
+function same(a:(x:u8)=>u8,b:(y:u8)=>u8):boolean {return a===b;}
+console.log(run(twice),same(twice,twice));
+function mapBytes() {
+	const bytes = new Uint8Array([1,128,255]);
+	const scaled = bytes.map(twice);
+	console.log(scaled[0],scaled[1],scaled[2]);
+}
+mapBytes();
+function bump(x:i32):i32 { return x+300; }
+function mappedClamp() {
+	const c = new Uint8ClampedArray(3);
+	c.set(([2.5, 3.5, 258]));
+	const w = new Uint8Array(c).map(bump);
+	const wide = c.map(bump);
+	const half = c.map(n => n + 1.5);
+	const typed = c.map((n:u8):f32 => n - 0.5);
+	console.log(c[0],c[1],c[2],w[0],wide[0],half[0],typed[0]);
+}
+mappedClamp();
+function mixedLiteral() {
+	const u:u64 = 9007199254740993;
+	const bytes = new Uint8Array([u,3.5]);
+	const clamp = new Uint8ClampedArray([u,2.5]);
+	const floats = new Float64Array([0.1,0.2]);
+	const precise:f64 = 0.1;
+	console.log(bytes[0],bytes[1],clamp[0],clamp[1],floats[0]===precise);
+}
+mixedLiteral();
 `;
 const app = join(work, 'app.uvm'), host = join(work, 'host.rs'), ir = join(work, 'app.ll');
 const options = { fileName: join(work,'main.ts'), numerics: 'machine', sdkDirectory, packageVersion: 39, target: 'desktop' };
@@ -123,14 +182,16 @@ writeFileSync(app, bytes);
 function execute(exe, args = []) {
 	const proc = spawnSync(exe, args, {cwd:root, windowsHide:true});
 	if (proc.error) throw proc.error;
-	assert.equal(proc.status,0,proc.stderr.toString().slice(-1000));
 	const [frame] = decodeOutput(proc.stdout);
+	assert.equal(proc.status,0,frame?.failure ? JSON.stringify(frame.failure) : proc.stderr.toString().slice(-1000));
 	assert.equal(frame.faulted,false,frame.failure);
 	return frame;
 }
 const expected = execute(runtime,[app,'--native-registry',shared.registry]);
 console.log('interpreter', expected.metrics.instructions, expected.logs);
-assert.deepEqual(expected.logs,['10 16785409 3 true 0','18446744073709551614 -9223372036854775808 '+(host64 ? '4294967297' : '4294967295'),'16777217 16777216 -1','16777217 -17','16785409 16785408 16785409','3 7','3 4','42']);
+assert.deepEqual(expected.logs,['10 16785409 3 true 0','18446744073709551614 -9223372036854775808 '+(host64 ? '4294967297' : '4294967295'),'16777217 16777216 -1','16777217 -17','16785409 16785408 16785409','3 7','3 4','42',
+	'false 0 2 0','255 44 1 -1 true 1','0 0 255 255 0','2 4 0 255','2 3 0 255',
+	'2 4 255 0','4 255 255 255 0','-1 true 1 255','10 10 20 30','204 true','2 0 254','2 4 255 46 255 4 2','1 3 255 2 true']);
 // Keep the import ID and arity constant but change the resolved ABI.
 const originalRegistry = readFileSync(linked.registryTsv,'utf8');
 for (const [signature, message] of [['f32\tf64',/native argument/], ['f64\tf32',/native result/]]) {

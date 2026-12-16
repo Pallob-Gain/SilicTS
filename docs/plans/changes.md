@@ -4194,3 +4194,10 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Projected declarations use f64 for ABI1 and the exact C widths for ABI2. The compiler checks resolved parameter and result kinds, and the independent verifier checks registry compatibility. Target-sized arguments use the target pointer width. See [the ABI notes](../spec/native-library-abi-v2.md#machine-numeric-preview).
 - The 51 focused Node checks passed, along with targeted Rust checks for scalar lowering, storage, field loading and ABI calls. The [compiled C++ probe](../../tests/numeric-machine-preview.mjs) matched interpreter output and all 454 instructions under LLVM O0 and O2. A 32-bit target package accepted its board bindings and rejected a 64-bit host signature.
 - The default loader rejects the draft. No firmware flash, timing claim or public SDK switch. Keep the [remaining gates](NEXT.md#local-progress-on-2026-12-16) open and reserve full suites for wave 6.
+
+### N1 array searches, view copies and numeric callback adapters (2026-12-16)
+
+- Added exact array and view searches, including reverse searches and NaN handling. The JavaScript and Rust verifiers check the new view selectors. Dense lists and typed views prepare one comparison key per search.
+- Added width-aware construction, stores, fills and overlapping copies. Dense numeric lists copy under one borrow. A literal keeps each value at its own width until the destination conversion. Clamped map and assignment round once at the store.
+- Generated adapters for direct numeric callback arguments, preserving listener identity and evaluation order. Stateless module targets use direct calls where possible. Fixed the AOT length entry returning binary64 to a machine i32 loop.
+- Passed 131 focused JavaScript tests and 18 Rust tests. The C++ FFI probe matched all logs and instruction counts (1,842) in the interpreter and LLVM at O0 and O2. These checks used the private UVM39 host build. The shipped SDK and firmware remain on UVM38. See [the contract](../spec/package-v39.md) and [remaining gates](NEXT.md#local-progress-on-2026-12-16).

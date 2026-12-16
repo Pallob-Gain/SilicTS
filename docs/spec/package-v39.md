@@ -64,7 +64,10 @@ The following table overrides the corresponding UVM38 rules.
 | 51 | `c = 0` time value | Number |
 | 51 | `c = 2..10` calendar fields and timezone offset | `i32` |
 | 54 | `b = 3, 4, 5, 19` lengths and byte offsets | `i32` |
-| 55 | `b = 6, 9, 12` array push, unshift, indexOf | `i32` |
+| 54 | `b = 78` view includes | Bool |
+| 54 | `b = 79, 80` view indexOf, lastIndexOf | `i32` |
+| 55 | `b = 6, 9, 12, 225` array push, unshift, indexOf, lastIndexOf | `i32` |
+| 55 | `b = 13` array includes | Bool |
 | 55 | `b = 64, 69` string length, indexOf | `i32` |
 | 55 | `b = 66` charCodeAt | `u16` |
 | 55 | `b = 110, 111` imul, clz32 | `i32` |
@@ -90,7 +93,23 @@ Earlier load selectors 7, 26, 32, 36 and 38–46 remain dynamic. Their runtime o
 
 A closed list of `f64` uses `VALUE_OP 212`. Selector 219 constructs a list of one of the other nine kinds from a positive-zero exemplar of that kind and an optional preallocated length. The compiler supplies an `i32` count. The runtime checks the exemplar, length, allocation quota and element kind on writes. Each backing slot holds eight bytes, including the full bits of a 64-bit integer. An alias retains the same backing and element kind. Binary64-only AOT windows cannot borrow these other lists.
 
-The compiler recognizes eligible local array literals, indexed reads and writes, push, for-of and simple map/reduce callbacks. Escaped arrays keep general storage. The private compiler rejects unsupported callback conversions, numeric searches and mixed-width array copies.
+The compiler recognizes eligible local array literals, indexed reads and writes, push, for-of, selected callbacks, searches and synchronous copies into a view. Escaped arrays keep general storage.
+
+### Search
+
+`VALUE_OP` uses 12 for `indexOf`, 13 for `includes` and 225 for `lastIndexOf`. `BUFFER_OP` uses 78 for `includes`, 79 for `indexOf` and 80 for `lastIndexOf`. The view selectors take a receiver, a numeric needle and an optional `i32` start index. The verifier also allows opaque registers and explicit `undefined` for the index. Selector 225 likewise accepts two or three arguments. Omitting the start index for a reverse search starts at the end. Passing `undefined` starts at zero.
+
+Search compares mathematical values. For example, `[44]` stored in a byte view does not contain 300. Homogeneous storage prepares one exact comparison key before scanning, including for integers above 2^53. Both signs of zero match. Only `includes` finds NaN or treats an array hole as `undefined`.
+
+### Copies and stores
+
+`BUFFER_OP` 2 and 31 construct typed and packed views. A buffer argument aliases the backing. An array or view argument copies values into new storage. Selector 12 copies into an existing view and 11 fills a range. Indexed stores use 8, 37, 47–55 and 57. The live destination determines the conversion. A literal initializes each element directly, so another floating element cannot round a wide integer through a common temporary type.
+
+Equal byte encodings use a bulk copy. Overlapping views with different encodings reserve a bounded snapshot before any write. Dense lists expose their words to the copy under one borrow. Integer narrowing keeps the low bits. Float-to-integer conversion saturates after truncation. A clamped byte store rounds ties to even, clamps to 0–255 and returns the stored byte. This also applies to results of `Uint8ClampedArray.map`.
+
+### Callback conversions
+
+The [numeric adapter rules](../plans/design/numeric/spec.md#54-where-types-must-match-exactly) apply at direct arguments. The compiler reuses an adapter for a module function or static method with the same target signature. Built-in synchronous array callbacks may use a local adapter. A stateless module target can use a direct call. Captures keep their original callable and evaluation order. A clamped map keeps the callback result at its original width until the store. Stored function signatures and mutable array aliases must still agree. Mixed-width spreads remain unsupported in this preview.
 
 ## Native interfaces
 

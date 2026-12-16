@@ -57,6 +57,8 @@ mod regular_expressions;
 mod regexp_strings;
 #[path = "values_sequence.rs"]
 pub(crate) mod sequence;
+#[cfg(not(target_os = "espidf"))]
+pub(crate) use sequence::machine_search;
 #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
 #[path = "values_snapshot.rs"]
 mod snapshot;
@@ -290,6 +292,8 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         212 => count <= 1,
         #[cfg(not(target_os = "espidf"))]
         219 => matches!(count, 1 | 2),
+        #[cfg(not(target_os = "espidf"))]
+        225 => matches!(count, 2 | 3),
         207 => count == 1,
         208 | 220..=224 => count == 1,
         0
@@ -1680,6 +1684,8 @@ impl Registry {
                 self.room(super::typed::list::cost(len), other)?;
                 Value::List(self.lists.new_list(len)?)
             }
+            #[cfg(not(target_os = "espidf"))]
+            225 => machine_search(op, args)?,
             #[cfg(not(target_os = "espidf"))]
             219 => {
                 let len = match args.get(1) {

@@ -217,10 +217,11 @@ export class PrimitiveLanguage {
 		node = unparen(node);
 		if (this.compiler.packageVersion >= 38 && ts.isNonNullExpression(node)) {
 			const ref = this.reference(fn, node.expression);
-			return { get: () => fn.checkPresent(node, ref.get()), set: ref.set };
+			return { get: () => fn.checkPresent(node, ref.get()), set: ref.set, clamped: ref.clamped };
 		}
 		const binary = this.compiler.bufferLanguage?.reference(fn, node);
 		if (binary) return {
+			clamped: binary.viewKind === 2,
 			get: () => this.compiler.bufferLanguage.indexRead(fn, binary, node),
 			set: value => this.compiler.bufferLanguage.indexWrite(fn, binary, value, node),
 		};

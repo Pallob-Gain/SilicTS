@@ -53,6 +53,7 @@ pub(crate) fn valid_buffer(version: usize, selector: usize, argc: usize) -> bool
     match (version, selector) {
         (VERSION, 58..=67) => argc == 2, // view[index]
         (VERSION, 68..=77) => argc == 3, // view[offset, little-endian]
+        (VERSION, 78..=80) => matches!(argc, 2 | 3), // search with optional fromIndex
         _ => crate::valid_buffer_operation(selector, argc),
     }
 }
@@ -83,10 +84,13 @@ pub(crate) fn result(op: Instruction) -> Option<Rep> {
             3..=5 | 19 => I32,
             58..=67 => machine(op.b - 57),
             68..=77 => machine(op.b - 67),
+            78 => Rep::Bool,
+            79 | 80 => I32,
             _ => return None,
         },
         55 => match op.b {
-            6 | 9 | 12 | 64 | 69 | 110 | 111 | 166 | 172 | 201 => I32,
+            6 | 9 | 12 | 64 | 69 | 110 | 111 | 166 | 172 | 201 | 225 => I32,
+            13 => Rep::Bool,
             66 => Rep::Primitive(3), // charCodeAt
             _ => return None,
         },
@@ -110,6 +114,12 @@ pub(super) fn compatible(op: Instruction, facts: &[Rep]) -> bool {
         // Generic EQ remains legal for polymorphic code.
         4..=8 | 10 | 11 => !native(facts[op.b]) && !native(facts[op.c]),
         13 => !native(facts[op.b]),
+        54 if (78..=80).contains(&op.b) => {
+            let start = op.c & 0xffff;
+            facts[start] == Rep::Dyn
+                && numeric(facts[start + 1])
+                && (op.c >> 16 == 2 || matches!(facts[start + 2], Rep::Dyn | Rep::Primitive(6) | Rep::Undefined))
+        }
         54 if (58..=77).contains(&op.b) => {
             let start = op.c & 0xffff;
             facts[start] == Rep::Dyn
@@ -346,6 +356,22 @@ mod tests {
         let hinted = op(54, 4, 38, 1 | (2 << 16));
         check(VERSION, hinted, &[Dyn, P(6)], Dyn).unwrap();
         assert!(check(VERSION, hinted, &[Dyn, P(6)], P(1)).is_err());
+    }
+
+    #[test]
+    fn numeric_search_checks_index_and_result_separately_from_the_needle() {
+        for (selector, result) in [(78, Bool), (79, P(6)), (80, P(6))] {
+            let inst = op(54, 4, selector, 1 | (3 << 16));
+            for needle in [Number, P(7), P(9), Dyn] {
+                check(VERSION, inst, &[Dyn, needle, P(6)], result).unwrap();
+            }
+            assert!(check(38, inst, &[Dyn, Number, P(6)], result).is_err());
+            assert!(check(VERSION, inst, &[Dyn, Bool, P(6)], result).is_err());
+            assert!(check(VERSION, inst, &[Dyn, Number, P(7)], result).is_err());
+            assert!(check(VERSION, inst, &[Dyn, Number, P(6)], Number).is_err());
+            assert!(valid_buffer(VERSION, selector, 2));
+            assert!(!valid_buffer(VERSION, selector, 1));
+        }
     }
 
     #[test]

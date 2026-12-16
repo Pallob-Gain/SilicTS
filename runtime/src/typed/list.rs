@@ -121,6 +121,29 @@ impl Drop for List {
     }
 }
 
+// Copy a proven homogeneous list under one borrow. Only raw words leave the
+// list, so a packed destination never constructs or dispatches on Value per item.
+#[cfg(not(target_os = "espidf"))]
+pub(crate) fn copy_numeric_words<T>(
+    source: &Value,
+    slots: impl ExactSizeIterator<Item = T>,
+    mut store: impl FnMut(T, crate::primitives::Primitive),
+) -> Result<()> {
+    let (kind, list) = match source {
+        Value::List(list) => (10, list),
+        Value::PrimitiveList(list) => (list.kind, &list.words),
+        _ => return Err(panic::typed_violation()),
+    };
+    let words = list.data.try_borrow().map_err(|_| "numeric list is in use")?;
+    if slots.len() != words.len() {
+        return Err(panic::typed_violation());
+    }
+    for (slot, bits) in slots.zip(words.iter()) {
+        store(slot, crate::primitives::Primitive { kind, bits: bits.get() });
+    }
+    Ok(())
+}
+
 impl List {
     fn release(&self, count: usize) {
         self.owner.bytes.set(self.owner.bytes.get() - count * WIDTH);
@@ -134,6 +157,35 @@ impl List {
             .get(index)
             .map(|n| Value::Number(f64::from_bits(n.get())))
     }
+    #[cfg(not(target_os = "espidf"))]
+    pub(crate) fn search(
+        &self,
+        range: std::ops::Range<usize>,
+        reverse: bool,
+        needle: &Value,
+        includes: bool,
+    ) -> Option<usize> {
+        let key = crate::values::sequence::search_key(0, needle, includes)?;
+        self.find_word(range, reverse, key)
+    }
+
+    // Hold one backing borrow during the scan. No reboxing per element,
+    // and no primitive payload is ever accessed via the f64 AOT window.
+    #[cfg(not(target_os = "espidf"))]
+    fn find_word(
+        &self,
+        range: std::ops::Range<usize>,
+        reverse: bool,
+        key: crate::values::sequence::SearchKey,
+    ) -> Option<usize> {
+        let data = self.data.borrow();
+        let start = range.start;
+        let mut words = data.get(range)?.iter();
+        let test = |word: &Word| key.matches(word.get());
+        let offset = if reverse { words.rposition(test) } else { words.position(test) };
+        offset.map(|i| start + i)
+    }
+
     // No reference escapes this call. The AOT proof excludes changes to
     // length, backing storage or ownership until the last native access.
     pub(crate) fn window(&self) -> (*mut f64, u32) {
@@ -297,6 +349,17 @@ impl PrimitiveList {
             Value::Primitive(k, bits) if *k == self.kind => Some(bits.0),
             _ => None,
         }
+    }
+
+    pub(crate) fn search(
+        &self,
+        range: std::ops::Range<usize>,
+        reverse: bool,
+        needle: &Value,
+        includes: bool,
+    ) -> Option<usize> {
+        let key = crate::values::sequence::search_key(self.kind, needle, includes)?;
+        self.words.find_word(range, reverse, key)
     }
 
     fn decode(&self, bits: u64) -> Value {

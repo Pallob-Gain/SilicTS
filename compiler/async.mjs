@@ -67,6 +67,7 @@ export class AsyncLanguage {
 		const visit = node => {
 			node = compiledNode(this.compiler, node);
 			if (!node) return;
+			this.compiler.numericAdapters?.reachable(node);
 			if (ts.isExpressionWithTypeArguments(node)) return visit(node.expression);
 			if (this.compiler.graph.namespaces.has(node)) return;
 			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
@@ -183,6 +184,7 @@ export class AsyncLanguage {
 			// A proven class test consumes the receiver's selector or tag.
 			// No constructor reference crosses this call boundary.
 			if (compiler.classGuards?.has(item)) { visit(item.left); return; }
+			compiler.numericAdapters?.capture(fn, item, captures);
 			const prop = compiler.components?.prop(item, fn.componentContext);
 			if (prop?.kind === 'ref') visit(prop.node);
 			if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {
