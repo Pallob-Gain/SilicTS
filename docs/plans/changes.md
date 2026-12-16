@@ -3559,3 +3559,9 @@ All 89 focused numeric cases passed with LLVM required. Further work includes ge
 Keep TypeScript overload selection, then substitute numeric widths for value arguments, rest parameters, fixed containers and promises. Check constraints, copy boundaries and direct seeded synchronous callbacks. Indirect and async callbacks retain the existing checks. No machine operations are emitted from this experimental checker.
 
 The 95 focused numeric cases passed including the Clang reference and both pointer widths.
+
+### N1 source inference corpus (2026-12-15)
+
+Add source snapshots across the numeric chapters, 35 assignment cases, 288 ordered machine-kind pairs on the two pointer widths and a corpus of loop and checksum examples. The preview now retains f64 arrays and iteration, JavaScript return kinds, mathematical indexes and Date input handling. Method references no longer take their method result kind.
+
+The 58 focused source checks passed. Of the 26 checker-driven arithmetic examples, 19 match the reference model and seven correctly require explicit type information. These are source and model results, not end-to-end package execution.
