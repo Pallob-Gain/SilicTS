@@ -182,6 +182,48 @@ fn masked_argument_bounds_shifts_but_unknown_and_suspending_counts_stay_checked(
 }
 
 #[test]
+fn signed_dividend_excluding_min_elides_only_the_overflow_check() {
+    for kind in [2, 4, 6, 8] {
+        for (operation, suffix) in [(4, "div"), (5, "rem")] {
+            // (x & 3) / -1, or its remainder. Use the same mask and
+            // all-ones constant as the two arms of choice().
+            let mut p = choice(kind, operation);
+            let k = usize::from(kind);
+            let mut f = function(
+                vec![
+                    constant(1),
+                    op(60, 2, 0, k | (7 << 8) | (1 << 16)),
+                    op(0, 3, 1, 0),
+                    op(60, 4, 2, k | (operation << 8) | (3 << 16)),
+                    Operation::Return { register: 4 },
+                ],
+                5,
+            );
+            f.arity = 1;
+            f.verified_tags = vec![Some(kind + 5); 5];
+            p.functions[0] = f;
+            p.validate().unwrap();
+            let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+            assert!(ir.contains(&format!(" = s{suffix} {} ", primitive::llvm(kind))));
+            assert!(!ir.contains("%primitive_overflow_3"));
+
+            // A sign-bit mask restores MIN and must reinstate the guard.
+            p.constants[0] = Constant::Primitive {
+                kind,
+                bits: 1u64 << (primitive::width(kind) - 1),
+            };
+            let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+            assert!(ir.contains(" = select i1 %primitive_overflow_3"));
+
+            p.constants[0] = Constant::Primitive { kind, bits: 3 };
+            p.constants[1] = Constant::Primitive { kind, bits: 0 };
+            assert!(!nonzero_constants(&p, &p.functions[0])[3]);
+            assert!(kernels(&p)[0].is_none());
+        }
+    }
+}
+
+#[test]
 fn signed_division_needs_distinct_zero_and_overflow_proofs() {
     for kind in [2, 4, 6, 8] {
         for operation in [4, 5] {

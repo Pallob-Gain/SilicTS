@@ -8,11 +8,11 @@ pub(super) struct Plan {
     pub(super) integer: Proof,
 }
 
-fn operand(op: Operation) -> Option<(u8, u8, usize)> {
-    let Operation::Value { opcode: 60, c, .. } = op else { return None };
-    match decode(c) {
-        x @ (1..=8, 10 | 11, _) => Some(x),
-        x @ (2 | 4 | 6 | 8, 4 | 5, _) => Some(x),
+fn operands(op: Operation) -> Option<(u8, u8, usize, usize)> {
+    let Operation::Value { opcode: 60, b, c, .. } = op else { return None };
+    let (kind, selector, rhs) = decode(c);
+    match (kind, selector) {
+        (1..=8, 10 | 11) | (2 | 4 | 6 | 8, 4 | 5) => Some((kind, selector, b, rhs)),
         _ => None,
     }
 }
@@ -27,7 +27,7 @@ pub(super) fn plan(program: &Program, f: &Function) -> Vec<Plan> {
         .collect();
     if program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
         || f.is_async || f.is_generator || !f.suspensions.is_empty()
-        || !f.blocks.iter().any(|b| operand(b.operation).is_some())
+        || !f.blocks.iter().any(|b| operands(b.operation).is_some())
     {
         return plans;
     }
@@ -41,14 +41,23 @@ pub(super) fn plan(program: &Program, f: &Function) -> Vec<Plan> {
         ranges[r] = Some((lo, hi));
     });
     for (block, plan) in f.blocks.iter().zip(&mut plans) {
-        let Some((k, op, rhs)) = operand(block.operation) else { continue };
+        let Some((k, op, lhs, rhs)) = operands(block.operation) else { continue };
         if kind(rhs) != Some(k) {
             continue;
         }
-        let Some((lo, hi)) = ranges[rhs] else { continue };
-        plan.integer = match op {
-            10 | 11 if lo >= 0 && hi < i128::from(width(k)) => Proof::ShiftInRange,
-            4 | 5 if signed(k) && (lo > -1 || hi < -1) => Proof::ExcludesMinusOne,
+        plan.integer = match (op, ranges[rhs]) {
+            (10 | 11, Some((lo, hi))) if lo >= 0 && hi < i128::from(width(k)) => Proof::ShiftInRange,
+            (4 | 5, divisor) if signed(k) => {
+                // Only MIN / -1 and MIN % -1 overflow. Either exclusion
+                // suffices, independently of the divisor's nonzero proof.
+                let min = -(1i128 << (width(k) - 1));
+                let excludes_min = kind(lhs) == Some(k) && ranges[lhs].is_some_and(|(lo, _)| lo > min);
+                if excludes_min || divisor.is_some_and(|(lo, hi)| lo > -1 || hi < -1) {
+                    Proof::NoSignedOverflow
+                } else {
+                    Proof::None
+                }
+            }
             _ => Proof::None,
         };
     }

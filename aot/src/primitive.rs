@@ -119,7 +119,7 @@ pub(crate) enum Proof {
     #[default]
     None,
     ShiftInRange,
-    ExcludesMinusOne,
+    NoSignedOverflow,
 }
 
 /// Inputs have exact kinds, and integer division has a proven nonzero divisor.
@@ -150,7 +150,7 @@ pub(crate) fn emit(
         rhs = format!("%primitive_shift_{pc}");
     }
     // LLVM sdiv/srem overflow is poison; the language defines this case to wrap.
-    if matches!(operation, 4 | 5) && signed(kind) && proof != Proof::ExcludesMinusOne {
+    if matches!(operation, 4 | 5) && signed(kind) && proof != Proof::NoSignedOverflow {
         let min = 1u64 << (width(kind) - 1);
         writeln!(out, "  %primitive_min_{pc} = icmp eq {ty} {left}, {min}\n  %primitive_negone_{pc} = icmp eq {ty} {right}, -1\n  %primitive_overflow_{pc} = and i1 %primitive_min_{pc}, %primitive_negone_{pc}\n  %primitive_divisor_{pc} = select i1 %primitive_overflow_{pc}, {ty} 1, {ty} {right}").unwrap();
         rhs = format!("%primitive_divisor_{pc}");

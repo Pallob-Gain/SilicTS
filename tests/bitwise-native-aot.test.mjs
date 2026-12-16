@@ -20,15 +20,27 @@ test('typed shifts and division drop only proven guards in emitted code', { time
 			const divisor = flag ? i32(-1) : i32(3);
 			return x / divisor;
 		}
+		function maskedRemainder(x: i32, flag: boolean): i32 {
+			const divisor = flag ? i32(-1) : i32(3);
+			return (x & i32(255)) % divisor;
+		}
+		function remainder(x: i32, flag: boolean): i32 {
+			const divisor = flag ? i32(-1) : i32(3);
+			return x % divisor;
+		}
 		console.log(bounded(u32(1), u32(63)), bounded(u32(7), u32(32)));
 		console.log(wrapped(u32(4294967295), u32(63)), wrapped(u32(17), u32(32)));
 		console.log(divide(i32(-2147483648), true), divide(i32(-19), false));
 		console.log(negative(i32(-2147483648), true), negative(i32(20), false));
-	`, ['2147483648 7', '1 17', '-2147483648 -6', '-2147483648 6'], ir => {
+		console.log(maskedRemainder(i32(-2147483648), true), maskedRemainder(i32(-2), false));
+		console.log(remainder(i32(-2147483648), true), remainder(i32(-2), false));
+	`, ['2147483648 7', '1 17', '-2147483648 -6', '-2147483648 6', '0 2', '0 -2'], ir => {
 		assert.match(ir, / = shl i32 %left_\d+, %right_\d+/);
 		assert.match(ir, / = lshr i32 %left_\d+, %primitive_shift_\d+/);
 		assert.match(ir, / = sdiv i32 %left_\d+, %right_\d+/);
 		assert.match(ir, / = sdiv i32 %left_\d+, %primitive_divisor_\d+/);
+		assert.match(ir, / = srem i32 %left_\d+, %right_\d+/);
+		assert.match(ir, / = srem i32 %left_\d+, %primitive_divisor_\d+/);
 	});
 });
 

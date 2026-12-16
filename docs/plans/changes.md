@@ -4170,3 +4170,9 @@ The checked result selects each Math operation's precision. Verified expected ty
 Test the original operand for &&, || and ?? before converting a selected numeric result. Only direct primitive calls can skip evaluating a conversion receiver. Diagnostic 98028 rejects an indirect conversion with a potentially observable receiver. Packed array operations retain their normal signatures.
 
 The focused compiler run passed 89 checks, including the generated SDK and inference corpus. Public UVM38 builds remain separate.
+
+### Native signed dividend proof (2026-12-16)
+
+The active AOT path can omit its signed overflow selection for division and remainder when the dividend cannot be the minimum signed value. A separate proof must still exclude a zero divisor. Unknown inputs retain the checks.
+
+Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity case passed for the interpreter and both native modes, with direct and guarded remainder operations checked in the IR.
