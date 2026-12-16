@@ -1,5 +1,6 @@
 // SilicTS machine-numeric assignment analysis (S3.2 and A.3). Project license not selected.
 import ts from 'typescript';
+import { numericSeeds } from './numeric-overloads.mjs';
 import { commonType, constantType, resultType, defaultType, isFloat, machineType, promote, storageType, typeFact } from './numeric-rules.mjs';
 
 const ladder = ['i32', 'u32', 'i64', 'u64'];
@@ -409,15 +410,44 @@ function projectAssignments(validator, write, keyOf) {
 	return result;
 }
 
-// S3.1 rule 9. For an unannotated callback in the SDK's seeded reduce
-// overload, the accumulator parameter stands for the binding. Its writes
-// include the callback results. Use the resolved declaration, so a user
-// method with the same spelling cannot participate.
-function indexReductions(validator, options, groups, files, keyOf) {
+// S3.1 rule 9. A callback parameter represents the binding for a
+// constant-seeded type argument. The SDK reduce overload additionally
+// requires a verified numeric receiver and trusted declaration identity.
+function indexReductions(validator, options, groups, files, keyOf, aliases, projections) {
 	const result = new Map();
 	if (!options.builtins) return result;
 	const { checker, types } = validator;
+	function collectReturns(callback, param, writes) {
+		function add(node) {
+			writes.push(numericWrite(node, '', value => keyOf(value) === param));
+		}
+		function returns(node) {
+			if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+			if (ts.isReturnStatement(node)) {
+				if (node.expression) add(node.expression);
+				return;
+			}
+			ts.forEachChild(node, returns);
+		}
+		if (ts.isBlock(callback.body)) returns(callback.body);
+		else add(callback.body);
+	}
 	function register(call) {
+		if (options.seeds) for (const item of numericSeeds(call, { ...options, checker })) {
+			const { sources, callbacks, params } = item;
+			// A result-only callback has no parameter. Its seed is a
+			// private solver key, discarded before publishing bindings.
+			const key = params[0] ?? sources[0];
+			for (const param of params) aliases.set(param, key);
+			const writes = sources.slice(1).map(node => numericWrite(node, '', () => false));
+			for (const callback of callbacks) collectReturns(callback, key, writes);
+			if (!writes.length) continue;
+			groups.set(key, { initial: options.constant(sources[0]), writes, bitwise: false });
+			files.add(call.getSourceFile());
+			if (item.result) result.set(call, key);
+			projections.push({ ...item, call, key });
+		}
+
 		if (call.arguments.length !== 2 || call.typeArguments || call.questionDotToken ||
 			!ts.isPropertyAccessExpression(call.expression) || call.expression.questionDotToken ||
 			call.expression.name.text !== 'reduce') return;
@@ -439,19 +469,7 @@ function indexReductions(validator, options, groups, files, keyOf) {
 		const initial = options.constant(seed);
 		if (!initial) return;
 		const writes = [];
-		function add(node) {
-			writes.push(numericWrite(node, '', value => keyOf(value) === param));
-		}
-		function returns(node) {
-			if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
-			if (ts.isReturnStatement(node)) {
-				if (node.expression) add(node.expression);
-				return;
-			}
-			ts.forEachChild(node, returns);
-		}
-		if (ts.isBlock(callback.body)) returns(callback.body);
-		else add(callback.body);
+		collectReturns(callback, param, writes);
 		if (!writes.length) return;
 		groups.set(param, { initial, writes, bitwise: false });
 		files.add(call.getSourceFile());
@@ -474,8 +492,13 @@ function indexReductions(validator, options, groups, files, keyOf) {
 export function inferConstantBindings(validator, declarations, options) {
 	const groups = new Map(), files = new Set(), projections = new Map();
 	const { types, assignments } = validator;
+	const aliases = new Map(), callbacks = [];
 	let reductions;
 	function keyOf(node) {
+		const key = declaration(node);
+		return aliases.get(key) ?? key;
+	}
+	function declaration(node) {
 		if (ts.isCallExpression(node)) return reductions?.get(node);
 		if (ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node)
 			return validator.checker.getShorthandAssignmentValueSymbol(node.parent)?.valueDeclaration;
@@ -493,7 +516,7 @@ export function inferConstantBindings(validator, declarations, options) {
 		files.add(d.getSourceFile());
 		groups.set(d, { initial, writes: [], bitwise: false });
 	}
-	reductions = indexReductions(validator, options, groups, files, keyOf);
+	reductions = indexReductions(validator, options, groups, files, keyOf, aliases, callbacks);
 	function markWidths(node) {
 		for (const value of bitOperands(node)) {
 			const d = keyOf(value);
@@ -503,7 +526,7 @@ export function inferConstantBindings(validator, declarations, options) {
 	}
 	for (const file of files) markWidths(file);
 	for (const [symbol, writes] of assignments) {
-		const key = symbol.valueDeclaration;
+		const key = aliases.get(symbol.valueDeclaration) ?? symbol.valueDeclaration;
 		const group = groups.get(key);
 		if (!group) continue;
 		for (const write of new Set(writes)) {
@@ -564,9 +587,18 @@ export function inferConstantBindings(validator, declarations, options) {
 		if (!group.initial) groups.delete(key);
 		else if (group.unresolved) reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
 	}
-	return inferAssignedKinds(groups, {
+	const resolved = inferAssignedKinds(groups, {
 		constant: options.constant,
 		typeOf: (node, read, pointer) => rules.typeOf(node, expr => read(keyOf(expr)), pointer),
 		integralByForm: (node, read, pointer) => rules.integralByForm(node, expr => read(keyOf(expr)), pointer),
 	});
+	for (const { key, type, call, callbacks: functions, params } of callbacks) {
+		const kind = resolved.get(key);
+		if (!params.length) resolved.delete(key);
+		for (const param of params) resolved.set(param, kind);
+		for (const callback of functions) options.contexts.set(callback, kind);
+		if (!options.seeds.has(call)) options.seeds.set(call, new Map());
+		options.seeds.get(call).set(type, kind);
+	}
+	return resolved;
 }

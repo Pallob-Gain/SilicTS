@@ -3904,3 +3904,9 @@ The AOT library ran 229 tests successfully with one ignored. Seven clock and col
 ### NG3.6a balanced numeric pairs (2026-12-15)
 
 After the first checked push and pop establish capacity, a verified single-entry loop can reuse a successful transient storage check until the next checkpoint. The next probe observes external storage, failure returns to the ordinary operations, and exit discards the proof. The dense-push and queued-completion pressure regressions passed, together with a 1,000-iteration comparison in the interpreter, fixed AOT and budgeted AOT. The system allocator and Map and Set growth policy are unchanged.
+
+### N1 generic call projection (2026-12-15)
+
+Keep TypeScript overload selection, then substitute numeric widths for value arguments, rest parameters, fixed containers and promises. Check constraints, copy boundaries and direct seeded synchronous callbacks. Indirect and async callbacks retain the existing checks. No machine operations are emitted from this experimental checker.
+
+The 95 focused numeric cases passed including the Clang reference and both pointer widths.

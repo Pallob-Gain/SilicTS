@@ -1,44 +1,12 @@
 // SilicTS machine numeric expression and storage checks. Project license not selected.
-import test, { after } from 'node:test';
+import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import ts from 'typescript';
 import { checkProject } from '../compiler/source-check.mjs';
-import { previewSdk } from '../tools/numeric-codemod.mjs';
-import { createBuiltinRegistry } from '../compiler/builtins.mjs';
-import { installMachineDeclarations } from '../compiler/numeric-representation.mjs';
-import { previewMachineTypes } from '../compiler/sound.mjs';
-
-const sdk = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-n1-types-'));
-after(() => fs.rmSync(sdk, { recursive: true, force: true }));
-fs.mkdirSync(path.join(sdk, 'lib'));
-const { files } = previewSdk();
-const standard = ['primitives.d.ts', 'lib/silicts.d.ts'].map(file => path.join(sdk, file));
-for (const file of standard) fs.writeFileSync(file, files.get(path.relative(sdk, file).replaceAll('\\', '/')));
-function check(text, settings = {}) {
-	const entry = path.resolve('out/n1/expression-check.ts');
-	const inputs = new Map([...files].map(([file, source]) => [path.join(sdk, file), source]));
-	inputs.set(entry, text);
-	const opts = { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext, noLib: true,
-		moduleResolution: ts.ModuleResolutionKind.Bundler, strict: true, noEmit: true, types: [] };
-	const host = ts.createCompilerHost(opts);
-	host.getSourceFile = (file, version) => {
-		const source = inputs.get(path.resolve(file));
-		return source === undefined ? undefined : ts.createSourceFile(file, source, version, true);
-	};
-	installMachineDeclarations(host, sdk);
-	const program = ts.createProgram([entry, ...standard], opts, host);
-	const source = program.getSourceFile(entry);
-	assert.deepEqual(program.getSyntacticDiagnostics(source), []);
-	const builtins = createBuiltinRegistry(program, { sdk, numerics: 'machine' });
-	const report = previewMachineTypes(program, { builtins, primitiveFile: standard[0], sourceFiles: [source], ...settings });
-	const codes = report.diagnostics.filter(d => d.category === ts.DiagnosticCategory.Error).map(d => d.code);
-	const bindings = Object.fromEntries([...report.bindings].filter(([d]) => d.getSourceFile() === source).map(([d, t]) => [d.name.text, t]));
-	const kinds = Object.fromEntries([...report.kinds].map(([node, t]) => [node.getText(), t]));
-	return { ...report, bindings, kinds, codes };
-}
+import { check, files } from './helpers/numeric-machine.mjs';
 
 test('machine widths come from the operation and source operands, then convert on store', () => {
 	const r = check('function f(b:u8, i:i32, x:f32, y:f64, co:u32) { const a=b+1; const g=x*0.1; const h=i+3000000000; const z=x+y; const j=co+1; const d:f32=i+0.125; const q=i+0.125; const u=b>>>1; let out:u8=0; const stored=(out=300); out+=b; }');
