@@ -3928,3 +3928,9 @@ The 58 focused source checks passed. Of the 26 checker-driven arithmetic example
 Only `--test-mode` builds include the seeded writer, timer race and optional PSRAM traffic. The owner joins both writers before releasing the token. An ordinary application starts no test task. The verifier checks both symbol presence and absence.
 
 The 12 console tests passed. The ES3C28P benchmark package linked and verified in test mode and production with the concurrent NG3 read changes. Neither image was flashed. Physical trials and latency distributions remain part of the combined wave session.
+
+### N1 source diagnostics and range proofs (2026-12-15)
+
+The private generated SDK preview now uses one warning policy for project checks and artifact diagnostics. The checker handles return-site inference, uninitialized numeric bindings, integer defaults with rounding, spread storage and conversion diagnostics. Unknown warning keys fail the build. Runtime checks remain independent of the preview's range facts.
+
+All 122 numeric tests passed together, including 23 exact warning fixtures with 46 silent alternatives and 144 observation sites in generated flow cases. The entry fixture uses the core generated declarations. The full generated SDK still encounters the legacy soundness checks. The public SDK, package version and arithmetic semantics have not switched. The remaining migration and device checks are tracked separately.

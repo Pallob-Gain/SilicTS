@@ -209,6 +209,46 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 
 // The source projection is intentionally incomplete. Only trusted native
 // identities or a proof from the operands can supply a machine type here.
+const rounded = new Set(['floor', 'ceil', 'round', 'trunc']);
+
+// Both assignment inference and unannotated default parameters use §3.2.
+// The caller resolves Math by symbol identity and supplies its own kind map.
+export function integralExpression(node, constant, method, kind) {
+	while (ts.isParenthesizedExpression(node)) node = node.expression;
+	if (rounded.has(method(node))) return true;
+	if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken)
+		return integralExpression(node.operand, constant, method, kind);
+	if (!ts.isConditionalExpression(node)) return false;
+	return [node.whenTrue, node.whenFalse].every(arm => {
+		const c = constant(arm);
+		if (c) return c.family !== 'floating' || Number.isInteger(c.value);
+		const t = kind(arm);
+		return t && t !== 'open' && (!isFloat(t) || integralExpression(arm, constant, method, kind));
+	});
+}
+
+// S3.1 rule 8. A nested declaration contributes to its own result only.
+// Both the provisional assignment solver and the final expression pass
+// must consider the same set of returns.
+export function numericReturns(body) {
+	if (!ts.isBlock(body)) return [body];
+	const arms = [];
+	function collect(node) {
+		if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+		if (ts.isReturnStatement(node)) {
+			if (node.expression) arms.push(node.expression);
+		} else ts.forEachChild(node, collect);
+	}
+	collect(body);
+	return arms;
+}
+
+// TS may establish that a result is numeric, never its machine width.
+function numericResult(type, types) {
+	return !!(type.flags & ts.TypeFlags.NumberLike) || !!types.nativeKind(type) ||
+		type.isUnion() && type.types.every(t => numericResult(t, types));
+}
+
 // Unlabelled TS number results cannot authorize a native calculation.
 function expressionRules(validator, options) {
 	const { checker, types } = validator;
@@ -223,9 +263,35 @@ function expressionRules(validator, options) {
 		if (ts.isPropertyAccessExpression(member) && types.symbol(unparen(member.expression)) === math)
 			return member.name.text;
 	}
-	const rounded = new Set(['floor', 'ceil', 'round', 'trunc']);
+	const returnSites = new WeakMap();
 	function typeOf(node, read, pointer) {
 		const active = new Set();
+		// Re-evaluate kinds for every solver round and pointer width. Memoize
+		// only within one projection, including the in-progress sentinel,
+		// so recursive calls cannot bootstrap a kind from a partial result.
+		const calls = new Map();
+		let depth = 0;
+		function inferredCall(expr) {
+			const decl = checker.getResolvedSignature(expr)?.declaration;
+			if (!decl?.body || decl.type || decl.asteriskToken || decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
+				return;
+			if (!numericResult(checker.getTypeAtLocation(expr), types)) return;
+			if (decl.flags & ts.NodeFlags.JavaScriptFile) return 'f64';
+			if (calls.has(decl)) return calls.get(decl);
+			if (depth >= 128) return;
+			calls.set(decl, undefined);
+			if (!returnSites.has(decl)) returnSites.set(decl, numericReturns(decl.body));
+			depth++;
+			const variants = returnSites.get(decl).map(infer);
+			depth--;
+			if (!variants.length || variants.includes(undefined)) return;
+			const defaults = variants.map(t => typeof t === 'string' ? t : constantType(t));
+			const kind = defaults.includes('open')
+				? defaults.includes('f64') ? 'f64' : defaults.includes('f32') ? 'f32' : 'open'
+				: commonType(defaults, { pointer });
+			calls.set(decl, kind);
+			return kind;
+		}
 		function infer(expr) {
 			expr = unparen(expr);
 			if (active.has(expr)) return;
@@ -238,10 +304,17 @@ function expressionRules(validator, options) {
 				if (direct) return direct;
 				if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
 					const decl = types.symbol(expr)?.valueDeclaration;
-					if (decl && ts.isVariableDeclaration(decl) && !decl.type && !ts.getJSDocType(decl)
-						&& decl.initializer && decl.getSourceFile() === expr.getSourceFile()
-						&& ts.isVariableDeclarationList(decl.parent) && decl.parent.flags & ts.NodeFlags.Const)
-						return infer(decl.initializer);
+					if (decl?.initializer && !decl.type && !ts.getJSDocType(decl) && decl.getSourceFile() === expr.getSourceFile()) {
+						// Defaults have a fixed kind. An unannotated call initializer
+						// also fixes its binding without depending on later writes.
+						if (ts.isParameter(decl)) {
+							const initial = options.constant(decl.initializer);
+							if (initial) return constantType(initial);
+						}
+						if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)
+							&& (decl.parent.flags & ts.NodeFlags.Const || ts.isCallExpression(unparen(decl.initializer))))
+							return infer(decl.initializer);
+					}
 				}
 				const name = method(expr);
 				if (name === 'imul' || name === 'clz32') return 'i32';
@@ -250,6 +323,7 @@ function expressionRules(validator, options) {
 					if (arg === undefined || arg === 'open') return arg;
 					return resultType(name, typeof arg === 'string' ? arg : constantType(arg), undefined, pointer);
 				}
+				if (ts.isCallExpression(expr)) return inferredCall(expr);
 				if (ts.isPrefixUnaryExpression(expr)) {
 					const op = ts.tokenToString(expr.operator);
 					if (!unary.has(op)) return;
@@ -279,17 +353,7 @@ function expressionRules(validator, options) {
 		return typeof result === 'string' ? result : undefined;
 	}
 	function integralByForm(node, read, pointer) {
-		const expr = unparen(node);
-		if (rounded.has(method(expr))) return true;
-		if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.MinusToken)
-			return integralByForm(expr.operand, read, pointer);
-		if (!ts.isConditionalExpression(expr)) return false;
-		return [expr.whenTrue, expr.whenFalse].every(arm => {
-			const c = options.constant(arm);
-			if (c) return c.family !== 'floating' || Number.isInteger(c.value);
-			const t = typeOf(arm, read, pointer);
-			return t && t !== 'open' && (!isFloat(t) || integralByForm(arm, read, pointer));
-		});
+		return integralExpression(node, options.constant, method, arm => typeOf(arm, read, pointer));
 	}
 	return { typeOf, integralByForm };
 }
@@ -584,8 +648,14 @@ export function inferConstantBindings(validator, declarations, options) {
 		}
 	} while (changed);
 	for (const [key, group] of pending) {
-		if (!group.initial) groups.delete(key);
-		else if (group.unresolved) reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
+		if (!group.initial) {
+			// The write index also contains strings, objects and other
+			// nonnumeric bindings. Only an unresolved numeric RHS needs 98016.
+			if (group.writes.some(write => !write.self && write.leaves.some(node =>
+				numericResult(validator.checker.getTypeAtLocation(node), types))))
+				reject(key, 'A numeric write has no resolved machine type. Declare an explicit numeric type');
+			groups.delete(key);
+		} else if (group.unresolved) reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
 	}
 	const resolved = inferAssignedKinds(groups, {
 		constant: options.constant,
