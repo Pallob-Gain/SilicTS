@@ -296,7 +296,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 		const c = constant(node);
 		const supplied = kind(node) ?? (c && defaultType(c));
 		const result = c && supplied ? singleton(convertConstant(c, supplied, pointer))
-			: transfer({ op, a, b, pointer, floatDefault: supplied ?? 'f64' });
+			: transfer({ op, a, b, pointer, floatDefault: supplied });
 		const update = writeBack(node, left, right, op, a, b, target);
 		operations.set(node, { op, left, right, a, b, result, write: !!target,
 			writeBack: update?.writeBack ?? false, inferred: update?.inferred });

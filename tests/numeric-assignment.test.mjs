@@ -78,9 +78,9 @@ test('floating assignments remain open through mutually dependent writes and sta
 	const a = bind('a', '0.0', ['a + b']);
 	const b = bind('b', '0.0', ['a', 'b + f32']);
 	for (const rows of [[a, b], [b, a]]) assert.deepEqual(solve(...rows), { a: 'f32', b: 'f32' });
-	assert.equal(infer('25.5', '0'), 'f64');
+	assert.equal(infer('25.5', '0'), 'f32');
 	assert.equal(infer('0.0', 'x + f32'), 'f32');
-	assert.deepEqual(solve(a, bind('b', '0.0', ['a'])), { a: 'f64', b: 'f64' });
+	assert.deepEqual(solve(a, bind('b', '0.0', ['a'])), { a: 'f32', b: 'f32' });
 	assert.deepEqual(solve(a, bind('b', '0.0', ['a', 'f32', 'f64'])), { a: 'f64', b: 'f64' });
 	assert.deepEqual(solve(bind('a', '0', ['b']), bind('b', '0', ['u64'])), { a: 'u64', b: 'u64' });
 	assert.throws(() => solve(bind('a', '0', ['b']), b), { code: 98016 });

@@ -293,7 +293,7 @@ export function machineExpressions(validator, declarations, options) {
 			builtins.value('Math') && mathOps.has(name) && args.length) {
 			const param = args.find(parameterValue);
 			if (param) return genericError(param);
-			if (name === 'min' || name === 'max') return joined([...args], undefined, name);
+			if (name === 'min' || name === 'max') return joined([...args], destination === 'f64' ? destination : undefined, name);
 			return compute(node, name, args[0], args[1], destination);
 		}
 		const symbol = symbolOf(callee);

@@ -13,6 +13,13 @@ section is satisfied, and records what happened to the review findings. The rule
 **Questions for the user: none.** [Section 4](#4-what-the-user-may-want-to-know) names three visible
 consequences that follow from the guideline.
 
+**2026-12-16 revision.** Strict TypeScript defaults to `f32` at a floating type
+boundary. Preserve exact integer constants and context-independent folding until that
+boundary. A declared `f64` destination selects double precision for an otherwise untyped
+floating operation. A typed `f64` operand selects it for arithmetic. Widening a completed
+`f32` result preserves its original rounding. JavaScript retains binary64 semantics.
+SDK declarations, native signatures, typed JSON and data formats retain their stated widths.
+
 ## 1. Choices
 
 "Lead" marks a working decision of the lead that the study keeps. "Refined" marks one that it changes
@@ -24,18 +31,18 @@ in part; the evidence is in S, appendix B.
 |---|---|---|---|
 | Whole literal too large for `int` (lead, refined, B1) | Decimal: first of `i32`, `i64`. Hex, binary, octal: first of `i32`, `u32`, `i64`, `u64`. | The same ([lex.icon], Table 8) | `0xEDB88320` as an `i64` would turn CRC loops into 64-bit code |
 | Constant expressions (B2) | Exact, then the literal rule; also for unsigned literals | Signed overflow is undefined; `0xFFFFFFFF + 1` is 0 | `30 * 24 * 3600 * 1000` is right at no run-time cost |
-| Fractional constant next to an `f32` (B5) | Takes `f32` | `0.1` is a `double`; `0.1f` needs the suffix | TypeScript has no suffix. One instruction instead of three library calls |
-| Fractional constant next to an integer (B5) | `f32` if the destination is `f32` and no operand is `f64`, `i64` or `u64`; otherwise `f64` | Always `double` | The destination supplies the missing suffix (guideline 2, contextual typing). `x - 12.5` for a canvas coordinate stays in the FPU |
+| Fractional constant next to an `f32` (B5) | Takes `f32`, including when the result later widens to `f64` | `0.1` is a `double`; `0.1f` needs the suffix | TypeScript has no suffix. One instruction instead of three library calls |
+| Fractional constant next to an integer (B5) | `f32` for all integer widths unless an explicit `f64` context sets the precision | Always `double` | `x - 12.5` stays in the FPU. For conversions that may lose precision, report 98108 for a 64-bit integer or 98123 for a 32-bit integer |
 | `on ? 0.12 : 1` with a destination | Each constant arm converts directly to the destination | Common type `double`, then `float` | No second rounding, no false warning, same result as without `?:` |
 | Unannotated `let` with a whole start value | First of `i32`, `u32`, `i64`, `u64` that holds all writes **in the same file** | `auto` looks only at the initializer, so `auto x = 0; x = big;` narrows | Guideline 2 asks for assignment analysis. One file decides, so editor and compiler agree |
 | `>>>` in such a write | Makes the binding unsigned | There is no `>>>` | `h = (h * 31 + c) >>> 0` keeps JavaScript's value |
 | Bit operations on such a binding | It stays at 32 bits; if no 32-bit type fits, 98016 | `auto crc = -1` is `int` and stays 32 bits | Otherwise the common `let crc = -1` CRC-32 becomes an `i64` and gives a wrong checksum without a message |
 | Mixed whole and fractional writes (lead, refined, B3) | 98016 only if the start value is whole and a write can have a fraction. `Math.floor(...)` of a float is a whole write. | `auto n = 0; n = 0.5;` stores 0 | Only the remaining cases are ambiguous |
-| Floating start value | `f32` if typed `f32` values and no `f64` values reach it, also through other bindings; otherwise `f64` | `auto s = 0.0` is `double` | A filter over `f32` samples stays in hardware |
+| Floating start value | `f32` by default. Infer `f64` if a typed `f64` reaches the binding, including through other bindings | `auto s = 0.0` is `double` | A filter over `f32` samples stays in hardware |
 | Type that differs between 32- and 64-bit pointers | 98016 on every target | `size_t` code changes with the target | A program must not compile for a board and fail for the desktop |
 | `reduce(callback, 0)` | Same analysis as the loop `let sum = 0` | `std::accumulate(b, e, 0)` sums in `int` and drops fractions (k) | This is a known C++ trap; here it asks (98016) instead |
 | Parameter default `n = 0` | `int`; 98016 if a call in the same file passes a fraction | A default needs a declared type | One message at the cause instead of one at every call |
-| Enum members and literal types | Read from source text | Exact integer constants | TypeScript rounds them to binary64 |
+| Enum members and literal types | Read from source text. Fractional members default to `f32` | Exact integer constants | TypeScript rounds them to binary64 |
 | `usize` (S1) | A storage type of its own on every target | `size_t` is an alias of another type | The same reason as above |
 | Generic code | Store, pass, return, `===`, text and explicit conversion of a `T`. Arithmetic and ordering are error 98026. | Templates compile the body for each type | Keeps one compiled body. Compiling per type can be added later without changing accepted programs |
 
@@ -48,7 +55,8 @@ in part; the evidence is in S, appendix B.
 | Signed with unsigned arithmetic of equal width (lead) | The C++ result type; 98105 unless proven non-negative | Unsigned, silent without `-Wsign-conversion` | Guidelines 3 and 4 |
 | `&`, `\|`, `^` with mixed signs | `&` never warns. `\|` and `^` warn if the result is wider than the signed operand. | The same values; Clang warns under `-Wsign-conversion`, also for `&` | `&` gives the exact integer result. `u64Flags \|= 1 << 31` sets 33 bits |
 | Signed with unsigned comparison (lead) | Compares the mathematical values | `-1 < 1u` is false; C++20 has `std::cmp_less` | Guideline 6 |
-| Integer against a fractional constant | One integer compare with a bound computed at compile time | Converts to `double` | Exact and without software binary64 |
+| Integer against a fractional constant | Round the literal to the selected width, then compare the integer exactly using a bound computed at compile time | Converts to `double` | All integer bits count, even above 2^24 |
+| `Math.pow`, nonconstant `**` and real math on integers | `f32` by default. An explicit `f64` destination can set otherwise undecided precision. Typed floating arguments select their usual common precision | Integer arguments to `std::pow` give `double` (k) | `Math.sqrt(n)` and `Math.pow(n, 2)` default to `f32`. Integer-only arithmetic retains its existing rules |
 | `indexOf`, `includes` | Compare the value, do not convert it | `std::find` compares the original value (checked) | `bytes.includes(300)` must not find 44 |
 | `Map` and `Set` keys | Convert to the key type, with a warning | A key parameter converts | A key is a stored value |
 | Division by zero (lead) | The existing fatal error | Undefined | Guideline 6 |
@@ -81,7 +89,7 @@ in part; the evidence is in S, appendix B.
 | `level += 10`, `byte++` on an 8- or 16-bit variable (B4) | **Warn**, with their own code 98119 | GCC needs `-Warith-conversion`; Clang is silent (measured) | Guidelines 3 and 4 name these conversions. The code of its own allows a project to switch it off. Four places in the examples |
 | 32-bit integer to `f32` | **Warn**, with their own code 98123 | Clang warns with `-Wconversion` | It can lose digits above 2^24. Noise is reduced by better facts and SDK types, not by silence |
 | Fraction lost by integer division | 98113, but not for `trunc`, nor for `floor` of non-negative operands | clang-tidy `bugprone-integer-division` (k) | `Math.floor(length / 2)` is correct |
-| Binary64 work on a chip without hardware for it | 98115 also for an integer next to a fractional constant | `-Wdouble-promotion` covers only `float` to `double` | No silent binary64 promotion of integer work |
+| Binary64 work on a chip without hardware for it | 98115 when mixing typed `f32` and `f64` promotes the operation. Keep 98109 for potentially lossy narrowing and 98110 for floating constant overflow or underflow to zero | `-Wdouble-promotion` covers `float` to `double` | An integer plus a fractional constant now defaults to `f32` |
 | Clamped float that may be NaN (B8) | Silent if the clamp contains 0, the value NaN becomes | No such analysis | The requirements name clamps as a proof |
 | Analysis | Flow-sensitive, per function; intervals, a factor, NaN, integral and single-precision flags | Compilers warn from types and constants | S12 defines it completely, so every tool gives the same list |
 | Property facts | Only for data properties; removed by any store to a name on the path, by any code that can run, and by element stores for `length` | No such analysis | Getters, aliases and growing arrays would otherwise hide a lossy conversion |
@@ -167,7 +175,7 @@ checked again: by a run, by a compiler, or by reading the cited line.
 |---:|---|---|---|---|
 | 1 | C++ reference too weak, gate not reachable | accepted | GCC 14.2 and Clang output: 3 instructions in a hardware loop | S24.4, M 7.1 |
 | 2 | nobody owns blocks for `int` loops | accepted | `ng3.md:831`, `native-gap-analysis.md:1375-1377` | M step 11c |
-| 3 | silent binary64 beside a fractional literal | accepted | `x + 14.5`: three library calls against two instructions | S2.5 rule 4, 98115 (c) |
+| 3 | silent binary64 beside a fractional literal | accepted | `x + 14.5`: three library calls against two instructions | S2.5 rule 4 now chooses `f32` by default |
 | 4 | 98109 hides 98115 | accepted | | S11.1 |
 | 5 | constant arms | accepted | same as correctness 18 | S2.5 rule 5 |
 | 6 | slow float-to-integer conversion | accepted | QEMU's test table; Clang output | S5.1, M step 11a |

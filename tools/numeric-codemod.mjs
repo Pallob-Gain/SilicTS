@@ -48,7 +48,8 @@ const rules = {
 		NativeNumeric: 'PropertyKey replacement BigIntConstructor.value DateConstructor.value stringify.value',
 		int: 'length A assign index start end fromIndex indexOf findIndex keys entries push unshift deleteCount T race any size position endPosition count limit capturesAndOffset search radix bits getUTCFullYear getUTCMonth getUTCDate getUTCDay getUTCHours getUTCMinutes getUTCSeconds getUTCMilliseconds getTimezoneOffset year month day hours minutes seconds milliseconds lastIndex byteLength begin byteOffset',
 		u16: 'charCodeAt codes',
-		f64: 'NumberConstructor parseInt parseFloat NaN Infinity E LN2 LN10 LOG2E LOG10E PI SQRT1_2 SQRT2 getTime valueOf parse UTC',
+		f32: 'NaN Infinity E LN2 LN10 LOG2E LOG10E PI SQRT1_2 SQRT2',
+		f64: 'NumberConstructor parseInt parseFloat getTime valueOf parse UTC',
 		i64: 'now',
 	},
 	net: {
@@ -127,22 +128,22 @@ function binaryType(node, [name, owner, ...ancestors]) {
 // the original spelling (e.g. 0 vs 0.0) and target-dependent literal ranges.
 const numericResults = [
 	'type __silictsNumericValue<T extends NativeNumeric> = T extends NativeNumeric',
-	'\t? keyof T extends keyof Number ? `${T}` extends `${bigint}` ? int : f64 : T',
+	'\t? keyof T extends keyof Number ? NativeNumeric extends T ? f64 : `${T}` extends `${bigint}` ? int : f32 : T',
 	'\t: never;',
 	'type __silictsSign<T extends NativeNumeric> = typeof __silictsNumericKind_f32 extends keyof T ? f32',
 	'\t: typeof __silictsNumericKind_f64 extends keyof T ? f64',
 	'\t: keyof T extends keyof Number ? f64 : int;',
-	// Only a literal can adapt to the other pow argument. A projected f64
+	// Preserve explicit double precision in both SDK projections. A projected f64
 	// has no brand, but accepts every machine scalar, unlike a literal.
 	'type __silictsMathKind<T extends NativeNumeric> = T extends NativeNumeric',
 	"\t? keyof T extends keyof Number ? NativeNumeric extends T ? 'f64' : 'literal'",
 	'\t: NonNullable<T[Exclude<keyof T, keyof Number>]> : never;',
-	"type __silictsPower<K> = [K] extends ['f32' | 'literal'] ? 'f32' extends K ? f32 : f64 : f64;",
+	"type __silictsReal<K> = 'f64' extends K ? f64 : f32;",
 	// S4.4 preserves equal narrow kinds. Only the two pointer-sensitive
 	// pairs remain unions until the checker knows the compiled target.
 	'type __silictsCommon<T extends NativeNumeric, K = __silictsMathKind<T>> =',
 	"\t'f64' extends K ? f64 : 'f32' extends K ? f32 :",
-	"\t'f64' extends __silictsMathKind<__silictsNumericValue<T>> ? f64 :",
+	"\t'f32' extends __silictsMathKind<__silictsNumericValue<T>> ? f32 :",
 	"\t'u64' extends K ? u64 : 'usize' extends K ? 'i64' extends K ? i64 | usize : usize :",
 	"\t'i64' extends K ? i64 : 'isize' extends K ? 'u32' extends K ? u32 | isize : isize :",
 	"\t'u32' extends K ? u32 : [K] extends ['u8'] ? u8 : [K] extends ['i8'] ? i8 :",
@@ -155,16 +156,15 @@ const numericResults = [
 // result changes kind. The checker decides promotions and contextual f32.
 function mathSignature(name) {
 	const unary = name + '<T extends NativeNumeric>(value: T): ';
-	const single = 'typeof __silictsNumericKind_f32 extends keyof T ? f32 : ';
 	switch (name) {
 		case 'abs': case 'floor': case 'ceil': case 'round': case 'trunc':
 			return unary + '__silictsNumericValue<T>;';
 		case 'sign':
 			return unary + '__silictsSign<__silictsNumericValue<T>>;';
 		case 'sqrt': case 'sin': case 'cos': case 'tan': case 'log': case 'exp':
-			return unary + single + 'f64;';
+			return unary + '__silictsReal<__silictsMathKind<T>>;';
 		case 'pow':
-			return 'pow<A extends NativeNumeric, B extends NativeNumeric>(base: A, exponent: B): __silictsPower<__silictsMathKind<A> | __silictsMathKind<B>>;';
+			return 'pow<A extends NativeNumeric, B extends NativeNumeric>(base: A, exponent: B): __silictsReal<__silictsMathKind<A> | __silictsMathKind<B>>;';
 		case 'clz32': return 'clz32(value: u32): int;';
 		case 'imul': return 'imul(left: i32, right: i32): int;';
 		case 'min': case 'max':
@@ -185,7 +185,7 @@ function reason(group, name, kind) {
 		if (group === 'timers.d.ts') return 'Animation-frame timestamp with fractional milliseconds (S15)';
 		if (['getTime', 'valueOf', 'parse', 'UTC'].includes(name)) return 'Invalid dates must retain NaN (S15)';
 		if (['NumberConstructor', 'parseFloat', 'parseInt'].includes(name)) return 'Text conversion retains binary64 precision and NaN (S13)';
-		return 'Binary64 constant (S9, S10)';
+		return 'Explicit binary64 SDK value (S9, S10)';
 	}
 	if (kind === 'u64') return 'Exact cumulative audio frame or byte count';
 	if (kind === 'u32' && group === 'timers.d.ts') return 'Opaque timer identifier (S15)';
@@ -217,15 +217,15 @@ function migrate(file, text, report) {
 	}
 	// NativeNumeric is a constraint, never the type of a stored value.
 	// Preserve the incoming kind through text rendering and through each
-	// shared-data leaf. Unparameterized aliases keep the old f64 default.
+	// shared-data leaf. Use the TypeScript float default only when no kind is supplied.
 	function domainTypes(node) {
 		const ssr = file === 'ssr/index.ts';
 		const name = node.name?.text;
 		if (ts.isTypeAliasDeclaration(node) && (ssr ? name === 'Child' : name === 'SharedScalar' || name === 'SharedValue'))
-			edit(node.name.end, node.name.end, '<N extends NativeNumeric = f64>', 'One numeric kind per stored domain');
+			edit(node.name.end, node.name.end, '<N extends NativeNumeric = f32>', 'One numeric kind per stored domain');
 		if (ssr && ts.isFunctionDeclaration(node)) {
 			if (name === 'each')
-				edit(node.typeParameters.end, node.typeParameters.end, ', N extends NativeNumeric = f64', 'Preserve numeric component output');
+				edit(node.typeParameters.end, node.typeParameters.end, ', N extends NativeNumeric = f32', 'Preserve numeric component output');
 			if (name === 'child' || name === 'attribute')
 				edit(node.name.end, node.name.end, '<N extends NativeNumeric>', 'Format numeric inputs at their own width');
 		}

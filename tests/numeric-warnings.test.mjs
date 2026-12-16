@@ -59,8 +59,10 @@ test('software double promotion follows the destination and suppresses only a re
 	assert.deepEqual(diagnostics(mixed), [[98115, 'y+d']]);
 	assert.deepEqual(diagnostics(mixed, { softwareDouble: false }), [[98109, '(y+d)*2']]);
 	assert.deepEqual(diagnostics(mixed, { ...board, numericWarnings: { 'double-promotion': 'off' } }), [[98109, '(y+d)*2']]);
-	assert.deepEqual(diagnostics('function f(x:i32){const a=Math.sqrt(x);return x+0.5;}'), [[98115, 'Math.sqrt(x)'], [98115, '0.5']]);
-	assert.deepEqual(diagnostics('function f(x:i32,d:f64):f64 {const a:f64=Math.sqrt(x); const b=(x+0.5)*d;return x+0.5;}'), []);
+	assert.deepEqual(diagnostics('function f(x:i32){const a=Math.sqrt(x);return x+0.5;}'), [[98123, 'x'], [98123, 'x']]);
+	assert.deepEqual(diagnostics('function f(x:i32,d:f64):f64 {const a:f64=Math.sqrt(x); const b=(x+0.5)*d;return x+0.5;}'), [[98115, '(x+0.5)*d'], [98123, 'x']]);
+	assert.deepEqual(diagnostics('function f(n:u64){const v=n+0.5;const t=Math.sqrt(n);}'), [[98108, 'n'], [98108, 'n']]);
+	assert.deepEqual(diagnostics('function f(n:u16){const v=n+0.5;const t=Math.sqrt(n);}'), []);
 });
 
 test('known values report the converted or wrapped result', () => {
@@ -97,7 +99,8 @@ test('section 12.6 ring, clamp, mask, kind and exact conversion examples', () =>
 		}
 		declare function moveTo(a:f32,b:f32):void;
 		function draw(x:i32,y:f32){moveTo(x-12.5,y);}
-	`), []);
+	`), [[98123, 'x']]);
+	assert.deepEqual(diagnostics('declare function moveTo(x:f32):void;function draw(x:i32){moveTo(f32(x)-12.5);}'), []);
 	assert.deepEqual(diagnostics(`
 		function scale(value:f32):u8 {if(value>=0&&value<=255)return value;return 0;}
 		function use(n:i32,level:u8,flags:u64,f:f32){

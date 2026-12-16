@@ -11,7 +11,7 @@ import { check, files } from './helpers/numeric-machine.mjs';
 test('machine widths come from the operation and source operands, then convert on store', () => {
 	const r = check('function f(b:u8, i:i32, x:f32, y:f64, co:u32) { const a=b+1; const g=x*0.1; const h=i+3000000000; const z=x+y; const j=co+1; const d:f32=i+0.125; const q=i+0.125; const u=b>>>1; let out:u8=0; const stored=(out=300); out+=b; }');
 	assert.deepEqual(r.codes, []);
-	for (const [name, kind] of Object.entries({a:'i32',g:'f32',h:'i64',z:'f64',j:'u32',d:'f32',q:'f64',u:'u32',stored:'u8'}))
+	for (const [name, kind] of Object.entries({a:'i32',g:'f32',h:'i64',z:'f64',j:'u32',d:'f32',q:'f32',u:'u32',stored:'u8'}))
 		assert.equal(r.bindings[name], kind, name);
 	assert.equal(r.kinds['x*0.1'], 'f32');
 	assert.equal(r.kinds['0.1'], 'f32');
@@ -19,10 +19,26 @@ test('machine widths come from the operation and source operands, then convert o
 	assert.ok([...r.conversions.values()].some(c => c.writeBack && c.from === 'i32' && c.to === 'u8'));
 });
 
+test('single precision is the inferred floating type at either pointer width', () => {
+	for (const pointer of [32, 64]) {
+		const r = check(`function calc(i:int, p:usize, x:f32, d:f64, flag:boolean) {
+			const a=0.125; const b=1e-3; const c=Math.PI; const arr=[0.1,0.2]; const item=arr[0];
+			const sum=p+0.5; const cube=i**3; const root=Math.sqrt(p); const mixed=Math.pow(x,i);
+			const choice=flag?1:0.5; const pi:f64=Math.PI; const y:f64=p+0.0625;
+			const real=Math.sqrt(d); const wide=d+0.25; const exact:f64=Math.sqrt(i); const extra:f64=Math.max(0.25, 1.125);
+		}`, { pointer });
+		assert.deepEqual(r.codes, []);
+		for (const name of ['a','b','c','item','sum','cube','root','mixed','choice'])
+			assert.equal(r.bindings[name], 'f32', name);
+		for (const name of ['pi','y','real','wide','exact','extra']) assert.equal(r.bindings[name], 'f64', name);
+		for (const expr of ['p+0.0625','Math.sqrt(i)','Math.max(0.25, 1.125)']) assert.equal(r.kinds[expr], 'f64', expr);
+	}
+});
+
 test('conditional arms, defaults, unannotated returns, arrays, and trusted Math', () => {
 	const r = check('function add(x:u16){return x+2;} function f(b:boolean,z:f32,v:u16, n=4){ const a=add(v); const c=b?1:0.5; const d:f32=b?0.5:2; const ar=[1,2,3]; const p=ar[1]; const len=Math.sqrt(z); const q=Math.abs(v); const b8=new Uint8Array(4); const k=b8[0]; }');
 	assert.deepEqual(r.codes, []);
-	for (const [name, kind] of Object.entries({a:'i32',c:'f64',d:'f32',n:'i32',p:'i32',len:'f32',q:'u16',k:'u8'}))
+	for (const [name, kind] of Object.entries({a:'i32',c:'f32',d:'f32',n:'i32',p:'i32',len:'f32',q:'u16',k:'u8'}))
 		assert.equal(r.bindings[name], kind, name);
 });
 
@@ -59,7 +75,7 @@ test('generic scalar arguments use a common kind, fixed containers take preceden
 test('source enum width, literal unions and independent uninitialized writes', () => {
 	const r = check('enum E {First=1, Last=0xffffffff} type M=1|2|4; function f(x:E, y:M, v:u32){ let n; n=v; let f; f=0.1; const sum=x+y; const joined=E.First; }');
 	assert.deepEqual(r.codes, []);
-	for (const [key, kind] of Object.entries({x:'u32', y:'i32', n:'u32', f:'f64', sum:'u32', joined:'u32'}))
+	for (const [key, kind] of Object.entries({x:'u32', y:'i32', n:'u32', f:'f32', sum:'u32', joined:'u32'}))
 		assert.equal(r.bindings[key], kind, key);
 	for (const source of ['let n; n=1; n=2.25;', 'function f(n=0){n=1.5;}'])
 		assert.ok(check(source).codes.includes(98016), source);

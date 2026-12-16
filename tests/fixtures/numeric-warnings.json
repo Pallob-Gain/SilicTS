@@ -127,12 +127,12 @@
 	},
 	{
 		"code": 98115,
-		"start": 39,
-		"length": 4,
-		"messageText": "This calculation uses software 'f64'. Convert the integer operand to f32 or specify f64 explicitly.",
-		"source": "function f(x:i32){const n=Math.floor(x*0.42);}",
-		"safe": "function f(x:i32){const n:f64=Math.floor(x*0.42);}",
-		"explicit": "function f(x:i32){const n=Math.floor(f32(x)*0.42);}"
+		"start": 32,
+		"length": 3,
+		"messageText": "This calculation promotes 'f32' to software 'f64'. Convert the 'f64' operand to f32 if that precision is sufficient.",
+		"source": "function f(y:f32,d:f64){const n=y+d;}",
+		"safe": "function f(y:f32,d:f32){const n=y+d;}",
+		"explicit": "function f(y:f32,d:f64){const n=y+f32(d);}"
 	},
 	{
 		"code": 98116,

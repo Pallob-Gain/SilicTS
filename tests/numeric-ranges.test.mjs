@@ -149,11 +149,12 @@ test('operation hazards and write-back conversions retain source spans', () => {
 			const never = level < 0;
 			const item = list[i];
 			const delay = Math.floor(x * 0.42);
+			const wide = i * p;
 		}`, { softwareDouble: true });
 	assert.deepEqual(warnings, [
 		[98102, '300'], [98112, 'x * x'], [98113, 'x / 3'], [98114, '1 / 3'], [98110, '1e40'],
 		[98109, 'p'], [98119, 'level -= 10'], [98119, 'level++'], [98116, '32'], [98117, '-flags'],
-		[98118, '0'], [98105, 'x'], [98120, 'level < 0'], [98121, 'i'], [98115, '0.42'],
+		[98118, '0'], [98105, 'x'], [98120, 'level < 0'], [98121, 'i'], [98123, 'x'], [98115, 'i * p'],
 	]);
 });
 
@@ -254,4 +255,22 @@ test('ordinary assignments distinguish write-back from non-fitting operands', ()
 			b = other + 1;
 		}`).warnings, [[98101, 'b += count'], [98119, 'b + 10'], [98119, '10 + b'],
 			[98101, 'b += 300'], [98101, 'other + 1']]);
+});
+
+test('floating facts use f32 for inferred work and retain explicit wide inputs', () => {
+	const { facts } = check(`
+		function f(i: u64, x: f64) {
+			const small = 1.1;
+			const sine = Math.sin(i);
+			const power = i ** 2;
+			const wide = Math.sin(x);
+		}
+	`);
+	const byText = new Map([...facts].map(([node, value]) => [node.getText(), value]));
+	for (const expr of ['1.1', 'Math.sin(i)', 'i ** 2']) {
+		assert.equal(byText.get(expr)?.kind, 'f32', expr);
+		assert.equal(byText.get(expr).single, true, expr);
+	}
+	assert.equal(byText.get('1.1').lo, Math.fround(1.1));
+	assert.equal(byText.get('Math.sin(x)').kind, 'f64');
 });

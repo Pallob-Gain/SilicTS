@@ -38,10 +38,15 @@ test('source spellings, target widths and promotion preserve storage identity', 
 	assert.equal(usual('isize', 'u32', 32), 'u32');
 	assert.equal(usual('isize', 'u32', 64), 'isize');
 	assert.equal(resultType('**', 'u32', 'i32', 32, 'f32'), 'f32');
-	assert.equal(resultType('**', 'f32', 'i8'), 'f64');
+	assert.equal(resultType('**', 'f32', 'i8'), 'f32');
 	assert.equal(resultType('**', 'f32', 'f32'), 'f32');
-	assert.equal(resultType('**', 'i64', 'i32', 32, 'f32'), 'f64');
-	assert.equal(resultType('pow', 'f32', 'i32'), 'f64');
+	assert.equal(resultType('**', 'i64', 'i32', 32, 'f32'), 'f32');
+	assert.equal(resultType('pow', 'f32', 'i32'), 'f32');
+	assert.equal(resultType('pow', 'i64', 'i32'), 'f32');
+	assert.equal(resultType('pow', 'i64', 'i32', 32, 'f64'), 'f64');
+	assert.equal(resultType('pow', 'f32', 'f64'), 'f64');
+	assert.equal(resultType('sqrt', 'i64'), 'f32');
+	assert.equal(resultType('sqrt', 'i64', undefined, 32, 'f64'), 'f64');
 	assert.equal(resultType('clz32', 'u64'), 'i32');
 	assert.equal(resultType('imul', 'u32', 'u32'), 'i32');
 	assert.throws(() => resultType('clz32', 'f32'), { code: 98022 });
@@ -89,13 +94,13 @@ test('literal families, exact untyped operations and default kinds', () => {
 	for (const [token, kind] of [
 		['-2_147_483_648', 'i32'], ['2147483648', 'i64'], ['0xdead_beef', 'u32'], ['-0x80000000', 'i32'],
 		['0o400', 'i32'], ['0b1010', 'i32'], ['9223372036854775808', undefined], ['0xffffffffffffffff', 'u64'],
-		['0x10000000000000000', undefined], ['1e3', 'f64'], ['2.0', 'f64'], ['Infinity', 'f64'], ['NaN', 'f64'],
+		['0x10000000000000000', undefined], ['1e3', 'f32'], ['2.0', 'f32'], ['Infinity', 'f32'], ['NaN', 'f32'],
 	]) assert.equal(defaultType(literal(token)), kind, token);
 	assert.equal(literal('Math.PI').value, Math.PI);
 	assert.equal(underlyingType([literal('-1'), literal('4294967295')]), 'i64');
 	assert.equal(underlyingType([literal('0'), literal('4294967295')]), 'u32');
 	assert.equal(underlyingType([literal('9007199254740993'), literal('9223372036854775808')]), 'u64');
-	assert.equal(underlyingType([literal('0.5'), literal('1')]), 'f64');
+	assert.equal(underlyingType([literal('0.5'), literal('1')]), 'f32');
 	assert.equal(underlyingType([fold('/', '7', '2')]), 'i32');
 	assert.throws(() => underlyingType([literal('-1'), literal('9223372036854775808')]), { code: 98018 });
 	assert.equal(fold('+', '0xFFFFFFFF', '1').value, 4294967296n);
@@ -133,10 +138,12 @@ test('contextual constants and warnings keep one rounding at the destination', (
 	assert.equal(constantType(f, 'f32'), 'f32');
 	assert.equal(constantType(literal('2'), 'f32', { op: '**' }), 'f32');
 	assert.equal(constantType(literal('2'), 'f32', { op: '<' }), 'i32');
-	assert.equal(constantType(f, 'int'), 'f64');
+	assert.equal(constantType(f, 'int'), 'f32');
+	assert.equal(constantType(f, 'int', { destination: 'f64' }), 'f64');
+	assert.equal(constantType(f, 'f64'), 'f64');
 	assert.equal(constantType(f, 'int', { destination: 'f32' }), 'f32');
-	assert.equal(constantType(f, 'int', { destination: 'f32', operands: ['i64'] }), 'f64');
-	assert.equal(floatingDefault('f32', ['usize'], 64), 'f64');
+	assert.equal(constantType(f, 'int', { destination: 'f32', operands: ['i64'] }), 'f32');
+	assert.equal(floatingDefault('f32', ['usize'], 64), 'f32');
 	assert.equal(commonType([f, 'f32', literal('1')]), 'f32');
 	assert.equal(commonType(['f64', 'f32']), 'f64');
 	for (const op of ['?:', '??', '||', '&&']) {

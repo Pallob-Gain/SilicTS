@@ -31,3 +31,30 @@ test('inference does not use a widened TS result to break recursive dependencies
 		assert.ok(r.codes.includes(98016), write);
 	}
 });
+
+test('inferred writes use single precision unless the operand supplies f64', () => {
+	const r = checkFiles('main.ts', {
+		'input.js': 'export function sample(){return 0.125;}',
+		'main.ts': `import { sample } from "./input.js";
+			function gain(step = 0.2) { return step; }
+			function f(w: u64, exact: f64, values: Float64Array) {
+				let total = 0.0, wide = 0.0;
+				let inferred, sine, power, nested, precise, storage, legacy;
+				total += gain();
+				inferred = gain();
+				sine = Math.sin(w);
+				power = Math.pow(w, 2);
+				nested = Math.sqrt(Math.pow(gain(), w));
+				wide += exact;
+				precise = Math.pow(exact, 2);
+				storage = values[0];
+				legacy = sample();
+			}`,
+	});
+	assert.deepEqual(r.codes, []);
+	for (const name of ['total', 'inferred', 'sine', 'power', 'nested'])
+		assert.equal(r.bindings[name], 'f32', name);
+	for (const name of ['wide', 'precise', 'storage', 'legacy'])
+		assert.equal(r.bindings[name], 'f64', name);
+	assert.ok(check('let index = 0; index += Math.sqrt(2);').codes.includes(98016));
+});

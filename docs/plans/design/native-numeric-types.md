@@ -1,6 +1,6 @@
 # Native primitive numeric types and C++-style conversions (D8, stage N1)
 
-**Status (2026-12-15).** Decided by the user; not implemented. The first part is the
+**Status (2026-12-16).** The N1 preview implements the revised inference rules. The first part is the
 user's guideline and is binding. The second part lists how the lead reads the points
 the guideline leaves open. The [numeric folder](numeric/README.md) turns
 both into the normative specification and the N1 migration plan; where its
@@ -40,11 +40,12 @@ operations into binary64.
 
 ### 2. Automatic type inference
 
-The compiler should infer concrete types wherever possible.
+The compiler should infer concrete types wherever possible. In strict TypeScript, use `f32` for inferred floating-point work so targets with a single-precision FPU can use it. Request `f64` explicitly for higher precision. Existing `f64` operands, data layouts and API signatures keep their width.
 
 ```ts
 let count = 0;           // int
-let temperature = 25.5;  // f64
+let temperature = 25.5;  // f32
+let precise: f64 = 25.5; // f64
 let voltage: f32 = 3.3;  // f32
 let brightness: u8 = 255;
 ```

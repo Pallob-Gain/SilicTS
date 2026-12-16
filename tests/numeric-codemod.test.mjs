@@ -99,6 +99,7 @@ test('S10 Math preserves integer and float kinds and the generated SDK binds in 
 		'counter.value = 2; group[0].value = 3;',
 		'const microseconds = timer.getMicroseconds();',
 		'const fractionSign = Math.sign(0.25);',
+		'const maximum = Math.max(2, 3.5), root = Math.sqrt(2), doubleRoot = Math.sqrt(f64(2));',
 		'const mixed = Math.pow(f32(2), f64(3));',
 		'const base = Math.pow(f32(2), 3), exponent = Math.pow(2.5, f32(3));',
 		'const typed = Math.pow(f32(2), int(3)), adapted = Math.min(1.5, f32(2), u16(3));',
@@ -110,9 +111,10 @@ test('S10 Math preserves integer and float kinds and the generated SDK binds in 
 		'const leading = Math.clz32(1);',
 	];
 	const expected = {
-		counter: 'State<i32>', group: '[State<i32>, State<f64>]', microseconds: 'i64',
-		fractionSign: 'f64', mixed: 'f64', product: 'i32', leading: 'i32',
-		base: 'f32', exponent: 'f32', typed: 'f64', adapted: 'f32',
+		counter: 'State<i32>', group: '[State<i32>, State<f32>]', microseconds: 'i64',
+		maximum: 'f32', root: 'f32', doubleRoot: 'f64',
+		fractionSign: 'f32', mixed: 'f64', product: 'i32', leading: 'i32',
+		base: 'f32', exponent: 'f32', typed: 'f32', adapted: 'f32',
 		buffer: 'Buffer', mapped: 'Uint8Array<ArrayBuffer>', filtered: 'Uint8Array<ArrayBuffer>', reduced: 'u8',
 	};
 	sample.push(...numericTypes.map(kind => 'declare const v_' + kind + ': ' + kind + ';'));
@@ -131,7 +133,7 @@ test('S10 Math preserves integer and float kinds and the generated SDK binds in 
 			const args = ['min', 'max', 'pow'].includes(method) ? value + ', ' + value : value;
 			sample.push('const ' + key + ' = Math.' + method + '(' + args + ');');
 			expected[key] = float ? kind : method === 'sign' ? 'i32' :
-				['abs', 'min', 'max', 'floor', 'ceil', 'round', 'trunc'].includes(method) ? kind : 'f64';
+				['abs', 'min', 'max', 'floor', 'ceil', 'round', 'trunc'].includes(method) ? kind : 'f32';
 		}
 	}
 	assert.deepEqual(bind(sample.join('\n'), false), expected);
@@ -155,11 +157,19 @@ test('the complete generated SDK passes machine expression checks and preserves 
 	}
 	fs.writeFileSync(entry, `
 		import { child, attribute, each, Writer, Child } from '@silicts/ssr';
-		import { Shared, SharedData, Frozen } from '@silicts/thread';
+		import { Shared, SharedData, SharedScalar, SharedValue, Frozen } from '@silicts/thread';
 		declare const sink: Writer;
 		declare const lo: i32;
 		declare const hi: u64;
 		declare const packed: PackedArray<u64>;
+		declare const real: f32;
+		declare const precise: f64;
+		const defaultChild: Child = real;
+		const defaultScalar: SharedScalar = real;
+		const defaultValue: SharedValue = real;
+		const preciseChild: Child<f64> = precise;
+		const preciseScalar: SharedScalar<f64> = precise;
+		const preciseValue: SharedValue<f64> = precise;
 		const signed: Child<i32> = lo;
 		const wide: Child<u64> = hi;
 		child(sink, lo);

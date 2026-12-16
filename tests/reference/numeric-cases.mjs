@@ -47,6 +47,16 @@ function* focused() {
 	yield { op: 'Math.abs', a: operand('i64', -(1n << 63n)) };
 	yield { op: 'Math.sign', a: operand('u64', 1n << 63n) };
 	yield { op: 'Math.sqrt', a: operand('u64', 1n << 63n), to: 'f32' };
+	for (const to of [undefined, 'f64']) {
+		yield { op: 'Math.sqrt', a: operand('i64', 3), to };
+		for (const op of ['**', 'Math.pow']) {
+			yield { op, a: operand('u64', 9223372586610589697n), b: operand('i32', 1), to };
+		}
+	}
+	for (const kind of ['f32', 'f64']) {
+		yield { op: 'Math.pow', a: operand(kind, 2), b: operand('u64', 3) };
+		yield { op: '**', a: operand('i64', 2), b: operand(kind, 3) };
+	}
 	yield { op: 'Math.sqrt', a: operand('u32', 1n << 31n), to: 'f32' };
 	yield { op: 'Math.pow', a: operand('i32', 2), b: operand('i32', 3), to: 'f32' };
 	yield { op: 'Math.pow', a: operand('i32', 2), b: operand('i64', 3), to: 'f32' };
@@ -54,7 +64,9 @@ function* focused() {
 	yield { op: 'Math.max', a: operand('f32', -0) };
 	// Transcendental functions use exact landmarks until step 9 pins
 	// the portable math library for the three executors.
-	for (const op of ['sin', 'cos', 'tan', 'log', 'exp']) yield { op: 'Math.' + op, a: operand('f32', op === 'log' ? 1 : 0) };
+	for (const op of ['sin', 'cos', 'tan', 'log', 'exp']) {
+		for (const kind of ['f32', 'i64', 'f64']) yield { op: 'Math.' + op, a: operand(kind, op === 'log' ? 1 : 0) };
+	}
 	for (const op of ['**', '**=', 'Math.pow']) yield { op, a: operand('i16', 4), b: operand('i32', 3) };
 	for (const value of [0.1, -0, 1e-6, 1e-7, 1e21, 2 ** -149, 3.4028234663852886e38]) yield { op: 'format', a: operand('f32', value) };
 	yield { op: 'format', a: operand('u64', 18446744073709551615n) };
@@ -146,7 +158,7 @@ export function* numericCases({ full = false } = {}) {
 // Generate matching source probes for the later interpreter/AOT gates.
 // Each trap can be compiled in isolation. Keep the result on a known
 // source line so its reported location is checkable in either form.
-export function sourceForms({ op, a, b, to, radix, pointer = 32 }) {
+export function sourceForms({ op, a, b, to, radix }) {
 	function make(packed) {
 		function input({ kind, value }) {
 			if (kind === 'string') {
@@ -161,7 +173,11 @@ export function sourceForms({ op, a, b, to, radix, pointer = 32 }) {
 		const rhs = b && input(b);
 		let expression;
 		let prelude = '';
-		let type = '';
+		// An explicit destination selects precision when all inputs are integers.
+		// Keep typed float results observable before any storage conversion.
+		const contextual = floating(to) && !floating(a.kind) && !floating(b?.kind) &&
+			['**', 'Math.pow', 'Math.sqrt', 'Math.sin', 'Math.cos', 'Math.tan', 'Math.log', 'Math.exp'].includes(op);
+		let type = contextual ? ': ' + to : '';
 		if (op === 'implicit') {
 			type = ': ' + to;
 			expression = lhs;
@@ -169,10 +185,6 @@ export function sourceForms({ op, a, b, to, radix, pointer = 32 }) {
 		else if (to && ['wrap', 'saturate', 'trunc', 'tryFrom', 'parse'].includes(op)) {
 			expression = to + '.' + op + '(' + lhs + (radix === undefined ? '' : ', ' + radix) + ')';
 		} else if (op.startsWith('Math.')) {
-			// Observe the operation before storage. The 64-bit case
-			// already selects f64, so a narrowing store would hide its bits.
-			const wide = operand => operand.kind.endsWith('64') || (pointer === 64 && operand.kind.endsWith('size'));
-			if (to && !wide(a) && !(b && wide(b))) type = ': ' + to;
 			expression = op + '(' + lhs + (b ? ', ' + rhs : '') + ')';
 		} else if (op === 'format') expression = 'String(' + lhs + ')';
 		else if (op === 'truthy') expression = lhs + ' ? true : false';

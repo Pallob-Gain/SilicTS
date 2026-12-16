@@ -186,7 +186,7 @@ template<class A> void unary(const string& op, A a, bool single) {
 		if (op == "abs") return emit(A(a < 0 ? -a : a));
 		if (op == "sign") return emit((a > 0) - (a < 0));
 		if (op == "trunc" || op == "floor" || op == "ceil" || op == "round") return emit(a);
-		if (single && sizeof(A) < 8) return unary(op, float(a), false);
+		if (single) return unary(op, float(a), false);
 	} else {
 		if (op == "abs") return emit(fabs(a));
 		if (op == "sign") return emit(a == 0 || isnan(a) ? a : copysign(A(1), a));
@@ -234,7 +234,9 @@ template<class A, class B> void binary(string op, A a, B b, bool single) {
 	if (op == "-") return finish(a - b);
 	if (op == "*") return finish(a * b);
 	if (op == "pow" || op == "**") {
-		if (single && integral && sizeof(A) < 8 && sizeof(B) < 8) return finish(pow(float(a),float(b)));
+		// C++ promotes mixed float/integer pow to double. Select the float
+		// overload explicitly when the operands or integer default require it.
+		if (is_same_v<R, float> || (integral && (single || store))) return finish(pow(float(a),float(b)));
 		return finish(pow(a,b));
 	}
 	if constexpr (integral) {
@@ -333,7 +335,7 @@ function encode({ op, a, b, to, pointer = 32, radix }) {
 	const arg = text ? (Buffer.from(a.value).toString('hex') || '-') : asBits(a, pointer);
 	const conversion = to && ['implicit', 'checked', 'saturate', 'wrap', 'tryFrom', 'trunc', 'parse'].includes(op);
 	const target = conversion ? 10 + typeIndex(to, pointer) : b ? typeIndex(b.kind, pointer) : -1;
-	return [op.replace(/^Math\./, ''), left, arg, target, b ? asBits(b, pointer) : 0, text ? radix ?? 0 : Number(to === 'f32')].join(' ');
+	return [op.replace(/^Math\./, ''), left, arg, target, b ? asBits(b, pointer) : 0, text ? radix ?? 0 : Number(to !== 'f64')].join(' ');
 }
 
 export function resultBits(value, pointer = 32) {

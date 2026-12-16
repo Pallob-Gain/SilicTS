@@ -70,12 +70,36 @@ test('binary rounding uses the exact integer or decimal, including subnormal tie
 	assert.equal(convert(typed('f64', 3 * 2 ** -150), 'f32').value, 2 ** -148);
 	assert.equal(op('Math.sqrt', typed('f64', Number.MIN_VALUE)).value, 2 ** -537);
 	assert.equal(op('Math.sqrt', typed('f32', -0)).value, -0);
-	for (const pointer of [32, 64]) {
-		assert.equal(evaluate({ op: 'Math.sqrt', a: typed('usize', 3n), to: 'f32', pointer }).kind, 'f' + pointer);
-	}
 	assert.equal(op('%', typed('f32', -4), typed('f32', 2)).value, -0);
 	assert.equal(format(typed('f32', Math.fround(0.1))), '0.1');
 	assert.equal(format(typed('f32', Math.fround(1e-6))), '0.000001');
+});
+
+test('real math with integer inputs defaults to f32 at both pointer widths and respects explicit f64', () => {
+	for (const pointer of [32, 64]) {
+		const root = { op: 'Math.sqrt', a: typed('usize', 3n), pointer };
+		assert.deepEqual(evaluate(root), typed('f32', Math.fround(Math.sqrt(3))));
+		assert.deepEqual(evaluate({ ...root, to: 'f32' }), evaluate(root));
+		assert.deepEqual(evaluate({ ...root, to: 'f64' }), typed('f64', Math.sqrt(3)));
+	}
+	const wide = typed('u64', 9223372586610589697n);
+	for (const operator of ['**', 'Math.pow']) {
+		const power = { op: operator, a: wide, b: typed('i32', 1n) };
+		assert.equal(resultBits(evaluate(power)), 'f32:' + 0x5f000001);
+		assert.deepEqual(evaluate({ ...power, to: 'f64' }), typed('f64', Number(wide.value)));
+		for (const to of ['f32', 'f64']) {
+			const { literal, packed } = sourceForms({ ...power, to });
+			for (const probe of [literal, packed]) assert.ok(probe.source.startsWith('const actual: ' + to + ' = '));
+		}
+		for (const kind of ['f32', 'f64']) {
+			const real = typed(kind, 2), integer = typed('i64', 3n);
+			assert.deepEqual(op(operator, real, integer), typed(kind, 8));
+			assert.deepEqual(op(operator, integer, real), typed(kind, 9));
+			const to = kind === 'f32' ? 'f64' : 'f32';
+			assert.deepEqual(evaluate({ op: operator, a: real, b: integer, to }), typed(kind, 8));
+		}
+		assert.deepEqual(op(operator, typed('f32', 2), typed('f64', 3)), typed('f64', 8));
+	}
 });
 
 test('implicit, checked, wrapping, saturating and truncating casts remain distinct', () => {

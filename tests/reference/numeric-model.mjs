@@ -284,12 +284,10 @@ export function evaluate({ op, a, b, to, pointer = 32, radix }) {
 	if (['floor', 'ceil', 'round', 'trunc'].includes(op)) return isFloat ? result(a.kind, Math[op](x)) : a;
 	if (['sqrt', 'sin', 'cos', 'tan', 'exp', 'log', 'pow', '**'].includes(op)) {
 		const power = op === 'pow' || op === '**';
-		// §2.5: an f32 destination cannot narrow a 64-bit integer operand
-		// before the operation. The store to that destination is separate.
-		const narrow = input => integerBounds(input.kind, pointer).bits < 64;
-		const single = (!isFloat && to === 'f32' && narrow(a) && (!b || narrow(b)))
-			|| (a.kind === 'f32' && (!power || b.kind === 'f32'));
-		const kind = single ? 'f32' : 'f64';
+		// Typed floats determine the operation width. Only all-integer
+		// inputs can take a wider floating default from the destination.
+		const wide = a.kind === 'f64' || b?.kind === 'f64' || (!isFloat && to === 'f64');
+		const kind = wide ? 'f64' : 'f32';
 		const left = convert(a, kind, pointer).value;
 		if (op === 'sqrt') return result(kind, squareRoot(left, kind));
 		// Portable transcendental library selection is a step 9 gate. Only

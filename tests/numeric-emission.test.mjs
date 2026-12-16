@@ -11,6 +11,11 @@ import { allocateFunction } from '../compiler/registers.mjs';
 import { programTypes } from '../compiler/types.mjs';
 
 const scalar = (primitive, bits = '1') => ({ primitive, bits });
+function single(value) {
+	const bytes = Buffer.alloc(4);
+	bytes.writeFloatLE(value);
+	return scalar(9, String(bytes.readUInt32LE()));
+}
 
 // Compile actual checked ASTs without passing the public package switch.
 // The register sink supplies fixed inputs in place of a caller's argument window.
@@ -348,11 +353,28 @@ test('floating rounding and sign keep the source width until the final store', (
 
 test('floating Math folds literals at their selected width including negative zero and half ties', () => {
 	const run = fixtures(`const a=Math.round(-0.5); const c=Math.round(-1.5); const e=Math.ceil(-0.2);
-		const g=Math.floor(-0.2); const h=Math.sign(-0.0); const j=Math.trunc(-0.8);`);
+		const g=Math.floor(-0.2); const h=Math.sign(-0.0); const j=Math.trunc(-0.8);
+		const k=Math.round(0.499999999); const l:f64=Math.round(0.499999999); const r:f64=Math.sign(-0.0);`);
 	for (const [name, value] of Object.entries({ a: -0, c: -1, e: -0, g: -1, h: -0, j: -0 })) {
 		assert.deepEqual(run(name).ops, []);
-		assert.deepEqual(run(name).constants, [value]);
+		assert.deepEqual(run(name).constants, [single(value)]);
 	}
+	assert.deepEqual(run('k').constants, [single(1)]);
+	assert.deepEqual(run('l').constants, [0]);
+	assert.deepEqual(run('r').constants, [-0]);
+});
+
+test('inferred decimals and wide integer mixing stay single unless double precision is requested', () => {
+	const run = fixtures(`const a=0.1; const c=u*0.25; const e:f64=i+0.125; const g=d+0.25;
+		const h=x+0.1; const j:f64=x*0.5; const k=i<16777217.0; const l=u+0.0001;`);
+	assert.deepEqual(run('a').constants, [single(0.1)]);
+	assert.deepEqual(run('c').ops, [[M.CONVERT, 9], [M.MUL, 9]]);
+	assert.deepEqual(run('e').ops, [[M.CONVERT, 0], [M.ADD, 0]]);
+	assert.deepEqual(run('g').ops, [[M.ADD, 0]]);
+	assert.deepEqual(run('h').ops, [[M.ADD, 9]]);
+	assert.deepEqual(run('j').ops, [[M.MUL, 9], [M.CONVERT, 0]]);
+	assert.deepEqual(run('k').constants[1], scalar(6, '16777216'));
+	assert.equal(run('l').rep, REP.F32);
 });
 
 test('integer Math stays native for rounding, sign and multiplication and wraps clz32 input', () => {

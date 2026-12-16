@@ -2,12 +2,12 @@
 
 # SilicTS numeric types
 
-**Status.** Normative specification for decision D8, written by the numeric study
- (2026-12-15) as the future `docs/numeric-types.md`. Not implemented.
+**Status.** Normative specification for decision D8, written on 2026-12-15
+for the N1 preview. Public UVM38 builds retain their existing numeric rules.
 The binding source is the user's guideline in `../native-numeric-types.md`
 ("guideline" below, with its section number). The landing order is in `migration.md`.
 Every choice on a point that the guideline leaves open is listed in `decisions.md`.
-Revised on 2026-12-15 after a correctness review and a performance review.
+Revised on 2026-12-16 to make `f32` the strict TypeScript floating default.
 
 **Language of this document.** *Must* marks a rule. A *warning* is a compile-time message
 that does not stop a build by default. An *error* stops the build. *Fatal* is a run-time
@@ -19,6 +19,12 @@ the tree of 2026-12-15.
 
 Each topic starts with a table: what the guideline requires, what C++ does and its
 pitfall, what SilicTS does today, the rule, and the reason. The exact rules follow.
+
+**Choosing precision in strict TypeScript.** A floating expression with no other precision
+information defaults to `f32`. Declare `f64` where the additional precision matters.
+Integer arithmetic keeps its own rules. JavaScript keeps ECMAScript binary64 arithmetic
+([section 19](#19-plain-javascript-files)). SDK and native signatures, typed JSON, arrays and data
+views keep the widths specified by their declarations or formats.
 
 ## Contents
 
@@ -110,7 +116,7 @@ Appendices: [A. Reference algorithms](#appendix-a-reference-algorithms),
    numeric type. C++ converts `bool` to `int`; TypeScript rejects that, and SilicTS keeps
    the TypeScript rule.
 8. **Enums.** The underlying type of a numeric enum is the first of `i32`, `u32`, `i64`,
-   `u64` that holds every constant member, or `f64` if a member has a fraction. A computed
+   `u64` that holds every constant member, or `f32` if a member has a fraction. A computed
    member converts to the underlying type. An enum value takes part in arithmetic with its
    underlying type.
 9. **Numeric literal types** (`1 | 2 | 4`) have an underlying type by the same rule. The
@@ -159,7 +165,7 @@ Every constant has an exact value and one of three families.
 |---|---|---|
 | decimal | a literal without `.`, exponent or radix prefix | the first of `i32`, `i64` that holds the value |
 | bits | a `0x`, `0b` or `0o` literal | the first of `i32`, `u32`, `i64`, `u64` that holds the value |
-| floating | a literal with `.` or an exponent, `NaN`, `Infinity`, `Math` constants | `f64` |
+| floating | a literal with `.` or an exponent, `NaN`, `Infinity`, `Math` constants | `f32` |
 
 `1e3` and `2.0` are floating. A `-` directly before a literal belongs to it, so
 `-2147483648` is an `i32`. If no type in the row holds the value, the constant has **no
@@ -177,10 +183,13 @@ default type**; using it where a default type is needed is error 98018 ("annotat
 2. `~ << >> >>> & | ^` work in the operands' default types with the rules of
    [section 7](#7-integer-arithmetic), and the result takes its family by the same rule.
    So `1 << 31` is `-2147483648` and `~0x80000000` is `0x7FFFFFFF`, as in C++20.
-3. `**` is exact and takes its family by the same rule. (With a floating operand it is not a
-   constant but an `f64` value, because its result is not correctly rounded.)
-4. If an operand is floating, an integer operand becomes `round64` of its value and the
-   operation is one correctly rounded binary64 operation.
+3. An integer constant raised to a non-negative integer constant with `**` is exact and
+   takes its family by the same rule. Other powers follow [4.3](#43-operators-outside-the-table).
+4. If an operand of `+ - * / %` is a floating constant, an integer constant becomes
+   `round64` of its value and each operation is one correctly rounded binary64 operation.
+   Constant evaluation is independent of the destination. Keep an unsuffixed literal's
+   source digits and fold each all-constant subtree before applying [2.4](#24-constant-to-destination).
+   For example, `16777216.0 + 1.0 - 16777216.0` folds to 1 before a store to `f32`.
 5. An integer constant division with a remainder (`1 / 3`, `10 / 4`) gives warning 98114.
 
 ### 2.4 Constant to destination
@@ -194,6 +203,7 @@ default type**; using it where a default type is needed is error 98018 ("annotat
 | floating, any other | integer | the float-to-integer rule of [5.1](#51-results) | 98106 with the value: `let n: int = 3.7` stores 3 |
 | floating, one literal | `f32` | `round32` of the decimal text | 98110, only if it becomes an infinity or 0 |
 | floating, computed | `f32` | `round32` of the binary64 value | the same |
+| floating | `f64` | `round64` of the literal text or the computed binary64 value | none |
 
 ### 2.5 Constant next to a typed operand
 
@@ -207,20 +217,35 @@ default type**; using it where a default type is needed is error 98018 ("annotat
    `?:`, `??`, `||` and `&&`, and to `Math.min`, `Math.max` and `**`. An annotated
    `const K: f64 = 0.1` is typed and does not adapt.
 3. Next to an `f64`, a floating constant is `f64`.
-4. Next to an **integer**, a floating constant takes the **floating default** of its
-   expression. That is `f32` if the expression has an `f32` destination
-   ([5.2](#52-where-implicit-conversions-apply)) and contains no `f64`, `i64` or `u64` operand;
-   otherwise it is `f64`. (A clock in `i64` needs more digits than `f32` has before something is
-   subtracted from it, so 64-bit operands keep the C++ result.) With an `int` `x`, `context.moveTo(x - 12.5, top)` runs in the FPU
-   when the parameters are `f32`, and `const y = x - 12.5` is an `f64`, as in C++.
+4. With an **integer** operand, including `i64` or `u64`, a floating constant takes
+   the **floating default**. Choose `f32` unless an explicit `f64` destination supplies the
+   precision of this otherwise untyped floating expression
+   ([5.2](#52-where-implicit-conversions-apply)). An integer's width never selects `f64`.
+   When arithmetic converts an integer to a float, apply 98108 or 98123 if exactness
+   is unproven. Comparisons preserve the integer ([8.1](#81-ordering)).
 5. If **all arms** of `?:`, `??`, `||` or `&&` are constants and the expression has a numeric
    destination, each arm converts directly to the destination by
    [2.4](#24-constant-to-destination). `const open: f32 = blink ? 0.12 : 1` stores
    `f32(0.12)` or `f32(1)` without a double step and without a warning.
 
-For rule 4, an expression is the tree of arithmetic operators, unary operators, parentheses,
-arms, and arguments of `Math` functions that keep the kind, between the constant and the
-destination. Other call arguments, indexes and explicit conversions start a new expression.
+Rule 4 applies through arithmetic operators, parentheses, conditional arms and `Math`
+functions that preserve or select a floating kind. Other call arguments, indexes and
+explicit conversions start a new expression. A declared destination can resolve a missing
+precision only. A typed `f64` operand selects `f64` for its arithmetic operation, even at
+an `f32` destination. A later store to `f64` widens a result already computed in `f32`.
+
+```ts
+function scale(ticks: i64, gain: f32) {
+    const a = ticks * 0.5               // f32, 98108 for unproven i64 precision
+    const b: f64 = ticks * 0.5          // f64, 98108 still applies outside the exact range
+    const c: f64 = gain * 0.5           // f32 multiplication, then exact widening
+    const d = gain * f64(0.5)           // f64 multiplication
+    const e: f64 = ticks / 2            // integer division, then conversion to f64
+}
+```
+
+For two large timestamps, subtract them as integers before converting their difference.
+This preserves low bits that converting each timestamp separately could lose.
 
 *Reason for rules 2, 4 and 5.* C++ needs the suffix `0.1f`, which TypeScript does not have, so
 the operand or the destination must supply it. This is the contextual typing that guideline 2
@@ -263,7 +288,7 @@ annotation, the first matching rule decides.
    `: f32` would drop the fraction at every call.
 7. **Array literal without context.** The [common type](#44-common-type) of the elements;
    if all are integer constants, the first ladder type that holds them all. `[1, 2.5]` is
-   `f64[]`. Later stores convert and do not change the element type. A property of an
+   `f32[]`. Later stores convert and do not change the element type. A property of an
    object literal has the type of its value, or the default type of a constant.
 8. **Return type without annotation.** The common type of all returned expressions. A
    function that returns only constants has the common type of their default types.
@@ -345,18 +370,17 @@ offers both.
 **Floating bindings.** If the initializer is a floating constant, the same paths and leaves
 apply, and only typed **floating** leaves and values count:
 
-- `f64` if any of them is `f64`;
-- otherwise `f32` if at least one is `f32`;
-- otherwise `f64`. Constants and integers alone decide nothing, so `let temperature = 25.5` is
-  `f64` (guideline 2).
+- Choose `f64` if a typed `f64` reaches the binding.
+- Otherwise choose `f32`, including when all writes are constants or integers.
+  Both `let temperature = 25.5` and `let sum = 0.0` start with `f32` precision.
 
 Bindings that depend on each other are solved together ([A.3](#a3-types-of-unannotated-bindings)).
 All start *open*; an open operand gives way to the other operand; a binding only moves from open to
-`f32` to `f64`; a binding that stays open becomes `f64`. So with `f32` samples `x`, the filter
+`f32` to `f64`; a binding that stays open becomes `f32`. So with `f32` samples `x`, the filter
 `let y1 = 0.0; const y = 0.2 * x + 0.8 * y1; y1 = y` runs in `f32`, and so does
 `let sum = 0.0; sum += samples[i]`.
 
-*Verified.* These rules were written as code with a small evaluator
+*Earlier inference checks.* The original rules were written as code with a small evaluator
 (`out/numeric/final/infer.mjs`). 35 goldens pass. 21 common checksum, hash and random-number
 programs either give the values that Node prints (15) or ask for an annotation (6); none gives
 another value. Without `bitwise` or without `unsigned`, some of them do.
@@ -375,7 +399,7 @@ one of these holds:
 
 It is **not** reported for an integral floating constant (`x = 2.0`), for a fractional
 initializer with later whole values, or for `flag ? 10 : 10.5`, which has the one common
-type `f64` ([expr.cond]/7.2). Today's checker reports the last case.
+type `f32` in the absence of an explicit destination. Today's checker reports the last case.
 
 ## 4. Promotions and usual arithmetic conversions
 
@@ -459,10 +483,11 @@ target: 12 x 12 names with `+ - * / % & | ^ ?: << >>`. Clang 20.1.8 for x86-64 (
   ([7.3](#73-shifts)).
 - **Comparisons** do not use the table
   ([section 8](#8-comparison-equality-keys-and-switch)).
-- **`**`** gives `f32` if both operands are `f32`, or one is and the other is a constant. Two
-  integers give the floating default ([2.5](#25-constant-next-to-a-typed-operand), rule 4): `f64`,
-  like `std::pow` (k), or `f32` for an `f32` destination. Otherwise it gives `f64`. An integer power
-  is written with multiplications or shifts.
+- **Exponentiation** (`**`) follows [2.3](#23-operations-on-constants) for exact integer
+  constant powers. Otherwise it follows `Math.pow`. A typed `f64` operand gives `f64`.
+  With a typed `f32` operand and no `f64` operand it gives `f32`, including for a mixed
+  integer exponent. With only integers or untyped constants it takes the
+  [floating default](#25-constant-next-to-a-typed-operand).
 - **`+` with a string** is concatenation ([section 13](#13-text)).
 
 ### 4.4 Common type
@@ -513,9 +538,10 @@ instructions; plain `fptosi` is undefined outside the range and must not be used
 
 ### 5.2 Where implicit conversions apply
 
-In each row the source expression keeps its own type (only its constants may adapt to the
-destination, [2.5](#25-constant-next-to-a-typed-operand)), and its result converts to the
-destination by [5.1](#51-results), with the warnings of [section 11](#11-warnings).
+The destination can guide constants and otherwise untyped floating operations
+([2.5](#25-constant-next-to-a-typed-operand)). Typed operations keep their own precision.
+Convert the result to the destination by [5.1](#51-results) with the warnings of
+[section 11](#11-warnings).
 
 | Context | Destination type | Notes |
 |---|---|---|
@@ -554,7 +580,7 @@ has the old value. The result converts back to the type of `x`.
 let level: u8 = 250;
 level += 10;          // 260 in i32, stored as 4; warns (98119) unless level is proven <= 245
 let n: int = 10;
-n *= 1.5;             // 15 in f64; converting it back to int warns (98106)
+n *= 1.5;             // 15 in f32, then conversion to int under the usual write-back rules
 ```
 
 The write back has its own warning rule in [11.3](#113-write-back).
@@ -754,7 +780,10 @@ Operands with different signedness:
 
 `< <= > >=` on any two kinds compare the exact real values. If an operand is NaN the result
 is false. A constant first adapts by [2.5](#25-constant-next-to-a-typed-operand), so
-`ratio > 0.1` with an `f32` `ratio` is an `f32` comparison.
+`ratio > 0.1` with an `f32` `ratio` is an `f32` comparison. Against an integer, round a
+floating literal to `f32` and compare the exact integer to that selected value. For
+`n: i64` holding 16,777,217, `n > 16777217.0` is true because the literal rounds to
+16,777,216. With `n > f64(16777217.0)` it is false. No conversion of `n` is required.
 
 | Operands | Code on the LX7 |
 |---|---|
@@ -843,8 +872,8 @@ comparator `(a, b) => a - b` can wrap for 32-bit values; documentation recommend
 | `sign(x)` | `int`: -1, 0, 1 | `f32` | `f64` |
 | `min(a, …)`, `max(a, …)` | [common type](#44-common-type) of all arguments | same | same |
 | `floor`, `ceil`, `round`, `trunc` | `T`, the same value; 98113 if the argument is a quotient that they would round differently | `f32` | `f64` |
-| `sqrt`, `sin`, `cos`, `tan`, `log`, `exp` | the floating default ([2.5](#25-constant-next-to-a-typed-operand), rule 4): `f32` for an `f32` destination, otherwise `f64` with 98115 on a board | `f32` | `f64` |
-| `pow(a, b)` and `a ** b` | the same for two integers | `f32` if both are `f32` | `f64` |
+| `sqrt`, `sin`, `cos`, `tan`, `log`, `exp` | [floating default](#25-constant-next-to-a-typed-operand), `f32` unless `f64` is explicit | `f32` | `f64` |
+| `pow(a, b)` and nonconstant `a ** b` | the same for two integers | `f32` unless a typed operand is `f64` | `f64` |
 | `clz32(x)` | `int`; the argument converts to `u32` by `wrap` | error 98022 | error 98022 |
 | `imul(a, b)` | `int`; the arguments convert to `i32` by `wrap` | error 98022 | error 98022 |
 
@@ -853,8 +882,10 @@ comparator `(a, b) => a - b` can wrap for 32-bit values; documentation recommend
   is required.
 - `round` rounds halves toward +Infinity, as JavaScript does. (C's `round` rounds them away
   from zero (k).)
-- Constants adapt to an `f32` argument by [2.5](#25-constant-next-to-a-typed-operand). A
-  floating constant alone is `f64`.
+- Constants follow [2.5](#25-constant-next-to-a-typed-operand). With integer `n`,
+  `Math.sqrt(n)`, `Math.pow(n, 2)` and `Math.sin(0.5)` each default to `f32`.
+  `const root: f64 = Math.sqrt(n)` selects `f64`. An existing `f32` argument
+  fixes the unary operation at `f32` even when its result is stored in `f64`.
 - `floor`, `ceil`, `round` and `trunc` of a float return a **float**, as in C++. Storing
   the result in an integer warns only about the range (98107). Write
   `int.saturate(Math.round(x))`, or test the range first. The generated code is the same:
@@ -917,12 +948,12 @@ Messages show example values. "Proven" refers to section 12. **All are on by def
 | 98108 `int64-to-float` | 64-bit integer to `f32` or `f64`, not proven exact; integer constant that is rounded | `Implicit conversion from 'i64' to 'f32' is exact only up to 16777216. Subtract or divide in 'i64' first, or use f32(x).` |
 | 98123 `int32-to-f32` | 32-bit integer to `f32`, not proven exact | `Implicit conversion from 'i32' to 'f32' is exact only up to 16777216. Use f32(x), or a 16-bit source type.` |
 | 98109 `float-precision` | `f64` to `f32`, value not proven to be an exact `f32` | `Implicit conversion from 'f64' to 'f32' keeps about 7 of 16 digits. Use f32(x) if this is intended.` |
-| 98110 `constant` | floating constant that becomes an infinity or 0 as `f32` | `1e40 is too large for 'f32' and becomes Infinity.` |
+| 98110 `constant` | finite, nonzero floating constant that becomes an infinity or 0 as `f32` | `1e40 is too large for 'f32' and becomes Infinity.` |
 | 98111 `overflow` | typed arithmetic proven to wrap for every input; or an explicit checked conversion proven to fail | `This 'i32' multiplication always overflows: 1000000 * 10000 becomes 1410065408. Convert one operand with i64(x).` |
 | 98112 `late-widening` | a 32-bit `* + - <<`, not proven free of overflow, converts to a 64-bit type or `f64` | `This product is computed in 'i32' and can wrap before it becomes 'i64'. Convert one operand first: i64(a) * b.` |
 | 98113 `integer-quotient` | a non-constant integer quotient, not proven exact, that converts to a float, is the other operand of a floating operation, is the argument of `ceil` or `round`, is the argument of `floor` and not proven to have a non-negative dividend and a positive divisor, or is written into text or JSX; also through an unannotated binding that is used in such a place. Never for `trunc`. | `Both operands are integers, so the fraction is lost before the result becomes 'f32'. Write f32(a) / b, or int(a / b) if this is intended.` For a rounding function: `The integer division already rounds toward zero, so Math.ceil has no effect. Write (a + b - 1) / b, or Math.ceil(f32(a) / b).` |
 | 98114 `integer-quotient` | constant integer division with a remainder | `1 / 3 is an integer division and gives 0. Write 1.0 / 3.` |
-| 98115 `double-promotion` | only on targets without binary64 hardware: (a) a typed `f32` operand converts to `f64` because of a typed `f64` operand; (b) a `Math` function or `**` gives `f64` only because its arguments are integers; (c) a floating constant next to an integer operand gives `f64`. Cases (b) and (c) are silent if the destination is declared `f64`, or if another operand is a typed `f64`. Reported once per expression, at the constant or the call | `This multiplication runs in software 'f64' because 0.42 meets an 'int'. Write f32(x) * 0.42, or f64(x) if you need the precision.` |
+| 98115 `double-promotion` | On targets without binary64 hardware, a typed `f32` operand promotes to `f64` through a typed `f64` operand. Report once per expression. An explicit `f64` destination alone does not trigger this warning. | `This calculation promotes 'f32' to software 'f64'. Convert the 'f64' operand to f32 if that precision is sufficient.` |
 | 98116 `shift-count` | count proven outside `0..bits-1` | `Shift count 40 is outside 0..31 for 'i32'. Only its low 5 bits are used: 8.` |
 | 98117 `unsigned-negation` | unary `-` on `u32`, `u64` or `usize`, not proven 0 | `Negating a 'u32' wraps: 1 becomes 4294967295. Convert first: -i64(x).` |
 | 98118 `zero-divisor` | integer divisor proven 0 | `This division always fails, because the divisor is 0.` |
@@ -1665,7 +1696,7 @@ floatingBinding(x):
 solve:
   integer bindings start with the default type of the initializer, floating ones with open
   repeat: compute every binding again from the current types, until nothing changes
-  every binding that is still open becomes f64 and stays f64; repeat once more
+  every floating binding that is still open defaults to f32, then repeat until stable
   run integerBinding for 32-bit and 64-bit pointers; different names are error 98016
 ```
 
@@ -1679,9 +1710,9 @@ if the other operand is a constant or an integer. Types only move up (`i32` to `
 |---|---|---|---|
 | B1 | A whole literal too large for `int` takes the first of `i32`, `i64` | Unchanged for decimal literals. Hex, binary and octal literals take the first of `i32`, `u32`, `i64`, `u64`. | The decision cites the C++ literal rule, and [lex.icon] Table 8 makes this difference. With `i64`, a mask such as `0xEDB88320` would turn a CRC loop into 64-bit code. |
 | B2 | Open: overflow inside constant expressions | Exact; the result then takes the literal rule. This also holds for unsigned literals, where C++ has a defined, different result: `0xFFFFFFFF + 1` is 4294967296 here and 0 in C++. | Signed overflow is undefined in C++, and Clang only warns ("overflow in expression; result is 1410065408"), so for `int` there is no C++ result to keep. Go evaluates constants exactly. `30 * 24 * 3600 * 1000` is 2,592,000,000. For unsigned literals, one rule for all constants is worth more than a wrapped constant that nobody wants. |
-| B3 | Mixed whole and fractional writes ask for an annotation "as error 98016 does today" | Only if the **initializer is whole** and a write can have a fraction. `flag ? 10 : 10.5` and `let x = 0.5; x = 1` are `f64`, and `let w = 0; w = Math.floor(a * b)` is `int`, without an error. 98016 is new for a 32-bit hash that no 32-bit type holds (3.2) and for a type that depends on the pointer width. | Nothing is lost in the first cases, and C++ gives `double` ([expr.cond]/7.2). Guideline 2 asks for an annotation only if the type is *genuinely* ambiguous. In the new cases a silent choice gives wrong checksums (`out/numeric/final/infer-test.mjs`) or a program that compiles for one target only. |
+| B3 | Mixed whole and fractional writes ask for an annotation "as error 98016 does today" | Only if the **initializer is whole** and a write can have a fraction. `flag ? 10 : 10.5` and `let x = 0.5; x = 1` are `f32`, and `let w = 0; w = Math.floor(a * b)` is `int`, without an error. 98016 is new for a 32-bit hash that no 32-bit type holds (3.2) and for a type that depends on the pointer width. | Nothing is lost in the first cases, and C++ gives `double` ([expr.cond]/7.2). Guideline 2 asks for an annotation only if the type is *genuinely* ambiguous. In the new cases a silent choice gives wrong checksums (`out/numeric/final/infer-test.mjs`) or a program that compiles for one target only. |
 | B4 | Implicit narrowing warns unless proven safe | **Unchanged.** An earlier draft made `level += 10` on a `u8` silent by default. It now warns by default, with its own code (98119, or 98104 for an inferred type) so that a project can switch it off. | Guidelines 3 and 4 name these conversions and ask for a default warning. The C++ precedent (GCC's `-Warith-conversion`, a silent Clang) justifies a separate code, not silence. The examples have four such places. |
-| B5 | Open: type of a fractional constant next to an `f32` or an integer | `f32` next to an `f32`, and next to an integer if the destination is `f32`; otherwise `f64`, as in C++. `let sum = 0.0`, written only with `f32` values, is `f32`. | TypeScript has no `f` suffix, and guideline 2 asks for contextual typing. `f * 0.1` is one instruction in `f32` and three library calls through double; `x + 14.5` with an `int` `x` is two against three library calls. |
+| B5 | Open: type of a fractional constant next to an `f32` or an integer | Choose `f32` for an untyped floating expression unless its destination explicitly requests `f64`. Existing typed floats retain their widths. All integer widths follow the same rule. | TypeScript has no `f` suffix, and guideline 2 asks for contextual typing. `f * 0.1` is one instruction in `f32` and three library calls through double; `x + 14.5` with an `int` `x` is two against three library calls. |
 | B6 | Lengths and indexes are `int` | Lengths unchanged. An index expression keeps its own integer type and is compared by value. | If a `u64` index were converted to `int` first, `2^32` would select element 0. |
 | B7 | Explicit `u8(x)` checked; separate wrap, truncate, saturate | Unchanged. Adds `tryFrom`, `parse`, `MIN`, `MAX`. `trunc` means "drop the fraction", `wrap` means "keep the low bits". | Swift's `truncatingIfNeeded` drops high bits, so the word "truncate" alone is ambiguous and is defined here. |
 

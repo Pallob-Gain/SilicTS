@@ -4150,3 +4150,9 @@ Twenty targeted Rust checks passed. The interpreter and both fixed and budgeted 
 - When an implicit store keeps at most 32 bits of an i64/u64 result, compute addition, subtraction, multiplication and bitwise operations at 32 bits. Reduce a left shift only if the six-bit count agrees with the five-bit count. Keep wide lvalue writes, checked casts, division, remainder, right shifts and variable 64-bit shifts intact.
 - Convert floating literals into exact integer comparison bounds. Handle NaN, infinity and thresholds outside the integer domain without dropping operand evaluation. Retain mixed comparisons for runtime floats and optional values.
 - The 50 focused compiler, representation, numeric rule and literal checks passed, including signed extremes, pointer widths and values above 2^53. These are preview instruction checks. Firmware speed and size require the later native path and board comparison.
+
+### N1 inferred single precision (2026-12-16)
+
+Use f32 for inferred TypeScript decimals, real Math results, generic defaults and mixed arithmetic with integers. Preserve explicit f64 inputs, double contexts for untyped decimal calculations and the JavaScript dialect. Report possible loss when converting large integers to single precision. Updated the generated SDK rules, numeric specification and independent reference cases.
+
+The focused N1 run passed 166 checks and all nine numeric reference tests passed. These checks cover the private UVM39 preview. Public builds still emit UVM38. No device timing was measured. Resume from the N1 gates in NEXT.md.

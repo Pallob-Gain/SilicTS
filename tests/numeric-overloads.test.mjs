@@ -9,7 +9,7 @@ test('generic calls use the TS overload and the common type of by-value argument
 		'function f(a:u8,b:f32,i:i32){const pair=first(b,0.1); const list=rest(a,i); const fixed=first<u8>(a,300);}'
 	);
 	assert.deepEqual(r.codes, []);
-	assert.equal(r.bindings.pair, 'f64');
+	assert.equal(r.bindings.pair, 'f32');
 	const literal = check('function pick<T>(v:T[],x:T):T{return x;} const n=pick([1,2],3);');
 	assert.equal(literal.bindings.n, 'i32');
 	assert.equal(r.bindings.list, 'i32');
@@ -137,7 +137,7 @@ test('constructor widths honor context, shared storage and by-value joins', () =
 	assert.equal(r.bindings.v, 'u8');
 	assert.equal(r.bindings.n, 'u64');
 	assert.equal(r.bindings.mixed, 'u64');
-	assert.equal(r.bindings.real, 'f64');
+	assert.equal(r.bindings.real, 'f32');
 });
 
 test('implicit constructors project through reordered, repeated and fixed base arguments', () => {
@@ -192,7 +192,7 @@ test('trusted Promise and state calls retain machine widths beyond erased TS lit
 	assert.deepEqual(r.codes, []);
 	assert.equal(r.bindings.count, 'i32');
 	assert.equal(r.bindings.raw, 'u8');
-	assert.equal(r.bindings.velocity, 'f64');
+	assert.equal(r.bindings.velocity, 'f32');
 	assert.equal(r.bindings.bits, 'i64');
 	assert.deepEqual(r.diagnostics.map(d => d.code), [98102]);
 });

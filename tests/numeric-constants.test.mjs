@@ -109,7 +109,7 @@ test('exact enum initializers, unqualified members, auto increments and numeric 
 	assert.equal(resolve.underlyingType(members), 'i32');
 	assert.equal(resolve.underlyingType(nodes.get('WithRuntime').members), 'u32');
 	assert.equal(resolve(nodes.get('Exact').type.types[0]).value, 9007199254740993n);
-	for (const [name, expected] of [['Exact', 'i64'], ['Unsigned', 'u32'], ['Mixed', 'f64'], ['Optional', undefined]])
+	for (const [name, expected] of [['Exact', 'i64'], ['Unsigned', 'u32'], ['Mixed', 'f32'], ['Optional', undefined]])
 		assert.equal(resolve.underlyingType(nodes.get(name).type.types), expected);
 });
 

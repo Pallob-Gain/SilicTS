@@ -51,6 +51,8 @@ Use local `dev` and the [wave 2 order](design/numeric/waves.md#83-merge-order-fo
 | NG5 | Layout fingerprint, tagged slots, immortal string headers, invocation register window, direct reads, selected string stores, joins and integer formatting. The escaping mixed-record fixture uses the linker's target layout. | Physical RAM, stack and timing. NG5-E is deferred. |
 | N1 | Generic constructor inference, F3a boxing decisions, private [UVM39](../spec/package-v39.md) verifier, expression emitter and host operations. Native interval and saved view length proofs work on eligible inputs. | Finish lowering and boundary checks, native implementation, editor support, oracle and migration. Keep step 13 gated on parity. |
 
+The N1 default for inferred TypeScript floating values is `f32` as of 2026-12-16. Preserve explicitly typed `f64`, existing double-precision data and the JavaScript dialect. A wide integer alone does not request `f64`. Warn on a potentially lossy integer conversion. See [the numeric rules](design/numeric/spec.md#25-constant-next-to-a-typed-operand).
+
 Both isolated SDK targets report zero diagnostics. The previous combined run against the UVM38 source checker reported 495 diagnostics with code 98002 and 21 with 98016. Rerun with the version-selected checker and migrated sources. Keep strict UVM38 checks in place. Private UVM39 emits floating selectors 26–30 at the checked width. Nullable equality separates absent values before comparing numeric operands. Folded `tryFrom` calls carry the known result into comparisons and conversions. Keep these cases in the interpreter and AOT parity checks before switching package versions.
 
 #### Offline verification

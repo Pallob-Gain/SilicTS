@@ -204,12 +204,11 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 			const real = operands.find(([, n]) => constant(n)?.family === 'floating');
 			// Operands of an arithmetic operation have no separate store.
 			// Common-type arms (including min/max) already have conversions.
-			if (b && op !== 'min' && op !== 'max') for (const [fact, operand] of operands) {
+			if ((b || ts.isCallExpression(node)) && op !== 'min' && op !== 'max') for (const [fact, operand] of operands) {
 				quotient(operand, kind);
 				if (messages.get(origins.get(operand) ?? operand)?.code === 98113) continue;
-				// A contextual f32 destination with an adapting decimal, e.g.
-				// moveTo(x - 12.5, y), requests FPU arithmetic (§2.5).
-				if (real && kind === 'f32' && !typed('f32')) continue;
+				// A default f32 calculation still has to report an integer
+				// operand that may lose precision before the operation.
 				const c = constant(operand);
 				const code = conversionWarning(fact, kind, { pointer, constant: c });
 				if (code === 98108 || code === 98123 || code === 98110)

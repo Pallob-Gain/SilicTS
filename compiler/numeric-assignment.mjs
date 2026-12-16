@@ -177,7 +177,7 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 			if (!updates.size) {
 				for (const [key, kind] of kinds) if (kind === 'open' && !failed.has(key)) {
 					closed.add(key);
-					updates.set(key, 'f64');
+					updates.set(key, defaultType(bindings.get(key).initial));
 				}
 				if (!updates.size) {
 					if (failure) throw failure;
@@ -210,6 +210,7 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 // The source projection is intentionally incomplete. Only trusted native
 // identities or a proof from the operands can supply a machine type here.
 const rounded = new Set(['floor', 'ceil', 'round', 'trunc']);
+const unaryMath = new Set([...rounded, 'abs', 'sign', 'sqrt', 'sin', 'cos', 'tan', 'log', 'exp']);
 
 // Both assignment inference and unannotated default parameters use §3.2.
 // The caller resolves Math by symbol identity and supplies its own kind map.
@@ -292,6 +293,17 @@ function expressionRules(validator, options) {
 			calls.set(decl, kind);
 			return kind;
 		}
+		function pair(op, left, right) {
+			if (left === undefined || right === undefined) return;
+			if (left === 'open' || right === 'open') {
+				const other = left === 'open' ? right : left;
+				return isFloat(other) ? other : 'open';
+			}
+			if (op === '?:') return commonType([left, right], { pointer, op });
+			const a = typeof left === 'string' ? left : constantType(left, typeof right === 'string' ? right : undefined, { pointer, op });
+			const b = typeof right === 'string' ? right : constantType(right, a, { pointer, op });
+			return resultType(op, a, b, pointer);
+		}
 		function infer(expr) {
 			expr = unparen(expr);
 			if (active.has(expr)) return;
@@ -310,11 +322,13 @@ function expressionRules(validator, options) {
 					if (args.includes('open')) return args.includes('f64') ? 'f64' : args.includes('f32') ? 'f32' : 'open';
 					return commonType(args, { pointer, op: name });
 				}
-				if (expr.arguments?.length === 1 && (rounded.has(name) || name === 'abs' || name === 'sign')) {
+				if (expr.arguments?.length === 1 && unaryMath.has(name)) {
 					const arg = infer(expr.arguments[0]);
 					if (arg === undefined || arg === 'open') return arg;
 					return resultType(name, typeof arg === 'string' ? arg : constantType(arg), undefined, pointer);
 				}
+				if (name === 'pow' && expr.arguments.length === 2)
+					return pair(name, infer(expr.arguments[0]), infer(expr.arguments[1]));
 				const direct = read(expr) ?? options.typeOf?.(expr, read, pointer)
 					?? types.nativeKind(checker.getTypeAtLocation(expr));
 				if (direct) return direct;
@@ -345,15 +359,7 @@ function expressionRules(validator, options) {
 				if (!branch && !binary.has(op)) return;
 				const left = infer(branch ? expr.whenTrue : expr.left);
 				const right = infer(branch ? expr.whenFalse : expr.right);
-				if (left === undefined || right === undefined) return;
-				if (left === 'open' || right === 'open') {
-					const other = left === 'open' ? right : left;
-					return isFloat(other) ? other : 'open';
-				}
-				if (branch) return commonType([left, right], { pointer, op });
-				const a = typeof left === 'string' ? left : constantType(left, typeof right === 'string' ? right : undefined, { pointer, op });
-				const b = typeof right === 'string' ? right : constantType(right, a, { pointer, op });
-				return resultType(op, a, b, pointer);
+				return pair(op, left, right);
 			} finally {
 				active.delete(expr);
 			}
@@ -635,7 +641,7 @@ export function inferConstantBindings(validator, declarations, options) {
 	const pending = [...groups].filter(([, group]) => !group.initial);
 	function familyOf(expr) {
 		const seed = groups.get(keyOf(expr))?.initial;
-		if (seed) return seed.family === 'floating' ? 'f64' : 'i32';
+		if (seed) return seed.family === 'floating' ? defaultType(seed) : 'i32';
 	}
 	let changed;
 	do {

@@ -2,7 +2,7 @@
 
 # Stage N1: machine numeric types instead of `number`
 
-**State (2026-12-15).** Designed and reviewed, not implemented. No code exists yet.
+**State (2026-12-16).** The compiler preview, generated SDK and reference model use `f32` for inferred floating values. Explicit `f64` is available. Public builds remain on UVM38 until the verifier and both executors agree. See [the handoff](../../NEXT.md) for progress.
 
 The user's binding requirements are in [native-numeric-types.md](../native-numeric-types.md). These documents turn them
 into an implementation:
@@ -13,7 +13,7 @@ into an implementation:
 4. [waves.md](waves.md): how N1 fits with NG3 to NG7, and what it makes unnecessary.
 
 Two independent reviews gave 40 findings; 39 were accepted and applied. Small models and C++ compilers checked the
-conversion table and the range rules. Nothing was tested in the SilicTS compiler or on a board. References to `out/`
+conversion table and the range rules. These initial studies preceded the compiler and board checks recorded in [the change log](../../changes.md). References to `out/`
 name local scratch that is not committed.
 
 ## Corrections to apply before the steps start

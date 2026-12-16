@@ -63,12 +63,12 @@ const bitwise = ['&', '|', '^', '~'];
 const comparisons = ['===', '!==', '==', '!=', '<', '>', '<=', '>='];
 const realFunctions = ['sin', 'cos', 'tan', 'sqrt', 'exp', 'log'];
 
-export function resultType(op, left, right, pointer = 32, floatDefault = 'f64') {
+export function resultType(op, left, right, pointer = 32, floatDefault = 'f32') {
 	if (comparisons.includes(op)) return 'bool';
 	if (op === 'min' || op === 'max') return right === undefined ? storageType(left) : commonType([left, right], { pointer });
 	if (['abs', 'floor', 'ceil', 'round', 'trunc'].includes(op)) return storageType(left);
 	if (op === 'sign') return isFloat(left) ? left : 'i32';
-	if (realFunctions.includes(op)) return isFloat(left) ? left : floatingDefault(floatDefault, [left], pointer);
+	if (realFunctions.includes(op)) return isFloat(left) ? left : floatingDefault(floatDefault);
 	const intFunction = op === 'clz32' || op === 'imul';
 	if ((intFunction || shifts.includes(op) || bitwise.includes(op)) && (isFloat(left) || isFloat(right))) {
 		fail(98022, 'Bit operations require integers');
@@ -77,8 +77,8 @@ export function resultType(op, left, right, pointer = 32, floatDefault = 'f64') 
 	if (op === '>>>') return 'u' + promote(left).slice(1);
 	if (shifts.includes(op) || right === undefined) return promote(left);
 	if (op === '**' || op === 'pow') {
-		if (!isFloat(left) && !isFloat(right)) return floatingDefault(floatDefault, [left, right], pointer);
-		return left === 'f32' && right === 'f32' ? 'f32' : 'f64';
+		if (!isFloat(left) && !isFloat(right)) return floatingDefault(floatDefault);
+		return left === 'f64' || right === 'f64' ? 'f64' : 'f32';
 	}
 	return usual(left, right, pointer);
 }
@@ -192,7 +192,7 @@ export function literal(token) {
 }
 
 export function defaultType({ family, value }) {
-	if (family === 'floating') return 'f64';
+	if (family === 'floating') return 'f32';
 	const candidates = family === 'bits' ? ['i32', 'u32', 'i64', 'u64'] : ['i32', 'i64'];
 	return candidates.find(t => fits(layout(t), value));
 }
@@ -200,7 +200,7 @@ export function defaultType({ family, value }) {
 // Numeric enums and literal unions consider their entire set of source
 // constants, independently of the default type of any single literal.
 export function underlyingType(members) {
-	if (members.some(({ value }) => typeof value === 'number' && !Number.isInteger(value))) return 'f64';
+	if (members.some(({ value }) => typeof value === 'number' && !Number.isInteger(value))) return 'f32';
 	for (const type of ['i32', 'u32', 'i64', 'u64']) {
 		const range = layout(type);
 		if (members.every(({ value }) => fits(range, value))) return type;
@@ -230,15 +230,17 @@ export function convertConstant(c, to, pointer = 32) {
 	return result;
 }
 
-export function floatingDefault(destination, operands, pointer = 32) {
-	return destination === 'f32' && operands.every(t => bits(t, pointer) < 64) ? 'f32' : 'f64';
+// Only an explicit double operand or destination requests binary64.
+// A wide integer may need a precision warning, but never selects it.
+export function floatingDefault(destination, operands = []) {
+	return destination === 'f64' || operands.includes('f64') ? 'f64' : 'f32';
 }
 
 export function constantType(c, other, { pointer = 32, destination, operands = [], op } = {}) {
-	if (!other) return requireDefault(c);
+	if (!other) return c.family === 'floating' ? floatingDefault(destination, operands) : requireDefault(c);
 	if (other === 'f32' && (op === '**' || op === 'pow')) return 'f32';
 	if (c.family === 'floating') {
-		return isFloat(other) ? other : floatingDefault(destination, [...operands, other], pointer);
+		return isFloat(other) ? other : floatingDefault(destination, operands);
 	}
 	const type = defaultType(c) ?? promote(other);
 	if (isFloat(type) ? Number.isFinite(roundTo(c.value, type)) : fits(layout(type, pointer), c.value)) return type;
@@ -306,7 +308,7 @@ function divideCheck(op, b) {
 
 // Return undefined for operations that must be left to the target's portable
 // math implementation. Host pow/sin/etc. are not valid constant folders (§10).
-export function typedOperation(op, a, b, pointer = 32, floatDefault = 'f64') {
+export function typedOperation(op, a, b, pointer = 32, floatDefault = 'f32') {
 	if (op === '**' || op === 'pow' || realFunctions.includes(op)) return undefined;
 	const kind = resultType(op, a.kind, b?.kind, pointer, floatDefault);
 	if (kind === 'bool') return { kind, value: compare(op, a.value, b.value) };
@@ -637,7 +639,7 @@ export function extremumFact(op, args, kind, pointer) {
 
 // §12.4. Keep the shift count in its own kind. For >>> an input with negative
 // values is handled as a separate case before conversion to unsigned.
-export function transfer({ op, a, b, to, pointer = 32, floatDefault = 'f64' }) {
+export function transfer({ op, a, b, to, pointer = 32, floatDefault = 'f32' }) {
 	if (to) return castFact(a, storageType(to), pointer, op);
 	const kind = resultType(op, a.kind, b?.kind, pointer, floatDefault);
 	if (op === 'clz32') return { kind, ...interval(0n, 32n) };
