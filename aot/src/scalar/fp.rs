@@ -1,6 +1,59 @@
 // SilicTS floating-point operand fences. Project license not selected.
-use super::{bitwise, primitive, writes, Constant, Function, Operation, Program};
+use super::{bitwise, primitive, writes, Constant, Function, Kind, Operation, Program};
 use std::fmt::Write;
+
+// Unary operations with the same bit-level meaning at both precisions.
+// Wide integers have a checked Number boundary and must stay on that path.
+pub(super) fn unary_result(selector: usize, input: Kind) -> Kind {
+    match input {
+        Kind::Bottom => Kind::Bottom,
+        Kind::Number | Kind::Primitive(9 | 10) => match selector {
+            96 | 104 => Kind::Number,
+            112 | 113 => Kind::Bool,
+            _ => Kind::Dynamic,
+        },
+        _ => Kind::Dynamic,
+    }
+}
+
+// The source register is already proven. IEEE magnitude ordering makes
+// ±0, infinities and NaNs distinguishable without software float comparisons.
+// UVM38 exposes a Number result, so widen a single only at that boundary.
+pub(super) fn emit_unary(out: &mut String, selector: usize, input: Kind, pc: usize) -> String {
+    let (bits, magnitude, infinity, one) = match input {
+        Kind::Primitive(9) => (32, i32::MAX as u64, f32::INFINITY.to_bits() as u64, 1f32.to_bits() as u64),
+        Kind::Primitive(10) | Kind::Number => (64, i64::MAX as u64, f64::INFINITY.to_bits(), 1f64.to_bits()),
+        _ => unreachable!("unverified floating operand"),
+    };
+    let ty = input.llvm();
+    writeln!(out, "  %math_bits_{pc} = bitcast {ty} %left_{pc} to i{bits}").unwrap();
+    writeln!(out, "  %math_abs_{pc} = and i{bits} %math_bits_{pc}, {magnitude}").unwrap();
+    if matches!(selector, 112 | 113) {
+        let condition = if selector == 112 { "ult" } else { "ugt" };
+        writeln!(out, "  %math_test_{pc} = icmp {condition} i{bits} %math_abs_{pc}, {infinity}").unwrap();
+        return format!("%math_test_{pc}");
+    }
+    let result = if selector == 104 {
+        // Subtract modulo 2^N. Only nonzero magnitudes up to and
+        // including infinity select ±1. Keep the original zero or NaN.
+        let sign = magnitude + 1;
+        writeln!(out, "  %math_bias_{pc} = sub i{bits} %math_abs_{pc}, 1").unwrap();
+        writeln!(out, "  %math_nonzero_{pc} = icmp ult i{bits} %math_bias_{pc}, {infinity}").unwrap();
+        writeln!(out, "  %math_sign_{pc} = and i{bits} %math_bits_{pc}, {sign}").unwrap();
+        writeln!(out, "  %math_unit_{pc} = or i{bits} %math_sign_{pc}, {one}").unwrap();
+        writeln!(out, "  %math_select_{pc} = select i1 %math_nonzero_{pc}, i{bits} %math_unit_{pc}, i{bits} %math_bits_{pc}").unwrap();
+        format!("%math_select_{pc}")
+    } else {
+        debug_assert_eq!(selector, 96);
+        format!("%math_abs_{pc}")
+    };
+    writeln!(out, "  %math_result_{pc} = bitcast i{bits} {result} to {ty}").unwrap();
+    if bits == 32 {
+        writeln!(out, "  %math_wide_{pc} = fpext float %math_result_{pc} to double").unwrap();
+        return format!("%math_wide_{pc}");
+    }
+    format!("%math_result_{pc}")
+}
 
 // This analysis only selects identities to protect from constant folding.
 // It never substitutes a value or justifies dropping a type or safety check.

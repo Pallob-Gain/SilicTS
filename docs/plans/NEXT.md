@@ -55,6 +55,8 @@ The N1 default for inferred TypeScript floating values is `f32` as of 2026-12-16
 
 Both isolated SDK targets report zero diagnostics. The previous combined run against the UVM38 source checker reported 495 diagnostics with code 98002 and 21 with 98016. Rerun with the version-selected checker and migrated sources. Keep strict UVM38 checks in place. Private UVM39 emits floating selectors 26–37 at the checked width. The portable Math candidate is host-only pending native parity and measurements. Nullable equality separates absent values before comparing numeric operands. Folded `tryFrom` calls carry the known result into comparisons and conversions. Keep these cases in the interpreter and AOT parity checks before switching package versions.
 
+UVM39 preview tests cover contextual Math precision in nested expressions, function arguments, returns, fields and arrays. Check explicit float operands separately from integer and literal inputs. On the public UVM38 path, the AOT compiler now emits direct sign, magnitude and classification operations for proven floating registers. Preserve the mixed-register fixture when extending this optimization.
+
 #### Offline verification
 
 At the NG5-D checkpoint `c71e83473`, the ES3C28P speed images passed the existing limits for both pinned package hashes. Later compiler changes require a fresh build before the freeze. Verify with the matching checkout.

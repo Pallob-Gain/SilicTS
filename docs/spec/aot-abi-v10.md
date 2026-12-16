@@ -12,6 +12,16 @@ Compilation checks numeric payloads, empty slots, slot stride and invocation
 offsets against the actual runtime. Direct string operations require a verified
 representation or a successful tag test. The buffer and view rows remain reserved.
 
+## Proven scalar Math
+
+For UVM38, the compiler can lower `Math.abs`, `Math.sign`, `Number.isFinite` and
+`Number.isNaN` directly when it proves the floating input and the destination
+register kinds. LLVM operates on the 32-bit or 64-bit representation of the
+operand. Sign preserves both signed zeros and NaNs. Classification distinguishes
+infinities from NaNs without a floating comparison. Numeric results still use
+the UVM38 Number contract, so a single-precision result widens at that boundary.
+Mixed register use and unproven inputs retain the checked call.
+
 ## Fixed strings and invocation
 
 The SFXI v5 image aligns each string record on a four-byte boundary after

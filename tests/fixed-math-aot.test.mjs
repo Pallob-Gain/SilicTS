@@ -17,3 +17,26 @@ test('fixed Math entries preserve results and argument order across executors', 
 			assert.ok(ir.includes('call i32 @uvm_aot_math_' + selector + '('), selector);
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_value_op\(/);
 	}));
+
+test('proven unary Math handles signs, subnormals, infinities and NaNs at the operand width', {
+	timeout: 300000,
+}, t => compareTyped(t, `
+	function inspect(x: number) {
+		console.log(Math.abs(x), Math.sign(x), Number.isFinite(x), Number.isNaN(x));
+	}
+	function single(x: f32) {
+		console.log(Math.abs(Number(x)), Math.sign(Number(x)), Number.isFinite(x), Number.isNaN(x));
+	}
+	inspect(-3.25); inspect(Infinity); inspect(-Infinity); inspect(NaN);
+	single(f32(-0.25)); single(f32(0)); single(f32(NaN));
+	console.log(1 / Math.sign(-0), 1 / Math.abs(-0), Math.sign(5e-324));
+	`, ['3.25 -1 true false', 'Infinity 1 false false', 'Infinity -1 false false', 'NaN NaN false true',
+		'0.25 -1 true false', '0 0 true false', 'NaN NaN false true', '-Infinity Infinity 1'], ir => {
+		assert.match(ir, /%math_select_\d+ = select i1/);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_(?:math_sign|value_op)\(/);
+		for (const bits of [32, 64]) {
+			assert.match(ir, new RegExp('%math_abs_\\d+ = and i' + bits));
+			assert.match(ir, new RegExp('%math_test_\\d+ = icmp ult i' + bits));
+			assert.match(ir, new RegExp('%math_test_\\d+ = icmp ugt i' + bits));
+		}
+	}));

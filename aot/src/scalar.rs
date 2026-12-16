@@ -1049,7 +1049,7 @@ fn requirements(
                     }
                     Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
                     Operation::Value { opcode: 13 | 93, b, .. } => require(b, Kind::Number, &mut need),
-                    Operation::Value { opcode: 55, b: 35, c, .. }
+                    Operation::Value { opcode: 55, b: 35 | 96 | 104 | 112 | 113, c, .. }
                         if c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
                     {
                         let input = c & 0xffff;
@@ -1334,6 +1334,9 @@ fn infer_values(
                         // Number. The managed operation still checks its input.
                         54 if b == 26 && c >> 16 == 4 && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => Kind::Number,
+                        55 if matches!(b, 96 | 104 | 112 | 113) && c >> 16 == 1
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
+                            fp::unary_result(b, kinds[c & 0xffff]),
                         // A direct Number conversion needs a native input.
                         // Revoke the result as soon as any input becomes dynamic.
                         55 if b == 35 && c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
@@ -1480,6 +1483,10 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
         Operation::Value {
             opcode: 12, a, b, ..
         } => kinds[a] == Kind::Bool && kinds[b] == Kind::Bool,
+        Operation::Value { opcode: 55, a, b: selector @ (96 | 104 | 112 | 113), c } => {
+            program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
+                && kinds[a].native() && kinds[a] == fp::unary_result(selector, kinds[c & 0xffff])
+        }
         Operation::Value { opcode: 55, a, b: 35, c } => {
             program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
                 && kinds[a] == Kind::Number && conversion::total(kinds[c & 0xffff], Kind::Number)
@@ -2975,12 +2982,15 @@ fn emit_scalar(
             _ => unreachable!(),
         }
     } else {
-        // Number(value) uses a one-argument window. Primitive casts
+        // Unary value operations use a one-argument window. Primitive casts
         // encode the source register directly.
+        let selector = b;
         let b = if opcode == 55 { c & 0xffff } else { b };
         let left_type = kinds[b].llvm();
         writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
-        if opcode == 55 || (opcode == 60 && primitive::decode(c).1 == 0) {
+        if opcode == 55 && selector != 35 {
+            fp::emit_unary(out, selector, kinds[b], pc)
+        } else if opcode == 55 || (opcode == 60 && primitive::decode(c).1 == 0) {
             conversion::emit(out, kinds[b], kinds[a], pc)
         } else if opcode == 60 {
             let (kind, operation, right) = primitive::decode(c);

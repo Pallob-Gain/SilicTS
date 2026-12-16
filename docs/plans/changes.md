@@ -4176,3 +4176,8 @@ The focused compiler run passed 89 checks, including the generated SDK and infer
 The active AOT path can omit its signed overflow selection for division and remainder when the dividend cannot be the minimum signed value. A separate proof must still exclude a zero divisor. Unknown inputs retain the checks.
 
 Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity case passed for the interpreter and both native modes, with direct and guarded remainder operations checked in the IR.
+
+### Native unary Math on UVM38 (2026-12-16)
+
+- Lower proven floating inputs to bit operations for Math.abs, Math.sign, Number.isFinite and Number.isNaN. Preserve the checked call for mixed registers and the UVM38 Number result contract.
+- Both fixed Math cases passed across the interpreter, fixed native and budgeted native executors, including signed zeros, subnormals, infinities and NaNs. Compiled the second fixture to ESP32-S3 assembly offline. Hardware timing is pending.
