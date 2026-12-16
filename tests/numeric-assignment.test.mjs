@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
 import { previewAssignmentKinds } from '../compiler/sound.mjs';
 import { createNumericConstantResolver } from '../compiler/numeric-constants.mjs';
-import { createBuiltinRegistry, standardLibraryFile, sdkDirectory } from '../compiler/builtins.mjs';
+import { createBuiltinRegistry, sdkDirectory } from '../compiler/builtins.mjs';
 import { bitOperands, numericWrite, inferAssignedKinds } from '../compiler/numeric-assignment.mjs';
 import { literal } from '../compiler/numeric-rules.mjs';
 
@@ -100,7 +102,8 @@ test('mutual assignments settle together without retaining transient widths of a
 	assert.deepEqual(solve(a, bind('b', '0', ['u32'])), { a: 'u32', b: 'u32' });
 });
 
-function sourceKinds(source, external) {
+function sourceKinds(source, external, sdk = sdkDirectory) {
+	const primitiveFile = path.join(sdk, 'primitives.d.ts');
 	const directory = path.resolve(import.meta.dirname);
 	const entry = path.join(directory, 'assignment-probe.ts');
 	const consumer = path.join(directory, 'consumer.ts');
@@ -113,13 +116,12 @@ function sourceKinds(source, external) {
 	host.getSourceFile = (file, version, ...rest) => [entry, consumer].includes(path.resolve(file))
 		? ts.createSourceFile(file, host.readFile(file), version, true) : get(file, version, ...rest);
 	host.fileExists = file => [entry, consumer].includes(path.resolve(file)) || exists(file);
-	const program = ts.createProgram([entry, ...(external ? [consumer] : []), standardLibraryFile,
-		path.join(sdkDirectory, 'primitives.d.ts')], options, host);
+	const program = ts.createProgram([entry, ...(external ? [consumer] : []), path.join(sdk, 'lib/silicts.d.ts'), primitiveFile], options, host);
 	assert.deepEqual(program.getSyntacticDiagnostics(), []);
 	assert.ok(program.getSourceFile(entry));
-	const builtins = createBuiltinRegistry(program);
+	const builtins = createBuiltinRegistry(program, { sdk });
 	const constant = createNumericConstantResolver(program.getTypeChecker(), { builtins });
-	const bindings = previewAssignmentKinds(program, { builtins, constant });
+	const bindings = previewAssignmentKinds(program, { builtins, constant, primitiveFile });
 	return Array.from(bindings, ([node, kind]) => [node.name.text, kind]);
 }
 
@@ -231,4 +233,27 @@ test('projections preserve arithmetic widths and do not guess at shifted tuple p
 	assert.deepEqual(sourceKinds('const word = 0xffffffff; let n = 0; ({word:n} = {word});'), [['n', 'u32']]);
 	assert.deepEqual(sourceKinds('function f(word: u32, maybe: u32 | undefined) { let n = 0, x = -1; [n = word,x = 0] = [undefined,maybe]; }'),
 		[['n', 'u32'], ['x', 'i64']]);
+});
+
+test('generated typed-array declarations feed checksum, filter and reduction widths', async t => {
+	const { previewSdk } = await import('../tools/numeric-codemod.mjs');
+	const { files } = previewSdk();
+	const sdk = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-n1-widths-'));
+	t.after(() => fs.rmSync(sdk, { recursive: true, force: true }));
+	fs.mkdirSync(path.join(sdk, 'lib'));
+	for (const file of ['lib/silicts.d.ts', 'primitives.d.ts']) fs.writeFileSync(path.join(sdk, file), files.get(file));
+	const infer = body => sourceKinds('function f(bytes: Uint8Array, words: Uint32Array, samples: Float32Array, i: int) { ' + body + ' }', undefined, sdk);
+	for (const [body, expected] of [
+		['let h = 0; h = (h * 31 + bytes[i]) >>> 0;', 'u32'],
+		['let h = 5381; h = ((h << 5) + h + bytes[i]) | 0;', 'i32'],
+		['let h = 0x811c9dc5; h = Math.imul(h ^ bytes[i], 0x01000193) >>> 0;', 'u32'],
+		['let h = 0xffffffff; h = (h >>> 8) ^ words[i];', 'u32'],
+		['let h = 0xffff; h ^= bytes[i] << 8; h = h & 0x8000 ? ((h << 1) ^ 0x1021) & 0xffff : (h << 1) & 0xffff;', 'i32'],
+		['let h = 0x92D68CA2; h ^= h << 13; h ^= h >>> 17; h ^= h << 5;', 'u32'],
+		['let h = 0.0; const next = 0.2 * samples[i] + 0.8 * h; h = next;', 'f32'],
+		['return words.reduce((h, x) => h + x, 0);', 'u32'],
+		['return samples.reduce((h, x) => h + x, 0.0);', 'f32'],
+	]) assert.deepEqual(infer(body), [['h', expected]], body);
+	for (const seed of ['-1', '~0']) assert.throws(() => infer('let h = ' + seed + '; h = (h >>> 8) ^ words[i];'), { code: 98016 });
+	assert.throws(() => infer('return samples.reduce((h, x) => h + x, 0);'), { code: 98016 });
 });

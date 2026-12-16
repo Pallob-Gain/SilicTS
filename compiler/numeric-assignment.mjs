@@ -434,7 +434,7 @@ function indexReductions(validator, options, groups, files, keyOf) {
 			!options.builtins.isOwnedSource(decl.getSourceFile())) return;
 		const receiver = storageProjection(validator, call.expression.expression);
 		const element = receiver.nativeOrigin === 'PackedArray' ? receiver.args[0] :
-			['tuple', 'array'].includes(receiver.kind) ? types.element(receiver) : undefined;
+			receiver.nativeOrigin || ['tuple', 'array'].includes(receiver.kind) ? types.element(receiver) : undefined;
 		if (element?.kind !== 'native') return;
 		const initial = options.constant(seed);
 		if (!initial) return;

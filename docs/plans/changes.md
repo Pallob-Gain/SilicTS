@@ -3538,3 +3538,12 @@ still rejects unresolved projections, including tuple spreads and defaults
 for nested patterns that need a shape join. General generic inference,
 the complete expression map, storage and adapter rules and execution
 goldens remain pending. The public compiler and package stay unchanged.
+
+### N1 step 4 - typed-array assignment fixtures (2026-12-15)
+
+Use the element of the verified native receiver for seeded reduce callbacks.
+Exercise the actual generated declaration files in isolation, including
+CRC-16 and CRC-32, the 31-hash, djb2, FNV-1a, xorshift and an f32 filter.
+All 15 focused assignment tests pass. The assertions check inferred machine
+types and 98016 for ambiguous sources. Runtime result comparison with the
+reference evaluator still belongs to the execution stage.
