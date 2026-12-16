@@ -1,0 +1,354 @@
+// SilicTS machine-numeric assignment analysis (S3.2 and A.3). Project license not selected.
+import ts from 'typescript';
+import { commonType, constantType, resultType, defaultType, isFloat, machineType, promote, storageType, typeFact } from './numeric-rules.mjs';
+
+const ladder = ['i32', 'u32', 'i64', 'u64'];
+const shifts = new Set(['<<', '>>', '>>>']);
+const binary = new Set(['+', '-', '*', '/', '%', '**', '&', '|', '^', ...shifts]);
+const unary = new Set(['+', '-', '~']);
+const bits = new Set(['&', '|', '^', ...shifts]);
+
+function reject(node, message, code = 98016) {
+	throw Object.assign(new RangeError(message), { node, code });
+}
+
+function operand(node) {
+	while (ts.isParenthesizedExpression(node) ||
+		(ts.isPrefixUnaryExpression(node) && unary.has(ts.tokenToString(node.operator)))) node = node.expression ?? node.operand;
+	return node;
+}
+
+// The caller resolves the operand's identity, including member aliases. A
+// shift count is never a width constraint on a binding used as the count.
+export function bitOperands(node) {
+	if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.TildeToken) return [operand(node.operand)];
+	if (!ts.isBinaryExpression(node)) return [];
+	const op = ts.tokenToString(node.operatorToken.kind)?.replace(/=$/, '');
+	if (!bits.has(op)) return [];
+	return shifts.has(op) ? [operand(node.left)] : [operand(node.left), operand(node.right)];
+}
+
+// Keep maximal independent subexpressions whole. In x = x + f(x), the
+// result of the call participates, not the argument's type. The same
+// distinction applies to a non-self-referencing subtree containing >>>.
+export function numericWrite(value, compound, readsBinding) {
+	const leaves = [];
+	let unsigned = compound === '>>>';
+	function visit(node) {
+		while (ts.isParenthesizedExpression(node)) node = node.expression;
+		if (readsBinding(node)) return true;
+		const start = leaves.length;
+		let self = false;
+		if (ts.isPrefixUnaryExpression(node) && unary.has(ts.tokenToString(node.operator))) {
+			self = visit(node.operand);
+		} else if (ts.isConditionalExpression(node)) {
+			const a = visit(node.whenTrue), b = visit(node.whenFalse);
+			self = a || b;
+		} else if (ts.isBinaryExpression(node)) {
+			const op = ts.tokenToString(node.operatorToken.kind);
+			if (binary.has(op)) {
+				const a = visit(node.left), b = !shifts.has(op) && visit(node.right);
+				self = a || b;
+				unsigned ||= a && op === '>>>';
+			}
+		}
+		if (!self) {
+			leaves.length = start;
+			leaves.push(node);
+		}
+		return self;
+	}
+	const self = value && !shifts.has(compound) && visit(value);
+	return { self: !!compound || !!self, unsigned, leaves };
+}
+
+// Filter writes at collection time by declaration identity and source file.
+// The same input form serves variables, fields and reduce accumulators.
+// read(binding) is the previous pass's kind. 'open' is a floating binding
+// awaiting its first typed floating input. Never guess from a TS-widened type.
+export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm = () => false }) {
+	const facts = new Map();
+	function range(type, pointer) {
+		const machine = machineType(type, pointer);
+		if (!facts.has(machine)) facts.set(machine, typeFact(machine));
+		return facts.get(machine);
+	}
+
+	function solve(pointer) {
+		const kinds = new Map();
+		for (const [key, { initial }] of bindings) {
+			// Dependent writes must see a kind capable of holding the seed.
+			// Starting a cycle of unsigned masks at i32 invents negative values.
+			const seed = initial.family === 'floating' ? 'open' : ladder.find(t => {
+				const { lo, hi } = range(t, pointer);
+				return lo <= initial.value && initial.value <= hi;
+			});
+			if (!seed) reject(key, 'No machine integer width holds the initializer', 98018);
+			kinds.set(key, seed);
+		}
+		const read = key => kinds.get(key);
+		function infer(key, { initial, writes, bitwise }) {
+			const floating = initial.family === 'floating';
+			let floatKind = 'open', unsigned = false, floor = 0, wide = false;
+			let min = initial.value, max = initial.value;
+			const pointers = new Set();
+			function include(value, fit) {
+				wide ||= value < -2147483648n || value > 4294967295n;
+				if (!fit) return;
+				if (value < min) min = value;
+				if (value > max) max = value;
+			}
+			if (!floating) include(initial.value, true);
+			for (const write of writes) {
+				unsigned ||= write.unsigned;
+				for (const node of write.leaves) {
+					const c = constant(node);
+					if (c) {
+						if (floating) continue;
+						if (c.family === 'floating' && !Number.isInteger(c.value))
+							reject(node, 'A fractional or non-finite constant requires an explicit numeric type');
+						include(BigInt(c.value), !write.self);
+						if (write.self && c.family !== 'floating') {
+							const t = defaultType(c);
+							if (!t) reject(node, 'No default integer width for this operand', 98018);
+							floor = Math.max(floor, ladder.indexOf(t));
+						}
+						continue;
+					}
+					const kind = typeOf(node, read, pointer);
+					if (!kind) reject(node, 'A write has no resolved numeric type');
+					if (kind !== 'open') storageType(kind);
+					if (floating) {
+						if (kind === 'f64' || (kind === 'f32' && floatKind === 'open')) floatKind = kind;
+						continue;
+					}
+					if (kind === 'open' || isFloat(kind)) {
+						if (integralByForm(node, read, pointer)) continue;
+						reject(node, 'An integer initializer and a floating write require an explicit type such as int, f32 or f64');
+					}
+					const type = storageType(kind);
+					const m = machineType(type, pointer);
+					if (type.endsWith('size')) pointers.add(type);
+					wide ||= m.endsWith('64');
+					if (write.self) {
+						floor = Math.max(floor, ladder.indexOf(promote(m)));
+					} else {
+						const { lo, hi } = range(type, pointer);
+						include(lo, true);
+						include(hi, true);
+					}
+				}
+			}
+			if (floating) return floatKind;
+			const kind = ladder.find((t, index) => {
+				if (index < floor || unsigned && t[0] !== 'u' || bitwise && !wide && index >= 2) return false;
+				const { lo, hi } = range(t, pointer);
+				return lo <= min && max <= hi;
+			});
+			if (!kind) reject(key, 'No integer width satisfies the writes and bit operations. Declare the intended width');
+			for (const t of pointers) if (machineType(t, pointer) === kind) return t;
+			return kind;
+		}
+
+		// A provisional type can be temporarily impossible, e.g. a >>> path
+		// that later obtains a wide leaf. Recheck failures after dependencies
+		// move. Publish a whole round together to avoid source-order bias.
+		const closed = new Set();
+		let previous;
+		for (let pass = 0; pass <= 8 * bindings.size + 2; pass++) {
+			const updates = new Map(), failed = new Set();
+			let failure;
+			for (const [key, binding] of bindings) {
+				if (closed.has(key)) continue;
+				try {
+					const kind = infer(key, binding);
+					if (kind !== kinds.get(key)) updates.set(key, kind);
+				} catch (error) {
+					if (error.code !== 98016) throw error;
+					failed.add(key);
+					if (!failure) {
+						if (error.node !== key) error.conflict = error.node;
+						error.node = key;
+						failure = error;
+					}
+				}
+			}
+			if (!updates.size) {
+				for (const [key, kind] of kinds) if (kind === 'open' && !failed.has(key)) {
+					closed.add(key);
+					updates.set(key, 'f64');
+				}
+				if (!updates.size) {
+					if (failure) throw failure;
+					return kinds;
+				}
+			}
+			// i32 and u32 ranges overlap without containing one another.
+			// A cycle of plain assignments can alternate its provisional
+			// widths. Try the upper ranks together, then re-prove every
+			// equation. Never freeze an acyclic user's intermediate width.
+			if (previous && [...kinds].every(([key, t]) => previous.get(key) === (updates.get(key) ?? t))) {
+				for (const [key, next] of updates) {
+					const current = kinds.get(key);
+					if (ladder.indexOf(current) > ladder.indexOf(next) && ladder.includes(next))
+						updates.set(key, current);
+				}
+				previous = undefined;
+			} else previous = new Map(kinds);
+			for (const [key, kind] of updates) kinds.set(key, kind);
+		}
+		reject(bindings.keys().next().value, 'Numeric assignment inference did not converge. Declare a type');
+	}
+
+	const narrow = solve(32), wide = solve(64);
+	for (const [key, kind] of narrow) if (kind !== wide.get(key))
+		reject(key, 'Inferred type depends on pointer width (' + kind + ' or ' + wide.get(key) + '). Declare a type');
+	return narrow;
+}
+
+// The source projection is intentionally incomplete. Only trusted native
+// identities or a proof from the operands can supply a machine type here.
+// Unlabelled TS number results cannot authorize a native calculation.
+function expressionRules(validator, options) {
+	const { checker, types } = validator;
+	const math = options.builtins?.value('Math');
+	const unparen = expr => {
+		while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+		return expr;
+	};
+	function method(expr) {
+		if (!math || !ts.isCallExpression(expr)) return;
+		const member = unparen(expr.expression);
+		if (ts.isPropertyAccessExpression(member) && types.symbol(unparen(member.expression)) === math)
+			return member.name.text;
+	}
+	const rounded = new Set(['floor', 'ceil', 'round', 'trunc']);
+	function typeOf(node, read, pointer) {
+		const active = new Set();
+		function infer(expr) {
+			expr = unparen(expr);
+			if (active.has(expr)) return;
+			active.add(expr);
+			try {
+				const value = options.constant(expr);
+				if (value) return value;
+				const direct = read(expr) ?? options.typeOf?.(expr, read, pointer)
+					?? types.nativeKind(checker.getTypeAtLocation(expr));
+				if (direct) return direct;
+				if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
+					const decl = types.symbol(expr)?.valueDeclaration;
+					if (decl && ts.isVariableDeclaration(decl) && !decl.type && !ts.getJSDocType(decl)
+						&& decl.initializer && decl.getSourceFile() === expr.getSourceFile()
+						&& ts.isVariableDeclarationList(decl.parent) && decl.parent.flags & ts.NodeFlags.Const)
+						return infer(decl.initializer);
+				}
+				const name = method(expr);
+				if (name === 'imul' || name === 'clz32') return 'i32';
+				if (expr.arguments?.length === 1 && (rounded.has(name) || name === 'abs')) {
+					const arg = infer(expr.arguments[0]);
+					if (arg === undefined || arg === 'open') return arg;
+					return resultType(name, typeof arg === 'string' ? arg : constantType(arg), undefined, pointer);
+				}
+				if (ts.isPrefixUnaryExpression(expr)) {
+					const op = ts.tokenToString(expr.operator);
+					if (!unary.has(op)) return;
+					const input = infer(expr.operand);
+					if (typeof input !== 'string' || input === 'open') return input;
+					return resultType(op, input, undefined, pointer);
+				}
+				const branch = ts.isConditionalExpression(expr);
+				const op = branch ? '?:' : ts.isBinaryExpression(expr) && ts.tokenToString(expr.operatorToken.kind);
+				if (!branch && !binary.has(op)) return;
+				const left = infer(branch ? expr.whenTrue : expr.left);
+				const right = infer(branch ? expr.whenFalse : expr.right);
+				if (left === undefined || right === undefined) return;
+				if (left === 'open' || right === 'open') {
+					const other = left === 'open' ? right : left;
+					return isFloat(other) ? other : 'open';
+				}
+				if (branch) return commonType([left, right], { pointer, op });
+				const a = typeof left === 'string' ? left : constantType(left, typeof right === 'string' ? right : undefined, { pointer, op });
+				const b = typeof right === 'string' ? right : constantType(right, a, { pointer, op });
+				return resultType(op, a, b, pointer);
+			} finally {
+				active.delete(expr);
+			}
+		}
+		const result = infer(node);
+		return typeof result === 'string' ? result : undefined;
+	}
+	function integralByForm(node, read, pointer) {
+		const expr = unparen(node);
+		if (rounded.has(method(expr))) return true;
+		if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.MinusToken)
+			return integralByForm(expr.operand, read, pointer);
+		if (!ts.isConditionalExpression(expr)) return false;
+		return [expr.whenTrue, expr.whenFalse].every(arm => {
+			const c = options.constant(arm);
+			if (c) return c.family !== 'floating' || Number.isInteger(c.value);
+			const t = typeOf(arm, read, pointer);
+			return t && t !== 'open' && (!isFloat(t) || integralByForm(arm, read, pointer));
+		});
+	}
+	return { typeOf, integralByForm };
+}
+
+// Front end for S3.1 rule 4. Use the sound checker's complete write index,
+// including assignments inside closures. The expression checker owns leaf
+// types and recognition of trusted Math calls. It must never substitute
+// TypeScript's widened number for an unresolved expression.
+export function inferConstantBindings(validator, declarations, options) {
+	const groups = new Map(), files = new Set();
+	const { types, assignments } = validator;
+	function keyOf(node) {
+		if (ts.isElementAccessExpression(node)) return validator.memberSymbol(node)?.valueDeclaration;
+		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return types.symbol(node)?.valueDeclaration;
+	}
+	for (const d of declarations) {
+		if (!d.initializer || d.type || ts.getJSDocType(d) || !ts.isIdentifier(d.name)) continue;
+		if (d.flags & ts.NodeFlags.JavaScriptFile || d.getSourceFile().isDeclarationFile) continue;
+		if (!ts.isPropertyDeclaration(d) &&
+			!(ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
+				&& !(d.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)))) continue;
+		const initial = options.constant(d.initializer);
+		if (!initial) continue;
+		files.add(d.getSourceFile());
+		groups.set(d, { initial, writes: [], bitwise: false });
+	}
+	function markWidths(node) {
+		for (const value of bitOperands(node)) {
+			const d = keyOf(value);
+			if (groups.has(d) && node.getSourceFile() === d.getSourceFile()) groups.get(d).bitwise = true;
+		}
+		ts.forEachChild(node, markWidths);
+	}
+	for (const file of files) markWidths(file);
+	for (const [symbol, writes] of assignments) {
+		const key = symbol.valueDeclaration;
+		const group = groups.get(key);
+		if (!group) continue;
+		for (const write of writes) {
+			if (write.getSourceFile() !== key.getSourceFile()) continue;
+			if (ts.isPostfixUnaryExpression(write) || ts.isPrefixUnaryExpression(write)) continue;
+			if (ts.isBinaryExpression(write) && !ts.isArrayLiteralExpression(write.left) &&
+				!ts.isObjectLiteralExpression(write.left)) {
+				const op = ts.tokenToString(write.operatorToken.kind).slice(0, -1);
+				if (op === '' || binary.has(op)) {
+					group.writes.push(numericWrite(write.right, op, node => keyOf(node) === key));
+					continue;
+				}
+			}
+			// A destructuring or loop target takes the projected member,
+			// never the kind of the complete right-hand expression.
+			const value = options.projectWrite?.(key, write);
+			if (!value) reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
+			group.writes.push(numericWrite(value, '', node => keyOf(node) === key));
+		}
+	}
+	const rules = expressionRules(validator, options);
+	return inferAssignedKinds(groups, {
+		constant: options.constant,
+		typeOf: (node, read, pointer) => rules.typeOf(node, expr => read(keyOf(expr)), pointer),
+		integralByForm: (node, read, pointer) => rules.integralByForm(node, expr => read(keyOf(expr)), pointer),
+	});
+}

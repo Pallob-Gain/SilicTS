@@ -3508,3 +3508,17 @@ Calls, shadowed globals, JavaScript, and annotated variables cannot supply
 untyped constants. The seven focused tests cover imports, source diagnostics,
 cycles and long enum runs. This module is preparatory. The active type checker
 still uses its existing rules pending the complete machine mode.
+
+### N1 step 4 - assignment inference preview (2026-12-15)
+
+The internal previewAssignmentKinds query reuses the sound validator's write
+index. It handles direct variable and field writes, including closures,
+self-referential expression paths, promotion, bit-width constraints and
+dependent floating accumulators. It requires matching results at 32 and
+64 pointer bits. Error 98016 identifies the binding and keeps the conflicting
+leaf when available. The projection has no effect on ordinary builds.
+
+The focused numeric and source checker run passed 265 tests. This is a portion
+of step 4. The full expression checker, callback and generic inference,
+destructuring projections, adapters and storage identity checks still have to
+be integrated. Keep the switch private pending the remaining gates.
