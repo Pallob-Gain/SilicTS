@@ -363,6 +363,26 @@ export function firmwareOwnerTurn(lowering, description, nativeLibraries, consol
 	};
 }
 
+export function firmwareManifestOwnerTurn(manifest, description) {
+	return firmwareOwnerTurn(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries, manifest.consoleInput);
+}
+
+// Only an explicit absence of readers allows the emitter and Cargo to
+// omit the count. Profiling, test-mode and untyped packages keep it.
+export function firmwareInstructionCountArgs(turn) {
+	return turn.instructionCount === false ? ['--no-instruction-count'] : [];
+}
+
+export function validateFirmwareInstructionCount(turn, llvm, registration) {
+	// The IR marks the countdown before the first definition. Confirm the
+	// fixed registration expects the same runtime feature before checking ELF.
+	const countdown = /^; SilicTS checkpoint cadence: countdown$/m.test(llvm);
+	if (countdown !== !turn.instructionCount || (countdown && llvm.includes('@uvm_aot_account(')))
+		throw new Error('Firmware checkpoint cadence disagrees with the instruction count policy');
+	if (!registration.includes('const _: () = assert!(uvm_runtime::aot::INSTRUCTION_COUNT == ' + turn.instructionCount + ','))
+		throw new Error('Firmware registration disagrees with the instruction count policy');
+}
+
 export function firmwareOwnerTurnFeatures(turn) {
 	return [
 		...(turn.nativeAsync ? [] : ['fixed-no-native-async']),
@@ -402,7 +422,7 @@ const inlineLoadFunctions = ['uvm_aot_enter', 'uvm_aot_checkpoint', '<uvm_runtim
 // undefined when the linker kept no such symbol (it was inlined).
 export function validateFirmwareOwnerTurn(manifest, description, symbols, disassemble) {
 	const turn = manifest.ownerTurn;
-	const expected = firmwareOwnerTurn(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries, manifest.consoleInput);
+	const expected = firmwareManifestOwnerTurn(manifest, description);
 	if (JSON.stringify(turn) !== JSON.stringify(expected))
 		throw new Error('Owner-turn selection disagrees with the verified package');
 	if (typeof symbols !== 'string' || typeof disassemble !== 'function') throw new Error('Owner-turn validation requires linked symbols');
@@ -418,9 +438,10 @@ export function validateFirmwareOwnerTurn(manifest, description, symbols, disass
 	if (!turn.bindings && !turn.events && linkedSymbol(symbols, widgetValue))
 		throw new Error('Unused widget value conversion linked into fixed firmware');
 	if (manifest.mode !== 'aot') return;
-	// Deferred charges store the 64-bit count only when something reads it.
+	// Countdown IR never calls the accounting helper, so it can be dropped.
+	// A reader still requires the linked 64-bit store.
 	const account = disassemble('uvm_aot_account');
-	if (account === undefined || /\bs32i(?:\.n)?\b/.test(account) !== turn.instructionCount)
+	if (/\bs32i(?:\.n)?\b/.test(account ?? '') !== turn.instructionCount)
 		throw new Error(turn.instructionCount ? 'Firmware with a console reader must count instructions' : 'Fixed firmware without a reader must not count instructions');
 	for (const name of inlineLoadFunctions) {
 		if (/<__atomic_load_\d>/.test(disassemble(name) ?? ''))

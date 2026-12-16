@@ -1408,9 +1408,9 @@ impl Machine<'_> {
         let input = (slots >> 8) as u8 as usize;
         let output = (slots >> 16) as u8 as usize;
         let pair = slots >> 24 != 0;
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
-        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
-        if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
+        // A successful projection replaces only an existing numeric slot.
+        // It cannot grow owner storage or deliver external bytes. Keep the
+        // poll above and re-read external usage on the next exact check.
         let Value::Number(acc) = self.registers.get(input)?.as_ref()? else { return None };
         if input != output && !matches!(self.registers.get(output)?, Some(Value::Number(_))) { return None; }
         // The low byte counts up to seven one-byte register IDs. Walk
@@ -3720,7 +3720,7 @@ mod accounting_tests {
     }
 
     #[test]
-    fn numeric_cursor_preflights_lifetimes_quota_and_exhaustion_before_committing() {
+    fn numeric_cursor_preserves_lifetimes_and_checks_quota_on_the_next_growth() {
         let mut native = NativeState::default();
         with_constants(&mut native, &[], &[], |m| {
             m.value_operation(0, 160, 0).unwrap();
@@ -3744,15 +3744,19 @@ mod accounting_tests {
             assert_eq!(m.register_strings, 4);
             m.assign(4, Value::Null).unwrap();
             let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
-            *m.live_strings = room + 1;
-            assert!(m.cursor_numbers(slots, scratch, &mut numbers).is_none());
+            // Even with the quota fully occupied, a numeric projection
+            // should not need a bound. An actual one-byte increase must fail.
             *m.live_strings = room;
+            m.retained_storage = None;
             let result = m.cursor_numbers(slots, scratch, &mut numbers).unwrap();
             assert_eq!(numbers, [4., 9., 9.]);
             // SAFETY: the live register slot has neither moved nor been
             // observed since the successful projection.
             unsafe { result.write(numbers[2] + numbers[0] * numbers[1]); }
             assert_eq!(m.registers[2], Some(Value::Number(45.)));
+            assert_eq!(m.retained_storage, None);
+            assert!(m.assign(4, Value::String("x".into())).unwrap_err().contains("4 MiB"));
+            *m.live_strings = 0;
             assert!(m.cursor_numbers(slots, scratch, &mut numbers).is_none());
             m.read_collection::<215>(4, 3, 0).unwrap();
             assert_eq!(m.registers[4], Some(Value::Bool(false)));

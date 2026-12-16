@@ -17,7 +17,7 @@ import { validateFirmwareHeapCommands, validateFirmwareBuildConfig, validateFirm
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareNetworkSelection } from './firmware-network-policy.mjs';
-import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareOwnerTurn, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols, validateFirmwareFixedSections, validateFirmwareNativeLibraryNeeds, validateFirmwareManifestRecords } from './firmware-features.mjs';
+import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareOwnerTurn, firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols, validateFirmwareFixedSections, validateFirmwareNativeLibraryNeeds, validateFirmwareManifestRecords } from './firmware-features.mjs';
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
@@ -129,8 +129,9 @@ export async function verifyIntegerLoops(directory,manifest,description) {
 	const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 	const packaged=join(directory,'application.uvm');
 	const scratch=await mkdtemp(join(tmpdir(),'silicts-loops-'));
+	const countArgs=firmwareInstructionCountArgs(firmwareManifestOwnerTurn(manifest,description));
 	const emit=(name,enabled)=>run(emitter,[packaged,'--emit-llvm',join(scratch,name+'.ll'),'--emit-registration',join(scratch,name+'.rs'),
-		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
+		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...countArgs,...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
 		...integerLoopArgs({report:join(scratch,name+'.json'),enabled,fixed:true}),'--target-triple','xtensa-esp-elf',
 		'--native-registry',join(directory,'native/native-registry.tsv'),'--native-module',join(directory,'native/native-registry.rs')],process.env);
 	try {
@@ -279,7 +280,10 @@ export async function verifyFirmware(directory,tools) {
 			symbols,packageVersion:packageBytes.readUInt16LE(4),aotAbiVersion,legacyLowering,llvm,
 			directCallsOnly:description?.directCallsOnly,registration,
 		});
-		if(aotAbiVersion===9)aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
+		if(aotAbiVersion===9) {
+			validateFirmwareInstructionCount(firmwareManifestOwnerTurn(manifest,description),llvm,registration);
+			aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
+		}
 	}
 	let integerLoops;
 	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===9&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description);

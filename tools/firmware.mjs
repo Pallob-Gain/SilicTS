@@ -20,7 +20,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
 import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -31,7 +31,7 @@ import { firmwareAudioDecoders, prepareAudioDecoders } from './firmware-audio-de
 import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
-import { aotLoweringArgs, readAotLowering } from './aot-lowering.mjs';
+import { aotLoweringArgs, expectedAotLowering, readAotLowering } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
 import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
@@ -343,9 +343,13 @@ export async function buildFirmware(options) {
 	const nativeArgs=['--native-registry',native.registryTsv,'--native-module',native.registryRust];
 	const loopsFile=join(directory,'application.loops.json');
 	if(!fastOnly)await unlink(loopsFile).catch(error=>{if(error.code!=='ENOENT')throw error;});
+	// Pick one counter policy for LLVM and Cargo. readAotLowering verifies
+	// the emitter selected this exact ABI before any firmware is linked.
+	const expectedLowering=mode==='aot'?expectedAotLowering(binary.readUInt16LE(4),options.legacyLowering):undefined;
+	const ownerTurn=firmwareOwnerTurn(expectedLowering,description,native.libraries,consoleInput);
 	let lowering,loopReport;
 	if(mode==='aot'||features.threading) {
-		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary,options);
 		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,sourceMap);
@@ -385,7 +389,6 @@ export async function buildFirmware(options) {
 	// Owner-turn paths (native completions, bindings, event callbacks and
 	// instruction counting) are linked only when the verified package or a
 	// console reader can use them.
-	const ownerTurn=firmwareOwnerTurn(lowering,description,native.libraries,consoleInput);
 	cargoFeatures.push(...firmwareOwnerTurnFeatures(ownerTurn));
 	for(const kind of ['gpio','uart','spi','i2c']) {
 		const omit=ioSelection?.[kind]===false;

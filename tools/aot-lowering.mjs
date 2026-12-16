@@ -9,12 +9,18 @@ export function aotLoweringArgs({ legacyLowering = false }, mode = 'aot') {
 	return legacyLowering ? ['--legacy-lowering'] : [];
 }
 
+// The firmware builder needs the ABI before it selects emission options.
+// Confirm that prediction against the emitted module before linking.
+export function expectedAotLowering(packageVersion, legacyLowering = false) {
+	return { aotAbiVersion: packageVersion === 38 && !legacyLowering ? 9 : 8, legacyLowering };
+}
+
 export function aotLoweringMetadata(llvm, packageVersion, legacyLowering = false) {
 	const aotAbiVersion = Number(/^; AOT ABI (\d+),/m.exec(llvm)?.[1]);
-	const expected = packageVersion === 38 && !legacyLowering ? 9 : 8;
+	const metadata = expectedAotLowering(packageVersion, legacyLowering);
+	const expected = metadata.aotAbiVersion;
 	if (aotAbiVersion !== expected)
 		throw new Error(`Expected AOT ABI ${expected} in generated LLVM IR for UVM${packageVersion}`);
-	const metadata = { aotAbiVersion, legacyLowering };
 	if (aotAbiVersion === 9 && llvm.startsWith('; All bitwise operations lowered natively.\n'))
 		metadata.nativeBitwise = true;
 	return metadata;

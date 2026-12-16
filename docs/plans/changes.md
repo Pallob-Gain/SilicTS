@@ -3910,3 +3910,9 @@ After the first checked push and pop establish capacity, a verified single-entry
 Keep TypeScript overload selection, then substitute numeric widths for value arguments, rest parameters, fixed containers and promises. Check constraints, copy boundaries and direct seeded synchronous callbacks. Indirect and async callbacks retain the existing checks. No machine operations are emitted from this experimental checker.
 
 The 95 focused numeric cases passed including the Clang reference and both pointer widths.
+
+### NG3.9 and NG3.10A storage and checkpoint cadence (2026-12-15)
+
+A numeric cursor no longer rechecks external bytes to overwrite an existing numeric slot. The next real growth is still checked. Reader-free typed firmware now uses one shared 256-instruction countdown. The builder, verifier, emitter and registration agree on the policy. Test, profiling and ordinary host execution retain the count.
+
+Six cursor tests, two countdown unit tests, nine integer-loop checks and four focused owner-turn and ABI checks passed. Both fixed ESP32-S3 fixtures compiled with the bundled Xtensa Clang at O2. Application object text changed from 70,059 to 60,752 bytes for main and 16,672 to 13,769 bytes for the escaping-record fixture. They retained 59 and 1 checkpoint calls respectively. These are object sizes, not whole images or speed measurements.

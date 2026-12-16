@@ -548,7 +548,10 @@ The numeric lookup entries accept an unboxed key. On a proven dense
 loop, the first checked lookup can establish a bounded window while its
 receiver stays rooted and unchanged. An invalid shape declines before a
 direct read. A private cursor can use `uvm_aot_cursor_numbers` to consume
-one numeric step and perform arithmetic locally. A failed projection has
+one numeric step and perform arithmetic locally. It can only overwrite an
+existing numeric result and cannot increase retained storage. It preserves
+the cycle poll and leaves the next exact storage check to the operation
+that grows storage or delivers external bytes. A failed projection has
 not advanced the cursor. Mutations between steps retain insertion order,
 and exhaustion still uses the ordinary completion path.
 
@@ -1165,3 +1168,23 @@ A return reads its result. An explicit throw materializes the live inputs.
 The proof excludes parameters, managed definitions, suspension, mixed strict
 continuations and unclassified operations. Frame slots that might hold a
 managed reference always retain their normal ownership and release behavior.
+
+## Production checkpoint cadence
+
+A fixed typed image without a console reader can use
+`--no-instruction-count`. The builder selects the matching Cargo feature
+`fixed-no-instruction-count`. The generated registration compares the
+expected mode with `uvm_runtime::aot::INSTRUCTION_COUNT` at compile time.
+The verifier checks both the emitted IR and this assertion. Test and
+profiling images retain accounting. An inspection-only fixed-shape IR
+can use the option, but a desktop executable cannot.
+
+The producer keeps a single remaining allowance per invocation. It starts at
+256 and drops by each executed group cost. A branching kernel receives its
+caller's allowance by address. A site with maximum next run R checks
+`left < R`, equivalent to `pending > 256 - R` in the counted image.
+A successful checkpoint resets the allowance. The same sites still check
+cancellation, watchdog expiry and worker failure. Checkpoint and return
+helpers receive zero executed instructions. Exit-only accounting calls
+disappear. A compiler charge pattern the finalizer cannot classify fails
+the build.

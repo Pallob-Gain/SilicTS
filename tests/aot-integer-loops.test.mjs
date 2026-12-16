@@ -8,6 +8,7 @@ import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
 import { INTEGER_LOOP_MARKERS, formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLoopReport,
 	stripLlvmDebug, validateFirmwareIntegerLoops, validateIntegerLoopIr } from '../tools/aot-integer-loops.mjs';
+import { firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount } from '../tools/firmware-features.mjs';
 import { verifyIntegerLoops } from '../tools/verify-firmware.mjs';
 import { valueFixture } from './integer-loop-fixtures.mjs';
 
@@ -187,6 +188,15 @@ test('a guarded version keeps every checkpoint and position store once per versi
 	assert.equal(validateIntegerLoopIr({ llvm: intrinsic, control, report: report() }).functions.length, 1);
 });
 
+test('countdown builds compare instruction charges across integer loop versions', () => {
+	const countdown = ir => ir.replaceAll('ptr %pending', 'ptr %left').replaceAll('add i32 %old_count', 'sub i32 %old_count');
+	const verify = llvm => validateIntegerLoopIr({ llvm, control: countdown(control), report: report() });
+	const llvm = countdown(guarded());
+	assert.equal(verify(llvm).functions.length, 1);
+	assert.throws(() => verify(llvm.replace('%old_count_12_int, 3', '%old_count_12_int, 2')), /charges 5 instructions/);
+	assert.throws(() => verify(llvm.replace('sub i32 %old_count_12_int', 'add i32 %old_count_12_int')), /wrong direction/);
+});
+
 test('a static nest is replaced in place, and disabled or unspecialized builds equal the control', () => {
 	const inPlace = header + other + preheader + '  br label %pc_5_int\n' + integer() + tail;
 	assert.deepEqual(validateIntegerLoopIr({ llvm: inPlace, control, report: report({ nest: staticNest }) }).functions[0].binary64Remaining, 0);
@@ -230,16 +240,64 @@ test('firmware verification strips source annotations and checks the manifest su
 	assert.throws(() => validateFirmwareIntegerLoops({ enabled: true }, { report: '{}', llvm: guarded(), control }), /manifest/);
 });
 
-// verify-firmware re-emits the verified package with the recorded options and
-// requires the linked IR and report to equal it byte for byte. The tampers
-// below pass the textual checks alone (EFF-2..4); a missing record fails (EFF-1).
-test('firmware verification re-emits the package and rejects tampered IR, reports and missing records', async t => {
+function firmwareEmitter(t) {
 	const emitter = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release', 'uvm-aot' + (process.platform === 'win32' ? '.exe' : ''));
 	if (!existsSync(emitter)) {
 		assert.notEqual(process.env.UVM_REQUIRE_LLVM, '1', `missing ${emitter}`);
 		t.skip('uvm-aot is not built');
 		return;
 	}
+	return emitter;
+}
+
+test('fixed countdown emission requires typed firmware or IR inspection and re-verifies without a reader', async t => {
+	const emitter = firmwareEmitter(t);
+	if (!emitter) return;
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'countdown-verify-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const input = join(dir, 'application.uvm'), llvm = join(dir, 'application.ll'), registration = join(dir, 'application.rs');
+	const registry = join(dir, 'native/native-registry.tsv'), bindings = join(dir, 'native/native-registry.rs');
+	await mkdir(join(dir, 'native'));
+	await writeFile(registry, '');
+	await writeFile(bindings, '');
+	const run = (...args) => spawnSync(emitter, [input, '--emit-llvm', llvm, ...args], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
+	const flag = '--no-instruction-count';
+	await writeFile(input, compileSource('console.log(42);', { fileName: join(dir, 'old.ts'), packageVersion: 37 }));
+	const untyped = run('--fixed-shape', flag);
+	assert.equal(untyped.status, 1);
+	assert.match(untyped.stderr, /requires typed ABI v9/);
+	await writeFile(input, compileSource(valueFixture, { fileName: join(dir, 'values.ts'), packageVersion: 38 }));
+	for (const args of [[], ['--fixed-shape', '--legacy-lowering'], ['--fixed-shape', '--emit-host', join(dir, 'host.rs')], ['--fixed-shape', flag]]) {
+		const rejected = run(flag, ...args);
+		assert.equal(rejected.status, 1);
+		assert.match(rejected.stderr, /--no-instruction-count/);
+	}
+	assert.equal(existsSync(llvm), false);
+	const inspected = run('--fixed-shape', flag);
+	assert.equal(inspected.status, 0, inspected.stderr);
+	assert.match(await readFile(llvm, 'utf8'), /^; SilicTS checkpoint cadence: countdown$/m);
+	const manifest = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false, consoleInput: false };
+	const turn = firmwareManifestOwnerTurn(manifest);
+	const report = join(dir, 'application.loops.json');
+	const built = run('--emit-registration', registration, '--fixed-firmware', ...firmwareInstructionCountArgs(turn),
+		...integerLoopArgs({ report, fixed: true }), '--target-triple', 'xtensa-esp-elf', '--native-registry', registry, '--native-module', bindings);
+	assert.equal(built.status, 0, built.stderr);
+	const ir = await readFile(llvm, 'utf8');
+	validateFirmwareInstructionCount(turn, ir, await readFile(registration, 'utf8'));
+	assert.match(ir, /ptr %left\b/);
+	assert.doesNotMatch(ir, /@uvm_aot_account\b|ptr %pending\b/);
+	manifest.integerLoops = integerLoopSummary(readLoopReport(await readFile(report, 'utf8'), { llvm: ir, enabled: true }));
+	assert.ok((await verifyIntegerLoops(dir, manifest)).versionedFunctions > 0);
+	await assert.rejects(verifyIntegerLoops(dir, { ...manifest, consoleInput: true }), /application\.ll differs/);
+});
+
+// verify-firmware re-emits the verified package with the recorded options and
+// requires the linked IR and report to equal it byte for byte. The tampers
+// below pass the textual checks alone (EFF-2..4); a missing record fails (EFF-1).
+test('firmware verification re-emits the package and rejects tampered IR, reports and missing records', async t => {
+	const emitter = firmwareEmitter(t);
+	if (!emitter) return;
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'integer-loops-verify-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
@@ -254,6 +312,7 @@ test('firmware verification re-emits the package and rejects tampered IR, report
 	{ encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	assert.equal(result.status, 0, result.stderr);
 	const llvm = await readFile(join(dir, 'application.ll'), 'utf8'), text = await readFile(join(dir, 'application.loops.json'), 'utf8');
+	validateFirmwareInstructionCount({ instructionCount: true }, llvm, await readFile(join(dir, 'application.rs'), 'utf8'));
 	const parsed = readLoopReport(text, { llvm, enabled: true });
 	const manifest = { integerLoops: integerLoopSummary(parsed) };
 	assert.ok(manifest.integerLoops.guarded > 0);

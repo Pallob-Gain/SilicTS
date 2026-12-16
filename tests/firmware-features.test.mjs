@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
 import { mergeFirmwareSdkconfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -98,6 +98,25 @@ test('owner-turn paths follow verified counts, native libraries and console read
 	assert.deepEqual(firmwareOwnerTurnFeatures(all), []);
 });
 
+test('firmware emission and fixed registration omit the count only for typed code without readers', () => {
+	const typed = { aotAbiVersion: 9, legacyLowering: false };
+	const marker = '; SilicTS checkpoint cadence: countdown\n';
+	const account = 'declare i32 @uvm_aot_account(ptr, i32)\n';
+	const registration = count => 'const _: () = assert!(uvm_runtime::aot::INSTRUCTION_COUNT == ' + count + ', "AOT instruction count mismatch");';
+	for (const [mode, consoleInput, counted] of [
+		[typed, false, false], [typed, true, true], [typed, undefined, true], [undefined, false, true],
+		[{ aotAbiVersion: 8, legacyLowering: false }, false, true], [{ ...typed, legacyLowering: true }, false, true],
+	]) {
+		const turn = firmwareOwnerTurn(mode, {}, [], consoleInput);
+		assert.deepEqual(firmwareInstructionCountArgs(turn), counted ? [] : ['--no-instruction-count']);
+		const llvm = counted ? account : marker;
+		validateFirmwareInstructionCount(turn, llvm, registration(counted));
+		assert.throws(() => validateFirmwareInstructionCount(turn, llvm, registration(!counted)), /registration/);
+		assert.throws(() => validateFirmwareInstructionCount(turn, counted ? marker : account, registration(counted)), /cadence/);
+		assert.throws(() => validateFirmwareInstructionCount(turn, marker + account, registration(counted)), /cadence/);
+	}
+});
+
 test('owner-turn verification re-derives gates and checks linked code', () => {
 	const fixed = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false, nativeLibraries: [], consoleInput: false };
 	const description = { ownerTurn: { version: 1, bindings: 0, events: 0, asyncImports: 0 } };
@@ -114,6 +133,7 @@ test('owner-turn verification re-derives gates and checks linked code', () => {
 		uvm_aot_checkpoint: ' l32i\ta8, a8, 0\n memw', '<uvm_runtime::Runtime>::poll_system': ' memw' };
 	const disassemble = (overrides = {}) => name => ({ ...code, ...overrides })[name];
 	validateFirmwareOwnerTurn(manifest, description, base, disassemble());
+	validateFirmwareOwnerTurn(manifest, description, base, disassemble({ uvm_aot_account: undefined }));
 	// Identical-code folding may name a shared helper after a gated type.
 	validateFirmwareOwnerTurn(manifest, description, base +
 		'\n42015f8c T <alloc::raw_vec::RawVec<uvm_runtime::fonts::Face>>::grow_one' +
@@ -142,6 +162,7 @@ test('owner-turn verification re-derives gates and checks linked code', () => {
 	const all = [base, bridge, binding, event].join('\n');
 	const counted = disassemble({ uvm_aot_account: ' s32i.n\ta8, a2, 0' });
 	validateFirmwareOwnerTurn(linked, used, all, counted);
+	assert.throws(() => validateFirmwareOwnerTurn(linked, used, all, disassemble({ uvm_aot_account: undefined })), /must count instructions/);
 	for (const symbol of [bridge, binding, event])
 		assert.throws(() => validateFirmwareOwnerTurn(linked, used, all.replace(symbol, ''), counted), /Missing/);
 	assert.throws(() => validateFirmwareOwnerTurn(linked, used, all, disassemble()), /must count instructions/);

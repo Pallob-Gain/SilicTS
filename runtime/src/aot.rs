@@ -24,6 +24,12 @@ pub const TYPED_ABI_VERSION: u32 = 9;
 /// collection point is redundant. Register IDs occupy only bits 0..7 and
 /// cursor slots bits 0..24. Never accepted in package instructions.
 pub const GC_FRESH: usize = 1 << 31;
+
+/// Fixed firmware registrations must agree with the runtime about whether
+/// an instruction count is observable. Control checkpoints always remain.
+pub const INSTRUCTION_COUNT: bool =
+    !cfg!(all(target_os = "espidf", feature = "fixed-no-instruction-count"));
+
 /// Flags for a verified clock sample. Zero selects monotonic microseconds
 /// and skips a collection point proven redundant by the AOT compiler.
 pub const CLOCK_WALL: u32 = 1;

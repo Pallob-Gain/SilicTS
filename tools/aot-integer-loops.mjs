@@ -297,22 +297,24 @@ function loopBinary64(text) {
 // A source PC block label, with or without a per-version suffix (pc_12_int).
 const PC_LABEL = /^pc_(\d+)(?:[._][\w.$-]*)?:/;
 
-// Deferred instruction charges: an `add i32 %x, K` whose result is stored to
-// the native counter (`%pending`), summed per source PC of the add.
+// Counted builds add K to %pending. Reader-free firmware subtracts K
+// from %left. In either case sum the same K per source PC.
 function charges(text, into = new Map()) {
 	let pc;
-	const adds = new Map();
+	const updates = new Map();
 	for (const line of text.split('\n')) {
 		const label = PC_LABEL.exec(line);
 		if (label) pc = Number(label[1]);
 		const marker = /^\s*; silicts-pc (\d+)\s*$/.exec(line);
 		if (marker) pc = Number(marker[1]);
 		if (/^\s*; silicts-internal\s*$/.test(line)) pc = undefined;
-		const charge = /^\s*(%[\w.]+) = add (?:nuw |nsw )*i32 %[\w.]+, (\d+)\b/.exec(line);
-		if (charge) adds.set(charge[1], { pc, value: Number(charge[2]) });
-		const store = /^\s*store i32 (%[\w.]+), ptr %pending\b/.exec(line);
-		const added = store && adds.get(store[1]);
-		if (added && added.pc !== undefined) into.set(added.pc, (into.get(added.pc) ?? 0) + added.value);
+		const charge = /^\s*(%[\w.]+) = (add|sub) (?:nuw |nsw )*i32 %[\w.]+, (\d+)\b/.exec(line);
+		if (charge) updates.set(charge[1], { pc, op: charge[2], value: Number(charge[3]) });
+		const store = /^\s*store i32 (%[\w.]+), ptr %(pending|left)\b/.exec(line);
+		const update = store && updates.get(store[1]);
+		if (update && update.op !== (store[2] === 'left' ? 'sub' : 'add'))
+			throw new Error('Integer loop instruction charge uses the wrong direction');
+		if (update && update.pc !== undefined) into.set(update.pc, (into.get(update.pc) ?? 0) + update.value);
 	}
 	return into;
 }
