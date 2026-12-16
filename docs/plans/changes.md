@@ -4008,3 +4008,7 @@ Four kernel tests, helper coverage, three layout profiles, prelude vectors and a
 Prove the normal result of bare awaits from closed scalar producers. Keep the first ordinary suspension and forward native bits through later stages without a managed reload. A scalar-only frame may reuse the stable scheduler scan across sites. Mixed frames still need the exact resume PC. Invalidate stability on actual cycle reclamation, before or between jobs.
 
 The targeted checks passed for six AOT cases including the helper table, eleven scheduler and collector cases with profiling and threading, and native vs interpreter parity for an alternating loop, a straight-line chain and the managed string exclusion. The ES3C28P speed profiling image built and verified offline (636,144 bytes, 1,808 more than the saved 634,336-byte profiling control with the same package). Board timing and production size remain unmeasured.
+
+### NG4 scheduler evidence (2026-12-16)
+
+Count a fast repeat only on actual direct entry. The isolated async-handoff probe measures adjacent completion and waiter selection without charging the timer sleep. Use the profiling counters handoff-pick and handoff-active over matched samples after warm-up. They bound the possible benefit of bypassing selection, without proving a single waiter. Keep NG4.3 and NG4.4 conditional on board evidence. Seven focused runtime checks with profiling and threading and the isolated host probe passed.

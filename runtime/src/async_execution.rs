@@ -925,6 +925,8 @@ impl Machine<'_> {
             return false;
         }
         self.native.asynchronous.consume_stable_repeat();
+        #[cfg(feature = "profiling")]
+        self.native.asynchronous.await_profile.record(AwaitOutcome::RepeatFast);
         if let Some(value) = result {
             self.registers[destination] = Some(value);
         }
@@ -1458,6 +1460,45 @@ fn idle_checkpoint_gate_keeps_cross_core_cancellation() {
     assert!(between_jobs(&mut native).unwrap_err().contains("cancelled"));
 }
 
+#[cfg(all(test, feature = "profiling"))]
+#[test]
+fn handoff_profile_counts_only_adjacent_resumed_waiters() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+    f.arity = 1;
+    f.is_async = true;
+    f.modern_values = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    for interrupt in [false, true] {
+        let mut native = NativeState::default();
+        let mut metrics = Metrics::default();
+        let mut enqueue = |native: &mut NativeState, input| {
+            execute_arguments(
+                &package.functions, 0, &[input], &[], &[], &mut [], &mut [], 0,
+                &mut metrics, &mut 0, native, &package.assets, None,
+            ).unwrap();
+        };
+        enqueue(&mut native, Value::Bool(true));
+        let callee = native.asynchronous.tasks[0].completion.clone();
+        enqueue(&mut native, Value::Promise(callee));
+        let waiter = native.asynchronous.tasks[1].completion.clone();
+        if interrupt {
+            // Ready before the callee settles. Its turn breaks adjacency.
+            enqueue(&mut native, Value::Bool(false));
+        }
+        poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, None).unwrap();
+        assert!(matches!(async_state::settlement(&waiter),
+            async_state::Settlement::Fulfilled(Value::Bool(true))));
+        let span = |name| native.asynchronous.await_profile.timings()
+            .find(|row| row.0 == name).unwrap();
+        let (_, count, ticks) = span("handoff-pick");
+        assert_eq!(count, u64::from(!interrupt));
+        assert_eq!(span("handoff-active").1, count);
+        assert!(ticks <= span("handoff-active").2 && ticks <= span("pick").2);
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn queued_scalar_await_preserves_bits_and_never_overwrites_managed_roots_early() {
@@ -1643,6 +1684,19 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                 frame.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
                 frame.native.async_due = None;
+                let token = std::mem::take(&mut frame.native.system.control);
+                frame.native.system.control.cancel();
+                if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
+                frame.native.system.control.expire();
+                if frame.await_repeat_fast(1, 0, mode)
+                    || frame.native.system.control.failure() != Some("application watchdog timeout")
+                {
+                    return TRAP;
+                }
+                frame.native.system.control = token;
+                frame.native.asynchronous.gc_requested.set(true);
+                if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
+                frame.native.asynchronous.gc_requested.set(false);
                 let bound = frame.retained_storage.take();
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
                 frame.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
@@ -1721,6 +1775,15 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
                 return TRAP;
             }
         }
+        // A due checkpoint forces the general path, even though the
+        // stable scheduler state still allows the scan to be skipped.
+        let frame = &mut *ctx.cast::<Machine<'_>>();
+        frame.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
+        if uvm_aot_tick(ctx, 0, 1) != OK
+            || uvm_aot_await(ctx, 2, 0, AWAIT_READY_SCALAR_FRAME as u32) != OK
+        {
+            return TRAP;
+        }
         uvm_aot_return(ctx, 0)
     }
     let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
@@ -1732,7 +1795,14 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
     ).unwrap();
     let before = native.asynchronous.allocations;
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 5);
+    assert_eq!(native.asynchronous.allocations - before, 6);
+    #[cfg(feature = "profiling")]
+    {
+        let count = |name| native.asynchronous.await_profile.outcomes()
+            .find(|row| row.0 == name).unwrap().1;
+        assert_eq!(count("repeat-fast"), 4);
+        assert_eq!(count("repeat-general"), 1);
+    }
     assert!(native.asynchronous.tasks.is_empty());
 }
 
@@ -2057,6 +2127,10 @@ pub(super) fn poll_with_scratch(
     }
     const TURN_LIMIT: u16 = 1024;
     let mut remaining = TURN_LIMIT;
+    // Observe only adjacent resumed jobs in this turn. Record the identity
+    // without retaining the promise, changing use counts or dereferencing it.
+    #[cfg(feature = "profiling")]
+    let mut last_completion = None;
     while remaining != 0 {
         if remaining != TURN_LIMIT {
             between_jobs(native).map_err(|error| fail(error.into(), 0, 0))?;
@@ -2077,7 +2151,12 @@ pub(super) fn poll_with_scratch(
         let ready_reaction: Option<(usize, (u64, u64))> = None;
         let ready_adoption = native.asynchronous.adoption_job();
         #[cfg(feature = "profiling")]
-        native.asynchronous.await_profile.finish(AwaitPhase::Pick, start);
+        let picked = AwaitStamp::start();
+        #[cfg(feature = "profiling")]
+        native.asynchronous.await_profile.finish_at(AwaitPhase::Pick, start, picked);
+        // Consume this even if a reaction, adoption or timer wins instead.
+        #[cfg(feature = "profiling")]
+        let previous = last_completion.take();
         if let Some((index, key)) = ready_adoption {
             if ready_task.is_none_or(|(_, task_key)| key < task_key)
                 && ready_reaction.is_none_or(|(_, reaction_key)| key < reaction_key)
@@ -2137,6 +2216,16 @@ pub(super) fn poll_with_scratch(
         let task_index = ready_task.map(|(i, _)| i);
         let (function, registers, strings, pc, completion, callback) = if let Some(index) = task_index {
             let mut task = native.asynchronous.tasks.remove(index).unwrap();
+            #[cfg(feature = "profiling")]
+            if let Some((completed, since)) = previous {
+                if task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed) {
+                    // Callee selection to waiter selection. Exclude timer
+                    // sleep and reuse pick's timestamps for both intervals.
+                    let profile = &mut native.asynchronous.await_profile;
+                    profile.finish_at(AwaitPhase::HandoffPick, start, picked);
+                    profile.finish_at(AwaitPhase::HandoffActive, since, picked);
+                }
+            }
             let mut write = match task.waiting.as_ref().map(async_state::settlement) {
                 None => None,
                 Some(async_state::Settlement::Fulfilled(value)) => Some((task.destination, value)),
@@ -2259,6 +2348,10 @@ pub(super) fn poll_with_scratch(
                     }
                 } else if status != SUSPENDED {
                     return Err(fail("invalid async status".into(), function, pc));
+                }
+                #[cfg(feature = "profiling")]
+                if task_index.is_some() && matches!(status, OK | THROWN) {
+                    last_completion = Some((Rc::as_ptr(&completion), picked));
                 }
             }
         }

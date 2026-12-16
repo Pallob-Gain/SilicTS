@@ -33,10 +33,13 @@ pub(crate) enum Phase {
     Collector,
     Storage,
     Pick,
+    HandoffPick,
+    HandoffActive,
 }
 
-const PHASES: [&str; Phase::Pick as usize + 1] = [
+const PHASES: [&str; Phase::HandoffActive as usize + 1] = [
     "consume", "prune", "release", "between-jobs", "collector", "storage", "pick",
+    "handoff-pick", "handoff-active",
 ];
 
 #[derive(Default)]
@@ -51,8 +54,13 @@ impl AwaitProfile {
         *count = count.saturating_add(1);
     }
 
+    #[inline]
     pub(crate) fn finish(&mut self, phase: Phase, start: Stamp) {
-        let elapsed = start.elapsed();
+        self.finish_at(phase, start, Stamp::start());
+    }
+
+    pub(crate) fn finish_at(&mut self, phase: Phase, start: Stamp, end: Stamp) {
+        let elapsed = start.elapsed_at(end);
         let (count, total) = &mut self.timings[phase as usize];
         *count = count.saturating_add(1);
         *total = total.saturating_add(elapsed);
@@ -63,7 +71,8 @@ impl AwaitProfile {
     }
 
     /// Inclusive intervals in ESP core cycles or host nanoseconds. Private
-    /// wait pruning is nested in consumption. Do not add those intervals.
+    /// wait pruning is nested in consumption. A handoff pick is included in
+    /// both pick and handoff-active. Do not add those intervals.
     pub fn timings(&self) -> impl Iterator<Item = (&'static str, u64, u64)> + '_ {
         PHASES.into_iter().zip(&self.timings).map(|(phase, &(count, ticks))| (phase, count, ticks))
     }
@@ -74,6 +83,7 @@ unsafe extern "C" {
     fn uvm_profile_cycle_count() -> u32;
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Stamp {
     #[cfg(target_os = "espidf")]
     start: u32,
@@ -93,15 +103,15 @@ impl Stamp {
     }
 
     #[inline]
-    fn elapsed(self) -> u64 {
+    fn elapsed_at(self, end: Self) -> u64 {
         #[cfg(target_os = "espidf")]
         {
             // Individual synchronous intervals are shorter than a full wrap.
-            u64::from(unsafe { uvm_profile_cycle_count() }.wrapping_sub(self.start))
+            u64::from(end.start.wrapping_sub(self.start))
         }
         #[cfg(not(target_os = "espidf"))]
         {
-            self.start.elapsed().as_nanos().min(u64::MAX as u128) as u64
+            end.start.duration_since(self.start).as_nanos().min(u64::MAX as u128) as u64
         }
     }
 }
@@ -121,8 +131,9 @@ mod tests {
         assert!(queue.consume_repeated_discard().unwrap());
         queue.register_private_wait().unwrap(); // Queued wait, outside consume.
         let count = |name| queue.await_profile.outcomes().find(|row| row.0 == name).unwrap().1;
-        assert_eq!(count("repeat-general"), 1);
-        assert_eq!(count("repeat-fast"), 1);
+        // Both calls used the general scheduler, even the one with no prune.
+        assert_eq!(count("repeat-general"), 2);
+        assert_eq!(count("repeat-fast"), 0);
         let spans = |name| queue.await_profile.timings().find(|row| row.0 == name).unwrap().1;
         assert_eq!(spans("consume"), 2);
         assert_eq!(spans("prune"), 1);

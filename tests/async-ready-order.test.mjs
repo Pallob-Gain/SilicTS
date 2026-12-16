@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
@@ -108,6 +108,27 @@ async function observe(source, directory, executable, args, expected) {
 		turns: source === events ? frames.map(frame => frame.metrics.instructions) : undefined,
 	};
 }
+
+test('the isolated handoff control finishes sixteen timer-driven calls', async t => {
+	const output = join(root, 'out');
+	await mkdir(output, { recursive: true });
+	const dir = await mkdtemp(join(output, 'async-handoff-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const fileName = join(root, 'examples', 'benchmark', 'async-handoff.ts');
+	const source = await readFile(fileName, 'utf8');
+	const input = join(dir, 'handoff.uvm');
+	const runtime = join(resolve(root, process.env.CARGO_TARGET_DIR ?? 'target'), 'debug',
+		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+	// Run one complete round on the host. The board repeats for sampling.
+	const once = source.replace('setTimeout(run, 60);', '');
+	assert.notEqual(once, source);
+	await writeFile(input, compileSource(once, { fileName, packageVersion: 38, target: 'desktop' }));
+	const frames = decodeOutput(run(runtime, [input], '', dir));
+	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+	const logs = frames.flatMap(frame => frame.logs);
+	assert.equal(logs.length, 1);
+	assert.match(logs[0], /^BENCH 1 async-handoff-us \d+(\.\d+)?$/);
+});
 
 test('ready await and completion boundaries agree with Node, the interpreter and LLVM', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 600000,

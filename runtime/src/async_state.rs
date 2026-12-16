@@ -990,10 +990,7 @@ impl Scheduler {
         let start = Stamp::start();
         self.idle_through = self.commit_private_wait();
         #[cfg(feature = "profiling")]
-        {
-            self.await_profile.finish(Phase::Consume, start);
-            self.await_profile.record(Outcome::RepeatFast);
-        }
+        self.await_profile.finish(Phase::Consume, start);
     }
 
     // Only the same verified pure continuation can repeat this operation.
@@ -1003,6 +1000,10 @@ impl Scheduler {
         if self.discard_stable && self.idle_checkpoint() {
             self.require_promise_slot()?;
             self.consume_stable_repeat();
+            // Reused a sweep, but the direct entry declined and this job
+            // still has to perform the general continuation checks.
+            #[cfg(feature = "profiling")]
+            self.await_profile.record(Outcome::RepeatGeneral);
             return Ok(true);
         }
         let consumed = self.consume_scalar_transition()?;
