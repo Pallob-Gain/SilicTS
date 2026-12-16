@@ -1157,6 +1157,32 @@ this fact. Calls, mutation, unclassified operations, resumes and handler entries
 must reestablish freshness. The hint never skips a quota check, scheduler
 checkpoint, cancellation observation, argument check or assignment.
 
+## Fixed indexed reads
+
+Fixed typed code can name a selected buffer or value reader directly. The
+register-window forms retain the original collection point, argument order,
+destination and failure position. The generic forms remain for other reads.
+
+The by-value entries `uvm_aot_view_read`, `uvm_aot_dataview_get` and
+`uvm_aot_sequence_read` take the context, receiver register, an i64 index,
+a u32 flag word and a writable u64 output pointer. The `_number` forms
+accept a binary64 index instead. Signed narrow indices sign-extend, unsigned
+narrow indices zero-extend. Source kinds 7 and 8 preserve all original bits.
+A high-bit u64 is out of range even for a relative read.
+
+Flags use bits 0–8 for the scalar tag and optional bit, 10–13 for DataView
+kind, 14 for little endian, 16–23 for destination and 24–31 for wide index
+kind (zero otherwise). Unused bits are zero. DataView mode requires verified
+literal kind and byte order. An integer loop may pass a proven integer shadow
+in place of a binary64 index. The original conversion and bounds rules apply.
+
+The proof requires a private argument temporary with one reaching definition
+and one use, a private destination, and no suspension or exception handler.
+On success only the native consumer sees the returned bits. On mismatch the
+reader assigns the actual value before transferring to the original check.
+A failing read or an absent optional result never publishes scalar bits.
+No operation runs twice.
+
 ## Synchronous scalar writeback
 
 For verified synchronous bodies, the compiler tracks possibly dirty locals

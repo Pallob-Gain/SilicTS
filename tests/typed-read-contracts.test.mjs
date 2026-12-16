@@ -128,12 +128,13 @@ function compile(packageVersion) {
 			return { pc, op: binary[pos], a: binary[pos + 1], b: binary.readUInt16LE(pos + 2), c: binary.readUInt32LE(pos + 4) };
 		});
 	};
-	return { binary, body, id };
+	const varyingGetter = sourceMap.functions.find(fn => /^Varying_amount_\d+$/.test(fn.name))?.id;
+	return { binary, body, id, varyingGetter };
 }
 
 let typed;
 test('UVM38 checks required reads and checks nullable scalar defaults only on the present branch', () => {
-	const { body, id } = typed ??= compile(38);
+	const { body, id, varyingGetter } = typed ??= compile(38);
 	const getter = id('__get_property');
 	for (const [name, op, selector, rep = REP.NUMBER] of [
 		['sumField', OP.CALL, getter],
@@ -178,9 +179,17 @@ test('UVM38 checks required reads and checks nullable scalar defaults only on th
 		assert.deepEqual(check, { pc: check.pc, op: OP.UNBOX, a: literal.a, b: test.b, c: rep });
 	}
 	// A previous getter result cannot narrow the next read of a union.
-	const mixed = body('readMixed');
-	assert.equal(mixed.filter(i => i.op === OP.CALL && i.b === getter).length, 2);
-	assert.ok(!mixed.some(i => i.op === OP.UNBOX));
+	// The compiler can devirtualize both calls to Varying.amount. The second
+	// result still needs its own dynamic addition, with no replay or UNBOX.
+	assert.ok(Number.isInteger(varyingGetter));
+	for (const name of ['readMixed', 'mixedLoop']) {
+		const mixed = body(name);
+		const calls = mixed.filter(i => i.op === OP.CALL && i.b === varyingGetter);
+		assert.equal(calls.length, 2, name);
+		assert.ok(mixed.slice(calls[0].pc + 1, calls[1].pc).some(i => i.op === OP.TAG_TEST), name);
+		assert.ok(mixed.slice(calls[1].pc + 1).some(i => i.op === OP.ADD && i.b === calls[1].a), name);
+		assert.ok(!mixed.some(i => i.op === OP.UNBOX), name);
+	}
 	const legacy = compile(37);
 	for (const name of ['sumField', 'sumArray', 'sumBytes', 'countEnabled', 'lastRead', 'nullableField', 'nullableFlag', 'nullableAt'])
 		assert.ok(!legacy.body(name).some(i => i.op === OP.UNBOX), name);
@@ -192,7 +201,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
 		t.skip('LLVM is unavailable'); return;
 	}
-	const { binary, body, id } = typed ??= compile(38);
+	const { binary, body, id, varyingGetter } = typed ??= compile(38);
 	// Redirect only the final key from amount to label. Both keys are strings,
 	// so the verifier sees unchanged register proofs. Each native build runs
 	// all the successful reads before reaching this deliberately bad result.
@@ -243,7 +252,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 	for (const [name, producer] of [
 		['sumField', 'finish_call_scalar'], ['checkedEnabled', 'finish_call_scalar'],
 		['countEnabled', 'field_get_scalar'],
-		['sumArray', 'seq_get_scalar'], ['sumBytes', 'buffer_get_scalar'],
+		['sumArray', 'sequence_read'], ['sumBytes', 'view_read'],
 		['multiply', 'enter_scalars'],
 	]) {
 		const body = fixedBody(name);
@@ -254,12 +263,14 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		const body = fixedBody(name);
 		assert.match(body, /optional_trap_/);
 		assert.doesNotMatch(body, /call i32 @uvm_aot_(?:tag_test|condition|try_get_)/);
-		assert.ok(body.includes(name === 'nullableAt' ? '@uvm_aot_seq_at_scalar(' : '@uvm_aot_finish_call_scalar('));
+		assert.ok(body.includes(name === 'nullableAt' ? '@uvm_aot_sequence_read(' : '@uvm_aot_finish_call_scalar('));
 	}
-	assert.match(fixedBody('mixedLoop'), /%mixed_result_\d+ = call i32 @uvm_aot_add/);
-	const mixed = fixedBody('readMixed');
-	assert.equal(mixed.split(`call i32 @uvm_aot_fn_${id('__get_property')}(ptr %ctx)`).length - 1, 2);
-	assert.doesNotMatch(mixed, /read_trap_|call i32 @uvm_aot_unbox\(/);
+	for (const name of ['readMixed', 'mixedLoop']) {
+		const mixed = fixedBody(name);
+		assert.equal(mixed.split(`call i32 @uvm_aot_fn_${varyingGetter}(ptr %ctx)`).length - 1, 2, name);
+		assert.match(mixed, /call i32 @uvm_aot_add\(/, name);
+		assert.doesNotMatch(mixed, /read_trap_|call i32 @uvm_aot_unbox\(/, name);
+	}
 	const normal = frame(runtime, [original]);
 	assert.equal(normal.faulted, false);
 	assert.deepEqual(normal.logs, [...prefix, 'numeric getter', '7']);

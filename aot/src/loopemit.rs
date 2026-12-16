@@ -262,8 +262,26 @@ fn rewrite_native(
     let shadow = |register: usize| format!("%ng1_s{header}_{register}");
     let mut out = String::with_capacity(text.len() + text.len() / 8);
     let mut temporaries = 0usize;
+    let mut index_widths = HashMap::new();
     for line in text.split_inclusive('\n') {
         let (code, comment) = split_comment(line);
+        // Change the call only when this same loop version loaded its
+        // operand from an integer shadow. The ordinary Number path remains
+        // valid for fractions, NaN and ranges that the entry guard refused.
+        if let Some((_, suffix)) = code.split_once(", double %index_arg_") {
+            if let Some((pc, _)) = suffix.split_once(',') {
+                if let Some(&width) = index_widths.get(pc) {
+                    let Some(name) = ["view_read", "dataview_get", "sequence_read"].into_iter()
+                        .find(|name| code.contains(&format!("@uvm_aot_{name}_number(")))
+                    else { return Err(Reason::EmitShape) };
+                    let arg = format!("%index_arg_{pc}");
+                    let wide = resize(&mut out, &format!("ng1_index_{pc}"), &format!("{arg}.iv"), width, 64, true);
+                    out.push_str(&line.replace(&format!("@uvm_aot_{name}_number("), &format!("@uvm_aot_{name}("))
+                        .replace(&format!(", double {arg},"), &format!(", i64 {wide},")));
+                    continue;
+                }
+            }
+        }
         let mut kept = None;
         let _ = map_names(code, |name| {
             if let Some(register) = kept_register(name, widths) {
@@ -283,6 +301,9 @@ fn rewrite_native(
             .strip_prefix('%')
             .and_then(|rest| rest.split_once(" = load double, ptr "))
         {
+            if let Some(pc) = name.strip_prefix("index_arg_") {
+                index_widths.insert(pc.to_owned(), bits(width));
+            }
             if source.split(',').next().map(str::trim) != Some(local.as_str()) {
                 return Err(Reason::EmitShape);
             }
@@ -1555,6 +1576,21 @@ pub(crate) fn evaluate_guard(
 #[cfg(test)]
 mod tests {
     use super::unlikely_checkpoints;
+
+    #[test]
+    fn indexed_reads_take_only_their_own_integer_shadow() {
+        use super::{drop_dead, rewrite_native, HashMap, Width};
+        for width in [Width::I32, Width::I64] {
+            for helper in ["view_read", "sequence_read", "dataview_get"] {
+                let text = format!("  %index_arg_6 = load double, ptr %r2\n  %read_6 = call i32 @uvm_aot_{helper}_number(ptr %ctx, i32 3, double %index_arg_6, i32 4, ptr %produced_bits)\n  %index_arg_7 = load double, ptr %r3\n  %read_7 = call i32 @uvm_aot_{helper}_number(ptr %ctx, i32 3, double %index_arg_7, i32 4, ptr %produced_bits)\n");
+                let ir = drop_dead(rewrite_native(&text, 1, &HashMap::from([(2, width)])).unwrap());
+                assert!(ir.contains(&format!("@uvm_aot_{helper}(ptr %ctx, i32 3, i64 ")));
+                assert!(ir.contains(&format!("@uvm_aot_{helper}_number(ptr %ctx, i32 3, double %index_arg_7,")));
+                assert!(!ir.contains("sitofp"));
+                assert_eq!(ir.contains("sext i32 %index_arg_6.iv to i64"), matches!(width, Width::I32));
+            }
+        }
+    }
 
     #[test]
     fn only_deferred_charge_checks_become_unlikely() {

@@ -771,64 +771,39 @@ impl Registry {
                     }))
                 }
             }
-            26 | 27 => {
-                let target = view(args[0])?;
-                if target.kind != 9 && target.kind != 10 {
-                    return Err("numeric byte access requires DataView or Buffer".into());
-                }
-                let kind = index(args[1], 0)?;
-                if kind >= 9 || kind == 2 {
-                    return Err("invalid numeric buffer type".into());
-                }
-                let offset = if target.kind == 10 {
-                    exact_index(args[2], 0)?
-                } else {
-                    index(args[2], 0)?
-                };
-                let width = WIDTHS[kind];
-                if offset > target.byte_length() || width > target.byte_length() - offset {
-                    return Err("numeric buffer offset is out of bounds".into());
-                }
-                let little = if null(args[if op == 26 { 3 } else { 4 }]) {
-                    false
-                } else {
-                    args[if op == 26 { 3 } else { 4 }].boolean()?
-                };
-                if op == 26 {
-                    Ok(Value::Number(read_number(
-                        &target.backing.bytes.borrow()
-                            [target.offset + offset..target.offset + offset + width],
-                        kind,
-                        little,
-                    )))
-                } else {
-                    let value = number(3)?;
-                    if target.kind == 10 && kind <= 6 {
-                        let bits = (width * 8) as i32;
-                        let signed = matches!(kind, 0 | 3 | 5);
-                        let min = if signed { -2f64.powi(bits - 1) } else { 0.0 };
-                        let max = if signed {
-                            2f64.powi(bits - 1) - 1.0
-                        } else {
-                            2f64.powi(bits) - 1.0
-                        };
-                        if value.is_infinite() || value < min || value > max {
-                            return Err("Buffer numeric write value is out of range".into());
-                        }
-                    }
-                    write_number(
-                        &mut target.backing.bytes.borrow_mut()
-                            [target.offset + offset..target.offset + offset + width],
-                        kind,
-                        value,
-                        little,
-                    );
-                    Ok(if target.kind == 10 {
-                        Value::Number((offset + width) as f64)
+            26 => read_numeric(args[0], args[1], args[2], args[3]),
+            27 => {
+                let target = numeric_target(args[0])?;
+                let kind = numeric_kind(index(args[1], 0)?)?;
+                let offset = numeric_offset(target, args[2])?;
+                let width = numeric_bounds(target, kind, offset)?;
+                let little = numeric_endian(args[4])?;
+                let value = number(3)?;
+                if target.kind == 10 && kind <= 6 {
+                    let bits = (width * 8) as i32;
+                    let signed = matches!(kind, 0 | 3 | 5);
+                    let min = if signed { -2f64.powi(bits - 1) } else { 0.0 };
+                    let max = if signed {
+                        2f64.powi(bits - 1) - 1.0
                     } else {
-                        Value::Null
-                    })
+                        2f64.powi(bits) - 1.0
+                    };
+                    if value.is_infinite() || value < min || value > max {
+                        return Err("Buffer numeric write value is out of range".into());
+                    }
                 }
+                write_number(
+                    &mut target.backing.bytes.borrow_mut()
+                        [target.offset + offset..target.offset + offset + width],
+                    kind,
+                    value,
+                    little,
+                );
+                Ok(if target.kind == 10 {
+                    Value::Number((offset + width) as f64)
+                } else {
+                    Value::Null
+                })
             }
             28 => {
                 let source = view(args[0])?;
@@ -1187,6 +1162,71 @@ pub(super) fn byte_store_window(target: &Value) -> Option<(*mut u8, u32)> {
     let mut data = view.backing.bytes.try_borrow_mut().ok()?;
     let bytes = data.get_mut(view.offset..view.offset.checked_add(view.length)?)?;
     Some((bytes.as_mut_ptr(), u32::try_from(bytes.len()).ok()?))
+}
+
+// Keep target, kind, offset, bounds and endianness checks in the same
+// order for DataView and Buffer on both execution paths.
+fn numeric_target(target: &Value) -> Result<&View> {
+    let target = view(target)?;
+    if target.kind != 9 && target.kind != 10 {
+        return Err("numeric byte access requires DataView or Buffer".into());
+    }
+    Ok(target)
+}
+
+fn numeric_kind(kind: usize) -> Result<usize> {
+    if kind >= 9 || kind == 2 {
+        return Err("invalid numeric buffer type".into());
+    }
+    Ok(kind)
+}
+
+fn numeric_offset(target: &View, offset: &Value) -> Result<usize> {
+    if target.kind == 10 { exact_index(offset, 0) } else { index(offset, 0) }
+}
+
+fn numeric_bounds(target: &View, kind: usize, offset: usize) -> Result<usize> {
+    let width = WIDTHS[kind];
+    if offset > target.byte_length() || width > target.byte_length() - offset {
+        return Err("numeric buffer offset is out of bounds".into());
+    }
+    Ok(width)
+}
+
+fn numeric_endian(little: &Value) -> Result<bool> {
+    if null(little) { Ok(false) } else { little.boolean() }
+}
+
+fn numeric_sample(target: &View, offset: usize, width: usize, kind: usize, little: bool) -> f64 {
+    let start = target.offset + offset;
+    read_number(&target.backing.bytes.borrow()[start..start + width], kind, little)
+}
+
+pub(super) fn read_numeric(
+    target: &Value, kind: &Value, offset: &Value, little: &Value,
+) -> Result<Value> {
+    let target = numeric_target(target)?;
+    let kind = numeric_kind(index(kind, 0)?)?;
+    let offset = numeric_offset(target, offset)?;
+    let width = numeric_bounds(target, kind, offset)?;
+    let little = numeric_endian(little)?;
+    Ok(Value::Number(numeric_sample(target, offset, width, kind, little)))
+}
+
+// Kind and byte order were verified as constants. A non-negative u32
+// offset is already exact unless it reaches the platform usize sentinel.
+// Fall back to numeric_offset there for the original target-specific error.
+pub(super) fn read_numeric_at(
+    target: &Value, kind: usize, offset: &Value, little: bool,
+) -> Result<Value> {
+    let target = numeric_target(target)?;
+    let kind = numeric_kind(kind)?;
+    let offset = match offset {
+        Value::Primitive(n) if n.kind == 5 && n.bits < usize::MAX as u64 => n.bits as usize,
+        _ => numeric_offset(target, offset)?,
+    };
+    let width = numeric_bounds(target, kind, offset)?;
+    Ok(Value::Number(numeric_sample(target, offset, width, kind, little)))
 }
 
 /// Shared bracket semantics for buffered operations and native scalar reads.

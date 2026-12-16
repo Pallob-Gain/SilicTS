@@ -2133,6 +2133,118 @@ scalar_operation!(uvm_aot_value_scalar, 55);
 scalar_operation!(uvm_aot_primitive_scalar, 60);
 scalar_operation!(uvm_aot_field_get_scalar, 73);
 
+/// Packed flags for one checked, private scalar read. The destination is
+/// needed only to replay a failed type check at its original UNBOX. The
+/// optional-result bit is part of the existing scalar tag.
+pub fn index_flags(destination: usize, tag: u32, kind: u8, little: bool, index_kind: u8) -> u32 {
+    debug_assert!(destination < 256 && tag < 512 && kind < 16 && matches!(index_kind, 0 | 7 | 8));
+    (destination as u32) << 16 | tag | u32::from(kind) << 10 | u32::from(little) << 14
+        | u32::from(index_kind) << 24
+}
+
+macro_rules! index_reads {
+    ($opcode:literal, $int:ident, $float:ident) => {
+        /// # Safety
+        /// Verified scalar result with private destination. The index must be
+        /// an exact Number or match its declared integer kind. Output must be
+        /// aligned, writable and disjoint from the context. Read only on OK.
+        #[no_mangle]
+        pub unsafe extern "C" fn $int(
+            ctx: *mut Context, receiver: u32, index: i64, flags: u32, out: *mut u64,
+        ) -> i32 {
+            // Keep wide indices exact, including high-bit u64. Only signed i64
+            // may name a negative relative position. Narrow arguments arrive
+            // extended, with the same diagnostics as an exact Number.
+            let kind = (flags >> 24) as u8;
+            let value = if matches!(kind, 7 | 8) {
+                super::Value::Primitive(super::primitives::Primitive { kind, bits: index as u64 })
+            } else if let Ok(n) = u32::try_from(index) {
+                super::Value::Primitive(super::primitives::Primitive { kind: 5, bits: u64::from(n) })
+            } else {
+                super::Value::Number(index as f64)
+            };
+            indexed_result::<$opcode>(ctx, receiver, value, flags, out)
+        }
+
+        /// # Safety
+        /// Same verified operation as its integer form, allowing every
+        /// binary64 index including fractions, infinities and NaNs.
+        #[no_mangle]
+        pub unsafe extern "C" fn $float(
+            ctx: *mut Context, receiver: u32, index: f64, flags: u32, out: *mut u64,
+        ) -> i32 {
+            indexed_result::<$opcode>(ctx, receiver, super::Value::Number(index), flags, out)
+        }
+    };
+}
+
+#[inline]
+unsafe fn indexed_result<const OP: u8>(
+    ctx: *mut Context, receiver: u32, index: super::Value, flags: u32, out: *mut u64,
+) -> i32 {
+    let mut bits = 0;
+    let result = machine(ctx).indexed_read::<OP>(receiver as usize, index, flags, &mut bits);
+    if result == OK { out.write(bits); }
+    result
+}
+
+index_reads!(36, uvm_aot_view_read, uvm_aot_view_read_number);
+index_reads!(26, uvm_aot_dataview_get, uvm_aot_dataview_get_number);
+index_reads!(81, uvm_aot_sequence_read, uvm_aot_sequence_read_number);
+
+// Fixed selectors omit dispatch and reuse the exact checked result arm.
+// Only an OK status initializes the scalar output.
+macro_rules! fixed_read {
+    ($op:literal, $selector:literal, $name:ident, $scalar:ident) => {
+        /// # Safety
+        /// See the module's verified native operation contract.
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(ctx: *mut Context, dst: u32, window: u32, _: u32) -> i32 {
+            machine(ctx).fixed_read::<$op, $selector>(dst as usize, window as usize, None)
+        }
+        fixed_read!($op, $selector, $scalar);
+    };
+    ($op:literal, $selector:literal, $scalar:ident) => {
+        /// # Safety
+        /// The result pointer must be aligned, writable and disjoint from
+        /// the live context. See the module's verified operation contract.
+        #[no_mangle]
+        pub unsafe extern "C" fn $scalar(
+            ctx: *mut Context, dst: u32, window: u32, tag: u32, out: *mut u64,
+        ) -> i32 {
+            let mut bits = 0;
+            let status = machine(ctx).fixed_read::<$op, $selector>(
+                dst as usize, window as usize, Some((tag, &mut bits)),
+            );
+            if status == OK { out.write(bits); }
+            status
+        }
+    };
+}
+fixed_read!(54, 3, uvm_aot_view_length, uvm_aot_view_length_scalar);
+fixed_read!(54, 7, uvm_aot_view_at, uvm_aot_view_at_scalar);
+fixed_read!(54, 26, uvm_aot_dataview_get_register, uvm_aot_dataview_get_register_scalar);
+fixed_read!(54, 36, uvm_aot_view_get, uvm_aot_view_get_scalar);
+fixed_read!(54, 38, uvm_aot_view_get_38, uvm_aot_view_get_38_scalar);
+fixed_read!(54, 39, uvm_aot_view_get_39, uvm_aot_view_get_39_scalar);
+fixed_read!(54, 40, uvm_aot_view_get_40, uvm_aot_view_get_40_scalar);
+fixed_read!(54, 41, uvm_aot_view_get_41, uvm_aot_view_get_41_scalar);
+fixed_read!(54, 42, uvm_aot_view_get_42, uvm_aot_view_get_42_scalar);
+fixed_read!(54, 43, uvm_aot_view_get_43, uvm_aot_view_get_43_scalar);
+fixed_read!(54, 44, uvm_aot_view_get_44, uvm_aot_view_get_44_scalar);
+fixed_read!(54, 45, uvm_aot_view_get_45, uvm_aot_view_get_45_scalar);
+fixed_read!(54, 46, uvm_aot_view_get_46, uvm_aot_view_get_46_scalar);
+#[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
+fixed_read!(55, 211, uvm_aot_switch_string, uvm_aot_switch_string_scalar);
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+fixed_read!(55, 213, uvm_aot_number_pop_or, uvm_aot_number_pop_or_scalar);
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+fixed_read!(55, 161, uvm_aot_map_get_scalar);
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+fixed_read!(55, 163, uvm_aot_map_has_scalar);
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+fixed_read!(55, 169, uvm_aot_set_has_scalar);
+
 macro_rules! operation {
     ($name:ident, $opcode:literal) => {
         /// Execute this operation using the shared, bounded runtime services.

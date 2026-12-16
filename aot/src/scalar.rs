@@ -10,6 +10,7 @@ pub(crate) mod bitwise;
 mod construct;
 mod conversion;
 mod flow;
+mod indexes;
 mod lookup;
 mod cursor;
 mod polls;
@@ -3623,6 +3624,7 @@ pub(super) fn emit(
             || (opcode == 55 && b == 209))
             && produces(analysis.kinds[a])
     };
+    let indexes = indexes::plan(program, function, analysis, single && !mixed_reads, produces_index);
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
     let dense_lookups = lookup::Dense::plan(program, function, analysis, &number_keys);
     dense_lookups.entry(out);
@@ -4094,9 +4096,11 @@ pub(super) fn emit(
             }
             continue;
         }
-        if direct_input.is_some() || matches!(function.blocks[pc].operation, Operation::Value { opcode: 72, .. }) {
+        let indexed_read = indexes.get(&pc);
+        if indexed_read.is_some() || direct_input.is_some() || matches!(function.blocks[pc].operation, Operation::Value { opcode: 72, .. }) {
             let dirty: Vec<_> = dirty_at[pc].iter().copied()
-                .filter(|&r| Some(r) != direct_input && !constructors.temporary(pc, r)).collect();
+                .filter(|&r| Some(r) != direct_input && !constructors.temporary(pc, r)
+                    && !indexed_read.is_some_and(|read| read.argument(r))).collect();
             flush(out, &analysis.kinds, &dirty, pc);
         } else {
             flush(out, &analysis.kinds, &dirty_at[pc], pc);
@@ -4144,6 +4148,11 @@ pub(super) fn emit(
                 // Only dedicated ABI entries decode this operand. Never pass
                 // the hint to a generic operation or a package selector.
                 let gc_slot = a | gc_hint;
+                let direct_read = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+                    crate::direct_scalar_name(opcode, b)
+                } else {
+                    None
+                };
                 if let Some(clock) = function.clock_binding(block.operation).filter(|_| single) {
                     let flags = clock | if gc_hint == 0 { uvm_runtime::aot::CLOCK_POLL } else { 0 };
                     let status = format!("clock_{pc}");
@@ -4183,7 +4192,13 @@ pub(super) fn emit(
                 if opcode == 54 && b == 26 && analysis.kinds[a] == Kind::Number {
                     let status = format!("numeric_{pc}");
                     let ready = format!("numeric_ready_{pc}");
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {gc_slot}, i32 26, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    if let Some(read) = indexed_read {
+                        read.emit(out, pc, a, 11, gc_hint, &status);
+                    } else if let Some(name) = direct_read {
+                        writeln!(out, "  %{status} = call i32 @uvm_aot_{name}_scalar(ptr %ctx, i32 {gc_slot}, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    } else {
+                        writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {gc_slot}, i32 26, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    }
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:").unwrap();
                     produced_bits(out, pc, a, Kind::Number);
@@ -4201,7 +4216,11 @@ pub(super) fn emit(
                         fast_status(out, &format!("len_op_{pc}"), &format!("len_op_{pc}"), &format!("len_load_{pc}"));
                         writeln!(out, "len_load_{pc}:\n  %{status} = call i32 @uvm_aot_get_number(ptr %ctx, i32 {a}, ptr %produced_bits)").unwrap();
                     } else {
-                        writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {gc_slot}, i32 3, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                        if let Some(name) = direct_read {
+                            writeln!(out, "  %{status} = call i32 @uvm_aot_{name}_scalar(ptr %ctx, i32 {gc_slot}, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                        } else {
+                            writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {gc_slot}, i32 3, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                        }
                     }
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:\n  %length_raw_{pc} = load double, ptr %produced_bits\n  %length_value_{pc} = fptoui double %length_raw_{pc} to i32\n  store i32 %length_value_{pc}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
@@ -4258,7 +4277,11 @@ class_ready_{pc}:
                     let status = format!("exact_{pc}");
                     let ready = format!("exact_ready_{pc}");
                     let slot = if opcode == 55 { gc_slot } else { a };
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_{operation}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                    if let Some(name) = direct_read {
+                        writeln!(out, "  %{status} = call i32 @uvm_aot_{name}_scalar(ptr %ctx, i32 {slot}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                    } else {
+                        writeln!(out, "  %{status} = call i32 @uvm_aot_{operation}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                    }
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:").unwrap();
                     produced_bits(out, pc, a, kind);
@@ -4280,8 +4303,12 @@ class_ready_{pc}:
                         let input = c & 0xffff;
                         let schema = input + 1;
                         writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_json_parse_typed_scalar(ptr %ctx, i32 {a}, i32 {input}, i32 {schema}, i32 {tag}, ptr %produced_bits)").unwrap();
+                    } else if let Some(read) = indexed_read {
+                        read.emit(out, pc, a, tag, gc_hint, &format!("producer_{pc}"));
                     } else if let Some(&key) = number_keys.get(&pc) {
                         lookup::emit(out, pc, gc_slot, b, key, analysis.kinds[key], tag, &dense_lookups);
+                    } else if let Some(name) = direct_read {
+                        writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}_scalar(ptr %ctx, i32 {gc_slot}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     } else {
                         let slot = if matches!(opcode, 54 | 55) { gc_slot } else { a };
                         writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
@@ -4290,6 +4317,7 @@ class_ready_{pc}:
                 } else {
                     let slot = match (opcode, b) {
                         (55, 160..=163 | 167..=169 | 173 | 214..=218) => gc_slot,
+                        _ if direct_read.is_some() => gc_slot,
                         _ => a,
                     };
                     let (name, b, c) = crate::native_operation(
@@ -5566,13 +5594,13 @@ mod tests {
         program.functions[0].verified_tags = vec![None, Some(8), Some(6), Some(6), Some(2)];
         let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
         let ir = emit(&program);
-        assert_eq!(ir.matches("call i32 @uvm_aot_value_scalar(").count(), 1);
+        assert_eq!(ir.matches("call i32 @uvm_aot_switch_string_scalar(").count(), 1);
         assert!(ir.contains("icmp ult i8"));
         for helper in ["unbox", "value_op", "primitive", "primitive_scalar", "condition"] {
             assert!(!ir.contains(&format!("call i32 @uvm_aot_{helper}(")), "{helper}");
         }
         program.functions[0].verified_tags[2] = None;
-        assert!(!emit(&program).contains("call i32 @uvm_aot_value_scalar("));
+        assert!(!emit(&program).contains("call i32 @uvm_aot_switch_string_scalar("));
     }
 
     #[test]
@@ -7107,7 +7135,7 @@ mod tests {
         assert!(fixed.contains("%fixed_cached_2 ="));
         assert!(fixed.contains("%fixed_cached_6 ="));
         assert!(fixed.contains("fixed_reuse_10:"));
-        assert!(fixed.contains("%numeric_10 = call i32 @uvm_aot_buffer_get_scalar"));
+        assert!(fixed.contains("%numeric_10 = call i32 @uvm_aot_dataview_get(ptr %ctx, i32 6, i64 %index_int_10,"));
         assert!(!fixed.contains("call i32 @uvm_aot_add("));
         for (pc, replacement) in [
             (3, op(3, 3, 1, 0)), // offset changes
@@ -7122,6 +7150,11 @@ mod tests {
                 assert!(!changed.contains("%fixed_ready_10 ="));
             } else {
                 assert!(!changed.contains("fixed_reuse_10:"), "pc {pc}");
+                if pc == 14 {
+                    // The backedge can skip the kind/offset/endian literals.
+                    // Keep the register form, even for a single writer.
+                    assert!(changed.contains("call i32 @uvm_aot_dataview_get_register_scalar("));
+                }
             }
             program.functions[0].blocks[pc].operation = saved;
         }
@@ -7146,7 +7179,7 @@ mod tests {
         let fixed = emit(&program);
         assert!(fixed.contains("%byte_cached_5 ="));
         assert!(fixed.contains("%byte_cached_6 ="));
-        assert!(fixed.contains("%length_6 = call i32 @uvm_aot_buffer_get_scalar"));
+        assert!(fixed.contains("%length_6 = call i32 @uvm_aot_view_length_scalar"));
         assert!(fixed.contains("%scalar_7 = icmp ult i32"));
         assert!(fixed.contains("%byte_11 = load i8"));
         assert!(fixed.contains("%byte_inside_11 = icmp ne i32 %byte_limit_11, 0"));
@@ -7161,7 +7194,7 @@ mod tests {
         program.functions[0].blocks[5].operation = op(3, 6, 1, 0);
         let other = emit(&program);
         assert!(!other.contains("call ptr @uvm_aot_byte_window("));
-        assert!(other.contains("%length_6 = call i32 @uvm_aot_buffer_get_scalar"));
+        assert!(other.contains("%length_6 = call i32 @uvm_aot_view_length_scalar"));
     }
 
     #[test]
@@ -7228,7 +7261,7 @@ mod tests {
         }
         assert!(!copy.contains("uitofp i8"));
         assert!(!copy.contains("fadd double"));
-        assert!(fixed.contains("call i32 @uvm_aot_buffer_get_scalar("));
+        assert!(fixed.contains("call i32 @uvm_aot_view_read("));
         assert!(fixed.contains("read_trap_12:"));
         let hot = fixed.split("byte_load_11:").nth(1).unwrap().split("byte_checked_11:").next().unwrap();
         assert!(!hot.contains("call "));
@@ -7291,6 +7324,20 @@ mod tests {
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(fixed.contains("%flushed_status_1_0 ="));
         assert!(fixed.contains("%flushed_status_3_0 ="));
+    }
+
+    #[test]
+    fn selective_spill_keeps_native_widths_across_unrelated_effects() {
+        for kind in 1..=10 {
+            let mut p = guard_program(vec![
+                constant(1), effect(0), effect(1), Operation::Return { register: 1 },
+            ], 2, 1);
+            p.constants[0] = Constant::Primitive { kind, bits: 1 };
+            p.functions[0].verified_tags = vec![None, Some(kind + 5)];
+            let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+            assert!(!ir.contains("%flushed_status_1_1 ="), "kind {kind}");
+            assert!(ir.contains("%flushed_status_2_1 = call i32 @uvm_aot_set_primitive("), "kind {kind}");
+        }
     }
 
     #[test]

@@ -51,5 +51,5 @@ test('only an unobserved balanced push/pop forwards its native value after the f
 		assert.equal(ir.split('store i8 0, ptr %pair_state_' + id + '\n').length - 1, 2);
 		assert.match(ir, /store double %stack_value_\d+, ptr %r\d+/);
 		assert.match(ir, /call i32 @uvm_aot_seq_op\(/);
-		assert.match(ir, /call i32 @uvm_aot_value_scalar\([^\n]*i32 213,/);
+		assert.match(ir, /call i32 @uvm_aot_number_pop_or_scalar\(/);
 	}));

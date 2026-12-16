@@ -3934,3 +3934,9 @@ The 12 console tests passed. The ES3C28P benchmark package linked and verified i
 The private generated SDK preview now uses one warning policy for project checks and artifact diagnostics. The checker handles return-site inference, uninitialized numeric bindings, integer defaults with rounding, spread storage and conversion diagnostics. Unknown warning keys fail the build. Runtime checks remain independent of the preview's range facts.
 
 All 122 numeric tests passed together, including 23 exact warning fixtures with 46 silent alternatives and 144 observation sites in generated flow cases. The entry fixture uses the core generated declarations. The full generated SDK still encounters the legacy soundness checks. The public SDK, package version and arithmetic semantics have not switched. The remaining migration and device checks are tracked separately.
+
+### NG3.8 fixed reads and full-width indices (2026-12-15)
+
+Verified buffer and value reads can use selected native entries. Eligible scalar reads pass the index by value without a frame spill. Integer shadows preserve the high bits, and a wide unsigned value cannot turn into a relative index. The fallback preserves the original check and never replays a getter.
+
+The 46 focused Rust checks, typed reads, retained inheritance, helper census and balanced pairs passed. ES3C28P benchmark application images linked and verified at 640,304 bytes in production and 682,832 bytes in test mode. These sizes describe two build modes, with no board timing claim. Residual math selection is separate.

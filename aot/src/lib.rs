@@ -100,6 +100,55 @@ fn operation_name(opcode: u8) -> Option<&'static str> {
     })
 }
 
+// Verified readers use independent entry points so a fixed image can
+// discard the generic dispatcher and every unreferenced selector.
+fn direct_read_name(opcode: u8, selector: usize) -> Option<&'static str> {
+    Some(match (opcode, selector) {
+        (54, 3) => "view_length",
+        (54, 7) => "view_at",
+        (54, 26) => "dataview_get_register",
+        (54, 36) => "view_get",
+        (54, 38) => "view_get_38",
+        (54, 39) => "view_get_39",
+        (54, 40) => "view_get_40",
+        (54, 41) => "view_get_41",
+        (54, 42) => "view_get_42",
+        (54, 43) => "view_get_43",
+        (54, 44) => "view_get_44",
+        (54, 45) => "view_get_45",
+        (54, 46) => "view_get_46",
+        (55, 211) => "switch_string",
+        (55, 213) => "number_pop_or",
+        _ => return None,
+    })
+}
+
+fn direct_scalar_name(opcode: u8, selector: usize) -> Option<&'static str> {
+    if opcode == 55 && matches!(selector, 161 | 163 | 169) {
+        return direct_value_name(selector);
+    }
+    direct_read_name(opcode, selector)
+}
+
+fn indexed_readers(program: &Program) -> std::collections::BTreeSet<&'static str> {
+    program.functions.iter().flat_map(|f| &f.blocks).filter_map(|block| match block.operation {
+        Operation::Value { opcode: 54, b: 26, .. } => Some("dataview_get"),
+        Operation::Value { opcode: 54, b: 36 | 38..=46, .. } => Some("view_read"),
+        Operation::Value { opcode: 81 | 83, .. } => Some("sequence_read"),
+        _ => None,
+    }).collect()
+}
+
+fn scalar_readers(program: &Program) -> std::collections::BTreeSet<&'static str> {
+    program.functions.iter().flat_map(|f| &f.blocks).filter_map(|block| {
+        if let Operation::Value { opcode, b, .. } = block.operation {
+            direct_scalar_name(opcode, b)
+        } else {
+            None
+        }
+    }).collect()
+}
+
 // Raw ABI v8 keeps its own operation contract. UVM38 fixes both the collection
 // operation and the argument register numbers at compile time.
 fn direct_value_name(selector: usize) -> Option<&'static str> {
@@ -130,6 +179,11 @@ fn native_operation(function: &ir::Function, typed: bool, opcode: u8, b: usize, 
             return Some((name, c & 0xffff, 0));
         }
     }
+    if typed {
+        if let Some(name) = direct_read_name(opcode, b) {
+            return Some((name, c, 0));
+        }
+    }
     if typed && opcode == 55 {
         if let Some(name) = direct_value_name(b) {
             let source = c & 0xffff;
@@ -145,7 +199,15 @@ fn native_operation(function: &ir::Function, typed: bool, opcode: u8, b: usize, 
 fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
     let mut used = [false; 256];
     let mut reads = [false; 256];
+    let mut fixed = std::collections::BTreeSet::new();
     for block in program.functions.iter().flat_map(|function| &function.blocks) {
+        if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+            if let Operation::Value { opcode, b, .. } = block.operation {
+                if let Some(name) = direct_read_name(opcode, b) {
+                    fixed.insert(name);
+                }
+            }
+        }
         match block.operation {
             Operation::Value { opcode: 55, b, .. }
                 if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
@@ -159,6 +221,7 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
         .filter(move |&op| used[op as usize])
         .filter_map(operation_name)
         .chain((129..=218).filter(move |&op| reads[op]).filter_map(direct_value_name))
+        .chain(fixed)
 }
 
 fn typed_heap(program: &Program) -> bool {
@@ -752,6 +815,13 @@ fn emit_llvm_reporting(
             out.push_str("declare i32 @uvm_aot_forward_ref(ptr, i32, i32, i32, i32)\n");
             out.push_str("declare i32 @uvm_aot_try_length_call(ptr, i32, i32, i32, i32, i32, i32, i32, i32)\n");
             out.push_str("declare i32 @uvm_aot_try_field_call(ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr)\n");
+            for name in indexed_readers(program) {
+                writeln!(out, "declare i32 @uvm_aot_{name}(ptr, i32, i64, i32, ptr)").unwrap();
+                writeln!(out, "declare i32 @uvm_aot_{name}_number(ptr, i32, double, i32, ptr)").unwrap();
+            }
+            for name in scalar_readers(program) {
+                writeln!(out, "declare i32 @uvm_aot_{name}_scalar(ptr, i32, i32, i32, ptr)").unwrap();
+            }
             if uses_clock(program) {
                 out.push_str("declare i32 @uvm_aot_clock_i64(ptr, i32, ptr)\n");
             }
@@ -1589,6 +1659,13 @@ fn emit_registration_impl(
     }
     bindings::registration(&mut out, program, registry_module.is_some())?;
     let typed_features = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+        for name in indexed_readers(program) {
+            writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, i64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
+            writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, f64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_number;").unwrap();
+        }
+        for name in scalar_readers(program) {
+            writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_scalar;").unwrap();
+        }
         if uses_clock(program) {
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut i64) -> i32 = uvm_runtime::aot::uvm_aot_clock_i64;\n");
         }

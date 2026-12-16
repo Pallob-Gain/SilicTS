@@ -1316,6 +1316,101 @@ impl Machine<'_> {
         }
     }
 
+    /// A private scalar result cannot be observed in a managed frame on
+    /// success. On a mismatch preserve the exact value for the adjacent
+    /// UNBOX diagnostic, including a nullish optional result. Never retry.
+    #[inline]
+    pub(super) fn indexed_read<const OP: u8>(
+        &mut self, receiver: usize, index: Value, flags: u32, out: &mut u64,
+    ) -> i32 {
+        let tag = flags & 0x1ff;
+        let dst = (flags >> 16 & 0xff) as usize;
+        let receiver = if OP == 81 { receiver } else { self.gc_operand(receiver) };
+        let result = register(&self.registers, receiver).and_then(|owner| match OP {
+            36 => buffers::read_index(owner, &index, true),
+            26 => buffers::read_numeric_at(owner, (flags >> 10 & 15) as usize, &index, flags & (1 << 14) != 0),
+            81 => values::sequence::read(owner, &index, tag & aot::SCALAR_OPTIONAL != 0),
+            _ => unreachable!(),
+        });
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => return self.trap(error),
+        };
+        match aot::produced_scalar(&value, tag) {
+            Ok(bits) => {
+                *out = bits;
+                OK
+            }
+            Err(status) => match self.assign(dst, value) {
+                Ok(()) => status,
+                Err(error) => self.trap(error),
+            },
+        }
+    }
+
+    // The selector is constant in each fixed entry. Buffer accesses do
+    // not allocate and never require a general argument window.
+    #[inline(always)]
+    fn fixed_read_value<const OP: u8>(&self, b: usize, c: usize) -> Result<Value> {
+        let slots = &self.registers;
+        let base = c & 0xffff;
+        match (OP, b) {
+            (54, 3) if c >> 16 == 1 => {
+                let length = buffers::element_length(register(slots, base)?)?;
+                let bound = u32::try_from(length).map_err(|_| typed::panic::typed_violation())?;
+                Ok(Value::Number(f64::from(bound)))
+            }
+            (54, 26) if c >> 16 == 4 => buffers::read_numeric(
+                register(slots, base)?, register(slots, base + 1)?,
+                register(slots, base + 2)?, register(slots, base + 3)?,
+            ),
+            (54, 7 | 36 | 38..=46) => {
+                let args = arguments(c, slots.len()).ok_or(typed::panic::BAD_BUFFER_WINDOW)?;
+                if args.len() != 2 {
+                    return Err(typed::panic::BAD_BUFFER_ARITY.into());
+                }
+                let value = buffers::read_index(
+                    register(slots, base)?, register(slots, base + 1)?, b != 7,
+                )?;
+                Ok(self.buffer_result(value))
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
+            (55, 211) => self.switch_result(c),
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            (55, 213) => self.number_pop_or(c),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+            (55, 218) if c >> 16 == 1 => values::class_tag(register(slots, base)?),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+            (55, 161 | 163 | 169) if c >> 16 == 2 => {
+                let owner = register(slots, base)?;
+                let key = register(slots, base + 1)?;
+                match b {
+                    161 => collections::lookup::<161>(owner, key),
+                    163 => collections::lookup::<163>(owner, key),
+                    _ => collections::lookup::<169>(owner, key),
+                }
+            }
+            _ => Err(typed::panic::BAD_SCALAR_OPERATION.into()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn fixed_read<const OP: u8, const SELECTOR: usize>(
+        &mut self, dst: usize, window: usize, result: Option<(u32, &mut u64)>,
+    ) -> i32 {
+        let dst = self.gc_operand(dst);
+        match self.fixed_read_value::<OP>(SELECTOR, window) {
+            Err(error) => self.trap(error),
+            Ok(value) => match result {
+                Some((tag, out)) => self.commit_scalar(dst, value, tag, out),
+                None => match self.assign(dst, value) {
+                    Ok(()) => OK,
+                    Err(error) => self.trap(error),
+                },
+            },
+        }
+    }
+
     /// Deliver scalar bits from the result itself. Commit the managed value
     /// once on both success and mismatch, even if it replaces an operand.
     #[inline]
@@ -1337,49 +1432,8 @@ impl Machine<'_> {
             let slots = &self.registers;
             match OPCODE {
                 60 => Self::primitive_result(slots, b, c),
-                #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
-                55 if b == 211 => self.switch_result(c),
-                #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-                55 if b == 213 => self.number_pop_or(c),
-                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
-                55 if b == 218 && c >> 16 == 1 => values::class_tag(register(slots, c & 0xffff)?),
-                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-                55 if matches!(b, 161 | 163 | 169) && c >> 16 == 2 => {
-                    let base = c & 0xffff;
-                    let owner = register(slots, base)?;
-                    let key = register(slots, base + 1)?;
-                    match b {
-                        161 => collections::lookup::<161>(owner, key),
-                        163 => collections::lookup::<163>(owner, key),
-                        _ => collections::lookup::<169>(owner, key),
-                    }
-                }
+                54 | 55 => self.fixed_read_value::<OPCODE>(b, c),
                 81 | 83 => values::sequence::read(register(slots, b)?, register(slots, c)?, OPCODE == 83),
-                54 if b == 3 && c >> 16 == 1 => {
-                    let length = buffers::element_length(register(slots, c & 0xffff)?)?;
-                    let bound = u32::try_from(length).map_err(|_| typed::panic::typed_violation())?;
-                    Ok(Value::Number(f64::from(bound)))
-                }
-                54 if b == 26 && c >> 16 == 4 => {
-                    // Keep the same DataView/Buffer offset, endian and range
-                    // rules as the interpreter. Reads cannot grow storage.
-                    let base = c & 0xffff;
-                    let args = [register(slots, base)?, register(slots, base + 1)?,
-                        register(slots, base + 2)?, register(slots, base + 3)?];
-                    self.native.buffers.operation(26, &args, 0)
-                }
-                54 if matches!(b, 7 | 36 | 38..=46) => {
-                    let args = arguments(c, slots.len()).ok_or(typed::panic::BAD_BUFFER_WINDOW)?;
-                    if args.len() != 2 {
-                        return Err(typed::panic::BAD_BUFFER_ARITY.into());
-                    }
-                    let value = buffers::read_index(
-                        register(slots, args.start)?,
-                        register(slots, args.start + 1)?,
-                        b != 7,
-                    )?;
-                    Ok(self.buffer_result(value))
-                }
                 _ => Err(typed::panic::BAD_SCALAR_OPERATION.into()),
             }
         };
@@ -3892,6 +3946,87 @@ mod accounting_tests {
         object.borrow_mut().properties.dictionary()[0].accessor = true;
         trap(&mut native, 73, operand);
         trap(&mut native, 74, operand);
+    }
+
+    #[test]
+    fn scalar_index_i64_preserves_width_and_rejects_incorrect_view_tags() {
+        with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+            let wide = 9_007_199_254_740_993u64;
+            let packed = machine.native.buffers.copy_bytes(&wide.to_ne_bytes(), 17, 0).unwrap();
+            machine.assign(0, packed).unwrap();
+            let mut bits = 0;
+            let view = |machine: &mut Machine<'_>, index, kind, tag, bits: &mut u64| unsafe {
+                aot::uvm_aot_view_read(
+                    (machine as *mut Machine<'_>).cast(), 0, index,
+                    aot::index_flags(2, tag, 0, false, kind), bits,
+                )
+            };
+            assert_eq!(view(machine, 0, 7, 7, &mut bits), OK);
+            assert_eq!(bits, wide);
+            assert!(machine.registers[2].is_none());
+            bits = 77;
+            assert_eq!(view(machine, 0, 8, 11, &mut bits), aot::SCALAR_MISMATCH);
+            assert_eq!(bits, 77);
+            assert_eq!(machine.try_primitive(2, 7), Some(wide));
+            for (index, kind) in [
+                (-1, 0), (1 << 31, 0), ((1 << 32) - 1, 0), (1 << 32, 0), (wide as i64, 7),
+                (i64::MAX, 8), (i64::MIN, 8), (i64::MIN, 7), (-1, 7),
+            ] {
+                assert_eq!(view(machine, index, kind, 7, &mut bits), TRAP);
+                let expected = if kind == 0 {
+                    typed::panic::index(index as f64, 1)
+                } else {
+                    typed::panic::wide_index(crate::primitives::Primitive { kind, bits: index as u64 }, 1)
+                };
+                assert!(matches!(machine.error.take(), Some(ExecutionError::Trap(msg)) if msg == expected));
+                assert_eq!(bits, 77);
+                assert_eq!(machine.try_primitive(2, 7), Some(wide));
+            }
+        });
+    }
+
+    #[test]
+    fn scalar_index_i64_at_keeps_signed_relative_and_unsigned_out_of_range_distinct() {
+        with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+            let list = machine.native.values.new_array(vec![Some(Value::Bool(true))], 0).unwrap();
+            machine.assign(0, list).unwrap();
+            let mut bits = 0;
+            let at = |machine: &mut Machine<'_>, kind, bits: &mut u64| unsafe {
+                aot::uvm_aot_sequence_read(
+                    (machine as *mut Machine<'_>).cast(), 0, -1,
+                    aot::index_flags(2, 12 | aot::SCALAR_OPTIONAL, 0, false, kind), bits,
+                )
+            };
+            assert_eq!(at(machine, 8, &mut bits), OK);
+            assert_eq!(bits, 1);
+            assert_eq!(at(machine, 7, &mut bits), aot::SCALAR_NULLISH);
+            assert_eq!(bits, 1);
+            assert!(machine.is_undefined(2));
+        });
+    }
+
+    #[test]
+    fn scalar_index_dataview_checks_endian_and_offset_before_returning_number_bits() {
+        with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+            let view = machine.native.buffers.copy_bytes(&[4, 1, 2], 10, 0).unwrap();
+            machine.assign(0, view).unwrap();
+            let mut bits = 0;
+            for (offset, little, status, expected) in [
+                (1, true, OK, 513.0f64), (1, false, OK, 258.0),
+                (2, true, TRAP, 258.0),
+            ] {
+                let result = unsafe {
+                    aot::uvm_aot_dataview_get(
+                        (machine as *mut Machine<'_>).cast(), 0, offset,
+                        aot::index_flags(2, 11, 3, little, 0), &mut bits,
+                    )
+                };
+                assert_eq!(result, status);
+                assert_eq!(bits, expected.to_bits());
+                assert!(machine.registers[2].is_none());
+            }
+            assert!(matches!(machine.error.take(), Some(ExecutionError::Trap(msg)) if msg == "numeric buffer offset is out of bounds"));
+        });
     }
 
     #[test]
