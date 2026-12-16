@@ -66,6 +66,7 @@ void uvm_sref_release(const uvm_sref *ref);
 // A view borrows the original slot (including the inline bytes) until that
 // slot changes or is released. Pointer arguments avoid target aggregate ABIs.
 void uvm_sview_of(uvm_sview *out, const uvm_sref *ref);
+uint32_t uvm_sview_eq_bytes(const uvm_sview *a, const uint8_t *bytes, uint32_t len);
 uint32_t uvm_str_eq(const uvm_sref *a, const uvm_sref *b);
 uint32_t uvm_str_eq_lit(const uvm_sref *a, const uvm_str *literal);
 uint32_t uvm_fnv1a(uint32_t seed, const uint8_t *bytes, uint32_t len);

@@ -7,6 +7,7 @@ use std::mem::size_of;
 use std::ptr::{self, NonNull};
 
 pub mod layout;
+pub(crate) mod strings;
 
 pub const IMMORTAL: u32 = 1 << 31;
 pub const STRING: u16 = 1;
@@ -148,10 +149,20 @@ pub extern "C" fn uvm_kernel_alloc_str(
 // register assignment rejects it, for example lossy UTF-8 expands each bad
 // byte to three. Preserve that error path and its true byte length. Never
 // allow this exception through the generated builder or an application slot.
+#[inline]
 pub(crate) fn private_str(len: usize) -> KRef<StrHeader> {
+    growing_str(len, 0)
+}
+
+#[inline]
+pub(crate) fn growing_str(len: usize, spare: usize) -> KRef<StrHeader> {
     assert!(len <= isize::MAX as usize - size_of::<StrHeader>() - (ALIGN - 1));
     let len = u32::try_from(len).expect("string exceeds the addressable ABI length");
-    let raw = alloc_str(len, len as usize);
+    let raw = if len as usize > crate::MAX_STRING_BYTES {
+        alloc_str(len, len as usize)
+    } else {
+        uvm_kernel_alloc_str(ptr::null_mut(), len, spare.min(crate::MAX_STRING_BYTES) as u32)
+    };
     let Some(ptr) = NonNull::new(raw) else {
         std::alloc::handle_alloc_error(Layout::from_size_align(string_bytes(len as usize), ALIGN).unwrap())
     };

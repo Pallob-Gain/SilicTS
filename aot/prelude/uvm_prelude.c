@@ -80,14 +80,19 @@ UVM_INLINE void uvm_sview_of(uvm_sview *out, const uvm_sref *ref) {
 	__builtin_memcpy(&out->hash, slot + 8, sizeof(out->hash));
 }
 
-static inline uint32_t equal_bytes(const uvm_sview *a, const uvm_sview *b) {
-	if (a->len != b->len) return 0;
-	if (!((a->flags | b->flags) & UVM_HASH_PENDING) && a->hash != b->hash) return 0;
-	// Equal hashes may collide. The byte check also handles embedded NULs.
-	for (uint32_t i = 0; i < a->len; ++i) {
-		if (a->bytes[i] != b->bytes[i]) return 0;
+// Switch keys are slices of the constant table. Always compare all bytes,
+// including embedded NULs, even if the lookup selects a unique candidate.
+UVM_INLINE uint32_t uvm_sview_eq_bytes(const uvm_sview *a, const uint8_t *bytes, uint32_t len) {
+	if (a->len != len) return 0;
+	for (uint32_t i = 0; i < len; ++i) {
+		if (a->bytes[i] != bytes[i]) return 0;
 	}
 	return 1;
+}
+
+static inline uint32_t equal_bytes(const uvm_sview *a, const uvm_sview *b) {
+	if (!((a->flags | b->flags) & UVM_HASH_PENDING) && a->hash != b->hash) return 0;
+	return uvm_sview_eq_bytes(a, b->bytes, b->len);
 }
 
 UVM_INLINE uint32_t uvm_str_eq(const uvm_sref *a, const uvm_sref *b) {

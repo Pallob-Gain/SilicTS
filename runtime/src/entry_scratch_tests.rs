@@ -148,7 +148,7 @@ fn frame_jobs_borrow_existing_event_storage_across_polls_without_retaining_captu
     unsafe extern "C" fn event(ctx: *mut Context) -> i32 {
         let m = &mut *ctx.cast::<Machine<'_>>();
         let Some(Value::Cell(root)) = &m.registers[0] else { return TRAP };
-        if m.register_strings != 2 || !matches!(m.registers[2], Some(Value::Number(_)))
+        if m.invocation.register_strings != 2 || !matches!(m.registers[2], Some(Value::Number(_)))
             || m.registers[3..].iter().any(Option::is_some)
         {
             return TRAP;

@@ -1,6 +1,8 @@
 // SilicTS host and firmware AOT lowering policy. Project license not selected.
 import { open } from 'node:fs/promises';
 
+export const TYPED_AOT_ABI_VERSION = 10;
+
 // Only LLVM emission consumes this option. Package inspection and validation
 // always use the same verified bytecode, including for a legacy build.
 export function aotLoweringArgs({ legacyLowering = false }, mode = 'aot') {
@@ -12,7 +14,7 @@ export function aotLoweringArgs({ legacyLowering = false }, mode = 'aot') {
 // The firmware builder needs the ABI before it selects emission options.
 // Confirm that prediction against the emitted module before linking.
 export function expectedAotLowering(packageVersion, legacyLowering = false) {
-	return { aotAbiVersion: packageVersion === 38 && !legacyLowering ? 9 : 8, legacyLowering };
+	return { aotAbiVersion: packageVersion === 38 && !legacyLowering ? TYPED_AOT_ABI_VERSION : 8, legacyLowering };
 }
 
 export function aotLoweringMetadata(llvm, packageVersion, legacyLowering = false) {
@@ -21,7 +23,7 @@ export function aotLoweringMetadata(llvm, packageVersion, legacyLowering = false
 	const expected = metadata.aotAbiVersion;
 	if (aotAbiVersion !== expected)
 		throw new Error(`Expected AOT ABI ${expected} in generated LLVM IR for UVM${packageVersion}`);
-	if (aotAbiVersion === 9 && llvm.startsWith('; All bitwise operations lowered natively.\n'))
+	if (aotAbiVersion === TYPED_AOT_ABI_VERSION && llvm.startsWith('; All bitwise operations lowered natively.\n'))
 		metadata.nativeBitwise = true;
 	return metadata;
 }

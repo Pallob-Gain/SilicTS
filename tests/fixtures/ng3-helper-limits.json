@@ -1,6 +1,6 @@
 {
 	"target": "ES3C28P",
-	"abi": 9,
+	"abi": 10,
 	"profile": "speed",
 	"absent": [
 		"uvm_aot_account",

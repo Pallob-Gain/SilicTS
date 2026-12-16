@@ -59,7 +59,6 @@ pub(super) struct Machine<'a> {
     native: &'a mut NativeState,
     function_id: usize,
     registers: Registers,
-    register_strings: usize,
     // Invocation-local upper bound. Reads can release values, but cannot grow
     // the retained heap; every potentially mutating operation invalidates it.
     // Upper bound for owner-local retained payload only; external queues and
@@ -73,7 +72,7 @@ pub(super) struct Machine<'a> {
     // Diagnostic position of the last charged instruction. Ticks and
     // checkpoints write it here; unlimited-budget native code stores it
     // directly through the pointer returned by `uvm_aot_enter`.
-    failure: aot::Position,
+    invocation: aot::Invocation,
     resume: usize,
     // Only an owner-resumed async frame may consume the next microtask in place.
     turn_jobs: u16,
@@ -85,6 +84,37 @@ pub(super) struct Machine<'a> {
 }
 
 impl Machine<'_> {
+    #[inline(always)]
+    fn constant_slots(&self) -> *const Value {
+        self.constants.as_ptr()
+    }
+
+    #[inline(always)]
+    fn publish_invocation(&mut self) {
+        self.invocation.constants = self.constant_slots();
+        self.registers.publish(&mut self.invocation);
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn assert_invocation(&self) {
+        self.registers.assert_published(&self.invocation);
+        assert_eq!(self.invocation.constants, self.constant_slots());
+    }
+
+    /// Exchange ownership, including loans and suspension. This is the
+    /// only replacement of a live Machine's register arena.
+    #[inline(always)]
+    fn set_registers(&mut self, registers: Registers) -> Registers {
+        let old = std::mem::replace(&mut self.registers, registers);
+        self.registers.publish(&mut self.invocation);
+        old
+    }
+
+    #[inline(always)]
+    fn take_registers(&mut self) -> Registers {
+        self.set_registers(Registers::default())
+    }
+
     #[cold]
     #[inline(never)]
     fn trap(&mut self, message: impl Into<String>) -> i32 {
@@ -103,15 +133,15 @@ impl Machine<'_> {
     }
 
     pub(super) fn failure_function(&self) -> usize {
-        self.failure.function as usize
+        self.invocation.position.function as usize
     }
 
     pub(super) fn failure_pc(&self) -> usize {
-        self.failure.pc as usize
+        self.invocation.position.pc as usize
     }
 
     pub(super) fn set_failure(&mut self, function: usize, pc: usize) {
-        self.failure = aot::Position::at(function, pc);
+        self.invocation.position = aot::Position::at(function, pc);
     }
 
     /// Return the diagnostic position's function to the current frame after
@@ -125,7 +155,7 @@ impl Machine<'_> {
     /// whole position instead, and child Machines never change it except to
     /// report a trap or a generator's throw.)
     pub(super) fn reclaim_position(&mut self) {
-        self.failure.function = self.function_id as u32;
+        self.invocation.position.function = self.function_id as u32;
     }
 
     /// The invocation's diagnostic position record. Derived from the raw
@@ -134,7 +164,7 @@ impl Machine<'_> {
     /// # Safety
     /// `machine` must be the live context pointer of a native invocation.
     pub(super) unsafe fn position(machine: *mut Self) -> *mut aot::Position {
-        std::ptr::addr_of_mut!((*machine).failure)
+        std::ptr::addr_of_mut!((*machine).invocation).cast()
     }
 
     /// Add completed instructions whose individual charges native code
@@ -316,7 +346,7 @@ impl Machine<'_> {
                 Some(Value::List(root)) => drop(root),
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 Some(Value::Heap(root)) => drop(root),
-                Some(old) => self.register_strings -= old.string_bytes(),
+                Some(old) => self.invocation.register_strings -= old.string_bytes(),
                 None => {}
             }
         }
@@ -359,6 +389,30 @@ impl Machine<'_> {
         Ok(())
     }
 
+    #[inline]
+    fn string_headroom(
+        native: &NativeState, bound: &mut Option<usize>, active: usize,
+    ) -> Result<usize> {
+        let mut retained = native.retained_storage_bound(bound);
+        if active + retained > MAX_STRING_STORAGE_BYTES {
+            // Replacement may have dropped a retained object's last owner.
+            // Never reject an assignment based on a stale upper bound.
+            retained = native.refresh_retained_storage_bound(bound);
+        }
+        MAX_STRING_STORAGE_BYTES.checked_sub(active + retained)
+            .ok_or_else(|| "live string storage exceeds 4 MiB".into())
+    }
+
+    pub(super) fn grow_register_strings(&mut self, next: usize) -> Result<usize> {
+        if next > MAX_STRING_STORAGE_BYTES {
+            return Err("live string storage exceeds 4 MiB".into());
+        }
+        let active = *self.live_strings + self.suspended_strings + next;
+        let room = Self::string_headroom(self.native, &mut self.retained_storage, active)?;
+        self.invocation.register_strings = next;
+        Ok(room)
+    }
+
     fn assignment_slot(&mut self, id: usize, value: &Value) -> Result<&mut Option<Value>> {
         // Arguments, catch slots and resume destinations are opaque in v38.
         // Check each computed value in its owning frame before publishing it.
@@ -372,25 +426,12 @@ impl Machine<'_> {
         }
         let destination = self.registers.get_mut(id).ok_or(typed::panic::BAD_REGISTER)?;
         let previous = destination.as_ref().map_or(0, Value::string_bytes);
-        let next = self.register_strings - previous + incoming;
-        if next > self.register_strings {
+        let next = self.invocation.register_strings - previous + incoming;
+        if next > self.invocation.register_strings {
             let active = *self.live_strings + self.suspended_strings + next;
-            let retained = self
-                .native
-                .retained_storage_bound(&mut self.retained_storage);
-            if active + retained > MAX_STRING_STORAGE_BYTES {
-                // Register replacements may have dropped the last reference to
-                // a retained object. A stale upper bound must not reject a
-                // program which is actually within its exact quota.
-                let retained = self
-                    .native
-                    .refresh_retained_storage_bound(&mut self.retained_storage);
-                if active + retained > MAX_STRING_STORAGE_BYTES {
-                    return Err("live string storage exceeds 4 MiB".into());
-                }
-            }
+            Self::string_headroom(self.native, &mut self.retained_storage, active)?;
         }
-        self.register_strings = next;
+        self.invocation.register_strings = next;
         Ok(destination)
     }
 
@@ -529,7 +570,7 @@ impl Machine<'_> {
         if argument_strings > 0 {
             let active = *self.live_strings
                 + self.suspended_strings
-                + self.register_strings
+                + self.invocation.register_strings
                 + argument_strings;
             let retained = self
                 .native
@@ -557,7 +598,7 @@ impl Machine<'_> {
             #[cfg(not(target_os = "espidf"))]
             if self.native.host_provider.is_some() { return false; }
         }
-        let live = *self.live_strings + self.suspended_strings + self.register_strings;
+        let live = *self.live_strings + self.suspended_strings + self.invocation.register_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         live + bound + bytes * (1 + copies) <= MAX_STRING_STORAGE_BYTES
     }
@@ -724,7 +765,7 @@ impl Machine<'_> {
         if take && !self.borrowed_parameter(source) {
             let bytes = value.string_bytes();
             self.transfer_value(destination, source)?;
-            self.register_strings -= bytes;
+            self.invocation.register_strings -= bytes;
             Ok(())
         } else {
             if let Some(owned) = frame_arena::copy_owner(value, self.registers[destination].as_ref()) {
@@ -749,15 +790,16 @@ impl Machine<'_> {
         self.suspended.try_reserve(1).map_err(|_| "call frame allocation failed")?;
         let selected = if borrow { 0 } else { owners as u8 };
         let base = self.registers.enter_window(range, target.registers, borrow, selected)?;
+        self.registers.publish(&mut self.invocation);
         self.suspended.push(SuspendedFrame {
             function: self.function_id,
             base,
-            register_strings: self.register_strings,
+            register_strings: self.invocation.register_strings,
             destination: destination as u8,
             owner: if borrow || take_mixed { owners as u8 } else { 0 },
         });
-        self.suspended_strings += self.register_strings;
-        self.register_strings = argument_strings;
+        self.suspended_strings += self.invocation.register_strings;
+        self.invocation.register_strings = argument_strings;
         self.function_id = callee;
         self.returned = None;
         self.resume = 0;
@@ -799,7 +841,8 @@ impl Machine<'_> {
         self.native.profiler.leave();
         self.suspended_strings -= caller.register_strings;
         self.registers.leave(caller.base);
-        self.register_strings = caller.register_strings;
+        self.registers.publish(&mut self.invocation);
+        self.invocation.register_strings = caller.register_strings;
         self.function_id = caller.function;
         match status {
             OK => {
@@ -871,7 +914,7 @@ impl Machine<'_> {
                         .and_then(|args| threading::invoke(operation, &args, self.native))
                         .and_then(|value| {
                             if *self.live_strings
-                                + self.register_strings
+                                + self.invocation.register_strings
                                 + self.suspended_strings
                                 + self.native.retained_storage_bytes()
                                 > MAX_STRING_STORAGE_BYTES
@@ -1018,7 +1061,7 @@ impl Machine<'_> {
     // forged hint outside typed AOT remains an invalid slot. Fixed firmware
     // accepts only the trusted generated functions linked by the builder.
     #[inline(always)]
-    fn gc_operand(&mut self, operand: usize) -> usize {
+    pub(super) fn gc_operand(&mut self, operand: usize) -> usize {
         if operand & aot::GC_FRESH != 0 {
             #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
             if !self.compiled.is_some_and(CompiledProgram::typed_native) {
@@ -1095,7 +1138,7 @@ impl Machine<'_> {
         let target = register(&self.registers, a)?;
         let index = register(&self.registers, b)?;
         let value = register(&self.registers, c)?;
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         if let Some(store) = values::scalar_array_store(&[target, index, value]) {
             let retained = self.native.retained_storage_bound(&mut self.retained_storage);
             if active + retained <= MAX_STRING_STORAGE_BYTES {
@@ -1119,7 +1162,7 @@ impl Machine<'_> {
             return false;
         };
         if !matches!(value, Some(Value::Heap(_))) { return false; }
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES {
             return false;
         }
@@ -1139,7 +1182,7 @@ impl Machine<'_> {
         };
         if self.native.collect_cycles_if_needed() { self.retained_storage = None; }
         let charge = typed::heap::charge(layout);
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         // A scalar body contains no dynamic references. Grow the cached
         // owner bound by its exact charge, refreshing queues on each call.
@@ -1229,7 +1272,7 @@ impl Machine<'_> {
         let growth = value.string_bytes().saturating_sub(previous);
         if growth != 0 {
             self.retained_storage = None;
-            let other = *self.live_strings + self.register_strings + self.suspended_strings
+            let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
                 + self.native.non_value_storage_bytes();
             self.native.values.check_growth(growth, other)?;
         }
@@ -1268,7 +1311,7 @@ impl Machine<'_> {
         } else {
             self.native.values.cached_property_slot(
                 // A projected read runs in its caller's physical frame.
-                &target, key, self.failure.function, self.failure.pc,
+                &target, key, self.invocation.position.function, self.invocation.position.pc,
             ).or_else(|| target.properties.find(key)).ok_or_else(typed::panic::typed_violation)?
         };
         if let Some((_, bits)) = incoming {
@@ -1564,7 +1607,7 @@ impl Machine<'_> {
             // the cached owner figure, which an earlier operation may have
             // left behind. Nothing else changes during the operation, so one
             // scan serves all of its checks.
-            let active = *self.live_strings + self.register_strings + self.suspended_strings;
+            let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
             self.retained_storage = None;
             let mut registry = std::mem::take(&mut self.native.buffers);
             let native = &*self.native;
@@ -1616,7 +1659,7 @@ impl Machine<'_> {
         let Value::String(text) = register(&self.registers, source)? else {
             return Err("expected a string".into());
         };
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let growth = values::raw_json_growth(text.len());
         let room = MAX_STRING_STORAGE_BYTES * 3 / 4;
         // As with a typed root, only omit the owner scan when every
@@ -1677,7 +1720,7 @@ impl Machine<'_> {
         let Some(schema) = register(&self.registers, schema)?.schema(self.assets) else {
             return Err("JSON decoding requires a verified schema".into());
         };
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         // On a verified flat parse, bound the entire synchronous transaction
         // once. Include the maximum SyntaxError text on failure. Keep the
         // exact path near pressure, for nested data, and for decode results.
@@ -1773,7 +1816,7 @@ impl Machine<'_> {
             self.retained_storage = None;
             return false;
         }
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         active.saturating_add(bound).saturating_add(std::mem::size_of::<f64>()) < MAX_STRING_STORAGE_BYTES * 3 / 4
     }
@@ -1786,7 +1829,7 @@ impl Machine<'_> {
             return Err(typed::panic::typed_violation());
         };
         const GROWTH: usize = std::mem::size_of::<f64>();
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         // If even the combined bound cannot reach collection pressure, the
         // registry only needs to charge itself. Re-read external queues at
@@ -1849,7 +1892,7 @@ impl Machine<'_> {
     // sampled afresh. Near pressure the registry gets the exact remainder.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     fn build_collection<const OP: usize>(&mut self, destination: usize, source: usize) -> Result<()> {
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let native = &mut *self.native;
         let cached = &mut self.retained_storage;
         let mut budget = |growth: Option<usize>| {
@@ -1931,7 +1974,7 @@ impl Machine<'_> {
             // retained bytes. Check the combined bound before advancing. Any
             // miss leaves the cursor intact for exact preflight below.
             if matches!(OP, 214 | 216) {
-                let active = *self.live_strings + self.register_strings + self.suspended_strings;
+                let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
                 let bound = self.native.retained_storage_bound(&mut self.retained_storage);
                 if active.saturating_add(bound) <= MAX_STRING_STORAGE_BYTES {
                     if let Some(item) = collections::scalar_cursor::<OP>(owner) {
@@ -1941,7 +1984,7 @@ impl Machine<'_> {
             }
             let other = if values::needs_storage_budget(OP) {
                 self.retained_storage = None;
-                *self.live_strings + self.register_strings + self.suspended_strings
+                *self.live_strings + self.invocation.register_strings + self.suspended_strings
                     + self.native.non_value_storage_bytes()
             } else {
                 0
@@ -1991,7 +2034,7 @@ impl Machine<'_> {
                 } else {
                     let item = register(&self.registers, range.start + 1)?;
                     self.retained_storage = None;
-                    let other = *self.live_strings + self.register_strings + self.suspended_strings
+                    let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
                         + self.native.non_value_storage_bytes();
                     list.push(&[item], &self.native.values, other)?
                 };
@@ -2012,7 +2055,7 @@ impl Machine<'_> {
             let array_store = values::scalar_array_store(args);
             let object_store = values::existing_data_store(args);
             if array_store.is_some() || object_store.is_some() {
-                let active = *self.live_strings + self.register_strings + self.suspended_strings;
+                let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
                 let mut retained = self
                     .native
                     .retained_storage_bound(&mut self.retained_storage);
@@ -2044,7 +2087,7 @@ impl Machine<'_> {
         }
         let other = if needs_budget {
             *self.live_strings
-                + self.register_strings
+                + self.invocation.register_strings
                 + self.suspended_strings
                 + self.native.non_value_storage_bytes()
         } else {
@@ -2102,7 +2145,7 @@ impl Machine<'_> {
         let live_strings = &mut *self.live_strings;
         let native = &mut *self.native;
         let registers = &mut self.registers;
-        let register_strings = self.register_strings;
+        let register_strings = self.invocation.register_strings;
         let suspended_strings = self.suspended_strings;
         let function = &self.functions[self.function_id];
         let imports = self.imports;
@@ -2168,7 +2211,7 @@ impl Machine<'_> {
                 if c == aot::MOVE_OWNED && a != b {
                     let charge = source.string_bytes();
                     self.transfer_value(a, b)?;
-                    self.register_strings -= charge;
+                    self.invocation.register_strings -= charge;
                     return Ok(());
                 }
                 // An opaque slot may contain a handle, closure or cycle root.
@@ -2208,33 +2251,21 @@ impl Machine<'_> {
                     return Err("cannot implicitly convert a Symbol for arithmetic".into());
                 }
                 if matches!(left, Value::String(_)) || matches!(right, Value::String(_)) {
-                    // Borrow existing UTF-8 text and materialize only an
-                    // actual conversion. Check both inputs before overwriting
-                    // a destination that might also be one of the operands.
-                    fn as_text(value: &Value) -> std::borrow::Cow<'_, str> {
-                        match value {
-                            Value::String(v) => std::borrow::Cow::Borrowed(v),
-                            _ => std::borrow::Cow::Owned(value.display()),
+                    return crate::kernel::strings::add_into(registers, a, b, c, |_string, previous, len| {
+                        // The result is a String. Check its verified representation
+                        // before changing a slot or its live byte charge.
+                        #[cfg(not(target_os = "espidf"))]
+                        if self.compiled.is_none() {
+                            function.check_register(a, _string, self.invocation.position.pc as usize)?;
                         }
-                    }
-                    let prefix = as_text(left);
-                    let suffix = as_text(right);
-                    let len = prefix.len() + suffix.len();
-                    if len > MAX_STRING_BYTES {
-                        return Err("produced string exceeds 65536 bytes".into());
-                    }
-                    if matches!(registers[a].as_ref(), Some(Value::String(old))
-                        if old.len() == len && old.starts_with(prefix.as_ref()) && old.ends_with(suffix.as_ref()))
-                    {
-                        return Ok(());
-                    }
-                    let text = match (left, right) {
-                        (Value::String(value), _) if suffix.is_empty() => value.clone(),
-                        (_, Value::String(value)) if prefix.is_empty() => value.clone(),
-                        (Value::String(value), _) => value.append(&suffix),
-                        _ => crate::Str::concat(&prefix, &suffix),
-                    };
-                    Some(Value::String(text))
+                        let next = register_strings - previous + len;
+                        if next > register_strings {
+                            let active = *live_strings + suspended_strings + next;
+                            Self::string_headroom(native, &mut self.retained_storage, active)?;
+                        }
+                        self.invocation.register_strings = next;
+                        Ok(())
+                    });
                 } else {
                     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                     let bigint =
@@ -2760,14 +2791,13 @@ pub(super) fn invoke_thread(
         native,
         function_id: 0,
         registers: Registers::default(),
-        register_strings: 0,
         retained_storage: None,
         suspended: Vec::new(),
         suspended_strings: 0,
         dependencies: Vec::new(),
         returned: None,
         error: None,
-        failure: aot::Position::at(0, 0),
+        invocation: aot::Invocation::new(0, 0, 0),
         resume: 0,
         turn_jobs: 0,
         base_depth: 0,
@@ -2776,6 +2806,7 @@ pub(super) fn invoke_thread(
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         generator: None,
     };
+    machine.publish_invocation();
     machine.invoke_values(callback, Vec::new())
 }
 
@@ -2974,14 +3005,13 @@ pub(super) fn execute_bound(
         native,
         function_id: entry,
         registers,
-        register_strings: 0,
         retained_storage: None,
         suspended,
         suspended_strings: 0,
         dependencies,
         returned: None,
         error: None,
-        failure: aot::Position::at(entry, 0),
+        invocation: aot::Invocation::new(entry, 0, 0),
         resume: 0,
         turn_jobs: 0,
         base_depth: 0,
@@ -2990,6 +3020,7 @@ pub(super) fn execute_bound(
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         generator: None,
     };
+    machine.publish_invocation();
     if bound < functions[entry].arity {
         for (register, value) in captures.iter().chain(arguments).enumerate().skip(bound) {
             if let Err(error) = machine.assign(register, value.clone()) {
@@ -3029,7 +3060,7 @@ pub(super) fn execute_bound(
         return Ok((
             Value::Null,
             machine.dependencies,
-            machine.failure.pc as usize,
+            machine.invocation.position.pc as usize,
         ));
     }
     if let Some(promise) = &machine.completion {
@@ -3039,7 +3070,7 @@ pub(super) fn execute_bound(
                 return Ok((
                     Value::Null,
                     machine.dependencies,
-                    machine.failure.pc as usize,
+                    machine.invocation.position.pc as usize,
                 ));
             }
         }
@@ -3057,7 +3088,7 @@ pub(super) fn execute_bound(
             if let Some(scratch) = scratch {
                 scratch.save(machine.registers, machine.suspended);
             }
-            return Ok((value, machine.dependencies, machine.failure.pc as usize));
+            return Ok((value, machine.dependencies, machine.invocation.position.pc as usize));
         }
     }
     Err(ExecutionFailure {
@@ -3167,14 +3198,13 @@ mod accounting_tests {
             native,
             function_id: 0,
             registers: vec![None; 16].into(),
-            register_strings: 0,
             retained_storage: None,
             suspended: Vec::new(),
             suspended_strings: 0,
             dependencies: Vec::new(),
             returned: None,
             error: None,
-            failure: aot::Position::at(0, 0),
+            invocation: aot::Invocation::new(0, 0, 0),
             resume: 0,
             turn_jobs: 0,
             base_depth: 0,
@@ -3183,7 +3213,31 @@ mod accounting_tests {
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             generator: None,
         };
+        machine.publish_invocation();
         test(&mut machine);
+    }
+
+    #[test]
+    fn native_string_add_checks_live_quota_before_publishing_and_refreshes_the_bound() {
+        let mut native = NativeState::default();
+        with_accounting_machine(&mut native, &[], |m| {
+            m.assign(1, Value::String("example".into())).unwrap();
+            m.assign(2, Value::Number(-23.0)).unwrap();
+            let retained = m.native.retained_storage_bytes();
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - retained - 10;
+            m.retained_storage = Some(retained + 100);
+            m.operation::<4>(1, 1, 2).unwrap();
+            assert_eq!(m.invocation.register_strings, 10);
+            assert_eq!(m.registers[1], Some(Value::String("example-23".into())));
+            assert_eq!(m.operation::<4>(1, 1, 2).unwrap_err(), "live string storage exceeds 4 MiB");
+            assert_eq!(m.invocation.register_strings, 10);
+            assert_eq!(m.registers[1], Some(Value::String("example-23".into())));
+            m.assign(2, Value::Symbol(1)).unwrap();
+            assert_eq!(m.operation::<4>(1, 1, 2).unwrap_err(),
+                "cannot implicitly convert a Symbol for arithmetic");
+            assert_eq!(m.invocation.register_strings, 10);
+            assert_eq!(m.registers[1], Some(Value::String("example-23".into())));
+        });
     }
 
     #[test]
@@ -3204,7 +3258,7 @@ mod accounting_tests {
                     assert_eq!(Rc::strong_count(&root), 2);
                     assert_eq!(m.perform::<3>(2, 1, hint), OK);
                     assert_eq!(m.registers[1].as_ref(), Some(&held));
-                    assert_eq!(m.register_strings, 8);
+                    assert_eq!(m.invocation.register_strings, 8);
                     assert_eq!(m.return_value(0), OK);
                     assert_eq!(m.finish_call(OK), OK);
                     assert_eq!(Rc::strong_count(&root), 3);
@@ -3214,13 +3268,13 @@ mod accounting_tests {
                     assert_eq!(m.finish_call(OK), OK);
                     assert_eq!(Rc::strong_count(&root), 2);
                     assert_eq!(m.registers[first].as_ref(), Some(&held));
-                    assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+                    assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
                     *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 16;
                     m.push_frame(1, first, window).unwrap();
                     assert_eq!(m.perform::<3>(2, 1, hint), TRAP);
                     assert_eq!(m.finish_call(TRAP), TRAP);
                     assert_eq!(m.registers[first + 1].as_ref(), Some(&held));
-                    assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+                    assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
                 });
             }
         }
@@ -3246,7 +3300,7 @@ mod accounting_tests {
                 let result = if expected == OK { "held" } else { "left" };
                 assert_eq!(m.registers[1], Some(Value::String(result.into())));
                 assert_eq!(m.registers[2], Some(Value::String("held".into())));
-                assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+                assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
                 assert!(m.suspended.is_empty());
             });
         }
@@ -3272,14 +3326,14 @@ mod accounting_tests {
             assert_eq!(m.checked_arguments(1, 0, hint).unwrap_err(), m.checked_arguments(1, 0, raw).unwrap_err());
             *m.live_strings = room - 8;
             m.push_frame(1, 0, hint | aot::BORROW_SUFFIX).unwrap();
-            assert_eq!(m.register_strings, 4);
+            assert_eq!(m.invocation.register_strings, 4);
             assert_eq!(m.registers[0], Some(Value::Number(123.)));
             assert_eq!(m.registers[2], Some(Value::Bool(true)));
             assert_eq!(m.return_value(1), OK);
             assert_eq!(m.finish_call(OK), OK);
             assert_eq!(m.registers[0], Some(root.clone()));
             assert_eq!(m.registers[2], Some(root));
-            assert_eq!(m.register_strings, 8);
+            assert_eq!(m.invocation.register_strings, 8);
         });
     }
 
@@ -3316,7 +3370,7 @@ mod accounting_tests {
             assert_eq!(m.try_length_call(1, 1, copied, 1, direct, 0, 2, 3), OK);
             assert_eq!(m.metrics.instructions, 6);
             assert_eq!(m.registers[1], Some(Value::Number(4.)));
-            assert_eq!(m.register_strings, 0);
+            assert_eq!(m.invocation.register_strings, 0);
             assert!(m.suspended.is_empty());
             assert_eq!(m.try_length_call(1, 0, window, 1, direct, 1, 2, 2), TRAP);
             assert_eq!(m.metrics.instructions, 8);
@@ -3352,7 +3406,7 @@ mod accounting_tests {
             assert_eq!(m.try_length_call(1, 0, window, 2, 2, 0, 6, 8), OK);
             assert_eq!(m.metrics.instructions, 9);
             assert_eq!(m.registers[0], Some(Value::Number(4.)));
-            assert_eq!(m.register_strings, 4);
+            assert_eq!(m.invocation.register_strings, 4);
             assert_eq!(m.try_length_call(1, 0, window, 2, 2, 1, 6, 7), TRAP);
             assert_eq!(m.metrics.instructions, 16);
             assert_eq!((m.failure_function(), m.failure_pc()), (1, 6));
@@ -3410,7 +3464,7 @@ mod accounting_tests {
             assert_eq!(m.try_primitive(0, 7), Some(u64::MAX));
             assert_eq!(m.metrics.instructions, 9);
             assert_eq!((m.failure_function(), m.failure_pc()), (0, 7));
-            assert_eq!(m.register_strings, 4);
+            assert_eq!(m.invocation.register_strings, 4);
             assert!(m.suspended.is_empty());
 
             // A wrong field kind fails at the wrapper's read. No
@@ -3475,7 +3529,7 @@ mod accounting_tests {
             assert_eq!(m.forward_ref(1, 1, first, 1), OK);
             assert_eq!(m.forward_ref(1, 0, sequence, 0), OK);
             assert_eq!(m.metrics.instructions, 2);
-            assert_eq!(m.register_strings, 5);
+            assert_eq!(m.invocation.register_strings, 5);
             assert_eq!(m.registers[0], Some(Value::String("held".into())));
             assert_eq!(m.registers[1], Some(Value::String("x".into())));
             assert_eq!(m.forward_ref(1, 0, sequence, 1), TRAP);
@@ -3528,10 +3582,10 @@ mod accounting_tests {
             assert_eq!(m.forward_ref(1, 3, projected, 1), aot::SCALAR_DECLINED);
             assert_eq!((m.failure_function(), m.failure_pc()), (0, 3));
             assert_eq!(m.metrics.instructions, 0);
-            assert_eq!(m.register_strings, 5);
+            assert_eq!(m.invocation.register_strings, 5);
             *m.live_strings = room - 25;
             assert_eq!(m.forward_ref(1, 3, projected, 1), OK);
-            assert_eq!(m.register_strings, 6);
+            assert_eq!(m.invocation.register_strings, 6);
             assert_eq!(m.registers[3], Some(Value::String("!".into())));
             assert_eq!(m.registers[1], m.registers[3]);
         });
@@ -3555,13 +3609,13 @@ mod accounting_tests {
             assert_eq!(m.forward_ref(1, 1, 1 << 16, hint), aot::SCALAR_DECLINED);
             assert_eq!((m.failure_function(), m.failure_pc()), (0, 4));
             assert_eq!(m.metrics.instructions, 0);
-            assert_eq!(m.register_strings, 7);
+            assert_eq!(m.invocation.register_strings, 7);
             assert_eq!(m.registers[0], Some(Value::String("held".into())));
             assert_eq!(m.registers[1], Some(Value::String("old".into())));
             *m.live_strings = room - 19;
             assert_eq!(m.forward_ref(1, 1, 1 << 16, hint), OK);
             assert_eq!(m.metrics.instructions, 19);
-            assert_eq!(m.register_strings, 4);
+            assert_eq!(m.invocation.register_strings, 4);
             assert_eq!(m.failure_pc(), 32);
             assert!(m.registers[0].is_none());
             assert_eq!(m.registers[1], Some(Value::String("held".into())));
@@ -3584,14 +3638,14 @@ mod accounting_tests {
             assert_eq!(m.forward_ref(1, 2, args, hint), OK);
             assert_eq!(m.metrics.instructions, 2);
             assert_eq!(m.registers[1], m.registers[2]);
-            assert_eq!(m.register_strings, 9);
+            assert_eq!(m.invocation.register_strings, 9);
             assert_eq!(m.return_value(2), OK);
             assert_eq!(m.finish_call(OK), OK);
             assert_eq!(m.registers[4], m.registers[1]);
             assert_eq!(m.forward_ref(1, 0, args, hint), OK);
             assert_eq!(m.registers[0], Some(Value::String("new".into())));
             assert!(m.registers[1].is_none());
-            assert_eq!(m.register_strings, 6);
+            assert_eq!(m.invocation.register_strings, 6);
             assert_eq!(m.metrics.instructions, 4);
             assert_eq!(m.failure_pc(), 2);
         });
@@ -3612,7 +3666,7 @@ mod accounting_tests {
                 assert_eq!(m.metrics.instructions, charged);
                 assert_eq!(m.failure_pc(), pc);
                 assert_eq!(m.registers[2], m.registers[source]);
-                assert_eq!(m.register_strings, 3);
+                assert_eq!(m.invocation.register_strings, 3);
                 assert!(m.suspended.is_empty());
             }
         });
@@ -3631,11 +3685,11 @@ mod accounting_tests {
             let window = aot::BORROW_SUFFIX | (2 << 16) | 14;
             m.push_frame(1, 14, window).unwrap();
             assert_eq!(Rc::strong_count(&root), 2);
-            assert_eq!((m.register_strings, m.suspended_strings), (4, 4));
+            assert_eq!((m.invocation.register_strings, m.suspended_strings), (4, 4));
             assert_eq!(m.throw_value(1), THROWN);
             assert_eq!(m.finish_call(THROWN), THROWN);
             assert_eq!(m.catch_value(2), OK);
-            assert_eq!((m.register_strings, m.suspended_strings), (8, 0));
+            assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
             assert!(matches!(&m.registers[14], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
             assert_eq!(m.registers[15], Some(Value::String("held".into())));
         });
@@ -3665,7 +3719,7 @@ mod accounting_tests {
             m.assign(0, Value::Cell(root.clone())).unwrap();
             m.assign(1, Value::String("held".into())).unwrap();
             assert_eq!(m.push_frame(3, 0, args).unwrap_err(), "call frame allocation failed");
-            assert_eq!((m.call_depth(), m.registers.len(), m.register_strings), (1, 16, 4));
+            assert_eq!((m.call_depth(), m.registers.len(), m.invocation.register_strings), (1, 16, 4));
             assert_eq!(Rc::strong_count(&root), 2);
 
             m.push_frame(1, 0, args).unwrap();
@@ -3676,7 +3730,7 @@ mod accounting_tests {
             assert_eq!(m.finish_call(THROWN), THROWN);
             assert_eq!(m.catch_value(2), OK);
             assert_eq!((m.call_depth(), m.registers.len(), m.suspended_strings), (1, 16, 0));
-            assert_eq!(m.register_strings, 8);
+            assert_eq!(m.invocation.register_strings, 8);
             assert!(matches!(&m.registers[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
             let task = m.native.asynchronous.tasks.pop_front().unwrap();
             let saved = task.registers.restore().unwrap();
@@ -3699,7 +3753,7 @@ mod accounting_tests {
             m.assign(2, Value::String("four".into())).unwrap();
             let field = (13 << 16) | (2 << 24);
             let initial = m.native.retained_storage_bytes();
-            *m.live_strings = MAX_STRING_STORAGE_BYTES - initial - m.register_strings - 2;
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - initial - m.invocation.register_strings - 2;
             assert!(m.rooted_field(0, field, Some(2)).is_err());
             assert_eq!(m.rooted_field(1, field, None).unwrap(), Value::String("a".into()));
             *m.live_strings -= 1;
@@ -3746,7 +3800,7 @@ mod accounting_tests {
             let mut bits = 0;
             assert_eq!(m.produce_scalar::<73>(2, 0, operand, 7, &mut bits), OK);
             assert_eq!(bits, u64::MAX);
-            assert_eq!(m.register_strings, 0);
+            assert_eq!(m.invocation.register_strings, 0);
             let next = Value::primitive(primitives::Primitive::new(7, 9_007_199_254_740_993).unwrap());
             m.assign(3, next.clone()).unwrap();
             assert_eq!(m.perform::<74>(3, 0, operand), OK);
@@ -3781,7 +3835,7 @@ mod accounting_tests {
             m.assign(1, Value::Number(1.)).unwrap();
             m.build_collection::<173>(3, 0).unwrap();
             assert!(m.retained_storage.unwrap() >= m.native.retained_storage_bytes());
-            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - m.register_strings;
+            let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - m.invocation.register_strings;
             *m.live_strings = room;
             m.assign(1, Value::Number(80.)).unwrap();
             assert!(m.build_collection::<162>(3, 0).unwrap_err().contains("storage"));
@@ -3826,7 +3880,7 @@ mod accounting_tests {
             let last_held = 7 | (4u64 << 56) | 0x0001_0101_0101_0100;
             assert!(m.cursor_numbers(slots, last_held, &mut numbers).is_none());
             assert!(m.cursor_numbers(slots, scratch, &mut numbers).is_none());
-            assert_eq!(m.register_strings, 4);
+            assert_eq!(m.invocation.register_strings, 4);
             m.assign(4, Value::Null).unwrap();
             let room = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
             // Even with the quota fully occupied, a numeric projection
@@ -4137,7 +4191,7 @@ mod accounting_tests {
                 aot::SCALAR_MISMATCH
             );
             assert!(machine.is_undefined(2));
-            assert_eq!(machine.register_strings, 0);
+            assert_eq!(machine.invocation.register_strings, 0);
             assert_eq!(bits, 77);
             machine.assign(1, Value::Number(1.0)).unwrap();
             assert_eq!(machine.produce_scalar::<81>(2, 0, 1, 12, &mut bits), OK);
@@ -4187,7 +4241,7 @@ mod accounting_tests {
                 *machine.live_strings = MAX_STRING_STORAGE_BYTES
                     - machine.native.retained_storage_bytes()
                     - growth
-                    - machine.register_strings
+                    - machine.invocation.register_strings
                     - machine.suspended_strings;
                 let invoke = |machine: &mut Machine<'_>| {
                     if aot {
@@ -4278,13 +4332,13 @@ mod accounting_tests {
                     };
                     if short != 0 {
                         assert_eq!(status, TRAP);
-                        assert_eq!(m.register_strings, 4);
+                        assert_eq!(m.invocation.register_strings, 4);
                         assert!(weak.upgrade().is_some());
                         assert!(matches!(&m.registers[0], Some(Value::Buffer(root)) if Rc::ptr_eq(root, &bytes)));
                         assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e.contains("4 MiB")));
                     } else {
                         assert_eq!(status, OK);
-                        assert_eq!(m.register_strings, 8);
+                        assert_eq!(m.invocation.register_strings, 8);
                         assert!(weak.upgrade().is_none());
                         assert!(matches!(&m.returned, Some(Value::Buffer(root)) if Rc::ptr_eq(root, &bytes)));
                         assert_eq!(Rc::strong_count(&bytes), if path == "copy" { 3 } else { 2 });
@@ -4416,7 +4470,7 @@ mod accounting_tests {
                         assert_eq!(result, "owned");
                         assert_eq!(result.as_ptr(), ptr); // Copies also share immutable UTF-8.
                     }
-                    assert_eq!(m.register_strings, if available == 9 { 6 } else { available });
+                    assert_eq!(m.invocation.register_strings, if available == 9 { 6 } else { available });
                     if available == 9 {
                         assert_eq!(m.registers[1], Some(Value::String("z".into())));
                         assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
@@ -4462,12 +4516,12 @@ mod accounting_tests {
                     };
                     if short != 0 {
                         assert_eq!(status, TRAP);
-                        assert_eq!(m.register_strings, 2);
+                        assert_eq!(m.invocation.register_strings, 2);
                         assert!(weak.upgrade().is_some());
                         assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
                     } else {
                         assert_eq!(status, OK);
-                        assert_eq!(m.register_strings, 4);
+                        assert_eq!(m.invocation.register_strings, 4);
                         assert!(weak.upgrade().is_none());
                         let Some(Value::String(result)) = &m.returned else { panic!() };
                         assert_eq!(result, "é");
@@ -4636,7 +4690,7 @@ mod accounting_tests {
                     // even if the source String allocation has moved away.
                     unsafe {
                         assert_eq!(uvm_aot_move(ctx, 1, 0, flag), OK);
-                        assert_eq!(m.register_strings, 10);
+                        assert_eq!(m.invocation.register_strings, 10);
                         let status = uvm_aot_prepare_call(ctx, 1, 2, (1 << 16) | 1);
                         if available == 14 {
                             assert_eq!(status, TRAP);
@@ -4644,17 +4698,17 @@ mod accounting_tests {
                             return;
                         }
                         assert_eq!(status, OK);
-                        assert_eq!((m.suspended_strings, m.register_strings), (10, 5));
+                        assert_eq!((m.suspended_strings, m.invocation.register_strings), (10, 5));
                         let status = uvm_aot_const(ctx, 1, 0, 0);
                         let status = if status == OK { uvm_aot_throw(ctx, 1) } else { status };
                         let status = uvm_aot_finish_call(ctx, status);
-                        assert_eq!((m.suspended_strings, m.register_strings), (0, 10));
+                        assert_eq!((m.suspended_strings, m.invocation.register_strings), (0, 10));
                         if available == 15 {
                             assert_eq!(status, TRAP);
                         } else {
                             assert_eq!(status, THROWN);
                             assert_eq!(uvm_aot_catch(ctx, 3), OK);
-                            assert_eq!(m.register_strings, 11);
+                            assert_eq!(m.invocation.register_strings, 11);
                             assert_eq!(m.registers[3], Some(Value::String("x".into())));
                         }
                     }
@@ -4679,7 +4733,7 @@ mod accounting_tests {
             m.operation::<3>(1, 0, 0).unwrap();
             m.operation::<4>(2, 0, 1).unwrap();
             assert_eq!(first, [ptr(m, 0), ptr(m, 1), ptr(m, 2)]);
-            assert_eq!(m.register_strings, 12);
+            assert_eq!(m.invocation.register_strings, 12);
             m.assign(0, Value::String("new".into())).unwrap();
             m.operation::<3>(1, 0, 0).unwrap();
             m.operation::<4>(2, 0, 1).unwrap();
@@ -4687,7 +4741,7 @@ mod accounting_tests {
             m.assign(3, Value::Number(42.0)).unwrap();
             m.operation::<4>(2, 2, 3).unwrap();
             assert_eq!(m.registers[2], Some(Value::String("newnew42".into())));
-            assert_eq!(m.register_strings, 14);
+            assert_eq!(m.invocation.register_strings, 14);
             m.assign(0, Value::String("x".repeat(MAX_STRING_BYTES).into())).unwrap();
             assert!(m.operation::<4>(2, 0, 1).is_err());
             assert_eq!(m.registers[2], Some(Value::String("newnew42".into())));
@@ -4778,7 +4832,7 @@ mod accounting_tests {
                         assert_eq!(status, OK);
                         let expected = if op == 48 { -1_234.0 } else { 9_876_543.0 };
                         assert_eq!(m.registers[reg], Some(Value::Number(expected)));
-                        assert_eq!(m.register_strings, 0);
+                        assert_eq!(m.invocation.register_strings, 0);
                         if compiled { assert_eq!(sample as f64, expected); }
                     }
                 }
@@ -5444,7 +5498,7 @@ mod accounting_tests {
         with_function(&mut native, &[], &[], &functions, |m| {
             // The fixed path records the position and charges exactly.
             assert_eq!(m.checkpoint_as::<true>(0, 3, 7), OK);
-            assert_eq!((m.failure.function, m.failure.pc), (0, 3));
+            assert_eq!((m.invocation.position.function, m.invocation.position.pc), (0, 3));
             assert_eq!(m.metrics.instructions, 7);
             assert_eq!(m.charge_return(2), OK);
             assert_eq!(m.metrics.instructions, 9);
@@ -5464,7 +5518,7 @@ mod accounting_tests {
             // checkpoint, at the checkpoint's own position, watchdog first.
             m.native.system.control.cancel();
             assert_eq!(m.checkpoint_as::<true>(0, 2, 1), TRAP);
-            assert_eq!(m.failure.pc, 2);
+            assert_eq!(m.invocation.position.pc, 2);
             assert!(
                 matches!(m.error.take(), Some(ExecutionError::Trap(message)) if message == "application execution cancelled")
             );

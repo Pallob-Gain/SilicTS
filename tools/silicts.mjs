@@ -6,6 +6,7 @@ import { constants as fsConstants } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { dirname, resolve, basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { TYPED_AOT_ABI_VERSION } from "./aot-lowering.mjs";
 import { parseAot, buildAot } from "./aot.mjs";
 import { validateSourceMap } from "./aot-debug.mjs";
 import { FrameReader } from "./protocol.mjs";
@@ -46,7 +47,7 @@ Unused classes and members are removed when whole-program type flow proves them 
 --unchecked-types skips interpreter register checks for profiling. Package verification always runs.
 --no-prune retains classes, members and module values for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
-AOT uses ABI v9. For comparisons, --legacy-lowering uses ABI v8 on the same verified package.
+AOT uses ABI v${TYPED_AOT_ABI_VERSION}. For comparisons, --legacy-lowering uses ABI v8 on the same verified package.
 AOT and firmware builds version proven integer loop nests in fast bodies; --integer-loops off (or UVM_AOT_INTEGER_LOOPS=0)
 keeps their binary64 loops for A/B comparison, and --loop-report (with --fixed-shape) writes the per-function coverage report.
 Native executables accept --inspect, --typed-debug, --budget N, and --benchmark N [--command "click ID"].

@@ -842,6 +842,7 @@ fn fixed_image(package: &[u8], elided: &[std::ops::Range<usize>]) -> Result<Vec<
         at = range.end;
     }
     image.extend_from_slice(&body[at..]);
+    let mut image = text::align_literals(image)?;
     let length = u32::try_from(image.len() - 16).map_err(|_| "fixed AOT image too large")?;
     image[8..12].copy_from_slice(&length.to_le_bytes());
     Ok(image)
@@ -1559,7 +1560,10 @@ impl Package {
                 },
                 3 if !CHECK_CODE => {
                     let literal = Str::fixed(linked_strings.next().ok_or("fixed string count mismatch")?);
+                    let pad = reader.position.next_multiple_of(4) - reader.position;
+                    reader.skip(pad + 8)?;
                     let n = reader.u32()?;
+                    reader.skip(8)?;
                     if n > MAX_STRING_BYTES || n != literal.len() {
                         return Err("fixed string length mismatch".into());
                     }

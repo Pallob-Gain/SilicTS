@@ -1,5 +1,6 @@
 // SilicTS firmware dependency selection. Project license not yet selected.
 // Consume verified package metadata, preserving implicit touch in older packages.
+import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { firmwareLegacyTouch } from './firmware-boards.mjs';
 import { resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mjs';
 import path from 'node:path';
@@ -230,12 +231,12 @@ function acyclicDataOperation(op) {
 
 // Host proof covers every retained instruction, including cold branches,
 // implicit rest arrays, callback tables and the actual resolved import variants.
-// Its absence is never evidence. ABI 9 is verified against the packaged UVM38
+// Its absence is never evidence. The typed ABI is verified against the packaged UVM38
 // before this policy is consulted, and VM builds have no lowering metadata.
 export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 	const proof = description?.collectorProof, hardware = description?.application;
 	const data = proof?.kind === 'acyclic-data-v1';
-	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
 		(!data && proof?.kind !== 'acyclic-v1') || !Array.isArray(nativeLibraries) || nativeLibraries.length ||
 		!Array.isArray(description.nativeImports) || description.nativeImports.length !== proof.nativeImportCount ||
 		!validSelectors(description.valueOperations) || description.valueOperations.some(op => data
@@ -269,7 +270,7 @@ export function validateFirmwareCycleCollector(manifest, description, symbols) {
 // closed set of imports. Unknown metadata and external libraries keep all I/O.
 export function firmwareIoSelection(lowering, description, nativeLibraries) {
 	const hardware = description?.application, imports = description?.nativeImports;
-	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
 		!Array.isArray(nativeLibraries) || nativeLibraries.length ||
 		!hardware?.boardPolicy || !Array.isArray(hardware.gpios) || !Array.isArray(hardware.buses) ||
 		(hardware.uarts !== undefined && !Array.isArray(hardware.uarts)) ||
@@ -300,7 +301,7 @@ export function firmwareIoSelection(lowering, description, nativeLibraries) {
 // still run when timer and explicit reaction producers are absent.
 export function firmwareOwnerJobs(lowering, description) {
 	const jobs = description?.ownerJobs;
-	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
 		typeof jobs?.timers !== 'boolean' || typeof jobs?.reactions !== 'boolean') return;
 	return { timers: jobs.timers, reactions: jobs.reactions };
 }
@@ -351,7 +352,7 @@ export function validateFirmwareEntryScratch(manifest, description, symbols) {
 // test-mode snapshot and profiling, which both read console input.
 export function firmwareOwnerTurn(lowering, description, nativeLibraries, consoleInput) {
 	const turn = description?.ownerTurn;
-	const fixed = lowering?.aotAbiVersion === 9 && lowering.legacyLowering === false;
+	const fixed = lowering?.aotAbiVersion === TYPED_AOT_ABI_VERSION && lowering.legacyLowering === false;
 	const counted = fixed && turn?.version === 1 &&
 		['bindings', 'events', 'asyncImports'].every(key => Number.isSafeInteger(turn[key]) && turn[key] >= 0);
 	return {
@@ -459,12 +460,12 @@ function exclusions(operations, aggregate, groups) {
 	return absent.length === groups.length ? [aggregate] : absent.map(([name]) => 'fixed-no-' + name);
 }
 
-// readAotLowering verifies ABI 9 against the exact fixed UVM38 package. Its
+// readAotLowering verifies the typed ABI against the exact fixed UVM38 package. Its
 // description covers every function, including callbacks and cold branches.
 // Only explicit VALUE_OPs use these descriptor, class and private-slot paths.
 // Missing metadata, VM builds and legacy lowering retain the full dispatcher.
 export function firmwareFixedObjectFeatures(lowering, valueOperations) {
-	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || !validSelectors(valueOperations)) return [];
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false || !validSelectors(valueOperations)) return [];
 	return exclusions(valueOperations, 'fixed-data-properties', [
 		['accessor-definition', 20], ['prototype-get', 21], ['prototype-set', 22], ['prototype-test', 23],
 		['property-define', 24], ['property-delete', 25], ['class-ops', 26, 27, 28], ['class-id', 218],
@@ -484,7 +485,7 @@ export const MATH_GROUPS = Object.freeze([
 // `groups` the out-of-line groups its package selects. Missing metadata, VM
 // builds and legacy lowering keep every group.
 export function firmwareFixedMath(lowering, operations) {
-	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || !validSelectors(operations))
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false || !validSelectors(operations))
 		return { core: true, groups: MATH_GROUPS.map(([name]) => name) };
 	return {
 		core: operations.some(op => op >= 96 && op <= 115),
@@ -512,7 +513,7 @@ const SECTION_COUNTS = ['assets', 'imageReferences', 'resources', 'drives', 'fon
 // Missing or malformed counts, VM builds and legacy lowering keep every reader.
 export function firmwareFixedSections(lowering, description) {
 	const counts = description?.fixedSections;
-	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false || counts?.version !== 1 ||
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false || counts?.version !== 1 ||
 		SECTION_COUNTS.some(key => !Number.isSafeInteger(counts[key]) || counts[key] < 0) ||
 		['audio', 'touch', 'display'].some(key => typeof counts[key] !== 'boolean')) return { version: 1, omitted: [] };
 	return { version: 1, omitted: FIXED_SECTIONS.filter(([, , absent]) => absent(counts)).map(([name]) => name) };
@@ -545,7 +546,7 @@ export function validateFirmwareFixedSections(manifest, description, symbols) {
 // Restrict only the verified fixed dispatcher. Iterator builtins may enter
 // selectors 173/174 implicitly even without an explicit collection opcode.
 export function firmwareFixedValueFeatures(lowering, operations, languageFeatures) {
-	if (lowering?.aotAbiVersion !== 9 || lowering.legacyLowering !== false ||
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
 		!validSelectors(operations) || !Array.isArray(languageFeatures)) return [];
 	const disabled = [];
 	const uses = (first, last) => operations.some(op => op >= first && op <= last);
@@ -579,7 +580,7 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 // transforms include join, which shares the recursive String conversion.
 export function validateFirmwareFixedValueSymbols(manifest, description, symbols) {
 	const ops = description.valueOperations;
-	if (manifest.mode !== 'aot' || manifest.aotAbiVersion !== 9 || manifest.legacyLowering !== false ||
+	if (manifest.mode !== 'aot' || manifest.aotAbiVersion !== TYPED_AOT_ABI_VERSION || manifest.legacyLowering !== false ||
 		!validSelectors(ops) || !Array.isArray(description.languageFeatures)) return;
 	if (typeof symbols !== 'string') throw new Error('Invalid firmware value symbols');
 	const unused = new Set();
@@ -614,7 +615,7 @@ export function validateFirmwareFixedValueSymbols(manifest, description, symbols
 // non-fixed builds keep the earlier whole-subsystem selection.
 function firmwareNativeData(features, nativeImports, lowering, proof) {
 	if (nativeImports.some(binding => binding.name === 'uvm.resource.info')) return true;
-	if (lowering?.aotAbiVersion === 9 && lowering.legacyLowering === false &&
+	if (lowering?.aotAbiVersion === TYPED_AOT_ABI_VERSION && lowering.legacyLowering === false &&
 		proof?.version === 1 && proof.importCount === nativeImports.length && nativeImports.length > 0 &&
 		typeof proof.required === 'boolean') return proof.required;
 	return Boolean(features.audio || features.network || features.filesystem);

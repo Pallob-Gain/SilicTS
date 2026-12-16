@@ -47,7 +47,7 @@ impl Machine<'_> {
             {
                 return Err("Promise combinator exceeds pending reaction limit (256)".into());
             }
-            let active = *self.live_strings + self.register_strings + self.suspended_strings;
+            let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
             let other = active + self.native.non_value_storage_bytes();
             let values = self.native.values.new_array(vec![None; input_count], other)?;
             let group = Rc::new(std::cell::RefCell::new(async_state::Aggregate {
@@ -180,7 +180,7 @@ impl Machine<'_> {
                     async_state::settle(&completion, value, rejected);
                     return Ok(());
                 }
-                let other = *self.live_strings + self.register_strings + self.suspended_strings
+                let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
                     + self.native.non_value_storage_bytes();
                 let stored = if kind == 4 {
                     // allSettled exposes a fresh record with own data fields.

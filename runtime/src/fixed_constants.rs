@@ -146,7 +146,10 @@ impl<const N: usize> FixedConstants<N> {
                 2 => Value::Bool(read(bytes, &mut at, 1) != 0),
                 3 => {
                     let text = &strings[next_string];
+                    // The generated const literal has validated the header.
+                    at = at.next_multiple_of(4) + 8;
                     let len = read(bytes, &mut at, 4) as usize;
+                    at += 8;
                     assert!(len == text.utf8_len() && len <= bytes.len() - at);
                     string_bytes += len;
                     at += len;
@@ -247,7 +250,7 @@ mod tests {
             6, 1, 1, 0, 1,
             6, 0, 8, 0, 255, 255, 255, 255, 255, 255, 255, 127,
             6, 1, 8, 0, 0, 0, 0, 0, 0, 0, 0, 128,
-            3, 1, 0, 0, 0, b'X',
+            3, 0, 0, 0, 128, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 39, 30, 12, 221, b'X',
             1, 0, 4, 0, 3, 0,
             1, 0, 4, 0, 0, 1, 0, 0, 1, 0,
             42,
@@ -352,10 +355,10 @@ mod tests {
         static IMAGE: &[u8] = &[
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             7, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 128, 2, 1,
-            3, 5, 0, 0, 0, 0, 240, 159, 152, 128,
+            3, 0, 0, 0, 0, 128, 1, 0, 0, 0, 5, 0, 0, 0, 3, 0, 0, 0, 78, 175, 128, 24, 0, 240, 159, 152, 128,
             4, 5, 7, 255, 255, 255, 255, 255, 255, 255, 255, 9, 1, 0, 0, 0, 0, 42,
         ];
-        static STRINGS: &[FixedString] = &[FixedString::from_record(&crate::text::FixedText::<5>::from_image(IMAGE, 35))];
+        static STRINGS: &[FixedString] = &[FixedString::from_record(&crate::text::FixedText::<5>::from_image(IMAGE, 52))];
         static POOL: FixedConstants<7> = FixedConstants::from_image(IMAGE, STRINGS);
         let linked = POOL.linked();
         assert_eq!(linked.prefix.bytes, IMAGE.len() - 17);

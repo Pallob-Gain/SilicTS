@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // uVM linked-firmware artifact verification. Project license not selected.
 // Inspects files only; this tool never connects to or flashes hardware.
+import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { verifyPrelude, layoutHeader } from './aot-layout.mjs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -115,7 +116,7 @@ export function validateLinkedAotReachability(llvm, registration, symbols) {
 	return { registeredBodies, reachableBodies, linkedBodies, foldedAliases: extra.length };
 }
 
-// Integer loop versions: every fast-only ABI v9 firmware records them. Re-emit
+// Integer loop versions: every fast-only typed firmware records them. Re-emit
 // the verified package with the host emitter and the builder's exact options
 // (the recorded switch, font root, native registry and source map); the linked
 // IR and report must equal that build byte for byte. A --no-integer-loops
@@ -292,16 +293,16 @@ export async function verifyFirmware(directory,tools) {
 			symbols,packageVersion:packageBytes.readUInt16LE(4),aotAbiVersion,legacyLowering,llvm,
 			directCallsOnly:description?.directCallsOnly,registration,
 		});
-		if(aotAbiVersion===9) {
+		if(aotAbiVersion===TYPED_AOT_ABI_VERSION) {
 			validateFirmwareInstructionCount(firmwareManifestOwnerTurn(manifest,description),llvm,registration);
 			aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
 		}
 	}
 	let integerLoops;
-	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===9&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
+	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===TYPED_AOT_ABI_VERSION&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
 	else {
 		check(manifest.nativeLayout===undefined,'Unexpected native layout for untyped firmware');
-		check(manifest.integerLoops===undefined,'Integer loop versions require fast-only ABI v9 firmware');
+		check(manifest.integerLoops===undefined,`Integer loop versions require fast-only ABI v${TYPED_AOT_ABI_VERSION} firmware`);
 		const llvm=await readFile(join(directory,'application.ll'),'utf8').catch(error=>{if(error.code==='ENOENT')return undefined;throw error;});
 		validateFirmwareIntegerLoops(undefined,{llvm});
 	}

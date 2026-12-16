@@ -45,14 +45,13 @@ fn with_function_machine(
         native: &mut native,
         function_id: 0,
         registers: registers.into(),
-        register_strings,
         retained_storage: None,
         suspended: Vec::new(),
         suspended_strings: 0,
         dependencies: Vec::new(),
         returned: None,
         error: None,
-        failure: aot::Position::at(0, 0),
+        invocation: aot::Invocation::new(0, 0, register_strings),
         resume: 0,
         turn_jobs: 0,
         base_depth: 0,
@@ -60,6 +59,7 @@ fn with_function_machine(
         completion: None,
         generator: None,
     };
+    machine.publish_invocation();
     test(&mut machine);
 }
 
@@ -74,7 +74,7 @@ fn gc_operand_rejects_raw_flags_and_keeps_the_first_collection_point() {
             assert!(m.registers[1].is_none());
         });
     }
-    let typed = raw.with_typed_features(FEATURE_TYPED).unwrap();
+    let typed = raw.with_typed_features(FEATURE_TYPED | FEATURE_STRINGS).unwrap();
     with_compiled_machine(vec![None; 2], 0, Some(&typed), |m| {
         let bound = m.native.retained_storage_bytes();
         let cycle = m.native.values.new_array(vec![None], 0).unwrap();
@@ -131,9 +131,9 @@ fn uvm38_native_tag_checks_preserve_root_and_charge_on_mismatch() {
         |machine| unsafe {
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();
             assert_eq!(uvm_aot_unbox(ctx, 0, 0, 3), OK);
-            assert_eq!(machine.register_strings, 4);
+            assert_eq!(machine.invocation.register_strings, 4);
             assert_eq!(uvm_aot_unbox(ctx, 0, 1, 15), TRAP);
-            assert_eq!(machine.register_strings, 4);
+            assert_eq!(machine.invocation.register_strings, 4);
             assert_eq!(machine.registers[0], Some(Value::String("held".into())));
             assert!(matches!(&machine.error, Some(ExecutionError::Trap(message)) if message == "panic: typed violation"));
         },
@@ -142,7 +142,7 @@ fn uvm38_native_tag_checks_preserve_root_and_charge_on_mismatch() {
         let ctx = (machine as *mut Machine<'_>).cast::<Context>();
         assert_eq!(uvm_aot_tag_test(ctx, 0, 0, 1 << 3), OK);
         assert_eq!(machine.registers[0], Some(Value::Bool(true)));
-        assert_eq!(machine.register_strings, 0);
+        assert_eq!(machine.invocation.register_strings, 0);
     });
 }
 
@@ -164,7 +164,7 @@ fn primitive_abi_preserves_exact_bits_and_guards_kind_without_side_effects() {
             assert_eq!(bits, u64::MAX);
             assert!(machine.error.is_none());
             assert_eq!(uvm_aot_set_primitive(ctx, 1, 7, bits), OK);
-            assert_eq!(machine.register_strings, 0);
+            assert_eq!(machine.invocation.register_strings, 0);
             assert!(
                 matches!(machine.registers[1],Some(Value::Primitive(7, bits)) if bits.0 == u64::MAX)
             );
@@ -227,7 +227,7 @@ fn primitive_scalar_delivers_exact_results_after_assigning_the_frame_once() {
             assert_eq!(uvm_aot_primitive_scalar(ctx, 2, 0, binary(1), 7, &mut bits), OK);
             assert_eq!(bits, wide + 2);
             assert_eq!(machine.try_primitive(2, 7), Some(bits));
-            assert_eq!(machine.register_strings, 0);
+            assert_eq!(machine.invocation.register_strings, 0);
 
             // The destination aliases the left operand. A wrong tag still
             // commits one addition and leaves the output untouched.
@@ -264,7 +264,7 @@ fn primitive_scalar_traps_leave_both_destinations_unchanged() {
             assert!(matches!(&machine.error, Some(ExecutionError::Trap(error)) if error == message));
             assert_eq!(bits, 77);
             assert_eq!(machine.registers[2], old);
-            assert_eq!(machine.register_strings, 3);
+            assert_eq!(machine.invocation.register_strings, 3);
         });
     }
 }
@@ -324,7 +324,7 @@ fn native_scalar_transfer_preserves_bits_and_releases_previous_string_accounting
                         .to_bits(),
                     bits
                 );
-                assert_eq!(machine.register_strings, 0);
+                assert_eq!(machine.invocation.register_strings, 0);
                 assert_eq!(uvm_aot_set_bool(ctx, 1, 1), OK);
                 assert_eq!(uvm_aot_get_bool(ctx, 1), 1);
                 assert_eq!(uvm_aot_set_bool(ctx, 1, 0), OK);
@@ -496,7 +496,7 @@ fn scalar_entry_guards_do_not_change_the_generic_fallback_state() {
             assert_eq!(number.to_bits(), (-0.0_f64).to_bits());
             assert!(machine.error.is_none());
             assert_eq!(machine.metrics.instructions, 0);
-            assert_eq!(machine.register_strings, 2);
+            assert_eq!(machine.invocation.register_strings, 2);
             assert_eq!(machine.registers[0], Some(Value::String("42".into())));
         },
     );
@@ -564,7 +564,7 @@ fn register_presence_distinguishes_missing_slots_from_initialized_non_scalar_val
             assert_eq!(output, 99.0);
             assert_eq!(machine.registers[..], before);
             assert_eq!(machine.metrics.instructions, 17);
-            assert_eq!(machine.register_strings, "strict fallback".len());
+            assert_eq!(machine.invocation.register_strings, "strict fallback".len());
             assert!(matches!(
                 &machine.error,
                 Some(ExecutionError::Trap(message)) if message == "existing error"
@@ -694,7 +694,7 @@ fn projected_scalar_return_preserves_bits_charges_and_existing_roots() {
             assert_eq!(uvm_aot_return_scalar_counted(ctx, tag, bits, 7), OK);
             assert_eq!(scalar_bits(machine.returned.as_ref().unwrap(), tag), Some(bits));
             assert_eq!(machine.registers[0], Some(root));
-            assert_eq!(machine.register_strings, 4);
+            assert_eq!(machine.invocation.register_strings, 4);
             assert_eq!(machine.metrics.instructions, 7);
         });
     }
@@ -743,8 +743,8 @@ fn scalar_completion_publishes_bits_only_after_a_matching_successful_return() {
             assert_eq!(result, expected.err().unwrap_or(OK));
             assert_eq!(bits, expected.unwrap_or(123));
             assert_eq!(machine.registers[1].as_ref(), Some(&value));
-            assert_eq!(machine.register_strings, 2 * value.string_bytes());
-            assert_eq!(machine.failure, Position::at(0, 0));
+            assert_eq!(machine.invocation.register_strings, 2 * value.string_bytes());
+            assert_eq!(machine.invocation.position, Position::at(0, 0));
             assert_eq!(machine.metrics.instructions, 1);
             assert!(machine.suspended.is_empty());
         });
@@ -774,7 +774,7 @@ fn scalar_at_preserves_relative_indices_holes_and_completed_nullish_values() {
             assert_eq!(uvm_aot_seq_at_scalar(ctx, 2, 0, 1, request, &mut bits), result);
             assert_eq!(bits, if result == OK { (-0.0f64).to_bits() } else { 77 });
             assert_eq!(machine.registers[2].as_ref(), Some(&expected));
-            assert_eq!(machine.register_strings, 0);
+            assert_eq!(machine.invocation.register_strings, 0);
             assert_eq!(machine.metrics.instructions, 0);
         }
         // Required reads keep their own bounds fault even for optional tags.
@@ -804,10 +804,57 @@ fn scalar_completion_preserves_the_throw_or_trap_without_publishing_output() {
             assert_eq!(result, if throwing { THROWN } else { TRAP });
             assert_eq!(bits, 123);
             assert!(machine.registers[1].is_none());
-            assert_eq!(machine.failure, Position::at(1, 0));
+            assert_eq!(machine.invocation.position, Position::at(1, 0));
             assert!(machine.suspended.is_empty());
         });
     }
+}
+
+#[test]
+fn invocation_republishes_the_slot_window_and_constants_across_growth() {
+    let functions = [
+        function(vec![instruction(33, 1, 1, 1 << 16), instruction(16, 1, 0, 0)], 16),
+        function(vec![instruction(16, 0, 0, 0)], 256),
+    ];
+    let constants = [Value::Number(73.)];
+    let mut native = NativeState::default();
+    super::accounting_tests::with_function(&mut native, &[], &constants, &functions, |m| unsafe {
+        m.assign(0, Value::Number(42.)).unwrap();
+        let ctx = (m as *mut Machine<'_>).cast::<Context>();
+        let inv = uvm_aot_enter(ctx, 0, 0).cast::<Invocation>();
+        assert!(!inv.is_null());
+        assert_eq!((*inv).base, 0);
+        assert_eq!((*inv).constants, constants.as_ptr());
+        assert_eq!(uvm_aot_prepare_call(ctx, 1, 1, 1 << 16), OK);
+        assert_eq!(uvm_aot_enter(ctx, 1, 0).cast::<Invocation>(), inv);
+        assert_eq!((*inv).base, 16);
+        assert_eq!((*inv).slots.add(16).as_ref().unwrap(), &Some(Value::Number(42.)));
+        assert_eq!(uvm_aot_return(ctx, 0), OK);
+        assert_eq!(uvm_aot_finish_call(ctx, OK), OK);
+        assert_eq!((*inv).base, 0);
+        assert_eq!((*inv).slots.add(1).as_ref().unwrap(), &Some(Value::Number(42.)));
+    });
+}
+
+#[test]
+fn invocation_growth_refreshes_stale_bounds_and_preserves_charge_on_failure() {
+    with_machine(vec![Some(Value::String("abc".into()))], 0, |m| unsafe {
+        *m.live_strings = MAX_STRING_STORAGE_BYTES - 12;
+        m.suspended_strings = 4;
+        m.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
+        let ctx = (m as *mut Machine<'_>).cast::<Context>();
+        let inv = uvm_aot_enter(ctx, 0, 0).cast::<Invocation>();
+        assert!(!inv.is_null());
+        assert_eq!((*inv).register_strings, 3);
+        assert_eq!(uvm_aot_strings_grow(ctx, 6), 2);
+        assert_eq!((*inv).register_strings, 6);
+        assert_eq!(uvm_aot_strings_grow(ctx, 8), 0);
+        assert_eq!(uvm_aot_strings_grow(ctx, 9), -i64::from(TRAP));
+        assert_eq!((*inv).register_strings, 8);
+        assert_eq!((*inv).position, Position::at(0, 0));
+        assert!(matches!(&m.error, Some(ExecutionError::Trap(message))
+            if message == "live string storage exceeds 4 MiB"));
+    });
 }
 
 #[test]
@@ -1185,7 +1232,7 @@ fn managed_frame_transitions_preserve_or_refresh_retained_upper_bounds() {
             assert_eq!(machine.return_value(0), OK);
             assert_eq!(machine.finish_call(OK), OK);
             assert_eq!(machine.retained_storage, Some(1024));
-            assert_eq!(machine.register_strings, 12);
+            assert_eq!(machine.invocation.register_strings, 12);
             assert_eq!(machine.registers[2], Some(Value::String("length".into())));
 
             // Dropped roots can make a previously valid bound too high. A
@@ -1349,7 +1396,7 @@ fn owned_call_arguments_keep_string_storage_and_async_result_identity() {
                 panic!("expected String or Promise");
             }
             assert_eq!(machine.native.asynchronous.depth, 0);
-            assert_eq!(machine.register_strings, 0);
+            assert_eq!(machine.invocation.register_strings, 0);
         });
     }
     with_function_machine(&[target], vec![None], 0, None, |machine| {
@@ -1587,7 +1634,7 @@ fn synchronous_frame_entry_refreshes_stale_bounds_and_charges_captured_arguments
         // all still charged even though frame entry reused the owner-heap bound.
         *machine.live_strings = MAX_STRING_STORAGE_BYTES
             - machine.native.retained_storage_bytes()
-            - machine.register_strings
+            - machine.invocation.register_strings
             - 15;
         assert!(
             matches!(machine.invoke_values(callable, vec![Value::String("argument".into())]),
@@ -1739,6 +1786,6 @@ fn scalar_call_graph_adapter_charges_expanded_work_and_declines_before_nested_de
         assert_eq!(machine.metrics.instructions, 7);
         // A completed callback kernel leaves the caller's position, as the
         // child Machine that runs the callback without a kernel would.
-        assert_eq!(machine.failure, Position::at(0, 0));
+        assert_eq!(machine.invocation.position, Position::at(0, 0));
     });
 }

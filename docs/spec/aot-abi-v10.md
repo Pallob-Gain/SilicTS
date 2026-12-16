@@ -2,12 +2,30 @@
 
 ## Current boundary
 
-The host and firmware builders generate this layout contract for verified UVM38.
-Application functions still use [the v9 calling convention](aot-abi-v9.md). The
-runtime uses the kernel string headers and the pinned slot tags. Compilation
-checks the offsets and stride of the actual numeric slots and the empty tag.
-The invocation, buffer and view rows are reserved for subsequent stages.
-Generated code must use helpers until each access and its lifetime are proved.
+The host and firmware builders use ABI 10 for verified UVM38. The
+[application calling convention](aot-abi-v9.md) is unchanged. The typed feature
+word requires TYPED (1) and STRINGS (4), plus HEAP (2) for typed heap operations.
+The runtime accepts exactly 5 or 7 and checks them against the verified program.
+Rebuild typed v9 artifacts. The raw, unlinked IR API does not require the C prelude.
+
+Compilation checks numeric payloads, empty slots, slot stride and invocation
+offsets against the actual runtime. Direct string operations require a verified
+representation or a successful tag test. The buffer and view rows remain reserved.
+
+## Fixed strings and invocation
+
+The SFXI v5 image aligns each string record on a four-byte boundary after
+its tag. One read-only allocation owns both the header and UTF-8 bytes. Const
+evaluation validates the length, UTF-8, UTF-16 count, hash and immortal header
+before placing its address in a typed constant slot. The checked package loader
+still validates the source package, including in the desktop comparison.
+
+The invocation begins with the source position. A frame change publishes the
+current slot base, register window and constant table. Reacquire the window
+after any operation that may reallocate or rebind it. Never retain an inline
+view across a slot overwrite. The generated equality, length and switch paths
+preserve the original position, charge and collection points. Switches compare
+bytes even after matching a hash. UTF-16 length counts an astral character twice.
 
 ## Build and verification
 

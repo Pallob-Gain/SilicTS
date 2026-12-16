@@ -178,7 +178,7 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
     // the package; the image is exactly the derivation from the verified bytes.
     let image_path = fs::canonicalize(fixture.directory.join("fixed.fixed")).unwrap();
     assert!(fixed.contains(&format!(
-        "const FIXED_IMAGE: &[u8] = include_bytes!({:?});",
+        "uvm_runtime::aot::FixedImage(*include_bytes!({:?}));",
         image_path.to_str().unwrap()
     )));
     assert!(fixed.contains("let bytes: &'static [u8] = FIXED_IMAGE;"));
@@ -191,7 +191,10 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
     assert!(fixed.contains(&format!("assert!(FIXED_IMAGE.len() == {},", image.len())));
     assert!(fixed.contains("assert!(FIXED_IMAGE[at] == header[at],"));
     assert_eq!(&image[..4], b"SFXI");
-    assert_eq!(image.len(), bytes.len() - 2 * 8);
+    // The two instructions disappear and the aligned "startup" record adds 16 bytes.
+    assert_eq!(image.len(), bytes.len() - 2 * 8 + 16);
+    assert!(fixed.contains("uvm_fixed_image.literal(20)"));
+    assert_eq!(&image[40..47], b"startup");
     assert_eq!(&image[12..16], &crc32(&bytes).to_le_bytes());
     assert!(!fixture.directory.join("checked.fixed").exists());
 }
@@ -219,26 +222,26 @@ fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
     let package = Package::from_bytes(&bytes).unwrap();
     let typed = Program::from_package(&package).unwrap();
     let legacy = Program::from_legacy_package(&package).unwrap();
-    assert_eq!(typed.abi_version, 9);
+    assert_eq!(typed.abi_version, 10);
     assert_eq!(legacy.abi_version, 8);
     assert_ne!(typed.fingerprint, legacy.fingerprint);
     assert_eq!(legacy.fingerprint, package.aot_ir().fingerprint);
     let dual = uvm_aot::emit_registration(&typed, &fixture.input, None).unwrap();
-    assert!(dual.contains(".with_typed_features(1)?;"));
+    assert!(dual.contains(".with_typed_features(5)?;"));
     assert!(!dual.contains(".fast_only()"));
     let args = ["--emit-llvm", "app.ll", "--emit-registration", "app.rs", "--fixed-firmware"];
     let read = |file| fs::read_to_string(fixture.directory.join(file)).unwrap();
     let result = fixture.run(&args);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert!(read("app.rs").contains("TYPED_ABI_VERSION == 9"));
+    assert!(read("app.rs").contains("TYPED_ABI_VERSION == 10"));
     assert!(read("app.rs").contains("static FIXED_CONSTANTS:"));
     assert!(read("app.rs").contains("Package::from_fixed_aot_with_constants("));
     assert!(read("app.rs").contains("CompiledProgram::new_with_fixed_kernels("));
     assert!(read("app.rs").contains("let functions: &'static [NativeFunction]"));
     assert!(!read("app.rs").contains("vec!["));
-    assert!(read("app.rs").contains(".with_typed_features(1)?.fast_only();"));
+    assert!(read("app.rs").contains(".with_typed_features(5)?.fast_only();"));
     let fixed = read("app.ll");
-    assert!(fixed.contains("AOT ABI 9,"));
+    assert!(fixed.contains("AOT ABI 10,"));
     assert_eq!(fixed.matches("define i32 @uvm_aot_fn_").count(), typed.functions.len());
     for forbidden in ["_strict", "guard_fallback", "uvm_aot_try_get_", "uvm_aot_enter_strict"] {
         assert!(!fixed.contains(forbidden), "{forbidden}");
@@ -653,5 +656,10 @@ fn fixed_image_resolves_embedded_fonts_of_a_compiled_gui_package() {
         .iter()
         .map(|function| function.code.len())
         .sum();
-    assert!(image.len() <= bytes.len() - 8 * instructions);
+    let literals = uvm_runtime::aot::FixedString::spans(image).unwrap();
+    assert!(image.len() <= bytes.len() - 8 * instructions + 19 * literals.len());
+    for (payload, len) in literals {
+        assert_eq!(payload % 4, 0);
+        assert_eq!(u32::from_le_bytes(image[payload - 12..payload - 8].try_into().unwrap()) as usize, len);
+    }
 }

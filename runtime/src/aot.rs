@@ -17,7 +17,7 @@ use super::{execution::Machine, Package};
 pub const ABI_VERSION: u32 = 8;
 /// Additive registration contract for independently verified UVM38 code.
 /// This feature word is separate from the package's type-section flags.
-pub const TYPED_ABI_VERSION: u32 = 9;
+pub const TYPED_ABI_VERSION: u32 = 10;
 /// Fixed typed lowering only. Bit 31 of the first register operand (or
 /// cursor slots) in class, collection, numeric lookup, buffer/value
 /// scalar and cursor projection calls certifies that the incoming cycle
@@ -36,7 +36,9 @@ pub const CLOCK_WALL: u32 = 1;
 pub const CLOCK_POLL: u32 = 2;
 pub const FEATURE_TYPED: u32 = 1;
 pub const FEATURE_HEAP: u32 = 1 << 1;
-const TYPED_HEAP: u32 = FEATURE_TYPED | FEATURE_HEAP;
+pub const FEATURE_STRINGS: u32 = 1 << 2;
+const TYPED_STRINGS: u32 = FEATURE_TYPED | FEATURE_STRINGS;
+const TYPED_HEAP: u32 = TYPED_STRINGS | FEATURE_HEAP;
 pub const PANIC_UNWRAP: u8 = super::typed::panic::UNWRAP;
 
 /// Match the package verifier's panic table without exposing diagnostic storage.
@@ -89,6 +91,46 @@ impl Position {
         }
     }
 }
+
+/// Invocation-scoped mirror of the register arena. Position remains the
+/// prefix returned to v9 callers. The paired compiler reloads slots after
+/// any operation that can change the arena. No Rust reference crosses one.
+#[repr(C)]
+pub struct Invocation {
+    pub(super) position: Position,
+    pub(super) slots: *mut Option<super::Value>,
+    pub(super) base: u32,
+    reserved: u32,
+    pub(super) register_strings: usize,
+    pub(super) constants: *const super::Value,
+}
+
+impl Invocation {
+    #[inline]
+    pub(super) fn new(function: usize, pc: usize, register_strings: usize) -> Self {
+        Self {
+            position: Position::at(function, pc),
+            slots: std::ptr::null_mut(),
+            base: 0,
+            reserved: 0,
+            register_strings,
+            constants: std::ptr::null(),
+        }
+    }
+}
+
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    use super::kernel::layout::TARGET as L;
+    assert!(size_of::<Invocation>() == L.invocation_size as usize);
+    assert!(offset_of!(Invocation, position.function) == L.invocation_function as usize);
+    assert!(offset_of!(Invocation, position.pc) == L.invocation_pc as usize);
+    assert!(offset_of!(Invocation, slots) == L.invocation_slots as usize);
+    assert!(offset_of!(Invocation, base) == L.invocation_base as usize);
+    assert!(offset_of!(Invocation, reserved) == L.invocation_reserved as usize);
+    assert!(offset_of!(Invocation, register_strings) == L.invocation_register_strings as usize);
+    assert!(offset_of!(Invocation, constants) == L.invocation_constants as usize);
+};
 
 /// Stable scalar-call wire representation. Tags 1..10 are primitive kinds,
 /// 11 is an ordinary Number, and 12 is a Boolean; reserved must be zero.
@@ -214,7 +256,8 @@ pub struct Function {
 /// exception records and identity checksums from the embedded image.
 /// Version 3 also moves packed record descriptors to linked static tables.
 /// Version 4 links the immutable matcher programs and omits their wire payloads.
-pub const FIXED_EXECUTION_VERSION: u32 = 4;
+/// Version 5 aligns and embeds complete immortal UTF-8 records.
+pub const FIXED_EXECUTION_VERSION: u32 = 5;
 
 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
 pub use super::regexp::{FixedRegExp, Instruction as FixedRegExpOp};
@@ -333,7 +376,7 @@ pub use super::typed::decode::{Action as FixedJsonAction, linked_json::{FixedJso
 pub enum FixedJsonSchema {}
 
 pub use super::fixed_constants::FixedConstants;
-pub use super::text::{FixedString, FixedText};
+pub use super::text::{FixedImage, FixedString};
 
 /// Magic of a stripped fixed-execution image. It is not a `.uvm` magic, so no
 /// package loader accepts the image and the fixed loader accepts nothing else.
@@ -409,7 +452,7 @@ impl Identity {
                 }
                 let features = if package.functions.iter().any(|function|
                     function.code.iter().any(|op| (72..=74).contains(&op.opcode)))
-                { TYPED_HEAP } else { FEATURE_TYPED };
+                { TYPED_HEAP } else { TYPED_STRINGS };
                 if requested.is_some_and(|mask| mask != features) { return None; }
                 Some(calculate(package, features))
             }
@@ -592,7 +635,7 @@ pub struct CompiledProgram {
     pub(crate) scalar_kernels: ScalarAdapters,
     // Sparse immutable metadata remains in flash and is shared by thread clones.
     property_kernels: &'static [(u32, PropertyKernel)],
-    // Zero selects ABI v8. The ABI v9 feature word is checked at attach.
+    // Zero selects ABI v8. The ABI v10 feature word is checked at attach.
     features: u32,
     // Native code without the explicit-budget strict path (fixed firmware).
     fast_only: bool,
@@ -608,7 +651,7 @@ impl CompiledProgram {
     ///
     /// # Safety
     /// Every function must implement the registration's ABI (v8 by default or
-    /// v9 with matching typed features), use only its matching verified
+    /// v10 with matching typed features), use only its matching verified
     /// instructions/registers, account for every executed original instruction,
     /// preserve frame/exception ownership, and return an ABI status. Explicit
     /// budgets use one tick before each original instruction (unless the program
@@ -707,10 +750,10 @@ impl CompiledProgram {
         }
     }
 
-    /// Select ABI v9 for native functions generated with the matching typed
+    /// Select ABI v10 for native functions generated with the matching typed
     /// fingerprint. Missing and unknown bits must never fall back to ABI v8.
     pub fn with_typed_features(mut self, features: u32) -> Result<Self, String> {
-        if !matches!(features, FEATURE_TYPED | TYPED_HEAP) {
+        if !matches!(features, TYPED_STRINGS | TYPED_HEAP) {
             return Err("unsupported typed AOT features".into());
         }
         self.features = features;
@@ -748,7 +791,7 @@ impl CompiledProgram {
             || self.property_kernels.len() > self.functions.len()
             || match self.features {
                 0 => self.fingerprint != package.identity.get(package),
-                FEATURE_TYPED | TYPED_HEAP => {
+                TYPED_STRINGS | TYPED_HEAP => {
                     Some(self.fingerprint) != package.identity.typed(package, Some(self.features))
                 }
                 _ => true,
@@ -842,7 +885,7 @@ impl Package {
                 .any(|op| op.opcode == 55 && (134..=138).contains(&op.b))
     }
 
-    /// Only the checked loader can supply the ABI v9 identity to the emitter.
+    /// Only the checked loader can supply the ABI v10 identity to the emitter.
     /// The fixed loader accepts a host-derived identity and cannot issue one.
     #[cfg(not(target_os = "espidf"))]
     pub fn aot_typed_fingerprint(&self) -> Option<u64> {
@@ -1207,8 +1250,55 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
 // invocation pointer supplied to a trusted NativeFunction; indices and ordering
 // come from that function's validated IR. Helpers never retain ctx. They return
 // explicit status values and never use language unwinding for application throws.
-unsafe fn machine<'a>(ctx: *mut Context) -> &'a mut Machine<'a> {
-    &mut *ctx.cast::<Machine<'a>>()
+// Keep only the raw context, never a reference into a register slot.
+// The debug guard checks both sides of each export, including early exits.
+struct Access<'a>(*mut Machine<'a>);
+
+impl<'a> std::ops::Deref for Access<'a> {
+    type Target = Machine<'a>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: machine() requires an exclusive, live invocation.
+        unsafe { &*self.0 }
+    }
+}
+
+impl std::ops::DerefMut for Access<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the lease is exclusive and cannot escape the export.
+        unsafe { &mut *self.0 }
+    }
+}
+
+#[cfg(any(test, debug_assertions))]
+impl Drop for Access<'_> {
+    fn drop(&mut self) {
+        self.assert_invocation();
+    }
+}
+
+#[inline(always)]
+unsafe fn machine<'a>(ctx: *mut Context) -> Access<'a> {
+    let current = Access(ctx.cast());
+    #[cfg(any(test, debug_assertions))]
+    current.assert_invocation();
+    current
+}
+
+/// Check a frame charge increase before native code replaces a string.
+/// Returns available bytes after the write or the negated trap status.
+/// # Safety
+/// The verified caller supplies the next total charge for this frame,
+/// retaining the old value until the growth succeeds. Do not keep unused
+/// headroom across a checkpoint or any storage-changing operation.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_strings_grow(ctx: *mut Context, next: usize) -> i64 {
+    let mut current = machine(ctx);
+    match current.grow_register_strings(next) {
+        Ok(room) => room as i64,
+        Err(error) => -i64::from(current.scalar_trap(error)),
+    }
 }
 
 /// Resolve one existing writable scalar on the first executed loop store.
@@ -1230,7 +1320,7 @@ pub unsafe extern "C" fn uvm_aot_scalar_field_slot(
     receiver: u32,
     operand: u32,
 ) -> *mut u8 {
-    let current = machine(ctx);
+    let mut current = machine(ctx);
     match current.scalar_field_slot(receiver as usize, operand as usize) {
         Some(slot) => slot,
         None => {
@@ -1455,6 +1545,14 @@ pub unsafe extern "C" fn uvm_aot_enter(ctx: *mut Context, function: u32, pc: u32
     Machine::position(ctx.cast::<Machine<'_>>())
 }
 
+/// Preserve the collection point of a directly lowered string operation.
+/// # Safety
+/// The caller holds the active native invocation and has published its roots.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_collect_if_due(ctx: *mut Context) {
+    machine(ctx).gc_operand(0);
+}
+
 /// Add deferred instruction charges without observing control or failing.
 /// Generated code calls this on every non-OK exit and before a strict
 /// continuation, so totals match per-instruction ticks at every observation.
@@ -1481,8 +1579,9 @@ pub unsafe extern "C" fn uvm_aot_enter_scalars(
     bits: *mut u64,
     tags: *mut u8,
 ) -> *mut Position {
-    let frame = machine(ctx);
-    if frame.checkpoint(function as usize, frame.resume_pc(), 0) != OK {
+    let mut frame = machine(ctx);
+    let pc = frame.resume_pc();
+    if frame.checkpoint(function as usize, pc, 0) != OK {
         return std::ptr::null_mut();
     }
     let mut slot = 0;
@@ -1513,8 +1612,9 @@ pub unsafe extern "C" fn uvm_aot_enter_slots(
     bits: *mut u64,
     tags: *mut u8,
 ) -> *mut Position {
-    let frame = machine(ctx);
-    if frame.checkpoint(function as usize, frame.resume_pc(), 0) != OK {
+    let mut frame = machine(ctx);
+    let pc = frame.resume_pc();
+    if frame.checkpoint(function as usize, pc, 0) != OK {
         return std::ptr::null_mut();
     }
     if count > u32::from(u8::MAX) + 1 {
@@ -1604,7 +1704,7 @@ pub unsafe extern "C" fn uvm_aot_get_number(
     register: u32,
     out: *mut f64,
 ) -> i32 {
-    let machine = machine(ctx);
+    let mut machine = machine(ctx);
     match machine.get_number(register as usize) {
         Ok(value) => {
             out.write(value);
@@ -1737,7 +1837,7 @@ pub unsafe extern "C" fn uvm_aot_set_primitive(
     kind: u32,
     bits: u64,
 ) -> i32 {
-    let machine = machine(ctx);
+    let mut machine = machine(ctx);
     if kind > 255 {
         return machine.scalar_trap("invalid primitive numeric kind".into());
     }
@@ -1760,7 +1860,7 @@ pub unsafe extern "C" fn uvm_aot_get_bool(ctx: *mut Context, register: u32) -> i
 /// See the module's native execution contract.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_set_bool(ctx: *mut Context, register: u32, value: u32) -> i32 {
-    let machine = machine(ctx);
+    let mut machine = machine(ctx);
     match value {
         0 | 1 => machine.set_scalar(register as usize, super::Value::Bool(value == 1)),
         _ => machine.scalar_trap(super::typed::panic::BAD_NATIVE_BOOL.into()),
@@ -2349,11 +2449,11 @@ pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
 #[no_mangle]
 #[cfg_attr(target_os = "espidf", link_section = ".text.uvm_async_hot.await")]
 pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
-    let m = machine(ctx);
+    let mut m = machine(ctx);
     if m.await_repeat_fast(a as usize, b as usize, c as usize) {
         OK
     } else {
-        await_general(m, a, b, c)
+        await_general(&mut m, a, b, c)
     }
 }
 
@@ -2595,7 +2695,7 @@ pub const ARRAY_MOVE_SOURCE: u32 = 1 << 16;
 pub unsafe extern "C" fn uvm_aot_alloc_scalar(
     ctx: *mut Context, dst: u32, layout: u32,
 ) -> *mut u8 {
-    let owner = machine(ctx);
+    let mut owner = machine(ctx);
     match owner.alloc_scalar((dst & !ARRAY_CONSTRUCTION) as usize, layout as usize, dst & ARRAY_CONSTRUCTION != 0) {
         Ok(address) => address,
         Err(message) => {

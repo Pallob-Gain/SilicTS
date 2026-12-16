@@ -4026,3 +4026,9 @@ Propagate arithmetic widths through inferred class instances and aliases using a
 ### N1 inherited generics and selector results (2026-12-16)
 
 Resolve reordered generic parameters through base constructors. Both package verifiers derive the numeric result of selectors 55 and 64 and reject forged facts. Focused generic inference and JS/Rust verifier checks passed, including generated SDK checks at both pointer widths. No SDK or package version switch.
+
+### NG5-B2 and C, typed ABI 10 (2026-12-16)
+
+Fixed image v5 stores aligned immortal UTF-8 headers and payloads in one image. Publish the current window, constants and live string charge in the invocation. Use verified string slots, tag guards on mixed operands and native UTF-16 length, equality and byte-checked switches. Native and interpreted ADD now share bounded, alias-safe reuse and integer formatting. The host build checks layout and feature bits, rejects typed v9 registrations and retains ABI 8 comparisons. The pinned helper budgets have unchanged limits under the new identity.
+
+Passed 80 focused runtime, 10 fixed-image and 13 JS layout/build checks, string emitter and prelude tests. Cross-compiled the async speed image. The combined comparison and board gates are pending. No full suite or board deployment.

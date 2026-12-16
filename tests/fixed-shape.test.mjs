@@ -29,13 +29,14 @@ test('legacy lowering is an explicit host switch independent of fixed dispatch',
 });
 
 test('AOT manifest matches emitted ABI, verified package version and legacy selection', () => {
-	for (const [version, legacy, abi] of [[37, false, 8], [37, true, 8], [38, false, 9], [38, true, 8]]) {
+	for (const [version, legacy, abi] of [[37, false, 8], [37, true, 8], [38, false, 10], [38, true, 8]]) {
 		const llvm = `; AOT ABI ${abi}, program fingerprint 0000000000000000.\n`;
 		assert.deepEqual(aotLoweringMetadata(llvm, version, legacy), { aotAbiVersion: abi, legacyLowering: legacy });
 		assert.throws(() => aotLoweringMetadata(llvm.replace(String(abi), '7'), version, legacy), /Expected AOT ABI/);
 	}
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 38), /Expected AOT ABI 9/);
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 38, true), /Expected AOT ABI 8/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 38), /Expected AOT ABI 10/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 38), /Expected AOT ABI 10/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', 38, true), /Expected AOT ABI 8/);
 });
 
 test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { timeout: 240000 }, async t => {
@@ -69,7 +70,7 @@ test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { t
 	await writeFile(input, compileSource(source, { fileName: join(directory, 'app.tsx'), target: 'desktop', packageVersion: 38 }));
 	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true });
 	assert.equal(app.manifest.nativeDispatch, 'fast-only');
-	assert.equal(app.manifest.aotAbiVersion, 9);
+	assert.equal(app.manifest.aotAbiVersion, 10);
 	assert.equal(app.manifest.legacyLowering, false);
 	const ir = await readFile(emitIr, 'utf8');
 	assert.doesNotMatch(ir, /uvm_aot_fast_enabled/);

@@ -46,7 +46,7 @@ test('synchronous captured inputs can omit graph collection but self-capturing c
 		const recurse = loop();
 		console.log(typeof recurse);
 	`);
-	const lowering = {aotAbiVersion: 9, legacyLowering: false};
+	const lowering = {aotAbiVersion: 10, legacyLowering: false};
 	assert.equal(safe.collectorProof?.kind, 'acyclic-data-v1');
 	assert.equal(firmwareCycleCollector(lowering, safe, []), 'omitted-acyclic-v1');
 	assert.equal(cycle.collectorProof, undefined);
@@ -70,7 +70,7 @@ test('UVM38 collector proof distinguishes plain telemetry from cyclic collection
 		m.set('test', box);
 		console.log(m.has('test'));
 	`);
-	const lowering = { aotAbiVersion: 9, legacyLowering: false };
+	const lowering = { aotAbiVersion: 10, legacyLowering: false };
 	assert.equal(telemetry.collectorProof.kind, 'acyclic-data-v1');
 	assert.ok(telemetry.languageFeatures.includes('json-projection'));
 	assert.equal(firmwareCycleCollector(lowering, telemetry, []), 'omitted-acyclic-v1');

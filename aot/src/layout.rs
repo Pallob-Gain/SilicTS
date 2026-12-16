@@ -4,15 +4,12 @@ use uvm_runtime::kernel::layout::{abi10, Layout10, BIGINT};
 use uvm_runtime::Package;
 
 pub fn select(package: &Package, triple: &str) -> Result<Layout10, String> {
+    for_target(triple, package.aot_requires_bigint())
+}
+
+pub(crate) fn for_target(triple: &str, bigint: bool) -> Result<Layout10, String> {
     match triple.split('-').next() {
-        Some("xtensa") => Ok(abi10(
-            4,
-            if package.aot_requires_bigint() {
-                BIGINT
-            } else {
-                0
-            },
-        )),
+        Some("xtensa") => Ok(abi10(4, if bigint { BIGINT } else { 0 })),
         Some("aarch64" | "x86_64") if !triple.contains("ilp32") && !triple.ends_with("x32") => {
             Ok(abi10(8, BIGINT))
         }
@@ -35,8 +32,7 @@ pub fn header(layout: Layout10) -> String {
 }
 
 pub fn append_llvm(out: &mut String, layout: Layout10) {
-    // Opaque pointers keep these declarations independent of Rust's private
-    // v9 Value. They emit no instructions or data until a direct user exists.
+    // Offset and stride facts agree with the target runtime's const assertions.
     let word = layout.pointer_bytes * 8;
     writeln!(out, "\n; SilicTS layout {:016x}", layout.fingerprint()).unwrap();
     writeln!(out, "%uvm_header = type {{ i32, i16, i16 }}").unwrap();

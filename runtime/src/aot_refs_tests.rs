@@ -26,7 +26,7 @@ fn mixed_loans_keep_exact_owners_through_nested_return_throw_and_trap() {
                 m.assign(first + 1, Value::Cell(copied.clone())).unwrap();
                 m.assign(first + 2, Value::String("paid".into())).unwrap();
                 m.push_frame(1, 0, MIXED | first).unwrap();
-                assert_eq!((m.register_strings, m.suspended_strings), (4, 4));
+                assert_eq!((m.invocation.register_strings, m.suspended_strings), (4, 4));
                 assert_eq!((Rc::strong_count(&lent), Rc::strong_count(&copied)), (2, 3));
                 m.assign(1, Value::Null).unwrap();
                 assert_eq!(Rc::strong_count(&copied), 2);
@@ -44,7 +44,7 @@ fn mixed_loans_keep_exact_owners_through_nested_return_throw_and_trap() {
                 assert_eq!(m.finish_call(result), status);
                 assert!(m.suspended.is_empty());
                 assert_eq!(m.suspended_strings, 0);
-                assert_eq!(m.register_strings, if status == OK { 8 } else { 4 });
+                assert_eq!(m.invocation.register_strings, if status == OK { 8 } else { 4 });
                 assert_eq!(Rc::strong_count(&lent), if status == THROWN { 3 } else { 2 });
                 assert!(matches!(&m.registers[first], Some(Value::Cell(c)) if Rc::ptr_eq(c, &lent)));
                 assert!(matches!(&m.registers[first + 1], Some(Value::Cell(c)) if Rc::ptr_eq(c, &copied)));
@@ -78,7 +78,7 @@ fn borrowed_return_takes_only_the_selected_owner_without_a_transient_retain() {
                 assert!(matches!(&m.registers[destination], Some(Value::Buffer(b)) if Rc::ptr_eq(b, &bytes)));
                 assert_eq!(m.registers[first + 2].is_some(), destination == first + 2);
                 assert_eq!(Rc::strong_count(&bytes), 2);
-                assert_eq!(m.register_strings, bytes.len());
+                assert_eq!(m.invocation.register_strings, bytes.len());
             });
             assert_eq!(Rc::strong_count(&bytes), 1);
         }
@@ -95,7 +95,7 @@ fn mixed_take_only_moves_the_returned_loan_and_restores_both_on_unwind() {
             m.assign(1, Value::Bool(false)).unwrap();
             m.assign(2, Value::Buffer(root.clone())).unwrap();
             m.push_frame(1, 3, sparse).unwrap();
-            assert_eq!((m.register_strings, m.suspended_strings), (7, 7));
+            assert_eq!((m.invocation.register_strings, m.suspended_strings), (7, 7));
             assert_eq!(Rc::strong_count(&root), 2);
             m.assign(1, Value::Bool(true)).unwrap();
             let result = match status {
@@ -106,7 +106,7 @@ fn mixed_take_only_moves_the_returned_loan_and_restores_both_on_unwind() {
             assert_eq!(m.finish_call(result), status);
             assert_eq!(m.registers[0], Some(Value::String("left".into())));
             assert_eq!(m.registers[1], Some(Value::Bool(false)));
-            assert_eq!((m.register_strings, m.suspended_strings), (7, 0));
+            assert_eq!((m.invocation.register_strings, m.suspended_strings), (7, 0));
             assert_eq!(m.registers[2].is_none(), status == OK);
             assert_eq!(m.registers[3].is_some(), status == OK);
             let slot = if status == OK { 3 } else { 2 };
@@ -136,7 +136,7 @@ fn mixed_take_with_an_overlapping_destination_consumes_only_a_distinct_source() 
             assert_eq!(m.registers[2].is_none(), slot != 0);
             assert_eq!(Rc::strong_count(&left), if slot == 0 { 2 } else { 1 });
             assert_eq!(Rc::strong_count(&right), 2);
-            assert_eq!((m.register_strings, m.suspended_strings), (if slot == 0 { 7 } else { 3 }, 0));
+            assert_eq!((m.invocation.register_strings, m.suspended_strings), (if slot == 0 { 7 } else { 3 }, 0));
         });
     }
 }
@@ -167,7 +167,7 @@ fn borrowed_returns_keep_scalar_bits_and_restore_inputs_on_quota_failure() {
         assert_eq!(m.failure_function(), 1);
         assert_eq!(m.registers[2], Some(Value::String("held".into())));
         assert_eq!(m.registers[3], Some(Value::String("x".into())));
-        assert_eq!((m.register_strings, m.suspended_strings), (5, 0));
+        assert_eq!((m.invocation.register_strings, m.suspended_strings), (5, 0));
         assert!(m.suspended.is_empty());
     });
     check(TAKE);
@@ -185,7 +185,7 @@ fn sparse_window_validation_precedes_ownership_changes() {
         ] {
             assert!(m.push_frame(1, 3, window).is_err());
             assert!(m.suspended.is_empty());
-            assert_eq!(m.register_strings, 9);
+            assert_eq!(m.invocation.register_strings, 9);
             assert!(m.registers[..3].iter().all(Option::is_some));
         }
         *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 17;
@@ -253,11 +253,11 @@ fn nested_transfer_cannot_consume_an_ancestor_loan() {
         assert_eq!(m.return_value(2), OK);
         assert_eq!(m.finish_call(OK), OK);
         assert_eq!(m.registers[2], m.registers[3]);
-        assert_eq!(m.register_strings, 10);
+        assert_eq!(m.invocation.register_strings, 10);
         assert_eq!(m.return_value(3), OK);
         assert_eq!(m.finish_call(OK), OK);
         assert_eq!(m.registers[2], m.registers[3]);
-        assert_eq!(m.register_strings, 10);
+        assert_eq!(m.invocation.register_strings, 10);
         assert!(m.suspended.is_empty());
     });
     check(TAKE);

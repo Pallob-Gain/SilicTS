@@ -142,7 +142,7 @@ test('IEEE scalar operations preserve separate f32 rounding, NaN payloads and si
 			await buildAot({ input, output, clang, legacyLowering: true }, { quiet: true, build: false });
 			assert.deepEqual(run(output), expected, 'ABI v8 lowering');
 			await buildAot({ input, output, clang }, { quiet: true, build: false });
-			assert.deepEqual(run(output, ['--budget', '100000']), expected, 'budgeted ABI v9');
+			assert.deepEqual(run(output, ['--budget', '100000']), expected, 'budgeted ABI v10');
 		}
 	}
 });

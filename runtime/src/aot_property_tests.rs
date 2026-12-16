@@ -55,14 +55,13 @@ fn with_machine(test: impl FnOnce(&mut Machine<'_>)) {
         native: &mut native,
         function_id: 2,
         registers: vec![None; 16].into(),
-        register_strings: 0,
         retained_storage: None,
         suspended: Vec::new(),
         suspended_strings: 0,
         dependencies: Vec::new(),
         returned: None,
         error: None,
-        failure: aot::Position::at(2, 7),
+        invocation: aot::Invocation::new(2, 7, 0),
         resume: 0,
         turn_jobs: 0,
         base_depth: 0,
@@ -70,6 +69,7 @@ fn with_machine(test: impl FnOnce(&mut Machine<'_>)) {
         completion: None,
         generator: None,
     };
+    machine.publish_invocation();
     machine.assign(0, record).unwrap();
     machine.assign(1, Value::String("value".into())).unwrap();
     machine.assign(2, Value::Bool(true)).unwrap();
@@ -84,7 +84,7 @@ fn native_slot_get_set_preserve_identity_and_charge_original_helper_instructions
         assert_eq!(m.metrics.instructions, 10);
         // The kernel's return PC as after an interpreted call, but the record
         // names the caller again: fast code stores only PCs.
-        assert_eq!(m.failure, aot::Position::at(2, GET.return_pc as usize));
+        assert_eq!(m.invocation.position, aot::Position::at(2, GET.return_pc as usize));
         assert_eq!(m.try_property_call(1, 4, 3 << 16), OK);
         assert_eq!(m.metrics.instructions, 21);
         assert_eq!(m.registers[4], Some(Value::Bool(true)));
@@ -194,7 +194,7 @@ fn native_slot_guards_decline_budgets_depth_computed_key_and_managed_payloads() 
 fn native_slot_peak_key_quota_declines_before_mutation_and_allows_exact_boundary() {
     with_machine(|m| {
         let retained = m.native.retained_storage_bytes();
-        *m.live_strings = MAX_STRING_STORAGE_BYTES - retained - m.register_strings - 15 + 1;
+        *m.live_strings = MAX_STRING_STORAGE_BYTES - retained - m.invocation.register_strings - 15 + 1;
         assert_eq!(m.try_property_call(1, 4, 3 << 16), 4);
         assert_eq!(m.metrics.instructions, 0);
         *m.live_strings -= 1;
@@ -267,12 +267,12 @@ fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
             .unwrap();
         m.assign(0, object.clone()).unwrap();
         m.assign(4, Value::String("old".repeat(64).into())).unwrap();
-        let before = m.register_strings;
+        let before = m.invocation.register_strings;
         let mut bits = 0;
         assert_eq!(m.try_property_scalar(0, 4, 2 << 16, 7, &mut bits), OK);
         assert_eq!(bits, u64::MAX);
         assert_eq!(m.registers[4], Some(Value::Undefined));
-        assert_eq!(m.register_strings, before - 192);
+        assert_eq!(m.invocation.register_strings, before - 192);
         let Value::Object(reference) = &object else {
             unreachable!()
         };

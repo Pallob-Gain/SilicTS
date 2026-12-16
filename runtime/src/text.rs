@@ -9,8 +9,65 @@ use std::{
     ptr::{self, NonNull},
 };
 
-// The static record includes its payload. The generated registration can
-// promote records of different lengths and keep only a thin pointer per row.
+// One flash allocation, shared by code, names, schemas and string slots.
+// The wrapper, rather than a byte-slice address guess, guarantees alignment
+// even when the host builds for a different target.
+#[repr(C, align(8))]
+pub struct FixedImage<const N: usize>(pub [u8; N]);
+
+impl<const N: usize> FixedImage<N> {
+    pub const fn literal(&'static self, start: usize) -> FixedString {
+        assert!(valid_record(&self.0, start), "invalid immutable string record");
+        // SAFETY: start is four-byte aligned in this static allocation.
+        // valid_record checked every header field and the complete payload.
+        FixedString(unsafe { self.0.as_ptr().add(start).cast() })
+    }
+}
+
+const fn valid_record(image: &[u8], start: usize) -> bool {
+    const fn word(bytes: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+    }
+    if start % 4 != 0 || start > image.len() || image.len() - start < size_of::<StrHeader>() {
+        return false;
+    }
+    if word(image, start) != IMMORTAL || word(image, start + 4) != STRING as u32 {
+        return false;
+    }
+    let n = word(image, start + 8) as usize;
+    let (_, rest) = image.split_at(start + size_of::<StrHeader>());
+    if n > crate::MAX_STRING_BYTES || n > rest.len() { return false; }
+    let Ok(text) = std::str::from_utf8(rest.split_at(n).0) else { return false };
+    let (units, hash) = metrics(text, 0, SEED);
+    word(image, start + 12) == units && word(image, start + 16) == hash
+}
+
+// The builder has already removed code and externalized the pattern and
+// layout bodies. Replace only length-prefixed text, preserving all other
+// bytes and computing padding from the final image position.
+#[cfg(not(target_os = "espidf"))]
+pub(super) fn align_literals(source: Vec<u8>) -> Result<Vec<u8>, String> {
+    let spans = FixedString::walk::<false>(&source, 3)?;
+    if spans.is_empty() { return Ok(source); }
+    let mut image = Vec::with_capacity(source.len() + spans.len() * 19);
+    let mut from = 0;
+    for (start, len) in spans {
+        image.extend_from_slice(&source[from..start - 4]);
+        image.resize(image.len().next_multiple_of(4), 0);
+        let payload = &source[start..start + len];
+        let text = std::str::from_utf8(payload).map_err(|_| "invalid fixed UTF-8")?;
+        let (units, hash) = metrics(text, 0, SEED);
+        for word in [IMMORTAL, STRING as u32, len as u32, units, hash] {
+            image.extend_from_slice(&word.to_le_bytes());
+        }
+        image.extend_from_slice(payload);
+        from = start + len;
+    }
+    image.extend_from_slice(&source[from..]);
+    Ok(image)
+}
+
+// Small built-in labels use the same layout as application literals.
 #[repr(C)]
 pub struct FixedText<const N: usize> {
     header: StrHeader,
@@ -77,6 +134,11 @@ impl FixedString {
 
     #[cfg(not(target_os = "espidf"))]
     pub fn image_spans(image: &[u8], wanted: u8) -> Result<Vec<(usize, usize)>, String> {
+        Self::walk::<true>(image, wanted)
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    fn walk<const FIXED: bool>(image: &[u8], wanted: u8) -> Result<Vec<(usize, usize)>, String> {
         let mut spans = Vec::new();
         let mut bytes = image.get(16..).ok_or("truncated fixed header")?;
         fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
@@ -95,13 +157,22 @@ impl FixedString {
                 2 | 9 => 1,
                 5 => 9,
                 6 => u16::from_le_bytes(take(&mut bytes, 3)?[1..].try_into().unwrap()) as usize,
+                3 if FIXED => {
+                    let at = image.len() - bytes.len();
+                    let pad = at.next_multiple_of(4) - at;
+                    if take(&mut bytes, pad)?.iter().any(|&b| b != 0) || !valid_record(image, at + pad) {
+                        return Err("invalid fixed string record".into());
+                    }
+                    let header = take(&mut bytes, size_of::<StrHeader>())?;
+                    u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize
+                }
                 3 | 10 => u32::from_le_bytes(take(&mut bytes, 4)?.try_into().unwrap()) as usize,
                 _ => return Err("invalid fixed constant tag".into()),
             };
             let start = image.len() - bytes.len();
-            let payload = take(&mut bytes, len)?;
-            if tag == 3 {
-                std::str::from_utf8(payload).map_err(|_| "invalid fixed UTF-8")?;
+            take(&mut bytes, len)?;
+            if tag == 3 && len > crate::MAX_STRING_BYTES {
+                return Err("fixed string length exceeds 65536 bytes".into());
             }
             if tag == wanted {
                 spans.push((start, len));
@@ -113,10 +184,15 @@ impl FixedString {
     #[cfg(not(target_os = "espidf"))]
     pub fn leak_for_probe(image: &'static [u8]) -> Result<&'static [Self], String> {
         let spans = Self::spans(image)?;
-        if spans.iter().any(|&(_, len)| len > crate::MAX_STRING_BYTES) {
-            return Err("fixed string length exceeds 65536 bytes".into());
-        }
         let records: Vec<_> = spans.into_iter().map(|(start, len)| {
+            let record = image.as_ptr().wrapping_add(start - size_of::<StrHeader>());
+            if record.cast::<StrHeader>().is_aligned() {
+                // SAFETY: spans validated this static record. Keep provenance
+                // for the entire image, including the UTF-8 following it.
+                return Self(record.cast());
+            }
+            // A host probe may be given an unaligned slice. Only that probe
+            // needs an aligned copy. Firmware uses FixedImage directly.
             let bytes = &image[start..start + len];
             // SAFETY: spans checked this complete span for valid UTF-8.
             let text = unsafe { std::str::from_utf8_unchecked(bytes) };
@@ -521,10 +597,101 @@ impl Str {
         json_text::decoded(len, chars)
     }
 
+    fn capacity(&self) -> usize {
+        if self.inline().is_some() {
+            return 0;
+        }
+        // SAFETY: only aligned records have a header. Immutable records
+        // and unvalidated over-limit temporaries have no editable capacity.
+        unsafe { kernel::allocation_bytes((*self.ptr()).header.flags) }
+    }
+
+    #[inline]
+    fn unique_room(&mut self, len: usize) -> Option<*mut StrHeader> {
+        let bytes = self.capacity();
+        if len > crate::MAX_STRING_BYTES || bytes < size_of::<StrHeader>() + len {
+            return None;
+        }
+        // SAFETY: nonzero capacity proves a heap reference. Borrowing
+        // through &mut self excludes live views into this slot. Every other
+        // slot, field or stack holder of these bytes increments the count.
+        if unsafe { self.0.owner.is_unique() } {
+            Some(self.ptr())
+        } else {
+            None
+        }
+    }
+
+    // Called only for an independent destination. A repeated smaller
+    // rebuild must preserve the old layout for both future edits and free.
+    pub(crate) fn try_rebuild(&mut self, left: &str, right: &str) -> bool {
+        let len = left.len() + right.len();
+        let Some(record) = self.unique_room(len) else { return false };
+        let (units, hash) = metrics(left, 0, SEED);
+        let (units, hash) = metrics(right, units, hash);
+        // SAFETY: the live record is unique with room for both disjoint
+        // inputs. Publish lengths and the complete hash after the copy.
+        unsafe {
+            let bytes = record.add(1).cast::<u8>();
+            ptr::copy_nonoverlapping(left.as_ptr(), bytes, left.len());
+            ptr::copy_nonoverlapping(right.as_ptr(), bytes.add(left.len()), right.len());
+            (*record).len = len as u32;
+            (*record).units = units;
+            (*record).hash = hash;
+            (*record).header.flags &= !HASH_PENDING;
+        }
+        true
+    }
+
+    // Keep a long JSON prefix lazy. Its first 16 bytes are unchanged
+    // and resolving the hash later will include the appended suffix.
+    fn extended_metrics(&self, suffix: &str) -> (u32, u32, bool) {
+        let units = self.utf16_len() as u32;
+        if let Some(hash) = self.ready_hash() {
+            let (units, hash) = metrics(suffix, units, hash);
+            (units, hash, false)
+        } else {
+            let units = metrics(suffix, units, SEED).0;
+            // SAFETY: only a complete, live JSON record has a pending hash.
+            (units, unsafe { (*self.ptr()).hash }, true)
+        }
+    }
+
+    pub(crate) fn append_into(&mut self, suffix: &str) {
+        let prefix = self.byte_len();
+        let len = prefix + suffix.len();
+        let (units, hash, pending) = self.extended_metrics(suffix);
+        if let Some(record) = self.unique_room(len) {
+            // SAFETY: no view through this slot survives here and the
+            // suffix is independent. The former prefix remains untouched.
+            unsafe {
+                let bytes = record.add(1).cast::<u8>().add(prefix);
+                ptr::copy_nonoverlapping(suffix.as_ptr(), bytes, suffix.len());
+                (*record).len = len as u32;
+                (*record).units = units;
+                (*record).hash = hash;
+            }
+            return;
+        }
+        // Grow the complete block by up to 50%. The kernel clips at the
+        // payload limit and retries the exact allocation on pressure.
+        let old = self.capacity();
+        let spare = (old + old / 2).saturating_sub(size_of::<StrHeader>() + len);
+        let mut builder = Builder(kernel::growing_str(len, spare));
+        let out = builder.data().as_mut_ptr().cast::<u8>();
+        // SAFETY: the fresh block is large enough for both UTF-8 slices.
+        // Neither old input is dropped until the copy is complete.
+        unsafe {
+            ptr::copy_nonoverlapping(self.as_ptr(), out, prefix);
+            ptr::copy_nonoverlapping(suffix.as_ptr(), out.add(prefix), suffix.len());
+            *self = builder.finish(units, hash, pending);
+        }
+    }
+
     pub(crate) fn append(&self, suffix: &str) -> Self {
         if suffix.is_empty() { return self.clone(); }
-        let (units, hash) = metrics(suffix, self.utf16_len() as u32, self.fingerprint());
-        Self::build(self, suffix, units, hash, false)
+        let (units, hash, pending) = self.extended_metrics(suffix);
+        Self::build(self, suffix, units, hash, pending)
     }
     pub(crate) fn concat(left: &str, right: &str) -> Self {
         let (units, hash) = metrics(left, 0, SEED);

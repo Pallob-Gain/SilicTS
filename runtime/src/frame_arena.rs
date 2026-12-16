@@ -100,6 +100,20 @@ impl std::ops::DerefMut for Registers {
 }
 
 impl Registers {
+    /// Arena address and logical window for this owner only. No slice is
+    /// borrowed while native code is in control.
+    #[inline(always)]
+    pub(super) fn publish(&mut self, invocation: &mut crate::aot::Invocation) {
+        invocation.slots = self.slots.as_mut_ptr();
+        invocation.base = self.base as u32;
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn assert_published(&self, invocation: &crate::aot::Invocation) {
+        assert_eq!(invocation.slots.cast_const(), self.slots.as_ptr());
+        assert_eq!(invocation.base as usize, self.base);
+    }
+
     /// The verifier and push_frame have already bounded depth, argument
     /// window, number of registers and logical storage. Grow only at a new
     /// high water mark, without geometric over-allocation on the device.
@@ -194,11 +208,11 @@ impl Registers {
         self.slots
     }
 
-    pub(super) fn suspend(&mut self) -> Vec<Option<Value>> {
+    pub(super) fn suspend(self) -> Vec<Option<Value>> {
         // Only a root await or yield may suspend. SavedRegisters compacts a
         // suspended frame to its live storage, excluding unused capacity.
         debug_assert_eq!(self.base, 0);
-        std::mem::take(&mut self.slots)
+        self.slots
     }
 }
 
@@ -305,7 +319,7 @@ mod tests {
         assert_eq!(regs.slots.as_ptr(), pointer);
         assert!(regs.iter().all(Option::is_none));
         regs.leave(caller);
-        assert_eq!(regs.suspend(), vec![Some(Value::Number(5.)), None]);
+        assert_eq!(std::mem::take(&mut regs).suspend(), vec![Some(Value::Number(5.)), None]);
         assert!(regs.is_empty());
     }
 }

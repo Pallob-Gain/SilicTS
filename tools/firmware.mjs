@@ -32,7 +32,7 @@ import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
-import { aotLoweringArgs, expectedAotLowering, readAotLowering } from './aot-lowering.mjs';
+import { aotLoweringArgs, expectedAotLowering, readAotLowering, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
 import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
@@ -230,7 +230,7 @@ export async function buildFirmware(options) {
 	if(!['0','1','2','3','s','z'].includes(opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(extname(input).toLowerCase()!=='.uvm'||!['aot','vm'].includes(mode))throw new Error('Invalid firmware input or mode');
 	const loweringArgs=aotLoweringArgs(options,mode);
-	// Fast-only ABI v9 bodies carry integer loop versions. The builder always
+	// Fast-only typed bodies carry integer loop versions. The builder always
 	// records the coverage report; --integer-loops off or UVM_AOT_INTEGER_LOOPS=0
 	// keeps the binary64 loops for the board A/B comparison.
 	const fastOnly=mode==='aot'&&!options.legacyLowering;
@@ -350,7 +350,7 @@ export async function buildFirmware(options) {
 	const expectedLowering=mode==='aot'?expectedAotLowering(binary.readUInt16LE(4),options.legacyLowering):undefined;
 	const ownerTurn=firmwareOwnerTurn(expectedLowering,description,native.libraries,consoleInput);
 	let lowering,loopReport,prelude;
-	const typed=expectedLowering?.aotAbiVersion===9;
+	const typed=expectedLowering?.aotAbiVersion===TYPED_AOT_ABI_VERSION;
 	if(mode==='aot'||features.threading) {
 		run(emitter,[packaged,'--emit-llvm',ir,...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary,options);

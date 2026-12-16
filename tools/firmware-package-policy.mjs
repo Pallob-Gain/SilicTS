@@ -1,12 +1,12 @@
 // SilicTS fixed AOT package validation boundary. Project license not selected.
 import { createHash } from 'node:crypto';
 import { crc32 } from '../compiler/bytecode.mjs';
-import { aotLoweringMetadata } from './aot-lowering.mjs';
+import { aotLoweringMetadata, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 
 /** Magic of the stripped fixed AOT image. No package loader accepts it. */
 export const FIXED_IMAGE_MAGIC = 'SFXI';
 /** One version covers the stripped image header and the fixed execution descriptor. */
-export const FIXED_EXECUTION_VERSION = 4;
+export const FIXED_EXECUTION_VERSION = 5;
 /** ESP-IDF options that would let the bootloader start an image without its SHA-256 check. */
 export const SKIPPED_IMAGE_VALIDATION = ['BOOTLOADER_SKIP_VALIDATE_ALWAYS', 'BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON', 'BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP'];
 
@@ -14,7 +14,9 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 /** Header of the image `uvm-aot --emit-fixed-image` derives from these package bytes. */
 export function isFixedImageOf(image, bytes) {
-	return Buffer.isBuffer(image) && Buffer.isBuffer(bytes) && image.length >= 16 && image.length <= bytes.length &&
+	return Buffer.isBuffer(image) && Buffer.isBuffer(bytes) && bytes.length >= 18 && image.length >= 16 &&
+		// Each string can add 16 header bytes and up to three alignment bytes.
+		image.length <= bytes.length + 19 * bytes.readUInt16LE(16) &&
 		image.subarray(0, 4).toString('latin1') === FIXED_IMAGE_MAGIC && image.readUInt16LE(4) === bytes.readUInt16LE(4) &&
 		image.readUInt16LE(6) === FIXED_EXECUTION_VERSION && image.readUInt32LE(8) === image.length - 16 &&
 		image.readUInt32LE(12) === crc32(bytes);
@@ -74,12 +76,13 @@ export function validateFixedImageLink({ application, fixedImage, packageBytes, 
 	if (!application.includes(fixedImage) || application.includes(packageBytes.subarray(0, 16)))
 		throw new Error('Firmware must link the stripped fixed image, not the package');
 	// Rust's Debug form of the path escapes each backslash as two characters.
-	if (!/^const FIXED_IMAGE: &\[u8\] = include_bytes!\("(?:(?:[^"\\]|\\.)*(?:\\\\|\/))?application\.fixed"\);$/m.test(registration) ||
+	const aligned = /^#\[no_mangle\]\r?\n#\[used\]\r?\nstatic uvm_fixed_image: uvm_runtime::aot::FixedImage<(\d+)> = uvm_runtime::aot::FixedImage\(\*include_bytes!\("(?:(?:[^"\\]|\\.)*(?:\\\\|\/))?application\.fixed"\)\);\r?\nconst FIXED_IMAGE: &\[u8\] = &uvm_fixed_image\.0;$/m.exec(registration);
+	if (!aligned ||
 		!/^ {4}let bytes: &'static \[u8\] = FIXED_IMAGE;$/m.test(registration) || registration.includes('application.uvm'))
 		throw new Error('Fixed AOT registration must embed application.fixed');
 	const length = /^ {4}assert!\(FIXED_IMAGE\.len\(\) == (\d+),/m.exec(registration);
 	const header = /^ {4}let header: \[u8; 16\] = \[(\d+(?:, \d+){15})\];$/m.exec(registration);
-	if (!length || Number(length[1]) !== fixedImage.length || !header ||
+	if (Number(aligned[1]) !== fixedImage.length || !length || Number(length[1]) !== fixedImage.length || !header ||
 		!Buffer.from(header[1].split(', ').map(Number)).equals(fixedImage.subarray(0, 16)))
 		throw new Error('Fixed AOT registration does not assert the linked image header');
 	return true;
@@ -175,7 +178,7 @@ export function firmwareAotHelpers(llvm, symbols) {
  * each exported `uvm_aot_fn_N` is its unlimited-budget body, with no
  * `uvm_aot_fast_enabled` budget dispatch and no per-instruction `uvm_aot_tick`.
  * Legacy ABI v8 allows an internal strict copy that the fast body actually
- * invokes. Fixed ABI v9 requires one exported body per registered function.
+ * invokes. The fixed typed ABI requires one exported body per registered function.
  * The registration declares `CompiledProgram::fast_only`, so
  * the runtime rejects mounting with an explicit instruction budget.
  */
@@ -188,15 +191,15 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 		throw new Error('Invalid firmware native dispatch inputs');
 	if (/@uvm_aot_fast_enabled\b/.test(llvm) || /^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_fast_enabled\s*$/m.test(symbols))
 		throw new Error('Fast-only firmware retained instruction-budget dispatch (uvm_aot_fast_enabled)');
-	// Older v8 manifests have neither lowering field. A v9 build must identify
+	// Older v8 manifests have neither lowering field. A typed build must identify
 	// its ABI consistently in the package policy, emitter output and registration.
-	if (aotAbiVersion !== undefined || legacyLowering !== undefined || /^; AOT ABI 9,/m.test(llvm)) {
+	if (aotAbiVersion !== undefined || legacyLowering !== undefined || /^; AOT ABI (?!8,)\d+,/m.test(llvm)) {
 		if (!Number.isInteger(packageVersion) || typeof legacyLowering !== 'boolean' ||
 			aotLoweringMetadata(llvm, packageVersion, legacyLowering).aotAbiVersion !== aotAbiVersion)
 			throw new Error('Inconsistent firmware AOT lowering metadata');
 	}
-	const typed = aotAbiVersion === 9;
-	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_(?:fixed_)?kernels\([^\n()]*\) \}(\.with_typed_features\(([13])\)\?)?\.fast_only\(\);$/m.exec(registration);
+	const typed = aotAbiVersion === TYPED_AOT_ABI_VERSION;
+	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_(?:fixed_)?kernels\([^\n()]*\) \}(\.with_typed_features\(([57])\)\?)?\.fast_only\(\);$/m.exec(registration);
 	if (registration.includes('CompiledProgram::new_with_fixed_kernels(') &&
 		(!/^ {4}let functions: &'static \[NativeFunction\] = &\[$/m.test(registration) ||
 		 !/^ {4}let scalar_kernels: &'static \[Option<&'static ScalarKernel>\] = &\[$/m.test(registration)))
@@ -211,11 +214,14 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 	const heap = /^; AOT feature HEAP$/m.test(llvm);
 	if (typed && heap !== /@uvm_aot_(?:struct_new|field_get|field_set)\b/.test(llvm))
 		throw new Error('Typed heap operations disagree with AOT feature metadata');
-	if (!compiled || Boolean(compiled[1]) !== typed || (typed && Number(compiled[2]) !== (heap ? 3 : 1)))
+	// The fixed image always links native strings (4) alongside TYPED (1).
+	// HEAP (2) remains optional. Raw IR masks 1/3 are not valid registrations.
+	if (!compiled || Boolean(compiled[1]) !== typed || typed !== /^; AOT feature STRINGS$/m.test(llvm) ||
+		(typed && Number(compiled[2]) !== (heap ? 7 : 5)))
 		throw new Error('Fast-only firmware registration must declare CompiledProgram::fast_only with matching typed features');
 	if (typed && (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols)))
-		throw new Error('Fixed AOT ABI v9 retained a speculative frame load or strict transfer');
+		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} retained a speculative frame load or strict transfer`);
 	const exported = new Set();
 	for (const body of llvm.split(/^(?=define )/m)) {
 		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted)?\(/.exec(body);
@@ -224,7 +230,7 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 		if (suffix === '_budgeted') throw new Error('Fast-only firmware must not emit budgeted bodies');
 		if (suffix === '_fast') throw new Error('Fast-only firmware must not emit dual-dispatch fast bodies');
 		if (suffix === '_strict') {
-			if (typed) throw new Error(`Fixed AOT ABI v9 retained a strict copy of function ${id}`);
+			if (typed) throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} retained a strict copy of function ${id}`);
 			if (!internal || !llvm.includes(`call i32 @uvm_aot_fn_${id}_strict(ptr %ctx)`))
 				throw new Error(`Fast-only firmware emitted an unreachable strict copy of function ${id}`);
 			continue;
@@ -238,7 +244,7 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 	if (typed) {
 		const table = [...registration.matchAll(/^ {8}(?:uvm_aot_fn_(\d+),|uvm_direct_only, \/\/ fn (\d+))$/gm)];
 		if (table.length !== exported.size || table.some(([, body, slot], index) => (body ?? slot) !== String(index) || !exported.has(String(index))))
-			throw new Error('Fixed AOT ABI v9 requires one native body per registered function');
+			throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} requires one native body per registered function`);
 		// A placeholder is legal only when the checked package proves
 		// every use is a direct call. Keep the full table in checked hosts.
 		if (table.some(([, , slot]) => slot !== undefined)) {

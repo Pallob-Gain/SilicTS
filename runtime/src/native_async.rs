@@ -1873,7 +1873,7 @@ mod tests {
         // SAFETY: entry implements this sequence, probes without changing
         // the list and injects only a normal external completion.
         let compiled = unsafe { aot::CompiledProgram::new(0, vec![entry]) }
-            .with_typed_features(aot::FEATURE_TYPED).unwrap();
+            .with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_STRINGS).unwrap();
         let (value, _, _) = crate::execution::execute_arguments(
             &[f], 0, &[list, Value::Number(13.)], &[], &[], &mut [], &mut [], 0,
             &mut crate::Metrics::default(), &mut live, &mut native, &crate::Assets::default(), Some(&compiled),

@@ -87,6 +87,10 @@ static void strings(void) {
 	for (uint32_t i = 0; i < count; i++) {
 		for (uint32_t j = 0; j < count; j++) {
 			uint32_t eq = uvm_str_eq(&compact[i], &compact[j]);
+			uvm_sview v;
+			uvm_sview_of(&v, &compact[i]);
+			const uvm_str *candidate = (const uvm_str *)full[j].word;
+			assert(eq == uvm_sview_eq_bytes(&v, candidate->bytes, candidate->len));
 			assert(eq == uvm_str_eq(&pending[i], &full[j]));
 			assert(eq == uvm_str_eq_lit(&full[i], (const uvm_str *)full[j].word));
 			assert(eq == (i == j));

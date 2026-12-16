@@ -339,7 +339,7 @@ function describePackage(binary) {
 }
 
 test('owner-turn gates follow paired fixtures of the verified description', () => {
-	const lowering = { aotAbiVersion: 9, legacyLowering: false };
+	const lowering = { aotAbiVersion: 10, legacyLowering: false };
 	const turns = Object.fromEntries(Object.entries(ownerTurnFixtures).map(([key, [source, fileName]]) =>
 		[key, describePackage(artifact(source, { fileName }).binary).ownerTurn]));
 	assert.deepEqual(turns.idle, { version: 1, bindings: 0, events: 0, asyncImports: 0 });
@@ -369,7 +369,7 @@ const sectionReaders = {
 };
 
 test('fixed section readers follow paired fixtures of the verified description', () => {
-	const lowering = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const lowering = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
 	const all = Object.keys(sectionReaders);
 	const expected = {
 		idle: all,
@@ -421,7 +421,7 @@ test('font faces follow paired fixtures of the verified description', () => {
 
 // Paired math fixtures: each selector group links its own out-of-line arm.
 test('math groups follow paired fixtures of the verified description', () => {
-	const lowering = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false };
+	const lowering = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
 	const math = source => {
 		const description = describePackage(artifact(`const n = Number('2.5'); console.log(${source});`).binary);
 		return [description, firmwareFixedValueFeatures(lowering, description.valueOperations, description.languageFeatures).filter(name => name.startsWith('fixed-no-math'))];
@@ -555,7 +555,7 @@ test('IPv6, LVGL grid and extra blend formats follow paired native-library fixtu
 // The selection records tools/firmware.mjs writes, built from the same
 // derivations, with placeholders where only presence matters.
 function currentFirmwareRecords(description, mode) {
-	const lowering = mode === 'aot' ? { nativeDispatch: 'fast-only', aotAbiVersion: 9, legacyLowering: false } : {};
+	const lowering = mode === 'aot' ? { nativeDispatch: 'fast-only', aotAbiVersion: 10, legacyLowering: false } : {};
 	const features = firmwareFeatures(description), fixed = mode === 'aot' ? lowering : undefined;
 	const manifest = { mode, nativeLibraries: [], flashLayout: 'reference-4m', console: {}, driverPackages: [],
 		packageValidation: { version: mode === 'aot' ? 3 : 2 }, cxxRuntime: {}, runtimeExecution: 'native-only', ...lowering,

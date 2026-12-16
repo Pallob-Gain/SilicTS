@@ -78,7 +78,7 @@ test('ABI v10 prelude inlines and agrees with Node strings and integer formattin
 		'vectors.ll', '-o', 'linked.ll');
 	const before = readFileSync(join(dir, 'vectors.ll'), 'utf8');
 	const after = readFileSync(join(dir, 'linked.ll'), 'utf8');
-	for (const fn of ['retain', 'release', 'sref_retain', 'sref_release', 'sview_of', 'str_eq', 'str_eq_lit', 'fnv1a',
+	for (const fn of ['retain', 'release', 'sref_retain', 'sref_release', 'sview_of', 'sview_eq_bytes', 'str_eq', 'str_eq_lit', 'fnv1a',
 		'units', 'fmt_u32', 'fmt_i32', 'fmt_u64', 'fmt_i64']) {
 		const symbol = '@uvm_' + fn + '(';
 		assert.ok(before.includes(symbol), 'fixture must exercise ' + symbol);

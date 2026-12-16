@@ -4,7 +4,7 @@ import test from 'node:test';
 import { firmwareIoSelection } from '../tools/firmware-features.mjs';
 import { validateFirmwareIoSymbols } from '../tools/firmware-symbols.mjs';
 
-const lowering = { aotAbiVersion: 9, legacyLowering: false };
+const lowering = { aotAbiVersion: 10, legacyLowering: false };
 const describe = (hardware = {}, names = []) => ({
 	application: { boardPolicy: {}, gpios: [], buses: [], ...hardware },
 	nativeImports: names.map(name => ({ name, version: 1 })),

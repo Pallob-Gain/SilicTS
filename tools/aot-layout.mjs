@@ -1,19 +1,21 @@
 // SilicTS host and firmware AOT layout contract. Project license not selected.
+import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 const source = resolve(import.meta.dirname, '../aot/prelude');
-export const layoutHeader = 'uvm_abi10_layout.h';
+export const layoutHeader = `uvm_abi${TYPED_AOT_ABI_VERSION}_layout.h`;
 
 async function identity(header) {
 	const match = /^#define UVM_LAYOUT_FINGERPRINT 0x([a-f0-9]{16})ULL$/m.exec(header);
-	if (!match || !/^#define UVM_LAYOUT_VERSION 10u$/m.test(header)) throw new Error('Invalid native layout header');
+	const version = /^#define UVM_LAYOUT_VERSION (\d+)u$/m.exec(header);
+	if (!match || version?.[1] !== String(TYPED_AOT_ABI_VERSION)) throw new Error('Invalid native layout header');
 	const hash = createHash('sha256');
 	for (const name of ['uvm_prelude.h', 'uvm_prelude.c']) {
 		hash.update(name).update('\0').update(await readFile(join(source, name))).update('\0');
 	}
-	return { abi: 10, layoutFingerprint: match[1], preludeSha256: hash.digest('hex') };
+	return { abi: TYPED_AOT_ABI_VERSION, layoutFingerprint: match[1], preludeSha256: hash.digest('hex') };
 }
 
 // Link only referenced definitions before the normal LLVM optimization pass.
@@ -32,6 +34,6 @@ export async function verifyPrelude(record, header, expected, symbols) {
 	const current = await identity(expected);
 	if (record?.abi !== current.abi || record.layoutFingerprint !== current.layoutFingerprint ||
 		record.preludeSha256 !== current.preludeSha256) throw new Error('Native layout or prelude fingerprint mismatch');
-	if (/\b[A-Z]\s+uvm_(?:prelude_\w+|retain|release|sref_(?:retain|release)|sview_of|str_eq(?:_lit)?|fnv1a|units|fmt_[iu](?:32|64))\b/.test(symbols))
+	if (/\b[A-Z]\s+uvm_(?:prelude_\w+|retain|release|sref_(?:retain|release)|sview_(?:of|eq_bytes)|str_eq(?:_lit)?|fnv1a|units|fmt_[iu](?:32|64))\b/.test(symbols))
 		throw new Error('A native prelude symbol escaped internalization');
 }

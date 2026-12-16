@@ -49,7 +49,10 @@ test('fixed AOT plans cover the verified package and its stripped image and cann
 // The lines of a uvm-aot --fixed-firmware registration that tie it to its image.
 function fixedRegistration(image, path = 'E:\\\\out\\\\application.fixed') {
 	return [
-		`const FIXED_IMAGE: &[u8] = include_bytes!("${path}");`,
+		'#[no_mangle]',
+		'#[used]',
+		`static uvm_fixed_image: uvm_runtime::aot::FixedImage<${image.length}> = uvm_runtime::aot::FixedImage(*include_bytes!("${path}"));`,
+		'const FIXED_IMAGE: &[u8] = &uvm_fixed_image.0;',
 		'const _: () = {',
 		`    let header: [u8; 16] = [${[...image.subarray(0, 16)].join(', ')}];`,
 		`    assert!(FIXED_IMAGE.len() == ${image.length}, "linked fixed image does not match this registration");`,
@@ -79,6 +82,8 @@ test('fixed AOT links must embed exactly the image derived from the verified pac
 	for (const registration of [
 		fixedRegistration(fixedImage, 'E:\\\\out\\\\application.uvm'),
 		fixedRegistration(fixedImage, 'E:\\\\out\\\\other.fixed'),
+		fixedRegistration(fixedImage).replace('#[used]', ''),
+		fixedRegistration(fixedImage).replace('&uvm_fixed_image.0', '&OTHER.0'),
 		fixedRegistration(fixedImage).replace('FIXED_IMAGE;', 'include_bytes!("application.uvm");'),
 		fixedRegistration(fixedImage).replace("let bytes: &'static [u8] = FIXED_IMAGE;", ''),
 	]) assert.throws(() => validateFixedImageLink({ ...link, registration }), /must embed application\.fixed/);
@@ -229,18 +234,19 @@ test('firmware verification separates generated helper calls from linked functio
 	});
 });
 
-test('fixed AOT ABI v9 matches registration and excludes speculative or duplicate bodies', () => {
+test('fixed AOT ABI v10 matches registration and excludes speculative or duplicate bodies', () => {
 	const registration = `        uvm_aot_fn_0,
-    let compiled = unsafe { CompiledProgram::new_with_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(1)?.fast_only();
+    let compiled = unsafe { CompiledProgram::new_with_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(5)?.fast_only();
 `;
-	const llvm = `; AOT ABI 9, program fingerprint 000000000000002a.
+	const llvm = `; AOT ABI 10, program fingerprint 000000000000002a.
+; AOT feature STRINGS
 define i32 @uvm_aot_fn_0(ptr %ctx) strictfp {
 entry:
   ret i32 0
 }
 `;
 	const validate = changes => validateFirmwareNativeDispatch('fast-only', 'aot', {
-		registration, llvm, symbols: '', packageVersion: 38, aotAbiVersion: 9, legacyLowering: false, ...changes,
+		registration, llvm, symbols: '', packageVersion: 38, aotAbiVersion: 10, legacyLowering: false, ...changes,
 	});
 	assert.equal(validate({}), 'fast-only');
 	const borrowed = registration.replace('new_with_kernels(', 'new_with_fixed_kernels(');
@@ -262,7 +268,7 @@ entry:
 		assert.equal(validate({ symbols, llvm: llvm.replace('ret i32 0', '%k = call i32 @' + name + '(ptr %ctx)\n  ret i32 0') }), 'fast-only');
 	}
 	const withHeap = llvm + '; AOT feature HEAP\ndeclare i32 @uvm_aot_field_get(ptr, i32, i32, i32)\n';
-	const heapRegistration = registration.replace('typed_features(1)', 'typed_features(3)');
+	const heapRegistration = registration.replace('typed_features(5)', 'typed_features(7)');
 	assert.equal(validate({ llvm: withHeap, registration: heapRegistration }), 'fast-only');
 	assert.throws(() => validate({ llvm: withHeap }), /typed features/);
 	assert.throws(() => validate({ registration: heapRegistration }), /typed features/);
@@ -275,15 +281,21 @@ entry:
 	assert.throws(() => validate({ llvm: llvm + 'define internal i32 @uvm_aot_fn_0_strict(ptr %ctx) {\n}\n' }), /strict copy/);
 	assert.throws(() => validate({ llvm: llvm + llvm }), /Duplicate fixed/);
 	assert.throws(() => validate({ registration: registration.replace('uvm_aot_fn_0', 'uvm_aot_fn_1') }), /one native body/);
-	assert.throws(() => validate({ registration: registration.replace('.with_typed_features(1)?', '') }), /typed features/);
+	assert.throws(() => validate({ registration: registration.replace('.with_typed_features(5)?', '') }), /typed features/);
 	assert.throws(() => validate({ packageVersion: 37 }), /Expected AOT ABI 8/);
 	assert.throws(() => validate({ aotAbiVersion: 8 }), /metadata/);
+	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: 9 }), /Expected AOT ABI 10/);
+	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: undefined, legacyLowering: undefined }), /metadata/);
+	for (const mask of [1, 3])
+		assert.throws(() => validate({ registration: registration.replace('typed_features(5)', 'typed_features(' + mask + ')') }), /typed features/);
 	assert.throws(() => validate({ legacyLowering: true }), /Expected AOT ABI 8/);
 	assert.throws(() => validate({ legacyLowering: undefined }), /metadata/);
-	const legacy = { registration: registration.replace('.with_typed_features(1)?', ''),
-		llvm: llvm.replace('ABI 9', 'ABI 8'), aotAbiVersion: 8, legacyLowering: true };
+	const legacy = { registration: registration.replace('.with_typed_features(5)?', ''),
+		llvm: llvm.replace('ABI 10', 'ABI 8').replace('; AOT feature STRINGS\n', ''), aotAbiVersion: 8, legacyLowering: true };
 	assert.equal(validate(legacy), 'fast-only');
 	assert.throws(() => validate({ ...legacy, registration }), /typed features/);
+	assert.throws(() => validate({ llvm: llvm.replace('; AOT feature STRINGS', '') }), /typed features/);
+	assert.throws(() => validate({ ...legacy, llvm: legacy.llvm + '; AOT feature STRINGS\n' }), /typed features/);
 });
 
 test('fixed firmware links fast-only native code without budget dispatch', () => {

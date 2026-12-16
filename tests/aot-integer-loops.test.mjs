@@ -13,7 +13,7 @@ import { verifyIntegerLoops } from '../tools/verify-firmware.mjs';
 import { valueFixture } from './integer-loop-fixtures.mjs';
 
 const header = `; uVM LLVM AOT output. Project license not yet selected.
-; AOT ABI 9, program fingerprint 0123456789abcdef.
+; AOT ABI 10, program fingerprint 0123456789abcdef.
 declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)
 declare i32 @uvm_aot_return_counted(ptr, i32, i32)
 declare i32 @uvm_aot_set_number(ptr, i32, double)
@@ -266,7 +266,7 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	await writeFile(input, compileSource('console.log(42);', { fileName: join(dir, 'old.ts'), packageVersion: 37 }));
 	const untyped = run('--fixed-shape', flag);
 	assert.equal(untyped.status, 1);
-	assert.match(untyped.stderr, /requires typed ABI v9/);
+	assert.match(untyped.stderr, /requires typed ABI v10/);
 	await writeFile(input, compileSource(valueFixture, { fileName: join(dir, 'values.ts'), packageVersion: 38 }));
 	for (const args of [[], ['--fixed-shape', '--legacy-lowering'], ['--fixed-shape', '--emit-host', join(dir, 'host.rs')], ['--fixed-shape', flag]]) {
 		const rejected = run(flag, ...args);
@@ -277,7 +277,7 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	const inspected = run('--fixed-shape', flag);
 	assert.equal(inspected.status, 0, inspected.stderr);
 	assert.match(await readFile(llvm, 'utf8'), /^; SilicTS checkpoint cadence: countdown$/m);
-	const manifest = { mode: 'aot', aotAbiVersion: 9, legacyLowering: false, consoleInput: false };
+	const manifest = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false, consoleInput: false };
 	const turn = firmwareManifestOwnerTurn(manifest);
 	const report = join(dir, 'application.loops.json');
 	const built = run('--emit-registration', registration, '--fixed-firmware', ...firmwareInstructionCountArgs(turn),

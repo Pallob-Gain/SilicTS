@@ -6,11 +6,12 @@ import { verifyHelperLimits } from '../tools/verify-firmware.mjs';
 
 const limits = JSON.parse(readFileSync(new URL('./fixtures/ng3-helper-limits.json', import.meta.url)));
 for (const image of limits.images) test('helper limits require a matching verified ' + image.name + ' input', () => {
-	const build = { packageSha256: image.packageSha256, target: limits.target, aotAbiVersion: 9,
+	const build = { packageSha256: image.packageSha256, target: limits.target, aotAbiVersion: 10,
 		buildOptions: { performance: { profile: 'speed' } }, integerLoops: { enabled: true },
 		aotHelpers: { uvm_aot_set_number: { linked: true, irCallSites: image.calls.uvm_aot_set_number } } };
 	const verify = patch => verifyHelperLimits({ ...build, ...patch }, limits);
 	assert.equal(verify({}), image.name);
+	assert.throws(() => verify({ aotAbiVersion: 9 }), /No matching/);
 	assert.throws(() => verify({ packageSha256: 'new version' }), /No matching/);
 	assert.throws(() => verify({ integerLoops: { enabled: false } }), /No matching/);
 	assert.throws(() => verify({ buildOptions: { performance: { profile: 'baseline' } } }), /No matching/);

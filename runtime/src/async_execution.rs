@@ -141,7 +141,7 @@ impl Machine<'_> {
         // A near-limit invocation takes the original path rather than rejecting
         // from a conservative peak or changing the location of a fatal trap.
         let peak = (*self.live_strings)
-            .saturating_add(self.register_strings)
+            .saturating_add(self.invocation.register_strings)
             .saturating_add(self.suspended_strings)
             .saturating_add(key.len().saturating_mul(kernel.key_copies as usize));
         let retained = self
@@ -353,7 +353,7 @@ impl Machine<'_> {
             // whole pure prefix before work instead of trapping too early.
             return None;
         }
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let mut retained = self
             .native
             .retained_storage_bound(&mut self.retained_storage);
@@ -406,7 +406,7 @@ impl Machine<'_> {
         self.metrics.charge(u64::from(charge));
         // Without a kernel this callback runs on a child Machine, which leaves
         // the caller's position untouched; a completed kernel restores it too.
-        let caller = self.failure;
+        let caller = self.invocation.position;
         self.set_failure(function, kernel.return_pc as usize);
         if let Some(error) = failure(self) {
             return Some(Err(error.into()));
@@ -423,7 +423,7 @@ impl Machine<'_> {
             _ => Err("invalid native scalar kernel result".into()),
         };
         if value.is_ok() {
-            self.failure = caller;
+            self.invocation.position = caller;
         }
         Some(value)
     }
@@ -434,7 +434,7 @@ impl Machine<'_> {
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
-        let active = *self.live_strings + self.register_strings + self.suspended_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let mut retained = self
             .native
             .retained_storage_bound(&mut self.retained_storage);
@@ -570,7 +570,7 @@ impl Machine<'_> {
         };
         let (registers, strings, caller) = if let Some((caller, source, frame)) = shared {
             let strings = Self::fill_call_registers(target, source, frame, captures, receiver, &mut values);
-            (std::mem::take(&mut self.registers), strings, Some(caller))
+            (self.take_registers(), strings, Some(caller))
         } else {
             let (slots, strings) = self.call_registers(target, captures, receiver, &mut values);
             (Registers::from(slots), strings, None)
@@ -589,16 +589,15 @@ impl Machine<'_> {
             native: self.native,
             function_id: function,
             registers,
-            register_strings: strings,
             retained_storage,
             suspended: Vec::new(),
-            suspended_strings: self.suspended_strings + self.register_strings,
+            suspended_strings: self.suspended_strings + self.invocation.register_strings,
             // Child reads only set bits. Reuse the caller's accumulated
             // mask and restore it on every return, including throw and trap.
             dependencies: std::mem::take(&mut self.dependencies),
             returned: None,
             error: None,
-            failure: aot::Position::at(function, 0),
+            invocation: aot::Invocation::new(function, 0, strings),
             resume: 0,
             turn_jobs: 0,
             base_depth: self.base_depth + self.suspended.len() + 1,
@@ -607,6 +606,7 @@ impl Machine<'_> {
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             generator: None,
         };
+        child.publish_invocation();
         let status = child.run_current();
         let value = child.returned.take().unwrap_or(Value::Null);
         let error = child.error.take();
@@ -614,12 +614,17 @@ impl Machine<'_> {
         let failed_function = child.failure_function();
         let failed_pc = child.failure_pc();
         let retained_storage = child.retained_storage;
-        if let Some(caller) = caller {
-            // Restore before interpreting any exit, including a nested trap.
-            child.registers.leave(caller);
-            self.registers = std::mem::take(&mut child.registers);
-        }
+        // End the child machine's owner borrows before restoring the
+        // caller, including on throw and trap.
+        let loan = caller.map(|caller| {
+            let mut registers = child.take_registers();
+            registers.leave(caller);
+            registers
+        });
         drop(child);
+        if let Some(registers) = loan {
+            self.set_registers(registers);
+        }
         if inherit_bound {
             // Dropping the child frame can only release roots, leaving an upper
             // bound valid. A callee allocation/GC may instead return None; carry
@@ -714,7 +719,7 @@ impl Machine<'_> {
                     .filter_map(|i| values.get(&self.registers, i))
                     .collect();
                 let other = *self.live_strings
-                    + self.register_strings
+                    + self.invocation.register_strings
                     + self.suspended_strings
                     + self.native.non_value_storage_bytes();
                 all.push(self.native.values.operation(5, &tail, other)?);
@@ -783,9 +788,9 @@ impl Machine<'_> {
                             return result;
                         }
                     }
-                    self.register_strings = Self::fill_job_slots(target, captures, receiver, args, spare);
-                    let owner = (self.function_id, self.failure);
-                    self.registers = std::mem::take(spare).into();
+                    self.invocation.register_strings = Self::fill_job_slots(target, captures, receiver, args, spare);
+                    let owner = (self.function_id, self.invocation.position);
+                    self.set_registers(std::mem::take(spare).into());
                     self.base_depth = 1;
                     self.turn_jobs = 0;
                     self.function_id = *function;
@@ -797,15 +802,15 @@ impl Machine<'_> {
                     if status == OK {
                         // Follow-on work (e.g. registering a finally reaction)
                         // belongs to the poll owner, not the completed callback.
-                        (self.function_id, self.failure) = owner;
+                        (self.function_id, self.invocation.position) = owner;
                         let result = self.returned.take().unwrap_or(Value::Null);
                         // No register roots may survive into the next job.
                         // Return only a small, cleared allocation to the poll owner.
-                        let slots = std::mem::take(&mut self.registers).into_empty();
+                        let slots = self.take_registers().into_empty();
                         if slots.capacity() <= 2048 / std::mem::size_of::<Option<Value>>() {
                             *spare = slots;
                         }
-                        self.register_strings = 0;
+                        self.invocation.register_strings = 0;
                         return Ok(result);
                     }
                     if status != TRAP {
@@ -813,9 +818,9 @@ impl Machine<'_> {
                         // throws at its own entry. Traps keep the callee PC.
                         self.set_failure(0, 0);
                     }
-                    self.registers = Registers::default();
+                    self.set_registers(Registers::default());
                     self.suspended.clear();
-                    self.register_strings = 0;
+                    self.invocation.register_strings = 0;
                     return Err(self.error.take().unwrap_or_else(||
                         "synchronous function attempted to suspend".into()));
                 }
@@ -857,8 +862,8 @@ impl Machine<'_> {
         self.base_depth = 1;
         self.function_id = *function;
         self.set_failure(*function, 0);
-        self.registers = registers.into();
-        self.register_strings = strings;
+        self.set_registers(registers.into());
+        self.invocation.register_strings = strings;
         self.completion = Some(completion);
         Ok(true)
     }
@@ -919,7 +924,7 @@ impl Machine<'_> {
         }
         #[cfg(feature = "threading")]
         if !self.native.threading.repeat_unblocked() { return false; }
-        if *self.live_strings + self.register_strings + owner + self.native.external_retained_storage_bytes()
+        if *self.live_strings + self.invocation.register_strings + owner + self.native.external_retained_storage_bytes()
             > MAX_STRING_STORAGE_BYTES
         {
             return false;
@@ -1064,9 +1069,9 @@ impl Machine<'_> {
         let start = AwaitStamp::start();
         self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
         self.registers[destination] = Some(value);
-        if self.register_strings != 0 {
+        if self.invocation.register_strings != 0 {
             // Includes moved-from slots whose charge was held until suspension.
-            self.register_strings = self.registers.iter().flatten().map(Value::string_bytes).sum();
+            self.invocation.register_strings = self.registers.iter().flatten().map(Value::string_bytes).sum();
         }
         #[cfg(feature = "profiling")]
         scheduler.await_profile.finish(AwaitPhase::Release, start);
@@ -1103,7 +1108,7 @@ impl Machine<'_> {
         self.native.asynchronous.await_profile.finish(AwaitPhase::Collector, start);
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        let active = *self.live_strings + self.register_strings;
+        let active = *self.live_strings + self.invocation.register_strings;
         if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
             && active + self.native.refresh_retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
         {
@@ -1132,7 +1137,7 @@ impl Machine<'_> {
             // Scalar reads and Date/clock primitives cannot increase the retained heap.
             // Mutable operations validate the combined active/suspended/retained quota.
             if matches!(OPCODE, 36 | 37 | 40..=45 | 56..=59) {
-                let active = *self.live_strings + self.register_strings + self.suspended_strings;
+                let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
                 let invocation = matches!(OPCODE, 40 | 56..=58);
                 let mut retained = if invocation {
                     // Synchronous calls return the callee's valid upper bound
@@ -1239,7 +1244,7 @@ impl Machine<'_> {
                 }
                 if grows
                     && *self.live_strings
-                        + self.register_strings
+                        + self.invocation.register_strings
                         + self.suspended_strings
                         + self.native.retained_storage_bytes()
                         > MAX_STRING_STORAGE_BYTES
@@ -1306,9 +1311,9 @@ impl Machine<'_> {
                         let (registered, ready) = self.native.asynchronous.register_wait(&waiting);
                         (Some(waiting), registered, ready, None)
                     };
-                let mut registers = self.registers.suspend();
+                let mut registers = self.take_registers().suspend();
                 self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
-                let mut upper = self.register_strings;
+                let mut upper = self.invocation.register_strings;
                 if let Some(value) = inline {
                     // The source may still be live. A zero pre-suspension charge
                     // already proves that this copy carries no direct bytes.
@@ -1328,7 +1333,7 @@ impl Machine<'_> {
                     waiting,
                     completion,
                 }, bound);
-                self.register_strings = 0;
+                self.invocation.register_strings = 0;
                 return Ok(None);
             }
             43 => {
@@ -1715,7 +1720,7 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
             }
             let frame = &*ctx.cast::<Machine<'_>>();
             if !matches!(frame.registers[pc as usize + 1], Some(Value::Number(n)) if n.to_bits() == value.to_bits())
-                || (pc == 1 && (frame.register_strings != 0 || frame.registers[3].is_some()))
+                || (pc == 1 && (frame.invocation.register_strings != 0 || frame.registers[3].is_some()))
             {
                 return TRAP;
             }
@@ -1841,7 +1846,7 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
             return TRAP;
         }
         let frame = &*ctx.cast::<Machine<'_>>();
-        if frame.register_strings != 0 || frame.registers[3].is_some()
+        if frame.invocation.register_strings != 0 || frame.registers[3].is_some()
             || !matches!(frame.registers[2], Some(Value::Undefined)) || frame.resume != 2
         {
             return TRAP;
@@ -1889,7 +1894,7 @@ fn synchronous_owner_jobs_share_only_empty_storage_and_keep_order_depth_and_resu
             && matches!(m.registers[1], Some(Value::Undefined))
             && m.native.asynchronous.depth == 1 && m.turn_jobs == 0;
         SEEN.with(|seen| seen.borrow_mut().push((
-            which as usize, m.registers.as_ptr() as usize, m.register_strings, m.call_depth(), clean,
+            which as usize, m.registers.as_ptr() as usize, m.invocation.register_strings, m.call_depth(), clean,
         )));
         // Ensure that the next callback cannot see this internal root.
         m.registers[4] = Some(Value::String("discard".into()));
@@ -2186,14 +2191,13 @@ pub(super) fn poll_with_scratch(
                     function_id: 0,
                     // The reaction only invokes its callee. No startup frame is executed.
                     registers: Registers::default(),
-                    register_strings: 0,
                     retained_storage: None,
                     suspended: Vec::new(),
                     suspended_strings: 0,
                     dependencies: Vec::new(), // owner turns are never reactive reads
                     returned: None,
                     error: None,
-                    failure: aot::Position::at(0, 0),
+                    invocation: aot::Invocation::new(0, 0, 0),
                     resume: 0,
                     turn_jobs: 0,
                     base_depth: 0,
@@ -2202,6 +2206,7 @@ pub(super) fn poll_with_scratch(
                     #[cfg(any(not(target_os="espidf"),feature="generators"))]
                     generator:None,
                 };
+                machine.publish_invocation();
                 machine.run_reaction(reaction, &mut job_slots).map_err(|error| {
                     fail(error, machine.failure_function(), machine.failure_pc())
                 })?;
@@ -2284,14 +2289,13 @@ pub(super) fn poll_with_scratch(
             native,
             function_id: function,
             registers: registers.into(),
-            register_strings: strings,
             retained_storage: None,
             suspended: Vec::new(),
             suspended_strings: 0,
             dependencies: Vec::new(), // owner turns are never reactive reads
             returned: None,
             error: None,
-            failure: aot::Position::at(function, pc),
+            invocation: aot::Invocation::new(function, pc, strings),
             resume: pc,
             turn_jobs: remaining,
             base_depth: 0,
@@ -2300,6 +2304,7 @@ pub(super) fn poll_with_scratch(
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             generator: None,
         };
+        machine.publish_invocation();
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         let mut callback = callback;
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
@@ -2390,7 +2395,7 @@ impl Machine<'_> {
 			0=>if matches!(receiver,Value::Iterator(_)) || Self::is_generator_value(&receiver){Ok(receiver)}else{Err(Self::iterator_type_error("Iterator method requires an iterator receiver"))},
 			1|2=>{
 				let mode=Value::Number(0.0);let args=if kind==1{vec![&receiver,&mode]}else{vec![&receiver]};
-				let other=*self.live_strings+self.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.values.storage_bytes());
+				let other=*self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.values.storage_bytes());
 				Ok(self.native.values.operation(if kind==1{173}else{174},&args,other)?)
 			}
 			_=>Err("invalid iterator builtin method".into()),

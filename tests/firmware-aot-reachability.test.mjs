@@ -15,9 +15,10 @@ unsafe extern "C" fn uvm_direct_only(_: *mut Context) -> i32 { uvm_runtime::aot:
     let scalar_kernels: &'static [Option<&'static ScalarKernel>] = &[
         Some(&ScalarKernel { invoke: uvm_aot_scalar_adapter_3 }),
     ];
-    let compiled = unsafe { CompiledProgram::new_with_fixed_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(1)?.fast_only();
+    let compiled = unsafe { CompiledProgram::new_with_fixed_kernels(42u64, functions, scalar_kernels, property_kernels) }.with_typed_features(5)?.fast_only();
 `;
-const llvm = `; AOT ABI 9, program fingerprint 000000000000002a.
+const llvm = `; AOT ABI 10, program fingerprint 000000000000002a.
+; AOT feature STRINGS
 declare i32 @uvm_aot_class_id(ptr, i32)
 declare i32 @uvm_aot_class_tag(ptr, i32, i32, i32)
 define i32 @uvm_aot_fn_0(ptr %ctx) strictfp !dbg !5 {
@@ -53,7 +54,7 @@ test('a dead direct-only cycle cannot justify retaining either body or its class
 	// The global list of incoming edges is complete, but neither caller
 	// is reachable from a real registration entry.
 	assert.equal(validateFirmwareNativeDispatch('fast-only', 'aot', {
-		llvm, registration, symbols, packageVersion: 38, aotAbiVersion: 9, legacyLowering: false,
+		llvm, registration, symbols, packageVersion: 38, aotAbiVersion: 10, legacyLowering: false,
 		directCallsOnly: [1, 2],
 	}), 'fast-only');
 	assert.throws(() => validateLinkedAotReachability(llvm, registration, symbols), /unreachable.*uvm_aot_fn_1/);

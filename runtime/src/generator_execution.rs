@@ -13,7 +13,7 @@ enum GeneratorStep {
 impl Machine<'_> {
 	fn generator_result(&mut self,value:Value,done:bool)->std::result::Result<Value,ExecutionError>{
 		self.retained_storage=None;
-		let other=*self.live_strings+self.register_strings+self.suspended_strings+self.native.non_value_storage_bytes()+value.string_bytes();
+		let other=*self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.non_value_storage_bytes()+value.string_bytes();
 		let result=self.native.values.new_object(None,other)?;
 		// Fresh ordinary result with own data properties in iteration order.
 		let Value::Object(object) = &result else { unreachable!() };
@@ -25,13 +25,14 @@ impl Machine<'_> {
 		if self.base_depth+self.suspended.len()+1>=MAX_CALL_DEPTH{owner.borrow_mut().clear();return Err("call stack depth exceeds 32 frames".into());}
 		let function=owner.borrow().function;
 		self.retained_storage=None;
-		let mut child=Machine{
+		let mut child = Machine {
 			assets:self.assets,functions:self.functions,imports:self.imports,constants:self.constants,states:self.states,changed:self.changed,
 			budget:self.budget,metrics:self.metrics,live_strings:self.live_strings,native:self.native,function_id:function,registers:registers.into(),
-			register_strings:strings,retained_storage:None,suspended:Vec::new(),suspended_strings:self.suspended_strings+self.register_strings,
-			dependencies:std::mem::take(&mut self.dependencies),returned:None,error:None,failure:aot::Position::at(function,resume),resume,
+			retained_storage:None,suspended:Vec::new(),suspended_strings:self.suspended_strings+self.invocation.register_strings,
+			dependencies:std::mem::take(&mut self.dependencies),returned:None,error:None,invocation: aot::Invocation::new(function,resume, strings),resume,
 			turn_jobs:0,base_depth:self.base_depth+self.suspended.len()+1,compiled:self.compiled,completion:None,generator:Some(owner.clone()),
 		};
+		child.publish_invocation();
 		let status=child.run_current();let result=child.returned.take().unwrap_or(Value::Undefined);let error=child.error.take();
 		self.dependencies = std::mem::take(&mut child.dependencies);
 		let failed_function=child.failure_function();let failed_pc=child.failure_pc();drop(child);
@@ -42,7 +43,7 @@ impl Machine<'_> {
 	fn generator_create(&mut self,function:usize,mut args:GeneratorArguments)->std::result::Result<Value,ExecutionError>{
 		let target=self.functions.get(function).ok_or("invalid generator function")?;
 		if !target.is_generator||target.is_async{return Err("generator call requires a synchronous generator function".into());}
-		let other=*self.live_strings+self.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.generators.storage_bytes());
+		let other=*self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.generators.storage_bytes());
 		let owner=self.native.generators.allocate(function,target.registers,other)?;
 		let mut registers=vec![None;target.registers];
 		// Direct calls borrow a verified register window. Indirect calls
@@ -144,10 +145,10 @@ impl Machine<'_> {
 					generator.phase=if OPCODE==62{generator_state::Phase::Start}else{generator_state::Phase::Yield};
 					generator.destination=a;generator.kind_destination=c&65535;generator.yielded=yielded;generator.yielded_raw=OPCODE==63&&(c>>16)==1;
 					// Only pack the initial suspension. Yield loops reuse the allocation.
-					let mut registers = self.registers.suspend();
+					let mut registers = self.take_registers().suspend();
 					self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
-					generator.registers = async_state::SavedRegisters::suspend(registers, OPCODE == 62, self.register_strings);
-					self.register_strings=0;
+					generator.registers = async_state::SavedRegisters::suspend(registers, OPCODE == 62, self.invocation.register_strings);
+					self.invocation.register_strings=0;
 					Ok(None)
 				}
 				_=>Err("invalid generator opcode".into()),
@@ -155,7 +156,7 @@ impl Machine<'_> {
 		})();
 		match result{
 			Ok(Some(value))=>match self.assign(a,value){Ok(())=>OK,Err(error)=>self.trap(error)},
-			Ok(None)=>{if *self.live_strings+self.register_strings+self.suspended_strings+self.native.retained_storage_bytes()>MAX_STRING_STORAGE_BYTES{return self.trap("generator storage exceeds 4 MiB");}aot::YIELDED},
+			Ok(None)=>{if *self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes()>MAX_STRING_STORAGE_BYTES{return self.trap("generator storage exceeds 4 MiB");}aot::YIELDED},
 			Err(error@ExecutionError::Thrown(_))=>{self.error=Some(error);THROWN},
 			Err(ExecutionError::Trap(message))=>self.trap(message),
 		}

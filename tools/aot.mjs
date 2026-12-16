@@ -4,7 +4,7 @@ import { constants as fsConstants } from 'node:fs';
 import { mkdir, mkdtemp, open, lstat, realpath, readFile, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
 import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
-import { aotLoweringArgs, expectedAotLowering, readAotLowering } from './aot-lowering.mjs';
+import { aotLoweringArgs, expectedAotLowering, readAotLowering, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -75,7 +75,7 @@ export function parseAot(args) {
 	if (!['0', '1', '2', '3', 's', 'z'].includes(result.opt)) throw new Error('AOT optimization must be 0, 1, 2, 3, s, or z');
 	if (result.target && result.target !== 'host') throw new Error('Use --target host for desktop AOT, or the firmware command for an ESP32-S3 ELF and flash image.');
 	if (result.integerLoops !== undefined && !['on', 'off'].includes(result.integerLoops)) throw new Error('--integer-loops must be on or off');
-	if (result.integerLoops !== undefined && result.legacyLowering) throw new Error('--integer-loops needs ABI v9 lowering, without --legacy-lowering');
+	if (result.integerLoops !== undefined && result.legacyLowering) throw new Error(`--integer-loops needs ABI v${TYPED_AOT_ABI_VERSION} lowering, without --legacy-lowering`);
 	if (result.loopReport && (!result.fixedShape || result.legacyLowering)) throw new Error('--loop-report needs --fixed-shape without --legacy-lowering');
 	return result;
 }
@@ -185,12 +185,12 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (options.target && options.target !== 'host') throw new Error('Linked AOT executables currently support only the host target');
 	if (options.fixedShape !== undefined && typeof options.fixedShape !== 'boolean') throw new Error('fixedShape must be a boolean');
 	const loweringArgs = aotLoweringArgs(options);
-	// Integer loop versions exist in the fast bodies of ABI v9 lowering, both
+	// Integer loop versions exist in the fast bodies of typed lowering, both
 	// fast-only and dual. Fast-only builds always record the coverage report;
 	// UVM_AOT_INTEGER_LOOPS=0 or integerLoops off emits the unchanged binary64
 	// loops for A/B comparison.
 	const fastOnly = options.fixedShape === true && !options.legacyLowering;
-	if (options.legacyLowering && options.integerLoops !== undefined) throw new Error('Integer loop options need ABI v9 lowering, without legacyLowering');
+	if (options.legacyLowering && options.integerLoops !== undefined) throw new Error(`Integer loop options need ABI v${TYPED_AOT_ABI_VERSION} lowering, without legacyLowering`);
 	if (!fastOnly && options.loopReport !== undefined) throw new Error('The loop report needs fixedShape without legacyLowering');
 	const integerLoops = options.legacyLowering ? undefined : integerLoopsEnabled(options.integerLoops);
 	const input = resolve(options.input);
@@ -241,7 +241,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 			usedImports: (description.nativeImports ?? []).map(binding => binding.name),
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
-		const typed = expectedAotLowering(binary.readUInt16LE(4), options.legacyLowering).aotAbiVersion === 9;
+		const typed = expectedAotLowering(binary.readUInt16LE(4), options.legacyLowering).aotAbiVersion === TYPED_AOT_ABI_VERSION;
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
 			...(typed ? ['--emit-layout', join(scratch, layoutHeader)] : []),
 			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs,

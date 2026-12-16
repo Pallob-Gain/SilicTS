@@ -7,6 +7,8 @@ mod heap;
 mod integer;
 mod intloop;
 pub mod ir;
+pub mod layout;
+use uvm_runtime::kernel::layout::Layout10;
 mod loopemit;
 mod primitive;
 mod property;
@@ -35,7 +37,8 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     use std::collections::BTreeSet;
     use std::sync::OnceLock;
     let conservative = (PositionEffect::Reads, StorageEffect::NonNeutral);
-    if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free") {
+    if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free" |
+        "uvm_sview_of" | "uvm_fnv1a" | "uvm_sview_eq_bytes" | "uvm_str_eq" | "uvm_str_eq_lit") {
         return Some(conservative);
     }
     let name = name.strip_prefix("uvm_aot_")?;
@@ -45,7 +48,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     static HELPERS: OnceLock<BTreeSet<String>> = OnceLock::new();
     let helpers = HELPERS.get_or_init(|| {
         let mut names = [
-            "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call",
+            "collect_if_due", "strings_grow", "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call",
             "resume_pc", "register_initialized", "fast_enabled", "enter", "account", "release",
             "return_counted", "enter_strict", "try_get_number", "try_get_bool", "try_get_primitive",
             "checkpoint", "set_number", "set_bool", "is_undefined", "set_primitive", "call_depth",
@@ -550,7 +553,35 @@ fn emit_with_options(
     limit: usize,
     dispatch: Dispatch,
     options: intloop::Options,
-    mut report: Option<&mut intloop::Report>,
+    report: Option<&mut intloop::Report>,
+) -> Result<String, String> {
+    emit_configured_inner(program, triple, limit, dispatch, options, report, None)
+}
+
+/// Typed native builds link the corresponding target prelude. Raw IR is also
+/// available to consumers that do not link C code.
+pub fn emit_linked_llvm(
+    program: &Program, triple: &str, integer_loops: bool, fast_only: bool,
+    report_requested: bool, layout: Layout10,
+) -> Result<(String, Option<String>), String> {
+    if program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION {
+        return Err("--emit-layout requires a typed program".into());
+    }
+    if layout != layout::for_target(triple, layout.features & uvm_runtime::kernel::layout::BIGINT != 0)? {
+        return Err("native layout does not match the target".into());
+    }
+    let options = intloop::Options { enabled: integer_loops, ..Default::default() };
+    let dispatch = if fast_only { Dispatch::FastOnly } else { Dispatch::Dual };
+    let mut report = report_requested.then(|| intloop::Report::new(program, options));
+    let llvm = emit_configured_inner(program, triple, MAX_LLVM_BYTES, dispatch, options,
+        report.as_mut(), Some(layout))?;
+    Ok((llvm, report.map(|r| r.to_json())))
+}
+
+fn emit_configured_inner(
+    program: &Program, triple: &str, limit: usize, dispatch: Dispatch,
+    options: intloop::Options, mut report: Option<&mut intloop::Report>,
+    native_layout: Option<Layout10>,
 ) -> Result<String, String> {
     program.validate()?;
     checked_triple(triple)?;
@@ -562,7 +593,7 @@ fn emit_with_options(
                 report.specialized = optimize;
                 report
             });
-            emit_llvm_reporting(program, triple, optimize, dispatch, limit, options, report)
+            emit_llvm_reporting(program, triple, optimize, dispatch, limit, options, report, native_layout)
         };
     match attempt(true, options, report.as_deref_mut()) {
         Err(error) if error == LLVM_SIZE_ERROR && options.enabled => {
@@ -855,6 +886,7 @@ fn emit_llvm_inner(
         limit,
         intloop::Options::default(),
         None,
+        None,
     )
 }
 
@@ -869,6 +901,7 @@ fn emit_llvm_reporting(
     limit: usize,
     integer_loops: intloop::Options,
     mut loops: Option<&mut intloop::Report>,
+    native_layout: Option<Layout10>,
 ) -> Result<String, String> {
     // Unspecialized bodies have no native numbers to keep in integers.
     let integer_loops = intloop::Options {
@@ -892,6 +925,16 @@ fn emit_llvm_reporting(
     }
     out.push_str("declare ptr @uvm_aot_enter(ptr, i32, i32)\ndeclare void @uvm_aot_account(ptr, i32)\ndeclare void @uvm_aot_release(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_counted(ptr, i32, i32)\n");
     let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
+    if typed {
+        out.push_str("; AOT feature STRINGS\n");
+    }
+    if let Some(target) = native_layout {
+        layout::append_llvm(&mut out, target);
+        out.push_str("%uvm_sview = type { ptr, i32, i32, i32, i16 }\n");
+        out.push_str("declare void @uvm_aot_collect_if_due(ptr)\ndeclare void @uvm_sview_of(ptr, ptr)\n");
+        out.push_str("declare i32 @uvm_fnv1a(i32, ptr, i32)\ndeclare i32 @uvm_sview_eq_bytes(ptr, ptr, i32)\n");
+        out.push_str("declare i32 @uvm_str_eq(ptr, ptr)\ndeclare i32 @uvm_str_eq_lit(ptr, ptr)\n");
+    }
     if !typed {
         out.push_str("declare i32 @uvm_aot_enter_strict(ptr, i32)\n");
     }
@@ -1022,7 +1065,7 @@ fn emit_llvm_reporting(
                 };
                 if dual && !typed {
                     scalar::emit(&mut out, program, fast_function, id, &analysis, &kernels,
-                        &property_kernels, false, dispatch, false, &definition, None);
+                        &property_kernels, false, dispatch, false, &definition, None, None);
                     if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
                     continue;
                 }
@@ -1039,6 +1082,9 @@ fn emit_llvm_reporting(
                         analysis = updated;
                     }
                 }
+                if native_layout.is_some() && optimize {
+                    analysis.native_strings(program, fast_function, &kernels);
+                }
                 analysis.keep_native_locals(fast_function);
                 let start = out.len();
                 let strict = scalar::emit(
@@ -1054,6 +1100,7 @@ fn emit_llvm_reporting(
                     triple.starts_with("xtensa-"),
                     &definition,
                     Some(&mut request),
+                    native_layout,
                 );
                 if strict && typed {
                     // The speculative version needs a second body. Rebuild
@@ -1068,11 +1115,14 @@ fn emit_llvm_reporting(
                             (function, plain.single_body(program, function, &kernels).unwrap_or(plain))
                         }
                     };
+                    if native_layout.is_some() && optimize {
+                        closed.native_strings(program, body, &kernels);
+                    }
                     closed.keep_native_locals(body);
                     native_bitwise = native_bitwise && scalar::bitwise::all_native(body, &closed);
                     if scalar::emit(&mut out, program, body, id, &closed, &kernels, &property_kernels,
                         !function.verified_tags.is_empty(), dispatch, triple.starts_with("xtensa-"), &definition,
-                        Some(&mut request))
+                        Some(&mut request), native_layout)
                     {
                         return Err(format!("typed function {id} still requires a strict continuation"));
                     }
@@ -1357,6 +1407,7 @@ pub fn emit_fixed_registration_with_registries(
 ) -> Result<String, String> {
     if image.len() < 16
         || image[..4] != uvm_runtime::aot::FIXED_IMAGE_MAGIC
+        || u16::from_le_bytes([image[6], image[7]]) as u32 != uvm_runtime::aot::FIXED_EXECUTION_VERSION
         || u32::from_le_bytes(image[8..12].try_into().unwrap()) as usize != image.len() - 16
     {
         return Err("fixed registration requires a stripped fixed-execution image".into());
@@ -1540,6 +1591,14 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
         uvm_runtime::aot::FIXED_EXECUTION_VERSION
     )
     .unwrap();
+    // The typed pool consumes these offsets entirely during const evaluation.
+    // No parallel table of literal pointers is needed by the linked loader.
+    out.push_str("const FIXED_STRINGS: &[uvm_runtime::aot::FixedString] = &[\n");
+    for (start, _) in spans {
+        let header = start - uvm_runtime::kernel::layout::TARGET.str_size as usize;
+        writeln!(out, "    uvm_fixed_image.literal({header}),").unwrap();
+    }
+    out.push_str("];\n");
     out.push_str("static FIXED_EXECUTION: uvm_runtime::aot::FixedExecution = uvm_runtime::aot::FixedExecution {\n");
     writeln!(
         out,
@@ -1611,11 +1670,8 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
         }
         out.push_str("        ] },\n");
     }
-    out.push_str("    ],\n    strings: &[\n");
-    for (start, len) in spans {
-        writeln!(out, "        uvm_runtime::aot::FixedString::from_record(&uvm_runtime::aot::FixedText::<{len}>::from_image(FIXED_IMAGE, {start})),").unwrap();
-    }
-    out.push_str("    ],\n    layouts: &[\n");
+    let strings = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION { "&[]" } else { "FIXED_STRINGS" };
+    writeln!(out, "    ],\n    strings: {strings},\n    layouts: &[").unwrap();
     out.push_str(&layouts);
     out.push_str("    ],\n    patterns: &[\n");
     for constant in &program.constants {
@@ -1651,7 +1707,8 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
 fn emit_fixed_image(out: &mut String, image_path: &str, image: &[u8]) {
     writeln!(
         out,
-        "const FIXED_IMAGE: &[u8] = include_bytes!({image_path:?});\nconst _: () = {{\n    let header: [u8; 16] = {:?};\n    assert!(FIXED_IMAGE.len() == {}, \"linked fixed image does not match this registration\");\n    let mut at = 0;\n    while at < header.len() {{\n        assert!(FIXED_IMAGE[at] == header[at], \"linked fixed image does not match this registration\");\n        at += 1;\n    }}\n}};",
+        "#[no_mangle]\n#[used]\nstatic uvm_fixed_image: uvm_runtime::aot::FixedImage<{}> = uvm_runtime::aot::FixedImage(*include_bytes!({image_path:?}));\nconst FIXED_IMAGE: &[u8] = &uvm_fixed_image.0;\nconst _: () = {{\n    let header: [u8; 16] = {:?};\n    assert!(FIXED_IMAGE.len() == {}, \"linked fixed image does not match this registration\");\n    let mut at = 0;\n    while at < header.len() {{\n        assert!(FIXED_IMAGE[at] == header[at], \"linked fixed image does not match this registration\");\n        at += 1;\n    }}\n}};",
+        image.len(),
         &image[..16],
         image.len()
     )
@@ -1779,7 +1836,7 @@ fn emit_registration_impl(
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut f64 = uvm_runtime::aot::uvm_aot_number_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32) -> i32 = uvm_runtime::aot::uvm_aot_list_pair_room2;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_value_scalar;\n");
-        let mut features = uvm_runtime::aot::FEATURE_TYPED;
+        let mut features = uvm_runtime::aot::FEATURE_TYPED | uvm_runtime::aot::FEATURE_STRINGS;
         if typed_heap(program) {
             features |= uvm_runtime::aot::FEATURE_HEAP;
             out.push_str("const _: () = assert!(uvm_runtime::aot::FEATURE_HEAP == 2);\n");
@@ -1859,11 +1916,11 @@ fn emit_registration_impl(
         emit_fixed_image(&mut out, package_path, image);
         if flash_pool && emit_fixed_bigints(&mut out, &program.constants, image)? {
             let schemas = if json_plans { "FIXED_JSON" } else { "&[]" };
-            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::with_bigints(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, {schemas}, FIXED_BIGINTS);", program.constants.len()).unwrap();
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::with_bigints(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, {schemas}, FIXED_BIGINTS);", program.constants.len()).unwrap();
         } else if flash_pool && json_plans {
-            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_plans(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, FIXED_JSON);", program.constants.len()).unwrap();
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_plans(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, FIXED_JSON);", program.constants.len()).unwrap();
         } else if flash_pool {
-            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_EXECUTION.strings, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns);", program.constants.len()).unwrap();
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns);", program.constants.len()).unwrap();
         }
     }
     out.push_str("pub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");

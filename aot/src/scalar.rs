@@ -1,6 +1,6 @@
 // SilicTS native scalar analysis and LLVM lowering. Project license not selected.
-// The native representation is private to generated code. Managed values cross
-// the opaque runtime ABI only at effect boundaries; no Rust layout is exposed.
+// Native locals are private to generated code. Only fixed, linked packages with
+// a checked target layout can read the published v10 invocation and slot fields.
 pub(super) mod budgeted;
 #[path = "seq.rs"]
 mod seq;
@@ -16,6 +16,8 @@ mod cursor;
 mod polls;
 mod spills;
 mod stack_pair;
+mod strings;
+mod string_switch;
 mod refs;
 mod aliases;
 
@@ -781,6 +783,7 @@ struct Contracts {
 /// native register. The successful load and consumer still have to agree.
 #[derive(Default)]
 struct NumericEvidence {
+    native_strings: bool,
     contracts: Option<Contracts>,
     defaults: OptionalReads,
     parameters: Vec<usize>,
@@ -791,6 +794,7 @@ struct NumericEvidence {
 impl NumericEvidence {
     fn entry(checks: &[(usize, usize)]) -> Self {
         Self {
+            native_strings: false,
             contracts: None,
             defaults: OptionalReads::new(),
             parameters: checks.iter().filter_map(|&(reg, tag)| (tag == 1).then_some(reg)).collect(),
@@ -1297,6 +1301,13 @@ fn infer_values(
                 Operation::Value { opcode, a, b, c } => {
                     let result = match opcode {
                         0 => constant_kind(program.constants.get(b)),
+                        9 | 55 | 84 if evidence.native_strings
+                            && strings::read(function, block.operation).is_some() => {
+                            // Only an always-scalar destination can defer the
+                            // store. A mixed owner still requires managed assignment.
+                            let kind = if opcode == 9 { Kind::Bool } else { Kind::Number };
+                            if verified_kind(function, a) == Some(kind) { kind } else { Kind::Dynamic }
+                        }
                         3 => kinds[b],
                         // A number, boolean or primitive cannot adopt a thenable.
                         // The normal continuation has the exact input bits even
@@ -1578,6 +1589,7 @@ struct OptionalRead {
 type OptionalReads = BTreeMap<usize, OptionalRead>;
 
 pub(crate) struct Analysis {
+    native_strings: bool,
     kinds: Vec<Kind>,
     /// (parameter register, UVM38 tag) for each entry PC checked by its load.
     entry_checks: Vec<(usize, usize)>,
@@ -2200,7 +2212,28 @@ impl Analysis {
     pub(crate) fn single_body(
         &self, program: &Program, function: &Function, kernels: &[Option<Kernel>],
     ) -> Option<Self> {
+        self.with_contracts(program, function, kernels, false)
+    }
+
+    /// Reuse the normal proof, liveness, spill and bridge-size limits. A string
+    /// result never introduces a speculative guard or a second execution body.
+    pub(crate) fn native_strings(
+        &mut self, program: &Program, function: &Function, kernels: &[Option<Kernel>],
+    ) {
+        if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+            && function.blocks.iter().any(|b| strings::read(function, b.operation).is_some())
+        {
+            if let Some(updated) = self.with_contracts(program, function, kernels, true) {
+                *self = updated;
+            }
+        }
+    }
+
+    fn with_contracts(
+        &self, program: &Program, function: &Function, kernels: &[Option<Kernel>], native_strings: bool,
+    ) -> Option<Self> {
         let mut evidence = NumericEvidence::entry(&self.entry_checks).with_reads(&self.read_checks);
+        evidence.native_strings = native_strings;
         evidence.defaults.clone_from(&self.checked_defaults);
         evidence.contracts = Some(Contracts {
             inputs: self.entry_checks.iter().copied().collect(),
@@ -2441,6 +2474,7 @@ impl Analysis {
         }
         let (resumes, suspends) = continuations(function);
         let properties = crate::property::kernels(program);
+        let native_strings = evidence.native_strings;
         let Inference {
             mut kinds,
             defaults,
@@ -2508,7 +2542,7 @@ impl Analysis {
                 }
             })
             .collect();
-        if !pure.iter().any(|value| *value) {
+        if !native_strings && !pure.iter().any(|value| *value) {
             return None;
         }
         let ready_awaits = ready_awaits(function, &pure, &kinds);
@@ -2519,6 +2553,8 @@ impl Analysis {
             if let Operation::Value { a, .. } = block.operation {
                 deferred[block.pc] |= kinds[a] == Kind::Number
                     && function.clock_binding(block.operation).is_some();
+                deferred[block.pc] |= native_strings && kinds[a].native()
+                    && strings::read(function, block.operation).is_some();
             }
         }
         let mut dirty_at = dirty_flow(function, &pure, &deferred, &ready_awaits);
@@ -2591,6 +2627,7 @@ impl Analysis {
             start = end;
         }
         Some(Self {
+            native_strings,
             kinds,
             entry_checks: Vec::new(),
             read_checks: BTreeMap::new(),
@@ -2635,6 +2672,7 @@ impl Analysis {
         let count = function.blocks.len();
         let (resumes, suspends) = continuations(function);
         Self {
+            native_strings: false,
             kinds: vec![Kind::Dynamic; function.registers],
             entry_checks: Vec::new(),
             read_checks: BTreeMap::new(),
@@ -3505,6 +3543,7 @@ pub(super) fn emit(
     xtensa: bool,
     definition: &str,
     loops: Option<&mut crate::loopemit::Request>,
+    native_layout: Option<uvm_runtime::kernel::layout::Layout10>,
 ) -> bool {
     let mut layout = crate::loopemit::Layout::default();
     let mut body = String::new();
@@ -3576,6 +3615,13 @@ pub(super) fn emit(
         || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || saved_scalars[reg].is_some());
     let literal = |reg: usize| matches!(saved_scalars[reg], Some(SavedScalar::Constant(_)));
     writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
+    let direct_strings = single && native_layout.is_some();
+    debug_assert!(!analysis.native_strings || direct_strings);
+    let switches = string_switch::Switches::plan(program, function, direct_strings);
+    if !switches.is_empty() {
+        out.push_str("  %switch_view = alloca %uvm_sview
+");
+    }
     let fits_depth = |kernel: &Kernel| single && function.bindings.depth_bound
         .is_some_and(|bound| bound + kernel.depth <= uvm_runtime::MAX_CALL_DEPTH);
     let field_loops = if single && !mixed_reads && function.blocks.iter().any(|block|
@@ -4212,6 +4258,17 @@ pub(super) fn emit(
                 // Only dedicated ABI entries decode this operand. Never pass
                 // the hint to a generic operation or a package selector.
                 let gc_slot = a | gc_hint;
+                if analysis.native_strings {
+                    if let Some(read) = strings::read(function, block.operation) {
+                        read.emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next);
+                        continue;
+                    }
+                }
+                if opcode == 55 && b == 211 && switches.emit(out, pc, a, gc_hint, xtensa,
+                    needs_copy(pc, a) && analysis.kinds[a] == Kind::Primitive(1), &next)
+                {
+                    continue;
+                }
                 let direct_read = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
                     crate::direct_scalar_name(opcode, b)
                 } else {
@@ -5536,7 +5593,7 @@ mod tests {
     }
 
     /// Constants: 0 = 1.0, 1 = undefined, 2 = null, 3 = "x", 4 = 2.0, 5 = true.
-    fn guard_program(operations: Vec<Operation>, registers: usize, arity: usize) -> Program {
+    pub(super) fn guard_program(operations: Vec<Operation>, registers: usize, arity: usize) -> Program {
         let mut function = function(operations, registers);
         function.arity = arity;
         Program {

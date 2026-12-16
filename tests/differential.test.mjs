@@ -141,14 +141,14 @@ test('UVM38 differential execution across checked, typed and legacy lowering', {
 	assert.equal(expected.normal.at(-1).failure.message, 'panic: index 2.0 outside sequence of length 2');
 	assert.match(expected.interrupted.at(-1).failure.message, /instruction budget/);
 	assert.deepEqual(observe(runtime, [input, '--unchecked-types']), expected.normal);
-	await t.test('ABI v9 dual dispatch and exact budget charges', () => {
-		assert.equal(manifest.aotAbiVersion, 9);
+	await t.test('ABI v10 dual dispatch and exact budget charges', () => {
+		assert.equal(manifest.aotAbiVersion, 10);
 		checkDual(output, expected);
 	});
-	await t.test('ABI v9 fixed single bodies', async () => {
+	await t.test('ABI v10 fixed single bodies', async () => {
 		const emitIr = join(dir, 'fixed.ll');
 		const fixed = await build('fixed', { fixedShape: true, emitIr });
-		assert.equal(fixed.manifest.aotAbiVersion, 9);
+		assert.equal(fixed.manifest.aotAbiVersion, 10);
 		assert.doesNotMatch(await readFile(emitIr, 'utf8'),
 			/@uvm_aot_fn_\d+_strict\(|guard_fallback:|call [^\n]*@uvm_aot_(?:enter_strict|try_get_)/);
 		assert.deepEqual(observe(fixed.output), expected.normal);

@@ -1,7 +1,7 @@
 // SilicTS integer loop versions: A/B switch, coverage report and IR checks.
 // Project license not selected.
 //
-// Integer loop versions live in the unlimited-budget fast bodies of ABI v9
+// Integer loop versions live in the unlimited-budget fast bodies of the typed ABI
 // IR: fast-only bodies (fixed firmware and fixed-shape hosts) and the fast
 // body of dual desktop builds; --no-integer-loops removes them from both.
 // uvm-aot --emit-loop-report writes a silicts-loop-coverage-v1 report for
@@ -10,6 +10,7 @@
 // (docs/spec/aot-abi-v9.md, "Integer loop versions"). These checks read LLVM
 // text only; they never run code.
 
+import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { open } from 'node:fs/promises';
 
 export const LOOP_REPORT_FORMAT = 'silicts-loop-coverage-v1';
@@ -33,15 +34,15 @@ export function integerLoopsEnabled(option, env = process.env) {
 }
 
 /**
- * uvm-aot arguments. Versions exist in ABI v9 fast bodies (fast-only and
+ * uvm-aot arguments. Versions exist in the typed ABI fast bodies (fast-only and
  * dual); the coverage report only for fast-only IR (`fixed`).
  */
 export function integerLoopArgs({ report, enabled = true, fixed = false, legacyLowering = false } = {}) {
 	if (typeof enabled !== 'boolean') throw new Error('integerLoops must be a boolean');
 	if (legacyLowering && (report !== undefined || !enabled))
-		throw new Error('Integer loop versions need ABI v9 lowering, without --legacy-lowering');
+		throw new Error(`Integer loop versions need ABI v${TYPED_AOT_ABI_VERSION} lowering, without --legacy-lowering`);
 	if (report !== undefined && (!fixed || legacyLowering))
-		throw new Error('The integer loop report needs fast-only ABI v9 lowering (--fixed-shape or fixed firmware, without --legacy-lowering)');
+		throw new Error(`The integer loop report needs fast-only ABI v${TYPED_AOT_ABI_VERSION} lowering (--fixed-shape or fixed firmware, without --legacy-lowering)`);
 	return [...(report === undefined ? [] : ['--emit-loop-report', report]), ...(enabled ? [] : ['--no-integer-loops'])];
 }
 
@@ -487,7 +488,7 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 }
 
 /**
- * verify-firmware entry. Every fast-only ABI v9 firmware carries the record
+ * verify-firmware entry. Every fast-only typed firmware carries the record
  * (`required`); others must carry no integer version. The linked IR and the
  * report must equal, byte for byte, the host emitter's re-emission (`emitted`)
  * of the verified package with the recorded switch, which covers every guard,
@@ -497,7 +498,7 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 export const INTEGER_LOOP_MARKERS = /ng1_pre_|ng1_init_|%ng1_s/;
 export function validateFirmwareIntegerLoops(summary, { report, llvm, control, emitted, required = false }) {
 	if (summary === undefined) {
-		if (required) throw new Error('Fast-only ABI v9 firmware requires an integerLoops record; rebuild the firmware');
+		if (required) throw new Error(`Fast-only ABI v${TYPED_AOT_ABI_VERSION} firmware requires an integerLoops record; rebuild the firmware`);
 		if (typeof llvm === 'string' && INTEGER_LOOP_MARKERS.test(llvm))
 			throw new Error('application.ll contains integer loop versions without an integerLoops record');
 		return undefined;

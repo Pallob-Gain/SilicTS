@@ -302,7 +302,7 @@ fn compact_fixed_image_omits_code_and_exception_records() {
         let handlers: usize = checked.functions.iter().map(|f| f.handlers.len()).sum();
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
         let exceptions = if version >= 4 { 2 + 16 * handlers } else { 0 };
-        assert_eq!(stripped.len(), bytes.len() - 8 * instructions - exceptions);
+        assert_eq!(stripped.len(), bytes.len() + literal_growth(&bytes) - 8 * instructions - exceptions);
         for (function, checked_function) in package.functions.iter().zip(&checked.functions) {
             assert!(function.code.is_empty());
             assert!(function.handlers.is_empty());
@@ -399,14 +399,14 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
     };
     registration(legacy).validate(&checked).unwrap();
     assert!(registration(typed).validate(&checked).is_err());
-    for features in [0, 2, aot::FEATURE_TYPED | 4] {
+    for features in [0, 1, 2, 3, 4, 6, aot::FEATURE_TYPED | aot::FEATURE_STRINGS | 8] {
         assert!(registration(typed).with_typed_features(features).is_err());
     }
     // The package has no typed heap instructions, so changing only the
     // registration mask must fail even with the original typed identity.
-    assert!(registration(typed).with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_HEAP)
+    assert!(registration(typed).with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_STRINGS | aot::FEATURE_HEAP)
         .unwrap().validate(&checked).is_err());
-    let tagged = registration(typed).with_typed_features(aot::FEATURE_TYPED).unwrap();
+    let tagged = registration(typed).with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_STRINGS).unwrap();
     tagged.validate(&checked).unwrap();
     let metadata = Box::leak(Box::new(aot::FixedExecution {
         fingerprint: typed,
@@ -432,7 +432,7 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
     assert_eq!(flashed.aot_ir().constants, checked.aot_ir().constants);
     let linked = unsafe {
         aot::CompiledProgram::new_with_fixed_kernels(typed, &[startup], &[], &[])
-    }.with_typed_features(aot::FEATURE_TYPED).unwrap();
+    }.with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_STRINGS).unwrap();
     linked.validate(&flashed).unwrap();
     assert!(linked.is_fast_only());
     assert!(std::ptr::eq(linked.functions.as_ptr(), linked.clone().functions.as_ptr()));
@@ -444,7 +444,7 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
     let older = Package::from_bytes(&policy_package(true)).unwrap();
     assert!(older.aot_typed_fingerprint().is_none());
     assert!(registration(older.aot_ir().fingerprint)
-        .with_typed_features(aot::FEATURE_TYPED).unwrap().validate(&older).is_err());
+        .with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_STRINGS).unwrap().validate(&older).is_err());
 }
 
 #[test]
@@ -477,7 +477,7 @@ fn linked_prefix_skips_state_and_function_rows_in_one_seek() {
     let metadata = descriptor(&bytes).unwrap();
     let pool = Box::leak(Box::new(aot::FixedConstants::<8>::from_image(wire, metadata.strings)));
     let checked = Package::from_bytes(&bytes).unwrap();
-    let end = typed_constant_end(&bytes) + 4 + 4 * checked.states.len() + 8 * checked.functions.len();
+    let end = typed_constant_end(&bytes) + literal_growth(&bytes) + 4 + 4 * checked.states.len() + 8 * checked.functions.len();
     let mut source = Source(std::io::Cursor::new(wire), end as u64, 0);
     let fixed = Package::from_execution_source::<false, false, true, false>(
         &mut source, true, &[], &[], Some((metadata, wire)), Some(pool.linked()), &[], None,
@@ -696,7 +696,7 @@ fn fixed_image_resolves_shifted_embedded_assets_and_resources() {
     ] {
         let checked = Package::from_reader(std::io::Cursor::new(bytes.clone())).unwrap();
         let stripped = image(&bytes);
-        assert!(stripped.len() < bytes.len());
+        assert!(stripped.len() < bytes.len() + literal_growth(&bytes));
         let package = load_image(stripped, descriptor(&bytes).unwrap()).unwrap();
         assert!(package.assets.fixed_image && package.assets.fixed_aot);
         for id in 0..checked.asset_descriptors().len() {
@@ -1352,6 +1352,27 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
         .contains("duplicate packed record field"));
 }
 
+// v5 replaces a four-byte length with a four-aligned twenty-byte header.
+fn literal_growth(bytes: &[u8]) -> usize {
+    let mut at = 18usize;
+    let mut growth = 0;
+    for constant in Package::from_bytes(bytes).unwrap().aot_ir().constants {
+        at += 1;
+        at += match constant {
+            aot::Constant::Null | aot::Constant::Undefined => 0,
+            aot::Constant::Number(_) => 8,
+            aot::Constant::Bool(_) => 1,
+            aot::Constant::String(s) => {
+                let pad = at.next_multiple_of(4) - at;
+                growth += 16 + pad;
+                pad + 20 + s.len()
+            }
+            _ => panic!("unexpected fixture constant"),
+        };
+    }
+    growth
+}
+
 fn typed_constant_end(bytes: &[u8]) -> usize {
     let constants = Package::from_bytes(bytes).unwrap().aot_ir().constants;
     assert_eq!(constants.len(), 8);
@@ -1377,6 +1398,7 @@ fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
     )];
     let mut bytes = typed_package();
     let end = typed_constant_end(&bytes);
+    let tag = end + literal_growth(&bytes);
     let wire = PATTERNS[0].0.encode();
     let mut row = vec![7];
     row.extend_from_slice(&(wire.len() as u32).to_le_bytes());
@@ -1386,7 +1408,7 @@ fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
     repair(&mut bytes);
     let checked = Package::from_bytes(&bytes).unwrap();
     let stripped = image(&bytes);
-    assert_eq!(stripped[end], 7);
+    assert_eq!(stripped[tag], 7);
     assert!(!stripped.windows(4).any(|s| s == b"RXP1"));
     let d = descriptor(&bytes).unwrap();
     let registration = |patterns| Box::leak(Box::new(aot::FixedExecution {
@@ -1430,6 +1452,7 @@ fn checked_owner_job_selection_scans_nested_bodies_separately_from_await() {
 fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
     let mut bytes = typed_package();
     let end = typed_constant_end(&bytes);
+    let tag = end + literal_growth(&bytes);
     let wire = [1, 0, 2, 0, 8, 2, 0, b'o', b'k', 6, 1, 0, 1, 0, b'x', 0, 0, 0];
     let mut constant = vec![10];
     constant.extend_from_slice(&(wire.len() as u32).to_le_bytes());
@@ -1453,7 +1476,7 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
         N::TextValue("ok"),
         N::Object { fields: Box::leak(Box::new([field])), direct: None, layout: None },
     ]));
-    let plan = S::new(linked, end + 5, wire.len(), 3, nodes);
+    let plan = S::new(linked, tag + 5, wire.len(), 3, nodes);
     let plans = Box::leak(Box::new([plan]));
     let d = descriptor(&bytes).unwrap();
     // SAFETY: these plans reproduce the verified two-node schema above.
@@ -1497,7 +1520,7 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
         aot::FixedConstants::<9>::from_plans(linked, d.strings, d.layouts, d.patterns, &[])
     })).is_err());
     let mut truncated = linked.to_vec();
-    truncated[end + 1..end + 5].copy_from_slice(&65536u32.to_le_bytes());
+    truncated[tag + 1..tag + 5].copy_from_slice(&65536u32.to_le_bytes());
     assert!(load_image(freeze(truncated), descriptor(&bytes).unwrap()).is_err());
 }
 
@@ -1527,10 +1550,22 @@ fn linked_text_borrows_static_records_and_rejects_inconsistent_tables() {
     let mut prefix = vec![0; 16];
     prefix.extend_from_slice(&[5, 0, 8, 6, 0, 1, 0, 9, 7, 10, 5, 0, 0, 0, 1, 0, 1, 0, 0, 3, 4, 0, 0, 0]);
     prefix.extend_from_slice("\u{1f680}".as_bytes());
-    let linked = freeze(prefix);
+    let linked = freeze(text::align_literals(prefix).unwrap());
     let strings = aot::FixedString::leak_for_probe(linked).unwrap();
     assert_eq!(strings.len(), 1);
     assert_eq!(Str::fixed(&strings[0]).utf16_len(), 2);
+    let (payload, _) = aot::FixedString::spans(linked).unwrap()[0];
+    let header = payload - 20;
+    assert_eq!(header % 4, 0);
+    for offset in [0, 3, 4, 6, 8, 12, 16, 19, 20] {
+        let mut corrupt = linked.to_vec();
+        corrupt[header + offset] ^= 1;
+        assert!(aot::FixedString::spans(&corrupt).is_err(), "offset {offset}");
+    }
+    let mut shifted = vec![0];
+    shifted.extend_from_slice(linked);
+    let copy = aot::FixedString::leak_for_probe(&freeze(shifted)[1..]).unwrap();
+    assert_eq!(Str::fixed(&copy[0]), Str::fixed(&strings[0]));
     for end in 0..linked.len() {
         assert!(aot::FixedString::spans(&linked[..end]).is_err());
     }
