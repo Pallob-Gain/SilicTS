@@ -109,6 +109,8 @@ The iterable expression is evaluated once; each iteration creates fresh lexical 
 
 Custom `Symbol.iterator` and `Symbol.asyncIterator` protocols are also supported. A true async iterator has its next result awaited without unwrapping its value; synchronous values are Promise-unwrapped. Async generators and custom thenables remain unsupported. See [iterators and generators](iterators-and-generators.md). Iteration creates no thread. Ordinary `for...of` avoids Promise scheduling when values do not need awaiting.
 
+The compiler can inline a private async iterator's `next()` when it proves that the step cannot suspend, reject or expose the iterator. It can keep a numeric or boolean result in a scalar slot through up to eight return paths. Numeric `const` locals and short-circuit comparisons run in source order. Even a final value that the loop ignores still runs once for its side effects. Each step keeps its await boundary. Calls, getters, uncertain types and observable cleanup use the ordinary iterator protocol.
+
 ## Promise chains and groups
 
 Promise callbacks run as queued jobs after the current synchronous code. `.then(onFulfilled, onRejected)` returns a new Promise. A callback's return value resolves that Promise, a returned Promise is adopted, and an explicit throw rejects it. Missing handlers pass the value or rejection through. A throw from `onFulfilled` reaches the returned Promise; it does not call the sibling `onRejected` argument.

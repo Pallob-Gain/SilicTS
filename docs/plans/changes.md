@@ -3992,3 +3992,7 @@ Derive nonzero integer divisors across verified same-width copies and join point
 A stable repeat in a compiled owner frame can skip general dispatch when both collector boundaries are quiet, a promise slot is guaranteed and the deadline, cancellation, locking and storage checks pass. Failure returns to the original operation before advancing the job. Keep the code in flash pending the placement comparison.
 
 Seven selected runtime tests with profiling and threading and the owner-turn disassembly fixture passed. Built and verified the ES3C28P async-controls speed profiling image. The same package gave 635,840 application bytes compared with 634,336 in the saved profiling baseline. The 1,504-byte difference is across builds, with no claim of a speedup or attribution to this change alone. Board comparison remains in the wave session.
+
+### NG4.6 private async iterator steps (2026-12-16)
+
+The compiler accepts up to eight private return paths within a 48-expression proof budget. It preserves short-circuit effects, lexical initialization, shorthand binding, boolean payloads and completion effects. Unsupported cases keep ordinary dispatch. Seven focused iterator groups passed with Node and the debug interpreter. Device timings remain part of the wave comparison.

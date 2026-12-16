@@ -182,6 +182,125 @@ console.log('end');
 		OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET, OP.VALUE_OP]) assert.ok(!ops.includes(op), 'unexpected opcode ' + op);
 });
 
+test('private next runs numeric locals at their original guard and preserves short-circuit effects', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let guards = 0, effects = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			let index = 0;
+			return { async next(): Promise<IteratorResult<number, number>> {
+				const n = index++;
+				if ((n === 0 || ++guards > 0) && n < 2) {
+					const base: number = ++effects;
+					return { done: false, value: base ** 2 / 2 };
+				}
+				const remainder = ++effects % 3;
+				if (n === 2) return { value: remainder };
+				return { done: true, value: ++effects };
+			} };
+		}
+	};
+	for await (const value of stream) console.log('body', value, guards, effects);
+	console.log('end', guards, effects);
+}
+const pending = consume();
+console.log('caller');
+await pending;
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 1);
+	assert.ok(ops.includes(OP.DIV) && ops.includes(OP.MOD));
+	for (const op of [OP.CLOSURE, OP.INVOKE_METHOD, OP.CELL, OP.STRUCT_NEW]) assert.ok(!ops.includes(op));
+});
+
+test('private next keeps eight boolean steps scalar even with a numeric completion effect', async t => {
+	const ops = await check(t, `
+async function consume() {
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<boolean, number>> {
+				const n = index++;
+				if (n < 1) return { value: !n };
+				if (n < 2) return { value: true };
+				if (n < 3) return { value: false };
+				if (n < 4) return { value: n % 2 === 1 };
+				if (n < 5) return { value: !(n - 4) };
+				if (n < 6) return { value: n !== 6 };
+				if (n < 7) return { value: n < 6 };
+				return { done: true, value: index++ };
+			} };
+		}
+	};
+	for await (const value of stream) console.log(value, index);
+	console.log('end', index);
+}
+await consume();
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 1);
+	for (const op of [OP.CELL, OP.CLOSURE, OP.INVOKE_METHOD, OP.STRUCT_NEW]) assert.ok(!ops.includes(op));
+});
+
+test('private next resolves shorthand to the right local and runs completion effects once', async t => {
+	const ops = await check(t, `
+async function consume() {
+	const value = 90;
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<number, number>> {
+				if (index < 2) {
+					const value = index++;
+					return { done: false, value };
+				}
+				const value = ++index;
+				return { done: true, value };
+			} };
+		}
+	};
+	for await (const value of stream) console.log('item', value, index);
+	console.log('end', value, index);
+}
+await consume();
+`);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 1);
+	assert.ok(!ops.includes(OP.INVOKE_METHOD));
+});
+
+test('private next leaves observable initializers and unproven yields on the method path', async t => {
+	const cases = [
+		['number', 'const n = source.value;', 'n'],
+		['number', 'const n = read();', 'n'],
+		['number', 'const n = await 7;', 'n'],
+		['number', 'let n = 3;', 'n++'],
+		['number | boolean', 'if (count++ > 0) return { value: false };', '1'],
+		['number', 'if (count === 0 && read() > 0) return { value: 1 };', '2'],
+		['number', Array.from({ length: 8 }, (_, i) => 'if (count === ' + i + ') return { value: 1 };').join(' '), '2'],
+	];
+	for (const [kind, prefix, value] of cases) {
+		const ops = await check(t, `
+function read() { console.log('call'); return 5; }
+async function consume() {
+	let count = 0;
+	const source = { get value() { console.log('get'); return 6; } };
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<${kind}, undefined>> {
+				${prefix}
+				return { value: ${value} };
+			} };
+		}
+	};
+	for await (const n of stream) { console.log(n); break; }
+}
+const pending = consume();
+console.log('caller');
+await pending;
+`);
+		assert.ok(ops.includes(OP.INVOKE_METHOD), prefix);
+	}
+});
+
 test('typed generator arithmetic resumes natively with return, throw and finally semantics',
 	{ timeout: 360000 }, t => compareTyped(t, `
 function* totals(initial:number): Generator<number, number, undefined> {
