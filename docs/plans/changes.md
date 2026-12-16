@@ -4124,3 +4124,7 @@ The new isolated program exercises changing equalities including a colliding pai
 ### B0 NG3 and NG5 dispatch workload (2026-12-16)
 
 Decode 16 typed messages covering eight event names per round. Time the two ways of routing predecoded messages separately. The ES3C28P package compiled and all 54 simulator and 162 native host checks matched. Verify the timing separately on the target.
+
+### Wave 2 verification checkpoint (2026-12-16)
+
+Document the pinned ABI 10 results and the remaining UVM39 integration gates. Production main and async at c71e83473 were 15,616 and 8,384 bytes above the ABI 9 binaries. After the native bounds changes, the separate main profiling build linked and passed offline firmware verification. No device timings inferred. No full suite or device upload.

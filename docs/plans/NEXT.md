@@ -42,25 +42,37 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 
 ### Local progress on 2026-12-16
 
-The NG3 host changes through `f28af8601` are integrated, including the test-only dual-core control probe, fixed numeric reads, Math selection and the countdown. The speed-profile directories predate NG5-A. Regenerate the typed native artifacts from the pinned packages before rechecking helper counts from the repository root with
+Use local `dev` and the [wave 2 order](design/numeric/waves.md#83-merge-order-for-wave-2). Public builds emit UVM38. The paired compiler and runtime use [AOT ABI 10](../spec/aot-abi-v10.md) and fixed image v5. Rebuild older native artifacts.
+
+| Area | On local dev | Remaining gates |
+| --- | --- | --- |
+| NG3 | Control probes, native reads, clock and Math selection, countdown and scalar calls through 3.10A. | Race, cancellation, timeout, parity and checkpoint-latency trials. Retain position stores unless measurements justify 3.11. Record 3.12 after the session. |
+| NG4 | 4.0–4.2, 4.6 and 4.7a. Ready repeats can keep their frame. Closed scalar frames can cross sites after a stable scan. Pending results and earlier jobs preserve normal queue order. | 4.3 requires measured benefit. Consider 4.4 only if selection takes at least 10% of active handoff cycles. 4.7b and 4.8 await timings and RAM evidence. |
+| NG5 | Layout fingerprint, tagged slots, immortal string headers, invocation register window, direct reads, selected string stores, joins and integer formatting. The escaping mixed-record fixture uses the linker's target layout. | Physical RAM, stack and timing. NG5-E is deferred. |
+| N1 | Generic constructor inference, F3a boxing decisions, private [UVM39](../spec/package-v39.md) verifier, expression emitter and host operations. Native interval and saved view length proofs work on eligible inputs. | Finish lowering and boundary checks, native implementation, editor support, oracle and migration. Keep step 13 gated on parity. |
+
+Both isolated SDK targets report zero diagnostics. The previous combined run against the UVM38 source checker reported 495 diagnostics with code 98002 and 21 with 98016. Rerun with the version-selected checker and migrated sources. Keep strict UVM38 checks in place. Private floating selectors still need emission for `Math.floor`, `ceil`, `trunc`, `round` and `sign`. Test absent `tryFrom` results against concrete values before typed equality.
+
+#### Offline verification
+
+At the NG5-D checkpoint `c71e83473`, the ES3C28P speed images passed the existing limits for both pinned package hashes. Later compiler changes require a fresh build before the freeze. Verify with the matching checkout.
 
 ```powershell
-node tools/verify-firmware.mjs out/ng3-main-speed-device out/ng3-async-speed-device --helper-limits tests/fixtures/ng3-helper-limits.json
+node tools/verify-firmware.mjs out/wave2/ng5-length-main-device out/wave2/ng5-length-async-device --helper-limits tests/fixtures/ng3-helper-limits.json
 ```
 
-The limits apply only to the two pinned package hashes on ES3C28P with ABI 9, integer loops and the speed profile. A changed package needs an explicit comparison and a reviewed budget. The compiled applications have 1,853 and 145 static helper call sites respectively. These are not execution frequencies. The overnight trial driver, race trials, RAM, speed and checkpoint latency remain outstanding. Do not flash a partial candidate for these gates.
+| Package | ABI 9 bytes | ABI 10 bytes | Static helper sites before → after | Linked helpers |
+| --- | ---: | ---: | ---: | ---: |
+| main | 696,928 | 712,544 | 1,853 → 1,688 | 67 |
+| async | 493,040 | 501,424 | 145 → 136 | 31 |
 
-The numeric control and async entries in `0803208c0` are separate from the speed baselines. The first 26 host results match the [C++ controls](../../examples/benchmark/floors/numeric.md). The remaining B0 variants, ports, board timings and fractional conversion case are outstanding.
+Both use zero external asset bytes. Keep the flash increase visible. Static counts cannot predict MCU execution time. The two build-only async placement trials each occupied 840 bytes of the 4 KiB allowance with matching code fingerprints. Default output stays in flash.
 
-N1 now recovers constructor widths for proven arguments including `new Shared(hi + 1)` and preserves them through aliases. Unresolved transformations still require an explicit type, for example `new Shared<u64>(hi + 1)`. The full generated SDK source run through both checkers still encounters 495 legacy 98002 and 21 legacy 98016 errors. Rerun against the version-selected verifier and migrated sources. Do not suppress these checks on UVM38.
+#### Before a hardware session
 
-NG4.0 and 4.1 have the async ordering tests, profiling counters, job and lock counts and the ES3C28P owner probe. The isolated profiling image is `out/async-controls-profile-device`. Build [async-controls.ts](../../examples/benchmark/async-controls.ts) with the same speed settings and `--profile` for diagnostic traces only. For measurements use a separate uninstrumented image. The collector keeps unresolved adoption cycles rooted. Tests check this and simulate clearing their promises before the next ready await.
-
-Next dependencies in [the wave plan](design/numeric/waves.md#83-merge-order-for-wave-2):
-
-- NG4.2 is in the flash build. Repeats decline before consuming a job if any check fails. Closed scalar frames can now reuse a stable scan across alternating sites and straight-line chains. Only the latter can reconstruct the scalar result of a bare await through the closed-producer proof. The ES3C28P profiling image is in `out/async-controls-layout-device`. Gate NG4.3–4.4 and any IRAM placement on the required evidence. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The [NG5-A layout contract](../spec/aot-abi-v10.md), string builder, prelude and target checks are in place. NG4.6 expands private iteration. Application calls still use v9. NG5-B1 must prove the actual Value and empty slot layouts, migrate native strings and preserve the NG4 checks before B2 changes fixed literals. Then integrate the invocation record and direct reads in NG5-C. Older typed output directories predate the layout identity. Rebuild those artifacts before rechecking the linked code.
-- Land F3a and the version-selected N1 step 8 checks after NG5-B1, NG5-C and NG4.6. Keep range diagnostics separate from AOT safety proofs. Finish the migration measurements, editor support and source conversion against the final SDK before switching the public toolchain in wave 3.
-- Retain the current position stores unless measurements justify NG3.11. String equality belongs to NG5-C unless that misses the freeze. The numeric plan retires 3.4b and 3.6b, and moves strip-mining to N1 step 11c. Record NG3.12 after the combined board session.
+1. Finish pending B0 inputs, reference ports and freeze checks. Keep new benchmarks separate from the original package hashes. Host checks cover the [numeric reference](../../examples/benchmark/floors/numeric.md), [changing inputs](../../examples/benchmark/floors/vary.md) and [strings](../../examples/benchmark/floors/strings.md). Include the fractional conversion case and default-cache reporting.
+2. Prepare a private copy of the [session template](../../tools/board-kit.example.json) using [the profiling guide](../profiling-guide.md#board-sessions). Pin the candidate, NG1 control, historical capture and local USB identity. Add remaining workloads, parity, reference and soak checks before freezing. Build the images from clean pins. Keep credentials, identity, captures and output directories private.
+3. Use one combined ES3C28P session. Do not flash a partial candidate. Confirm the Display restore. Compare ordinary speed builds and analyze profiling images separately. Historical NG1 replay verifies the tools only. No wave 2 timings have been collected.
 
 ## Original handoff at 08:50 CST
 

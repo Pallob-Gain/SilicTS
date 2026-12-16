@@ -84,4 +84,6 @@ Earlier load selectors 7, 26, 32, 36 and 38–46 remain dynamic. Their runtime o
 
 ## Implementation boundary
 
-[Compiler numeric rules](../../compiler/numeric-bytecode.mjs) participate in [program representation derivation](../../compiler/types.mjs) only for internal version 39 inputs. [Numeric bytecode tests](../../tests/numeric-bytecode.test.mjs) cover the result rules and conflicting operand types. These checks alone do not enable execution or public package emission.
+[Compiler numeric rules](../../compiler/numeric-bytecode.mjs) participate in [program representation derivation](../../compiler/types.mjs) only for internal version 39 inputs. [Numeric bytecode tests](../../tests/numeric-bytecode.test.mjs) cover the result rules and conflicting operand types. The [independent Rust verifier](../../runtime/src/typed/numeric_bytecode.rs) checks these rules separately. The [host arithmetic harness](../../runtime/src/numeric_math.rs) and [typed view reads](../../runtime/src/buffers/numeric.rs) exercise draft operations. The expression emitter handles a subset. Floating selectors 26–30 still need source lowering, and a nullable conversion result must be checked for absence before numeric equality.
+
+There is no public UVM39 package or MCU execution path yet. Complete function lowering, representation checks across native interfaces and interpreter/AOT parity before the SDK and package switch.

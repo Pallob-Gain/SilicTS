@@ -43,6 +43,14 @@ Use [numeric.ts](numeric.ts) and [the C++20 reference](floors/numeric.md) for th
 - `async-steady-vary-us` changes the values of a 512-element stream. Every fourth round includes a real timer suspension, so compare these rounds separately.
 - `async-handoff-us` includes a one-millisecond timer per step over 16 sequential calls. Use it for end-to-end latency. The timer dominates the result. This image has no asynchronous peripheral, so `async-native-rt-us` reports `n/a`.
 
+[vary.ts](vary.ts) changes the inputs to the stack, equality, clock, map and generator cases across rounds. Match every checksum against the [C and C++ controls](floors/vary.md) before comparing timings. Keep map traversal and generator timings separate from the speed gates.
+
+[strings.ts](strings.ts) isolates equal text, a near miss and a hash collision. It also measures repeated string appends and formatting labels. Follow the [string controls](floors/strings.md) to avoid double-counting the equality cases.
+
+[dispatch.ts](dispatch.ts) decodes 16 messages once per round before timing the `if` chain and `switch` over eight distinct message types. Rotate the start at each round. Check for 31,968 in both cases after each set of 768 dispatches. The [C](floors/dispatch.c) and [C++](floors/dispatch.cpp) references use [the string benchmark build settings](floors/strings.md). Their switch selects by first character and confirms the whole key. Treat the per-message timings as additional observations, outside the pinned suites.
+
 ### Inspecting ready awaits
+
+Use [async-handoff.ts](async-handoff.ts) in its own profiling image to isolate adjacent callee and waiter resumes. [The board session guide](../../docs/profiling-guide.md#board-sessions) explains the separate captures and the limits of their timing data.
 
 Build with `--profile` and send `profile reset` over USB before the sample, then `profile` afterwards. The owner reports ready-path attempts by outcome and inclusive intervals in core cycles. A declined attempt can be retried after spilling its frame. A decline count therefore need not equal the number of source awaits. `consume` includes private-wait pruning. `pick` covers task, reaction and adoption selection during polling. `between-jobs` includes scheduler waits. Capture these counters separately from production timing. They include preemption and the cost of measurement. Production builds omit them.
