@@ -100,6 +100,14 @@ Normal unlimited execution checks cancellation, explicit watchdog expiry and fat
 
 Built-in GPIO imports and UART instructions share the same execution services as linked native libraries. `add arduino TFT_eSPI` installs the pinned Arduino library and its binding recipe; `bind` discovers supported functions from a C/C++ header using Clang. The AOT build verifies package imports against generated signature metadata, compiles the selected wrappers and library sources, and links their Rust registry into the executable. Target-only libraries fail explicitly on a host without an implementation. See the [native library guide](native-libraries-guide.md) for supported signatures, ownership, and examples.
 
+## Host test builds
+
+Use a release emitter and the matching runtime when comparing native output. Set `UVM_REQUIRE_LLVM=1` for comparisons so missing LLVM tools fail the test. Keep heavy native suites serial. Use `UVM_TEST_AOT_NO_BUILD=1` only after building both host binaries from the current tree.
+
+For a change to code generation, compare the [escaping-record fixture](../tests/fixtures/escaping-record/main.ts) with the generated IR. The census uses the host target triple and native layout. Inspect the changed helper sites before accepting a new baseline with `node tools/escaping-record-baseline.mjs --update`. Then run the fixture's instruction-budget comparisons. A count of static call sites cannot establish a speedup.
+
+For target timings see [board sessions](profiling-guide.md#board-sessions).
+
 ## Check the toolchain
 
 ```sh

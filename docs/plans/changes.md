@@ -4086,3 +4086,9 @@ Variadic extrema compare signed and unsigned winners before wrapping. Integer si
 ### NG5-D overwrite and escaping record fixture (2026-12-16)
 
 Resolve an unknown MOVE length once in the existing overwrite function after its equality shortcut. The fixture generator now supplies the same layout and host triple as the linker. Its fixed IR went from 658 to 574 application helper sites across 20 functions (58 fewer const, 10 move, 2 set_bool, 14 set_number). The escaping-record alias, override, exception and instruction-budget comparison passed, along with the prelude test and two allocation checks. This counts emitted sites, not time saved.
+
+### T6 and T7 controlled sessions (2026-12-16)
+
+Use separate offline preparation, capture and replay commands. Verify each pin using a clean registered worktree, refuse forbidden sources, compare all flash segments under the output lock, allow a brief USB disconnect and stop on a changed device. Compare ordered pairs only for flagged cases. Restore a freshly verified test-mode Display package and require its active snapshot. Keep evidence in the session for review. No full flash backup or NVS restore. The example uses 1dec344fc, identical in executable sources to d97ed7c04.
+
+Eleven board-kit fixtures, seven upload checks and seven fake-serial checks passed. Both linked async trials passed the image-pair check. Historical timings replayed without new serial access. Hardware acceptance, offline media, floor, parity, race, reset and soak trials remain outstanding. See the profiling guide.

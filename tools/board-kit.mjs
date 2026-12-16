@@ -1,0 +1,365 @@
+#!/usr/bin/env node
+// SilicTS offline comparisons and controlled board sessions. Project license not selected.
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, compareSuite,
+	parseCapture, renderReport } from './board-kit-analysis.mjs';
+import { allowed, buildImage, checkImage, createFolder, existing, key, output, readJson, requireKit,
+	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
+import { uploadFirmware } from './upload-firmware.mjs';
+import { withHostLock } from './host-lock.mjs';
+import { decodeOutput } from './protocol.mjs';
+import { ensureEspTools } from './setup-esp.mjs';
+
+const roles = ['control', 'candidate', 'candidate', 'control'];
+const targets = { COM46: 'ES3C28P', COM8: 'uvm-esp32s3-reference' };
+const defaultNames = ['main', 'extended', 'async'];
+const captureTool = join(root, 'tools', 'board_capture.py');
+const raw = file => readFileSync(allowed(file));
+
+export function plan(config) {
+	allowed(JSON.stringify(config));
+	const { board, suites, wave } = config;
+	requireKit(Number.isSafeInteger(wave) && wave > 0 && Object.hasOwn(targets, board.port) &&
+		targets[board.port] === board.profile, 'Invalid board profile or wave');
+	const names = new Set(), images = new Map(), batches = [];
+	const target = board.profile;
+	function add(name, source, commit, options = {}) {
+		validateSource(source);
+		requireKit(!images.has(key(name)), 'Repeated board image');
+		images.set(name, { name, source, commit, target, ...options });
+		return name;
+	}
+	for (const suite of suites) {
+		const { name, source, final, rounds, timeoutSec } = suite;
+		requireKit(!names.has(key(name)) && source.startsWith('examples/benchmark/') &&
+			/^BENCH [0-9]+ [a-zA-Z0-9_-]+$/.test(final) && rounds?.[0] === 2 &&
+			Number.isSafeInteger(rounds[1]) && rounds[1] >= 26 && Number(final.split(' ')[1]) > rounds[1] &&
+			Number.isSafeInteger(timeoutSec) && timeoutSec >= 10 && timeoutSec <= 1800,
+			'Expected a benchmark with 25 or more measured rounds and a later final marker');
+		names.add(name);
+		for (const role of ['control', 'candidate']) add(name + '-' + role, source, config.commits[role]);
+		batches.push({ name, suite, images: roles.map(role => name + '-' + role) });
+		if (suite.placementTrial) {
+			requireKit(name === 'async' && source === 'examples/benchmark/async.ts' && target === 'ES3C28P',
+				'Placement trials require ES3C28P async');
+			for (const placement of ['flash', 'iram']) add('async-' + placement, source, config.commits.candidate, { placement });
+			batches.push({ name: 'placement', suite, images: ['async-flash', 'async-iram', 'async-iram', 'async-flash'] });
+		}
+		for (const stage of config.stages ?? []) {
+			add(name + '-' + key(stage.name), source, stage.commit);
+		}
+	}
+	requireKit(names.size > 0 && !names.has('placement') && !names.has('constructor'), 'Invalid board suites');
+	const restore = add('display-restore', 'examples/display/main.ts', config.commits.candidate, { testMode: true });
+	const workloads = (config.workloads ?? []).map(spec => {
+		const { name, source, durationSec, profileIntervalMs } = spec;
+		requireKit(Number.isSafeInteger(durationSec) && durationSec > 0 && durationSec <= 1800 &&
+			/^examples\/(timers|widgets|smart-hub)\/main\.ts$/.test(source), 'Invalid workload');
+		return { name, capture: { durationSec, timeoutSec: durationSec + 60, script: spec.script ?? [], profileIntervalMs },
+			images: ['control', 'candidate'].map(role => add('work-' + name + '-' + role, source, config.commits[role],
+				{ testMode: true, profile: !!profileIntervalMs, external: !!spec.external })) };
+	});
+	return { images, batches, restore, workloads };
+}
+
+export function confirmDisplay(bytes) {
+	const frames = decodeOutput(bytes);
+	const snapshot = frames.filter(f => f.type === 'snapshot').at(-1);
+	requireKit(!frames.some(f => f.type === 'error') && snapshot && !snapshot.disposed && !snapshot.faulted &&
+		displayLabels.every(label => JSON.stringify(snapshot.widgets).includes(label)), 'Display restoration was not confirmed');
+}
+const displayLabels = ['Tap here', 'Reset count', 'Brightness'];
+
+export async function guardedSession(check, run, restore) {
+	let touched = false;
+	const touch = async action => { await check(); touched = true; return action(); };
+	try {
+		return await run(touch);
+	} finally {
+		if (touched) {
+			await check();
+			await restore();
+		}
+	}
+}
+
+export function reanalyze(folder, format) {
+	requireKit(['ng1', 'native-gap'].includes(format), 'Choose ng1 or native-gap');
+	const load = file => raw(existing(folder, file));
+	return Object.fromEntries(defaultNames.map(name => {
+		if (format === 'ng1') {
+			const runs = ['ctrl', 'cand'].map(role => load('runs/' + name + '-' + role + '/' + name + '-' + role + '-console.bin'));
+			return [name, compareSuite({ name }, runs)];
+		}
+		const runs = { silicTS: parseCapture(load('silicts-' + name + '/silicts-' + name + '-console.bin'), { name }) };
+		for (const mode of ['c', 'cpp', 'cpp-int']) {
+			const file = 'raw/' + (name === 'main' ? 'adaptive' : name) + '-' + mode + '.log';
+			runs[mode] = parseCapture(load(file), { name });
+		}
+		return [name, runs];
+	}));
+}
+
+function selectedImages(batch, spec) {
+	return batch.images.map((name, index) => ({ name, id: batch.name + '-' + index, capture: spec ?? {
+		final: batch.suite.final, timeoutSec: batch.suite.timeoutSec, rounds: batch.suite.rounds, cases: batch.suite.cases,
+	} }));
+}
+
+export function inspectPair(a, b, placement = false) {
+	requireKit(a.cacheKiB === b.cacheKiB && a.spec.target === b.spec.target &&
+		a.spec.source === b.spec.source, 'Mismatched pair');
+	if (placement) {
+		requireKit(a.package === b.package && a.spec.commit === b.spec.commit && a.trial?.placement === 'flash' &&
+			b.trial?.placement === 'iram' && a.trial.fingerprint && a.trial.fingerprint === b.trial.fingerprint &&
+			Number.isSafeInteger(b.trial.bytes) && b.trial.bytes > 0 && b.trial.bytes <= 4096, 'Unmatched placement trial');
+	}
+}
+
+function verifiedRun(dir, id, spec) {
+	const record = readJson(existing(dir, key(id) + '.json'));
+	requireKit(record.name === spec.name && record.commit === spec.commit, 'Capture belongs to another image');
+	const bytes = raw(existing(dir, record.file));
+	requireKit(record.sha256 === sha256(bytes), 'Capture changed after recording');
+	return { bytes, record };
+}
+
+export function analyze(config, dir) {
+	const { images, batches } = plan(config);
+	const data = Object.create(null), records = new Map();
+	const seal = readJson(existing(dir, 'session.json'));
+	requireKit(seal.drift?.historical?.passed === true && seal.drift?.repeat?.passed === true, 'Missing control checks');
+	requireKit(seal.config === sha256(JSON.stringify(config)) && seal.restored, 'Unconfirmed or different session');
+	function samples(batch) {
+		return selectedImages(batch).map(({ name, id }) => {
+			const { bytes, record } = verifiedRun(dir, id, images.get(name));
+			requireKit(seal.images[name].binary === record.binary, 'Image digest changed between runs');
+			records.set(name, seal.images[name]);
+			return parseCapture(bytes, batch.suite);
+		});
+	}
+	for (const batch of batches) data[batch.name] = samples(batch);
+	const report = analyzeSession(config, data);
+	report.attribution = {};
+	for (const suite of config.suites) {
+		const flags = report.flags.filter(id => id.startsWith(suite.name + ':'));
+		if (!flags.length) continue;
+		const stages = stagePairs(config, suite).map(batch => ({
+			stage: batch.stage, report: compareSuite(suite, samples(batch), config),
+		}));
+		for (const flag of flags) report.attribution[flag] = attributeCase(flag, stages);
+	}
+	report.drift = seal.drift;
+	if (data.placement) {
+		const suite = config.suites.find(s => s.name === 'async');
+		report.placement = compareSuite(suite, data.placement);
+		inspectPair(records.get('async-flash'), records.get('async-iram'), true);
+	}
+	return report;
+}
+
+function commonLock(port) {
+	const git = runTool('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim();
+	const parent = resolve(git, '..');
+	return join(createFolder(parent, 'out'), port.toLowerCase() + '.lock');
+}
+
+// Attribute each flagged suite to the first stage that regresses against
+// its predecessor. A later stage can erase a prior regression.
+export function stagePairs(config, suite) {
+	if (!config.stages?.length) return [];
+	const chain = [...config.stages.map(s => key(s.name)), 'candidate'];
+	return chain.map((stage, i) => {
+		const before = suite.name + '-' + (chain[i - 1] ?? 'control');
+		const after = suite.name + '-' + stage;
+		return { stage, suite, name: key('stage-' + suite.name + '-' + i), images: [before, after, after, before] };
+	});
+}
+
+function requireFreeze(images) {
+	for (const spec of images.values()) requireKit(/^[0-9a-f]{40}$/.test(spec.commit), 'Pin each build to a full commit first');
+}
+
+function serial(python, action, data) {
+	try {
+		const result = runTool(python, ['-B', captureTool, action], { input: JSON.stringify(data),
+			timeout: ((data.timeoutSec ?? 10) + 40) * 1000, stdio: ['pipe', 'pipe', 'pipe'] });
+		requireKit(JSON.parse(result).ok, 'Missing capture confirmation');
+	} catch {
+		throw new Error('Serial ' + action + ' failed. Check the pinned USB identity or inspect the local capture.');
+	}
+}
+
+async function runSession(config, base, session) {
+	const { board } = config;
+	const { batches, images, restore, workloads } = plan(config);
+	requireFreeze(images);
+	const { python } = await ensureEspTools();
+	const { port } = board;
+	const [identityPath, id] = board.identity.split('#');
+	requireKit(identityPath.endsWith('boards.local.json') && id, 'Use a private boards.local.json identity');
+	const identity = readJson(output(identityPath))[key(id)];
+	requireKit(identity && identity.serial && Number(identity.vid) === 0x303a && Number(identity.pid) === 0x1001,
+		'Missing expected ESP32-S3 USB identity');
+	const request = { port, identity };
+	const dirs = new Map(), records = Object.create(null);
+	// Refuse a partial or incompatible freeze before checking the serial port.
+	for (const [name, spec] of images) {
+		sourceTree(spec);
+		const dir = existing(base, join(name, 'device'));
+		dirs.set(name, dir);
+		records[name] = await checkImage(dir, spec);
+	}
+	for (const batch of batches) inspectPair(...batch.images.slice(0, 2).map(n => records[n]), batch.name === 'placement');
+	const primary = batches[0];
+	const stored = parseCapture(raw(output(config.driftCapture)), primary.suite);
+	const folder = join(base, key(session));
+	mkdirSync(folder);
+	await withHostLock({ python, path: commonLock(port), label: 'SilicTS wave ' + config.wave + ' ' + port,
+		waitSec: (board.maxWaitMin ?? 15) * 60 }, async check => {
+		const identify = async () => {
+			check();
+			serial(python, 'check', { ...request, waitSec: 30 });
+		};
+		async function flash(name) {
+			const directory = dirs.get(name), spec = images.get(name);
+			const verify = async () => {
+				requireKit(JSON.stringify(await checkImage(directory, spec)) === JSON.stringify(records[name]),
+					'Frozen image changed before upload');
+				await identify();
+			};
+			await verify();
+			// The uploader calls verify under its output lock before probing
+			// and again after probing, immediately before writing segments.
+			let result;
+			try {
+				result = await uploadFirmware({ directory, port, baud: 460800 }, { record: records[name], check: verify });
+			} catch {
+				throw new Error('Upload or verification failed for ' + name);
+			}
+			requireKit(result.uploaded && result.verification.target === board.profile, 'Upload was not confirmed');
+		}
+		function record({ name, id, capture }, attempt) {
+			check();
+			const file = key(id) + '-' + attempt + '.bin';
+			serial(python, 'capture', { ...capture, output: join(folder, file), ...request });
+			return { bytes: raw(join(folder, file)), file };
+		}
+		async function take(touch, job, suite) {
+			for (let attempt = 1; attempt <= 2; attempt++) {
+				await touch(() => flash(job.name));
+				try {
+					const { bytes, file } = record(job, attempt);
+					const result = suite && parseCapture(bytes, suite);
+					writeJson(join(folder, job.id + '.json'), { name: job.name, commit: images.get(job.name).commit,
+						binary: records[job.name].binary, sha256: sha256(bytes), file });
+					return result;
+				} catch (error) {
+					if (attempt === 2) throw error;
+					await delay(1000);
+				}
+			}
+		}
+		const drift = await guardedSession(identify, async touch => {
+			const first = selectedImages(primary)[0];
+			const today = await take(touch, { ...first, id: 'drift' }, primary.suite);
+			const status = checkDrift(primary.suite, stored, today);
+			requireKit(status.passed, 'Control drift exceeds one percent');
+			const aa = checkDrift(primary.suite, today, await take(touch, { ...first, id: 'repeat' }, primary.suite), { aa: true });
+			requireKit(aa.passed, 'Control repeat exceeds half a percent');
+			const flagged = [];
+			for (const batch of batches) {
+				const samples = [];
+				for (const job of selectedImages(batch)) samples.push(await take(touch, job, batch.suite));
+				if (batch.name !== 'placement' && compareSuite(batch.suite, samples, config).flags.length)
+					flagged.push(batch.suite);
+			}
+			for (const work of workloads) for (const job of selectedImages(work, work.capture)) await take(touch, job);
+			for (const suite of flagged) for (const batch of stagePairs(config, suite)) {
+				inspectPair(records[batch.images[0]], records[batch.images[1]]);
+				for (const job of selectedImages(batch)) await take(touch, job, suite);
+			}
+			return { historical: status, repeat: aa };
+		}, async () => {
+			await flash(restore);
+			const { bytes } = record({ id: 'restore', capture: { confirm: displayLabels, timeoutSec: 45 } }, 1);
+			confirmDisplay(bytes);
+		});
+		writeJson(join(folder, 'session.json'), { config: sha256(JSON.stringify(config)), images: records, drift, restored: true });
+	});
+}
+
+
+async function main() {
+	const { positionals: [command], values } = parseArgs({ allowPositionals: true, options: {
+		config: { type: 'string' }, session: { type: 'string' }, only: { type: 'string' }, legacy: { type: 'string' },
+		format: { type: 'string' }, case: { type: 'string' }, offline: { type: 'boolean' }, evidence: { type: 'string' },
+	} });
+	if (command === 'reanalyze') {
+		const results = reanalyze(allowed(values.legacy), values.format);
+		for (const [name, report] of Object.entries(results)) console.log(name, report.geomean ?? Object.keys(report.silicTS.cases).length);
+		return;
+	}
+	requireKit(values.config && ['plan', 'build', 'run', 'analyze', 'attribute'].includes(command), 'Expected plan/build/run/analyze/attribute --config FILE');
+	requireKit(!values.offline || command === 'analyze', '--offline applies to analysis only');
+	requireKit(!(values.only && command !== 'build'), 'Only build accepts a partial image selection');
+	const config = readJson(values.config);
+	requireKit(!values.evidence || command === 'analyze', 'Evidence needs a finished session');
+	const { images, batches, workloads } = plan(config);
+	const baseName = key(config.freeze);
+	if (command === 'plan') {
+		const runs = 3 + 4 * batches.length + 2 * workloads.length;
+		const expected = batches.reduce((sum, b) => sum + 4 * b.suite.timeoutSec, 2 * batches[0].suite.timeoutSec + 45)
+			+ workloads.reduce((sum, w) => sum + 2 * w.capture.timeoutSec, 0);
+		console.log('Planned captures', runs, 'maximum minutes before uploads and retries', Math.ceil(expected / 60));
+		for (const [name, spec] of images) console.log(name, spec.commit, existsSync(join(root, 'out', 'waves', baseName, name, 'device', 'image.json')) ? 'prepared' : 'missing');
+		return;
+	}
+	requireFreeze(images);
+	const base = createFolder(createFolder(existing(root, 'out'), 'waves'), baseName);
+	if (command === 'build') {
+		const selected = values.only?.split(',') ?? Array.from(images.keys());
+		requireKit(selected.length && selected.every(name => images.has(name)), 'No matching image selection');
+		for (const name of selected) await buildImage(base, images.get(name));
+		return;
+	}
+	const session = key(values.session);
+	if (command === 'run') return runSession(config, base, session);
+	const dir = existing(base, session);
+	if (command === 'attribute') {
+		const { attribution } = analyze(config, dir);
+		requireKit(Object.hasOwn(attribution, values.case), 'Expected a flagged suite:case');
+		console.log(attribution[values.case] ?? 'No confirmed stage');
+		return;
+	}
+	const report = analyze(config, dir);
+	if (values.evidence) {
+		const meta = readJson(output(values.evidence));
+		const { images: built } = readJson(existing(dir, 'session.json'));
+		const info = built['async-iram'];
+		requireKit(report.placement && info && meta.session === session && meta.config === sha256(JSON.stringify(config)),
+			'Missing matching placement evidence');
+		const evidence = asyncPlacementEvidence({ board: config.board.profile, cpuMhz: 240, cacheKiB: info.cacheKiB,
+			fingerprint: info.trial.fingerprint.replace(/^sha256:/, ''), iramBytes: info.trial.bytes,
+			workloads: meta.workloads, applications: meta.applications }, report.placement);
+		// Review workload provenance and the memory reserve before promotion.
+		writeJson(join(dir, 'async-hot-path-evidence.json'), evidence);
+	}
+	const markdown = renderReport(report);
+	writeFileSync(join(dir, 'report.json'), JSON.stringify(report, null, '\t') + '\n');
+	writeFileSync(join(dir, 'report.md'), markdown);
+	console.log(markdown);
+	if (!report.passed) process.exitCode = 1;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+	main().catch(error => {
+		// Process errors can include captured device output or USB identifiers.
+		console.error(error.status !== undefined || error.stdout || error.stderr ? 'Board subprocess failed' : error.message);
+		process.exitCode = 1;
+	});
+}

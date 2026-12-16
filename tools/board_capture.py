@@ -289,7 +289,14 @@ def run(action, job, serial, ports):
     require(isinstance(job, dict))
     expected = identity(job)
     if action == 'check':
-        require(present(expected, ports), 'verified USB port absent')
+        # A failed upload can detach the native USB port briefly. Wait only
+        # for absence. present() rejects a replacement device immediately.
+        wait = job.get('waitSec', 0)
+        require(type(wait) is int and 0 <= wait <= 30)
+        deadline = time.monotonic() + wait
+        while not present(expected, ports):
+            require(time.monotonic() < deadline, 'verified USB port absent')
+            time.sleep(0.1)
         return {'ok': True}
     require(action == 'capture')
     session = Session(job)

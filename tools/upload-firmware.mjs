@@ -2,7 +2,7 @@
 // uVM explicit firmware upload command. Project license not selected.
 import { lstat, open, readFile, unlink } from 'node:fs/promises';
 import { dirname, resolve, join, basename } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { ensureEspTools } from './setup-esp.mjs';
 import { verifyFirmware } from './verify-firmware.mjs';
@@ -113,7 +113,7 @@ function run(file, args, env, capture = false) {
 }
 
 /** Explicit upload only: builds never call this function and no serial device is selected implicitly. */
-export async function uploadFirmware(options) {
+export async function uploadFirmware(options, frozen) {
 	const directory = resolve(options.directory);
 	const lockPath = join(directory, '.build.lock');
 	await assertFirmwareOutputPath(directory, lockPath);
@@ -125,7 +125,15 @@ export async function uploadFirmware(options) {
 		await lock.writeFile(String(process.pid));
 		const tools = await ensureEspTools();
 		const segments = await prepareFlashSegments(directory);
-		const verification = await verifyFirmware(directory, tools);
+		// Pinned controls use their own verifier. ABI and prelude identities
+		// must match the revision that actually built each image.
+		let verify = verifyFirmware;
+		if (frozen) {
+			const { sourceTree } = await import('./board-kit-images.mjs');
+			const tree = sourceTree(frozen.record.spec);
+			verify = (await import(pathToFileURL(join(tree, 'tools/verify-firmware.mjs')).href)).verifyFirmware;
+		}
+		const verification = await verify(directory, tools);
 		const args = buildFlashArgs(options, segments);
 		console.log(`Verified ${verification.mode} firmware: ${directory}`);
 		console.log(`Board: ${verification.target}; console: ${verification.console?.transport ?? 'legacy USB'} (configured during firmware build)`);
@@ -135,12 +143,19 @@ export async function uploadFirmware(options) {
 			console.log(JSON.stringify({ executable: tools.python, arguments: args }, null, '\t'));
 			return { verification, segments, uploaded: false };
 		}
+		if (frozen) {
+			if (verification.target !== frozen.record.spec.target) throw new Error('Unexpected board revision');
+			await frozen.check();
+		}
 		console.log(`Checking ESP32-S3 on ${options.port}...`);
 		const probe = run(tools.python, ['-m', 'esptool', '--chip', 'esp32s3', '--port', options.port, '--after', 'no_reset', 'flash_id'], tools.env, true);
-		process.stdout.write(probe);
+		if (!frozen) process.stdout.write(probe);
 		const board = validateConnectedBoard(probe, verification.hardware ?? verification.target);
 		console.log(`Uploading to ${options.port} at ${options.baud} baud; only the listed flash regions are replaced.`);
-		run(tools.python, args, tools.env);
+		// The kit checks every segment and the USB identity again while
+		// this uploader still holds the output lock, immediately before I/O.
+		if (frozen) await frozen.check();
+		run(tools.python, args, tools.env, Boolean(frozen));
 		console.log(`Firmware uploaded and verified on ${options.port}; board reset requested.`);
 		return { verification, segments, board, uploaded: true };
 	} finally { await lock.close(); await unlink(lockPath); }

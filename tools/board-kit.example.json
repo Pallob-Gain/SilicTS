@@ -1,0 +1,75 @@
+{
+	"wave": 2,
+	"freeze": "wave-two",
+	"board": {
+		"profile": "ES3C28P",
+		"port": "COM46",
+		"identity": "out/board-kit/boards.local.json#es3c28p",
+		"maxWaitMin": 15
+	},
+	"commits": {
+		"control": "1dec344fc000e725abe8a8aa77606e372f19d19e",
+		"candidate": "pin-the-final-integration-commit"
+	},
+	"driftCapture": "out/waves/one/main-control.bin",
+	"suites": [
+		{
+			"name": "main",
+			"source": "examples/benchmark/main.ts",
+			"rounds": [2, 26],
+			"final": "BENCH 27 round-ms",
+			"timeoutSec": 300,
+			"targetImprovement": true
+		},
+		{
+			"name": "extended",
+			"source": "examples/benchmark/extended.ts",
+			"rounds": [2, 26],
+			"final": "BENCH 27 round-ms",
+			"timeoutSec": 300,
+			"targetImprovement": true
+		},
+		{
+			"name": "async",
+			"source": "examples/benchmark/async.ts",
+			"rounds": [2, 26],
+			"final": "BENCH 44 async-steady-us",
+			"timeoutSec": 300,
+			"targetImprovement": true,
+			"placementTrial": true
+		}
+	],
+	"noise": {
+		"absoluteUs": 0.1
+	},
+	"frequent": [
+		"empty-loop",
+		"direct-call",
+		"method-call",
+		"closure-call",
+		"class-field-read",
+		"class-field-write",
+		"object-field-read",
+		"array-index-read",
+		"array-index-write",
+		"array-push-pop",
+		"string-equals",
+		"buffer-index-read",
+		"buffer-readInt16LE",
+		"clock-read",
+		"async-short-us",
+		"async-steady-us"
+	],
+	"gates": [
+		{ "stage": "NG3", "case": "main:array-push-pop", "cycles": 60 },
+		{ "stage": "NG3", "case": "main:clock-read", "cycles": 330 },
+		{ "stage": "NG3", "case": "extended:generator-for-of", "cycles": 36 },
+		{ "stage": "NG3", "case": "extended:map-for-of-256", "cycles": 530 },
+		{ "stage": "NG4", "case": "async:async-first-us", "cycles": 5000 },
+		{ "stage": "NG4", "case": "async:async-short-us", "cycles": 500 },
+		{ "stage": "NG4", "case": "async:async-steady-us", "cycles": 300 },
+		{ "stage": "NG4", "case": "extended:async-for-await", "cycles": 2000 },
+		{ "stage": "NG5", "case": "main:string-equals", "cycles": 40 },
+		{ "stage": "NG5", "case": "main:string-concat", "cycles": 120 }
+	]
+}

@@ -15,3 +15,27 @@ Counters belong to one runtime owner. Explicit worker threads have separate runt
 Storage is bounded by the package's 4,096-function limit and 32 active call frames. Names are taken from the verified package when the host requests a snapshot. Timings use the platform's monotonic `Instant`; nanosecond units do not imply nanosecond clock resolution.
 
 For device performance comparisons, use the same application input and build settings, separate warm-up samples, and exclude serial logging from timed regions. [The native-call example](../examples/native-calls/README.md) compares direct helper calls, inline arithmetic, ordinary array mapping and an indexed loop. The interpreter remains useful for correctness comparisons; its timings do not predict native firmware performance.
+
+## Board sessions
+
+Use a private copy of [the session template](../tools/board-kit.example.json) under `out/`. The template covers the main, extended and async suites and an isolated placement comparison. Its full candidate commit, historical control capture and local USB identity must be supplied before a run. The control pin is the tested NG1 revision. The subsequent system-heap decision changed documentation only.
+
+1. Keep clean Git worktrees available at every pinned revision, including optional stage commits. Assign a new `freeze` name for each experiment. Use a fresh `--session` name for each capture.
+2. Store the USB VID, PID and serial as `vid`, `pid` and `serial` in the named entry of the ignored `boards.local.json` file. Keep that file, firmware and raw logs private. A run on the reference device requires its own configuration and controls.
+3. Plan the session and build offline. A build never opens the port. Use `build --only main-candidate` to prepare one missing image. The kit verifies each image with the pinned toolchain, records the source map, package and individual flash segment hashes and refuses to overwrite an earlier freeze.
+4. Run only after preparing all controls and checking the board identity. The run takes the main checkout's port lock, verifies control drift and repeatability, and alternates control, candidate, candidate, control. A bad capture gets one retry. If a frequent operation regresses, optional `stages` entries with `name` and `commit` enable comparisons with the preceding revision.
+5. The kit restores a separately verified test-mode Display image and checks a live snapshot. It never restores a full raw flash dump. A different USB identity aborts the upload. Confirm the board manually after an interruption or lost connection.
+
+```powershell
+node tools/board-kit.mjs plan --config out/session.json
+node tools/board-kit.mjs build --config out/session.json
+# Only the next command accesses hardware.
+node tools/board-kit.mjs run --config out/session.json --session overnight
+node tools/board-kit.mjs analyze --offline --config out/session.json --session overnight
+```
+
+Review `report.json` and `report.md` in the session directory under `out/waves/<freeze>/`. The timing verdict covers configured cases only. For stage attribution use `attribute --config out/session.json --session overnight --case main:string-equals`. Replay an archived NG1 directory with `reanalyze --legacy <directory> --format ng1`. The native-gap replay takes the `board` directory and `--format native-gap`.
+
+The isolated flash and IRAM builds must have matching package and object fingerprints. Placement evidence stays in the session directory for review. It cannot enable IRAM automatically. Review the matched workload timings and measured minimum free internal memory for every application before any change to production placement.
+
+Keep private network and audio applications outside the kit. It admits only explicitly listed benchmark and UI sources. The template omits the separate floor, control-word, soak, reset, parity and offline media trials. Include those in the wave review before declaring target acceptance.

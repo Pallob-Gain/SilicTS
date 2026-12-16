@@ -58,6 +58,12 @@ class BoardCaptureTests(unittest.TestCase):
         for ports in ([], [DEVICE, DEVICE], [SimpleNamespace(**{**vars(DEVICE), 'serial_number': None})]):
             with self.assertRaises(kit.CaptureError):
                 kit.run('check', BOARD, serial, lambda: ports)
+        with unittest.mock.patch.object(kit.time, 'sleep') as sleep:
+            kit.run('check', {**BOARD, 'waitSec': 1}, serial, Mock(side_effect=[[], [DEVICE]]))
+            sleep.assert_called_once()
+            with self.assertRaises(kit.CaptureError):
+                kit.run('check', {**BOARD, 'waitSec': 1}, serial, lambda: [DEVICE, DEVICE])
+            sleep.assert_called_once()
         serial.Serial.assert_not_called()
         port = serial.Serial.return_value
         port.open.side_effect = [OSError(), None]
