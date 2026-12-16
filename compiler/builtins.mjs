@@ -9,22 +9,22 @@ export const standardLibraryFile = path.join(sdkDirectory, 'lib', 'silicts.d.ts'
 const globalFiles = ['buffer.d.ts', 'primitives.d.ts', 'console.d.ts', 'timers.d.ts', 'core.d.ts', 'ui.d.ts', 'aliases.d.ts'];
 const canonical = name => path.resolve(name).replaceAll('\\', '/').toLowerCase();
 
-export function rejectTrustedOverrides(virtualFiles) {
-	const root = canonical(sdkDirectory) + '/';
+export function rejectTrustedOverrides(virtualFiles, sdk = sdkDirectory) {
+	const roots = [canonical(sdkDirectory) + '/', canonical(sdk) + '/'];
 	for (const name of virtualFiles.keys()) {
 		const file = canonical(name);
-		if (file.startsWith(root))
+		if (roots.some(root => file.startsWith(root)))
 			throw new Error('Application virtual files cannot replace trusted SDK sources: ' + name);
 	}
 }
 
 // Trust is attached to declarations in selected compiler-owned sources, never
 // to a type's spelling or to the .d.ts suffix of an application dependency.
-export function createBuiltinRegistry(program, { standardLibrary = standardLibraryFile, nativeSymbols = [], nativeTypes = [] } = {}) {
+export function createBuiltinRegistry(program, { sdk = sdkDirectory, standardLibrary = path.join(sdk, 'lib/silicts.d.ts'), nativeSymbols = [], nativeTypes = [], numerics } = {}) {
 	const checker = program.getTypeChecker();
 	const resolve = symbol => symbol?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 	const owned = new Set();
-	const files = [standardLibrary, ...globalFiles.map(name => path.join(sdkDirectory, name))];
+	const files = [standardLibrary, ...globalFiles.map(name => path.join(sdk, name))];
 	for (const file of files) {
 		const source = program.getSourceFile(file);
 		if (!source) continue;
@@ -90,6 +90,7 @@ export function createBuiltinRegistry(program, { standardLibrary = standardLibra
 	mark(types.get('Promise'), 'promise');
 	mark(types.get('PromiseLike'), 'promise');
 	mark(values.get('Number'), 'number-conversion');
+	if (numerics === 'machine') mark(values.get('f64'), 'number-conversion');
 	mark(values.get('Array'), 'array-constructor');
 	mark(member('Promise', 'resolve'), 'promise-resolve');
 	mark(member('Object', 'create'), 'object-create');
@@ -123,7 +124,7 @@ export function createBuiltinRegistry(program, { standardLibrary = standardLibra
 		['json/types.ts', 'JsonValue', 'json-value'],
 		['json/base64.ts', 'Base64', 'json-base64'],
 	]) {
-		const file = path.join(sdkDirectory, relative), source = program.getSourceFile(file);
+		const file = path.join(sdk, relative), source = program.getSourceFile(file);
 		if (!source) continue;
 		if (source.text !== fs.readFileSync(file, 'utf8')) throw new Error('Trusted SDK source contents were replaced: ' + file);
 		const module = checker.getSymbolAtLocation(source);
@@ -142,7 +143,7 @@ export function createBuiltinRegistry(program, { standardLibrary = standardLibra
 		['http/index.ts', 'Response', 'render', 1],
 		['http/index.ts', 'Request', 'json', 0],
 	]) {
-		const file = path.join(sdkDirectory, relative), source = program.getSourceFile(file);
+		const file = path.join(sdk, relative), source = program.getSourceFile(file);
 		if (!source) continue;
 		if (source.text !== fs.readFileSync(file, 'utf8')) throw new Error('Trusted SDK source contents were replaced: ' + file);
 		const module = checker.getSymbolAtLocation(source);
@@ -158,7 +159,7 @@ export function createBuiltinRegistry(program, { standardLibrary = standardLibra
 		standardSource, intrinsics,
 		isStandardSource: source => source === standardSource,
 		isOwnedSource: source => owned.has(source),
-		isPrimitiveSymbol: symbol => !!symbol?.declarations?.length && symbol.declarations.every(node => node.getSourceFile() === program.getSourceFile(path.join(sdkDirectory, 'primitives.d.ts'))),
+		isPrimitiveSymbol: symbol => !!symbol?.declarations?.length && symbol.declarations.every(node => node.getSourceFile() === program.getSourceFile(path.join(sdk, 'primitives.d.ts'))),
 		isGlobal: (node, name) => {
 			if (!ts.isIdentifier(node) || node.text !== name) return false;
 			const symbol = resolve(checker.getSymbolAtLocation(node));

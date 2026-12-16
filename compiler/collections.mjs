@@ -1,5 +1,6 @@
 // SilicTS bounded Map, Set, and built-in iteration. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
@@ -136,9 +137,10 @@ export class CollectionLanguage {
 			if(['get','has','delete','clear','keys','values','entries'].includes(name))return false;
 			if(name!=='set'||!ts.isExpressionStatement(call.parent)||call.arguments.length!==2)return true;
 			const value=call.arguments[1],actual=checker.getTypeAtLocation(value);
-			const allowed=(type.flags===ts.TypeFlags.Number?ts.TypeFlags.NumberLike:ts.TypeFlags.BooleanLike)
+			const numeric = numericRepresentation(type).exact;
+			const allowed=(numeric ? 0 : ts.TypeFlags.BooleanLike)
 				|ts.TypeFlags.Null|ts.TypeFlags.Undefined;
-			return !ordinary(value)||!(actual.isUnion()?actual.types:[actual]).every(part=>part.flags&allowed);
+			return !ordinary(value)||!(actual.isUnion()?actual.types:[actual]).every(part => (part.flags & allowed) || (numeric && numericRepresentation(part).like));
 		};
 		const closed=!escapes(source);
 		this.closedMaps.set(target,closed?type:null);
@@ -156,7 +158,7 @@ export class CollectionLanguage {
 		const args=checker.getTypeArguments(owner);
 		if(args.length!==2)return;
 		const type=checker.getNonNullableType(args[1]);
-		if(type.flags!==ts.TypeFlags.Number&&type!==checker.getBooleanType())return;
+		if(!numericRepresentation(type).exact&&type!==checker.getBooleanType())return;
 		if(this.closedScalarMap(node.expression.expression,type))return type;
 	}
 	// Only one read per loop, with two private scalar slots. A const receiver
@@ -186,7 +188,11 @@ export class CollectionLanguage {
 			read={node,initial};
 			return true;
 		};
-		const scalar=n=>ts.isIdentifier(n)&&!!(checker.getTypeAtLocation(n).flags&(ts.TypeFlags.NumberLike|ts.TypeFlags.BooleanLike));
+		const scalar = n => {
+			if (!ts.isIdentifier(n)) return false;
+			const type = checker.getTypeAtLocation(n);
+			return numericRepresentation(type).like || !!(type.flags & ts.TypeFlags.BooleanLike);
+		};
 		const safe=n=>{
 			if(!n||literal(n)||scalar(n))return true;
 			if(ts.isParenthesizedExpression(n)||ts.isExpressionStatement(n))return safe(n.expression);
@@ -199,7 +205,7 @@ export class CollectionLanguage {
 			if(op===k.QuestionQuestionToken){
 				const type=this.getValueType(n.left);
 				if(!type)return false;
-				if(type.flags===ts.TypeFlags.Number&&ts.isNumericLiteral(n.right))return query(n,n.left,'get',0);
+				if(numericRepresentation(type).exact&&ts.isNumericLiteral(n.right))return query(n,n.left,'get',0);
 				if(type===checker.getBooleanType()&&(n.right.kind===k.TrueKeyword||n.right.kind===k.FalseKeyword))
 					return query(n,n.left,'get',false);
 				return false;

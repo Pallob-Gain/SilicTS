@@ -1,5 +1,6 @@
 // SilicTS compile-time effective types and sound assignability. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { PrimitiveLanguage } from './primitives.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { resolve } from 'node:path';
@@ -90,7 +91,7 @@ export class SoundTypes {
 		else if (flags & ts.TypeFlags.Void) result.kind = 'void';
 		else if (flags & ts.TypeFlags.Undefined) result.kind = 'undefined';
 		else if (flags & ts.TypeFlags.Null) result.kind = 'null';
-		else if (flags & ts.TypeFlags.NumberLike) Object.assign(result, { kind: 'number', literal: type.value });
+		else if (numericRepresentation(type).like) Object.assign(result, { kind: 'number', literal: type.value });
 		else if (flags & ts.TypeFlags.StringLike) Object.assign(result, { kind: 'string', literal: type.value });
 		else if (flags & ts.TypeFlags.BooleanLike) Object.assign(result, { kind: 'boolean', literal: ['true','false'].includes(type.intrinsicName)?type.intrinsicName:undefined });
 		else if (flags & ts.TypeFlags.BigIntLike) result.kind = 'bigint';
@@ -566,7 +567,7 @@ export class SoundTypes {
 			return issue ?? this.assignable(target.args[2] ?? {kind:'undefined'},{kind:'undefined'},new Set(state),path+'iterator input: ') ?? (hidden?undefined:this.assignable({kind:'undefined'},completion ?? {kind:'undefined'},new Set(state),path+'iterator completion: '));
 		}
 		if (['array','tuple'].includes(source.kind) && target.kind==='object' && !target.nativeOrigin) {
-			const indices=target.type ? this.checker.getIndexInfosOfType(target.type) : [], index=indices.find(item=>item.keyType.flags & ts.TypeFlags.Number);
+			const indices=target.type ? this.checker.getIndexInfosOfType(target.type) : [], index=indices.find(item=>numericRepresentation(item.keyType).exact);
 			const properties=target.type?.getProperties() ?? [];
 			if(!target.classType && !indices.length && !properties.length && !target.type?.getCallSignatures().length && !target.type?.getConstructSignatures().length)return;
 			if(index?.isReadonly && indices.length===1 && properties.every(item=>item.name==='length' && this.property(target,item.name)?.readonly) && !target.type.getCallSignatures().length && !target.type.getConstructSignatures().length) return this.assignable(this.element(source),this.type(index.type,target.substitutions),new Set(state),path+'readonly array-like element: ');

@@ -1,5 +1,6 @@
 // SilicTS UVM38 typed JSON schema compiler. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { fitsRecordBody, reserveLayout } from './records.mjs';
 import { collectionElement, jsonProjection } from './json-projection.mjs';
 
@@ -237,7 +238,7 @@ function buildJsonSchema(compiler, source, options) {
 		else if (builtins.intrinsics.get(type.getSymbol())?.jsonBase64) node = { tag: N.BASE64 };
 		else if (f & F.Null) node = { tag: N.NULL };
 		else if (f & F.Boolean) node = { tag: N.BOOL };
-		else if (f & F.Number) node = { tag: N.NUMBER };
+		else if (numericRepresentation(type).exact) node = { tag: N.NUMBER };
 		else if (f & F.String) node = { tag: N.STRING };
 		else if (f & F.StringLiteral) node = { tag: N.TEXT, value: type.value };
 		else if (f & F.BooleanLiteral) node = { tag: N.BOOLEAN, value: type.intrinsicName === 'true' };

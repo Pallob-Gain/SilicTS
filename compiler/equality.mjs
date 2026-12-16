@@ -44,7 +44,7 @@ export class EqualityLanguage {
 		if (ts.isCallExpression(node)) {
 			if (['Number', 'String', 'Boolean', 'BigInt'].some(name => this.library.global(node.expression, name))) return true;
 			const symbol = this.compiler.checker.getSymbolAtLocation(node.expression);
-			if (this.compiler.primitiveLanguage.nameKind(symbol?.name) && symbol?.declarations?.some(item => /[/\\]sdk[/\\]primitives\.d\.ts$/i.test(item.getSourceFile().fileName))) return true;
+			if (this.compiler.primitiveLanguage.nameKind(symbol?.name) && this.compiler.primitiveLanguage.trusted(symbol)) return true;
 		}
 		return false;
 	}

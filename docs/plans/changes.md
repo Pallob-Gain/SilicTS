@@ -3755,3 +3755,59 @@ before the combined tests. Compare the final candidate with a matching
 control so changes made in N1 and NG7 do not distort the result. Keep the
 NG1 reference for context. Regular collection correctness checks stay with
 the stages that change their behavior. No firmware change on dev.
+
+## N1 front end on 2026-12-15
+
+### Step 0. Independent references
+
+The integer and rational model and a separate C++20 program provide an oracle for both target widths.
+The full reference test passed all eight checks, including 612,227 comparisons with pinned Clang.
+Review caught a contextual precision error for 64-bit integer Math inputs. Both references now keep
+those inputs in binary64. Exact nontrivial transcendental results await the step 9 library choice.
+This work is isolated on `n1-frontend` until the wave 2 integration.
+
+### Step 1. Numeric rules
+
+The pure rules module defines literal typing, constant arithmetic, promotions, conversions and interval
+transfers. Review corrected Math result kinds, restricted contextual typing to the specified branches,
+and kept typed powers out of host constant folding. The 14 focused tests passed with LLVM required,
+including 2,640 C++ type assertions. A separate review checked 267,231 range cases without mismatches.
+Production code generation remains unchanged.
+
+### Step 2. Representation and SDK selection
+
+The private development option projects the trusted f64 declaration onto binary64.
+The production compiler still emits the original UVM38 representations. Seven tests passed,
+including a generated SDK with Canvas and Video references. Against dev at f9c27e97c, 73
+tracked programs produced byte-identical packages with the default compiler and with the
+annotation rename in development mode. Two v34 fixtures using `any` retained their errors.
+The comparison uses public templates in an isolated tree. It excludes programs embedded
+in test harnesses. In particular, machine mode still needs a native element selector for
+`PackedArray<f64>` with UVM39 at steps 8 to 10. Iterator annotation sites wait for step 8.
+
+### Step 3. Generated primitive declarations
+
+`machinePrimitiveDeclarations` produces the declaration file for the step 7a SDK copy.
+Each width has a distinct optional symbol key. The trusted literal brand remains
+recoverable after generic instantiation. The file defines int and uint as i32 and u32
+aliases, integer conversion methods, parsers and typed limits. The public SDK and
+command-line defaults stay unchanged until the flip.
+
+The development checker rejects unavailable namespace members, the new checked
+signatures and constructor escapes. Review added tests for destructuring, indirect
+calls, generic bigint inputs, local shadows and declaration files. All 21 focused
+declaration, representation and standard-library tests passed. Implement checked f64
+text parsing and the pending conversions in step 9 before permitting them.
+
+### N1 declaration preview - checked text inputs (2026-12-15)
+
+The internal machine-numeric preview now rejects text inputs to f64, including
+mixed unions and constrained generic parameters. The current Number lowering
+does not enforce the promised parse errors. Numeric inputs after narrowing,
+Number(text) and the existing integer conversions remain available. The user
+language and firmware format have not switched. All four declaration tests
+passed, including the new conversion boundary cases.
+
+### N1 foundation on dev (2026-12-15)
+
+Integrated steps 0 to 3 through 451a7820e. All 44 focused tests passed with LLVM required, including the independent C++ comparisons and sound library checks. The current package and public numeric rules stay active during the migration.

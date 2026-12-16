@@ -1,5 +1,6 @@
 // SilicTS global fixed-width arithmetic lowering. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 
 const names = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64'];
@@ -40,7 +41,7 @@ export class PrimitiveLanguage {
 			for (const item of type.types) { const kind = this.typeKind(item); if (kind) return kind; }
 			// Awaited<T> and instantiated generic methods may retain the trusted
 			// brand property while dropping TypeScript's cosmetic aliasSymbol.
-			if (type.types.some(item => item.flags & ts.TypeFlags.NumberLike)) {
+			if (type.types.some(item => numericRepresentation(item).like)) {
 				for (const property of type.getProperties()) {
 					if (!this.trusted(property)) continue;
 					const declaration = property.valueDeclaration ?? property.declarations[0];
@@ -60,7 +61,7 @@ export class PrimitiveLanguage {
 		type = this.compiler.checker.getPromisedTypeOfPromise(type) ?? type;
 		fn.primitiveReturnKind = this.typeKind(type) || (!declaration.type ? this.inferredReturn(declaration) : 0);
 		fn.primitiveReturnNode = declaration;
-		fn.primitiveNumberReturn = !!declaration.type && !fn.primitiveReturnKind && !!(type.flags & ts.TypeFlags.NumberLike);
+		fn.primitiveNumberReturn = !!declaration.type && !fn.primitiveReturnKind && numericRepresentation(type).like;
 	}
 	inferredReturn(declaration, seen = new Set()) {
 		if (!declaration?.body || seen.has(declaration)) return 0;
@@ -78,7 +79,7 @@ export class PrimitiveLanguage {
 	checkNumberBoundary(target, source) {
 		if (!this.kind(source) || this.kind(target)) return;
 		const type = this.compiler.checker.getTypeAtLocation(target);
-		if (!this.typeKind(type) && (type.flags & ts.TypeFlags.NumberLike))
+		if (!this.typeKind(type) && numericRepresentation(type).like)
 			this.compiler.fail(source, 'Use Number(value) explicitly when assigning a native primitive to ordinary number');
 	}
 	checkCall(node) {
@@ -88,7 +89,7 @@ export class PrimitiveLanguage {
 			const parameter = signature.parameters[index];
 			if (!parameter || !this.kind(node.arguments[index])) continue;
 			const type = this.compiler.checker.getTypeOfSymbolAtLocation(parameter, node);
-			if (!this.typeKind(type) && (type.flags & ts.TypeFlags.NumberLike))
+			if (!this.typeKind(type) && numericRepresentation(type).like)
 				this.compiler.fail(node.arguments[index], 'Use Number(value) explicitly for an ordinary number function parameter');
 		}
 	}
@@ -219,7 +220,7 @@ export class PrimitiveLanguage {
 		if (ts.isCallExpression(node)) {
 			const symbol = checker.getSymbolAtLocation(node.expression);
 			const constructor = this.trusted(symbol) && this.nameKind(symbol.name);
-			if (constructor) {
+			if (constructor && !(symbol.name === 'f64' && this.compiler.numerics === 'machine')) {
 				if (node.arguments.length !== 1 || node.typeArguments?.length || ts.isSpreadElement(node.arguments[0])) fn.fail(node, 'Native numeric conversion requires one value');
 				const value = this.constant(fn, node.arguments[0], constructor) ?? this.convert(fn, fn.expression(node.arguments[0]), constructor, node);
 				if (expected && expected !== constructor) fn.fail(node, 'Assigning a different native primitive type requires an explicit conversion');
@@ -229,7 +230,7 @@ export class PrimitiveLanguage {
 		if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
 			const targetType = checker.getTypeFromTypeNode(node.type), asserted = this.typeKind(targetType);
 			if (asserted && this.kind(node.expression) !== asserted) fn.fail(node, 'Type assertions do not convert native numbers; use the global numeric constructor');
-			if (!asserted && (targetType.flags & ts.TypeFlags.NumberLike) && this.kind(node.expression)) fn.fail(node, 'Use Number(value) explicitly to convert a native primitive to ordinary number');
+			if (!asserted && numericRepresentation(targetType).like && this.kind(node.expression)) fn.fail(node, 'Use Number(value) explicitly to convert a native primitive to ordinary number');
 		}
 		expected ||= this.context(node);
 		const own = this.kind(node), kind = this.agree(node, expected, own);

@@ -1,5 +1,6 @@
 // SilicTS UVM38 dense numeric Array.map and Array.reduce specialization. Project license not selected.
 import ts from 'typescript';
+import { isNumberAnnotation, numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -18,15 +19,15 @@ export function numberCallback(compiler, call, numberProducer) {
 	const { checker } = compiler, reduce = call.expression.name.text === 'reduce';
 	if (call.questionDotToken || call.arguments.length !== (reduce ? 2 : 1)) return false;
 	if (call.typeArguments && !(reduce && call.typeArguments.length === 1 &&
-		call.typeArguments[0].kind === K.NumberKeyword)) return false;
+		isNumberAnnotation(compiler, call.typeArguments[0]))) return false;
 	// An explicit scalar seed keeps the empty-input path identical. An
 	// overload or annotation alone cannot prove its runtime representation.
 	if (reduce && (!numberProducer(call.arguments[1]) ||
-		checker.getTypeAtLocation(call).flags !== ts.TypeFlags.Number)) return false;
+		!numericRepresentation(checker.getTypeAtLocation(call)).exact)) return false;
 	const arrow = call.arguments[0];
 	if (!ts.isArrowFunction(arrow) || arrow.modifiers?.length || arrow.typeParameters ||
 		arrow.parameters.length < 1 || arrow.parameters.length > (reduce ? 4 : 3) ||
-		arrow.type && arrow.type.kind !== K.NumberKeyword) return false;
+		arrow.type && !isNumberAnnotation(compiler, arrow.type)) return false;
 	const body = ts.isBlock(arrow.body) ? (arrow.body.statements.length === 1 &&
 		ts.isReturnStatement(arrow.body.statements[0]) && arrow.body.statements[0].expression) : arrow.body;
 	if (!body) return false;
@@ -35,7 +36,7 @@ export function numberCallback(compiler, call, numberProducer) {
 	let index;
 	for (const [i, param] of arrow.parameters.entries()) {
 		if (!ts.isIdentifier(param.name) || param.dotDotDotToken || param.questionToken || param.initializer ||
-			(i !== sourceIndex && checker.getTypeAtLocation(param.name).flags !== ts.TypeFlags.Number)) return false;
+			(i !== sourceIndex && !numericRepresentation(checker.getTypeAtLocation(param.name)).exact)) return false;
 		const symbol = compiler.resolveSymbol(param.name);
 		if (!symbol) return false;
 		if (i === sourceIndex) sources.add(symbol);

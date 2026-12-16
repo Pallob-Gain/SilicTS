@@ -1,5 +1,6 @@
 // SilicTS enum declarations and constant enum references. No license selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 
@@ -53,7 +54,7 @@ export class EnumLanguage {
 			else {const number=this.compiler.checker.getConstantValue(member);if(typeof number!=='number')fn.fail(member,'Enum member needs a numeric or string initializer');value=fn.loadConstant(number,member);}
 			lib.set(fn,object,key,value,member);
 			const type=member.initializer?this.compiler.checker.getTypeAtLocation(member.initializer):undefined;
-			if(!type||type.flags&ts.TypeFlags.NumberLike){lib.set(fn,object,value,key,member);continue;}
+			if(!type||numericRepresentation(type).like){lib.set(fn,object,value,key,member);continue;}
 			if(type.flags&ts.TypeFlags.StringLike)continue;
 			const numeric=fn.register(member);fn.emit(OP.EQ,numeric,lib.op(fn,VALUE.TYPEOF,[value],member,false),fn.loadConstant('number',member));
 			const skip=fn.emit(OP.JUMP_FALSE,numeric);lib.set(fn,object,value,key,member);fn.patch(skip);

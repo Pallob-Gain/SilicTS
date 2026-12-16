@@ -1,5 +1,6 @@
 // SilicTS pull-driven synchronous generator lowering. No project license selected.
 import ts from 'typescript';
+import { isNumberAnnotation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { ITERATION } from './iterators.mjs';
 
@@ -10,7 +11,7 @@ import { ITERATION } from './iterators.mjs';
 function rangePlan(compiler, decl) {
     const k = ts.SyntaxKind, parameters = decl.parameters;
     if (!parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
-        !p.initializer && !p.dotDotDotToken && !p.questionToken && p.type?.kind === k.NumberKeyword)) return;
+        !p.initializer && !p.dotDotDotToken && !p.questionToken && isNumberAnnotation(compiler, p.type))) return;
     const symbols = parameters.map(p => compiler.resolveSymbol(p.name));
     if (symbols.some(s => !s) || new Set(symbols).size !== symbols.length) return;
     const strip = expr => {
@@ -88,7 +89,7 @@ function rangePlan(compiler, decl) {
             initializer.declarations.length !== 1) return;
         const variable = initializer.declarations[0];
         if (!ts.isIdentifier(variable.name) || symbol(variable.name) !== index ||
-            (variable.type && variable.type.kind !== k.NumberKeyword) || !variable.initializer) return;
+            (variable.type && !isNumberAnnotation(compiler, variable.type)) || !variable.initializer) return;
         name = variable.name;
         initial = strip(variable.initializer);
     } else {
@@ -153,7 +154,7 @@ function rangePlan(compiler, decl) {
     // and reads of a local before its initializer has completed.
     for (const local of locals) {
         const binding = symbol(local.name);
-        if (!binding || visible.has(binding) || (local.type && local.type.kind !== k.NumberKeyword) ||
+        if (!binding || visible.has(binding) || (local.type && !isNumberAnnotation(compiler, local.type)) ||
             !local.initializer || !projection(local.initializer)) return;
         visible.add(binding);
     }

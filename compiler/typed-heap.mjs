@@ -1,5 +1,6 @@
 // SilicTS closed scalar field proofs for UVM38. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { compiledNode } from './reachability.mjs';
 import { recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
@@ -177,7 +178,7 @@ function projection(compiler, call, argument, own) {
 		if (!kind || node.questionDotToken || !ts.isIdentifier(node.expression) ||
 			compiler.resolveSymbol(node.expression) !== parameter) return;
 		const type = checker.getTypeAtLocation(node);
-		if ((kind === NUMBER && type.flags === ts.TypeFlags.Number) ||
+		if ((kind === NUMBER && numericRepresentation(type).exact) ||
 			(kind === BOOL && type === checker.getBooleanType())) return { key, kind };
 	};
 	if (!ts.isBinaryExpression(expression)) {
@@ -202,12 +203,12 @@ function methodProjection(compiler, call, method, receiver, own, scalar) {
 	for (const [index, param] of method.parameters.entries()) {
 		if (!ts.isIdentifier(param.name) || param.name.text === 'this' || param.initializer ||
 			param.questionToken || param.dotDotDotToken || ts.isSpreadElement(call.arguments[index]) ||
-			checker.getTypeAtLocation(param.name).flags !== ts.TypeFlags.Number ||
+			!numericRepresentation(checker.getTypeAtLocation(param.name)).exact ||
 			scalar(call.arguments[index]) !== NUMBER) return;
 		params.set(compiler.resolveSymbol(param.name), index);
 	}
 	const stmt = method.body.statements[0], sig = checker.getSignatureFromDeclaration(method);
-	if (!sig || checker.getReturnTypeOfSignature(sig).flags !== ts.TypeFlags.Number ||
+	if (!sig || !numericRepresentation(checker.getReturnTypeOfSignature(sig)).exact ||
 		!ts.isReturnStatement(stmt) || !stmt.expression) return;
 	const expression = inner(stmt.expression);
 	if (!ts.isBinaryExpression(expression)) return;
@@ -222,7 +223,7 @@ function methodProjection(compiler, call, method, receiver, own, scalar) {
 		}
 		const key = keyOf(node);
 		if (key && node.expression.kind === K.ThisKeyword && !node.questionDotToken && own.get(key) === NUMBER &&
-			checker.getTypeAtLocation(node).flags === ts.TypeFlags.Number) return { key, kind: NUMBER };
+			numericRepresentation(checker.getTypeAtLocation(node)).exact) return { key, kind: NUMBER };
 	}
 	const left = operand(expression.left), right = operand(expression.right);
 	if (left && right && (left.key || right.key)) return { decl: method, receiver, left, right, op };
@@ -236,7 +237,7 @@ export function typedHeapSites(compiler, classes) {
 	const fields = new Map(), constructors = new Map(), uses = new Map(), roots = [], allocations = [];
 	const classUses = new Map(), closed = new Set(), literalCallbacks = [];
 	function kindOf(type) {
-		return primitive.typeKind(type) || (type.flags & ts.TypeFlags.NumberLike ? NUMBER :
+		return primitive.typeKind(type) || (numericRepresentation(type).like ? NUMBER :
 			type.flags & ts.TypeFlags.BooleanLike ? BOOL : 0);
 	}
 	const inputs = new Map(), moduleFields = new Map(), sharedInstances = new Map();
@@ -757,7 +758,7 @@ export function typedHeapSites(compiler, classes) {
 				if (key !== 'length') {
 					if (!ts.isElementAccessExpression(access)) return;
 					const index = checker.getTypeAtLocation(access.argumentExpression);
-					if (!(index.flags & ts.TypeFlags.NumberLike) && !primitive.typeKind(index)) return;
+					if (!numericRepresentation(index).like && !primitive.typeKind(index)) return;
 				}
 				if (ts.isAssignmentTarget(prop) && !(ts.isBinaryExpression(parent) && parent.left === prop &&
 					parent.operatorToken.kind === K.EqualsToken && !ts.isAssignmentTarget(parent) && scalar(parent.right) === NUMBER)) return;

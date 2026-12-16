@@ -1,6 +1,6 @@
 // SilicTS source-level cycle advisories. Project license not selected.
 import ts from 'typescript';
-import path from 'node:path';
+import { inSdkDirectory } from './sdk-selection.mjs';
 
 // A declaration graph helps authors locate possible strong back-edges. It
 // cannot certify acyclicity. Only the host verifier can remove collection.
@@ -9,7 +9,7 @@ export function referenceCycleWarnings(compiler, sdkDirectory) {
 	const owners = new Map(), warnings = [];
 	const local = node => {
 		const file = node.getSourceFile();
-		return !file.isDeclarationFile && path.relative(sdkDirectory, file.fileName).startsWith('..' + path.sep);
+		return !file.isDeclarationFile && !inSdkDirectory(sdkDirectory, file.fileName);
 	};
 	function owner(symbol) {
 		const declaration = symbol?.declarations?.find(node => ts.isInterfaceDeclaration(node) ||

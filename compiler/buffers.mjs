@@ -1,5 +1,6 @@
 // uVM binary memory language lowering. Project license not yet selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { packedCallback } from './packed-callbacks.mjs';
 import { OP } from './bytecode.mjs';
 
@@ -42,7 +43,7 @@ export class BufferLanguage {
 		const supported = (type.isUnion() ? type.types : [type]).every(item => {
 			const kind = this.kind(item);
 			return this.compiler.libraryLanguage.array(item) || (kind !== undefined && kind !== 9) ||
-				(allowLength && ((item.flags & ts.TypeFlags.NumberLike) || this.compiler.primitiveLanguage.typeKind(item)));
+				(allowLength && (numericRepresentation(item).like || this.compiler.primitiveLanguage.typeKind(item)));
 		});
 		if (!supported) this.compiler.fail(node, 'PackedArray sources require an ordinary array, typed array, packed array, or ArrayBuffer; structural ArrayLike objects are unsupported');
 	}

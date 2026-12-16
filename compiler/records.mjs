@@ -1,5 +1,6 @@
 // SilicTS packed record layout hints. Project license not selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 // Mirrors FixedField::place. Managed fields carry a root ordinal and do
 // not consume numeric bytes. Never emit an unsupported mixed body even
 // when a constructor adds fields after an inherited prefix.
@@ -32,7 +33,7 @@ export function recordLayout(compiler, node, allowMixed = false, shared = compil
 		const expression = ts.isPropertyAssignment(field) ? field.initializer : field.name;
 		const type = compiler.checker.getTypeAtLocation(expression);
 		const native = compiler.primitiveLanguage.kind(expression) || compiler.primitiveLanguage.context(expression);
-		const kind = native || ((type.flags & ts.TypeFlags.NumberLike) ? 11 : (type.flags & ts.TypeFlags.BooleanLike) ? 12 : 0);
+		const kind = native || (numericRepresentation(type).like ? 11 : (type.flags & ts.TypeFlags.BooleanLike) ? 12 : 0);
 		if (!kind) {
 			// Escaping records keep non-numeric payloads in separately
 			// traced Value slots. Never infer a scalar from an assertion.

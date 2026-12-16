@@ -1,5 +1,6 @@
 // uVM asynchronous language lowering. Project license not yet selected.
 import ts from 'typescript';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
 import { localArrow, localArrowCell, callLocalArrow } from './local-arrows.mjs';
@@ -302,9 +303,9 @@ export class AsyncLanguage {
 			|| node.parent.expression !== node) return false;
 		if (!node.arguments.length) return true;
 		const type = this.compiler.checker.getTypeAtLocation(node.arguments[0]);
-		const scalar = ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+		const scalar = ts.TypeFlags.BooleanLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
 		return (type.isUnion() ? type.types : [type]).every(t =>
-			(t.flags & scalar) !== 0 || this.compiler.primitiveLanguage.typeKind(t) !== 0);
+			numericRepresentation(t).like || (t.flags & scalar) !== 0 || this.compiler.primitiveLanguage.typeKind(t) !== 0);
 	}
 	construct(fn, node) {
 		if (this.global(node.expression, 'Promise')) {
