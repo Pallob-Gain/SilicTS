@@ -99,7 +99,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (builtins?.isType(typeAt(base), 'Float64Array')) return 'f64';
 		}
 		const decl = symbolOf(node)?.valueDeclaration;
-		if (decl?.type && !ts.isFunctionLike(decl)) return declared(decl);
+		if (decl?.type && !ts.isFunctionLike(decl)) return declared(decl) ?? annotated(typeAt(node));
 		if (ts.isCallExpression(node)) {
 			const signature = checker.getResolvedSignature(node);
 			if (signature?.declaration?.type) return annotated(signature.getReturnType());
@@ -263,7 +263,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		return annotated(indexType(typeAt(node)));
 	}
-	const signatureTools = { checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
+	const signatureTools = { constructorProjections: options.constructorProjections, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
 	const projected = new Map();
 	function projectedMember(node, member) {
 		const seen = new Set();
@@ -397,7 +397,7 @@ export function machineExpressions(validator, declarations, options) {
 			}
 			const decl = symbolOf(node)?.valueDeclaration;
 			if (decl && (!ts.isFunctionLike(decl) || ts.isGetAccessorDeclaration(decl))) {
-				const kind = binding(decl);
+				const kind = binding(decl) ?? (decl.type && annotated(typeAt(node)));
 				if (kind) return kind;
 			}
 		}
@@ -418,6 +418,14 @@ export function machineExpressions(validator, declarations, options) {
 		const type = symbol => checker.getTypeOfSymbolAtLocation(symbol, at);
 		function slot(symbol, actual) {
 			const decl = symbol?.valueDeclaration;
+			// An unannotated literal behind an alias already has storage.
+			// Its projection may be number even for an exact u64 field.
+			if (decl && !js(decl) && (ts.isPropertyAssignment(decl) || ts.isShorthandPropertyAssignment(decl)) &&
+				!checker.getContextualType(decl.parent)) {
+				const width = ts.isShorthandPropertyAssignment(decl) ?
+					binding(checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration) : expression(decl.initializer);
+				if (width) return width;
+			}
 			if (decl && !decl.type && !js(decl) && (ts.isPropertyDeclaration(decl) ||
 				ts.isParameter(decl) && decl.initializer || ts.isGetAccessorDeclaration(decl)))
 				return binding(decl) ?? annotated(actual);

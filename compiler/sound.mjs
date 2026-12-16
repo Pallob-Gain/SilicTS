@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { SoundTypes } from './sound-types.mjs';
 import { machineExpressions } from './numeric-expressions.mjs';
+import { withNumericConstructors } from './numeric-constructors.mjs';
 import { inferConstantBindings } from './numeric-assignment.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
@@ -57,13 +58,15 @@ export function previewAssignmentKinds(program, options) {
 // Internal checker view for the source migration. Lowering still rejects
 // unimplemented machine APIs until the matching runtime is available.
 export function previewMachineTypes(program, options = {}) {
-	const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options });
-	return machineExpressions(validator, validator.indexWrites(), options);
+	return withNumericConstructors(program, (checker, constructorProjections) => {
+		const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options }, checker);
+		return machineExpressions(validator, validator.indexWrites(), { ...options, constructorProjections });
+	});
 }
 
 class SoundValidator {
-	constructor(program, options) {
-		this.program = program; this.checker = program.getTypeChecker(); this.options = options;
+	constructor(program, options, checker = program.getTypeChecker()) {
+		this.program = program; this.checker = checker; this.options = options;
 		this.types = new SoundTypes(this.checker, options);
 		const errorSymbol=[...(options.trustedIntrinsics?.keys() ?? [])].find(symbol=>symbol.name==='Error' && symbol.declarations?.some(node=>ts.isInterfaceDeclaration(node)));
 		this.errorType=errorSymbol && this.types.type(this.checker.getDeclaredTypeOfSymbol(errorSymbol));

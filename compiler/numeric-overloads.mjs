@@ -1,5 +1,6 @@
 // SilicTS numeric type arguments for an already resolved call. Project license not selected.
 import ts from 'typescript';
+import { projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType } from './numeric-rules.mjs';
 
 function constraintPosition(node) {
@@ -81,19 +82,37 @@ function nonNull(type) {
 // Unlike a by-value function argument, an inferred constructor type
 // becomes part of the instance and every alias of it. If TS erased an
 // expression to number, a local conversion cannot repair that layout.
-// Require a type argument until the whole instance can carry that width.
+// Keep the original diagnostic until the entire instance is specialized.
 function checkConstructorStorage(node, signature, tools) {
 	const { checker, term, symbolOf, indexType, report } = tools;
 	const decl = signature.declaration;
 	const parameters = ts.isConstructorDeclaration(decl) ? decl.parent.typeParameters : decl.typeParameters;
 	if (!parameters?.length || node.typeArguments?.length) return;
 	const slots = new Set(parameters.map(p => checker.getTypeAtLocation(p.name)));
+	const byValue = new Map(), fixed = new Map(), erased = [];
+	const instance = checker.getTypeAtLocation(node);
+	// A contextual type inferred solely from the arguments of an enclosing
+	// generic call may itself contain the widened number. Only a written
+	// annotation can supply the context for this first inference pass.
+	const contextual = node.parent.type && node.parent.initializer === node && checker.getContextualType(node);
+	const context = contextual?.target && contextual.target === instance.target ? checker.getTypeArguments(contextual) : [];
+	// A conditional wrapper such as SharedData<T> must project the
+	// unchanged T on the scalar arm for every numeric type.
+	function scalarSlot(type) {
+		if (slots.has(type)) return type;
+		if (!(type?.flags & ts.TypeFlags.Conditional)) return;
+		const parameter = type.checkType, { node, checkType } = type.root;
+		if (!slots.has(parameter) || !ts.isTypeReferenceNode(node.trueType) ||
+			symbolOf(node.trueType.typeName) !== checkType.symbol ||
+			!checker.isTypeAssignableTo(checker.getNumberType(), type.extendsType)) return;
+		return parameter;
+	}
 	const seen = new Set();
 	function depends(type) {
 		return slots.has(type) || type?.isUnion() && type.types.some(depends) ||
 			!!(type?.flags & ts.TypeFlags.Conditional && type.aliasTypeArguments?.some(t => slots.has(t)));
 	}
-	function check(arg, formal, projected, inherited = false) {
+	function check(arg, formal, projected, inherited = false, slot, path = []) {
 		if (!projected || seen.has(arg)) return;
 		seen.add(arg);
 		formal = nonNull(formal);
@@ -101,39 +120,50 @@ function checkConstructorStorage(node, signature, tools) {
 		// Conditional aliases may project a scalar directly or transform
 		// the same leaf through a record, tuple or readonly array.
 		const generic = inherited || depends(formal);
+		if (!slot) {
+			slot = scalarSlot(formal);
+			path = [];
+		}
 		const ref = ts.isShorthandPropertyAssignment(arg.parent) ? checker.getShorthandAssignmentValueSymbol(arg.parent) : symbolOf(arg);
-		if (projected.flags === ts.TypeFlags.Number) {
+		const widened = projected.flags === ts.TypeFlags.Number || !!(projected.flags & ts.TypeFlags.NumberLiteral);
+		if (widened || slot && tools.annotated(projected)) {
 			if (!generic) return;
 			const value = ref?.valueDeclaration && ts.isVariableDeclaration(ref.valueDeclaration)
 				? tools.binding(ref.valueDeclaration) : term(arg);
 			const width = value && (typeof value === 'string' ? value : constantType(value));
-			if (width && width !== 'f64') report(arg, 98019,
-				"Constructor inference would store '" + width + "' as 'f64'. Specify the constructor type argument.");
+			if (slot && width) {
+				if (!byValue.has(slot)) byValue.set(slot, new Map());
+				const leaves = byValue.get(slot), key = JSON.stringify(path);
+				if (!leaves.has(key)) leaves.set(key, []);
+				leaves.get(key).push(width);
+			}
+			if (widened && width && width !== 'f64') erased.push({ arg, width, slot });
 			return;
 		}
 		const expr = ts.skipParentheses(arg);
 		if (ts.isIdentifier(expr)) {
 			const binding = (arg === expr ? ref : symbolOf(expr))?.valueDeclaration;
 			if (binding && ts.isVariableDeclaration(binding) && binding.initializer && !binding.type)
-				check(binding.initializer, formal, projected, generic);
+				check(binding.initializer, formal, projected, generic, slot, path);
 		} else if (ts.isArrayLiteralExpression(expr)) {
 			const element = (type, i) => !type ? undefined : checker.isTupleType(type)
 				? checker.getTypeArguments(type)[i] : indexType(type);
 			for (const [i, item] of expr.elements.entries()) {
-				if (ts.isSpreadElement(item)) check(item.expression, formal, projected, generic);
-				else check(item, element(formal, i), element(projected, i), generic);
+				if (ts.isSpreadElement(item)) check(item.expression, formal, projected, generic, slot, path);
+				else check(item, element(formal, i), element(projected, i), generic, slot,
+					[...path, checker.isTupleType(projected) ? i : '*']);
 			}
 		} else if (ts.isObjectLiteralExpression(expr)) {
 			for (const field of expr.properties) {
 				if (ts.isSpreadAssignment(field)) {
-					check(field.expression, formal, projected, generic);
+					check(field.expression, formal, projected, generic, slot, path);
 					continue;
 				}
 				if (!ts.isPropertyAssignment(field) && !ts.isShorthandPropertyAssignment(field)) continue;
 				const key = field.name.text ?? symbolOf(field.name)?.name;
 				const type = t => t && (key && checker.getTypeOfPropertyOfType(t, key) ||
 					checker.getIndexTypeOfType(t, ts.IndexKind.String) || indexType(t));
-				check(field.initializer ?? field.name, type(formal), type(projected), generic);
+				check(field.initializer ?? field.name, type(formal), type(projected), generic, slot, [...path, key]);
 			}
 		}
 	}
@@ -142,9 +172,28 @@ function checkConstructorStorage(node, signature, tools) {
 		const p = decl.parameters[j], bound = signature.parameters[j];
 		if (!p?.type || !bound) continue;
 		const formal = checker.getTypeFromTypeNode(p.type), projected = checker.getTypeOfSymbolAtLocation(bound, arg);
+		if (!p.dotDotDotToken && checker.isArrayType(formal)) {
+			const element = indexType(formal);
+			if (slots.has(element)) {
+				const width = tools.arrayElement(arg, true);
+				if (width) fixed.set(element, width);
+			}
+		}
 		if (p.dotDotDotToken && !ts.isSpreadElement(arg)) check(arg, indexType(formal), indexType(projected));
 		else check(ts.isSpreadElement(arg) ? arg.expression : arg, formal, projected);
 	}
+	const instances = checker.getTypeArguments(instance);
+	if ((byValue.size || fixed.size) && ts.isConstructorDeclaration(decl) && instances.length === parameters.length) {
+		const replacements = [...slots].map((slot, i) => fixed.get(slot) ?? tools.annotated(context[i]) ??
+			projectedArgument(instances[i], byValue.get(slot) ?? new Map(), tools));
+		if (replacements.every(Boolean)) {
+			if (replacements.some((kind, i) => kind !== projectedArgument(instances[i], new Map(), tools)))
+				tools.constructorProjections.set(node, { declaration: decl, argumentsText: replacements.join(',') });
+			else if (erased.every(item => item.slot)) return;
+		}
+	}
+	for (const { arg, width } of erased) report(arg, 98019,
+		"Constructor inference would store '" + width + "' as 'f64'. Specify the constructor type argument.");
 }
 
 // Keep TypeScript's overload, arity and all nonnumeric substitutions. Its

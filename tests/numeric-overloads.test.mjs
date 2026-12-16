@@ -1,7 +1,7 @@
 // SilicTS generic machine types and SDK signatures. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { check } from './helpers/numeric-machine.mjs';
+import { check, checkFiles } from './helpers/numeric-machine.mjs';
 
 test('generic calls use the TS overload and the common type of by-value arguments', () => {
 	const r = check(
@@ -88,19 +88,67 @@ test('verified Math results inform offset writes without blessing projected or s
 	assert.ok(check('function read(Math:{min(a:i32,b:i32):f64},length:i32){' + body + '}').codes.includes(98016));
 });
 
-test('constructor inference diagnoses erased scalar storage, even behind aliases and nested payloads', () => {
+test('generic constructor inference preserves machine storage through aliases, reads, writes and callbacks', () => {
+	const base = 'type Data<T>=T extends f64?T:T extends object?{readonly [K in keyof T]:Data<T[K]>}:never;' +
+		'class Shared<T>{constructor(public value:Data<T>){} read():Data<T>{return this.value;}' +
+		'write(x:Data<T>):void{} update(f:(x:Data<T>)=>Data<T>):void{}}' +
+		'class Box<T>{constructor(public value:T){}} declare const high:u64;' +
+		'const next=high+1;const alias=next;const C=Shared;const name="value";';
+	const sources = base + 'const a=new C(alias);const ref=a;const v=ref.value;const x=ref.read();' +
+		'ref.write(5);ref.update(n=>n+1);let count=0;count=ref.read();' +
+		'const b=new Box(high+1);const exact=b.value;const direct=new Shared(high+1);' +
+		'const data={next};const p=new C(data);const through=p.value.next;' +
+		'const element=new C([high+1]).read()[0];const keyed=new Box({[name]:high+1}).value.value;' +
+		'const nested=new C({...data}).read().next;const typed=new C<u64>(high+1);const known=typed.value;' +
+		'function get<T>(box:Box<T>):T{return box.value;}const forwarded=get(new Box(high+1));';
+	for (const pointer of [32, 64]) {
+		const r = check(sources, { pointer });
+		assert.deepEqual(r.diagnostics.map(d => d.messageText), []);
+		for (const key of ['v','x','n','count','exact','through','element','keyed','nested','known','forwarded'])
+			assert.equal(r.bindings[key], 'u64', key);
+	}
+	for (const tail of ['const bad:Box<f64>=newBox;', 'let copy=newBox;const other=new Box<f64>(1);copy=other;',
+		'function store(v:Box<f64>){} store(newBox);'])
+		assert.deepEqual(check(base + 'const newBox=new Box(high+1);' + tail).codes, [98019], tail);
+});
+
+test('numeric class substitutions follow imported identities and leave the original TS projection untouched', () => {
+	const result = checkFiles('main.ts', {
+		'box.ts': 'export type Wide=u64; export class Box<T>{constructor(public v:T){} read():T{return this.v;}}' +
+			'export function make(hi:Wide){return new Box(hi+1);}',
+		'main.ts': 'import {Box as B, make, Wide} from "./box";type u64=string;declare const hi:Wide;' +
+			'const instance=new B(hi+1);const x=instance.v;const y=make(hi).read();',
+	});
+	assert.deepEqual(result.codes, []);
+	assert.equal(result.bindings.x, 'u64');
+	assert.equal(result.bindings.y, 'u64');
+	const site = result.source.statements[3].declarationList.declarations[0].initializer;
+	assert.equal(site.typeArguments, undefined);
+	const checker = result.program.getTypeChecker();
+	assert.equal(checker.getTypeArguments(checker.getTypeAtLocation(site))[0], checker.getNumberType());
+});
+
+test('constructor widths honor context, shared storage and by-value joins', () => {
+	const r = check('class Box<T>{constructor(public x:T){}} class Pair<T>{constructor(public x:T,y:T){}}' +
+		'class Joined<T>{constructor(public x:T,items:T[]){}}declare const high:u64;declare const byte:u8;' +
+		'declare const buffer:u64[];const a:Box<u8>=new Box(1);const v=a.x;const n=new Joined(0,buffer).x;' +
+		'const mixed=new Pair(byte,high).x;const real=new Pair(high+1,0.25).x;');
+	assert.deepEqual(r.diagnostics.map(d => d.code), [98108]);
+	assert.equal(r.bindings.v, 'u8');
+	assert.equal(r.bindings.n, 'u64');
+	assert.equal(r.bindings.mixed, 'u64');
+	assert.equal(r.bindings.real, 'f64');
+});
+
+test('an arbitrary conditional wrapper cannot claim the unchanged scalar layout', () => {
 	const base = 'type Leaf<T>=T extends object?{[K in keyof T]:Leaf<T[K]>}:T;' +
-		'class Cell<T>{constructor(public value:Leaf<T>){}} class Box<T>{constructor(public value:T){}}' +
-		'declare const high:u64;const next=high+1;const alias=next;const C=Cell;const name="value";';
-	for (const call of ['new Box(high+1)', 'new C(alias)', 'new Cell({next})', 'new C([high+1])',
-		'new Box({[name]:high+1})', 'const data={n:next};new Cell({...data})']) {
+		'class Cell<T>{constructor(public value:Leaf<T>){}} declare const high:u64;' +
+		'const next=high+1;const alias=next;const C=Cell;';
+	for (const call of ['new C(alias)', 'new Cell({next})', 'new C([high+1])','const data={n:next};new Cell({...data})']) {
 		const r = check(base + call + ';');
 		assert.deepEqual(r.codes, [98019], call);
 		assert.match(r.diagnostics[0].messageText, /u64.*f64.*constructor type argument/);
 	}
-	const ok = check(base + 'const a=new Cell(high);const b=new Box<u64>(high+1);const ref=b;const exact=ref.value;');
-	assert.deepEqual(ok.codes, []);
-	assert.equal(ok.bindings.exact, 'u64');
 });
 
 test('structural aliases, generic classes and forwarded bounds retain storage constraints', () => {

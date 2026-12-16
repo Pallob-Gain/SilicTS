@@ -4018,3 +4018,7 @@ Count a fast repeat only on actual direct entry. The isolated async-handoff prob
 Switch Value to fixed discriminants with a separate kind byte and four-byte-aligned primitive payload. Check the actual optional slots in const evaluation, including the empty tag and bit patterns. Match the existing 32-byte LP64 stride. Strings use counted or immortal headers with immutable UTF-8 storage and inline JSON values up to six bytes. Other short producers keep sharing pending board evidence. Keep exact temporary lengths until quota rejection.
 
 Focused scalar, fixed text, kernel and await tests passed with threading and profiling. Application calls remain on v9. The intermediate literal promotion requires replacement with aligned image records before the combined firmware check.
+
+### N1 generic constructors (2026-12-16)
+
+Propagate arithmetic widths through inferred class instances and aliases using an isolated signature checker. Keep the original overload and reject incompatible writes and unresolved transformations. The 33 focused source checks passed. The generated SDK still has zero diagnostics at each pointer width. The public UVM38 SDK remains unchanged.
