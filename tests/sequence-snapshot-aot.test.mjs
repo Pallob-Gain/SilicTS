@@ -12,6 +12,12 @@ function snapshot(bytes: Uint8Array) {
 	for (let i = 0; i < saved; i++) sum += bytes[i];
 	return sum;
 }
+function primitiveSnapshot(bytes: Uint8Array) {
+	const saved = u32(bytes.length);
+	let sum = 0;
+	for (let i: u32 = u32(0); i < saved; i++) sum += bytes[i];
+	return sum;
+}
 function adjusted(bytes: Uint8Array, trim: boolean) {
 	let length: number = bytes.length;
 	if (trim) length = 1.5;
@@ -37,12 +43,18 @@ function empty() {
 }
 const bytes = new Uint8Array([9, 4, 2, 1, 0, 12]).subarray(1, 5);
 console.log(snapshot(bytes), snapshot(bytes.subarray(0, 0)), adjusted(bytes, true), adjusted(bytes, false));
+console.log(primitiveSnapshot(bytes), primitiveSnapshot(bytes.subarray(0, 0)));
 console.log(transform(), fromList(), empty());
-`, ['7 0 6 7', '-6 10 0'], ir => {
+`, ['7 0 6 7', '7 0', '-6 10 0'], ir => {
 		const functions = ir.split(/define i32 @uvm_aot_fn_\d+\(/).slice(1).map(text => text.split('\n}')[0]);
-		const snapshot = functions.find(f => f.includes('call ptr @uvm_aot_byte_window('));
+		const snapshots = functions.filter(f => f.includes('call ptr @uvm_aot_byte_window('));
+		assert.equal(snapshots.length, 2);
+		for (const snapshot of snapshots) {
+			assert.match(snapshot, /%byte_inside_\d+ = icmp ne i32 %byte_limit_\d+, 0/);
+			assert.doesNotMatch(snapshot, /%byte_inside_\d+ = icmp ult/);
+		}
 		const list = functions.find(f => f.includes('call ptr @uvm_aot_number_window(') && !f.includes('%map_valid_'));
-		for (const body of [snapshot, list]) {
+		for (const body of [snapshots[0], list]) {
 			assert.ok(body);
 			assert.match(body, /%scalar_\d+ = icmp ult i32/);
 			assert.doesNotMatch(body, /call i32 @uvm_aot_lt\(/);

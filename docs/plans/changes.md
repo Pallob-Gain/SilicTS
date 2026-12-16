@@ -4112,3 +4112,7 @@ The linked main image uses specialized indexed and register entries, so measurin
 ### T6 paired handoff and read diagnostics (2026-12-16)
 
 Keep instrumented main, async-controls and async-handoff in their own candidate images. Require 26 rounds and the complete counter set, then recheck the capture, commit and image on replay. Only the isolated handoff case reports the fraction of active cycles spent choosing a waiting task. Neither the probe nor the 10% threshold enables a scheduling change. Twelve focused session and report tests passed on synthetic data. Board measurements remain pending.
+
+### N1 typed view loop bounds (2026-12-16)
+
+Trace the saved length back to the same fixed view and both counter uses to one unsigned header value. Keep the checked acquisition and original length conversion. Decline alternate entries, receiver or index changes, releases and ambiguous aliases. Two proof tests and two LLVM differential tests passed, including a trap for a bound taken from a different view.

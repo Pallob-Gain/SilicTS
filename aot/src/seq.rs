@@ -185,7 +185,7 @@ impl ViewMap {
         // The first checked operation pins its own independent, fixed-size
         // view. Each side retains its own cold path, including conversions.
         let access = |pc, receiver, destination, mode, copy| Read {
-            pc, pair: None, length: None, copy: Some(copy), receiver, destination,
+            pc, pair: None, alias: None, length: None, copy: Some(copy), receiver, destination,
             index: receiver + 1, index_type: "i32", bounded: true, mode,
         };
         Some([access(read, input, item, mode, read - 2),
@@ -279,6 +279,89 @@ fn saved_length(f: &Function, head: usize, mut source: usize, definitions: &[usi
             return None;
         }
         return Some(chain);
+    }
+    None
+}
+
+// Prove i < view.length at this use, rather than just narrowing a saved
+// length to u32. Only the fixed-length BUFFER_OP path is eligible. This
+// proof never authorizes a speculative read or bypasses window acquisition.
+fn saved_view_bound(
+    f: &Function, a: &Analysis, head: usize, end: usize, pc: usize, owner: usize, index: usize,
+) -> Option<()> {
+    use Operation::Value as V;
+    let op = |at: usize| f.blocks[at].operation;
+    if !matches!(op(head), Operation::Poll)
+        || !matches!(op(end), Operation::Jump { target } if target == head)
+    { return None; }
+    let test = (head + 2..pc).find(|&at| matches!(op(at), Operation::Branch { .. }))?;
+    let Operation::Branch { register, when_false } = op(test) else { return None };
+    let kind = a.kinds[index];
+    let (left, right) = match op(test - 1) {
+        V { opcode: 10, a: flag, b, c } if flag == register && kind == Kind::UInt32 => (b, c),
+        V { opcode: 60, a: flag, b, c } if flag == register => {
+            let (tag @ (1 | 3 | 5), 13, rhs) = crate::primitive::decode(c) else { return None };
+            if kind != Kind::Primitive(tag) { return None; }
+            (b, rhs)
+        }
+        _ => return None,
+    };
+    if when_false != end + 1 || !a.pure[test - 1] || !a.pure[test] { return None; }
+
+    // Trace operands to the value at the header, not merely to a register
+    // number. A counter update or a narrowing between test and access fails.
+    let origin = |mut r: usize, at| {
+        if a.kinds[r] != kind { return None; }
+        for b in f.blocks[head..at].iter().rev() {
+            if !writes(b.operation).contains(&Some(r)) { continue; }
+            r = match b.operation {
+                V { opcode: 3, b, c: 0, .. } => b,
+                V { opcode: 60, b, c, .. }
+                    if matches!(kind, Kind::Primitive(k) if c == usize::from(k)) => b,
+                _ => return None,
+            };
+            if a.kinds[r] != kind { return None; }
+        }
+        Some(r)
+    };
+    if origin(left, test - 1)? != origin(index, pc)? { return None; }
+    let saved = origin(right, test - 1)?;
+    if f.blocks[head..=end].iter().any(|b| writes(b.operation).contains(&Some(saved))) {
+        return None;
+    }
+
+    // UVM38 integer casts check the range before returning. The original
+    // cast stays in place, including the trap on an out-of-range length.
+    let mut source = saved;
+    for b in f.blocks[head.saturating_sub(32)..head].iter().rev() {
+        match b.operation {
+            V { opcode: 54, a: dst, b: 3, c } if dst == source && b.pc > 0 => {
+                let first = b.pc - 1;
+                let V { opcode: 3, a: slot, b: from, c: 0 } = op(first) else { return None };
+                if c != (1 << 16) | slot || from != owner || slot == owner
+                    || f.releases.iter().any(|r| (first..=end).contains(&(r.pc as usize)))
+                { return None; }
+                // The one backedge reuses the same snapshot. No alternate
+                // entry, bypass of the comparison, or re-entry after exit.
+                if f.blocks.iter().any(|other| {
+                    let at = other.pc;
+                    target(other.operation).is_some_and(|to| {
+                        at != end && (to <= end && (first < to || at > end)
+                            || (head..end).contains(&at) && at != test)
+                    }) || (first..=end).contains(&at)
+                        && writes(other.operation).contains(&Some(owner))
+                }) { return None; }
+                return Some(());
+            }
+            // A last-use annotation on a dynamic length copy preserves
+            // the numeric destination. No such move can stage the owner.
+            V { opcode: 3, a, b, c: 0 | uvm_runtime::aot::MOVE_LAST_LEAF }
+                if a == source && b != owner => source = b,
+            V { opcode: 60, a, b, c } if a == source
+                && matches!(kind, Kind::Primitive(k) if c == usize::from(k)) => source = b,
+            V { opcode: 0 | 60, a, .. } | V { opcode: 3, a, c: 0, .. } if a != source => {}
+            _ => return None,
+        }
     }
     None
 }
@@ -1029,8 +1112,9 @@ impl Fixed {
 pub(super) struct Read {
     pc: usize,
     // PC and receiver of the other side of a checked dense map.
-    // A single indexed store uses an alias PC.
     pair: Option<(usize, usize)>,
+    // Dedicated receiver staging copy in a view access.
+    alias: Option<usize>,
     length: Option<usize>,
     copy: Option<usize>,
     receiver: usize,
@@ -1180,7 +1264,9 @@ impl Loops {
                         result.fixed.push(fixed);
                     }
                 }
-                continue;
+                if !matches!(read.operation, Operation::Value { opcode: 54, b: 36 | 38..=46, .. }) {
+                    continue;
+                }
             }
             if let [first, access] = effects.as_slice() {
                 if result.indexed.len() + result.fixed.len() <= 2 {
@@ -1206,9 +1292,10 @@ impl Loops {
                     continue;
                 }
             }
-            let (copy, read, length) = match effects.as_slice() {
-                [copy, read] => (*copy, *read, None),
-                [arg, length, copy, read] => (*copy, *read, Some((*arg, *length))),
+            let (copy, read, length, alias) = match effects.as_slice() {
+                [copy, read] => (*copy, *read, None, None),
+                [alias, copy, read] => (*copy, *read, None, Some(*alias)),
+                [arg, length, copy, read] => (*copy, *read, Some((*arg, *length)), None),
                 _ => continue,
             };
             let pc = read.pc;
@@ -1230,6 +1317,16 @@ impl Loops {
             else {
                 continue;
             };
+            // Explicit primitive indices sometimes stage the view before
+            // evaluating the index. Only a private, immutable copy qualifies.
+            let staged = owner;
+            let owner = if let Some(alias) = alias {
+                let Operation::Value { opcode: 3, a, b, c: 0 } = alias.operation else { continue };
+                if a != staged || a < function.arity || a == b
+                    || !analysis.dirty_at[alias.pc].is_empty()
+                { continue; }
+                b
+            } else { owner };
             // A checked read followed by its in-place UNBOX establishes the
             // scalar contract. At acquisition the backing must independently
             // match this exact kind. Never trust a source-level annotation.
@@ -1349,7 +1446,9 @@ impl Loops {
             } else {
                 // The checked, immovable view is the same one whose length
                 // gates every read. The first iteration must still acquire it.
-                bounded = analysis.kinds[index] == Kind::UInt32
+                let snapshot = saved_view_bound(function, analysis, start, end, pc, owner, index).is_some();
+                if alias.is_some() && !snapshot { continue; }
+                bounded = snapshot || analysis.kinds[index] == Kind::UInt32
                     && view_reduction(program, function, start, end).is_some();
                 None
             };
@@ -1363,6 +1462,7 @@ impl Loops {
                 }
                 for reg in writes(b.operation).into_iter().flatten() {
                     if reg == receiver && b.pc != copy.pc
+                        || alias.is_some_and(|slot| reg == staged && b.pc != slot.pc)
                         || reg == index && b.pc != pc - 1
                         || reg == a && b.pc != pc
                     {
@@ -1371,6 +1471,7 @@ impl Loops {
                 }
                 reads(b.operation, |reg| {
                     if (reg == receiver || reg == index) && b.pc != pc
+                        || alias.is_some() && reg == staged && b.pc != copy.pc
                         || reg == a && (!analysis.pure[b.pc] || !(start..=end).contains(&b.pc))
                     {
                         valid = false;
@@ -1381,6 +1482,7 @@ impl Loops {
                 result.indexed.push(Read {
                     pc,
                     pair: None,
+                    alias: alias.map(|b| b.pc),
                     length,
                     copy: Some(copy.pc),
                     receiver,
@@ -1491,7 +1593,7 @@ fixed_move_{pc}:",
         if let Some(read) = self.indexed.iter().find(|r| {
             r.copy == Some(pc)
                 || matches!(r.mode, Mode::TransformRead(_, Some(p), _) | Mode::TransformStore(_, Some(p), _) if p == pc)
-                || matches!(r.mode, Mode::ViewStore(..)) && r.pair.is_some_and(|(alias, _)| alias == pc)
+                || r.alias == Some(pc)
                 || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..))
                     && (r.length == Some(pc) || r.length == Some(pc + 1))
         }) {
@@ -1697,7 +1799,7 @@ impl Read {
                 (false, false) => Mode::TransformRead(tag, alias, group),
                 (false, true) => Mode::TransformStore(tag, alias, group),
             };
-            Read { pc, pair: None, length: None, copy: Some(copy), receiver, destination,
+            Read { pc, pair: None, alias: None, length: None, copy: Some(copy), receiver, destination,
                 index: receiver + 1, index_type: "i32", bounded: false, mode }
         }).collect())
     }
@@ -1755,7 +1857,7 @@ impl Read {
             if !valid { return None; }
         }
         Some(Self {
-            pc, pair: None, length: None, copy: None, receiver,
+            pc, pair: None, alias: None, length: None, copy: None, receiver,
             destination: item, index, index_type: "i32", bounded: true, mode: Mode::Number,
         })
     }
@@ -1893,7 +1995,7 @@ impl Read {
         }
         let access = |pc, receiver, destination, mode, pair| Self {
             pc,
-            pair: Some(pair),
+            pair: Some(pair), alias: None,
             // The same unsigned index passed the snapshot comparison. No
             // owner, length or index can change before the matching store.
             bounded: true,
@@ -2092,7 +2194,7 @@ impl Read {
         }
         Some(Self {
             pc,
-            pair: None,
+            pair: None, alias: None,
             bounded: length.is_some(),
             length,
             copy,
@@ -2181,7 +2283,7 @@ impl Read {
             if invalid { return None; }
         }
         Some(Self {
-            pc, pair: alias.map(|copy| (copy, owner)), length: Some(first+2),
+            pc, pair: None, alias, length: Some(first+2),
             copy: Some(pc-3), receiver: base, destination: value, index, index_type: "i32",
             bounded: true, mode: Mode::ViewStore(view, kind),
         })
@@ -2499,3 +2601,7 @@ byte_checked_{pc}:",
   br label %pc_{next}", next = pc + 1).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "scalar/tests/seq_snapshot.rs"]
+mod snapshot_tests;
