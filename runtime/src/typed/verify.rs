@@ -16,7 +16,9 @@ fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
         30 | 31 | 48 | 49 | 52 | 53 | 84 => Rep::Number,
         // String switch returns a checked u8 ordinal, including 255 for a miss.
         55 if instruction.b == 211 => Rep::Primitive(1),
-        55 if matches!(instruction.b, 213 | 218) => Rep::Number,
+        // A bad receiver fails before assignment. String length is a count
+        // of UTF-16 code units and the UVM38 operation returns a Number.
+        55 if matches!(instruction.b, 64 | 213 | 218) => Rep::Number,
         60 => match (instruction.c >> 8) & 255 {
             12..=14 => Rep::Bool,
             _ => Rep::Primitive((instruction.c & 255) as u8),
@@ -181,6 +183,34 @@ fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
 pub(super) fn verify_registers(function: &Function, constants: &[Value]) -> Result<()> {
     let facts = derive_registers(function, constants, &vec![Rep::Dyn; function.arity], &[])?;
     check_registers(function, &facts)
+}
+
+#[test]
+fn string_length_proves_only_the_successful_result_and_widens_on_conflict() {
+    use crate::tests::{function, instruction};
+    use Rep::{Bool, Dyn, Number, String};
+
+    let mut f = function(
+        vec![
+            instruction(55, 1, 64, 1 << 16),
+            instruction(3, 2, 1, 0),
+            instruction(16, 2, 0, 0),
+        ],
+        3,
+    );
+    f.arity = 1;
+    f.register_reps = Some(Box::new([Dyn, Number, Number]));
+    verify_registers(&f, &[]).unwrap();
+    for (slot, forged) in [(0, String), (1, Dyn), (1, Bool), (1, Rep::Primitive(6)), (2, Dyn)] {
+        let previous = f.register_reps.as_mut().unwrap()[slot];
+        f.register_reps.as_mut().unwrap()[slot] = forged;
+        assert!(verify_registers(&f, &[]).is_err());
+        f.register_reps.as_mut().unwrap()[slot] = previous;
+    }
+    f.code.insert(1, instruction(3, 1, 0, 0));
+    assert!(verify_registers(&f, &[]).is_err());
+    f.register_reps = Some(Box::new([Dyn; 3]));
+    verify_registers(&f, &[]).unwrap();
 }
 
 #[test]

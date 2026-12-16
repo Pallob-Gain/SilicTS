@@ -444,6 +444,7 @@ The [host verifier](../../runtime/src/typed/verify.rs) derives the same facts fr
 | `MOVE` | Source fact |
 | `ADD`, `SUB`, `MUL`, `DIV`, `MOD`, `NEG` | `Number` for ordinary numeric inputs. Two strings with `ADD` give `String`. All other cases give `Dyn`. |
 | `PRIMITIVE` | `Bool` for comparison operations 12–14, otherwise the selected primitive |
+| `VALUE_OP` 64 (string length) | `Number` counting UTF-16 code units on success. The receiver can remain `Dyn`. |
 | `VALUE_OP` 211 (literal string switch) | `u8` (representation 6), including the miss ordinal 255 |
 | `VALUE_OP` 212 (dense number list) | `Dyn` reference to owner-local list storage |
 | `VALUE_OP` 213 (pop with literal numeric default) | `Number` |

@@ -4022,3 +4022,7 @@ Focused scalar, fixed text, kernel and await tests passed with threading and pro
 ### N1 generic constructors (2026-12-16)
 
 Propagate arithmetic widths through inferred class instances and aliases using an isolated signature checker. Keep the original overload and reject incompatible writes and unresolved transformations. The 33 focused source checks passed. The generated SDK still has zero diagnostics at each pointer width. The public UVM38 SDK remains unchanged.
+
+### N1 inherited generics and selector results (2026-12-16)
+
+Resolve reordered generic parameters through base constructors. Both package verifiers derive the numeric result of selectors 55 and 64 and reject forged facts. Focused generic inference and JS/Rust verifier checks passed, including generated SDK checks at both pointer widths. No SDK or package version switch.

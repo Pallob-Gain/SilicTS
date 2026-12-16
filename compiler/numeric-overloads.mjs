@@ -86,9 +86,15 @@ function nonNull(type) {
 function checkConstructorStorage(node, signature, tools) {
 	const { checker, term, symbolOf, indexType, report } = tools;
 	const decl = signature.declaration;
-	const parameters = ts.isConstructorDeclaration(decl) ? decl.parent.typeParameters : decl.typeParameters;
-	if (!parameters?.length || node.typeArguments?.length) return;
-	const slots = new Set(parameters.map(p => checker.getTypeAtLocation(p.name)));
+	if (node.typeArguments?.length) return;
+	// A derived class can inherit a constructor whose type parameters are
+	// permuted, repeated or partly fixed. Read the uninstantiated signature
+	// on the actual callee rather than the base declaration's parameter list.
+	const template = checker.getTypeAtLocation(node.expression).getConstructSignatures()
+		.find(candidate => candidate.declaration === decl);
+	const parameters = template?.typeParameters;
+	if (!parameters?.length) return;
+	const slots = new Set(parameters);
 	const byValue = new Map(), fixed = new Map(), erased = [];
 	const instance = checker.getTypeAtLocation(node);
 	// A contextual type inferred solely from the arguments of an enclosing
@@ -170,8 +176,9 @@ function checkConstructorStorage(node, signature, tools) {
 	for (const [i, arg] of (node.arguments ?? []).entries()) {
 		const j = Math.min(i, decl.parameters.length - 1);
 		const p = decl.parameters[j], bound = signature.parameters[j];
-		if (!p?.type || !bound) continue;
-		const formal = checker.getTypeFromTypeNode(p.type), projected = checker.getTypeOfSymbolAtLocation(bound, arg);
+		if (!p?.type || !bound || !template.parameters[j]) continue;
+		const formal = checker.getTypeOfSymbolAtLocation(template.parameters[j], arg);
+		const projected = checker.getTypeOfSymbolAtLocation(bound, arg);
 		if (!p.dotDotDotToken && checker.isArrayType(formal)) {
 			const element = indexType(formal);
 			if (slots.has(element)) {

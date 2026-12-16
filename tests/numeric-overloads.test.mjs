@@ -140,6 +140,18 @@ test('constructor widths honor context, shared storage and by-value joins', () =
 	assert.equal(r.bindings.real, 'f64');
 });
 
+test('implicit constructors project through reordered, repeated and fixed base arguments', () => {
+	const r = check('class Pair<X,Y>{constructor(public first:X,public second:Y){}}' +
+		'class Flip<U,V> extends Pair<V,U>{} class Named<W> extends Flip<string,W>{}' +
+		'class Both<T> extends Pair<T,T>{} declare const high:u64;' +
+		'const a=new Flip(high+1,1);const wide=a.first;const narrow=a.second;' +
+		'const b=new Named(high+1,"label");const named=b.first;' +
+		'const c=new Both(1,high+1);const left=c.first;const right=c.second;');
+	assert.deepEqual(r.diagnostics.map(d => d.code), []);
+	for (const key of ['wide','named','left','right']) assert.equal(r.bindings[key], 'u64', key);
+	assert.equal(r.bindings.narrow, 'i32');
+});
+
 test('an arbitrary conditional wrapper cannot claim the unchanged scalar layout', () => {
 	const base = 'type Leaf<T>=T extends object?{[K in keyof T]:Leaf<T[K]>}:T;' +
 		'class Cell<T>{constructor(public value:Leaf<T>){}} declare const high:u64;' +

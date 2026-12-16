@@ -100,6 +100,17 @@ test('earlier contiguous capture cells feed a closure without temporary moves', 
 	assert.ok(!code.some(at => bytes[at] === OP.MOVE));
 });
 
+test('UVM38 proves the successful string length result independently of the input tag', () => {
+	const fn = { registers: 5, instructions: [
+		[OP.VALUE_OP, 1, 64, 1 << 16], [OP.MOVE, 2, 1, 0],
+		[OP.VALUE_OP, 3, 65, 2 << 16], [OP.GENERATOR_RESUME, 4, 0, 1 << 16],
+	] };
+	const { NUMBER, DYN } = REP;
+	const analyze = handlers => [...registerRepresentations(fn, [], 1, handlers)];
+	assert.deepEqual(analyze([]), [DYN, NUMBER, NUMBER, DYN, DYN]);
+	assert.deepEqual(analyze([{ catchRegister: 1 }]), [DYN, DYN, DYN, DYN, DYN]);
+});
+
 test('loop facts propagate, mixed writes widen dependent values and unseeded cycles remain dynamic', () => {
 	const fn = { registers: 6, instructions: [
 		[OP.CONST, 0, 0, 0], [OP.MOVE, 1, 0, 0], [OP.ADD, 2, 1, 0], [OP.MOVE, 1, 2, 0],
