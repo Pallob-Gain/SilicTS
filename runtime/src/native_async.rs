@@ -949,6 +949,28 @@ mod tests {
         });
     }
     #[test]
+    fn async_checkpoint_gate_skips_only_idle_platform_work() {
+        for compiled in [false, true] {
+            let observed = Rc::new(RefCell::new(Observed::default()));
+            let mut runtime = mount(observed.clone(), compiled);
+            runtime.native.async_due = Some(crate::platform::AsyncCheckpointDue::constant(false));
+            ready_log(&mut runtime, 1.0);
+            ready_log(&mut runtime, 2.0);
+            assert!(runtime.poll_events());
+            assert_eq!(runtime.native.logs, ["1", "2"]);
+            assert_eq!(observed.borrow().checkpoints, 0);
+
+            runtime.native.async_due = Some(crate::platform::AsyncCheckpointDue::constant(true));
+            ready_log(&mut runtime, 3.0);
+            ready_log(&mut runtime, 4.0);
+            assert!(runtime.poll_events());
+            assert_eq!(runtime.native.logs, ["3", "4"]);
+            assert!(observed.borrow().checkpoints > 0);
+            assert_eq!(observed.borrow().feeds, 0);
+        }
+    }
+
+    #[test]
     fn async_checkpoints_preserve_job_order_and_defer_new_native_completions() {
         for compiled in [false, true] {
             let observed = Rc::new(RefCell::new(Observed::default()));

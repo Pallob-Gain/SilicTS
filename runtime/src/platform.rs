@@ -22,6 +22,36 @@ pub struct ClockHook {
     pub wall: fn() -> i64,
 }
 
+/// Owner-only native readiness check. The private pointer keeps a safe
+/// trait implementation from substituting a callback with unmet preconditions.
+#[repr(transparent)]
+pub struct AsyncCheckpointDue {
+    probe: unsafe extern "C" fn() -> i32,
+    owner: std::marker::PhantomData<Rc<()>>,
+}
+
+impl AsyncCheckpointDue {
+    /// # Safety
+    /// The callback must be callable on this execution owner throughout
+    /// the configured lifetime. It must not unwind, block or dispatch jobs.
+    pub unsafe fn new(probe: unsafe extern "C" fn() -> i32) -> Self {
+        Self { probe, owner: std::marker::PhantomData }
+    }
+
+    #[inline(always)]
+    pub(crate) fn due(&self) -> bool {
+        // The runtime only calls this after configure and before shutdown.
+        unsafe { (self.probe)() != 0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn constant(due: bool) -> Self {
+        extern "C" fn yes() -> i32 { 1 }
+        extern "C" fn no() -> i32 { 0 }
+        Self { probe: if due { yes } else { no }, owner: std::marker::PhantomData }
+    }
+}
+
 /// An application's exclusively owned hardware backend. All methods run on its
 /// execution thread. Configure and shutdown must support repeated reset cycles.
 /// Shutdown must also release partially configured hardware after an error.
@@ -129,6 +159,12 @@ pub trait PlatformHardware {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
     fn native_async_poll(&mut self) -> Result<(), String> {
         Ok(())
+    }
+    /// Optional owner-only readiness probe cached after configuration.
+    /// Returning false promises that async_checkpoint would have no effect.
+    /// This must never dispatch events, block or change application state.
+    fn async_checkpoint_due(&self) -> Option<AsyncCheckpointDue> {
+        None
     }
     /// Let native OS tasks progress between completed async jobs. This must not
     /// reenter application code, settle native completions, or feed a watchdog.

@@ -3968,3 +3968,9 @@ Five fixtures exercise T1 through T12 against Node, the interpreter, O0, O2 and 
 ### N1 generated SDK expression checks (2026-12-16)
 
 Preserve concrete numeric kinds in generated SSR, shared storage, Math and callbacks. Check projected method signatures and diagnose inferred generic storage that would silently lose its width. The independent preview and TS checks accept the generated SDK. All 130 numeric tests passed, including 320 Clang reference cases. The public SDK, UVM38 and the existing verifier stay unchanged. See NEXT.md for the migration warnings, legacy diagnostics and the open constructor inference requirement.
+
+### NG4.1 scheduler readiness (2026-12-16)
+
+When the owner holds no lock and has no adopted Promises, skip their scans. Keep exact checks for positive counts and heal stale hints conservatively. Cache a direct owner-only probe for the ESP checkpoint. Cancellation and watchdog checks stay independent. The profiling counters now distinguish repeated general continuations from new sites and exclude queued pruning from the inline interval.
+
+69 focused Rust tests passed with profiling and threading. The ordering and wakeup group passed all seven cases before replacing the platform callback wrapper with the direct C pointer. The owner hook has dedicated due/idle tests. The ES3C28P profiling image linked and passed verification. Assembly confirmed the native callback address and removed the wrapper. The profile application went from 634,368 to 634,336 bytes. No board timings, IRAM placement change or physical run.

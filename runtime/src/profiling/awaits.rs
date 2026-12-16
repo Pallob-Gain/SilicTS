@@ -119,6 +119,7 @@ mod tests {
         let mut queue = crate::async_state::Scheduler::default();
         assert!(queue.consume_repeated_discard().unwrap());
         assert!(queue.consume_repeated_discard().unwrap());
+        queue.register_private_wait().unwrap(); // Queued wait, outside consume.
         let count = |name| queue.await_profile.outcomes().find(|row| row.0 == name).unwrap().1;
         assert_eq!(count("repeat-general"), 1);
         assert_eq!(count("repeat-fast"), 1);

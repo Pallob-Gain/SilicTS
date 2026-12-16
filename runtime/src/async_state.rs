@@ -97,7 +97,7 @@ pub(super) enum Settlement {
 #[derive(Clone, Debug)]
 pub(super) enum PromiseState {
     Pending {
-        clock: Option<Rc<std::cell::Cell<u64>>>,
+        clock: Option<Rc<QueueClock>>,
         handled: bool,
     },
     Adopt {
@@ -621,6 +621,19 @@ pub(super) struct Reaction {
     pub ready_order: u64,
     pub action: ReactionAction,
 }
+// All pending promises on one runtime share this allocation. The count
+// is an upper bound. Clearing a dead promise can leave a stale positive.
+#[derive(Debug, Default)]
+pub(super) struct QueueClock {
+    order: std::cell::Cell<u64>,
+    adopting: std::cell::Cell<u32>,
+}
+
+impl QueueClock {
+    fn get(&self) -> u64 { self.order.get() }
+    fn set(&self, value: u64) { self.order.set(value); }
+}
+
 #[derive(Default)]
 pub(super) struct Scheduler {
     #[cfg(feature = "profiling")]
@@ -649,7 +662,7 @@ pub(super) struct Scheduler {
     pub closures: Vec<Weak<Callable>>,
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     next_timer: u64,
-    clock: Rc<std::cell::Cell<u64>>,
+    clock: Rc<QueueClock>,
     // The last checkpoint consumed in place with no other runnable job.
     // A settlement, adoption step or enqueued waiter advances the clock.
     idle_through: u64,
@@ -900,16 +913,35 @@ impl Scheduler {
         { false }
     }
 
+    fn may_adopt(&self) -> bool {
+        let count = self.clock.adopting.get() as usize;
+        debug_assert!(count >= self.promises.iter()
+            .filter(|p| matches!(p.borrow().state, PromiseState::Adopt { .. })).count());
+        count != 0
+    }
+
+    // A forwarded promise waiting for its source still counts even when
+    // there is no runnable adoption job. Only an empty scan can heal to 0.
+    fn has_ready_adoption(&self) -> bool {
+        if !self.may_adopt() { return false; }
+        let mut found = false;
+        for p in &self.promises {
+            if let PromiseState::Adopt { next, forwarding, .. } = &p.borrow().state {
+                found = true;
+                if !forwarding || next.borrow().ready() { return true; }
+            }
+        }
+        if !found { self.clock.adopting.set(0); }
+        false
+    }
+
     pub fn has_ready_microtask(&self) -> bool {
         if self.idle_checkpoint() {
             return false;
         }
         self.tasks.iter().any(|task| ready_order(task).is_some())
             || self.has_ready_reaction()
-            || self.promises.iter().any(|p| match &p.borrow().state {
-                PromiseState::Adopt { next, forwarding, .. } => !forwarding || next.borrow().ready(),
-                _ => false,
-            })
+            || self.has_ready_adoption()
     }
 
     // Called only for a fulfilled Promise or an uncharged bare value. Remember an empty
@@ -929,7 +961,7 @@ impl Scheduler {
         if let Some(waiting) = waiting {
             self.register_wait(waiting);
         } else {
-            self.register_private_wait()?;
+            self.private_wait::<true>()?;
         }
         self.idle_through = self.clock.get();
         self.discard_stable = false;
@@ -970,11 +1002,17 @@ impl Scheduler {
     // A bare operand needs no externally visible Promise or separate payload.
     // Still release unreachable roots and count its settlement and wait.
     pub fn register_private_wait(&mut self) -> Result<u64> {
+        self.private_wait::<false>()
+    }
+
+    fn private_wait<const INLINE: bool>(&mut self) -> Result<u64> {
         #[cfg(feature = "profiling")]
-        let start = Stamp::start();
+        let start = INLINE.then(Stamp::start);
         self.prune_promises();
         #[cfg(feature = "profiling")]
-        self.await_profile.finish(Phase::Prune, start);
+        if let Some(start) = start {
+            self.await_profile.finish(Phase::Prune, start);
+        }
         self.advance_private_wait()
     }
 
@@ -1012,7 +1050,9 @@ impl Scheduler {
         self.allocations = self.allocations.saturating_add(1);
         Ok(Value::Cell(c))
     }
+    // Teardown only, after clearing every registered promise.
     pub fn clear_jobs(&mut self) {
+        self.clock.adopting.set(0);
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         self.timers.clear();
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
@@ -1127,7 +1167,9 @@ impl Scheduler {
 
 impl Scheduler {
     pub fn adoption_job(&self) -> Option<(usize, (u64, u64))> {
-        self.promises
+        if !self.may_adopt() { return None; }
+        let mut found = false;
+        let job = self.promises
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
@@ -1138,6 +1180,7 @@ impl Scheduler {
                 else {
                     return None;
                 };
+                found = true;
                 if !forwarding {
                     return Some((i, (promise.order, promise.order)));
                 }
@@ -1145,7 +1188,9 @@ impl Scheduler {
                 next.ready()
                     .then_some((i, (promise.order.max(next.order), promise.order)))
             })
-            .min_by_key(|(_, key)| *key)
+            .min_by_key(|(_, key)| *key);
+        if !found { self.clock.adopting.set(0); }
+        job
     }
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub fn reaction(
@@ -1209,6 +1254,9 @@ impl Scheduler {
             let mut p = promise.borrow_mut();
             p.state = state;
             p.order = order;
+            let count = self.clock.adopting.get();
+            debug_assert!(count > 0);
+            if count != u32::MAX { self.clock.adopting.set(count - 1); }
         }
     }
     pub fn rejected(&mut self) -> Option<Value> {
@@ -1267,6 +1315,7 @@ pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
                 handled,
             }
         } else {
+            clock.adopting.set(clock.adopting.get().saturating_add(1));
             PromiseState::Adopt {
                 next,
                 forwarding: false,
@@ -2286,6 +2335,58 @@ mod tests {
         assert_eq!(s.storage_bound(), 7 + 5 + 3);
         s.forget_storage_bound();
         assert!(s.await_bound(Some(&Value::Undefined)).is_none());
+    }
+
+    #[test]
+    fn adoption_hint_survives_forwarding_and_cleared_cycles() {
+        let mut native = crate::NativeState::default();
+        let s = &mut native.asynchronous;
+        let a = s.promise().unwrap();
+        let b = s.promise().unwrap();
+        settle(&a, Value::Promise(b.clone()), false);
+        settle(&b, Value::Promise(a.clone()), false);
+        drop((a, b));
+        // The collector preserves these scheduler obligations until they
+        // are retired. Simulate its clear operation to exercise stale hints.
+        native.collect_cycles();
+        let s = &mut native.asynchronous;
+        assert_eq!(s.clock.adopting.get(), 2);
+        assert!(s.has_ready_microtask());
+        for p in &s.promises { p.borrow_mut().clear(); }
+        assert!(s.consume_ready_await(None).unwrap());
+        assert_eq!(s.clock.adopting.get(), 0);
+
+        let mut seed = 1234u32;
+        for _ in 0..32 {
+            let roots: Vec<_> = (0..16).map(|_| s.promise().unwrap()).collect();
+            for _ in 0..96 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let p = &roots[(seed >> 28) as usize];
+                match (seed >> 16) % 5 {
+                    0 => settle(p, Value::Null, false),
+                    1 => settle(p, Value::Promise(roots[(seed as usize >> 8) & 15].clone()), false),
+                    2 => if let Some((i, _)) = s.adoption_job() { s.run_adoption(i); },
+                    // Clearing pending targets can only prevent forwarding.
+                    3 if !p.borrow().ready() => p.borrow_mut().clear(),
+                    _ => { let _ = s.consume_ready_await(None); },
+                }
+                let mut actual = 0;
+                let mut ready = false;
+                for promise in &s.promises {
+                    if let PromiseState::Adopt { next, forwarding, .. } = &promise.borrow().state {
+                        actual += 1;
+                        ready |= !*forwarding || next.borrow().ready();
+                    }
+                }
+                assert!(s.clock.adopting.get() >= actual);
+                assert_eq!(s.has_ready_microtask(), ready);
+                assert_eq!(s.adoption_job().is_some(), ready);
+                if actual == 0 { assert_eq!(s.clock.adopting.get(), 0); }
+            }
+            for p in &roots { p.borrow_mut().clear(); }
+            drop(roots);
+            s.prune_promises();
+        }
     }
 
     #[test]

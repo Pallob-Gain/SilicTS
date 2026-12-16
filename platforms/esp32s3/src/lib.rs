@@ -20,7 +20,7 @@ use uvm_runtime::platform::GpioMode;
 #[cfg(uvm_app_gpio_interrupt)]
 use uvm_runtime::platform::GpioEvent;
 use uvm_runtime::{
-    platform::{ClockHook, HardwareDescription, PlatformHardware},
+    platform::{AsyncCheckpointDue, ClockHook, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 #[cfg(uvm_filesystem)]
@@ -958,6 +958,11 @@ impl PlatformHardware for Hardware {
         unsafe { uvm_scheduler_yield() };
         unsafe { uvm_owner_record_rest() };
         Ok(())
+    }
+    fn async_checkpoint_due(&self) -> Option<AsyncCheckpointDue> {
+        // The C probe reads only the configured owner's tick history. It
+        // stays valid until shutdown and never borrows the hardware object.
+        Some(unsafe { AsyncCheckpointDue::new(uvm_owner_checkpoint_due) })
     }
     fn async_checkpoint(&mut self) -> Result<(), String> {
         // Called only between completed async jobs. This permits the RTOS idle

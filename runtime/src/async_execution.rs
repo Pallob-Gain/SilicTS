@@ -916,7 +916,11 @@ impl Machine<'_> {
             // A different site still consumes a full job and prunes promises.
             if mode == aot::AWAIT_READY_SCALAR_FRAME {
                 #[cfg(feature = "profiling")]
-                scheduler.await_profile.record(AwaitOutcome::NewSite);
+                scheduler.await_profile.record(if self.resume == pc + 1 {
+                    AwaitOutcome::RepeatGeneral
+                } else {
+                    AwaitOutcome::NewSite
+                });
                 self.resume = pc + 1;
                 return self.continue_await(pc);
             }
@@ -985,7 +989,11 @@ impl Machine<'_> {
             }
         };
         #[cfg(feature = "profiling")]
-        scheduler.await_profile.record(AwaitOutcome::NewSite);
+        scheduler.await_profile.record(if self.resume == pc + 1 {
+            AwaitOutcome::RepeatGeneral
+        } else {
+            AwaitOutcome::NewSite
+        });
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
         self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
@@ -1362,8 +1370,12 @@ impl Machine<'_> {
 fn between_jobs(native: &mut NativeState) -> Result<()> {
     #[cfg(feature = "profiling")]
     let start = AwaitStamp::start();
-    if let Some(platform) = &native.platform {
-        platform.borrow_mut().async_checkpoint()?;
+    // Skip the dynamic borrow and platform call between due ticks.
+    // Cross-core cancellation and watchdog expiry are independent.
+    if native.async_due.as_ref().is_none_or(platform::AsyncCheckpointDue::due) {
+        if let Some(platform) = &native.platform {
+            platform.borrow_mut().async_checkpoint()?;
+        }
     }
     if let Some(error) = native.system.control.failure() {
         return Err(error.into());
@@ -1371,6 +1383,16 @@ fn between_jobs(native: &mut NativeState) -> Result<()> {
     #[cfg(feature = "profiling")]
     native.asynchronous.await_profile.finish(AwaitPhase::BetweenJobs, start);
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn idle_checkpoint_gate_keeps_cross_core_cancellation() {
+    let mut native = NativeState::default();
+    native.async_due = Some(platform::AsyncCheckpointDue::constant(false));
+    assert!(between_jobs(&mut native).is_ok());
+    native.system.control.cancel();
+    assert!(between_jobs(&mut native).unwrap_err().contains("cancelled"));
 }
 
 #[cfg(test)]

@@ -166,6 +166,8 @@ Between completed async jobs, the ESP32 owner checks how many FreeRTOS ticks hav
 
 Fixed AOT firmware with an await or Promise operation can resume as soon as the idle task on the same core acknowledges the wait. The owner must be pinned to that core. The wait is capped at one tick. If the hook is unavailable, the owner yields for one tick as before. This mechanism has its own signal and leaves device notifications pending. Synchronous programs without those operations omit the hook and its storage.
 
+The owner caches the platform's readiness probe at configuration time. When no rest is due, it skips borrowing the hardware backend. It still reads the control word. A platform without a probe keeps its regular checkpoint callback. The scheduler skips adoption and lock scans only when its respective owner count is zero. A stale positive count costs a scan and cannot conceal a pending job or a held mutex.
+
 The checkpoint preserves Promise job order, dispatches no application callbacks and delivers no new native completions. Cancellation is checked before the next job. Synchronous application segments still run to completion and need explicit yielding for long-running loops. Explicit yields and watchdog feeding keep their existing behavior.
 
 ## Native asynchronous operations and threads

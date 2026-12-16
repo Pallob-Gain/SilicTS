@@ -707,6 +707,8 @@ pub(super) struct State {
     group: Option<Arc<Group>>,
     program: Option<Arc<Program>>,
     owner: u64,
+    // Owner-local upper bound. Dropping a locked handle can leave it high.
+    held: std::cell::Cell<u32>,
     current: Option<Arc<Worker>>,
     control: ExecutionControl,
     children: Vec<Arc<Worker>>,
@@ -955,6 +957,7 @@ impl State {
             }
             if state.owner.is_none() {
                 state.owner = Some(self.owner);
+                self.held.set(self.held.get().saturating_add(1));
                 return Ok(true);
             }
             match self.wait(handle, state, deadline)? {
@@ -969,6 +972,9 @@ impl State {
             return Err("thread mutex can only be unlocked by its owner".into());
         }
         state.owner = None;
+        let held = self.held.get();
+        debug_assert!(held > 0);
+        if held != u32::MAX { self.held.set(held - 1); }
         handle.wake.notify_all();
         Ok(())
     }
@@ -987,7 +993,8 @@ impl State {
         }
     }
     pub fn holds_lock(&self) -> bool {
-        self.group.as_ref().is_some_and(|group| {
+        if self.held.get() == 0 { return false; }
+        let held = self.group.as_ref().is_some_and(|group| {
             group
                 .handles
                 .lock()
@@ -997,7 +1004,9 @@ impl State {
                 .any(|h| {
                     h.resource.lock().unwrap_or_else(|e| e.into_inner()).owner == Some(self.owner)
                 })
-        })
+        });
+        if !held { self.held.set(0); }
+        held
     }
     fn retire_children(&mut self) {
         for worker in &self.children {
@@ -1066,6 +1075,7 @@ impl State {
         }
         self.joins.clear();
         self.waits.clear();
+        self.held.set(0);
         self.group = None;
         self.program = None;
     }
@@ -1464,6 +1474,7 @@ impl Runtime {
             control: self.control.clone(),
             current: None,
             owner: 0,
+            held: Default::default(),
             children: Vec::new(),
             joins: Vec::new(),
             waits: Vec::new(),
@@ -1713,6 +1724,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
         group: Some(group.clone()),
         program: Some(program),
         owner: worker.id,
+        held: Default::default(),
         current: Some(worker.clone()),
         control: control.clone(),
         children: Vec::new(),
@@ -2738,6 +2750,26 @@ mod tests {
         });
         cancel.cancel();
         assert!(worker.join().unwrap().contains("cancelled"));
+    }
+
+    #[test]
+    fn held_hint_counts_only_successful_locks_and_heals_abandoned_handles() {
+        let mut first = owner(Arc::new(Group::new()), 1);
+        let lock = invoke(Operation::MutexCreate, &[], &mut first).unwrap();
+        let other = invoke(Operation::MutexCreate, &[], &mut first).unwrap();
+        assert!(!first.threading.holds_lock());
+        for target in [&lock, &other] {
+            let args = [target.clone(), Value::Number(0.)];
+            invoke(Operation::MutexLock, &args, &mut first).unwrap();
+            assert!(invoke(Operation::MutexLock, &args, &mut first).is_err());
+            assert!(first.threading.holds_lock());
+        }
+        assert_eq!(first.threading.held.get(), 2);
+        invoke(Operation::MutexUnlock, &[lock], &mut first).unwrap();
+        assert!(first.threading.holds_lock());
+        drop(other);
+        assert!(!first.threading.holds_lock());
+        assert_eq!(first.threading.held.get(), 0);
     }
 
     #[test]

@@ -54,9 +54,11 @@ The numeric control and async entries in `0803208c0` are separate from the speed
 
 N1 preview limitations include inferred generic class instances. When TS erases an exact width in a constructor, the checker reports 98019 and accepts an explicit type argument such as `new Shared<u64>(hi + 1)`. Complete general inference through aliases before the public switch. The full generated SDK source run through both checkers still encounters 495 legacy 98002 and 21 legacy 98016 errors. Rerun against the version-selected verifier and migrated sources. Do not suppress these checks on UVM38.
 
+NG4.0 and 4.1 have the async ordering tests, profiling counters, job and lock counts and the ES3C28P owner probe. The isolated profiling image is `out/async-controls-profile-device`. Build [async-controls.ts](../../examples/benchmark/async-controls.ts) with the same speed settings and `--profile` for diagnostic traces only. For measurements use a separate uninstrumented image. The collector keeps unresolved adoption cycles rooted. Tests check this and simulate clearing their promises before the next ready await.
+
 Next dependencies in [the wave plan](design/numeric/waves.md#83-merge-order-for-wave-2):
 
-- Establish NG4.0 async ordering and profiling controls, then implement NG4.1–4.4, with the evidence conditions on the optional paths. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The headers, lifetime rules and native strings precede the numeric package changes.
+- Implement NG4.2 for proven same-site scalar repeats. Preserve the normal path on every failed check. Gate NG4.3–4.4 and any IRAM placement on the required evidence. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The headers, lifetime rules and native strings precede the numeric package changes.
 - Land F3a and the version-selected N1 step 8 checks after NG5-B1, NG5-C and NG4.6. Keep range diagnostics separate from AOT safety proofs. Finish the migration measurements, editor support and source conversion against the final SDK before switching the public toolchain in wave 3.
 - Retain the current position stores unless measurements justify NG3.11. String equality belongs to NG5-C unless that misses the freeze. The numeric plan retires 3.4b and 3.6b, and moves strip-mining to N1 step 11c. Record NG3.12 after the combined board session.
 
