@@ -295,7 +295,7 @@ The flip would come only about 3 agent-days earlier. Two smaller variants were a
 | Task | Tree | Ends with |
 |---|---|---|
 | Finish NG1 ([section 4](#4-ng1-itself)) | `.claude/worktrees/ng1-integer-loops` | verified fixes, recheck, merge |
-| Independent NG2 collection experiment | Start from dev on the system heap | Check separately before adoption |
+| Independent NG2 collection experiment | Start from dev on the system heap | Check in wave 6 immediately before the combined suites |
 | N1 steps 0 to 3 | new worktree from `dev` | reviewed steps, ready to merge |
 
 They share no source file. AOT-heavy suites of the first two take turns.

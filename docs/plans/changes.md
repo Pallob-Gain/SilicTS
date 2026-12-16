@@ -3747,3 +3747,11 @@ The target's allocator owns alignment and placement. Keep the system heap,
 evaluate established Rust and C++ approaches first and reduce allocation
 demand in generated code. The earlier A1 custom heap review is historical.
 NG5's inline prelude no longer includes pool allocation.
+
+### Map and Set verification order (2026-12-15)
+
+Defer the independent system-heap growth experiment to wave 6, immediately
+before the combined tests. Compare the final candidate with a matching
+control so changes made in N1 and NG7 do not distort the result. Keep the
+NG1 reference for context. Regular collection correctness checks stay with
+the stages that change their behavior. No firmware change on dev.

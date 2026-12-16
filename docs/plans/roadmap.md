@@ -47,7 +47,7 @@ Efforts, board gates and expected effects (est.) for each stage are in
 | Stage | Content | State on 2026-12-15 | Main original work it carries |
 |---|---|---|---|
 | NG1 | Integer loop nests in the AOT. Complete compile-time proof where possible, a guarded integer version selected at the preheader only where proof is insufficient. Changes AGENTS.md (one body per registration, the permitted internal functions, the full-test sentence) and adds an integer-loop section to the AOT ABI v9 document. | Accepted on local `dev` after the [ES3C28P checks](design/wave1-es3c28p.md#ng1-alone). Main 0.3903, extended 0.9581, async 1.0038 (identical code). Guarded simple boxed fills now keep one loop. Track the 1 KiB raw JSON placement cost and the remaining cycle gaps. After N1 the integer versions serve `f64` code and JavaScript libraries. | Packed loop and overflow candidates; bounds hoisting across stable windows |
-| NG2 | Map and Set capacity growth on the ESP-IDF system heap | [D2 revised on 2026-12-15](design/ng2-system-heap.md). Retire the custom allocator. The table-only experiment needs release-mode verification against NG1 before adoption. | Container growth and short-lived memory peaks |
+| NG2 | Map and Set capacity growth on the ESP-IDF system heap | [D2 revised on 2026-12-15](design/ng2-system-heap.md). Retire the custom allocator. Defer the isolated release comparison to wave 6, immediately before the combined suites. | Container growth and short-lived memory peaks |
 | NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 changes the AGENTS.md rule that the PC is stored before every effectful helper. | Not started; wave 2. The `fixed-no-*` work (size-audit M2.1–M2.3 and M2.5) it follows is committed. Decision D3 taken with conditions. | Size-audit M1.1 for scalars, M1.3 and M1.4 |
 | NG4 | Async ready paths and per-await bookkeeping | Not started; wave 2. Decision D4 taken with conditions. | S4 suspension and microtask-order checks; ready awaits |
 | NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | Not started; wave 2. Decision D5 taken with conditions. The fixture's step 1 lands before it. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
@@ -91,7 +91,7 @@ be attributed to the change of types and not to NG6 or NG7.
 | 3 | The rest of N1: runtime, lowering, AOT operations and range proofs, fast paths and dense lists for native kinds, loop blocks, the change of all sources, the editor plugin, and removal of dead paths. With it NG5-F (buffer and view headers) and direct typed-array, Buffer and DataView loads. The loops of `level()`, `pcmLevel`, `stepped-int16-sum` and `byte-scan` are gated here. | D8 |
 | 4 | NG6 (UVM40), then NG7: lists in the width of their element type, typed Map and Set after native records; NG5-E and NG5-G. | D6 |
 | 5 | NG8 and NG9 | none |
-| 6 | NG10, the single full test run and the full board matrix | D7 |
+| 6 | NG10, then the isolated Map and Set growth check, then the single full test run and the full board matrix | D7 |
 
 The reasons and the merge order are in [waves.md](design/numeric/waves.md).
 
@@ -172,7 +172,9 @@ section.
   internal RAM and PSRAM policy. No SilicTS slab allocator, replacement
   global allocator, pool-specific startup hooks or reserved pool budget.
 - Geometric Map and Set growth is appropriate. Preserve logical quotas, allocation-failure
-  semantics and physical RAM limits.
+  semantics and physical RAM limits. Run the standalone growth comparison in wave 6
+  immediately before the combined tests. Keep normal collection correctness tests
+  with the stages that change their behavior, including NG7.
 - Validate cross-thread allocation and release, PSRAM placement, fragmentation and
   long-running memory stability.
 

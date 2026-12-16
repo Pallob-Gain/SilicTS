@@ -58,6 +58,10 @@ production performance, peak RAM, or a release gain over unmodified NG1.
 
 ## Independent Map and Set work
 
+Schedule this check in wave 6 after NG10 implementation, immediately before
+the single combined test run. Keep the normal NG7 correctness checks for
+typed collections in wave 4. The growth experiment is independent.
+
 Start from the system-heap code on `dev`. Port only the collection changes
 that measure well, with no dependency on the experimental allocator crate.
 Keep the original storage charges and insertion semantics. Use a bounded
@@ -66,7 +70,11 @@ temporary old and new buffers and retry the original reservation and exact
 minimum on failure. No speculative resize may make a previously affordable
 write fail. Verify failure positions, quotas, order and iterator behavior.
 
-Compare the release candidate to unmodified NG1 in both orders. Check small
+Compare the release candidate to unmodified NG1 in both orders. Also use
+a matched control from the final tree with only the growth change omitted.
+This pair isolates growth from later compiler and collection changes.
+Use identical workloads and settings within each pair. Keep the control
+for the combined tests if the candidate misses its acceptance criteria. Check small
 and large inserts, iteration, class allocation, JSON and application timing
 as well as peak internal RAM, PSRAM placement, 2 MiB limits, fragmentation
 and long-running stability. Do not apply results from the archived pool
