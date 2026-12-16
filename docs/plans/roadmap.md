@@ -47,11 +47,11 @@ Efforts, board gates and expected effects (est.) for each stage are in
 | Stage | Content | State on 2026-12-15 | Main original work it carries |
 |---|---|---|---|
 | NG1 | Integer loop nests in the AOT. Complete compile-time proof where possible, a guarded integer version selected at the preheader only where proof is insufficient. Changes AGENTS.md (one body per registration, the permitted internal functions, the full-test sentence) and adds an integer-loop section to the AOT ABI v9 document. | Accepted on local `dev` after the [ES3C28P checks](design/wave1-es3c28p.md#ng1-alone). Main 0.3903, extended 0.9581, async 1.0038 (identical code). Guarded simple boxed fills now keep one loop. Track the 1 KiB raw JSON placement cost and the remaining cycle gaps. After N1 the integer versions serve `f64` code and JavaScript libraries. | Packed loop and overflow candidates; bounds hoisting across stable windows |
-| NG2 | ESP-IDF allocator with size classes for 8-aligned requests; geometric Map and Set table growth | **Held** on `wave1-integration`. [ES3C28P results](design/wave1-es3c28p.md#combined-ng1-and-ng2) show 7.59% allocator share and stable soak checksums, but small inserts regressed and churn ended with 11,880 fewer internal bytes free. Retain D2 and the H1 to H5 fixes. Recheck against accepted NG1 before merging. | S5 size-class pools; short-lived PSRAM peaks |
+| NG2 | Map and Set capacity growth on the ESP-IDF system heap | [D2 revised on 2026-12-15](design/ng2-system-heap.md). Retire the custom allocator. The table-only experiment needs release-mode verification against NG1 before adoption. | Container growth and short-lived memory peaks |
 | NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 changes the AGENTS.md rule that the PC is stored before every effectful helper. | Not started; wave 2. The `fixed-no-*` work (size-audit M2.1–M2.3 and M2.5) it follows is committed. Decision D3 taken with conditions. | Size-audit M1.1 for scalars, M1.3 and M1.4 |
 | NG4 | Async ready paths and per-await bookkeeping | Not started; wave 2. Decision D4 taken with conditions. | S4 suspension and microtask-order checks; ready awaits |
 | NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | Not started; wave 2. Decision D5 taken with conditions. The fixture's step 1 lands before it. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
-| N1 | Machine numeric types instead of `number` (decision D8). UVM39, a new AOT ABI version if an entry changes, `docs/numeric-types.md`, and the AGENTS.md changes listed in the [migration plan](design/numeric/migration.md). | Steps 0 to 3 prepared on the local `n1-frontend` branch (`f7bb5ce30`). Integrate in wave 2 after the base pin. Steps 4, 5, 7a and 8 stay in wave 2 and the rest in wave 3. | Packed loop and overflow candidates on typed values; bounds hoisting across stable windows |
+| N1 | Machine numeric types instead of `number` (decision D8). UVM39, a new AOT ABI version if an entry changes, `docs/numeric-types.md`, and the AGENTS.md changes listed in the [migration plan](design/numeric/migration.md). | Local `n1-frontend` through `e0f20d98a` has steps 0 to 3, a generated SDK preview and partial step 4 inference. Integrate after the system-heap base checks. Complete steps 4, 5, 7a and 8 in wave 2 and the rest in wave 3. | Packed loop and overflow candidates on typed values; bounds hoisting across stable windows |
 | NG6 | Native records: classes, object literals, interfaces, errors, closures and cells; stack allocation of nonescaping records. A UVM40 typed section: a new package specification, `CURRENT_PACKAGE_VERSION` and the AGENTS.md sentences that pin UVM38. | Not started; wave 4. Decision D6 taken. | S2a, S3a and S3b, including the escaping mixed-record fixture as its parity gate; S5 stack allocation |
 | NG7 | Lists in the width of their declared element type first, then typed Map and Set | Not started; wave 4 | S2c |
 | NG8 | Async functions and generators as native state machines | Not started; wave 5 | S4 |
@@ -59,7 +59,7 @@ Efforts, board gates and expected effects (est.) for each stage are in
 | NG10 | Ownership elision, cycle collector per type, kernel slimming, final link audit, the single full test run and the full board matrix. The per-type collector changes the AGENTS.md rule that `acyclic-v1` and `acyclic-data-v1` each cover a whole package; drop elision needs its own AGENTS.md rule. | Not started; wave 6. Decision D7 deferred to wave 6, the last wave. | S3a cleanup ladders and last-use rules; S5 remaining startup metadata with generated statics, host panic mapping and cycle candidates; the final S2d audit |
 | S2d (continuous) | Linked-image removals from the local size audit `out/size-audit/removal-plan.md` (mechanisms M1 to M6) | M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 (the C++ runtime is now inferred from C-only driver sources), M5.3, M5.4, M1.5 with M5.5, and M6.1 are implemented and committed (`a9794e9fe`). The final verification on 2026-12-14 passed. It covered focused tests, the 11-image linked audit (each image 2.7% to 16.8% smaller), and the board A/B: geometric means were 0.945 for main, 0.948 for extended and 0.901 for async, and round time improved. It also covered the merge-gate checks for M2.2 and M2.3 ([changes](changes.md#s2d-linked-image-removals)). Remaining: M4.2, M4.3, M5.1 (station-only Wi-Fi) and M6.2/M6.3 (pending the user's release-profile decision), plus the M3.5 candidate. M1.1 to M1.4 move to NG3 and NG6. The merge gate's checks of the M2.2 control word and of instruction-count parity with accounting enabled ([analysis](native-gap-analysis.md#s2d-alongside-the-ng-stages)) passed on test-mode firmware, desktop AOT and the interpreter. Profiling firmware has no console command that reports the count. | The S2d checklist item and the package-driven selection gaps in [item 11](#11-other-planned-work) |
 
-**Order.** NG1 and NG2 may run in parallel. NG3 follows the `fixed-no-*` work (size-audit
+**Order.** Keep the accepted NG1 system-heap base. Table growth is independent. NG3 follows the `fixed-no-*` work (size-audit
 M2.1–M2.3 and M2.5). Step 1 of the [escaping mixed-record fixture](#first-change-together-for-s2a-and-s3a)
 (the test and its current-IR baseline) lands before NG5 starts, so that the fixture
 gates every stage from NG5. NG5 precedes NG6 because records need string fields. NG7
@@ -86,7 +86,7 @@ be attributed to the change of types and not to NG6 or NG7.
 
 | Wave | Stages | Decisions |
 |---|---|---|
-| 1 | NG1 and NG2; one combined ES3C28P session, which may run at the start of wave 2's session. NG1 merges after its review is complete and is not extended further. NG2's memory-safety and synchronization findings (the user's requirements H1 to H5) are resolved and rechecked before integration. | D1, D2 |
+| 1 | NG1 accepted on local dev. The pool is retired. Evaluate table growth separately on the standard heap without holding wave 2 for the allocator experiment. | D1, revised D2 |
 | 2 | NG3, NG4 and NG5 steps A to D (the escaping mixed-record fixture lands first). The user deferred T1 and its dependent link cache. Compiler speed work is outside the critical path. Keep all correctness, optimization and board checks. In parallel, N1 steps 0 to 5, 7a and 8: reference kit, rules, declarations, checker, range warnings, generated SDK copy, and the UVM39 format behind an internal switch. | D3, D4, D5 |
 | 3 | The rest of N1: runtime, lowering, AOT operations and range proofs, fast paths and dense lists for native kinds, loop blocks, the change of all sources, the editor plugin, and removal of dead paths. With it NG5-F (buffer and view headers) and direct typed-array, Buffer and DataView loads. The loops of `level()`, `pcmLevel`, `stepped-int16-sum` and `byte-scan` are gated here. | D8 |
 | 4 | NG6 (UVM40), then NG7: lists in the width of their element type, typed Map and Set after native records; NG5-E and NG5-G. | D6 |
@@ -109,6 +109,12 @@ in the same change as its code ([rule 7 of section 6](#6-the-typed-native-route-
 the analysis lists the exact sentences under each stage.
 
 ### Principles for the NG stages
+
+- **Start with established implementations.** Prefer standard Rust containers,
+  platform services and proven C++ or Rust techniques that fit SilicTS semantics.
+  Identify the measured cost before introducing custom machinery. Check correctness
+  and compare target performance, RAM and flash against the standard approach
+  before enabling a replacement on dev.
 
 - **Proof first.** Guarded or managed execution is never the permanent solution for an
   operation the compiler can prove statically. Prefer complete compile-time proof and
@@ -160,9 +166,11 @@ section.
 - Decision D1 is accepted provided both versions remain genuinely native and preserve
   observable behaviour.
 
-**NG2: allocator.**
-- Distinguish ordinary four-byte-aligned allocations from allocations that require
-  eight-byte alignment.
+**NG2 storage policy, revised 2026-12-15.**
+- Use ESP-IDF's system heap via the default toolchain allocator. Let that
+  allocator satisfy Rust layout alignment. Preserve the board's existing
+  internal RAM and PSRAM policy. No SilicTS slab allocator, replacement
+  global allocator, pool-specific startup hooks or reserved pool budget.
 - Geometric Map and Set growth is appropriate. Preserve logical quotas, allocation-failure
   semantics and physical RAM limits.
 - Validate cross-thread allocation and release, PSRAM placement, fragmentation and
@@ -273,7 +281,7 @@ that touches the area.
 | Map get at 256 entries 2.55% slower between `8aa138940` and `c7519a27e`, to be rechecked on the new baseline | Acceptance | Every extended-suite A/B from NG1 on; gated in NG7 (map-get-256) |
 | Conditional length and alternating ready awaits; cancellation, exceptions, overflow and aliasing characterized separately | Candidate 4 | NG4 (ready awaits); NG1 (overflow and cancellation tests); NG6 (exceptions and aliasing) |
 | Music private factory views: arithmetic separated from intentional async delays; queue latency and audio underruns during playback | Candidate 2 | NG6 (Music's private factory views as a realistic workload; the queue-latency and underrun check is the prerequisite of NG6's mutable capture specialization), with NG4 for the await part. NG2's parallel Music profile only replaces the static application weights. |
-| Bounded per-owner size classes with internal-RAM limits and PSRAM spill; larger size-class pools | Checklist S5; S5 limits | NG2 |
+| Bounded per-owner size classes and larger allocator pools | Checklist S5 | Retired by revised D2. Use the ESP-IDF heap. |
 | Short-lived PSRAM peaks that timed tests miss | S5 limits | NG2 validation (PSRAM placement, fragmentation, long-running stability) |
 | **S5 stack allocation**: stack storage for addressable nonescaping records | Checklist S5; S5 limits; 6.12 escape analysis | NG6 (escape proof and stack placement on the record layouts; the worker stack planner changes in the same change) |
 | Literal-union ordinals (`StrEnum`) | Checklist S5; 6.12 | NG5 |
@@ -429,8 +437,7 @@ that stage has checked the item's behaviour and generated code.
   generators. Avoid iterator-result allocation where unobservable. Verify
   true suspension, peer microtasks, cancellation, rejection, `finally` and
   iterator close precedence. Keep async work separate from real threads.
-- [ ] **S5 — storage and startup (pools NG2; ordinals and composite constant tables NG5; stack storage NG6; remaining startup metadata, panic symbols and cycle candidates NG10, with S2d M6.2 related).** Evaluate bounded per-owner size classes
-  with internal RAM limits and PSRAM spill, stack storage for addressable
+- [ ] **S5 — storage and startup (system heap, ordinals and composite constant tables NG5, stack storage NG6, remaining startup metadata, panic symbols and cycle candidates NG10, with S2d M6.2 related).** Evaluate stack storage for addressable
   nonescaping records, literal-union ordinals and host panic symbols. Move
   remaining fixed widget, binding, resource and import metadata to immutable
   tables where profitable. Keep mutable caches owner-local. Extend
@@ -612,7 +619,7 @@ strings: S0.4 (phase 3b) → S2c → S3a       arrays: S1b → S2a → S2c
 
 **The user's direction (2026-12-11, 08:55)** is that new effort goes to the direct typed-native route (P → S1a → S1b → S1c → S2a), not to further tuning of the dynamic runtime paths. Phase 3b is therefore narrowed to the pieces the typed route reuses; see item 5.
 
-**From 2026-12-14** the remaining work follows the [NG stages](#execution-order-from-2026-12-14-ng1-to-ng10): NG1 and NG2 in parallel, then NG3 (after the `fixed-no-*` work), NG4, NG5, NG6, NG7, NG8, NG9 and NG10. The S2d removals continue alongside every stage.
+**From 2026-12-14** the remaining work follows the [NG stages](#execution-order-from-2026-12-14-ng1-to-ng10): accepted NG1 with system-heap table growth evaluated separately, then NG3 (after the `fixed-no-*` work), NG4, NG5, NG6, NG7, NG8, NG9 and NG10. The S2d removals continue alongside every stage.
 
 ---
 
@@ -2131,7 +2138,7 @@ From [native-gap analysis section 7](native-gap-analysis.md#7-decisions-needed-f
 | ID | Needed before | Question | Status on 2026-12-14 |
 |---|---|---|---|
 | D1 | NG1 | May fixed firmware contain an integer version of a loop nest, selected once at the preheader, within the registration's native code (inline in the registered body, or in an internal `fastcc` function called only from that body), with no mid-loop transfer and no per-instruction strict copy, documented in the ABI as not a strict continuation? | **Decided** by the lead agent. The external review accepted it on condition that both versions remain genuinely native and preserve observable behaviour (results, live-outs, exceptions and trap PCs, instruction charges wherever readable, checkpoint cadence, cancellation and watchdog observation). It applies only to nests whose static proof is incomplete; a fully proven nest has one integer version. AGENTS.md changes with NG1. Name it in the next report to the user, who may reopen it. |
-| D2 | NG2 | What internal-RAM budget may the allocator pool use (proposed 16 KiB)? Should its slabs follow the network and threading PSRAM policies, with internal slabs only up to that budget? What cap applies to one doubling step of a large table? | Decided 2026-12-14 with conditions: 16 KiB shared, lazily allocated and reclaimable; existing placement policy; 2x to 32 KiB then 1.5x with exact fallback and power-of-two indexes; unchanged quotas (`Table::storage_bytes()` charges capacity today) and failures; build-time budget; cross-thread, fragmentation, latency, stability and 2 MiB PSRAM tests ([NG2](native-gap-analysis.md#ng2-allocator-and-table-growth-runtime-and-platform-parallel-with-ng1)) |
+| D2 | NG2 | Which heap should the firmware use? | [Revised 2026-12-15](design/ng2-system-heap.md) by the user. Use the default ESP-IDF system heap. Drop the pool and its 16 KiB budget. Evaluate collection growth independently, retaining the 32 KiB doubling threshold, subsequent 1.5x steps, exact retry, quota parity and physical-memory checks. |
 | D3 | NG3 | May `strictfp` be dropped after the constrained FP intrinsics are replaced with plain IEEE operations and the `f32` and NaN-payload tests pass? | **Decided: yes**, with conditions (user, 2026-12-14). Floating-point correctness is preserved without unrestricted fast-math: no blanket fast-math mode, and a fast-math flag may appear on an individual operation only where a compile-time proof shows it cannot change the result. The `f32`, NaN-payload, signed-zero and rounding tests gate the change. |
 | D4 | NG4 | How much IRAM may the await and scheduler hot path use (proposed at most 4 KiB, measured first)? Is inline continuation accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough)? | **Decided: yes**, with conditions (user, 2026-12-14). IRAM for the await and scheduler hot path (at most 4 KiB) is allocated only where a board measurement shows an improvement and the image keeps its internal-RAM reserves; otherwise the code stays in flash. Inline continuation is accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough). The NG4 proof covers host-rooted frames and resumed callees whose completion is their last action and whose Promise has exactly one reaction, the awaiting caller. |
 | D5 | NG5 | May generated code read documented `repr(C)` kernel object headers defined in the AOT ABI v10 specification? This amends the AGENTS.md sentence about not exposing Rust managed-value layouts. | **Decided: yes**, with conditions (user, 2026-12-14). AOT ABI v10 documents verified native layouts (`repr(C)` headers with static asserts on both sides), and generated code uses direct memory access wherever it is safe: where a compile-time proof establishes the object kind, liveness and bounds. Guards remain only for facts that only run time can decide. |

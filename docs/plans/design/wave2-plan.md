@@ -19,8 +19,8 @@ Wave 2 covers four stages:
 The user approved the batched plan and decisions D3 to D6, and deferred D7 to wave 5. The
 user's priorities are correctness, then execution performance, then RAM, then flash.
 Floating point stays correct without unrestricted fast-math. IRAM is used only with a
-measured gain and spare internal RAM. NG2's memory-safety and synchronization findings are
-resolved before integration.
+measured gain and spare internal RAM. [Revised D2](ng2-system-heap.md) keeps the system heap
+and removes the pool from the integration path.
 
 Two independent critiques (soundness and integration) reviewed the five stage designs.
 All 35 findings were verified against the designs and the code and accepted: 3 critical,
@@ -36,14 +36,10 @@ Estimates below are marked (est.).
 
 The wave-2 integration branch starts from these, in order:
 
-1. `dev` at `884012a90`.
-2. NG1's merge.
-3. NG2, committed once H1 to H5 are closed and its recheck has passed. The recheck also
-   covers these two nits:
-   - a double free must abort;
-   - the allocator profile must not walk PSRAM with interrupts masked.
-4. The F0 documentation commit: the three AGENTS.md amendments that NG1 owes, and the NG1
-   tracking table.
+1. Local `dev` with the accepted NG1 changes (`a1081991a`) and ESP-IDF's
+   default allocator. Keep the experimental pool branches separate.
+2. Check the remaining F0 documentation and E1 to E3 obligations against that
+   base. Follow [the active merge order](numeric/waves.md#83-merge-order-for-wave-2).
 
 COM8's reference image is restored at its next pre-check slot. All code citations are
 re-pinned on this base before coding starts.
@@ -154,7 +150,7 @@ rename.
 | I14 | NG1's missed gates are tracked |
 | I15 | IRAM evidence is judged on the final tree |
 | I16 | NG5-B is split into B1 and B2 |
-| I18 | NG2 constants are imported by name |
+| I18 | Retired with the NG2 allocator. Generated code must not depend on pool constants. |
 | I19 | F6 lands after NG3.8 |
 | I20 | the D8 rework risk is recorded |
 
@@ -281,8 +277,7 @@ are recorded after each stage.
   Under D5, F6 lands in wave 2 as the last core item, while NG7 keeps the general case. If
   F6 misses the freeze, it starts wave 3 and its cases stay report-only. The 24 KiB
   function-copy cap stays unless F6 slips.
-- **NG5's inline pool allocation is deferred** while NG2's allocator closes H1 to H5. It
-  remains a measured candidate for wave 3 or later.
+- **NG5 keeps the system allocator.** Drop inline pool allocation from all waves.
 - **Strings.** The stride is 16, or 24 when `bigint` is linked, with no boxing. Strings
   have no NUL terminator. The wave-2 A/B decides whether inline short results are on by
   default.

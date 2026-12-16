@@ -194,8 +194,9 @@ See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es
 | S1c typed native generation | main checkout | ABI v9 for verified UVM38, one fixed body per function, ES3C28P checks complete | [ABI](../spec/aot-abi-v9.md) and [measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |
 | S2d linked-image removals (size-audit mechanisms M1 to M6) | main checkout | In progress and uncommitted on 2026-12-14: M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 driver declarations, M5.3, M5.4, M1.5 with M5.5, M6.1. Pending: M4.2, M4.3, M5.1, M6.2/M6.3 (the last two await the user's release-profile decision) | local `out/size-audit/removal-plan.md`; [NG table](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10) |
-| NG1 integer loop nests | the NG1 worktree, branch `ng1-integer-loops` | In progress, not merged. It merges after its board A/B gate. | [brief](native-gap-analysis.md#6-stage-ng1-implementation-brief) and [NEXT.md](NEXT.md#current-task-ng1-integer-loop-nests) |
-| NG2–NG10 | — | Planned | [plan](native-gap-analysis.md#5-the-final-plan) and [traceability](roadmap.md#where-the-s2a-to-s5-work-now-lives) |
+| NG1 integer loop nests | local dev | Accepted on ES3C28P | [measurements](design/wave1-es3c28p.md#ng1-alone) |
+| NG2 | local experiment | Keep the ESP-IDF system heap. Evaluate Map and Set growth independently. | [revised D2](design/ng2-system-heap.md) |
+| NG3–NG10 | — | Planned | [plan](native-gap-analysis.md#5-the-final-plan) and [traceability](roadmap.md#where-the-s2a-to-s5-work-now-lives) |
 
 The [combined workspace run and focused reruns](changes.md#combined-native-path-verification) and [paired ES3C28P measurements](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p) record the current results. Live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
 

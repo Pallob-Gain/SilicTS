@@ -33,12 +33,12 @@ measurement is cited. "Brief" is `out/wave2/brief.md`, "migration" is `migration
 - **N1's front end and its package format run inside wave 2** (steps 0 to 5, 7a and 8), in the lane that ng1f leaves free.
 - **The rest of N1 becomes its own wave 3 with its own board session.** NG6 and NG7 move to wave 4. There is one more wave
   than before, but the flip (the commit that removes `number`) comes about 1.1 NG1 units earlier (est.).
-- **NG1 is finished and merged, not extended.** Its last review did not complete, so it is not ready to merge yet. The same is
-  true for NG2's hardening.
+- **NG1 is accepted on local dev.** [Revised D2](../ng2-system-heap.md) retires the allocator pool.
+  The system-heap table experiment runs independently of the wave 2 base.
 
 | Wave | Stages | Session |
 |---|---|---|
-| 1 | NG1, NG2 | ES3C28P confirmation, or as step 1b of wave 2's session |
+| 1 | NG1 on the ESP-IDF system heap | ES3C28P checks completed for NG1 |
 | 2 | tooling, fixture, NG3 (trimmed), NG4, NG5-A to D; N1 steps 0 to 5, 7a, 8 | one |
 | 3 | N1 rest (6, 7b, 9 to 16), NG5-F, direct typed loads | one |
 | 4 | NG6 (UVM40), NG7, NG5-E and G | one |
@@ -295,7 +295,7 @@ The flip would come only about 3 agent-days earlier. Two smaller variants were a
 | Task | Tree | Ends with |
 |---|---|---|
 | Finish NG1 ([section 4](#4-ng1-itself)) | `.claude/worktrees/ng1-integer-loops` | verified fixes, recheck, merge |
-| Finish NG2: H1 to H5, the two nits of the brief's base pin, a complete recheck | `.claude/worktrees/ng2-allocator` | recheck passed, merge |
+| Independent NG2 collection experiment | Start from dev on the system heap | Check separately before adoption |
 | N1 steps 0 to 3 | new worktree from `dev` | reviewed steps, ready to merge |
 
 They share no source file. AOT-heavy suites of the first two take turns.
@@ -317,7 +317,7 @@ The conditions of the brief's section 7 apply to every merge.
 
 | # | Merge | Hard prerequisite |
 |---:|---|---|
-| 0 | Base pin: NG1, NG2, E1 to E3 | both rechecks really passed |
+| 0 | Base pin with accepted NG1 on the system heap, E1 to E3 | Verify the remaining base obligations. Exclude the pooled branch. |
 | 1 | N1 steps 0, 1, 2, 3 | |
 | 2 | NG5-0 | before any commit that changes the IR |
 | 3 | T5, T3 (with N1's rules), T4 | |
@@ -460,7 +460,7 @@ F1, F3 and F4 at the flip would have cost more on top.
 >
 > | Wave | Stages | Decisions |
 > |---|---|---|
-> | 1 | NG1 and NG2; one combined ES3C28P session, which may run at the start of wave 2's session. NG1 merges after its review is complete and is not extended further. NG2's memory-safety and synchronization findings (the user's requirements H1 to H5) are resolved and rechecked before integration. | D1, D2 |
+> | 1 | NG1 on the ESP-IDF system heap. The NG2 pool is retired and table growth is independent. | D1, revised D2 |
 > | 2 | Tooling first: a content-keyed cache for linked native test programs, seeded worktree build folders, a map from changed files to test suites, and a one-command board kit. Then NG3, NG4 and NG5 steps A to D (step 1 of the escaping mixed-record fixture lands first). In parallel, N1 steps 0 to 5, 7a and 8: reference kit, rules, declarations, checker, range warnings, generated SDK copy, and the UVM39 format behind an internal switch. | D3, D4, D5 |
 > | 3 | The rest of N1: runtime, lowering, AOT operations and range proofs, fast paths and dense lists for native kinds, loop blocks, the change of all sources, the editor plugin, and removal of dead paths. With it NG5-F (buffer and view headers) and direct typed-array, Buffer and DataView loads. The loops of `level()`, `pcmLevel`, `stepped-int16-sum` and `byte-scan` are gated here. | D8 |
 > | 4 | NG6 (UVM40), then NG7: lists in the width of their element type, typed Map and Set after native records; NG5-E and NG5-G. | D6 |
@@ -494,7 +494,7 @@ F1, F3 and F4 at the flip would have cost more on top.
 Nothing blocks the start. Three things to know:
 
 1. **One more wave and one more board session** than in the approved plan, because N1 gets its own. The total is smaller.
-2. **NG1 and NG2 are not ready to merge.** Their last review steps stopped at the usage limit. The plan finishes them first.
+2. **Use the accepted NG1 base.** The earlier pool recheck and merge prerequisite was withdrawn on 2026-12-15.
 3. **Some gains come one wave later.** The Voice Assistant `level()` loops and the byte and sample loops were planned for wave 2
    and are now gated in wave 3, where they need no duplicate loop.
 

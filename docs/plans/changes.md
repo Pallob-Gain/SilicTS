@@ -3726,3 +3726,17 @@ with undefined trip counts failing their condition (G1, G2). Tests:
 - Focused checks included the previous 26 suites, independent review, 36 passing integer-loop Rust tests (one opt-in package dump ignored), and nine passing AOT contract and parity tests without skips. The AOT cases compare values and instruction counts with the checked interpreter and exercise traps and watchdog cancellation. The final emitter and verifier checked all twelve NG1 firmware images.
 - Widgets and Smart Hub page changes and offline muted Music were exercised on both variants. The COM46 sessions restored and verified the board's original flash. COM8 remains a separate restoration task.
 - Hold NG2 locally on `wave1-integration`. Allocator sampling met the 12% target at 7.59%. Small Map/Set insertion times and final internal free memory under churn failed. The 70-minute soak matched all 150 comparable checksums. No full test run is due before NG10.
+
+### Revised D2 and system-heap measurements (2026-12-15)
+
+The user retired the custom pool. Keep ESP-IDF's system heap on dev and
+exclude the pool branches from the integration order. Favor standard Rust
+and C++ techniques and measure proposed changes on the target. T1 remains
+deferred. The separate N1 preview now includes projected writes and seeded
+reductions through e0f20d98a.
+
+The [matched comparison](design/ng2-system-heap.md) measured 0.9438 for
+the system heap with table growth versus 0.9587 for the pooled variant
+with growth, relative to the system baseline. The four test images passed
+verification. The original COM46 flash was restored and verified. Production
+table growth remains a separate item. This commit changes plans only.

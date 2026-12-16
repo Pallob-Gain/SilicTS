@@ -12,6 +12,11 @@ C/C++ floors and the sampling profile. Figures marked **(est.)** are projections
 static attribution or from a model. Treat them as targets until a board run measures
 them. Cycles are cycles per operation at 240 MHz (µs × 240).
 
+**Allocator decision on 2026-12-15.** [Revised D2](design/ng2-system-heap.md)
+supersedes every suggestion below to implement or inline a pool. Keep the
+ESP-IDF system heap on the accepted NG1 base. Pool measurements and designs
+are historical. Evaluate table growth separately.
+
 **Status (2026-12-14).** The plan was adopted on 2026-12-14: NG1–NG10 are the
 execution order in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10),
 and [NEXT.md](NEXT.md#current-task-ng1-integer-loop-nests) makes NG1 the current task.
@@ -108,7 +113,7 @@ representation route, rebuilt around one object model that both executors share.
 | Stage | Content | Removes (main categories) | Effort (est.) | Key board gate (vs C floor) |
 |---|---|---|---:|---|
 | **NG1** | Integer loop nests in the AOT: proven integer loops first, a guarded second version only where proof is insufficient | soft-float in loops | 2.5–3 wk | empty-loop ≤ 26 cycles (2.0x C; today 11.9x) |
-| **NG2** | 8-aligned size-class allocator, geometric table growth (parallel with NG1) | allocation, realloc copies | 2 wk | map-set-256 ≤ 2,160 (14.5x; today 18.9x) |
+| **NG2** | Table growth using the ESP-IDF system heap | reallocation copies | Re-estimate separately | map-set-256 ≤ 2,160 cycles |
 | **NG3** | Kernel-path trims and codegen hygiene | quota/collector polls, boxing, `strictfp`, clock | 1.5–2 wk | array-push-pop ≤ 60 (3.3x; today 17.5x) |
 | **NG4** | Async ready paths and per-await bookkeeping | await and scheduler | 3 wk | async-steady ≤ 300 (4.6x; today 10.0x) |
 | **NG5** | One documented object model (AOT ABI v10), native strings, composite constant tables | string helpers, boxing | 4 wk | string-equals ≤ 40 (2.2x; today 25.0x) |
@@ -822,6 +827,10 @@ inclusive cycles per operation; full tables in [changes.md](changes.md#ng1-integ
   run, and the AGENTS.md amendment, which is left to the lead.
 
 ### NG2. Allocator and table growth (runtime and platform; parallel with NG1)
+
+> **Historical allocator proposal.** [Revised D2](design/ng2-system-heap.md) retires
+> the allocator changes, pool budgets and pool-specific gates in this section.
+> The collection size, timing, failure and memory checks still apply.
 
 - **Removes:** about 80% of AL, and the realloc and `memcpy` part of the Map/Set insert
   helpers.
@@ -1744,7 +1753,7 @@ Ask before the stage that needs each decision. Do not guess.
 | ID | Needed before | Status | Question |
 |---|---|---|---|
 | D1 | NG1 | **Decided: yes**, on condition that both versions remain genuinely native and preserve observable behaviour (external review, 2026-12-14). Observable behaviour covers results, live-outs, exceptions and trap PCs, instruction charges wherever readable, checkpoint cadence, cancellation and watchdog observation. A proven nest has only one version and needs no selection. AGENTS.md changes with NG1 (6.6). | May fixed firmware contain an integer version of a loop nest, selected once at the preheader, within the registration's native code: inline in the registered body, or in an internal `fastcc` function called only from that body? It has no mid-loop transfer and no per-instruction strict copy. The ABI document would say it is not a strict continuation. |
-| D2 | NG2 | **Decided: yes, with conditions** (user, 2026-12-14; see [NG2](#ng2-allocator-and-table-growth-runtime-and-platform-parallel-with-ng1)): 16 KiB internal budget shared by all classes and threads, lazy slabs reclaimed under pressure, the image's placement policy, 2x growth to 32 KiB then 1.5x with exact fallback, quotas and failures unchanged, budget set at build time, 2 MiB PSRAM tests. | What internal-RAM budget may the pool use (proposed: 16 KiB)? Should its slabs follow the network and threading PSRAM policies, with internal slabs only up to that budget? What cap applies to one doubling step of a large table? |
+| D2 | NG2 | [Revised 2026-12-15](design/ng2-system-heap.md). Retain the ESP-IDF system heap and withdraw custom allocator pools. | Keep the table growth and safety criteria separate. |
 | D3 | NG3 | **Decided: yes**, with conditions (user, 2026-12-14). Floating-point correctness is preserved without unrestricted fast-math: no blanket fast-math mode, and a fast-math flag may appear on an individual operation only where a compile-time proof shows it cannot change the result. The `f32`, NaN-payload, signed-zero and rounding tests gate the change. | May `strictfp` be dropped after the constrained FP intrinsics are replaced with plain IEEE operations and the f32 and NaN-payload tests pass? |
 | D4 | NG4 | **Decided: yes**, with conditions (user, 2026-12-14). IRAM for the await and scheduler hot path (at most 4 KiB) is allocated only where a board measurement shows an improvement and the image keeps its internal-RAM reserves; otherwise the code stays in flash. Inline continuation is accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough). | How much IRAM may the await and scheduler hot path use (proposed: at most 4 KiB, measured first)? Is inline continuation accepted where the NG4 proof shows that no other job can observe it (an empty microtask queue alone is not enough)? |
 | D5 | NG5 | **Decided: yes**, with conditions (user, 2026-12-14). AOT ABI v10 documents verified native layouts (`repr(C)` headers with static asserts on both sides), and generated code uses direct memory access wherever it is safe: where a compile-time proof establishes the object kind, liveness and bounds. Guards remain only for facts that only run time can decide. | May generated code read documented `repr(C)` kernel object headers defined in the AOT ABI v10 spec? This amends the AGENTS.md sentence about not exposing Rust managed-value layouts: the layouts become a documented ABI with static asserts. |
@@ -1770,7 +1779,7 @@ points to D2–D7 above.
 | S2c sequences and collections | NG7, after records, because Map/Set have little weight in the applications. Number lists come first. |
 | S3b closures and bindings | Closures and cells as records, typed ABI2 callback shims (timer, GPIO, UI, data) and mutable capture specialization: NG6. Typed Promise callback shims: NG8. |
 | S4 suspension | Ready paths: NG4. State machines, escaping async functions, custom iterators, delegated generators and observable completion: NG8. |
-| S5 storage and startup | Pools: NG2. Literals, literal-union ordinals and composite constant tables in flash: NG5. Stack allocation for addressable nonescaping records: NG6. Remaining immutable startup metadata with generated statics, host panic mapping (S2d M6.2 related) and collector omission: NG10. Weak-reference semantics stay a separate API decision. |
+| S5 storage and startup | System heap under revised D2. Literals, literal-union ordinals and composite constant tables in flash: NG5. Stack allocation for addressable nonescaping records: NG6. Remaining immutable startup metadata with generated statics, host panic mapping (S2d M6.2 related) and collector omission: NG10. Weak-reference semantics stay a separate API decision. |
 | S2d removal audits | Continuous, and in progress now ([S2d alongside the NG stages](#s2d-alongside-the-ng-stages)): conditional IPv6 and LVGL format and grid exclusions and `native-controls` test gating, both addressed in the uncommitted change and checked when it lands; the M2.2 and accounting checks in its merge gate. Final linked-image audit in NG10. |
 | Roadmap "Acceptance for the combined change" | The 3% per-case gate is replaced for NG stages by section 5.1 (the user's rule: suite geometric mean and round time, absolute per-case judgement, and the frequent-operation check). Its other requirements stay: responsiveness and audio underruns first; minimum free internal RAM, peak PSRAM and per-thread stack headroom second; flash including external assets third; unmeasured items reported. |
 | Roadmap "Candidates to measure next" | Selective typed JSON with changing sizes and partial payloads: NG9. Music's private factory views (queue latency, underruns): NG6, with NG4 for the await part. The packed loop comparison, with its first checked access reported apart: NG1 and NG7. The paired control (conditional length, alternating ready awaits; cancellation, exceptions, overflow and aliasing; record allocation separately from dispatch): NG4, NG1 and NG6. |
