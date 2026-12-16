@@ -2742,9 +2742,14 @@ fn check_sites(
         .collect()
 }
 
-fn conditional_checkpoint(out: &mut String, id: usize, pc: usize, label: &str, threshold: usize) {
+fn conditional_checkpoint(
+    out: &mut String, id: usize, pc: usize, label: &str, threshold: usize,
+    pairs: Option<&stack_pair::Pairs>,
+) {
     writeln!(out, "  %before_{label} = load i32, ptr %pending\n  %needs_check_{label} = icmp ugt i32 %before_{label}, {threshold}\n  br i1 %needs_check_{label}, label %check_{label}, label %body_{label}\ncheck_{label}:").unwrap();
     checkpoint(out, id, pc, &format!("group_{label}"));
+    // Mixed expressions and failed read checks cannot continue a native pair.
+    if let Some(pairs) = pairs { pairs.after_checkpoint(out, pc); }
     writeln!(out, "  br label %body_{label}\nbody_{label}:").unwrap();
 }
 
@@ -3235,7 +3240,7 @@ fn scalar_reload_after_effect(
         load(out, &name);
         writeln!(out, "  store i1 false, ptr %dirty_{destination}\n  br label %{next}\n{name}:\n  ; silicts-internal\n  store i1 false, ptr %dirty_{destination}").unwrap();
         if let Some(threshold) = site {
-            conditional_checkpoint(out, id, first, &name, threshold);
+            conditional_checkpoint(out, id, first, &name, threshold, None);
         }
         for block in expression {
             let Operation::Value { opcode, a, b, c } = block.operation else { unreachable!() };
@@ -3856,7 +3861,7 @@ pub(super) fn emit(
             // edge, then charge just the original UNBOX, never its group.
             writeln!(out, "read_trap_{start}:\n  ; silicts-internal").unwrap();
             if let Some(threshold) = sites[group] {
-                conditional_checkpoint(out, id, start, &format!("read_{start}"), threshold);
+                conditional_checkpoint(out, id, start, &format!("read_{start}"), threshold, None);
             }
             writeln!(out, "  ; silicts-pc {start}\n  store i32 {start}, ptr %position_pc, !alias.scope !2\n  %read_pending_{start} = load i32, ptr %pending\n  %read_charged_{start} = add i32 %read_pending_{start}, 1\n  store i32 %read_charged_{start}, ptr %pending\n  %read_error_{start} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag}) cold\n  store i32 %read_error_{start}, ptr %exit_status\n  br label %exit").unwrap();
         }
@@ -3865,7 +3870,7 @@ pub(super) fn emit(
         dense_lookups.reset(out, start);
         staged.invalidate(out, start, end);
         if let Some(threshold) = sites[group] {
-            conditional_checkpoint(out, id, start, &start.to_string(), threshold);
+            conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
         }
         crate::emit_releases(out, function, start);
         stack_pairs.emit(out, start, &analysis.kinds);

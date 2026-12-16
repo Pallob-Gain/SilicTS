@@ -633,12 +633,14 @@ result prevents this optimization.
 For a balanced numeric push/pop pair in a single-entry loop, the first
 iteration runs both operations. This establishes type, capacity and
 receiver identity. The push length must be dead and no user code can
-observe the intermediate list. Later iterations call
-`uvm_aot_list_pair_room` to recheck pressure and external storage. On
-success, native code forwards the number, preserves the original
-instruction count and leaves the list unchanged. An invalidated proof or
-pressure falls back before the push. This path never bypasses the first
-allocation, changes to the receiver, or callbacks between operations.
+observe the intermediate list. The next probe uses
+`uvm_aot_list_pair_room2(ctx, poll)` to check transient space, collection
+pressure and external storage. A successful result can be reused in the
+same checkpoint interval. The next actual checkpoint invalidates that
+result. A refresh always observes external storage and may skip only a
+provably redundant cycle poll. A failed probe executes the ordinary
+checked pair with its original positions. Loop exit clears the proof.
+Forwarding keeps both instruction charges and leaves the list unchanged.
 
 A proven one-item numeric push uses `uvm_aot_seq_op` with
 [`SEQ_OP` mode 1](package-v38.md#dense-number-lists). It reads the source

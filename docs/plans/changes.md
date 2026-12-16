@@ -3900,3 +3900,7 @@ Fixed synchronous functions can carry dirty scalar locals across unrelated effec
 Both executors now check i64 platform clock samples for range and integrality. Invalid custom samples report a clock error. The ESP32-S3 bridge returns integral readings. The public SDK has not switched numeric models.
 
 The AOT library ran 229 tests successfully with one ignored. Seven clock and collection checks and four typed heap comparisons passed. Three inheritance and record cases passed across the interpreter and fixed and budgeted AOT, including throwing calls and getters. The final liveness adjustment passed 11 spill tests and the helper census. Firmware measurements and COM46 verification remain open.
+
+### NG3.6a balanced numeric pairs (2026-12-15)
+
+After the first checked push and pop establish capacity, a verified single-entry loop can reuse a successful transient storage check until the next checkpoint. The next probe observes external storage, failure returns to the ordinary operations, and exit discards the proof. The dense-push and queued-completion pressure regressions passed, together with a 1,000-iteration comparison in the interpreter, fixed AOT and budgeted AOT. The system allocator and Map and Set growth policy are unchanged.

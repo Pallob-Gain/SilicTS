@@ -1266,10 +1266,12 @@ pub unsafe extern "C" fn uvm_aot_number_window(
 /// # Safety
 /// `ctx` must be an active compiled invocation. Generated code establishes
 /// available capacity and unchanged receiver identity in the same loop.
+/// Zero poll requires an earlier successful probe with no intervening
+/// owner effects. Every checkpoint expires its external headroom.
 #[no_mangle]
-pub unsafe extern "C" fn uvm_aot_list_pair_room(_ctx: *mut Context) -> i32 {
+pub unsafe extern "C" fn uvm_aot_list_pair_room2(_ctx: *mut Context, _poll: u32) -> i32 {
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-    { i32::from(machine(_ctx).list_pair_room()) }
+    { i32::from(machine(_ctx).list_pair_room(_poll != 0)) }
     #[cfg(all(target_os = "espidf", not(feature = "number-lists")))]
     { 0 }
 }

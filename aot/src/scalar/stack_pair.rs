@@ -5,12 +5,19 @@ use std::fmt::Write;
 // A normal first pass checks the receiver, length and quota and actually
 // reserves the backing. Until the one loop exit, no other operation can
 // observe the transient element or change the length, capacity or roots.
-// The external storage quota is still checked on every repetition.
+// One byte of state per pair. A checked iteration reserves the backing;
+// the next iteration must poll and measure headroom. Only a successful
+// measurement permits forwarding. A checkpoint expires that measurement,
+// but cannot itself change the owner graph, so refresh need not poll.
+const UNRESERVED: u8 = 0;
+const CHECKED: u8 = 1;
+const REFRESH: u8 = 2;
+const CACHED: u8 = 3;
 #[derive(Default)]
 pub(super) struct Pairs {
     starts: BTreeMap<usize, Pair>,
     reset: BTreeMap<usize, usize>,
-    ready: BTreeMap<usize, usize>,
+    checkpoints: BTreeMap<usize, usize>,
 }
 
 struct Pair {
@@ -31,9 +38,15 @@ impl Pairs {
         for b in f.blocks.iter().filter(|b|
             matches!(b.operation, Operation::Value { opcode: 84, c, .. } if c >> 16 == 1)
         ).take(16) {
-            let Some((pair, exit)) = prove(f, analysis, sites, b.pc) else { continue };
+            let Some((pair, header, exit)) = prove(f, analysis, sites, b.pc) else { continue };
             let first = b.pc - 2;
-            plans.ready.insert(pair.end, first);
+            let group = analysis.groups.partition_point(|&(pc, _)| pc < header);
+            for (&(pc, _), site) in analysis.groups[group..].iter().zip(&sites[group..]) {
+                if pc >= exit { break; }
+                if site.is_some() {
+                    plans.checkpoints.insert(pc, first);
+                }
+            }
             plans.reset.insert(exit, first);
             plans.starts.insert(first, pair);
         }
@@ -42,24 +55,38 @@ impl Pairs {
 
     pub(super) fn entry(&self, out: &mut String) {
         for pc in self.starts.keys() {
-            writeln!(out, "  %reserved_{pc} = alloca i1\n  store i1 false, ptr %reserved_{pc}").unwrap();
+            writeln!(out, "  %pair_state_{pc} = alloca i8\n  store i8 {UNRESERVED}, ptr %pair_state_{pc}").unwrap();
         }
+    }
+
+    // Emit on the taken check edge only. Each proven loop contains one
+    // pair and no other effects, suspension or nested checkpoint sites.
+    pub(super) fn after_checkpoint(&self, out: &mut String, pc: usize) {
+        let Some(first) = self.checkpoints.get(&pc) else { return };
+        writeln!(out, "  %prior_pair_{pc} = load i8, ptr %pair_state_{first}
+  %had_room_{pc} = icmp eq i8 %prior_pair_{pc}, {CACHED}
+  %expire_pair_{pc} = select i1 %had_room_{pc}, i8 {REFRESH}, i8 %prior_pair_{pc}
+  store i8 %expire_pair_{pc}, ptr %pair_state_{first}").unwrap();
     }
 
     pub(super) fn emit(&self, out: &mut String, pc: usize, kinds: &[Kind]) {
         if let Some(first) = self.reset.get(&pc) {
-            writeln!(out, "  store i1 false, ptr %reserved_{first}").unwrap();
-        }
-        if let Some(first) = self.ready.get(&pc) {
-            writeln!(out, "  store i1 true, ptr %reserved_{first}").unwrap();
+            writeln!(out, "  store i8 {UNRESERVED}, ptr %pair_state_{first}").unwrap();
         }
         let Some(pair) = self.starts.get(&pc) else { return };
         let Pair { source, result, saved, end } = *pair;
-        writeln!(out, "  %can_forward_{pc} = load i1, ptr %reserved_{pc}
-  br i1 %can_forward_{pc}, label %pair_quota_{pc}, label %pair_checked_{pc}
+        writeln!(out, "  %pair_status_{pc} = load i8, ptr %pair_state_{pc}
+  %room_known_{pc} = icmp eq i8 %pair_status_{pc}, {CACHED}
+  br i1 %room_known_{pc}, label %pair_native_{pc}, label %pair_quota_{pc}
 pair_quota_{pc}:
-  %room_{pc} = call i32 @uvm_aot_list_pair_room(ptr %ctx)
+  %reserved_{pc} = icmp ne i8 %pair_status_{pc}, {UNRESERVED}
+  br i1 %reserved_{pc}, label %pair_probe_{pc}, label %pair_checked_{pc}
+pair_probe_{pc}:
+  %needs_poll_{pc} = icmp eq i8 %pair_status_{pc}, {CHECKED}
+  %pair_poll_{pc} = zext i1 %needs_poll_{pc} to i32
+  %room_{pc} = call i32 @uvm_aot_list_pair_room2(ptr %ctx, i32 %pair_poll_{pc})
   %allow_pair_{pc} = icmp ne i32 %room_{pc}, 0
+  store i8 {CACHED}, ptr %pair_state_{pc}
   br i1 %allow_pair_{pc}, label %pair_native_{pc}, label %pair_checked_{pc}
 pair_native_{pc}:
   ; silicts-pc {}", pc + 1).unwrap();
@@ -83,11 +110,12 @@ pair_native_{pc}:
   %stack_charge_{pc} = add i32 %stack_pending_{pc}, {}
   store i32 %stack_charge_{pc}, ptr %pending
   br label %pc_{end}
-pair_checked_{pc}:", end - 1, end - pc).unwrap();
+pair_checked_{pc}:
+  store i8 {CHECKED}, ptr %pair_state_{pc}", end - 1, end - pc).unwrap();
     }
 }
 
-fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Option<(Pair, usize)> {
+fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Option<(Pair, usize, usize)> {
     use Operation::{Branch, Jump, Poll, Value as V};
     let op = |i: usize| f.blocks.get(i).map(|b| b.operation);
     let first = push.checked_sub(2)?;
@@ -119,6 +147,9 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
     if saved.is_some_and(|(dest, _)| dest == owner || dest == source) { return None; }
     let group = |pc| a.groups.binary_search_by_key(&pc, |g| g.0).ok();
     let end = pop + 1;
+    // The native edge skips the checked groups wholesale. Even when a
+    // separate scalar stays dirty across effects, no unrelated frame store
+    // may be skipped. Only the private key/default temporaries may flush.
     if sites[group(first)? + 1..group(end)?].iter().any(Option::is_some)
         || !a.dirty_at[first].is_empty() || !a.dirty_at[pop - 2].is_empty()
         || a.dirty_at[push].iter().any(|&r| r != key)
@@ -157,5 +188,5 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
         });
         if escapes { return None; }
     }
-    Some((Pair { source, result, saved, end }, exit))
+    Some((Pair { source, result, saved, end }, start, exit))
 }

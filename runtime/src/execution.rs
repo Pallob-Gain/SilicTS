@@ -1680,8 +1680,11 @@ impl Machine<'_> {
     // transient element and current external queues. Under pressure the
     // ordinary pair performs exact checks, collection and PC attribution.
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-    pub(super) fn list_pair_room(&mut self) -> bool {
-        if self.native.collect_cycles_if_needed() {
+    pub(super) fn list_pair_room(&mut self, poll: bool) -> bool {
+        // A refresh is a new external quota observation, even when the
+        // owner-side collection point is provably redundant.
+        if !poll && self.gc_operand(aot::GC_FRESH) != 0 { return false; }
+        if poll && self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
             return false;
         }
@@ -4983,15 +4986,15 @@ mod accounting_tests {
             assert_eq!(machine.retained_storage, Some(before + 8));
             let Value::List(ref items) = list else { unreachable!() };
             assert_eq!(items.pop(), Value::Number(42.0));
-            assert!(machine.list_pair_room());
+            assert!(machine.list_pair_room(true));
             assert_eq!(machine.retained_storage, Some(before + 8));
             assert_eq!(items.len(), 0);
             *machine.live_strings = MAX_STRING_STORAGE_BYTES * 3 / 4 - before - 16;
-            assert!(!machine.list_pair_room(), "transient element reaches collection pressure");
+            assert!(!machine.list_pair_room(true), "transient element reaches collection pressure");
             // The cached bound still includes the popped element. At the
             // boundary an exact check must allow one push and reject the next.
             *machine.live_strings = MAX_STRING_STORAGE_BYTES - before - 8;
-            assert!(!machine.list_pair_room());
+            assert!(!machine.list_pair_room(true));
             assert_eq!(machine.push_number(0, 1).unwrap(), Value::Number(1.0));
             assert!(machine.push_number(0, 1).unwrap_err().contains("4 MiB"));
             assert_eq!(items.len(), 1);

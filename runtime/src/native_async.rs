@@ -1805,14 +1805,63 @@ mod tests {
         checked!(uvm_aot_tick(ctx, 0, 3));
         uvm_aot_return(ctx, 3)
     }
+    static EMPTY_BUFFER: Binding = Binding {
+        name: "test.async.cacheBytes",
+        version: 1,
+        parameters: &[],
+        result: Type::Buffer,
+    };
+
+    #[test]
+    fn list_pair_room_refresh_counts_external_bytes_without_an_owner_poll() {
+        unsafe extern "C" fn entry(ctx: *mut aot::Context) -> i32 {
+            use aot::*;
+            if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_seq_op(ctx, 2, 0, 0x10002) != OK
+                || uvm_aot_tick(ctx, 0, 1) != OK || uvm_aot_value_op(ctx, 2, 213, 0x20000) != OK
+                || uvm_aot_list_pair_room2(ctx, 1) != 1
+            {
+                return TRAP;
+            }
+            // Expire a successful probe after a worker posts 1 KiB. The
+            // next probe must decline, despite unchanged owner storage.
+            CACHE_COMPLETION.with(|pending| {
+                pending.borrow_mut().take().unwrap()
+                    .complete(Outcome::Resolved(OwnedValue::Buffer(vec![9; 1024]))).unwrap();
+            });
+            if uvm_aot_checkpoint(ctx, 0, 2, 0) != OK || uvm_aot_list_pair_room2(ctx, 0) != 0
+                || uvm_aot_tick(ctx, 0, 2) != OK
+            {
+                return TRAP;
+            }
+            uvm_aot_return(ctx, 2)
+        }
+        let observed = Rc::new(RefCell::new(Observed::default()));
+        let mut native = NativeState::default();
+        native.platform = Some(Rc::new(RefCell::new(Box::new(Host(observed.clone())))));
+        let _pending = start(&EMPTY_BUFFER, &[], &mut native).unwrap();
+        let (_, sender) = observed.borrow_mut().requests.pop().unwrap();
+        CACHE_COMPLETION.with(|pending| *pending.borrow_mut() = Some(sender));
+        let list = native.values.operation(212, &[], 0).unwrap();
+        let mut live = crate::MAX_STRING_STORAGE_BYTES * 3 / 4 - native.retained_storage_bytes() - 512;
+        let mut f = function(vec![
+            instruction(84, 2, 0, 0x10002), instruction(55, 2, 213, 0x20000), instruction(16, 2, 0, 0),
+        ], 3);
+        f.arity = 2;
+        f.modern_values = true;
+        // SAFETY: entry implements this sequence, probes without changing
+        // the list and injects only a normal external completion.
+        let compiled = unsafe { aot::CompiledProgram::new(0, vec![entry]) }
+            .with_typed_features(aot::FEATURE_TYPED).unwrap();
+        let (value, _, _) = crate::execution::execute_arguments(
+            &[f], 0, &[list, Value::Number(13.)], &[], &[], &mut [], &mut [], 0,
+            &mut crate::Metrics::default(), &mut live, &mut native, &crate::Assets::default(), Some(&compiled),
+        ).unwrap();
+        assert_eq!(value, Value::Number(13.));
+        assert_eq!(native.native_async.storage_bytes(), 1024);
+    }
+
     #[test]
     fn queued_completion_growth_is_counted_after_same_machine_heap_cache_priming() {
-        static EMPTY_BUFFER: Binding = Binding {
-            name: "test.async.cacheBytes",
-            version: 1,
-            parameters: &[],
-            result: Type::Buffer,
-        };
         for budget in [0, 100] {
             for headroom in [512, 2048] {
                 let observed = Rc::new(RefCell::new(Observed::default()));
