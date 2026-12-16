@@ -6,6 +6,7 @@ pub(super) mod budgeted;
 mod seq;
 pub(super) mod scaling;
 mod fp;
+mod arithmetic;
 pub(crate) mod bitwise;
 mod construct;
 mod conversion;
@@ -397,11 +398,11 @@ pub(crate) fn emit_kernels(
                 )
                 .unwrap();
             }
-            let fences = fp::plan(program, &program.functions[id]);
+            let arithmetic = arithmetic::plan(program, &program.functions[id]);
             if kernel.branching {
                 flow::emit(
                     out, program, &program.functions[id].blocks[..=kernel.return_pc],
-                    &kernel.kinds, kernel.result, kernels, &fences,
+                    &kernel.kinds, kernel.result, kernels, &arithmetic,
                 );
                 if out.len() > limit { return Err(crate::LLVM_SIZE_ERROR.into()); }
             } else {
@@ -436,7 +437,7 @@ pub(crate) fn emit_kernels(
                         block.pc,
                         None,
                         &program.functions[id].blocks[..block.pc],
-                        fences[block.pc],
+                        arithmetic[block.pc],
                     );
                 }
                 let Operation::Return { register } =
@@ -1583,7 +1584,9 @@ fn nonzero_constants(program: &Program, function: &Function) -> Vec<bool> {
     if typed && function.blocks.iter().any(|block| matches!(block.operation,
         Operation::Value { opcode: 60, c, .. }
             if matches!(primitive::decode(c), (1..=8, 4 | 5, r) if !nonzero[r]))) {
-        crate::integer::prove_nonzero(program, function, &live, kind, &mut nonzero);
+        crate::integer::for_each_proven_interval(program, function, &live, kind, |r, lo, hi| {
+            nonzero[r] |= lo > 0 || hi < 0;
+        });
     }
     nonzero
 }
@@ -2941,7 +2944,7 @@ fn emit_scalar(
     pc: usize,
     omitted: Option<usize>,
     prefix: &[crate::ir::Block],
-    fences: fp::Fences,
+    plan: arithmetic::Plan,
 ) {
     if let Operation::KnownTagTest { destination, result } = operation {
         writeln!(out, "  ; silicts-pc {pc}\n  store i1 {result}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}").unwrap();
@@ -2991,8 +2994,8 @@ fn emit_scalar(
             }
             let mut left = format!("%left_{pc}");
             let mut right = format!("%right_{pc}");
-            fences.apply(out, kind, pc, &mut left, &mut right);
-            primitive::emit(out, kind, operation, &left, &right, pc)
+            plan.fences.apply(out, kind, pc, &mut left, &mut right);
+            primitive::emit(out, kind, operation, &left, &right, pc, plan.integer)
         } else if opcode == 3 {
             if kinds[a] == kinds[b] {
                 format!("%left_{pc}")
@@ -3049,7 +3052,7 @@ fn emit_scalar(
                 right = format!("%number_right_{pc}");
             }
             if !integer {
-                fences.apply(out, 10, pc, &mut left, &mut right);
+                plan.fences.apply(out, 10, pc, &mut left, &mut right);
             }
             let operands = match opcode {
                 13 => left,
@@ -3562,7 +3565,7 @@ pub(super) fn emit(
     let single = verified_fixed && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
     let scalar_frame = single && scalar_await_frame(function, &analysis.pure, &analysis.kinds);
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
-    let fences = fp::plan(program, function);
+    let arithmetic = arithmetic::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
     let mixed_reads = verified_fixed && !analysis.suspends && (0..function.blocks.len()).any(|pc| {
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
@@ -4134,7 +4137,7 @@ pub(super) fn emit(
                     block.pc,
                     analysis.omitted[block.pc],
                     &function.blocks[start..block.pc],
-                    fences[block.pc],
+                    arithmetic[block.pc],
                 );
                 layout.instruction(block.pc, text_start, out.len());
             }

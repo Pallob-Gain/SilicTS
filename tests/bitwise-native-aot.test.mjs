@@ -4,6 +4,34 @@ import test from 'node:test';
 import { aotLoweringMetadata } from '../tools/aot-lowering.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
+test('typed shifts and division drop only proven guards in emitted code', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+		function bounded(x: u32, n: u32): u32 {
+			return x << (n & u32(31));
+		}
+		function wrapped(x: u32, n: u32): u32 {
+			return x >> n;
+		}
+		function divide(x: i32, flag: boolean): i32 {
+			const divisor = flag ? i32(1) : i32(3);
+			return x / divisor;
+		}
+		function negative(x: i32, flag: boolean): i32 {
+			const divisor = flag ? i32(-1) : i32(3);
+			return x / divisor;
+		}
+		console.log(bounded(u32(1), u32(63)), bounded(u32(7), u32(32)));
+		console.log(wrapped(u32(4294967295), u32(63)), wrapped(u32(17), u32(32)));
+		console.log(divide(i32(-2147483648), true), divide(i32(-19), false));
+		console.log(negative(i32(-2147483648), true), negative(i32(20), false));
+	`, ['2147483648 7', '1 17', '-2147483648 -6', '-2147483648 6'], ir => {
+		assert.match(ir, / = shl i32 %left_\d+, %right_\d+/);
+		assert.match(ir, / = lshr i32 %left_\d+, %primitive_shift_\d+/);
+		assert.match(ir, / = sdiv i32 %left_\d+, %right_\d+/);
+		assert.match(ir, / = sdiv i32 %left_\d+, %primitive_divisor_\d+/);
+	});
+});
+
 test('a bounded loop passes i & 1 to a local callback as native arithmetic', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
 		function count(seed: number): number {

@@ -15,7 +15,7 @@ pub(crate) struct Islands<'a> {
     program: &'a Program,
     function: &'a Function,
     kinds: Vec<Kind>,
-    fences: Vec<super::fp::Fences>,
+    arithmetic: Vec<super::arithmetic::Plan>,
     resumes: Vec<usize>,
     native: Vec<bool>,
     inputs: BTreeMap<usize, Vec<usize>>,
@@ -27,7 +27,7 @@ impl<'a> Islands<'a> {
         let mut plan = Self {
             program,
             function,
-            fences: super::fp::plan(program, function),
+            arithmetic: super::arithmetic::plan(program, function),
             kinds: (0..function.registers)
                 .map(|r| verified_kind(function, r).unwrap_or(Kind::Dynamic))
                 .collect(),
@@ -144,7 +144,7 @@ impl<'a> Islands<'a> {
             }
         }
         let operation = self.function.blocks[pc].operation;
-        emit_scalar(out, operation, &self.kinds, &self.program.constants, pc, None, &[], self.fences[pc]);
+        emit_scalar(out, operation, &self.kinds, &self.program.constants, pc, None, &[], self.arithmetic[pc]);
         if let Some(outputs) = self.outputs.get(&pc) {
             flush(out, &self.kinds, outputs, pc);
         }

@@ -145,7 +145,13 @@ fn definition(
             if k != tag || (op != 0 && kind(b) != Some(k)) {
                 return None;
             }
-            let left = facts[b]?;
+            // A nonnegative mask bounds a successful AND even when the
+            // other input is an argument or a loop-carried value. Use the
+            // entire kind, never the partially discovered bounds of a cycle.
+            let input = |i: usize| {
+                facts[i].or_else(|| (op == 7).then(|| Interval::full(k)))
+            };
+            let left = input(b)?;
             let right = if unary(op) {
                 if r != 0 {
                     return None;
@@ -155,7 +161,7 @@ fn definition(
                 if kind(r) != Some(k) {
                     return None;
                 }
-                facts[r]?
+                input(r)?
             };
             transfer(k, op, left, right)
         }
@@ -166,13 +172,14 @@ fn definition(
 // Called only in the synchronous typed path. A fact is published once,
 // after *every* writer is accounted for, even on disjoint paths. A cycle
 // (including a reused temporary), unknown producer or exhausted pass budget
-// stays unknown. Neither an entry tag nor a partially proved join is a fact.
-pub(crate) fn prove_nonzero(
+// stays unknown unless a transfer is sound for the full input domain.
+// Neither an entry tag nor a partially proved join is a range proof.
+pub(crate) fn for_each_proven_interval(
     program: &Program,
     f: &Function,
     live: &NativeUses,
     kind: impl Fn(usize) -> Option<u8>,
-    nonzero: &mut [bool],
+    mut publish: impl FnMut(usize, i128, i128),
 ) {
     if f.blocks.len() > 4096 || f.registers > 4096 || f.verified_tags.len() != f.registers {
         return;
@@ -203,7 +210,7 @@ pub(crate) fn prove_nonzero(
             };
             if let Some(range) = sources.try_fold(first, |acc, next| Some(acc.join(next?))) {
                 facts[r] = Some(range);
-                nonzero[r] |= range.0 > 0 || range.1 < 0;
+                publish(r, range.0, range.1);
                 changed = true;
             }
         }

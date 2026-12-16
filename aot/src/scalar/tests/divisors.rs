@@ -124,6 +124,81 @@ fn branch_divisors_keep_native_division_and_signed_overflow_protection() {
 }
 
 #[test]
+fn native_shifts_require_every_count_to_fit_the_declared_width() {
+    for kind in 1..=8 {
+        let width = u64::from(primitive::width(kind));
+        for operation in [10, 11] {
+            let mut p = choice(kind, operation);
+            for (bits, masked) in [
+                (0, false),
+                (width - 1, false),
+                (width, true),
+                (u64::MAX >> (64 - width), true),
+            ] {
+                p.constants[1] = Constant::Primitive { kind, bits };
+                p.validate().unwrap();
+                let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+                let op = match (operation, primitive::signed(kind)) {
+                    (10, _) => "shl",
+                    (_, true) => "ashr",
+                    _ => "lshr",
+                };
+                assert!(ir.contains(&format!(" = {op} {} ", primitive::llvm(kind))));
+                assert_eq!(ir.contains("%primitive_shift_4 = and"), masked);
+            }
+        }
+    }
+}
+
+#[test]
+fn masked_argument_bounds_shifts_but_unknown_and_suspending_counts_stay_checked() {
+    let mut p = leaf_program(
+        vec![
+            constant(1),
+            op(60, 2, 0, 6 | (7 << 8) | (1 << 16)),
+            op(60, 3, 0, 6 | (10 << 8) | (2 << 16)),
+            Operation::Return { register: 3 },
+        ],
+        1,
+    );
+    p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+    p.functions[0].verified_tags = vec![Some(11); 4];
+    p.constants[0] = Constant::Primitive { kind: 6, bits: 31 };
+    p.validate().unwrap();
+    let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+    assert!(ir.contains(" = shl i32 "));
+    assert!(!ir.contains("%primitive_shift_2 = and"));
+    let keeps_check = |p: &Program| {
+        arithmetic::plan(p, &p.functions[0])[2].integer == primitive::Proof::None
+    };
+    p.functions[0].is_async = true;
+    assert!(keeps_check(&p));
+    p.functions[0].is_async = false;
+    p.functions[0].verified_tags[0] = None;
+    assert!(keeps_check(&p));
+    p.functions[0].verified_tags[0] = Some(11);
+    p.constants[0] = Constant::Primitive { kind: 6, bits: 63 };
+    assert!(keeps_check(&p));
+}
+
+#[test]
+fn signed_division_needs_distinct_zero_and_overflow_proofs() {
+    for kind in [2, 4, 6, 8] {
+        for operation in [4, 5] {
+            let mut p = choice(kind, operation);
+            p.constants[1] = Constant::Primitive { kind, bits: 1 };
+            p.validate().unwrap();
+            let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+            assert!(ir.contains(if operation == 4 { " = sdiv " } else { " = srem " }));
+            assert!(!ir.contains("%primitive_overflow_4"));
+            p.constants[1] = Constant::Primitive { kind, bits: 0 };
+            assert!(!proven(&p));
+            assert!(kernels(&p)[0].is_none());
+        }
+    }
+}
+
+#[test]
 fn loop_divisor_must_be_initialized_before_the_first_iteration() {
     let mut p = choice(5, 4);
     let division = p.functions[0].blocks[4].operation;

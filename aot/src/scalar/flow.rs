@@ -168,7 +168,7 @@ pub(super) fn emit(
     kinds: &[Kind],
     result: Kind,
     kernels: &[Option<Kernel>],
-    fences: &[super::fp::Fences],
+    arithmetic: &[super::arithmetic::Plan],
 ) {
     let mut starts = vec![false; blocks.len()];
     starts[0] = true;
@@ -208,7 +208,7 @@ pub(super) fn emit(
                 count += callee.instructions;
             }
         } else if !matches!(b.operation, Operation::Value { opcode: 70, .. }) {
-            emit_scalar(out, b.operation, kinds, &program.constants, pc, None, &blocks[first..pc], fences[pc]);
+            emit_scalar(out, b.operation, kinds, &program.constants, pc, None, &blocks[first..pc], arithmetic[pc]);
         }
         if !matches!(
             b.operation,

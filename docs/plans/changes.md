@@ -4132,3 +4132,9 @@ Document the pinned ABI 10 results and the remaining UVM39 integration gates. Pr
 ### T6 standalone benchmark validation (2026-12-16)
 
 Require complete 27-round captures and independent checksums for the separate changing input, string and dispatch programs. Each candidate entry has no historical NG1 counterpart, so its times remain outside the paired speed verdict. All 378 simulator results passed the analyzer. Fifteen focused JS checks and seven fake-port checks passed. No live board session.
+
+### N1 native shift and division facts (2026-12-16)
+
+Pass the operand's proven interval to scalar LLVM generation. A nonnegative AND mask also bounds an otherwise unknown input. Elide the shift mask only inside the actual operand width. The signed minimum divided by minus one keeps the wrap guard unless the divisor excludes minus one. Zero checks remain independent. Raw IR, async and uncertain cases retain their protections.
+
+Twenty targeted Rust checks passed. The interpreter and both fixed and budgeted native executors agreed through reset on oversized and masked shifts, negative inputs, signed minimum overflow and ordinary division. The two existing speed images still passed the verifier and helper limits. Separately, the installed ESP32-S3 GCC 14.2 toolchain compiled all nine B0 C and C++ reference objects with warnings as errors. Its library provides the required double to_chars symbol. No new timings or hardware validation.

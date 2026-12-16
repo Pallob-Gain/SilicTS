@@ -112,6 +112,16 @@ pub(crate) fn from_bits(out: &mut String, kind: u8, value: &str, prefix: &str) -
     }
 }
 
+/// A proof applies only to the operation and operand that produced it.
+/// The default always preserves both the shift and division protections.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Proof {
+    #[default]
+    None,
+    ShiftInRange,
+    ExcludesMinusOne,
+}
+
 /// Inputs have exact kinds, and integer division has a proven nonzero divisor.
 /// Plain LLVM integer operations wrap. Do not add nsw/nuw or fast-math flags.
 pub(crate) fn emit(
@@ -121,6 +131,7 @@ pub(crate) fn emit(
     left: &str,
     right: &str,
     pc: usize,
+    proof: Proof,
 ) -> String {
     let ty = llvm(kind);
     if !integer(kind) && matches!(operation, 1..=5) {
@@ -129,7 +140,7 @@ pub(crate) fn emit(
         return format!("%primitive_{pc}");
     }
     let mut rhs = right.to_owned();
-    if matches!(operation, 10 | 11) {
+    if matches!(operation, 10 | 11) && proof != Proof::ShiftInRange {
         writeln!(
             out,
             "  %primitive_shift_{pc} = and {ty} {right}, {}",
@@ -139,7 +150,7 @@ pub(crate) fn emit(
         rhs = format!("%primitive_shift_{pc}");
     }
     // LLVM sdiv/srem overflow is poison; the language defines this case to wrap.
-    if matches!(operation, 4 | 5) && signed(kind) {
+    if matches!(operation, 4 | 5) && signed(kind) && proof != Proof::ExcludesMinusOne {
         let min = 1u64 << (width(kind) - 1);
         writeln!(out, "  %primitive_min_{pc} = icmp eq {ty} {left}, {min}\n  %primitive_negone_{pc} = icmp eq {ty} {right}, -1\n  %primitive_overflow_{pc} = and i1 %primitive_min_{pc}, %primitive_negone_{pc}\n  %primitive_divisor_{pc} = select i1 %primitive_overflow_{pc}, {ty} 1, {ty} {right}").unwrap();
         rhs = format!("%primitive_divisor_{pc}");
