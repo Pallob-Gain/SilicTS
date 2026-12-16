@@ -873,15 +873,17 @@ impl Machine<'_> {
         self.native.asynchronous.depth -= 1;
         self.native.asynchronous.timer_root = None;
     }
-    // A repeat is eligible only on a verified, pure path back to the same
-    // site. An initial call, an active timer root, a new site or a real
-    // suspension still takes the complete operation, including both GC polls.
+    // A proof for an entire scalar frame covers every path between sites.
+    // A mixed frame only has a proof back to the exact same continuation.
+    // Initial calls, timer roots and real suspensions keep the full operation.
     #[inline(always)]
     pub(super) fn await_repeat_fast(&mut self, destination: usize, operand: usize, mode: usize) -> bool {
+        let next = self.failure_pc() + 1;
         if !matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_REPEAT)
             || self.compiled.is_none() || self.budget != 0 || self.turn_jobs == 0
             || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty()
-            || self.resume != self.failure_pc() + 1 || !self.native.asynchronous.repeat_ready()
+            || (self.resume != next && (mode != aot::AWAIT_READY_SCALAR_FRAME || self.resume == 0))
+            || !self.native.asynchronous.repeat_ready()
             || !self.native.gc_quiet_after(1)
         {
             return false;
@@ -929,7 +931,8 @@ impl Machine<'_> {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
-        self.set_failure(self.function_id, self.resume);
+        self.resume = next;
+        self.set_failure(self.function_id, next);
         #[cfg(feature = "profiling")]
         {
             let depth = self.call_depth() as usize;
@@ -973,21 +976,17 @@ impl Machine<'_> {
                 }
                 return self.continue_await(pc);
             }
-            if !scheduler.consume_ready_await(None)? {
-                return Ok(false);
-            }
-            // The compiler inspected all entry arguments and every write.
-            // No dead register can hold a string or a managed owner here.
-            // A different site still consumes a full job and prunes promises.
             if mode == aot::AWAIT_READY_SCALAR_FRAME {
+                // Seed a cross-site proof only after a complete scan released
+                // nothing. No subsequent scalar operation can drop a root.
+                if !scheduler.consume_scalar_transition()? { return Ok(false); }
                 #[cfg(feature = "profiling")]
-                scheduler.await_profile.record(if self.resume == pc + 1 {
-                    AwaitOutcome::RepeatGeneral
-                } else {
-                    AwaitOutcome::NewSite
-                });
+                scheduler.await_profile.record(AwaitOutcome::NewSite);
                 self.resume = pc + 1;
                 return self.continue_await(pc);
+            }
+            if !scheduler.consume_ready_await(None)? {
+                return Ok(false);
             }
             // A new site still needs full suspension cleanup. The result
             // is dead and the scalar operand may exist only in LLVM.
@@ -1097,7 +1096,6 @@ impl Machine<'_> {
         let start = AwaitStamp::start();
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
-            self.native.asynchronous.forget_discard_proof();
         }
         #[cfg(feature = "profiling")]
         self.native.asynchronous.await_profile.finish(AwaitPhase::Collector, start);
@@ -1685,6 +1683,57 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(Value::Number(-7.))));
+}
+
+#[cfg(test)]
+#[test]
+fn repeat_await_alternates_only_with_a_whole_frame_proof() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 1, 0, 0), instruction(42, 2, 0, 0), instruction(16, 0, 0, 0),
+    ], 3);
+    f.is_async = true;
+    f.modern_values = true;
+    f.arity = 1;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        // The first transition prunes the registry and establishes stability.
+        if uvm_aot_tick(ctx, 0, 1) != OK
+            || uvm_aot_await(ctx, 2, 0, AWAIT_READY_SCALAR_FRAME as u32) != OK
+        {
+            return TRAP;
+        }
+        for pc in [0, 1, 0, 1] {
+            if uvm_aot_tick(ctx, 0, pc) != OK { return TRAP; }
+            let frame = &mut *ctx.cast::<Machine<'_>>();
+            let next = pc as usize + 1;
+            if frame.await_repeat_fast(next, 0, AWAIT_READY_DISCARD)
+                || frame.await_repeat_fast(next, 0, AWAIT_READY_REPEAT)
+                || !frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME)
+                || frame.resume != next || frame.failure_pc() != next
+            {
+                return TRAP;
+            }
+        }
+        uvm_aot_return(ctx, 0)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    execute_arguments(
+        &package.functions, 0, &[Value::Bool(true)], &[], &[], &mut [], &mut [],
+        0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
+    ).unwrap();
+    let before = native.asynchronous.allocations;
+    poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+    assert_eq!(native.asynchronous.allocations - before, 5);
+    assert!(native.asynchronous.tasks.is_empty());
 }
 
 #[cfg(test)]

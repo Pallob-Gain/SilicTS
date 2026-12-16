@@ -1060,9 +1060,21 @@ this optimization.
 A frame whose arguments and every reaching write are scalar has no
 managed roots to release. For a discarded or native-only ready result,
 `AWAIT_READY_SCALAR_FRAME` skips the empty release sweep even across
-different sites. Promise pruning, job ordering, turn limits and the
-ordinary spill path on a decline are unchanged. A catch binding, an
-opaque input or a potentially managed write disables the proof.
+different sites. A complete promise scan must establish that no entries
+were released before the scheduler reuses that result across sites.
+Reclaiming a cycle invalidates the proof even if the collection occurred
+before the next instruction. Each immediate transition records the new
+resume PC and spends a job. A catch binding, an opaque input or a
+potentially managed write disables the whole-frame proof.
+
+A straight sequence of scalar awaits still suspends at the first ordinary
+call boundary. The compiler can recover the normal scalar result of a
+bare await from its operand, even when the package conservatively marks
+the result dynamic. This requires a closed sequence of scalar producers
+with verified inputs, consistent kinds at every write, and no calls,
+handler edges, generator inputs or guarded reads. Later awaits can forward
+their results directly on success. The decline edge spills all live inputs
+before trying the ordinary operation once.
 
 An async iterator adapted from a synchronous iterator still observes both
 checkpoints. The compiler may omit a release only for a slot proven empty

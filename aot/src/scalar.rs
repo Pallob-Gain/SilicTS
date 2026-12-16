@@ -1285,6 +1285,8 @@ fn infer_values(
             parameter(default.register) == constant_kind(program.constants.get(default.constant))
         })
         .collect();
+    let chain = proof == Proof::Function && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+        && scalar_chain_source(function);
     // Every register can change at most twice (bottom -> scalar -> dynamic).
     // Scanning again propagates both scalar facts and their invalidation.
     loop {
@@ -1301,9 +1303,10 @@ fn infer_values(
                         // when the caller must suspend and re-enter via its frame.
                         42 if proof == Proof::Function && function.is_async && block.catch.is_none()
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-                            && verified_kind(function, b).is_some_and(Kind::native) => {
+                            && (chain || verified_kind(function, b).is_some_and(Kind::native)) => {
                                 match kinds[b] {
                                     Kind::Bottom => Kind::Bottom,
+                                    kind if chain && kind.native() => kind,
                                     kind if Some(kind) == verified_kind(function, b) => kind,
                                     _ => Kind::Dynamic,
                                 }
@@ -1632,18 +1635,36 @@ fn comparison_ids(function: &Function, analysis: &Analysis) -> Vec<bool> {
 // immediate continuation takes the original native bits instead.
 const NATIVE_AWAIT: usize = usize::MAX;
 
+// UVM38 conservatively erases the destination of AWAIT. For a straight
+// chain the normal result of a bare scalar is its input, including across
+// a real suspension. Reconstruct that fact only for closed scalar producers:
+// no calls, property reads, handler edges, generator input or guarded reads.
+// infer_values still joins every definition and rejects any conflicting kind.
+fn scalar_chain_source(function: &Function) -> bool {
+    function.is_async && !function.is_generator && function.rest_index.is_none()
+        && !function.verified_tags.is_empty()
+        && (0..function.arity).all(|r| verified_kind(function, r).is_some_and(Kind::native))
+        && function.blocks.iter().all(|b| b.catch.is_none() && matches!(b.operation,
+            Operation::Value { opcode: 0 | 3..=13 | 42 | 60, .. }
+                | Operation::Poll | Operation::Return { .. }))
+}
+
 // At different ready sites the suspension masks may disagree. Omitting
 // a sweep is valid only if the frame could never have owned a reference,
 // including its parameters, catch destinations and earlier temporaries.
-fn scalar_await_frame(function: &Function, analysis: &Analysis) -> bool {
+fn scalar_await_frame(function: &Function, pure: &[bool], kinds: &[Kind]) -> bool {
     // The single-site loop already skips cleanup on each repeat.
+    let chain = scalar_chain_source(function);
     function.is_async && !function.is_generator && function.rest_index.is_none()
-        && analysis.ready_awaits.iter().filter(|&&mode| mode != 0).nth(1).is_some()
+        && function.blocks.iter()
+            .filter(|b| matches!(b.operation, Operation::Value { opcode: 42, .. }))
+            .nth(1).is_some()
         && (0..function.arity).all(|r| function.storage_free(r))
         && function.blocks.iter().all(|block| block.catch.is_none() && match block.operation {
-            Operation::Value { opcode: 42, b, .. } => verified_kind(function, b).is_some_and(Kind::native),
+            Operation::Value { opcode: 42, b, .. } =>
+                verified_kind(function, b).is_some_and(Kind::native) || chain && kinds[b].native(),
             Operation::Value { opcode: 0 | 3..=13 | 60 | 68..=70, a, .. } =>
-                analysis.pure[block.pc] && analysis.kinds[a].native(),
+                pure[block.pc] && kinds[a].native(),
             Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. } |
                 Operation::Return { .. } | Operation::KnownTagTest { .. } | Operation::ProvenUnwrap => true,
             _ => false,
@@ -1666,6 +1687,18 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
             Operation::Value { opcode: 42, b, .. } if first <= block.pc && block.catch.is_none()
                 && verified_kind(function, b).is_some_and(Kind::native) => sites[block.pc] = uvm_runtime::aot::AWAIT_READY_ONLY,
             _ => {}
+        }
+    }
+    // In a straight-line scalar chain, the first ordinary suspension
+    // establishes the owner. All following operands have a native proof,
+    // and no edge can return to the same PC or enter through a handler.
+    let chain = first == function.blocks.len() && scalar_chain_source(function)
+        && scalar_await_frame(function, pure, kinds);
+    if chain {
+        for block in function.blocks.iter()
+            .filter(|b| matches!(b.operation, Operation::Value { opcode: 42, .. })).skip(1)
+        {
+            sites[block.pc] = uvm_runtime::aot::AWAIT_READY_ONLY;
         }
     }
     if !sites.iter().any(|&mode| mode != 0) { return sites; }
@@ -1693,8 +1726,8 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
             continue;
         }
         let Operation::Value { a, b, .. } = function.blocks[pc].operation else { continue };
-        let mut todo = vec![(pc + 1, Clean)];
-        let mut returns = false;
+        let mut todo = if chain { Vec::new() } else { vec![(pc + 1, Clean)] };
+        let mut returns = chain;
         let mut same_site = false;
         while let Some((at, mut path)) = todo.pop() {
             if at == pc {
@@ -3479,7 +3512,7 @@ pub(super) fn emit(
     let out = &mut body;
     let mut unwind = crate::Unwind::<true>::default();
     let single = verified_fixed && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
-    let scalar_frame = single && scalar_await_frame(function, analysis);
+    let scalar_frame = single && scalar_await_frame(function, &analysis.pure, &analysis.kinds);
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let fences = fp::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
@@ -6656,6 +6689,31 @@ mod tests {
         program.functions[0].blocks[1].catch = Some(CatchTarget { block: 4, register: 1 });
         let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(!caught.contains("await_copy_1"));
+    }
+
+    #[test]
+    fn immediate_chain_await_keeps_scalars_after_the_first_suspension() {
+        use uvm_runtime::aot::{AWAIT_READY_DISCARD, SuspendMask};
+        let mut program = guard_program(vec![
+            op(0, 0, 5, 0), op(42, 1, 0, 0), op(42, 1, 0, 0),
+            op(42, 2, 0, 0), op(12, 1, 2, 0), Operation::Return { register: 1 },
+        ], 3, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![Some(2); 3];
+        for pc in 1..=3 { f.suspensions.push(SuspendMask { pc, first: 0, dead: 6 }); }
+        let pure = [true, false, false, false, true, false];
+        let kinds = [Kind::Bool; 3];
+        let sites = ready_awaits(f, &pure, &kinds);
+        assert_eq!(&sites[1..=3], &[0, AWAIT_READY_DISCARD, NATIVE_AWAIT]);
+        let mut mixed = f.clone();
+        mixed.blocks[2].operation = op(18, 0, 0, 0);
+        assert!(ready_awaits(&mixed, &pure, &kinds).iter().all(|&mode| mode == 0));
+        let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(!ir.contains("%ready_1 = call"));
+        assert!(ir.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 1, i32 0, i32 4)"));
+        assert!(ir.contains("%ready_3 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 4)"));
     }
 
     #[test]

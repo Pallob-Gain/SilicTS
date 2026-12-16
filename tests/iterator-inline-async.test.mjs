@@ -385,6 +385,23 @@ await other;
 	for (const [, pc] of ready) assert.ok(ir.includes('spill_' + pc + ':'));
 }));
 
+test('a straight scalar await chain preserves a real first suspension and native continuations',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function chain() {
+	const start = await 4;
+	const middle = await (start + 2);
+	const end = await (middle * 3);
+	return end + 1;
+}
+const task = chain();
+console.log('start');
+console.log(await task);
+`, ['start', '19'], ir => {
+	const probes = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 4\)/g)];
+	assert.equal(probes.length, 2);
+	for (const [, pc] of probes) assert.ok(ir.includes('spill_' + pc + ':'));
+}));
+
 test('a string parameter alone blocks scalar-only cleanup across ready sites',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function sum(owner: string) {

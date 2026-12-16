@@ -42,7 +42,7 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 
 ### Local progress on 2026-12-16
 
-The NG3 host changes through `f28af8601` are integrated, including the test-only dual-core control probe, fixed numeric reads, Math selection and the countdown. The checked speed-profile applications are in the ignored output directories. Recheck their helper counts from the repository root with
+The NG3 host changes through `f28af8601` are integrated, including the test-only dual-core control probe, fixed numeric reads, Math selection and the countdown. The speed-profile directories predate NG5-A. Regenerate the typed native artifacts from the pinned packages before rechecking helper counts from the repository root with
 
 ```powershell
 node tools/verify-firmware.mjs out/ng3-main-speed-device out/ng3-async-speed-device --helper-limits tests/fixtures/ng3-helper-limits.json
@@ -58,7 +58,7 @@ NG4.0 and 4.1 have the async ordering tests, profiling counters, job and lock co
 
 Next dependencies in [the wave plan](design/numeric/waves.md#83-merge-order-for-wave-2):
 
-- NG4.2 is in the flash build. The same-site scalar repeat declines before consuming a job if any check fails. The ES3C28P profiling image in out/async-controls-fast-device passed offline verification. Gate NG4.3–4.4 and any IRAM placement on the required evidence. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The [NG5-A layout contract](../spec/aot-abi-v10.md), string builder, prelude and target checks are in place. NG4.6 expands private iteration. Application calls still use v9. NG5-B1 must prove the actual Value and empty slot layouts, migrate native strings and preserve the NG4 checks before B2 changes fixed literals. Then integrate the invocation record and direct reads in NG5-C. Older typed output directories predate the layout identity. Rebuild those artifacts before rechecking the linked code.
+- NG4.2 is in the flash build. Repeats decline before consuming a job if any check fails. Closed scalar frames can now reuse a stable scan across alternating sites and straight-line chains. Only the latter can reconstruct the scalar result of a bare await through the closed-producer proof. The ES3C28P profiling image is in `out/async-controls-layout-device`. Gate NG4.3–4.4 and any IRAM placement on the required evidence. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The [NG5-A layout contract](../spec/aot-abi-v10.md), string builder, prelude and target checks are in place. NG4.6 expands private iteration. Application calls still use v9. NG5-B1 must prove the actual Value and empty slot layouts, migrate native strings and preserve the NG4 checks before B2 changes fixed literals. Then integrate the invocation record and direct reads in NG5-C. Older typed output directories predate the layout identity. Rebuild those artifacts before rechecking the linked code.
 - Land F3a and the version-selected N1 step 8 checks after NG5-B1, NG5-C and NG4.6. Keep range diagnostics separate from AOT safety proofs. Finish the migration measurements, editor support and source conversion against the final SDK before switching the public toolchain in wave 3.
 - Retain the current position stores unless measurements justify NG3.11. String equality belongs to NG5-C unless that misses the freeze. The numeric plan retires 3.4b and 3.6b, and moves strip-mining to N1 step 11c. Record NG3.12 after the combined board session.
 

@@ -232,6 +232,17 @@ fn gc_keeps_suspended_await_frames_and_timer_callbacks_rooted() {
     assert!(weak.upgrade().is_none());
 }
 #[test]
+fn gc_reclaim_invalidates_a_stable_scalar_await() {
+    let mut native = NativeState::default();
+    let unreachable = cycle(&mut native);
+    assert!(native.asynchronous.consume_scalar_transition().unwrap());
+    assert!(native.asynchronous.repeat_ready());
+    assert_eq!(collect(&mut native).reclaimed_nodes, 1);
+    assert!(unreachable.upgrade().is_none());
+    assert!(!native.asynchronous.repeat_ready());
+}
+
+#[test]
 fn gc_preserves_promise_reactions_and_unhandled_rejections() {
     let mut native = NativeState::default();
     let value = array(&mut native);

@@ -640,6 +640,11 @@ impl Graph {
             return Err("managed value is borrowed");
         }
         let count = self.nodes.iter().filter(|record| !record.marked).count();
+        if count != 0 {
+            // Clearing a cycle can drop the last owner of a settled promise.
+            // Cover collections before an await as well as between two jobs.
+            native.asynchronous.forget_discard_proof();
+        }
         for record in &self.nodes {
             if !record.marked {
                 record.node.as_ref().unwrap().clear();

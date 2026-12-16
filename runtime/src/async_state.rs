@@ -1005,13 +1005,18 @@ impl Scheduler {
             self.consume_stable_repeat();
             return Ok(true);
         }
-        let before = self.promises.len();
-        let consumed = self.consume_ready_await(None)?;
-        self.discard_stable = consumed && self.promises.len() == before;
+        let consumed = self.consume_scalar_transition()?;
         #[cfg(feature = "profiling")]
         if consumed {
             self.await_profile.record(Outcome::RepeatGeneral);
         }
+        Ok(consumed)
+    }
+
+    pub(super) fn consume_scalar_transition(&mut self) -> Result<bool> {
+        let before = self.promises.len();
+        let consumed = self.consume_ready_await(None)?;
+        self.discard_stable = consumed && self.promises.len() == before;
         Ok(consumed)
     }
 

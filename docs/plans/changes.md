@@ -4002,3 +4002,9 @@ The compiler accepts up to eight private return paths within a 48-expression pro
 The compiler fingerprints supported target layouts and verifies the selected one in generated registrations. The host and firmware builders supply the generated C header to Clang. The kernel uses the system heap, raw immutable-aware headers and capacity-based deallocation. ABI v9 calls and UVM38 remain active. Regenerate typed native artifacts before verification. The helper table conservatively treats each current call as position-reading and storage-changing.
 
 Four kernel tests, helper coverage, three layout profiles, prelude vectors and an optimized call comparison passed. The ES3C28P async-controls profiling image verified offline. Its application grew by 112 bytes from the immediately preceding build. ELF function counts and sizes matched, with no kernel allocation or free symbol linked. No board timing inferred.
+
+### Native scalar await chains (2026-12-16)
+
+Prove the normal result of bare awaits from closed scalar producers. Keep the first ordinary suspension and forward native bits through later stages without a managed reload. A scalar-only frame may reuse the stable scheduler scan across sites. Mixed frames still need the exact resume PC. Invalidate stability on actual cycle reclamation, before or between jobs.
+
+The targeted checks passed for six AOT cases including the helper table, eleven scheduler and collector cases with profiling and threading, and native vs interpreter parity for an alternating loop, a straight-line chain and the managed string exclusion. The ES3C28P speed profiling image built and verified offline (636,144 bytes, 1,808 more than the saved 634,336-byte profiling control with the same package). Board timing and production size remain unmeasured.
