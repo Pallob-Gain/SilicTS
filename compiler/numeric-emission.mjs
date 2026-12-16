@@ -138,6 +138,64 @@ export class NumericEmission {
 		return ts.isPostfixUnaryExpression(node) ? old : stored;
 	}
 
+	extremum(fn, node, result, op) {
+		if (!node.arguments.length) return fn.fail(node, 'Math.min and Math.max require at least one argument');
+		const type = machineType(result, this.pointer);
+		const signed = type[0] === 'u' && 'i' + type.slice(1);
+		let best, signedBest;
+		// Conversion to a common float is monotone, even when two large
+		// integers round to the same value. Native min/max retain NaN and
+		// signed-zero semantics. Signed-to-unsigned wrapping is not monotone.
+		for (const arg of node.arguments) {
+			const from = this.report.kinds.get(arg), constant = this.report.constant(arg);
+			if (!from || ts.isSpreadElement(arg)) return fn.fail(arg, 'Expected a scalar Math argument');
+			const separate = signed && (constant ? constant.value < 0n : machineType(from, this.pointer)[0] === 'i');
+			const lane = separate ? signed : type, kind = this.kind(lane);
+			// A constant already has the contextual type in the checker.
+			// Read its original value before any unsigned wrap can occur.
+			const next = constant ? load(fn, arg, kind, convertConstant(constant, lane, this.pointer).value)
+				: this.coerce(fn, arg, fn.expression(arg), from, lane);
+			const previous = separate ? signedBest : best;
+			const selected = previous === undefined ? next : emit(fn, node, kind, op, previous, next);
+			if (separate) signedBest = selected;
+			else best = selected;
+		}
+		if (signedBest === undefined) return best;
+		if (best === undefined) return this.coerce(fn, node, signedBest, signed, type);
+		// One exact comparison after both reductions. Wrapping an earlier
+		// minimum would break e.g. Math.min(-1, u64Value, 5).
+		const useSigned = op === M.MIN ? emit(fn, node, this.kind(signed), M.MIXED_LT, signedBest, best)
+			: emit(fn, node, this.kind(type), M.MIXED_LT, best, signedBest);
+		const output = fn.register(node);
+		fn.emit(OP.MOVE, output, best);
+		const done = fn.emit(OP.JUMP_FALSE, useSigned);
+		fn.emit(OP.MOVE, output, this.coerce(fn, node, signedBest, signed, type));
+		fn.patch(done);
+		return output;
+	}
+
+	integerMath(fn, node, { op, left, right }) {
+		const [a, b] = node.arguments;
+		if (['floor', 'ceil', 'round', 'trunc'].includes(op)) return fn.expression(a);
+		if (op === 'imul') {
+			const lhs = this.coerce(fn, a, fn.expression(a), left, 'i32');
+			const rhs = this.coerce(fn, b, fn.expression(b), right, 'i32');
+			return emit(fn, node, this.kind('i32'), M.MUL, lhs, rhs);
+		}
+		if (op === 'clz32') {
+			const value = this.coerce(fn, a, fn.expression(a), left, 'u32');
+			return fn.callValues(OP.VALUE_OP, 111, [value], node);
+		}
+		if (op === 'sign') {
+			// Clamp at the original width before narrowing the result to int.
+			const kind = this.kind(left);
+			let value = emit(fn, node, kind, M.MIN, fn.expression(a), load(fn, node, kind, 1n));
+			if (scalars[kind][0] === 'i')
+				value = emit(fn, node, kind, M.MAX, value, load(fn, node, kind, -1n));
+			return this.coerce(fn, node, value, left, 'i32');
+		}
+	}
+
 	value(fn, node, kind) {
 		const constant = kind && this.report.constant(node);
 		if (constant) return load(fn, node, this.kind(kind), convertConstant(constant, kind, this.pointer).value);
@@ -150,9 +208,22 @@ export class NumericEmission {
 				const operand = this.coerce(fn, node, fn.expression(node.operand), left, result);
 				return op === '+' ? operand : emit(fn, node, this.kind(result), op === '-' ? M.NEG : M.NOT, operand);
 			}
-			if (op === 'abs') return emit(fn, node, this.kind(result), M.ABS, fn.expression(node.arguments[0]));
+			if (ts.isCallExpression(node)) {
+				if (node.arguments.length !== (op === 'imul' || op === 'pow' ? 2 : 1)) return fn.fail(node, 'Invalid Math argument count');
+				if (op === 'abs') return emit(fn, node, this.kind(result), M.ABS, fn.expression(node.arguments[0]));
+				if (!isFloat(left)) return this.integerMath(fn, node, operation);
+			}
 		}
 		if (!kind) return;
+		// Variadic extrema are joined expressions in the source report.
+		if (ts.isCallExpression(node)) {
+			const callee = ts.skipParentheses(node.expression);
+			if (ts.isPropertyAccessExpression(callee) && ['min', 'max'].includes(callee.name.text)) {
+				const math = fn.compiler.builtins.value('Math');
+				if (math && fn.compiler.checker.getSymbolAtLocation(ts.skipParentheses(callee.expression)) === math)
+					return this.extremum(fn, node, kind, callee.name.text === 'min' ? M.MIN : M.MAX);
+			}
+		}
 		if (ts.isParenthesizedExpression(node)) return fn.expression(node.expression);
 		if (ts.isConditionalExpression(node)) {
 			const result = fn.register(node);

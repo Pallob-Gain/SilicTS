@@ -4078,3 +4078,7 @@ Add a build-only trial for two standalone async benchmark sources. Both arms use
 ### B0 changing inputs (2026-12-16)
 
 Add isolated cases for push/pop, string equality, clock reads, map iteration and generator iteration. The simulator checked all five across four input rotations. The ES3C28P package compiled. Floor ports and hardware comparisons remain open.
+
+### N1 private integer Math (2026-12-16)
+
+Variadic extrema compare signed and unsigned winners before wrapping. Integer sign, rounding identities, imul and clz32 use width-specific operations. Eleven focused JS tests passed. Continue with nullable comparison guards, floating Math and public integration in later steps.

@@ -33,6 +33,7 @@ function fixtures(text, pointer = 32) {
 			primitiveLanguage: { reference: (fn, node) => ({ get: () => fn.expression(node), set: reg => stores.push(reg) }) },
 			libraryLanguage: { undefined: fn => fn.loadConstant(undefined) } };
 		const fn = { compiler, registers: 0, id: 0, instructions,
+			fail(node, message) { throw new Error(message); },
 			condition(node) { return this.expression(node); },
 			register() { return this.registers++; },
 			emit(op, a = 0, b = 0, c = 0, node) {
@@ -158,6 +159,49 @@ test('updates promote the saved value and write the target once', () => {
 		assert.deepEqual(out.stores, [out.words[2][1]]);
 		assert.equal(out.result, key === 'a' ? 0 : out.stores[0]);
 	}
+});
+
+test('extrema compare before unsigned wrap, including contextual constants and multiple arguments', () => {
+	const run = fixtures('const a=Math.min(-1,u,5); const c=Math.max(i,u,b); const e=Math.min(b,b); const g=Math.min();');
+	const min = run('a');
+	assert.deepEqual(min.constants, [scalar(8, '18446744073709551615'), scalar(7, '18446744073709551615'), scalar(7, '5')]);
+	assert.deepEqual(min.ops, [[M.MIN, 7], [M.MIXED_LT, 8], [M.WRAP, 7]]);
+	assert.equal(min.words[1][2], 0);
+	assert.equal(min.words[1][3] >>> 16, min.words[0][1]);
+	assert.equal(min.words[2][2], 0);
+	assert.equal(min.instructions.find(([op]) => op === OP.JUMP_FALSE)[3], min.instructions.length - 1);
+	assert.equal(min.rep, REP.U64);
+	const max = run('c');
+	assert.deepEqual(max.reads, ['i', 'u', 'b']);
+	assert.deepEqual(max.ops, [[M.WRAP, 8], [M.WRAP, 7], [M.MAX, 7], [M.MIXED_LT, 7], [M.WRAP, 7]]);
+	assert.equal(max.words[3][2], max.words[2][1]);
+	assert.equal(max.words[3][3] >>> 16, max.words[0][1]);
+	assert.deepEqual(run('e').ops, [[M.MIN, 1]]);
+	assert.throws(() => run('g'), /at least one argument/);
+});
+
+test('float extrema retain negative zero and NaN in native min/max selectors', () => {
+	const run = fixtures('const a=Math.max(x,-0.0,NaN); const c=Math.min(x,d,u); const g=Math.min(x);');
+	const max = run('a');
+	assert.deepEqual(max.ops, [[M.MAX, 9], [M.MAX, 9]]);
+	assert.equal(max.constants[1].bits, '2147483648');
+	assert.equal(Number(max.constants[2].bits) & 0x7f800000, 0x7f800000);
+	assert.notEqual(Number(max.constants[2].bits) & 0x007fffff, 0);
+	assert.deepEqual(run('c').ops, [[M.CONVERT, 0], [M.MIN, 0], [M.CONVERT, 0], [M.MIN, 0]]);
+	assert.deepEqual(run('g').ops, []);
+});
+
+test('integer Math stays native for rounding, sign and multiplication and wraps clz32 input', () => {
+	const run = fixtures(`const a=Math.floor(Math.round(Math.ceil(Math.trunc(u)))); const b1=Math.sign(u);
+		const c=Math.sign(i); const e=Math.imul(u,b); const g=Math.clz32(u);`);
+	assert.deepEqual(run('a').ops, []);
+	assert.equal(run('a').rep, REP.U64);
+	assert.deepEqual(run('b1').ops, [[M.MIN, 7], [M.WRAP, 6]]);
+	assert.deepEqual(run('c').ops, [[M.MIN, 6], [M.MAX, 6]]);
+	assert.deepEqual(run('e').ops, [[M.WRAP, 6], [M.WRAP, 6], [M.MUL, 6]]);
+	assert.deepEqual(run('g').ops, [[M.WRAP, 5]]);
+	assert.equal(run('g').instructions.at(-2)[2], 111);
+	assert.equal(run('g').rep, REP.I32);
 });
 
 test('typed reads distinguish binary64 storage from a scalar Number', () => {
