@@ -3946,3 +3946,9 @@ The 46 focused Rust checks, typed reads, retained inheritance, helper census and
 Twelve fixed-arity numeric and parsing selectors now pass one or two input slots directly. The shared arithmetic definitions preserve signed zero, NaNs and conversion failures. The verifier checks both forms of an indexed read at each result site. It rejects a different receiver, width, register, extension, flags, missing site or duplicate read. The contributor rules cover outlined integer loops and their allowed calls.
 
 The 84 runtime comparisons, LLVM executor comparison and ten integer-loop checks passed. The same ES3C28P package linked and verified at 640,608 bytes in production (+304) and 683,168 bytes in test mode (+336). The speed-profile main and async checkpoint images linked and verified at 696,928 and 493,040 bytes. All are application image sizes. No MCU measurements were made in this step.
+
+### NG3 image checks and N1 integration checkpoint (2026-12-16)
+
+The optional `--helper-limits` check matches a verified build to its input package hash, board, ABI, integer loop setting and performance profile. It checks linked helpers separately from static IR calls. Both rejection tests and both real speed-profile images passed. Main linked 67 helpers with 1,853 call sites. Async linked 31 with 145. The production verifier still performs its existing symbol and re-emission checks.
+
+See NEXT.md for the remaining source, ABI, asynchronous ordering and physical board work. The system allocator stays in place. The aggregate suites and the independent Map/Set comparison are deferred as requested.

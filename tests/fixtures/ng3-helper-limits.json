@@ -1,0 +1,45 @@
+{
+	"target": "ES3C28P",
+	"abi": 9,
+	"profile": "speed",
+	"absent": [
+		"uvm_aot_account",
+		"uvm_aot_clock_us",
+		"uvm_aot_wall_time_ms",
+		"uvm_aot_tick"
+	],
+	"images": [
+		{
+			"name": "main",
+			"packageSha256": "e3870b4d57b27a6bcdcc5fbeeb08115f4b62755ed4fefbe432e4df846be5fda0",
+			"linked": 67,
+			"sites": 1853,
+			"calls": {
+				"uvm_aot_set_number": 226,
+				"uvm_aot_set_primitive": 2,
+				"uvm_aot_condition": 48,
+				"uvm_aot_const": 133,
+				"uvm_aot_value_op": 38,
+				"uvm_aot_buffer_op": 9,
+				"uvm_aot_value_scalar": 0,
+				"uvm_aot_buffer_get_scalar": 0
+			}
+		},
+		{
+			"name": "async",
+			"packageSha256": "72a66219b6844f95046dd57c0de9b488750e33bfbc5610f3604f9496e463c51a",
+			"linked": 31,
+			"sites": 145,
+			"calls": {
+				"uvm_aot_set_number": 23,
+				"uvm_aot_set_primitive": 0,
+				"uvm_aot_condition": 2,
+				"uvm_aot_const": 19,
+				"uvm_aot_value_op": 0,
+				"uvm_aot_buffer_op": 0,
+				"uvm_aot_value_scalar": 0,
+				"uvm_aot_buffer_get_scalar": 0
+			}
+		}
+	]
+}

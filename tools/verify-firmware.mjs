@@ -397,13 +397,49 @@ export async function verifyFirmware(directory,tools) {
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
 	return {directory,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
+// Optional audit of pinned inputs. Do not choose a budget by filename:
+// application paths are arbitrary and benchmarks change over time.
+export function verifyHelperLimits(build, limits) {
+	const match = limits.images.filter(image => image.packageSha256 === build.packageSha256);
+	check(match.length === 1 && build.target === limits.target && build.aotAbiVersion === limits.abi
+		&& build.buildOptions.performance?.profile === limits.profile && build.integerLoops?.enabled === true,
+		'No matching helper limits for this package and firmware profile');
+	const [image] = match;
+	const entries = Object.values(build.aotHelpers);
+	check(entries.length > 0, 'Missing AOT helper inventory');
+	function ceiling(metric, actual, maximum) {
+		check(Number.isSafeInteger(maximum) && maximum >= 0 && actual <= maximum,
+			image.name + ' ' + metric + ' exceeds helper limit (' + actual + ' > ' + maximum + ')');
+	}
+	ceiling('linked helpers', entries.filter(e => e.linked).length, image.linked);
+	ceiling('IR call sites', entries.reduce((total, e) => total + e.irCallSites, 0), image.sites);
+	for (const name of limits.absent)
+		check(!Object.hasOwn(build.aotHelpers, name), image.name + ' unexpectedly retained ' + name);
+	for (const [name, maximum] of Object.entries(image.calls))
+		ceiling(name, build.aotHelpers[name]?.irCallSites ?? 0, maximum);
+	return image.name;
+}
+
 if(process.argv[1]&&resolve(process.argv[1])===fileURLToPath(import.meta.url)) {
 	try {
 		const args=process.argv.slice(2),outputIndex=args.indexOf('--output');let output;
 		if(outputIndex>=0){output=args[outputIndex+1];check(output,'Missing --output value');args.splice(outputIndex,2);}
-		check(args.length,'Usage: node tools/verify-firmware.mjs DIRECTORY... [--output REPORT.json]');
+		const limitsIndex=args.indexOf('--helper-limits');
+		let limits;
+		if(limitsIndex>=0){
+			const path=args[limitsIndex+1];
+			check(path,'Missing --helper-limits value');
+			limits=JSON.parse(await readFile(resolve(path),'utf8'));
+			check(Array.isArray(limits?.images) && Array.isArray(limits.absent), 'Invalid helper limits');
+			args.splice(limitsIndex,2);
+		}
+		check(args.length,'Usage: node tools/verify-firmware.mjs DIRECTORY... [--output REPORT.json] [--helper-limits LIMITS.json]');
 		const tools=await ensureEspTools();const builds=[];
-		for(const directory of args)builds.push(await verifyFirmware(directory,tools));
+		for(const directory of args){
+			const build=await verifyFirmware(directory,tools);
+			if(limits)build.helperLimits=verifyHelperLimits(build,limits);
+			builds.push(build);
+		}
 		const report={format:'uvm-firmware-verification-v1',builds};
 		if(output)await writeFile(resolve(output),JSON.stringify(report,null,'\t')+'\n');
 		console.log(JSON.stringify(report,null,'\t'));

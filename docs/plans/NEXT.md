@@ -37,8 +37,24 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 
 1. Keep the accepted integer-loop implementation as the control. Its compiler now skips guarded copies for simple fills that still convert the counter for a boxed collection write. The profile, extended recheck in both orders, test-mode GUI actions and offline Music checks are complete. COM46 was restored and verified. The office COM8 restore in step 6 remains pending until that board is available.
 2. Keep `ng2-allocator` and `wave1-integration` as local experimental history. Do not merge them or make their allocator flags, slab code, hooks or 16 KiB budget part of the firmware. Start any Map/Set growth work from `dev` using ordinary system allocations. Preserve quotas, headroom and exact retries. Defer the isolated comparison until wave 6, immediately before the combined suites. Use the [comparison procedure](design/ng2-system-heap.md#independent-map-and-set-work) before adopting a change. The local ng2-system-growth checkout contains only a draft platform headroom check. It has no runtime integration on dev.
-3. Local `n1-frontend` through `e0f20d98a` contains steps 0 to 3, a generated SDK preview and part of step 4. The preview includes constant and assignment inference, destructuring, typed iteration and seeded numeric reductions. Continue expression checking, generic and callback rules, overloads, storage identity and adapters there. Public packages and application source rules have not switched.
+3. Local `dev` includes the N1 preview through `d34b259cf` (steps 0–3, 7a and the source work of 4–5). The 122 numeric tests passed. Keep public checks and UVM38 in place until the new verifier and executors agree. Legacy numeric checks still reject parts of the full generated SDK. The entry-point diagnostic test uses just the generated language declarations. Keep the generated SDK distinct from the tracked one.
 4. Use [the revised merge order](design/numeric/waves.md#83-merge-order-for-wave-2) with the accepted NG1 system-heap base. Check the remaining E1 to E3 obligations and N1 host gates. Neither the retired pool nor the independent table experiment blocks wave 2. T1 and its dependent link cache remain deferred. Preserve firmware verification, local-only commits and private-file restrictions. Run the full suites in wave 6.
+
+### Local progress on 2026-12-16
+
+The NG3 host changes through `f28af8601` are integrated, including the test-only dual-core control probe, fixed numeric reads, Math selection and the countdown. The checked speed-profile applications are in the ignored output directories. Recheck their helper counts from the repository root with
+
+```powershell
+node tools/verify-firmware.mjs out/ng3-main-speed-device out/ng3-async-speed-device --helper-limits tests/fixtures/ng3-helper-limits.json
+```
+
+The limits apply only to the two pinned package hashes on ES3C28P with ABI 9, integer loops and the speed profile. A changed package needs an explicit comparison and a reviewed budget. The compiled applications have 1,853 and 145 static helper call sites respectively. These are not execution frequencies. The overnight trial driver, race trials, RAM, speed and checkpoint latency remain outstanding. Do not flash a partial candidate for these gates.
+
+Next dependencies in [the wave plan](design/numeric/waves.md#83-merge-order-for-wave-2):
+
+- Establish NG4.0 async ordering and profiling controls, then implement NG4.1–4.4, with the evidence conditions on the optional paths. NG5-0 has its reference fixture. The NG5 slot encoding decision, headers, lifetime rules and native strings precede the numeric package changes.
+- Land F3a and the version-selected N1 step 8 checks after NG5-B1, NG5-C and NG4.6. Keep range diagnostics separate from AOT safety proofs. Finish the migration measurements, editor support and source conversion against the final SDK before switching the public toolchain in wave 3.
+- Retain the current position stores unless measurements justify NG3.11. String equality belongs to NG5-C unless that misses the freeze. The numeric plan retires 3.4b and 3.6b, and moves strip-mining to N1 step 11c. Record NG3.12 after the combined board session.
 
 ## Original handoff at 08:50 CST
 
