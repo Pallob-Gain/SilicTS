@@ -95,14 +95,19 @@ static bool i2c_registry_lock(void) {
 static void i2c_registry_unlock(void){xSemaphoreGive(i2c_registry_mutex);}
 static int generic_i2c_pins[2][2] = {{-1,-1},{-1,-1}};
 
-double uvm_wall_time_ms(void) {
+int64_t uvm_wall_time_ms_i64(void) {
     struct timeval now;
-    gettimeofday(&now, NULL);
-    return (double)now.tv_sec * 1000.0 + (double)(now.tv_usec / 1000);
+    // Return an invalid sample on failure. Bound the multiplication before
+    // the common runtime checks the exact epoch-millisecond limit.
+    if (gettimeofday(&now, NULL) != 0 ||
+        now.tv_sec < -8640000000000LL || now.tv_sec > 8640000000000LL) {
+        return INT64_MAX;
+    }
+    return (int64_t)now.tv_sec * 1000 + now.tv_usec / 1000;
 }
 
-double uvm_monotonic_us(void) {
-    return (double)esp_timer_get_time();
+int64_t uvm_monotonic_us_i64(void) {
+    return esp_timer_get_time();
 }
 
 // Queried on demand; absent from the hot execution/rendering paths.

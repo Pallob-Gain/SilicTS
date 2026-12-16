@@ -178,14 +178,14 @@ impl Function {
 
     /// Raw IR has neither verified tags nor the loader-resolved SDK import.
     /// Never classify an external registry entry by its name or return type.
-    pub(crate) fn clock_binding(&self, op: Operation) -> Option<&'static str> {
+    pub(crate) fn clock_binding(&self, op: Operation) -> Option<u32> {
         if self.verified_tags.is_empty() {
             return None;
         }
         match op {
-            Operation::Value { opcode: 35, b, c: 0, .. } if self.bindings.clock == Some(b) => Some("clock_us"),
-            Operation::Value { opcode: 49, b: 0, c: 0, .. } => Some("clock_us"),
-            Operation::Value { opcode: 48, b: 0, c: 0, .. } => Some("wall_time_ms"),
+            Operation::Value { opcode: 35, b, c: 0, .. } if self.bindings.clock == Some(b) => Some(0),
+            Operation::Value { opcode: 49, b: 0, c: 0, .. } => Some(0),
+            Operation::Value { opcode: 48, b: 0, c: 0, .. } => Some(aot::CLOCK_WALL),
             _ => None,
         }
     }

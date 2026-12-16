@@ -1032,27 +1032,20 @@ impl Machine<'_> {
         operand
     }
 
-    // Keep the native call's collection point and commit exactly once. A
-    // clock read has no arguments, captures, retained payload or async work.
-    pub(super) fn read_clock<const WALL: bool>(&mut self, destination: usize, out: &mut f64) -> i32 {
-        let destination = self.gc_operand(destination);
-        let sample = if WALL { self.native.wall_time_ms() } else { self.native.monotonic_us() };
-        let time = match sample {
-            Ok(time) => time,
-            Err(message) => return self.trap(message),
-        };
-        // Replacing a compiled clock's previous numeric sample cannot
-        // change ownership or byte charges. Initial and reused mixed slots
-        // still need ordinary assignment, as does checked interpretation.
-        if self.compiled.is_some() {
-            if let Some(Some(Value::Number(last))) = self.registers.get_mut(destination) {
-                *last = time;
-                *out = time;
-                return OK;
-            }
+    // Only publish to native storage. The generated caller decides when a
+    // managed consumer needs a register write. Trap before publishing on error.
+    #[inline]
+    pub(super) fn read_clock_i64<const WALL: bool>(&mut self, poll: bool, out: &mut i64) -> i32 {
+        if self.gc_operand(if poll { 0 } else { aot::GC_FRESH }) != 0 {
+            return self.trap("unverified clock collection hint");
         }
-        match self.assign(destination, Value::Number(time)) {
-            Ok(()) => {
+        let sample = if WALL {
+            self.native.wall_time_ms_i64()
+        } else {
+            self.native.monotonic_us_i64()
+        };
+        match sample {
+            Ok(time) => {
                 *out = time;
                 OK
             }
@@ -4517,11 +4510,11 @@ mod accounting_tests {
                 let mut events = self.0.borrow_mut();
                 events.push("wall");
                 if events.len() == 5 { return Err("wall clock unavailable".into()); }
-                Ok(-1_234.5)
+                Ok(-1_234.0)
             }
             fn monotonic_us(&mut self) -> Result<f64> {
                 self.0.borrow_mut().push("mono");
-                Ok(9_876_543.25)
+                Ok(9_876_543.0)
             }
         }
         for compiled in [false, true] {
@@ -4530,16 +4523,22 @@ mod accounting_tests {
             native.platform = Some(Rc::new(RefCell::new(Box::new(Clock(events.clone())))));
             with_accounting_machine(&mut native, &[native::Import::ClockMicroseconds], |m| {
                 m.assign(0, Value::String("old".into())).unwrap();
-                let mut sample = 0.0;
+                let mut sample = 0;
                 for (pc, op) in [48, 49, 35, 48, 48].into_iter().enumerate() {
                     m.set_failure(0, pc);
                     let reg = usize::from(pc == 4);
                     let status = if compiled {
-                        sample = 42.0;
+                        sample = 42;
                         let ctx = (m as *mut Machine<'_>).cast();
-                        unsafe {
-                            if op == 48 { aot::uvm_aot_wall_time_ms(ctx, reg as u32, &mut sample) }
-                            else { aot::uvm_aot_clock_us(ctx, reg as u32, &mut sample) }
+                        let flags = aot::CLOCK_POLL | if op == 48 { aot::CLOCK_WALL } else { 0 };
+                        let status = unsafe { aot::uvm_aot_clock_i64(ctx, flags, &mut sample) };
+                        if status == OK {
+                            if pc == 0 {
+                                assert!(matches!(m.registers[reg], Some(Value::String(_))));
+                            }
+                            unsafe { aot::uvm_aot_set_number(ctx, reg as u32, sample as f64) }
+                        } else {
+                            status
                         }
                     } else {
                         match op {
@@ -4553,18 +4552,94 @@ mod accounting_tests {
                         assert_eq!(m.failure_pc(), pc);
                         assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e == "wall clock unavailable"));
                         assert!(m.registers[reg].is_none());
-                        if compiled { assert_eq!(sample, 42.0); }
+                        if compiled { assert_eq!(sample, 42); }
                     } else {
                         assert_eq!(status, OK);
-                        let expected = if op == 48 { -1_234.5 } else { 9_876_543.25 };
+                        let expected = if op == 48 { -1_234.0 } else { 9_876_543.0 };
                         assert_eq!(m.registers[reg], Some(Value::Number(expected)));
                         assert_eq!(m.register_strings, 0);
-                        if compiled { assert_eq!(sample, expected); }
+                        if compiled { assert_eq!(sample as f64, expected); }
                     }
                 }
             });
             assert_eq!(*events.borrow(), ["wall", "mono", "mono", "wall", "wall"]);
         }
+    }
+
+    #[test]
+    fn clock_samples_are_exact_or_trap_at_the_original_pc_in_both_executors() {
+        use crate::platform::{ClockHook, HardwareDescription, PlatformHardware};
+        use std::{cell::RefCell, rc::Rc};
+        struct Sample(f64);
+        impl PlatformHardware for Sample {
+            fn configure(&mut self, _: &HardwareDescription) -> Result<()> { unreachable!() }
+            fn gpio_read(&mut self, _: u16) -> Result<bool> { unreachable!() }
+            fn gpio_write(&mut self, _: u16, _: bool) -> Result<()> { unreachable!() }
+            fn serial_write(&mut self, _: u8, _: &[u8]) -> Result<()> { unreachable!() }
+            fn shutdown(&mut self) {}
+            fn wall_time_ms(&mut self) -> Result<f64> { Ok(self.0) }
+            fn monotonic_us(&mut self) -> Result<f64> { Ok(self.0) }
+        }
+
+        const LIMIT: f64 = 8_640_000_000_000_000.0;
+        for (wall, value, valid) in [
+            (false, 0.0, true),
+            (false, 2_147_483_648.0, true),
+            (false, 4_294_967_296.0, true),
+            (false, 9_007_199_254_740_991.0, true),
+            (false, 9_007_199_254_740_992.0, false),
+            (false, -1.0, false),
+            (false, 123.5, false),
+            (false, f64::INFINITY, false),
+            (false, f64::NAN, false),
+            (true, -LIMIT, true),
+            (true, LIMIT, true),
+            (true, -LIMIT - 1.0, false),
+            (true, LIMIT + 1.0, false),
+            (true, -7.25, false),
+        ] {
+            for compiled in [false, true] {
+                let mut native = NativeState::default();
+                native.platform = Some(Rc::new(RefCell::new(Box::new(Sample(value)))));
+                with_accounting_machine(&mut native, &[], |m| {
+                    m.set_failure(0, 7);
+                    let mut result = 123;
+                    let status = if compiled {
+                        let flags = aot::CLOCK_POLL | if wall { aot::CLOCK_WALL } else { 0 };
+                        let ctx = (m as *mut Machine<'_>).cast();
+                        unsafe { aot::uvm_aot_clock_i64(ctx, flags, &mut result) }
+                    } else if wall {
+                        m.perform::<48>(0, 0, 0)
+                    } else {
+                        m.perform::<49>(0, 0, 0)
+                    };
+                    if !valid {
+                        assert_eq!(status, TRAP);
+                        assert_eq!(m.failure_pc(), 7);
+                        assert!(matches!(&m.error, Some(ExecutionError::Trap(e))
+                            if e == "platform clock returned an out-of-range value"));
+                        assert_eq!(result, 123);
+                        assert!(m.registers[0].is_none());
+                    } else {
+                        assert_eq!(status, OK);
+                        if compiled {
+                            assert_eq!(result as f64, value);
+                            assert!(m.registers[0].is_none());
+                        } else {
+                            assert_eq!(m.registers[0], Some(Value::Number(value)));
+                        }
+                    }
+                });
+            }
+        }
+
+        let mut native = NativeState::default();
+        native.clock_hook = Some(ClockHook { monotonic: || 1 << 53, wall: || i64::MIN });
+        assert!(native.monotonic_us_i64().is_err());
+        assert!(native.wall_time_ms().is_err());
+        native.clock_hook = Some(ClockHook { monotonic: || 1 << 32, wall: || -42 });
+        assert_eq!(native.monotonic_us().unwrap(), 4_294_967_296.0);
+        assert_eq!(native.wall_time_ms_i64().unwrap(), -42);
     }
 
     #[test]

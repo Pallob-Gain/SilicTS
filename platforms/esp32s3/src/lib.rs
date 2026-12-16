@@ -20,7 +20,7 @@ use uvm_runtime::platform::GpioMode;
 #[cfg(uvm_app_gpio_interrupt)]
 use uvm_runtime::platform::GpioEvent;
 use uvm_runtime::{
-    platform::{HardwareDescription, PlatformHardware},
+    platform::{ClockHook, HardwareDescription, PlatformHardware},
     ExecutionControl, ExternalAssetSource, Runtime, DEFAULT_BUDGET,
 };
 #[cfg(uvm_filesystem)]
@@ -211,8 +211,8 @@ extern "C" {
     #[cfg(feature = "test-mode")]
     fn uvm_console_write(bytes: *const u8, len: u32) -> i32;
     fn uvm_scheduler_yield();
-    fn uvm_wall_time_ms() -> f64;
-    fn uvm_monotonic_us() -> f64;
+    fn uvm_wall_time_ms_i64() -> i64;
+    fn uvm_monotonic_us_i64() -> i64;
     /// Only the console `profile` command reads it.
     #[cfg(any(feature = "profiling", feature = "touch-profiling", feature = "test-mode"))]
     fn uvm_memory_profile(values: *mut u32);
@@ -248,7 +248,7 @@ struct OwnerPhase {
 #[cfg(feature = "touch-profiling")]
 impl OwnerPhase {
     fn record(&mut self, started: u64) {
-        let elapsed = (unsafe { uvm_monotonic_us() } as u64).saturating_sub(started);
+        let elapsed = (unsafe { uvm_monotonic_us_i64() } as u64).saturating_sub(started);
         self.count = self.count.saturating_add(1);
         self.total_us = self.total_us.saturating_add(elapsed);
         self.max_us = self.max_us.max(elapsed);
@@ -275,7 +275,7 @@ const FRAME_MICROS: f64 = 16_667.0;
 /// Microseconds from now until a monotonic deadline, 0 when it has passed.
 #[cfg(feature = "gui")]
 fn micros_until(deadline: f64) -> u64 {
-    let remaining = deadline - unsafe { uvm_monotonic_us() };
+    let remaining = deadline - unsafe { uvm_monotonic_us_i64() } as f64;
     if remaining > 0.0 {
         remaining.ceil() as u64
     } else {
@@ -494,11 +494,17 @@ impl PlatformHardware for Hardware {
         self.0.borrow_mut().network.poll()?;
         Ok(())
     }
-    fn wall_time_ms(&mut self) -> Result<f64, String> {
-        Ok(unsafe { uvm_wall_time_ms() })
+    fn clock_hook(&self) -> Option<ClockHook> {
+        Some(ClockHook {
+            monotonic: || unsafe { uvm_monotonic_us_i64() },
+            wall: || unsafe { uvm_wall_time_ms_i64() },
+        })
     }
-    fn monotonic_us(&mut self) -> Result<f64, String> {
-        Ok(unsafe { uvm_monotonic_us() })
+    fn wall_time_ms_i64(&mut self) -> Result<i64, String> {
+        Ok(unsafe { uvm_wall_time_ms_i64() })
+    }
+    fn monotonic_us_i64(&mut self) -> Result<i64, String> {
+        Ok(unsafe { uvm_monotonic_us_i64() })
     }
     fn configure(&mut self, hardware: &HardwareDescription) -> Result<(), String> {
         self.shutdown();
@@ -1224,7 +1230,7 @@ fn refresh(
     renderer: &mut Option<(u64, Renderer)>,
 ) -> Result<(), String> {
     #[cfg(feature = "touch-profiling")]
-    let started = unsafe { uvm_monotonic_us() } as u64;
+    let started = unsafe { uvm_monotonic_us_i64() } as u64;
     let result = refresh_widgets(runtime, device, renderer);
     #[cfg(feature = "touch-profiling")]
     device.borrow_mut().owner_profile.refresh.record(started);
@@ -1337,7 +1343,7 @@ fn refresh_widgets(
 #[cfg(feature = "gui")]
 fn present(runtime: &Runtime, renderer: &mut Renderer, _device: &Rc<RefCell<Device>>) -> Result<(), String> {
     #[cfg(feature = "touch-profiling")]
-    let started = unsafe { uvm_monotonic_us() } as u64;
+    let started = unsafe { uvm_monotonic_us_i64() } as u64;
     let result = renderer.present(
         |id| runtime.read_asset(id),
         |area, pixels| {
@@ -1703,7 +1709,7 @@ fn run() -> Result<(), String> {
             // no touch sample. Presentation happens once at the end of this
             // loop, after application, UART and console events are applied.
             if let Some((_, scene)) = renderer.as_mut() {
-                lvgl_prepared = unsafe { uvm_monotonic_us() };
+                lvgl_prepared = unsafe { uvm_monotonic_us_i64() } as f64;
                 if let Err(error) = scene.prepare() {
                     println!("console.error: Renderer failure: {error}");
                     runtime.host_dispose();
@@ -1757,7 +1763,7 @@ fn run() -> Result<(), String> {
             more |= events == 32;
         }
         #[cfg(feature = "touch-profiling")]
-        let poll_started = unsafe { uvm_monotonic_us() } as u64;
+        let poll_started = unsafe { uvm_monotonic_us_i64() } as u64;
         let polled = runtime.poll_events();
         #[cfg(feature = "touch-profiling")]
         device.borrow_mut().owner_profile.poll_events.record(poll_started);
@@ -1826,7 +1832,7 @@ fn run() -> Result<(), String> {
             && runtime.has_animation_frames()
             && unsafe { uvm_display_busy() } == 0
         {
-            let now = unsafe { uvm_monotonic_us() };
+            let now = unsafe { uvm_monotonic_us_i64() } as f64;
             if now - frame_started >= FRAME_MICROS {
                 frame_started = now;
                 if runtime.animation_frame() {

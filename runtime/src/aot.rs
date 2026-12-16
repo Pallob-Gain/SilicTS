@@ -19,11 +19,15 @@ pub const ABI_VERSION: u32 = 8;
 /// This feature word is separate from the package's type-section flags.
 pub const TYPED_ABI_VERSION: u32 = 9;
 /// Fixed typed lowering only. Bit 31 of the first register operand (or
-/// cursor slots) in clock, class, collection, numeric lookup, buffer/value
+/// cursor slots) in class, collection, numeric lookup, buffer/value
 /// scalar and cursor projection calls certifies that the incoming cycle
 /// collection point is redundant. Register IDs occupy only bits 0..7 and
 /// cursor slots bits 0..24. Never accepted in package instructions.
 pub const GC_FRESH: usize = 1 << 31;
+/// Flags for a verified clock sample. Zero selects monotonic microseconds
+/// and skips a collection point proven redundant by the AOT compiler.
+pub const CLOCK_WALL: u32 = 1;
+pub const CLOCK_POLL: u32 = 2;
 pub const FEATURE_TYPED: u32 = 1;
 pub const FEATURE_HEAP: u32 = 1 << 1;
 const TYPED_HEAP: u32 = FEATURE_TYPED | FEATURE_HEAP;
@@ -1653,30 +1657,21 @@ pub unsafe extern "C" fn uvm_aot_try_get_bool(
     }
 }
 
-/// Direct monotonic microseconds for verified ABI 9. No argument window is built.
-///
+/// Read one exact microsecond or epoch-millisecond sample into a native local.
 /// # Safety
-/// The verified operation must be MONOTONIC_US or the zero-argument SDK clock import. The output
-/// must be writable, aligned and independent of the live context. Read it
-/// only after a successful return. See the module's execution contract.
+/// The operation must be a verified zero-argument clock read. Only CLOCK_WALL
+/// and CLOCK_POLL are defined. Omitting CLOCK_POLL requires compiler proof.
+/// Output must be aligned, writable and independent of the live context.
+/// Read it only on success. See the module's execution contract.
 #[no_mangle]
-pub unsafe extern "C" fn uvm_aot_clock_us(ctx: *mut Context, register: u32, out: *mut f64) -> i32 {
-    clock::<false>(ctx, register, out)
-}
-
-/// Date.now reads epoch milliseconds, never a scaled monotonic timestamp.
-/// # Safety
-/// The verified operation must be DATE_NOW. The output and context have
-/// the same contract as uvm_aot_clock_us.
-#[no_mangle]
-pub unsafe extern "C" fn uvm_aot_wall_time_ms(ctx: *mut Context, register: u32, out: *mut f64) -> i32 {
-    clock::<true>(ctx, register, out)
-}
-
-#[inline]
-unsafe fn clock<const WALL: bool>(ctx: *mut Context, register: u32, out: *mut f64) -> i32 {
-    let mut time = 0.0;
-    let status = machine(ctx).read_clock::<WALL>(register as usize, &mut time);
+pub unsafe extern "C" fn uvm_aot_clock_i64(ctx: *mut Context, flags: u32, out: *mut i64) -> i32 {
+    let mut time = 0;
+    let poll = flags & CLOCK_POLL != 0;
+    let status = if flags & CLOCK_WALL != 0 {
+        machine(ctx).read_clock_i64::<true>(poll, &mut time)
+    } else {
+        machine(ctx).read_clock_i64::<false>(poll, &mut time)
+    };
     if status == OK {
         out.write(time);
     }

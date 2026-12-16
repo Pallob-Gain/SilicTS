@@ -13,6 +13,7 @@ mod flow;
 mod lookup;
 mod cursor;
 mod polls;
+mod spills;
 mod stack_pair;
 mod refs;
 mod aliases;
@@ -1943,15 +1944,15 @@ fn prune_dead_scalar_temporaries(
 impl Analysis {
     /// Fixed typed code can keep an accumulator or loop counter in native
     /// storage across unrelated effects, including repeated checked reads.
-    /// Every managed consumer must already have an explicit writeback site.
-    /// This also covers mutually exclusive readers without adding a dirty
-    /// check to a loop or relying on a spill to dominate a catch edge.
+    /// Synchronous bodies can place writebacks at the actual managed
+    /// consumers. Suspended frames may only prune existing writeback sites.
     pub(crate) fn keep_native_locals(&mut self, function: &Function) {
         if function.verified_tags.is_empty() || function.is_generator
             || ((function.is_async || self.suspends) && function.suspensions.is_empty())
         {
             return;
         }
+        let synchronous = !function.is_async && !self.suspends;
         let mut eligible: Vec<_> = self.kinds.iter().enumerate()
             .map(|(reg, kind)| reg >= function.arity && kind.native()).collect();
         for block in &function.blocks {
@@ -2002,9 +2003,15 @@ impl Analysis {
             for reg in writes(block.operation).into_iter().flatten() {
                 eligible[reg] = false;
             }
-            crate::values::reads(block.operation, |reg| {
-                eligible[reg] &= self.dirty_at[pc].contains(&reg);
-            });
+            if !synchronous {
+                crate::values::reads(block.operation, |reg| {
+                    eligible[reg] &= self.dirty_at[pc].contains(&reg);
+                });
+            }
+        }
+        if synchronous {
+            spills::refine(function, self, &eligible);
+            return;
         }
         let mut last_read = vec![None; function.registers];
         for (pc, registers) in self.dirty_at.iter_mut().enumerate() {
@@ -2440,8 +2447,17 @@ impl Analysis {
             return None;
         }
         let ready_awaits = ready_awaits(function, &pure, &kinds);
-        let mut dirty_at = dirty_flow(function, &pure, &property_reads, &ready_awaits);
-        prune_dead_scalar_temporaries(function, &kinds, &pure, &property_reads, &mut dirty_at);
+        // Clocks can trap, so retain the original pre-call flush. Only a
+        // successful sample defines a new scalar local on the normal edge.
+        let mut deferred = property_reads.clone();
+        for block in &function.blocks {
+            if let Operation::Value { a, .. } = block.operation {
+                deferred[block.pc] |= kinds[a] == Kind::Number
+                    && function.clock_binding(block.operation).is_some();
+            }
+        }
+        let mut dirty_at = dirty_flow(function, &pure, &deferred, &ready_awaits);
+        prune_dead_scalar_temporaries(function, &kinds, &pure, &deferred, &mut dirty_at);
         // UVM38 verification computes the union of the success and exceptional
         // live-ins. Omit stores that the scheduler would immediately discard.
         // The await/yield operand is read *before* the release, even if it is
@@ -4124,16 +4140,20 @@ pub(super) fn emit(
                 // the hint to a generic operation or a package selector.
                 let gc_slot = a | gc_hint;
                 if let Some(clock) = function.clock_binding(block.operation).filter(|_| single) {
+                    let flags = clock | if gc_hint == 0 { uvm_runtime::aot::CLOCK_POLL } else { 0 };
                     let status = format!("clock_{pc}");
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_{clock}(ptr %ctx, i32 {gc_slot}, ptr %produced_bits)").unwrap();
+                    let ready = format!("clock_ready_{pc}");
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 {flags}, ptr %produced_bits)").unwrap();
+                    fast_status(out, &status, &status, &ready);
+                    writeln!(out, "{ready}:\n  %time_{pc} = load i64, ptr %produced_bits, align 8\n  %sample_{pc} = sitofp i64 %time_{pc} to double").unwrap();
                     if analysis.kinds[a] == Kind::Number {
-                        let ready = format!("clock_ready_{pc}");
-                        fast_status(out, &status, &status, &ready);
-                        writeln!(out, "{ready}:").unwrap();
-                        produced_bits(out, pc, a, Kind::Number);
-                        writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                        writeln!(out, "  store double %sample_{pc}, ptr %r{a}\n  store i1 true, ptr %dirty_{a}\n  br label %{next}").unwrap();
                     } else {
-                        fast_status(out, &status, &status, &next);
+                        // A reused slot can own a managed value. Commit the
+                        // replacement immediately with ordinary accounting.
+                        let commit = format!("clock_commit_{pc}");
+                        writeln!(out, "  %{commit} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {a}, double %sample_{pc})").unwrap();
+                        fast_status(out, &commit, &commit, &next);
                     }
                     continue;
                 }
@@ -5485,10 +5505,10 @@ mod tests {
         p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
         p.functions[0].verified_tags = vec![Some(1); 5];
         let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
-        assert!(ir.contains("call i32 @uvm_aot_clock_us(ptr %ctx, i32 0,"));
-        assert!(ir.contains("call i32 @uvm_aot_wall_time_ms(ptr %ctx, i32 2147483649,"));
+        assert!(ir.contains("%clock_0 = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 2,"));
+        assert!(ir.contains("%clock_1 = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 1,"));
         assert!(ir.contains("call i32 @uvm_aot_native_call(ptr %ctx, i32 2,"));
-        assert!(ir.contains("call i32 @uvm_aot_clock_us(ptr %ctx, i32 3,"));
+        assert!(ir.contains("%clock_3 = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 2,"));
         p.functions[0].blocks[0].operation = op(49, uvm_runtime::aot::GC_FRESH, 0, 0);
         assert!(crate::emit_fixed_llvm(&p, "xtensa-esp-elf").is_err());
     }
@@ -5503,17 +5523,21 @@ mod tests {
         let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
         program.functions[0].name = "uvm.clock.microseconds".into();
         let raw = emit(&program);
-        assert!(!raw.contains("@uvm_aot_wall_time_ms("));
-        assert!(!raw.contains("@uvm_aot_clock_us("));
+        assert!(!raw.contains("@uvm_aot_clock_i64("));
         program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
         program.functions[0].verified_tags = vec![Some(1); 7];
         let unbound = emit(&program);
-        assert_eq!(unbound.matches("call i32 @uvm_aot_clock_us(").count(), 1);
+        assert_eq!(unbound.matches("call i32 @uvm_aot_clock_i64(").count(), 3);
         assert!(unbound.contains("call i32 @uvm_aot_native_call("));
         program.functions[0].bindings.clock = Some(7);
         for ir in [emit(&program), fast_body(&program)] {
-            assert_eq!(ir.matches("call i32 @uvm_aot_wall_time_ms(").count(), 2);
-            assert_eq!(ir.matches("call i32 @uvm_aot_clock_us(").count(), 2);
+            assert_eq!(ir.matches("call i32 @uvm_aot_clock_i64(").count(), 4);
+            assert_eq!(ir.matches("sitofp i64 %time_").count(), 4);
+            assert!(ir.contains("%clock_0 = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 3,"));
+            assert!(ir.contains("%clock_1 = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 1,"));
+            assert!(ir.contains("%clock_3 = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 0,"));
+            assert!(!ir.contains("call i32 @uvm_aot_clock_us("));
+            assert!(!ir.contains("call i32 @uvm_aot_wall_time_ms("));
             assert_eq!(ir.matches("fsub double").count(), 2);
             assert!(!ir.contains("call i32 @uvm_aot_native_call("));
             assert!(!ir.contains("call i32 @uvm_aot_get_number("));
@@ -7262,6 +7286,54 @@ mod tests {
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(fixed.contains("%flushed_status_1_0 ="));
         assert!(fixed.contains("%flushed_status_3_0 ="));
+    }
+
+    #[test]
+    fn selective_spill_moves_past_unrelated_effects_to_the_first_reader() {
+        let mut p = guard_program(vec![
+            constant(1), effect(0), effect(1), effect(1), Operation::Return { register: 1 },
+        ], 2, 1);
+        p.functions[0].verified_tags = vec![None, Some(1)];
+        let f = &p.functions[0];
+        let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
+        assert!(a.dirty_at[1].contains(&1));
+        a.keep_native_locals(f);
+        assert_eq!(a.dirty_at, [vec![], vec![], vec![1], vec![], vec![]]);
+        let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert!(ir.contains("%flushed_status_2_1 ="));
+        assert!(!ir.contains("%flushed_status_1_1 ="));
+    }
+
+    #[test]
+    fn selective_spill_carries_the_pre_call_local_through_a_handler_and_loop() {
+        let mut p = guard_program(vec![
+            constant(1), op(40, 2, 0, 0), effect(0), Operation::Return { register: 1 },
+            op(4, 1, 1, 1), effect(1), Operation::Jump { target: 0 },
+        ], 4, 1);
+        p.functions[0].verified_tags = vec![None, Some(1), None, None];
+        p.functions[0].blocks[1].catch = Some(CatchTarget { block: 4, register: 3 });
+        let f = &p.functions[0];
+        let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
+        a.keep_native_locals(f);
+        assert!(!a.dirty_at[1].contains(&1));
+        assert!(a.dirty_at[3].contains(&1));
+        assert!(a.dirty_at[5].contains(&1));
+    }
+
+    #[test]
+    fn selective_spill_preserves_capture_and_shared_argument_windows() {
+        for operation in [op(36, 3, 0, 2 << 16 | 1), op(40, 3, 0, 2 << 16 | 1),
+            op(54, 3, 19, 2 << 16 | 1), op(55, 3, 161, 2 << 16 | 1)] {
+            let mut p = guard_program(vec![
+                constant(1), constant(2), effect(0), operation, Operation::Return { register: 2 },
+            ], 4, 1);
+            p.functions[0].verified_tags = vec![None, Some(1), Some(1), None];
+            let f = &p.functions[0];
+            let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
+            a.keep_native_locals(f);
+            assert!(a.dirty_at[2].is_empty(), "{operation:?}");
+            assert_eq!(a.dirty_at[3], [1, 2], "{operation:?}");
+        }
     }
 
     #[test]

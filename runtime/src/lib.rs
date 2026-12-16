@@ -3276,6 +3276,7 @@ struct NativeState {
     values: values::Registry,
     io: io::State,
     platform: Option<platform::SharedHardware>,
+    clock_hook: Option<platform::ClockHook>,
     // None also represents an unmounted/disposed display. A fresh mount starts
     // at full brightness; hardware shutdown releases physical backlight state.
     display_brightness: Option<f64>,
@@ -4175,6 +4176,7 @@ impl Runtime {
                     self.platform_failure(error, "startup");
                     return;
                 }
+                self.native.clock_hook = platform.borrow().clock_hook();
                 self.native.peripherals.physical_events();
                 for irq in &hardware.interrupts {
                     let level = platform

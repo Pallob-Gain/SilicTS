@@ -69,7 +69,8 @@ fn gc_operand_rejects_raw_flags_and_keeps_the_first_collection_point() {
     let raw = unsafe { CompiledProgram::new(0, vec![]) };
     for abi in [None, Some(&raw)] {
         with_compiled_machine(vec![None; 2], 0, abi, |m| {
-            assert_eq!(m.read_clock::<false>(GC_FRESH | 1, &mut 0.0), TRAP);
+            assert_eq!(m.gc_operand(GC_FRESH | 1), GC_FRESH | 1);
+            assert_eq!(m.read_clock_i64::<false>(false, &mut 0), TRAP);
             assert!(m.registers[1].is_none());
         });
     }
@@ -83,7 +84,7 @@ fn gc_operand_rejects_raw_flags_and_keeps_the_first_collection_point() {
         drop(cycle);
         m.retained_storage = Some(m.native.retained_storage_bytes());
         m.native.values.gc_requested.set(true);
-        assert_eq!(m.read_clock::<false>(0, &mut 0.0), OK);
+        assert_eq!(m.read_clock_i64::<false>(true, &mut 0), OK);
         assert_eq!(m.native.gc.attempts, 1);
         assert!(m.retained_storage.is_none());
         assert_eq!(m.native.retained_storage_bytes(), bound);
@@ -91,10 +92,10 @@ fn gc_operand_rejects_raw_flags_and_keeps_the_first_collection_point() {
         // With no tracked graph this artificial flag observes a would-be
         // repeated poll without causing a second collection.
         m.native.values.gc_requested.set(true);
-        assert_eq!(m.read_clock::<false>(GC_FRESH | 1, &mut 0.0), OK);
-        assert!(matches!(m.registers[1], Some(Value::Number(_))));
+        assert_eq!(m.read_clock_i64::<false>(false, &mut 0), OK);
+        assert!(m.registers[1].is_none());
         assert!(m.native.values.gc_requested.get());
-        assert_eq!(m.read_clock::<false>(1, &mut 0.0), OK);
+        assert_eq!(m.read_clock_i64::<false>(true, &mut 0), OK);
         assert!(!m.native.values.gc_requested.get());
         assert_eq!(m.native.gc.attempts, 1);
     });

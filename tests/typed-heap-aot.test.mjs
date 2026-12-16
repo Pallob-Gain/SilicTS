@@ -138,7 +138,7 @@ const expected = [
 
 test('UVM38 field loops preserve zero trips, exact bits, observable mutations and prototype identity', { timeout: 300000 }, async t => {
 	await compareTyped(t, fixture, expected, ir => {
-		assert.equal((ir.match(/call i32 @uvm_aot_clock_us\(/g) ?? []).length, 2);
+		assert.equal((ir.match(/call i32 @uvm_aot_clock_i64\(/g) ?? []).length, 2);
 		assert.ok(/%seen_field_\d+ = load i1/.test(ir), 'cache the first successful read');
 		assert.ok(ir.includes('call ptr @uvm_aot_scalar_field_slot'), 'resolve a writable slot once');
 		assert.ok(/store double %stored_\d+, ptr %destination_/.test(ir), 'write the exact native value');

@@ -563,17 +563,28 @@ Both paths charge the original number of instructions.
 
 ## Native clock reads
 
-For the verified zero-argument `uvm.clock.microseconds` binding, the
-compiler resolves the import once. The emitted call is
-`int32_t uvm_aot_clock_us(Context *ctx, uint32_t destination, double *out)`.
-It retains the original instruction charge, collection point, platform
-clock and error path. Success writes the destination and exact binary64
-result once. A failed read leaves the output untouched. The output must
-be aligned and independent of the context. The SDK name alone cannot
-enable this shortcut. Opcode 49 uses the same monotonic path. Opcode 48
-uses `int32_t uvm_aot_wall_time_ms(Context *ctx, uint32_t destination, double *out)`
-for wall-clock epoch milliseconds. Both preserve the platform's error semantics.
-Only the verified zero-operand form receives this specialization.
+For the verified zero-argument `uvm.clock.microseconds` binding and the
+verified zero-operand forms of opcodes 48 and 49, generated code calls
+`int32_t uvm_aot_clock_i64(Context *ctx, uint32_t flags, int64_t *out)`.
+The compiler checks the resolved SDK import before using this entry.
+
+| Flag | Meaning |
+| --- | --- |
+| Bit 0, `CLOCK_WALL` | Opcode 48 reads wall-clock epoch milliseconds. With the bit clear, opcode 49 and the SDK binding read monotonic microseconds. |
+| Bit 1, `CLOCK_POLL` | Check collection pressure before sampling. Clearing this bit requires the same proof as `GC_FRESH`. |
+
+All other bits are reserved and must be zero. The output must be aligned,
+writable and independent of the context. Success publishes one signed integer
+sample to that output. The caller uses `sitofp` when a binary64 value is needed
+and materializes a managed register when required. Failure leaves the output
+untouched and reports the original instruction position. The original
+instruction charge and platform errors are preserved.
+
+Both executors require integral samples. Monotonic time is in [0, 2^53)
+and wall time is within ±8,640,000,000,000,000 ms. Values outside those
+limits, non-finite values and fractional samples trap with
+`platform clock returned an out-of-range value`. Every allowed sample is
+exactly representable as binary64.
 
 ## Scalar field loops
 
@@ -1129,12 +1140,26 @@ free to read or change the position. Branch weights favor success while
 preserving the original failure edge, source location and instruction count.
 
 Typed native code can set bit 31 (`GC_FRESH`) in the first register operand
-of the specialized clock, class ID and tag, collection, cursor, numeric lookup
+of the specialized class ID and tag, collection, cursor, numeric lookup
 and scalar buffer entries. The numeric cursor uses the packed slots operand.
-The bit is private to generated calls and has no package encoding. The callee
-strips it before register checks. The compiler needs a successful earlier poll
+[Clock reads](#native-clock-reads) encode the same proof by clearing `CLOCK_POLL` in
+a separate flags argument.
+These flags are private to generated calls and have no package encoding.
+The callee strips `GC_FRESH` before register checks. The compiler needs a successful earlier poll
 on every incoming path with no intervening effect that could change the
 collection decision. A window that bypasses the earlier helper cannot establish
 this fact. Calls, mutation, unclassified operations, resumes and handler entries
 must reestablish freshness. The hint never skips a quota check, scheduler
 checkpoint, cancellation observation, argument check or assignment.
+
+## Synchronous scalar writeback
+
+For verified synchronous bodies, the compiler tracks possibly dirty locals
+through branches and loop back edges. A managed instruction reads its named
+operands and any implicit argument, receiver or capture window before the
+operation. It flushes those dirty inputs. A handler inherits the state before
+a throwing operation publishes its result, except for its own catch binding.
+A return reads its result. An explicit throw materializes the live inputs.
+The proof excludes parameters, managed definitions, suspension, mixed strict
+continuations and unclassified operations. Frame slots that might hold a
+managed reference always retain their normal ownership and release behavior.

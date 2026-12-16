@@ -72,3 +72,24 @@ test('escaping records preserve alias, super, getter, catch and reentrant reads'
 		check(output, [], expected);
 	});
 });
+
+test('dirty scalar locals survive throwing calls and getters at both managed and native readers', async t => {
+	await compareTyped(t, `
+		function fail():number { throw new Error('call'); }
+		class Reader { get value():number { throw new Error('getter'); } }
+		function probe(reader:Reader, mode:boolean, start:number) {
+			let sum=start+7;
+			try {
+				console.log('before');
+				if (mode) sum=fail();
+				else sum=reader.value;
+			} catch {
+				console.log('caught',sum);
+				sum+=2;
+			}
+			return sum;
+		}
+		const reader=new Reader();
+		console.log(probe(reader,true,3),probe(reader,false,5));
+	`, ['before', 'caught 10', 'before', 'caught 12', '12 14'], () => {});
+});

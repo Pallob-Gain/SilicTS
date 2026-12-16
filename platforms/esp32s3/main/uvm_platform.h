@@ -41,8 +41,8 @@ int32_t uvm_asset_map(uint32_t offset, uint32_t length, const uint8_t **bytes, u
 void uvm_asset_unmap(uint32_t handle);
 int32_t uvm_console_read(uint8_t *bytes, uint32_t length);
 void uvm_scheduler_yield(void);
-double uvm_wall_time_ms(void);
-double uvm_monotonic_us(void);
+int64_t uvm_wall_time_ms_i64(void);
+int64_t uvm_monotonic_us_i64(void);
 void uvm_memory_profile(uint32_t *values);
 int32_t uvm_watchdog_start(uint32_t timeout_ms);
 int32_t uvm_watchdog_feed(void);

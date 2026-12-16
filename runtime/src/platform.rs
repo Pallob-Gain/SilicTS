@@ -14,6 +14,14 @@ pub use super::hardware::{
 };
 pub use super::peripherals::{GpioEvent, GpioInterrupt, Peripheral};
 
+/// Optional stateless clocks, cached after hardware configuration. An
+/// infallible source can sample without borrowing the device on every read.
+#[derive(Clone, Copy)]
+pub struct ClockHook {
+    pub monotonic: fn() -> i64,
+    pub wall: fn() -> i64,
+}
+
 /// An application's exclusively owned hardware backend. All methods run on its
 /// execution thread. Configure and shutdown must support repeated reset cycles.
 /// Shutdown must also release partially configured hardware after an error.
@@ -144,10 +152,19 @@ pub trait PlatformHardware {
         Err("application watchdog is not active".into())
     }
     fn wall_time_ms(&mut self) -> Result<f64, String> {
-        wall_time_ms()
+        Ok(wall_time_ms() as f64)
     }
     fn monotonic_us(&mut self) -> Result<f64, String> {
-        Ok(monotonic_us())
+        Ok(monotonic_us() as f64)
+    }
+    fn wall_time_ms_i64(&mut self) -> Result<i64, String> {
+        integral_sample(self.wall_time_ms()?)
+    }
+    fn monotonic_us_i64(&mut self) -> Result<i64, String> {
+        integral_sample(self.monotonic_us()?)
+    }
+    fn clock_hook(&self) -> Option<ClockHook> {
+        None
     }
     fn shutdown(&mut self);
 }
@@ -254,33 +271,69 @@ impl super::NativeState {
     }
 }
 
-fn wall_time_ms() -> Result<f64, String> {
+const INVALID_SAMPLE: &str = "platform clock returned an out-of-range value";
+
+fn integral_sample(sample: f64) -> Result<i64, String> {
+    let integer = sample as i64;
+    if integer as f64 == sample {
+        Ok(integer)
+    } else {
+        Err(INVALID_SAMPLE.into())
+    }
+}
+
+fn wall_time_ms() -> i64 {
     let now = std::time::SystemTime::now();
-    Ok(match now.duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => d.as_millis() as f64,
-        Err(e) => -(e.duration().as_millis() as f64),
-    })
+    match now.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_millis()).unwrap_or(i64::MAX),
+        Err(e) => -i64::try_from(e.duration().as_millis()).unwrap_or(i64::MAX),
+    }
 }
-fn monotonic_us() -> f64 {
+
+fn monotonic_us() -> i64 {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_micros() as f64
+    let elapsed = START.get_or_init(std::time::Instant::now).elapsed();
+    i64::try_from(elapsed.as_micros()).unwrap_or(i64::MAX)
 }
+
 impl super::NativeState {
-    pub(super) fn wall_time_ms(&mut self) -> Result<f64, String> {
-        if let Some(platform) = &self.platform {
-            platform.borrow_mut().wall_time_ms()
+    // Both executors enforce the same bounds before any generated code
+    // uses the sample as an exact integer, even for direct platform hooks.
+    #[inline]
+    pub(super) fn wall_time_ms_i64(&mut self) -> Result<i64, String> {
+        let sample = if let Some(hook) = self.clock_hook {
+            (hook.wall)()
+        } else if let Some(platform) = &self.platform {
+            platform.borrow_mut().wall_time_ms_i64()?
         } else {
             wall_time_ms()
+        };
+        if sample.unsigned_abs() > 8_640_000_000_000_000 {
+            return Err(INVALID_SAMPLE.into());
         }
+        Ok(sample)
     }
-    pub(super) fn monotonic_us(&mut self) -> Result<f64, String> {
-        if let Some(platform) = &self.platform {
-            platform.borrow_mut().monotonic_us()
+
+    #[inline]
+    pub(super) fn monotonic_us_i64(&mut self) -> Result<i64, String> {
+        let sample = if let Some(hook) = self.clock_hook {
+            (hook.monotonic)()
+        } else if let Some(platform) = &self.platform {
+            platform.borrow_mut().monotonic_us_i64()?
         } else {
-            Ok(monotonic_us())
+            monotonic_us()
+        };
+        if !(0..1 << 53).contains(&sample) {
+            return Err(INVALID_SAMPLE.into());
         }
+        Ok(sample)
+    }
+
+    pub(super) fn wall_time_ms(&mut self) -> Result<f64, String> {
+        self.wall_time_ms_i64().map(|x| x as f64)
+    }
+
+    pub(super) fn monotonic_us(&mut self) -> Result<f64, String> {
+        self.monotonic_us_i64().map(|x| x as f64)
     }
 }

@@ -179,10 +179,10 @@ fn typed_transfers(program: &Program, dispatch: Dispatch) -> bool {
         || (dispatch == Dispatch::FastOnly && program.functions.iter().any(|f| !f.verified_tags.is_empty()))
 }
 
-fn clock_bindings(program: &Program) -> std::collections::BTreeSet<&'static str> {
-    program.functions.iter().flat_map(|f|
-        f.blocks.iter().filter_map(|block| f.clock_binding(block.operation))
-    ).collect()
+fn uses_clock(program: &Program) -> bool {
+    program.functions.iter().any(|f| {
+        f.blocks.iter().any(|block| f.clock_binding(block.operation).is_some())
+    })
 }
 
 fn checked_triple(triple: &str) -> Result<(), String> {
@@ -752,8 +752,8 @@ fn emit_llvm_reporting(
             out.push_str("declare i32 @uvm_aot_forward_ref(ptr, i32, i32, i32, i32)\n");
             out.push_str("declare i32 @uvm_aot_try_length_call(ptr, i32, i32, i32, i32, i32, i32, i32, i32)\n");
             out.push_str("declare i32 @uvm_aot_try_field_call(ptr, i32, i32, i32, i32, i32, i32, i32, i32, i32, ptr)\n");
-            for clock in clock_bindings(program) {
-                writeln!(out, "declare i32 @uvm_aot_{clock}(ptr, i32, ptr)").unwrap();
+            if uses_clock(program) {
+                out.push_str("declare i32 @uvm_aot_clock_i64(ptr, i32, ptr)\n");
             }
             out.push_str("declare ptr @uvm_aot_byte_window(ptr, i32, ptr)\ndeclare ptr @uvm_aot_byte_store_window(ptr, i32, ptr)\n");
             out.push_str("declare ptr @uvm_aot_packed_window(ptr, i32, i32, ptr)\ndeclare ptr @uvm_aot_numeric_window(ptr, i32, i32, ptr)\n");
@@ -1589,8 +1589,8 @@ fn emit_registration_impl(
     }
     bindings::registration(&mut out, program, registry_module.is_some())?;
     let typed_features = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
-        for clock in clock_bindings(program) {
-            writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, *mut f64) -> i32 = uvm_runtime::aot::uvm_aot_{clock};").unwrap();
+        if uses_clock(program) {
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut i64) -> i32 = uvm_runtime::aot::uvm_aot_clock_i64;\n");
         }
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_byte_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_numeric_window;\n");
