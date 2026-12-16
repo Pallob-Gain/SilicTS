@@ -110,8 +110,131 @@ static void strings(void) {
 	free(long_text);
 }
 
+typedef struct test_slot {
+	uintptr_t tag;
+	uvm_sref payload;
+} test_slot;
+static int reject_growth, fail_allocation;
+static unsigned allocations;
+int64_t uvm_aot_strings_grow(void *ctx, uintptr_t next) {
+	if (reject_growth) return -2;
+	*(uintptr_t *)ctx = next;
+	return 0;
+}
+
+uvm_str *uvm_kernel_alloc_str(void *ctx, uint32_t len, uint32_t spare) {
+	(void)ctx;
+	if (fail_allocation) return NULL;
+	uint32_t cap = (sizeof(uvm_str) + len + spare + 7u) & ~7u;
+	uvm_str *str = malloc(cap);
+	assert(str);
+	++allocations;
+	str->header = (uvm_header){1, 1, (uint16_t)(cap / 8u << 2)};
+	return str;
+}
+
+static void check_join(const test_slot *slot, const char *expected, uint32_t units) {
+	assert(slot->tag == 3);
+	uvm_sview v;
+	uvm_sview_of(&v, &slot->payload);
+	assert(v.len == strlen(expected) && !memcmp(v.bytes, expected, v.len));
+	assert(v.units == units && v.hash == uvm_fnv1a(SEED, v.bytes, v.len));
+}
+
+static void stores(void) {
+	const uint8_t *text = (const uint8_t *)"hello";
+	const uint32_t hash = uvm_fnv1a(SEED, text, 5);
+	const uvm_sref fixed = {(uintptr_t)&literal, {0}};
+	uvm_sref heap = record(text, 5, 5, hash, 0);
+	uvm_str *owner = (uvm_str *)heap.word;
+	test_slot out = {0};
+	uintptr_t charge = 5;
+#define STORE(s, n, fresh) uvm_str_store(&charge, &charge, (uint8_t *)&out, &(s), n, fresh)
+	reject_growth = 1;
+	assert(STORE(heap, ~0u, 1) == 2 && !out.tag && charge == 5 && owner->header.rc == 1);
+	reject_growth = 0;
+	assert(STORE(heap, ~0u, 1) == 0 && charge == 10 && owner->header.rc == 2);
+	check_join(&out, "hello", 5);
+	const uvm_sref same = small(text, 5, 5, hash);
+	assert(STORE(same, ~0u, 0) == 0 && charge == 10 && out.payload.word == heap.word);
+	const uvm_sref short_ref = small(text, 2, 2, uvm_fnv1a(SEED, text, 2));
+	reject_growth = 1;
+	assert(STORE(short_ref, ~0u, 0) == 0 && charge == 7 && owner->header.rc == 1);
+	assert(STORE(heap, ~0u, 0) == 2 && charge == 7 && owner->header.rc == 1);
+	check_join(&out, "he", 2);
+	reject_growth = 0;
+	assert(STORE(heap, ~0u, 0) == 0 && charge == 10 && owner->header.rc == 2);
+	uvm_sref_release(&heap);
+	charge -= 5;
+	expected_free = owner;
+	expected_flags = owner->header.flags;
+	assert(STORE(fixed, 5, 0) == 0 && charge == 5 && !expected_free);
+	check_join(&out, "gamma", 5);
+	assert(literal.header.rc == UVM_IMMORTAL);
+#undef STORE
+}
+
+static void additions(void) {
+	const uint8_t *abc = (const uint8_t *)"abc";
+	test_slot x = {3, small(abc, 3, 3, uvm_fnv1a(SEED, abc, 3))};
+	test_slot y = {3, {(uintptr_t)&literal, {0}}};
+	test_slot z = {0};
+	uintptr_t charge = 8;
+#define ADD(d, a, b, mode) uvm_str_add(&charge, &charge, (uint8_t *)&(d), (const uint8_t *)&(a), (const uint8_t *)&(b), mode)
+	assert(ADD(z, x, x, 0) == 0 && charge == 14 && !allocations);
+	check_join(&z, "abcabc", 6);
+	reject_growth = 1;
+	assert(ADD(z, x, y, 0) == 2 && charge == 14);
+	reject_growth = 0;
+	fail_allocation = 1;
+	assert(ADD(z, x, y, 0) == -1 && charge == 14);
+	fail_allocation = 0;
+	check_join(&z, "abcabc", 6);
+	assert(ADD(z, x, y, 0) == 0 && charge == 16 && allocations == 1);
+	check_join(&z, "abcgamma", 8);
+	uintptr_t first = z.payload.word;
+	assert(ADD(z, x, y, 0) == 0 && z.payload.word == first && allocations == 1);
+	assert(ADD(z, y, x, 0) == 0 && z.payload.word == first && allocations == 1);
+	check_join(&z, "gammaabc", 8);
+	assert(ADD(z, z, x, 0) == 0 && z.payload.word == first && charge == 19);
+	check_join(&z, "gammaabcabc", 11);
+	test_slot alias = z;
+	uvm_sref_retain(&alias.payload);
+	charge += 11;
+	assert(ADD(z, z, x, 0) == 0 && z.payload.word != first && charge == 33);
+	check_join(&z, "gammaabcabcabc", 14);
+	check_join(&alias, "gammaabcabc", 11);
+	drop(&alias.payload);
+	drop(&z.payload);
+	z = (test_slot){0};
+	charge = 8;
+	test_slot n = {1};
+	double value = -0.0;
+	memcpy((uint8_t *)&n + 8, &value, 8);
+	assert(ADD(z, n, x, 5) == -1 && charge == 8);
+	assert(ADD(z, n, x, 1) == 0 && charge == 12);
+	check_join(&z, "0abc", 4);
+	value = 1.25;
+	memcpy((uint8_t *)&n + 8, &value, 8);
+	assert(ADD(z, n, x, 5) == -1 && charge == 12);
+	value = -9007199254740991.0;
+	memcpy((uint8_t *)&n + 8, &value, 8);
+	assert(ADD(z, x, n, 6) == 0 && charge == 28);
+	check_join(&z, "abc-9007199254740991", 20);
+	drop(&z.payload);
+	const uint8_t *utf = (const uint8_t *)"\xf0\x9f\x98\x80";
+	test_slot emoji = {3, small(utf, 4, 2, uvm_fnv1a(SEED, utf, 4))};
+	charge = 4;
+	assert(ADD(emoji, emoji, emoji, 0) == 0 && charge == 8);
+	check_join(&emoji, "\xf0\x9f\x98\x80\xf0\x9f\x98\x80", 4);
+	drop(&emoji.payload);
+#undef ADD
+}
+
 int main(void) {
 	strings();
+	stores();
+	additions();
 	char line[64];
 	while (fgets(line, sizeof(line), stdin)) {
 		uint8_t buf[22];

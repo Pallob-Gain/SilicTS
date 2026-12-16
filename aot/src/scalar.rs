@@ -18,6 +18,8 @@ mod spills;
 mod stack_pair;
 mod strings;
 mod string_switch;
+mod string_add;
+mod string_writes;
 mod refs;
 mod aliases;
 
@@ -3618,6 +3620,7 @@ pub(super) fn emit(
     let direct_strings = single && native_layout.is_some();
     debug_assert!(!analysis.native_strings || direct_strings);
     let switches = string_switch::Switches::plan(program, function, direct_strings);
+    let string_stores = string_writes::Writes::plan(program, function, direct_strings);
     if !switches.is_empty() {
         out.push_str("  %switch_view = alloca %uvm_sview
 ");
@@ -4257,6 +4260,9 @@ pub(super) fn emit(
                 }
                 // Only dedicated ABI entries decode this operand. Never pass
                 // the hint to a generic operation or a package selector.
+                if direct_strings && opcode == 4 && string_add::emit(out, function, pc, xtensa, &next) {
+                    continue;
+                }
                 let gc_slot = a | gc_hint;
                 if analysis.native_strings {
                     if let Some(read) = strings::read(function, block.operation) {
@@ -4447,6 +4453,11 @@ class_ready_{pc}:
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
                     staged.skip_repeat(out, pc, &next);
                     dense_lookups.reuse_receiver(out, pc, &next);
+                    if matches!(opcode, 0 | 3) && !analysis.kinds[a].native()
+                        && string_stores.emit(out, pc, xtensa, &next)
+                    {
+                        continue;
+                    }
                     writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
                 }
                 if opcode == 42 && analysis.kinds[a].native() && needs_copy(pc, a) {

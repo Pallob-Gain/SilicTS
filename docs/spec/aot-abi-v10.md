@@ -27,6 +27,24 @@ view across a slot overwrite. The generated equality, length and switch paths
 preserve the original position, charge and collection points. Switches compare
 bytes even after matching a hash. UTF-16 length counts an astral character twice.
 
+### Writes and concatenation
+
+For a constant store or a plain copy the compiler proves the destination
+is fresh or restricted to strings. The owner is retained before the old
+owner is released. Transfers and ambiguous overwrites still use the checked
+operation. Only twelve inline bytes or the pointer word are copied.
+
+A native join reads both operands before changing a slot. A complete match
+keeps the previous destination. Results up to six bytes can live inline.
+Reuse of an existing allocation requires a unique owner, sufficient capacity
+and either disjoint input slots or a left-hand append with a separate suffix.
+All other joins construct a fresh owner before retiring the old one.
+
+A frame charge increase must succeed before a write. A positive status traps
+at the original PC without retrying. A declined join leaves the old slot and
+charge unchanged. Integral binary64 inputs below 2^53 in magnitude format
+directly from their bits. Other inputs retain the general formatter.
+
 ## Build and verification
 
 [The layout definition](../../runtime/src/kernel/layout.rs) computes byte offsets

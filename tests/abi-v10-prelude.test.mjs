@@ -74,11 +74,13 @@ test('ABI v10 prelude inlines and agrees with Node strings and integer formattin
 	cc(...prelude);
 	cc('-std=c11', '-O0', '-Xclang', '-disable-O0-optnone', '-S', '-emit-llvm', '-D_CRT_SECURE_NO_WARNINGS',
 		join(source, 'test_vectors.c'), '-o', 'vectors.ll');
-	cc('-O2', '-Xclang', '-mlink-builtin-bitcode', '-Xclang', 'prelude.bc', '-S', '-emit-llvm', '-x', 'ir',
+	// LLVM 20 otherwise emits duplicate .loopexit labels in a linked
+	// function when round-tripping through text. Real builds emit .o directly.
+	cc('-O2', '-fno-discard-value-names', '-Xclang', '-mlink-builtin-bitcode', '-Xclang', 'prelude.bc', '-S', '-emit-llvm', '-x', 'ir',
 		'vectors.ll', '-o', 'linked.ll');
 	const before = readFileSync(join(dir, 'vectors.ll'), 'utf8');
 	const after = readFileSync(join(dir, 'linked.ll'), 'utf8');
-	for (const fn of ['retain', 'release', 'sref_retain', 'sref_release', 'sview_of', 'sview_eq_bytes', 'str_eq', 'str_eq_lit', 'fnv1a',
+	for (const fn of ['retain', 'release', 'sref_retain', 'sref_release', 'sview_of', 'sview_eq_bytes', 'str_eq', 'str_eq_lit', 'str_store', 'str_add', 'fnv1a',
 		'units', 'fmt_u32', 'fmt_i32', 'fmt_u64', 'fmt_i64']) {
 		const symbol = '@uvm_' + fn + '(';
 		assert.ok(before.includes(symbol), 'fixture must exercise ' + symbol);

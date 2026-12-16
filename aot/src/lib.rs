@@ -38,6 +38,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     use std::sync::OnceLock;
     let conservative = (PositionEffect::Reads, StorageEffect::NonNeutral);
     if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free" |
+        "uvm_str_store" | "uvm_sref_retain" | "uvm_sref_release" | "uvm_str_add" |
         "uvm_sview_of" | "uvm_fnv1a" | "uvm_sview_eq_bytes" | "uvm_str_eq" | "uvm_str_eq_lit") {
         return Some(conservative);
     }
@@ -559,7 +560,8 @@ fn emit_with_options(
 }
 
 /// Typed native builds link the corresponding target prelude. Raw IR is also
-/// available to consumers that do not link C code.
+/// available to consumers that do not link C code. Like emit_llvm, only
+/// attach bodies emitted from the unchanged, verified Program.
 pub fn emit_linked_llvm(
     program: &Program, triple: &str, integer_loops: bool, fast_only: bool,
     report_requested: bool, layout: Layout10,
@@ -930,6 +932,11 @@ fn emit_llvm_reporting(
     }
     if let Some(target) = native_layout {
         layout::append_llvm(&mut out, target);
+        writeln!(out, "declare i64 @uvm_aot_strings_grow(ptr, i{})", target.pointer_bytes * 8).unwrap();
+        out.push_str("declare void @uvm_sref_retain(ptr)\ndeclare void @uvm_sref_release(ptr)\n");
+        out.push_str("declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1 immarg)\n");
+        out.push_str("declare i32 @uvm_str_store(ptr, ptr, ptr, ptr, i32, i32)\n");
+        out.push_str("declare i32 @uvm_str_add(ptr, ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("%uvm_sview = type { ptr, i32, i32, i32, i16 }\n");
         out.push_str("declare void @uvm_aot_collect_if_due(ptr)\ndeclare void @uvm_sview_of(ptr, ptr)\n");
         out.push_str("declare i32 @uvm_fnv1a(i32, ptr, i32)\ndeclare i32 @uvm_sview_eq_bytes(ptr, ptr, i32)\n");

@@ -111,6 +111,171 @@ UVM_INLINE uint32_t uvm_str_eq_lit(const uvm_sref *a, const uvm_str *literal) {
 	return equal_bytes(&x, &y);
 }
 
+// A healthy input that needs the general formatter or another destination
+// representation declines before touching the frame. Positive status is a
+// terminal runtime failure and must never be retried.
+#define UVM_ADD_DECLINE (-1)
+#define UVM_STRING_LIMIT 65536u
+#define FNV_SEED 2166136261u
+
+static inline int decimal_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot) {
+	// Decode exact integral binary64 without any software floating-point
+	// operations on Xtensa. Preserve the general formatter beyond 2^53-1.
+	uint64_t bits;
+	__builtin_memcpy(&bits, slot + 8, sizeof(bits));
+	uint64_t n = 0;
+	if ((bits << 1) != 0) {
+		uint32_t e = (uint32_t)(bits >> 52) & 2047u;
+		if (e < 1023u || e > 1075u) return 0;
+		uint32_t shift = 1075u - e;
+		uint64_t sig = (bits & ((1ull << 52) - 1u)) | (1ull << 52);
+		n = sig >> shift;
+		if ((n << shift) != sig) return 0;
+	}
+	int64_t value = bits >> 63 ? -(int64_t)n : (int64_t)n;
+	uint32_t len = uvm_fmt_i64(buf, value);
+	*v = (uvm_sview){buf, len, len, uvm_fnv1a(FNV_SEED, buf, len), 0};
+	return 1;
+}
+
+static inline const uvm_sref *payload(const uint8_t *slot) {
+	return (const uvm_sref *)(slot + sizeof(uintptr_t));
+}
+
+static inline uint32_t byte_count(const uvm_sref *ref) {
+	return (ref->word & 1u) ? (uint32_t)(ref->word >> 1) & 7u : ((const uvm_str *)ref->word)->len;
+}
+
+static inline void copy_string(uint8_t *dst, const uvm_sref *src, int live) {
+	uvm_sref *target = (uvm_sref *)(dst + sizeof(uintptr_t));
+	// src and dst are disjoint slots but can refer to the same record.
+	// Only a pointer word or the twelve used inline bytes are initialized.
+	uvm_sref_retain(src);
+	if (live) uvm_sref_release(target);
+	if (src->word & 1u) __builtin_memcpy(target, src, 12);
+	else target->word = src->word;
+	dst[0] = 3;
+}
+
+// Keep one copy of the full overwrite path per image. Equality can keep
+// an existing owner, including an equal string with a pending hash.
+static __attribute__((noinline)) int32_t replace_string(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sref *src, uint32_t len) {
+	int live = dst[0] == 3;
+	const uvm_sref *target = payload(dst);
+	if (live && uvm_str_eq(src, target)) return 0;
+	uintptr_t before = *charge;
+	uintptr_t next = before - (live ? byte_count(target) : 0) + len;
+	if (next > before) {
+		int64_t room = uvm_aot_strings_grow(ctx, next);
+		if (room < 0) return (int32_t)-room;
+	} else *charge = next;
+	copy_string(dst, src, live);
+	return 0;
+}
+
+// Both operands are verified. Freshness and literal length are constants
+// at each use. The growth check cannot move the arena or collect an owner.
+// Never retain or release before a possible quota trap has been resolved.
+UVM_INLINE int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sref *src, uint32_t len, uint32_t fresh) {
+	if (len == ~0u) len = byte_count(src);
+	if (!fresh) return replace_string(ctx, charge, dst, src, len);
+	if (len) {
+		int64_t room = uvm_aot_strings_grow(ctx, *charge + len);
+		if (room < 0) return (int32_t)-room;
+	}
+	copy_string(dst, src, 0);
+	return 0;
+}
+
+static inline int same_join(const uvm_sref *old, const uvm_sview *a, const uvm_sview *b) {
+	uvm_sview current;
+	uvm_sview_of(&current, old);
+	return current.len == a->len + b->len &&
+		(!a->len || !__builtin_memcmp(current.bytes, a->bytes, a->len)) &&
+		(!b->len || !__builtin_memcmp(current.bytes + a->len, b->bytes, b->len));
+}
+
+// Keep the allocation and ownership transitions shared across ADD sites.
+// The two views are immutable until all bytes have been consumed. No reference
+// count or payload changes on a declined operation.
+static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sview *a, const uvm_sview *b, int append, int independent) {
+	uint32_t len = a->len + b->len;
+	if (len > UVM_STRING_LIMIT) return UVM_ADD_DECLINE;
+	uvm_sref *target = (uvm_sref *)(dst + sizeof(uintptr_t));
+	int live = dst[0] == 3;
+	if (live && same_join(target, a, b)) return 0;
+	uvm_str *old = live && !(target->word & 1u) ? (uvm_str *)target->word : (uvm_str *)0;
+	uint32_t previous = !live ? 0 : old ? old->len : ((target->word >> 1) & 7u);
+	uintptr_t before = *charge;
+	uintptr_t next = before - previous + len;
+	if (next > before) {
+		// This check cannot change the register allocation or collect owners.
+		int64_t room = uvm_aot_strings_grow(ctx, next);
+		if (room < 0) return (int32_t)-room;
+	}
+	// A pending JSON hash only covers its prefix. Resolve it locally without
+	// writing to either input. Inline values always carry a complete hash.
+	uint32_t hash = a->flags & UVM_HASH_PENDING ? uvm_fnv1a(FNV_SEED, a->bytes, a->len) : a->hash;
+	hash = uvm_fnv1a(hash, b->bytes, b->len);
+	uint32_t units = a->units + b->units;
+	uvm_sref result = {0};
+	if (len <= 6) {
+		uint8_t *p = (uint8_t *)&result;
+		p[0] = (uint8_t)(1u | (len << 1) | (units << 4));
+		__builtin_memcpy(p + 1, a->bytes, a->len);
+		__builtin_memcpy(p + 1 + a->len, b->bytes, b->len);
+		__builtin_memcpy(p + 8, &hash, sizeof(hash));
+	} else {
+		uint32_t capacity = old ? uvm_str_capacity(old->header.flags) : 0;
+		uint32_t wanted = (uint32_t)sizeof(uvm_str) + len;
+		int reuse = old && (append || independent) && old->header.rc == 1 && capacity >= wanted;
+		uvm_str *record = old;
+		if (!reuse) {
+			uint32_t grow = capacity + capacity / 2u;
+			record = uvm_kernel_alloc_str(ctx, len, append && grow > wanted ? grow - wanted : 0);
+			if (!record) {
+				*charge = before;
+				return UVM_ADD_DECLINE;
+			}
+		}
+		if (!reuse || !append) __builtin_memcpy(record->bytes, a->bytes, a->len);
+		__builtin_memcpy(record->bytes + a->len, b->bytes, b->len);
+		record->len = len;
+		record->units = units;
+		record->hash = hash;
+		record->header.flags &= (uint16_t)~UVM_HASH_PENDING;
+		if (reuse) {
+			*charge = next;
+			return 0;
+		}
+		result.word = (uintptr_t)record;
+	}
+	if (live) uvm_sref_release(target);
+	*target = result;
+	dst[0] = 3;
+	*charge = next;
+	return 0;
+}
+
+// The compiler supplies the verified operand modes. A dynamic destination
+// can only be overwritten here if its current owner is a string.
+UVM_INLINE int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uint8_t *left, const uint8_t *right, uint32_t mode) {
+	if ((mode & 4u) && dst[0] != 3) return UVM_ADD_DECLINE;
+	uvm_sview a, b;
+	uint8_t buf[20];
+	if (mode & 1u) {
+		if (!decimal_view(&a, buf, left)) return UVM_ADD_DECLINE;
+	} else uvm_sview_of(&a, payload(left));
+	if (mode & 2u) {
+		if (!decimal_view(&b, buf, right)) return UVM_ADD_DECLINE;
+	} else uvm_sview_of(&b, payload(right));
+	return join_views(ctx, charge, dst, &a, &b, dst == left && dst != right, dst != left && dst != right);
+}
+
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond
 // 32 bits use at most two wide divisions, not one per digit.
 static inline void digits(uint8_t *out, uint32_t value, uint32_t width) {

@@ -39,6 +39,50 @@ test('AOT manifest matches emitted ABI, verified package version and legacy sele
 	assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', 38, true), /Expected AOT ABI 8/);
 });
 
+test('fixed native strings preserve aliases, UTF-16 units and reset across slot reuse', { timeout: 240000 }, async t => {
+	let clang;
+	try { clang = findClang(); } catch (error) {
+		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
+		t.skip('LLVM is unavailable');
+		return;
+	}
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'fixed-strings-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const input = join(dir, 'app.uvm');
+	const emitIr = join(dir, 'app.ll');
+	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
+	const source = `
+		let prefix = 'abcd';
+		let result = '';
+		let keep = '';
+		for (let i = 0; i < 6; ++i) {
+			result = prefix + '😀';
+			if (i === 2) keep = result;
+			prefix = result;
+		}
+		console.log(keep, result.length, result === prefix, result === keep);
+		let numberText = '';
+		for (let i = 0; i < 8; ++i) numberText = 'n=' + (i / 2);
+		console.log(numberText);
+	`;
+	await writeFile(input, compileSource(source, { fileName: join(dir, 'app.ts'), target: 'desktop', packageVersion: 38 }));
+	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true });
+	const ir = await readFile(emitIr, 'utf8');
+	assert.match(ir, /call i32 @uvm_str_add\(/);
+	assert.match(ir, /call i32 @uvm_str_store\(/);
+	for (const [file, args] of [[app.runtime, [input]], [output, []]]) {
+		const run = spawnSync(file, args, { input: 'reset\nquit\n', encoding: 'latin1', timeout: 15000, windowsHide: true });
+		assert.ifError(run.error);
+		assert.equal(run.status, 0, run.stderr);
+		const [startup, reset] = decodeOutput(run.stdout);
+		for (const result of [startup, reset]) {
+			assert.equal(result.faulted, false);
+			assert.deepEqual(result.logs, ['abcd😀😀😀 16 true false', 'n=3.5']);
+		}
+	}
+});
+
 test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { timeout: 240000 }, async t => {
 	let clang;
 	try { clang = findClang(); } catch (error) {

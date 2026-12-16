@@ -4036,3 +4036,9 @@ Passed 80 focused runtime, 10 fixed-image and 13 JS layout/build checks, string 
 ### N1 F3a whole-program boxing decisions (2026-12-16)
 
 Separate entry UNBOX placement from final BOX selection. Recheck existing dynamic boundaries after whole-program inference. Nested-loop numeric returns can stay native while mixed returns retain required conversions. Both pinned speed packages rebuild byte-for-byte. All 11 focused checks passed.
+
+### NG5-D direct string stores and joins (2026-12-16)
+
+Both pinned ES3C28P speed images from 1a805991b and the F3a proof passed the unchanged helper caps offline. The ABI 10 applications before direct writes measured 702,576 and 499,424 bytes. No speed measurement is implied.
+
+The compiler now selects direct literal writes, plain copies and joins using register and control-flow proofs. A shared overwrite and join body bounds duplication. Checked growth traps once, aliases retain their owners and equal results reuse storage. Layout, native IR, C ownership and formatting vectors passed, along with a linked release host versus interpreter comparison including reset. The target ABI checks and board gates still apply to the final combined image. Growth headroom is not cached across operations.

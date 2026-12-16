@@ -72,6 +72,14 @@ uint32_t uvm_str_eq_lit(const uvm_sref *a, const uvm_str *literal);
 uint32_t uvm_fnv1a(uint32_t seed, const uint8_t *bytes, uint32_t len);
 uint32_t uvm_units(const uint8_t *bytes, uint32_t len);
 
+// Growth succeeds before publication or returns the negated trap code.
+int64_t uvm_aot_strings_grow(void *ctx, uintptr_t next);
+uvm_str *uvm_kernel_alloc_str(void *ctx, uint32_t len, uint32_t spare);
+int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sref *src, uint32_t len, uint32_t fresh);
+int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uint8_t *left, const uint8_t *right, uint32_t mode);
+
 // Write ASCII digits and an optional leading minus. No NUL. Return the byte
 // count. The caller supplies at least 10, 11, 20 or 20 bytes respectively.
 uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value);

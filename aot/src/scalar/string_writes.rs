@@ -1,0 +1,195 @@
+// SilicTS fixed-package native string writes. Project license not selected.
+use super::{fast_status, strings, Function, Operation, Program};
+use crate::values::{successors, writes};
+use std::collections::BTreeMap;
+use std::fmt::Write;
+use uvm_runtime::aot::{Constant, TYPED_ABI_VERSION};
+
+#[derive(Default)]
+pub(super) struct Writes(BTreeMap<usize, Store>);
+
+struct Store {
+    dst: usize,
+    source: Source,
+    fresh: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Source {
+    Constant { index: usize, len: usize },
+    Slot(usize),
+}
+
+impl Writes {
+    pub(super) fn plan(program: &Program, f: &Function, enabled: bool) -> Self {
+        let mut plan = Self::default();
+        if !enabled || program.abi_version != TYPED_ABI_VERSION || f.verified_tags.is_empty() {
+            return plan;
+        }
+        let string = |r| f.verified_tags[r] == Some(3);
+
+        // Reaching the first lexical write is a proof of an empty slot only
+        // if no backward edge can reach that PC again. Catch bindings write
+        // their register before the first instruction of the handler. Never
+        // carry this proof across an alternate suspension or generator entry.
+        let mut end = vec![0; f.blocks.len()];
+        let mut used: Vec<_> = (0..f.registers).map(|r| r < f.arity).collect();
+        let single_entry = !f.is_async && !f.is_generator && f.suspensions.is_empty();
+        for block in &f.blocks {
+            let mut edge = |target| {
+                if target <= block.pc {
+                    end[target] = (block.pc + 1).max(end[target]);
+                }
+            };
+            successors(f, block.pc, &mut edge);
+            if let Some(catch) = block.catch {
+                used[catch.register] = true;
+                edge(catch.block);
+            }
+        }
+        let mut loop_end = 0;
+        for block in &f.blocks {
+            let pc = block.pc;
+            loop_end = loop_end.max(end[pc]);
+            if let Operation::Value { opcode, a, b, c } = block.operation {
+                // Source and destination proofs are independent. In
+                // particular a String MOVE can overwrite a dynamic root.
+                // Retain the checked helper for that case, for lent caller
+                // arguments and for transfers with special charge semantics.
+                if matches!(opcode, 0 | 3) && a >= f.arity {
+                    let fresh = single_entry && pc >= loop_end && !used[a];
+                    if fresh || string(a) {
+                        let source = match opcode {
+                            0 => match program.constants.get(b) {
+                                Some(Constant::String(s)) if s.len() <= uvm_runtime::MAX_STRING_BYTES =>
+                                    Some(Source::Constant { index: b, len: s.len() }),
+                                _ => None,
+                            },
+                            3 if c == 0 && a != b && string(b) => Some(Source::Slot(b)),
+                            _ => None,
+                        };
+                        if let Some(source) = source {
+                            plan.0.insert(pc, Store { dst: a, source, fresh });
+                        }
+                    }
+                }
+            }
+            for reg in writes(block.operation).into_iter().flatten() {
+                used[reg] = true;
+            }
+        }
+        plan
+    }
+
+    pub(super) fn emit(&self, out: &mut String, pc: usize, xtensa: bool, next: &str) -> bool {
+        let Some(store) = self.0.get(&pc) else { return false };
+        store.emit(out, &format!("str_store_{pc}"), xtensa, next);
+        true
+    }
+}
+
+impl Source {
+    fn reference(self, out: &mut String, label: &str, xtensa: bool) -> String {
+        let slot = match self {
+            Self::Constant { index, .. } => {
+                writeln!(out, "  %{label}_pool = getelementptr %uvm_invocation, ptr %position, i32 0, i32 6
+  %{label}_constants = load ptr, ptr %{label}_pool
+  %{label}_literal = getelementptr %uvm_slot, ptr %{label}_constants, i32 {index}").unwrap();
+                format!("%{label}_literal")
+            }
+            Self::Slot(index) => strings::slot(out, label, index, xtensa),
+        };
+        strings::sref(out, label, &slot, xtensa)
+    }
+}
+
+impl Store {
+    fn emit(&self, out: &mut String, p: &str, xtensa: bool, next: &str) {
+        let src = self.source.reference(out, &format!("{p}_src"), xtensa);
+        let dst = strings::slot(out, &format!("{p}_dst"), self.dst, xtensa);
+        let length = match self.source {
+            Source::Constant { len, .. } => len.to_string(),
+            Source::Slot(_) => "-1".to_string(),
+        };
+        // CONST and MOVE have no collection point. Keep the original stage
+        // check, PC and charge, and propagate an exact quota trap once.
+        writeln!(out, "  %{p}_charge = getelementptr %uvm_invocation, ptr %position, i32 0, i32 5
+  %{p}_status = call i32 @uvm_str_store(ptr %ctx, ptr %{p}_charge, ptr {dst}, ptr {src}, i32 {length}, i32 {})",
+            u8::from(self.fresh)).unwrap();
+        fast_status(out, &format!("{p}_status"), p, next);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tests::guard_program;
+    use uvm_runtime::aot::{MOVE_LAST_STRING, MOVE_OWNED};
+    use uvm_runtime::kernel::layout::abi10;
+
+    fn op(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
+        Operation::Value { opcode, a, b, c }
+    }
+
+    fn fixture(blocks: Vec<Operation>, tags: Vec<Option<u8>>) -> Program {
+        let mut p = guard_program(blocks, tags.len(), 1);
+        p.abi_version = TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = tags;
+        p
+    }
+
+    #[test]
+    fn string_writes_emit_verified_owners_and_keep_opaque_overwrites_checked() {
+        let p = fixture(vec![
+            op(0, 1, 3, 0), op(3, 2, 0, 0), op(3, 1, 0, 0),
+            op(0, 2, 3, 0), Operation::Return { register: 1 },
+        ], vec![Some(3), Some(3), None]);
+        let plan = Writes::plan(&p, &p.functions[0], true);
+        assert!(plan.0[&0].fresh);
+        assert!(plan.0[&1].fresh);
+        assert!(!plan.0[&2].fresh);
+        assert!(!plan.0.contains_key(&3));
+        assert!(Writes::plan(&p, &p.functions[0], false).0.is_empty());
+        for (triple, layout) in [
+            ("xtensa-esp-elf", abi10(4, 0)), ("x86_64-pc-windows-msvc", abi10(8, 1)),
+        ] {
+            let ir = crate::emit_linked_llvm(&p, triple, true, true, false, layout).unwrap().0;
+            assert!(ir.contains("ptr %str_store_0_src_sref, i32 1, i32 1)"));
+            assert!(ir.contains("ptr %str_store_1_src_sref, i32 -1, i32 1)"));
+            assert!(ir.contains("ptr %str_store_2_src_sref, i32 -1, i32 0)"));
+            assert!(ir.contains("call i32 @uvm_aot_const(ptr %ctx, i32 2,"));
+            assert!(ir.contains("store i32 %str_store_2_status, ptr %exit_status"));
+            assert!(!crate::emit_fixed_llvm(&p, triple).unwrap().contains("call i32 @uvm_str_store("));
+        }
+    }
+
+    #[test]
+    fn string_writes_reject_backedge_catch_and_resume_freshness() {
+        let mut p = fixture(vec![
+            op(0, 1, 3, 0), op(0, 2, 3, 0),
+            Operation::Branch { register: 0, when_false: 0 },
+            Operation::Return { register: 1 },
+        ], vec![Some(2), None, Some(3)]);
+        let plan = Writes::plan(&p, &p.functions[0], true);
+        assert!(!plan.0.contains_key(&0));
+        assert!(!plan.0[&1].fresh);
+        p.functions[0].blocks[2].operation = Operation::Return { register: 2 };
+        p.functions[0].blocks[0].catch = Some(crate::ir::CatchTarget { block: 1, register: 1 });
+        assert!(!Writes::plan(&p, &p.functions[0], true).0.contains_key(&0));
+        p.functions[0].blocks[0].catch = None;
+        p.functions[0].is_async = true;
+        let plan = Writes::plan(&p, &p.functions[0], true);
+        assert!(!plan.0.contains_key(&0));
+        assert!(!plan.0[&1].fresh);
+    }
+
+    #[test]
+    fn string_writes_leave_transfers_aliases_and_unknown_sources_to_the_helper() {
+        let p = fixture(vec![
+            op(0, 0, 3, 0), op(3, 1, 0, MOVE_LAST_STRING),
+            op(3, 1, 1, 0), op(3, 2, 3, MOVE_OWNED),
+            op(3, 4, 2, 0), Operation::Return { register: 1 },
+        ], vec![Some(3), Some(3), None, None, None]);
+        assert!(Writes::plan(&p, &p.functions[0], true).0.is_empty());
+    }
+}
