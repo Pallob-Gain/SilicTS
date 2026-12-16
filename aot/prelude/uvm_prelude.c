@@ -273,6 +273,12 @@ UVM_INLINE int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	if (mode & 2u) {
 		if (!decimal_view(&b, buf, right)) return UVM_ADD_DECLINE;
 	} else uvm_sview_of(&b, payload(right));
+	// An empty contribution only needs another owner. This also keeps
+	// pending hashes lazy and avoids copying large constant payloads.
+	if (!a.len && !(mode & 2u))
+		return uvm_str_store(ctx, charge, dst, payload(right), b.len, 0);
+	if (!b.len && !(mode & 1u))
+		return uvm_str_store(ctx, charge, dst, payload(left), a.len, 0);
 	return join_views(ctx, charge, dst, &a, &b, dst == left && dst != right, dst != left && dst != right);
 }
 

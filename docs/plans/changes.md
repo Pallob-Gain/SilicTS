@@ -4050,3 +4050,7 @@ Add version-selected numeric selectors, typed view read and width checks to the 
 ### N1 single rounding repair (2026-12-16)
 
 Use exact rational conversion for folded literals and direct binary32 parsing for runtime text. Convert integer slots to f32 at their own width, including LLVM signed and unsigned 64-bit inputs. An explicit binary64 intermediate still rounds at that boundary. Three focused compiler, six primitive and two AOT conversion checks passed. The two pinned packages still match their control bytes.
+
+### NG5-D empty joins and linked helper audit (2026-12-16)
+
+Joining an empty string can retain the existing owner. Removed the unused bool alias and kept the canonical condition function. The prelude vector and runtime scalar checks pass. Both offline ESP32-S3 benchmark images passed verify-firmware with the existing limits (67 and 31 linked helpers). Main is 713,472 bytes against 696,928 at ABI 9, async 501,440 against 493,040. Static IR helper sites fell from 1,853 to 1,688 and from 145 to 136. These are size and code generation results only. Board performance, stack and internal memory gates remain open.

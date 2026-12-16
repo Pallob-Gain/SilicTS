@@ -227,6 +227,14 @@ static void additions(void) {
 	charge = 4;
 	assert(ADD(emoji, emoji, emoji, 0) == 0 && charge == 8);
 	check_join(&emoji, "\xf0\x9f\x98\x80\xf0\x9f\x98\x80", 4);
+	test_slot empty = {3, small((const uint8_t *)"", 0, 0, SEED)};
+	test_slot other = {0};
+	unsigned baseline = allocations;
+	assert(ADD(other, empty, emoji, 0) == 0 && charge == 16);
+	assert(ADD(emoji, emoji, empty, 0) == 0 && charge == 16);
+	assert(allocations == baseline && other.payload.word == emoji.payload.word);
+	assert(((uvm_str *)emoji.payload.word)->header.rc == 2);
+	uvm_sref_release(&other.payload);
 	drop(&emoji.payload);
 #undef ADD
 }

@@ -326,9 +326,9 @@ fn native_scalar_transfer_preserves_bits_and_releases_previous_string_accounting
                 );
                 assert_eq!(machine.invocation.register_strings, 0);
                 assert_eq!(uvm_aot_set_bool(ctx, 1, 1), OK);
-                assert_eq!(uvm_aot_get_bool(ctx, 1), 1);
+                assert_eq!(uvm_aot_condition(ctx, 1), 1);
                 assert_eq!(uvm_aot_set_bool(ctx, 1, 0), OK);
-                assert_eq!(uvm_aot_get_bool(ctx, 1), 0);
+                assert_eq!(uvm_aot_condition(ctx, 1), 0);
                 assert_eq!(
                     machine.metrics.instructions, 0,
                     "boundary transfers do not execute source instructions"

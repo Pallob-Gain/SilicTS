@@ -1847,14 +1847,6 @@ pub unsafe extern "C" fn uvm_aot_set_primitive(
     }
 }
 
-/// Read a managed Boolean: 0=false, 1=true, 2=trap.
-/// # Safety
-/// See the module's native execution contract.
-#[no_mangle]
-pub unsafe extern "C" fn uvm_aot_get_bool(ctx: *mut Context, register: u32) -> i32 {
-    machine(ctx).condition(register as usize)
-}
-
 /// Materialize a native Boolean local; only 0 and 1 are valid Boolean encodings.
 /// # Safety
 /// See the module's native execution contract.
