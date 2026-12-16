@@ -239,6 +239,27 @@ impl BigInt {
         }
         Self::checked(Integer::from_f64(value).ok_or("BigInt requires a finite integral number")?)
     }
+    // Every target range fits in i128. For wrapping, only the low word is
+    // needed, even when the original magnitude exceeds the machine width.
+    #[cfg(not(target_os = "espidf"))]
+    pub(super) fn machine_integer(&self, wrap: bool) -> i128 {
+        if let Self::Small(n) = self { return i128::from(*n); }
+        let n = self.integer();
+        if wrap {
+            let word = n.magnitude().iter_u64_digits().next().unwrap_or(0);
+            return if self.negative() { -i128::from(word) } else { i128::from(word) };
+        }
+        n.to_i128().unwrap_or_else(|| if self.negative() { i128::MIN } else { i128::MAX })
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    pub(super) fn machine_single(&self) -> f32 {
+        if let Self::Small(n) = self { return *n as f32; }
+        // Every magnitude past u128::MAX rounds to infinity in binary32.
+        let x = self.integer().magnitude().to_u128().map_or(f32::INFINITY, |n| n as f32);
+        if self.negative() { -x } else { x }
+    }
+
     pub(super) fn to_number(&self) -> f64 {
         match self {
             Self::Small(v) => *v as f64,

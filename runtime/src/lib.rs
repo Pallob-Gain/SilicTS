@@ -470,6 +470,8 @@ struct Function {
     receives_this: bool,
     rest_index: Option<usize>,
     modern_values: bool,
+    #[cfg(not(target_os = "espidf"))]
+    machine_numbers: bool,
     name: std::borrow::Cow<'static, str>,
     registers: usize,
     #[cfg(not(target_os = "espidf"))]
@@ -1794,6 +1796,8 @@ impl Package {
                 receives_this: false,
                 rest_index: None,
                 modern_values: version >= 13,
+                #[cfg(not(target_os = "espidf"))]
+                machine_numbers: version == typed::numeric_bytecode::VERSION,
                 name,
                 registers,
                 #[cfg(not(target_os = "espidf"))]

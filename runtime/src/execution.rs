@@ -1339,7 +1339,19 @@ impl Machine<'_> {
     // Keep operand decoding and trap order identical for ordinary execution
     // and direct result delivery. Binary operations read the right slot first.
     #[inline]
-    fn primitive_result(registers: &[Option<Value>], b: usize, c: usize) -> Result<Value> {
+    fn primitive_result(
+        #[cfg(not(target_os = "espidf"))] function: &Function,
+        registers: &[Option<Value>],
+        b: usize,
+        c: usize,
+    ) -> Result<Value> {
+        #[cfg(not(target_os = "espidf"))]
+        if function.machine_numbers {
+            let op = (c >> 8) & 255;
+            let right = if typed::numeric_bytecode::unary(op) { None }
+                else { Some(register(registers, c >> 16)?) };
+            return primitives::machine::apply((c & 255) as u8, op, register(registers, b)?, right);
+        }
         let kind = (c & 255) as u8;
         let op = (c >> 8) & 255;
         let right = if primitives::unary(op) {
@@ -1505,7 +1517,11 @@ impl Machine<'_> {
             }
             let slots = &self.registers;
             match OPCODE {
-                60 => Self::primitive_result(slots, b, c),
+                60 => Self::primitive_result(
+                    #[cfg(not(target_os = "espidf"))]
+                    &self.functions[self.function_id],
+                    slots, b, c,
+                ),
                 54 | 55 => self.fixed_read_value::<OPCODE>(b, c),
                 81 | 83 => values::sequence::read(register(slots, b)?, register(slots, c)?, OPCODE == 83),
                 _ => Err(typed::panic::BAD_SCALAR_OPERATION.into()),
@@ -1598,6 +1614,11 @@ impl Machine<'_> {
             *slot = register(&self.registers, id)?;
         }
         let args = &slots[..count];
+        #[cfg(not(target_os = "espidf"))]
+        if self.functions[self.function_id].machine_numbers && matches!(operation, 3..=5 | 19 | 58..=77) {
+            let value = buffers::numeric_load(typed::numeric_bytecode::VERSION, operation, args)?;
+            return self.assign(destination, value);
+        }
         let needs_storage_budget = buffers::Registry::needs_storage_budget(operation, args);
         let value = if needs_storage_budget {
             // Every other retained payload, bounded without walking the heap.
@@ -2038,7 +2059,7 @@ impl Machine<'_> {
                         + self.native.non_value_storage_bytes();
                     list.push(&[item], &self.native.values, other)?
                 };
-                return self.assign(destination, value);
+                return self.assign_builtin(destination, operation, value);
             }
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
@@ -2131,9 +2152,20 @@ impl Machine<'_> {
                         }
                         Ok(())
                     })?;
-            return self.assign(destination, value);
+            return self.assign_builtin(destination, operation, value);
         }
         let value = self.native.values.operation(operation, args, other)?;
+        self.assign_builtin(destination, operation, value)
+    }
+
+    #[inline]
+    fn assign_builtin(&mut self, destination: usize, operation: usize, value: Value) -> Result<()> {
+        #[cfg(target_os = "espidf")]
+        let _ = operation;
+        #[cfg(not(target_os = "espidf"))]
+        let value = if self.functions[self.function_id].machine_numbers {
+            primitives::machine::result(55, operation, 0, value)?
+        } else { value };
         self.assign(destination, value)
     }
 
@@ -2548,7 +2580,11 @@ impl Machine<'_> {
                     )?)
                 }
             }
-            60 => Some(Self::primitive_result(registers, b, c)?),
+            60 => Some(Self::primitive_result(
+                #[cfg(not(target_os = "espidf"))]
+                function,
+                registers, b, c,
+            )?),
             66 => return Err(typed::panic::error(a as u8)),
             67 => {
                 // Check in place. Never clone a string, allocate, or move a root on success.
@@ -2605,6 +2641,10 @@ impl Machine<'_> {
                 if c >> 16 == 1 {
                     let source = (c & 0xffff).checked_sub(1).ok_or(typed::panic::BAD_NUMERIC_SOURCE)?;
                     let value = self.push_number(b, source)?;
+                    #[cfg(not(target_os = "espidf"))]
+                    let value = if function.machine_numbers {
+                        primitives::machine::result(84, b, c, value)?
+                    } else { value };
                     return self.assign(a, value);
                 }
                 let target = register(registers, b)?;
@@ -2617,6 +2657,10 @@ impl Machine<'_> {
             _ => return Err(typed::panic::BAD_OPCODE.into()),
         };
         if let Some(value) = result {
+            #[cfg(not(target_os = "espidf"))]
+            let value = if function.machine_numbers && matches!(OPCODE, 30 | 31 | 84) {
+                primitives::machine::result(OPCODE, b, c, value)?
+            } else { value };
             self.assign(a, value)?;
         }
         Ok(())
@@ -3215,6 +3259,38 @@ mod accounting_tests {
         };
         machine.publish_invocation();
         test(&mut machine);
+    }
+
+    #[test]
+    fn machine_numeric_window_delivers_exact_tags_and_keeps_legacy_results_separate() {
+        let mut native = NativeState::default();
+        for preview in [false, true] {
+            let mut f = function(vec![instruction(16, 0, 0, 0)], 16);
+            f.machine_numbers = preview;
+            with_function(&mut native, &[], &[], &[f], |m| {
+                m.assign(0, Value::String("a😀".into())).unwrap();
+                m.operation::<84>(1, 0, 0).unwrap();
+                m.value_operation(2, 64, 1 << 16).unwrap();
+                let len = if preview {
+                    Value::primitive(primitives::Primitive::new(6, 3).unwrap())
+                } else {
+                    Value::Number(3.0)
+                };
+                assert_eq!(m.registers[1], Some(len.clone()));
+                assert_eq!(m.registers[2], Some(len));
+                m.assign(3, Value::Number(-1.5)).unwrap();
+                if preview {
+                    m.operation::<60>(4, 3, 1 | (16 << 8)).unwrap();
+                    assert_eq!(m.registers[4], Some(Value::primitive(primitives::Primitive::new(1, 255).unwrap())));
+                    m.operation::<60>(5, 3, 1 | (19 << 8)).unwrap();
+                    assert_eq!(m.registers[5], Some(Value::Bool(false)));
+                    assert!(m.operation::<60>(6, 3, 1).is_err());
+                    assert!(m.registers[6].is_none());
+                } else {
+                    assert!(m.operation::<60>(4, 3, 1 | (16 << 8)).is_err());
+                }
+            });
+        }
     }
 
     #[test]

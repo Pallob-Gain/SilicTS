@@ -66,7 +66,7 @@ fn machine(kind: usize) -> Rep {
 // before writing this result. In particular the older specialized hints
 // (38..46) cannot establish a result kind.
 #[cfg(not(target_os = "espidf"))]
-pub(super) fn result(op: Instruction) -> Option<Rep> {
+pub(crate) fn result(op: Instruction) -> Option<Rep> {
     const I32: Rep = Rep::Primitive(6);
     Some(match op.opcode {
         30 | 84 => I32,

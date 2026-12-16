@@ -4,6 +4,11 @@ use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::rc::{Rc, Weak};
 
+#[cfg(not(target_os = "espidf"))]
+mod numeric;
+#[cfg(not(target_os = "espidf"))]
+pub(super) use numeric::numeric_load;
+
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_BACKINGS: usize = 256;
 const MAX_VIEWS: usize = 1024;

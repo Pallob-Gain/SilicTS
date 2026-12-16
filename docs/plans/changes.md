@@ -4058,3 +4058,7 @@ Joining an empty string can retain the existing owner. Removed the unused bool a
 ### N1 private machine expressions and register allocation (2026-12-16)
 
 The draft UVM39 emitter selects machine arithmetic, casts, comparisons, updates, conditionals and checked conversions from numeric analysis. Check receiver, constant kind and destination before emission and distinguish unary sources during register allocation. All 16 focused JS tests passed. Full function lowering and the public switch remain pending. UVM38 is still the only public format.
+
+### N1 private numeric execution (2026-12-16)
+
+Add the host arithmetic, conversion, comparison and shift operations, integer clock samples, typed built-in results and bounds-checked numeric view loads for the UVM39 harness. Keep the version selector and new entry points out of ESP-IDF builds. All 64 selected arithmetic, buffer, clock, verifier and scalar tests passed. The format remains private pending complete package, native lowering and SDK integration.

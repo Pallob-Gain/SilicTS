@@ -2,6 +2,10 @@
 use super::{Result, Value};
 use std::cmp::Ordering;
 
+#[cfg(not(target_os = "espidf"))]
+#[path = "numeric_math.rs"]
+pub(super) mod machine;
+
 // Slot payloads start at byte four. Always copy the inner word by value,
 // never borrow it as a u64 with stronger alignment.
 #[repr(C, packed(4))]

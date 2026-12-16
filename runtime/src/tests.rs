@@ -14,6 +14,7 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         receives_this: false,
         rest_index: None,
         modern_values: false,
+        machine_numbers: false,
         name: "test".into(),
         registers,
         #[cfg(not(target_os = "espidf"))]

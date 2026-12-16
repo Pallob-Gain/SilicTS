@@ -1387,6 +1387,15 @@ impl Machine<'_> {
                 self.native.asynchronous.timers.retain(|timer| timer.id as f64 != _id);
                 return Ok(None);
             }
+            #[cfg(not(target_os = "espidf"))]
+            48 | 49 if self.functions[self.function_id].machine_numbers => {
+                let sample = if OPCODE == 48 {
+                    self.native.wall_time_ms_i64()?
+                } else {
+                    self.native.monotonic_us_i64()?
+                };
+                Value::primitive(crate::primitives::Primitive { kind: 8, bits: sample as u64 })
+            }
             48 => Value::Number(self.native.wall_time_ms()?),
             49 => Value::Number(self.native.monotonic_us()?),
             50 => {
@@ -1418,6 +1427,10 @@ impl Machine<'_> {
             59 => self.promise_operation(b, c)?,
             _ => return Err("invalid async operation".into()),
         };
+        #[cfg(not(target_os = "espidf"))]
+        let value = if self.functions[self.function_id].machine_numbers && matches!(OPCODE, 46 | 51) {
+            crate::primitives::machine::result(OPCODE, b, c, value)?
+        } else { value };
         Ok(Some(value))
     }
     fn array_arguments(&self, value: &Value) -> Result<Vec<Value>> {
