@@ -4100,3 +4100,7 @@ Keep primitive integer ranges separate from binary64 narrowing. Synchronous type
 ### N1 floating result contracts (2026-12-16)
 
 Both private verifiers and the host interpreter handle PRIMITIVE 26 through 30 for floor, ceil, trunc, round and sign. Check negative zero, NaN, ties and adjacent inputs at both widths. Ten focused Rust and nine JS checks passed. These private selectors are not yet emitted by source lowering. Public UVM38 is unchanged.
+
+### B0 changing-input references (2026-12-16)
+
+Provide C, C++ integer-counter and C++ double-counter versions. Host Clang built all three with warnings as errors and all 405 checksum rows matched across 27 rounds. Map and generator numbers are report-only. No ESP32-S3 timing inference.
