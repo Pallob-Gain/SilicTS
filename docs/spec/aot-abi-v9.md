@@ -1029,6 +1029,15 @@ without a second managed read. A genuine suspension reloads the result from
 its own continuation. Catching awaits and unknown inputs keep the normal
 result transfer.
 
+The compiled entry can consume a stable repeat directly in a resumed
+owner frame. It first proves the queue idle, checks the job and promise
+limits, and verifies that both collector polls fall within the quiet
+window, including the new allocation. A pending checkpoint, cancellation,
+held lock, fatal worker error or missing storage bound takes the general
+path before any mutation. A successful repeat advances the scheduler
+clock twice, consumes one job and one logical allocation, and publishes
+the resume PC. Profiling records a job boundary.
+
 For a repeated await with a live native scalar consumer, the compiler
 can use the discard checkpoint and retain the result in a native slot.
 The previous value's release mask never applies to that new result, even

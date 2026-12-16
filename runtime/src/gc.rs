@@ -716,22 +716,22 @@ impl NativeState {
             .saturating_add(self.asynchronous.allocations)
             .saturating_add(self.generator_gc_stats().1)
     }
-    /// The GC boundary of ordinary-value instructions. Inside the quiet window
-    /// it costs one comparison and three flag loads.
+    /// Only predict skips inside the existing window. A slow poll can
+    /// change the next boundary even if it reclaims nothing.
     #[inline(always)]
-    pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
+    pub(super) fn gc_quiet_after(&self, additional: u64) -> bool {
         #[cfg(not(target_os = "espidf"))]
         if self.gc.acyclic {
-            return false;
+            return true;
         }
-        if self.gc_allocations() < self.gc.quiet_until
+        self.gc_allocations().saturating_add(additional) < self.gc.quiet_until
             && !self.values.gc_requested.get()
             && !self.asynchronous.gc_requested.get()
             && !self.buffers.gc_requested
-        {
-            return false;
-        }
-        self.collect_cycles_when_due()
+    }
+    #[inline(always)]
+    pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
+        !self.gc_quiet_after(0) && self.collect_cycles_when_due()
     }
     #[cold]
     #[inline(never)]
@@ -846,6 +846,10 @@ impl NativeState {
 #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
 impl NativeState {
     #[inline(always)]
+    pub(super) fn gc_quiet_after(&self, _additional: u64) -> bool {
+        true
+    }
+    #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
         false
     }
@@ -888,6 +892,28 @@ impl Runtime {
             peak_scratch_bytes: self.native.gc.peak_scratch,
         }
     }
+}
+
+#[cfg(all(test, not(target_os = "espidf")))]
+#[test]
+fn repeat_gc_gate_respects_the_next_allocation_and_pressure() {
+    let mut native = NativeState::default();
+    native.asynchronous.allocations = 1;
+    native.gc.quiet_until = 3;
+    assert!(native.gc_quiet_after(1));
+    assert!(!native.gc_quiet_after(2));
+    assert!(!native.gc_quiet_after(u64::MAX));
+    native.values.gc_requested.set(true);
+    assert!(!native.gc_quiet_after(1));
+    native.values.gc_requested.set(false);
+    native.asynchronous.gc_requested.set(true);
+    assert!(!native.gc_quiet_after(1));
+    native.asynchronous.gc_requested.set(false);
+    native.buffers.gc_requested = true;
+    assert!(!native.gc_quiet_after(1));
+    native.gc.acyclic = true;
+    assert!(native.gc_quiet_after(u64::MAX));
+    assert_eq!((native.gc.quiet_until, native.gc_allocations()), (3, 1));
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]

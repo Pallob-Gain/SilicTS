@@ -58,7 +58,7 @@ NG4.0 and 4.1 have the async ordering tests, profiling counters, job and lock co
 
 Next dependencies in [the wave plan](design/numeric/waves.md#83-merge-order-for-wave-2):
 
-- Implement NG4.2 for proven same-site scalar repeats. Preserve the normal path on every failed check. Gate NG4.3–4.4 and any IRAM placement on the required evidence. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The headers, lifetime rules and native strings precede the numeric package changes.
+- NG4.2 is in the flash build. The same-site scalar repeat declines before consuming a job if any check fails. The ES3C28P profiling image in out/async-controls-fast-device passed offline verification. Gate NG4.3–4.4 and any IRAM placement on the required evidence. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The headers, lifetime rules and native strings precede the numeric package changes.
 - Land F3a and the version-selected N1 step 8 checks after NG5-B1, NG5-C and NG4.6. Keep range diagnostics separate from AOT safety proofs. Finish the migration measurements, editor support and source conversion against the final SDK before switching the public toolchain in wave 3.
 - Retain the current position stores unless measurements justify NG3.11. String equality belongs to NG5-C unless that misses the freeze. The numeric plan retires 3.4b and 3.6b, and moves strip-mining to N1 step 11c. Record NG3.12 after the combined board session.
 

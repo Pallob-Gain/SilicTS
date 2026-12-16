@@ -150,7 +150,7 @@ test('owner-turn verification re-derives gates and checks linked code', () => {
 	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base,
 		disassemble({ uvm_aot_account: ' s32i\ta8, a2, 0' })), /must not count instructions/);
 	// Hot paths read control words inline and the owner loop needs no u128 division.
-	for (const name of ['uvm_aot_enter', 'uvm_aot_checkpoint', '<uvm_runtime::execution::Machine>::checkpoint', '<uvm_runtime::Runtime>::poll_system'])
+	for (const name of ['uvm_aot_enter', 'uvm_aot_checkpoint', 'uvm_aot_await', '<uvm_runtime::execution::Machine>::checkpoint', '<uvm_runtime::Runtime>::poll_system'])
 		assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base,
 			disassemble({ [name]: ' call8\t42000000 <__atomic_load_4>' })), /inline load/);
 	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base,

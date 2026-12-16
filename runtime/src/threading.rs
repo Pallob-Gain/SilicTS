@@ -992,6 +992,13 @@ impl State {
                 .ok_or("thread was requested to stop")?;
         }
     }
+    /// Read-only probe for a repeated await. A stale owner count must
+    /// reach holds_lock(), which can inspect the registry and repair it.
+    #[inline(always)]
+    pub(super) fn repeat_unblocked(&self) -> bool {
+        self.held.get() == 0 && self.group.as_ref()
+            .is_none_or(|g| crate::system::acquire_word(&g.has_fatal) == 0)
+    }
     pub fn holds_lock(&self) -> bool {
         if self.held.get() == 0 { return false; }
         let held = self.group.as_ref().is_some_and(|group| {

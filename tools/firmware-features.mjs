@@ -416,7 +416,7 @@ const eventDelivery = /<uvm_runtime::Runtime>::event_arguments\b/;
 const widgetValue = /<uvm_runtime::widgets::Control>::value\b/;
 // Hot owner and checkpoint paths read control/counter words with one
 // inline load; RMW writers keep ESP-IDF's PSRAM-safe atomic helpers.
-const inlineLoadFunctions = ['uvm_aot_enter', 'uvm_aot_checkpoint', '<uvm_runtime::execution::Machine>::checkpoint', '<uvm_runtime::Runtime>::poll_system'];
+const inlineLoadFunctions = ['uvm_aot_enter', 'uvm_aot_checkpoint', 'uvm_aot_await', '<uvm_runtime::execution::Machine>::checkpoint', '<uvm_runtime::Runtime>::poll_system'];
 
 // `disassemble(name)` returns objdump text for a defined function, or
 // undefined when the linker kept no such symbol (it was inlined).

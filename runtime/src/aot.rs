@@ -2332,7 +2332,26 @@ pub const AWAIT_READY_REPEAT: usize = 3;
 /// As DISCARD, with only scalar values in the entire verified frame.
 /// Distinct ready sites can skip releasing slots that cannot own roots.
 pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
-operation!(uvm_aot_await, 42);
+/// Reuse a proven scalar continuation at the same await site.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+#[cfg_attr(target_os = "espidf", link_section = ".text.uvm_async_hot.await")]
+pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
+    let m = machine(ctx);
+    if m.await_repeat_fast(a as usize, b as usize, c as usize) {
+        OK
+    } else {
+        await_general(m, a, b, c)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
+    m.perform::<42>(a as usize, b as usize, c as usize)
+}
+
 operation!(uvm_aot_promise_new, 43);
 operation!(uvm_aot_promise_resolve, 44);
 operation!(uvm_aot_promise_reject, 45);

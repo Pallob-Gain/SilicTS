@@ -3986,3 +3986,9 @@ All 41 focused numeric, framing and deadline tests and five selected UVM38 appli
 Derive nonzero integer divisors across verified same-width copies and join points. Prove small fixed-width loop bounds through exact constant control flow under the existing instruction cap. Leave dynamic conditions, unsafe conversions and unproven divisors on the checked path. Startup and async bodies that have no suspension can defer scalar writes until a managed consumer reads them. Real awaits keep their mask and resume checks.
 
 19 targeted AOT tests passed. The optimized host application matched the interpreter, including wrapping. For the same three-call UVM38 fixture (one three-iteration u32 loop and two nonzero divisor choices), Xtensa fixed-shape output replaced three managed call setups and finishes with direct scalar calls. Startup writebacks fell from nine to three. ESP Clang O2 object text fell from 1,199 to 780 bytes. This is an object-level comparison, with no board speed or full firmware size claim.
+
+### NG4.2 verified scalar repeats (2026-12-16)
+
+A stable repeat in a compiled owner frame can skip general dispatch when both collector boundaries are quiet, a promise slot is guaranteed and the deadline, cancellation, locking and storage checks pass. Failure returns to the original operation before advancing the job. Keep the code in flash pending the placement comparison.
+
+Seven selected runtime tests with profiling and threading and the owner-turn disassembly fixture passed. Built and verified the ES3C28P async-controls speed profiling image. The same package gave 635,840 application bytes compared with 634,336 in the saved profiling baseline. The 1,504-byte difference is across builds, with no claim of a speedup or attribution to this change alone. Board comparison remains in the wave session.

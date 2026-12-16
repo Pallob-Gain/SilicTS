@@ -873,6 +873,71 @@ impl Machine<'_> {
         self.native.asynchronous.depth -= 1;
         self.native.asynchronous.timer_root = None;
     }
+    // A repeat is eligible only on a verified, pure path back to the same
+    // site. An initial call, an active timer root, a new site or a real
+    // suspension still takes the complete operation, including both GC polls.
+    #[inline(always)]
+    pub(super) fn await_repeat_fast(&mut self, destination: usize, operand: usize, mode: usize) -> bool {
+        if !matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_REPEAT)
+            || self.compiled.is_none() || self.budget != 0 || self.turn_jobs == 0
+            || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty()
+            || self.resume != self.failure_pc() + 1 || !self.native.asynchronous.repeat_ready()
+            || !self.native.gc_quiet_after(1)
+        {
+            return false;
+        }
+        let Some(owner) = self.retained_storage else { return false };
+        // The discarded operand may exist only in a native register. For a
+        // live result, read before writing even when both slots coincide.
+        let result = if mode == aot::AWAIT_READY_REPEAT {
+            // Releasing an old managed value here could invalidate the
+            // collector and storage checks performed for a scalar repeat.
+            if !matches!(self.registers.get(destination),
+                Some(None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Undefined | Value::Null)))
+            {
+                return false;
+            }
+            match self.registers.get(operand) {
+                Some(Some(Value::Number(n))) => Some(Value::Number(*n)),
+                Some(Some(Value::Bool(b))) => Some(Value::Bool(*b)),
+                Some(Some(Value::Primitive(v))) => Some(Value::Primitive(*v)),
+                Some(Some(Value::Undefined)) => Some(Value::Undefined),
+                Some(Some(Value::Null)) => Some(Value::Null),
+                _ => return false,
+            }
+        } else {
+            None
+        };
+        // If any check fails the original operation must report the failure
+        // at its original position. Nothing above has advanced the scheduler.
+        if self.native.async_due.as_ref().map_or(self.native.platform.is_some(), platform::AsyncCheckpointDue::due)
+            || self.native.system.control.failure().is_some()
+        {
+            return false;
+        }
+        #[cfg(feature = "threading")]
+        if !self.native.threading.repeat_unblocked() { return false; }
+        if *self.live_strings + self.register_strings + owner + self.native.external_retained_storage_bytes()
+            > MAX_STRING_STORAGE_BYTES
+        {
+            return false;
+        }
+        self.native.asynchronous.consume_stable_repeat();
+        if let Some(value) = result {
+            self.registers[destination] = Some(value);
+        }
+        self.turn_jobs -= 1;
+        #[cfg(feature = "profiling")]
+        self.native.profiler.leave();
+        self.set_failure(self.function_id, self.resume);
+        #[cfg(feature = "profiling")]
+        {
+            let depth = self.call_depth() as usize;
+            self.native.profiler.enter(self.function_id, true, depth);
+        }
+        true
+    }
+
     // Only the poll owner can take this path. Initial application calls must
     // return to their callers first, even for an already fulfilled input.
     // The next job can reuse the current native frame iff nothing precedes it.
@@ -1564,9 +1629,36 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
         }
         for (pc, value) in [(0, 3.5), (0, -0.), (0, f64::from_bits(0x7ff8_0000_0000_1234)),
                             (1, 42.), (1, -7.)] {
-            if uvm_aot_set_number(ctx, 0, value) != OK || uvm_aot_tick(ctx, 0, pc) != OK
-                || uvm_aot_await(ctx, pc + 1, 0, mode) != OK
-            {
+            if uvm_aot_set_number(ctx, 0, value) != OK || uvm_aot_tick(ctx, 0, pc) != OK {
+                return TRAP;
+            }
+            if value.is_nan() {
+                // The third visit is stable. A declined probe must leave this
+                // very same job available, including its original input bits.
+                let frame = &mut *ctx.cast::<Machine<'_>>();
+                let jobs = frame.turn_jobs;
+                let before = frame.native.asynchronous.allocations;
+                let mode = mode as usize;
+                frame.turn_jobs = 0;
+                if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
+                frame.turn_jobs = jobs;
+                frame.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
+                if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
+                frame.native.async_due = None;
+                let bound = frame.retained_storage.take();
+                if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
+                frame.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
+                if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
+                frame.retained_storage = bound;
+                if frame.await_repeat_fast(2, 0, mode) || frame.await_repeat_fast(1, 3, mode)
+                    || frame.await_repeat_fast(1, 0, 0)
+                    || !frame.await_repeat_fast(1, 0, mode)
+                    || frame.native.asynchronous.allocations != before + 1
+                    || frame.turn_jobs + 1 != jobs || frame.failure_pc() != 1
+                {
+                    return TRAP;
+                }
+            } else if uvm_aot_await(ctx, pc + 1, 0, mode) != OK {
                 return TRAP;
             }
             let frame = &*ctx.cast::<Machine<'_>>();

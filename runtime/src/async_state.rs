@@ -857,12 +857,17 @@ impl Scheduler {
         }
     }
 
+    #[inline(always)]
+    fn promise_slot_guaranteed(&self) -> bool {
+        self.promises.len() + self.tasks.len() < MAX_ASYNC
+    }
+
+    #[inline]
     fn require_promise_slot(&self) -> Result<()> {
         // Only inspect queued tasks close to the limit. Deriving the count
         // from the queue also handles cancellation, teardown and direct clears.
-        let live = self.promises.len();
-        if live + self.tasks.len() >= MAX_ASYNC
-            && live + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
+        if !self.promise_slot_guaranteed()
+            && self.promises.len() + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
         {
             Err("live promise limit exceeded (256)".into())
         } else {
@@ -970,19 +975,34 @@ impl Scheduler {
         Ok(true)
     }
 
+    /// Do not scan or prune on a speculative repeat. Counting all tasks
+    /// conservatively covers both the task limit and the promise slot.
+    #[inline(always)]
+    pub(super) fn repeat_ready(&self) -> bool {
+        self.discard_stable && self.idle_checkpoint() && self.promise_slot_guaranteed()
+    }
+
+    /// Commit only after repeat_ready() or the equivalent exact slot check.
+    #[inline(always)]
+    pub(super) fn consume_stable_repeat(&mut self) {
+        debug_assert!(self.discard_stable && self.idle_checkpoint() && self.require_promise_slot().is_ok());
+        #[cfg(feature = "profiling")]
+        let start = Stamp::start();
+        self.idle_through = self.commit_private_wait();
+        #[cfg(feature = "profiling")]
+        {
+            self.await_profile.finish(Phase::Consume, start);
+            self.await_profile.record(Outcome::RepeatFast);
+        }
+    }
+
     // Only the same verified pure continuation can repeat this operation.
     // A previous prune must have released nothing: dropping a late entry
     // can make an earlier one collectible on the following pass.
     pub fn consume_repeated_discard(&mut self) -> Result<bool> {
         if self.discard_stable && self.idle_checkpoint() {
-            #[cfg(feature = "profiling")]
-            let start = Stamp::start();
-            self.idle_through = self.advance_private_wait()?;
-            #[cfg(feature = "profiling")]
-            {
-                self.await_profile.finish(Phase::Consume, start);
-                self.await_profile.record(Outcome::RepeatFast);
-            }
+            self.require_promise_slot()?;
+            self.consume_stable_repeat();
             return Ok(true);
         }
         let before = self.promises.len();
@@ -1018,10 +1038,15 @@ impl Scheduler {
 
     fn advance_private_wait(&mut self) -> Result<u64> {
         self.require_promise_slot()?;
+        Ok(self.commit_private_wait())
+    }
+
+    #[inline(always)]
+    fn commit_private_wait(&mut self) -> u64 {
         let registered = self.clock.get().saturating_add(2);
         self.clock.set(registered);
         self.allocations = self.allocations.saturating_add(1);
-        Ok(registered)
+        registered
     }
 
     pub fn register_wait(&self, waiting: &RefCell<Promise>) -> (u64, u64) {
@@ -2285,6 +2310,40 @@ mod tests {
                 assert_eq!(bytes, 6);
             }
         }
+    }
+
+    #[test]
+    fn repeat_gate_needs_a_stable_idle_checkpoint_and_spare_capacity() {
+        let mut s = Scheduler::default();
+        assert!(!s.repeat_ready());
+        let keep = (0..MAX_ASYNC - 1).map(|_| s.promise().unwrap()).collect::<Vec<_>>();
+        assert!(s.consume_ready_await(None).unwrap());
+        assert!(!s.repeat_ready());
+        assert!(s.consume_repeated_discard().unwrap());
+        let before = (s.allocations, s.clock.get());
+        assert!(s.repeat_ready());
+        assert_eq!((s.allocations, s.clock.get()), before);
+        s.consume_stable_repeat();
+        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        // A pending task would fit only after scanning the queue.
+        s.tasks.push_back(Task {
+            function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+            destination: 0, registered_order: s.clock.get(), ready_order: 0,
+            waiting: Some(keep[0].clone()), completion: keep[1].clone(),
+        });
+        assert!(!s.repeat_ready());
+        assert!(s.consume_repeated_discard().unwrap());
+        s.tasks.pop_front();
+        assert!(s.repeat_ready());
+        s.next_order();
+        assert!(!s.repeat_ready());
+        s.clock.set(u64::MAX - 1);
+        s.idle_through = u64::MAX - 1;
+        s.allocations = u64::MAX;
+        assert!(s.repeat_ready());
+        s.consume_stable_repeat();
+        assert_eq!((s.allocations, s.clock.get()), (u64::MAX, u64::MAX));
+        assert!(!s.repeat_ready());
     }
 
     #[test]
