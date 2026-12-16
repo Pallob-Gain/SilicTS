@@ -6,6 +6,8 @@ Since 2026-12-14 the remaining work follows stages [NG1 to NG10](#execution-orde
 
 The original December 11 snapshot used `448b9fda5` as its base. References to work cut off in that snapshot are historical. The current checkout includes the integrated Phase 2, Phase 3a and strict typing work. Local workflow logs and raw board captures are optional evidence.
 
+The 2026-12-16 N1 precision decision applies to real Math functions and powers. The compiler selects `f32` unless an input or the declared output requests `f64`. Check the width of the operation itself and its operands in [the numeric rules](design/numeric/spec.md#25-constant-next-to-a-typed-operand) before the public package switch.
+
 ## Contents
 
 - [Execution order from 2026-12-14: NG1 to NG10](#execution-order-from-2026-12-14-ng1-to-ng10)

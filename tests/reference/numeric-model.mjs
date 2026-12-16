@@ -284,9 +284,7 @@ export function evaluate({ op, a, b, to, pointer = 32, radix }) {
 	if (['floor', 'ceil', 'round', 'trunc'].includes(op)) return isFloat ? result(a.kind, Math[op](x)) : a;
 	if (['sqrt', 'sin', 'cos', 'tan', 'exp', 'log', 'pow', '**'].includes(op)) {
 		const power = op === 'pow' || op === '**';
-		// Typed floats determine the operation width. Only all-integer
-		// inputs can take a wider floating default from the destination.
-		const wide = a.kind === 'f64' || b?.kind === 'f64' || (!isFloat && to === 'f64');
+		const wide = to === 'f64' || a.kind === 'f64' || b?.kind === 'f64';
 		const kind = wide ? 'f64' : 'f32';
 		const left = convert(a, kind, pointer).value;
 		if (op === 'sqrt') return result(kind, squareRoot(left, kind));

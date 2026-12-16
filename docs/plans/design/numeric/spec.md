@@ -214,7 +214,7 @@ default type**; using it where a default type is needed is error 98018 ("annotat
    that type holds it; otherwise it is error 98018.
 2. A **floating constant next to an `f32` operand takes `f32`**, rounded once from its
    text. `gain * 0.1` is one `mul.s`. The rule also applies to comparisons, to the arms of
-   `?:`, `??`, `||` and `&&`, and to `Math.min`, `Math.max` and `**`. An annotated
+   `?:`, `??`, `||` and `&&`, and to `Math.min` and `Math.max`. Powers follow [4.3](#43-operators-outside-the-table). An annotated
    `const K: f64 = 0.1` is typed and does not adapt.
 3. Next to an `f64`, a floating constant is `f64`.
 4. With an **integer** operand, including `i64` or `u64`, a floating constant takes
@@ -230,9 +230,10 @@ default type**; using it where a default type is needed is error 98018 ("annotat
 
 Rule 4 applies through arithmetic operators, parentheses, conditional arms and `Math`
 functions that preserve or select a floating kind. Other call arguments, indexes and
-explicit conversions start a new expression. A declared destination can resolve a missing
-precision only. A typed `f64` operand selects `f64` for its arithmetic operation, even at
-an `f32` destination. A later store to `f64` widens a result already computed in `f32`.
+explicit conversions start a new expression. A typed `f64` operand selects `f64` even at
+an `f32` destination. An explicit `f64` destination also selects double precision for
+real Math calls and powers before evaluating them. Ordinary arithmetic on typed `f32`
+operands keeps its width. Storing an existing `f32` value in `f64` widens that value.
 
 ```ts
 function scale(ticks: i64, gain: f32) {
@@ -484,10 +485,9 @@ target: 12 x 12 names with `+ - * / % & | ^ ?: << >>`. Clang 20.1.8 for x86-64 (
 - **Comparisons** do not use the table
   ([section 8](#8-comparison-equality-keys-and-switch)).
 - **Exponentiation** (`**`) follows [2.3](#23-operations-on-constants) for exact integer
-  constant powers. Otherwise it follows `Math.pow`. A typed `f64` operand gives `f64`.
-  With a typed `f32` operand and no `f64` operand it gives `f32`, including for a mixed
-  integer exponent. With only integers or untyped constants it takes the
-  [floating default](#25-constant-next-to-a-typed-operand).
+  constant powers. Otherwise it follows `Math.pow`. A typed `f64` operand or an
+  explicit `f64` destination gives `f64`. All other cases use `f32`. Convert each
+  operand directly to the selected width, including a literal next to a typed `f32`.
 - **`+` with a string** is concatenation ([section 13](#13-text)).
 
 ### 4.4 Common type
@@ -872,8 +872,8 @@ comparator `(a, b) => a - b` can wrap for 32-bit values; documentation recommend
 | `sign(x)` | `int`: -1, 0, 1 | `f32` | `f64` |
 | `min(a, …)`, `max(a, …)` | [common type](#44-common-type) of all arguments | same | same |
 | `floor`, `ceil`, `round`, `trunc` | `T`, the same value; 98113 if the argument is a quotient that they would round differently | `f32` | `f64` |
-| `sqrt`, `sin`, `cos`, `tan`, `log`, `exp` | [floating default](#25-constant-next-to-a-typed-operand), `f32` unless `f64` is explicit | `f32` | `f64` |
-| `pow(a, b)` and nonconstant `a ** b` | the same for two integers | `f32` unless a typed operand is `f64` | `f64` |
+| `sqrt`, `sin`, `cos`, `tan`, `log`, `exp` | `f32` unless the destination requests `f64` | `f32` unless the destination requests `f64` | `f64` |
+| `pow(a, b)` and nonconstant `a ** b` | the same for two integers | `f32` unless an operand or the destination is `f64` | `f64` |
 | `clz32(x)` | `int`; the argument converts to `u32` by `wrap` | error 98022 | error 98022 |
 | `imul(a, b)` | `int`; the arguments convert to `i32` by `wrap` | error 98022 | error 98022 |
 
@@ -884,8 +884,10 @@ comparator `(a, b) => a - b` can wrap for 32-bit values; documentation recommend
   from zero (k).)
 - Constants follow [2.5](#25-constant-next-to-a-typed-operand). With integer `n`,
   `Math.sqrt(n)`, `Math.pow(n, 2)` and `Math.sin(0.5)` each default to `f32`.
-  `const root: f64 = Math.sqrt(n)` selects `f64`. An existing `f32` argument
-  fixes the unary operation at `f32` even when its result is stored in `f64`.
+  `const root: f64 = Math.sqrt(n)` selects `f64`, including when `n` is `f32`.
+  For `x: f32`, `const y: f64 = Math.sqrt(Math.sin(x))` selects `f64` for both
+  calls. In `const t = Math.sin(x)` followed by `const y: f64 = t`, the call
+  uses `f32` and only the stored result widens.
 - `floor`, `ceil`, `round` and `trunc` of a float return a **float**, as in C++. Storing
   the result in an integer warns only about the range (98107). Write
   `int.saturate(Math.round(x))`, or test the range first. The generated code is the same:

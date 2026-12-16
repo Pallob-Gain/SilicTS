@@ -62,6 +62,11 @@ function* focused() {
 	yield { op: 'Math.pow', a: operand('i32', 2), b: operand('i64', 3), to: 'f32' };
 	yield { op: 'Math.min', a: operand('u8', 128) };
 	yield { op: 'Math.max', a: operand('f32', -0) };
+	yield { op: 'Math.sqrt', a: operand('f32', 3), to: 'f64' };
+	for (const op of ['**', 'Math.pow']) {
+		yield { op, a: operand('f32', 4097), b: operand('f32', 2), to: 'f64' };
+		yield { op, a: operand('i32', 16777217), b: operand('f32', 1), to: 'f64' };
+	}
 	// Transcendental functions use exact landmarks until step 9 pins
 	// the portable math library for the three executors.
 	for (const op of ['sin', 'cos', 'tan', 'log', 'exp']) {
@@ -173,9 +178,8 @@ export function sourceForms({ op, a, b, to, radix }) {
 		const rhs = b && input(b);
 		let expression;
 		let prelude = '';
-		// An explicit destination selects precision when all inputs are integers.
-		// Keep typed float results observable before any storage conversion.
-		const contextual = floating(to) && !floating(a.kind) && !floating(b?.kind) &&
+		// Avoid a narrowing store that would hide a double operand's real result.
+		const contextual = floating(to) && (to === 'f64' || a.kind !== 'f64' && b?.kind !== 'f64') &&
 			['**', 'Math.pow', 'Math.sqrt', 'Math.sin', 'Math.cos', 'Math.tan', 'Math.log', 'Math.exp'].includes(op);
 		let type = contextual ? ': ' + to : '';
 		if (op === 'implicit') {

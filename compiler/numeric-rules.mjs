@@ -68,7 +68,7 @@ export function resultType(op, left, right, pointer = 32, floatDefault = 'f32') 
 	if (op === 'min' || op === 'max') return right === undefined ? storageType(left) : commonType([left, right], { pointer });
 	if (['abs', 'floor', 'ceil', 'round', 'trunc'].includes(op)) return storageType(left);
 	if (op === 'sign') return isFloat(left) ? left : 'i32';
-	if (realFunctions.includes(op)) return isFloat(left) ? left : floatingDefault(floatDefault);
+	if (realFunctions.includes(op)) return floatingDefault(floatDefault, [left]);
 	const intFunction = op === 'clz32' || op === 'imul';
 	if ((intFunction || shifts.includes(op) || bitwise.includes(op)) && (isFloat(left) || isFloat(right))) {
 		fail(98022, 'Bit operations require integers');
@@ -76,10 +76,7 @@ export function resultType(op, left, right, pointer = 32, floatDefault = 'f32') 
 	if (intFunction) return 'i32';
 	if (op === '>>>') return 'u' + promote(left).slice(1);
 	if (shifts.includes(op) || right === undefined) return promote(left);
-	if (op === '**' || op === 'pow') {
-		if (!isFloat(left) && !isFloat(right)) return floatingDefault(floatDefault);
-		return left === 'f64' || right === 'f64' ? 'f64' : 'f32';
-	}
+	if (op === '**' || op === 'pow') return floatingDefault(floatDefault, [left, right]);
 	return usual(left, right, pointer);
 }
 
@@ -238,7 +235,7 @@ export function floatingDefault(destination, operands = []) {
 
 export function constantType(c, other, { pointer = 32, destination, operands = [], op } = {}) {
 	if (!other) return c.family === 'floating' ? floatingDefault(destination, operands) : requireDefault(c);
-	if (other === 'f32' && (op === '**' || op === 'pow')) return 'f32';
+	if (other === 'f32' && (op === '**' || op === 'pow')) return floatingDefault(destination);
 	if (c.family === 'floating') {
 		return isFloat(other) ? other : floatingDefault(destination, operands);
 	}

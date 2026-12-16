@@ -138,6 +138,7 @@ const numericResults = [
 	'type __silictsMathKind<T extends NativeNumeric> = T extends NativeNumeric',
 	"\t? keyof T extends keyof Number ? NativeNumeric extends T ? 'f64' : 'literal'",
 	'\t: NonNullable<T[Exclude<keyof T, keyof Number>]> : never;',
+	// The editor infers from the arguments. The compiler also sees an explicit f64 destination.
 	"type __silictsReal<K> = 'f64' extends K ? f64 : f32;",
 	// S4.4 preserves equal narrow kinds. Only the two pointer-sensitive
 	// pairs remain unions until the checker knows the compiled target.

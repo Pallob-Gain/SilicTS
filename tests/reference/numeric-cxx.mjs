@@ -186,7 +186,7 @@ template<class A> void unary(const string& op, A a, bool single) {
 		if (op == "abs") return emit(A(a < 0 ? -a : a));
 		if (op == "sign") return emit((a > 0) - (a < 0));
 		if (op == "trunc" || op == "floor" || op == "ceil" || op == "round") return emit(a);
-		if (single) return unary(op, float(a), false);
+		if (single) return unary(op, float(a), true);
 	} else {
 		if (op == "abs") return emit(fabs(a));
 		if (op == "sign") return emit(a == 0 || isnan(a) ? a : copysign(A(1), a));
@@ -199,6 +199,10 @@ template<class A> void unary(const string& op, A a, bool single) {
 			const A f = modf(a, &integral);
 			return emit(f >= A(0.5) ? integral + A(1) : f < A(-0.5) ? integral - A(1) : integral);
 		}
+	}
+	// Select the double overload before evaluating the real function.
+	if constexpr (is_same_v<A, float>) {
+		if (!single) return unary(op, double(a), false);
 	}
 	if (op == "sqrt") return emit(sqrt(a));
 	if (op == "sin") return emit(sin(a));
@@ -234,10 +238,9 @@ template<class A, class B> void binary(string op, A a, B b, bool single) {
 	if (op == "-") return finish(a - b);
 	if (op == "*") return finish(a * b);
 	if (op == "pow" || op == "**") {
-		// C++ promotes mixed float/integer pow to double. Select the float
-		// overload explicitly when the operands or integer default require it.
-		if (is_same_v<R, float> || (integral && (single || store))) return finish(pow(float(a),float(b)));
-		return finish(pow(a,b));
+		// Force both arguments to the selected width before C++ overload resolution.
+		if (!is_same_v<R, double> && (single || store)) return finish(pow(float(a), float(b)));
+		return finish(pow(double(a), double(b)));
 	}
 	if constexpr (integral) {
 		if (op == "/" || op == "%") {

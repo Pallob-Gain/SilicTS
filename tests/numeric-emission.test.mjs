@@ -410,7 +410,7 @@ test('real Math emits the selected hardware width and never folds using host Mat
 	assert.deepEqual(run('e').ops, [[M.TAN, 9]]);
 	assert.deepEqual(run('g').ops, [[M.CONVERT, 9], [M.SQRT, 9]]);
 	assert.deepEqual(run('h').ops, [[M.CONVERT, 0], [M.SQRT, 0]]);
-	assert.deepEqual(run('j').ops, [[M.EXP, 9], [M.CONVERT, 0]]);
+	assert.deepEqual(run('j').ops, [[M.CONVERT, 0], [M.EXP, 0]]);
 	assert.deepEqual(run('k').ops, [[M.CONVERT, 9], [M.LOG, 9]]);
 	assert.deepEqual(run('l').ops, [[M.SIN, 9], [M.COS, 9], [M.ADD, 9], [M.SQRT, 9]]);
 	assert.deepEqual(run('r').ops, [[M.SIN, 9]]);
@@ -436,6 +436,21 @@ test('Math precision follows the checked result and constant inputs need no runt
 	assert.deepEqual(run('r').ops, [[M.EXP, 9]]);
 });
 
+test('a double destination selects real Math precision before rounding any operand', () => {
+	const run = fixtures(`const a:f64=Math.pow(x,16777217); const c:f64=16777217**x;
+		const e:f64=Math.sqrt(Math.sin(x)); const g:f64=Math.sqrt(f32(3));
+		const h:f32=Math.sqrt(d); const j=Math.sqrt(x); const k:f64=Math.floor(x);`);
+	for (const name of ['a', 'c']) {
+		assert.deepEqual(run(name).ops, [[M.CONVERT, 0], [M.POW, 0]]);
+		assert.deepEqual(run(name).constants, name === 'a' ? [scalar(9), 16777217] : [16777217, scalar(9)]);
+	}
+	assert.deepEqual(run('e').ops, [[M.CONVERT, 0], [M.SIN, 0], [M.SQRT, 0]]);
+	assert.deepEqual(run('g').ops, [[M.CONVERT, 0], [M.SQRT, 0]]);
+	assert.deepEqual(run('h').ops, [[M.SQRT, 0], [M.CONVERT, 9]]);
+	assert.deepEqual(run('j').ops, [[M.SQRT, 9]]);
+	assert.deepEqual(run('k').ops, [[M.FLOOR, 9], [M.CONVERT, 0]]);
+});
+
 test('declared destinations propagate into Math arguments, writes, fields and returns', () => {
 	const r = check(`function consume(v:f64):void {}
 		function f(i:i32, x:f32, d:f64):f64 {
@@ -452,7 +467,7 @@ test('declared destinations propagate into Math arguments, writes, fields and re
 	assert.deepEqual(r.codes, []);
 	assert.deepEqual([...r.raw.operations].map(([node, o]) => [node.getText(), o.result]), [
 		['Math.sqrt(i)', 'f32'], ['Math.sin(i)', 'f64'], ['Math.exp(i)', 'f64'], ['Math.log(i)', 'f64'],
-		['Math.tan(i)', 'f64'], ['Math.cos(d)', 'f64'], ['Math.cos(x)', 'f32'],
+		['Math.tan(i)', 'f64'], ['Math.cos(d)', 'f64'], ['Math.cos(x)', 'f64'],
 		['Math.sin(i)', 'f64'], ['Math.sqrt(Math.sin(i))', 'f64'],
 	]);
 });

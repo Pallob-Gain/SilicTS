@@ -46,6 +46,12 @@ test('source spellings, target widths and promotion preserve storage identity', 
 	assert.equal(resultType('pow', 'i64', 'i32', 32, 'f64'), 'f64');
 	assert.equal(resultType('pow', 'f32', 'f64'), 'f64');
 	assert.equal(resultType('sqrt', 'i64'), 'f32');
+	for (const op of ['sin', 'cos', 'tan', 'sqrt', 'exp', 'log', 'pow', '**']) {
+		const right = op === 'pow' || op === '**' ? 'i32' : undefined;
+		assert.equal(resultType(op, 'f32', right), 'f32');
+		assert.equal(resultType(op, 'f32', right, 32, 'f64'), 'f64');
+		assert.equal(resultType(op, 'f64', right, 32, 'f32'), 'f64');
+	}
 	assert.equal(resultType('sqrt', 'i64', undefined, 32, 'f64'), 'f64');
 	assert.equal(resultType('clz32', 'u64'), 'i32');
 	assert.equal(resultType('imul', 'u32', 'u32'), 'i32');

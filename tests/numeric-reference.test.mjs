@@ -96,9 +96,20 @@ test('real math with integer inputs defaults to f32 at both pointer widths and r
 			assert.deepEqual(op(operator, real, integer), typed(kind, 8));
 			assert.deepEqual(op(operator, integer, real), typed(kind, 9));
 			const to = kind === 'f32' ? 'f64' : 'f32';
-			assert.deepEqual(evaluate({ op: operator, a: real, b: integer, to }), typed(kind, 8));
+			assert.deepEqual(evaluate({ op: operator, a: real, b: integer, to }), typed('f64', 8));
 		}
 		assert.deepEqual(op(operator, typed('f32', 2), typed('f64', 3)), typed('f64', 8));
+	}
+});
+
+test('a double destination keeps real results that would round away in single precision', () => {
+	const input = { op: 'Math.sqrt', a: typed('f32', 3) };
+	assert.deepEqual(evaluate(input), typed('f32', Math.fround(Math.sqrt(3))));
+	assert.deepEqual(evaluate({ ...input, to: 'f64' }), typed('f64', Math.sqrt(3)));
+	for (const op of ['**', 'Math.pow']) {
+		const power = { op, a: typed('f32', 4097), b: typed('f32', 2) };
+		assert.deepEqual(evaluate(power), typed('f32', 16785408));
+		assert.deepEqual(evaluate({ ...power, to: 'f64' }), typed('f64', 16785409));
 	}
 });
 

@@ -25,13 +25,19 @@ test('single precision is the inferred floating type at either pointer width', (
 			const a=0.125; const b=1e-3; const c=Math.PI; const arr=[0.1,0.2]; const item=arr[0];
 			const sum=p+0.5; const cube=i**3; const root=Math.sqrt(p); const mixed=Math.pow(x,i);
 			const choice=flag?1:0.5; const pi:f64=Math.PI; const y:f64=p+0.0625;
+			const doubleRoot:f64=Math.sqrt(x); const precise:f64=Math.pow(x,1.000000001); const power:f64=1.000000001**x;
 			const real=Math.sqrt(d); const wide=d+0.25; const exact:f64=Math.sqrt(i); const extra:f64=Math.max(0.25, 1.125);
 		}`, { pointer });
 		assert.deepEqual(r.codes, []);
 		for (const name of ['a','b','c','item','sum','cube','root','mixed','choice'])
 			assert.equal(r.bindings[name], 'f32', name);
 		for (const name of ['pi','y','real','wide','exact','extra']) assert.equal(r.bindings[name], 'f64', name);
-		for (const expr of ['p+0.0625','Math.sqrt(i)','Math.max(0.25, 1.125)']) assert.equal(r.kinds[expr], 'f64', expr);
+		for (const expr of ['p+0.0625','Math.sqrt(i)','Math.max(0.25, 1.125)','1.000000001']) assert.equal(r.kinds[expr], 'f64', expr);
+		const facts = new Map([...r.facts].map(([node, fact]) => [node.getText(), fact.kind]));
+		for (const expr of ['Math.sqrt(x)','Math.pow(x,1.000000001)','1.000000001**x']) {
+			assert.equal(r.kinds[expr], 'f64', expr);
+			assert.equal(facts.get(expr), 'f64', expr);
+		}
 	}
 });
 

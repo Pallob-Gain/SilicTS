@@ -56,7 +56,7 @@ in part; the evidence is in S, appendix B.
 | `&`, `\|`, `^` with mixed signs | `&` never warns. `\|` and `^` warn if the result is wider than the signed operand. | The same values; Clang warns under `-Wsign-conversion`, also for `&` | `&` gives the exact integer result. `u64Flags \|= 1 << 31` sets 33 bits |
 | Signed with unsigned comparison (lead) | Compares the mathematical values | `-1 < 1u` is false; C++20 has `std::cmp_less` | Guideline 6 |
 | Integer against a fractional constant | Round the literal to the selected width, then compare the integer exactly using a bound computed at compile time | Converts to `double` | All integer bits count, even above 2^24 |
-| `Math.pow`, nonconstant `**` and real math on integers | `f32` by default. An explicit `f64` destination can set otherwise undecided precision. Typed floating arguments select their usual common precision | Integer arguments to `std::pow` give `double` (k) | `Math.sqrt(n)` and `Math.pow(n, 2)` default to `f32`. Integer-only arithmetic retains its existing rules |
+| `Math.pow`, nonconstant `**` and real Math functions | `f32` by default. An explicit `f64` destination or any typed `f64` operand selects `f64` before evaluating the operation | Integer arguments to `std::pow` give `double` (k) | `Math.sqrt(n)` and `Math.pow(n, 2)` default to `f32`. Integer-only arithmetic retains its existing rules |
 | `indexOf`, `includes` | Compare the value, do not convert it | `std::find` compares the original value (checked) | `bytes.includes(300)` must not find 44 |
 | `Map` and `Set` keys | Convert to the key type, with a warning | A key parameter converts | A key is a stored value |
 | Division by zero (lead) | The existing fatal error | Undefined | Guideline 6 |

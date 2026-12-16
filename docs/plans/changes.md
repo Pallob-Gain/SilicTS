@@ -4181,3 +4181,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Lower proven floating inputs to bit operations for Math.abs, Math.sign, Number.isFinite and Number.isNaN. Preserve the checked call for mixed registers and the UVM38 Number result contract.
 - Both fixed Math cases passed across the interpreter, fixed native and budgeted native executors, including signed zeros, subnormals, infinities and NaNs. Compiled the second fixture to ESP32-S3 assembly offline. Hardware timing is pending.
+
+### N1 real Math output precision (2026-12-16)
+
+- An explicit f64 result selects double precision for sqrt, sin, cos, tan, log, exp, pow and nonconstant powers even with f32 arguments. A double operand keeps its precision. Inferred work defaults to single precision. Preserve integer arithmetic, ordinary typed operations and the public UVM38 build.
+- Updated the independent model, C++ overloads and generated probes. All 82 focused tests passed, including 345 pinned Clang reference cases, both pointer widths, nested calls and powers with constants on either side. Hardware verification and the public package switch remain pending.
