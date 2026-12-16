@@ -3522,3 +3522,19 @@ The focused numeric and source checker run passed 265 tests. This is a portion
 of step 4. The full expression checker, callback and generic inference,
 destructuring projections, adapters and storage identity checks still have to
 be integrated. Keep the switch private pending the remaining gates.
+
+### N1 step 4 - destructuring, iteration and seeded reductions (2026-12-15)
+
+The preview tracks the values supplied to individual destructuring targets,
+including repeated names, and typed elements in sync and async loops.
+A directly supplied numeric callback in the verified seeded Array,
+ReadonlyArray and PackedArray reduce overloads uses assignment inference
+for the accumulator. Return expressions in nested functions are excluded.
+A floating-point reduction over f32 elements seeded with 0.0 infers f32.
+An integer seed of 0 in that example reports 98016.
+
+The focused numeric and source checker run passed 271 tests. The preview
+still rejects unresolved projections, including tuple spreads and defaults
+for nested patterns that need a shape join. General generic inference,
+the complete expression map, storage and adapter rules and execution
+goldens remain pending. The public compiler and package stay unchanged.

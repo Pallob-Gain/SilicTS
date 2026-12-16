@@ -102,7 +102,7 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 			for (const write of writes) {
 				unsigned ||= write.unsigned;
 				for (const node of write.leaves) {
-					const c = constant(node);
+					const c = write.projected ? undefined : constant(node);
 					if (c) {
 						if (floating) continue;
 						if (c.family === 'floating' && !Number.isInteger(c.value))
@@ -115,7 +115,7 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 						}
 						continue;
 					}
-					const kind = typeOf(node, read, pointer);
+					const kind = write.projected ?? typeOf(node, read, pointer);
 					if (!kind) reject(node, 'A write has no resolved numeric type');
 					if (kind !== 'open') storageType(kind);
 					if (floating) {
@@ -123,7 +123,7 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 						continue;
 					}
 					if (kind === 'open' || isFloat(kind)) {
-						if (integralByForm(node, read, pointer)) continue;
+						if (!write.projected && integralByForm(node, read, pointer)) continue;
 						reject(node, 'An integer initializer and a floating write require an explicit type such as int, f32 or f64');
 					}
 					const type = storageType(kind);
@@ -293,14 +293,192 @@ function expressionRules(validator, options) {
 	return { typeOf, integralByForm };
 }
 
+// Do not borrow the previous dialect's arithmetic-kind heuristic for
+// storage. A widened container needs its own N1 proof. Assertions cannot
+// supply that proof, even through an alias.
+function storageProjection({ checker, types }, expr) {
+	const seen = new Set();
+	for (;;) {
+		while (ts.isParenthesizedExpression(expr) || ts.isSatisfiesExpression(expr) ||
+			ts.isAsExpression(expr) || ts.isTypeAssertionExpression(expr)) expr = expr.expression;
+		if (!ts.isIdentifier(expr)) break;
+		const decl = types.symbol(expr)?.valueDeclaration;
+		if (!decl || !ts.isVariableDeclaration(decl) || decl.type || ts.getJSDocType(decl) ||
+			!decl.initializer || seen.has(decl) || !(decl.parent.flags & ts.NodeFlags.Const)) break;
+		seen.add(decl);
+		expr = decl.initializer;
+	}
+	return types.type(checker.getTypeAtLocation(expr));
+}
+
+// Resolve one assignment pattern without evaluating its source. Keep literal
+// expressions for the same constant, self-reference and pointer-width rules
+// as ordinary writes. Otherwise only a proven member or iterator kind is
+// admissible. A widened TypeScript number carries no evidence of width.
+function projectAssignments(validator, write, keyOf) {
+	const { types } = validator;
+	const result = new Map();
+	function unparen(node) {
+		while (node && ts.isParenthesizedExpression(node)) node = node.expression;
+		return node;
+	}
+	function nameOf(node) {
+		if (node && (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node))) return node.text;
+	}
+	function child(expr, source, array, key, node) {
+		if (key === undefined || (!expr && !source)) return {};
+		expr = unparen(expr);
+		if (expr && array && ts.isArrayLiteralExpression(expr)) {
+			if (expr.elements.slice(0, key + 1).some(ts.isSpreadElement)) return {};
+			const item = expr.elements[key];
+			return item && !ts.isOmittedExpression(item) ? { expr: item } : { source: { kind: 'undefined' } };
+		}
+		if (expr && !array && ts.isObjectLiteralExpression(expr) &&
+			expr.properties.every(p => nameOf(p.name) !== undefined && (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)))) {
+			const item = expr.properties.findLast(p => nameOf(p.name) === key);
+			if (!item) return { source: { kind: 'undefined' } };
+			if (ts.isShorthandPropertyAssignment(item)) {
+				const decl = validator.checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration;
+				if (decl && ts.isVariableDeclaration(decl) && !decl.type && !ts.getJSDocType(decl) &&
+					decl.initializer && decl.parent.flags & ts.NodeFlags.Const && decl.getSourceFile() === expr.getSourceFile())
+					return { expr: decl.initializer };
+			}
+			return { expr: item.initializer ?? item.name };
+		}
+		const value = source ?? storageProjection(validator, expr);
+		return { source: array ? types.element(value, key) : types.property(value, key, node)?.value };
+	}
+	function walk(target, { expr, source }, fallback) {
+		target = unparen(target);
+		if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+			fallback = target.right;
+			target = unparen(target.left);
+		}
+		const array = ts.isArrayLiteralExpression(target);
+		if (array || ts.isObjectLiteralExpression(target)) {
+			// A default for an entire subpattern can change every child.
+			// Leave it unresolved until the checker can join the source shapes.
+			const children = array ? target.elements : target.properties;
+			for (const [index, element] of children.entries()) {
+				if (ts.isOmittedExpression(element)) continue;
+				if (ts.isSpreadElement(element) || ts.isSpreadAssignment(element)) {
+					walk(element.expression, {});
+					continue;
+				}
+				const item = array ? element : ts.isShorthandPropertyAssignment(element) ? element.name : element.initializer;
+				if (!item) continue;
+				const key = array ? index : nameOf(element.name);
+				walk(item, fallback ? {} : child(expr, source, array, key, element), element.objectAssignmentInitializer);
+			}
+			return;
+		}
+		const key = keyOf(target);
+		if (!key) return;
+		if (!result.has(key)) result.set(key, []);
+		const writes = result.get(key);
+		const ordinary = value => writes.push(numericWrite(value, '', node => keyOf(node) === key));
+		if (fallback) {
+			ordinary(fallback);
+			if (expr) {
+				const value = storageProjection(validator, expr);
+				if (value.kind === 'undefined') return;
+				if (value.kind === 'union' && value.items.some(item => item.kind === 'undefined')) {
+					source = value;
+					expr = undefined;
+				}
+			}
+		}
+		if (expr) return ordinary(expr);
+		for (const part of source?.kind === 'union' ? source.items : [source]) {
+			if (fallback && part?.kind === 'undefined') continue;
+			if (part?.kind !== 'native') writes.push(undefined);
+			else writes.push({ self: false, unsigned: false, leaves: [target], projected: part.name });
+		}
+	}
+	if (ts.isForOfStatement(write)) {
+		const iterable = unparen(write.expression);
+		if (!write.awaitModifier && ts.isArrayLiteralExpression(iterable) && iterable.elements.length === 1 &&
+			!ts.isSpreadElement(iterable.elements[0]) && !ts.isOmittedExpression(iterable.elements[0])) {
+			walk(write.initializer, { expr: iterable.elements[0] });
+		} else {
+			walk(write.initializer, { source: types.iterationElement(storageProjection(validator, iterable), !!write.awaitModifier) });
+		}
+	} else if (ts.isBinaryExpression(write) && write.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+		walk(write.left, { expr: write.right });
+	}
+	return result;
+}
+
+// S3.1 rule 9. For an unannotated callback in the SDK's seeded reduce
+// overload, the accumulator parameter stands for the binding. Its writes
+// include the callback results. Use the resolved declaration, so a user
+// method with the same spelling cannot participate.
+function indexReductions(validator, options, groups, files, keyOf) {
+	const result = new Map();
+	if (!options.builtins) return result;
+	const { checker, types } = validator;
+	function register(call) {
+		if (call.arguments.length !== 2 || call.typeArguments || call.questionDotToken ||
+			!ts.isPropertyAccessExpression(call.expression) || call.expression.questionDotToken ||
+			call.expression.name.text !== 'reduce') return;
+		const [callback, seed] = call.arguments;
+		if ((!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback)) ||
+			callback.type || callback.typeParameters || callback.asteriskToken ||
+			callback.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword)) return;
+		const param = callback.parameters[0];
+		if (!param || !ts.isIdentifier(param.name) || param.type || param.initializer ||
+			param.dotDotDotToken || ts.getJSDocType(param)) return;
+		const decl = checker.getResolvedSignature(call)?.declaration;
+		if (!decl || !ts.isMethodSignature(decl) || decl.name.getText() !== 'reduce' ||
+			decl.typeParameters?.length !== 1 || decl.parameters.length !== 2 ||
+			!options.builtins.isOwnedSource(decl.getSourceFile())) return;
+		const receiver = storageProjection(validator, call.expression.expression);
+		const element = receiver.nativeOrigin === 'PackedArray' ? receiver.args[0] :
+			['tuple', 'array'].includes(receiver.kind) ? types.element(receiver) : undefined;
+		if (element?.kind !== 'native') return;
+		const initial = options.constant(seed);
+		if (!initial) return;
+		const writes = [];
+		function add(node) {
+			writes.push(numericWrite(node, '', value => keyOf(value) === param));
+		}
+		function returns(node) {
+			if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+			if (ts.isReturnStatement(node)) {
+				if (node.expression) add(node.expression);
+				return;
+			}
+			ts.forEachChild(node, returns);
+		}
+		if (ts.isBlock(callback.body)) returns(callback.body);
+		else add(callback.body);
+		if (!writes.length) return;
+		groups.set(param, { initial, writes, bitwise: false });
+		files.add(call.getSourceFile());
+		result.set(call, param);
+	}
+	function visit(node) {
+		if (ts.isCallExpression(node)) register(node);
+		ts.forEachChild(node, visit);
+	}
+	for (const file of validator.files) {
+		if (!file.isDeclarationFile && !(file.flags & ts.NodeFlags.JavaScriptFile)) visit(file);
+	}
+	return result;
+}
+
 // Front end for S3.1 rule 4. Use the sound checker's complete write index,
 // including assignments inside closures. The expression checker owns leaf
 // types and recognition of trusted Math calls. It must never substitute
 // TypeScript's widened number for an unresolved expression.
 export function inferConstantBindings(validator, declarations, options) {
-	const groups = new Map(), files = new Set();
+	const groups = new Map(), files = new Set(), projections = new Map();
 	const { types, assignments } = validator;
+	let reductions;
 	function keyOf(node) {
+		if (ts.isCallExpression(node)) return reductions?.get(node);
+		if (ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node)
+			return validator.checker.getShorthandAssignmentValueSymbol(node.parent)?.valueDeclaration;
 		if (ts.isElementAccessExpression(node)) return validator.memberSymbol(node)?.valueDeclaration;
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return types.symbol(node)?.valueDeclaration;
 	}
@@ -315,6 +493,7 @@ export function inferConstantBindings(validator, declarations, options) {
 		files.add(d.getSourceFile());
 		groups.set(d, { initial, writes: [], bitwise: false });
 	}
+	reductions = indexReductions(validator, options, groups, files, keyOf);
 	function markWidths(node) {
 		for (const value of bitOperands(node)) {
 			const d = keyOf(value);
@@ -327,7 +506,7 @@ export function inferConstantBindings(validator, declarations, options) {
 		const key = symbol.valueDeclaration;
 		const group = groups.get(key);
 		if (!group) continue;
-		for (const write of writes) {
+		for (const write of new Set(writes)) {
 			if (write.getSourceFile() !== key.getSourceFile()) continue;
 			if (ts.isPostfixUnaryExpression(write) || ts.isPrefixUnaryExpression(write)) continue;
 			if (ts.isBinaryExpression(write) && !ts.isArrayLiteralExpression(write.left) &&
@@ -340,9 +519,11 @@ export function inferConstantBindings(validator, declarations, options) {
 			}
 			// A destructuring or loop target takes the projected member,
 			// never the kind of the complete right-hand expression.
-			const value = options.projectWrite?.(key, write);
-			if (!value) reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
-			group.writes.push(numericWrite(value, '', node => keyOf(node) === key));
+			if (!projections.has(write)) projections.set(write, projectAssignments(validator, write, keyOf));
+			const projected = projections.get(write).get(key);
+			if (!projected?.length || projected.includes(undefined))
+				reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
+			group.writes.push(...projected);
 		}
 	}
 	const rules = expressionRules(validator, options);

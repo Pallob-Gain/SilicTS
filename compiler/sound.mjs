@@ -49,7 +49,7 @@ export function validateSoundTypes(program, options = {}) {
 // Internal N1 query. Reuse the exact same writes as validation, but never
 // use these partial results to accept source or to emit machine operations.
 export function previewAssignmentKinds(program, options) {
-	const validator = new SoundValidator(program, options);
+	const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options });
 	return inferConstantBindings(validator, validator.indexWrites(), options);
 }
 

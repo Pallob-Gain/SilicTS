@@ -169,3 +169,66 @@ test('source inference handles shifts, typed array loads, trusted rounding and c
 		{ code: 98016 });
 	assert.throws(() => sourceKinds('let h = 0x811c9dc5; h = Math.imul(h ^ 1, 0x01000193);'), { code: 98016 });
 });
+
+test('array and object write projections preserve independent widths and every repeated target', () => {
+	assert.deepEqual(sourceKinds([
+		'function collect(pair: [u32, f32], raw: { info: { stamp: i64 } }, word: u32) {',
+		'  let count = 0, level = 0.0, ticks = 0, flags = 0, both = 0;',
+		'  [count, level] = pair;',
+		'  ({ info: { stamp: ticks } } = raw);',
+		'  ({ flags } = { flags: word });',
+		'  [both, both] = [-1, word];',
+		'}',
+	].join('\n')), [['count', 'u32'], ['level', 'f32'], ['ticks', 'i64'], ['flags', 'u32'], ['both', 'i64']]);
+	assert.deepEqual(sourceKinds('let a = 0, b = 0; [a, , b] = [a >>> 1, 1.25, 0xffffffff];'), [['a', 'u32'], ['b', 'u32']]);
+	assert.throws(() => sourceKinds('let x = 0; [x, x] = [0.5, 1];'), { code: 98016 });
+});
+
+test('projected writes include defaults and iterator elements, never the entire iterable type', () => {
+	assert.deepEqual(sourceKinds('function f(v: { n?: u32 }) { let n = 0; ({ n = -1 } = v); }'), [['n', 'i64']]);
+	assert.deepEqual(sourceKinds('function f(words: u32[]) { let n = 0; for(n of words) {} }'), [['n', 'u32']]);
+	assert.deepEqual(sourceKinds('function f(data: [f32, u32][]) { let v = 0.0, n = 0; for ([v, n] of data) {} }'),
+		[['v', 'f32'], ['n', 'u32']]);
+	assert.throws(() => sourceKinds('function f(data: f32[]) { let n = 0; for(n of data) {} }'), { code: 98016 });
+	assert.throws(() => sourceKinds('function f(data: number[]) { let n = 0; [n] = data; }'), { code: 98016 });
+	assert.throws(() => sourceKinds('function f(data: usize[]) { let n = -1; [n] = data; }'), { code: 98016 });
+});
+
+test('projection uses the verified async iterator type and rejects forged element widths', () => {
+	assert.deepEqual(sourceKinds('async function f(rows: AsyncIterable<u32>) { let n = 0; for await (n of rows) {} }'), [['n', 'u32']]);
+	assert.throws(() => sourceKinds('function f(a: number[]) { let n = 0; [n] = a as u32[]; }'), { code: 98016 });
+	assert.throws(() => sourceKinds('function f(v: { a: u32 }, key: string) { let n = 0; ({ [key]: n } = v); }'), { code: 98016 });
+});
+
+test('numeric reduce with a constant seed follows the same width rules as a loop', () => {
+	assert.deepEqual(sourceKinds('function f(words: u32[]) { return words.reduce((sum, w) => sum + w, 0); }'), [['sum', 'u32']]);
+	assert.deepEqual(sourceKinds('function f(words: readonly f32[]) { return words.reduce((sum, w) => sum + w, 0.0); }'), [['sum', 'f32']]);
+	assert.throws(() => sourceKinds('function f(words: f32[]) { return words.reduce((sum, w) => sum + w, 0); }'),
+		e => e.code === 98016 && e.node.name.text === 'sum');
+	assert.deepEqual(sourceKinds('function f(words: PackedArray<i64>) { return words.reduce((sum, w) => sum + w, 0); }'), [['sum', 'i64']]);
+});
+
+test('numeric reduce links the result to its accumulator and respects callback scope and method identity', () => {
+	assert.deepEqual(sourceKinds([
+		'function f(words: u32[]) {',
+		'  let last = -1;',
+		'  last = words.reduce((total, word) => {',
+		'    function separate() { return 0.5; }',
+		'    if (word) return total + word;',
+		'    return total;',
+		'  }, 0);',
+		'}',
+	].join('\n')), [['last', 'i64'], ['total', 'u32']]);
+	assert.deepEqual(sourceKinds('function f(words: u32[]) { return words.reduce<u64>((sum, w) => sum + w, 0); }'), []);
+	assert.deepEqual(sourceKinds('function f(items: { reduce<T>(cb: (x: T, y: u32) => T, init: T): T }) { return items.reduce((total, w) => total + w, 0); }'), []);
+});
+
+test('projections preserve arithmetic widths and do not guess at shifted tuple positions', () => {
+	assert.deepEqual(sourceKinds('function f(a: u8, b: u32) { let n = 0; for(n of [a + b]) {} }'), [['n', 'u32']]);
+	assert.throws(() => sourceKinds('function f(a: u8, b: f32) { let n = 0; for(n of [a + b]) {} }'), { code: 98016 });
+	assert.throws(() => sourceKinds('function f(a: u8, b: f32) { const list = [a + b]; let n = 0; for(n of list) {} }'), { code: 98016 });
+	assert.throws(() => sourceKinds('function f(p: [u32, u32], b: u8) { let n = 0; [, n] = [...p, b]; }'), { code: 98016 });
+	assert.deepEqual(sourceKinds('const word = 0xffffffff; let n = 0; ({word:n} = {word});'), [['n', 'u32']]);
+	assert.deepEqual(sourceKinds('function f(word: u32, maybe: u32 | undefined) { let n = 0, x = -1; [n = word,x = 0] = [undefined,maybe]; }'),
+		[['n', 'u32'], ['x', 'i64']]);
+});
