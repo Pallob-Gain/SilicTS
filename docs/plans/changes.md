@@ -3499,3 +3499,12 @@ including Math and binary storage signatures. The installed SDK, public CLI and
 emitted packages are unchanged. All nine focused preview and declaration tests
 passed. The ordinary TypeScript and projected declaration checks do not replace
 the pending step 4 SilicTS assignment, conversion and range checks.
+
+### N1 step 4 - source constants (2026-12-15)
+
+Bind the source constant resolver to the TypeScript checker and trusted builtins.
+Keep token spelling for contextual f32 rounding and exact 64-bit arithmetic.
+Calls, shadowed globals, JavaScript, and annotated variables cannot supply
+untyped constants. The seven focused tests cover imports, source diagnostics,
+cycles and long enum runs. This module is preparatory. The active type checker
+still uses its existing rules pending the complete machine mode.
