@@ -1380,7 +1380,15 @@ impl Machine<'_> {
     ) -> i32 {
         let tag = flags & 0x1ff;
         let dst = (flags >> 16 & 0xff) as usize;
+        #[cfg(feature = "profiling")]
+        let sample = match OP {
+            36 => self.native.profiler.buffer_reads.begin(0),
+            26 => self.native.profiler.buffer_reads.begin(1),
+            _ => None,
+        };
         let receiver = if OP == 81 { receiver } else { self.gc_operand(receiver) };
+        #[cfg(feature = "profiling")]
+        let checked = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
         let result = register(&self.registers, receiver).and_then(|owner| match OP {
             36 => buffers::read_index(owner, &index, true),
             26 => buffers::read_numeric_at(owner, (flags >> 10 & 15) as usize, &index, flags & (1 << 14) != 0),
@@ -1391,7 +1399,9 @@ impl Machine<'_> {
             Ok(value) => value,
             Err(error) => return self.trap(error),
         };
-        match aot::produced_scalar(&value, tag) {
+        #[cfg(feature = "profiling")]
+        let read = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
+        let status = match aot::produced_scalar(&value, tag) {
             Ok(bits) => {
                 *out = bits;
                 OK
@@ -1400,7 +1410,12 @@ impl Machine<'_> {
                 Ok(()) => status,
                 Err(error) => self.trap(error),
             },
+        };
+        #[cfg(feature = "profiling")]
+        if status != TRAP {
+            self.native.profiler.buffer_reads.finish(sample, checked, read);
         }
+        status
     }
 
     // The verified selector fixes the exact arity. Fetch both inputs
@@ -1484,8 +1499,15 @@ impl Machine<'_> {
     pub(super) fn fixed_read<const OP: u8, const SELECTOR: usize>(
         &mut self, dst: usize, window: usize, result: Option<(u32, &mut u64)>,
     ) -> i32 {
+        #[cfg(feature = "profiling")]
+        let sample = if OP == 54 { self.native.profiler.buffer_reads.begin(2) } else { None };
         let dst = self.gc_operand(dst);
-        match self.fixed_read_value::<OP>(SELECTOR, window) {
+        #[cfg(feature = "profiling")]
+        let checked = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
+        let value = self.fixed_read_value::<OP>(SELECTOR, window);
+        #[cfg(feature = "profiling")]
+        let read = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
+        let status = match value {
             Err(error) => self.trap(error),
             Ok(value) => match result {
                 Some((tag, out)) => self.commit_scalar(dst, value, tag, out),
@@ -1494,7 +1516,12 @@ impl Machine<'_> {
                     Err(error) => self.trap(error),
                 },
             },
+        };
+        #[cfg(feature = "profiling")]
+        if status != TRAP {
+            self.native.profiler.buffer_reads.finish(sample, checked, read);
         }
+        status
     }
 
     /// Deliver scalar bits from the result itself. Commit the managed value
@@ -1510,7 +1537,11 @@ impl Machine<'_> {
     ) -> i32 {
         // Keep the original BUFFER_OP and VALUE_OP collection points.
         // Neither scalar producer can grow retained storage.
+        #[cfg(feature = "profiling")]
+        let sample = if OPCODE == 54 { self.native.profiler.buffer_reads.begin(3) } else { None };
         let a = if matches!(OPCODE, 54 | 55) { self.gc_operand(a) } else { a };
+        #[cfg(feature = "profiling")]
+        let checked = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
         let mut compute = || -> Result<Value> {
             if OPCODE == 73 {
                 return self.checked_field(b, c, None);
@@ -1531,7 +1562,14 @@ impl Machine<'_> {
             Ok(value) => value,
             Err(error) => return self.trap(error),
         };
-        self.commit_scalar(a, value, tag, out)
+        #[cfg(feature = "profiling")]
+        let read = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
+        let status = self.commit_scalar(a, value, tag, out);
+        #[cfg(feature = "profiling")]
+        if status != TRAP {
+            self.native.profiler.buffer_reads.finish(sample, checked, read);
+        }
+        status
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]

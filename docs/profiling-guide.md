@@ -16,6 +16,12 @@ Storage is bounded by the package's 4,096-function limit and 32 active call fram
 
 For device performance comparisons, use the same application input and build settings, separate warm-up samples, and exclude serial logging from timed regions. [The native-call example](../examples/native-calls/README.md) compares direct helper calls, inline arithmetic, ordinary array mapping and an indexed loop. The interpreter remains useful for correctness comparisons; its timings do not predict native firmware performance.
 
+## Buffer reads
+
+With profiling enabled, `profile` reports four native buffer paths. The `index` and `data-view` rows use a scalar index. The `register` row covers a fixed operation with inputs in managed slots. The `general` row covers the older scalar result helper. A native loop that reads through an already checked pointer skips these helpers entirely.
+
+`calls` counts attempts. The first call and then every 64th call on each path is sampled. A trap adds no completed sample. Divide each cycle total by `samples` when nonzero. The guard covers the collection check, the read includes the receiver and bounds checks, and publication includes any required destination assignment. These intervals include timestamp costs and possible preemption. Host tests use nanoseconds. Resetting the profile clears the counters. Production builds omit the probes. Use the ordinary speed build for performance comparisons.
+
 ## Board sessions
 
 Use a private copy of [the session template](../tools/board-kit.example.json) under `out/`. The template covers the main, extended and async suites and an isolated placement comparison. Its full candidate commit, historical control capture and local USB identity must be supplied before a run. The control pin is the tested NG1 revision. The subsequent system-heap decision changed documentation only.

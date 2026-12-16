@@ -4104,3 +4104,7 @@ Both private verifiers and the host interpreter handle PRIMITIVE 26 through 30 f
 ### B0 changing-input references (2026-12-16)
 
 Provide C, C++ integer-counter and C++ double-counter versions. Host Clang built all three with warnings as errors and all 405 checksum rows matched across 27 rounds. Map and generator numbers are report-only. No ESP32-S3 timing inference.
+
+### Wave 2 numeric buffer probe (2026-12-16)
+
+The linked main image uses specialized indexed and register entries, so measuring only the general buffer helper would miss the active paths. Diagnostic builds sample the first attempt and every 64th subsequently per path, recording phases only on completed reads. Ordinary builds exclude all counters and clocks. Nine focused profiling checks passed, including signed offsets, trap behavior, aliased results, reset and register reads. Hardware attribution is pending.

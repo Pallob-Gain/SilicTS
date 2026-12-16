@@ -103,7 +103,7 @@ impl Stamp {
     }
 
     #[inline]
-    fn elapsed_at(self, end: Self) -> u64 {
+    pub(crate) fn elapsed_at(self, end: Self) -> u64 {
         #[cfg(target_os = "espidf")]
         {
             // Individual synchronous intervals are shorter than a full wrap.

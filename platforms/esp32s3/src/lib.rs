@@ -1479,6 +1479,10 @@ fn command(
         println!("console.info: Profile: inclusive active elapsed time (includes synchronous waits/preemption); await idle excluded; inlined helpers charged to caller; max_managed_depth={}", profile.max_call_depth);
         #[cfg(feature = "profiling")]
         {
+            for (path, calls, samples, [guard, read, publish]) in runtime.buffer_read_profile() {
+                println!("console.info: Buffer path={} calls={} samples={} guard_cycles={} read_cycles={} publish_cycles={}",
+                    path, calls, samples, guard, read, publish);
+            }
             for (outcome, count) in runtime.await_profile().outcomes() {
                 println!("console.info: Await outcome={} count={}", outcome, count);
             }

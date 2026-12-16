@@ -280,6 +280,11 @@ fn buffer_scalar_respects_checked_indices_and_modern_missing_values() {
             machine.assign(1, Value::Number(0.0)).unwrap();
             let mut bits = 77;
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            #[cfg(feature = "profiling")]
+            {
+                assert_eq!(uvm_aot_view_at_scalar(ctx, 2, 2 << 16, 11, &mut bits), OK);
+                assert_eq!(bits, 255f64.to_bits());
+            }
             assert_eq!(uvm_aot_buffer_get_scalar(ctx, 1, 7, 2 << 16, 11, &mut bits), OK);
             assert_eq!(bits, 255f64.to_bits());
             assert_eq!(machine.try_number(1), Some(255.0));
@@ -292,6 +297,10 @@ fn buffer_scalar_respects_checked_indices_and_modern_missing_values() {
             assert_eq!(uvm_aot_buffer_get_scalar(ctx, 2, 36, 2 << 16, 11, &mut bits), TRAP);
             assert_eq!(machine.try_bool(2), Some(false));
             assert_eq!(bits, 255f64.to_bits());
+            #[cfg(feature = "profiling")]
+            assert_eq!(machine.native.profiler.buffer_reads.rows()
+                .map(|(name, n, samples, _)| (name, n, samples)).collect::<Vec<_>>(),
+                [("register", 1, 1), ("general", 4, 1)]);
         });
     }
 }

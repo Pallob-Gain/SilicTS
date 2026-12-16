@@ -5,6 +5,8 @@
 
 #[cfg(feature = "profiling")]
 pub mod awaits;
+#[cfg(feature = "profiling")]
+mod buffer_reads;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FunctionProfile {
@@ -47,6 +49,7 @@ struct Activation {
 #[cfg(feature = "profiling")]
 #[derive(Default)]
 pub(super) struct State {
+    pub(crate) buffer_reads: buffer_reads::BufferReads,
     counters: Vec<Counters>,
     active: Vec<Activation>,
     max_depth: usize,
@@ -126,6 +129,7 @@ impl State {
     }
 
     fn reset(&mut self) {
+        self.buffer_reads = Default::default();
         for counters in &mut self.counters {
             *counters = Counters::default();
         }
