@@ -4082,3 +4082,7 @@ Add isolated cases for push/pop, string equality, clock reads, map iteration and
 ### N1 private integer Math (2026-12-16)
 
 Variadic extrema compare signed and unsigned winners before wrapping. Integer sign, rounding identities, imul and clz32 use width-specific operations. Eleven focused JS tests passed. Continue with nullable comparison guards, floating Math and public integration in later steps.
+
+### NG5-D overwrite and escaping record fixture (2026-12-16)
+
+Resolve an unknown MOVE length once in the existing overwrite function after its equality shortcut. The fixture generator now supplies the same layout and host triple as the linker. Its fixed IR went from 658 to 574 application helper sites across 20 functions (58 fewer const, 10 move, 2 set_bool, 14 set_number). The escaping-record alias, override, exception and instruction-budget comparison passed, along with the prelude test and two allocation checks. This counts emitted sites, not time saved.

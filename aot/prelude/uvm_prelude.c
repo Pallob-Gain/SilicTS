@@ -164,6 +164,7 @@ static __attribute__((noinline)) int32_t replace_string(void *ctx, uintptr_t *ch
 	int live = dst[0] == 3;
 	const uvm_sref *target = payload(dst);
 	if (live && uvm_str_eq(src, target)) return 0;
+	if (len == ~0u) len = byte_count(src);
 	uintptr_t before = *charge;
 	uintptr_t next = before - (live ? byte_count(target) : 0) + len;
 	if (next > before) {
@@ -179,8 +180,8 @@ static __attribute__((noinline)) int32_t replace_string(void *ctx, uintptr_t *ch
 // Never retain or release before a possible quota trap has been resolved.
 UVM_INLINE int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uvm_sref *src, uint32_t len, uint32_t fresh) {
-	if (len == ~0u) len = byte_count(src);
 	if (!fresh) return replace_string(ctx, charge, dst, src, len);
+	if (len == ~0u) len = byte_count(src);
 	if (len) {
 		int64_t room = uvm_aot_strings_grow(ctx, *charge + len);
 		if (room < 0) return (int32_t)-room;

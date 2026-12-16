@@ -31,7 +31,13 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 	try {
 		const source = await readFile(join(fixture, 'main.ts'), 'utf8');
 		await writeFile(join(scratch, 'test.uvm'), compileSource(source, { fileName: 'fixture.ts', packageVersion: 38 }));
-		execFileSync(emitter, ['test.uvm', '--emit-llvm', 'test.ll', '--fixed-shape'], { cwd: scratch, windowsHide: true });
+		// Match buildAot({fixedShape:true}). Omitting the layout measures
+		// the portable lowering instead of the native string operations.
+		const version = execFileSync('rustc', ['-vV'], { encoding: 'utf8', windowsHide: true });
+		const triple = /^host:\s*(\S+)/m.exec(version)?.[1];
+		if (!triple) throw new Error('Missing Rust host triple');
+		execFileSync(emitter, ['test.uvm', '--emit-llvm', 'test.ll', '--fixed-shape',
+			'--target-triple', triple, '--emit-layout', 'layout.h'], { cwd: scratch, windowsHide: true });
 		const report = helperCensus(await readFile(join(scratch, 'test.ll'), 'utf8'));
 		await writeFile(join(fixture, 'ir-baseline.json'), JSON.stringify(report, null, '\t') + '\n');
 		console.log(report.total, 'calls in', Object.keys(report.functions).length, 'functions');
