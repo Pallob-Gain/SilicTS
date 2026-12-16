@@ -20,7 +20,7 @@ const { files, report } = previewSdk();
 const lib = 'lib/silicts.d.ts';
 const sources = new Map([...files].map(([file, text]) => [file, ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true)]));
 
-test('7a covers the reviewed SDK inventory deterministically and only rewrites types', () => {
+test('7a covers the reviewed SDK inventory deterministically and preserves runtime names', () => {
 	assert.deepEqual(previewSdk(), { files, report });
 	let sites = 0;
 	for (const [file, src] of sources) {
@@ -37,7 +37,7 @@ test('7a covers the reviewed SDK inventory deterministically and only rewrites t
 		}
 		check(src);
 	}
-	assert.equal(sites, 1505);
+	assert.equal(sites, 1516);
 	assert.match(files.get('ssr/index.ts'), /typeof value !== 'number'/);
 	assert.match(files.get('canvas/index.ts'), /const number = Number\(value\)/);
 	assert.match(files.get('hardware/definitions.d.ts'), /\{ number: u8;/);
@@ -46,6 +46,21 @@ test('7a covers the reviewed SDK inventory deterministically and only rewrites t
 	assert.match(files.get('fs/types.ts'), /size: i64; mtimeMs: i64/);
 	assert.match(files.get('audio/encoded.ts'), /decodedFrames: u64/);
 	assert.match(files.get('websocket/client.ts'), /left: i64/);
+});
+
+test('machine expressions preserve validation and widen before scaling or extracting fields', () => {
+	const deadline = files.get('system/deadline.ts');
+	assert.match(deadline, /remainingMilliseconds\(deadline: i64\): int/);
+	assert.match(deadline, /if \(deadline <= now\) return 0;[\s\S]*i32\(1 \+ \(us - 1\) \/ 1000\)/);
+	assert.match(files.get('sntp/index.ts'), /i64\(data.readUInt32BE\(44\)\) \* 1000/);
+	const ws = files.get('websocket/client.ts');
+	assert.match(ws, /const info = i64\(frameHeader/);
+	assert.match(ws, /c.left < available \? int\(c.left\) : available/);
+	assert.match(files.get('canvas/index.ts'), /radius: f32 = 0/);
+	assert.match(files.get('audio/index.ts'), /bytes % 2 !== 0/);
+	assert.match(files.get('thread/index.ts'), /priority !== 0 && priority !== 1 && priority !== 2/);
+	assert.match(files.get('hardware/peripherals/rmt.ts'), /duration0 < 1 \|\| duration0 > 32767/);
+	assert.match(fs.readFileSync(path.join(sdk, 'audio/index.ts'), 'utf8'), /bytes % 1 !== 0/);
 });
 
 // Resolve only generated files in memory. Do not scan or type-check applications.
@@ -182,11 +197,10 @@ test('the complete generated SDK passes machine expression checks and preserves 
 		nativeSymbols: [registry.natives, registry.resources, registry.methods, registry.callbacks, registry.nativeMethods]
 			.flatMap(group => [...group.keys()]),
 	});
-	const result = previewMachineTypes(program, { builtins, numerics: 'machine', primitiveFile: path.join(sdk, 'primitives.d.ts') });
-	// Retain SDK migration advisories, but all numeric errors and even a
-	// warning on the caller (such as a lossy u64 -> f64) fail this probe.
-	const failures = result.diagnostics.filter(d => d.file === source || d.category === ts.DiagnosticCategory.Error);
-	assert.deepEqual(failures.map(d => [d.code, d.file?.fileName, d.messageText]), []);
+	const preview = pointer => previewMachineTypes(program, { builtins, pointer, numerics: 'machine', primitiveFile: path.join(sdk, 'primitives.d.ts') });
+	const result = preview(32);
+	for (const { diagnostics } of [result, preview(64)])
+		assert.deepEqual(diagnostics.map(d => [d.code, d.file?.fileName, d.messageText]), []);
 	assert.ok([...result.kinds.keys()].some(n => n.getSourceFile().fileName.endsWith('/http/client-core.ts')));
 	const calls = [...result.conversions].filter(([arg]) => arg.getSourceFile() === source &&
 		(ts.isCallExpression(arg.parent) || ts.isArrowFunction(arg.parent)));

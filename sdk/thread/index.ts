@@ -8,6 +8,11 @@ function timeout(value: number): number {
 		throw new Error('Thread timeout must be -1 (wait indefinitely) or 0..2147483647 milliseconds');
 	return value;
 }
+// Literal assertions at a call site are not a runtime check.
+function validateScheduling(core: number, priority: number): void {
+	if (core !== -1 && core !== 0 && core !== 1) throw new Error('Thread core must be auto, 0 or 1');
+	if (priority !== 0 && priority !== 1 && priority !== 2) throw new Error('Invalid thread priority');
+}
 function completed(value: boolean): asserts value {
 	if (!value) throw new Error('Thread operation timed out or the channel was closed');
 }
@@ -27,8 +32,7 @@ export class Thread {
 	static spawn<T>(callback: () => T & ThreadReturn<T>, options: ThreadOptions = {}): ThreadResult<Awaited<T>> {
 		const core = options.core === undefined || options.core === 'auto' ? -1 : options.core;
 		const priority = options.priority === undefined ? 1 : options.priority;
-		if (core !== -1 && core !== 0 && core !== 1) throw new Error('Thread core must be auto, 0 or 1');
-		if (priority !== 0 && priority !== 1 && priority !== 2) throw new Error('Invalid thread priority');
+		validateScheduling(core, priority);
 		return new ThreadResult<Awaited<T>>(native.spawn<T>(callback, core, priority));
 	}
 	/** Block only this real thread; its own async jobs also wait until this returns. */

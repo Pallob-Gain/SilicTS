@@ -199,7 +199,7 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 		const kind = result.kind;
 		if (isFloat(kind)) {
 			if (literal) continue;
-			const operands = b ? [[a, left], [b, right]] : [[a, left]];
+			const operands = info.operands ?? (b ? [[a, left], [b, right]] : [[a, left]]);
 			const typed = t => operands.some(([fact, n]) => fact.kind === t && !constant(n));
 			const real = operands.find(([, n]) => constant(n)?.family === 'floating');
 			// Operands of an arithmetic operation have no separate store.

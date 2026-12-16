@@ -1,6 +1,7 @@
 // SilicTS bounded TCP byte streams. Project license not selected.
 import * as native from '../net/native';
 import { timer } from '../system/index';
+import { remainingMilliseconds } from '../system/deadline';
 import type { NativeHandle, AddressInfo } from '../net/types';
 export interface ListenOptions { host?: string; port: number }
 export interface ConnectOptions { host: string; port: number; timeoutMs?: number }
@@ -23,7 +24,7 @@ export class Socket {
 		const bytes = typeof data === 'string' ? Buffer.from(data) : data;
 		let offset = 0;
 		while (offset < bytes.length) {
-			const remaining = deadline === 0 ? 0 : Math.ceil((deadline - timer.getMicroseconds()) / 1000);
+			const remaining = deadline === 0 ? 0 : remainingMilliseconds(deadline);
 			if (deadline !== 0 && remaining <= 0) throw new Error('TCP write deadline exceeded');
 			const written = await native.tcpWrite(this.handle, bytes.subarray(offset, offset + 4096), remaining);
 			if (written <= 0) throw new Error('Socket write made no progress');

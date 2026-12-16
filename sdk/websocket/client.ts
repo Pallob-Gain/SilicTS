@@ -8,6 +8,7 @@
 // of the same logic.
 import { connect as connectTls } from '../tls/index';
 import { timer } from '../system/index';
+import { remainingMilliseconds } from '../system/deadline';
 import { timeout, validClose, utf8, closePayload } from './common';
 import type { Message } from './common';
 import { clientFrame, clientHandshake, clientHandshakeReply, frameHeader } from './native/index';
@@ -86,11 +87,10 @@ const REPLY_BYTES = 8192;
 const CONTINUATION = 0, TEXT = 1, BINARY = 2, CLOSE = 8, PING = 9, PONG = 10;
 /** Payload bytes per outgoing frame, so a frame fits the 64 KiB native result bound. */
 const FRAME_PAYLOAD = 65522;
-const MAX_SEND_BYTES = 1048576;
 /** Messages for frameHeader's negative results; -5 closes with 1009, the rest with 1002. */
 const FRAME_ERRORS = ['', 'The server used a WebSocket extension that was not offered', 'The server masked a WebSocket frame',
 	'Noncanonical WebSocket length', 'Invalid or noncanonical WebSocket length', 'WebSocket message exceeds its configured bound',
-	'Invalid WebSocket control frame', 'Invalid WebSocket opcode'];
+	'Invalid WebSocket control frame', 'Invalid WebSocket opcode', 'Invalid WebSocket header length'];
 
 /**
  * The connection's state, which is also the object handed to the caller: its
@@ -137,7 +137,7 @@ function bounded(value: number, minimum: number, maximum: number, message: strin
 	return value;
 }
 function remaining(deadline: number): number {
-	const value = Math.ceil((deadline - timer.getMicroseconds()) / 1000);
+	const value = remainingMilliseconds(deadline);
 	if (value <= 0) throw new Error('WebSocket handshake timed out');
 	return Math.min(value, 60000);
 }
@@ -188,6 +188,7 @@ export async function open(stream: Stream, host: string, options: ClientOptions 
 		}
 		if (!result.startsWith('+')) throw new Error(result.substring(1));
 		const cut = result.indexOf('\n'), end = parseInt(result.substring(1, cut), 10);
+		if (!Number.isFinite(end) || end < 4 || end > length) throw new Error('Invalid WebSocket handshake reply offset');
 		const c: Connection = {
 			protocol: result.substring(cut + 1), closed: false, closeCode: 1006, closeReason: '',
 			stream, maxMessageBytes: maximum, closing: false, closeSent: false, receiving: false, pendingWrites: 0,
@@ -230,7 +231,7 @@ async function write(c: Connection, opcode: number, payload: Buffer, timeoutMs: 
 		if (c.closed || c.closeSent) throw new Error('WebSocket is closed');
 		let offset = 0;
 		do {
-			const left = deadline === 0 ? 0 : Math.ceil((deadline - timer.getMicroseconds()) / 1000);
+			const left = deadline === 0 ? 0 : remainingMilliseconds(deadline);
 			if (deadline !== 0 && left <= 0) {
 				if (offset !== 0) await terminate(c);
 				throw new Error('WebSocket send timed out');
@@ -250,7 +251,7 @@ async function write(c: Connection, opcode: number, payload: Buffer, timeoutMs: 
 async function sendMessage(c: Connection, opcode: number, bytes: Buffer, timeoutMs: number): Promise<void> {
 	timeout(timeoutMs);
 	if (c.closed || c.closing) throw new Error('WebSocket is closed');
-	if (bytes.length > MAX_SEND_BYTES) throw new Error('WebSocket message exceeds 1 MiB');
+	// All inputs are now Buffers. Their backing allocation already enforces the 1 MiB limit.
 	await write(c, opcode, bytes, timeoutMs);
 }
 async function ping(c: Connection, data: Buffer, timeoutMs: number): Promise<void> {
@@ -281,8 +282,10 @@ function problem(c: Connection, message: string, code: number): number {
  * already checked) into `info`; -1 on a fragmentation error or an oversized
  * message.
  */
-function begin(c: Connection, info: number): number {
-	const opcode = Math.floor(info / 16) % 16, size = Math.floor(info / 512);
+function begin(c: Connection, info: number, flags: number): number {
+	// Only the low nine bits are flags. A bitwise shift of the full header
+	// would truncate the high payload bits on the current UVM38 target.
+	const opcode = (flags >> 4) & 15, size = (info - flags) / 512;
 	if (opcode >= CLOSE) {
 		c.controlLength = 0;
 	} else if (opcode === CONTINUATION) {
@@ -301,7 +304,7 @@ function begin(c: Connection, info: number): number {
 		c.message.copy(larger, 0, 0, c.length);
 		c.message = larger;
 	}
-	c.opcode = opcode; c.final = Math.floor(info / 256) % 2 === 1; c.left = size; c.inFrame = true;
+	c.opcode = opcode; c.final = (flags & 256) !== 0; c.left = size; c.inFrame = true;
 	return 0;
 }
 /**
@@ -315,13 +318,16 @@ function parse(c: Connection): number {
 		if (!c.inFrame) {
 			// Gather up to 10 header bytes (a header may span reads) and decode them natively.
 			const old = c.headLength, have = old + input.copy(c.head, old, at, size);
+			// Native frameHeader packs a 32-bit length and 9 flag bits exactly in f64.
 			const info = Number(frameHeader(c.head, u32(have)));
 			if (info === 0) { c.headLength = have; c.inputAt = size; return 0; }
 			if (info < 0) return problem(c, FRAME_ERRORS[-info], info === -5 ? 1009 : 1002);
-			c.headLength = 0; c.inputAt = at + info % 16 - old;
-			if (begin(c, info) < 0) return -1;
+			const flags = info & 511;
+			c.headLength = 0; c.inputAt = at + (flags & 15) - old;
+			if (begin(c, info, flags) < 0) return -1;
 		} else {
-			const take = c.left < size - at ? c.left : size - at;
+			const available = size - at;
+			const take = c.left < available ? c.left : available;
 			if (c.opcode >= CLOSE) c.controlLength += input.copy(c.control, c.controlLength, at, at + take);
 			else if (!c.closing) c.length += input.copy(c.message, c.length, at, at + take);
 			c.inputAt = at + take;
@@ -333,7 +339,7 @@ function parse(c: Connection): number {
 }
 /** Read the next chunk; false at EOF. A read timeout throws and keeps the partial frame. */
 async function fill(c: Connection, deadline: number): Promise<boolean> {
-	const left = deadline === 0 ? 0 : Math.ceil((deadline - timer.getMicroseconds()) / 1000);
+	const left = deadline === 0 ? 0 : remainingMilliseconds(deadline);
 	if (deadline !== 0 && left <= 0) throw new Error('WebSocket receive timed out');
 	let chunk = c.input;
 	try { chunk = await c.stream.read(4096, Math.min(left, 60000)); }
@@ -413,7 +419,7 @@ async function close(c: Connection, code: number, reason: string, timeoutMs: num
 		const deadline = timer.getMicroseconds() + boundedTimeout * 1000;
 		await write(c, CLOSE, payload, boundedTimeout);
 		if (!c.receiving) {
-			try { while (await take(c, Math.max(1, Math.ceil((deadline - timer.getMicroseconds()) / 1000))) !== null) {} } catch (_) {}
+			try { while (await take(c, Math.max(1, remainingMilliseconds(deadline))) !== null) {} } catch (_) {}
 		} else {
 			while (!c.closed && timer.getMicroseconds() < deadline)
 				await new Promise<void>(resolve => setTimeout(resolve, 5));

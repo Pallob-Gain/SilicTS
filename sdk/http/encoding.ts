@@ -1,9 +1,25 @@
 // SilicTS bounded URL/form decoding. Project license not selected.
+
 export class HttpError {
 	readonly name = 'HttpError';
 	constructor(public status: number, public message: string) {}
 }
 export interface Fields { [name: string]: string | undefined }
+// Only decimal digits are allowed in HTTP framing. Return -1 for invalid
+// syntax and -2 for overflow so callers retain their own protocol errors.
+export function decimal(value: string): number {
+	if (value.length === 0) return -1;
+	let length = 0;
+	for (let index = 0; index < value.length; index++) {
+		const code = value.charCodeAt(index);
+		if (code < 48 || code > 57) return -1;
+		const digit = code - 48;
+		// Check before multiplying, including the last digit of INT32_MAX.
+		if (length > 214748364 || (length === 214748364 && digit > 7)) return -2;
+		length = length * 10 + digit;
+	}
+	return length;
+}
 function hex(code: number): number {
 	if (code >= 48 && code <= 57) return code - 48;
 	if (code >= 65 && code <= 70) return code - 55;

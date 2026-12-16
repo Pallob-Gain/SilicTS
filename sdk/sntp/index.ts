@@ -10,6 +10,7 @@ import { lookup } from '../net/index';
 // The native call alone: importing @silicts/tls would link its socket classes.
 import { tlsSetTime } from '../net/native';
 import { timer } from '../system/index';
+import { remainingMilliseconds } from '../system/deadline';
 
 export interface QueryOptions {
 	/** Server UDP port, 1..65535; default 123. */
@@ -61,9 +62,9 @@ export async function query(server: string, options: QueryOptions = {}): Promise
 				request[index] = seed & 255;
 			}
 			await socket.send(request, { address, port }, timeoutMs);
-			const began = timer.getMicroseconds();
+			const deadline = timer.getMicroseconds() + timeoutMs * 1000;
 			while (true) {
-				const left = timeoutMs - Math.floor((timer.getMicroseconds() - began) / 1000);
+				const left = remainingMilliseconds(deadline);
 				if (left <= 0) break;
 				let packet: Datagram | null = null;
 				try {
@@ -100,7 +101,10 @@ function answer(packet: Datagram, request: Buffer, address: string, port: number
 	// NTP seconds wrap in February 2036; a small count belongs to the next era.
 	const raw = data.readUInt32BE(40);
 	const seconds = raw < UNIX_EPOCH ? raw + 4294967296 : raw;
-	const fraction = data.readUInt32BE(44);
-	const time = (seconds - UNIX_EPOCH) * 1000 + Math.floor(fraction / 4294967.296);
+	// A fractional second is in units of 2^-32. Widen before multiplying
+	// and divide an exact multiple so both numeric models truncate equally.
+	const scaled = data.readUInt32BE(44) * 1000;
+	const milliseconds = (scaled - scaled % 4294967296) / 4294967296;
+	const time = (seconds - UNIX_EPOCH) * 1000 + milliseconds;
 	return time >= EARLIEST_TIME && time < LATEST_TIME ? time : 0;
 }

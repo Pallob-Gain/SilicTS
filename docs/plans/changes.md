@@ -3974,3 +3974,9 @@ Preserve concrete numeric kinds in generated SSR, shared storage, Math and callb
 When the owner holds no lock and has no adopted Promises, skip their scans. Keep exact checks for positive counts and heal stale hints conservatively. Cache a direct owner-only probe for the ESP checkpoint. Cancellation and watchdog checks stay independent. The profiling counters now distinguish repeated general continuations from new sites and exclude queued pruning from the inline interval.
 
 69 focused Rust tests passed with profiling and threading. The ordering and wakeup group passed all seven cases before replacing the platform callback wrapper with the direct C pointer. The owner hook has dedicated due/idle tests. The ES3C28P profiling image linked and passed verification. Assembly confirmed the native callback address and removed the wrapper. The profile application went from 634,368 to 634,336 bytes. No board timings, IRAM placement change or physical run.
+
+### N1 machine SDK widths and arithmetic (2026-12-16)
+
+The 84-file generated SDK passes the machine checker on 32- and 64-bit targets with zero diagnostics, down from 93 warnings. The gate now checks warnings as well as errors. Use checked conversions after validation, keep packed WebSocket headers and NTP intermediates wide, round positive deadlines up to milliseconds, and bound HTTP lengths before arithmetic. HTTP Content-Length now accepts decimal digits only. Local facts survive lazy initialization when both paths agree. The range analysis handles variadic extrema without converting intermediate selections.
+
+All 41 focused numeric, framing and deadline tests and five selected UVM38 application checks passed. The active SDK still uses UVM38 numeric rules. The public conversion waits for UVM39 verification and native execution. No physical measurements were taken.

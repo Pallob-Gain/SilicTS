@@ -2,6 +2,7 @@
 import * as native from '../net/native';
 import type { NativeHandle } from '../net/types';
 import { timer } from '../system/index';
+import { remainingMilliseconds } from '../system/deadline';
 import { HttpError } from '../http/encoding';
 import type { Request, Response } from '../http/index';
 import { timeout, validClose, utf8, closePayload } from './common';
@@ -58,7 +59,7 @@ export class WebSocket {
 	private writeTail: Promise<void> = Promise.resolve();
 	private input = Buffer.alloc(0);
 	private inputAt = 0;
-	private peerCode = 1006;
+	private peerCode: number = 1006;
 	private peerReason = '';
 	constructor(private handle: NativeHandle, readonly protocol = '', readonly maxMessageBytes = 4096) {
 		if (!Number.isFinite(this.maxMessageBytes) || this.maxMessageBytes % 1 !== 0 || this.maxMessageBytes < 1 || this.maxMessageBytes > 16384)
@@ -70,7 +71,7 @@ export class WebSocket {
 	get closeReason(): string { return this.peerReason; }
 	private remaining(deadline: number): number {
 		if (deadline === 0) return 0;
-		const remaining = Math.ceil((deadline - timer.getMicroseconds()) / 1000);
+		const remaining = remainingMilliseconds(deadline);
 		if (remaining <= 0) throw new Error('WebSocket receive timed out');
 		return Math.min(60000, remaining);
 	}
@@ -145,7 +146,7 @@ export class WebSocket {
 		try { await this.frame(9, data, true, timeoutMs); }
 		catch (error) { await this.terminate(); throw error; }
 	}
-	private async fail(message: string, code = 1002): Promise<Error> {
+	private async fail(message: string, code: number = 1002): Promise<Error> {
 		try {
 			if (!this.closing && !this.terminated) {
 				this.closing = true;

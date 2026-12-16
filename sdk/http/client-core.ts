@@ -1,6 +1,7 @@
 // SilicTS bounded outbound HTTP/1.x framing. Project license not selected.
 import { timer } from '../system/index';
-import { headerName } from './encoding';
+import { remainingMilliseconds } from '../system/deadline';
+import { decimal as parseDecimal, headerName } from './encoding';
 
 export interface Headers { [name: string]: string | undefined }
 export interface RequestOptions {
@@ -23,7 +24,7 @@ export interface PreparedRequest {
 }
 
 export function remaining(deadline: number): number {
-	const value = Math.ceil((deadline - timer.getMicroseconds()) / 1000);
+	const value = remainingMilliseconds(deadline);
 	if (value <= 0) throw new Error('HTTP request deadline exceeded');
 	return Math.min(value, 60000);
 }
@@ -150,13 +151,10 @@ function parseHeader(line: string, headers: Headers, trailer: boolean): void {
 	headers[name] = value;
 }
 function decimal(value: string): number {
-	if (value.length < 1 || value.length > 10) throw new Error('Invalid HTTP Content-Length');
-	for (let index = 0; index < value.length; index++) {
-		const code = value.charCodeAt(index);
-		if (code < 48 || code > 57) throw new Error('Invalid HTTP Content-Length');
-	}
-	const length = Number(value);
-	if (length > 2147483647) throw new Error('HTTP body length exceeds 2 GiB');
+	if (value.length > 10) throw new Error('Invalid HTTP Content-Length');
+	const length = parseDecimal(value);
+	if (length === -1) throw new Error('Invalid HTTP Content-Length');
+	if (length === -2) throw new Error('HTTP body length exceeds 2 GiB');
 	return length;
 }
 function tokenCode(code: number): boolean {
@@ -199,8 +197,9 @@ function chunkLength(line: string): number {
 		const code = line.charCodeAt(index);
 		const digit = code >= 48 && code <= 57 ? code - 48 : code >= 65 && code <= 70 ? code - 55 : code >= 97 && code <= 102 ? code - 87 : -1;
 		if (digit < 0) break;
+		// INT32_MAX is 0x7fffffff. Reserve the final nibble before shifting.
+		if (index >= 8 || length > 0x07ffffff) throw new Error('HTTP chunk length exceeds its limit');
 		length = length * 16 + digit;
-		if (length > 2147483647 || index >= 8) throw new Error('HTTP chunk length exceeds its limit');
 	}
 	if (index === 0) throw new Error('Invalid HTTP chunk length');
 	// Extensions do not change framing. Validate bounded token/quoted-string
@@ -266,8 +265,8 @@ export class ClientStreamResponse {
 		return true;
 	}
 	private consume(length: number): void {
+		if (length > 2147483647 - this.total) throw new Error('HTTP response body exceeds 2 GiB');
 		this.total += length;
-		if (this.total > 2147483647) throw new Error('HTTP response body exceeds 2 GiB');
 		if (this.mode === 'length') this.left -= length;
 		if (this.mode === 'chunked') { this.chunkLeft -= length; if (this.chunkLeft === 0) this.chunkEnd = true; }
 	}

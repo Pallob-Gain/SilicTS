@@ -7,7 +7,7 @@ import { render } from '../ssr/index';
 import type { Component } from '../ssr/index';
 import { timer } from '../system/index';
 import { info as resourceInfo, read as readResource } from '../resources/index';
-import { fields, headerName, HttpError } from './encoding';
+import { decimal, fields, headerName, HttpError } from './encoding';
 import type { Fields } from './encoding';
 export { HttpError } from './encoding';
 export interface ListenOptions { host?: string; port: number }
@@ -31,8 +31,8 @@ export class Request {
 	async bytes(): Promise<Buffer> {
 		if (this.consumed) throw new HttpError(400, 'Request body already consumed');
 		this.consumed = true;
-		const length = Number(this.headers['content-length'] ?? '0');
-		if (!Number.isFinite(length) || length % 1 !== 0 || length < 0 || length > 16384) throw new HttpError(413, 'Invalid bounded request body length');
+		const length = decimal(this.headers['content-length'] ?? '0');
+		if (length < 0 || length > 16384) throw new HttpError(413, 'Invalid bounded request body length');
 		const bytes = Buffer.alloc(length);
 		let size = 0;
 		while (true) {

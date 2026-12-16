@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { migrateExpression } from './numeric-sdk-expressions.mjs';
 import { machinePrimitiveDeclarations } from '../compiler/numeric-declarations.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
@@ -18,7 +19,7 @@ const output = path.join(root, 'out', 'n1');
 const rules = {
 	audio: {
 		int: 'volume timeoutMs write percent value checkedVolume decibels bytes audioWrite encodedWrite',
-		u32: 'sampleRate bufferedBytes underruns stackFree rate', u8: 'channels levels',
+		u32: 'sampleRate bufferedBytes underruns stackFree rate', u8: 'channels levels checkedChannels',
 		u64: 'encodedBytes decodedFrames playedFrames',
 	},
 	canvas: {
@@ -38,7 +39,7 @@ const rules = {
 		f32: 'duty readPwmDuty readMotorDuty readDuty initialDuty',
 	},
 	http: {
-		int: 'port timeoutMs maxBytes remaining timeout defaultPort bodyLength limit decimal index whitespace extensionToken extensionQuote chunkLength constructor.status left length hex status.code',
+		int: 'port timeoutMs maxBytes remaining timeout code defaultPort bodyLength limit decimal index whitespace extensionToken extensionQuote chunkLength constructor.status left length hex status.code',
 		i64: 'deadline', u16: 'tokenCode.code ResponseHead.status hex.code',
 	},
 	https: { int: 'port' },
@@ -58,22 +59,22 @@ const rules = {
 	resources: { int: 'id byteLength offset maximum', u32: 'checksum' },
 	sntp: { int: 'QueryOptions.port attempts timeoutMs value minimum maximum bounded', i64: 'query sync answer', u16: 'answer.port' },
 	ssr: { N: 'Child value', int: 'index' },
-	system: { i64: 'getMicroseconds', int: 'timeoutMs' },
-	tcp: { int: 'port timeoutMs' },
+	system: { i64: 'getMicroseconds deadline', int: 'timeoutMs remainingMilliseconds' },
+	tcp: { int: 'port timeoutMs maxBytes' },
 	thread: { int: 'value timeout milliseconds core priority timeoutMs capacity', N: 'SharedScalar' },
 	'timers.d.ts': { int: 'delayMs', u32: 'setTimeout setInterval id requestAnimationFrame', f64: 'time' },
 	tls: { int: 'port timeoutMs', i64: 'epochMilliseconds' },
 	touch: { u8: 'address reset interrupt' },
-	udp: { int: 'BindOptions.port Peer.port value minimum', u16: 'Datagram.port' },
+	udp: { int: 'BindOptions.port Peer.port value minimum maxBytes', u16: 'Datagram.port' },
 	'ui.d.ts': {
 		NativeNumeric: 'StateScalar', int: 'N StateRepeat', u32: 'ColorValue',
 		f32: 'flex fontSize padding gap width height value', u8: 'borderRadius borderWidth',
 	},
-	video: { u16: 'width height', u32: 'widget', int: 'bytes playMjpeg start findMarker' },
+	video: { u16: 'width height', u32: 'widget', int: 'bytes playMjpeg maximumFrames start findMarker' },
 	web: { int: 'index' },
 	websocket: {
-		int: 'maxBytes timeoutMs maxMessageBytes port code pendingWrites inputAt headLength length controlLength value minimum maximum bounded remaining problem begin parse size validateUpgrade count available',
-		u16: 'closeCode failureCode', i64: 'left deadline info', u8: 'opcode kind',
+		int: 'maxBytes timeoutMs maxMessageBytes port code pendingWrites inputAt headLength length controlLength value minimum maximum bounded remaining problem begin parse size validateUpgrade count available flags',
+		u16: 'closeCode failureCode peerCode fail.code problem.code', i64: 'left deadline info', u8: 'opcode kind',
 	},
 	widgets: { int: 'maxLength selected minYear maxYear capacity', f32: 'points minimum maximum data value', u16: 'width height' },
 	wifi: { int: 'channel maxClients timeoutMs' },
@@ -242,6 +243,7 @@ function migrate(file, text, report) {
 	}
 	function visit(node) {
 		if (node.end <= primitiveEnd) return;
+		if (migrateExpression(file, node, lookup.get(group), edit, replace)) return;
 		if (file === 'ssr/index.ts' || file === 'thread/types.ts') domainTypes(node);
 		if (file === 'canvas/index.ts' && ts.isParameter(node) && node.parent.name?.text === 'emit' &&
 			!node.type && node.initializer && ts.isNumericLiteral(node.initializer)) {
@@ -281,7 +283,7 @@ function migrate(file, text, report) {
 	}
 	visit(src);
 	let cursor = 0, result = '';
-	for (const { start, end, replacement } of edits) {
+	for (const { start, end, replacement } of edits.sort((a, b) => a.start - b.start)) {
 		if (start < cursor) throw new Error('Overlapping edits in ' + file);
 		result += text.slice(cursor, start) + replacement;
 		cursor = end;

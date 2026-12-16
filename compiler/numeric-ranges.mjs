@@ -1,7 +1,7 @@
 // SilicTS per-function flow analysis for source diagnostics only. Project license not selected.
 // Facts do not leave the source checker. In particular no range is emitted to a package.
 import ts from 'typescript';
-import { constantType, convertConstant, defaultType, isFloat, numericTypes, refineInteger,
+import { constantType, convertConstant, defaultType, extremumFact, isFloat, numericTypes, refineInteger,
 	ringLeaf, ringOperation, storageType, transfer, typeFact } from './numeric-rules.mjs';
 import { cast, comparison, contains, equal, hull, join, layout, min, max,
 	refine, singleton, thresholds, widen, width } from './numeric-facts.mjs';
@@ -321,6 +321,18 @@ export function analyzeNumericRanges(sourceFile, options) {
 			return;
 		}
 		const [a, b] = args;
+		if ((id.math === 'min' || id.math === 'max') && args.length > 2 && args.every(Boolean) && kind(node)) {
+			const target = kind(node);
+			const inputs = args.map((fact, i) => {
+				const c = constant(node.arguments[i]);
+				if (!c) return fact;
+				const k = constantType(c, target, { op: id.math, pointer, destination: target });
+				return singleton(convertConstant(c, k, pointer));
+			});
+			const result = extremumFact(id.math, inputs, target, pointer);
+			operations.set(node, { op: id.math, result, operands: inputs.map((fact, i) => [fact, node.arguments[i]]) });
+			return result;
+		}
 		if (id.math && a && args.length <= 2) {
 			if (['pow', 'imul'].includes(id.math) && !b) return;
 			return operation(node, id.math, node.arguments[0], node.arguments[1], a, b);
@@ -371,8 +383,14 @@ export function analyzeNumericRanges(sourceFile, options) {
 			}
 			const a = evaluate(node.left, env);
 			if (op === '??' || op === '??=' || op === '||=' || op === '&&=') {
-				evaluate(node.right, env);
-				env.clear();
+				// The left side always runs. The right side can run or be
+				// skipped, including a conditional store to the left place.
+				const skipped = new Map(env);
+				const b = evaluate(node.right, env);
+				if (op !== '??') write(env, node.left, cast(b, kind(node.left), pointer), node.right);
+				replace(env, join(skipped, env));
+				const result = kind(node);
+				if (result) return hull(cast(a, result, pointer), cast(b, result, pointer));
 				return;
 			}
 			const b = evaluate(node.right, env);

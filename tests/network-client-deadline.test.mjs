@@ -1,25 +1,30 @@
 // SilicTS partial-write deadlines. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import ts from 'typescript';
+
+function sdk(name, imports = {}) {
+	const source = readFileSync(new URL('../sdk/' + name + '.ts', import.meta.url), 'utf8');
+	const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
+	const exports = {};
+	new Function('require', 'exports', js)(id => imports[id] ?? assert.fail(id), exports);
+	return exports;
+}
+function clock(getMicroseconds) {
+	const system = { timer: { getMicroseconds } };
+	return { '../system/index': system, '../system/deadline': sdk('system/deadline', { './index': system }) };
+}
 
 // Run the ordinary SDK adapter against a deterministic short-writing native
 // boundary. Real TCP/verified TLS peers are covered by network-client.test.mjs;
 // OS socket buffers cannot deterministically force one-byte partial writes.
 async function socket(kind) {
-	const source = await readFile(new URL(`../sdk/${kind}/index.ts`, import.meta.url), 'utf8');
-	const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 	let now = 0;
-	const calls = [], exports = {};
+	const calls = [];
 	const native = { async [`${kind}Write`](handle, bytes, timeout) { calls.push({ handle, bytes: Buffer.from(bytes), timeout }); now += 4000; return 1; } };
-	const require = name => {
-		if (name === '../net/native') return native;
-		if (name === '../system/index') return { timer: { getMicroseconds: () => now } };
-		throw new Error(`Unexpected SDK dependency ${name}`);
-	};
-	new Function('require', 'exports', js)(require, exports);
-	return { value: new exports.Socket(1), calls };
+	const { Socket } = sdk(kind + '/index', { ...clock(() => now), '../net/native': native });
+	return { value: new Socket(1), calls };
 }
 
 for (const kind of ['tcp', 'tls']) {
@@ -40,11 +45,8 @@ for (const kind of ['tcp', 'tls']) {
 // A live media body may outlive connection setup; each streaming read still
 // shares one bounded deadline across every chunk-header/body/trailer read.
 async function liveResponse(parts, setupMs = 10) {
-	const source = await readFile(new URL('../sdk/http/client-core.ts', import.meta.url), 'utf8');
-	const js = ts.transpileModule(source, {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;
-	let now=0,closed=false,delay=0;const exports={};
-	const require=name=>name==='../system/index'?{timer:{getMicroseconds:()=>now}}:name==='./encoding'?{headerName:value=>value.toLowerCase()}:assert.fail(name);
-	new Function('require','exports',js)(require,exports);
+	let now=0,closed=false,delay=0;
+	const exports = sdk('http/client-core', { ...clock(() => now), './encoding': sdk('http/encoding') });
 	const socket={async write(){},async close(){closed=true;},async read(){now+=delay;return parts.shift()??Buffer.alloc(0);}};
 	const response=await exports.executeStream(exports.prepare({host:'localhost',timeoutMs:setupMs},80),async()=>socket);
 	return {response,advance:us=>{now+=us;},delay:us=>{delay=us;},closed:()=>closed};

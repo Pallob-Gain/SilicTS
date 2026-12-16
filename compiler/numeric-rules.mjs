@@ -613,6 +613,19 @@ function floatTransfer(op, a, b, kind) {
 	return { kind, lo, hi, mayNaN, integral, single: kind === 'f32' };
 }
 
+// Select the mathematical extremum before the one final conversion.
+// A binary fold that converts an intermediate minimum from -1 to u64
+// can incorrectly conclude that min(-1, u64Value, 5) fits in a byte.
+export function extremumFact(op, args, kind, pointer) {
+	if (!isFloat(kind)) {
+		const bounds = args.reduce((a, b) => exactRange(op, a, b));
+		const full = typeFact(kind, pointer);
+		return contains(full, bounds) ? { kind, ...bounds } : full;
+	}
+	// Float conversion is monotone. Preserve the NaN arm of every input.
+	return args.map(a => castFact(a, kind, pointer)).reduce((a, b) => floatTransfer(op, a, b, kind));
+}
+
 // §12.4. Keep the shift count in its own kind. For >>> an input with negative
 // values is handled as a separate case before conversion to unsigned.
 export function transfer({ op, a, b, to, pointer = 32, floatDefault = 'f64' }) {

@@ -162,7 +162,7 @@ function factory() {
 			fillSent = strokeSent = '#000000'; fillOwner = strokeOwner = this;
 		}
 		isContextLost(): boolean { return !native.mounted(this.handle); }
-		roundRect(x: number, y: number, width: number, height: number, radius = 0): void {
+		roundRect(x: number, y: number, width: number, height: number, radius: number = 0): void {
 			if (!Number.isFinite(radius) || radius < 0) throw new Error('Canvas radius must be nonnegative');
 			const reverse = (width < 0) !== (height < 0);
 			if (width < 0) { x += width; width = -width; }

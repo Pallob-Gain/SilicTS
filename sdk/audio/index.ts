@@ -65,12 +65,17 @@ function constructor(): (handle: NativeAudioHandle, rate: number, simulated: boo
 	}
 	return (handle: NativeAudioHandle, rate: number, simulated: boolean) => new Device(handle, rate, simulated);
 }
+// Validate the actual argument even when a caller asserts a literal type.
+function checkedChannels(value: number): number {
+	if (value !== 1) throw new Error('Audio requires mono signed 16-bit little-endian PCM');
+	return value;
+}
 /** Open the build-selected board codec. One device owns its I2S controller. */
 export async function open(options: AudioOptions = {}): Promise<AudioDevice> {
 	const rate = options.sampleRate ?? 16000, channels = options.channels ?? 1, percent = options.volume ?? 25;
 	if (rate !== 8000 && rate !== 16000 && rate !== 32000 && rate !== 44100 && rate !== 48000) throw new Error('Unsupported audio sample rate');
-	if (channels !== 1) throw new Error('Audio requires mono signed 16-bit little-endian PCM');
+	const mono = checkedChannels(channels);
 	volume(percent);
 	const create = construct ?? (construct = constructor());
-	return create(await native.audioOpen(rate, channels, percent), rate, native.isSimulated());
+	return create(await native.audioOpen(rate, mono, percent), rate, native.isSimulated());
 }
