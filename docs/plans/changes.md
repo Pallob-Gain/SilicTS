@@ -4120,3 +4120,7 @@ Trace the saved length back to the same fixed view and both counter uses to one 
 ### B0 native string controls (2026-12-16)
 
 The new isolated program exercises changing equalities including a colliding pair, fixed-length resets, and integer and fractional labels. The simulator passed all 189 observations across 27 rounds. Three host Clang builds passed 567 checksums. The board package compiled. Verify floating-point to_chars availability on Xtensa before using the C++ reference on the target.
+
+### B0 NG3 and NG5 dispatch workload (2026-12-16)
+
+Decode 16 typed messages covering eight event names per round. Time the two ways of routing predecoded messages separately. The ES3C28P package compiled and all 54 simulator and 162 native host checks matched. Verify the timing separately on the target.
