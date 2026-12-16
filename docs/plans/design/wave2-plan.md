@@ -161,9 +161,9 @@ rename.
 ### Merge order
 
 1. Base pin.
-2. T1.
+2. T1 and its dependent link cache are deferred by the user. Proceed directly to the revised [numeric wave order](numeric/waves.md#83-merge-order-for-wave-2).
 3. NG5-0.
-4. T5, T2a, T3, T4.
+4. T5, T3, T4.
 5. Benchmark cases and floor sources for every stage; NG3.0; NG4.0.
 6. NG3.1.
 7. F1.
@@ -189,7 +189,7 @@ rename.
 27. NG4.6.
 28. NG4.7a.
 29. Stretch items.
-30. T6, T2b, T7.
+30. T6, T7.
 31. Image freeze, then one overnight board session, then attribution.
 32. NG4.7b and the records.
 

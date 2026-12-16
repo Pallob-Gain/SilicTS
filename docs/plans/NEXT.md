@@ -38,7 +38,7 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 1. Keep the accepted integer-loop implementation as the control. Its compiler now skips guarded copies for simple fills that still convert the counter for a boxed collection write. The profile, extended recheck in both orders, test-mode GUI actions and offline Music checks are complete. COM46 was restored and verified. The office COM8 restore in step 6 remains pending until that board is available.
 2. Continue the allocator work from local `wave1-integration` (`a902a06ba`, tested code `53b1a9aa7`), in the `ng2-allocator` worktree. Bring the accepted NG1 cost change and documentation forward before new measurements. Preserve the H1 to H5 fixes and reconcile the change logs. Keep the integration-only allocator options and verifier off `dev` until the failed gates are fixed. Profile the first eight inserts and free internal memory after churn. Rebuild affected images and compare against the accepted NG1 control. Check the three suite ratios, all NG2 targets, memory, the 70-minute run and the interactive gates before merging. Never reuse a session summary as evidence for a changed image.
 3. N1 steps 0 to 3 are prepared independently on local `n1-frontend` (`f7bb5ce30`). This branch includes the comparison model, conversion rules, representation separation and declaration work. It has not switched user programs to the new types. Keep the switch for the scheduled format change. Do not redo these commits on `dev`.
-4. Use [the revised merge order](design/numeric/waves.md#83-merge-order-for-wave-2) for the base pin and T1, then integrate the reviewed N1 preparation. The full test run stays in wave 6. Preserve the local-only policy and private-file restrictions below.
+4. Use [the revised merge order](design/numeric/waves.md#83-merge-order-for-wave-2) for the base pin, then integrate the reviewed N1 preparation. The user deferred T1 and its dependent link cache. Keep the current compiler checks, optimization settings and firmware verification. The full test run stays in wave 6. Preserve the local-only policy and private-file restrictions below.
 
 ## Original handoff at 08:50 CST
 
@@ -166,7 +166,7 @@ backup. It may hold credentials too. Hold `out/com8.lock` meanwhile.
 
 1. **Wave 2.** Start a branch from the merged `dev`. Follow the merge order and lanes in
    [waves.md section 8](design/numeric/waves.md#8-lanes-merge-order-and-file-ownership); it replaces the order in
-   [wave2-plan.md](design/wave2-plan.md), whose stage details still apply. The first items are the test tooling (T1) and
+   [wave2-plan.md](design/wave2-plan.md), whose stage details still apply. Start with the prepared
    N1 steps 0 to 3 ([migration.md](design/numeric/migration.md#3-steps-in-landing-order)). Those N1 steps touch no
    NG1 or NG2 source file, so they may start before wave 1 is merged.
 2. **D8 rules are binding** and come from the user: [native-numeric-types.md](design/native-numeric-types.md). Lossy

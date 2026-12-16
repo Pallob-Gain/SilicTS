@@ -100,9 +100,12 @@ Windows targets, `out/numeric/reconcile/layout/{slot,align1}.rs`). Both keep 16 
 
 ### 3.1 Tooling
 
+On 2026-12-15 the user deferred T1. Continue using the existing build and verification commands. Compiler analysis may take longer to improve generated code. T2a requires T1's native search metadata and T2b requires T2a, so both cache stages wait with T1. Retain all measurement and correctness requirements. This decision takes precedence over earlier tooling schedules.
+
 | Item | Verdict | Reason or change |
 |---|---|---|
-| T1, T2a, T2b, T4, T5, T7 | keep | Independent of number types. N1's flip runs more suites than any other stage, so it gains most from the cache. |
+| T1, T2a, T2b | deferred | Revisit test runner and link cache together in a future tooling pass. |
+| T4, T5, T7 | independent | Keep the existing build path available during the native work. |
 | T3 test map | change | Add rules for N1's new files. `package.json`, `tsconfig.json` and `tools/typecheck.mjs` count as full-impact files (`out/wave2/design/tooling.md:431-432`); without a narrower rule, each front-end edit selects every suite. |
 | T6 board kit | change | Add the N1 measurements of [section 9.1](#91-wave-2) and a fourth floor column: C++ with the same types. |
 
@@ -302,8 +305,8 @@ They share no source file. AOT-heavy suites of the first two take turns.
 | Lane | Order | Size (est.) |
 |---|---|---:|
 | A: types | N1 steps 0 to 3 → 7a → 4 → 5 → F3a → 8 | 44 days |
-| B: objects and strings | T1 → NG5-0 → T3, T4 → B0 → NG5-A → B1 → B2 → C → D → T6 → (NG5-E) | 43.5 days, 47 with E |
-| C: kernel paths and async | T5, T2a → NG3.0 to 3.3 → NG4.0 to 4.4 → NG3.7 → 3.4a, 3.6a, 3.8, 3.9, 3.10A → NG4.6, 4.7a → T2b, T7 | 41 days |
+| B: objects and strings | NG5-0 → T3, T4 → B0 → NG5-A → B1 → B2 → C → D → T6 → (NG5-E) | 43.5 days, 47 with E |
+| C: kernel paths and async | T5 → NG3.0 to 3.3 → NG4.0 to 4.4 → NG3.7 → 3.4a, 3.6a, 3.8, 3.9, 3.10A → NG4.6, 4.7a → T7 | 41 days |
 
 The lanes fit: NG4.4 is done at about day 24 of lane C, when NG5-B is ready to merge in lane B, and NG3.7 at about day 28, when
 NG5-C is.
@@ -315,9 +318,9 @@ The conditions of the brief's section 7 apply to every merge.
 | # | Merge | Hard prerequisite |
 |---:|---|---|
 | 0 | Base pin: NG1, NG2, E1 to E3 | both rechecks really passed |
-| 1 | T1; N1 steps 0, 1, 2, 3 | |
+| 1 | N1 steps 0, 1, 2, 3 | |
 | 2 | NG5-0 | before any commit that changes the IR |
-| 3 | T5, T2a, T3 (with N1's rules), T4 | |
+| 3 | T5, T3 (with N1's rules), T4 | |
 | 4 | B0; NG3.0; NG4.0 | |
 | 5 | NG3.1 (E6) | |
 | 6 | NG3.2a, NG3.2b (E7) | |
@@ -337,7 +340,7 @@ The conditions of the brief's section 7 apply to every merge.
 | 20 | NG4.6, NG4.7a | |
 | 21 | F3a, then N1 step 8 (version-selected rules) | NG5-B1, NG5-C, NG4.6 |
 | 22 | Stretch: NG3.11, NG5-E | |
-| 23 | T6, T2b, T7 (E5) | before the freeze |
+| 23 | T6, T7 (E5) | before the freeze |
 | – | **Freeze, images, one overnight session, attribution** | |
 | 24 | NG4.7b (E13), NG4.8, NG3.12, records | the session's evidence |
 
