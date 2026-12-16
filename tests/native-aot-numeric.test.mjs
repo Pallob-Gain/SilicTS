@@ -190,6 +190,44 @@ test('strict numeric calls reject type erasure, unsafe casts and untyped failure
 	]) assert.throws(() => compileSource(source, { fileName: join(output, 'strict-numeric.ts'), target: 'desktop', packageVersion: 38 }), diagnostic);
 });
 
+test('fixed scalar calls keep short primitive loops and proven nonzero choices native', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 180000,
+}, async t => {
+	assert.ok(clang, missing);
+	await mkdir(output, { recursive: true });
+	const directory = await mkdtemp(join(output, 'scalar-calls-'));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	const input = join(directory, 'calls.uvm'), emitIr = join(directory, 'calls.ll');
+	await writeFile(input, compileSource(`
+		function mix(x: u32, step: u32): u32 {
+			for (let i: u32 = u32(0); i < u32(3); i++) x += step;
+			return x;
+		}
+		function choose(flag: boolean, x: u32): u32 {
+			const n = flag ? u32(3) : u32(5);
+			return x / n;
+		}
+		console.log(mix(u32(7), u32(4)), choose(true, u32(60)), choose(false, u32(60)));
+		console.log(mix(u32(4294967295), u32(1)));
+	`, { fileName: join(directory, 'calls.ts'), target: 'desktop', packageVersion: 38 }));
+	const app = await buildAot({ input, output: join(directory, 'calls' + suffix), clang, opt: '2', emitIr,
+		fixedShape: true }, { quiet: true });
+	const expected = execute(app.runtime, [input]);
+	assert.equal(expected.status, 0, expected.stderr);
+	assert.deepEqual(expected.replies.flatMap(reply => reply.logs), ['19 20 12', '2']);
+	assert.deepEqual(execute(app.output), expected);
+	const ir = await readFile(emitIr, 'utf8');
+	const calls = ir.match(/%kernel_result_\d+ = call (?:fastcc )?i32 @uvm_aot_scalar_kernel_\d+/g);
+	assert.equal(calls?.length, 4);
+	assert.match(ir, /udiv i32/);
+	// Startup uses the async ABI but never suspends in this program.
+	// Only results consumed by console formatting should need a writeback.
+	const startup = ir.match(/^define .*@uvm_aot_fn_0\([^]*?^\}/m)?.[0];
+	assert.ok(startup);
+	assert.doesNotMatch(startup, /call .*@uvm_aot_(prepare_call|finish_call_scalar|set_bool)\(/);
+	assert.ok((startup.match(/call .*@uvm_aot_set_primitive\(/g) ?? []).length <= 4);
+});
+
 test('native scalar lowering preserves numeric semantics and managed boundaries', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 600000,

@@ -6,6 +6,8 @@ use crate::values::{reads, writes};
 use std::fmt::Write;
 use uvm_runtime::aot::{MAX_SCALAR_KERNEL_DEPTH, MAX_SCALAR_KERNEL_INSTRUCTIONS};
 
+mod counted;
+
 pub(super) struct Bounds {
     pub instructions: usize,
     pub depth: usize,
@@ -23,7 +25,8 @@ fn bounded_work(
     back: usize,
 ) -> Option<usize> {
     if !matches!(f.blocks[head].operation, Operation::Poll) { return None; }
-    let turns = crate::integer::loop_iterations(program, f, head, back)?;
+    let turns = crate::integer::loop_iterations(program, f, head, back)
+        .or_else(|| counted::primitive_turns(program, f, head, back))?;
     if turns > MAX_SCALAR_KERNEL_INSTRUCTIONS { return None; }
     // The final, false test is a separate traversal. Start at the returns
     // and propagate the most expensive path in reverse order. Each pass

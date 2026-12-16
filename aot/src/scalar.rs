@@ -1492,49 +1492,77 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
     }
 }
 
-/// Whole-function nonzero proof for immutable primitive literal registers.
-/// Conservatively reject reassigned registers and propagate simple moves.
+/// Every definition of a divisor must be nonzero. In a typed synchronous
+/// function, different literals can establish this on each arm of a join.
 fn nonzero_constants(program: &Program, function: &Function) -> Vec<bool> {
-    let mut definitions = vec![None; function.registers];
-    let mut repeated = vec![false; function.registers];
-    for register in 0..function.arity {
-        repeated[register] = true;
+    let mut nonzero = vec![false; function.registers];
+    if !function.blocks.iter().any(|block| matches!(block.operation,
+        Operation::Value { opcode: 60, c, .. } if matches!(primitive::decode(c), (1..=8, 4 | 5, _))))
+    {
+        return nonzero;
     }
+    // A missing definition on even one path leaves the slot live on entry.
+    let Some(live) = NativeUses::all(function) else { return nonzero };
+    let mut blocked: Vec<_> = (0..function.registers)
+        .map(|r| r < function.arity || live.needs(0, r))
+        .collect();
+    let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+        && !function.is_async && !function.is_generator && function.suspensions.is_empty();
+    let kind = |r| match verified_kind(function, r) {
+        Some(Kind::Primitive(k @ 1..=8)) if typed => Some(k),
+        _ => None,
+    };
+    let mut defined = vec![false; function.registers];
+    let mut copies = vec![Vec::new(); function.registers];
+    let mut pending = vec![0usize; function.registers];
     for block in &function.blocks {
         if let Some(catch) = block.catch {
-            repeated[catch.register] = true;
+            blocked[catch.register] = true;
         }
-        let Some(destination) = crate::values::writes(block.operation)[0] else {
-            continue;
-        };
-        if definitions[destination].is_some() {
-            repeated[destination] = true;
+        let [first, second] = writes(block.operation);
+        if let Some(resume) = second {
+            blocked[resume] = true;
         }
-        definitions[destination] = Some(block.operation);
-    }
-    let mut nonzero = vec![false; function.registers];
-    loop {
-        let mut changed = false;
-        for register in 0..function.registers {
-            if repeated[register] || nonzero[register] {
-                continue;
+        let Some(dst) = first else { continue };
+        let expected = kind(dst);
+        if defined[dst] && expected.is_none() {
+            blocked[dst] = true;
+        }
+        defined[dst] = true;
+        match block.operation {
+            Operation::Value { opcode: 0, b, .. } => {
+                blocked[dst] |= !matches!(program.constants.get(b),
+                    Some(&Constant::Primitive { kind: k @ 1..=8, bits })
+                        if bits != 0 && primitive::valid_constant(k, bits)
+                            && expected.is_none_or(|tag| tag == k));
             }
-            let value = match definitions[register] {
-                Some(Operation::Value { opcode: 0, b, .. }) => {
-                    matches!(program.constants.get(b), Some(Constant::Primitive { kind: 1..=8, bits }) if *bits != 0)
-                }
-                Some(Operation::Value { opcode: 3, b, .. }) => nonzero[b],
-                _ => false,
-            };
-            if value {
-                nonzero[register] = true;
-                changed = true;
+            // The compiler inserts primitive conversions around MOVEs.
+            // Follow only exact identities. Narrowing can turn nonzero into zero.
+            Operation::Value { opcode: opcode @ (3 | 60), b, c, .. }
+                if kind(b) == expected
+                    && (opcode == 3 || expected.map(usize::from) == Some(c)) =>
+            {
+                copies[b].push(dst);
+                pending[dst] += 1;
             }
-        }
-        if !changed {
-            return nonzero;
+            _ => blocked[dst] = true,
         }
     }
+    // Discharge each copy edge once. Cycles and chains dependent on any
+    // blocked or undefined input remain unproven.
+    let mut ready: Vec<_> = (0..function.registers)
+        .filter(|&r| defined[r] && !blocked[r] && pending[r] == 0)
+        .collect();
+    while let Some(src) = ready.pop() {
+        nonzero[src] = true;
+        for &dst in &copies[src] {
+            pending[dst] -= 1;
+            if pending[dst] == 0 && !blocked[dst] {
+                ready.push(dst);
+            }
+        }
+    }
+    nonzero
 }
 
 #[derive(Clone, Copy)]
@@ -1949,11 +1977,14 @@ impl Analysis {
     /// consumers. Suspended frames may only prune existing writeback sites.
     pub(crate) fn keep_native_locals(&mut self, function: &Function) {
         if function.verified_tags.is_empty() || function.is_generator
-            || ((function.is_async || self.suspends) && function.suspensions.is_empty())
+            || (self.suspends && function.suspensions.is_empty())
         {
             return;
         }
-        let synchronous = !function.is_async && !self.suspends;
+        // Startup and async functions without AWAIT still return through
+        // the async ABI. Their scalar locals never cross a resume boundary.
+        // Only use synchronous placement when the body and masks agree.
+        let synchronous = !self.suspends && function.suspensions.is_empty();
         let mut eligible: Vec<_> = self.kinds.iter().enumerate()
             .map(|(reg, kind)| reg >= function.arity && kind.native()).collect();
         for block in &function.blocks {
@@ -4500,6 +4531,9 @@ class_ready_{pc}:
 
 #[cfg(test)]
 mod tests {
+    mod counted;
+    mod divisors;
+
     use super::*;
     use crate::ir::{Block, CatchTarget};
 
@@ -7338,6 +7372,34 @@ mod tests {
             assert!(!ir.contains("%flushed_status_1_1 ="), "kind {kind}");
             assert!(ir.contains("%flushed_status_2_1 = call i32 @uvm_aot_set_primitive("), "kind {kind}");
         }
+    }
+
+    #[test]
+    fn selective_spill_uses_the_body_for_async_entries_without_await() {
+        let mut p = guard_program(vec![
+            constant(1), effect(0), effect(1), Operation::Return { register: 1 },
+        ], 2, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![None, Some(1)];
+        let f = &p.functions[0];
+        let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
+        assert!(!a.suspends);
+        assert!(a.dirty_at[1].contains(&1));
+        a.keep_native_locals(f);
+        assert!(a.dirty_at[1].is_empty());
+        assert_eq!(a.dirty_at[2], [1]);
+
+        // Even an async function with no dead slot masks must keep its
+        // existing spill plan if there is a real suspension.
+        p.functions[0].blocks[1].operation = op(42, 0, 0, 0);
+        let f = &p.functions[0];
+        let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
+        assert!(a.suspends);
+        let original = a.dirty_at.clone();
+        a.keep_native_locals(f);
+        assert_eq!(a.dirty_at, original);
     }
 
     #[test]

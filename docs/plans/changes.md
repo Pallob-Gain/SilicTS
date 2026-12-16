@@ -3980,3 +3980,9 @@ When the owner holds no lock and has no adopted Promises, skip their scans. Keep
 The 84-file generated SDK passes the machine checker on 32- and 64-bit targets with zero diagnostics, down from 93 warnings. The gate now checks warnings as well as errors. Use checked conversions after validation, keep packed WebSocket headers and NTP intermediates wide, round positive deadlines up to milliseconds, and bound HTTP lengths before arithmetic. HTTP Content-Length now accepts decimal digits only. Local facts survive lazy initialization when both paths agree. The range analysis handles variadic extrema without converting intermediate selections.
 
 All 41 focused numeric, framing and deadline tests and five selected UVM38 application checks passed. The active SDK still uses UVM38 numeric rules. The public conversion waits for UVM39 verification and native execution. No physical measurements were taken.
+
+### NG3 native registers across small calls (2026-12-16)
+
+Derive nonzero integer divisors across verified same-width copies and join points. Prove small fixed-width loop bounds through exact constant control flow under the existing instruction cap. Leave dynamic conditions, unsafe conversions and unproven divisors on the checked path. Startup and async bodies that have no suspension can defer scalar writes until a managed consumer reads them. Real awaits keep their mask and resume checks.
+
+19 targeted AOT tests passed. The optimized host application matched the interpreter, including wrapping. For the same three-call UVM38 fixture (one three-iteration u32 loop and two nonzero divisor choices), Xtensa fixed-shape output replaced three managed call setups and finishes with direct scalar calls. Startup writebacks fell from nine to three. ESP Clang O2 object text fell from 1,199 to 780 bytes. This is an object-level comparison, with no board speed or full firmware size claim.
