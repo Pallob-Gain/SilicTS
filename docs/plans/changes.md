@@ -4138,3 +4138,9 @@ Require complete 27-round captures and independent checksums for the separate ch
 Pass the operand's proven interval to scalar LLVM generation. A nonnegative AND mask also bounds an otherwise unknown input. Elide the shift mask only inside the actual operand width. The signed minimum divided by minus one keeps the wrap guard unless the divisor excludes minus one. Zero checks remain independent. Raw IR, async and uncertain cases retain their protections.
 
 Twenty targeted Rust checks passed. The interpreter and both fixed and budgeted native executors agreed through reset on oversized and masked shifts, negative inputs, signed minimum overflow and ordinary division. The two existing speed images still passed the verifier and helper limits. Separately, the installed ESP32-S3 GCC 14.2 toolchain compiled all nine B0 C and C++ reference objects with warnings as errors. Its library provides the required double to_chars symbol. No new timings or hardware validation.
+
+### N1 private floating Math and nullable equality (2026-12-16)
+
+- Emit floor, ceil, floating truncation, round and sign at the checker-selected width. Fold literal inputs and preserve signed zero. Keep integer rounding as an identity.
+- Evaluate both operands once, preserve folded tryFrom results and compare present numeric operands exactly. Distinguish null and undefined for strict equality. General unions retain ordinary equality, and union stores convert only the numeric member.
+- Passed 47 focused emission, bytecode, constant and numeric rule tests, plus six independent Rust verifier and four host arithmetic tests. Public UVM38 output remains unchanged. COM8 cannot exercise the private emitter. No board timing or MCU parity claim.

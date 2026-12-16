@@ -4,12 +4,15 @@
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
-import { convert, convertConstant, isFloat, machineType, numericTypes, resultType } from './numeric-rules.mjs';
+import { convert, convertConstant, isFloat, machineType, numericTypes, resultType, typedOperation } from './numeric-rules.mjs';
 
 const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
 const arithmetic = new Map([
 	['+', M.ADD], ['-', M.SUB], ['*', M.MUL], ['/', M.DIV], ['%', M.MOD],
 	['&', M.AND], ['|', M.OR], ['^', M.XOR], ['<<', M.SHL], ['>>', M.SHR], ['>>>', M.SHR],
+]);
+const floatMath = new Map([
+	['floor', M.FLOOR], ['ceil', M.CEIL], ['trunc', M.TRUNC_FLOAT], ['round', M.ROUND], ['sign', M.SIGN],
 ]);
 const comparison = new Map([
 	['==', M.EQ], ['===', M.EQ], ['!=', M.EQ], ['!==', M.EQ],
@@ -23,8 +26,29 @@ function requireMachine(fn) {
 		throw new Error('Machine numeric lowering requires UVM39');
 }
 
-function emit(fn, node, kind, op, left, right = 0) {
+const absentMask = (1 << REP.NULL) | (1 << REP.UNDEFINED);
+const nullish = type => type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined);
+const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
+
+// The report records the numeric member even for a union that also
+// contains strings or objects. Such equality can require coercion hooks.
+function numericShape(fn, node) {
+	const checker = fn.compiler.checker, type = checker.getTypeAtLocation(node);
+	const arms = type.isUnion() ? type.types : [type];
+	if (arms.some(t => !nullish(t) && !checker.isTypeAssignableTo(t, checker.getNumberType()))) return 'other';
+	if (arms.every(nullish)) return 'absent';
+	return arms.some(nullish) ? 'optional' : 'numeric';
+}
+
+// A caller may prove a parameter always absent. Even an unreachable
+// numeric arm must supply an independently verifiable typed input.
+function presentValue(fn, node, value, kind) {
 	const dest = fn.register(node);
+	fn.emit(OP.UNBOX, dest, value, scalarRep(kind), node);
+	return dest;
+}
+
+function emit(fn, node, kind, op, left, right = 0, dest = fn.register(node)) {
 	fn.emit(OP.PRIMITIVE, dest, left, (kind | op << 8 | right << 16) >>> 0, node);
 	return dest;
 }
@@ -48,6 +72,7 @@ export class NumericEmission {
 	constructor(report, pointer = 32) {
 		this.report = report;
 		this.pointer = pointer;
+		this.foldedAttempts = new WeakMap();
 	}
 	kind(type) { return scalars.indexOf(machineType(type, this.pointer)); }
 
@@ -93,13 +118,62 @@ export class NumericEmission {
 					return emit(fn, node, this.kind(to), M.CONVERT, fn.loadConstant(String(constant.value), arg));
 				return emit(fn, node, this.kind(to), conversions.get(mode), load(fn, arg, 0, constant.value));
 			}
+			if (mode === 'tryFrom') this.foldedAttempts.set(node, folded ? 'numeric' : 'absent');
 			return folded ? load(fn, node, this.kind(to), folded.value) : fn.compiler.libraryLanguage.undefined(fn, node);
 		}
 		return this.coerce(fn, node, fn.expression(arg), this.report.kinds.get(arg), to, mode);
 	}
 
+	equality(fn, node, op, left, right) {
+		let armA = numericShape(fn, node.left), armB = numericShape(fn, node.right);
+		if (armA === 'other' || armB === 'other') return;
+		const a = fn.expression(node.left), b = fn.expression(node.right);
+		armA = this.foldedAttempts.get(ts.skipParentheses(node.left)) ?? armA;
+		armB = this.foldedAttempts.get(ts.skipParentheses(node.right)) ?? armB;
+		const optionalA = armA === 'optional', optionalB = armB === 'optional';
+		const selector = left === right ? M.EQ : M.MIXED_EQ;
+		if (armA === 'numeric' && armB === 'numeric') return emit(fn, node, left, selector, a, b);
+
+		const result = fn.register(node);
+		const absent = other => {
+			if (op === '===' || op === '!==') fn.emit(OP.EQ, result, a, b, node);
+			else fn.emit(OP.TAG_TEST, result, other, absentMask, node);
+			return result;
+		};
+		if (armA === 'absent') return absent(b);
+		if (armB === 'absent') return absent(a);
+
+		let done;
+		if (optionalA && optionalB) {
+			// When both can be absent, strict equality distinguishes the two
+			// tags. Loose equality accepts either tag on the right.
+			fn.emit(OP.TAG_TEST, result, a, absentMask, node);
+			const present = fn.emit(OP.JUMP_FALSE, result);
+			absent(b);
+			done = fn.emit(OP.JUMP);
+			fn.patch(present);
+		}
+		// The other operand is now present. A failed tag test already
+		// holds the correct false result and skips the numeric instruction.
+		fn.emit(OP.TAG_TEST, result, optionalB ? b : a, 1 << scalarRep(optionalB ? right : left), node);
+		const missing = fn.emit(OP.JUMP_FALSE, result);
+		const lhs = optionalA ? presentValue(fn, node.left, a, left) : a;
+		const rhs = optionalB ? presentValue(fn, node.right, b, right) : b;
+		emit(fn, node, left, selector, lhs, rhs, result);
+		fn.patch(missing);
+		if (done !== undefined) fn.patch(done);
+		return result;
+	}
+
 	binary(fn, node, { op, left, right, result }) {
 		const comparisonOp = comparison.get(op);
+		if (comparisonOp === M.EQ) {
+			const test = this.equality(fn, node, op, this.kind(left), this.kind(right));
+			if (test === undefined || (op !== '!=' && op !== '!==')) return test;
+			const inverse = fn.register(node);
+			fn.emit(OP.NOT, inverse, test, 0, node);
+			return inverse;
+		}
 		const compound = comparisonOp === undefined && ts.tokenToString(node.operatorToken.kind) === op + '=';
 		const ref = compound && fn.compiler.primitiveLanguage.reference(fn, node.left);
 		const a = ref ? ref.get() : fn.expression(node.left);
@@ -109,11 +183,7 @@ export class NumericEmission {
 			// lossy common conversion, even when an operand is binary64.
 			const reverse = op === '>' || op === '>=';
 			const selector = this.kind(left) === this.kind(right) ? comparisonOp : comparisonOp + M.MIXED_EQ - M.EQ;
-			const test = emit(fn, node, this.kind(reverse ? right : left), selector, reverse ? b : a, reverse ? a : b);
-			if (op !== '!=' && op !== '!==') return test;
-			const inverse = fn.register(node);
-			fn.emit(OP.NOT, inverse, test, 0, node);
-			return inverse;
+			return emit(fn, node, this.kind(reverse ? right : left), selector, reverse ? b : a, reverse ? a : b);
 		}
 		const lhs = this.coerce(fn, node.left, a, left, result);
 		const b = fn.expression(node.right), selector = arithmetic.get(op);
@@ -212,6 +282,15 @@ export class NumericEmission {
 				if (node.arguments.length !== (op === 'imul' || op === 'pow' ? 2 : 1)) return fn.fail(node, 'Invalid Math argument count');
 				if (op === 'abs') return emit(fn, node, this.kind(result), M.ABS, fn.expression(node.arguments[0]));
 				if (!isFloat(left)) return this.integerMath(fn, node, operation);
+				const selector = floatMath.get(op);
+				if (selector !== undefined) {
+					const arg = node.arguments[0], literal = this.report.constant(arg);
+					if (literal) {
+						const input = convertConstant(literal, left, this.pointer);
+						return load(fn, node, this.kind(result), typedOperation(op, input, undefined, this.pointer).value);
+					}
+					return emit(fn, node, this.kind(result), selector, fn.expression(arg));
+				}
 			}
 		}
 		if (!kind) return;
@@ -267,17 +346,18 @@ export class NumericEmission {
 		// Math.min/max must choose a winner before converting it.
 		if (boundary.mode === 'common' && ts.isCallExpression(node.parent)) return value;
 		const source = value ?? fn.expression(node, 0, true);
-		const type = fn.compiler.checker.getTypeAtLocation(node);
-		if (!type.isUnion() || !type.types.some(t => t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)))
-			return this.coerce(fn, node, source, kind, boundary.to);
-		// A conversion of T | null | undefined applies only to the T arm.
-		const empty = fn.register(node), result = fn.register(node);
-		fn.emit(OP.TAG_TEST, empty, source, (1 << REP.NULL) | (1 << REP.UNDEFINED), node);
-		const present = fn.emit(OP.JUMP_FALSE, empty);
-		fn.emit(OP.MOVE, result, source);
+		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? numericShape(fn, node);
+		if (shape === 'absent') return source;
+		if (shape === 'numeric') return this.coerce(fn, node, source, kind, boundary.to);
+		// A union conversion applies only to the numeric member.
+		const numeric = fn.register(node), result = fn.register(node);
+		fn.emit(OP.TAG_TEST, numeric, source, 1 << scalarRep(this.kind(kind)), node);
+		const skip = fn.emit(OP.JUMP_FALSE, numeric);
+		const typed = presentValue(fn, node, source, this.kind(kind));
+		fn.emit(OP.MOVE, result, this.coerce(fn, node, typed, kind, boundary.to));
 		const done = fn.emit(OP.JUMP);
-		fn.patch(present);
-		fn.emit(OP.MOVE, result, this.coerce(fn, node, source, kind, boundary.to));
+		fn.patch(skip);
+		fn.emit(OP.MOVE, result, source);
 		fn.patch(done);
 		return result;
 	}

@@ -16,18 +16,19 @@ const scalar = (primitive, bits = '1') => ({ primitive, bits });
 // The register sink supplies fixed inputs in place of a caller's argument window.
 function fixtures(text, pointer = 32) {
 	const { codes, source, raw, program } = check(`function f(b:u8, i:i32, u:u64, d:f64, x:f32, p:usize,
-		buf:Uint8Array, v:DataView, t:string, flag:boolean) { ${text} }`, { pointer });
+		buf:Uint8Array, v:DataView, t:string, flag:boolean, n:u8|null, z:u8|undefined, f:f64|null, mixed:u8|string|null) { ${text} }`, { pointer });
 	assert.deepEqual(codes, []);
 	const machine = new NumericEmission(raw, pointer);
 	const sdk = path.dirname(program.getSourceFiles().find(f => path.basename(f.fileName) === 'primitives.d.ts').fileName);
 	const builtins = createBuiltinRegistry(program, { sdk, numerics: 'machine' });
 	const inputs = { t: '25', flag: true, b: scalar(1), i: scalar(6), u: scalar(7, '18446744073709551615'), d: 1.25, x: scalar(9),
-		p: scalar(pointer === 32 ? 5 : 7) };
+		p: scalar(pointer === 32 ? 5 : 7), n: null, z: undefined, f: null,
+		'mixed===mixed': true, 'mixed!=b': false };
 	const nodes = Object.fromEntries(source.statements[0].body.statements.map(s => {
 		const d = s.declarationList.declarations[0];
 		return [d.name.text, d.initializer];
 	}));
-	return (name, packageVersion = MACHINE_PACKAGE_VERSION) => {
+	return (name, packageVersion = MACHINE_PACKAGE_VERSION, values = {}) => {
 		const reads = [], stores = [], instructions = [], constants = [], sources = [];
 		const compiler = { packageVersion, builtins, checker: program.getTypeChecker(), startup: 0, constants, handlers: [], callables: [],
 			primitiveLanguage: { reference: (fn, node) => ({ get: () => fn.expression(node), set: reg => stores.push(reg) }) },
@@ -62,7 +63,7 @@ function fixtures(text, pointer = 32) {
 					this.expression(node.arguments[0]), this.loadConstant(true));
 				assert.ok(Object.hasOwn(inputs, key), 'Unhandled expression ' + key);
 				reads.push(key);
-				return this.loadConstant(inputs[key]);
+				return this.loadConstant(Object.hasOwn(values, key) ? values[key] : inputs[key]);
 			},
 		};
 		compiler.functions = [fn];
@@ -119,7 +120,7 @@ test('text arguments use the trusted conversion and optional values pass through
 	const c = run('c');
 	assert.deepEqual(c.ops, [[M.FITS, 1], [M.CONVERT, 1], [M.WRAP, 3]]);
 	const tag = c.instructions.find(([op]) => op === OP.TAG_TEST);
-	assert.equal(tag[3], (1 << REP.UNDEFINED) | (1 << REP.NULL));
+	assert.equal(tag[3], 1 << REP.U8);
 	assert.equal(c.rep, REP.DYN);
 	assert.deepEqual(run('n').ops, [[M.WRAP, 6], [M.WRAP, 1]]);
 	assert.equal(run('n').rep, REP.U8);
@@ -147,6 +148,76 @@ test('comparisons preserve magnitude and source order when reversing operands', 
 	assert.equal(run('n').instructions.at(-2)[0], OP.NOT);
 	assert.equal(run('n').rep, REP.BOOL);
 	assert.deepEqual(run('q').ops, [[M.LE, 6]]);
+});
+
+// Trace only the control flow around numeric equality. The scalar test
+// operands here are small nonnegative integers with exact bit patterns.
+function equalityResult({ instructions, constants, rep }) {
+	assert.equal(rep, REP.BOOL);
+	const regs = [];
+	const tag = v => v === null ? REP.NULL : v === undefined ? REP.UNDEFINED : REP.U8 + v.primitive - 1;
+	for (let pc = 0; pc < instructions.length;) {
+		const [op, a, b, c] = instructions[pc++];
+		switch (op) {
+			case OP.CONST: regs[a] = constants[b]; break;
+			case OP.TAG_TEST: regs[a] = Boolean(c & (1 << tag(regs[b]))); break;
+			case OP.JUMP_FALSE: if (!regs[a]) pc = c; break;
+			case OP.JUMP: pc = c; break;
+			case OP.UNBOX: assert.equal(tag(regs[b]), c); regs[a] = regs[b]; break;
+			case OP.EQ: regs[a] = regs[b] === regs[c]; break;
+			case OP.PRIMITIVE:
+				assert.ok([M.EQ, M.MIXED_EQ].includes(c >>> 8 & 255));
+				regs[a] = regs[b].bits === regs[c >>> 16].bits;
+				break;
+			case OP.NOT: regs[a] = !regs[b]; break;
+			case OP.RETURN: return regs[a];
+			default: assert.fail('Unexpected comparison instruction ' + op);
+		}
+	}
+	assert.fail('Missing comparison result');
+}
+
+test('nullable equality preserves nullish semantics and reaches typed equality only for present values', () => {
+	const run = fixtures(`const a=u8.tryFrom(300)===b; const c=b!=u8.tryFrom(300);
+		const e=n===z; const g=n==z; const h=z!==n; const j=z!=n; const k=n===n;
+		const l=u8.tryFrom(300)===i32.tryFrom(1.25); const m=u8.tryFrom(1)==i32.tryFrom(1);
+		const o=u8.tryFrom(2)!==b; const q=u8.tryFrom(1)===z; const r=f==b;
+		const s=b===i; const w:u16|undefined=u8.tryFrom(300);`);
+	for (const name of ['a', 'e', 'j', 'q', 'r']) assert.equal(equalityResult(run(name)), false, name);
+	for (const name of ['c', 'g', 'h', 'k', 'l', 'm', 'o']) assert.equal(equalityResult(run(name)), true, name);
+	for (const n of [null, scalar(1), scalar(1, '2')]) {
+		for (const z of [undefined, scalar(1), scalar(1, '2')]) {
+			const a = n === null ? null : Number(n.bits), b = z === undefined ? undefined : Number(z.bits);
+			for (const [name, expected] of [['e', a === b], ['g', a == b], ['h', b !== a], ['j', b != a]])
+				assert.equal(equalityResult(run(name, MACHINE_PACKAGE_VERSION, { n, z })), expected, name);
+		}
+	}
+	assert.deepEqual(run('m').ops, [[M.MIXED_EQ, 1]]);
+	assert.equal(run('r').instructions.find(([op]) => op === OP.TAG_TEST)[3], 1 << REP.NUMBER);
+	assert.ok(!run('s').instructions.some(([op]) => op === OP.TAG_TEST || op === OP.UNBOX));
+	assert.equal(run('w').rep, REP.UNDEFINED);
+	assert.deepEqual(run('w').ops, []);
+	assert.deepEqual(run('a').ops, []);
+	assert.ok(!run('m').instructions.some(([op]) => op === OP.TAG_TEST || op === OP.UNBOX));
+});
+
+test('a nonnumeric union arm leaves equality to the ordinary dispatcher before reading either side', () => {
+	const run = fixtures('const a=mixed===mixed; const c=mixed!=b;');
+	assert.deepEqual(run('a').reads, ['mixed===mixed']);
+	assert.deepEqual(run('c').reads, ['mixed!=b']);
+});
+
+test('failed dynamic conversions cannot skip or repeat evaluation of the other operand', () => {
+	const run = fixtures('const a=u8.tryFrom(d)===b; const c=i!==u8.tryFrom(d); const e=u8.tryFrom(d)==i32.tryFrom(x);');
+	for (const [key, reads, selector] of [['a', ['d', 'b'], M.EQ], ['c', ['i', 'd'], M.MIXED_EQ], ['e', ['d', 'x'], M.MIXED_EQ]]) {
+		const out = run(key);
+		assert.deepEqual(out.reads, reads);
+		assert.equal(out.ops.at(-1)[0], selector);
+		assert.equal(out.rep, REP.BOOL);
+		const guard = out.instructions.findIndex(([op]) => op === OP.TAG_TEST);
+		assert.ok(guard > out.instructions.findLastIndex(([op]) => op === OP.CONST));
+		assert.equal(out.instructions.at(-2)[0], key === 'c' ? OP.NOT : OP.PRIMITIVE);
+	}
 });
 
 test('updates promote the saved value and write the target once', () => {
@@ -191,6 +262,33 @@ test('float extrema retain negative zero and NaN in native min/max selectors', (
 	assert.deepEqual(run('g').ops, []);
 });
 
+test('floating rounding and sign keep the source width until the final store', () => {
+	const ops = { floor: M.FLOOR, ceil: M.CEIL, trunc: M.TRUNC_FLOAT, round: M.ROUND, sign: M.SIGN };
+	const run = fixtures(Object.keys(ops).map(op =>
+		`const ${op}x=Math.${op}(x); const ${op}d=Math.${op}(d);`).join('\n') +
+		'const narrow:u8=Math.round(x); const nested=Math.sign(Math.trunc(d));');
+	for (const [name, selector] of Object.entries(ops)) {
+		for (const [arg, kind, rep] of [['x', 9, REP.F32], ['d', 0, REP.NUMBER]]) {
+			const out = run(name + arg);
+			assert.deepEqual(out.reads, [arg]);
+			assert.deepEqual(out.ops, [[selector, kind]]);
+			assert.equal(out.words[0][3] >>> 16, 0);
+			assert.equal(out.rep, rep);
+		}
+	}
+	assert.deepEqual(run('narrow').ops, [[M.ROUND, 9], [M.SATURATE, 1]]);
+	assert.deepEqual(run('nested').ops, [[M.TRUNC_FLOAT, 0], [M.SIGN, 0]]);
+});
+
+test('floating Math folds literals at their selected width including negative zero and half ties', () => {
+	const run = fixtures(`const a=Math.round(-0.5); const c=Math.round(-1.5); const e=Math.ceil(-0.2);
+		const g=Math.floor(-0.2); const h=Math.sign(-0.0); const j=Math.trunc(-0.8);`);
+	for (const [name, value] of Object.entries({ a: -0, c: -1, e: -0, g: -1, h: -0, j: -0 })) {
+		assert.deepEqual(run(name).ops, []);
+		assert.deepEqual(run(name).constants, [value]);
+	}
+});
+
 test('integer Math stays native for rounding, sign and multiplication and wraps clz32 input', () => {
 	const run = fixtures(`const a=Math.floor(Math.round(Math.ceil(Math.trunc(u)))); const b1=Math.sign(u);
 		const c=Math.sign(i); const e=Math.imul(u,b); const g=Math.clz32(u);`);
@@ -213,14 +311,15 @@ test('typed reads distinguish binary64 storage from a scalar Number', () => {
 });
 
 test('allocation never reads or rewrites a phantom right register for unary selectors', () => {
-	for (const selector of [M.WRAP, M.TRUNC, M.SATURATE, M.FITS, M.ABS]) {
+	for (const selector of [M.WRAP, M.TRUNC, M.SATURATE, M.FITS, M.ABS, M.FLOOR, M.CEIL, M.TRUNC_FLOAT, M.ROUND, M.SIGN]) {
+		const kind = selector >= M.FLOOR ? 9 : 6;
 		const fn = { id: 0, registers: 5, instructions: [
-			[OP.CONST, 3, 0, 0], [OP.CONST, 0, 0, 0], [OP.PRIMITIVE, 4, 3, selector << 8 | 6], [OP.RETURN, 4, 0, 0],
+			[OP.CONST, 3, 0, 0], [OP.CONST, 0, 0, 0], [OP.PRIMITIVE, 4, 3, selector << 8 | kind], [OP.RETURN, 4, 0, 0],
 		] };
-		const compiler = { packageVersion: MACHINE_PACKAGE_VERSION, functions: [fn], constants: [scalar(6)] };
+		const compiler = { packageVersion: MACHINE_PACKAGE_VERSION, functions: [fn], constants: [scalar(kind)] };
 		const allocated = allocateFunction(fn, compiler);
 		assert.ok(allocated);
 		assert.notEqual(allocated.instructions[1][1], 0);
-		assert.equal(allocated.instructions[2][3], selector << 8 | 6);
+		assert.equal(allocated.instructions[2][3], selector << 8 | kind);
 	}
 });
