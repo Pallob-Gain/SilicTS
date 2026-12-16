@@ -5,6 +5,9 @@ use crate::primitive::{decode, signed, unary, valid_constant, width};
 use crate::values::{writes, NativeUses};
 use uvm_runtime::aot::Constant;
 
+mod machine;
+pub(crate) use machine::{machine_proofs, specialize_machine};
+
 // i128 represents both i64 and u64 exactly. Only products of two unsigned
 // 64-bit values can overflow the analysis itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,20 @@ impl Interval {
         Self(self.0.min(other.0), self.1.max(other.1))
     }
 
+    // Both operands are native integers. Float inputs never use these rules.
+    fn cast(self, k: u8, selector: u8) -> Option<Self> {
+        let full = Self::full(k);
+        match selector {
+            0 | 17 => {
+                let cut = Self(self.0.max(full.0), self.1.min(full.1));
+                (cut.0 <= cut.1).then_some(cut)
+            }
+            16 => Some(self.fit(full)),
+            18 => Some(Self(self.0.clamp(full.0, full.1), self.1.clamp(full.0, full.1))),
+            _ => None,
+        }
+    }
+
     // A wrap anywhere in the interval invalidates both endpoint bounds.
     fn fit(self, full: Self) -> Self {
         if self.0 < full.0 || self.1 > full.1 {
@@ -45,11 +62,7 @@ fn transfer(k: u8, op: u8, a: Interval, b: Interval) -> Option<Interval> {
     let Interval(lo, hi) = a;
     let Interval(x, y) = b;
     let result = match op {
-        0 => {
-            // UVM38 conversion checks the destination range and can throw.
-            let cut = Interval(lo.max(full.0), hi.min(full.1));
-            return (cut.0 <= cut.1).then_some(cut);
-        }
+        0 => return a.cast(k, 0),
         1 => Interval(lo + x, hi + y),
         2 => Interval(lo - y, hi - x),
         3 | 10 | 11 => {
@@ -142,6 +155,10 @@ fn definition(
         3 if kind(b) == Some(k) => facts[b],
         60 => {
             let (tag, op, r) = decode(c);
+            if k == tag && matches!(op, 16..=18) && r == 0 {
+                // Keep nonzero proofs when a checked cast becomes a bit cast.
+                return facts[b]?.cast(k, op);
+            }
             if k != tag || (op != 0 && kind(b) != Some(k)) {
                 return None;
             }

@@ -152,6 +152,30 @@ The [native library ABI](native-library-abi-v2.md) keeps its existing wire tags.
 
 Field storage code 10 is normalized to the existing binary64 field tag 11 while reading the layout and field instructions. The instruction kind, field tag, register representation and foreign ABI tag are separate namespaces. Only UVM39 uses this normalization.
 
+## Host AOT lowering
+
+The range pass uses verified integer widths, constant bounds and control-flow
+edges. A proven cast can narrow directly. A shift count below the operand
+width needs no mask if it is also nonnegative. Division removes the signed
+overflow case only when the minimum value and -1 cannot coincide. A zero
+divisor still follows the checked path. Conflicting paths, wraparound or an
+exhausted proof budget retain the required checks.
+
+A checked length or typed read can deliver its scalar result directly to
+the following arithmetic. Fixed-shape host code can reuse a read-only
+window for a single-entry counted loop over a stable array. The first
+read checks the receiver, index and element type at their original
+instructions. A successful acquisition supplies the element count and
+base address. Subsequent reads use an unsigned bounds check, which also
+rejects negative indices. A miss runs the checked operation again.
+A failed acquisition leaves the loop checked.
+
+Typed views load little-endian bytes at the element width. Primitive
+lists load a full 64-bit word before narrowing or reinterpreting it.
+The optimizer rejects unsafe owner changes, alias writes, releases, calls,
+suspension and alternative entries. Instruction accounting and scheduler
+checkpoints remain active. These optimizations add no package fields.
+
 ## Implementation boundary
 
 [Compiler numeric rules](../../compiler/numeric-bytecode.mjs) participate in [program representation derivation](../../compiler/types.mjs) only for internal version 39 inputs. [Numeric bytecode tests](../../tests/numeric-bytecode.test.mjs) cover the result rules and conflicting operand types. The [independent Rust verifier](../../runtime/src/typed/numeric_bytecode.rs) checks these rules separately. The [host arithmetic harness](../../runtime/src/numeric_math.rs) and [typed view reads](../../runtime/src/buffers/numeric.rs) exercise draft operations. The [expression emitter](../../compiler/numeric-emission.mjs) lowers floating selectors 26–37 at the checked width and folds literal arguments to 26–30 using the numeric rules. The host preview uses the pinned Rust libm crate for the transcendental functions. MCU cost and parity still require verification. Nullable equality evaluates both sides once in source order. Only two present values reach the numeric selector. If either is absent, strict equality compares tags and loose equality accepts any pair of nullish values. Unions with other nonnumeric members use the general equality path. The [emission tests](../../tests/numeric-emission.test.mjs) cover these cases.
@@ -163,6 +187,6 @@ node tools/numeric-codemod.mjs --sdk
 node tests/numeric-machine-preview.mjs
 ```
 
-It needs the host C++ and Rust tools, the pinned Clang and cached Cargo dependencies. It compares interpreter and LLVM output at O0 and O2, including instruction counts, with a compiled C++ library. It also checks each target's pointer-sized signatures and rejects incompatible registry entries. It does not produce firmware.
+It needs the host C++ and Rust tools, the pinned Clang and cached Cargo dependencies. It compares interpreter and LLVM output at O0 and O2 and fixed-shape host output at O2, including instruction counts, with a compiled C++ library. It also checks each target's pointer-sized signatures and rejects incompatible registry entries. It does not produce firmware.
 
 Public builds still use UVM38. The draft requires `numerics: 'machine'`, the separate SDK and explicit package version 39. Only the host `machine-preview` feature accepts the draft. Keep firmware, the shipped SDK and the default package version unchanged until the remaining [migration gates](../plans/design/numeric/migration.md) pass.

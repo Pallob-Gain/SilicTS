@@ -30,7 +30,7 @@ pub(super) fn select(c: usize, kinds: &[Kind], b: usize, nonzero: bool) -> Optio
     machine::pure(c, left, right, nonzero).map(kind)
 }
 
-pub(super) fn emit(out: &mut String, c: usize, kinds: &[Kind], b: usize, pc: usize) -> String {
+pub(super) fn emit(out: &mut String, c: usize, kinds: &[Kind], b: usize, pc: usize, proof: primitive::Proof) -> String {
     let (left, right) = operands(c, kinds, b).expect("checked native operands");
     if right.is_some() {
         let r = c >> 16;
@@ -38,5 +38,5 @@ pub(super) fn emit(out: &mut String, c: usize, kinds: &[Kind], b: usize, pc: usi
     }
     // Only operations accepted by select() are emitted. Integer division
     // reached this point only with a separate proof of a nonzero divisor.
-    machine::emit(out, c, left, right, pc, true).expect("checked native selector")
+    machine::emit_with_proof(out, c, left, right, pc, true, proof).expect("checked native selector")
 }

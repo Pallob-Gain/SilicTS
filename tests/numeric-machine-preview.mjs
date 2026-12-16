@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { join, resolve } from 'node:path';
 import { bindLibrary, prepareNativeBuild } from '../tools/libraries.mjs';
 import { buildHostNatives } from '../tools/native-host.mjs';
-import { compileSource } from '../compiler/index.mjs';
+import { compileSource, compileSourceArtifact } from '../compiler/index.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { findClang, cargoNativeLinkPaths } from '../tools/aot.mjs';
 import { buildPrelude, layoutHeader } from '../tools/aot-layout.mjs';
@@ -179,6 +179,110 @@ function copySpreads() {
 	console.log(wider[1],wider[2],raw[1]);
 }
 copySpreads();
+function shift32():i32 {
+	let sum:i32=0;
+	for(let i:i32=0;i<32;i++){
+		const x=u8(i);
+		sum+=(x+1)<<i;
+	}
+	return sum;
+}
+function shift33():i32 {
+	let sum:i32=0;
+	for(let i:i32=0;i<33;i++){
+		const x=u8(i);
+		sum+=(x+1)<<i;
+	}
+	return sum;
+}
+console.log(shift32(),shift33());
+function bias(x:i32,y:i32=3):i32 {return x+y;}
+function table(n:u64=9007199254740993):u64 {return n+2;}
+function sumView():i32 {
+	const a = new Uint8Array([1,2,3]);
+	let s:i32=0;
+	for(let i:i32=0;i<a.length;i++) s+=a[i];
+	return s;
+}
+function sumList():i32 {
+	const a:i32[]=[1,2,3];
+	let s:i32=0;
+	for(let i:i32=0;i<a.length;i++) s+=a[i];
+	return s;
+}
+console.log(bias(2),bias(2,6),table(),sumView(),sumList());
+function signedView():i32 {
+	const a=new Int16Array([-32768,3,4,-1]);
+	let sum:i32=0;
+	for(let i:i32=0;i<a.length;i++) sum+=a[i];
+	return sum;
+}
+function wordView():u64 {
+	const a=new PackedArray<u64>([1,9007199254740993,5]);
+	let sum:u64=0;
+	for(let i:i32=0;i<a.length;i++) sum+=a[i];
+	return sum;
+}
+function floatList():f32 {
+	const a:f32[]=[0.5,3.25,4.5,-1.25];
+	let sum:f32=0;
+	for(let i:i32=0;i<a.length;i++) sum+=a[i];
+	return sum;
+}
+function changedBacking():i32 {
+	const a=new Uint8Array([1,2,3]);
+	const alias=a;
+	let sum:i32=0;
+	for(let i:i32=0;i<a.length;i++) {sum+=a[i];alias[1]=7;}
+	return sum;
+}
+console.log(signedView(),wordView(),floatList(),changedBacking());
+function scan() {
+	const m=new Map<u8,i32>();
+	const s=new Set<u8>();
+	for(let i:i32=0;i<10;i++){ m.set(i,i); s.add(i); }
+	let sum:i32=0;
+	for(const [k,v] of m) sum+=k+v;
+	for(const key of s) sum+=key;
+	console.log(m.get(257)??0,s.has(258),sum);
+}
+scan();
+function stepCursor() {
+	const m=new Map<i32,u64>([[1,9007199254740995],[2,3]]);
+	const it=m.entries();
+	let sum:u64=0;
+	while (true) {
+		const item=it.next();
+		if (item.done) break;
+		const [key,v]=item.value;
+		sum+=v+key;
+	}
+	return sum;
+}
+console.log(stepCursor());
+interface Lanes { x:i32; y:f32; k:u64; d:f64; }
+function laneMath() {
+	const p:Lanes={x:1,y:1.5,k:0xffffffffffffffff,d:0.5};
+	const alias=p;
+	alias.x+=3; p.y*=2; p.k-=1; p.d+=2;
+	console.log(p.x,p.y,p.k,p.d);
+}
+laneMath();
+class Base {
+	constructor(public n:i32){}
+	add(x:i32){this.n+=x;}
+	read():i32 {return this.n;}
+}
+class Derived extends Base {
+	constructor(n:i32,public k:u64){super(n);}
+	override add(x:i32){this.n+=x*2;this.k++;}
+	get value():i32 {return this.n;}
+	set value(x:i32){this.n=x;}
+}
+const derived=new Derived(7,123);
+const base:Base=derived;
+base.add(2); derived.value-=2;
+console.log(derived.read(),derived.k,derived instanceof Base);
 `;
 const app = join(work, 'app.uvm'), host = join(work, 'host.rs'), ir = join(work, 'app.ll');
 const options = { fileName: join(work,'main.ts'), numerics: 'machine', sdkDirectory, packageVersion: 39, target: 'desktop' };
@@ -190,7 +294,7 @@ const boardCall = provider => compileSource(`
 `, { ...options, target: 'uvm-esp32s3-reference' });
 assert.equal(boardCall('board').subarray(0,4).toString(), 'UVMd');
 if (host64) assert.throws(() => boardCall('probe'), /argument requires u64/);
-const bytes = compileSource(source, options);
+const { binary: bytes, sourceMap } = compileSourceArtifact(source, options);
 assert.equal(bytes.subarray(0,4).toString(), 'UVMd');
 writeFileSync(app, bytes);
 function execute(exe, args = []) {
@@ -206,7 +310,8 @@ console.log('interpreter', expected.metrics.instructions, expected.logs);
 assert.deepEqual(expected.logs,['10 16785409 3 true 0','18446744073709551614 -9223372036854775808 '+(host64 ? '4294967297' : '4294967295'),'16777217 16777216 -1','16777217 -17','16785409 16785408 16785409','3 7','3 4','42',
 	'false 0 2 0','255 44 1 -1 true 1','0 0 255 255 0','2 4 0 255','2 3 0 255',
 	'2 4 255 0','4 255 255 255 0','-1 true 1 255','10 10 20 30','204 true','2 0 254','2 4 255 46 255 4 2','1 3 255 2 true',
-	'255 44 1 1 255 3 255 0','3 255 44 1','3 44 1 255','1.25 3.5 300']);
+	'255 44 1 1 255 3 255 0','3 255 44 1','3 44 1 255','1.25 3.5 300',
+	'1 34','5 8 9007199254740995 6 6','-32762 9007199254740999 7 11','1 true 135','9007199254741001','4 3 18446744073709551614 2.5','9 124 true']);
 // Keep the import ID and arity constant but change the resolved ABI.
 const originalRegistry = readFileSync(linked.registryTsv,'utf8');
 for (const [signature, message] of [['f32\tf64',/native argument/], ['f64\tf32',/native result/]]) {
@@ -216,9 +321,30 @@ for (const [signature, message] of [['f32\tf64',/native argument/], ['f64\tf32',
 	writeFileSync(bad,changed);
 	assert.throws(() => run(emitter,[app,'--native-registry',bad,'--describe']),message);
 }
-run(emitter,[app,'--native-registry',linked.registryTsv,'--native-module',linked.registryRust,'--emit-llvm',ir,'--emit-host',host,'--emit-layout',join(work,layoutHeader),'--target-triple',triple]);
+const generate = (...flags) => run(emitter,[app,'--native-registry',linked.registryTsv,'--native-module',linked.registryRust,
+	'--emit-llvm',ir,'--emit-host',host,'--emit-layout',join(work,layoutHeader),'--target-triple',triple,...flags]);
+generate();
 assert.throws(() => run(emitter,[app,'--native-registry',linked.registryTsv,'--native-module',linked.registryRust,'--emit-llvm',join(work,'blocked.ll'),'--emit-registration',join(work,'blocked.rs'),'--fixed-firmware']),/host only/);
 const llvm = readFileSync(ir,'utf8');
+const idOf = name => sourceMap.functions.find(fn => fn.name === name).id;
+const fast = (name, fixed) => {
+	const id = idOf(name);
+	const prefix = fixed ? 'define i32 @uvm_aot_fn_'+id+'(' : 'define internal i32 @uvm_aot_fn_'+id+'_fast(';
+	const body = (fixed ?? llvm).split(prefix)[1]?.split('\n}')[0];
+	assert.ok(body, 'Missing generated code for '+name);
+	return body;
+};
+assert.match(fast('shift32'), /trunc i32 .* to i8/);
+assert.match(fast('shift32'), / = shl i32 /);
+assert.doesNotMatch(fast('shift32'), /primitive_shift_|@uvm_aot_primitive_(?:op|scalar)\(/);
+assert.match(fast('shift33'), /primitive_shift_\d+ = and i32 .*?, 31/);
+assert.ok(fast('startup').includes('@uvm_aot_scalar_kernel_'+idOf('bias')+'('));
+assert.match(fast('sumList'), /@uvm_aot_machine_length_scalar\(/);
+assert.match(fast('sumView'), /@uvm_aot_buffer_get_scalar\(/);
+assert.match(fast('laneMath'), /@uvm_aot_field_get_scalar\(/);
+for (const name of ['bias','sumView','sumList','laneMath']) {
+	assert.doesNotMatch(fast(name), /call .*@uvm_aot_primitive_(?:op|scalar)\(/, name);
+}
 const loop = /define internal i32 @uvm_aot_fn_1_fast\([^\n]+\n([\s\S]*?)\n}/.exec(llvm)?.[1];
 assert.match(loop, /%primitive_\d+ = add i32/);
 assert.doesNotMatch(loop, /fadd double|call .*@uvm_aot_(?:primitive_op|primitive_scalar|unbox)\(/);
@@ -228,7 +354,19 @@ assert.match(llvm,/call float @uvm_machine_sin_f32/);
 assert.match(llvm,/call i32 @uvm_aot_abi2_\d+\(/);
 const compile = args => run(clang,['--target='+triple, ...args]);
 const prelude = await buildPrelude(work,compile);
-for (const level of ['-O0', '-O2']) {
+for (const [level, fixed] of [['-O0',false], ['-O2',false], ['-O2',true]]) {
+	if (fixed) {
+		generate('--fixed-shape');
+		const shape = readFileSync(ir, 'utf8');
+		for (const name of ['sumView','signedView','wordView','sumList','floatList']) {
+			const body = fast(name, shape);
+			assert.ok(body.includes(name.endsWith('List') ? '@uvm_aot_machine_list_window(' : '@uvm_aot_machine_view_window('), name);
+			const load = /byte_load_(\d+):([\s\S]*?)byte_checked_\1:/.exec(body)?.[2];
+			assert.match(load, / = load i(?:8|16|64), ptr/, name);
+			assert.doesNotMatch(load, /\bcall\b/, name);
+		}
+		assert.doesNotMatch(fast('changedBacking', shape), /@uvm_aot_machine_view_window\(/);
+	}
 	const obj = join(work,'app.o'), exe = join(work,'native'+level+suffix);
 	compile(['-Wno-override-module', ...prelude.link, '-x', 'ir', level, '-c', ir, '-o', obj]);
 	run(rustc, ['--edition=2021','--crate-name','machine_parity',host,'--extern','uvm_runtime='+join(target,'libuvm_runtime.rlib'),'-L','dependency='+join(target,'deps'),...native,'-C','link-arg='+obj,
@@ -236,5 +374,5 @@ for (const level of ['-O0', '-O2']) {
 		...linked.linkLibraries.flatMap(lib => ['-l',lib]),'-o',exe]);
 	const actual = execute(exe);
 	assert.deepEqual(actual,expected);
-	console.log('native',level,'matches');
+	console.log(fixed ? 'native fixed shape' : 'native',level,'matches');
 }

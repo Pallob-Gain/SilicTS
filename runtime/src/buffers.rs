@@ -1087,9 +1087,20 @@ pub(super) fn byte_window(target: &Value) -> Option<(*const u8, u32)> {
 /// not the byte length. A matching width alone is insufficient (u32 vs f32).
 pub(super) fn packed_window(target: &Value, kind: u32) -> Option<(*const u8, u32)> {
     let Value::ByteView(view) = target else { return None };
-    if u32::from(primitive_kind(view.kind)?) != kind || view.length == 0 {
-        return None;
-    }
+    if u32::from(primitive_kind(view.kind)?) != kind { return None; }
+    read_span(view)
+}
+
+#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+pub(super) fn machine_view_window(target: &Value, kind: u32) -> Option<(*const u8, u32)> {
+    let Value::ByteView(view) = target else { return None };
+    if (cfg!(target_endian = "big") && kind > 2) || numeric::element_kind(view.kind)? != kind as usize { return None; }
+    read_span(view)
+}
+
+#[inline]
+fn read_span(view: &View) -> Option<(*const u8, u32)> {
+    if view.length == 0 { return None; }
     let size = view.length.checked_mul(view.width())?;
     let data = view.backing.bytes.try_borrow().ok()?;
     let bytes = data.get(view.offset..view.offset.checked_add(size)?)?;
@@ -1639,6 +1650,15 @@ mod tests {
         assert!(packed_window(&ordinary, 5).is_none());
         let empty = invoke(&mut registry, 31, &[n(5), backing, n(4), n(0)]);
         assert!(packed_window(&empty, 5).is_none());
+        #[cfg(all(feature = "machine-preview", not(target_os = "espidf"), target_endian = "little"))]
+        {
+            for owner in [&ordinary, &view] {
+                assert_eq!(machine_view_window(owner, 5), Some((ptr, length)));
+                assert!(machine_view_window(owner, 6).is_none());
+                assert!(machine_view_window(owner, 9).is_none());
+            }
+            assert!(machine_view_window(&empty, 5).is_none());
+        }
     }
 
     #[test]

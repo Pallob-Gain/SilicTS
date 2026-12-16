@@ -1393,6 +1393,37 @@ pub unsafe extern "C" fn uvm_aot_number_window(
     std::ptr::null_mut()
 }
 
+/// Return read-only little-endian element storage, or null and zero.
+/// # Safety
+/// The same ownership and output rules as `uvm_aot_machine_list_window`
+/// apply. The length counts elements. The base may be byte-aligned.
+#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_machine_view_window(
+    ctx: *mut Context, receiver: u32, kind: u32, length: *mut u32,
+) -> *const u8 {
+    let (bytes, count) = machine(ctx).machine_view_window(receiver as usize, kind)
+        .unwrap_or((std::ptr::null(), 0));
+    length.write(count);
+    bytes
+}
+
+/// Return a read-only primitive list window, or null and zero on a mismatch.
+/// # Safety
+/// The context must be live and length must point to an aligned output.
+/// Only read in-bounds words while the owner remains pinned. No alias
+/// writes, resizing, re-entry or suspension are allowed during that time.
+#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_machine_list_window(
+    ctx: *mut Context, receiver: u32, kind: u32, length: *mut u32,
+) -> *const u64 {
+    let (words, count) = machine(ctx).machine_list_window(receiver as usize, kind)
+        .unwrap_or((std::ptr::null(), 0));
+    length.write(count);
+    words
+}
+
 /// Recheck external storage before forwarding a proven neutral list pair.
 /// # Safety
 /// `ctx` must be an active compiled invocation. Generated code establishes
@@ -2255,6 +2286,8 @@ macro_rules! scalar_operation {
 
 scalar_operation!(uvm_aot_seq_get_scalar, 81);
 scalar_operation!(uvm_aot_seq_at_scalar, 83);
+#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+scalar_operation!(uvm_aot_machine_length_scalar, 84);
 scalar_operation!(uvm_aot_buffer_get_scalar, 54);
 scalar_operation!(uvm_aot_value_scalar, 55);
 scalar_operation!(uvm_aot_primitive_scalar, 60);

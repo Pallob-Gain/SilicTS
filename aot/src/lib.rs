@@ -58,6 +58,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "packed_window", "numeric_window", "packed_windows", "packed_mix", "number_window",
             "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
+            "machine_length_scalar", "machine_list_window", "machine_view_window",
             "primitive_scalar", "alloc_scalar", "scalar_field_slot", "try_scalar_field",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
             "cursor_numbers", "class_id", "dataview_get", "view_read", "sequence_read",
@@ -1003,7 +1004,12 @@ fn emit_llvm_reporting(
         out.push_str("declare ptr @uvm_aot_cursor_numbers(ptr, i32, i64, ptr)\n");
     }
     primitive::declarations(&mut out);
-    if program.machine_numbers() { scalar::machine::declarations(&mut out); }
+    if program.machine_numbers() {
+        scalar::machine::declarations(&mut out);
+        out.push_str("declare i32 @uvm_aot_machine_length_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+        out.push_str("declare ptr @uvm_aot_machine_list_window(ptr, i32, i32, ptr)\n");
+        out.push_str("declare ptr @uvm_aot_machine_view_window(ptr, i32, i32, ptr)\n");
+    }
     let operations = (0..=64).filter_map(operation_name).chain(typed_operations(program));
     for name in operations {
         let attr = if name == "panic" { " cold" } else { "" };

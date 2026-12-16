@@ -5,7 +5,7 @@ use crate::ir::{Function, Operation, Program};
 use uvm_runtime::aot::Constant;
 
 mod native;
-pub(crate) use native::for_each_proven_interval;
+pub(crate) use native::{for_each_proven_interval, machine_proofs, specialize_machine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Symbol {

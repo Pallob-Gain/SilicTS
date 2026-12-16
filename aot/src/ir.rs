@@ -383,6 +383,7 @@ impl Program {
             local_field_positions(function, &program.constants);
             function.fuse_transfers();
         }
+        crate::integer::specialize_machine(&mut program);
         Ok(program)
     }
 

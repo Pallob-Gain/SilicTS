@@ -31,6 +31,10 @@ pub(super) fn plan(program: &Program, f: &Function) -> Vec<Plan> {
     {
         return plans;
     }
+    if f.bindings.machine_numbers {
+        crate::integer::machine_proofs(program, f, |pc, proof| plans[pc].integer = proof);
+        return plans;
+    }
     let Some(live) = NativeUses::all(f) else { return plans };
     let kind = |r| match verified_kind(f, r) {
         Some(Kind::Primitive(k @ 1..=8)) => Some(k),

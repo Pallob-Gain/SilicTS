@@ -485,15 +485,17 @@ impl Staged {
         }
     }
 
-    pub(super) fn skip_repeat(&self, out: &mut String, pc: usize, next: &str) {
-        if self.slots.contains(&pc) {
+    pub(super) fn skip_repeat(&self, out: &mut String, pc: usize, next: &str, pinned: bool) {
+        // A pinned operand uses the window's validity bit instead. The cold
+        // copy below still invalidates any dependent staged copies.
+        if !pinned && self.slots.contains(&pc) {
             // MOVE and CONST can only finish or trap. On failure this local
             // flag dies with the current frame and cannot be observed.
             writeln!(out, "  %already_{pc} = load i1, ptr %staged_{pc}\n  br i1 %already_{pc}, label %{next}, label %stage_{pc}\nstage_{pc}:\n  store i1 true, ptr %staged_{pc}").unwrap();
-            if let Some(consumers) = self.on_write.get(&pc) {
-                for consumer in consumers {
-                    writeln!(out, "  store i1 false, ptr %staged_{consumer}").unwrap();
-                }
+        }
+        if let Some(consumers) = self.on_write.get(&pc) {
+            for consumer in consumers {
+                writeln!(out, "  store i1 false, ptr %staged_{consumer}").unwrap();
             }
         }
     }

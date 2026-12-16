@@ -391,15 +391,21 @@ fn real_math(ir: &mut Ir, op: u8, k: u8, x: &str, y: &str) -> String {
     }
 }
 
+#[cfg(test)]
+fn emit(out: &mut String, c: usize, left: u8, right: Option<u8>, pc: usize, nonzero: bool) -> Option<String> {
+    emit_with_proof(out, c, left, right, pc, nonzero, primitive::Proof::None)
+}
+
 /// Operands are the already-loaded %left_PC and %right_PC. A rejected
 /// instruction writes no IR. The caller owns the store and the checkpoint.
-pub(crate) fn emit(
+pub(crate) fn emit_with_proof(
     out: &mut String,
     c: usize,
     left: u8,
     right: Option<u8>,
     pc: usize,
     nonzero: bool,
+    proof: primitive::Proof,
 ) -> Option<String> {
     pure(c, left, right, nonzero)?;
     let (k, op, _) = primitive::decode(c);
@@ -418,11 +424,11 @@ pub(crate) fn emit(
             if matches!(op, 10 | 11) {
                 y = ir.resize(&y, right.unwrap(), k);
             }
-            if op == 11 && !primitive::signed(k) {
+            if op == 11 && !primitive::signed(k) && proof != primitive::Proof::ShiftInRange {
                 ir.value(format!("call {t} @llvm.fshr.{t}({t} 0, {t} {x}, {t} {y})"))
             } else {
                 let code = if k == 0 { 10 } else { k };
-                primitive::emit(ir.out, code, op, &x, &y, pc, primitive::Proof::None)
+                primitive::emit(ir.out, code, op, &x, &y, pc, proof)
             }
         }
         16 | 18 | 19 if float(left) => cast_real(&mut ir, op, left, k, &x),

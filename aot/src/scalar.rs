@@ -112,6 +112,19 @@ fn numeric_kind(function: &Function, code: u8) -> Kind {
     }
 }
 
+// A successful UVM39 load establishes the result representation. The
+// receiver, bounds and byte order are still checked at its original PC.
+fn machine_read_kind(opcode: u8, b: usize, c: usize) -> Option<Kind> {
+    let code = match (opcode, b, c >> 16) {
+        (84, _, 0) if c == 0 => 6,
+        (54, 3..=5, 1) | (54, 19, 2) => 6,
+        (54, 58..=67, 2) => b - 57,
+        (54, 68..=77, 3) => b - 67,
+        _ => return None,
+    };
+    Some(if code == 10 { Kind::Number } else { Kind::Primitive(code as u8) })
+}
+
 // FIELD_GET encodes its checked result in the scalar ABI's kind space,
 // which differs from the UVM38 register representation IDs.
 fn field_kind(operand: usize) -> Kind {
@@ -1351,6 +1364,9 @@ fn infer_values(
                         // The checked producer guarantees the exact kind on
                         // success. Raw/legacy IR keeps using the managed result.
                         73 if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => field_kind(c),
+                        54 | 84 if proof == Proof::Function && function.bindings.machine_numbers
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
+                            machine_read_kind(opcode, b, c).unwrap_or(Kind::Dynamic),
                         35 | 48 | 49 if function.clock_binding(block.operation).is_some() && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => Kind::Number,
                         // Every successful numeric Buffer/DataView read is a
@@ -3032,7 +3048,7 @@ fn emit_scalar(
         let left_type = kinds[b].llvm();
         writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
         if opcode == 60 && program.machine_numbers() {
-            machine_plan::emit(out, c, kinds, b, pc)
+            machine_plan::emit(out, c, kinds, b, pc, plan.integer)
         } else if opcode == 55 && selector != 35 {
             fp::emit_unary(out, selector, kinds[b], pc)
         } else if opcode == 55 || (opcode == 60 && primitive::decode(c).1 == 0) {
@@ -3715,7 +3731,7 @@ pub(super) fn emit(
         construct::Constructors::default()
     };
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
-        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57, .. }
+        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=67, .. }
             | Operation::Value { opcode: 81 | 82, .. }))
     {
         seq::Loops::analyze(program, function, analysis)
@@ -3837,6 +3853,9 @@ pub(super) fn emit(
                 && needs_copy(pc, a) => (a, true),
             Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
                 if needs_copy(pc, a) => (a, produces(analysis.kinds[a])),
+            Operation::Value { opcode, a, b, c } if function.bindings.machine_numbers
+                && needs_copy(pc, a) && machine_read_kind(opcode, b, c) == Some(analysis.kinds[a]) =>
+                (a, produces(analysis.kinds[a])),
             Operation::Value { opcode, a, b, .. } if analysis.buffer_reads[pc] =>
                 (a, produces_index(pc, opcode, a, b)),
             Operation::Call { destination, .. } => (destination, produces(analysis.kinds[destination])),
@@ -4218,11 +4237,11 @@ pub(super) fn emit(
         // one: `uvm_aot_enter` set it, and the runtime gives it back to this
         // frame whenever a callee, kernel or caught exception completes here.
         let access = byte_loops.read(pc);
-        if let Some(read) = access.filter(|read| read.direct_number_read()) {
+        if let Some(read) = access.filter(|read| read.direct_load()) {
             read.emit(out);
         }
         writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
-        if let Some(read) = access.filter(|read| !read.direct_number_read()) {
+        if let Some(read) = access.filter(|read| !read.direct_load()) {
             read.emit(out);
         }
         byte_loops.reuse_number(out, pc);
@@ -4313,7 +4332,7 @@ pub(super) fn emit(
                 if matches!(opcode, 0 | 72) && constructors.emit(out, pc, a, b, &next) {
                     continue;
                 }
-                byte_loops.reuse_operands(out, pc);
+                let pinned = byte_loops.reuse_operands(out, pc);
                 if opcode == 82 {
                     if let Some(write) = byte_loops.read(pc).filter(|write| write.store()) {
                         let status = format!("store_{pc}");
@@ -4453,13 +4472,17 @@ class_ready_{pc}:
                     writeln!(out, "{ready}:\n  %class_number_{pc} = load double, ptr %produced_bits\n  %class_key_{pc} = fptoui double %class_number_{pc} to i32\n  store i32 %class_key_{pc}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
                     continue;
                 }
-                if (opcode == 73 || opcode == 55 && matches!(b, 211 | 213 | 218))
+                let machine_read = function.bindings.machine_numbers
+                    && machine_read_kind(opcode, b, c) == Some(analysis.kinds[a]);
+                if (opcode == 73 || opcode == 55 && matches!(b, 211 | 213 | 218) || machine_read)
                     && needs_copy(pc, a) && produces(analysis.kinds[a])
                 {
-                    // Both checked operations publish their exact bits with
+                    // Checked operations publish their exact bits with
                     // the managed result. No kind probe or retry is needed.
                     let kind = analysis.kinds[a];
-                    let (operation, expected) = if opcode == 73 {
+                    let (operation, expected) = if machine_read {
+                        (if opcode == 54 { "buffer_get_scalar" } else { "machine_length_scalar" }, kind)
+                    } else if opcode == 73 {
                         ("field_get_scalar", field_kind(c))
                     } else {
                         ("value_scalar", if b == 211 { Kind::Primitive(1) } else { Kind::Number })
@@ -4468,7 +4491,7 @@ class_ready_{pc}:
                     let tag = kind.tag();
                     let status = format!("exact_{pc}");
                     let ready = format!("exact_ready_{pc}");
-                    let slot = if opcode == 55 { gc_slot } else { a };
+                    let slot = if matches!(opcode, 54 | 55) { gc_slot } else { a };
                     if let Some(name) = direct_read {
                         writeln!(out, "  %{status} = call i32 @uvm_aot_{name}_scalar(ptr %ctx, i32 {slot}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     } else {
@@ -4477,7 +4500,13 @@ class_ready_{pc}:
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:").unwrap();
                     produced_bits(out, pc, a, kind);
-                    writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    writeln!(out, "  store i1 false, ptr %dirty_{a}").unwrap();
+                    if let Some(read) = access {
+                        writeln!(out, "  br label %byte_pin_{pc}").unwrap();
+                        read.pin(out);
+                    } else {
+                        writeln!(out, "  br label %{next}").unwrap();
+                    }
                     continue;
                 }
                 let delivered = produces_index(pc, opcode, a, b)
@@ -4516,7 +4545,7 @@ class_ready_{pc}:
                         function, program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION, opcode, b, c,
                     ).unwrap();
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
-                    staged.skip_repeat(out, pc, &next);
+                    staged.skip_repeat(out, pc, &next, pinned);
                     dense_lookups.reuse_receiver(out, pc, &next);
                     if matches!(opcode, 0 | 3) && !analysis.kinds[a].native()
                         && string_stores.emit(out, pc, xtensa, &next)
@@ -5688,6 +5717,85 @@ mod tests {
     }
 
     #[test]
+    fn machine_windows_require_stable_roots_and_private_operands() {
+        let mut p = guard_program(vec![
+            Operation::Poll, op(3, 1, 0, 0), op(3, 2, 1, 0),
+            op(54, 3, 3, 1 << 16 | 2), op(60, 4, 7, 6 | 13 << 8 | 3 << 16),
+            Operation::Branch { register: 4, when_false: 12 },
+            op(3, 1, 0, 0), op(3, 5, 1, 0), op(3, 6, 7, 0),
+            op(54, 8, 58, 2 << 16 | 5), op(3, 9, 8, 0), Operation::Jump { target: 0 },
+            Operation::Return { register: 9 },
+        ], 10, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![None; 10];
+        let mut a = Analysis::plain(f);
+        for pc in [4, 5, 8, 10] { a.pure[pc] = true; }
+        for slot in [3, 6, 7] { a.kinds[slot] = Kind::Primitive(6); }
+        a.kinds[8] = Kind::Primitive(1);
+        a.dirty_at[9].push(6);
+        let read = |p: &Program, a: &Analysis| seq::Loops::analyze(p, &p.functions[0], a).read(9);
+        let mut code = String::new();
+        let load = read(&p, &a).unwrap();
+        load.emit(&mut code);
+        load.pin(&mut code);
+        assert!(code.contains("icmp ult i32 %byte_index_9, %byte_limit_9"));
+        assert!(code.contains("load i8, ptr %packed_addr_9, align 1"));
+        assert!(code.contains("call ptr @uvm_aot_machine_view_window(ptr %ctx, i32 5, i32 1,"));
+        for (pc, changed) in [
+            (6, op(3, 1, 2, 0)), // different owner
+            (7, op(3, 5, 1, 1)), // destructive MOVE
+            (9, op(54, 8, 59, 2 << 16 | 5)), // same width, different tag
+            (10, op(3, 0, 8, 0)), // clobber the owner
+            (10, op(3, 5, 8, 0)), // clobber the pinned receiver
+            (10, Operation::Jump { target: 7 }), // second entry
+            (12, Operation::Return { register: 6 }), // stale index visible
+            (12, Operation::Return { register: 8 }), // stale managed result
+        ] {
+            let mut q = p.clone();
+            q.functions[0].blocks[pc].operation = changed;
+            assert!(read(&q, &a).is_none(), "{changed:?}");
+        }
+        a.dirty_at[9].push(7);
+        assert!(read(&p, &a).is_none());
+        a.dirty_at[9].pop();
+        p.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 8, first: 0, dead: 1 << 5 });
+        assert!(read(&p, &a).is_none());
+    }
+
+    #[test]
+    fn machine_windows_preserve_the_list_type_check_and_f32_bits() {
+        let mut p = guard_program(vec![
+            Operation::Poll, op(84, 1, 0, 0), op(60, 2, 3, 6 | 13 << 8 | 1 << 16),
+            Operation::Branch { register: 2, when_false: 9 }, op(3, 4, 3, 0),
+            op(81, 5, 0, 4), Operation::ProvenUnwrap, op(3, 6, 5, 0),
+            Operation::Jump { target: 0 }, Operation::Return { register: 6 },
+        ], 7, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![None; 7];
+        let mut a = Analysis::plain(f);
+        for pc in [2, 3, 4, 7] { a.pure[pc] = true; }
+        for r in [1, 3, 4] { a.kinds[r] = Kind::Primitive(6); }
+        a.kinds[5] = Kind::Primitive(9);
+        a.buffer_reads[5] = true;
+        let read = |a: &Analysis| seq::Loops::analyze(&p, &p.functions[0], a).read(5);
+        assert!(read(&a).is_none());
+        a.read_checks.insert(6, (5, 11));
+        assert!(read(&a).is_none());
+        a.read_checks.insert(6, (5, 14));
+        let load = read(&a).unwrap();
+        let mut code = String::new();
+        load.emit(&mut code);
+        load.pin(&mut code);
+        assert!(code.contains("load i64, ptr %list_addr_5, align 4"));
+        assert!(code.contains("bitcast i32 %list_bits_5 to float"));
+        assert!(code.contains("call ptr @uvm_aot_machine_list_window(ptr %ctx, i32 0, i32 9,"));
+    }
+
+    #[test]
     fn machine_operations_widen_checked_packed_reads_to_f64() {
         let mut p = guard_program(vec![
             // Fused reads replace the in-place u8 check with ProvenUnwrap
@@ -6489,11 +6597,14 @@ mod tests {
         let mut code = String::new();
         stage.invalidate(&mut code, 1, 2);
         assert!(code.is_empty());
-        stage.skip_repeat(&mut code, 1, "pc_2");
+        stage.skip_repeat(&mut code, 1, "pc_2", false);
         assert!(code.contains("label %pc_2, label %stage_1"));
         assert!(code.ends_with("store i1 false, ptr %staged_2\n"));
-        stage.skip_repeat(&mut code, 2, "pc_3");
+        stage.skip_repeat(&mut code, 2, "pc_3", false);
         assert!(code.contains("label %pc_3, label %stage_2"));
+        code.clear();
+        stage.skip_repeat(&mut code, 1, "pc_2", true);
+        assert_eq!(code, "  store i1 false, ptr %staged_2\n");
     }
 
     #[test]

@@ -343,6 +343,15 @@ impl PrimitiveList {
         Ok(Self { kind: *kind, words: lists.new_list(len)? })
     }
 
+    // A checked kind pins the interpretation of every word. Do not expose
+    // this backing through the writable Number (f64) window.
+    #[cfg(feature = "machine-preview")]
+    pub(crate) fn read_window(&self, kind: u32) -> Option<(*const u64, u32)> {
+        if u32::from(self.kind) != kind { return None; }
+        let data = self.words.data.borrow();
+        Some((data.as_ptr().cast::<u64>(), data.len() as u32))
+    }
+
     #[inline]
     fn encode(&self, value: &Value) -> Option<u64> {
         match value {
@@ -579,6 +588,15 @@ mod tests {
             let item = p(kind, raw);
             registry.sequence_set(&list, &at, &item, 0).unwrap();
             check(sequence::read(&alias, &at, false).unwrap());
+            #[cfg(feature = "machine-preview")]
+            if let Value::PrimitiveList(data) = &alias {
+                assert_eq!(data.read_window(u32::from(kind) + 256), None);
+                assert_eq!(data.read_window(u32::from(kind) ^ 1), None);
+                let (ptr, length) = data.read_window(u32::from(kind)).unwrap();
+                assert_eq!(length, 2);
+                // The alias stays alive and unchanged through both reads.
+                unsafe { assert_eq!((*ptr, *ptr.add(1)), (raw, 0)); }
+            } else { panic!("expected primitive list"); }
             let push = PendingPush::prepare(&alias, &item).unwrap();
             assert_eq!(push.commit(&registry, 0).unwrap(), 3);
             drop(list);

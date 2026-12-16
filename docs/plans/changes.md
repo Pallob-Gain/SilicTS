@@ -4214,3 +4214,10 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Fresh Map and Set inputs use their declared storage widths. Integer keys can use direct lookup and integer hashing. Private cursors avoid temporary pairs. Explicit iterator results narrow after a done check.
 - Scalar UI state uses the checker's literal width. The JavaScript snapshot decoder also exposes exactInteger for unsafe integer magnitudes without changing wire bytes or the numeric value field.
 - Focused program, field, collection and state tests passed, including simulated clicks for signed and unsigned 64-bit state. The Counter example advanced from 0 to 1 on a headless click. Host preview only. No MCU or suite-wide performance claim.
+
+### UVM39 native range proofs and read-only loop windows (2026-12-16)
+
+- The AOT compiler uses verified integer ranges to simplify narrowing, fit tests, shifts and signed division overflow checks. It keeps the zero-divisor check and falls back when an edge or wrap invalidates a fact.
+- Checked buffer loads and lengths can deliver scalar results directly. Fixed-shape host code uses guarded read-only storage for eligible counted loops. The first read checks the actual owner and kind. Bounds misses retain the original checked operation. New runtime window and length symbols require the machine-preview feature on a host.
+- Focused AOT, typed-list, buffer and collection checks passed. The real C++ host probe matched the interpreter at dual O0, dual O2 and fixed-shape O2, including 5,425 instructions, exact 64-bit values, inherited dispatch and shifts across the mask boundary. Five read loops emitted call-free load blocks. A loop with an alias write stayed checked. The default AOT build also passed cargo check.
+- Public output stays at UVM38. Retain the remaining numeric oracle, counted-loop and hardware gates in NEXT.md. No full-suite run or board measurement for this private stage.

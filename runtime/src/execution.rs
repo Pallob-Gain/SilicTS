@@ -1037,6 +1037,12 @@ impl Machine<'_> {
         Some(list.window())
     }
 
+    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    pub(super) fn machine_list_window(&self, receiver: usize, kind: u32) -> Option<(*const u64, u32)> {
+        let Value::PrimitiveList(list) = register(&self.registers, receiver).ok()? else { return None };
+        list.read_window(kind)
+    }
+
     // ABI2 receives a borrowed window containing exactly its verified inputs.
     // Keep opcode 35's collection, thread, quota and trap order on this path.
     #[inline(always)]
@@ -1108,6 +1114,11 @@ impl Machine<'_> {
 
     pub(super) fn byte_window(&self, receiver: usize) -> Option<(*const u8, u32)> {
         buffers::byte_window(register(&self.registers, receiver).ok()?)
+    }
+
+    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    pub(super) fn machine_view_window(&self, receiver: usize, kind: u32) -> Option<(*const u8, u32)> {
+        buffers::machine_view_window(register(&self.registers, receiver).ok()?, kind)
     }
 
     pub(super) fn packed_window(&self, receiver: usize, kind: u32) -> Option<(*const u8, u32)> {
@@ -1478,6 +1489,19 @@ impl Machine<'_> {
                 let bound = u32::try_from(length).map_err(|_| typed::panic::typed_violation())?;
                 Ok(Value::Number(f64::from(bound)))
             }
+            #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+            (54, 4 | 5 | 19 | 58..=77) if self.functions[self.function_id].machine_numbers => {
+                let version = typed::numeric_bytecode::VERSION;
+                let receiver = register(slots, base)?;
+                match c >> 16 {
+                    1 => buffers::numeric_load(version, b, &[receiver]),
+                    2 => buffers::numeric_load(version, b, &[receiver, register(slots, base + 1)?]),
+                    3 => buffers::numeric_load(version, b, &[
+                        receiver, register(slots, base + 1)?, register(slots, base + 2)?,
+                    ]),
+                    _ => Err(typed::panic::BAD_BUFFER_ARITY.into()),
+                }
+            }
             (54, 26) if c >> 16 == 4 => buffers::read_numeric(
                 register(slots, base)?, register(slots, base + 1)?,
                 register(slots, base + 2)?, register(slots, base + 3)?,
@@ -1571,6 +1595,9 @@ impl Machine<'_> {
                     slots, b, c,
                 ),
                 54 | 55 => self.fixed_read_value::<OPCODE>(b, c),
+                #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+                84 if c == 0 && self.functions[self.function_id].machine_numbers =>
+                    self.sequence_count(values::sequence::len(register(slots, b)?)?),
                 81 | 83 => values::sequence::read(register(slots, b)?, register(slots, c)?, OPCODE == 83),
                 _ => Err(typed::panic::BAD_SCALAR_OPERATION.into()),
             }

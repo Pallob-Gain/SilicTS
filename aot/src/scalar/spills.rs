@@ -32,9 +32,10 @@ impl Slots {
 // opcode, suspension or unclassified selector keeps the original plan.
 // SEQ_GET/SET/AT use individual operands, SEQ_OP a one-based source, unlike
 // the packed windows used by VALUE_OP, BUFFER_OP, captures and calls.
-fn classified(op: Operation) -> bool {
+fn classified(op: Operation, machine: bool) -> bool {
     match op {
         Operation::Value { opcode, b, c, .. } => match opcode {
+            54 if machine => uvm_runtime::aot::valid_machine_buffer(b, c >> 16),
             54 => uvm_runtime::valid_buffer_operation(b, c >> 16),
             55 => uvm_runtime::valid_value_operation(b, c >> 16),
             59 => uvm_runtime::valid_promise_operation(b, c >> 16),
@@ -67,7 +68,7 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
     if f.registers > 256
         || f.blocks.is_empty()
         || !eligible.contains(&true)
-        || f.blocks.iter().any(|block| !classified(block.operation))
+        || f.blocks.iter().any(|block| !classified(block.operation, f.bindings.machine_numbers))
     {
         return;
     }
@@ -162,8 +163,10 @@ mod tests {
         let value = |opcode, b, c| Operation::Value { opcode, a: 0, b, c };
         for selector in 0..=256 {
             for count in 0..=8 {
-                let op = |code| classified(value(code, selector, count << 16));
+                let op = |code| classified(value(code, selector, count << 16), false);
                 assert_eq!(op(54), uvm_runtime::valid_buffer_operation(selector, count));
+                assert_eq!(classified(value(54, selector, count << 16), true),
+                    uvm_runtime::aot::valid_machine_buffer(selector, count));
                 assert_eq!(op(55), uvm_runtime::valid_value_operation(selector, count));
                 assert_eq!(
                     op(59),
@@ -176,11 +179,11 @@ mod tests {
                 continue;
             }
             assert_eq!(
-                classified(value(opcode, 0, 0)),
+                classified(value(opcode, 0, 0), false),
                 crate::operation_name(opcode).is_some() && !matches!(opcode, 42 | 62 | 63 | 66),
                 "operand role decision for opcode {opcode}"
             );
         }
-        assert!(!classified(value(84, 0, 2 << 16 | 1)));
+        assert!(!classified(value(84, 0, 2 << 16 | 1), false));
     }
 }
