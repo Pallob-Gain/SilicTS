@@ -4062,3 +4062,7 @@ The draft UVM39 emitter selects machine arithmetic, casts, comparisons, updates,
 ### N1 private numeric execution (2026-12-16)
 
 Add the host arithmetic, conversion, comparison and shift operations, integer clock samples, typed built-in results and bounds-checked numeric view loads for the UVM39 harness. Keep the version selector and new entry points out of ESP-IDF builds. All 64 selected arithmetic, buffer, clock, verifier and scalar tests passed. The format remains private pending complete package, native lowering and SDK integration.
+
+### T5 host exclusion (2026-12-16)
+
+Firmware Cargo takes an exclusive Windows handle or POSIX flock through the IDF Python interpreter. No lock replacement by timestamp or process ID. Three focused Windows tests cover contention, failure, and the abrupt exit of a holder. The same helper will protect board sessions. No change to the MCU runtime.

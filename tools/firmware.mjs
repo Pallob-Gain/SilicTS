@@ -15,6 +15,7 @@ import { prepareFirmwareDirectory, readFirmwarePackage, validateFirmwareHardware
 import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layout.mjs';
 import { firmwareHeapCmake, validateFirmwareHeapCommands, mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
+import { withHostLock } from './host-lock.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
@@ -139,18 +140,6 @@ async function files(directory, extension = '.c') {
 	const result=[];for(const entry of await readdir(directory,{withFileTypes:true})) {
 		const file=join(directory,entry.name);if(entry.isDirectory())result.push(...await files(file,extension));else if(entry.name.endsWith(extension))result.push(file);
 	}return result;
-}
-async function cargoLock(action) {
-	const path=join(root,'.cache/esp/firmware-cargo.lock');let lock;
-	for(let attempt=0;attempt<1200;attempt++) {
-		try {lock=await open(path,'wx');break;} catch(error) {
-			if(error.code!=='EEXIST')throw error;
-			await new Promise(resolve=>setTimeout(resolve,500));
-		}
-	}
-	if(!lock)throw new Error(`Firmware Cargo build is locked; check for another build before removing ${path}`);
-	try {await lock.writeFile(String(process.pid));return await action();}
-	finally {await lock.close();await unlink(path);}
 }
 async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[]) {
 	const {gui,network}=features;
@@ -409,7 +398,7 @@ export async function buildFirmware(options) {
 	// Cargo serializes compilation; freeze its output before another application's
 	// cross-build can replace the shared cache artifact during the IDF link.
 	const rustLibrary=join(directory,'libuvm_esp32s3.a');
-	await cargoLock(async()=> {
+	await withHostLock({python:tools.python,path:join(root,'.cache/esp/firmware-cargo.lock'),label:'Firmware Cargo'},async()=> {
 		// Preserve panic messages and raw stack addresses; resolve symbols on the
 		// host against firmware.elf instead of linking DWARF readers into the MCU.
 		run(tools.cargo,['build','--manifest-path',join(root,'platforms/esp32s3/Cargo.toml'),'--release','--target',rustTarget,'-Z','build-std=std,panic_abort','-Z','build-std-features=backtrace,panic-unwind,backtrace-trace-only',...(cargoFeatures.length?['--features',cargoFeatures.join(',')]:[]),...(options.setup?[]:['--offline'])],{env});
