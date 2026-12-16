@@ -33,3 +33,12 @@ Capture the USB console at 115200 baud. Each line contains `BENCH <round> <case>
 - To compare integer loop versions on a board, build the same package twice, the second time with `--integer-loops off` (or `UVM_AOT_INTEGER_LOOPS=0`). The builder prints the per-function loop coverage and writes it to `application.loops.json`.
 
 See [the board measurements](../../docs/plans/es3c28p-typed-checks.md) for the compiler and firmware comparisons.
+
+## Additional numeric and async controls
+
+Use [numeric.ts](numeric.ts) and [the C++20 reference](floors/numeric.md) for the N1 checks. [async-controls.ts](async-controls.ts) is a separate entry so [async.ts](async.ts) retains its pinned NG3 hash. Build the additional entry with the same flags as the other ES3C28P benchmarks.
+
+- Record the startup round separately. Within one invocation, `async-first-us` and `async-first-warm-us` exhaust two empty iterators at different await sites.
+- `async-alternating-us` uses a deterministic length of 8–64 and alternates bare values and fulfilled promises. Compare the same rounds on both builds.
+- `async-steady-vary-us` changes the values of a 512-element stream. Every fourth round includes a real timer suspension, so compare these rounds separately.
+- `async-handoff-us` includes a one-millisecond timer per step over 16 sequential calls. Use it for end-to-end latency. The timer dominates the result. This image has no asynchronous peripheral, so `async-native-rt-us` reports `n/a`.

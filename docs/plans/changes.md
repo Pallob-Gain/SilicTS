@@ -3956,3 +3956,7 @@ See NEXT.md for the remaining source, ABI, asynchronous ordering and physical bo
 ### N1 O2 numeric slot encoding (2026-12-16)
 
 The standalone Xtensa probe verified two 32-bit payload accesses for both 16- and 24-byte slot models at opt-level 2 and s. The NG5 layout uses separate kind and payload fields. Actual runtime layout assertions and the ABI fingerprint remain prerequisites for direct access. No production ABI or package change.
+
+### N1 and async measurement controls (2026-12-16)
+
+The original speed packages retain their hashes. All 26 first-round fixed and varying UVM38 results matched the C++ reference on the host. Xtensa GCC accepted the C++ source. Four finite simulator rounds passed the extra async checks including the delayed stream. The native completion control is unavailable in this timer-only image. Fractional implicit conversion requires the later numeric lowering. Board timing and the other B0 ports remain open.
