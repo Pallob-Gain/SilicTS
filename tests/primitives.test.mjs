@@ -103,7 +103,10 @@ test('LLVM native integer and floating operations agree with the interpreter at 
 				assert.deepEqual((await execute(native.output,[])).logs,logs);
 				if(label==='arithmetic') {
 					const text=readFileSync(ir,'utf8');
-					assert.match(text,/llvm\.experimental\.constrained\.fadd\.f32/,'f32 arithmetic must reach native single-precision IR with separate rounding');
+					assert.match(text,/fadd float/,'f32 arithmetic must reach plain single-precision IR');
+					assert.match(text,/call float @llvm\.arithmetic\.fence\.f32/,'preserve intermediate rounding');
+					assert.doesNotMatch(text,/llvm\.experimental\.constrained|strictfp/);
+					assert.doesNotMatch(text,/\b(?:fadd|fsub|fmul|fdiv|frem|fneg|fcmp) (?:fast|reassoc|contract|arcp|afn|nnan|ninf|nsz)\b/);
 					assert.match(text,/add i64/,'exact 64-bit integer arithmetic must reach native integer IR');
 				}
 			});

@@ -108,7 +108,12 @@ export function archiveStackFrames(input) {
 function scalarStackBytes(llvm, frames) {
 	// Even when every private kernel was inlined the exported adapter can
 	// retain a measured frame for runtime callback entry.
-	if (!llvm.includes('@uvm_aot_scalar_')) return 0;
+	// Power-of-two scaling calls these leaf functions only from application
+	// bodies. They cannot overlap a scalar-kernel call or another scale.
+	let maximum = 0;
+	for (const [name, size] of frames)
+		if (/^uvm_aot_scale_slow_(?:mul|div)(?:[.$]|$)/.test(name)) maximum = Math.max(maximum, size);
+	if (!llvm.includes('@uvm_aot_scalar_')) return maximum;
 	const bodies = new Map(), costs = new Map(), visiting = new Set();
 	for (const [, symbol, body] of llvm.matchAll(/^define\b[^\n]*?@(uvm_aot_scalar_(?:adapter|kernel)_\d+)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm))
 		bodies.set(symbol, body);
@@ -125,7 +130,6 @@ function scalarStackBytes(llvm, frames) {
 		costs.set(symbol, size);
 		return size;
 	}
-	let maximum = 0;
 	for (const symbol of bodies.keys()) maximum = Math.max(maximum, cost(symbol));
 	return maximum;
 }

@@ -18,6 +18,12 @@ pub const ABI_VERSION: u32 = 8;
 /// Additive registration contract for independently verified UVM38 code.
 /// This feature word is separate from the package's type-section flags.
 pub const TYPED_ABI_VERSION: u32 = 9;
+/// Fixed typed lowering only. Bit 31 of the first register operand (or
+/// cursor slots) in clock, class, collection, numeric lookup, buffer/value
+/// scalar and cursor projection calls certifies that the incoming cycle
+/// collection point is redundant. Register IDs occupy only bits 0..7 and
+/// cursor slots bits 0..24. Never accepted in package instructions.
+pub const GC_FRESH: usize = 1 << 31;
 pub const FEATURE_TYPED: u32 = 1;
 pub const FEATURE_HEAP: u32 = 1 << 1;
 const TYPED_HEAP: u32 = FEATURE_TYPED | FEATURE_HEAP;
@@ -583,6 +589,11 @@ pub struct CompiledProgram {
 }
 
 impl CompiledProgram {
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+    pub(super) fn typed_native(&self) -> bool {
+        self.features & FEATURE_TYPED != 0
+    }
+
     /// Attach trusted native code generated for the indicated executable IR.
     ///
     /// # Safety

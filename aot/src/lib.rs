@@ -208,8 +208,24 @@ fn next_block(pc: usize, length: usize) -> String {
     }
 }
 
+// One distinct domain per module. Only actual stores to Machine.failure
+// get !alias.scope !2. The separate register slots, cursor scratch and heap
+// payloads exposed as windows can carry !noalias !2. Two windows may still
+// alias each other. Calls (including uvm_aot_enter) have neither annotation:
+// helpers can observe or update the position. Never mark their results noalias.
+//
+// Reuse the weights for normal-first (!3) and failure-first (!4) branches
+// rather than repeating a tuple at every generated status check.
+const NATIVE_METADATA: &str = r#"!0 = distinct !{!0, !"silicts-position"}
+!1 = distinct !{!1, !0, !"position"}
+!2 = !{!1}
+!3 = !{!"branch_weights", i32 2000, i32 1}
+!4 = !{!"branch_weights", i32 1, i32 2000}
+
+"#;
+
 fn check_status(out: &mut String, status: &str, suffix: &str, next: &str) {
-    writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}\nfail_{suffix}:\n  ret i32 %{status}").unwrap();
+    writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}, !prof !3\nfail_{suffix}:\n  ret i32 %{status}").unwrap();
 }
 
 /// Calls finish restoring their own frame before taking this edge. All
@@ -221,7 +237,7 @@ struct Unwind<const DEFERRED: bool>(std::collections::BTreeSet<(usize, usize)>);
 impl<const DEFERRED: bool> Unwind<DEFERRED> {
     fn status(&mut self, out: &mut String, pc: usize, status: &str, catch: Option<CatchTarget>, next: Option<&str>) {
         if let Some(next) = next {
-            writeln!(out, "  %call_ok_{pc} = icmp eq i32 %{status}, 0\n  br i1 %call_ok_{pc}, label %{next}, label %exception_{pc}\nexception_{pc}:").unwrap();
+            writeln!(out, "  %call_ok_{pc} = icmp eq i32 %{status}, 0\n  br i1 %call_ok_{pc}, label %{next}, label %exception_{pc}, !prof !3\nexception_{pc}:").unwrap();
         }
         if let Some(CatchTarget { block, register }) = catch {
             self.0.insert((block, register));
@@ -656,7 +672,7 @@ mod size_tests {
         assert!(!limited.contains("uvm_aot_fast_enabled"));
         assert!(!limited.contains("_strict(ptr %ctx)"));
         assert!(!limited.contains("call i32 @uvm_aot_tick("));
-        assert!(limited.contains("define i32 @uvm_aot_fn_31(ptr %ctx) strictfp"));
+        assert!(limited.contains("define i32 @uvm_aot_fn_31(ptr %ctx) {"));
     }
 }
 
@@ -705,6 +721,7 @@ fn emit_llvm_reporting(
     if dispatch == Dispatch::FastOnly {
         out.push_str("; Fast-only native code: explicit instruction budgets are unsupported.\n");
     }
+    out.push_str(NATIVE_METADATA);
     out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
     if dispatch == Dispatch::Dual {
@@ -921,6 +938,7 @@ fn emit_llvm_reporting(
         out.insert_str(0, "; All bitwise operations lowered natively.\n");
     }
     scalar::bitwise::finish(&mut out);
+    scalar::scaling::finish(&mut out);
     if out.len() > limit {
         return Err(LLVM_SIZE_ERROR.into());
     }
@@ -947,8 +965,7 @@ fn emit_strict(
     let program = typed;
     let mut unwind = Unwind::<false>::default();
     let typed = typed.map(|p| budgeted::Islands::new(p, function));
-    let attributes = if typed.is_some() { "strictfp " } else { "" };
-    writeln!(out, "\ndefine {definition}(ptr %ctx) {attributes}{{\nentry:").unwrap();
+    writeln!(out, "\ndefine {definition}(ptr %ctx) {{\nentry:").unwrap();
     if let Some(body) = &typed { body.entry(out); }
     out.push_str("  %resume_pc = call i32 @uvm_aot_resume_pc(ptr %ctx)\n  switch i32 %resume_pc, label %invalid_resume [\n");
     // A continuation re-enters native control flow directly. There is no
@@ -999,7 +1016,7 @@ fn emit_strict(
                 }
             }
             Operation::Panic { kind } => {
-                writeln!(out, "  %panic_{pc} = call i32 @uvm_aot_panic(ptr %ctx, i32 {kind}, i32 0, i32 0)\n  ret i32 %panic_{pc}").unwrap();
+                writeln!(out, "  %panic_{pc} = call i32 @uvm_aot_panic(ptr %ctx, i32 {kind}, i32 0, i32 0) cold\n  ret i32 %panic_{pc}").unwrap();
             }
             Operation::KnownTagTest { destination, result } => {
                 writeln!(out, "  %value_{pc} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {destination}, i32 {})", u32::from(result)).unwrap();

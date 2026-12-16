@@ -18,6 +18,35 @@ const sourceMap = () => ({ format: 'silicts-source-map-v1', packageSha256: packa
 	files: [{ path: resolve('out', 'quoted "file.ts'), sha256: packageHash(source) }],
 	functions: [{ id: 0, name: 'sum', positions: [{ pc: 2, file: 0, line: 2, column: 2 }] }] });
 
+test('source locations preserve native alias scopes and branch weights without reusing their IDs', () => {
+	const native = [
+		'!0 = distinct !{!0, !"silicts-position"}',
+		'!1 = distinct !{!1, !0, !"position"}',
+		'!2 = !{!1}',
+		'!3 = !{!"branch_weights", i32 2000, i32 1}',
+	].join('\n');
+	const input = [
+		native,
+		'define i32 @uvm_aot_fn_0(ptr %position_pc, i1 %ok) {',
+		'pc_2:',
+		'  store i32 2, ptr %position_pc, !alias.scope !2',
+		'  br i1 %ok, label %done, label %fail, !prof !3',
+		'done:',
+		'  ret i32 0',
+		'fail:',
+		'  ret i32 2',
+		'}',
+	].join('\n');
+	const ir = annotateLlvm(input, sourceMap());
+	assert.ok(ir.startsWith(native));
+	assert.match(ir, /!alias\.scope !2, !dbg !\d+/);
+	assert.match(ir, /!prof !3, !dbg !\d+/);
+	const ids = [...ir.matchAll(/^!(\d+) =/gm)].map(m => m[1]);
+	assert.equal(ids.length, new Set(ids).size);
+	assert.throws(() => annotateLlvm(ir, sourceMap()), /already contains debug metadata/);
+	assert.throws(() => annotateLlvm(input + '\n!0 = !{}', sourceMap()), /Unexpected compiler metadata/);
+});
+
 test('profiling is an explicit firmware build option', () => {
 	assert.equal(parseFirmware(['out/app.uvm']).profile, undefined);
 	assert.equal(parseFirmware(['out/app.uvm', '--profile']).profile, true);

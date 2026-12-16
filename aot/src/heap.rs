@@ -237,7 +237,7 @@ pub(crate) fn reload(out: &mut String, pc: usize, store: usize, a: usize, c: usi
   %unleased_{pc} = icmp eq ptr %source_{pc}, null
   br i1 %unleased_{pc}, label %checked_field_{pc}, label %read_field_{pc}
 read_field_{pc}:
-  %field_value_{pc} = load {ty}, ptr %source_{pc}, align {align}").unwrap();
+  %field_value_{pc} = load {ty}, ptr %source_{pc}, align {align}, !noalias !2").unwrap();
     if kind == 12 {
         writeln!(out, "  %field_flag_{pc} = trunc i8 %field_value_{pc} to i1
   store i1 %field_flag_{pc}, ptr %r{a}").unwrap();
@@ -267,7 +267,7 @@ resolve_field_{pc}:
   %address_{pc} = call ptr @uvm_aot_scalar_field_slot(ptr %ctx, i32 {b}, i32 {c})
   %invalid_field_{pc} = icmp eq ptr %address_{pc}, null
   store ptr %address_{pc}, ptr %field_ptr_{slot}
-  br i1 %invalid_field_{pc}, label %field_failed_{pc}, label %write_field_{pc}
+  br i1 %invalid_field_{pc}, label %field_failed_{pc}, label %write_field_{pc}, !prof !4
 field_failed_{pc}:
   store i32 2, ptr %exit_status
   br label %exit
@@ -297,7 +297,7 @@ write_field_{pc}:
     }
     writeln!(
         out,
-        "  store {ty} %stored_{pc}, ptr %destination_{pc}, align {align}
+        "  store {ty} %stored_{pc}, ptr %destination_{pc}, align {align}, !noalias !2
   br label %pc_{}",
         pc + 1
     )

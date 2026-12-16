@@ -732,7 +732,7 @@ raw_cast_{pc}:").unwrap();
                 format!("raw_byte_{pc}_{i}")
             };
             writeln!(out, "  %raw_out_{pc}_{i} = getelementptr i8, ptr %raw_addr_{pc}, i32 {byte}
-  store i8 %{octet}, ptr %raw_out_{pc}_{i}, align 1").unwrap();
+  store i8 %{octet}, ptr %raw_out_{pc}_{i}, align 1, !noalias !2").unwrap();
         }
         writeln!(out, "  %fixed_pending_{pc} = load i32, ptr %pending
   %fixed_count_{pc} = add i32 %fixed_pending_{pc}, 1
@@ -777,7 +777,7 @@ fixed_reuse_{pc}:
             let byte = if self.little { i } else { width - i - 1 };
             let part = format!("raw_{pc}_{i}");
             writeln!(out, "  %{part}_at = getelementptr i8, ptr %raw_addr_{pc}, i32 {byte}
-  %{part} = load i8, ptr %{part}_at, align 1").unwrap();
+  %{part} = load i8, ptr %{part}_at, align 1, !noalias !2").unwrap();
             if width == 1 {
                 combined = part;
             } else {
@@ -793,7 +793,8 @@ fixed_reuse_{pc}:
         }
         match self.kind {
             7 => writeln!(out, "  %raw_float_{pc} = bitcast i32 %{combined} to float
-  %raw_value_{pc} = fpext float %raw_float_{pc} to double"),
+  %raw_wide_{pc} = fpext float %raw_float_{pc} to double
+  %raw_value_{pc} = call double @llvm.arithmetic.fence.f64(double %raw_wide_{pc})"),
             8 => writeln!(out, "  %raw_value_{pc} = bitcast i64 %{combined} to double"),
             _ => {
                 let cast = if matches!(self.kind, 0 | 3 | 5) { "sitofp" } else { "uitofp" };
@@ -1411,6 +1412,10 @@ impl Loops {
             }
             writeln!(out, "  %byte_base_{pc} = alloca ptr\n  %byte_len_{pc} = alloca i32\n  store i32 0, ptr %byte_len_{pc}\n  %byte_seen_{pc} = alloca i1\n  store i1 false, ptr %byte_seen_{pc}").unwrap();
         }
+    }
+    // Direct payload reads and cached lengths can both bypass BUFFER_OP.
+    pub(super) fn can_bypass_reads(&self) -> bool {
+        !self.indexed.is_empty() || !self.fixed.is_empty()
     }
     pub(super) fn read(&self, pc: usize) -> Option<Read> {
         self.indexed.iter().copied().find(|r| r.pc == pc)
@@ -2231,7 +2236,7 @@ clamp_{pc}:").unwrap();
             }
         };
         writeln!(out, "  %write_ptr_{pc} = getelementptr {width}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  store {width} {value}, ptr %write_ptr_{pc}, align 1").unwrap();
+  store {width} {value}, ptr %write_ptr_{pc}, align 1, !noalias !2").unwrap();
     }
 
     // A direct slot load has no fallible operation. Keep the diagnostic
@@ -2310,7 +2315,7 @@ byte_load_{pc}:
             Mode::Byte => writeln!(
                 out,
                 "  %byte_addr_{pc} = getelementptr i8, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  %byte_{pc} = load i8, ptr %byte_addr_{pc}, align 1
+  %byte_{pc} = load i8, ptr %byte_addr_{pc}, align 1, !noalias !2
   %byte_number_{pc} = uitofp i8 %byte_{pc} to double
   store double %byte_number_{pc}, ptr %r{destination}"
             )
@@ -2329,7 +2334,7 @@ byte_load_{pc}:
                     _ => unreachable!(),
                 };
                 writeln!(out, "  %view_ptr_{pc} = getelementptr {ty}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  %view_raw_{pc} = load {ty}, ptr %view_ptr_{pc}, align 1").unwrap();
+  %view_raw_{pc} = load {ty}, ptr %view_ptr_{pc}, align 1, !noalias !2").unwrap();
                 if ty == "double" {
                     writeln!(out, "  store double %view_raw_{pc}, ptr %r{destination}").unwrap();
                 } else {
@@ -2343,13 +2348,13 @@ byte_load_{pc}:
                 // Only the scalar width and native endianness are guaranteed.
                 let ty = Kind::Primitive(tag).llvm();
                 writeln!(out, "  %packed_addr_{pc} = getelementptr {ty}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  %packed_value_{pc} = load {ty}, ptr %packed_addr_{pc}, align 1
+  %packed_value_{pc} = load {ty}, ptr %packed_addr_{pc}, align 1, !noalias !2
   store {ty} %packed_value_{pc}, ptr %r{destination}").unwrap();
             }
             Mode::Number => writeln!(
                 out,
                 "  %list_addr_{pc} = getelementptr double, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  %list_value_{pc} = load double, ptr %list_addr_{pc}, align 4
+  %list_value_{pc} = load double, ptr %list_addr_{pc}, align 4, !noalias !2
   store double %list_value_{pc}, ptr %r{destination}"
             )
             .unwrap(),
@@ -2369,7 +2374,7 @@ byte_load_{pc}:
                 }
                 writeln!(
                     out,
-                    "  store double %list_value_{pc}, ptr %list_addr_{pc}, align 4"
+                    "  store double %list_value_{pc}, ptr %list_addr_{pc}, align 4, !noalias !2"
                 )
                 .unwrap();
             }

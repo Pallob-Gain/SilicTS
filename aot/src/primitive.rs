@@ -63,9 +63,7 @@ pub(crate) fn declarations(out: &mut String) {
     for kind in [9, 10] {
         let ty = llvm(kind);
         let bits = width(kind);
-        for operation in ["fadd", "fsub", "fmul", "fdiv", "frem"] {
-            writeln!(out, "declare {ty} @llvm.experimental.constrained.{operation}.f{bits}({ty}, {ty}, metadata, metadata)").unwrap();
-        }
+        writeln!(out, "declare {ty} @llvm.arithmetic.fence.f{bits}({ty})").unwrap();
     }
 }
 
@@ -127,11 +125,7 @@ pub(crate) fn emit(
     let ty = llvm(kind);
     if !integer(kind) && matches!(operation, 1..=5) {
         let code = ["fadd", "fsub", "fmul", "fdiv", "frem"][usize::from(operation - 1)];
-        let bits = width(kind);
-        // Espressif LLVM contracts ordinary fmul/fadd into Xtensa MADD.S even
-        // without fast-math flags. Constrained operations preserve the required
-        // rounding after each operation while still selecting hardware math.
-        writeln!(out, "  %primitive_{pc} = call {ty} @llvm.experimental.constrained.{code}.f{bits}({ty} {left}, {ty} {right}, metadata !\"round.tonearest\", metadata !\"fpexcept.ignore\")").unwrap();
+        writeln!(out, "  %primitive_{pc} = {code} {ty} {left}, {right}").unwrap();
         return format!("%primitive_{pc}");
     }
     let mut rhs = right.to_owned();
@@ -268,7 +262,7 @@ mod tests {
             let operation = if integer(kind) {
                 format!("add {}", llvm(kind))
             } else {
-                format!("@llvm.experimental.constrained.fadd.f{}", width(kind))
+                format!("fadd {}", llvm(kind))
             };
             assert!(text.contains(&operation), "kind {kind}");
             assert!(text.contains("call i32 @uvm_aot_set_primitive"));
@@ -326,7 +320,11 @@ mod tests {
         assert!(text.contains("primitive_reload_1:"));
         assert!(text.contains("%primitive_reload_1_1_status = call i32 @uvm_aot_try_get_primitive"));
         assert!(text.contains("%primitive_reload_1_1_typed = bitcast i32"));
-        assert!(text.contains("%primitive_3 = call float @llvm.experimental.constrained.fadd.f32"));
+        assert!(text.contains("%primitive_3 = fadd float %fence_left_3, %fence_right_3"));
+        assert!(text.contains("call float @llvm.arithmetic.fence.f32(float %left_3)"));
+        assert!(text.contains("call float @llvm.arithmetic.fence.f32(float %right_3)"));
+        assert!(!text.contains("llvm.experimental.constrained"));
+        assert!(!text.contains("strictfp"));
     }
 
     #[test]

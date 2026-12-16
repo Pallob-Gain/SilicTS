@@ -3822,3 +3822,9 @@ array trips the managed-value budget on push. Its expected PC and message
 come from the interpreter. The ASan tool includes this fixture but was not
 run as part of this baseline. Regenerate the census intentionally with
 `node tools/escaping-record-baseline.mjs --update` after a release build.
+
+### NG3 arithmetic, cold paths and collection checks (2026-12-15)
+
+NG3.1 uses plain IEEE operations with targeted fences. Testing caught LLVM folding an f32 widening and narrowing pair at O2, leaving a signaling NaN unchanged. A fence on the widened result now preserves the reference conversion. NG3.2 puts failures on cold edges, distinguishes position stores from disjoint windows and retains source mapping. NG3.3 skips a repeated cycle check only with all-path evidence. No collector change applies to arbitrary package operands.
+
+Focused checks included O0/O2 raw bits against the interpreter, budgeted and older ABI cases, Xtensa assembly, stack accounting, source mapping, the AOT library (223 passing and one ignored at the branch-hint checkpoint), dataflow and forced collection tests. The NG5-0 fixture still has 658 helper calls. Board speed and combined image checks remain for the wave gate.

@@ -63,8 +63,16 @@ export function sourceLocation(map, functionId, pc) {
 // LLVM quoted strings use hexadecimal byte escapes, not JSON escapes.
 const quoted = value => '"' + [...Buffer.from(value)].map(byte => byte >= 32 && byte < 127 && byte !== 34 && byte !== 92 ? String.fromCharCode(byte) : '\\' + byte.toString(16).padStart(2, '0')).join('') + '"';
 export function annotateLlvm(llvm, map) {
-	if (/!llvm\.dbg\.cu|!llvm\.module\.flags|!\d+\s*=/.test(llvm)) throw new Error('LLVM input already contains metadata; source mapping requires undecorated compiler output');
-	const metadata = [], add = body => { const id = metadata.length; metadata.push(`!${id} = ${body}`); return id; };
+	// AOT uses numbered tuples for position alias scopes and branch weights.
+	// Keep these intact and allocate the debug nodes after the native tuples.
+	if (/!llvm\.dbg\.cu|!llvm\.module\.flags|!dbg\b|!DI\w+/.test(llvm))
+		throw new Error('LLVM input already contains debug metadata; source mapping requires undecorated compiler output');
+	let next = 0;
+	for (const [, id, tuple] of llvm.matchAll(/!(\d+)\s*=\s*((?:distinct )?!\{)?/g)) {
+		if (!tuple || Number(id) !== next) throw new Error('Unexpected compiler metadata in LLVM input');
+		next++;
+	}
+	const metadata = [], add = body => { const id = next++; metadata.push(`!${id} = ${body}`); return id; };
 	const empty = add('!{}');
 	const files = map.files.map(file => add(`!DIFile(filename: ${quoted(basename(file.path))}, directory: ${quoted(dirname(file.path))}, checksumkind: CSK_SHA256, checksum: ${quoted(file.sha256)})`));
 	if (!files.length) return llvm;

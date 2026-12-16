@@ -310,6 +310,15 @@ define internal double @uvm_aot_scalar_kernel_0() alwaysinline strictfp {
 	assert.equal(result.maximumPathBytes, 64 + 288);
 });
 
+test('cold binary64 scaling counts its largest surviving leaf frame once', () => {
+	const llvm = 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %s = call double @uvm_aot_scale_slow_mul(double 0.0, double 2.0)\n ret i32 0\n}\n';
+	const frames = [['uvm_aot_fn_0', 64], ['uvm_aot_scale_slow_mul', 32], ['uvm_aot_scale_slow_div.1', 48]];
+	assert.equal(plan(frames, llvm).maximumPathBytes, 64 + 48);
+	assert.equal(plan(frames.slice(0, 1), llvm).maximumPathBytes, 64);
+	const withKernel = llvm + 'define internal double @uvm_aot_scalar_kernel_0() {\n ret double 1.0\n}\n';
+	assert.equal(plan([...frames, ['uvm_aot_scalar_kernel_0', 96]], withKernel).maximumPathBytes, 64 + 96);
+});
+
 test('private scalar DAG uses actual outlined frames once including inlined intermediates', () => {
 	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
  ret i32 0

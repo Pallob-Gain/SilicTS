@@ -101,7 +101,12 @@ exact figure, so collection requests and quota failures happen at exactly the
 points a scan per mutation would give. Between passes, the trigger check compares
 the allocation count with a precomputed end of its quiet window: the earliest
 allocation at which the count, interval or node-quota rules could start a pass.
-Pressure requests are still checked at every boundary.
+Native code can skip a duplicate cycle poll when all incoming paths have
+already polled and no intervening operation could change the decision.
+Calls, unknown effects, handler entries and resumption break the proof.
+Control checkpoints still observe cancellation and watchdog deadlines.
+Any cached room allowance expires at the checkpoint. Exact quota checks
+include storage retained by workers and external queues.
 
 Passes run on the runtime owner at execution or event boundaries, before managed
 operations take their borrows. A heap close to its node quota is not repeatedly

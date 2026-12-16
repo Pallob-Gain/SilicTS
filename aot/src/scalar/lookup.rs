@@ -83,6 +83,10 @@ impl Dense {
         plan
     }
 
+    pub(super) fn can_bypass(&self, pc: usize) -> bool {
+        self.sites.contains_key(&pc)
+    }
+
     pub(super) fn entry(&self, out: &mut String) {
         for pc in self.sites.keys() {
             writeln!(out, "  %shape_{pc} = alloca [2 x i32], align 4
@@ -181,7 +185,7 @@ pub(super) fn emit(
 ) {
     let name = crate::direct_value_name(selector).unwrap();
     let receiver = key - 1;
-    let window = dense.sites.contains_key(&pc);
+    let window = dense.can_bypass(pc);
     if window {
         writeln!(out, "  %extent_{pc} = load i32, ptr %dense_len_{pc}
   %general_{pc} = icmp slt i32 %extent_{pc}, 0
@@ -224,7 +228,7 @@ dense_number_{pc}:
   %offset_{pc} = mul i32 %pos_{pc}, %stride_{pc}
   %table_data_{pc} = load ptr, ptr %dense_data_{pc}
   %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}
-  %payload_{pc} = load i64, ptr %address_{pc}, align 4
+  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2
   store i64 %payload_{pc}, ptr %produced_bits
   br label %lookup_done_{pc}").unwrap();
         format!("[{}, %dense_{pc}], [0, %dense_number_{pc}]", uvm_runtime::aot::SCALAR_NULLISH)

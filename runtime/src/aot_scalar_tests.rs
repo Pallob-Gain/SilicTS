@@ -64,6 +64,43 @@ fn with_function_machine(
 }
 
 #[test]
+fn gc_operand_rejects_raw_flags_and_keeps_the_first_collection_point() {
+    // No native body is invoked. The two registrations exercise ABI selection.
+    let raw = unsafe { CompiledProgram::new(0, vec![]) };
+    for abi in [None, Some(&raw)] {
+        with_compiled_machine(vec![None; 2], 0, abi, |m| {
+            assert_eq!(m.read_clock::<false>(GC_FRESH | 1, &mut 0.0), TRAP);
+            assert!(m.registers[1].is_none());
+        });
+    }
+    let typed = raw.with_typed_features(FEATURE_TYPED).unwrap();
+    with_compiled_machine(vec![None; 2], 0, Some(&typed), |m| {
+        let bound = m.native.retained_storage_bytes();
+        let cycle = m.native.values.new_array(vec![None], 0).unwrap();
+        if let Value::Array(array) = &cycle {
+            array.borrow_mut().items[0] = Some(cycle.clone());
+        }
+        drop(cycle);
+        m.retained_storage = Some(m.native.retained_storage_bytes());
+        m.native.values.gc_requested.set(true);
+        assert_eq!(m.read_clock::<false>(0, &mut 0.0), OK);
+        assert_eq!(m.native.gc.attempts, 1);
+        assert!(m.retained_storage.is_none());
+        assert_eq!(m.native.retained_storage_bytes(), bound);
+
+        // With no tracked graph this artificial flag observes a would-be
+        // repeated poll without causing a second collection.
+        m.native.values.gc_requested.set(true);
+        assert_eq!(m.read_clock::<false>(GC_FRESH | 1, &mut 0.0), OK);
+        assert!(matches!(m.registers[1], Some(Value::Number(_))));
+        assert!(m.native.values.gc_requested.get());
+        assert_eq!(m.read_clock::<false>(1, &mut 0.0), OK);
+        assert!(!m.native.values.gc_requested.get());
+        assert_eq!(m.native.gc.attempts, 1);
+    });
+}
+
+#[test]
 fn exported_constants_preserve_numeric_bits_and_own_strings() {
     let mut package = crate::tests::fixture();
     package.constants = vec![

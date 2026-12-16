@@ -53,6 +53,15 @@ pub(super) fn emit(out: &mut String, source: Kind, dest: Kind, pc: usize) -> Str
             "  %converted_{pc} = fptrunc double %wide_{pc} to float"
         )
         .unwrap();
+    } else if src == "float" && dst == "double" {
+        // Widening quiets a signaling NaN. Keep LLVM from folding
+        // fptrunc(fpext(x)) to x and preserving the signaling bit.
+        writeln!(out, "  %wide_{pc} = fpext float %left_{pc} to double").unwrap();
+        writeln!(
+            out,
+            "  %converted_{pc} = call double @llvm.arithmetic.fence.f64(double %wide_{pc})"
+        )
+        .unwrap();
     } else {
         writeln!(
             out,

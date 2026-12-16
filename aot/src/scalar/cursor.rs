@@ -234,21 +234,21 @@ fn prove(f: &Function, analysis: &Analysis, sites: &[Option<usize>], live: &Nati
 }
 
 impl Projection {
-    pub(super) fn emit(&self, out: &mut String, pc: usize) {
+    pub(super) fn emit(&self, out: &mut String, pc: usize, hint: usize) {
         writeln!(out, "  %acc_{pc} = call ptr @uvm_aot_cursor_numbers(ptr %ctx, i32 {}, i64 {}, ptr %cursor_data)
   %projected_{pc} = icmp ne ptr %acc_{pc}, null
   br i1 %projected_{pc}, label %numeric_step_{pc}, label %ordinary_step_{pc}
-numeric_step_{pc}:", self.slots, self.scratch).unwrap();
+numeric_step_{pc}:", self.slots | hint as u32, self.scratch).unwrap();
         for i in 0..3 {
             writeln!(out, "  %item_addr_{pc}_{i} = getelementptr double, ptr %cursor_data, i32 {i}
-  %item_{pc}_{i} = load double, ptr %item_addr_{pc}_{i}, align 8").unwrap();
+  %item_{pc}_{i} = load double, ptr %item_addr_{pc}_{i}, align 8, !noalias !2").unwrap();
         }
         for (i, (op, l, r)) in self.arithmetic.iter().enumerate() {
             write!(out, "  %item_{pc}_{} = {op} double %item_{pc}_{l}", i + 3).unwrap();
             if let Some(r) = r { write!(out, ", %item_{pc}_{r}").unwrap(); }
             out.push('\n');
         }
-        writeln!(out, "  store double %item_{pc}_{}, ptr %acc_{pc}, align 4
+        writeln!(out, "  store double %item_{pc}_{}, ptr %acc_{pc}, align 4, !noalias !2
   %cursor_prev_{pc} = load i32, ptr %pending
   %cursor_cost_{pc} = add i32 %cursor_prev_{pc}, {}
   store i32 %cursor_cost_{pc}, ptr %pending

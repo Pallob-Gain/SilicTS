@@ -175,7 +175,7 @@ impl Constructors {
             out,
             "  %object_{pc} = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 {dst}, i32 {layout})
   %allocated_{pc} = icmp ne ptr %object_{pc}, null
-  br i1 %allocated_{pc}, label %init_{pc}, label %alloc_failed_{pc}
+  br i1 %allocated_{pc}, label %init_{pc}, label %alloc_failed_{pc}, !prof !3
 alloc_failed_{pc}:
   store i32 {TRAP}, ptr %exit_status
   br label %exit
@@ -217,7 +217,7 @@ init_{pc}:"
             writeln!(
                 out,
                 "  %init_ptr_{id} = getelementptr i8, ptr %object_{pc}, i32 {offset}
-  store {ty} {value}, ptr %init_ptr_{id}, align {align}"
+  store {ty} {value}, ptr %init_ptr_{id}, align {align}, !noalias !2"
             )
             .unwrap();
             if temporary {

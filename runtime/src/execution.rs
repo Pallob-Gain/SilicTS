@@ -85,11 +85,15 @@ pub(super) struct Machine<'a> {
 }
 
 impl Machine<'_> {
+    #[cold]
+    #[inline(never)]
     fn trap(&mut self, message: impl Into<String>) -> i32 {
         self.error = Some(ExecutionError::Trap(message.into()));
         TRAP
     }
 
+    #[cold]
+    #[inline(never)]
     pub(super) fn scalar_trap(&mut self, message: String) -> i32 {
         self.trap(message)
     }
@@ -1010,12 +1014,28 @@ impl Machine<'_> {
         }
     }
 
-    // Keep the native call's collection point and commit exactly once. A
-    // clock read has no arguments, captures, retained payload or async work.
-    pub(super) fn read_clock<const WALL: bool>(&mut self, destination: usize, out: &mut f64) -> i32 {
+    // Decode only compiler-created native operands. On a checked host a
+    // forged hint outside typed AOT remains an invalid slot. Fixed firmware
+    // accepts only the trusted generated functions linked by the builder.
+    #[inline(always)]
+    fn gc_operand(&mut self, operand: usize) -> usize {
+        if operand & aot::GC_FRESH != 0 {
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+            if !self.compiled.is_some_and(CompiledProgram::typed_native) {
+                return operand;
+            }
+            return operand & !aot::GC_FRESH;
+        }
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
+        operand
+    }
+
+    // Keep the native call's collection point and commit exactly once. A
+    // clock read has no arguments, captures, retained payload or async work.
+    pub(super) fn read_clock<const WALL: bool>(&mut self, destination: usize, out: &mut f64) -> i32 {
+        let destination = self.gc_operand(destination);
         let sample = if WALL { self.native.wall_time_ms() } else { self.native.monotonic_us() };
         let time = match sample {
             Ok(time) => time,
@@ -1316,9 +1336,7 @@ impl Machine<'_> {
     ) -> i32 {
         // Keep the original BUFFER_OP and VALUE_OP collection points.
         // Neither scalar producer can grow retained storage.
-        if matches!(OPCODE, 54 | 55) && self.native.collect_cycles_if_needed() {
-            self.retained_storage = None;
-        }
+        let a = if matches!(OPCODE, 54 | 55) { self.gc_operand(a) } else { a };
         let mut compute = || -> Result<Value> {
             if OPCODE == 73 {
                 return self.checked_field(b, c, None);
@@ -1391,13 +1409,12 @@ impl Machine<'_> {
     pub(super) fn cursor_numbers(
         &mut self, slots: u32, scratch: u64, values: &mut [f64; 3],
     ) -> Option<*mut f64> {
+        let slots = self.gc_operand(slots as usize) as u32;
+        if slots >> 25 != 0 { return None; }
         let source = slots as u8 as usize;
         let input = (slots >> 8) as u8 as usize;
         let output = (slots >> 16) as u8 as usize;
         let pair = slots >> 24 != 0;
-        if self.native.collect_cycles_if_needed() {
-            self.retained_storage = None;
-        }
         let active = *self.live_strings + self.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
@@ -1423,9 +1440,7 @@ impl Machine<'_> {
         &mut self, dst: usize, source: usize, key: f64, tag: u32, out: &mut u64,
     ) -> i32 {
         // Preserve VALUE_OP's collection point before borrowing the receiver.
-        if self.native.collect_cycles_if_needed() {
-            self.retained_storage = None;
-        }
+        let dst = self.gc_operand(dst);
         let value = register(&self.registers, source)
             .and_then(|owner| collections::lookup_number::<OP>(owner, key));
         match value {
@@ -1727,9 +1742,7 @@ impl Machine<'_> {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
     #[inline]
     pub(super) fn class_id(&mut self, source: usize) -> u32 {
-        if self.native.collect_cycles_if_needed() {
-            self.retained_storage = None;
-        }
+        let source = self.gc_operand(source);
         match register(&self.registers, source).and_then(super::values::class_id) {
             Ok(id) => id,
             Err(error) => { self.trap(error); 0 }
@@ -1739,9 +1752,7 @@ impl Machine<'_> {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
     #[inline]
     pub(super) fn class_tag(&mut self, destination: usize, source: usize) -> i32 {
-        if self.native.collect_cycles_if_needed() {
-            self.retained_storage = None;
-        }
+        let destination = self.gc_operand(destination);
         let result = register(&self.registers, source)
             .and_then(super::values::class_tag)
             .and_then(|value| self.assign(destination, value));
@@ -1804,9 +1815,7 @@ impl Machine<'_> {
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn collection_build<const OP: usize>(&mut self, dst: usize, source: usize) -> i32 {
-        if self.native.collect_cycles_if_needed() {
-            self.retained_storage = None;
-        }
+        let dst = self.gc_operand(dst);
         match self.build_collection::<OP>(dst, source) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
@@ -1821,9 +1830,7 @@ impl Machine<'_> {
     pub(super) fn collection_read<const OP: usize>(
         &mut self, destination: usize, source: usize, key: usize,
     ) -> i32 {
-        if self.native.collect_cycles_if_needed() {
-            self.retained_storage = None;
-        }
+        let destination = self.gc_operand(destination);
         match self.read_collection::<OP>(destination, source, key) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
@@ -3730,6 +3737,8 @@ mod accounting_tests {
             let scratch = 1 | (4 << 8);
             let mut numbers = [0.; 3];
             // Every rejected preflight must leave the first entry unread.
+            assert!(m.cursor_numbers(slots | (1 << 31), scratch, &mut numbers).is_none());
+            assert!(m.cursor_numbers(slots | (1 << 25), scratch, &mut numbers).is_none());
             assert!(m.cursor_numbers(slots, 8, &mut numbers).is_none());
             assert!(m.cursor_numbers(slots, 1 | (255 << 8), &mut numbers).is_none());
             m.assign(4, Value::String("held".into())).unwrap();

@@ -78,10 +78,9 @@ pub(super) fn emit(
     let span = 2046 - delta.abs();
     let delta_bits = i64::from(delta) << 52;
     let literal_bits = factor.to_bits();
-    // A normal fmul here is freely speculatable. LLVM emitted an
-    // unconditional __adddf3 even on the fast edge on ESP32-S3. Constrain
-    // the slow operation so only special and out-of-range values run it.
-    let instruction = if code == 7 { "fdiv" } else { "fmul" };
+    // A plain FP operation in this block can be speculated onto the hot
+    // path, forcing an unconditional soft-float call even for normal inputs.
+    let instruction = if code == 7 { "div" } else { "mul" };
     writeln!(out, "  ; silicts-pc {pc}
   %scale_input_{pc} = load double, ptr %r{variable}
   %scale_bits_{pc} = bitcast double %scale_input_{pc} to i64
@@ -90,19 +89,30 @@ pub(super) fn emit(
   %scale_e_{pc} = and i32 %scale_n_{pc}, 2047
   %scale_lo_{pc} = sub i32 %scale_e_{pc}, {bias}
   %scale_ok_{pc} = icmp ult i32 %scale_lo_{pc}, {span}
-  br i1 %scale_ok_{pc}, label %scale_fast_{pc}, label %scale_slow_{pc}
+  br i1 %scale_ok_{pc}, label %scale_fast_{pc}, label %scale_slow_{pc}, !prof !{{!\"branch_weights\", i32 2000, i32 1}}
 scale_fast_{pc}:
   %scale_new_{pc} = add i64 %scale_bits_{pc}, {delta_bits}
   %scale_normal_{pc} = bitcast i64 %scale_new_{pc} to double
   br label %scale_end_{pc}
 scale_slow_{pc}:
-  %scale_other_{pc} = call double @llvm.experimental.constrained.{instruction}.f64(double %scale_input_{pc}, double 0x{literal_bits:016X}, metadata !\"round.tonearest\", metadata !\"fpexcept.strict\")
+  %scale_other_{pc} = call double @uvm_aot_scale_slow_{instruction}(double %scale_input_{pc}, double 0x{literal_bits:016X})
   br label %scale_end_{pc}
 scale_end_{pc}:
   %scalar_{pc} = phi double [ %scale_normal_{pc}, %scale_fast_{pc} ], [ %scale_other_{pc}, %scale_slow_{pc} ]
   store double %scalar_{pc}, ptr %r{a}
   store i1 true, ptr %dirty_{a}").unwrap();
     true
+}
+
+// Emit each local slow path once, and only when a surviving function
+// references it. Keeping this call non-speculatable protects the fast edge.
+pub(crate) fn finish(out: &mut String) {
+    for op in ["mul", "div"] {
+        let name = format!("@uvm_aot_scale_slow_{op}");
+        if out.contains(&name) {
+            writeln!(out, "\ndefine internal double {name}(double %x, double %factor) noinline cold {{\nentry:\n  %result = f{op} double %x, %factor\n  ret double %result\n}}").unwrap();
+        }
+    }
 }
 
 #[cfg(test)]

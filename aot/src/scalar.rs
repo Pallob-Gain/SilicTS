@@ -4,13 +4,15 @@
 pub(super) mod budgeted;
 #[path = "seq.rs"]
 mod seq;
-mod scaling;
+pub(super) mod scaling;
+mod fp;
 pub(crate) mod bitwise;
 mod construct;
 mod conversion;
 mod flow;
 mod lookup;
 mod cursor;
+mod polls;
 mod stack_pair;
 mod refs;
 mod aliases;
@@ -367,7 +369,7 @@ pub(crate) fn emit_kernels(
             // Let the target optimizer decide at each larger call site,
             // including constant specialization and the target size profile.
             let inline = if kernel.shared { "" } else { "alwaysinline " };
-            writeln!(out, "\n; verified pure scalar call DAG, {} expanded original instructions\ndefine internal {cc}{result_type} @uvm_aot_scalar_kernel_{id}({parameters}) {inline}strictfp {{\nentry:", kernel.instructions).unwrap();
+            writeln!(out, "\n; verified pure scalar call DAG, {} expanded original instructions\ndefine internal {cc}{result_type} @uvm_aot_scalar_kernel_{id}({parameters}) {inline}{{\nentry:", kernel.instructions).unwrap();
             for (register, kind) in kernel
                 .kinds
                 .iter()
@@ -389,10 +391,11 @@ pub(crate) fn emit_kernels(
                 )
                 .unwrap();
             }
+            let fences = fp::plan(program, &program.functions[id]);
             if kernel.branching {
                 flow::emit(
                     out, program, &program.functions[id].blocks[..=kernel.return_pc],
-                    &kernel.kinds, kernel.result, kernels,
+                    &kernel.kinds, kernel.result, kernels, &fences,
                 );
                 if out.len() > limit { return Err(crate::LLVM_SIZE_ERROR.into()); }
             } else {
@@ -427,6 +430,7 @@ pub(crate) fn emit_kernels(
                         block.pc,
                         None,
                         &program.functions[id].blocks[..block.pc],
+                        fences[block.pc],
                     );
                 }
                 let Operation::Return { register } =
@@ -443,7 +447,7 @@ pub(crate) fn emit_kernels(
             }
         }
         if kernel.adapter_version(&program.functions[id]).is_none() { continue; }
-        writeln!(out, "define i32 @uvm_aot_scalar_adapter_{id}(ptr %arguments, ptr %result) strictfp {{\nentry:").unwrap();
+        writeln!(out, "define i32 @uvm_aot_scalar_adapter_{id}(ptr %arguments, ptr %result) {{\nentry:").unwrap();
         if !optimize {
             out.push_str("  ret i32 4\n}\n");
             continue;
@@ -2748,7 +2752,7 @@ fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
 /// Fast-path status edge. Every non-OK status leaves through `%exit`, which
 /// charges the frame's deferred instructions exactly once before returning.
 fn fast_status(out: &mut String, status: &str, suffix: &str, next: &str) {
-    writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}\nfail_{suffix}:\n  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
+    writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}, !prof !3\nfail_{suffix}:\n  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
 }
 
 // Only reached after an immediately successful scalar await. No MOVE
@@ -2795,6 +2799,7 @@ fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_scalar(
     out: &mut String,
     operation: Operation,
@@ -2803,6 +2808,7 @@ fn emit_scalar(
     pc: usize,
     omitted: Option<usize>,
     prefix: &[crate::ir::Block],
+    fences: fp::Fences,
 ) {
     if let Operation::KnownTagTest { destination, result } = operation {
         writeln!(out, "  ; silicts-pc {pc}\n  store i1 {result}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}").unwrap();
@@ -2850,14 +2856,10 @@ fn emit_scalar(
                 )
                 .unwrap();
             }
-            primitive::emit(
-                out,
-                kind,
-                operation,
-                &format!("%left_{pc}"),
-                &format!("%right_{pc}"),
-                pc,
-            )
+            let mut left = format!("%left_{pc}");
+            let mut right = format!("%right_{pc}");
+            fences.apply(out, kind, pc, &mut left, &mut right);
+            primitive::emit(out, kind, operation, &left, &right, pc)
         } else if opcode == 3 {
             if kinds[a] == kinds[b] {
                 format!("%left_{pc}")
@@ -2913,6 +2915,9 @@ fn emit_scalar(
                 writeln!(out, "  %number_right_{pc} = uitofp i32 {right} to double").unwrap();
                 right = format!("%number_right_{pc}");
             }
+            if !integer {
+                fences.apply(out, 10, pc, &mut left, &mut right);
+            }
             let operands = match opcode {
                 13 => left,
                 12 => format!("{left}, true"),
@@ -2967,7 +2972,7 @@ fn guard_default(
         }
     };
     load_scalar(out, register, kind, prefix, &format!("{label}_absent"));
-    writeln!(out, "{}  br label %{label}_done\n{label}_absent:\n  %{label}_undefined = call i32 @uvm_aot_is_undefined(ptr %ctx, i32 {register})\n  %{label}_omitted = icmp eq i32 %{label}_undefined, 1\n  br i1 %{label}_omitted, label %{label}_default, label %guard_fallback\n{label}_default:\n  store {} {literal}, ptr %r{register}\n{}  br label %{label}_done\n{label}_done:", record(false), kind.llvm(), record(true)).unwrap();
+    writeln!(out, "{}  br label %{label}_done\n{label}_absent:\n  %{label}_undefined = call i32 @uvm_aot_is_undefined(ptr %ctx, i32 {register})\n  %{label}_omitted = icmp eq i32 %{label}_undefined, 1\n  br i1 %{label}_omitted, label %{label}_default, label %guard_fallback, !prof !3\n{label}_default:\n  store {} {literal}, ptr %r{register}\n{}  br label %{label}_done\n{label}_done:", record(false), kind.llvm(), record(true)).unwrap();
 }
 
 /// The LLVM literal of a native scalar constant.
@@ -3000,8 +3005,9 @@ fn load_input(out: &mut String, masks: [u32; 2], register: usize, destination: u
 
 fn unpack_slot(out: &mut String, slot: &str, destination: usize, kind: Kind, label: &str, failure: Option<&str>) {
     if let Some(failure) = failure {
+        let weights = guard_weights(failure, true);
         let tag = if kind == Kind::UInt32 { Kind::Number.tag() } else { kind.tag() };
-        writeln!(out, "  %{label}_tag_ptr = getelementptr i8, ptr %input_tags, i32 {slot}\n  %{label}_tag = load i8, ptr %{label}_tag_ptr\n  %{label}_ok = icmp eq i8 %{label}_tag, {tag}\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}\n{label}_loaded:").unwrap();
+        writeln!(out, "  %{label}_tag_ptr = getelementptr i8, ptr %input_tags, i32 {slot}\n  %{label}_tag = load i8, ptr %{label}_tag_ptr\n  %{label}_ok = icmp eq i8 %{label}_tag, {tag}\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}{weights}\n{label}_loaded:").unwrap();
     }
     writeln!(out, "  %{label}_bits_ptr = getelementptr i64, ptr %input_bits, i32 {slot}\n  %{label}_input = load i64, ptr %{label}_bits_ptr").unwrap();
     if kind == Kind::UInt32 {
@@ -3020,10 +3026,21 @@ fn unpack_slot(out: &mut String, slot: &str, destination: usize, kind: Kind, lab
     }
 }
 
+// A missing optional argument, nullish result or mixed expression is an
+// ordinary alternate path. Bias only checks leading to a trap or strict code.
+fn guard_weights(failure: &str, success_first: bool) -> &'static str {
+    if failure == "guard_fallback" || failure.contains("_trap") || failure.contains("_strict_") {
+        if success_first { ", !prof !3" } else { ", !prof !4" }
+    } else {
+        ""
+    }
+}
+
 fn load_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str, failure: &str) {
+    let weights = guard_weights(failure, true);
     if let Kind::Primitive(primitive_kind) = kind {
         let label = format!("{prefix}_{register}");
-        writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_primitive(ptr %ctx, i32 {register}, i32 {primitive_kind}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}\n{label}_loaded:\n  %{label}_value = load i64, ptr %guard_temp_{register}").unwrap();
+        writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_primitive(ptr %ctx, i32 {register}, i32 {primitive_kind}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}{weights}\n{label}_loaded:\n  %{label}_value = load i64, ptr %guard_temp_{register}").unwrap();
         let value = primitive::from_bits(out, primitive_kind, &format!("%{label}_value"), &label);
         writeln!(out, "  store {} {value}, ptr %r{register}", kind.llvm()).unwrap();
         return;
@@ -3031,7 +3048,7 @@ fn load_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str, fail
     let name = if kind.numeric() { "number" } else { "bool" };
     let ty = if kind.numeric() { "double" } else { "i32" };
     let label = format!("{prefix}_{register}");
-    writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_{name}(ptr %ctx, i32 {register}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}\n{label}_loaded:\n  %{label}_value = load {ty}, ptr %guard_temp_{register}").unwrap();
+    writeln!(out, "  %{label}_status = call i32 @uvm_aot_try_get_{name}(ptr %ctx, i32 {register}, ptr %guard_temp_{register})\n  %{label}_ok = icmp eq i32 %{label}_status, 1\n  br i1 %{label}_ok, label %{label}_loaded, label %{failure}{weights}\n{label}_loaded:\n  %{label}_value = load {ty}, ptr %guard_temp_{register}").unwrap();
     match kind {
         Kind::Number => writeln!(out, "  store double %{label}_value, ptr %r{register}").unwrap(),
         Kind::Bool => writeln!(out, "  %{label}_bool = trunc i32 %{label}_value to i1\n  store i1 %{label}_bool, ptr %r{register}").unwrap(),
@@ -3041,9 +3058,10 @@ fn load_scalar(out: &mut String, register: usize, kind: Kind, prefix: &str, fail
 }
 
 fn unpack_unsigned(out: &mut String, register: usize, label: &str, failure: &str) {
+    let weights = guard_weights(failure, true);
     // Branch before fptoui: NaN/out-of-range conversion is poison in
     // LLVM. The round trip additionally rejects fractional values.
-    writeln!(out, "  %{label}_low = fcmp oge double %{label}_value, 0.000000e+00\n  %{label}_high = fcmp ole double %{label}_value, 0x{:016X}\n  %{label}_range = and i1 %{label}_low, %{label}_high\n  %{label}_bits = bitcast double %{label}_value to i64\n  %{label}_not_negzero = icmp ne i64 %{label}_bits, 9223372036854775808\n  %{label}_valid = and i1 %{label}_range, %{label}_not_negzero\n  br i1 %{label}_valid, label %{label}_convert, label %{failure}\n{label}_convert:\n  %{label}_integer = fptoui double %{label}_value to i32\n  %{label}_roundtrip = uitofp i32 %{label}_integer to double\n  %{label}_exact = fcmp oeq double %{label}_value, %{label}_roundtrip\n  br i1 %{label}_exact, label %{label}_stored, label %{failure}\n{label}_stored:\n  store i32 %{label}_integer, ptr %r{register}", f64::from(u32::MAX).to_bits()).unwrap();
+    writeln!(out, "  %{label}_low = fcmp oge double %{label}_value, 0.000000e+00\n  %{label}_high = fcmp ole double %{label}_value, 0x{:016X}\n  %{label}_range = and i1 %{label}_low, %{label}_high\n  %{label}_bits = bitcast double %{label}_value to i64\n  %{label}_not_negzero = icmp ne i64 %{label}_bits, 9223372036854775808\n  %{label}_valid = and i1 %{label}_range, %{label}_not_negzero\n  br i1 %{label}_valid, label %{label}_convert, label %{failure}{weights}\n{label}_convert:\n  %{label}_integer = fptoui double %{label}_value to i32\n  %{label}_roundtrip = uitofp i32 %{label}_integer to double\n  %{label}_exact = fcmp oeq double %{label}_value, %{label}_roundtrip\n  br i1 %{label}_exact, label %{label}_stored, label %{failure}{weights}\n{label}_stored:\n  store i32 %{label}_integer, ptr %r{register}", f64::from(u32::MAX).to_bits()).unwrap();
 }
 
 fn property_scalar_bridge(
@@ -3151,7 +3169,7 @@ fn producer_status(out: &mut String, pc: usize, status: &str, allow_mixed: bool,
 /// UNBOX after the two original test/branch charges and any checkpoint.
 fn optional_arm(out: &mut String, pc: usize, read: OptionalRead) {
     let OptionalRead { source, destination, tag } = read;
-    writeln!(out, "  %optional_check_{pc} = load i32, ptr %optional_status\n  %invalid_{pc} = icmp eq i32 %optional_check_{pc}, 4\n  br i1 %invalid_{pc}, label %optional_trap_{pc}, label %optional_present_{pc}\noptional_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc\n  %optional_pending_{pc} = load i32, ptr %pending\n  %optional_charge_{pc} = add i32 %optional_pending_{pc}, 1\n  store i32 %optional_charge_{pc}, ptr %pending\n  %optional_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {destination}, i32 {source}, i32 {tag})\n  store i32 %optional_error_{pc}, ptr %exit_status\n  br label %exit\noptional_present_{pc}:").unwrap();
+    writeln!(out, "  %optional_check_{pc} = load i32, ptr %optional_status\n  %invalid_{pc} = icmp eq i32 %optional_check_{pc}, 4\n  br i1 %invalid_{pc}, label %optional_trap_{pc}, label %optional_present_{pc}, !prof !4\noptional_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc, !alias.scope !2\n  %optional_pending_{pc} = load i32, ptr %pending\n  %optional_charge_{pc} = add i32 %optional_pending_{pc}, 1\n  store i32 %optional_charge_{pc}, ptr %pending\n  %optional_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {destination}, i32 {source}, i32 {tag}) cold\n  store i32 %optional_error_{pc}, ptr %exit_status\n  br label %exit\noptional_present_{pc}:").unwrap();
 }
 
 fn produced_bits(out: &mut String, pc: usize, destination: usize, kind: Kind) {
@@ -3177,7 +3195,8 @@ fn scalar_reload_after_effect(
     writeln!(out, "{reload}:").unwrap();
     let load = |out: &mut String, failure: &str| {
         if delivered {
-            writeln!(out, "  br i1 %mixed_tag_{pc}, label %{failure}, label %produced_{pc}\nproduced_{pc}:").unwrap();
+            let weights = guard_weights(failure, false);
+            writeln!(out, "  br i1 %mixed_tag_{pc}, label %{failure}, label %produced_{pc}{weights}\nproduced_{pc}:").unwrap();
             produced_bits(out, pc, destination, kind);
         } else {
             load_scalar(out, destination, kind, &reload, failure);
@@ -3208,7 +3227,7 @@ fn scalar_reload_after_effect(
             let at = block.pc;
             let status = format!("mixed_result_{at}");
             let resume = format!("mixed_done_{at}");
-            writeln!(out, "  ; silicts-pc {at}\n  store i32 {at}, ptr %position_pc\n  %mixed_pending_{at} = load i32, ptr %pending\n  %mixed_count_{at} = add i32 %mixed_pending_{at}, 1\n  store i32 %mixed_count_{at}, ptr %pending\n  %{status} = call i32 @uvm_aot_{op}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
+            writeln!(out, "  ; silicts-pc {at}\n  store i32 {at}, ptr %position_pc, !alias.scope !2\n  %mixed_pending_{at} = load i32, ptr %pending\n  %mixed_count_{at} = add i32 %mixed_pending_{at}, 1\n  store i32 %mixed_count_{at}, ptr %pending\n  %{status} = call i32 @uvm_aot_{op}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
             fast_status(out, &status, &status, &resume);
             writeln!(out, "{resume}:\n  store i1 false, ptr %dirty_{a}").unwrap();
         }
@@ -3409,6 +3428,7 @@ pub(super) fn emit(
     let single = verified_fixed && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
     let scalar_frame = single && scalar_await_frame(function, analysis);
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
+    let fences = fp::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
     let mixed_reads = verified_fixed && !analysis.suspends && (0..function.blocks.len()).any(|pc| {
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
@@ -3469,7 +3489,7 @@ pub(super) fn emit(
     let exact_restore = |reg: usize, kind| verified_fixed && (single || verified_kind(function, reg) == Some(kind)
         || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || saved_scalars[reg].is_some());
     let literal = |reg: usize| matches!(saved_scalars[reg], Some(SavedScalar::Constant(_)));
-    writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) strictfp {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
+    writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
     let fits_depth = |kernel: &Kernel| single && function.bindings.depth_bound
         .is_some_and(|bound| bound + kernel.depth <= uvm_runtime::MAX_CALL_DEPTH);
     let field_loops = if single && !mixed_reads && function.blocks.iter().any(|block|
@@ -3585,6 +3605,11 @@ pub(super) fn emit(
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
     let dense_lookups = lookup::Dense::plan(program, function, analysis, &number_keys);
     dense_lookups.entry(out);
+    let polls = if single {
+        polls::Polls::plan(function, analysis, mixed_reads, &byte_loops, &dense_lookups)
+    } else {
+        polls::Polls::default()
+    };
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
@@ -3693,7 +3718,7 @@ pub(super) fn emit(
         let entry_pc = if analysis.suspends { "%resume_pc" } else { "0" };
         writeln!(out, "  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 {id}, i32 {entry_pc})").unwrap();
     }
-    out.push_str("  %entered = icmp ne ptr %position, null\n  br i1 %entered, label %enter_ok, label %enter_failed\nenter_failed:\n  ret i32 2\nenter_ok:\n  %position_pc = getelementptr inbounds i8, ptr %position, i32 4\n");
+    out.push_str("  %entered = icmp ne ptr %position, null\n  br i1 %entered, label %enter_ok, label %enter_failed, !prof !3\nenter_failed:\n  ret i32 2\nenter_ok:\n  %position_pc = getelementptr inbounds i8, ptr %position, i32 4\n");
     if analysis.suspends {
         out.push_str("  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
     }
@@ -3806,7 +3831,7 @@ pub(super) fn emit(
     // A mismatch is fatal. Replay only the failed check for its diagnostic,
     // settling the prefix exactly once through the ordinary trap exit.
     for (pc, &(reg, tag)) in analysis.entry_checks.iter().enumerate() {
-        writeln!(out, "entry_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc\n  store i32 {}, ptr %pending\n  %entry_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag})\n  store i32 %entry_error_{pc}, ptr %exit_status\n  br label %exit", pc + 1).unwrap();
+        writeln!(out, "entry_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc, !alias.scope !2\n  store i32 {}, ptr %pending\n  %entry_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag}) cold\n  store i32 %entry_error_{pc}, ptr %exit_status\n  br label %exit", pc + 1).unwrap();
     }
     for (group, &(start, end)) in analysis.groups.iter().enumerate() {
         let group_begin = out.len();
@@ -3817,7 +3842,7 @@ pub(super) fn emit(
             if let Some(threshold) = sites[group] {
                 conditional_checkpoint(out, id, start, &format!("read_{start}"), threshold);
             }
-            writeln!(out, "  ; silicts-pc {start}\n  store i32 {start}, ptr %position_pc\n  %read_pending_{start} = load i32, ptr %pending\n  %read_charged_{start} = add i32 %read_pending_{start}, 1\n  store i32 %read_charged_{start}, ptr %pending\n  %read_error_{start} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag})\n  store i32 %read_error_{start}, ptr %exit_status\n  br label %exit").unwrap();
+            writeln!(out, "  ; silicts-pc {start}\n  store i32 {start}, ptr %position_pc, !alias.scope !2\n  %read_pending_{start} = load i32, ptr %pending\n  %read_charged_{start} = add i32 %read_pending_{start}, 1\n  store i32 %read_charged_{start}, ptr %pending\n  %read_error_{start} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag}) cold\n  store i32 %read_error_{start}, ptr %exit_status\n  br label %exit").unwrap();
         }
         layout.group(start, group_begin, out.len());
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
@@ -3862,7 +3887,7 @@ pub(super) fn emit(
                     let OptionalRead { source, destination, tag } = *d;
                     writeln!(out, "  ; silicts-pc {pc}").unwrap();
                     load_input(out, [inputs; 2], source, destination, rep_kind(tag), &format!("arg_{pc}"), Some(&format!("arg_trap_{pc}")));
-                    writeln!(out, "  store i1 true, ptr %dirty_{destination}\n  br label %arg_ok_{pc}\narg_trap_{pc}:\n  store i32 {pc}, ptr %position_pc\n  %arg_pending_{pc} = load i32, ptr %pending\n  %arg_charged_{pc} = add i32 %arg_pending_{pc}, 1\n  store i32 %arg_charged_{pc}, ptr %pending\n  %arg_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {destination}, i32 {source}, i32 {tag})\n  store i32 %arg_error_{pc}, ptr %exit_status\n  br label %exit\narg_ok_{pc}:").unwrap();
+                    writeln!(out, "  store i1 true, ptr %dirty_{destination}\n  br label %arg_ok_{pc}\narg_trap_{pc}:\n  store i32 {pc}, ptr %position_pc, !alias.scope !2\n  %arg_pending_{pc} = load i32, ptr %pending\n  %arg_charged_{pc} = add i32 %arg_pending_{pc}, 1\n  store i32 %arg_charged_{pc}, ptr %pending\n  %arg_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {destination}, i32 {source}, i32 {tag}) cold\n  store i32 %arg_error_{pc}, ptr %exit_status\n  br label %exit\narg_ok_{pc}:").unwrap();
                     continue;
                 }
                 if let Operation::KnownTagTest { destination, .. } = block.operation {
@@ -3885,13 +3910,13 @@ pub(super) fn emit(
                         emit_kernel_call(out, pc, target, destination, arguments, &analysis.kinds, kernel);
                         continue;
                     }
-                    writeln!(out, "  %depth_ok_{pc} = icmp ule i32 %call_depth, {}\n  br i1 %depth_ok_{pc}, label %kernel_call_{pc}, label %kernel_depth_{pc}\nkernel_depth_{pc}:", uvm_runtime::MAX_CALL_DEPTH - kernel.depth).unwrap();
+                    writeln!(out, "  %depth_ok_{pc} = icmp ule i32 %call_depth, {}\n  br i1 %depth_ok_{pc}, label %kernel_call_{pc}, label %kernel_depth_{pc}, !prof !3\nkernel_depth_{pc}:", uvm_runtime::MAX_CALL_DEPTH - kernel.depth).unwrap();
                     if verified_fixed && kernel.depth == 1 {
                         // The failed CALL is the faulting PC. No argument can
                         // be observed: push_frame checks depth first. Account
                         // earlier instructions, then let depth_trap tick the
                         // failed CALL and check cancellation exactly once.
-                        writeln!(out, "  %depth_pending_{pc} = load i32, ptr %pending\n  call void @uvm_aot_account(ptr %ctx, i32 %depth_pending_{pc})\n  %depth_trap_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc})\n  ret i32 %depth_trap_{pc}").unwrap();
+                        writeln!(out, "  %depth_pending_{pc} = load i32, ptr %pending\n  call void @uvm_aot_account(ptr %ctx, i32 %depth_pending_{pc})\n  %depth_trap_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc}) cold\n  ret i32 %depth_trap_{pc}").unwrap();
                     } else {
                         checkpoint(out, id, pc, &format!("depth_{pc}"));
                         if single {
@@ -3966,6 +3991,7 @@ pub(super) fn emit(
                     block.pc,
                     analysis.omitted[block.pc],
                     &function.blocks[start..block.pc],
+                    fences[block.pc],
                 );
                 layout.instruction(block.pc, text_start, out.len());
             }
@@ -3994,7 +4020,7 @@ pub(super) fn emit(
         if let Some(read) = access.filter(|read| read.direct_number_read()) {
             read.emit(out);
         }
-        writeln!(out, "  store i32 {pc}, ptr %position_pc").unwrap();
+        writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
         if let Some(read) = access.filter(|read| !read.direct_number_read()) {
             read.emit(out);
         }
@@ -4054,8 +4080,9 @@ pub(super) fn emit(
         } else {
             flush(out, &analysis.kinds, &dirty_at[pc], pc);
         }
+        let gc_hint = polls.hint(pc);
         if let Some(step) = cursor_steps.get(&pc) {
-            step.emit(out, pc);
+            step.emit(out, pc, gc_hint);
         }
         writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
@@ -4093,9 +4120,12 @@ pub(super) fn emit(
                         continue;
                     }
                 }
+                // Only dedicated ABI entries decode this operand. Never pass
+                // the hint to a generic operation or a package selector.
+                let gc_slot = a | gc_hint;
                 if let Some(clock) = function.clock_binding(block.operation).filter(|_| single) {
                     let status = format!("clock_{pc}");
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_{clock}(ptr %ctx, i32 {a}, ptr %produced_bits)").unwrap();
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_{clock}(ptr %ctx, i32 {gc_slot}, ptr %produced_bits)").unwrap();
                     if analysis.kinds[a] == Kind::Number {
                         let ready = format!("clock_ready_{pc}");
                         fast_status(out, &status, &status, &ready);
@@ -4128,7 +4158,7 @@ pub(super) fn emit(
                 if opcode == 54 && b == 26 && analysis.kinds[a] == Kind::Number {
                     let status = format!("numeric_{pc}");
                     let ready = format!("numeric_ready_{pc}");
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {a}, i32 26, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {gc_slot}, i32 26, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:").unwrap();
                     produced_bits(out, pc, a, Kind::Number);
@@ -4146,7 +4176,7 @@ pub(super) fn emit(
                         fast_status(out, &format!("len_op_{pc}"), &format!("len_op_{pc}"), &format!("len_load_{pc}"));
                         writeln!(out, "len_load_{pc}:\n  %{status} = call i32 @uvm_aot_get_number(ptr %ctx, i32 {a}, ptr %produced_bits)").unwrap();
                     } else {
-                        writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {a}, i32 3, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                        writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_get_scalar(ptr %ctx, i32 {gc_slot}, i32 3, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
                     }
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:\n  %length_raw_{pc} = load double, ptr %produced_bits\n  %length_value_{pc} = fptoui double %length_raw_{pc} to i32\n  store i32 %length_value_{pc}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
@@ -4167,14 +4197,14 @@ pub(super) fn emit(
                     // returned integer directly, including the full u32 range.
                     writeln!(out, "  %class_key_{pc} = call i32 @uvm_aot_class_id(ptr %ctx, i32 {})
   %class_ok_{pc} = icmp ne i32 %class_key_{pc}, 0
-  br i1 %class_ok_{pc}, label %class_ready_{pc}, label %class_trap_{pc}
+  br i1 %class_ok_{pc}, label %class_ready_{pc}, label %class_trap_{pc}, !prof !3
 class_trap_{pc}:
   store i32 {}, ptr %exit_status
   br label %exit
 class_ready_{pc}:
   store i32 %class_key_{pc}, ptr %r{a}
   store i1 false, ptr %dirty_{a}
-  br label %{next}", c & 0xffff, uvm_runtime::aot::TRAP).unwrap();
+  br label %{next}", (c & 0xffff) | gc_hint, uvm_runtime::aot::TRAP).unwrap();
                     continue;
                 }
                 if opcode == 55 && b == 218 && needs_copy(pc, a) && analysis.kinds[a] == Kind::UInt32 {
@@ -4182,7 +4212,7 @@ class_ready_{pc}:
                     // and the native ID. Compare the ID as an integer thereafter.
                     let status = format!("class_id_{pc}");
                     let ready = format!("class_id_ready_{pc}");
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_value_scalar(ptr %ctx, i32 {a}, i32 218, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_value_scalar(ptr %ctx, i32 {gc_slot}, i32 218, i32 {c}, i32 11, ptr %produced_bits)").unwrap();
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:\n  %class_number_{pc} = load double, ptr %produced_bits\n  %class_key_{pc} = fptoui double %class_number_{pc} to i32\n  store i32 %class_key_{pc}, ptr %r{a}\n  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
                     continue;
@@ -4202,7 +4232,8 @@ class_ready_{pc}:
                     let tag = kind.tag();
                     let status = format!("exact_{pc}");
                     let ready = format!("exact_ready_{pc}");
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_{operation}(ptr %ctx, i32 {a}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                    let slot = if opcode == 55 { gc_slot } else { a };
+                    writeln!(out, "  %{status} = call i32 @uvm_aot_{operation}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     fast_status(out, &status, &status, &ready);
                     writeln!(out, "{ready}:").unwrap();
                     produced_bits(out, pc, a, kind);
@@ -4225,19 +4256,24 @@ class_ready_{pc}:
                         let schema = input + 1;
                         writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_json_parse_typed_scalar(ptr %ctx, i32 {a}, i32 {input}, i32 {schema}, i32 {tag}, ptr %produced_bits)").unwrap();
                     } else if let Some(&key) = number_keys.get(&pc) {
-                        lookup::emit(out, pc, a, b, key, analysis.kinds[key], tag, &dense_lookups);
+                        lookup::emit(out, pc, gc_slot, b, key, analysis.kinds[key], tag, &dense_lookups);
                     } else {
-                        writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
+                        let slot = if matches!(opcode, 54 | 55) { gc_slot } else { a };
+                        writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     }
                     producer_status(out, pc, "value", opcode != 60, optional);
                 } else {
+                    let slot = match (opcode, b) {
+                        (55, 160..=163 | 167..=169 | 173 | 214..=218) => gc_slot,
+                        _ => a,
+                    };
                     let (name, b, c) = crate::native_operation(
                         function, program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION, opcode, b, c,
                     ).unwrap();
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
                     staged.skip_repeat(out, pc, &next);
                     dense_lookups.reuse_receiver(out, pc, &next);
-                    writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
+                    writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
                 }
                 if opcode == 42 && analysis.kinds[a].native() && needs_copy(pc, a) {
                     let status = format!("value_{pc}");
@@ -4360,7 +4396,7 @@ class_ready_{pc}:
             Operation::Panic { kind } => {
                 // The common exit accounts for the faulting instruction and the
                 // pending charge. Fatal failures never enter an application catch.
-                writeln!(out, "  %panic_{pc} = call i32 @uvm_aot_panic(ptr %ctx, i32 {kind}, i32 0, i32 0)\n  store i32 %panic_{pc}, ptr %exit_status\n  br label %exit").unwrap();
+                writeln!(out, "  %panic_{pc} = call i32 @uvm_aot_panic(ptr %ctx, i32 {kind}, i32 0, i32 0) cold\n  store i32 %panic_{pc}, ptr %exit_status\n  br label %exit").unwrap();
             }
             Operation::Jump { .. } | Operation::Poll | Operation::ProvenUnwrap => unreachable!(),
         }
@@ -4789,7 +4825,8 @@ mod tests {
         );
         assert_eq!(wrapper_proof.parameter_tags(), [11]);
         let ir = crate::emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
-        assert!(ir.contains("alwaysinline strictfp"));
+        assert!(ir.contains("alwaysinline {"));
+        assert!(!ir.contains("strictfp"));
         assert!(ir.contains("call double @uvm_aot_scalar_kernel_0"));
         for id in 2..9 {
             wrapper.blocks[0].operation = Operation::Call {
@@ -5041,7 +5078,7 @@ mod tests {
         assert!(proof[0].as_ref().unwrap().shared);
         let mut ir = String::new();
         emit_kernels(&mut ir, &program, &proof, true, crate::MAX_LLVM_BYTES).unwrap();
-        assert!(ir.contains("define internal fastcc i32 @uvm_aot_scalar_kernel_0() strictfp"));
+        assert!(ir.contains("define internal fastcc i32 @uvm_aot_scalar_kernel_0() {"));
         assert!(ir.contains("call fastcc i32 @uvm_aot_scalar_kernel_0()"));
         assert!(ir.contains("define i32 @uvm_aot_scalar_adapter_0("));
     }
@@ -5275,7 +5312,7 @@ mod tests {
         assert!(!fast.contains("call i32 @uvm_aot_tick("));
         assert!(fast.contains("%position = call ptr @uvm_aot_enter(ptr %ctx, i32 0, i32 0)"));
         for pc in 1..=3 {
-            assert!(fast.contains(&format!("  store i32 {pc}, ptr %position_pc\n")));
+            assert!(fast.contains(&format!("  store i32 {pc}, ptr %position_pc, !alias.scope !2\n")));
         }
         // The record's function is this one from entry on (the runtime gives
         // it back after nested frames), so effects store only the PC.
@@ -5301,6 +5338,31 @@ mod tests {
     }
 
     #[test]
+    fn trap_hints_leave_application_control_flow_and_helpers_unannotated() {
+        let p = leaf_program(vec![constant(0), effect(0), Operation::Jump { target: 1 }], 0);
+        for ir in [
+            crate::emit_llvm(&p, "x86_64-pc-windows-msvc").unwrap(),
+            crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap(),
+        ] {
+            assert!(ir.contains(r#"!3 = !{!"branch_weights", i32 2000, i32 1}"#));
+            assert!(ir.contains(r#"!4 = !{!"branch_weights", i32 1, i32 2000}"#));
+            assert!(ir.contains("br i1 %ok_checkpoint_"));
+            assert!(ir.contains("br i1 %entered, label %enter_ok, label %enter_failed, !prof !3"));
+            for line in ir.lines() {
+                if line.contains("br i1 %ok_") || line.contains("br i1 %call_ok_") {
+                    assert!(line.ends_with(", !prof !3"), "{line}");
+                }
+                if line.contains("call ") || line.starts_with("declare ") {
+                    assert!(!line.contains("noalias") && !line.contains("!alias.scope"), "{line}");
+                }
+            }
+        }
+        for ordinary in ["optional_test_12", "mixed_4", "entry_0_absent"] {
+            assert_eq!(guard_weights(ordinary, true), "");
+        }
+    }
+
+    #[test]
     fn fixed_firmware_calls_fast_bodies_directly() {
         let program = leaf_program(
             vec![constant(0), effect(0), Operation::Jump { target: 1 }],
@@ -5314,7 +5376,7 @@ mod tests {
         assert!(!fixed.contains("_strict(ptr %ctx)"));
         assert!(!fixed.contains("_fast(ptr %ctx)"));
         let body = fixed
-            .split("define i32 @uvm_aot_fn_0(ptr %ctx) strictfp")
+            .split("define i32 @uvm_aot_fn_0(ptr %ctx) {")
             .nth(1)
             .unwrap();
         // The infinite loop still observes cancellation at its checkpoint.
@@ -5386,6 +5448,49 @@ mod tests {
             .next()
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn gc_fresh_meets_backedges_branches_resume_catch_and_cursor_fallbacks() {
+        let clock = op(49, 0, 0, 0);
+        let mut f = function(vec![
+            clock, Operation::Poll, Operation::Branch { register: 1, when_false: 5 },
+            op(55, 2, 160, 0), Operation::Jump { target: 6 }, clock, clock,
+            Operation::Branch { register: 1, when_false: 9 }, Operation::Jump { target: 1 },
+            op(55, 2, 214, 1 << 16), clock, op(55, 2, 216, 1 << 16), clock,
+            clock, clock, clock, Operation::Return { register: 0 }, clock,
+        ], 3);
+        f.verified_tags = vec![Some(1), Some(2), None];
+        f.blocks[12].catch = Some(CatchTarget { block: 13, register: 2 });
+        let mut analysis = Analysis::plain(&f);
+        analysis.resumes.push(14);
+        let hints = |f: &Function| {
+            let polls = polls::Polls::plan(f, &analysis, false, &seq::Loops::default(), &lookup::Dense::default());
+            (0..f.blocks.len()).filter(|&pc| polls.hint(pc) != 0).collect::<Vec<_>>()
+        };
+        // 6 has both fresh and allocating predecessors. 10 and 12 must
+        // account for generic cursor effects. 13/14 can reenter cold.
+        assert_eq!(hints(&f), [1, 2, 3, 5, 7, 8, 9, 11, 15, 16]);
+        // An allocating backedge invalidates the entire initial pure run.
+        f.blocks[7].operation = op(55, 2, 167, 0);
+        assert_eq!(hints(&f), [7, 15, 16]);
+    }
+
+    #[test]
+    fn gc_fresh_clock_hints_are_native_only_and_cannot_enter_as_register_ids() {
+        let mut p = guard_program(vec![
+            op(49, 0, 0, 0), op(48, 1, 0, 0), op(35, 2, 0, 0),
+            op(49, 3, 0, 0), op(5, 4, 3, 0), Operation::Return { register: 4 },
+        ], 5, 0);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(1); 5];
+        let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert!(ir.contains("call i32 @uvm_aot_clock_us(ptr %ctx, i32 0,"));
+        assert!(ir.contains("call i32 @uvm_aot_wall_time_ms(ptr %ctx, i32 2147483649,"));
+        assert!(ir.contains("call i32 @uvm_aot_native_call(ptr %ctx, i32 2,"));
+        assert!(ir.contains("call i32 @uvm_aot_clock_us(ptr %ctx, i32 3,"));
+        p.functions[0].blocks[0].operation = op(49, uvm_runtime::aot::GC_FRESH, 0, 0);
+        assert!(crate::emit_fixed_llvm(&p, "xtensa-esp-elf").is_err());
     }
 
     #[test]
@@ -5815,7 +5920,7 @@ mod tests {
         assert!(fast.contains(&format!("%terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 1, i32 %terminal_owner, i32 {window}, i32 1)")), "{fast}");
         assert!(fast.contains("terminal_done:\n  store i32 5, ptr %pending"));
         assert!(fast.contains("call i32 @uvm_aot_return_counted(ptr %ctx, i32 %terminal_owner, i32 6)"));
-        assert!(fast.contains("ref_cold_0:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc"));
+        assert!(fast.contains("ref_cold_0:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc, !alias.scope !2"));
         assert!(fast.contains("call i32 @uvm_aot_move("));
         p.functions[0].blocks[5].operation = Operation::Return { register: 2 };
         assert!(!fast_body(&p).contains("%terminal_status"));
@@ -5842,7 +5947,7 @@ mod tests {
         assert!(fast.contains(&format!("%terminal_status = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 1, i32 %terminal_owner, i32 {window}, i32 1)")), "{fast}");
         assert!(fast.contains("terminal_done:\n  store i32 3, ptr %pending"));
         assert!(fast.contains("br i1 %ok_terminal_status, label %terminal_join, label %fail_terminal_status"));
-        assert!(fast.contains("terminal_join:\n  store i32 5, ptr %position_pc\n  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 %terminal_owner, i32 6)"));
+        assert!(fast.contains("terminal_join:\n  store i32 5, ptr %position_pc, !alias.scope !2\n  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 %terminal_owner, i32 6)"));
         for other in [op(3, 6, 2, 0), op(3, 0, 5, 0), Operation::Poll] {
             p.functions[0].blocks[4].operation = other;
             assert!(!fast_body(&p).contains("%terminal_status"));
@@ -6007,7 +6112,7 @@ mod tests {
         assert!(fast.contains(&format!("i32 %terminal_owner, i32 {window}, i32 %terminal_operand")), "{fast}");
         assert!(fast.contains("%terminal_operand = sub i32 2, 1"));
         assert!(fast.contains("%joined_cost = select i1 %joined_flag, i32 7, i32 6"));
-        assert!(fast.contains("store i32 6, ptr %position_pc"));
+        assert!(fast.contains("store i32 6, ptr %position_pc, !alias.scope !2"));
         assert!(fast.contains("store i32 %joined_cost, ptr %pending\n  %joined_read"));
         assert!(fast.contains("%joined_total = add i32 %joined_cost, 1"));
         for (pc, changed) in [
@@ -6946,7 +7051,7 @@ mod tests {
             Some(2), None, Some(1), Some(1), Some(1), Some(1), Some(1), Some(1)];
         let emit = |program: &Program| crate::emit_fixed_llvm(program, "xtensa-esp-elf").unwrap();
         let fixed = emit(&program);
-        assert!(fixed.contains("store double %list_value_11, ptr %list_addr_11, align 4"));
+        assert!(fixed.contains("store double %list_value_11, ptr %list_addr_11, align 4, !noalias !2"));
         assert!(fixed.contains("call i32 @uvm_aot_seq_set("));
         assert!(fixed.contains("call ptr @uvm_aot_number_window("));
         assert!(!fixed.contains("%byte_known_11"));
@@ -7079,6 +7184,19 @@ mod tests {
             .next()
             .unwrap();
         assert!(copy.contains("%byte_11.i = load i8"));
+        for ir in [&fixed, &versioned] {
+            assert!(ir.contains(r#"!0 = distinct !{!0, !"silicts-position"}"#));
+            assert!(ir.contains(r#"!1 = distinct !{!1, !0, !"position"}"#));
+            assert!(ir.contains("!2 = !{!1}"));
+            for line in ir.lines() {
+                if line.contains("ptr %position_pc") && line.contains("store i32 ") {
+                    assert!(line.ends_with(", !alias.scope !2"), "{line}");
+                }
+                if line.contains("load i8, ptr %byte_addr_") {
+                    assert!(line.ends_with(", !noalias !2"), "{line}");
+                }
+            }
+        }
         assert!(!copy.contains("uitofp i8"));
         assert!(!copy.contains("fadd double"));
         assert!(fixed.contains("call i32 @uvm_aot_buffer_get_scalar("));
@@ -7196,16 +7314,16 @@ mod tests {
             assert_eq!(fixed.matches("call i32 @uvm_aot_seq_get_scalar(").count(), 1);
             assert!(!fixed.contains("call i32 @uvm_aot_seq_get("));
             assert!(!fixed.contains("%buffer_reload_0_2_status"));
-            assert!(fixed.contains("br i1 %mixed_tag_0, label %read_trap_1, label %produced_0"));
+            assert!(fixed.contains("br i1 %mixed_tag_0, label %read_trap_1, label %produced_0, !prof !4"));
             let fast = fast_body(&program);
             assert_eq!(fast.matches("call i32 @uvm_aot_seq_get(").count(), 1);
             for body in [&fixed, &fast] {
                 assert_eq!(body.matches("call i32 @uvm_aot_unbox(").count(), 1);
                 assert!(body.contains("label %read_trap_1"));
-                assert!(body.contains("store i32 1, ptr %position_pc"));
+                assert!(body.contains("store i32 1, ptr %position_pc, !alias.scope !2"));
                 assert!(body.contains("%read_charged_1 = add i32 %read_pending_1, 1"));
                 assert!(body.contains(&format!(
-                    "%read_error_1 = call i32 @uvm_aot_unbox(ptr %ctx, i32 2, i32 2, i32 {tag})"
+                    "%read_error_1 = call i32 @uvm_aot_unbox(ptr %ctx, i32 2, i32 2, i32 {tag}) cold"
                 )));
                 if tag >= 6 {
                     assert!(fast.contains(&format!(
@@ -7320,7 +7438,7 @@ mod tests {
                 assert!(fast.contains(&format!("%entry_{reg}_status = call i32 @uvm_aot_try_get_{name}(")));
                 assert!(body.contains(&format!("label %entry_{reg}_loaded, label %entry_trap_{pc}")));
                 assert!(body.contains(&format!(
-                    "entry_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc\n  store i32 {}, ptr %pending\n  %entry_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag})", pc + 1
+                    "entry_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc, !alias.scope !2\n  store i32 {}, ptr %pending\n  %entry_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {reg}, i32 {reg}, i32 {tag})", pc + 1
                 )));
             }
         }

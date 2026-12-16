@@ -204,7 +204,7 @@ test('native records preserve object behavior while specializing own scalar slot
 		assert.deepEqual(snapshot.logs, ['packed-chain 32800 3 9007199254740993 true', 'guarded-chain 22', 'depth-ok 16']);
 		assert.equal(snapshot.faulted, true);
 		assert.match(snapshot.failure.message, /32 frames/);
-		assert.match(readFileSync(app.ir,'utf8'), /alwaysinline strictfp/);
+		assert.match(readFileSync(app.ir,'utf8'), /alwaysinline \{/);
 	});
 	for (const opt of ['0', '2']) await t.test(`scalar liveness preserves catch values and never replays getters at LLVM O${opt}`, async () => {
 		const app = await compile(`

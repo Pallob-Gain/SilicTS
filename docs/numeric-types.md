@@ -96,8 +96,12 @@ recover precision that it has lost.
 Floating-point conversions use IEEE rounding. `f32` can produce infinity when a
 finite input exceeds its range; NaN and signed zero are preserved. `f64` and
 ordinary `number` are not silently narrowed to `f32`.
-Native floating operations explicitly preserve separate rounding; the target
-optimizer must not silently fuse a multiply and addition into one rounding step.
+Native arithmetic uses ordinary IEEE operations without fast-math flags. Each
+`f32` operation rounds separately. The compiler [prevents multiply-add
+contraction and protects conversions](plans/design/ng3-ieee.md). Moving or
+storing a value preserves its bits. A floating operation can quiet a signaling
+NaN, and the sign or payload of an arithmetic NaN can depend on compiler
+constant folding. Do not use those arithmetic results to transport raw bits.
 
 `Number(value)` explicitly converts back to ordinary double precision and may
 round a large 64-bit integer. Source declarations that explicitly require ordinary

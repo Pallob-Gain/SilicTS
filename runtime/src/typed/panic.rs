@@ -56,6 +56,7 @@ pub(crate) fn valid(kind: usize) -> bool {
 }
 
 #[cold]
+#[inline(never)]
 pub(crate) fn error(kind: u8) -> String {
     match kind {
         UNWRAP => diagnostic!("P1", "panic: unwrap of null or undefined"),
@@ -67,21 +68,25 @@ pub(crate) fn error(kind: u8) -> String {
 }
 
 #[cold]
+#[inline(never)]
 pub(crate) fn typed_violation() -> String {
     diagnostic!("P4", "panic: typed violation").into()
 }
 
 #[cold]
+#[inline(never)]
 pub(crate) fn index(index: f64, length: usize) -> String {
     format!(diagnostic!("P5 {:?} {}", "panic: index {:?} outside sequence of length {}"), index, length)
 }
 
 #[cold]
+#[inline(never)]
 pub(crate) fn wide_index(index: crate::primitives::Primitive, length: usize) -> String {
     format!(diagnostic!("P5 {} {}", "panic: index {} outside sequence of length {}"), index.display(), length)
 }
 
 #[cold]
+#[inline(never)]
 pub(crate) fn length(requested: f64, current: usize) -> String {
     format!(diagnostic!("P6 {:?} {}", "panic: invalid array length {:?} for length {}"), requested, current)
 }

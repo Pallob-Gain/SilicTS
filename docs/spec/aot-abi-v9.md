@@ -1115,3 +1115,26 @@ recharge its entry checks.
 These are instruction bounds. Execution time, stack use, RAM and linked
 firmware size require measurements on the selected board. See the
 [S1c acceptance criteria](../plans/roadmap.md#64-s1c-one-guard-free-native-body-per-function).
+
+## Native arithmetic, position stores and cycle polls
+
+Arithmetic uses LLVM's default rounding without fast-math flags. The [IEEE
+lowering rules](../plans/design/ng3-ieee.md) keep separate binary32 rounding,
+protect widening and prevent identity folds that change signaling NaNs.
+
+The invocation position has a dedicated LLVM alias scope. Only its stores
+carry that scope. Loads and stores through disjoint register, heap and cursor
+windows may exclude it. Two windows can overlap. Every runtime call remains
+free to read or change the position. Branch weights favor success while
+preserving the original failure edge, source location and instruction count.
+
+Typed native code can set bit 31 (`GC_FRESH`) in the first register operand
+of the specialized clock, class ID and tag, collection, cursor, numeric lookup
+and scalar buffer entries. The numeric cursor uses the packed slots operand.
+The bit is private to generated calls and has no package encoding. The callee
+strips it before register checks. The compiler needs a successful earlier poll
+on every incoming path with no intervening effect that could change the
+collection decision. A window that bypasses the earlier helper cannot establish
+this fact. Calls, mutation, unclassified operations, resumes and handler entries
+must reestablish freshness. The hint never skips a quota check, scheduler
+checkpoint, cancellation observation, argument check or assignment.

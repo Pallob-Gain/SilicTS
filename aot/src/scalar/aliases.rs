@@ -415,7 +415,7 @@ struct Arm {
 impl Arm {
     fn emit(&self, out: &mut String) {
         let Self { slot, rhs, pc, cost, read, .. } = self;
-        writeln!(out, "  store i32 {pc}, ptr %position_pc").unwrap();
+        writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
         if let Some(Read { pc: read_pc, name, result, field }) = *read {
             // A trap leaves through the ordinary exit. In particular, a
             // failing FIELD_GET must report its own PC and no RETURN.
@@ -444,7 +444,7 @@ joined_load:
                     "%joined_wide"
                 };
                 writeln!(out, "  ; silicts-pc {return_pc}
-  store i32 {return_pc}, ptr %position_pc
+  store i32 {return_pc}, ptr %position_pc, !alias.scope !2
   %joined_scalar_cost = add i32 {cost}, 1
   %joined_scalar = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {kind}, i64 {value}, i32 %joined_scalar_cost)
   ret i32 %joined_scalar
@@ -455,7 +455,7 @@ joined_checked:
             super::fast_status(out, "joined_read", "joined_read", "joined_done");
             writeln!(out, "joined_done:
   ; silicts-pc {return_pc}
-  store i32 {return_pc}, ptr %position_pc
+  store i32 {return_pc}, ptr %position_pc, !alias.scope !2
   %joined_total = add i32 {cost}, 1
   %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {result}, i32 %joined_total)").unwrap();
         } else {
@@ -647,7 +647,7 @@ impl Stage {
         let join = format!("terminal_join{suffix}");
         let window = if index == 0 { window | (copies << aot::FORWARD_PREFIX_SHIFT) } else { *window };
         writeln!(out, "  ; silicts-pc {pc}
-  store i32 {pc}, ptr %position_pc
+  store i32 {pc}, ptr %position_pc, !alias.scope !2
   %{status} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {owner}, i32 {window}, i32 {operand})").unwrap();
         if index == 0 {
             // The entire region can decline before the first control
@@ -897,6 +897,6 @@ pub(super) fn terminal(
     }
     out.push_str(&continuation.ir);
     exit.emit(out);
-    writeln!(out, "{cold}:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc").unwrap();
+    writeln!(out, "{cold}:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc, !alias.scope !2").unwrap();
     Some(())
 }
