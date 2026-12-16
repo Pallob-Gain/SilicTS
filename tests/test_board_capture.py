@@ -1,0 +1,156 @@
+"""In-memory board-kit capture tests. Project license not selected."""
+import importlib.util
+import io
+import json
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+import tempfile
+from unittest.mock import Mock
+import zlib
+
+
+spec = importlib.util.spec_from_file_location('board_capture', Path(__file__).parents[1] / 'tools' / 'board_capture.py')
+kit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kit)
+BOARD = {'port': 'COM46', 'vid': '0x303a', 'pid': 0x1001, 'serial': 'fake-board'}
+DEVICE = SimpleNamespace(device='COM46', vid=0x303a, pid=0x1001, serial_number='fake-board')
+JOB = {'timeoutSec': 3, 'final': 'BENCH 4 round-ms', 'rounds': [2, 3]}
+ROWS = (b'console.log: BENCH 2 x -1.5\r\nBENCH 2 round-ms 1\n'
+        b'BENCH 3 x 2.5\nBENCH 3 round-ms 1\nBENCH 4 round-ms 1\n')
+
+
+class Port:
+    """Each read advances a simulated clock. No serial module is loaded."""
+    def __init__(self, chunks=()):
+        self.now = 0
+        self.chunks = list(chunks)
+        self.sent = []
+        self.in_waiting = 16384
+        self.responses = {}
+
+    def read(self, size):
+        self.now += .05
+        return self.chunks.pop(0) if self.chunks else b''
+
+    def write(self, payload):
+        self.sent.append(payload)
+        self.chunks.extend(self.responses.get(payload, []))
+        return len(payload)
+
+
+def frame(payload, kind=1):
+    body = bytes([kind]) + len(payload).to_bytes(4, 'little') + payload
+    return kit.MAGIC + body + zlib.crc32(body).to_bytes(4, 'little')
+
+
+def capture(port, job=JOB):
+    raw, events = io.BytesIO(), io.StringIO()
+    result = kit.capture(kit.Session(job), port, raw, events, clock=lambda: port.now)
+    assert result == {'ok': True, 'bytes': len(raw.getvalue())}
+    return raw.getvalue(), [json.loads(line) for line in events.getvalue().splitlines()]
+
+
+class BoardCaptureTests(unittest.TestCase):
+    def test_identity_and_hotplug(self):
+        serial = Mock(SerialException=OSError)
+        self.assertEqual(kit.run('check', BOARD, serial, lambda: [DEVICE]), {'ok': True})
+        for ports in ([], [DEVICE, DEVICE], [SimpleNamespace(**{**vars(DEVICE), 'serial_number': None})]):
+            with self.assertRaises(kit.CaptureError):
+                kit.run('check', BOARD, serial, lambda: ports)
+        serial.Serial.assert_not_called()
+        port = serial.Serial.return_value
+        port.open.side_effect = [OSError(), None]
+        expected = kit.identity(BOARD)
+        self.assertIs(kit.connect(expected, serial, Mock(side_effect=[[], [DEVICE], [DEVICE], [DEVICE]]),
+                                  sleep=lambda _: None), port)
+        self.assertEqual((port.dtr, port.rts, port.port), (False, False, 'COM46'))
+        serial.Serial.assert_called_with(None, baudrate=115200, timeout=.05, write_timeout=2)
+        port.open.side_effect = None
+        port.close.reset_mock()
+        wrong = SimpleNamespace(**{**vars(DEVICE), 'vid': 0})
+        with self.assertRaisesRegex(kit.CaptureError, 'mismatch'):
+            kit.connect(expected, serial, Mock(side_effect=[[DEVICE], [wrong]]))
+        port.close.assert_called_once()
+
+    def test_timeout_on_reconnect_and_no_accidental_output_overwrite(self):
+        serial = Mock(SerialException=OSError)
+        now = [0]
+        with self.assertRaisesRegex(kit.CaptureError, 'unavailable'):
+            kit.connect(kit.identity(BOARD), serial, lambda: [], clock=lambda: now[0],
+                        sleep=lambda delta: now.__setitem__(0, now[0] + delta))
+        self.assertEqual(now[0], 30)
+        with tempfile.TemporaryDirectory() as temp:
+            raw = Path(temp) / 'raw.bin'
+            raw.write_bytes(b'preserve')
+            with self.assertRaises(FileExistsError):
+                kit.run('capture', {**JOB, **BOARD, 'output': raw}, serial, lambda: [DEVICE])
+            self.assertEqual(raw.read_bytes(), b'preserve')
+            with self.assertRaisesRegex(kit.CaptureError, 'forbidden'):
+                kit.run('capture', {**JOB, **BOARD, 'output': Path(temp) / 'echo-bot.bin'}, serial, lambda: [DEVICE])
+        serial.Serial.assert_not_called()
+
+    def test_complete_terminal_line_and_raw_bytes(self):
+        parts = [b'rst:0x1\ncpu_start: Pro cpu start\n', ROWS[:20], ROWS[20:-3], ROWS[-3:]]
+        raw, log = capture(Port(parts))
+        self.assertEqual(raw, b''.join(parts))
+        self.assertEqual([event['event'] for event in log], ['open', 'terminal', 'complete'])
+        self.assertNotIn('BENCH', str(log))
+        capture(Port([ROWS.replace(b' x ', b' x+forced ')]), {**JOB, 'cases': ['x+forced']})
+        for bad in (ROWS[:-1], ROWS.replace(b'2.5', b'bad'), ROWS.replace(b'4 round-ms', b'4 round-ms-more'),
+                    ROWS.replace(b'BENCH 3 x 2.5\n', b''), ROWS + b'BENCH 3 x 2\n'):
+            with self.assertRaises(kit.CaptureError):
+                capture(Port([bad]))
+        with self.assertRaisesRegex(kit.CaptureError, 'inconsistent'):
+            capture(Port([ROWS]), {**JOB, 'cases': ['never-seen', 'x', 'round-ms']})
+
+    def test_cycle_and_async_markers(self):
+        raw = b'CYC 2 x 1\nROUNDEND 2\nCYC 3 x 2\nROUNDEND 3\nROUNDEND 4\n'
+        capture(Port([raw]), {**JOB, 'final': 'ROUNDEND 4'})
+        raw = b''.join(b'BENCH %d async-steady-us 0.123\n' % n for n in range(2, 45))
+        capture(Port([raw]), {**JOB, 'rounds': [2, 43], 'final': 'BENCH 44 async-steady-us'})
+
+    def test_faults_and_resets_including_trailing_fragments(self):
+        for fault in (b'Guru Meditation', b'Backtrace:', b'task_wdt', b'abort()', b'panicked at',
+                      b'assert failed', b'Brownout', b'rst:0x', b'cpu_start: Pro cpu start',
+                      b'memory allocation of', b'console.error', b'Uncaught'):
+            with self.subTest(fault=fault), self.assertRaisesRegex(kit.CaptureError, 'fault|reset'):
+                capture(Port([ROWS, fault[:3], fault[3:]]))
+
+    def test_display_requires_a_fresh_single_crc_valid_snapshot(self):
+        payload = b'Tap here\nReset count\nBrightness'
+        snapshot = frame(payload)
+        job = {'timeoutSec': 2, 'confirm': ['Tap here', 'Reset count', 'Brightness']}
+        for bad in ([], [payload], [frame(payload, 2)], [snapshot[:-1] + bytes([snapshot[-1] ^ 1])],
+                    [frame(b'Tap here'), frame(b'Reset count Brightness')]):
+            port = Port([snapshot])
+            port.responses[b'snapshot\n'] = bad
+            with self.assertRaises(kit.CaptureError):
+                capture(port, job)
+        port = Port()
+        port.responses[b'snapshot\n'] = [snapshot[:1], snapshot[1:8], snapshot[8:]]
+        raw, _ = capture(port, job)
+        self.assertEqual(raw, snapshot)
+        self.assertEqual(port.sent, [b'snapshot\n'])
+
+    def test_script_and_periodic_profile(self):
+        job = {'timeoutSec': 3, 'durationSec': .8, 'profileIntervalMs': 400,
+               'script': [{'at': 'ready', 'send': 'click 7', 'repeat': 2, 'intervalMs': 150}]}
+        port = Port([b'not yet\n', b'rea', b'dy\n'])
+        port.responses[b'profile\n'] = [b'console.info: Physical memory bytes: internal_free=5000\n']
+        _, log = capture(port, job)
+        self.assertEqual(port.sent.count(b'click 7\n'), 2)
+        self.assertEqual(port.sent.count(b'profile\n'), 3)
+        clicks = [e['ms'] for e in log if e.get('command') == 'click 7']
+        self.assertGreaterEqual(clicks[0], 150)
+        self.assertGreaterEqual(clicks[1] - clicks[0], 150)
+        for bad in (Port(), Port([b'ready\n'])):
+            with self.assertRaises(kit.CaptureError):
+                capture(bad, job)
+        for command in ('reboot', 'profile\nreset', 'serial 1 FF', 'click -1'):
+            with self.assertRaises(kit.CaptureError):
+                kit.Session({**job, 'script': [{'at': 'ready', 'send': command}]})
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,253 @@
+// SilicTS board timing analysis. Project license not selected.
+// Offline only. Never derive a benchmark verdict from an upload log or a partial run.
+const fault = /Guru Meditation|Backtrace:|task_wdt|abort\(\)|panicked at|assert failed|ASSERT \d+|Brownout|memory allocation of/i;
+const reset = /rst:0x|cpu_start: Pro cpu start|start in 4/i;
+const sample = /^(BENCH|CYC) ([1-9]\d*) ([\w.+-]+) (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|n\/a)$/;
+const mainInclusive = { base: 'empty-loop', exclude: ['empty-loop', 'empty-loop+forced', 'array-map-inclusive',
+	'byte-scan', 'stepped-int16-sum', 'pcm-level', 'round-ms'] };
+const floorNames = ['c', 'cppInt', 'cppDouble', 'cppTyped', 'cppTypedClang'];
+const positive = x => Number.isFinite(x) && x > 0;
+const median = sorted => sorted.length % 2 ? sorted[sorted.length >> 1] : (sorted[(sorted.length >> 1) - 1] + sorted[sorted.length >> 1]) / 2;
+// Compensated summation reproduces the legacy NG1 Python report even at
+// the last digit of the geometric mean.
+function mean(values) {
+	let sum = 0, correction = 0;
+	for (const x of values) {
+		const total = sum + x;
+		correction += Math.abs(sum) >= Math.abs(x) ? (sum - total) + x : (x - total) + sum;
+		sum = total;
+	}
+	return (sum + correction) / values.length;
+}
+const geometric = values => values.length && values.every(positive) ? Math.exp(mean(values.map(Math.log))) : null;
+const roundTime = suite => suite.roundTime ?? 'round-ms';
+
+export function parseCapture(raw, suite) {
+	const { name, rounds: [first, last] = [2, 26], cpuMhz = 240 } = suite;
+	if (first !== 2 || !Number.isSafeInteger(last) || last < 26 || !positive(cpuMhz))
+		throw new Error('Expected at least 25 timed rounds starting at round 2 and a positive CPU frequency');
+	const rows = new Map(), cycles = new Map(), names = new Set(), unavailable = new Set();
+	const text = Buffer.from(raw).toString('utf8');
+	const failure = text.match(fault);
+	if (failure) throw new Error('Board fault: ' + failure[0]);
+	let final = !suite.final;
+	for (const line of text.split(/\r?\n/)) {
+		if ((rows.size || cycles.size) && reset.test(line)) throw new Error('Board reset during capture');
+		const index = line.search(/\b(?:BENCH|CYC)\s/);
+		if (index < 0) continue;
+		const match = sample.exec(line.slice(index).trim());
+		if (!match) throw new Error('Malformed benchmark line');
+		const [, type, number, key, value] = match;
+		const round = Number(number), table = type === 'BENCH' ? rows : cycles;
+		if (!Number.isSafeInteger(round) || (value !== 'n/a' && !Number.isFinite(Number(value))))
+			throw new Error('Invalid sample for ' + key);
+		if (match[0] === suite.final || match[0].startsWith(suite.final + ' ')) final = true;
+		if (!table.has(round)) table.set(round, new Map());
+		const row = table.get(round);
+		if (row.has(key)) throw new Error('Duplicate sample in round ' + round + ' for ' + key);
+		if (value === 'n/a') {
+			if (table !== rows || !(suite.unmeasured ?? ['async-native-rt-us']).includes(key))
+				throw new Error('Missing measurement for ' + key);
+			unavailable.add(key);
+		}
+		row.set(key, Number(value));
+		names.add(key);
+	}
+	if (!rows.size) throw new Error('No BENCH samples');
+	if (!final) throw new Error('Missing final marker ' + suite.final);
+	if (rows.size < last) throw new Error('Missing benchmark rounds');
+	for (const key of suite.cases ?? []) if (!names.has(key)) throw new Error('Missing case ' + key);
+	const inclusive = suite.inclusive ?? (name === 'main' || name === 'adaptive' ? mainInclusive : null);
+	const cases = Object.create(null);
+	for (const key of names) {
+		const timed = key !== roundTime(suite);
+		const base = timed && inclusive && key !== inclusive.base && !(inclusive.exclude ?? []).includes(key)
+			? inclusive.base + (key.endsWith('+forced') ? '+forced' : '') : null;
+		const measuredCycles = timed && cycles.size > 0;
+		const values = [], totals = [], clocks = [];
+		let round1;
+		for (let round = 1; round <= last; ++round) {
+			const read = (table, k) => {
+				const x = table.get(round)?.get(k);
+				if (!Number.isFinite(x)) throw new Error('Missing ' + k + ' in round ' + round);
+				return x;
+			};
+			if (unavailable.has(key)) {
+				if (!Number.isNaN(rows.get(round)?.get(key))) throw new Error('Inconsistent n/a for ' + key);
+				continue;
+			}
+			const x = read(rows, key);
+			// Restore the loop cost in the same round, before computing all percentiles.
+			const total = x + (base ? read(rows, base) : 0);
+			const cyc = measuredCycles ? read(cycles, key) + (base ? read(cycles, base) : 0) : total * cpuMhz;
+			if (!Number.isFinite(total) || !Number.isFinite(cyc)) throw new Error('Invalid total for ' + key);
+			if (round === 1) round1 = total;
+			else { values.push(x); totals.push(total); clocks.push(cyc); }
+		}
+		if (unavailable.has(key)) continue;
+		const ascending = (a, b) => a - b;
+		totals.sort(ascending);
+		const tail = Math.floor(totals.length / 10);
+		cases[key] = { median: median(values.sort(ascending)), inclusive: median(totals),
+			p10: totals[tail], p90: totals.at(-1 - tail), round1, cycles: timed ? median(clocks.sort(ascending)) : null };
+	}
+	if (!Object.keys(cases).length) throw new Error('No measured cases');
+	return { name, rounds: [first, last], cpuMhz, cases, unmeasured: [...unavailable] };
+}
+
+const matches = (alias, suite, key, aliases) => {
+	const target = aliases?.[alias] ?? alias;
+	return target === key || target === suite + ':' + key;
+};
+const metrics = ['median', 'inclusive', 'p10', 'p90', 'round1', 'cycles'];
+function combine(samples) {
+	return Object.fromEntries(metrics.map(k => [k, samples[0][k] === null ? null : mean(samples.map(s => s[k]))]));
+}
+
+function compareRuns(suite, runs, options) {
+	const { name } = suite, { aliases, gates = [], frequent = [], floors = {} } = options;
+	const threshold = options.noise?.absoluteUs ?? 0.1;
+	if (!Number.isFinite(threshold) || threshold < 0) throw new Error('Invalid absolute timing threshold');
+	if (![2, 4].includes(runs.length)) throw new Error('Expected an AB pair or ABBA');
+	const paired = runs.length === 4;
+	const keys = Object.keys(runs[0].cases);
+	if (!keys.length || runs.some(run => run.name !== name || run.cpuMhz !== runs[0].cpuMhz ||
+		String(run.rounds) !== String(runs[0].rounds) || keys.length !== Object.keys(run.cases).length ||
+		keys.some(k => !Object.hasOwn(run.cases, k)))) throw new Error('Mismatched runs for ' + name);
+	const cases = Object.create(null), flags = [], firstUseFlags = [], verdicts = [], ratios = [];
+	for (const key of keys) {
+		const id = name + ':' + key, match = alias => matches(alias, name, key, aliases);
+		const [a, b, b2, a2] = runs.map(r => r.cases[key]);
+		const control = combine(paired ? [a, a2] : [a]), candidate = combine(paired ? [b, b2] : [b]);
+		const isRound = key === roundTime(suite);
+		const ratio = positive(control.inclusive) && positive(candidate.inclusive) ? candidate.inclusive / control.inclusive : null;
+		if (!isRound && !suite.geomeanExclude?.includes(key)) ratios.push(ratio);
+		const slower = (x, y) => y.p10 > x.p90 && y.inclusive > x.inclusive + threshold;
+		const signal = !isRound && slower(a, b), repeat = !isRound && paired && slower(a2, b2);
+		const flagged = signal && repeat;
+		if (flagged) flags.push(id);
+		const firstUse = !isRound && paired && Math.min(b.round1, b2.round1) > Math.max(a.round1, a2.round1) + threshold;
+		if (firstUse) firstUseFlags.push(id);
+		const against = Object.create(null);
+		for (const column of floorNames) {
+			const data = floors[column];
+			const value = data?.[id] ?? data?.[key] ?? data?.[Object.keys(data ?? {}).find(match)];
+			if (!isRound && positive(value)) against[column] = { control: control.cycles / value, candidate: candidate.cycles / value };
+		}
+		cases[key] = { control, candidate, ratio, delta: candidate.inclusive - control.inclusive, floors: against,
+			frequent: frequent.some(match), flagged, firstUse, unconfirmed: signal !== repeat };
+		const limits = gates.filter(g => match(g.case));
+		for (const gate of limits) {
+			const limit = Math.min(...limits.map(g => g.cycles));
+			if (!positive(limit) || isRound) throw new Error('Invalid cycle gate for ' + id);
+			verdicts.push({ ...gate, case: id, limit, actual: candidate.cycles, met: candidate.cycles <= limit });
+		}
+	}
+	const byFloor = Object.create(null);
+	for (const column of floorNames) {
+		const items = Object.values(cases).map(row => row.floors[column]).filter(Boolean);
+		if (items.length) byFloor[column] = { count: items.length, control: geometric(items.map(x => x.control)),
+			candidate: geometric(items.map(x => x.candidate)) };
+	}
+	const geomean = geometric(ratios);
+	return { name, cpuMhz: runs[0].cpuMhz, paired, geomean, cases, flags, firstUseFlags, gates: verdicts, floors: byFloor,
+		roundTime: cases[roundTime(suite)] ?? null, unmeasured: [...new Set(runs.flatMap(r => r.unmeasured ?? []))],
+		passed: paired && positive(geomean) && (suite.targetImprovement ? geomean < 1 : geomean <= 1)
+			&& !flags.length && !firstUseFlags.length && verdicts.every(g => g.met) };
+}
+
+export function compareSuite(suite, runs, options = {}) {
+	return compareRuns(suite, runs.map(run => run.cases ? run : parseCapture(run, suite)), options);
+}
+
+// A/A checks use the same statistics with a tighter tolerance than cross-day drift.
+export function checkDrift(suite, stored, today, { aa = false, noise } = {}) {
+	const report = compareSuite(suite, [stored, today], { noise });
+	const tolerance = aa ? 0.005 : 0.01;
+	const flags = Object.entries(report.cases).filter(([key, c]) => key !== roundTime(suite) && (c.unconfirmed ||
+		(c.control.p10 > c.candidate.p90 && c.control.inclusive > c.candidate.inclusive + (noise?.absoluteUs ?? 0.1))))
+		.map(([key]) => suite.name + ':' + key);
+	return { geomean: report.geomean, tolerance, flags,
+		passed: report.geomean >= 1 - tolerance && report.geomean <= 1 + tolerance };
+}
+
+// Each stage comparison is against its immediate predecessor, in merge order.
+export function attributeCase(caseName, stages) {
+	for (const { stage, report } of stages) {
+		if (!stage || !report.paired || !Object.keys(report.cases).some(k => matches(caseName, report.name, k)))
+			throw new Error('Missing stage ABBA for ' + caseName);
+		if (report.flags.some(id => id === caseName || id === report.name + ':' + caseName)) return stage;
+	}
+	return null;
+}
+
+export function analyzeSession(config, runsBySuite) {
+	const suites = config.suites.map(suite => compareSuite(suite, runsBySuite[suite.name] ?? [], config));
+	if (!suites.length || new Set(suites.map(s => s.name)).size !== suites.length) throw new Error('Expected unique suites');
+	const gates = suites.flatMap(s => s.gates);
+	for (const gate of config.gates ?? []) {
+		if (!suites.some(s => Object.keys(s.cases).some(k => matches(gate.case, s.name, k, config.aliases))))
+			throw new Error('Missing gate case ' + gate.case);
+	}
+	const board = config.board?.port ?? 'unspecified';
+	return { board, suites, gates, flags: suites.flatMap(s => s.flags), firstUseFlags: suites.flatMap(s => s.firstUseFlags),
+		passed: suites.every(s => s.passed) };
+}
+
+// The builder must *also* match this record to the actual object and application
+// and check its reserves before selection. Evidence alone never opts an image in.
+export function asyncPlacementEvidence(meta, comparison) {
+	const { board, cpuMhz, cacheKiB, fingerprint, iramBytes, applications, workloads } = meta;
+	const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+	if (board !== 'ES3C28P' || cpuMhz !== 240 || ![16, 32].includes(cacheKiB) || !sha(fingerprint) ||
+		!Number.isInteger(iramBytes) || iramBytes < 1 || iramBytes > 4096 || comparison.cpuMhz !== cpuMhz || !comparison.paired || comparison.name !== 'async')
+		throw new Error('Invalid async placement evidence metadata or missing ABBA');
+	if (!Object.keys(applications ?? {}).length || Object.entries(applications).some(([hash, app]) =>
+		!sha(hash) || !Number.isSafeInteger(app?.minFreeInternal) || app.minFreeInternal < 0))
+		throw new Error('Expected measured internal RAM by package hash');
+	if (!Object.keys(workloads ?? {}).length) throw new Error('Expected paired workload medians');
+	const cases = Object.fromEntries(Object.entries(comparison.cases).filter(([key]) => key !== 'round-ms')
+		.map(([key, row]) => [key, { flash: row.control.inclusive, iram: row.candidate.inclusive }]));
+	const first = cases['async-first-us'], steady = cases['async-steady-us'];
+	if (!first || !steady || !cases['async-short-us']) throw new Error('Incomplete async evidence');
+	const pairs = [...Object.values(cases), ...Object.values(workloads).map(w => ({ flash: w.control, iram: w.candidate }))];
+	if (pairs.some(p => !positive(p.flash) || !positive(p.iram))) throw new Error('Invalid paired timing');
+	const improved = first.iram <= first.flash * 0.9 && steady.iram <= steady.flash * 0.97 &&
+		pairs.every(p => p.iram <= p.flash * 1.01);
+	return { board, cpuMhz, cacheKiB, fingerprint, iramBytes, cases, workloads, applications, improved };
+}
+
+const fmt = n => Number.isFinite(n) ? Number(n.toFixed(4)) : '—';
+const pair = (a, b) => fmt(a) + ' → ' + fmt(b);
+const spread = item => fmt(item.inclusive) + ' (' + fmt(item.p10) + '–' + fmt(item.p90) + ')';
+export function renderReport(report) {
+	const lines = ['# Timing on ' + report.board, '', report.passed ? 'Timing gates passed.' : 'Timing gates need review.'];
+	if (report.board === 'COM8') lines.push('', 'Reference board results cannot be compared with COM46.');
+	if (report.gates.length) {
+		lines.push('', '| Stage | Case | Limit (cycles) | Expected | Measured | Met |', '|---|---|---:|---:|---:|---|');
+		for (const g of report.gates)
+			lines.push('| ' + [g.stage, g.case, g.limit, fmt(g.expected), fmt(g.actual), g.met ? 'yes' : 'no'].join(' | ') + ' |');
+	}
+	for (const suite of report.suites) {
+		lines.push('', '## ' + suite.name, '', 'Geometric mean of candidate/control ' + fmt(suite.geomean) +
+			(suite.paired ? ' (ABBA).' : ' (single pair, unconfirmed).'));
+		const row = suite.roundTime;
+		if (row) lines.push('', 'Round time ' + pair(row.control.inclusive, row.candidate.inclusive) +
+			' ms.' + (suite.name === 'main' ? ' The adaptive loop changes the amount of work per round.' : ''));
+		for (const [name, floor] of Object.entries(suite.floors))
+			lines.push('', name + ' ratios for ' + floor.count + ' cases ' + pair(floor.control, floor.candidate) + '.');
+		lines.push('', 'Timings are inclusive medians in µs with p10–p90. Ratios use candidate cycles.',
+			'', '| Case | Control | Candidate | Δ | Cycles | C | C++ int | C++ double | Same types | Same types Clang | Round 1 | Review |',
+			'|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|');
+		for (const [name, item] of Object.entries(suite.cases)) {
+			if (item === row || item.candidate.cycles === null) continue;
+			const notes = [item.frequent && 'frequent', item.flagged && 'regression', item.firstUse && 'first use',
+				item.unconfirmed && 'unconfirmed'].filter(Boolean);
+			lines.push('| ' + [name, spread(item.control), spread(item.candidate), fmt(item.delta), fmt(item.candidate.cycles),
+				...floorNames.map(k => fmt(item.floors[k]?.candidate)), pair(item.control.round1, item.candidate.round1),
+				notes.join(', ')].join(' | ') + ' |');
+		}
+		if (suite.unmeasured.length) lines.push('', 'Unmeasured ' + suite.unmeasured.join(', ') + '.');
+	}
+	return lines.join('\n') + '\n';
+}

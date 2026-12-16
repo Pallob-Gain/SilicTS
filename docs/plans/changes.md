@@ -4066,3 +4066,7 @@ Add the host arithmetic, conversion, comparison and shift operations, integer cl
 ### T5 host exclusion (2026-12-16)
 
 Firmware Cargo takes an exclusive Windows handle or POSIX flock through the IDF Python interpreter. No lock replacement by timestamp or process ID. Three focused Windows tests cover contention, failure, and the abrupt exit of a holder. The same helper will protect board sessions. No change to the MCU runtime.
+
+### T6 capture and offline analysis (2026-12-16)
+
+Add identity-checked, time-limited serial capture with raw events, script and snapshot modes, ABBA analysis and fail-closed evidence checks. Seven Python fixture tests and six JS tests passed. Replaying NG1 recovered every median and geomeans 0.44729, 0.95354, 0.99585. The three earlier native-gap captures matched stored medians and all nine floor logs parsed. These are historical captures, without a new hardware run.

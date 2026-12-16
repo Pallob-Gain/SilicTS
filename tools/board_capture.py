@@ -1,0 +1,328 @@
+"""SilicTS board-kit USB capture. Project license not selected.
+
+Run with the ESP-IDF Python and pyserial. The parent owns the board lock,
+checks the image and analyzes the raw captures. Read one job as JSON on
+stdin so the USB serial number never appears in command lines or logs.
+"""
+import json
+import math
+import re
+import sys
+import time
+import zlib
+from pathlib import Path
+
+
+FAULT = re.compile(rb'Guru Meditation|Backtrace:|task_wdt|abort\(\)|panic(?:ked at)?|'
+                   rb'assert failed|ASSERT \d+|Brownout|memory allocation of|console\.error|uncaught', re.I)
+RESET = re.compile(rb'rst:0x|cpu_start: Pro cpu start|start in 4|USB console ready', re.I)
+COMMAND = re.compile(r'profile|snapshot|click [0-9]{1,5}|touch [0-9]{1,5} [0-9]{1,5}')
+SAMPLE = re.compile(rb'\b(BENCH|CYC) ([1-9][0-9]{0,7}) ([\w.+-]+) '
+                    rb'(-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?|n/a)$')
+TERMINAL = re.compile(rb'(?:BENCH|CYC) [1-9][0-9]{0,7} [\w.+-]+|ROUNDEND [1-9][0-9]{0,7}')
+MAGIC = b'\x00U'
+
+
+class CaptureError(Exception):
+    """Only fixed, non-sensitive messages may reach stderr."""
+
+
+def require(condition, reason='invalid capture configuration'):
+    if not condition:
+        raise CaptureError(reason)
+
+
+def positive(value):
+    require(type(value) in (int, float) and math.isfinite(value) and value > 0)
+    return value
+
+
+def marker(value):
+    require(isinstance(value, str) and 0 < len(value) <= 512 and value.isprintable())
+    return value.encode('utf8')
+
+
+def usb_id(value):
+    if isinstance(value, str) and re.fullmatch(r'0[xX][0-9a-fA-F]{1,4}', value):
+        value = int(value, 16)
+    require(type(value) is int and 0 <= value <= 65535, 'invalid USB identity')
+    return value
+
+
+def identity(job):
+    usb = job.get('identity', job)
+    require(isinstance(usb, dict), 'invalid USB identity')
+    port = job.get('port')
+    require(isinstance(port, str) and re.fullmatch(r'COM[1-9][0-9]{0,3}', port, re.I), 'invalid COM port')
+    serial = usb.get('serial')
+    require(isinstance(serial, str) and serial.strip() and serial.isprintable(), 'missing USB serial')
+    return port.upper(), usb_id(usb.get('vid')), usb_id(usb.get('pid')), serial
+
+
+def present(expected, ports):
+    matches = [p for p in ports() if p.device.upper() == expected[0]]
+    if not matches:
+        return False
+    require(len(matches) == 1, 'ambiguous USB port')
+    p = matches[0]
+    require((p.vid, p.pid, p.serial_number) == expected[1:], 'USB identity mismatch')
+    return True
+
+
+def connect(expected, serial, ports, clock=time.monotonic, sleep=time.sleep):
+    # A flash can briefly detach USB. A different device on the same COM
+    # number is a hard failure, never a reason to try opening it.
+    deadline = clock() + 30
+    while clock() < deadline:
+        if present(expected, ports):
+            port = serial.Serial(None, baudrate=115200, timeout=0.05, write_timeout=2)
+            port.dtr = False
+            port.rts = False
+            port.port = expected[0]
+            try:
+                port.open()
+                if present(expected, ports):
+                    return port
+            except serial.SerialException:
+                pass
+            except Exception:
+                port.close()
+                raise
+            port.close()
+        sleep(0.25)
+    raise CaptureError('verified USB port unavailable after upload')
+
+
+def script_item(spec):
+    require(isinstance(spec, dict) and set(spec) <= {'at', 'send', 'repeat', 'intervalMs'})
+    command = spec.get('send')
+    require(isinstance(command, str) and COMMAND.fullmatch(command), 'unsupported capture command')
+    repeat = spec.get('repeat', 1)
+    require(type(repeat) is int and 1 <= repeat <= 100000)
+    return {'at': marker(spec.get('at')), 'command': command, 'left': repeat,
+            'interval': positive(spec.get('intervalMs', 250)) / 1000, 'next': None}
+
+
+class Session:
+    def __init__(self, job):
+        self.timeout = positive(job.get('timeoutSec'))
+        require(sum(key in job for key in ('final', 'confirm', 'durationSec')) == 1)
+        self.final = marker(job['final']) if 'final' in job else None
+        self.duration = positive(job['durationSec']) if 'durationSec' in job else None
+        self.period = positive(job['profileIntervalMs']) / 1000 if 'profileIntervalMs' in job else None
+        confirm = job.get('confirm', [])
+        require(isinstance(confirm, list) and ('confirm' not in job or confirm))
+        self.confirm = [marker(text) for text in confirm]
+        script = job.get('script', [])
+        require(isinstance(script, list) and (not self.confirm or not (script or self.period)))
+        self.script = [script_item(item) for item in script]
+        self.start = None if self.script else 0
+        self.snapshot_at = 0.5
+        self.profile_at = 0
+        self.profile_pending = False
+        self.ending = False
+        self.complete = False
+        self.active = False
+        self.pending = bytearray()
+        self.rows = {}
+        self.rounds = job.get('rounds')
+        if 'rounds' in job:
+            require(isinstance(self.rounds, list) and len(self.rounds) == 2 and
+                    all(type(n) is int for n in self.rounds) and 1 <= self.rounds[0] <= self.rounds[1] <= 100000)
+        prefix = job.get('prefix', 'CYC' if (self.final or b'').startswith(b'ROUNDEND ') else 'BENCH')
+        require(prefix in ('BENCH', 'CYC'))
+        self.prefix = prefix.encode()
+        require(isinstance(job.get('cases', []), list))
+        self.cases = {marker(case) for case in job.get('cases', [])}
+        require(len(self.cases) == len(job.get('cases', [])))
+
+    def line(self, line, now):
+        require(not FAULT.search(line), 'console fault')
+        require(not self.active or not RESET.search(line), 'unexpected board reset')
+        line = line.rstrip()
+        match = SAMPLE.search(line)
+        if self.rounds and re.search(rb'\b(?:BENCH|CYC)\s', line):
+            require(match, 'malformed benchmark sample')
+        if match:
+            self.active = True
+            prefix, number, name, value = match.groups()
+            # Only Node decides which suite-specific cases may be n/a.
+            if value != b'n/a':
+                require(math.isfinite(float(value)), 'nonfinite benchmark sample')
+            if prefix == self.prefix:
+                row = self.rows.setdefault(int(number), set())
+                require(name not in row, 'duplicate benchmark sample')
+                row.add(name)
+        if b'Physical memory bytes:' in line:
+            self.profile_pending = False
+        for item in self.script:
+            if item['next'] is None and item['at'] in line:
+                self.active = True
+                if self.start is None:
+                    self.start = now
+                item['next'] = now
+        if self.final:
+            if TERMINAL.fullmatch(self.final):
+                tag = b' '.join(match.groups()[:3]) if match else line
+                self.complete |= tag == self.final
+            else:
+                self.complete |= self.final in line
+
+    def feed(self, data, now):
+        # Host protocol v1 permits binary snapshots between console lines.
+        # Never search payloads for fault banners or accept a stale text echo
+        # as proof that the Display firmware answered the snapshot command.
+        self.pending.extend(data)
+        while self.pending:
+            if self.pending.startswith(MAGIC):
+                if len(self.pending) < 7:
+                    return
+                size = int.from_bytes(self.pending[3:7], 'little')
+                require(size <= 64 * 1024 * 1024, 'oversized console frame')
+                end = 7 + size
+                if len(self.pending) < end + 4:
+                    return
+                require(zlib.crc32(self.pending[2:end]) == int.from_bytes(self.pending[end:end+4], 'little'),
+                        'bad console frame CRC')
+                require(self.pending[2] == 1, 'command failed or unexpected console frame')
+                if self.confirm and self.active and all(self.pending.find(text, 7, end) >= 0 for text in self.confirm):
+                    self.complete = True
+                del self.pending[:end+4]
+                continue
+            newline = self.pending.find(b'\n')
+            frame = self.pending.find(MAGIC)
+            if frame >= 0 and (newline < 0 or frame < newline):
+                self.line(bytes(self.pending[:frame]).rstrip(b'\r'), now)
+                del self.pending[:frame]
+            elif newline >= 0:
+                self.line(bytes(self.pending[:newline]).rstrip(b'\r'), now)
+                del self.pending[:newline+1]
+            else:
+                require(len(self.pending) < 65536, 'oversized console line')
+                require(not FAULT.search(self.pending), 'console fault')
+                require(not self.active or not RESET.search(self.pending), 'unexpected board reset')
+                return
+
+    def tick(self, now, send):
+        if self.complete:
+            return
+        if self.confirm and now >= self.snapshot_at:
+            send('snapshot')
+            self.snapshot_at = now + 1
+            self.active = True
+        if self.start is None:
+            return
+        for item in self.script:
+            if item['next'] is not None and item['left'] and now >= item['next']:
+                if item['command'] == 'profile':
+                    if self.profile_pending:
+                        continue
+                    self.profile_pending = True
+                send(item['command'])
+                item['next'] = now + item['interval']
+                item['left'] -= 1
+        if self.duration and now - self.start >= self.duration:
+            if self.period and not self.ending:
+                if self.profile_pending:
+                    return
+                send('profile')
+                self.ending = self.profile_pending = True
+            self.complete = not self.profile_pending
+        elif self.period and now >= self.profile_at and not self.profile_pending:
+            send('profile')
+            self.profile_at = now + self.period
+            self.profile_pending = True
+
+    def validate(self):
+        require(self.complete, 'capture timed out')
+        require(not self.pending.startswith(MAGIC), 'truncated console frame')
+        require(not any(item['left'] for item in self.script), 'incomplete command script')
+        require(not self.profile_pending, 'missing profile reply')
+        if self.rounds:
+            first, last = self.rounds
+            cases = self.rows.get(first)
+            require(cases and self.cases <= cases and all(self.rows.get(i) == cases for i in range(first, last + 1)),
+                    'missing or inconsistent benchmark round')
+
+
+def capture(session, port, raw, events, clock=time.monotonic):
+    start = clock()
+    done = None
+    size = 0
+
+    def event(name, **fields):
+        json.dump(dict(ms=round((clock() - start) * 1000, 3), event=name, **fields), events)
+        events.write('\n')
+        events.flush()
+
+    def send(command):
+        data = (command + '\n').encode('ascii')
+        require(port.write(data) == len(data), 'short console write')
+        event('send', command=command)
+
+    event('open')
+    while True:
+        elapsed = clock() - start
+        if done is not None and elapsed >= done:
+            break
+        if elapsed >= session.timeout:
+            break
+        session.tick(elapsed, send)
+        data = port.read(max(1, min(port.in_waiting, 16384)))
+        elapsed = clock() - start
+        if data:
+            size += raw.write(data)
+            session.feed(data, elapsed)
+        if session.complete and done is None:
+            # Keep the end of the line and catch a fault immediately after
+            # the terminal marker without waiting for another round.
+            require(elapsed <= session.timeout, 'capture timed out')
+            event('terminal', offset=size)
+            done = elapsed + 0.2
+    session.validate()
+    require(size > 0, 'empty capture')
+    event('complete', bytes=size)
+    return {'ok': True, 'bytes': size}
+
+
+def run(action, job, serial, ports):
+    require(isinstance(job, dict))
+    expected = identity(job)
+    if action == 'check':
+        require(present(expected, ports), 'verified USB port absent')
+        return {'ok': True}
+    require(action == 'capture')
+    session = Session(job)
+    output = Path(job['output'])
+    events = Path(job.get('events', output.with_suffix('.events.jsonl')))
+    for path in (output, events):
+        require(not re.search(r'voice[-_]assistant|echo[-_]bot', str(path.resolve()), re.I), 'forbidden capture path')
+    # Preserve partial raw bytes on failure. Never replace an earlier run.
+    with output.open('xb') as raw, events.open('x', encoding='utf8') as log:
+        port = connect(expected, serial, ports)
+        try:
+            return capture(session, port, raw, log)
+        finally:
+            port.close()
+
+
+def main():
+    try:
+        require(len(sys.argv) == 2 and sys.argv[1] in ('check', 'capture'), 'expected check or capture')
+        job = json.load(sys.stdin.buffer)
+        import serial
+        from serial.tools import list_ports
+        print(json.dumps(run(sys.argv[1], job, serial, list_ports.comports)))
+        return 0
+    except CaptureError as error:
+        print(error, file=sys.stderr)
+    except ImportError:
+        print('ESP-IDF Python with pyserial required', file=sys.stderr)
+    except Exception:
+        # The exception can contain a raw console line, path or USB ID.
+        print('invalid job or board capture I/O failure', file=sys.stderr)
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
