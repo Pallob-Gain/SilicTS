@@ -3996,3 +3996,9 @@ Seven selected runtime tests with profiling and threading and the owner-turn dis
 ### NG4.6 private async iterator steps (2026-12-16)
 
 The compiler accepts up to eight private return paths within a 48-expression proof budget. It preserves short-circuit effects, lexical initialization, shorthand binding, boolean payloads and completion effects. Unsupported cases keep ordinary dispatch. Seven focused iterator groups passed with Node and the debug interpreter. Device timings remain part of the wave comparison.
+
+### NG5-A layout contract (2026-12-16)
+
+The compiler fingerprints supported target layouts and verifies the selected one in generated registrations. The host and firmware builders supply the generated C header to Clang. The kernel uses the system heap, raw immutable-aware headers and capacity-based deallocation. ABI v9 calls and UVM38 remain active. Regenerate typed native artifacts before verification. The helper table conservatively treats each current call as position-reading and storage-changing.
+
+Four kernel tests, helper coverage, three layout profiles, prelude vectors and an optimized call comparison passed. The ES3C28P async-controls profiling image verified offline. Its application grew by 112 bytes from the immediately preceding build. ELF function counts and sizes matched, with no kernel allocation or free symbol linked. No board timing inferred.

@@ -23,6 +23,93 @@ pub const MINIMUM_LLVM_MAJOR: u32 = 17;
 pub const MAX_LLVM_BYTES: usize = 128 * 1024 * 1024;
 const LLVM_SIZE_ERROR: &str = "generated LLVM IR exceeds 128 MiB";
 
+/// All current application helpers may read the source position and change
+/// retained storage. Future exceptions must be proven independently for both
+/// columns. Bindings use the same conservative contract as managed calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionEffect { Reads }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageEffect { NonNeutral }
+
+pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
+    use std::collections::BTreeSet;
+    use std::sync::OnceLock;
+    let conservative = (PositionEffect::Reads, StorageEffect::NonNeutral);
+    if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free") {
+        return Some(conservative);
+    }
+    let name = name.strip_prefix("uvm_aot_")?;
+    if name.strip_prefix("abi2_").is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit())) {
+        return Some(conservative);
+    }
+    static HELPERS: OnceLock<BTreeSet<String>> = OnceLock::new();
+    let helpers = HELPERS.get_or_init(|| {
+        let mut names = [
+            "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call",
+            "resume_pc", "register_initialized", "fast_enabled", "enter", "account", "release",
+            "return_counted", "enter_strict", "try_get_number", "try_get_bool", "try_get_primitive",
+            "checkpoint", "set_number", "set_bool", "is_undefined", "set_primitive", "call_depth",
+            "call_depth_trap", "try_property_call", "try_property_scalar", "forward_ref",
+            "try_length_call", "try_field_call", "clock_i64", "byte_window", "byte_store_window",
+            "packed_window", "numeric_window", "packed_windows", "packed_mix", "number_window",
+            "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
+            "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
+            "primitive_scalar", "alloc_scalar", "scalar_field_slot", "try_scalar_field",
+            "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
+            "cursor_numbers", "class_id", "dataview_get", "view_read", "sequence_read",
+        ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
+        names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
+        for selector in 0..=255 {
+            if let Some(op) = direct_value_name(selector) {
+                names.insert(op.to_owned());
+            }
+            for opcode in [54, 55] {
+                if let Some(op) = direct_read_name(opcode, selector) {
+                    names.insert(op.to_owned());
+                }
+                if let Some(op) = direct_scalar_name(opcode, selector) {
+                    names.insert(format!("{op}_scalar"));
+                }
+            }
+        }
+        for op in ["dataview_get", "view_read", "sequence_read", "map_get", "map_has", "set_has"] {
+            names.insert(format!("{op}_number"));
+        }
+        names
+    });
+    helpers.contains(name).then_some(conservative)
+}
+
+fn check_helper_declarations(module: &str) -> Result<(), String> {
+    for line in module.lines().filter(|line| line.starts_with("declare ")) {
+        let Some((_, declaration)) = line.split_once('@') else { continue };
+        let Some((symbol, _)) = declaration.split_once('(') else { continue };
+        if (symbol.starts_with("uvm_aot_") || symbol.starts_with("uvm_kernel_"))
+            && helper_effects(symbol).is_none()
+        {
+            return Err(format!("missing helper effects for {symbol}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn helper_table_covers_generated_and_literal_declarations() {
+    // Include optional declarations even if no current package uses them.
+    let source = include_str!("lib.rs");
+    for declaration in source.split("declare ").skip(1) {
+        let Some((result, name)) = declaration.split_once(" @uvm_") else { continue };
+        if !matches!(result, "i32" | "i64" | "void" | "ptr" | "double") { continue; }
+        let Some((suffix, _)) = name.split_once('(') else { continue };
+        if !suffix.contains('{') {
+            assert!(helper_effects(&format!("uvm_{suffix}")).is_some(), "{suffix}");
+        }
+    }
+    assert!(check_helper_declarations("declare i32 @uvm_aot_abi2_42(ptr)").is_ok());
+    assert!(check_helper_declarations("declare ptr @uvm_kernel_free(ptr)").is_ok());
+    assert!(check_helper_declarations(concat!("declare void ", "@uvm_aot_unclassified(ptr)")).is_err());
+}
+
 fn operation_name(opcode: u8) -> Option<&'static str> {
     Some(match opcode {
         0 => "const",
@@ -877,6 +964,7 @@ fn emit_llvm_reporting(
             writeln!(out, "declare i32 @uvm_aot_{name}_number(ptr, i32, i32, double, i32, ptr)").unwrap();
         }
     }
+    check_helper_declarations(&out)?;
     let kernels = scalar::kernels(program);
     scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
     let kernel_mask: Vec<bool> = kernels.iter().map(Option::is_some).collect();

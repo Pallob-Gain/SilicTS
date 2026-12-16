@@ -27,6 +27,10 @@ the package. Firmware `--mode vm` rejects the switch. Rebuild old packages from 
 
 ## Registration and identity
 
+Typed identities include the [native layout fingerprints](aot-abi-v10.md).
+The host and firmware builders request the target header and assert its
+identity in the registration. Active application calls remain ABI v9.
+
 - [Program::from_package](../../aot/src/ir.rs) obtains the typed fingerprint
   and per-register facts from the checked host loader. It can fold proven
   tag tests, unwraps and exact `UNBOX` checks. An opaque register retains its

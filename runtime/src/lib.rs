@@ -10,6 +10,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::rc::Rc;
 
 pub mod aot;
+pub mod kernel;
 mod async_state;
 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
 mod bigint;

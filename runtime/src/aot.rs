@@ -834,6 +834,14 @@ impl CompiledProgram {
 }
 
 impl Package {
+    /// Match the fixed-image Cargo feature selection before any AOT pruning.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_requires_bigint(&self) -> bool {
+        self.constants().iter().any(|value| matches!(value, super::Value::BigInt(_)))
+            || self.functions.iter().flat_map(|f| &f.code)
+                .any(|op| op.opcode == 55 && (134..=138).contains(&op.b))
+    }
+
     /// Only the checked loader can supply the ABI v9 identity to the emitter.
     /// The fixed loader accepts a host-derived identity and cannot issue one.
     #[cfg(not(target_os = "espidf"))]
@@ -1119,6 +1127,9 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
     if features & FEATURE_TYPED != 0 {
         hash.number(TYPED_ABI_VERSION as usize);
         hash.number(features as usize);
+        for layout in crate::kernel::layout::IDENTITIES {
+            hash.bytes(&layout.to_le_bytes());
+        }
     } else {
         // Preserve the v8 identity byte for byte, including rollback builds.
         hash.number(ABI_VERSION as usize);

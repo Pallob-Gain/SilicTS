@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // uVM linked-firmware artifact verification. Project license not selected.
 // Inspects files only; this tool never connects to or flashes hardware.
+import { verifyPrelude, layoutHeader } from './aot-layout.mjs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, dirname, join, basename } from 'node:path';
@@ -119,7 +120,7 @@ export function validateLinkedAotReachability(llvm, registration, symbols) {
 // (the recorded switch, font root, native registry and source map); the linked
 // IR and report must equal that build byte for byte. A --no-integer-loops
 // control build also re-checks the policy (no ticks, dispatch or strict copies).
-export async function verifyIntegerLoops(directory,manifest,description) {
+export async function verifyIntegerLoops(directory,manifest,description,symbols) {
 	const summary=manifest.integerLoops;
 	if(summary===undefined)return validateFirmwareIntegerLoops(undefined,{required:true});
 	check(typeof summary?.enabled==='boolean','Invalid firmware integer loop manifest');
@@ -130,13 +131,16 @@ export async function verifyIntegerLoops(directory,manifest,description) {
 	const packaged=join(directory,'application.uvm');
 	const scratch=await mkdtemp(join(tmpdir(),'silicts-loops-'));
 	const countArgs=firmwareInstructionCountArgs(firmwareManifestOwnerTurn(manifest,description));
-	const emit=(name,enabled)=>run(emitter,[packaged,'--emit-llvm',join(scratch,name+'.ll'),'--emit-registration',join(scratch,name+'.rs'),
+	const emit=(name,enabled)=>run(emitter,[packaged,'--emit-llvm',join(scratch,name+'.ll'),'--emit-layout',join(scratch,name+'.h'),'--emit-registration',join(scratch,name+'.rs'),
 		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...countArgs,...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
 		...integerLoopArgs({report:join(scratch,name+'.json'),enabled,fixed:true}),'--target-triple','xtensa-esp-elf',
 		'--native-registry',join(directory,'native/native-registry.tsv'),'--native-module',join(directory,'native/native-registry.rs')],process.env);
 	try {
 		emit('control',false);
 		emit('build',summary.enabled);
+		await verifyPrelude(manifest.nativeLayout,
+			await readFile(await assertFirmwareOutputPath(directory,join(directory,layoutHeader)),'utf8'),
+			await readFile(join(scratch,'build.h'),'utf8'),symbols);
 		const map=sourceMap?await readSourceMap(packaged,await readFile(packaged)):null;
 		check(!sourceMap||map,'Firmware source map is missing');
 		const emitted=await readFile(join(scratch,'build.ll'),'utf8');
@@ -294,8 +298,9 @@ export async function verifyFirmware(directory,tools) {
 		}
 	}
 	let integerLoops;
-	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===9&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description);
+	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===9&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
 	else {
+		check(manifest.nativeLayout===undefined,'Unexpected native layout for untyped firmware');
 		check(manifest.integerLoops===undefined,'Integer loop versions require fast-only ABI v9 firmware');
 		const llvm=await readFile(join(directory,'application.ll'),'utf8').catch(error=>{if(error.code==='ENOENT')return undefined;throw error;});
 		validateFirmwareIntegerLoops(undefined,{llvm});

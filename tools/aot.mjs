@@ -3,7 +3,8 @@ import { existsSync } from 'node:fs';
 import { constants as fsConstants } from 'node:fs';
 import { mkdir, mkdtemp, open, lstat, realpath, readFile, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
 import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
-import { aotLoweringArgs, readAotLowering } from './aot-lowering.mjs';
+import { buildPrelude, layoutHeader } from './aot-layout.mjs';
+import { aotLoweringArgs, expectedAotLowering, readAotLowering } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -240,7 +241,9 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 			usedImports: (description.nativeImports ?? []).map(binding => binding.name),
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
+		const typed = expectedAotLowering(binary.readUInt16LE(4), options.legacyLowering).aotAbiVersion === 9;
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
+			...(typed ? ['--emit-layout', join(scratch, layoutHeader)] : []),
 			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs,
 			...integerLoopArgs({ report: fastOnly ? loops : undefined, enabled: integerLoops ?? true, fixed: fastOnly, legacyLowering: options.legacyLowering }),
 			...nativeArgs]);
@@ -249,7 +252,9 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		await annotateLlvmFile(ir, sourceMap);
 		const emitted = performance.now();
 		// Clang parses and verifies LLVM IR before optimization and native emission.
-		run(clang, ['--target=' + triple, '-Wno-override-module', '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);
+		const targetFlags = ['--target=' + triple];
+		const prelude = typed ? await buildPrelude(scratch, args => run(clang, [...targetFlags, ...args])) : undefined;
+		run(clang, [...targetFlags, '-Wno-override-module', ...(prelude?.link ?? []), '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);
 		const compiled = performance.now();
 		// Host parity tests can reuse the already compiled runtime. Keep the
 		// normal CLI, firmware build and application LLVM optimization intact.
@@ -267,7 +272,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		if (JSON.stringify(linkedDescription) !== JSON.stringify(description)) throw new Error('Linked executable package description differs from the verified input');
 		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])]);
 		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
-			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual', ...lowering,
+			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual', ...lowering, nativeLayout: prelude?.nativeLayout,
 			// Dual builds have no coverage report; record the A/B selection alone.
 			...(loopReport ? { integerLoops: integerLoopSummary(loopReport) } : integerLoops !== undefined ? { integerLoops: { enabled: integerLoops } } : {}),
 			...(linkMode === 'off' ? { testHostLto: false } : {}),

@@ -31,6 +31,7 @@ import { firmwareAudioDecoders, prepareAudioDecoders } from './firmware-audio-de
 import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
+import { buildPrelude, layoutHeader } from './aot-layout.mjs';
 import { aotLoweringArgs, expectedAotLowering, readAotLowering } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
@@ -348,15 +349,18 @@ export async function buildFirmware(options) {
 	// the emitter selected this exact ABI before any firmware is linked.
 	const expectedLowering=mode==='aot'?expectedAotLowering(binary.readUInt16LE(4),options.legacyLowering):undefined;
 	const ownerTurn=firmwareOwnerTurn(expectedLowering,description,native.libraries,consoleInput);
-	let lowering,loopReport;
+	let lowering,loopReport,prelude;
+	const typed=expectedLowering?.aotAbiVersion===9;
 	if(mode==='aot'||features.threading) {
-		run(emitter,[packaged,'--emit-llvm',ir,...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		run(emitter,[packaged,'--emit-llvm',ir,...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary,options);
 		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,sourceMap);
 		// Xtensa L32R literals have a bounded reach. Per-function sections keep
 		// each AOT function and its literal pool together in larger SDK programs.
-		run(tools.clang,['--target=xtensa-esp-elf','-mcpu=esp32s3','-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env,capture:true});
+		const targetFlags=['--target=xtensa-esp-elf','-mcpu=esp32s3'];
+		if(typed)prelude=await buildPrelude(directory,args=>run(tools.clang,[...targetFlags,...args],{env:tools.env,capture:true}));
+		run(tools.clang,[...targetFlags,...(prelude?.link??[]),'-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env,capture:true});
 	}
 	cargoFeatures.push(...firmwareComponents(features,{nativeImports:description.nativeImports??[],lowering,nativeDataProof:description.nativeDataProof,valueOperations:description.valueOperations??[],languageFeatures:description.languageFeatures??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).cargoFeatures);
 	if(mode==='aot' && buildOptions.performance.profile==='speed') {
@@ -451,7 +455,7 @@ export async function buildFirmware(options) {
 	manifest.cxxRuntime=cxxRuntime;
 	manifest.runtimeExecution=mode==='aot'?'native-only':'interpreter';
 	// `--fixed-firmware` emits fast-only native code; explicit budgets are rejected at mount.
-	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only'},lowering);
+	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only',nativeLayout:prelude?.nativeLayout},lowering);
 	// verify-firmware re-derives the --no-integer-loops control from application.uvm.
 	if(loopReport)manifest.integerLoops=integerLoopSummary(loopReport);
 	manifest.buildOptions=buildOptions;
