@@ -16,12 +16,12 @@ const scalar = (primitive, bits = '1') => ({ primitive, bits });
 // The register sink supplies fixed inputs in place of a caller's argument window.
 function fixtures(text, pointer = 32) {
 	const { codes, source, raw, program } = check(`function f(b:u8, i:i32, u:u64, d:f64, x:f32, p:usize,
-		buf:Uint8Array, v:DataView, t:string, flag:boolean, n:u8|null, z:u8|undefined, f:f64|null, mixed:u8|string|null) { ${text} }`, { pointer });
+		buf:Uint8Array, v:DataView, t:string, flag:boolean, n:u8|null, z:u8|undefined, f:f64|null, mixed:u8|string|null, signed:i64) { ${text} }`, { pointer });
 	assert.deepEqual(codes, []);
 	const machine = new NumericEmission(raw, pointer);
 	const sdk = path.dirname(program.getSourceFiles().find(f => path.basename(f.fileName) === 'primitives.d.ts').fileName);
 	const builtins = createBuiltinRegistry(program, { sdk, numerics: 'machine' });
-	const inputs = { t: '25', flag: true, b: scalar(1), i: scalar(6), u: scalar(7, '18446744073709551615'), d: 1.25, x: scalar(9),
+	const inputs = { t: '25', flag: true, signed: scalar(8, '9223372036854775808'), b: scalar(1), i: scalar(6), u: scalar(7, '18446744073709551615'), d: 1.25, x: scalar(9),
 		p: scalar(pointer === 32 ? 5 : 7), n: null, z: undefined, f: null,
 		'mixed===mixed': true, 'mixed!=b': false };
 	const nodes = Object.fromEntries(source.statements[0].body.statements.map(s => {
@@ -79,7 +79,7 @@ function fixtures(text, pointer = 32) {
 test('usual conversions and final stores use the checker decisions exactly once', () => {
 	const run = fixtures('const a = b+i; const c:u8=i+u; const q:u32=d; const s=f32(x); const e=x+d; const n=~b;');
 	assert.deepEqual(run('a').ops, [[M.WRAP, 6], [M.ADD, 6]]);
-	assert.deepEqual(run('c').ops, [[M.WRAP, 7], [M.ADD, 7], [M.WRAP, 1]]);
+	assert.deepEqual(run('c').ops, [[M.WRAP, 6], [M.ADD, 6], [M.WRAP, 1]]);
 	assert.equal(run('c').rep, REP.U8);
 	assert.deepEqual(run('q').ops, [[M.SATURATE, 5]]);
 	assert.deepEqual(run('s').ops, []);
@@ -220,16 +220,82 @@ test('failed dynamic conversions cannot skip or repeat evaluation of the other o
 	}
 });
 
+test('fractional bounds become exact integer comparisons in either operand order', () => {
+	const run = fixtures(`const a=i<2.5; const c=i<=-2.5; const e=2.5<i; const g=-2.5<=i;
+		const h=i===2.5; const j=2.5!=i; const k=u>9007199254740992.0; const l=b===-0.0;
+		const m=u<18446744073709551616.0; const q=i>=Infinity; const r=NaN<i;
+		const s=b++ > -0.1; const t1=b<=255.5; const v1=x<2.5; const w=n===1.5;`);
+	for (const [name, op, bound, reverse] of [
+		['a', M.LT, 3, false], ['c', M.LE, -3, false], ['e', M.LT, 2, true], ['g', M.LE, -2, true],
+	]) {
+		const out = run(name);
+		assert.deepEqual(out.ops, [[op, 6]]);
+		assert.deepEqual(out.reads, ['i']);
+		assert.deepEqual(out.constants[1], scalar(6, String(bound >>> 0)));
+		assert.equal(out.words[0][2], reverse ? 1 : 0);
+		assert.equal(out.words[0][3] >>> 16, reverse ? 0 : 1);
+	}
+	assert.deepEqual(run('k').ops, [[M.LT, 7]]);
+	assert.deepEqual(run('k').constants[1], scalar(7, '9007199254740992'));
+	assert.deepEqual(run('l').ops, [[M.EQ, 1]]);
+	assert.deepEqual(run('l').constants[1], scalar(1, '0'));
+	for (const [name, value] of [['h', false], ['m', true], ['q', false], ['r', false], ['t1', true]]) {
+		assert.deepEqual(run(name).ops, []);
+		assert.equal(run(name).constants.at(-1), value);
+	}
+	assert.equal(run('j').instructions.at(-2)[0], OP.NOT);
+	assert.equal(run('s').stores.length, 1);
+	assert.equal(run('s').constants.at(-1), true);
+	assert.deepEqual(run('v1').ops, [[M.LT, 9]]);
+	assert.deepEqual(run('w').ops, [[M.MIXED_EQ, 1]]);
+});
+
 test('updates promote the saved value and write the target once', () => {
 	const run = fixtures('const a=b++; const c=++b; const e=(b+=u);');
 	for (const key of ['a', 'c', 'e']) {
 		const out = run(key);
 		assert.deepEqual(out.reads, key === 'e' ? ['b', 'u'] : ['b']);
-		const promoted = key === 'e' ? 7 : 6;
-		assert.deepEqual(out.ops, [[M.WRAP, promoted], [M.ADD, promoted], [M.WRAP, 1]]);
-		assert.deepEqual(out.stores, [out.words[2][1]]);
+		const inputs = key === 'e' ? [[M.WRAP, 6], [M.WRAP, 6]] : [[M.WRAP, 6]];
+		assert.deepEqual(out.ops, [...inputs, [M.ADD, 6], [M.WRAP, 1]]);
+		assert.deepEqual(out.stores, [out.words.at(-1)[1]]);
 		assert.equal(out.result, key === 'a' ? 0 : out.stores[0]);
 	}
+});
+
+test('implicit narrow stores use 32-bit modular arithmetic and fold wide constants', () => {
+	const run = fixtures(`const a:u16=u*9007199254740993; const c:u32=(u+3); const e:u8=u-i;
+		const l:i32=u&i; const m:u16=i|u; const n1:i8=i^u; const w:u32=u<<9007199254740993;
+		const z1:u32=u<<-64; const p1:usize=u*7; const ss:i16=signed*(-3); const neg:i32=signed<<-1;`);
+	assert.deepEqual(run('a').ops, [[M.WRAP, 6], [M.MUL, 6], [M.WRAP, 3]]);
+	assert.deepEqual(run('a').constants.at(-1), scalar(6, '1'));
+	assert.deepEqual(run('c').ops, [[M.WRAP, 5], [M.ADD, 5]]);
+	assert.deepEqual(run('e').ops, [[M.WRAP, 6], [M.SUB, 6], [M.WRAP, 1]]);
+	assert.deepEqual(run('l').ops, [[M.WRAP, 6], [M.AND, 6]]);
+	assert.deepEqual(run('m').ops, [[M.WRAP, 6], [M.OR, 6], [M.WRAP, 3]]);
+	assert.deepEqual(run('n1').ops, [[M.WRAP, 6], [M.XOR, 6], [M.WRAP, 2]]);
+	for (const name of ['w', 'z1']) assert.deepEqual(run(name).ops, [[M.WRAP, 5], [M.SHL, 5]]);
+	assert.deepEqual(run('p1').ops, [[M.WRAP, 5], [M.MUL, 5]]);
+	assert.equal(fixtures('const p1:usize=u*7;', 64)('p1').rep, REP.U64);
+	assert.deepEqual(run('ss').ops, [[M.WRAP, 6], [M.MUL, 6], [M.WRAP, 4]]);
+	assert.deepEqual(run('ss').constants.at(-1), scalar(6, String(0xfffffffd)));
+	assert.deepEqual(run('neg').ops, [[M.SHL, 8], [M.WRAP, 6]]);
+});
+
+test('high bits survive shifts, division, checked casts and wide compound stores', () => {
+	const run = fixtures(`const a:u32=u<<32; const c:u8=u<<i; const e:u16=u>>1;
+		const g:u8=u/3; const h:u8=u%3; const j=u8(u*i); const k=u8.tryFrom(u*i);
+		const l=u8.saturate(u*i); const m:u8=u+=i; const q:u32=(b+=u); const r:f32=u*i;`);
+	for (const [key, op] of [['a', M.SHL], ['c', M.SHL], ['e', M.SHR], ['g', M.DIV], ['h', M.MOD],
+		['j', M.MUL], ['k', M.MUL], ['l', M.MUL], ['m', M.ADD], ['r', M.MUL]]) {
+		assert.ok(run(key).ops.some(([selector, kind]) => selector === op && kind === 7), key);
+	}
+	const wide = run('m'), narrow = run('q');
+	assert.deepEqual(wide.reads, ['u', 'i']);
+	assert.deepEqual(wide.stores, [wide.words.find(word => (word[3] >>> 8 & 255) === M.ADD)[1]]);
+	assert.equal(wide.rep, REP.U8);
+	assert.deepEqual(narrow.reads, ['b', 'u']);
+	assert.deepEqual(narrow.stores, [narrow.words.at(-2)[1]]);
+	assert.equal(narrow.rep, REP.U32);
 });
 
 test('extrema compare before unsigned wrap, including contextual constants and multiple arguments', () => {

@@ -4,13 +4,14 @@
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
-import { convert, convertConstant, isFloat, machineType, numericTypes, resultType, typedOperation } from './numeric-rules.mjs';
+import { compare, convert, convertConstant, integerLayout, isFloat, machineType, numericTypes, resultType, typedOperation } from './numeric-rules.mjs';
 
 const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
 const arithmetic = new Map([
 	['+', M.ADD], ['-', M.SUB], ['*', M.MUL], ['/', M.DIV], ['%', M.MOD],
 	['&', M.AND], ['|', M.OR], ['^', M.XOR], ['<<', M.SHL], ['>>', M.SHR], ['>>>', M.SHR],
 ]);
+const modularOps = new Set(['+', '-', '*', '&', '|', '^', '<<']);
 const floatMath = new Map([
 	['floor', M.FLOOR], ['ceil', M.CEIL], ['trunc', M.TRUNC_FLOAT], ['round', M.ROUND], ['sign', M.SIGN],
 ]);
@@ -165,30 +166,95 @@ export class NumericEmission {
 		return result;
 	}
 
-	binary(fn, node, { op, left, right, result }) {
+	// For n < 2.5 use n < 3. Work in the actual integer domain, without
+	// rounding a 64-bit limit through Number. Keep the evaluation of n
+	// even when its entire range is on one side of the constant.
+	integerBound(fn, node, op, left, right) {
+		const swapped = isFloat(left);
+		if (swapped === isFloat(right)) return;
+		const arg = swapped ? node.right : node.left, real = swapped ? node.left : node.right;
+		const literal = this.report.constant(real);
+		if (!literal || numericShape(fn, arg) !== 'numeric') return;
+		const value = convertConstant(literal, swapped ? left : right, this.pointer).value;
+		const type = machineType(swapped ? right : left, this.pointer);
+		const { lo, hi } = integerLayout(Number(type.slice(1)), type[0] === 'i');
+		const reg = fn.expression(arg);
+		if (swapped) op = ({ '<': '>', '<=': '>=', '>': '<', '>=': '<=' })[op] ?? op;
+		const selector = comparison.get(op);
+		// The caller inverts inequality after comparing for equality.
+		if (selector === M.EQ && !Number.isInteger(value)) return fn.loadConstant(false, node);
+		if (Number.isNaN(value) || value < lo || value > hi)
+			return fn.loadConstant(selector === M.EQ ? false : compare(op, lo, value), node);
+		const bound = op === '<' || op === '>=' ? Math.ceil(value) : Math.floor(value);
+		const kind = this.kind(type), limit = load(fn, real, kind, BigInt(bound));
+		const reverse = op === '>' || op === '>=';
+		return emit(fn, node, kind, selector, reverse ? limit : reg, reverse ? reg : limit);
+	}
+
+	// A final wrap observes only the low bits. For these operations, first
+	// reducing both inputs modulo 2^32 leaves those bits unchanged. Division,
+	// right shifts, checked casts and comparisons still need the high bits.
+	lowWord(fn, input, boundary) {
+		if (!boundary?.to || boundary.mode !== undefined || isFloat(boundary.to)) return;
+		const node = ts.skipParentheses(input);
+		if (!ts.isBinaryExpression(node) || (node !== input && this.report.conversions.has(node))) return;
+		const operation = this.report.operations.get(node);
+		if (!operation || !modularOps.has(operation.op)) return;
+		const { op, left, right, result } = operation;
+		const wide = machineType(result, this.pointer);
+		if (wide !== 'i64' && wide !== 'u64') return;
+		const to = machineType(boundary.to, this.pointer);
+		if (to === 'i64' || to === 'u64') return;
+		// An enclosing conversion can replace the writeBack annotation.
+		// The lvalue of "const byte: u8 = wide += delta" must stay wide.
+		const compound = ts.tokenToString(node.operatorToken.kind) === op + '=';
+		if (compound && machineType(left, this.pointer) !== to) return;
+		if (op === '<<') {
+			// A 32-bit shift masks off bit 5 of the count. Never discard it
+			// unless the original 64-bit shift would see the same count.
+			const count = this.report.constant(node.right)?.value;
+			if (typeof count !== 'bigint' || (count & 63n) >= 32n) return;
+		}
+		const lane = to === 'i32' || to === 'u32' ? to :
+			[left, right].some(t => machineType(t, this.pointer) === 'u32') ? 'u32' : 'i32';
+		const value = this.binary(fn, node, { ...operation, result: lane }, true);
+		return compound ? value : this.coerce(fn, input, value, lane, to);
+	}
+
+	binary(fn, node, { op, left, right, result }, reduced = false) {
 		const comparisonOp = comparison.get(op);
+		const bound = comparisonOp !== undefined ? this.integerBound(fn, node, op, left, right) : undefined;
 		if (comparisonOp === M.EQ) {
-			const test = this.equality(fn, node, op, this.kind(left), this.kind(right));
+			const test = bound ?? this.equality(fn, node, op, this.kind(left), this.kind(right));
 			if (test === undefined || (op !== '!=' && op !== '!==')) return test;
 			const inverse = fn.register(node);
 			fn.emit(OP.NOT, inverse, test, 0, node);
 			return inverse;
 		}
-		const compound = comparisonOp === undefined && ts.tokenToString(node.operatorToken.kind) === op + '=';
-		const ref = compound && fn.compiler.primitiveLanguage.reference(fn, node.left);
-		const a = ref ? ref.get() : fn.expression(node.left);
 		if (comparisonOp !== undefined) {
-			const b = fn.expression(node.right);
+			if (bound !== undefined) return bound;
+			const a = fn.expression(node.left), b = fn.expression(node.right);
 			// Reverse register operands, never source evaluation. Avoid a
 			// lossy common conversion, even when an operand is binary64.
 			const reverse = op === '>' || op === '>=';
 			const selector = this.kind(left) === this.kind(right) ? comparisonOp : comparisonOp + M.MIXED_EQ - M.EQ;
 			return emit(fn, node, this.kind(reverse ? right : left), selector, reverse ? b : a, reverse ? a : b);
 		}
-		const lhs = this.coerce(fn, node.left, a, left, result);
-		const b = fn.expression(node.right), selector = arithmetic.get(op);
-		// A shift masks its count without first narrowing to the left kind.
-		const rhs = selector === M.SHL || selector === M.SHR ? b : this.coerce(fn, node.right, b, right, result);
+		const compound = ts.tokenToString(node.operatorToken.kind) === op + '=';
+		const ref = compound && fn.compiler.primitiveLanguage.reference(fn, node.left);
+		const operand = (arg, from) => {
+			const literal = reduced && this.report.constant(arg);
+			if (literal) {
+				const original = convertConstant(literal, from, this.pointer);
+				return load(fn, arg, this.kind(result), convert(original, result, this.pointer).value);
+			}
+			return this.coerce(fn, arg, fn.expression(arg), from, result);
+		};
+		const lhs = ref ? this.coerce(fn, node.left, ref.get(), left, result) : operand(node.left, left);
+		const selector = arithmetic.get(op);
+		// Keep a variable shift count at its original width.
+		const rhs = !reduced && (selector === M.SHL || selector === M.SHR)
+			? fn.expression(node.right) : operand(node.right, right);
 		const output = emit(fn, node, this.kind(result), selector, lhs, rhs);
 		if (!ref) return output;
 		const stored = this.coerce(fn, node, output, result, left);
@@ -339,6 +405,8 @@ export class NumericEmission {
 		requireMachine(fn);
 		const kind = this.report.kinds.get(node);
 		const boundary = this.report.conversions.get(node);
+		const reduced = this.lowWord(fn, node, boundary);
+		if (reduced !== undefined) return reduced;
 		const value = this.value(fn, node, kind);
 		if (!kind || !boundary || boundary.writeBack || boundary.mode === 'search' ||
 			boundary.mode === 'copy' || conversions.has(boundary.mode) || this.kind(kind) === this.kind(boundary.to))

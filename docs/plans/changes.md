@@ -4144,3 +4144,9 @@ Twenty targeted Rust checks passed. The interpreter and both fixed and budgeted 
 - Emit floor, ceil, floating truncation, round and sign at the checker-selected width. Fold literal inputs and preserve signed zero. Keep integer rounding as an identity.
 - Evaluate both operands once, preserve folded tryFrom results and compare present numeric operands exactly. Distinguish null and undefined for strict equality. General unions retain ordinary equality, and union stores convert only the numeric member.
 - Passed 47 focused emission, bytecode, constant and numeric rule tests, plus six independent Rust verifier and four host arithmetic tests. Public UVM38 output remains unchanged. COM8 cannot exercise the private emitter. No board timing or MCU parity claim.
+
+### N1 private low-word arithmetic and exact comparison bounds (2026-12-16)
+
+- When an implicit store keeps at most 32 bits of an i64/u64 result, compute addition, subtraction, multiplication and bitwise operations at 32 bits. Reduce a left shift only if the six-bit count agrees with the five-bit count. Keep wide lvalue writes, checked casts, division, remainder, right shifts and variable 64-bit shifts intact.
+- Convert floating literals into exact integer comparison bounds. Handle NaN, infinity and thresholds outside the integer domain without dropping operand evaluation. Retain mixed comparisons for runtime floats and optional values.
+- The 50 focused compiler, representation, numeric rule and literal checks passed, including signed extremes, pointer widths and values above 2^53. These are preview instruction checks. Firmware speed and size require the later native path and board comparison.
