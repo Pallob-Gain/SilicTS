@@ -526,7 +526,8 @@ pub(super) fn from_value(value: &super::Value) -> Result<BigInt> {
         Value::Bool(value) => Ok(BigInt::from_i64(i64::from(*value))),
         Value::String(value) => BigInt::parse(value),
         Value::Number(value) => BigInt::from_number(*value),
-        Value::Primitive(value) if value.kind <= 8 => {
+        Value::Primitive(k, bits) if *k <= 8 => {
+            let value = bits.unpack(*k);
             let width = super::primitives::width(value.kind).unwrap();
             let integer = if value.kind % 2 == 0 {
                 ((value.bits << (64 - width)) as i64 >> (64 - width)) as i128
@@ -535,7 +536,7 @@ pub(super) fn from_value(value: &super::Value) -> Result<BigInt> {
             };
             Ok(BigInt::from_i128(integer))
         }
-        Value::Primitive(value) => BigInt::from_number(value.float()),
+        Value::Primitive(k, bits) => BigInt::from_number(bits.unpack(*k).float()),
         _ => Err("BigInt requires a string, boolean, integral numeric value, or BigInt".into()),
     }
 }
@@ -548,10 +549,10 @@ pub(super) fn compare_values(
     match (left, right) {
         (Value::BigInt(a), Value::BigInt(b)) => Ok(Some(a.compare(b))),
         (Value::BigInt(a), Value::Number(b)) => Ok(a.compare_number(*b)),
-        (Value::BigInt(a), Value::Primitive(b)) if b.kind <= 8 => {
+        (Value::BigInt(a), Value::Primitive(1..=8, _)) => {
             Ok(Some(a.compare(&from_value(right)?)))
         }
-        (Value::BigInt(a), Value::Primitive(b)) => Ok(a.compare_number(b.float())),
+        (Value::BigInt(a), Value::Primitive(k, bits)) => Ok(a.compare_number(bits.unpack(*k).float())),
         (Value::BigInt(a), Value::String(b)) => match BigInt::parse(b) {
             Ok(b) => Ok(Some(a.compare(&b))),
             Err(message) if message == "Cannot convert string to BigInt" => Ok(None),
@@ -604,7 +605,7 @@ pub(super) fn operation(op: usize, args: &[&super::Value]) -> Result<super::Valu
                 return Err("BigInt width exceeds 4096-bit resource limit".into());
             }
             // asIntN/asUintN use ToBigInt: unlike BigInt(), ordinary numbers are rejected.
-            if matches!(args[1], Value::Number(_) | Value::Primitive(_)) {
+            if matches!(args[1], Value::Number(_) | Value::Primitive(..)) {
                 return Err(
                     "BigInt.asIntN/asUintN require a BigInt, boolean, or integer string".into(),
                 );

@@ -1526,7 +1526,7 @@ fn numeric(text: &str, node: &Node, at: usize) -> Decoded<Value> {
             }
         }
     };
-    Ok(Value::Primitive(
+    Ok(Value::primitive(
         Primitive::new(*kind, bits).map_err(|_| range())?,
     ))
 }
@@ -1582,7 +1582,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             }
         } else if let Node::Primitive(kind) = node {
             if let Some(value) = self.cursor.primitive_number(*kind) {
-                return Ok(Value::Primitive(value));
+                return Ok(Value::primitive(value));
             }
         }
         numeric(self.cursor.number()?, node, at)
@@ -1805,7 +1805,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                         return None;
                     };
                     if let Some(value) = cursor.primitive_number(*kind) {
-                        Value::Primitive(value)
+                        Value::primitive(value)
                     } else {
                         numeric(cursor.number().ok()?, node, at).ok()?
                     }
@@ -2313,10 +2313,7 @@ mod tests {
         };
         assert!(matches!(
             value.borrow().items[1],
-            Some(Value::Primitive(Primitive {
-                kind: 7,
-                bits: u64::MAX,
-            }))
+            Some(Value::Primitive(7, crate::primitives::Bits(u64::MAX)))
         ));
         for (text, code, at) in [
             ("[0,1.0]", "range", 3),
@@ -3400,17 +3397,11 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 field(&v, "x"),
-                Value::Primitive(Primitive {
-                    kind: 7,
-                    bits: u64::MAX
-                })
+                Value::Primitive(7, crate::primitives::Bits(u64::MAX))
             ));
             assert!(matches!(
                 field(&v, "y"),
-                Value::Primitive(Primitive {
-                    kind: 8,
-                    bits: 0x8000_0000_0000_0000
-                })
+                Value::Primitive(8, crate::primitives::Bits(0x8000_0000_0000_0000))
             ));
             if text.starts_with("{\"x") {
                 let Value::Object(obj) = v else { panic!() };
@@ -3554,9 +3545,9 @@ mod tests {
                 let mut c = Cursor { text: &input, pos: 1 };
                 let fast = c.primitive_number(kind);
                 match numeric(&input[1..input.len() - 1], &node, 1) {
-                    Ok(Value::Primitive(expected)) => {
+                    Ok(Value::Primitive(_, expected)) => {
                         let actual = fast.unwrap();
-                        assert_eq!((actual.kind, actual.bits), (kind, expected.bits), "{input}");
+                        assert_eq!((actual.kind, actual.bits), (kind, expected.0), "{input}");
                         assert_eq!(c.pos, input.len() - 1);
                     }
                     Err(_) => {

@@ -35,7 +35,7 @@ impl super::Package {
     pub(super) fn collector_proof_kind(&self) -> Option<&'static str> {
         use super::native::Import;
         let leaf = |v: &Value| matches!(v, Value::Null | Value::Undefined | Value::Bool(_)
-            | Value::Number(_) | Value::Primitive(_) | Value::String(_));
+            | Value::Number(_) | Value::Primitive(..) | Value::String(_));
         if !matches!(self.identity, super::aot::Identity::Checked(_, true))
             || self.startup.is_none()
             || self.functions.is_empty()

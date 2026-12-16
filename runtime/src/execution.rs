@@ -170,7 +170,7 @@ impl Machine<'_> {
         if self.charge_return(executed) != OK { return TRAP; }
         let value = match kind {
             1..=10 => match primitives::Primitive::new(kind as u8, bits) {
-                Ok(value) => Value::Primitive(value),
+                Ok(value) => Value::primitive(value),
                 Err(error) => return self.trap(error),
             },
             11 => Value::Number(f64::from_bits(bits)),
@@ -278,7 +278,7 @@ impl Machine<'_> {
 
     pub(super) fn try_primitive(&self, register_id: usize, kind: u8) -> Option<u64> {
         match self.registers.get(register_id)?.as_ref()? {
-            Value::Primitive(value) if value.kind == kind => Some(value.bits),
+            Value::Primitive(k, bits) if *k == kind => Some(bits.0),
             _ => None,
         }
     }
@@ -286,7 +286,7 @@ impl Machine<'_> {
     pub(super) fn set_scalar(&mut self, register_id: usize, value: Value) -> i32 {
         debug_assert!(matches!(
             value,
-            Value::Number(_) | Value::Bool(_) | Value::Primitive(_)
+            Value::Number(_) | Value::Bool(_) | Value::Primitive(..)
         ));
         match self.assign(register_id, value) {
             Ok(()) => OK,
@@ -1189,13 +1189,13 @@ impl Machine<'_> {
         match slot {
             Value::Number(value) if kind == 11 => Some(std::ptr::from_mut(value).cast()),
             Value::Bool(value) if kind == 12 => Some(std::ptr::from_mut(value).cast()),
-            Value::Primitive(value) if value.kind == kind => {
+            Value::Primitive(k, payload) if *k == kind => {
                 // Primitive payloads are canonical (unused high bits zero).
                 // Modify just the low bytes, with native byte order, leaving
                 // the upper bytes and the discriminant unchanged.
                 // Form a raw pointer directly. MCU slots guarantee word
                 // alignment, which need not be Rust's full u64 alignment.
-                let bits = (&raw mut value.bits).cast::<u8>();
+                let bits = (&raw mut payload.0).cast::<u8>();
                 #[cfg(target_endian = "big")]
                 let bits = bits.wrapping_add(8 - primitives::width(kind)? as usize / 8);
                 Some(bits)
@@ -2838,7 +2838,7 @@ fn immediate_callback_input(value: &Value) -> Option<Value> {
     Some(match value {
         Value::Number(n) => Value::Number(*n),
         Value::Bool(b) => Value::Bool(*b),
-        Value::Primitive(p) => Value::Primitive(*p),
+        Value::Primitive(k, bits) => Value::Primitive(*k, *bits),
         Value::Cell(cell) => Value::Cell(Rc::clone(cell)),
         _ => return None,
     })
@@ -3374,7 +3374,7 @@ mod accounting_tests {
             let object = m.native.values.new_object(None, 0).unwrap();
             let Value::Object(ref cell) = object else { unreachable!() };
             let mut field = values::Property::data("n".into(),
-                Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
+                Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
             field.writable = false;
             m.native.values.put(cell, field, 0).unwrap();
             m.assign(1, Value::String("held".into())).unwrap();
@@ -3721,7 +3721,7 @@ mod accounting_tests {
         let layout = record_layout::Layout::new(vec![("wide".into(), 7), ("flag".into(), 12)]).unwrap();
         let mut native = NativeState::default();
         let prototype = native.values.new_object(None, 0).unwrap();
-        let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+        let wide = Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
         let constants = [
             Value::RecordLayout(record_layout::LayoutRef::new(layout)),
             Value::String("wide".into()),
@@ -3747,7 +3747,7 @@ mod accounting_tests {
             assert_eq!(m.produce_scalar::<73>(2, 0, operand, 7, &mut bits), OK);
             assert_eq!(bits, u64::MAX);
             assert_eq!(m.register_strings, 0);
-            let next = Value::Primitive(primitives::Primitive::new(7, 9_007_199_254_740_993).unwrap());
+            let next = Value::primitive(primitives::Primitive::new(7, 9_007_199_254_740_993).unwrap());
             m.assign(3, next.clone()).unwrap();
             assert_eq!(m.perform::<74>(3, 0, operand), OK);
             assert_eq!(m.perform::<73>(1, 1, operand), OK);
@@ -3923,8 +3923,8 @@ mod accounting_tests {
             b'd', b'a', b'b', b'c'];
         let constants = [Value::String(String::from_utf8(table.to_vec()).unwrap().into())];
         with_constants(&mut native, &[], &constants, |m| {
-            let byte = |bits| Value::Primitive(primitives::Primitive { kind: 1, bits });
-            m.assign(1, Value::Primitive(primitives::Primitive { kind: 3, bits: 0 })).unwrap();
+            let byte = |bits| Value::primitive(primitives::Primitive { kind: 1, bits });
+            m.assign(1, Value::primitive(primitives::Primitive { kind: 3, bits: 0 })).unwrap();
             let mut bits = 0;
             for (key, expected) in [("c", 2), ("g", 255)] {
                 m.assign(0, Value::String(key.into())).unwrap();

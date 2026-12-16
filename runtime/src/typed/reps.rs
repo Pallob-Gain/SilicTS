@@ -50,7 +50,7 @@ impl Rep {
             Value::String(_) => Self::String,
             Value::Null => Self::Null,
             Value::Undefined => Self::Undefined,
-            Value::Primitive(value) => Self::Primitive(value.kind),
+            Value::Primitive(k, _) => Self::Primitive(*k),
             _ => Self::Dyn,
         }
     }

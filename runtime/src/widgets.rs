@@ -337,8 +337,8 @@ impl Control {
         if matches!(self.data, Data::Canvas) {
             return Err("Canvas 2d context cannot have a reactive data binding".into());
         }
-        if let Value::Primitive(value) = value {
-            return self.value(kind, &Value::Number(value.lossless_number()?));
+        if let Value::Primitive(k, bits) = value {
+            return self.value(kind, &Value::Number(bits.unpack(*k).lossless_number()?));
         }
         match (kind, value) {
             (6, Value::String(text))

@@ -153,13 +153,20 @@ struct ErrorValue {
     errors: Option<Value>,
 }
 
+// Optional features may change only private tags above the ABI prefix.
+#[repr(u8)]
 #[derive(Clone, Debug)]
 enum Value {
-    Uninitialized,
-    Undefined,
-    Null,
-    Number(f64),
-    Primitive(primitives::Primitive),
+    Number(f64) = 1,
+    Bool(bool) = 2,
+    String(Str) = 3,
+    Null = 4,
+    Undefined = 5,
+    Primitive(u8, primitives::Bits) = 6,
+    Buffer(Rc<[u8]>) = 7,
+    ArrayBuffer(Rc<buffers::Backing>) = 8,
+    ByteView(Rc<buffers::View>) = 9,
+    Uninitialized = 16,
     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
     BigInt(bigint::BigInt),
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
@@ -182,12 +189,7 @@ enum Value {
     RegExpReplacePlan(Rc<std::cell::RefCell<regexp_strings::ReplacePlan>>),
     #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
     Generator(Rc<std::cell::RefCell<generator_state::Generator>>),
-    Bool(bool),
-    String(Str),
     Error(Rc<ErrorValue>),
-    Buffer(Rc<[u8]>),
-    ArrayBuffer(Rc<buffers::Backing>),
-    ByteView(Rc<buffers::View>),
     Gpio(Rc<native::GpioHandle>),
     Peripheral(Rc<peripherals::Handle>),
     Watchdog(Rc<system::WatchdogHandle>),
@@ -222,7 +224,7 @@ impl PartialEq for Value {
             (Self::LinkedSchema(a, x), Self::LinkedSchema(b, y)) => a == b && std::ptr::eq(*x, *y),
             #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
             (Self::RegExpProgram(a), Self::RegExpProgram(b)) => std::ptr::eq(&**a, &**b),
-            (Self::Primitive(_), _) | (_, Self::Primitive(_)) => {
+            (Self::Primitive(..), _) | (_, Self::Primitive(..)) => {
                 primitives::compare(self, other) == Some(std::cmp::Ordering::Equal)
             }
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -314,8 +316,8 @@ impl Value {
         }
     }
     fn same_type(&self, other: &Self) -> bool {
-        if let (Self::Primitive(a), Self::Primitive(b)) = (self, other) {
-            return a.kind == b.kind;
+        if let (Self::Primitive(a, _), Self::Primitive(b, _)) = (self, other) {
+            return a == b;
         }
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
@@ -325,7 +327,9 @@ impl Value {
     // Instruction EQ continues to use strict scalar equality via PartialEq.
     fn same_value(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Primitive(left), Self::Primitive(right)) => left.same_value(*right),
+            (Self::Primitive(a, left), Self::Primitive(b, right)) => {
+                left.unpack(*a).same_value(right.unpack(*b))
+            }
             (Self::Number(left), Self::Number(right)) => {
                 (left.is_nan() && right.is_nan()) || left.to_bits() == right.to_bits()
             }
@@ -335,7 +339,7 @@ impl Value {
 
     fn display(&self) -> String {
         match self {
-            Self::Primitive(value) => value.display(),
+            Self::Primitive(k, bits) => bits.unpack(*k).display(),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Self::BigInt(value) => value.display(),
             #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
@@ -407,8 +411,8 @@ impl Value {
     }
 
     fn number(&self) -> Result<f64> {
-        if let Self::Primitive(value) = self {
-            return value.lossless_number();
+        if let Self::Primitive(k, bits) = self {
+            return bits.unpack(*k).lossless_number();
         }
         if let Self::Number(value) = self {
             Ok(*value)
@@ -433,8 +437,8 @@ impl Value {
             Self::Number(value) if value.is_finite() => {
                 let _ = write!(output, "{value}");
             }
-            Self::Primitive(value) if value.kind <= 8 || value.float().is_finite() => {
-                output.push_str(&value.display())
+            Self::Primitive(k, bits) if *k <= 8 || bits.unpack(*k).float().is_finite() => {
+                output.push_str(&bits.unpack(*k).display())
             }
             _ => json_string(output, &self.display()),
         }
@@ -1569,7 +1573,7 @@ impl Package {
                     let mut bits = [0; 8];
                     bits.copy_from_slice(&reader.bytes(8)?);
                     let primitive = primitives::Primitive::new(kind, u64::from_le_bytes(bits))?;
-                    Value::Primitive(primitive)
+                    Value::primitive(primitive)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 6 if version >= 33 => {

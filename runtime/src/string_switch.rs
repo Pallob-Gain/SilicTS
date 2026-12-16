@@ -56,7 +56,7 @@ fn lookup(input: &super::text::Str, table: &[u8]) -> Result<u8> {
 }
 
 pub(super) fn select(input: &Value, index: &Value, constants: &[Value]) -> Result<Value> {
-    let &Value::Primitive(Primitive { kind: 3, bits }) = index else {
+    let &Value::Primitive(3, crate::primitives::Bits(bits)) = index else {
         return Err(INVALID.into());
     };
     let id = u16::try_from(bits).map_err(|_| INVALID)?;
@@ -67,7 +67,7 @@ pub(super) fn select(input: &Value, index: &Value, constants: &[Value]) -> Resul
         Value::String(s) => lookup(s, table.as_bytes())?,
         _ => NO_MATCH,
     };
-    Ok(Value::Primitive(Primitive {
+    Ok(Value::primitive(Primitive {
         kind: 1,
         bits: ordinal as u64,
     }))
@@ -90,11 +90,11 @@ mod tests {
         for input in ["e", "ab", "", "\u{00e9}", &"a".repeat(128)] {
             assert_eq!(lookup(&input.into(), TABLE).unwrap(), NO_MATCH);
         }
-        let index = Value::Primitive(Primitive { kind: 3, bits: 0 });
+        let index = Value::primitive(Primitive { kind: 3, bits: 0 });
         let table = Value::String(String::from_utf8(TABLE.to_vec()).unwrap().into());
         assert!(matches!(
             select(&Value::Number(1.0), &index, &[table]).unwrap(),
-            Value::Primitive(Primitive { kind: 1, bits: 255 })
+            Value::Primitive(1, crate::primitives::Bits(255))
         ));
     }
 
@@ -123,7 +123,7 @@ mod tests {
             assert!(lookup(&"a".into(), &invalid).is_err(), "{offset}");
         }
         let input = Value::String("a".into());
-        let id = Value::Primitive(Primitive { kind: 3, bits: 0 });
+        let id = Value::primitive(Primitive { kind: 3, bits: 0 });
         assert!(select(&input, &Value::Number(0.0), &[]).is_err());
         assert!(select(&input, &id, &[]).is_err());
         assert!(select(&input, &id, &[Value::Null]).is_err());

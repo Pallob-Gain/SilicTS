@@ -114,7 +114,7 @@ fn compiled_entry_seeds_only_the_zero_charge_prefix_and_releases_inputs() {
 fn typed_callback_prefix_preserves_bits_and_keeps_the_live_cell_owner() {
     let root = Rc::new(std::cell::RefCell::new(Value::Bool(false)));
     let exact = primitives::Primitive::new(1, 0xff).unwrap();
-    let captures = [Value::Cell(root.clone()), Value::Primitive(exact)];
+    let captures = [Value::Cell(root.clone()), Value::primitive(exact)];
     let bits = 0x7ff8_0123_4567_89ab;
     let inputs = [Value::Number(f64::from_bits(bits)), Value::Bool(true)];
     let mut buffers = EntryBuffers::default();
@@ -122,7 +122,7 @@ fn typed_callback_prefix_preserves_bits_and_keeps_the_live_cell_owner() {
         let (slots, _, bound) = buffers.take_frame(6, true, &captures, &inputs);
         assert_eq!(bound, 4);
         assert!(matches!(&slots[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
-        assert!(matches!(slots[1], Some(Value::Primitive(p)) if p.same_value(exact)));
+        assert!(matches!(slots[1], Some(Value::Primitive(k, b)) if b.unpack(k).same_value(exact)));
         assert!(matches!(slots[2], Some(Value::Number(n)) if n.to_bits() == bits));
         assert!(matches!(slots[3], Some(Value::Bool(true))));
         assert!(slots[4..].iter().all(Option::is_none));

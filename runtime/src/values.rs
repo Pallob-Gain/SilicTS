@@ -8,8 +8,10 @@ use std::rc::{Rc, Weak};
 // package literals. Returning one needs neither a heap allocation nor a scan.
 macro_rules! fixed_text {
     ($text:literal) => {{
-        const LABEL: &crate::text::FixedString = &crate::text::FixedString::new($text);
-        crate::Value::String(crate::Str::fixed(LABEL))
+        const LABEL: crate::text::FixedString = crate::text::FixedString::from_record(
+            &crate::text::FixedText::<{ $text.len() }>::new($text)
+        );
+        crate::Value::String(crate::Str::fixed(&LABEL))
     }};
 }
 
@@ -159,7 +161,7 @@ impl Object {
     // A u32 belongs to a prototype, never a constructor. It identifies
     // the defining class without adding any bytes to ordinary instances.
     pub(super) fn has_implicit_prototype(&self) -> bool {
-        matches!(self.constructor, None | Some(Value::Primitive(_)))
+        matches!(self.constructor, None | Some(Value::Primitive(..)))
     }
 }
 // Retain the pre-shape logical allocation charge independently of physical storage.
@@ -395,8 +397,8 @@ pub(super) fn class_id(value: &Value) -> Result<u32> {
     if let Value::Object(owner) = value {
         let object = owner.borrow();
         if let Some(proto) = &object.prototype {
-            if let Some(Value::Primitive(tag)) = proto.borrow().constructor {
-                if tag.kind == 5 && tag.bits != 0 { return Ok(tag.bits as u32); }
+            if let Some(Value::Primitive(5, tag)) = proto.borrow().constructor {
+                if tag.0 != 0 { return Ok(tag.0 as u32); }
             }
         } else {
             let id = object.properties.class_id();
@@ -441,7 +443,7 @@ pub(super) fn truthy(value: &Value) -> bool {
         Value::Undefined | Value::Null => false,
         Value::Bool(v) => *v,
         Value::Number(v) => *v != 0.0 && !v.is_nan(),
-        Value::Primitive(v) => v.truthy(),
+        Value::Primitive(k, bits) => bits.unpack(*k).truthy(),
         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
         Value::BigInt(v) => !v.is_zero(),
         Value::String(v) => !v.is_empty(),
@@ -466,7 +468,7 @@ pub(super) use number as scalar_number;
 pub(super) fn number(value: &Value) -> Result<f64> {
     Ok(match value {
         Value::Number(v) => *v,
-        Value::Primitive(v) => v.lossless_number()?,
+        Value::Primitive(k, bits) => bits.unpack(*k).lossless_number()?,
         Value::Undefined => f64::NAN,
         Value::Null => 0.0,
         Value::Bool(v) => f64::from(*v),
@@ -498,7 +500,7 @@ fn key(value: &Value) -> Result<String> {
 fn key_ref(value: &Value) -> Result<std::borrow::Cow<'_, str>> {
     match value {
         Value::String(v) => Ok(std::borrow::Cow::Borrowed(v)),
-        Value::Number(_) | Value::Primitive(_) => Ok(std::borrow::Cow::Owned(value.display())),
+        Value::Number(_) | Value::Primitive(..) => Ok(std::borrow::Cow::Owned(value.display())),
         _ => Err("property keys require strings or numbers".into()),
     }
 }
@@ -533,12 +535,12 @@ pub(super) fn array_index(key: &str) -> Option<usize> {
 pub(super) fn numeric_array_index(key: &Value) -> Option<usize> {
     let number = match key {
         Value::Number(number) => *number,
-        Value::Primitive(number) if number.kind <= 8 => {
-            return number.integer_index().filter(|&i| i < u32::MAX as usize);
+        Value::Primitive(k, bits) if *k <= 8 => {
+            return bits.unpack(*k).integer_index().filter(|&i| i < u32::MAX as usize);
         }
         // Wide f32 integers can use a shorter decimal spelling that differs
         // from their exact integer value. Preserve the existing key spelling.
-        Value::Primitive(number) if number.kind != 9 => number.float(),
+        Value::Primitive(k, bits) if *k != 9 => bits.unpack(*k).float(),
         _ => return None,
     };
     if !(0.0..u32::MAX as f64).contains(&number) {
@@ -575,7 +577,7 @@ pub(super) fn scalar_array_store<'a>(args: &[&'a Value]) -> Option<ScalarArraySt
         return None;
     };
     match value {
-        Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(_) => {}
+        Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(..) => {}
         // A sealed scalar body has no children. Construction already charged
         // the owner for its storage. This slot merely holds another alias.
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -621,7 +623,7 @@ pub(super) fn existing_data_store<'a>(args: &[&'a Value]) -> Option<ExistingData
                 | Value::Null
                 | Value::Bool(_)
                 | Value::Number(_)
-                | Value::Primitive(_)
+                | Value::Primitive(..)
                 | Value::String(_)
         )
         || value.string_bytes() > MAX_STRING_BYTES
@@ -638,7 +640,7 @@ pub(super) fn existing_data_store<'a>(args: &[&'a Value]) -> Option<ExistingData
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     if borrowed.properties.is_packed() {
         let kind = match value {
-            Value::Primitive(v) => v.kind,
+            Value::Primitive(k, _) => *k,
             Value::Number(_) => 11,
             Value::Bool(_) => 12,
             _ => return None,
@@ -1997,7 +1999,7 @@ impl Registry {
                 }
                 object.properties.dictionary();
                 // Changing a prototype's parent must not unbrand its children.
-                if !object.is_class() && !matches!(object.constructor, Some(Value::Primitive(_))) {
+                if !object.is_class() && !matches!(object.constructor, Some(Value::Primitive(..))) {
                     object.constructor = p.is_none().then_some(Value::Undefined);
                 }
                 object.prototype = p;
@@ -2129,7 +2131,7 @@ impl Registry {
                 if let Some(&Value::Number(id)) = args.get(3) {
                     // Validate once above, then keep the hidden ID in native
                     // integer form for every later guard and dispatch.
-                    prototype.borrow_mut().constructor = Some(Value::Primitive(
+                    prototype.borrow_mut().constructor = Some(Value::primitive(
                         super::primitives::Primitive { kind: 5, bits: *id as u32 as u64 },
                     ));
                 }
@@ -2153,7 +2155,7 @@ impl Registry {
                 Value::Undefined
                     | Value::Null
                     | Value::Number(_)
-                    | Value::Primitive(_)
+                    | Value::Primitive(..)
                     | Value::String(_)
                     | Value::Bool(_)
             )),
@@ -2213,7 +2215,7 @@ impl Registry {
             34 => match args[0] {
                 Value::Undefined => fixed_text!("undefined"),
                 Value::Bool(_) => fixed_text!("boolean"),
-                Value::Number(_) | Value::Primitive(_) => fixed_text!("number"),
+                Value::Number(_) | Value::Primitive(..) => fixed_text!("number"),
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 Value::BigInt(_) => fixed_text!("bigint"),
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
@@ -2225,7 +2227,7 @@ impl Registry {
             },
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-to-number")))]
             35 => Value::Number(match args[0] {
-                Value::Primitive(v) => v.float(),
+                Value::Primitive(k, bits) => bits.unpack(*k).float(),
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 Value::BigInt(v) => v.to_number(),
                 value => number(value)?,
@@ -2327,19 +2329,20 @@ impl Registry {
                     } else {
                         value.add(&super::bigint::BigInt::from_i64(*step as i64))?
                     }),
-                    Value::Primitive(value) if *step != 0.0 => {
-                        let one = Value::Primitive(super::primitives::convert(
-                            value.kind,
+                    Value::Primitive(k, _) if *step != 0.0 => {
+                        let kind = *k;
+                        let one = Value::primitive(super::primitives::convert(
+                            kind,
                             &Value::Number(1.0),
                         )?);
                         super::primitives::operation(
-                            value.kind,
+                            kind,
                             if *step > 0.0 { 1 } else { 2 },
                             args[0],
                             Some(&one),
                         )?
                     }
-                    Value::Primitive(_) => args[0].clone(),
+                    Value::Primitive(..) => args[0].clone(),
                     value => {
                         let old = scalar_number(value)?;
                         Value::Number(if *step == 0.0 { old } else { old + *step })
@@ -2848,7 +2851,7 @@ pub(super) fn math_value(op: usize, args: &[&Value]) -> Result<Value> {
     if op == 112 {
         return Ok(Value::Bool(match args[0] {
             Value::Number(v) => v.is_finite(),
-            Value::Primitive(v) => v.kind <= 8 || v.float().is_finite(),
+            Value::Primitive(k, bits) => *k <= 8 || bits.unpack(*k).float().is_finite(),
             _ => false,
         }));
     }
@@ -3091,7 +3094,8 @@ fn json_value(
                 out.push_str("null");
             }
         }
-        Value::Primitive(v) => {
+        Value::Primitive(k, bits) => {
+            let v = bits.unpack(*k);
             if v.kind <= 8 || v.float().is_finite() {
                 out.push_str(&v.display());
             } else {
@@ -3976,7 +3980,7 @@ mod tests {
         let layout = crate::record_layout::LayoutRef::new(super::super::record_layout::Layout::new(vec![("a".into(),7), ("b".into(),12)]).unwrap());
         let value = registry.new_record(layout.clone(), 0).unwrap();
         assert_eq!(get(&value, "a").unwrap(), Value::Undefined);
-        let wide = Value::Primitive(super::super::primitives::Primitive::new(7,u64::MAX).unwrap());
+        let wide = Value::primitive(super::super::primitives::Primitive::new(7,u64::MAX).unwrap());
         registry.set(&value, "a".into(), wide.clone(), 0).unwrap();
         assert_eq!(get(&value, "b").unwrap(), Value::Undefined);
         registry.set(&value, "b".into(), s("not a bool"), 0).unwrap();
@@ -5180,12 +5184,12 @@ mod tests {
         ];
         for kind in 1..=10 {
             for number in [0.0, 1.0, 2.0] {
-                keys.push(Value::Primitive(
+                keys.push(Value::primitive(
                     super::super::primitives::convert(kind, &n(number)).unwrap(),
                 ));
             }
         }
-        keys.push(Value::Primitive(
+        keys.push(Value::primitive(
             super::super::primitives::Primitive::new(7, u64::MAX).unwrap(),
         ));
         for key in keys {
@@ -5235,7 +5239,7 @@ mod tests {
             Value::Null,
             Value::Bool(true),
             n(-0.0),
-            Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
+            Value::primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
             Value::Undefined,
         ] {
             let before = registry.storage_bytes();
@@ -5510,7 +5514,7 @@ mod tests {
             Value::Null,
             Value::Bool(true),
             n(f64::INFINITY),
-            Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
+            Value::primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
         ] {
             let before = registry.storage_bytes();
             let key = n(-0.0);

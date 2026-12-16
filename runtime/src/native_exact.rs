@@ -127,17 +127,17 @@ fn encode<'a>(
 ) -> Result<AbiValueV2> {
     let mut argument = AbiValueV2::default();
     match (value, expected) {
-        (Value::Primitive(number), Type::Primitive(kind)) if number.kind == *kind => {
+        (Value::Primitive(k, bits), Type::Primitive(kind)) if k == kind => {
             argument.kind = 16 + u32::from(*kind);
-            argument.bits = number.bits;
+            argument.bits = bits.0;
         }
         (Value::Number(number), Type::Number) => {
             argument.kind = 1;
             argument.bits = number.to_bits();
         }
-        (Value::Primitive(number), Type::Number) => {
+        (Value::Primitive(k, bits), Type::Number) => {
             argument.kind = 1;
-            argument.bits = number.lossless_number()?.to_bits();
+            argument.bits = bits.unpack(*k).lossless_number()?.to_bits();
         }
         (Value::Bool(value), Type::Boolean) => {
             argument.kind = 2;
@@ -228,7 +228,7 @@ unsafe fn finish(binding: &'static Binding, call: CallV2, status: i32) -> Result
     }
     let result = call.result;
     match (binding.result, result.kind) {
-        (Type::Primitive(kind), actual) if actual == 16 + u32::from(kind) => Ok(Value::Primitive(
+        (Type::Primitive(kind), actual) if actual == 16 + u32::from(kind) => Ok(Value::primitive(
             super::super::primitives::Primitive::new(kind, result.bits)?,
         )),
         (Type::Void, 0) => Ok(Value::Null),
@@ -285,15 +285,15 @@ mod tests {
                 invoke: Invoke::V2(echo),
                 dispose: None,
             }));
-            let value = Value::Primitive(
+            let value = Value::primitive(
                 super::super::super::primitives::Primitive::new(kind, bits).unwrap(),
             );
             let result =
                 super::super::external(binding, &[&value], &mut ExternalState::default()).unwrap();
-            let Value::Primitive(result) = result else {
+            let Value::Primitive(k, result) = result else {
                 panic!("lost primitive kind")
             };
-            assert_eq!((result.kind, result.bits), (kind, bits));
+            assert_eq!((k, result.0), (kind, bits));
         }
     }
 }

@@ -26,7 +26,7 @@ fn object_like(value: &Value) -> bool {
         Value::Undefined
             | Value::Null
             | Value::Number(_)
-            | Value::Primitive(_)
+            | Value::Primitive(..)
             | Value::String(_)
             | Value::Bool(_)
     )
@@ -247,7 +247,7 @@ pub(super) fn builtin(value: &Value, mode: &Value) -> Result<Value> {
         | Value::Null
         | Value::Bool(_)
         | Value::Number(_)
-        | Value::Primitive(_)
+        | Value::Primitive(..)
         | Value::String(_) => value.clone(),
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
         Value::RegExp(_) => Value::String(value.display().into()),
@@ -290,7 +290,7 @@ mod tests {
         assert!(!equal(Value::Bool(false), Value::String("false".into())));
         assert!(equal(Value::Number(-0.0), Value::Number(0.0)));
         assert!(!equal(Value::Number(f64::NAN), Value::Number(f64::NAN)));
-        let exact = Value::Primitive(
+        let exact = Value::primitive(
             primitives::convert(7, &Value::String("9007199254740993".into())).unwrap(),
         );
         assert!(!equal(
@@ -298,7 +298,7 @@ mod tests {
             Value::String("9007199254740993".into())
         ));
         assert!(equal(exact.clone(), exact));
-        let small = Value::Primitive(primitives::convert(1, &Value::Number(1.0)).unwrap());
+        let small = Value::primitive(primitives::convert(1, &Value::Number(1.0)).unwrap());
         assert!(equal(small, Value::Bool(true)));
     }
     #[test]

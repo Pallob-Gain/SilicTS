@@ -122,7 +122,7 @@ pub(super) fn scalar_parts(value: &super::Value) -> (u8, u64) {
     match value {
         super::Value::Number(n) => (11, n.to_bits()),
         super::Value::Bool(b) => (12, u64::from(*b)),
-        super::Value::Primitive(p) => (p.kind, p.bits),
+        super::Value::Primitive(k, bits) => (*k, bits.0),
         _ => (0, 0),
     }
 }
@@ -333,7 +333,7 @@ pub use super::typed::decode::{Action as FixedJsonAction, linked_json::{FixedJso
 pub enum FixedJsonSchema {}
 
 pub use super::fixed_constants::FixedConstants;
-pub use super::text::FixedString;
+pub use super::text::{FixedString, FixedText};
 
 /// Magic of a stripped fixed-execution image. It is not a `.uvm` magic, so no
 /// package loader accepts the image and the fixed loader accepts nothing else.
@@ -966,9 +966,9 @@ impl Package {
                     super::Value::Undefined => Constant::Undefined,
                     super::Value::Null => Constant::Null,
                     super::Value::Number(value) => Constant::Number(*value),
-                    super::Value::Primitive(value) => Constant::Primitive {
-                        kind: value.kind,
-                        bits: value.bits,
+                    super::Value::Primitive(k, bits) => Constant::Primitive {
+                        kind: *k,
+                        bits: bits.0,
                     },
                     #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                     super::Value::BigInt(value) => Constant::BigInt(value.display()),
@@ -1063,10 +1063,10 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
                     self.number(1);
                     self.bytes(&number.to_bits().to_le_bytes());
                 }
-                super::Value::Primitive(value) => {
+                super::Value::Primitive(k, bits) => {
                     self.number(5);
-                    self.number(value.kind as usize);
-                    self.bytes(&value.bits.to_le_bytes());
+                    self.number(*k as usize);
+                    self.bytes(&bits.0.to_le_bytes());
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                 super::Value::BigInt(value) => {
@@ -1742,7 +1742,7 @@ pub unsafe extern "C" fn uvm_aot_set_primitive(
         return machine.scalar_trap("invalid primitive numeric kind".into());
     }
     match super::primitives::Primitive::new(kind as u8, bits) {
-        Ok(value) => machine.set_scalar(register as usize, super::Value::Primitive(value)),
+        Ok(value) => machine.set_scalar(register as usize, super::Value::primitive(value)),
         Err(error) => machine.scalar_trap(error),
     }
 }
@@ -2168,9 +2168,9 @@ macro_rules! index_reads {
             // extended, with the same diagnostics as an exact Number.
             let kind = (flags >> 24) as u8;
             let value = if matches!(kind, 7 | 8) {
-                super::Value::Primitive(super::primitives::Primitive { kind, bits: index as u64 })
+                super::Value::primitive(super::primitives::Primitive { kind, bits: index as u64 })
             } else if let Ok(n) = u32::try_from(index) {
-                super::Value::Primitive(super::primitives::Primitive { kind: 5, bits: u64::from(n) })
+                super::Value::primitive(super::primitives::Primitive { kind: 5, bits: u64::from(n) })
             } else {
                 super::Value::Number(index as f64)
             };

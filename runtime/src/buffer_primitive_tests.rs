@@ -4,7 +4,7 @@ fn n(n: usize) -> Value {
     Value::Number(n as f64)
 }
 fn primitive(kind: u8, bits: u64) -> Value {
-    Value::Primitive(crate::primitives::Primitive::new(kind, bits).unwrap())
+    Value::primitive(crate::primitives::Primitive::new(kind, bits).unwrap())
 }
 fn call(registry: &mut Registry, op: usize, values: &[Value]) -> Result<Value> {
     registry.operation(op, &values.iter().collect::<Vec<_>>(), 0)
@@ -19,7 +19,7 @@ fn packed(registry: &mut Registry, kind: usize, length: usize) -> Value {
 }
 fn assert_primitive(value: Value, kind: u8, bits: u64) {
     assert!(
-        matches!(value, Value::Primitive(value) if value.kind == kind && value.bits == bits),
+        matches!(value, Value::Primitive(k, b) if k == kind && b.0 == bits),
         "{value:?}"
     );
 }

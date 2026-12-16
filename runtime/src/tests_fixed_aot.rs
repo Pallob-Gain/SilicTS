@@ -1502,7 +1502,7 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
 }
 
 #[test]
-fn linked_text_points_into_the_image_and_rejects_inconsistent_tables() {
+fn linked_text_borrows_static_records_and_rejects_inconsistent_tables() {
     let bytes = typed_package();
     let linked = image(&bytes);
     let probe = descriptor(&bytes).unwrap();
@@ -1515,12 +1515,11 @@ fn linked_text_points_into_the_image_and_rejects_inconsistent_tables() {
         strings,
     }));
     let fixed = load_image(linked, registration(strings)).unwrap();
-    let range = linked.as_ptr_range();
     let text = fixed.constants.iter().find_map(|value| match value {
         Value::String(text) if !text.is_empty() => Some(text), _ => None,
     }).unwrap();
-    assert!(range.contains(&text.as_ptr()));
-    assert!(range.contains(&fixed.functions[0].name.as_ptr()));
+    assert!(strings.iter().any(|literal| Str::fixed(literal).as_ptr() == text.as_ptr()));
+    assert!(strings.iter().any(|literal| Str::fixed(literal).as_ptr() == fixed.functions[0].name.as_ptr()));
     assert!(load_image(linked, registration(&[])).unwrap_err().contains("string count mismatch"));
 
     // Tags 7 and 8 have no payload in the linked image. BigInt and schemas

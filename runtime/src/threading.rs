@@ -129,8 +129,8 @@ enum Data {
     Bool(bool),
     String(String),
     /// Immutable, linked UTF-8 and its precomputed metrics live for the
-    /// whole program. No owner-local Rc crosses the worker boundary.
-    FixedText(&'static crate::text::FixedString),
+    /// whole program. No owner-local reference crosses the worker boundary.
+    FixedText(crate::text::FixedString),
     Buffer(Vec<u8>),
     ByteView(Vec<u8>, usize),
     Date(f64),
@@ -346,7 +346,7 @@ impl Data {
             Value::Undefined => Self::Undefined,
             Value::Null => Self::Null,
             Value::Number(v) => Self::Number(*v),
-            Value::Primitive(v) => Self::Primitive(*v),
+            Value::Primitive(k, bits) => Self::Primitive(bits.unpack(*k)),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Value::BigInt(v) => {
                 let (sign, bytes) = v.owned_bytes();
@@ -371,7 +371,7 @@ impl Data {
             Self::Undefined => Value::Undefined,
             Self::Null => Value::Null,
             Self::Number(v) => Value::Number(*v),
-            Self::Primitive(v) => Value::Primitive(*v),
+            Self::Primitive(v) => Value::primitive(*v),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
             Self::BigInt(sign, bytes) => Value::BigInt(
                 super::bigint::BigInt::from_bytes(*sign, bytes).expect("validated thread BigInt"),
@@ -2207,10 +2207,10 @@ mod tests {
 
     #[test]
     fn worker_constants_and_messages_share_linked_text_and_enforce_limits() {
-        use crate::text::FixedString;
+        use crate::text::{FixedString, FixedText};
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Data>();
-        static LABEL: FixedString = FixedString::new("a\u{1f680}");
+        static LABEL: FixedString = FixedString::from_record(&FixedText::<5>::new("a\u{1f680}"));
         let value = Value::String(Str::fixed(&LABEL));
         let constant = Data::from_constant(&value).unwrap();
         let message = Data::from_value(&value).unwrap();
@@ -2221,7 +2221,7 @@ mod tests {
                 let Value::String(text) = data.value() else {
                     panic!("expected a text value");
                 };
-                assert!(std::ptr::eq(text.as_fixed().unwrap(), &LABEL));
+                assert_eq!(text.as_fixed(), Some(LABEL));
                 assert_eq!(text.utf16_len(), 3);
             }
         })
@@ -2232,9 +2232,9 @@ mod tests {
         assert!(matches!(Data::from_constant(&local).unwrap(), Data::String(_)));
         assert!(matches!(Data::from_value(&local).unwrap(), Data::String(s) if s == "owned"));
         static BYTES: [u8; MAX_DATA + 1] = [b'x'; MAX_DATA + 1];
-        static LIMIT: FixedString = FixedString::from_image(&BYTES, 0, MAX_DATA);
+        static LIMIT: FixedString = FixedString::from_record(&FixedText::<MAX_DATA>::from_image(&BYTES, 0));
         assert_eq!(Data::from_value(&Value::String(Str::fixed(&LIMIT))).unwrap().bytes(), MAX_DATA);
-        static LARGE: FixedString = FixedString::from_image(&BYTES, 0, BYTES.len());
+        static LARGE: FixedString = FixedString::from_record(&FixedText::<{ BYTES.len() }>::from_image(&BYTES, 0));
         let large = Value::String(Str::fixed(&LARGE));
         assert_eq!(Data::from_constant(&large).unwrap().bytes(), MAX_DATA + 1);
         assert!(Data::from_value(&large).is_err());
@@ -2289,9 +2289,9 @@ mod tests {
     fn shared_thread_data_keeps_primitive_kind_and_all_integer_bits() {
         for (kind, bits) in [(7, u64::MAX), (8, 1u64 << 63), (9, 0x80000000)] {
             let value =
-                Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
+                Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
             let copied = Data::from_value(&value).unwrap().value();
-            assert!(matches!(copied,Value::Primitive(p) if p.kind==kind && p.bits==bits));
+            assert!(matches!(copied,Value::Primitive(k, b) if k == kind && b.0 == bits));
         }
     }
 
@@ -2304,7 +2304,7 @@ mod tests {
             .buffers
             .operation(31, &[&kind, &one, &Value::Null, &Value::Null], 0)
             .unwrap();
-        let exact = Value::Primitive(crate::primitives::Primitive::new(7, u64::MAX).unwrap());
+        let exact = Value::primitive(crate::primitives::Primitive::new(7, u64::MAX).unwrap());
         source
             .buffers
             .operation(8, &[&packed, &Value::Number(0.0), &exact], 0)

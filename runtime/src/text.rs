@@ -1,41 +1,73 @@
 // SilicTS immutable text values. Project license not selected.
+use crate::kernel::{self, Header, KRef, StrHeader, HASH_PENDING, IMMORTAL, STRING};
 use std::{
     borrow::Borrow,
     fmt,
     hash::{Hash, Hasher},
+    mem::{align_of, offset_of, size_of, ManuallyDrop},
     ops::Deref,
-    rc::Rc,
+    ptr::{self, NonNull},
 };
 
-// Every builder-created literal borrows one linked Rust record. Its metrics
-// are computed on the build host, including the second unit of astral text.
-#[derive(Debug)]
-pub struct FixedString {
-    text: &'static str,
-    units: u32,
-    hash: u32,
+// The static record includes its payload. The generated registration can
+// promote records of different lengths and keep only a thin pointer per row.
+#[repr(C)]
+pub struct FixedText<const N: usize> {
+    header: StrHeader,
+    bytes: [u8; N],
 }
-impl FixedString {
-    pub(crate) const fn utf8_len(&self) -> usize {
-        self.text.len()
-    }
 
-    pub const fn new(text: &'static str) -> Self {
+impl<const N: usize> FixedText<N> {
+    pub const fn new(text: &str) -> Self {
+        assert!(N == text.len() && N <= crate::MAX_STRING_BYTES);
         let (units, hash) = metrics(text, 0, SEED);
-        Self { text, units, hash }
+        Self {
+            header: StrHeader {
+                header: Header { rc: IMMORTAL, kind: STRING, flags: 0 },
+                len: N as u32,
+                units,
+                hash,
+            },
+            bytes: *text.as_bytes().first_chunk::<N>().unwrap(),
+        }
     }
 
-    /// The fixed image retains each UTF-8 literal once. Generated Rust uses
-    /// only offsets, so the registration never prints application strings.
-    pub const fn from_image(image: &'static [u8], start: usize, len: usize) -> Self {
+    pub const fn from_image(image: &[u8], start: usize) -> Self {
         let (_, tail) = image.split_at(start);
-        let (bytes, _) = tail.split_at(len);
+        let (bytes, _) = tail.split_at(N);
         match std::str::from_utf8(bytes) {
             Ok(text) => Self::new(text),
             Err(_) => panic!("invalid linked UTF-8"),
         }
     }
+}
 
+// Keep provenance for the complete allocation, including bytes past the
+// sized header. References to the header alone would not be sufficient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct FixedString(*const StrHeader);
+
+// SAFETY: only immutable static records are admitted. All fields including
+// the count and completed hash remain read-only across all execution owners.
+unsafe impl Send for FixedString {}
+unsafe impl Sync for FixedString {}
+
+impl FixedString {
+    pub const fn from_record<const N: usize>(text: &'static FixedText<N>) -> Self {
+        Self(ptr::from_ref(text).cast())
+    }
+
+    pub(crate) const fn utf8_len(&self) -> usize {
+        // SAFETY: the static record is correctly aligned and immutable.
+        unsafe { (*self.0).len as usize }
+    }
+
+    fn text(&self) -> &'static str {
+        // SAFETY: both constructors validate UTF-8 and retain this entire
+        // allocation in static storage for the lifetime of the program.
+        unsafe { record_text(self.0) }
+    }
     /// Walk the already verified constant prefix on the build host only.
     /// Record and pattern descriptors are linked separately, leaving a single tag.
     #[cfg(not(target_os = "espidf"))]
@@ -80,10 +112,27 @@ impl FixedString {
 
     #[cfg(not(target_os = "espidf"))]
     pub fn leak_for_probe(image: &'static [u8]) -> Result<&'static [Self], String> {
-        let records: Vec<_> = Self::spans(image)?
-            .into_iter()
-            .map(|(start, len)| Self::from_image(image, start, len))
-            .collect();
+        let spans = Self::spans(image)?;
+        if spans.iter().any(|&(_, len)| len > crate::MAX_STRING_BYTES) {
+            return Err("fixed string length exceeds 65536 bytes".into());
+        }
+        let records: Vec<_> = spans.into_iter().map(|(start, len)| {
+            let bytes = &image[start..start + len];
+            // SAFETY: spans checked this complete span for valid UTF-8.
+            let text = unsafe { std::str::from_utf8_unchecked(bytes) };
+            let (units, hash) = metrics(text, 0, SEED);
+            let raw = kernel::private_str(len).into_raw().as_ptr();
+            // SAFETY: initialize the aligned record, leak this sole owner
+            // and mark the count immortal before publishing the pointer.
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), raw.add(1).cast(), len);
+                (*raw).units = units;
+                (*raw).hash = hash;
+                (*raw).header.rc = IMMORTAL;
+                (*raw).header.flags = 0;
+            }
+            Self(raw)
+        }).collect();
         Ok(Box::leak(records.into_boxed_slice()))
     }
 }
@@ -103,17 +152,11 @@ const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
     }
     (units, hash)
 }
-const HEADER: usize = 8;
-// Long JSON payloads are often only read, compared or forwarded. Keep the
-// immutable UTF-8 and its cached metadata in one allocation. Only the first
-// eight bytes are ever mutated. The high bit of the unit count marks a
-// pending hash; zero is a legitimate FNV fingerprint.
+const JSON_PREFIX: usize = 16;
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 mod json_text {
-    use super::{hash_byte, Rc, HEADER};
-    use std::cell::Cell;
-
-    pub(super) const PREFIX: usize = 16;
+    use super::{hash_byte, Builder, Str};
+    pub(super) const PREFIX: usize = super::JSON_PREFIX;
 
     // Xtensa decomposes an unaligned u32 into four byte loads and shifts.
     // Peel up to three bytes once. Stop before a whole word that might
@@ -154,211 +197,238 @@ mod json_text {
         len
     }
 
-    #[derive(Clone)]
-    pub(super) struct Text(Rc<[Cell<u8>]>);
-
-    impl Text {
-        pub(super) fn new(text: &str, units: u32, prefix_hash: u32) -> Self {
-            debug_assert!(text.len() >= PREFIX && units < 1 << 31);
-            let mut data = Rc::<[Cell<u8>]>::new_uninit_slice(HEADER + text.len());
-            let (header, body) = Rc::get_mut(&mut data).unwrap().split_at_mut(HEADER);
-            let metadata = (u64::from(prefix_hash) << 32) | u64::from(units) | (1 << 31);
-            for (slot, byte) in header.iter_mut().zip(metadata.to_le_bytes()) {
-                slot.write(Cell::new(byte));
-            }
-            // SAFETY: Cell<u8> is transparent. This fills all remaining
-            // bytes in a fresh, unshared allocation from valid UTF-8.
-            unsafe {
-                std::ptr::copy_nonoverlapping(text.as_ptr(), body.as_mut_ptr().cast(), text.len());
-                Self(data.assume_init())
-            }
-        }
-
-        // Count simple escaped ASCII first, then fill one exact immutable
-        // allocation. An escaped packet otherwise grows an intermediate
-        // String and copies it again to attach the text metadata.
-        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-        #[inline(never)]
-        pub(super) fn escaped_ascii(input: &[u8], limit: usize) -> Option<(Self, usize)> {
-            let mut i = 0;
-            let mut len = 0;
-            loop {
-                match *input.get(i)? {
-                    b'"' => break,
-                    b'\\' => {
-                        i += 1;
-                        match *input.get(i)? {
-                            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => (),
-                            _ => return None,
-                        }
+    // Count simple escaped ASCII first, then fill one exact immutable
+    // allocation. An escaped packet otherwise grows an intermediate
+    // String and copies it again to attach the text metadata.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    #[inline(never)]
+    pub(super) fn escaped_ascii(input: &[u8], limit: usize) -> Option<(Str, usize)> {
+        let mut i = 0;
+        let mut len = 0;
+        loop {
+            match *input.get(i)? {
+                b'"' => break,
+                b'\\' => {
+                    i += 1;
+                    match *input.get(i)? {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => (),
+                        _ => return None,
                     }
-                    32..=127 => (),
-                    _ => return None,
                 }
-                i += 1;
-                len += 1;
-                if len > limit { return None; }
+                32..=127 => (),
+                _ => return None,
             }
-            if len < PREFIX || i == len || len > crate::MAX_STRING_BYTES { return None; }
-            let mut data = Rc::<[Cell<u8>]>::new_uninit_slice(HEADER + len);
-            let (header, body) = Rc::get_mut(&mut data).unwrap().split_at_mut(HEADER);
-            let mut hash = super::SEED;
-            let mut bytes = input[..i].iter().copied();
-            for (index, slot) in body.iter_mut().enumerate() {
-                let byte = match bytes.next()? {
-                    b'\\' => match bytes.next()? {
-                        b'b' => 8,
-                        b'f' => 12,
-                        b'n' => b'\n',
-                        b'r' => b'\r',
-                        b't' => b'\t',
-                        other => other,
-                    },
-                    byte => byte,
-                };
-                if index < PREFIX { hash = hash_byte(hash, byte); }
-                slot.write(Cell::new(byte));
-            }
-            let metadata = (u64::from(hash) << 32) | len as u64 | (1 << 31);
-            for (slot, byte) in header.iter_mut().zip(metadata.to_le_bytes()) {
-                slot.write(Cell::new(byte));
-            }
-            // SAFETY: both loops initialize every cell. The validated input
-            // and all decoded bytes are ASCII, so the immutable body is UTF-8.
-            Some((Self(unsafe { data.assume_init() }), i + 1))
+            i += 1;
+            len += 1;
+            if len > limit { return None; }
         }
+        if len < PREFIX || i == len || len > crate::MAX_STRING_BYTES { return None; }
+        let mut data = Builder::new(len);
+        let body = data.data();
+        let mut hash = super::SEED;
+        let mut bytes = input[..i].iter().copied();
+        for (index, slot) in body.iter_mut().enumerate() {
+            let byte = match bytes.next()? {
+                b'\\' => match bytes.next()? {
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    other => other,
+                },
+                byte => byte,
+            };
+            if index < PREFIX { hash = hash_byte(hash, byte); }
+            slot.write(byte);
+        }
+        // SAFETY: both passes agree on the exact length, and only ASCII
+        // can be written. The complete payload is initialized.
+        Some((unsafe { data.finish(len as u32, hash, len > PREFIX) }, i + 1))
+    }
 
-        // A validated Unicode escape stream has an exact UTF-8 byte count.
-        // Accept only char values here so callers cannot expose malformed UTF-8.
-        #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-        pub(super) fn decoded(len: usize, chars: impl Iterator<Item = char>) -> Option<Self> {
-            if !(1..=crate::MAX_STRING_BYTES).contains(&len) {
-                return None;
-            }
-            let mut data = Rc::<[Cell<u8>]>::new_uninit_slice(HEADER + len);
-            let (header, body) = Rc::get_mut(&mut data).unwrap().split_at_mut(HEADER);
-            let mut used = 0;
-            let mut units = 0;
-            let mut hash = super::SEED;
-            for ch in chars {
-                let mut buffer = [0; 4];
-                units += ch.len_utf16();
-                for &byte in ch.encode_utf8(&mut buffer).as_bytes() {
-                    body.get_mut(used)?.write(Cell::new(byte));
-                    if used < PREFIX {
-                        hash = hash_byte(hash, byte);
-                    }
-                    used += 1;
+    // A validated Unicode escape stream has an exact UTF-8 byte count.
+    // Accept only char values here so callers cannot expose malformed UTF-8.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    pub(super) fn decoded(len: usize, chars: impl Iterator<Item = char>) -> Option<Str> {
+        if !(1..=crate::MAX_STRING_BYTES).contains(&len) {
+            return None;
+        }
+        let mut data = Builder::new(len);
+        let body = data.data();
+        let mut used = 0;
+        let mut units = 0;
+        let mut hash = super::SEED;
+        for ch in chars {
+            let mut buffer = [0; 4];
+            units += ch.len_utf16();
+            for &byte in ch.encode_utf8(&mut buffer).as_bytes() {
+                body.get_mut(used)?.write(byte);
+                if used < PREFIX {
+                    hash = hash_byte(hash, byte);
                 }
-            }
-            if used != len {
-                return None;
-            }
-            // Short values already have the full hash. A deferred suffix
-            // is valid only when the allocation extends past PREFIX.
-            let metadata = (u64::from(hash) << 32) | units as u64 | (u64::from(len > PREFIX) << 31);
-            for (slot, byte) in header.iter_mut().zip(metadata.to_le_bytes()) {
-                slot.write(Cell::new(byte));
-            }
-            // SAFETY: each body slot receives part of an encoded Unicode
-            // scalar and used == len. The loop above fills all HEADER bytes.
-            Some(Self(unsafe { data.assume_init() }))
-        }
-
-        pub(super) fn text(&self) -> &str {
-            let bytes = &self.0[HEADER..];
-            // SAFETY: all constructors ensure UTF-8. This type never
-            // writes any payload byte or exposes a handle to its cells.
-            // The hash cache occupies only the disjoint header.
-            unsafe {
-                let data = std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len());
-                std::str::from_utf8_unchecked(data)
+                used += 1;
             }
         }
-
-        fn word(bytes: &[Cell<u8>]) -> u32 {
-            u32::from_le_bytes(bytes.first_chunk::<4>().unwrap().each_ref().map(Cell::get))
+        if used != len {
+            return None;
         }
-
-        pub(super) fn units(&self) -> usize {
-            (Self::word(&self.0) & 0x7fff_ffff) as usize
-        }
-
-        pub(super) fn fingerprint(&self) -> u32 {
-            let header = &self.0[..HEADER];
-            if header[3].get() & 0x80 == 0 {
-                return Self::word(&header[4..]);
-            }
-            // PREFIX is a byte offset, not necessarily a UTF-8 boundary.
-            let initial = Self::word(&header[4..]);
-            let hash = self.text().as_bytes()[PREFIX..].iter().copied().fold(initial, hash_byte);
-            for (slot, byte) in header[4..].iter().zip(hash.to_le_bytes()) {
-                slot.set(byte);
-            }
-            header[3].set(header[3].get() & 0x7f);
-            hash
-        }
+        // SAFETY: all bytes came from char::encode_utf8 and used == len.
+        Some(unsafe { data.finish(units as u32, hash, len > PREFIX) })
     }
 }
 
-#[derive(Clone)]
-enum Storage {
-    Fixed(&'static FixedString),
-    // One allocation with the Rc counters, UTF-16 length, hash and UTF-8.
-    // Private so only build() can establish the immutable UTF-8 invariant.
-    Shared(Rc<[u8]>),
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-    Json(json_text::Text),
-    // Six UTF-8 bytes, two lengths and the hash fit beside the discriminant
-    // inside the existing three-word Str on a 32-bit target.
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-    Inline { bytes: [u8; 6], lengths: u8, hash: [u8; 4] },
+// Both targets encode the inline marker, UTF-16 count and byte count in
+// byte zero. Offset 7 stays zero, and the hash always begins at byte 8.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Inline {
+    lengths: u8,
+    bytes: [u8; 6],
+    reserved: u8,
+    hash: u32,
 }
 
-#[derive(Clone)]
+#[repr(C)]
+union Storage {
+    word: *mut StrHeader,
+    owner: ManuallyDrop<KRef<StrHeader>>,
+    inline: Inline,
+}
+
+#[repr(transparent)]
 pub(crate) struct Str(Storage);
-const _: () = assert!(std::mem::size_of::<Str>() <= 3 * std::mem::size_of::<usize>());
-impl Str {
-    pub(crate) const fn fixed(value: &'static FixedString) -> Self {
-        Self(Storage::Fixed(value))
+
+const _: () = {
+    assert!(cfg!(target_endian = "little"));
+    assert!(size_of::<Str>() == kernel::layout::TARGET.sref_size as usize);
+    assert!(align_of::<Str>() == align_of::<usize>());
+    assert!(size_of::<FixedString>() == size_of::<usize>());
+    assert!(offset_of!(FixedText<1>, bytes) == size_of::<StrHeader>());
+    assert!(offset_of!(Inline, bytes) == 1 && offset_of!(Inline, hash) == 8);
+    assert!(size_of::<Inline>() >= size_of::<usize>());
+};
+
+// SAFETY: ptr must carry provenance for the header and initialized UTF-8
+// bytes. That allocation must stay live and its payload immutable for 'a.
+#[inline]
+unsafe fn record_text<'a>(ptr: *const StrHeader) -> &'a str {
+    unsafe {
+        let bytes = std::slice::from_raw_parts(ptr.add(1).cast(), (*ptr).len as usize);
+        std::str::from_utf8_unchecked(bytes)
     }
-    #[cfg(feature = "threading")]
-    pub(crate) fn as_fixed(&self) -> Option<&'static FixedString> {
-        match &self.0 {
-            Storage::Fixed(literal) => Some(*literal),
-            _ => None,
+}
+
+// The builder retains ownership even if a malformed JSON stream stops
+// halfway through a write. No read of the payload is possible until finish.
+struct Builder(KRef<StrHeader>);
+impl Builder {
+    fn new(len: usize) -> Self {
+        Self(kernel::private_str(len))
+    }
+
+    fn data(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
+        let ptr = self.0.as_ptr();
+        // SAFETY: a fresh builder owns its whole payload exclusively.
+        unsafe { std::slice::from_raw_parts_mut(ptr.add(1).cast(), (*ptr).len as usize) }
+    }
+
+    // SAFETY: every payload byte must have been initialized as valid UTF-8.
+    unsafe fn finish(self, units: u32, hash: u32, pending: bool) -> Str {
+        let ptr = self.0.as_ptr();
+        unsafe {
+            (*ptr).units = units;
+            (*ptr).hash = hash;
+            if pending {
+                (*ptr).header.flags |= HASH_PENDING;
+            }
+        }
+        Str(Storage { owner: ManuallyDrop::new(self.0) })
+    }
+}
+
+impl Clone for Str {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self.inline() {
+            Some(value) => Self(Storage { inline: *value }),
+            // SAFETY: an even first word is always a live counted owner.
+            None => Self(Storage { owner: unsafe { self.0.owner.clone() } }),
         }
     }
-    fn build(left: &str, right: &str, units: u32, hash: u32) -> Self {
-        static EMPTY: FixedString = FixedString::new("");
-        if left.is_empty() && right.is_empty() {
+}
+impl Drop for Str {
+    #[inline]
+    fn drop(&mut self) {
+        if self.inline().is_none() {
+            // SAFETY: an even word owns exactly one count, released here.
+            unsafe { ManuallyDrop::drop(&mut self.0.owner) }
+        }
+    }
+}
+
+impl Str {
+    #[inline]
+    fn ptr(&self) -> *mut StrHeader {
+        // SAFETY: both representations initialize a full pointer-sized
+        // word. Inline bytes are inspected only for the marker, never followed.
+        unsafe { self.0.word }
+    }
+
+    #[inline]
+    fn inline(&self) -> Option<&Inline> {
+        if self.ptr().addr() & 1 != 0 {
+            // SAFETY: all pointers are aligned. Only Inline sets bit zero.
+            Some(unsafe { &self.0.inline })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn fixed(value: &FixedString) -> Self {
+        // SAFETY: FixedString holds one permanent, immutable static record.
+        let ptr = unsafe { NonNull::new_unchecked(value.0.cast_mut()) };
+        Self(Storage { owner: ManuallyDrop::new(unsafe { KRef::from_raw(ptr) }) })
+    }
+
+    pub(crate) fn as_fixed(&self) -> Option<FixedString> {
+        // SAFETY: the aligned record is live and only immutable linked
+        // records have an immortal count. No owner-local reference escapes.
+        if self.inline().is_none() && unsafe { (*self.ptr()).header.rc & IMMORTAL != 0 } {
+            Some(FixedString(self.ptr()))
+        } else {
+            None
+        }
+    }
+
+    fn build(left: &str, right: &str, units: u32, hash: u32, pending: bool) -> Self {
+        let len = left.len() + right.len();
+        if len == 0 {
+            static EMPTY: FixedString = FixedString::from_record(&FixedText::<0>::new(""));
             return Self::fixed(&EMPTY);
         }
-        let mut data = Rc::<[u8]>::new_uninit_slice(HEADER + left.len() + right.len());
-        let target = Rc::get_mut(&mut data).unwrap();
-        let mut cursor = 0;
-        for src in [
-            &units.to_ne_bytes()[..],
-            &hash.to_ne_bytes(),
-            left.as_bytes(),
-            right.as_bytes(),
-        ] {
-            let end = cursor + src.len();
-            // SAFETY: the fresh, unaliased byte slice has exactly this space.
-            // Each input is disjoint from the output and fully initialized.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    target[cursor..end].as_mut_ptr().cast(),
-                    src.len(),
-                );
-            }
-            cursor = end;
+        let mut data = Builder::new(len);
+        let out = data.data().as_mut_ptr().cast::<u8>();
+        // SAFETY: the fresh output covers the sum of both disjoint valid
+        // UTF-8 inputs, and concatenation preserves code point boundaries.
+        unsafe {
+            ptr::copy_nonoverlapping(left.as_ptr(), out, left.len());
+            ptr::copy_nonoverlapping(right.as_ptr(), out.add(left.len()), right.len());
+            data.finish(units, hash, pending)
         }
-        debug_assert_eq!(cursor, target.len());
-        // SAFETY: the loop covers the entire allocation without gaps.
-        Self(Storage::Shared(unsafe { data.assume_init() }))
     }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline]
+    fn short(left: &str, right: &str, units: u32, hash: u32) -> Self {
+        let len = left.len() + right.len();
+        let mut bytes = [0; 6];
+        bytes[..left.len()].copy_from_slice(left.as_bytes());
+        bytes[left.len()..len].copy_from_slice(right.as_bytes());
+        let lengths = 1 | ((len as u8) << 1) | ((units as u8) << 4);
+        Self(Storage { inline: Inline { lengths, bytes, reserved: 0, hash } })
+    }
+
     // Scan plain JSON string payloads once. Delimiters are ASCII, so the
     // borrowed span is necessarily on UTF-8 boundaries. Escapes, bad input
     // and quota errors use the full decoder at the original source offset.
@@ -414,20 +484,15 @@ impl Str {
             match b {
                 b'"' => {
                     let end = start + consumed + i;
+                    let len = end - start;
+                    if len > crate::MAX_STRING_BYTES { return None; }
                     *pos = end + 1;
-                    if consumed >= json_text::PREFIX {
-                        return Some(Self(Storage::Json(json_text::Text::new(&text[start..end], units, hash))));
-                    }
-                    if end - start <= 6 {
-                        // The scan reached a real closing quote, so the entire
-                        // payload is valid UTF-8. No substring of a code point.
-                        let mut bytes = [0; 6];
-                        let len = end - start;
-                        bytes[..len].copy_from_slice(&text.as_bytes()[start..end]);
-                        let lengths = len as u8 | ((units as u8) << 4);
-                        return Some(Self(Storage::Inline { bytes, lengths, hash: hash.to_ne_bytes() }));
-                    }
-                    return Some(Self::build(&text[start..end], "", units, hash));
+                    let body = &text[start..end];
+                    return Some(if len <= 6 {
+                        Self::short(body, "", units, hash)
+                    } else {
+                        Self::build(body, "", units, hash, len > JSON_PREFIX)
+                    });
                 }
                 0..=31 | b'\\' => return None,
                 _ => {
@@ -446,81 +511,94 @@ impl Str {
         let input = text.as_bytes().get(*pos..)?;
         // Two quotes and at least one escape in addition to the prefix.
         if input.len() < json_text::PREFIX + 3 || input[0] != b'"' { return None; }
-        let (body, consumed) = json_text::Text::escaped_ascii(&input[1..], limit)?;
+        let (body, consumed) = json_text::escaped_ascii(&input[1..], limit)?;
         *pos += consumed + 1;
-        Some(Self(Storage::Json(body)))
+        Some(body)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     pub(crate) fn json_decoded(len: usize, chars: impl Iterator<Item = char>) -> Option<Self> {
-        json_text::Text::decoded(len, chars).map(|text| Self(Storage::Json(text)))
+        json_text::decoded(len, chars)
     }
 
     pub(crate) fn append(&self, suffix: &str) -> Self {
+        if suffix.is_empty() { return self.clone(); }
         let (units, hash) = metrics(suffix, self.utf16_len() as u32, self.fingerprint());
-        Self::build(self, suffix, units, hash)
+        Self::build(self, suffix, units, hash, false)
     }
     pub(crate) fn concat(left: &str, right: &str) -> Self {
         let (units, hash) = metrics(left, 0, SEED);
         let (units, hash) = metrics(right, units, hash);
-        Self::build(left, right, units, hash)
+        Self::build(left, right, units, hash, false)
     }
-    /// Function descriptors cross worker boundaries. Only linked text may be
-    /// shared across owners, as the desktop text allocation uses a local Rc.
+
+    /// Only linked records can be shared between execution owners.
     pub(crate) fn into_name(self) -> std::borrow::Cow<'static, str> {
-        match &self.0 {
-            Storage::Fixed(value) => std::borrow::Cow::Borrowed(value.text),
-            _ => std::borrow::Cow::Owned(self.to_string()),
+        match self.as_fixed() {
+            Some(value) => std::borrow::Cow::Borrowed(value.text()),
+            None => std::borrow::Cow::Owned(self.to_string()),
         }
     }
 
+    #[inline]
     pub(crate) fn as_str(&self) -> &str {
-        match &self.0 {
-            Storage::Fixed(s) => s.text,
-            // SAFETY: only build() constructs Shared, by concatenating two
-            // valid UTF-8 slices after the header. No mutable access escapes.
-            Storage::Shared(s) => unsafe { std::str::from_utf8_unchecked(&s[HEADER..]) },
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Json(s) => s.text(),
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Inline { bytes, lengths, .. } => {
-                // SAFETY: json_string copies a complete UTF-8 payload and
-                // stores its byte length in the low nibble. Both are immutable.
-                unsafe { std::str::from_utf8_unchecked(&bytes[..usize::from(lengths & 15)]) }
+        match self.inline() {
+            Some(inline) => {
+                let len = ((inline.lengths >> 1) & 7) as usize;
+                // SAFETY: short copies two complete UTF-8 slices into bytes.
+                unsafe { std::str::from_utf8_unchecked(&inline.bytes[..len]) }
+            }
+            // SAFETY: the counted reference is live for the borrow. Only
+            // the disjoint header is ever changed, never a payload byte.
+            None => unsafe { record_text(self.ptr()) },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn byte_len(&self) -> usize {
+        match self.inline() {
+            Some(inline) => ((inline.lengths >> 1) & 7) as usize,
+            // SAFETY: the aligned record is live, and length is immutable.
+            None => unsafe { (*self.ptr()).len as usize },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn utf16_len(&self) -> usize {
+        match self.inline() {
+            Some(inline) => (inline.lengths >> 4) as usize,
+            // SAFETY: the aligned record is live, and units is immutable.
+            None => unsafe { (*self.ptr()).units as usize },
+        }
+    }
+
+    #[inline]
+    fn ready_hash(&self) -> Option<u32> {
+        match self.inline() {
+            Some(inline) => Some(inline.hash),
+            // SAFETY: the aligned record is live on this execution owner.
+            None => unsafe {
+                let ptr = self.ptr();
+                if (*ptr).header.flags & HASH_PENDING == 0 { Some((*ptr).hash) } else { None }
             },
         }
     }
-    /// The shared allocation includes the metric header. Computing the
-    /// charge never needs to construct a UTF-8 slice or visit the payload.
-    #[inline]
-    pub(crate) fn byte_len(&self) -> usize {
-        match &self.0 {
-            Storage::Fixed(s) => s.text.len(),
-            Storage::Shared(s) => s.len() - HEADER,
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Json(s) => s.text().len(),
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Inline { lengths, .. } => usize::from(lengths & 15),
-        }
-    }
-    pub(crate) fn utf16_len(&self) -> usize {
-        match &self.0 {
-            Storage::Fixed(s) => s.units as usize,
-            Storage::Shared(s) => u32::from_ne_bytes(s[..4].try_into().unwrap()) as usize,
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Json(s) => s.units(),
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Inline { lengths, .. } => usize::from(lengths >> 4),
-        }
-    }
+
     pub(crate) fn fingerprint(&self) -> u32 {
-        match &self.0 {
-            Storage::Fixed(s) => s.hash,
-            Storage::Shared(s) => u32::from_ne_bytes(s[4..HEADER].try_into().unwrap()),
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Json(s) => s.fingerprint(),
-            #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-            Storage::Inline { hash, .. } => u32::from_ne_bytes(*hash),
+        if let Some(hash) = self.ready_hash() {
+            return hash;
+        }
+        // SAFETY: only mortal JSON builders can publish a pending hash.
+        // A live reference holds the allocation and no other execution
+        // owner can touch these fields. Borrowed text never overlaps them.
+        unsafe {
+            let ptr = self.ptr();
+            debug_assert_eq!((*ptr).header.rc & IMMORTAL, 0);
+            let suffix = &self.as_bytes()[JSON_PREFIX..];
+            let hash = suffix.iter().copied().fold((*ptr).hash, hash_byte);
+            (*ptr).hash = hash;
+            (*ptr).header.flags &= !HASH_PENDING;
+            hash
         }
     }
 }
@@ -543,7 +621,7 @@ impl Borrow<str> for Str {
 impl From<&str> for Str {
     fn from(s: &str) -> Self {
         let (units, hash) = metrics(s, 0, SEED);
-        Self::build(s, "", units, hash)
+        Self::build(s, "", units, hash, false)
     }
 }
 impl From<String> for Str {
@@ -568,13 +646,14 @@ impl fmt::Display for Str {
 }
 impl PartialEq for Str {
     fn eq(&self, other: &Self) -> bool {
+        if self.ptr() == other.ptr() && self.inline().is_none() { return true; }
         if self.byte_len() != other.byte_len() { return false; }
-        if self.as_ptr() == other.as_ptr() { return true; }
-        #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-        if matches!(self.0, Storage::Json(_)) || matches!(other.0, Storage::Json(_)) {
-            return self.as_str() == other.as_str();
+        if let (Some(a), Some(b)) = (self.ready_hash(), other.ready_hash()) {
+            if a != b { return false; }
         }
-        self.fingerprint() == other.fingerprint() && self.as_str() == other.as_str()
+        // Pending hashes should stay lazy. Even two equal complete hashes
+        // can collide, so always compare the bytes when still undecided.
+        self.as_str() == other.as_str()
     }
 }
 impl Eq for Str {}
@@ -604,6 +683,75 @@ text_eq!(String);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reference_bytes_match_the_native_view_on_all_three_paths() {
+        static RECORD: FixedText<7> = FixedText::new("x\0🚀!");
+        static LINK: FixedString = FixedString::from_record(&RECORD);
+        let literal = Str::fixed(&LINK);
+        let local = Str::from("x\0🚀!");
+        let copy = local.clone();
+        assert_eq!(literal, local);
+        assert_eq!(literal.ptr().cast_const(), ptr::from_ref(&RECORD).cast());
+        assert_eq!(literal.as_ptr(), RECORD.bytes.as_ptr());
+        assert_eq!(literal.utf16_len(), 5);
+        assert_eq!(literal.as_fixed(), Some(LINK));
+        assert_eq!(local.as_fixed(), None);
+        assert_eq!(copy.as_ptr(), local.as_ptr());
+        // SAFETY: the aligned records remain live throughout the inspection.
+        unsafe {
+            assert_eq!((*local.ptr()).header.rc, 2);
+            drop(copy);
+            assert_eq!((*local.ptr()).header.rc, 1);
+            assert_eq!(local.as_ptr(), local.ptr().add(1).cast());
+            assert_eq!((*local.ptr()).hash, RECORD.header.hash);
+        }
+        drop(literal.clone());
+        assert_eq!(RECORD.header.header.rc, IMMORTAL);
+
+        let small = Str::short("\0", "🚀!", 4, metrics("\0🚀!", 0, SEED).1);
+        assert_eq!(small.as_fixed(), None);
+        let inline = small.inline().unwrap();
+        assert_eq!(inline.lengths, 1 | 6 << 1 | 4 << 4);
+        assert_eq!(&inline.bytes, "\0🚀!".as_bytes());
+        assert_eq!(inline.reserved, 0);
+        assert_eq!(inline.hash, metrics("\0🚀!", 0, SEED).1);
+        assert_eq!(small.clone(), Str::from("\0🚀!"));
+    }
+
+    #[test]
+    fn json_hash_stays_pending_during_equality_and_preserves_the_free_layout() {
+        let body = "🎵".repeat(crate::MAX_STRING_BYTES / 4);
+        let input = format!("\"{body}\"");
+        let json = Str::json_string(&input, &mut 0, body.len()).unwrap();
+        let reference = Str::from(body);
+        let copy = json.clone();
+        let borrowed = json.as_str();
+        assert_eq!(json, reference);
+        assert_eq!(json.ready_hash(), None);
+        // SAFETY: json retains the same live record while the copy fills its cache.
+        let before = unsafe { (*json.ptr()).header.flags };
+        assert!(kernel::allocation_bytes(before) >= size_of::<StrHeader>() + reference.len());
+        assert_eq!(copy.fingerprint(), reference.fingerprint());
+        assert_eq!(json.ready_hash(), Some(reference.fingerprint()));
+        assert_eq!(borrowed, copy.as_str());
+        assert_eq!(unsafe { (*json.ptr()).header.flags }, before & !HASH_PENDING);
+
+        let mut pos = 0;
+        assert!(Str::json_string(&input, &mut pos, reference.len() - 1).is_none());
+        assert_eq!(pos, 0);
+    }
+
+    #[test]
+    fn oversized_rust_conversions_retain_the_length_for_quota_checks() {
+        for len in [crate::MAX_STRING_BYTES + 1, 3 * crate::MAX_STRING_BYTES] {
+            let value = Str::from("x".repeat(len));
+            assert_eq!(value.byte_len(), len);
+            assert_eq!(value.utf16_len(), len);
+            assert_eq!(value.clone().as_ptr(), value.as_ptr());
+            assert!(kernel::uvm_kernel_alloc_str(ptr::null_mut(), len as u32, 0).is_null());
+        }
+    }
+
     #[test]
     fn escaped_ascii_starts_at_the_cached_hash_prefix() {
         for len in [15, 16, 17, 32] {
@@ -656,7 +804,7 @@ mod tests {
             let input = format!("  \"{text}\",");
             let mut pos = 2;
             let actual = Str::json_string(&input, &mut pos, text.len()).unwrap();
-            assert_eq!(matches!(actual.0, Storage::Inline { .. }), text.len() <= 6);
+            assert_eq!(actual.inline().is_some(), text.len() <= 6);
             let copy = actual.clone();
             drop(input);
             assert_eq!(copy.append("!"), format!("{text}!"));
@@ -779,11 +927,11 @@ mod tests {
 
     #[test]
     fn immutable_text_shares_storage_and_metrics() {
-        static LINKED: FixedString = FixedString::from_image(b"xxhello", 2, 5);
+        static LINKED: FixedString = FixedString::from_record(&FixedText::<5>::from_image(b"xxhello", 2));
         let literal = Str::fixed(&LINKED);
-        assert_eq!(literal.byte_len(), LINKED.text.len());
+        assert_eq!(literal.byte_len(), LINKED.text().len());
         assert_eq!(Str::from("").byte_len(), 0);
-        assert_eq!(literal.as_ptr(), LINKED.text.as_ptr());
+        assert_eq!(literal.as_ptr(), LINKED.text().as_ptr());
         assert_eq!(literal, Str::from("hello"));
         for text in ["", "hello", "é", "豆", "\u{1f680}", "e\u{301}\u{1f680}"] {
             let joined = literal.append(text);

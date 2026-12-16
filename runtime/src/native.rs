@@ -111,7 +111,7 @@ pub struct ExternalState {
 fn value_type(value: &Value) -> Option<Type> {
     match value {
         Value::Null => Some(Type::Void),
-        Value::Number(_) | Value::Primitive(_) => Some(Type::Number),
+        Value::Number(_) | Value::Primitive(..) => Some(Type::Number),
         Value::Bool(_) => Some(Type::Boolean),
         Value::String(_) => Some(Type::String),
         Value::Buffer(_) | Value::ArrayBuffer(_) | Value::ByteView(_) => Some(Type::Buffer),
@@ -143,9 +143,9 @@ fn external(
                 argument.kind = 1;
                 argument.number = *number;
             }
-            Value::Primitive(number) => {
+            Value::Primitive(k, bits) => {
                 argument.kind = 1;
-                argument.number = number.lossless_number()?;
+                argument.number = bits.unpack(*k).lossless_number()?;
             }
             Value::Bool(value) => {
                 argument.kind = 2;
@@ -864,12 +864,12 @@ mod tests {
     };
     #[test]
     fn primitive_native_number_arguments_require_lossless_representation() {
-        let small = Value::Primitive(super::super::primitives::Primitive::new(1, 255).unwrap());
+        let small = Value::primitive(super::super::primitives::Primitive::new(1, 255).unwrap());
         assert_eq!(
             external(&NUMBER_ECHO, &[&small], &mut ExternalState::default()).unwrap(),
             Value::Number(255.)
         );
-        let wide = Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap());
+        let wide = Value::primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap());
         assert!(
             external(&NUMBER_ECHO, &[&wide], &mut ExternalState::default())
                 .unwrap_err()

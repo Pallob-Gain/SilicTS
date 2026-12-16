@@ -4012,3 +4012,9 @@ The targeted checks passed for six AOT cases including the helper table, eleven 
 ### NG4 scheduler evidence (2026-12-16)
 
 Count a fast repeat only on actual direct entry. The isolated async-handoff probe measures adjacent completion and waiter selection without charging the timer sleep. Use the profiling counters handoff-pick and handoff-active over matched samples after warm-up. They bound the possible benefit of bypassing selection, without proving a single waiter. Keep NG4.3 and NG4.4 conditional on board evidence. Seven focused runtime checks with profiling and threading and the isolated host probe passed.
+
+### NG5-B1 runtime slots and strings (2026-12-16)
+
+Switch Value to fixed discriminants with a separate kind byte and four-byte-aligned primitive payload. Check the actual optional slots in const evaluation, including the empty tag and bit patterns. Match the existing 32-byte LP64 stride. Strings use counted or immortal headers with immutable UTF-8 storage and inline JSON values up to six bytes. Other short producers keep sharing pending board evidence. Keep exact temporary lengths until quota rejection.
+
+Focused scalar, fixed text, kernel and await tests passed with threading and profiling. Application calls remain on v9. The intermediate literal promotion requires replacement with aligned image records before the combined firmware check.

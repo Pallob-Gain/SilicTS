@@ -158,7 +158,7 @@ fn canonical_bits(kind: u8, bits: u64) -> bool {
 }
 fn value_bits(value: &Value, kind: u8) -> Option<u64> {
     match value {
-        Value::Primitive(value) if value.kind == kind => Some(value.bits),
+        Value::Primitive(k, bits) if *k == kind => Some(bits.0),
         Value::Number(value) if kind == 11 => Some(value.to_bits()),
         Value::Bool(value) if kind == 12 => Some(u64::from(*value)),
         _ => None,
@@ -234,7 +234,7 @@ impl Packed {
         match kind {
             11 => Value::Number(f64::from_bits(bits)),
             12 => Value::Bool(bits != 0),
-            _ => Value::Primitive(Primitive { kind, bits }),
+            _ => Value::primitive(Primitive { kind, bits }),
         }
     }
     pub fn set(&mut self, index: usize, value: &Value) -> bool {
@@ -506,7 +506,7 @@ impl Mixed {
         PropertyValue::Owned(match field.kind {
             11 => Value::Number(f64::from_bits(bits)),
             12 => Value::Bool(bits != 0),
-            kind => Value::Primitive(Primitive { kind, bits }),
+            kind => Value::primitive(Primitive { kind, bits }),
         })
     }
     // Preflight generic writes with the same rules as set(), before a
@@ -572,10 +572,10 @@ mod tests {
         assert_eq!(layout.byte_len(), 32);
         let mut data = Packed::new(layout);
         let values = [
-            Value::Primitive(Primitive::new(1, 255).unwrap()),
+            Value::primitive(Primitive::new(1, 255).unwrap()),
             Value::Bool(true),
-            Value::Primitive(Primitive::new(7, u64::MAX).unwrap()),
-            Value::Primitive(Primitive::new(9, 0x8000_0000).unwrap()),
+            Value::primitive(Primitive::new(7, u64::MAX).unwrap()),
+            Value::primitive(Primitive::new(9, 0x8000_0000).unwrap()),
             Value::Number(-0.0),
         ];
         for (index, value) in values.iter().enumerate() {
@@ -601,7 +601,7 @@ mod tests {
             let initial = match kind {
                 11 => Value::Number(0.0),
                 12 => Value::Bool(false),
-                _ => Value::Primitive(Primitive::new(kind, 0).unwrap()),
+                _ => Value::primitive(Primitive::new(kind, 0).unwrap()),
             };
             assert!(data.push("value", &initial));
             assert!(data.scalar_kind_at(0, kind));

@@ -28,7 +28,7 @@ pub(crate) fn length(target: &Value) -> Result<Value> {
 fn numeric(index: &Value) -> Result<f64> {
     match index {
         Value::Number(n) => Ok(*n),
-        Value::Primitive(n) => Ok(n.float()),
+        Value::Primitive(k, bits) => Ok(bits.unpack(*k).float()),
         Value::String(key) => array_index(key)
             .map(|n| n as f64)
             .ok_or_else(|| "expected a canonical sequence index".into()),
@@ -38,9 +38,10 @@ fn numeric(index: &Value) -> Result<f64> {
 
 #[cold]
 fn bounds_error(index: &Value, length: usize) -> String {
-    if let Value::Primitive(n) = index {
+    if let Value::Primitive(k, bits) = index {
+        let n = bits.unpack(*k);
         if matches!(n.kind, 7 | 8) {
-            return panic::wide_index(*n, length);
+            return panic::wide_index(n, length);
         }
     }
     match numeric(index) {
@@ -50,7 +51,8 @@ fn bounds_error(index: &Value, length: usize) -> String {
 }
 
 fn position(target: &Value, index: &Value, optional: bool) -> Result<Option<usize>> {
-    if let Value::Primitive(n) = index {
+    if let Value::Primitive(k, bits) = index {
+        let n = bits.unpack(*k);
         if n.kind <= 8 {
             let position = n.integer_index();
             if position.is_some() || !optional {
@@ -61,7 +63,7 @@ fn position(target: &Value, index: &Value, optional: bool) -> Result<Option<usiz
     let n = if optional {
         // Match Number(index) and Math.trunc in the legacy at() lowering.
         let raw = match index {
-            Value::Primitive(n) => n.float(),
+            Value::Primitive(k, bits) => bits.unpack(*k).float(),
             _ => number(index)?,
         };
         let offset = if raw.is_nan() { 0.0 } else { raw.trunc() };
@@ -216,16 +218,16 @@ mod tests {
         let list = registry
             .new_array(vec![Some(N(12.0)), Some(Undefined), None, Some(N(34.0))], 0)
             .unwrap();
-        let last = Value::Primitive(Primitive::new(1, 3).unwrap());
+        let last = Value::primitive(Primitive::new(1, 3).unwrap());
         for index in [N(3.0), text("3"), last] {
             assert_eq!(read(&list, &index, false).unwrap().number().unwrap(), 34.0);
         }
-        let wide = Value::Primitive(Primitive::new(7, u64::MAX).unwrap());
+        let wide = Value::primitive(Primitive::new(7, u64::MAX).unwrap());
         assert_eq!(
             read(&list, &wide, false).unwrap_err(),
             "panic: index 18446744073709551615 outside sequence of length 4"
         );
-        let last = Value::Primitive(Primitive::new(6, u32::MAX as u64).unwrap());
+        let last = Value::primitive(Primitive::new(6, u32::MAX as u64).unwrap());
         assert_eq!(read(&list, &last, true).unwrap().number().unwrap(), 34.0);
         assert!(matches!(read(&list, &N(1.0), false), Ok(Undefined)));
         assert!(matches!(read(&list, &N(2.0), true), Ok(Undefined)));

@@ -298,7 +298,7 @@ impl Builder {
                     Value::Null => Node::Null,
                     Value::Bool(value) => Node::Bool(*value),
                     Value::Number(value) => Node::Number(*value),
-                    Value::Primitive(value) => Node::Primitive(*value),
+                    Value::Primitive(k, bits) => Node::Primitive(bits.unpack(*k)),
                     Value::Date(time) => Node::Date(**time),
                     Value::String(text) => {
                         if text.len() > MAX_LEAF_BYTES {
@@ -373,7 +373,7 @@ impl Frozen {
             Node::Null => Value::Null,
             Node::Bool(value) => Value::Bool(value),
             Node::Number(value) => Value::Number(value),
-            Node::Primitive(value) => Value::Primitive(value),
+            Node::Primitive(value) => Value::primitive(value),
             Node::String(span) => Value::String(block.text(span).into()),
             Node::Buffer(span) => Value::Buffer(Rc::from(block.bytes(span))),
             Node::Date(time) => Value::Date(Rc::new(time)),
@@ -445,7 +445,7 @@ impl Frozen {
         }
         match key {
             Value::String(key) => Ok(self.get_str(key)),
-            Value::Number(_) | Value::Primitive(_) => Ok(self.get_str(&key.display())),
+            Value::Number(_) | Value::Primitive(..) => Ok(self.get_str(&key.display())),
             _ => Err("property keys require strings or numbers".into()),
         }
     }
@@ -528,7 +528,7 @@ impl Frozen {
                     (Node::Bool(a), Value::Bool(b)) => a == *b,
                     (Node::Null, Value::Null) | (Node::Undefined, Value::Undefined) => true,
                     // Fixed-width numbers compare across kinds; keep ordinary equality.
-                    (_, Value::Primitive(_)) | (Node::Primitive(_), _) => self.child(**node) == *needle,
+                    (_, Value::Primitive(..)) | (Node::Primitive(_), _) => self.child(**node) == *needle,
                     (Node::Number(_) | Node::String(_) | Node::Bool(_) | Node::Null | Node::Undefined, _) => false,
                     _ => self.child(**node) == *needle,
                 }

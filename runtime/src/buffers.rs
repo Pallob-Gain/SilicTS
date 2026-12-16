@@ -374,7 +374,7 @@ impl Registry {
                         self.view(backing.clone(), kind, offset, length)
                     }
                     _ if kind == 9 => Err("DataView requires an ArrayBuffer".into()),
-                    Value::Number(_) | Value::Primitive(_) | Value::Null => {
+                    Value::Number(_) | Value::Primitive(..) | Value::Null => {
                         self.owned(kind, index(args[1], 0)?, other)
                     }
                     source => {
@@ -511,7 +511,7 @@ impl Registry {
                     };
                     // Check the value once even when the selected range is empty.
                     let value = if let Some(kind) = primitive_kind(target.kind) {
-                        Value::Primitive(super::primitives::convert(kind, &value)?)
+                        Value::primitive(super::primitives::convert(kind, &value)?)
                     } else {
                         Value::Number(value.number()?)
                     };
@@ -908,14 +908,15 @@ fn string(v: &Value) -> Result<&str> {
 /// entirely integer on MCUs without binary64 hardware. Other kinds retain the
 /// original Number boundary, including precision-loss errors for wide integers.
 fn indexed_position(value: &Value, length: usize, checked: bool) -> Result<Option<usize>> {
-    if let Value::Primitive(value) = value {
+    if let Value::Primitive(k, bits) = value {
+        let value = bits.unpack(*k);
         if (1..=6).contains(&value.kind) {
             return Ok(value.integer_index().filter(|&index| index < length));
         }
         if checked && matches!(value.kind, 7 | 8) {
             return match value.integer_index().filter(|&index| index < length) {
                 Some(index) => Ok(Some(index)),
-                None => Err(crate::typed::panic::wide_index(*value, length)),
+                None => Err(crate::typed::panic::wide_index(value, length)),
             };
         }
     }
@@ -1222,7 +1223,7 @@ pub(super) fn read_numeric_at(
     let target = numeric_target(target)?;
     let kind = numeric_kind(kind)?;
     let offset = match offset {
-        Value::Primitive(n) if n.kind == 5 && n.bits < usize::MAX as u64 => n.bits as usize,
+        Value::Primitive(5, bits) if bits.0 < usize::MAX as u64 => bits.0 as usize,
         _ => numeric_offset(target, offset)?,
     };
     let width = numeric_bounds(target, kind, offset)?;
@@ -1292,7 +1293,7 @@ fn read_value(bytes: &[u8], kind: usize, little: bool) -> Result<Value> {
                 bytes.len() - 1 - index
             }] = *byte;
         }
-        Ok(Value::Primitive(super::primitives::Primitive::new(
+        Ok(Value::primitive(super::primitives::Primitive::new(
             kind,
             u64::from_le_bytes(raw),
         )?))
@@ -1589,7 +1590,7 @@ mod tests {
     }
 
     fn primitive(kind: u8, bits: u64) -> Value {
-        Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap())
+        Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap())
     }
 
     #[test]

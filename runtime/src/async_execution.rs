@@ -123,7 +123,7 @@ impl Machine<'_> {
                     | Value::Null
                     | Value::Bool(_)
                     | Value::Number(_)
-                    | Value::Primitive(_)
+                    | Value::Primitive(..)
             )
         }
         let next = if kernel.operation == 2 {
@@ -171,7 +171,7 @@ impl Machine<'_> {
             let (kind, bits) = match &result {
                 Value::Number(value) => (11, value.to_bits()),
                 Value::Bool(value) => (12, u64::from(*value)),
-                Value::Primitive(value) => (value.kind, value.bits),
+                Value::Primitive(k, bits) => (*k, bits.0),
                 _ => return DECLINED,
             };
             if !borrowed.properties.scalar_kind_at(slot, kind) { return DECLINED; }
@@ -186,7 +186,7 @@ impl Machine<'_> {
                 match &result {
                     Value::Number(value) if *expected == 11 => value.to_bits(),
                     Value::Bool(value) if *expected == 12 => u64::from(*value),
-                    Value::Primitive(value) if *expected == u32::from(value.kind) => value.bits,
+                    Value::Primitive(k, bits) if *expected == u32::from(*k) => bits.0,
                     _ => return DECLINED,
                 }
             } else { 0 };
@@ -416,7 +416,7 @@ impl Machine<'_> {
         }
         let value = match result.tag {
             1..=10 => primitives::Primitive::new(result.tag as u8, result.bits)
-                .map(Value::Primitive)
+                .map(Value::primitive)
                 .map_err(Into::into),
             11 => Ok(Value::Number(f64::from_bits(result.bits))),
             12 if result.bits <= 1 => Ok(Value::Bool(result.bits != 0)),
@@ -895,14 +895,14 @@ impl Machine<'_> {
             // Releasing an old managed value here could invalidate the
             // collector and storage checks performed for a scalar repeat.
             if !matches!(self.registers.get(destination),
-                Some(None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Undefined | Value::Null)))
+                Some(None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Undefined | Value::Null)))
             {
                 return false;
             }
             match self.registers.get(operand) {
                 Some(Some(Value::Number(n))) => Some(Value::Number(*n)),
                 Some(Some(Value::Bool(b))) => Some(Value::Bool(*b)),
-                Some(Some(Value::Primitive(v))) => Some(Value::Primitive(*v)),
+                Some(Some(Value::Primitive(k, bits))) => Some(Value::Primitive(*k, *bits)),
                 Some(Some(Value::Undefined)) => Some(Value::Undefined),
                 Some(Some(Value::Null)) => Some(Value::Null),
                 _ => return false,
@@ -996,7 +996,7 @@ impl Machine<'_> {
         } else {
             let input = register(&self.registers, operand)?;
             match input {
-                Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Undefined | Value::Null => {
+                Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Undefined | Value::Null => {
                     // Like DISCARD, the clean edge back to this site cannot
                     // create roots or charge storage. Publish the live result
                     // before the job checkpoint, including when a == b.
@@ -1292,7 +1292,7 @@ impl Machine<'_> {
                 // Never replace an old managed owner before its ordinary resume.
                 // A real Promise keeps its identity and its reaction ordering.
                 let scalar = |v: &Value| matches!(v,
-                    Value::Number(_) | Value::Bool(_) | Value::Primitive(_) | Value::Null | Value::Undefined);
+                    Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined);
                 let in_slot = (scalar(&input) || await_reference(&input)
                     || matches!(input, Value::String(_) | Value::Buffer(_)))
                     && self.registers[a].as_ref().is_none_or(scalar);
@@ -1392,7 +1392,7 @@ impl Machine<'_> {
                     Value::Null => 0.,
                     Value::Bool(b) => f64::from(b),
                     Value::Number(n) => n,
-                    Value::Primitive(n) => n.lossless_number()?,
+                    Value::Primitive(k, bits) => bits.unpack(k).lossless_number()?,
                     _ => return Err("unsupported Date constructor value".into()),
                 })))
             }

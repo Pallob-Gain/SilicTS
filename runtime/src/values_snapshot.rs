@@ -36,12 +36,12 @@ fn scalar_bytes(value: &Value) -> usize {
             }
         }
         Value::Number(number) if *number == 0.0 && number.is_sign_negative() => 2,
-        Value::Primitive(number)
-            if number.kind >= 9 && number.float() == 0.0 && number.float().is_sign_negative() =>
+        Value::Primitive(k, bits)
+            if *k >= 9 && bits.unpack(*k).float().to_bits() == (-0.0f64).to_bits() =>
         {
             2
         }
-        Value::Number(_) | Value::Primitive(_) => value.display().len(),
+        Value::Number(_) | Value::Primitive(..) => value.display().len(),
         Value::String(text) => encoded_string_bytes(text),
         _ => unreachable!(),
     }
@@ -103,7 +103,7 @@ impl Preflight {
             | Value::Null
             | Value::Bool(_)
             | Value::Number(_)
-            | Value::Primitive(_)
+            | Value::Primitive(..)
             | Value::String(_) => self.bytes += scalar_bytes(value),
             Value::Object(reference) => {
                 let id = Rc::as_ptr(reference) as usize;
@@ -160,7 +160,7 @@ fn copy(registry: &mut Registry, source: &Value, other: usize) -> Result<Value> 
         | Value::Bool(_)
         | Value::String(_)
         | Value::Number(_)
-        | Value::Primitive(_) => source.clone(),
+        | Value::Primitive(..) => source.clone(),
         Value::Object(reference) => {
             let output = registry.new_object(None, other)?;
             let source = reference.borrow();
@@ -314,21 +314,20 @@ mod tests {
             number(f64::INFINITY),
             number(f64::NEG_INFINITY),
             number(f64::MAX),
-            Value::Primitive(
+            Value::primitive(
                 super::super::super::primitives::Primitive::new(9, u64::from(0.1f32.to_bits()))
                     .unwrap(),
             ),
-            Value::Primitive(super::super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
-            Value::Primitive(
+            Value::primitive(super::super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
+            Value::primitive(
                 super::super::super::primitives::Primitive::new(8, i64::MIN as u64).unwrap(),
             ),
         ] {
             let copy = registry.snapshot(&value, 0).unwrap();
             match (copy, value) {
                 (Value::Number(a), Value::Number(b)) => assert_eq!(a.to_bits(), b.to_bits()),
-                (Value::Primitive(a), Value::Primitive(b)) => {
-                    assert_eq!(a.kind, b.kind);
-                    assert_eq!(a.bits, b.bits);
+                (Value::Primitive(ka, a), Value::Primitive(kb, b)) => {
+                    assert_eq!((ka, a.0), (kb, b.0));
                 }
                 _ => panic!("snapshot changed numeric kind"),
             }
@@ -364,15 +363,15 @@ mod tests {
                 bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
                 let width = super::super::super::primitives::width(kind).unwrap();
                 let raw = bits & (u64::MAX >> (64 - width));
-                let source = Value::Primitive(
+                let source = Value::primitive(
                     super::super::super::primitives::Primitive::new(kind, raw).unwrap(),
                 );
                 let copied = registry.snapshot(&source, 0).unwrap();
-                let Value::Primitive(copied) = copied else {
+                let Value::Primitive(k, copied) = copied else {
                     panic!("numeric kind changed")
                 };
-                assert_eq!(copied.kind, kind);
-                assert_eq!(copied.bits, raw, "kind={kind}");
+                assert_eq!(k, kind);
+                assert_eq!({ copied.0 }, raw, "kind={kind}");
             }
         }
     }

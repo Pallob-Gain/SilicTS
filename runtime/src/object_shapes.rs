@@ -953,7 +953,7 @@ mod tests {
             &mut fields,
             Property::data(
                 "a".into(),
-                Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
+                Value::primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap()),
             ),
         );
         shapes.push(&mut fields, field("b", 3.0));
@@ -966,7 +966,7 @@ mod tests {
         assert!(!fields.is_packed());
         assert_eq!(
             fields.get(0).unwrap().value.as_ref(),
-            &Value::Primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap())
+            &Value::primitive(super::super::primitives::Primitive::new(7, u64::MAX).unwrap())
         );
         assert_eq!(
             fields.get(1).unwrap().value.as_ref(),

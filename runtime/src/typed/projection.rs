@@ -508,7 +508,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                         cursor.skip_finite(*kind == 9).ok()?;
                         Value::Undefined
                     } else if let Some(primitive) = cursor.primitive_number(*kind) {
-                        Value::Primitive(primitive)
+                        Value::primitive(primitive)
                     } else {
                         // Exponent notation can be valid for a float.
                         let at = cursor.pos;

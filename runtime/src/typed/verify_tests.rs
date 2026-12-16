@@ -438,7 +438,7 @@ fn uvm38_tag_test_uses_the_live_value_even_when_boxed_or_aliased() {
         Value::Undefined,
     ];
     for kind in 1..=10 {
-        values.push(Value::Primitive(Primitive::new(kind, 1).unwrap()));
+        values.push(Value::primitive(Primitive::new(kind, 1).unwrap()));
     }
     for (tag, value) in values.iter().enumerate() {
         let bit = 1usize << tag;
@@ -484,7 +484,7 @@ fn uvm38_unbox_mismatch_is_fatal_at_the_original_pc_even_in_profiling_mode() {
     for (input, tag) in [
         (Value::Number(1.0), 15),
         (
-            Value::Primitive(Primitive::new(10, 1.0f64.to_bits()).unwrap()),
+            Value::primitive(Primitive::new(10, 1.0f64.to_bits()).unwrap()),
             1,
         ),
         (Value::Null, 5),
@@ -592,7 +592,7 @@ fn typed_primitive_width_and_comparison_checks_are_exact() {
             ],
             3,
         );
-        let constants = [Value::Primitive(Primitive::new(kind, 1).unwrap())];
+        let constants = [Value::primitive(Primitive::new(kind, 1).unwrap())];
         let rep = Rep::decode(5 + kind as usize).unwrap();
         f.register_reps = Some(Box::new([rep, rep, Rep::Bool]));
         verify_registers(&f, &constants).unwrap();

@@ -96,7 +96,7 @@ fn slot(key: &Value, mask: usize) -> usize {
     let word = match key {
         Value::String(s) => s.fingerprint(),
         Value::Number(value) => number_hash(value.to_bits()),
-        Value::Primitive(value) => number_hash(value.float().to_bits()),
+        Value::Primitive(k, bits) => number_hash(bits.unpack(*k).float().to_bits()),
         Value::Object(o) => Rc::as_ptr(o) as usize as u32,
         Value::Array(a) => Rc::as_ptr(a) as usize as u32,
         Value::Buffer(data) => data.as_ptr() as usize as u32,
@@ -160,7 +160,7 @@ impl Table {
             // Only primitives can also equal a number here. Every possible
             // stored key (0..=65535) is exactly representable in binary64.
             return match key {
-                Value::Primitive(p) => self.find_number(p.float()),
+                Value::Primitive(k, bits) => self.find_number(bits.unpack(*k).float()),
                 _ => None,
             };
         }
@@ -187,7 +187,7 @@ impl Table {
                 Value::Number(n) => same_number(n.to_bits(), bits),
                 // A primitive key may compare equal across representations.
                 // In particular a rounded 64-bit integer hash is not proof.
-                Value::Primitive(_) => same_value_zero(stored, &Value::Number(key)),
+                Value::Primitive(..) => same_value_zero(stored, &Value::Number(key)),
                 _ => false,
             },
         )
@@ -392,19 +392,20 @@ fn same_number(a: u64, b: u64) -> bool {
 fn same_value_zero(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => same_number(a.to_bits(), b.to_bits()),
-        (Value::Primitive(a), Value::Primitive(b)) if a.kind == b.kind => match a.kind {
+        (Value::Primitive(ka, a), Value::Primitive(kb, b)) if ka == kb => match *ka {
             9 => {
-                let (x, y) = (a.bits as u32, b.bits as u32);
+                let (x, y) = (a.0 as u32, b.0 as u32);
                 x == y || (x | y) & 0x7fff_ffff == 0
                     || (x & 0x7fff_ffff > f32::INFINITY.to_bits() && y & 0x7fff_ffff > f32::INFINITY.to_bits())
             }
-            10 => same_number(a.bits, b.bits),
-            _ => a.bits == b.bits,
+            10 => same_number(a.0, b.0),
+            _ => a.0 == b.0,
         },
-        (Value::Primitive(p), Value::Number(n)) | (Value::Number(n), Value::Primitive(p))
-            if p.kind == 10 => same_number(p.bits, n.to_bits()),
+        (Value::Primitive(10, p), Value::Number(n)) | (Value::Number(n), Value::Primitive(10, p)) => {
+            same_number(p.0, n.to_bits())
+        }
         (Value::String(left), Value::String(right)) => left == right,
-        (Value::Primitive(_), _) | (_, Value::Primitive(_)) => left == right
+        (Value::Primitive(..), _) | (_, Value::Primitive(..)) => left == right
             || (super::primitives::is_nan(left) && super::primitives::is_nan(right)),
         _ => left == right,
     }
@@ -412,14 +413,15 @@ fn same_value_zero(left: &Value, right: &Value) -> bool {
 fn canonical_key(value: &Value) -> Value {
     match value {
         Value::Number(n) => Value::Number(if n.to_bits() == (-0.0f64).to_bits() { 0.0 } else { *n }),
-        Value::Primitive(p) => {
-            let mut key = *p;
+        Value::Primitive(k, bits) => {
+            let p = bits.unpack(*k);
+            let mut key = p;
             if (p.kind == 9 && p.bits == (-0.0f32).to_bits() as u64)
                 || (p.kind == 10 && p.bits == (-0.0f64).to_bits())
             {
                 key.bits = 0;
             }
-            Value::Primitive(key)
+            Value::primitive(key)
         }
         value => value.clone(),
     }
@@ -495,7 +497,7 @@ fn project_lookup<const OP: usize>(table: &Table, found: Option<usize>) -> Value
 fn project(value: &Value) -> Value {
     match value {
         Value::Number(n) => Value::Number(*n),
-        Value::Primitive(p) => Value::Primitive(*p),
+        Value::Primitive(k, bits) => Value::Primitive(*k, *bits),
         Value::Undefined => Value::Undefined,
         _ => value.clone(),
     }
@@ -1281,7 +1283,7 @@ mod tests {
             f64::from_bits(1), f64::from_bits(0x8000_0000_0000_0001),
             f64::from_bits(0x7ff0_0000_0000_0001), f64::from_bits(0xfff8_0000_0000_0042),
         ];
-        let primitive = |kind, bits| Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
+        let primitive = |kind, bits| Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
         let single = |n: f64| primitive(9, (n as f32).to_bits() as u64);
         let double = |n: f64| primitive(10, n.to_bits());
         for a in samples {
@@ -1406,7 +1408,7 @@ mod tests {
             registry.table_set(table, &number(i as f64), &number(i as f64), 0).unwrap();
         }
         assert!(table.borrow().slots.is_empty());
-        let primitive = |kind, bits| Value::Primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
+        let primitive = |kind, bits| Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
         for i in 0..256 {
             assert_eq!(lookup::<161>(&owner, &primitive(1, i)).unwrap(), number(i as f64));
         }
@@ -1567,7 +1569,7 @@ mod tests {
             assert_eq!(table.borrow().find_number(124.), Some(122));
             assert_eq!(table.borrow().find_number(124.5), None);
             assert_eq!(table.borrow().find(&text("2")), None);
-            let key = Value::Primitive(super::super::primitives::Primitive::new(1, 124).unwrap());
+            let key = Value::primitive(super::super::primitives::Primitive::new(1, 124).unwrap());
             registry.table_set(table, &key, &number(8.), 0).unwrap();
             assert_eq!(table.borrow().order, KeyOrder::Sorted);
             assert_eq!(lookup::<161>(&owner, &number(124.)).unwrap(), number(8.));

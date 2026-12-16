@@ -7,7 +7,7 @@ impl Object {
     }
 }
 fn object_like(value:&Value)->bool {
-    !matches!(value,Value::Undefined|Value::Null|Value::Bool(_)|Value::Number(_)|Value::Primitive(_)|Value::String(_)|Value::Symbol(_)) && {
+    !matches!(value,Value::Undefined|Value::Null|Value::Bool(_)|Value::Number(_)|Value::Primitive(..)|Value::String(_)|Value::Symbol(_)) && {
         #[cfg(any(not(target_os="espidf"),feature="bigint"))]
         if matches!(value,Value::BigInt(_)){return false;}
         true

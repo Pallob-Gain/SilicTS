@@ -107,12 +107,12 @@ fn native_scalar_field_bridge_preserves_exact_kind_bits_and_declines_without_eff
         (Value::Number(f64::NAN), 11, f64::NAN.to_bits()),
         (Value::Bool(true), 12, 1),
         (
-            Value::Primitive(primitives::Primitive::new(7, 9_007_199_254_740_993).unwrap()),
+            Value::primitive(primitives::Primitive::new(7, 9_007_199_254_740_993).unwrap()),
             7,
             9_007_199_254_740_993,
         ),
         (
-            Value::Primitive(primitives::Primitive::new(9, 1).unwrap()),
+            Value::primitive(primitives::Primitive::new(9, 1).unwrap()),
             9,
             1,
         ),
@@ -260,7 +260,7 @@ fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
     with_machine(|m| {
         let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("value".into(), 7)]).unwrap());
         let object = m.native.values.new_record(layout, 0).unwrap();
-        let initial = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+        let initial = Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
         m.native
             .values
             .set(&object, "value".into(), initial, 0)
@@ -277,7 +277,7 @@ fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
             unreachable!()
         };
         assert!(reference.borrow().properties.is_packed());
-        let updated = Value::Primitive(primitives::Primitive::new(7, 7).unwrap());
+        let updated = Value::primitive(primitives::Primitive::new(7, 7).unwrap());
         m.assign(2, updated.clone()).unwrap();
         assert_eq!(m.try_property_call(1, 4, 3 << 16), OK);
         assert_eq!(

@@ -2,10 +2,27 @@
 use super::{Result, Value};
 use std::cmp::Ordering;
 
-// ESP32-S3 uses two word accesses for a 64-bit payload. Word alignment
-// lets the tag and kind precede those words in a 16-byte Value. The LLVM
-// scalar-field lease promises at most four-byte alignment for this slot.
-// BigInt has its own 8-aligned payload, so packing here buys nothing there.
+// Slot payloads start at byte four. Always copy the inner word by value,
+// never borrow it as a u64 with stronger alignment.
+#[repr(C, packed(4))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Bits(pub u64);
+
+impl Bits {
+    #[inline]
+    pub(super) const fn unpack(self, kind: u8) -> Primitive {
+        Primitive { kind, bits: self.0 }
+    }
+}
+
+impl Value {
+    #[inline]
+    pub(super) const fn primitive(value: Primitive) -> Self {
+        Self::Primitive(value.kind, Bits(value.bits))
+    }
+}
+
+// Standalone arithmetic and promise operands retain their existing layout.
 #[cfg_attr(all(target_os = "espidf", not(feature = "bigint")), repr(C, packed(4)))]
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Primitive {
@@ -129,8 +146,8 @@ impl Primitive {
 
 fn numeric(value: &Value) -> Option<Numeric> {
     match value {
-        Value::Primitive(v) if v.kind <= 8 => Some(Numeric::Integer(v.integer())),
-        Value::Primitive(v) => Some(Numeric::Float(v.float())),
+        Value::Primitive(k, b) if *k <= 8 => Some(Numeric::Integer(b.unpack(*k).integer())),
+        Value::Primitive(k, b) => Some(Numeric::Float(b.unpack(*k).float())),
         Value::Number(v) => Some(Numeric::Float(*v)),
         _ => None,
     }
@@ -201,9 +218,9 @@ fn string_integer(text: &str) -> Result<i128> {
 }
 pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
     width(kind).ok_or("invalid primitive numeric kind")?;
-    if let Value::Primitive(v) = value {
-        if v.kind == kind {
-            return Ok(*v);
+    if let Value::Primitive(k, bits) = value {
+        if *k == kind {
+            return Ok(bits.unpack(kind));
         }
     }
     if kind >= 9 {
@@ -213,7 +230,7 @@ pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
                 .parse::<f64>()
                 .map_err(|_| "invalid primitive floating string")?,
             Value::Number(n) => *n,
-            Value::Primitive(v) => v.float(),
+            Value::Primitive(k, b) => b.unpack(*k).float(),
             _ => {
                 return Err(
                     "primitive conversion requires a number, primitive or numeric string".into(),
@@ -232,9 +249,9 @@ pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
     let (min, max) = bounds(kind);
     let integer = match value {
         Value::String(s) => string_integer(s)?,
-        Value::Primitive(v) if v.kind <= 8 => v.integer(),
+        Value::Primitive(k, b) if *k <= 8 => b.unpack(*k).integer(),
         Value::Number(n) => checked_float_integer(*n, min, max)?,
-        Value::Primitive(v) => checked_float_integer(v.float(), min, max)?,
+        Value::Primitive(k, b) => checked_float_integer(b.unpack(*k).float(), min, max)?,
         _ => {
             return Err(
                 "primitive conversion requires a number, primitive or numeric string".into(),
@@ -267,27 +284,28 @@ pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>
         return Err("invalid primitive operation".into());
     }
     if op == 0 {
-        return convert(kind, left).map(Value::Primitive);
+        return convert(kind, left).map(Value::primitive);
     }
-    let Value::Primitive(left) = left else {
+    let Value::Primitive(lk, lhs) = left else {
         return Err("primitive operation requires a typed operand".into());
     };
-    if left.kind != kind {
+    if *lk != kind {
         return Err("primitive numeric kind mismatch".into());
     }
+    let left = lhs.unpack(kind);
     let right = if unary(op) {
-        *left
+        left
     } else {
-        let Some(Value::Primitive(right)) = right else {
+        let Some(Value::Primitive(rk, rhs)) = right else {
             return Err("primitive operation requires a typed operand".into());
         };
-        if right.kind != kind {
+        if *rk != kind {
             return Err("primitive numeric kind mismatch".into());
         }
-        *right
+        rhs.unpack(kind)
     };
     if matches!(op, 12..=14) {
-        let order = compare(&Value::Primitive(*left), &Value::Primitive(right));
+        let order = compare(&Value::primitive(left), &Value::primitive(right));
         return Ok(Value::Bool(match op {
             12 => order == Some(Ordering::Equal),
             13 => order == Some(Ordering::Less),
@@ -324,7 +342,7 @@ pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>
             };
             r.to_bits()
         };
-        return Ok(Value::Primitive(Primitive { kind, bits }));
+        return Ok(Value::Primitive(kind, Bits(bits)));
     }
     let a = left.bits;
     let b = right.bits;
@@ -361,14 +379,14 @@ pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>
         }
         _ => unreachable!(),
     };
-    Ok(Value::Primitive(Primitive::wrapped(kind, bits)))
+    Ok(Value::primitive(Primitive::wrapped(kind, bits)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     fn n(kind: u8, text: &str) -> Value {
-        Value::Primitive(convert(kind, &Value::String(text.into())).unwrap())
+        Value::primitive(convert(kind, &Value::String(text.into())).unwrap())
     }
     fn op(kind: u8, op: usize, a: &Value, b: &Value) -> Value {
         operation(kind, op, a, Some(b)).unwrap()

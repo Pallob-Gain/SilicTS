@@ -151,7 +151,7 @@ fn primitive_abi_preserves_exact_bits_and_guards_kind_without_side_effects() {
     let wide = primitives::Primitive::new(7, u64::MAX).unwrap();
     with_machine(
         vec![
-            Some(Value::Primitive(wide)),
+            Some(Value::primitive(wide)),
             Some(Value::String("old".into())),
         ],
         0,
@@ -166,14 +166,14 @@ fn primitive_abi_preserves_exact_bits_and_guards_kind_without_side_effects() {
             assert_eq!(uvm_aot_set_primitive(ctx, 1, 7, bits), OK);
             assert_eq!(machine.register_strings, 0);
             assert!(
-                matches!(machine.registers[1],Some(Value::Primitive(value)) if value.kind==7 && value.bits==u64::MAX)
+                matches!(machine.registers[1],Some(Value::Primitive(7, bits)) if bits.0 == u64::MAX)
             );
             assert_eq!(machine.metrics.instructions, 0);
             assert_eq!(uvm_aot_set_primitive(ctx, 1, 1, 256), TRAP);
         },
     );
     let mut package = crate::tests::fixture();
-    package.constants.push(Value::Primitive(wide));
+    package.constants.push(Value::primitive(wide));
     assert!(matches!(
         package.aot_ir().constants.last(),
         Some(Constant::Primitive {
@@ -185,7 +185,7 @@ fn primitive_abi_preserves_exact_bits_and_guards_kind_without_side_effects() {
     package
         .constants
         .last_mut()
-        .map(|value| *value = Value::Primitive(primitives::Primitive::new(8, u64::MAX).unwrap()));
+        .map(|value| *value = Value::primitive(primitives::Primitive::new(8, u64::MAX).unwrap()));
     assert_ne!(
         package.aot_ir().fingerprint,
         before,
@@ -198,18 +198,18 @@ fn primitive_instruction_dispatch_runs_conversions_and_wrapping_arithmetic() {
     with_machine(vec![Some(Value::Number(255.)), None, None], 0, |machine| {
         assert_eq!(machine.perform::<60>(1, 0, 1), OK);
         assert!(
-            matches!(machine.registers[1],Some(Value::Primitive(value)) if value.kind==1 && value.bits==255)
+            matches!(machine.registers[1],Some(Value::Primitive(1, bits)) if bits.0 == 255)
         );
         assert_eq!(
             machine.set_scalar(
                 0,
-                Value::Primitive(primitives::Primitive::new(1, 1).unwrap())
+                Value::primitive(primitives::Primitive::new(1, 1).unwrap())
             ),
             OK
         );
         assert_eq!(machine.perform::<60>(2, 1, 1 | (1 << 8)), OK);
         assert!(
-            matches!(machine.registers[2],Some(Value::Primitive(value)) if value.kind==1 && value.bits==0)
+            matches!(machine.registers[2],Some(Value::Primitive(1, bits)) if bits.0 == 0)
         );
     });
 }
@@ -217,7 +217,7 @@ fn primitive_instruction_dispatch_runs_conversions_and_wrapping_arithmetic() {
 #[test]
 fn primitive_scalar_delivers_exact_results_after_assigning_the_frame_once() {
     let wide = 9_007_199_254_740_993u64;
-    let typed = |bits| Some(Value::Primitive(primitives::Primitive::new(7, bits).unwrap()));
+    let typed = |bits| Some(Value::primitive(primitives::Primitive::new(7, bits).unwrap()));
     with_machine(
         vec![typed(wide), typed(2), Some(Value::String("old".into()))], 0,
         |machine| unsafe {
@@ -250,7 +250,7 @@ fn primitive_scalar_delivers_exact_results_after_assigning_the_frame_once() {
 
 #[test]
 fn primitive_scalar_traps_leave_both_destinations_unchanged() {
-    let typed = |bits| Some(Value::Primitive(primitives::Primitive::new(1, bits).unwrap()));
+    let typed = |bits| Some(Value::primitive(primitives::Primitive::new(1, bits).unwrap()));
     for (left, op, message) in [
         (typed(8), 1 | (4 << 8) | (1 << 16), "primitive integer division by zero"),
         (Some(Value::Number(256.0)), 1, "primitive integer conversion is out of range"),
@@ -366,7 +366,7 @@ fn scalar_entry_packs_sparse_registers_and_rejects_budgeted_entry_before_writing
     registers[1] = Some(Value::Number(123.0)); // Not part of the mask.
     registers[2] = Some(Value::Bool(true));
     registers[4] = Some(Value::String("kept".into()));
-    registers[31] = Some(Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
+    registers[31] = Some(Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
     for budget in [0, 1] {
         with_machine(registers.clone(), budget, |machine| unsafe {
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();
@@ -396,7 +396,7 @@ fn scalar_entry_slots_preserve_list_order_and_check_the_resume_pc_before_writing
     registers[0] = Some(Value::Number(-0.0));
     registers[33] = Some(Value::Bool(true));
     registers[63] = Some(Value::String("kept".into()));
-    registers[127] = Some(Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
+    registers[127] = Some(Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap()));
     let functions = [function(vec![instruction(0, 0, 0, 0), instruction(16, 0, 0, 0)], 128)];
     for (budget, resume) in [(0, 1), (0, 2), (1, 0)] {
         with_function_machine(&functions, registers.clone(), budget, None, |machine| unsafe {
@@ -717,7 +717,7 @@ fn scalar_completion_publishes_bits_only_after_a_matching_successful_return() {
         function(vec![instruction(33, 1, 1, 1 << 16), instruction(16, 1, 0, 0)], 2),
         function(vec![instruction(16, 0, 0, 0)], 1),
     ];
-    let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+    let wide = Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
     for (value, tag, expected) in [
         (Value::Number(-0.0), 11, Ok((-0.0f64).to_bits())),
         (Value::Bool(false), 12, Ok(0)),
@@ -989,7 +989,7 @@ fn counted_callback_charges_only_executed_work_and_rejects_invalid_counts() {
     let functions = [function(vec![instruction(16, 0, 0, 0); 5], 1)];
     for work in [0, 3, 5, 6] {
         with_function_machine(&functions, vec![None], 0, Some(&compiled), |m| {
-            let arg = Value::Primitive(primitives::Primitive::new(7, work).unwrap());
+            let arg = Value::primitive(primitives::Primitive::new(7, work).unwrap());
             let result = m.try_scalar_call(0, std::slice::from_ref(&arg)).unwrap();
             if work == 0 || work > 5 {
                 assert!(result.is_err());
@@ -1012,7 +1012,7 @@ fn raw_scalar_layout_is_stable_and_guards_preserve_exact_bits() {
     assert_eq!(std::mem::offset_of!(RawScalar, tag), 8);
     assert_eq!(std::mem::offset_of!(RawScalar, reserved), 12);
     let compiled = scalar_table(echo_scalar, 7);
-    let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+    let wide = Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
     with_compiled_machine(vec![None], 0, Some(&compiled), |machine| {
         assert!(machine.try_scalar_call(0, &[Value::Number(1.0)]).is_none());
         assert!(machine.try_scalar_call(0, &[]).is_none());
@@ -1116,7 +1116,7 @@ fn scalar_callbacks_pack_only_declared_arguments() {
 #[test]
 fn scalar_adapters_keep_cancellation_depth_and_canonical_result_checks() {
     let compiled = scalar_table(echo_scalar, 7);
-    let wide = Value::Primitive(primitives::Primitive::new(7, 1).unwrap());
+    let wide = Value::primitive(primitives::Primitive::new(7, 1).unwrap());
     with_compiled_machine(vec![None], 0, Some(&compiled), |machine| {
         machine.base_depth = 31;
         assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());
@@ -1220,7 +1220,7 @@ fn existing_scalar_array_slots_preserve_bounds_and_growth_invalidates_them() {
         machine
             .assign(
                 2,
-                Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap()),
+                Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap()),
             )
             .unwrap();
         let bound = machine.native.retained_storage_bytes();
@@ -1722,7 +1722,7 @@ fn scalar_call_graph_adapter_charges_expanded_work_and_declines_before_nested_de
     kernel.instructions = 7;
     kernel.return_pc = 2;
     kernel.depth = 3;
-    let wide = Value::Primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
+    let wide = Value::primitive(primitives::Primitive::new(7, u64::MAX).unwrap());
     with_compiled_machine(vec![None], 0, Some(&compiled), |machine| {
         machine.base_depth = 29;
         assert!(machine.try_scalar_call(0, &[wide.clone()]).is_none());

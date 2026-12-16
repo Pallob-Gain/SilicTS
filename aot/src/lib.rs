@@ -1613,7 +1613,7 @@ fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Re
     }
     out.push_str("    ],\n    strings: &[\n");
     for (start, len) in spans {
-        writeln!(out, "        uvm_runtime::aot::FixedString::from_image(FIXED_IMAGE, {start}, {len}),").unwrap();
+        writeln!(out, "        uvm_runtime::aot::FixedString::from_record(&uvm_runtime::aot::FixedText::<{len}>::from_image(FIXED_IMAGE, {start})),").unwrap();
     }
     out.push_str("    ],\n    layouts: &[\n");
     out.push_str(&layouts);

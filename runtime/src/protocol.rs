@@ -117,9 +117,9 @@ fn state_scalar(value: &Value) -> Scalar {
         Value::Null => Scalar::Null,
         Value::Bool(value) => Scalar::Bool(*value),
         Value::Number(value) => Scalar::Number(*value),
-        Value::Primitive(value) => Scalar::Primitive {
-            kind: value.kind,
-            bits: value.bits,
+        Value::Primitive(k, bits) => Scalar::Primitive {
+            kind: *k,
+            bits: bits.0,
         },
         other => Scalar::Text(other.display()),
     }

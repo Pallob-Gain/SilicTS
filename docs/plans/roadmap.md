@@ -114,6 +114,13 @@ rules; drop elision, decision D7). Each stage changes AGENTS.md and the specific
 in the same change as its code ([rule 7 of section 6](#6-the-typed-native-route-p-s1a-s1c-s2a-s2d-s3as3b-s4-s5));
 the analysis lists the exact sentences under each stage.
 
+### Native layout correction (2026-12-16)
+
+The runtime layout check found that the desktop heap record already has three
+pointer words. Its slot stride is 32 bytes. Encode the actual width in the
+target fingerprint to avoid a new heap indirection. Keep 16 bytes on ESP32-S3
+without BigInt and 24 with it. Rebuild typed artifacts from their packages.
+
 ### Principles for the NG stages
 
 - **Start with established implementations.** Prefer standard Rust containers,

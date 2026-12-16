@@ -154,7 +154,7 @@ impl<const N: usize> FixedConstants<N> {
                     Value::String(Str::fixed(text))
                 }
                 4 => Value::Undefined,
-                5 => Value::Primitive(Primitive {
+                5 => Value::primitive(Primitive {
                     kind: read(bytes, &mut at, 1) as u8,
                     bits: read(bytes, &mut at, 8),
                 }),
@@ -252,7 +252,7 @@ mod tests {
             1, 0, 4, 0, 0, 1, 0, 0, 1, 0,
             42,
         ];
-        static STRINGS: &[FixedString] = &[FixedString::from_image(IMAGE, IMAGE.len() - 18, 1)];
+        static STRINGS: &[FixedString] = &[FixedString::from_record(&crate::text::FixedText::<1>::from_image(IMAGE, IMAGE.len() - 18))];
         static POOL: FixedConstants<5> = FixedConstants::from_image(IMAGE, STRINGS);
         let linked = POOL.linked();
         assert_eq!(linked.prefix.bytes, IMAGE.len() - 17);
@@ -355,7 +355,7 @@ mod tests {
             3, 5, 0, 0, 0, 0, 240, 159, 152, 128,
             4, 5, 7, 255, 255, 255, 255, 255, 255, 255, 255, 9, 1, 0, 0, 0, 0, 42,
         ];
-        static STRINGS: &[FixedString] = &[FixedString::from_image(IMAGE, 35, 5)];
+        static STRINGS: &[FixedString] = &[FixedString::from_record(&crate::text::FixedText::<5>::from_image(IMAGE, 35))];
         static POOL: FixedConstants<7> = FixedConstants::from_image(IMAGE, STRINGS);
         let linked = POOL.linked();
         assert_eq!(linked.prefix.bytes, IMAGE.len() - 17);
@@ -365,7 +365,7 @@ mod tests {
         assert!(matches!(linked.values[2], Value::Bool(true)));
         assert!(matches!(&linked.values[3], Value::String(s) if s.utf16_len() == 3));
         assert!(matches!(linked.values[4], Value::Undefined));
-        assert!(matches!(linked.values[5], Value::Primitive(Primitive { kind: 7, bits: u64::MAX })));
+        assert!(matches!(linked.values[5], Value::Primitive(7, crate::primitives::Bits(u64::MAX))));
         assert!(matches!(linked.values[6], Value::Symbol(1)));
     }
 }

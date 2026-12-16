@@ -50,7 +50,7 @@ fn restore_scalar(kind: u8, bits: u64) -> Value {
     match kind {
         11 => Value::Number(f64::from_bits(bits)),
         12 => Value::Bool(bits != 0),
-        _ => Value::Primitive(super::primitives::Primitive { kind, bits }),
+        _ => Value::primitive(super::primitives::Primitive { kind, bits }),
     }
 }
 
@@ -152,7 +152,7 @@ impl PromiseState {
         match value {
             Value::Number(value) => Self::Number { value, handled },
             Value::Bool(value) => Self::Bool { value, handled },
-            Value::Primitive(value) => Self::Primitive { value, handled },
+            Value::Primitive(k, bits) => Self::Primitive { value: bits.unpack(k), handled },
             Value::Null => Self::Empty { null: true, handled },
             Value::Undefined => Self::Empty { null: false, handled },
             Value::String(value) => Self::String { value, handled },
@@ -267,11 +267,11 @@ impl SavedSlot {
             Some(Value::Promise(_)) => Self::PROMISE,
             Some(Value::Number(_)) => 11,
             Some(Value::Bool(_)) => 12,
-            Some(Value::Primitive(p)) => match p.kind {
-                1 | 2 if p.bits <= u8::MAX as u64 => p.kind,
-                3 | 4 if p.bits <= u16::MAX as u64 => p.kind,
-                5 | 6 | 9 if p.bits <= u32::MAX as u64 => p.kind,
-                7 | 8 | 10 => p.kind,
+            Some(Value::Primitive(k, bits)) => match *k {
+                1 | 2 if bits.0 <= u8::MAX as u64 => *k,
+                3 | 4 if bits.0 <= u16::MAX as u64 => *k,
+                5 | 6 | 9 if bits.0 <= u32::MAX as u64 => *k,
+                7 | 8 | 10 => *k,
                 _ => 0,
             },
             _ => 0,
@@ -1313,7 +1313,7 @@ pub(super) fn settlement(p: &Rc<RefCell<Promise>>) -> Settlement {
         PromiseState::Pending { .. } | PromiseState::Adopt { .. } => Settlement::Pending,
         PromiseState::Number { value, .. } => Settlement::Fulfilled(Value::Number(*value)),
         PromiseState::Bool { value, .. } => Settlement::Fulfilled(Value::Bool(*value)),
-        PromiseState::Primitive { value, .. } => Settlement::Fulfilled(Value::Primitive(*value)),
+        PromiseState::Primitive { value, .. } => Settlement::Fulfilled(Value::primitive(*value)),
         PromiseState::Empty { null, .. } => Settlement::Fulfilled(if *null { Value::Null } else { Value::Undefined }),
         PromiseState::String { value, .. } => Settlement::Fulfilled(Value::String(value.clone())),
         PromiseState::Buffer { value, .. } => Settlement::Fulfilled(Value::Buffer(value.clone())),
@@ -1398,7 +1398,7 @@ mod tests {
             Value::Number(-0.0),
             Value::Number(f64::from_bits(0x7ff8_0000_0000_1234)),
             Value::Bool(true),
-            Value::Primitive(crate::primitives::Primitive::new(8, u64::MAX).unwrap()),
+            Value::primitive(crate::primitives::Primitive::new(8, u64::MAX).unwrap()),
         ] {
             let expected = crate::aot::scalar_parts(&value);
             let closure = Callable::closure(7, &[Some(value)]);
@@ -1472,11 +1472,11 @@ mod tests {
             let start = 20 + 10 * i;
             for (index, slot) in registers[start..start + 10].iter_mut().enumerate() {
                 let bits = if index % 2 == 0 { high } else { index as u64 };
-                *slot = Some(Value::Primitive(Primitive::new((i + 1) as u8, bits).unwrap()));
+                *slot = Some(Value::primitive(Primitive::new((i + 1) as u8, bits).unwrap()));
             }
         }
         // An out-of-contract internal value cannot silently narrow.
-        registers[120..122].fill(Some(Value::Primitive(Primitive { kind: 1, bits: 256 })));
+        registers[120..122].fill(Some(Value::primitive(Primitive { kind: 1, bits: 256 })));
         registers[123..180].fill(Some(Value::Undefined));
         registers[180] = Some(Value::String("saved".into()));
         registers[181] = Some(Value::Cell(cell.clone()));
@@ -1510,9 +1510,9 @@ mod tests {
         for bits in [1, 8, 16, 32, 64] {
             let value = match bits {
                 1 => Value::Bool(true),
-                8 => Value::Primitive(crate::primitives::Primitive::new(1, 255).unwrap()),
-                16 => Value::Primitive(crate::primitives::Primitive::new(3, 65535).unwrap()),
-                32 => Value::Primitive(crate::primitives::Primitive::new(9, 1 << 31).unwrap()),
+                8 => Value::primitive(crate::primitives::Primitive::new(1, 255).unwrap()),
+                16 => Value::primitive(crate::primitives::Primitive::new(3, 65535).unwrap()),
+                32 => Value::primitive(crate::primitives::Primitive::new(9, 1 << 31).unwrap()),
                 _ => Value::Number(42.0),
             };
             let registers = vec![Some(value); 96];
@@ -1546,7 +1546,7 @@ mod tests {
             ((0..96).map(|i| Some(if i % 2 == 0 {
                 Value::Number(1.0)
             } else {
-                Value::Primitive(crate::primitives::Primitive::new(7, 1).unwrap())
+                Value::primitive(crate::primitives::Primitive::new(7, 1).unwrap())
             })).collect(), true),
         ] {
             let ptr = registers.as_ptr();
@@ -1992,11 +1992,11 @@ mod tests {
             Value::Number(-0.0),
             Value::Bool(false),
             Value::Bool(true),
-            Value::Primitive(Primitive {
+            Value::primitive(Primitive {
                 kind: 7,
                 bits: u64::MAX,
             }),
-            Value::Primitive(Primitive {
+            Value::primitive(Primitive {
                 kind: 9,
                 bits: 0x8000_0000,
             }),
@@ -2032,8 +2032,8 @@ mod tests {
                 match (&input, observed) {
                     (Value::Number(a), Value::Number(b)) => assert_eq!(a.to_bits(), b.to_bits()),
                     (Value::Bool(a), Value::Bool(b)) => assert_eq!(*a, b),
-                    (Value::Primitive(a), Value::Primitive(b)) => {
-                        assert_eq!((a.kind, a.bits), (b.kind, b.bits))
+                    (Value::Primitive(ka, a), Value::Primitive(kb, b)) => {
+                        assert_eq!((*ka, a.0), (kb, b.0))
                     }
                     _ => panic!("settlement changed the scalar type"),
                 }

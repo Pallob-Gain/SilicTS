@@ -4,11 +4,10 @@
 
 The host and firmware builders generate this layout contract for verified UVM38.
 Application functions still use [the v9 calling convention](aot-abi-v9.md). The
-only live v10 runtime records at this stage are the kernel headers and private
-string builders. Generated application code must continue to use v9 helpers for
-ordinary values. The slot, invocation, buffer and view rows below reserve the
-layout for subsequent stages. Direct reads require checks against each actual
-runtime type first. Do not cast the current Rust value enum to a v10 slot.
+runtime uses the kernel string headers and the pinned slot tags. Compilation
+checks the offsets and stride of the actual numeric slots and the empty tag.
+The invocation, buffer and view rows are reserved for subsequent stages.
+Generated code must use helpers until each access and its lifetime are proved.
 
 ## Build and verification
 
@@ -70,7 +69,7 @@ system heap. Flash records require four-byte alignment, heap records eight.
   A matching hash still requires a byte comparison. The borrowed view of
   inline text expires as soon as the slot moves or changes.
 
-## Reserved direct-access layouts
+## Direct-access layouts
 
 Let P be pointer bytes. A string reference has a pointer-sized word and
 eight extra bytes. An even word points to a string header. An odd first byte
@@ -88,11 +87,12 @@ hash starts at byte 8.
 | 7, 8, 9 | P | buffer, backing or view pointer |
 
 Strides are 16 bytes on 32-bit targets without BigInt and 24 with BigInt
-or on the 64-bit host. Read primitive bits by value. Never form an unaligned
+and 32 bytes on the 64-bit host. A closed heap object holds a slice pointer
+and a descriptor pointer, a total of three machine words before the tag.
+Read primitive bits by value. Never form an unaligned
 Rust reference to the inner word. Check the tag before reading a kind unless
-the verifier proved definite assignment and representation. The runtime must
-prove that empty slots cannot match a documented tag before enabling direct
-access. A primitive's representation code is 5 plus its kind.
+the verifier proved definite assignment and representation. The target compiler checks that an empty slot has a readable first byte
+outside tags 1–9. A primitive's representation code is 5 plus its kind.
 
 | Record | Fields and byte offsets |
 | --- | --- |

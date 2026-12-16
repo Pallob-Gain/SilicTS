@@ -61,7 +61,7 @@ impl<T: KernelObject> KRef<T> {
     /// one reference transferred to this handle. All owners must obey the
     /// header counting protocol. No outstanding borrow may alias a write.
     #[inline]
-    pub unsafe fn from_raw(ptr: NonNull<T>) -> Self {
+    pub const unsafe fn from_raw(ptr: NonNull<T>) -> Self {
         Self(ptr, PhantomData)
     }
 
@@ -141,15 +141,41 @@ pub extern "C" fn uvm_kernel_alloc_str(
     let wanted = (len as usize)
         .saturating_add(spare_hint as usize)
         .min(crate::MAX_STRING_BYTES);
+    alloc_str(len, wanted)
+}
+
+// Infallible Rust conversions can construct an invalid temporary *before*
+// register assignment rejects it, for example lossy UTF-8 expands each bad
+// byte to three. Preserve that error path and its true byte length. Never
+// allow this exception through the generated builder or an application slot.
+pub(crate) fn private_str(len: usize) -> KRef<StrHeader> {
+    assert!(len <= isize::MAX as usize - size_of::<StrHeader>() - (ALIGN - 1));
+    let len = u32::try_from(len).expect("string exceeds the addressable ABI length");
+    let raw = alloc_str(len, len as usize);
+    let Some(ptr) = NonNull::new(raw) else {
+        std::alloc::handle_alloc_error(Layout::from_size_align(string_bytes(len as usize), ALIGN).unwrap())
+    };
+    // SAFETY: this new allocation holds one count and an initialized header.
+    // The caller must initialize UTF-8 and metrics before publishing a Str.
+    unsafe { KRef::from_raw(ptr) }
+}
+
+#[inline]
+fn alloc_str(len: u32, wanted: usize) -> *mut StrHeader {
     let mut bytes = string_bytes(wanted);
     let required = string_bytes(len as usize);
     loop {
-        // SAFETY: bytes is a nonzero multiple of 8, bounded by the const
-        // assertion above. This layout is recovered from flags at release.
-        let ptr =
-            unsafe { alloc(Layout::from_size_align_unchecked(bytes, ALIGN)) }.cast::<StrHeader>();
+        let layout = Layout::from_size_align(bytes, ALIGN).expect("invalid text allocation");
+        // SAFETY: this layout covers at least one complete header.
+        let ptr = unsafe { alloc(layout) }.cast::<StrHeader>();
         if !ptr.is_null() {
-            let flags = ((bytes / ALIGN) << 2) as u16;
+            // An over-limit temporary is exact-sized, never edited, and
+            // always rejected before publication. Zero denotes this case.
+            let flags = if len as usize > crate::MAX_STRING_BYTES {
+                0
+            } else {
+                ((bytes / ALIGN) << 2) as u16
+            };
             // SAFETY: the fresh block is aligned and holds at least StrHeader.
             unsafe {
                 ptr.write(StrHeader {
@@ -181,8 +207,20 @@ thread_local! { static FREES: std::cell::Cell<usize> = const { std::cell::Cell::
 /// release may call this function, after all payload borrows have ended.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_kernel_free(ptr: *mut c_void, kind: u16, flags: u16) {
-    let bytes = allocation_bytes(flags);
-    if ptr.is_null() || kind != STRING || bytes < size_of::<StrHeader>() {
+    if ptr.is_null() || kind != STRING {
+        return;
+    }
+    let mut bytes = allocation_bytes(flags);
+    if bytes == 0 {
+        // SAFETY: an exact over-limit temporary never changes length.
+        // Immortal records cannot reach the last-owner free path.
+        let len = unsafe { (*ptr.cast::<StrHeader>()).len as usize };
+        if len <= crate::MAX_STRING_BYTES {
+            return;
+        }
+        bytes = string_bytes(len);
+    }
+    if bytes < size_of::<StrHeader>() {
         return;
     }
     // SAFETY: the caller supplies the original capacity flags, so the

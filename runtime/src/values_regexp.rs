@@ -157,7 +157,7 @@ pub(super) fn regexp_scalar(value: &Value) -> bool {
         Value::Undefined
             | Value::Null
             | Value::Number(_)
-            | Value::Primitive(_)
+            | Value::Primitive(..)
             | Value::Bool(_)
             | Value::String(_)
     )

@@ -32,7 +32,7 @@ test('AOT target headers, LLVM types and Rust registrations agree on all active 
 	for (const [target, source, bytes, stride] of [
 		['xtensa-esp-elf', 'console.log(1)', 4, 16],
 		['xtensa-esp-elf', 'console.log(42n)', 4, 24],
-		['x86_64-unknown-linux-gnu', 'console.log(1)', 8, 24],
+		['x86_64-unknown-linux-gnu', 'console.log(1)', 8, 32],
 	]) {
 		await writeFile(input, compileSource(source, { fileName: join(dir, 'input.ts'), target: 'desktop', packageVersion: 38 }));
 		const result = run(['--emit-llvm', llvm, '--target-triple', target, '--emit-layout', header, '--emit-registration', rust]);

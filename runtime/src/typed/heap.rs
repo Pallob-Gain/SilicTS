@@ -370,7 +370,7 @@ impl ObjRef {
         Ok(match kind {
             11 => Value::Number(f64::from_bits(bits)),
             12 => Value::Bool(bits != 0),
-            _ => Value::Primitive(Primitive { kind, bits }),
+            _ => Value::primitive(Primitive { kind, bits }),
         })
     }
 }
@@ -638,7 +638,7 @@ mod tests {
             assert_eq!(item.access("flag", 12, None).unwrap(), Value::Bool(i % 2 == 1));
             assert_eq!(
                 item.access("tick", 7, None).unwrap(),
-                Value::Primitive(Primitive::new(7, u64::MAX - i as u64).unwrap())
+                Value::primitive(Primitive::new(7, u64::MAX - i as u64).unwrap())
             );
             assert_eq!(item.access("x", 11, None).unwrap(), Value::Number(i as f64));
             drop(item);
@@ -680,9 +680,9 @@ mod tests {
             Layout::new(vec![("a".into(), 1), ("flag".into(), 12), ("n".into(), 7)]).unwrap(),
         );
         let inputs = [
-            Some(Value::Primitive(Primitive::new(1, 7).unwrap())),
+            Some(Value::primitive(Primitive::new(1, 7).unwrap())),
             Some(Value::Bool(true)),
-            Some(Value::Primitive(Primitive::new(7, u64::MAX).unwrap())),
+            Some(Value::primitive(Primitive::new(7, u64::MAX).unwrap())),
         ];
         let a = heap.allocate(&layout, &inputs).unwrap();
         let alias = a.clone();
@@ -692,7 +692,7 @@ mod tests {
         alias.access("a", 1, Some(255)).unwrap();
         assert_eq!(
             a.access("a", 1, None).unwrap(),
-            Value::Primitive(Primitive::new(1, 255).unwrap())
+            Value::primitive(Primitive::new(1, 255).unwrap())
         );
         assert_eq!(a.access("flag", 12, None).unwrap(), Value::Bool(true));
         assert_eq!(a.access("n", 7, None).unwrap(), inputs[2].clone().unwrap());

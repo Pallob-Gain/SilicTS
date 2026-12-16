@@ -104,11 +104,9 @@ pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
         layout_version: 10,
         pointer_bytes,
         features,
-        stride: if p == 4 && features & BIGINT == 0 {
-            16
-        } else {
-            24
-        },
+        // A closed heap object holds a slice Rc and a descriptor Rc. On
+        // LP64 these three words plus the tag need 32 bytes, not 24.
+        stride: if p == 8 { 32 } else if features & BIGINT == 0 { 16 } else { 24 },
         tag_number: 1,
         tag_bool: 2,
         tag_string: 3,
@@ -197,8 +195,63 @@ const _: () = {
     assert!(offset_of!(StrHeader, hash) == TARGET.str_hash as usize);
 };
 
-// Check the bytes a future direct load will observe without assuming that
-// today's private v9 Value already has the documented v10 representation.
+// Validate the actual enum and its optional register representation on each
+// target. No generated load can depend on rustc's choice of a particular
+// empty discriminant. Const evaluation must be able to read the first byte
+// of None, and that byte must not be any of the public slot tags.
+const _: () = {
+    use crate::{Value, primitives::Bits};
+    use core::mem::{ManuallyDrop, align_of};
+    const fn tag(value: Option<Value>) -> u8 {
+        let value = ManuallyDrop::new(value);
+        // SAFETY: an uninitialized or unreadable tag fails constant evaluation.
+        unsafe { core::ptr::from_ref(&value).cast::<u8>().read() }
+    }
+    assert!(size_of::<Value>() == TARGET.stride as usize);
+    assert!(size_of::<Option<Value>>() == size_of::<Value>());
+    assert!(align_of::<Option<Value>>() == align_of::<Value>());
+    let empty = tag(None) as u32;
+    assert!(empty == 0 || empty > TARGET.tag_byte_view);
+    assert!(tag(Some(Value::Uninitialized)) == 16);
+    assert!(tag(Some(Value::Undefined)) as u32 == TARGET.tag_undefined);
+    assert!(tag(Some(Value::Null)) as u32 == TARGET.tag_null);
+    assert!(tag(Some(Value::Bool(true))) as u32 == TARGET.tag_bool);
+    assert!(tag(Some(Value::Number(1.0))) as u32 == TARGET.tag_number);
+    assert!(tag(Some(Value::Primitive(7, Bits(0)))) as u32 == TARGET.tag_primitive);
+
+    static LABEL: crate::text::FixedString = crate::text::FixedString::from_record(
+        &crate::text::FixedText::<1>::new("a"),
+    );
+    assert!(tag(Some(Value::String(crate::text::Str::fixed(&LABEL)))) as u32 == TARGET.tag_string);
+
+    // Each repr(u8) enum variant has a C-layout payload prefixed by the tag.
+    #[repr(C)]
+    struct Payload<T>(u8, T);
+    #[repr(C)]
+    struct Primitive(u8, u8, Bits);
+    assert!(offset_of!(Payload<f64>, 1) == TARGET.number_offset as usize);
+    assert!(offset_of!(Payload<bool>, 1) == TARGET.bool_offset as usize);
+    assert!(offset_of!(Payload<crate::text::Str>, 1) == TARGET.string_offset as usize);
+    assert!(offset_of!(Primitive, 1) == TARGET.primitive_kind as usize);
+    assert!(offset_of!(Primitive, 2) == TARGET.primitive_bits as usize);
+    assert!(size_of::<Bits>() == 8 && align_of::<Bits>() == 4);
+
+    // Check payloads in Some as well. These reads are evaluated by the
+    // target compiler and emit no code or data on the MCU.
+    let number = ManuallyDrop::new(Some(Value::Number(-0.0)));
+    let scalar = ManuallyDrop::new(Some(Value::Primitive(8, Bits(0xfedc_ba98_7654_3210))));
+    let flag = ManuallyDrop::new(Some(Value::Bool(true)));
+    // SAFETY: read only initialized fields through raw byte pointers.
+    unsafe {
+        let n = core::ptr::from_ref(&number).cast::<u8>();
+        assert!(n.add(TARGET.number_offset as usize).cast::<f64>().read().to_bits() == (-0.0f64).to_bits());
+        let p = core::ptr::from_ref(&scalar).cast::<u8>();
+        assert!(p.add(TARGET.primitive_kind as usize).read() == 8);
+        assert!(p.add(TARGET.primitive_bits as usize).cast::<Bits>().read().0 == 0xfedc_ba98_7654_3210);
+        assert!(core::ptr::from_ref(&flag).cast::<u8>().add(TARGET.bool_offset as usize).read() == 1);
+    }
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,7 +261,7 @@ mod tests {
         let small = abi10(4, 0);
         let wide = abi10(4, BIGINT);
         let host = abi10(8, BIGINT);
-        assert_eq!((small.stride, wide.stride, host.stride), (16, 24, 24));
+        assert_eq!((small.stride, wide.stride, host.stride), (16, 24, 32));
         assert_eq!((small.invocation_size, host.invocation_size), (28, 40));
         assert_eq!((small.view_size, host.view_size), (28, 40));
         assert_eq!((small.primitive_kind, host.primitive_bits), (1, 4));
