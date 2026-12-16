@@ -16,6 +16,7 @@ import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layou
 import { firmwareHeapCmake, validateFirmwareHeapCommands, mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { withHostLock } from './host-lock.mjs';
+import { asyncTrialDumpArgs, asyncTrialFragment, asyncTrialPlacement, asyncTrialRecord } from './firmware-async-iram.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
@@ -141,7 +142,7 @@ async function files(directory, extension = '.c') {
 		const file=join(directory,entry.name);if(entry.isDirectory())result.push(...await files(file,extension));else if(entry.name.endsWith(extension))result.push(file);
 	}return result;
 }
-async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[]) {
+async function generateProject(directory,tools,native,rustLibrary,object,features,board,console,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,nativeImports,pathPrefixes=[],asyncTrial) {
 	const {gui,network}=features;
 	const component=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	if(consoleInput)component.defines.push('UVM_CONSOLE_INPUT');
@@ -202,7 +203,8 @@ async function generateProject(directory,tools,native,rustLibrary,object,feature
 	if(usbDfu)includes.push(join(root,'platforms/esp32s3/main/usb-dfu'));
 	// Pinned IDF 5.5.1 header enumeration adapter; the C file guards this version.
 	if(component.defines.includes('UVM_WITH_HTTP_SERVER'))includes.push(join(tools.env.IDF_PATH,'components/esp_http_server/src'),join(tools.env.IDF_PATH,'components/esp_http_server/src/port/esp32'));
-	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES ${component.requires.join(' ')})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE ${[...component.defines,...native.defines].map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
+	if(asyncTrial)await writeFile(join(main,'uvm_async_hot.lf'),asyncTrialFragment(asyncTrial));
+	await writeFile(join(main,'CMakeLists.txt'),`# uVM generated firmware component.\nidf_component_register(SRCS\n${sources.map(quote).join('\n')}\nINCLUDE_DIRS ${includes.map(quote).join(' ')}\nREQUIRES ${component.requires.join(' ')}${asyncTrial?'\nLDFRAGMENTS "uvm_async_hot.lf"':''})\ntarget_compile_definitions(\${COMPONENT_LIB} PRIVATE ${[...component.defines,...native.defines].map(quote).join(' ')})\ntarget_compile_options(\${COMPONENT_LIB} PRIVATE -Wno-error)\nadd_prebuilt_library(uvm_rust ${quote(rustLibrary)} REQUIRES main newlib pthread vfs)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE uvm_rust ${object?quote(object):''})\n`);
 	if(touchProfileSources.length)await appendFile(join(main,'CMakeLists.txt'),`# Touch counters only: preserve selected source fingerprints and omit function instrumentation.\nset_property(SOURCE ${touchProfileSources.map(quote).join(' ')} APPEND PROPERTY COMPILE_DEFINITIONS UVM_PROFILE)\n`);
 	if(decoderDependency)await appendFile(join(main,'CMakeLists.txt'),`# Selected native MP3/AAC only; no registry, simple decoder or whole-archive linkage.\nadd_prebuilt_library(silicts_audio_decoders ${quote(decoderDependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_audio_decoders)\n`);
 	if(videoDependency)await appendFile(join(main,'CMakeLists.txt'),`# Native JPEG decoder only; section garbage collection omits the encoder.\nadd_prebuilt_library(silicts_video_decoder ${quote(videoDependency.library)} REQUIRES main)\ntarget_link_libraries(\${COMPONENT_LIB} INTERFACE silicts_video_decoder)\n`);
@@ -250,6 +252,7 @@ export async function buildFirmware(options) {
 	const buildOptions=resolveFirmwareOptions({...options,console:consoleMode},board);
 	if(options.target!==undefined&&options.target!==board.id)throw new Error('Firmware --target must match the compiled package target; rebuild the .uvm package for that board');
 	const features=firmwareFeatures(description),{gui,network}=features;
+	const asyncTrial=await asyncTrialPlacement(options,{fastOnly,description,features,sourceMap});
 	// Link exactly the font faces a style can select (a bold face only for bold styles).
 	const fontSelection=validateFirmwareFontSelection(description);
 	const audioDecoders=firmwareAudioDecoders(description);
@@ -294,6 +297,7 @@ export async function buildFirmware(options) {
 	const {features:diagnosticFeatures,consoleInput}=firmwareConsoleFeatures(options,touchProfileSources);
 	cargoFeatures.push(...diagnosticFeatures);
 	if(mode==='aot')cargoFeatures.push('fixed-aot');
+	if(asyncTrial)cargoFeatures.push('async-hot-trial');
 	if(panicSites==='host')cargoFeatures.push('host-panic-sites');
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
@@ -409,7 +413,7 @@ export async function buildFirmware(options) {
 		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
-	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes);
+	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncTrial);
 	const build=join(directory,'build');
 	// Native source dependencies are pinned by uvm.lock.json. Avoid Arduino's
 	// unrelated optional RainMaker/Zigbee/speech component downloads.
@@ -426,6 +430,14 @@ export async function buildFirmware(options) {
 	validateFirmwareHeapCommands(JSON.parse(await readFile(join(build,'compile_commands.json'),'utf8')),buildOptions.performance);
 	validateFirmwareImageIntegrityConfig(resolvedConfig,packageValidation);
 	run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
+	let asyncHotPathTrial;
+	if(asyncTrial) {
+		// Check the linked section before exporting, merging or sealing the trial.
+		const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,{env:tools.env,capture:true});
+		const symbols=inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
+		const dump=inspect('objdump',[...asyncTrialDumpArgs,rustLibrary]);
+		asyncHotPathTrial=asyncTrialRecord(asyncTrial,symbols,dump);
+	}
 	const elf=join(directory,'firmware.elf'),appBin=join(directory,'firmware.bin'),mergedBin=join(directory,'firmware-merged.bin');
 	await copyFile(join(build,'uvm_firmware.elf'),elf);await copyFile(join(build,'uvm_firmware.bin'),appBin);
 	validateFirmwareImageHash(await readFile(appBin),packageValidation);
@@ -448,6 +460,7 @@ export async function buildFirmware(options) {
 	// verify-firmware re-derives the --no-integer-loops control from application.uvm.
 	if(loopReport)manifest.integerLoops=integerLoopSummary(loopReport);
 	manifest.buildOptions=buildOptions;
+	if(asyncHotPathTrial)manifest.asyncHotPathTrial=asyncHotPathTrial;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf)),pathPrefixes:firmwarePathPrefixRecord(pathPrefixes)};
 	if(panicSites==='host')manifest.debug.panicSites='host-v1';
 	manifest.profiling=Boolean(options.profile);

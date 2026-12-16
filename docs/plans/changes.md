@@ -4070,3 +4070,7 @@ Firmware Cargo takes an exclusive Windows handle or POSIX flock through the IDF 
 ### T6 capture and offline analysis (2026-12-16)
 
 Add identity-checked, time-limited serial capture with raw events, script and snapshot modes, ABBA analysis and fail-closed evidence checks. Seven Python fixture tests and six JS tests passed. Replaying NG1 recovered every median and geomeans 0.44729, 0.95354, 0.99585. The three earlier native-gap captures matched stored medians and all nine floor logs parsed. These are historical captures, without a new hardware run.
+
+### NG4.7a opt-in flash and IRAM comparison (2026-12-16)
+
+Add a build-only trial for two standalone async benchmark sources. Both arms use one Rust feature and differ in their linker fragment. The verifier measures the linked address bounds and recomputes the archive fingerprint. Four focused fixtures passed. Offline ES3C28P async A/B builds both verify, use 840 bytes for the group including literals, have matching fingerprints and produce 501,488-byte applications. The 4 KiB cap holds. This proves neither speed nor runtime headroom. Normal builds keep their previous placement. The board gates must precede NG4.7b.

@@ -2439,7 +2439,10 @@ pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
 /// # Safety
 /// See the module's native execution contract.
 #[no_mangle]
-#[cfg_attr(target_os = "espidf", link_section = ".text.uvm_async_hot.await")]
+// The two trial builds compile the same section. Only the IDF linker
+// fragment changes. Never call this path from an ISR or with cache disabled.
+#[cfg_attr(all(target_os = "espidf", feature = "async-hot-trial"), link_section = ".uvm_async_hot.await")]
+#[cfg_attr(all(target_os = "espidf", not(feature = "async-hot-trial")), link_section = ".text.uvm_async_hot.await")]
 pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
     let mut m = machine(ctx);
     if m.await_repeat_fast(a as usize, b as usize, c as usize) {

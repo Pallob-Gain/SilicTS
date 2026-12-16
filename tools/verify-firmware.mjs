@@ -23,6 +23,7 @@ import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEn
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
+import { asyncTrialDumpArgs, asyncTrialPlacement, asyncTrialRecord } from './firmware-async-iram.mjs';
 import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols, validateFirmwareIoSymbols } from './firmware-symbols.mjs';
 import { firmwareStorage } from './firmware-storage.mjs';
 import { validateFirmwareFilesystemConfig } from './firmware-config.mjs';
@@ -278,6 +279,21 @@ export async function verifyFirmware(directory,tools) {
 	}
 	const nm=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'nm$1'));
 	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
+	const trial=manifest.asyncHotPathTrial;
+	check((trial!==undefined)===/\b_uvm_async_hot_(?:start|end)\b/.test(symbols),'Await trial metadata disagrees with linked sections');
+	if(trial!==undefined) {
+		check(trial?.placement && description && features && manifest.mode==='aot' && manifest.debug?.sourceMap==='application.uvm.map.json',
+			'Invalid await trial inputs');
+		const sourceMap=await readSourceMap(join(directory,'application.uvm'),packageBytes);
+		const placement=await asyncTrialPlacement({asyncHotPathTrial:trial.placement,profile:manifest.profiling,testMode:manifest.testMode},
+			{fastOnly:manifest.nativeDispatch==='fast-only',description,features,sourceMap});
+		const library=await assertFirmwareOutputPath(directory,join(directory,'libuvm_esp32s3.a'));
+		const objdump=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'objdump$1'));
+		const measured=asyncTrialRecord(placement,run(nm,['-S','--defined-only',join(directory,'firmware.elf')],tools.env),
+			run(objdump,[...asyncTrialDumpArgs,library],tools.env));
+		check(Object.keys(measured).length===Object.keys(trial).length && Object.entries(measured).every(([k,v])=>trial[k]===v),
+			'Await trial placement, size or fingerprint changed');
+	}
 	if(manifest.runtimeExecution!==undefined)validateFirmwareRuntimeExecution(manifest.runtimeExecution,manifest.mode,symbols);
 	const cxxSymbols=manifest.cxxRuntime!==undefined?validateFirmwareCxxSymbols(symbols,manifest.cxxRuntime):undefined;
 	// Builds before fast-only fixed firmware keep their dual-dispatch native code.

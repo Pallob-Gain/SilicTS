@@ -47,6 +47,8 @@ loose-coercion = ["loose-equality"]
 # Fixed ESP-IDF native images omit interpreter opcode dispatch. Host/simulator
 # behavior is unchanged; ordinary VM firmware leaves this feature disabled.
 fixed-aot = []
+# An isolated section for both A/B links. Ordinary builds leave it off.
+async-hot-trial = ["fixed-aot"]
 # The matching firmware manifest selects the host decoder for fatal typed traps.
 host-panic-sites = ["fixed-aot"]
 # Verified fixed images with no class, descriptor, prototype or private operations.
