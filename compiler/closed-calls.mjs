@@ -3,12 +3,12 @@ import ts from 'typescript';
 
 // A single callback, export, alias or indirect invocation opens the input
 // set. Resolve shorthand properties as value references, just like calls.
-export function closedCalls(graph, symbolOf, inspect, select) {
+export function closedCalls(graph, symbolOf, inspect, select, allowDefaults = false) {
 	const callers = new Map();
 	for (const fn of graph.functions) {
 		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.length && !fn.asteriskToken &&
 			fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
-				!p.initializer && !p.questionToken && !p.dotDotDotToken) &&
+				(allowDefaults || !p.initializer) && !p.questionToken && !p.dotDotDotToken) &&
 			symbolOf(fn.name)?.declarations?.length === 1) callers.set(fn, []);
 	}
 	// Type flow also uses this scan before its reachability facts exist.
@@ -24,7 +24,10 @@ export function closedCalls(graph, symbolOf, inspect, select) {
 				if (calls) {
 					const call = node.parent;
 					if (!ts.isCallExpression(call) || call.expression !== node || ts.isOptionalChain(call) ||
-						call.arguments.length !== decl.parameters.length || call.arguments.some(ts.isSpreadElement))
+						(call.arguments.length !== decl.parameters.length &&
+							(!allowDefaults || call.arguments.length > decl.parameters.length ||
+							decl.parameters.slice(call.arguments.length).some(p => !p.initializer))) ||
+						call.arguments.some(ts.isSpreadElement))
 						callers.delete(decl);
 					else calls.push(call);
 				}

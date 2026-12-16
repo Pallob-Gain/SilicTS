@@ -922,7 +922,8 @@ class BootstrapCompiler extends Compiler {
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
 			for (const [index, { parameter, register }] of parameters.entries()) {
 				if (fn.recordSignature?.params.has(index)) continue;
-				let value = parameter.initializer ? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
+				let value = parameter.initializer && !this.machine?.directDefault(this, parameter)
+					? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
 				// Indirect array callbacks enter with opaque parameters. Narrow
 				// required numeric inputs once, before binding or capturing them.
 				if (this.machine?.report.callbacks.has(declaration) && !parameter.questionToken && !parameter.initializer) {

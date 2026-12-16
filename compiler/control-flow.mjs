@@ -474,7 +474,7 @@ export class ControlFlowLanguage {
 			fn.patch(enter);
 		} else if(indexed)({record,start,value,exits,tail,indexing}=this.arrayLoop(fn,source,node,type));
 		else{
-			const synchronous=this.compiler.packageVersion===38&&!isIn&&!awaiting;
+			const synchronous=collection.compact&&!isIn&&!awaiting;
 			const table=synchronous&&collection.tableLoop(node,target=>this.immutableOrigin(target));
 			record=isIn||table?{iterator:collection.iterator(fn,source,isIn?4:0,node),builtin:true,awaiting:false}:
 				protocol.prepare(fn,source,node,awaiting,type);

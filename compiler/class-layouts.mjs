@@ -50,7 +50,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			const type = checker.getTypeAtLocation(name);
 			// A copied string or object is an ordinary managed Value. Keep it
 			// outside the scalar words and retain the caller's exact identity.
-			const kind = kindOf(type) || (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object) ? 13 : 0);
+			const kind = kindOf(type, name) || (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object) ? 13 : 0);
 			if (!kind) return false;
 			const field = { key, kind };
 			if (literal(expression)) {

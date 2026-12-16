@@ -312,6 +312,33 @@ export function machineExpressions(validator, declarations, options) {
 		const args = node.arguments ?? [];
 		const prop = ts.isPropertyAccessExpression(callee) && callee;
 		const name = prop && prop.name.text;
+		// A fresh collection initializer has no pre-existing aliases. Convert each
+		// literal slot to its declared storage type, keeping the two halves of a
+		// Map pair independent (including exact 64-bit keys).
+		if (ts.isNewExpression(node) && args.length === 1 && node.typeArguments?.length &&
+			decl && builtins?.isOwnedSource(decl.getSourceFile())) {
+			const owner = decl.parent?.name?.text, list = unwrap(args[0]);
+			if ((owner === 'MapConstructor' || owner === 'SetConstructor') && ts.isArrayLiteralExpression(list)) {
+				const kinds = node.typeArguments.map(t => annotated(checker.getTypeFromTypeNode(t)));
+				const pair = owner === 'MapConstructor';
+				const item = n => !ts.isSpreadElement(n) && !ts.isOmittedExpression(n);
+				if (kinds.some(Boolean) && list.elements.every(n => {
+					const row = unwrap(n);
+					return pair ? ts.isArrayLiteralExpression(row) && row.elements.length === 2 && row.elements.every(item) : item(n);
+				})) {
+					arrayKinds.set(list, pair ? undefined : kinds[0]);
+					for (const entry of list.elements) {
+						if (!pair) convert(entry, kinds[0]);
+						else {
+							const row = unwrap(entry);
+							arrayKinds.set(row, undefined);
+							row.elements.forEach((value, i) => convert(value, kinds[i]));
+						}
+					}
+					return;
+				}
+			}
+		}
 		// The SDK console accepts a heterogeneous tuple. Its projected TS
 		// index type must not convert a wide expression to binary64.
 		if ((name === 'log' || name === 'error') && builtins?.value('console') &&

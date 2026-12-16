@@ -3,6 +3,7 @@
 // native bindings and the migrated SDK agree on the machine representation.
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
+import { closedCalls } from './closed-calls.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, typedOperation } from './numeric-rules.mjs';
 
@@ -58,18 +59,21 @@ function emit(fn, node, kind, op, left, right = 0, dest = fn.register(node)) {
 }
 
 function load(fn, node, kind, value) {
-	if (!kind) {
-		if (Number.isFinite(value)) return fn.loadConstant(value, node);
-		// The Number constant table accepts only finite values.
+	// The Number constant table accepts only finite values.
+	if (!kind && !Number.isFinite(value))
 		return emit(fn, node, kind, M.CONVERT, fn.loadConstant(String(value), node));
-	}
+	return fn.loadConstant(literal(kind, value), node);
+}
+
+function literal(kind, value) {
+	if (!kind) return value;
 	let bits;
 	if (kind === 9) {
 		const bytes = Buffer.alloc(4);
 		bytes.writeFloatLE(value);
 		bits = bytes.readUInt32LE();
 	} else bits = BigInt.asUintN(Number(scalars[kind].slice(1)), value);
-	return fn.loadConstant({ primitive: kind, bits: String(bits) }, node);
+	return { primitive: kind, bits: String(bits) };
 }
 
 export class NumericEmission {
@@ -79,6 +83,42 @@ export class NumericEmission {
 		this.foldedAttempts = new WeakMap();
 	}
 	kind(type) { return scalars.indexOf(machineType(type, this.pointer)); }
+
+	// A scalar state has no startup expression. Apply the same checked
+	// conversion as an ordinary source literal when encoding its initial slot.
+	stateLiteral(node) {
+		const to = this.report.conversions.get(node)?.to ?? this.report.kinds.get(node);
+		const constant = to && this.report.constant(node);
+		if (constant) return literal(this.kind(to), convertConstant(constant, to, this.pointer).value);
+	}
+
+	// Place a constant default in the argument window only for a closed,
+	// synchronous function. A callback, spread, conditional undefined or
+	// effectful initializer keeps the ordinary callee-side binding semantics.
+	directDefault(compiler, parameter) {
+		if (!parameter.initializer || !ts.isFunctionDeclaration(parameter.parent)) return false;
+		if (!this.literalDefaults) {
+			this.literalDefaults = new Set();
+			const { checker, graph } = compiler;
+			const callers = closedCalls(graph, id => compiler.resolveSymbol(id), undefined, undefined, true);
+			for (const [decl, calls] of callers) {
+				if (!calls.length || decl.typeParameters || compiler.asyncLanguage.namedValues.has(decl) ||
+					!decl.parameters.some(p => p.initializer) ||
+					calls.some(call => graph.functionDeclaration(call.expression) !== decl)) continue;
+				for (const [i, p] of decl.parameters.entries()) {
+					if (!p.initializer || !p.type || !this.report.bindings.has(p) ||
+						!checker.isTypeAssignableTo(checker.getTypeFromTypeNode(p.type), checker.getNumberType())) continue;
+					const value = ts.skipParentheses(p.initializer);
+					if (!ts.isNumericLiteral(value) && !(ts.isPrefixUnaryExpression(value) &&
+						value.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(value.operand))) continue;
+					if (calls.every(call => i >= call.arguments.length ||
+						checker.isTypeAssignableTo(checker.getTypeAtLocation(call.arguments[i]), checker.getNumberType())))
+						this.literalDefaults.add(p);
+				}
+			}
+		}
+		return this.literalDefaults.has(parameter);
+	}
 
 	// BufferLanguage resolves the actual builtin and evaluates its receiver,
 	// offset and optional byte order first. A numeric return type by itself

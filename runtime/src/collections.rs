@@ -25,7 +25,7 @@ const _: () = assert!(MAX_ENTRIES - 1 <= u16::MAX as usize);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum KeyOrder {
     #[default]
-    Dense,  // Canonical Number(0), Number(1), ... in insertion order.
+    Dense,  // Exact numeric keys 0, 1, ... in insertion order.
     Sorted, // A deletion punched a hole. Preserve order without allocating.
     Other,
 }
@@ -49,14 +49,33 @@ const _: () = {
     assert!(super::MAX_STRING_STORAGE_BYTES < u32::MAX as usize);
 };
 
-// A dense index is 0..=65535, so all significand bits are in the upper
-// word. Check the exact key without invoking a software floating conversion.
 #[inline]
 fn index_key(key: &Value, position: usize) -> bool {
-    let Value::Number(n) = key else { return false };
-    dense_index(n.to_bits()) == Some(position)
+    key_index(key) == Some(position)
 }
 
+// Eligibility, preflight and lookup must agree even for mixed numeric tags.
+// Never truncate a negative, fractional or oversized key into a valid index.
+#[inline]
+fn key_index(key: &Value) -> Option<usize> {
+    match key {
+        Value::Number(n) => dense_index(n.to_bits()),
+        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+        Value::Primitive(kind, bits) => match kind {
+            9 => {
+                let n = f32::from_bits(bits.0 as u32);
+                let i = n as u32;
+                (i < MAX_ENTRIES as u32 && i as f32 == n).then_some(i as usize)
+            }
+            10 => dense_index(bits.0),
+            _ => bits.unpack(*kind).integer_index().filter(|i| *i < MAX_ENTRIES),
+        },
+        _ => None,
+    }
+}
+
+// A dense index is 0..=65535, so all significand bits are in the upper
+// word. Check the exact key without invoking a software floating conversion.
 #[inline]
 fn dense_index(bits: u64) -> Option<usize> {
     if bits as u32 != 0 { return None; }
@@ -92,10 +111,39 @@ fn bucket(word: u32, mask: usize) -> usize {
     ((mixed ^ (mixed >> 16)) as usize) & mask
 }
 
+// Route integer keys without software floating-point conversion. If an
+// integer is exactly representable as f64 its hash MUST match number_hash.
+// The low 11 normalized bits can only be nonzero on nonrepresentable wide
+// integers. Mix those too, so adjacent u64 keys do not form one probe chain.
+#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+#[inline]
+fn integer_hash(kind: u8, bits: u64) -> u32 {
+    if bits == 0 { return 0; }
+    let (sign, magnitude) = match kind {
+        1 | 3 | 5 | 7 => (0, bits),
+        _ => {
+            let n = match kind {
+                2 => bits as i8 as i64,
+                4 => bits as i16 as i64,
+                6 => bits as i32 as i64,
+                _ => bits as i64,
+            };
+            ((n as u64) & !MAGNITUDE, n.unsigned_abs())
+        }
+    };
+    let zeros = magnitude.leading_zeros();
+    let normalized = magnitude << zeros;
+    let exponent = (1023 + 63 - zeros) as u64;
+    let word = sign | (exponent << 52) | ((normalized << 1) >> 12);
+    number_hash(word) ^ ((normalized as u32 & 0x7ff) << 11)
+}
+
 fn slot(key: &Value, mask: usize) -> usize {
     let word = match key {
         Value::String(s) => s.fingerprint(),
         Value::Number(value) => number_hash(value.to_bits()),
+        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+        Value::Primitive(k @ 1..=8, bits) => integer_hash(*k, bits.0),
         Value::Primitive(k, bits) => number_hash(bits.unpack(*k).float().to_bits()),
         Value::Object(o) => Rc::as_ptr(o) as usize as u32,
         Value::Array(a) => Rc::as_ptr(a) as usize as u32,
@@ -159,8 +207,11 @@ impl Table {
             return self.find_number(*number);
         }
         if self.order != KeyOrder::Other {
+            #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+            return self.find_index(key_index(key)?);
             // Only primitives can also equal a number here. Every possible
             // stored key (0..=65535) is exactly representable in binary64.
+            #[cfg(not(all(feature = "machine-preview", not(target_os = "espidf"))))]
             return match key {
                 Value::Primitive(k, bits) => self.find_number(bits.unpack(*k).float()),
                 _ => None,
@@ -168,20 +219,35 @@ impl Table {
         }
         self.probe(|mask| slot(key, mask), |stored| same_value_zero(stored, key))
     }
+    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    #[inline]
+    fn find_index(&self, index: usize) -> Option<usize> {
+        if self.order == KeyOrder::Dense {
+            return (index < self.entries.len()).then_some(index);
+        }
+        // Only deletion can leave an ordered hole, so every remaining key
+        // is still an exact index even when its storage kind differs.
+        self.entries.binary_search_by_key(&index, |entry| key_index(&entry.key).unwrap()).ok()
+    }
     fn find_number(&self, key: f64) -> Option<usize> {
         let bits = key.to_bits();
         if self.order != KeyOrder::Other {
             let index = dense_index(bits)?;
-            if self.order == KeyOrder::Dense {
-                return (index < self.entries.len()).then_some(index);
+            #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+            return self.find_index(index);
+            #[cfg(not(all(feature = "machine-preview", not(target_os = "espidf"))))]
+            {
+                if self.order == KeyOrder::Dense {
+                    return (index < self.entries.len()).then_some(index);
+                }
+                // Canonical nonnegative integers in this range sort by high
+                // word. A hole must never turn a lookup into a full scan.
+                let high = ((bits & MAGNITUDE) >> 32) as u32;
+                return self.entries.binary_search_by_key(&high, |entry| match &entry.key {
+                    Value::Number(n) => (n.to_bits() >> 32) as u32,
+                    _ => unreachable!(),
+                }).ok();
             }
-            // Canonical nonnegative integers in this range sort by high
-            // word. A hole must never turn a lookup into a full scan.
-            let high = ((bits & MAGNITUDE) >> 32) as u32;
-            return self.entries.binary_search_by_key(&high, |entry| match &entry.key {
-                Value::Number(n) => (n.to_bits() >> 32) as u32,
-                _ => unreachable!(),
-            }).ok();
         }
         self.probe(
             |mask| bucket(number_hash(bits), mask),
@@ -272,9 +338,8 @@ impl Table {
     // hash slots are needed. The registry still charges actual growth.
     pub(super) fn dense_growth(&self, key: &Value, value: &Value) -> Option<usize> {
         if self.order != KeyOrder::Dense { return None; }
-        let Value::Number(number) = key else { return None };
         let len = self.entries.len();
-        let index = dense_index(number.to_bits())?;
+        let index = key_index(key)?;
         if index > len { return None; }
         let extra = if index == len && len == self.entries.capacity() {
             entry_capacity(len + 1) - len
@@ -466,7 +531,7 @@ pub(super) fn lookup_number<const OP: usize>(receiver: &Value, key: f64) -> Resu
     Ok(project_lookup::<OP>(&table, table.find_number(key)))
 }
 
-/// Borrow only a dense table of consecutive Number keys. A Map.get also
+/// Borrow only a dense table of consecutive numeric keys. A Map.get also
 /// requires every value to be a Number. Never transmute Value or assume a
 /// Rust field offset. Form the address inside the full entries allocation
 /// from a live Number payload and export the actual target stride.
@@ -1399,6 +1464,71 @@ mod tests {
         registry.table_set(table, &owned, &number(2.), 0).unwrap();
         assert_eq!(lookup::<161>(&m, &fixed).unwrap(), number(2.));
         assert_eq!(registry.storage_bytes(), charge);
+    }
+
+    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    #[test]
+    fn machine_numeric_tables_stay_dense_until_an_out_of_order_insertion() {
+        let primitive = |kind, bits| Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
+        let mut registry = values::Registry::default();
+        let owner = run(&mut registry, 160, &[]);
+        let table = map(&owner).unwrap();
+        for i in 0..64 {
+            let key = match i % 4 {
+                0 => primitive(6, i),
+                1 => number(i as f64),
+                2 => primitive(9, (i as f32).to_bits() as u64),
+                _ => primitive(7, i),
+            };
+            let value = primitive(7, (1 << 60) + i);
+            assert!(table.borrow().dense_growth(&key, &value).is_some());
+            registry.table_set(table, &key, &value, 0).unwrap();
+            assert_eq!(table.borrow().find_number(i as f64), Some(i as usize));
+            assert_eq!(lookup::<161>(&owner, &primitive(1, i)).unwrap(), value);
+        }
+        assert!(table.borrow().slots.is_empty());
+        assert!(dense_window(&owner, 163).is_some());
+        assert!(dense_window(&owner, 161).is_none());
+        let it = run(&mut registry, 173, &[owner.clone(), number(3.)]);
+        assert_eq!(cursor_numbers(&it, true), None);
+        assert!(matches!(scalar_cursor::<216>(&it), Some(Value::Primitive(6, _))));
+        assert_eq!(registry.cursor::<217>(&it, 0).unwrap(), primitive(7, 1 << 60));
+        assert_eq!(run(&mut registry, 164, &[owner.clone(), primitive(3, 5)]), Value::Bool(true));
+        assert_eq!(table.borrow().order, KeyOrder::Sorted);
+        assert_eq!(table.borrow().find_number(5.), None);
+        assert_eq!(table.borrow().find_number(6.), Some(5));
+        assert_eq!(table.borrow().find(&primitive(3, 7)), Some(6));
+        assert_eq!(table.borrow().find(&primitive(9, (-0.0f32).to_bits() as u64)), Some(0));
+        for key in [primitive(2, 255), primitive(7, u64::MAX), primitive(9, 1),
+            primitive(9, 0.5f32.to_bits() as u64), primitive(9, f32::NAN.to_bits() as u64),
+            primitive(10, f64::INFINITY.to_bits()), primitive(5, 65536)]
+        {
+            assert_eq!(key_index(&key), None);
+            assert_eq!(table.borrow().find(&key), None);
+        }
+        registry.table_set(table, &primitive(1, 5), &Value::Null, 0).unwrap();
+        assert_eq!(table.borrow().order, KeyOrder::Other);
+        assert!(!table.borrow().slots.is_empty());
+        assert_eq!(table.borrow().find_number(5.), Some(63));
+        assert_eq!(table.borrow().find(&primitive(5, 6)), Some(5));
+    }
+
+    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    #[test]
+    fn machine_integer_hashes_agree_across_widths_and_exact_float_keys() {
+        for kind in 1..=8 {
+            let width = super::super::primitives::width(kind).unwrap();
+            let mask = u64::MAX >> (64 - width);
+            for i in 0..width {
+                for x in [1_u64 << i, (1_u64 << i) - 1, mask ^ ((1_u64 << i) - 1)] {
+                    let p = super::super::primitives::Primitive::new(kind, x).unwrap();
+                    if let Ok(n) = p.lossless_number() {
+                        assert_eq!(integer_hash(kind, x), number_hash(n.to_bits()));
+                    }
+                }
+            }
+        }
+        assert_ne!(integer_hash(7, u64::MAX), integer_hash(7, u64::MAX - 1));
     }
 
     #[test]

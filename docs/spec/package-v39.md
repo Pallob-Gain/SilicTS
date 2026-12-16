@@ -117,6 +117,35 @@ A spread into a fresh array or numeric rest parameter converts each copied eleme
 
 The compiler uses an `i32` counter for numeric array and view copies. A typed view load supplies the element kind. A dynamic slot needs a matching unbox before a width change. Eligible short literal spreads emit their elements in order without an intermediate list. Code using the custom iterator protocol keeps that protocol and converts each yielded item.
 
+## Numeric bindings and collections
+
+For a private, synchronous function with a closed set of direct calls, the
+compiler can supply an omitted numeric literal default in the call window.
+Supplied arguments must exclude `undefined`. An escaping function, a spread,
+or an effectful default keeps its ordinary parameter initialization.
+
+Eligible records and class instances use a fixed field layout. The stored
+width includes conversions at the assignment site, including shorthand
+properties. Direct member calls require a known receiver and a proven
+descriptor in its inheritance chain. An override replaces the inherited
+member. An own accessor shadows the entire inherited descriptor. Unknown
+aliases, exposed receivers and dynamic keys retain general property access.
+
+Scalar `state` literals use the same inferred or explicit kind as arithmetic.
+An increment writes back at the original width, including wrapping integers.
+Discarding a callback's result still evaluates the update. The
+[host protocol](host-protocol-v1.md) carries the exact stored integer.
+
+A fresh Map initializer converts keys and values independently. A fresh Set
+initializer converts elements to its key type. Existing mutable collections
+retain their element types. Small numeric literals can insert directly in
+source order, preserving the first insertion position of duplicate keys.
+Dense and sorted integer-key tables take exact integer indices. Other tables
+share a hash for equal integer and floating keys and check equality on hits.
+Private iteration can consume keys and values without a pair allocation.
+Observable iterator results keep their ordinary identity. After a `done`
+check, an SDK iterator's yielded tuple retains its concrete element widths.
+
 ## Native interfaces
 
 The [native library ABI](native-library-abi-v2.md) keeps its existing wire tags. The caller converts arguments before calling, using the declared parameter to choose the precision of a Math expression. After the compiler checks the signature it emits a checked result conversion for an opaque numeric reply. The loader checks the independently inferred argument kinds and adjacent result checks against the resolved registry before startup. Dynamic arguments still require a checked boundary.

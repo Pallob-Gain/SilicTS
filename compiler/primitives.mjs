@@ -303,6 +303,12 @@ export class PrimitiveLanguage {
 	}
 	boundary(fn, node, value) { return this.compiler.machine ? value : this.convert(fn, value, this.kind(node), node); }
 	stateValue(call) {
+		const initial = this.compiler.machine?.stateLiteral(call.arguments[0]);
+		if (initial !== undefined) {
+			if (typeof initial === 'number' && !Number.isFinite(initial))
+				this.compiler.fail(call.arguments[0], 'An f64 state initializer must be finite');
+			return initial;
+		}
 		const kind = call.typeArguments?.length === 1 ? this.typeKind(this.compiler.checker.getTypeFromTypeNode(call.typeArguments[0])) : 0;
 		let value = unparen(call.arguments[0]);
 		if (!kind) {

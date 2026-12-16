@@ -456,7 +456,7 @@ export class IteratorLanguage {
 	}
 	value(fn,step,node){return step.value??this.lib.get(fn,step.result,fn.loadConstant('value',node),node);}
 	iterate(fn,record,node,body){
-		if(record.builtin&&!record.awaiting&&this.compiler.packageVersion===38)
+		if(record.builtin&&!record.awaiting&&this.compiler.collectionLanguage.compact)
 			return this.compiler.collectionLanguage.iterate(fn,record.iterator,node,body);
 		const start=fn.instructions.length,step=this.next(fn,record,node),enter=fn.emit(OP.JUMP_FALSE,step.done),exit=fn.emit(OP.JUMP);fn.patch(enter);
 		if(record.builtin)body(this.value(fn,step,node));

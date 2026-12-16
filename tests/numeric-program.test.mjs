@@ -46,6 +46,15 @@ function selects(code, op, kind) {
 	return code.some(ins => ins.op === OP.PRIMITIVE && ins.selector === op && ins.kind === kind);
 }
 
+test('only closed numeric helpers with literal defaults supply the constant at the call site', () => {
+	const fn = 'function bias(x:i32,y:i32=3):i32 { return x+y; }';
+	const bind = source => compile(source)('bias').code.some(i => i.op === OP.JUMP_FALSE);
+	assert.equal(bind(fn+'console.log(bias(2),bias(2,6));'), false);
+	assert.equal(bind(fn+'console.log(bias(2,undefined));'), true);
+	assert.equal(bind(fn+'const alias=bias; console.log(alias(2,5));'), true);
+	assert.equal(bind(fn.replace('=3','=x+1')+'console.log(bias(2));'), true);
+});
+
 test('machine artifact requires explicit opt-in and a generated SDK', () => {
 	for (const options of [{packageVersion:39}, {packageVersion:39, sdkDirectory}, {packageVersion:39, numerics:'machine'}])
 		assert.throws(() => compileSourceArtifact('const x = 3;', options), /packageVersion/);

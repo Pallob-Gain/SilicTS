@@ -49,16 +49,20 @@ class Reader {
 	text() { return this.bytesField().toString('utf8'); }
 }
 
-function primitive(kind, bits) {
+function primitive(kind, bits, owner) {
 	const buffer = Buffer.alloc(8); buffer.writeBigUInt64LE(BigInt.asUintN(64, bits));
 	if (kind === 9) return shortestF32(buffer.readFloatLE(0));
 	if (kind === 10) return buffer.readDoubleLE(0);
 	const width = [0, 8, 8, 16, 16, 32, 32, 64, 64][kind];
 	if (!width) throw new Error(`Invalid primitive numeric kind ${kind}`);
-	return Number([2, 4, 6, 8].includes(kind) ? BigInt.asIntN(width, bits) : BigInt.asUintN(width, bits));
+	const integer = [2, 4, 6, 8].includes(kind) ? BigInt.asIntN(width, bits) : BigInt.asUintN(width, bits);
+	const result = Number(integer);
+	// Preserve the numeric API and expose the original word for JSON clients.
+	if (!Number.isSafeInteger(result)) owner.exactInteger = integer.toString();
+	return result;
 }
 
-function value(reader) {
+function value(reader, owner) {
 	const tag = reader.u8();
 	switch (tag) {
 		case 0: return null;
@@ -66,7 +70,7 @@ function value(reader) {
 		case 2: return true;
 		case 3: return reader.f64();
 		case 4: return reader.text();
-		case 5: { const kind = reader.u8(); return primitive(kind, reader.bigU64()); }
+		case 5: { const kind = reader.u8(); return primitive(kind, reader.bigU64(), owner); }
 		case 6: return Array.from({ length: reader.u8() }, () => Array.from({ length: reader.u16() }, () => reader.f64()));
 		case 7: {
 			const firstSequence = reader.u64();
@@ -87,7 +91,11 @@ export function decodeSnapshot(payload) {
 	const version = reader.u8();
 	if (version !== 1) throw new Error(`Unsupported snapshot version ${version}`);
 	const flags = reader.u8();
-	const states = Array.from({ length: reader.u16() }, (_, id) => ({ id, name: reader.name(), value: value(reader) }));
+	const states = Array.from({ length: reader.u16() }, (_, id) => {
+		const state = { id, name: reader.name() };
+		state.value = value(reader, state);
+		return state;
+	});
 	const widgets = Array.from({ length: reader.u16() }, (_, id) => {
 		const kind = reader.u8(), parent = reader.u16(), text = reader.text();
 		const record = reader.take(reader.u8());
@@ -99,7 +107,7 @@ export function decodeSnapshot(payload) {
 		if (bits & 32) { const variant = reader.u8(); widget.value = reader.f64(); widget.variant = ['bar', 'ring'][variant]; }
 		let image;
 		if (bits & 64) image = { asset: reader.u16(), fit: ['contain', 'cover', 'stretch'][reader.u8()] };
-		if (bits & 128) { widget.config = decodeConfig(kind, reader.take(reader.u16())); widget.value = value(reader); }
+		if (bits & 128) { widget.config = decodeConfig(kind, reader.take(reader.u16())); widget.value = value(reader, widget); }
 		const enabled = (bits & 4) !== 0;
 		if ((bits & 128) || !enabled) widget.enabled = enabled;
 		if (kind === 5 || kind >= 6) widget.clickable = (bits & 8) !== 0;

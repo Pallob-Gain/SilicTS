@@ -80,6 +80,11 @@ Scalars begin with a u8 tag:
 States use tags 0–5. Values other than scalars report as a string. Chart and
 canvas appear only as control values.
 
+The JavaScript decoder keeps `value` numeric for tag 5. For an integer
+outside JavaScript's safe integer range, the state or widget also has an
+`exactInteger` decimal string. Use `BigInt(item.exactInteger)` when present
+to recover every bit. This adds no bytes to the wire format.
+
 ## Snapshot
 
 Static package metadata is not repeated: application wiring, assets and fonts

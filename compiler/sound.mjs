@@ -635,6 +635,16 @@ class SoundValidator {
 		if (!owner) return;
 		const source = !owner.type && this.options.machineReport?.adapters?.get(owner)?.output.from;
 		if (source) return source === 'f64' ? { kind: 'number' } : { kind: 'native', name: source };
+		// A contextual () => void discards the computed result. In
+		// particular, TypeScript infers number for () => counter.value++
+		// even when the increment and write-back are exact machine words.
+		if (this.options.machineReport && !owner.type && !hasModifier(owner, ts.SyntaxKind.AsyncKeyword) &&
+			(ts.isArrowFunction(owner) || ts.isFunctionExpression(owner))) {
+			const target = this.checker.getContextualType(owner);
+			const signatures = target && this.checker.getNonNullableType(target).getCallSignatures();
+			if (signatures?.length === 1 && this.checker.getReturnTypeOfSignature(signatures[0]).flags & ts.TypeFlags.Void)
+				return { kind: 'void' };
+		}
 		if (!owner.type && ts.isCallExpression(owner.parent)) {
 			const call = owner.parent, index = call.arguments.indexOf(owner), declaration = this.checker.getResolvedSignature(call)?.declaration;
 			const parameter = declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'))[index];

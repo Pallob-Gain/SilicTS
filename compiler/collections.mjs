@@ -26,6 +26,7 @@ export class CollectionLanguage {
 		this.protocol=new IteratorLanguage(compiler);
 	}
 	get lib(){return this.compiler.libraryLanguage;}
+	get compact(){return this.compiler.packageVersion===38||!!this.compiler.machine;}
 	kind(type){
 		type=this.compiler.checker.getNonNullableType(type);
 		if(type.isUnion()){
@@ -46,7 +47,7 @@ export class CollectionLanguage {
 	}
 	value(fn,result,node){return this.lib.op(fn,VALUE.GET,[result,fn.loadConstant('value',node)],node);}
 	advanceValue(fn,iterator,node){
-		if(this.compiler.packageVersion===38)return this.op(fn,COLLECTION.CURSOR_NEXT,[iterator],node);
+		if(this.compact)return this.op(fn,COLLECTION.CURSOR_NEXT,[iterator],node);
 		return this.value(fn,this.next(fn,iterator,node).result,node);
 	}
 	// Only private, synchronous consumers can skip the IteratorResult.
@@ -57,7 +58,7 @@ export class CollectionLanguage {
 		return {value,done};
 	}
 	iterate(fn,iterator,node,body,pair=false){
-		const direct=this.compiler.packageVersion===38;
+		const direct=this.compact;
 		const start=fn.instructions.length,step=direct?this.cursor(fn,iterator,node,pair):this.next(fn,iterator,node);
 		const enter=fn.emit(OP.JUMP_FALSE,step.done),exit=fn.emit(OP.JUMP);
 		fn.patch(enter);
@@ -137,6 +138,14 @@ export class CollectionLanguage {
 			if(['get','has','delete','clear','keys','values','entries'].includes(name))return false;
 			if(name!=='set'||!ts.isExpressionStatement(call.parent)||call.arguments.length!==2)return true;
 			const value=call.arguments[1],actual=checker.getTypeAtLocation(value);
+			// Machine writes use the reported destination kind, including an
+			// assignment conversion. A raw TS type can still name the source.
+			const machine=this.compiler.machine;
+			if(machine&&type!==checker.getBooleanType()){
+				if(actual.flags&(ts.TypeFlags.Null|ts.TypeFlags.Undefined))return false;
+				const written=machine.report.conversions.get(value)?.to??machine.report.kinds.get(value);
+				return !written||machine.kind(written)!==primitiveLanguage.typeKind(type);
+			}
 			const numeric = numericRepresentation(type).exact;
 			const allowed=(numeric ? 0 : ts.TypeFlags.BooleanLike)
 				|ts.TypeFlags.Null|ts.TypeFlags.Undefined;
@@ -158,14 +167,15 @@ export class CollectionLanguage {
 		const args=checker.getTypeArguments(owner);
 		if(args.length!==2)return;
 		const type=checker.getNonNullableType(args[1]);
-		if(!numericRepresentation(type).exact&&type!==checker.getBooleanType())return;
+		if(!numericRepresentation(type).exact&&type!==checker.getBooleanType()&&
+			!(this.compiler.machine&&this.compiler.primitiveLanguage.typeKind(type)))return;
 		if(this.closedScalarMap(node.expression.expression,type))return type;
 	}
 	// Only one read per loop, with two private scalar slots. A const receiver
 	// is not enough on its own: prove no code in any iteration (including the
 	// condition and increment) can mutate the table via an alias or callback.
 	loopRead(fn,loop){
-		if(this.compiler.packageVersion!==38||fn.pure||fn.async||fn.generator||fn.fixedRegisters||
+		if(!this.compact||fn.pure||fn.async||fn.generator||fn.fixedRegisters||
 			!ts.isForStatement(loop))return;
 		const {checker,controlFlowLanguage}=this.compiler,k=ts.SyntaxKind;
 		const literal=n=>ts.isNumericLiteral(n)||ts.isStringLiteralLike(n)||n.kind===k.TrueKeyword||n.kind===k.FalseKeyword;
@@ -191,7 +201,8 @@ export class CollectionLanguage {
 		const scalar = n => {
 			if (!ts.isIdentifier(n)) return false;
 			const type = checker.getTypeAtLocation(n);
-			return numericRepresentation(type).like || !!(type.flags & ts.TypeFlags.BooleanLike);
+			return numericRepresentation(type).like || !!(type.flags & ts.TypeFlags.BooleanLike) ||
+				!!(this.compiler.machine&&this.compiler.primitiveLanguage.typeKind(type));
 		};
 		const safe=n=>{
 			if(!n||literal(n)||scalar(n))return true;
@@ -205,7 +216,13 @@ export class CollectionLanguage {
 			if(op===k.QuestionQuestionToken){
 				const type=this.getValueType(n.left);
 				if(!type)return false;
-				if(numericRepresentation(type).exact&&ts.isNumericLiteral(n.right))return query(n,n.left,'get',0);
+				if(ts.isNumericLiteral(n.right)&&type!==checker.getBooleanType()){
+					const machine=this.compiler.machine;
+					const result=machine?.report.conversions.get(n)?.to??machine?.report.kinds.get(n);
+					if(machine&&!result)return false;
+					const kind=machine?.kind(result);
+					return query(n,n.left,'get',kind?{primitive:kind,bits:'0'}:0);
+				}
 				if(type===checker.getBooleanType()&&(n.right.kind===k.TrueKeyword||n.right.kind===k.FalseKeyword))
 					return query(n,n.left,'get',false);
 				return false;
@@ -253,8 +270,24 @@ export class CollectionLanguage {
 			const type=this.compiler.checker.getTypeAtLocation(args[0]);
 			if(!(type.flags&(ts.TypeFlags.Any|ts.TypeFlags.Null|ts.TypeFlags.Undefined))&&!this.iterable(type)&&!this.protocol.protocols)fn.fail(args[0],'Map and Set constructor inputs require an iterable');
 		}
-		if(!args.length&&this.compiler.packageVersion===38)
+		if(!args.length&&this.compact)
 			return this.op(fn,kind==='map'?COLLECTION.MAP_NEW:COLLECTION.SET_NEW,[],node);
+		// Fresh numeric literals cannot invoke user code or expose source
+		// arrays. Keep ordinary assignment conversions and insertion order,
+		// including keys that collide only after wrapping. Cap duplication
+		// at the first table block, and keep all other inputs on the iterator.
+		const literal=args[0];
+		if(this.compiler.machine&&ts.isArrayLiteralExpression(literal)&&literal.elements.length<=8&&
+			literal.elements.every(item=>kind==='map'?
+				ts.isArrayLiteralExpression(item)&&item.elements.length===2&&item.elements.every(ts.isNumericLiteral):
+				ts.isNumericLiteral(item))){
+			const result=this.op(fn,kind==='map'?COLLECTION.MAP_NEW:COLLECTION.SET_NEW,[],node);
+			for(const item of literal.elements){
+				if(kind==='map')this.op(fn,COLLECTION.MAP_SET,[result,...item.elements.map(n=>fn.expression(n))],item);
+				else this.op(fn,COLLECTION.SET_ADD,[result,fn.expression(item)],item);
+			}
+			return result;
+		}
 		const input=args[0]?fn.expression(args[0]):this.lib.undefined(fn,node);
 		let helper=this.helpers.get(`construct_${kind}`);
 		if(!helper){
@@ -280,7 +313,7 @@ export class CollectionLanguage {
 	// Compare spelling as well as symbol to reject shorthand escapes,
 	// shadowing and capture across a function boundary.
 	privateStep(fn,node,iterator){
-		if(this.compiler.packageVersion!==38||!fn.loops.length||fn.fixedRegisters||
+		if(!this.compact||!fn.loops.length||fn.fixedRegisters||
 			fn.generator||fn.expressionValues||node.questionDotToken)return;
 		const uses = [], pending = [node];
 		for (let index = 0; index < pending.length; index++) {
@@ -335,7 +368,7 @@ export class CollectionLanguage {
 		// A direct projection cannot expose the IteratorResult. Restrict this
 		// to the same native receiver as call(), with no optional-chain reuse.
 		const step=node.expression;
-		if(this.compiler.packageVersion===38 && !node.questionDotToken && !fn.expressionValues
+		if(this.compact && !node.questionDotToken && !fn.expressionValues
 			&& (node.name.text==='value'||node.name.text==='done') && ts.isCallExpression(step)
 			&& !step.questionDotToken && !step.arguments.length && ts.isPropertyAccessExpression(step.expression)
 			&& !step.expression.questionDotToken && step.expression.name.text==='next'
@@ -358,7 +391,7 @@ export class CollectionLanguage {
 		const args=[...node.arguments];if(args.some(ts.isSpreadElement))fn.fail(node,'Spread collection method arguments are unsupported');
 		// For a plain immutable local the private step can borrow the
 		// cursor directly. No argument evaluation can replace its binding.
-		const local=kind==='iterator'&&name==='next'&&!args.length&&this.compiler.packageVersion===38&&
+		const local=kind==='iterator'&&name==='next'&&!args.length&&this.compact&&
 			!fn.fixedRegisters&&!fn.expressionValues&&ts.isIdentifier(receiver)&&fn.local(receiver);
 		const object=local&&local.mutable===false&&!local.cell&&local.register!==undefined?
 			local.register:fn.expression(receiver);
@@ -376,7 +409,7 @@ export class CollectionLanguage {
 		const result=this.op(fn,operation[0],[object,...args.map(arg=>fn.expression(arg))],node);
 		// A successful intrinsic has() always returns a boolean. Keep its
 		// assertion next to the read for typed AOT producer/branch fusion.
-		if(name==='has'&&fn.loops.length&&this.compiler.packageVersion===38&&!fn.fixedRegisters&&!fn.generator)
+		if(name==='has'&&fn.loops.length&&this.compact&&!fn.fixedRegisters&&!fn.generator)
 			fn.emit(OP.UNBOX,result,result,REP.BOOL,node);
 		return result;
 	}

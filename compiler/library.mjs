@@ -284,7 +284,7 @@ export class LibraryLanguage {
 				fn.emit(OP.MOVE, slot, value, 0, node);
 			},
 		};
-		const field = this.compiler.typedHeap?.fields.get(node);
+		const field = this.compiler.typedHeap?.fields.get(node) ?? this.compiler.machineFields?.fields.get(node);
 		if (!field || fn.fixedRegisters) return;
 		this.use(fn, node);
 		// A mutable binding still needs a snapshot before the RHS runs.
@@ -413,8 +413,9 @@ export class LibraryLanguage {
 		const regexp = this.regexp.construct(fn, node); if (regexp !== undefined) return regexp;
 		if (ts.isObjectLiteralExpression(node)) {
 			if (this.compiler.collectionLanguage?.protocol.inlineSources.has(node)) return this.undefined(fn, node);
-			const whole = this.compiler.packageVersion === 38 && node.properties.length <= 64 && !fn.fixedRegisters;
-			const layout = recordLayout(this.compiler, node, whole);
+			const proven = this.compiler.machineFields?.layouts.get(node);
+			const whole = (this.compiler.packageVersion === 38 || proven) && node.properties.length <= 64 && !fn.fixedRegisters;
+			const layout = proven ?? recordLayout(this.compiler, node, whole);
 			if (whole && layout) {
 				const sealed = this.compiler.typedHeap?.sealed.has(node) && !layout.recordLayout.some(([, kind]) => kind === 13);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
@@ -478,6 +479,9 @@ export class LibraryLanguage {
 		}
 	}
 	shorthand(fn, field) {
+		// The shorthand value symbol can have a different storage width
+		// than its contextual property. Apply the same conversion as x: x.
+		if (this.compiler.machine?.report.kinds.has(field.name)) return fn.expression(field.name);
 		const functionValue=this.compiler.asyncLanguage?.readNamedValue(fn,field.name);if(functionValue!==undefined)return functionValue;
 		const symbol = this.compiler.checker.getShorthandAssignmentValueSymbol(field), local = fn.localSymbol(symbol);
 		if (local) { const result = fn.register(field); fn.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; }
@@ -705,7 +709,11 @@ export class LibraryLanguage {
 			while(args.length<rest) args.push(this.undefined(fn,node));
 			const tail=args.splice(rest); args.push(this.op(fn,VALUE.ARRAY,tail,node));
 		} else {
-			while(args.length<parameters.length) args.push(this.undefined(fn,node));
+			while (args.length < parameters.length) {
+				const p = parameters[args.length];
+				args.push(this.compiler.machine?.directDefault(this.compiler, p)
+					? fn.expression(p.initializer) : this.undefined(fn, node));
+			}
 			if(args.length>parameters.length) fn.fail(node,'Too many arguments for the source function');
 		}
 		return args;

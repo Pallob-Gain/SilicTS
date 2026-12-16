@@ -1,8 +1,8 @@
-// SilicTS closed scalar field proofs for UVM38. Project license not selected.
+// SilicTS closed scalar field proofs for UVM38 and UVM39. Project license not selected.
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { compiledNode } from './reachability.mjs';
-import { recordLayout, reserveLayout } from './records.mjs';
+import { machineFieldKind, recordFields, recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
 import { temporarySites } from './temporary-records.mjs';
 import { privateDataField } from './private-slots.mjs';
@@ -12,7 +12,7 @@ import { constructorPlans } from './class-layouts.mjs';
 import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
 import { retainedClasses } from './retained-classes.mjs';
 import { moduleFactoryLiteral, moduleOwner, shareConstViews, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
-import { directMethodSites } from './direct-methods.mjs';
+import { declaredClassMembers, directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 
 const K = ts.SyntaxKind;
@@ -375,6 +375,183 @@ export function machineListSites(compiler) {
 	}
 	for (const root of roots) prove(root);
 	return { lists, listLoops, reads, listPushes, listMaps, listReductions };
+}
+
+// UVM39 records use the actual numeric conversions recorded for this
+// program. A structural annotation by itself does not prove the backing
+// object, the absence of accessors, or the width stored by a later write.
+export function machineRecordSites(compiler, classes) {
+	const { machine } = compiler;
+	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map(), methodSites = new Map();
+	const uses = new Map(), classUses = new Map(), roots = new Map();
+	function visit(node) {
+		node = compiledNode(compiler, node);
+		if (!node) return;
+		if (binding(node) && node.initializer) {
+			const value = inner(node.initializer);
+			if (ts.isObjectLiteralExpression(value)) roots.set(value, [node]);
+			if (ts.isNewExpression(value) && ts.isIdentifier(value.expression)) {
+				const owner = compiler.resolveSymbol(value.expression)?.valueDeclaration;
+				if (owner && ts.isClassDeclaration(owner)) {
+					if (!roots.has(owner)) roots.set(owner, []);
+					roots.get(owner).push(node);
+				}
+			}
+		}
+		if (ts.isIdentifier(node)) {
+			const symbol = compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
+			if (decl && decl.name !== node && !ts.isTypeReferenceNode(node.parent)) {
+				if (ts.isClassDeclaration(decl)) {
+					if (!classUses.has(decl)) classUses.set(decl, []);
+					classUses.get(decl).push(node);
+				} else if (binding(decl) || ts.isParameter(decl) || ts.isFunctionDeclaration(decl)) {
+					if (!uses.has(symbol)) uses.set(symbol, []);
+					uses.get(symbol).push(node);
+				}
+			}
+		}
+		ts.forEachChild(node, visit);
+	}
+	for (const file of compiler.graph.files) visit(file);
+
+	const scalar = node => machineFieldKind(compiler, node);
+	const kindOf = (type, name) => compiler.primitiveLanguage.typeKind(type) ||
+		machineFieldKind(compiler, name, false);
+	const planFor = constructorPlans(compiler, classes, classUses, kindOf, scalar, validKey);
+	const exported = node => node.modifiers?.some(m => m.kind === K.ExportKeyword || m.kind === K.DefaultKeyword);
+
+	// A method body is shared by every caller. Specialize its this.x only
+	// when the entire inheritance chain leads to one proven group of owners.
+	// Other constructors, prototype references, derived classes or escaped
+	// receivers must keep the regular lookup and setter semantics.
+	function methods(id, allocations) {
+		const decl = compiler.resolveSymbol(id)?.valueDeclaration, record = classes.records.get(decl);
+		if (!record?.plain || exported(decl) || decl.members.some(member =>
+			ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(m => m.kind === K.StaticKeyword))) return;
+		for (const use of classUses.get(decl) ?? []) {
+			const parent = use.parent;
+			if (use !== id && !(parent.expression === use && allocations?.has(parent)) && !(ts.isBinaryExpression(parent) && parent.right === use &&
+				parent.operatorToken.kind === K.InstanceOfKeyword)) return;
+		}
+		const base = record.base && methods(record.base);
+		if (record.base && !base) return;
+		return declaredClassMembers(decl, base);
+	}
+
+	function prove(group) {
+		const literal = inner(group[0].initializer);
+		const plans = new Map();
+		let shape;
+		if (ts.isNewExpression(literal)) {
+			// Each invocation can have distinct argument conversions. Every
+			// site must satisfy the same constructor plan independently.
+			for (const decl of group) {
+				const site = inner(decl.initializer), plan = planFor(site);
+				if (!plan) return;
+				plans.set(site, plan);
+				shape = plan.fields;
+			}
+		} else shape = recordFields(compiler, literal, true, true);
+		if (!shape) return;
+		const own = new Map(shape), sites = new Map(), seen = new Set(), params = new Set();
+		const queue = group.slice();
+		function field(access) {
+			const key = keyOf(access), kind = own.get(key);
+			if (!kind || chainRead(access)) return false;
+			const prop = outer(access), parent = prop.parent;
+			if (asserted(parent) || ts.isDeleteExpression(parent) ||
+				ts.isCallExpression(parent) && parent.expression === prop) return false;
+			if (kind !== 13 && machineFieldKind(compiler, access, false) !== kind) return false;
+			if (ts.isAssignmentTarget(prop)) {
+				if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {
+					if (kind !== 13 && scalar(parent.right) !== kind) return false;
+				} else {
+					// An enclosing expression can replace the result conversion.
+					// The machine store still targets the original lvalue width.
+					const left = machine.report.operations.get(parent)?.left;
+					if (update(parent)) {
+						if (machineFieldKind(compiler, parent, false) !== kind) return false;
+					} else if (!ts.isBinaryExpression(parent) || parent.left !== prop || !left ||
+						(machine.kind(left) || 10) !== kind) return false;
+				}
+			}
+			sites.set(access, { key, kind });
+			return true;
+		}
+		const members = plans.size ? methods(literal.expression, plans)?.members : undefined;
+		const calls = new Map(), checked = new Set();
+		function method(access) {
+			const slot = members?.get(keyOf(access));
+			if (!slot || chainRead(access) || ts.isDeleteExpression(access.parent)) return false;
+			const call = ts.isCallExpression(access.parent) && access.parent.expression === access;
+			if (slot.method ? !call : call || !slot.get || (ts.isAssignmentTarget(outer(access)) && !slot.set)) return false;
+			// A returned, passed or aliased this could mutate arbitrary fields
+			// through its new view. Nested functions have their own receivers.
+			function unsafe(node) {
+				if (node.kind === K.ThisKeyword) return node.parent.expression !== node || !field(node.parent);
+				return node.kind === K.SuperKeyword || ts.isFunctionLike(node) || ts.isClassLike(node) ||
+					ts.forEachChild(node, unsafe);
+			}
+			for (const member of Object.values(slot)) {
+				if (checked.has(member)) continue;
+				if (member.asteriskToken || member.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
+					member.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken) ||
+					unsafe(member.body)) return false;
+				checked.add(member);
+			}
+			calls.set(access, slot);
+			return true;
+		}
+		// Every use must be an own data property, an identity test or a
+		// closed alias. Include parameters only for direct private helpers
+		// whose entire caller set supplies this same proven owner.
+		for (const alias of queue) {
+			const symbol = compiler.resolveSymbol(alias.name);
+			if (!symbol || symbol.valueDeclaration !== alias) return;
+			if (seen.has(symbol)) continue;
+			seen.add(symbol);
+			if (binding(alias) && exported(alias.parent.parent)) return;
+			for (const use of uses.get(symbol) ?? []) {
+				const target = outer(use), site = target.parent;
+				if (binding(site) && site.initializer === target) {
+					queue.push(site);
+				} else if (ts.isBinaryExpression(site) && site.left === target && site.operatorToken.kind === K.InstanceOfKeyword) {
+					continue;
+				} else if (ts.isCallExpression(site) && ts.isIdentifier(site.expression) &&
+					site.arguments.includes(target) && !site.questionDotToken) {
+					const fn = compiler.resolveSymbol(site.expression)?.valueDeclaration;
+					if (!fn || !ts.isFunctionDeclaration(fn) || !fn.name || !ts.isSourceFile(fn.parent) ||
+						!compiler.graph.functions.has(fn) || exported(fn) || fn.parameters[0]?.name.text === 'this') return;
+					const param = fn.parameters[site.arguments.indexOf(target)];
+					if (!param || !ts.isIdentifier(param.name) || param.dotDotDotToken || param.initializer || param.questionToken) return;
+					queue.push(param);
+					params.add(param);
+				} else if (site.expression !== target || !(own.has(keyOf(site)) ? field(site) : method(site))) return;
+			}
+		}
+		for (const param of params) {
+			const fn = param.parent, index = fn.parameters.indexOf(param);
+			for (const use of uses.get(compiler.resolveSymbol(fn.name)) ?? []) {
+				const call = use.parent;
+				if (!ts.isCallExpression(call) || call.expression !== use || call.arguments.some(ts.isSpreadElement) ||
+					!call.arguments[index]) return;
+				const arg = inner(call.arguments[index]);
+				if (!ts.isIdentifier(arg) || !seen.has(compiler.resolveSymbol(arg))) return;
+			}
+		}
+		if (!sites.size && !calls.size) return;
+		const layout = reserveLayout(compiler, shape);
+		if (!layout) return;
+		for (const [access, slot] of calls) methodSites.set(access, slot);
+		for (const [site, plan] of plans) {
+			constructors.set(site, plan.fields);
+			inputs.set(site, plan.inputs);
+		}
+		if (!plans.size) layouts.set(literal, layout);
+		for (const [access, desc] of sites) fields.set(access, desc);
+	}
+	for (const group of roots.values()) prove(group);
+	return { fields, constructors, inputs, layouts, methodSites };
 }
 
 // A layout is only an allocation hint. FIELD_GET/SET additionally require a

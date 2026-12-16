@@ -19,7 +19,32 @@ export function fitsRecordBody(fields, minimumScalars = 1) {
 	return numeric <= 512 && (!roots || fields.length - roots >= minimumScalars);
 }
 
+// K10 is binary64 storage in UVM39. An expression's result kind can
+// differ from its stored kind, e.g. assigning a computed i32 to a u8.
+export function machineFieldKind(compiler, node, stored = true) {
+	const { checker, machine } = compiler, { kinds, conversions } = machine.report;
+	const type = checker.getTypeAtLocation(node);
+	if (type.flags & ts.TypeFlags.BooleanLike) return 12;
+	if (!checker.isTypeAssignableTo(type, checker.getNumberType())) return 0;
+	let input = kinds.get(node);
+	// Identity shorthand can omit a redundant conversion in the report.
+	if (!input && ts.isShorthandPropertyAssignment(node.parent)) {
+		const declaration = checker.getShorthandAssignmentValueSymbol(node.parent)?.valueDeclaration;
+		if (declaration?.name) input = kinds.get(declaration.name);
+	}
+	const boundary = conversions.get(node);
+	if (!input || boundary?.mode) return 0;
+	const kind = machine.kind(stored ? boundary?.to ?? input : input);
+	return kind >= 0 ? kind || 10 : 0;
+}
+
 export function recordLayout(compiler, node, allowMixed = false, shared = compiler.typedHeap?.sharedRecords) {
+	const fields = recordFields(compiler, node, allowMixed, shared?.has(node));
+	return fields && reserveLayout(compiler, fields);
+}
+
+// Group proofs inspect candidates before spending the layout budget.
+export function recordFields(compiler, node, allowMixed, shared = false) {
 	if (!node.properties.length || node.properties.length > 64) return;
 	const fields = [], keys = new Set();
 	let bytes = 0;
@@ -32,8 +57,8 @@ export function recordLayout(compiler, node, allowMixed = false, shared = compil
 		if (bytes > 4096) return;
 		const expression = ts.isPropertyAssignment(field) ? field.initializer : field.name;
 		const type = compiler.checker.getTypeAtLocation(expression);
-		const native = compiler.primitiveLanguage.kind(expression) || compiler.primitiveLanguage.context(expression);
-		const kind = native || (numericRepresentation(type).like ? 11 : (type.flags & ts.TypeFlags.BooleanLike) ? 12 : 0);
+		const kind = compiler.machine ? machineFieldKind(compiler, expression) :
+			compiler.primitiveLanguage.kind(expression) || compiler.primitiveLanguage.context(expression) || (numericRepresentation(type).like ? 11 : (type.flags & ts.TypeFlags.BooleanLike) ? 12 : 0);
 		if (!kind) {
 			// Escaping records keep non-numeric payloads in separately
 			// traced Value slots. Never infer a scalar from an assertion.
@@ -45,8 +70,7 @@ export function recordLayout(compiler, node, allowMixed = false, shared = compil
 	// in one allocation. Reference-only literals retain ordinary shapes.
 	// When a private helper or a module callback shares the owner, a
 	// single proven scalar is enough to justify the mixed payload.
-	if (!fitsRecordBody(fields, shared?.has(node) ? 1 : 2)) return;
-	return reserveLayout(compiler, fields, bytes);
+	if (fitsRecordBody(fields, shared ? 1 : 2)) return fields;
 }
 
 export function reserveLayout(compiler, fields, bytes = fields.reduce((n, [key]) => n + Buffer.byteLength(key, 'utf8'), 0), classId = 0) {

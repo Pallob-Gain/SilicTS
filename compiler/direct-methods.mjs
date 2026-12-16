@@ -89,6 +89,47 @@ export function factoryExits(body) {
 	if (walk(body) === false && values.length) return values;
 }
 
+// The receiver proof differs by package format. Both formats must
+// nevertheless observe the same shadowing and accessor semantics.
+export function declaredClassMembers(node, base) {
+	const members = new Map(base?.members), blocked = new Set(base?.blocked);
+	const own = new Set();
+	for (const member of node.members) {
+		// Inspect the original declaration, including members pruned by type flow.
+		if (decorated(member)) return;
+		if (ts.isConstructorDeclaration(member)) {
+			if (!member.body || substitutesObject(member.body)) return;
+			for (const param of member.parameters) {
+				if (!ts.isParameterPropertyDeclaration(param, member)) continue;
+				if (!ts.isIdentifier(param.name)) return;
+				blocked.add(param.name.text);
+			}
+			continue;
+		}
+		if (ts.isSemicolonClassElement(member) || ts.isClassStaticBlockDeclaration(member) ||
+			has(member, ts.SyntaxKind.StaticKeyword)) continue;
+		if (!member.name || ts.isComputedPropertyName(member.name)) return;
+		if (ts.isPrivateIdentifier(member.name)) continue;
+		const key = member.name.text;
+		if (!key || key === '__proto__' || key === 'constructor') return;
+		if (ts.isMethodDeclaration(member) && member.body && !own.has(key)) {
+			members.set(key, { method: member });
+		} else if ((ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) && member.body) {
+			// The first own accessor shadows the whole inherited descriptor.
+			// Only the complementary half on this same prototype is retained.
+			const prior = own.has(key) ? members.get(key) : undefined;
+			const slot = ts.isGetAccessorDeclaration(member) ? 'get' : 'set';
+			if (prior?.method || prior?.[slot]) blocked.add(key);
+			else members.set(key, { ...prior, [slot]: member });
+		} else blocked.add(key);
+		own.add(key);
+	}
+	// Own fields (including ones installed by a base constructor) take
+	// precedence over every prototype method or accessor.
+	for (const key of blocked) members.delete(key);
+	return { members, blocked, base };
+}
+
 // Strict checking seals declared methods. It does not make a Base annotation
 // an exact class, or a callable data field immutable. Derive the actual target
 // from construction, never from an asserted type or a method signature.
@@ -148,42 +189,9 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		if (!record.plain || !ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent)) return;
 		const base = record.base && layout(declaration(record.base));
 		if (record.base && !base) return;
-		const members = new Map(base?.members), blocked = new Set(base?.blocked);
-		const own = new Set();
-		for (const member of node.members) {
-			// Inspect the original declaration, including members pruned by type flow.
-			if (decorated(member)) return;
-			if (ts.isConstructorDeclaration(member)) {
-				if (!member.body || substitutesObject(member.body)) return;
-				for (const param of member.parameters) {
-					if (!ts.isParameterPropertyDeclaration(param, member)) continue;
-					if (!ts.isIdentifier(param.name)) return;
-					blocked.add(param.name.text);
-				}
-				continue;
-			}
-			if (ts.isSemicolonClassElement(member) || ts.isClassStaticBlockDeclaration(member) ||
-				has(member, ts.SyntaxKind.StaticKeyword)) continue;
-			if (!member.name || ts.isComputedPropertyName(member.name)) return;
-			if (ts.isPrivateIdentifier(member.name)) continue;
-			const key = member.name.text;
-			if (!key || key === '__proto__' || key === 'constructor') return;
-			if (ts.isMethodDeclaration(member) && member.body && !own.has(key)) {
-				members.set(key, { method: member });
-			} else if ((ts.isGetAccessorDeclaration(member) || ts.isSetAccessorDeclaration(member)) && member.body) {
-				// The first own accessor shadows the whole inherited descriptor.
-				// Only the complementary half on this same prototype is retained.
-				const prior = own.has(key) ? members.get(key) : undefined;
-				const slot = ts.isGetAccessorDeclaration(member) ? 'get' : 'set';
-				if (prior?.method || prior?.[slot]) blocked.add(key);
-				else members.set(key, { ...prior, [slot]: member });
-			} else blocked.add(key);
-			own.add(key);
-		}
-		// Own fields (including ones installed by a base constructor) take
-		// precedence over every prototype method or accessor.
-		for (const key of blocked) members.delete(key);
-		const result = { members, blocked, base };
+		const result = declaredClassMembers(node, base);
+		if (!result) return;
+		const { members } = result;
 		choices.set(members, [result]);
 		layouts.set(node, result);
 		return result;

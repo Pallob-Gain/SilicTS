@@ -67,6 +67,12 @@ export class SoundTypes {
 		// Never substitute a widened number or a structurally forged view.
 		if (type.flags & ts.TypeFlags.Conditional) {
 			const actual = substitutions.get(type.checkType);
+			// The generated SDK's __silictsNumericValue<T> preserves every
+			// concrete branded scalar. A converted literal may have its
+			// machine kind but no corresponding branded TypeScript node.
+			if (this.machine && actual?.kind === 'native' && nativeNames.has(actual.name) &&
+				type.aliasSymbol?.name === '__silictsNumericValue' && this.intrinsic(type.aliasSymbol, 'declaration') &&
+				type.aliasTypeArguments?.length === 1 && type.aliasTypeArguments[0] === type.checkType) return actual;
 			const { checkType, node } = type.root;
 			if ((actual?.kind === 'native' || actual?.nativeOrigin === 'PackedArray' && actual.args?.[0]?.kind === 'native')
 				&& actual.type && actual === this.type(actual.type)
@@ -381,6 +387,15 @@ export class SoundTypes {
 	}
 	narrowEffective(value, checked) {
 		if (value.kind !== 'union' || !checked.type) return value;
+		// The SDK next() union carries generic placeholders plus our concrete
+		// substitutions. Compare its discriminant after a done check, without
+		// asking TypeScript to assign the unsubstituted T to a concrete tuple.
+		const iteratorArm = t => this.trustedIntrinsics.has(t.symbol) &&
+			(t.symbol.name === 'IteratorYieldResult' || t.symbol.name === 'IteratorReturnResult');
+		if (this.machine && iteratorArm(checked) && value.items.every(iteratorArm)) {
+			const sameArm = value.items.filter(t => t.symbol === checked.symbol);
+			if (sameArm.length) return this.union(sameArm);
+		}
 		const items = value.items.filter(item => item.type ? this.checker.isTypeAssignableTo(item.type, checked.type) : !(item.kind === 'undefined' && checked.kind !== 'undefined' && checked.kind !== 'union'));
 		return items.length ? this.union(items) : value;
 	}

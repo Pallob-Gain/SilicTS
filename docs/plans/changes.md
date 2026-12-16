@@ -4207,3 +4207,10 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Convert each copied element into the destination kind. Keep the source unchanged and reject mutable aliases across different kinds. Use a typed view load or a checked array slot with an i32 loop counter. Eligible short literal spreads avoid allocating an intermediate array.
 - Checked dense arrays, packed u64 values, f32 views, widening to f64, rest calls and literal spreads. The interpreter and LLVM at O0 and O2 matched all outputs and 2,257 instructions in the expanded host probe with the C++ FFI library. The final focused run passed 13 spread and array checks across UVM38 and UVM39.
 - This is still a host preview. [NEXT.md](NEXT.md#local-progress-on-2026-12-16) tracks the remaining migration and measurement work.
+
+### UVM39 numeric bindings, class fields and collection operations (2026-12-16)
+
+- The private compiler emits typed fields for closed records and classes, resolves eligible inherited methods and accessors, and moves literal defaults to closed call sites. Open receivers and effectful defaults retain their checked paths.
+- Fresh Map and Set inputs use their declared storage widths. Integer keys can use direct lookup and integer hashing. Private cursors avoid temporary pairs. Explicit iterator results narrow after a done check.
+- Scalar UI state uses the checker's literal width. The JavaScript snapshot decoder also exposes exactInteger for unsafe integer magnitudes without changing wire bytes or the numeric value field.
+- Focused program, field, collection and state tests passed, including simulated clicks for signed and unsigned 64-bit state. The Counter example advanced from 0 to 1 on a headless click. Host preview only. No MCU or suite-wide performance claim.

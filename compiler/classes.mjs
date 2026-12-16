@@ -9,7 +9,7 @@ import { prepareReceiverTables } from './receiver-tables.mjs';
 import { classTest } from './class-tags.mjs';
 import { emitReceiver } from './scalar-dispatch.mjs';
 import { selectorArms } from './field-dispatch.mjs';
-import { typedHeapSites } from './typed-heap.mjs';
+import { machineRecordSites, typedHeapSites } from './typed-heap.mjs';
 import { reserveLayout } from './records.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
@@ -85,6 +85,12 @@ export class ClassLanguage {
 				ts.forEachChild(node, visit);
 			};
 			visit(source);
+		}
+		if (this.compiler.machine) {
+			this.compiler.machineFields = machineRecordSites(this.compiler, this);
+			this.directSites = this.compiler.machineFields.methodSites;
+			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
+			this.directTargets = new Map();
 		}
 		if (this.compiler.packageVersion === 38) {
 			this.compiler.typedHeap = typedHeapSites(this.compiler, this);
@@ -1085,13 +1091,14 @@ export class ClassLanguage {
 				this.compiler.resolveSymbol(node.expression)?.valueDeclaration;
 			const record = declaration && ts.isClassDeclaration(declaration) && ts.isSourceFile(declaration.parent) &&
 				this.records.get(declaration);
-			const fields = !fn.fixedRegisters && this.compiler.typedHeap?.constructors.get(node);
+			const heap = this.compiler.typedHeap ?? this.compiler.machineFields;
+			const fields = !fn.fixedRegisters && heap?.constructors.get(node);
 			const layout = fields && reserveLayout(this.compiler, fields);
 			if (layout) {
 				// Retain the class prototype for instanceof and inherited members.
 				// The body only copies the arguments in source order.
 				const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
-				const inputs = this.compiler.typedHeap.inputs.get(node);
+				const inputs = heap.inputs.get(node);
 				return this.lib.struct(fn, node, layout, prototype, inputs.map(arg => fn.expression(arg)));
 			}
 			const copies = record?.inlineCopies;
@@ -1320,6 +1327,7 @@ export class ClassLanguage {
 			return { object, key: brand, get: () => this.privateGet(fn, object, brand, info.member, node), set: value => this.privateSet(fn, object, brand, info.member, value, node) };
 		}
 		if (node.expression.kind === ts.SyntaxKind.ThisKeyword) {
+			if (this.compiler.machineFields?.fields.has(node) && !fn.fixedRegisters) return this.lib.fieldReference(fn, node);
 			const receiver = this.expression(fn, node.expression);
 			const key = ts.isPropertyAccessExpression(node) ? this.lib.key(fn, node.name) : fn.expression(node.argumentExpression);
 			return { object: receiver, key, get: () => {
