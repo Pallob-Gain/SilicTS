@@ -1,0 +1,610 @@
+// SilicTS per-function flow analysis for source diagnostics only. Project license not selected.
+// Facts do not leave the source checker. In particular no range is emitted to a package.
+import ts from 'typescript';
+import { constantType, convertConstant, defaultType, isFloat, numericTypes, refineInteger,
+	ringLeaf, ringOperation, storageType, transfer, typeFact } from './numeric-rules.mjs';
+import { cast, comparison, contains, equal, hull, join, layout, min, max,
+	refine, singleton, thresholds, widen, width } from './numeric-facts.mjs';
+import { numericDiagnostics } from './numeric-warnings.mjs';
+
+const arithmetic = new Set(['+', '-', '*', '/', '%', '<<', '>>', '>>>', '|', '&', '^', '**']);
+const comparisons = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '==': '==', '===': '===', '!=': '!=', '!==': '!==' };
+const math = new Set(['min', 'max', 'floor', 'ceil', 'round', 'trunc', 'abs', 'sign', 'sqrt',
+	'log', 'exp', 'sin', 'cos', 'tan', 'pow', 'imul', 'clz32']);
+const rounded = new Set(['floor', 'ceil', 'trunc', 'round']);
+const numeric = k => k === 'int' || k === 'uint' || numericTypes.includes(k);
+const unparen = n => ts.skipParentheses(n);
+const unary = n => ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n);
+const token = n => ts.tokenToString(n.operatorToken?.kind ?? n.operator);
+const increment = n => unary(n) && (token(n) === '++' || token(n) === '--');
+function replace(state, other) {
+	state.clear();
+	if (other) for (const [k, v] of other) state.set(k, v);
+}
+
+// A property signature in the type system alone cannot exclude an accessor
+// of an implementing class. Check the entry graph, including imported code.
+export function numericAccessorNames(program) {
+	const unsafe = new Set();
+	function add(key) {
+		if (key && ts.isComputedPropertyName(key)) key = key.expression;
+		if (key && (ts.isIdentifier(key) && !ts.isComputedPropertyName(key.parent) && !ts.isCallExpression(key.parent)
+			|| ts.isStringLiteralLike(key) || ts.isNumericLiteral(key))) unsafe.add(key.text);
+		else unsafe.add('*');
+	}
+	function visit(node) {
+		if (ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) add(node.name);
+		if (ts.isCallExpression(node)) {
+			const target = unparen(node.expression);
+			if (ts.isPropertyAccessExpression(target) && target.name.text === 'defineProperty') add(node.arguments[1]);
+			if (ts.isPropertyAccessExpression(target) && target.name.text === 'defineProperties') unsafe.add('*');
+			if (ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression) &&
+				['defineProperty', 'defineProperties'].includes(target.argumentExpression.text)) unsafe.add('*');
+		}
+		ts.forEachChild(node, visit);
+	}
+	for (const source of program.getSourceFiles()) if (!source.isDeclarationFile) visit(source);
+	return unsafe;
+}
+
+function scopes(source, symbol) {
+	const owners = new Map(), captured = new Set(), writes = new Set();
+	const bodies = [source], constants = new Map();
+	function mark(target) {
+		target = unparen(target);
+		if (ts.isIdentifier(target)) writes.add(symbol(target));
+		else if (ts.isArrayLiteralExpression(target)) target.elements.forEach(mark);
+		else if (ts.isObjectLiteralExpression(target)) target.properties.forEach(mark);
+		else if (ts.isBinaryExpression(target)) mark(target.left);
+		else if (ts.isPropertyAssignment(target)) mark(target.initializer);
+		else if (ts.isShorthandPropertyAssignment(target)) mark(target.name);
+		else if (ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) mark(target.expression);
+	}
+	function walk(node, owner) {
+		if (ts.isFunctionLike(node) && node.body) {
+			owner = node;
+			bodies.push(node);
+		}
+		if (ts.isIdentifier(node)) {
+			const id = symbol(node);
+			if (id && owners.has(id) && owners.get(id) !== owner) captured.add(id);
+			if (id) owners.set(id, owner);
+		}
+		if (ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind)) mark(node.left);
+		if (increment(node)) mark(node.operand);
+		if ((ts.isForInStatement(node) || ts.isForOfStatement(node)) &&
+			!ts.isVariableDeclarationList(node.initializer)) mark(node.initializer);
+		if (ts.isNumericLiteral(node)) {
+			const value = node.getText().replaceAll('_', '');
+			if (/^(?:\d+|0[xbo][0-9a-f]+)$/i.test(value) && value.length <= 80) {
+				if (!constants.has(owner)) constants.set(owner, []);
+				constants.get(owner).push(BigInt(value));
+			}
+		}
+		ts.forEachChild(node, child => walk(child, owner));
+	}
+	walk(source, source);
+	return { captured, writes, bodies, constants };
+}
+
+function trustedSize(node, checker, builtins) {
+	if (!builtins || !ts.isPropertyAccessExpression(node) ||
+		!['length', 'size', 'byteLength'].includes(node.name.text)) return false;
+	const type = checker.getTypeAtLocation(node.expression);
+	const intrinsic = builtins.intrinsics.get(type.getSymbol());
+	return intrinsic?.kind === 'native-type' || builtins.isType(type, 'Array')
+		|| builtins.isType(type, 'ReadonlyArray') || !!(type.flags & ts.TypeFlags.StringLike);
+}
+
+// The numeric return type after a successful UTC access excludes invalid
+// dates. Do not apply these ranges to older floating APIs which return NaN.
+const calendar = new Map([
+	['getUTCFullYear', [-271821n, 275760n]], ['getUTCMonth', [0n, 11n]],
+	['getUTCDate', [1n, 31n]], ['getUTCDay', [0n, 6n]], ['getUTCHours', [0n, 23n]],
+	['getUTCMinutes', [0n, 59n]], ['getUTCSeconds', [0n, 59n]],
+	['getUTCMilliseconds', [0n, 999n]], ['getTimezoneOffset', [0n, 0n]],
+]);
+
+export function analyzeNumericRanges(sourceFile, options) {
+	const { checker, builtins, kindOf, constant = () => undefined, pointer = 32, program,
+		accessorNames = program ? numericAccessorNames(program) : new Set(['*']) } = options;
+	const conversions = new Map(options.conversions);
+	const facts = new Map(), operations = new Map(), proofs = new Map(), origins = new Map();
+	const recorded = { facts, operations, proofs, origins };
+	const symbol = node => ts.isShorthandPropertyAssignment(node.parent)
+		? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+	const { captured, writes, bodies, constants } = scopes(sourceFile, symbol);
+	const places = new Map(), roots = new Map(), immutable = new Map();
+	const kinds = new Map();
+	let owner, limits, flow = true, visits;
+	function kind(node) {
+		if (!kinds.has(node)) {
+			const raw = kindOf(node);
+			kinds.set(node, numeric(raw) ? storageType(raw) : undefined);
+		}
+		return kinds.get(node);
+	}
+	function full(node) {
+		const k = kind(node);
+		if (!k) return;
+		const base = typeFact(k, pointer);
+		if (!isFloat(k) && trustedSize(node, checker, builtins)) return { ...base, lo: 0n, hi: min(base.hi, 1048576n) };
+		if (!isFloat(k) && builtins && ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+			const method = node.expression;
+			const range = calendar.get(method.name.text);
+			if (range && builtins.isType(checker.getTypeAtLocation(method.expression), 'Date') &&
+				range[0] >= base.lo && range[1] <= base.hi) return { ...base, lo: range[0], hi: range[1] };
+		}
+		return base;
+	}
+	function data(node) {
+		if (trustedSize(node, checker, builtins)) return true;
+		const declarations = symbol(node.name)?.declarations;
+		if (!declarations?.length || !declarations.every(d => ts.isPropertyDeclaration(d)
+			|| ts.isPropertySignature(d) || ts.isPropertyAssignment(d) || ts.isParameter(d))) return false;
+		return ts.isPrivateIdentifier(node.name) || !accessorNames.has('*') && !accessorNames.has(node.name.text);
+	}
+	function place(node) {
+		if (!flow) return;
+		node = unparen(node);
+		if (places.has(node)) return places.get(node);
+		const names = [];
+		let current = node;
+		while (ts.isPropertyAccessExpression(current)) {
+			if (names.length >= 2 || !data(current) || current.questionDotToken) return;
+			names.unshift(current.name.text);
+			current = unparen(current.expression);
+		}
+		const root = current.kind === ts.SyntaxKind.ThisKeyword ? owner : ts.isIdentifier(current) && symbol(current);
+		if (!root || writes.has(root) && (owner === sourceFile || captured.has(root))) return;
+		if (!roots.has(root)) roots.set(root, new Map());
+		const group = roots.get(root), key = JSON.stringify(names);
+		if (!group.has(key)) group.set(key, { root, names });
+		const result = group.get(key);
+		places.set(node, result);
+		return result;
+	}
+	function invalidate(env, name) {
+		for (const loc of env.keys()) if (loc.names.length && (!name || loc.names.includes(name))) env.delete(loc);
+	}
+	function write(env, target, value) {
+		target = unparen(target);
+		const loc = place(target);
+		if (ts.isIdentifier(target)) {
+			const root = symbol(target);
+			for (const key of env.keys()) if (key.root === root) env.delete(key);
+		} else if (ts.isPropertyAccessExpression(target)) invalidate(env, data(target) ? target.name.text : undefined);
+		else if (ts.isElementAccessExpression(target)) invalidate(env);
+		else env.clear(); // Destructuring or an unmodelled write.
+		// A property receiver is evaluated before its right-hand side. In
+		// p.a = (p = other, 0), the write targets the old p, not other.
+		// Retain only local stores and let a subsequent guard establish
+		// fresh facts for a property.
+		if (loc && value && !loc.names.length) env.set(loc, value);
+	}
+	function remember(node, value, proof) {
+		if (!value) return;
+		facts.set(node, value);
+		if (!isFloat(value.kind)) proofs.set(node, proof ?? ringLeaf(value.lo, value.hi));
+		return value;
+	}
+	function resolveCall(node) {
+		if (!builtins || !ts.isCallExpression(node)) return;
+		const callee = unparen(node.expression);
+		const member = ts.isPropertyAccessExpression(callee);
+		const base = member ? unparen(callee.expression) : callee;
+		if (!ts.isIdentifier(base) || !builtins.isGlobal(base, base.text)) return;
+		const method = member && callee.name.text;
+		if (base.text === 'Math' && math.has(method)) return { math: method };
+		if (numeric(base.text) && (!member || ['wrap', 'saturate', 'trunc', 'tryFrom'].includes(method)))
+			return { to: storageType(base.text), mode: method || 'checked' };
+		if (['isFinite', 'isNaN'].includes(method || base.text) && (!member || base.text === 'Number'))
+			return { guard: method || base.text };
+	}
+	function writeBack(node, left, right, op, a, b, target) {
+		if (!b || !['+', '-', '*', '<<', '&', '|', '^'].includes(op) || isFloat(a.kind) || isFloat(b.kind)) return;
+		let store = node;
+		while (ts.isParenthesizedExpression(store.parent)) store = store.parent;
+		const parent = store.parent;
+		const dest = target ? left : ts.isBinaryExpression(parent) && token(parent) === '=' && parent.left;
+		if (!dest || !ts.isIdentifier(unparen(dest))) return;
+		const id = symbol(unparen(dest));
+		const same = expr => expr && ts.isIdentifier(unparen(expr)) && symbol(unparen(expr)) === id;
+		const other = same(left) ? b : same(right) ? a : undefined;
+		const kindOfDest = kind(unparen(dest));
+		if (!other || !kindOfDest || isFloat(kindOfDest) || width(kindOfDest, pointer) >= 32) return;
+		const inferred = !!id?.valueDeclaration && !id.valueDeclaration.type && !ts.getJSDocType(id.valueDeclaration);
+		return { writeBack: contains(typeFact(kindOfDest, pointer), other), inferred };
+	}
+	function operation(node, op, left, right, a, b, target) {
+		if (!a || right && !b) return;
+		const l = constant(left), r = right && constant(right);
+		const asConstant = (c, other) => singleton(convertConstant(c,
+			constantType(c, other, { pointer, op, destination: kind(node) }), pointer));
+		if (l && b && !r) a = asConstant(l, b.kind);
+		if (r && !l) b = asConstant(r, a.kind);
+		if (comparisons[op]) {
+			operations.set(node, { op, left, right, a, b, comparison: true });
+			return;
+		}
+		const c = constant(node);
+		const supplied = kind(node) ?? (c && defaultType(c));
+		const result = c && supplied ? singleton(convertConstant(c, supplied, pointer))
+			: transfer({ op, a, b, pointer, floatDefault: supplied ?? 'f64' });
+		const update = writeBack(node, left, right, op, a, b, target);
+		operations.set(node, { op, left, right, a, b, result, write: !!target,
+			writeBack: update?.writeBack ?? false, inferred: update?.inferred });
+		const proof = isFloat(result.kind) ? undefined : c?.ring ?? ringOperation(op,
+			proofs.get(left), right ? proofs.get(right) : b && ringLeaf(b.lo, b.hi), width(result.kind, pointer));
+		if (proof) proofs.set(node, proof);
+		if (!target) return remember(node, result, proof);
+		if (!options.conversions?.has(node)) conversions.set(node, { to: a.kind, ...update });
+		const stored = cast(result, a.kind, pointer);
+		write(target.env, left, stored);
+		return ts.isPostfixUnaryExpression(node) ? a : stored;
+	}
+	function call(node, env) {
+		const id = resolveCall(node);
+		if (!id) evaluate(node.expression, env);
+		const args = node.arguments.map(x => evaluate(x, env));
+		if (!id) {
+			invalidate(env);
+			return;
+		}
+		const [a, b] = args;
+		if (id.math && a && args.length <= 2) {
+			if (['pow', 'imul'].includes(id.math) && !b) return;
+			return operation(node, id.math, node.arguments[0], node.arguments[1], a, b);
+		}
+		if (id.to && a && args.length === 1) {
+			if (!conversions.has(node.arguments[0])) conversions.set(node.arguments[0], id);
+			if (id.mode !== 'tryFrom') return cast(a, id.to, pointer, id.mode);
+		}
+	}
+	function alternative(node, env) {
+		const [yes, no] = branch(node.condition, env);
+		const vals = [];
+		for (const [expr, state] of [[node.whenTrue, yes], [node.whenFalse, no]]) {
+			if (!state) continue;
+			const fact = evaluate(expr, state);
+			vals.push(cast(fact, kind(node), pointer));
+		}
+		replace(env, join(yes, no));
+		return vals.length === 1 ? vals[0] : hull(...vals);
+	}
+	function expr(node, env) {
+		if (ts.isParenthesizedExpression(node)) {
+			const a = evaluate(node.expression, env);
+			if (a) origins.set(node, origins.get(node.expression) ?? node.expression);
+			return remember(node, a, proofs.get(node.expression));
+		}
+		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+			if (ts.isPropertyAccessExpression(node)) {
+				evaluate(node.expression, env);
+				if (!data(node)) invalidate(env);
+			}
+			const key = place(node);
+			if (key && env.has(key)) return env.get(key);
+			if (key && !key.names.length && !writes.has(key.root)) return immutable.get(key.root);
+			return;
+		}
+		if (ts.isBinaryExpression(node)) {
+			const op = token(node);
+			if (op === '&&' || op === '||') {
+				const [yes, no] = branch(node, env);
+				replace(env, join(yes, no));
+				return;
+			}
+			const a = evaluate(node.left, env);
+			if (op === '??' || op === '??=' || op === '||=' || op === '&&=') {
+				evaluate(node.right, env);
+				env.clear();
+				return;
+			}
+			const b = evaluate(node.right, env);
+			if (op === '=') {
+				const stored = cast(b, kind(node.left), pointer);
+				write(env, node.left, stored);
+				return stored;
+			}
+			if (ts.isAssignmentOperator(node.operatorToken.kind)) {
+				if (!a || !b) { write(env, node.left); return; }
+				return operation(node, op.slice(0, -1), node.left, node.right, a, b, { env });
+			}
+			if (op === ',') return b;
+			if (op === '+' && (!a || !b) || !comparisons[op] && !arithmetic.has(op)) {
+				invalidate(env);
+				if (op === '+' && (a || b) && checker.getTypeAtLocation(node).flags & ts.TypeFlags.StringLike)
+					operations.set(node, { op: 'text', left: a ? node.left : node.right });
+			}
+			if (comparisons[op] || arithmetic.has(op)) return operation(node, op, node.left, node.right, a, b);
+			return;
+		}
+		if (unary(node)) {
+			const a = evaluate(node.operand, env), op = token(node);
+			if (increment(node)) {
+				if (!a) { write(env, node.operand); return; }
+				return operation(node, op[0], node.operand, undefined, a, singleton({ kind: 'i32', value: 1n }), { env });
+			}
+			if (['+', '-', '~'].includes(op)) return operation(node, op, node.operand, undefined, a);
+			return;
+		}
+		if (ts.isConditionalExpression(node)) return alternative(node, env);
+		if (ts.isCallExpression(node)) return call(node, env);
+		if (ts.isFunctionLike(node)) return;
+		if (ts.isTemplateSpan(node) || ts.isJsxExpression(node) && node.expression) {
+			const a = evaluate(node.expression, env);
+			if (a) operations.set(node, { op: 'text', left: node.expression });
+			invalidate(env);
+			return;
+		}
+		if (ts.isDeleteExpression(node)) {
+			evaluate(node.expression, env);
+			write(env, node.expression);
+			return;
+		}
+		ts.forEachChild(node, child => { if (!ts.isTypeNode(child)) evaluate(child, env); });
+		if (ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isNewExpression(node)
+			|| ts.isTaggedTemplateExpression(node) || ts.isElementAccessExpression(node)
+			|| ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) invalidate(env);
+	}
+	function evaluate(node, env) {
+		if (!node || ts.isTypeNode(node)) return;
+		// A loop back edge may invalidate any fact derived on the first visit.
+		facts.delete(node);
+		proofs.delete(node);
+		operations.delete(node);
+		const value = expr(node, env);
+		// An optional chain may skip argument or index evaluation completely.
+		if (ts.isOptionalChain(node)) env.clear();
+		if (value) return remember(node, value, proofs.get(node));
+		const c = constant(node);
+		const k = c && (kind(node) ?? defaultType(c));
+		return remember(node, k ? singleton(convertConstant(c, k, pointer)) : full(node), c?.ring);
+	}
+	function narrow(node, a, op, b, truth, env) {
+		node = unparen(node);
+		const key = place(node);
+		if (key) {
+			const limited = refine(a, op, b, truth);
+			if (!limited) return false;
+			env.set(key, limited);
+			return true;
+		}
+		const proof = operations.get(node);
+		if (!proof || !['-', '+', 'abs'].includes(proof.op)) return true;
+		const input = place(proof.left);
+		if (!input || proof.b && (proof.b.lo !== proof.b.hi || !constant(proof.right))) return true;
+		const bounded = refine(a, op, b, truth);
+		if (!bounded) return false;
+		const original = proof.a;
+		if (isFloat(a.kind)) {
+			if (proof.b || !isFloat(original.kind) || proof.op === '+') return true;
+			const lo = max(original.lo, -bounded.hi);
+			const hi = min(original.hi, proof.op === '-' ? -bounded.lo : bounded.hi);
+			if (lo <= hi) env.set(input, { ...original, lo, hi, mayNaN: bounded.mayNaN });
+			return true;
+		}
+		// An exact inverse is safe only if the forward operation cannot
+		// wrap. refineInteger proves that before intersecting either bound.
+		const form = proof.b ? proof.op : proof.op === '-' ? 'neg' : proof.op === '+' ? 'x' : 'abs';
+		const context = layout(a.kind, pointer);
+		if (proof.b && !contains(context, proof.b)) return true;
+		let fact = refineInteger(original, context, form, proof.b?.lo, '>=', bounded.lo);
+		if (fact) fact = refineInteger(fact, context, form, proof.b?.lo, '<=', bounded.hi);
+		if (fact) env.set(input, fact);
+		return !!fact;
+	}
+	function guard(node, env, truth) {
+		const compare = operations.get(node);
+		if (compare?.comparison) {
+			const { left, right, a, b, op } = compare;
+			if (comparison(op, a, b) === !truth) return;
+			// A call or store on the right could have replaced the value of
+			// the left operand between its evaluation and the branch.
+			if ((constant(right) || place(right)) && !narrow(left, a, op, b, truth, env)) return;
+			if (!narrow(right, b, comparisons[op], a, truth, env)) return;
+			if (op.includes('=') && op.length >= 2 && !['>=', '<='].includes(op) && truth !== op.startsWith('!')) {
+				for (const [x, y] of [[left, right], [right, left]]) {
+					const info = operations.get(unparen(x));
+					const key = place(y);
+					if (rounded.has(info?.op) && key && place(info.left) === key && isFloat(info.a.kind))
+						env.set(key, { ...env.get(key) ?? info.a, mayNaN: false, integral: true });
+				}
+			}
+		} else if (ts.isCallExpression(node) && node.arguments.length === 1) {
+			const test = resolveCall(node)?.guard;
+			const arg = node.arguments[0], a = facts.get(arg), key = place(arg);
+			if (key && a && isFloat(a.kind) && (test === 'isNaN' && !truth || test === 'isFinite' && truth)) {
+				const bound = test === 'isFinite' ? Number.MAX_VALUE : Infinity;
+				env.set(key, { ...a, mayNaN: false, lo: max(a.lo, -bound), hi: min(a.hi, bound) });
+			}
+		} else if (ts.isBinaryExpression(node) && ['===', '!=='].includes(token(node)) && truth === (token(node) === '!==')) {
+			const x = unparen(node.left), y = unparen(node.right);
+			if (ts.isCallExpression(x) && resolveCall(x)?.mode === 'tryFrom' && builtins.isGlobal(y, 'undefined')) {
+				const arg = x.arguments[0], a = facts.get(arg), key = place(arg);
+				const k = typeFact(resolveCall(x).to, pointer);
+				if (key && a && !isFloat(k.kind)) {
+					const lo = refine(a, '>=', k, true);
+					const limited = lo && refine(lo, '<=', k, true);
+					if (limited) env.set(key, isFloat(a.kind) ? { ...limited, integral: true } : limited);
+				}
+			}
+		} else {
+			const a = facts.get(node), key = place(node);
+			if (a && key && (truth || !a.mayNaN)) {
+				const fact = refine(a, '!=', { lo: 0n, hi: 0n }, truth);
+				if (!fact) return;
+				env.set(key, truth && isFloat(a.kind) ? { ...fact, mayNaN: false } : fact);
+			}
+		}
+		return env;
+	}
+	function branch(node, env) {
+		if (!env) return [];
+		node = unparen(node);
+		if (ts.isPrefixUnaryExpression(node) && token(node) === '!') {
+			const [yes, no] = branch(node.operand, env);
+			return [no, yes];
+		}
+		if (ts.isBinaryExpression(node) && ['&&', '||'].includes(token(node))) {
+			const [yes, no] = branch(node.left, env);
+			if (token(node) === '&&') {
+				const [a, b] = branch(node.right, yes);
+				return [a, join(no, b)];
+			}
+			const [a, b] = branch(node.right, no);
+			return [join(yes, a), b];
+		}
+		evaluate(node, env);
+		if (!flow) return [new Map(), new Map()];
+		return [guard(node, new Map(env), true), guard(node, env, false)];
+	}
+	function declare(list, env) {
+		for (const decl of list.declarations) {
+			const fact = evaluate(decl.initializer, env);
+			const value = cast(fact, kind(decl.name), pointer);
+			write(env, decl.name, value);
+			if (value && ts.isIdentifier(decl.name)) {
+				const id = symbol(decl.name);
+				if (!writes.has(id)) {
+					if (owner === sourceFile && flow) immutable.set(id, value);
+					if (!decl.type && decl.initializer) origins.set(decl.name, origins.get(decl.initializer) ?? unparen(decl.initializer));
+				}
+			}
+		}
+	}
+	function statements(nodes, env, edges) {
+		for (const node of nodes) {
+			env = statement(node, env, edges);
+			if (!env) break;
+		}
+		return env;
+	}
+	function loop(node, entry) {
+		const iterate = ts.isForOfStatement(node) || ts.isForInStatement(node);
+		const post = ts.isDoStatement(node);
+		const test = ts.isForStatement(node) ? node.condition : node.expression;
+		if (iterate) evaluate(node.expression, entry);
+		else if (ts.isForStatement(node) && node.initializer) {
+			if (ts.isVariableDeclarationList(node.initializer)) declare(node.initializer, entry);
+			else evaluate(node.initializer, entry);
+		}
+		function visit(head) {
+			const edges = { breaks: [], continues: [] };
+			let back = new Map(head), exit;
+			if (iterate) {
+				invalidate(back);
+				exit = new Map(back);
+				if (ts.isVariableDeclarationList(node.initializer)) declare(node.initializer, back);
+				else write(back, node.initializer);
+			} else if (!post && test) [back, exit] = branch(test, back);
+			back = join(back && statement(node.statement, back, edges), ...edges.continues);
+			if (back && ts.isForStatement(node)) evaluate(node.incrementor, back);
+			if (post) [back, exit] = branch(test, back);
+			return { back, exit: join(exit, ...edges.breaks) };
+		}
+		if (!flow) { visit(entry); return new Map(); }
+		let head = entry;
+		for (let i = 1; ; i++) {
+			const { back } = visit(head);
+			const next = join(entry, back);
+			if (equal(head, next)) break;
+			head = i >= 3 ? widen(head, next, limits) : next;
+			if (i > 64) head = new Map();
+			if (i > 65) return visit(new Map()).exit;
+		}
+		for (let n = 0; n < 2; n++) head = join(entry, visit(head).back);
+		return visit(head).exit;
+	}
+	function selection(node, env, edges) {
+		const key = evaluate(node.expression, env);
+		const exits = [], local = { ...edges, breaks: exits };
+		let fallthrough, unmatched = env;
+		const cases = node.caseBlock.clauses;
+		const simple = cases.every(item => !item.expression || constant(item.expression));
+		if (!simple) env.clear();
+		let hasDefault = false;
+		const seen = new Set();
+		for (const item of cases) {
+			let match = new Map(unmatched ?? env);
+			if (item.expression) {
+				const value = evaluate(item.expression, match);
+				if (simple && key && value && unmatched) {
+					const c = constant(item.expression);
+					const bound = singleton(convertConstant(c, constantType(c, key.kind, { pointer, op: '===' }), pointer));
+					const name = String(bound.lo);
+					if (seen.has(name)) operations.set(item.expression, { repeated: true });
+					seen.add(name);
+					if (!narrow(node.expression, key, '===', bound, true, match)) match = undefined;
+					narrow(node.expression, unmatched.get(place(node.expression)) ?? key, '===', bound, false, unmatched);
+				}
+			} else hasDefault = true;
+			fallthrough = statements(item.statements, join(match, fallthrough), local);
+		}
+		return join(...exits, fallthrough, !hasDefault && unmatched);
+	}
+	const exhausted = Symbol('range analysis budget');
+	function statement(node, env, edges) {
+		if (!env) return;
+		if (flow && ++visits > 4096) throw exhausted;
+		if (ts.isBlock(node) || ts.isSourceFile(node)) return statements(node.statements, env, edges);
+		if (ts.isVariableStatement(node)) declare(node.declarationList, env);
+		else if (ts.isExpressionStatement(node)) {
+			evaluate(node.expression, env);
+			if (ts.isCallExpression(node.expression) &&
+				checker.getTypeAtLocation(node.expression).flags & ts.TypeFlags.Never) return;
+		} else if (ts.isIfStatement(node)) {
+			const [yes, no] = branch(node.expression, env);
+			return join(statement(node.thenStatement, yes, edges), node.elseStatement ? statement(node.elseStatement, no, edges) : no);
+		} else if (ts.isIterationStatement(node, false)) return loop(node, env);
+		else if (ts.isSwitchStatement(node)) return selection(node, env, edges);
+		else if (ts.isReturnStatement(node) || ts.isThrowStatement(node)) {
+			evaluate(node.expression, env);
+			return;
+		} else if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
+			if (node.label && flow) throw exhausted;
+			(ts.isBreakStatement(node) ? edges.breaks : edges.continues)?.push(env);
+			return;
+		} else if (ts.isTryStatement(node)) {
+			const out = { breaks: [], continues: [] };
+			const normal = statement(node.tryBlock, env, out);
+			// A throw may happen at any operation, even inside an expression.
+			// Finally also runs on return, break and continue.
+			const caught = node.catchClause && statement(node.catchClause.block, new Map(), out);
+			const cleanup = node.finallyBlock && statement(node.finallyBlock, new Map(), edges);
+			for (const name of ['breaks', 'continues']) {
+				for (const state of out[name]) edges[name]?.push(node.finallyBlock ? new Map() : state);
+			}
+			return node.finallyBlock ? cleanup : join(normal, caught);
+		} else if (ts.isLabeledStatement(node)) return statement(node.statement, env, edges);
+		else if (!ts.isFunctionLike(node)) evaluate(node, env);
+		return env;
+	}
+	for (owner of bodies) {
+		limits = thresholds(constants.get(owner) ?? [], pointer);
+		visits = 0;
+		flow = true;
+		const body = owner === sourceFile ? sourceFile : owner.body;
+		function visit() {
+			const env = new Map();
+			if (owner.parameters) for (const parameter of owner.parameters) evaluate(parameter.initializer, new Map());
+			if (ts.isSourceFile(body) || ts.isBlock(body)) statement(body, env, {});
+			else evaluate(body, env);
+		}
+		try { visit(); }
+		catch (error) {
+			if (error !== exhausted) throw error;
+			// Large functions and cross-loop jumps may only use type facts.
+			flow = false;
+			visit();
+		}
+	}
+	for (const node of facts.keys()) {
+		if (!ts.isIdentifier(node)) continue;
+		const decl = symbol(node)?.valueDeclaration;
+		if (decl?.name && origins.has(decl.name)) origins.set(node, origins.get(decl.name));
+	}
+	const diagnostics = numericDiagnostics(sourceFile, { ...options, conversions, constant }, recorded);
+	return { facts, diagnostics };
+}

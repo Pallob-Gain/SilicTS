@@ -6,9 +6,11 @@ import { inSdkDirectory, selectSdk } from './sdk-selection.mjs';
 import { installExceptionTypeProjection } from './exception-types.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
-import { validateSoundTypes } from './sound.mjs';
+import { readNumericConfig } from './numeric-config.mjs';
+import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
 /** Type-check only; no lowering, package generation, runtime execution or board access. */
-export function checkProject(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics, sdkDirectory } = {}) {
+export function checkProject(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics, sdkDirectory,
+	entryFile, pointer, softwareDouble, ...policy } = {}) {
 	const catalog = selectSdk(numerics, sdkDirectory), sdk = catalog.root;
 	rejectTrustedOverrides(virtualFiles, sdk);
 	const file = path.resolve(configFile);
@@ -42,16 +44,25 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	const roots = sdkOnly ? parsed.fileNames.filter(name => inSdkDirectory(sdk, name)) : parsed.fileNames;
 	const program = ts.createProgram([...roots, path.join(sdk, 'lib/silicts.d.ts')], options, host);
 	const ordinary = ts.getPreEmitDiagnostics(program);
-	if (ordinary.length) return ordinary;
+	if (ordinary.length && (!catalog.generated || program.getSyntacticDiagnostics().length)) return ordinary;
 	const checker = program.getTypeChecker();
 	const registry = new BindingRegistry(program, checker, catalog);
 	const nativeSymbols = [...registry.natives.keys(), ...registry.resources.keys(),
 	...registry.methods.keys(), ...registry.callbacks.keys(), ...registry.nativeMethods.keys()];
 	const builtins = createBuiltinRegistry(program, { sdk, numerics, nativeSymbols, nativeTypes: registry.nativeTypes });
-	return validateSoundTypes(program, {
-		numerics,
-		primitiveFile: path.join(sdk, 'primitives.d.ts'), trustedIntrinsics: builtins.intrinsics,
-	});
+	const sound = { numerics, primitiveFile: path.join(sdk, 'primitives.d.ts'), trustedIntrinsics: builtins.intrinsics };
+	// Only the generated N1 declarations have the compiler-owned int alias.
+	// Keep all existing errors until lowering and verification also use the
+	// new representation. In particular, this preview cannot authorize code.
+	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, sound);
+	if (!catalog.generated || !builtins.type('int') || sdkOnly) return diagnostics;
+	const entry = entryFile ?? roots.find(name => !inSdkDirectory(sdk, name) && !program.getSourceFile(name)?.isDeclarationFile);
+	if (!entry) return diagnostics;
+	const settings = readNumericConfig(entry, path.dirname(file), policy);
+	if (settings.diagnostics.length) return diagnostics.concat(settings.diagnostics);
+	const report = previewMachineTypes(program, { ...sound, builtins, pointer, softwareDouble,
+		numericWarnings: settings.numericWarnings, warningsAsErrors: settings.warningsAsErrors });
+	return diagnostics.concat(report.diagnostics);
 }
 export function formatSourceDiagnostic(diagnostic) {
 	const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');

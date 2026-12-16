@@ -2,6 +2,8 @@
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { SoundTypes } from './sound-types.mjs';
+import { machineExpressions } from './numeric-expressions.mjs';
+import { inferConstantBindings } from './numeric-assignment.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
@@ -45,6 +47,20 @@ export function validateSoundTypes(program, options = {}) {
 	return new SoundValidator(program, options).run();
 }
 
+// Internal N1 query. Reuse the exact same writes as validation, but never
+// use these partial results to accept source or to emit machine operations.
+export function previewAssignmentKinds(program, options) {
+	const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options });
+	return inferConstantBindings(validator, validator.indexWrites(), options);
+}
+
+// Internal checker view for the source migration. Lowering still rejects
+// unimplemented machine APIs until the matching runtime is available.
+export function previewMachineTypes(program, options = {}) {
+	const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options });
+	return machineExpressions(validator, validator.indexWrites(), options);
+}
+
 class SoundValidator {
 	constructor(program, options) {
 		this.program = program; this.checker = program.getTypeChecker(); this.options = options;
@@ -72,18 +88,7 @@ class SoundValidator {
 		if (this.numericDestinations?.has(node)) return this.types.type(this.checker.getNumberType());
 		return this.types.type(this.checker.getTypeAtLocation(node));
 	}
-	run() {
-		// No file path, SDK import or trusted implementation is an any exemption.
-		for (const file of this.program.getSourceFiles()) walk(file, node => {
-			if(ts.isTypeReferenceNode(node)||ts.isExpressionWithTypeArguments(node))this.checkTypeArguments(node);
-			if (file.isDeclarationFile && isFunction(node)) { this.checkDeclarationContract(node); this.checkFunction(node); }
-			if (node.kind === ts.SyntaxKind.AnyKeyword) this.error(node, SOUND_CODES.any, 'any is not supported; use a concrete type or an explicit union');
-			if (node.kind === ts.SyntaxKind.UnknownKeyword) this.error(node,SOUND_CODES.unknown,'unknown is not supported; provide a concrete type, a resolved generic or an explicit union');
-			if (ts.isJSDocTypeExpression(node)) walk(node.type, child => {
-				if (child.kind === ts.SyntaxKind.JSDocAllType || child.kind === ts.SyntaxKind.JSDocUnknownType)
-					this.error(child, SOUND_CODES.any, 'JSDoc catch-all types are not supported; provide a concrete type or an explicit union');
-			});
-		});
+	indexWrites() {
 		const numericBindings = [];
 		for (const file of this.files) walk(file, node => {
 			if (!file.isDeclarationFile && (ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) ||
@@ -97,6 +102,21 @@ class SoundValidator {
 			}
 			if (isFunction(node) && node.body) this.functions.set(node, this.functionReads(node));
 		});
+		return numericBindings;
+	}
+	run() {
+		// No file path, SDK import or trusted implementation is an any exemption.
+		for (const file of this.program.getSourceFiles()) walk(file, node => {
+			if(ts.isTypeReferenceNode(node)||ts.isExpressionWithTypeArguments(node))this.checkTypeArguments(node);
+			if (file.isDeclarationFile && isFunction(node)) { this.checkDeclarationContract(node); this.checkFunction(node); }
+			if (node.kind === ts.SyntaxKind.AnyKeyword) this.error(node, SOUND_CODES.any, 'any is not supported; use a concrete type or an explicit union');
+			if (node.kind === ts.SyntaxKind.UnknownKeyword) this.error(node,SOUND_CODES.unknown,'unknown is not supported; provide a concrete type, a resolved generic or an explicit union');
+			if (ts.isJSDocTypeExpression(node)) walk(node.type, child => {
+				if (child.kind === ts.SyntaxKind.JSDocAllType || child.kind === ts.SyntaxKind.JSDocUnknownType)
+					this.error(child, SOUND_CODES.any, 'JSDoc catch-all types are not supported; provide a concrete type or an explicit union');
+			});
+		});
+		const numericBindings = this.indexWrites();
 		const visitSource = node => {
 			this.visit(node);
 			if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;

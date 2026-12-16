@@ -3828,3 +3828,67 @@ run as part of this baseline. Regenerate the census intentionally with
 NG3.1 uses plain IEEE operations with targeted fences. Testing caught LLVM folding an f32 widening and narrowing pair at O2, leaving a signaling NaN unchanged. A fence on the widened result now preserves the reference conversion. NG3.2 puts failures on cold edges, distinguishes position stores from disjoint windows and retains source mapping. NG3.3 skips a repeated cycle check only with all-path evidence. No collector change applies to arbitrary package operands.
 
 Focused checks included O0/O2 raw bits against the interpreter, budgeted and older ABI cases, Xtensa assembly, stack accounting, source mapping, the AOT library (223 passing and one ignored at the branch-hint checkpoint), dataflow and forced collection tests. The NG5-0 fixture still has 658 helper calls. Board speed and combined image checks remain for the wave gate.
+
+### N1 step 7a - SDK-only numeric projection (2026-12-15)
+
+Run node tools/numeric-codemod.mjs --sdk to produce an ignored SDK mirror and
+a review report under out/n1. The current 83 files produce 1,450 source edits.
+The second run made zero writes. Types are selected from SDK declarations,
+including Math and binary storage signatures. The installed SDK, public CLI and
+emitted packages are unchanged. All nine focused preview and declaration tests
+passed. The ordinary TypeScript and projected declaration checks do not replace
+the pending step 4 SilicTS assignment, conversion and range checks.
+
+### N1 step 4 - source constants (2026-12-15)
+
+Bind the source constant resolver to the TypeScript checker and trusted builtins.
+Keep token spelling for contextual f32 rounding and exact 64-bit arithmetic.
+Calls, shadowed globals, JavaScript, and annotated variables cannot supply
+untyped constants. The seven focused tests cover imports, source diagnostics,
+cycles and long enum runs. This module is preparatory. The active type checker
+still uses its existing rules pending the complete machine mode.
+
+### N1 step 4 - assignment inference preview (2026-12-15)
+
+The internal previewAssignmentKinds query reuses the sound validator's write
+index. It handles direct variable and field writes, including closures,
+self-referential expression paths, promotion, bit-width constraints and
+dependent floating accumulators. It requires matching results at 32 and
+64 pointer bits. Error 98016 identifies the binding and keeps the conflicting
+leaf when available. The projection has no effect on ordinary builds.
+
+The focused numeric and source checker run passed 265 tests. This is a portion
+of step 4. The full expression checker, callback and generic inference,
+destructuring projections, adapters and storage identity checks still have to
+be integrated. Keep the switch private pending the remaining gates.
+
+### N1 step 4 - destructuring, iteration and seeded reductions (2026-12-15)
+
+The preview tracks the values supplied to individual destructuring targets,
+including repeated names, and typed elements in sync and async loops.
+A directly supplied numeric callback in the verified seeded Array,
+ReadonlyArray and PackedArray reduce overloads uses assignment inference
+for the accumulator. Return expressions in nested functions are excluded.
+A floating-point reduction over f32 elements seeded with 0.0 infers f32.
+An integer seed of 0 in that example reports 98016.
+
+The focused numeric and source checker run passed 271 tests. The preview
+still rejects unresolved projections, including tuple spreads and defaults
+for nested patterns that need a shape join. General generic inference,
+the complete expression map, storage and adapter rules and execution
+goldens remain pending. The public compiler and package stay unchanged.
+
+### N1 step 4 - typed-array assignment fixtures (2026-12-15)
+
+Use the element of the verified native receiver for seeded reduce callbacks.
+Exercise the actual generated declaration files in isolation, including
+CRC-16 and CRC-32, the 31-hash, djb2, FNV-1a, xorshift and an f32 filter.
+All 15 focused assignment tests pass. The assertions check inferred machine
+types and 98016 for ambiguous sources. Runtime result comparison with the
+reference evaluator still belongs to the execution stage.
+
+### N1 expression and interval diagnostics (2026-12-15)
+
+The isolated machine SDK checker now computes operation widths and conversions from source expressions and assignment history. It checks numeric storage identity in nested containers and callbacks, records eligible direct adapters, and diagnoses ambiguous uninitialized writes and implicit generic arithmetic. Range facts drive conversion and index warnings, including copy warnings for typed-array construction and set. Entry policy comes from silicts.json. The existing source validator still applies. The preview does not switch public declarations, lower adapters or change emitted packages.
+
+All 89 focused numeric cases passed with LLVM required. Further work includes generic constraints, complete per-expression fixture coverage, lowering and independent verification before switching the public SDK.
