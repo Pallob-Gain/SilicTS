@@ -1,0 +1,575 @@
+// SilicTS machine numeric expression checking. Project license not selected.
+// Source facts only. The general soundness pass still owns nonnumeric and
+// lifetime checks. Never use a TS arithmetic result ("number") as width proof.
+import ts from 'typescript';
+import { analyzeNumericRanges, numericAccessorNames } from './numeric-ranges.mjs';
+import { createNumericConstantResolver } from './numeric-constants.mjs';
+import { inferConstantBindings } from './numeric-assignment.mjs';
+import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
+
+const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
+const relations = new Set(['<', '>', '<=', '>=', '==', '!=', '===', '!==']);
+const choice = new Set(['&&', '||', '??']);
+const mathOps = new Set(['floor', 'ceil', 'round', 'trunc', 'abs', 'sign', 'sqrt', 'sin', 'cos', 'tan',
+	'log', 'exp', 'pow', 'min', 'max', 'clz32', 'imul']);
+const numeric = t => !!(t?.flags & ts.TypeFlags.NumberLike);
+const js = node => !!(node.flags & ts.NodeFlags.JavaScriptFile);
+const isParam = type => !!(type?.flags & ts.TypeFlags.TypeParameter);
+const unwrap = node => {
+	while (node && ts.isParenthesizedExpression(node)) node = node.expression;
+	return node;
+};
+
+export function machineExpressions(validator, declarations, options) {
+	const { checker, types, program } = validator;
+	const { pointer = 32, builtins } = options;
+	const constant = createNumericConstantResolver(checker, { builtins });
+	const kinds = new Map(), conversions = new Map(), operations = new Map(), adapters = new Map();
+	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
+	const typeAt = node => checker.getTypeAtLocation(node);
+	const symbolOf = node => types.symbol(node);
+	const report = (node, code, msg) => validator.error(node, code, msg);
+	const genericError = node => report(node, 98026, 'A type parameter has no machine type here. Use a concrete type or an explicit conversion.');
+	function guarded(node, work) {
+		try { return work(); } catch (error) {
+			if (!(error instanceof RangeError) || !(error.code >= 98016 && error.code <= 98026)) throw error;
+			report(error.node ?? node, error.code, error.message);
+		}
+	}
+	// Binary64 is projected to TS number for the machine SDK. Accept it
+	// only at a type boundary, never as a fallback for a computed value.
+	function annotated(type) {
+		if (!type) return;
+		const native = types.nativeKind(type);
+		if (native) return native;
+		if (type.flags === ts.TypeFlags.Number) return 'f64';
+		if (type.isUnion()) {
+			const members = new Set(type.types.map(annotated).filter(Boolean));
+			if (members.size === 1) return [...members][0];
+		}
+	}
+	const enumTypes = new Map();
+	function enumKind(decl) {
+		const symbol = symbolOf(decl.name);
+		if (!enumTypes.has(symbol)) {
+			const members = symbol.declarations.filter(ts.isEnumDeclaration).flatMap(d => [...d.members]);
+			enumTypes.set(symbol, constant.underlyingType(members));
+		}
+		return enumTypes.get(symbol);
+	}
+	function declared(node) {
+		if (!node?.type) return;
+		const type = checker.getTypeFromTypeNode(node.type);
+		let annotation = node.type;
+		// Follow real aliases, never a type spelling supplied by the program.
+		const seen = new Set();
+		while (ts.isTypeReferenceNode(annotation) && !seen.has(annotation)) {
+			seen.add(annotation);
+			const decl = symbolOf(annotation.typeName)?.declarations?.[0];
+			if (decl && ts.isEnumDeclaration(decl)) return enumKind(decl);
+			if (!decl || !ts.isTypeAliasDeclaration(decl)) break;
+			annotation = decl.type;
+		}
+		if (ts.isLiteralTypeNode(annotation)) return constant.underlyingType([annotation]);
+		if (ts.isUnionTypeNode(annotation) && annotation.types.every(ts.isLiteralTypeNode))
+			return constant.underlyingType(annotation.types);
+		return annotated(type);
+	}
+	function leaf(node) {
+		const decl = symbolOf(node)?.valueDeclaration;
+		if (decl?.type && !ts.isFunctionLike(decl)) return declared(decl);
+		if (ts.isCallExpression(node)) {
+			const signature = checker.getResolvedSignature(node);
+			if (signature?.declaration?.type) return annotated(signature.getReturnType());
+		}
+	}
+	const bindings = guarded(undefined, () => inferConstantBindings(validator, declarations, {
+		constant, builtins, typeOf: leaf, inferUninitialized: true,
+	})) ?? new Map();
+	function record(node, kind) {
+		if (kind && kind !== 'bool') kinds.set(node, kind);
+		return kind;
+	}
+	function convert(node, to, extra) {
+		if (!to || !node) return;
+		if (isParam(typeAt(node)) && !extra?.mode) return genericError(node);
+		// An index can lose a fraction. Preserve the original value for 98121.
+		const from = expression(node, extra?.mode === 'index' ? undefined : to);
+		if (from) conversions.set(node, { to, ...extra });
+	}
+	function signatureResult(decl) {
+		if (!decl) return;
+		if (decl.type) {
+			const t = checker.getTypeFromTypeNode(decl.type);
+			return annotated(t) ?? annotated(checker.getPromisedTypeOfPromise(t));
+		}
+		return contexts.get(decl);
+	}
+	function returns(decl) {
+		const declaredKind = signatureResult(decl);
+		if (declaredKind || decl.type || !decl.body) return declaredKind;
+		if (results.has(decl)) return results.get(decl);
+		results.set(decl, undefined);
+		const arms = [];
+		const collect = node => {
+			if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+			if (ts.isReturnStatement(node)) {
+				if (node.expression) arms.push(node.expression);
+			} else ts.forEachChild(node, collect);
+		};
+		if (ts.isBlock(decl.body)) collect(decl.body);
+		else arms.push(decl.body);
+		const variants = arms.map(n => term(n)).filter(Boolean);
+		const result = variants.length ? commonType(variants.map(t => typeof t === 'string' ? t : constantType(t)), { pointer }) : undefined;
+		results.set(decl, result);
+		return result;
+	}
+	function binding(decl) {
+		if (!decl) return;
+		if (bindings.has(decl)) return bindings.get(decl);
+		if (contexts.has(decl)) return contexts.get(decl);
+		if (decl.type) return declared(decl);
+		if (ts.isGetAccessorDeclaration(decl)) return returns(decl);
+		if (decl.initializer) {
+			const kind = expression(decl.initializer);
+			if (kind) bindings.set(decl, kind);
+			return kind;
+		}
+		if (ts.isParameter(decl)) return annotated(typeAt(decl.name));
+	}
+	function term(node, destination) {
+		return constant(node) ?? expression(node, destination);
+	}
+	function joined(nodes, destination, op) {
+		const param = nodes.find(n => isParam(typeAt(n)));
+		if (param && nodes.some(n => numeric(typeAt(n)) || types.nativeKind(typeAt(n)))) return genericError(param);
+		const arms = nodes.map(n => term(n, destination)).filter(Boolean);
+		if (!arms.length) return;
+		const result = commonType(arms, { destination, pointer, op });
+		for (const node of nodes) convert(node, result, { mode: 'common' });
+		return result;
+	}
+	function compute(node, op, left, right, destination) {
+		const operands = right ? [left, right] : [left];
+		const eq = op === '===' || op === '!==';
+		if (operands.some(n => isParam(typeAt(n)))) {
+			if (!(eq && typeAt(left) === typeAt(right))) genericError(node);
+			return;
+		}
+		if (right && (eq || arithmetic.has(op))) {
+			const [a, b] = operands.map(n => typeAt(n).flags);
+			if ((a & ts.TypeFlags.BigIntLike) && !(b & ts.TypeFlags.BigIntLike) ||
+				(b & ts.TypeFlags.BigIntLike) && !(a & ts.TypeFlags.BigIntLike)) {
+				const other = a & ts.TypeFlags.BigIntLike ? right : left;
+				if (numeric(typeAt(other)) || types.nativeKind(typeAt(other))) report(node, 98023, 'Convert bigint explicitly before mixing it with a machine number.');
+				return;
+			}
+		}
+		const x = term(left, destination), y = right && term(right, destination);
+		if (!x || (right && !y)) return;
+		const args = { pointer, destination, op };
+		const a = typeof x === 'string' ? x : constantType(x, typeof y === 'string' ? y : undefined, args);
+		const b = !right || typeof y === 'string' ? y : constantType(y, a, args);
+		record(left, a);
+		if (right) record(right, b);
+		if ((op === '/' || op === '%') && y?.value === 0n && !isFloat(a))
+			report(right, 98025, 'Constant integer divisor is zero.');
+		const result = resultType(op, a, b, pointer, destination);
+		operations.set(node, { op, left: a, right: b, result });
+		if (result !== 'bool') return result;
+	}
+	function binary(node, destination) {
+		const op = ts.tokenToString(node.operatorToken.kind);
+		const { left, right } = node;
+		if (choice.has(op)) return joined([left, right], destination, op);
+		if (op === '=') {
+			const target = expression(left);
+			convert(right, target);
+			return target;
+		}
+		if (op?.endsWith('=') && arithmetic.has(op.slice(0, -1))) {
+			const target = expression(left);
+			const from = compute(node, op.slice(0, -1), left, right, target);
+			if (target && from) conversions.set(node, { to: target, from, writeBack: true });
+			return target;
+		}
+		if (!arithmetic.has(op) && !relations.has(op)) return;
+		if (op === '+' && typeAt(node).flags & ts.TypeFlags.StringLike) return;
+		return compute(node, op, left, right, destination);
+	}
+	function indexType(type) {
+		if (checker.isArrayType(type)) return checker.getTypeArguments(type)[0];
+		// The generated SDK brands its numeric index as int. TypeScript's
+		// Number lookup alone can miss that index signature.
+		return checker.getIndexTypeOfType(type, ts.IndexKind.Number) ??
+			checker.getIndexInfosOfType(type).find(info => types.nativeKind(info.keyType))?.type;
+	}
+	function arrayElement(node) {
+		node = unwrap(node);
+		if (arrayKinds.has(node)) return arrayKinds.get(node);
+		const declaration = symbolOf(node)?.valueDeclaration;
+		if (declaration && !declaration.type && declaration.initializer && ts.isArrayLiteralExpression(declaration.initializer))
+			return arrayElement(declaration.initializer);
+		if (ts.isArrayLiteralExpression(node)) {
+			const context = checker.getContextualType(node);
+			const to = context && annotated(indexType(context));
+			const items = node.elements.filter(e => !ts.isSpreadElement(e) && !ts.isOmittedExpression(e));
+			const terms = items.map(n => term(n, to)).filter(Boolean);
+			const integerConstants = terms.length && terms.every(t => typeof t !== 'string' && t.family !== 'floating');
+			const kind = to ?? (integerConstants ? underlyingType(terms) : terms.length ? commonType(terms, { pointer }) : undefined);
+			arrayKinds.set(node, kind);
+			if (kind) for (const item of node.elements) {
+				if (ts.isSpreadElement(item)) {
+					const from = arrayElement(item.expression);
+					if (from) conversions.set(item, { mode: 'copy', from, to: kind });
+				} else if (!ts.isOmittedExpression(item)) convert(item, kind);
+			}
+			return kind;
+		}
+		return annotated(indexType(typeAt(node)));
+	}
+	function call(node, destination) {
+		const callee = unwrap(node.expression);
+		const signature = checker.getResolvedSignature(node);
+		if (!signature) return;
+		const { declaration: decl } = signature;
+		const args = node.arguments ?? [];
+		const prop = ts.isPropertyAccessExpression(callee) && callee;
+		const name = prop && prop.name.text;
+		if (prop && builtins && symbolOf(unwrap(prop.expression)) === builtins.value('Math') &&
+			builtins.value('Math') && mathOps.has(name) && args.length) {
+			const param = args.find(n => isParam(typeAt(n)));
+			if (param) return genericError(param);
+			if (name === 'min' || name === 'max') return joined([...args], undefined, name);
+			return compute(node, name, args[0], args[1], destination);
+		}
+		const symbol = symbolOf(callee);
+		if (types.isPrimitiveSymbol(symbol) && decl && args[0]) {
+			const result = annotated(signature.getReturnType());
+			if (result) {
+				const mode = ['wrap', 'saturate', 'trunc', 'tryFrom'].includes(name) ? name : 'checked';
+				convert(args[0], result, { mode });
+				return result;
+			}
+		}
+		const accumulator = args[0] && (ts.isFunctionExpression(args[0]) || ts.isArrowFunction(args[0]))
+			? args[0].parameters[0] : undefined;
+		if (name === 'reduce' && bindings.has(accumulator)) {
+			const kind = bindings.get(accumulator);
+			contexts.set(args[0], kind);
+			convert(args[1], kind);
+			return kind;
+		}
+		const generic = new Map();
+		if (decl?.typeParameters) {
+			for (const [i, param] of decl.typeParameters.entries()) {
+				let fixed = node.typeArguments?.[i] && annotated(checker.getTypeFromTypeNode(node.typeArguments[i]));
+				const values = [];
+				for (const [index, parameter] of decl.parameters.entries()) {
+					if (!parameter.type || !args[index]) continue;
+					const type = checker.getTypeFromTypeNode(parameter.type);
+					if (type === checker.getTypeAtLocation(param.name)) {
+						const value = term(args[index]);
+						if (value) values.push(value);
+					} else if (indexType(type) === checker.getTypeAtLocation(param.name)) {
+						const element = arrayElement(args[index]);
+						if (element && fixed && element !== fixed) report(args[index], 98019, 'A generic container cannot change its numeric element type.');
+						fixed ??= element;
+					}
+				}
+				if (fixed || values.length) generic.set(checker.getTypeAtLocation(param.name), fixed ?? commonType(values, { pointer }));
+			}
+		}
+		const params = signature.getParameters();
+		const owned = decl && builtins?.isOwnedSource(decl.getSourceFile());
+		// Typed-array construction and set copy values. Only trusted library
+		// declarations qualify, never a user method with a matching name.
+		const container = owned && decl.parent?.name?.text;
+		if (args[0] && container && /^(?:Uint(?:8|16|32)|Int(?:8|16|32)|Float(?:32|64))Array(?:Constructor)?$/.test(container) &&
+			(ts.isNewExpression(node) || name === 'set')) {
+			const from = arrayElement(args[0]), to = arrayElement(ts.isNewExpression(node) ? node : prop.expression);
+			if (from && to) conversions.set(args[0], { mode: 'copy', from, to });
+		}
+		const search = owned && ['indexOf', 'lastIndexOf', 'includes'].includes(name);
+		for (const [i, arg] of args.entries()) {
+			const j = Math.min(i, params.length - 1), p = params[j];
+			if (!p) continue;
+			if (i === 0 && conversions.get(arg)?.mode === 'copy') continue;
+			if (search && i === 0) {
+				const element = arrayElement(prop.expression);
+				if (element) conversions.set(arg, { to: element, mode: 'search' });
+				continue;
+			}
+			const formal = decl?.parameters?.[j];
+			const formalType = formal?.type && checker.getTypeFromTypeNode(formal.type);
+			let type = checker.getTypeOfSymbolAtLocation(p, arg);
+			if (formal?.dotDotDotToken) type = indexType(type) ?? type;
+			const to = generic.get(formalType) ?? annotated(type);
+			if (formal?.initializer && !formal.type) {
+				const initial = constant(formal.initializer);
+				if (initial && initial.family !== 'floating' && arg.getSourceFile() === formal.getSourceFile()) {
+					const c = constant(arg);
+					if (c ? c.family === 'floating' && !Number.isInteger(c.value) : isFloat(expression(arg)))
+						report(formal, 98016, 'A floating argument needs an explicit type on this integer default parameter.');
+				}
+				convert(arg, binding(formal));
+			} else if (to) convert(arg, to);
+			else matchStorage(arg, type, true, owned && prop && !!arrayElement(prop.expression));
+		}
+		const declaredResult = decl?.type && checker.getTypeFromTypeNode(decl.type);
+		const inferred = generic.get(declaredResult);
+		if (inferred) return inferred;
+		if (decl?.body && !decl.type && !js(decl)) return returns(decl);
+		return annotated(signature.getReturnType());
+	}
+	function infer(node, destination) {
+		if (js(node)) {
+			const t = typeAt(node);
+			if (numeric(t) || types.nativeKind(t)) return 'f64';
+			return;
+		}
+		if (ts.isPropertyAccessExpression(node) || ts.isIdentifier(node)) {
+			const member = symbolOf(node)?.valueDeclaration;
+			if (member && ts.isEnumMember(member)) return enumKind(member.parent);
+		}
+		const c = constant(node);
+		if (c) return destination ?? defaultType(c);
+		if (ts.isBinaryExpression(node)) return binary(node, destination);
+		if (ts.isConditionalExpression(node)) return joined([node.whenTrue, node.whenFalse], destination, '?:');
+		if (ts.isCallExpression(node) || ts.isNewExpression(node)) return call(node, destination);
+		if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return expression(node.expression, destination);
+		if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+			const from = expression(node.expression), to = declared(node);
+			if (from && to && from !== to) report(node, 98024, 'Use an explicit conversion to change a numeric type.');
+			if (!to) matchStorage(node.expression, checker.getTypeFromTypeNode(node.type));
+			return from;
+		}
+		if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
+			const op = ts.tokenToString(node.operator);
+			if (op === '++' || op === '--') {
+				const to = expression(node.operand);
+				if (to) conversions.set(node, { to, from: resultType(op[0], to, 'i32', pointer), writeBack: true });
+				return to;
+			}
+			if (op === '+' || op === '-' || op === '~') return compute(node, op, node.operand, undefined, destination);
+		}
+		if (ts.isElementAccessExpression(node)) {
+			const element = arrayElement(node.expression);
+			if (element) {
+				convert(node.argumentExpression, 'i32', { mode: 'index' });
+				return element;
+			}
+		}
+		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+			const decl = symbolOf(node)?.valueDeclaration;
+			if (decl && !ts.isMethodDeclaration(decl) && !ts.isFunctionDeclaration(decl)) {
+				const kind = binding(decl);
+				if (kind) return kind;
+			}
+		}
+		if (ts.isAwaitExpression(node)) return annotated(typeAt(node));
+		return types.nativeKind(typeAt(node));
+	}
+	function expression(node, destination) {
+		if (!node || inProgress.has(node)) return;
+		if (kinds.has(node)) return kinds.get(node);
+		inProgress.add(node);
+		try { return record(node, guarded(node, () => infer(node, destination))); }
+		finally { inProgress.delete(node); }
+	}
+	// Conversion changes a value, never an existing piece of shared storage.
+	// Compare recursively, memoizing type pairs so recursive records terminate.
+	function mismatch(source, target, at, seen = new Map()) {
+		if (!source || !target || source === target) return;
+		const a = annotated(source), b = annotated(target);
+		if (a || b) return a && b && a !== b ? 98019 : undefined;
+		if (!(source.flags & ts.TypeFlags.Object) || !(target.flags & ts.TypeFlags.Object)) return;
+		if (seen.get(source)?.has(target)) return;
+		if (!seen.has(source)) seen.set(source, new Set());
+		seen.get(source).add(target);
+		const s = source.getCallSignatures(), t = target.getCallSignatures();
+		for (const ref of t) {
+			const actual = s.find(sig => sig.parameters.length === ref.parameters.length) ?? s[0];
+			if (!actual) continue;
+			for (const [i, p] of actual.parameters.entries()) {
+				if (!ref.parameters[i]) continue;
+				if (mismatch(checker.getTypeOfSymbolAtLocation(p, at),
+					checker.getTypeOfSymbolAtLocation(ref.parameters[i], at), at, seen)) return 98020;
+			}
+			if (mismatch(actual.getReturnType(), ref.getReturnType(), at, seen)) return 98020;
+		}
+		if (source.target && target.target && source.target === target.target) {
+			const args = checker.getTypeArguments(source), expected = checker.getTypeArguments(target);
+			for (const [i, type] of expected.entries()) {
+				const code = mismatch(args[i], type, at, seen);
+				if (code) return code;
+			}
+			return;
+		}
+		const element = type => indexType(type);
+		if (mismatch(element(source), element(target), at, seen)) return 98019;
+		for (const field of target.getProperties()) {
+			const other = source.getProperty(field.name);
+			if (!other || other === field) continue;
+			const code = mismatch(checker.getTypeOfSymbolAtLocation(other, at), checker.getTypeOfSymbolAtLocation(field, at), at, seen);
+			if (code) return code;
+		}
+	}
+	function matchStorage(node, target, argument = false, ephemeral = false) {
+		if (!target || !node) return;
+		node = unwrap(node);
+		if (isParam(target) && (numeric(typeAt(node)) || types.nativeKind(typeAt(node)))) return genericError(node);
+		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+			const callback = target.getCallSignatures()[0];
+			if (!callback) return;
+			const result = annotated(callback.getReturnType());
+			let differs = node.type && mismatch(checker.getTypeFromTypeNode(node.type), callback.getReturnType(), node);
+			if (result && !node.type) contexts.set(node, result);
+			for (const [i, p] of node.parameters.entries()) {
+				const formal = callback.parameters[i];
+				if (!formal) continue;
+				const type = checker.getTypeOfSymbolAtLocation(formal, node);
+				if (p.type) differs ||= mismatch(checker.getTypeFromTypeNode(p.type), type, p);
+				else if (annotated(type)) contexts.set(p, annotated(type));
+			}
+			if (!differs) return;
+			if (!ephemeral) return report(node, 98020, 'Explicit callback types must match their stored signature.');
+			// A built-in synchronous array call can adapt a numeric callback.
+		}
+		// Literals create fresh storage only at the literal level. A nested
+		// array or function reference is still shared with its original owner.
+		if (ts.isObjectLiteralExpression(node)) {
+			for (const item of node.properties) {
+				if (!item.name || !ts.isIdentifier(item.name) && !ts.isStringLiteralLike(item.name)) continue;
+				const field = target.getProperty(item.name.text);
+				if (!field) continue;
+				const type = checker.getTypeOfSymbolAtLocation(field, item);
+				const value = ts.isPropertyAssignment(item) ? item.initializer : item.name;
+				if (annotated(type)) convert(value, annotated(type));
+				else matchStorage(value, type);
+			}
+			return;
+		}
+		if (ts.isArrayLiteralExpression(node)) {
+			const element = indexType(target);
+			if (element && !annotated(element)) {
+				for (const [i, item] of node.elements.entries()) {
+					if (ts.isOmittedExpression(item)) continue;
+					if (ts.isSpreadElement(item)) {
+						const code = mismatch(indexType(typeAt(item.expression)), element, item);
+						if (code) report(item, code, 'A spread cannot change the numeric storage of shared elements.');
+					} else matchStorage(item, checker.isTupleType(target) ? checker.getTypeArguments(target)[i] : element);
+				}
+			}
+			return;
+		}
+		const source = typeAt(node);
+		if (checker.isArrayType(source) && checker.isArrayType(target)) {
+			const a = arrayElement(node), b = annotated(indexType(target));
+			if (a && b) {
+				if (a !== b) report(node, 98019, 'An existing array cannot change its numeric element type.');
+				return;
+			}
+		}
+		const code = mismatch(source, target, node);
+		if (code === 98020 && argument) {
+			const decl = symbolOf(node)?.valueDeclaration;
+			const eligible = ephemeral || decl && (ts.isFunctionDeclaration(decl) && ts.isSourceFile(decl.parent) ||
+				ts.isMethodDeclaration(decl) && decl.modifiers?.some(m => m.kind === ts.SyntaxKind.StaticKeyword));
+			const fn = source.getCallSignatures()[0], expected = target.getCallSignatures()[0];
+			if (fn && expected && eligible && fn.parameters.length <= expected.parameters.length) {
+				const sourceTypes = fn.parameters.map(p => checker.getTypeOfSymbolAtLocation(p, node)).concat(fn.getReturnType());
+				const targetTypes = expected.parameters.slice(0, fn.parameters.length).map(p =>
+					checker.getTypeOfSymbolAtLocation(p, node)).concat(expected.getReturnType());
+				if (sourceTypes.every((t, i) => t === targetTypes[i] || annotated(t) && annotated(targetTypes[i]))) {
+					adapters.set(node, { declaration: decl, signature: expected });
+					return;
+				}
+			}
+		}
+		if (code) report(node, code, code === 98020 ? 'Stored functions and overrides must have identical numeric signatures.'
+			: 'Numeric storage types differ. Copy the values or use the same numeric representation.');
+	}
+	function check(node) {
+		if (node.kind === ts.SyntaxKind.NumberKeyword && !js(node) && !(node.flags & ts.NodeFlags.JSDoc)) {
+			report(node, 98017, 'Choose int, uint, a fixed-width type, f32 or f64 instead of number.');
+		}
+		if (ts.isUnionTypeNode(node)) {
+			const members = new Set(node.types.map(t => annotated(checker.getTypeFromTypeNode(t))).filter(Boolean));
+			if (members.size > 1) report(node, 98021, 'A union cannot contain multiple machine number types.');
+		}
+		if (ts.isClassLike(node)) {
+			for (const clause of node.heritageClauses ?? []) for (const base of clause.types) {
+				const parent = typeAt(base);
+				for (const member of node.members) {
+					if (!member.name || !ts.isIdentifier(member.name)) continue;
+					const slot = checker.getPropertyOfType(parent, member.name.text);
+					if (!slot) continue;
+					const code = mismatch(typeAt(member.name), checker.getTypeOfSymbolAtLocation(slot, member.name), member.name);
+					if (code) report(member.name, code, 'Inherited and implemented members must keep their numeric storage and signatures.');
+				}
+			}
+		}
+		if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node)) {
+			if (!ts.isIdentifier(node.name)) return;
+			const target = binding(node);
+			if (target) {
+				bindings.set(node, target);
+				record(node.name, target);
+				if (node.initializer) convert(node.initializer, target, { inferred: !node.type });
+			} else if (node.initializer && node.type) matchStorage(node.initializer, checker.getTypeFromTypeNode(node.type));
+		}
+		if (ts.isPropertyAssignment(node)) {
+			const contextual = checker.getContextualType(node.initializer);
+			convert(node.initializer, annotated(contextual));
+		}
+		if (ts.isArrayLiteralExpression(node)) arrayElement(node);
+		if (ts.isFunctionLike(node) && node.body && !ts.isBlock(node.body)) {
+			const to = returns(node);
+			if (to) convert(node.body, to);
+			else if (node.type) matchStorage(node.body, checker.getTypeFromTypeNode(node.type));
+		}
+		if (ts.isReturnStatement(node) && node.expression) {
+			const owner = ts.findAncestor(node, ts.isFunctionLike);
+			if (owner) {
+				const to = returns(owner);
+				if (to) convert(node.expression, to);
+				else if (owner.type) matchStorage(node.expression, checker.getTypeFromTypeNode(owner.type));
+			}
+		}
+		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+			!expression(node.left)) matchStorage(node.right, typeAt(node.left));
+		if (ts.isExpression(node) && !ts.isDeclarationName(node)) expression(node);
+		if (ts.isParameter(node) && node.initializer && !node.type) {
+			const initial = constant(node.initializer);
+			if (!initial || initial.family === 'floating') return;
+			for (const write of validator.assignments.get(symbolOf(node.name)) ?? []) {
+				if (!ts.isBinaryExpression(write)) continue;
+				const c = constant(write.right);
+				if (c ? c.family === 'floating' && !Number.isInteger(c.value) : isFloat(expression(write.right)))
+					report(node, 98016, 'A floating write needs an explicit type on this integer default parameter.');
+			}
+		}
+	}
+	function walk(node) {
+		guarded(node, () => check(node));
+		ts.forEachChild(node, walk);
+	}
+	for (const file of validator.files) {
+		if (builtins?.isOwnedSource(file) || file.isDeclarationFile && /(?:^|[\\/])node_modules[\\/]/.test(file.fileName)) continue;
+		walk(file);
+	}
+	const facts = new Map();
+	if (!validator.diagnostics.length && options.ranges !== false) {
+		const accessorNames = numericAccessorNames(program);
+		for (const file of validator.files) {
+			if (file.isDeclarationFile || js(file) || builtins?.isOwnedSource(file)) continue;
+			const analysis = guarded(file, () => analyzeNumericRanges(file, { ...options, checker, program,
+				accessorNames, constant, kindOf: node => kinds.get(node), conversions }));
+			if (!analysis) continue;
+			for (const [node, fact] of analysis.facts) facts.set(node, fact);
+			validator.diagnostics.push(...analysis.diagnostics);
+		}
+	}
+	return { bindings, kinds, conversions, operations, adapters, facts, constant, diagnostics: validator.diagnostics };
+}

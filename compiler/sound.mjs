@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { SoundTypes } from './sound-types.mjs';
+import { machineExpressions } from './numeric-expressions.mjs';
 import { inferConstantBindings } from './numeric-assignment.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
@@ -51,6 +52,13 @@ export function validateSoundTypes(program, options = {}) {
 export function previewAssignmentKinds(program, options) {
 	const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options });
 	return inferConstantBindings(validator, validator.indexWrites(), options);
+}
+
+// Internal checker view for the source migration. Lowering still rejects
+// unimplemented machine APIs until the matching runtime is available.
+export function previewMachineTypes(program, options = {}) {
+	const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options });
+	return machineExpressions(validator, validator.indexWrites(), options);
 }
 
 class SoundValidator {

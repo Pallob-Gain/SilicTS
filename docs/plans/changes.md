@@ -3547,3 +3547,9 @@ CRC-16 and CRC-32, the 31-hash, djb2, FNV-1a, xorshift and an f32 filter.
 All 15 focused assignment tests pass. The assertions check inferred machine
 types and 98016 for ambiguous sources. Runtime result comparison with the
 reference evaluator still belongs to the execution stage.
+
+### N1 expression and interval diagnostics (2026-12-15)
+
+The isolated machine SDK checker now computes operation widths and conversions from source expressions and assignment history. It checks numeric storage identity in nested containers and callbacks, records eligible direct adapters, and diagnoses ambiguous uninitialized writes and implicit generic arithmetic. Range facts drive conversion and index warnings, including copy warnings for typed-array construction and set. Entry policy comes from silicts.json. The existing source validator still applies. The preview does not switch public declarations, lower adapters or change emitted packages.
+
+All 89 focused numeric cases passed with LLVM required. Further work includes generic constraints, complete per-expression fixture coverage, lowering and independent verification before switching the public SDK.

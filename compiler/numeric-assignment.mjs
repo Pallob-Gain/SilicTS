@@ -483,13 +483,13 @@ export function inferConstantBindings(validator, declarations, options) {
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return types.symbol(node)?.valueDeclaration;
 	}
 	for (const d of declarations) {
-		if (!d.initializer || d.type || ts.getJSDocType(d) || !ts.isIdentifier(d.name)) continue;
+		if ((!d.initializer && !options.inferUninitialized) || d.type || ts.getJSDocType(d) || !ts.isIdentifier(d.name)) continue;
 		if (d.flags & ts.NodeFlags.JavaScriptFile || d.getSourceFile().isDeclarationFile) continue;
 		if (!ts.isPropertyDeclaration(d) &&
 			!(ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
 				&& !(d.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)))) continue;
 		const initial = options.constant(d.initializer);
-		if (!initial) continue;
+		if (!initial && (d.initializer || !ts.isVariableDeclaration(d))) continue;
 		files.add(d.getSourceFile());
 		groups.set(d, { initial, writes: [], bitwise: false });
 	}
@@ -521,12 +521,49 @@ export function inferConstantBindings(validator, declarations, options) {
 			// never the kind of the complete right-hand expression.
 			if (!projections.has(write)) projections.set(write, projectAssignments(validator, write, keyOf));
 			const projected = projections.get(write).get(key);
-			if (!projected?.length || projected.includes(undefined))
-				reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
+			if (!projected?.length || projected.includes(undefined)) {
+				if (group.initial) reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
+				group.unresolved = true;
+				continue;
+			}
 			group.writes.push(...projected);
 		}
 	}
 	const rules = expressionRules(validator, options);
+	// S3.1 rule 5. Classify independent writes by their whole RHS. A
+	// widened TS number on a + b does not tell us its machine family.
+	// Follow dependencies until stable, independent of declaration order.
+	// An integer write starts the ladder. The ordinary solver below
+	// checks every write for 98016, including integral-by-form exceptions,
+	// and determines the exact widths for both pointer sizes.
+	const pending = [...groups].filter(([, group]) => !group.initial);
+	function familyOf(expr) {
+		const seed = groups.get(keyOf(expr))?.initial;
+		if (seed) return seed.family === 'floating' ? 'f64' : 'i32';
+	}
+	let changed;
+	do {
+		changed = false;
+		for (const [, group] of pending) {
+			if (group.initial?.family === 'decimal') continue;
+			for (const write of group.writes) {
+				if (write.self) continue;
+				const node = write.leaves[0];
+				const c = write.projected ? undefined : options.constant(node);
+				const t = c ? undefined : write.projected ?? rules.typeOf(node, familyOf, 32);
+				if (!c && !t) continue;
+				const floating = c ? c.family === 'floating' : isFloat(t);
+				if (floating && group.initial) continue;
+				group.initial = floating ? { family: 'floating', value: 0 } : { family: 'decimal', value: 0n };
+				changed = true;
+				if (!floating) break;
+			}
+		}
+	} while (changed);
+	for (const [key, group] of pending) {
+		if (!group.initial) groups.delete(key);
+		else if (group.unresolved) reject(key, 'Cannot determine the projected assignment. Declare an explicit numeric type');
+	}
 	return inferAssignedKinds(groups, {
 		constant: options.constant,
 		typeOf: (node, read, pointer) => rules.typeOf(node, expr => read(keyOf(expr)), pointer),
