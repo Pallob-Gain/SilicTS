@@ -4116,3 +4116,7 @@ Keep instrumented main, async-controls and async-handoff in their own candidate 
 ### N1 typed view loop bounds (2026-12-16)
 
 Trace the saved length back to the same fixed view and both counter uses to one unsigned header value. Keep the checked acquisition and original length conversion. Decline alternate entries, receiver or index changes, releases and ambiguous aliases. Two proof tests and two LLVM differential tests passed, including a trap for a bound taken from a different view.
+
+### B0 native string controls (2026-12-16)
+
+The new isolated program exercises changing equalities including a colliding pair, fixed-length resets, and integer and fractional labels. The simulator passed all 189 observations across 27 rounds. Three host Clang builds passed 567 checksums. The board package compiled. Verify floating-point to_chars availability on Xtensa before using the C++ reference on the target.
