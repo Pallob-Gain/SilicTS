@@ -25,7 +25,7 @@ pub(super) fn decode(version: usize, id: usize) -> Result<Rep> {
 // Callers of instruction_reads, including liveness and suspension, operate
 // only on validated code. No older version admits these new selectors.
 pub(crate) fn unary(selector: usize) -> bool {
-    primitives::unary(selector) || matches!(selector, 16..=20 | 26..=30)
+    primitives::unary(selector) || matches!(selector, 16..=20 | 26..=36)
 }
 
 pub(crate) fn valid_primitive(version: usize, operand: usize, registers: usize) -> bool {
@@ -35,7 +35,7 @@ pub(crate) fn valid_primitive(version: usize, operand: usize, registers: usize) 
         // 0 designates Number (f64). 10 is a storage kind only.
         match op {
             7..=11 | 15..=19 => (1..=8).contains(&kind),
-            26..=30 => matches!(kind, 0 | 9),
+            26..=37 => matches!(kind, 0 | 9),
             _ => kind <= 9 && op <= 25,
         }
     } else {
@@ -221,7 +221,7 @@ mod tests {
                 assert!(!valid_primitive(VERSION, kind | (selector << 8), 1));
             }
         }
-        for selector in 26..=30 {
+        for selector in 26..=36 {
             for (kind, expected, wrong) in [(0, Number, P(9)), (9, P(9), Number)] {
                 shape(VERSION, kind, selector, 0).unwrap();
                 assert!(shape(VERSION, kind, selector, 1).is_err());
@@ -234,7 +234,23 @@ mod tests {
             }
             assert!(!valid_primitive(VERSION, 6 | (selector << 8), 1));
         }
-        assert!(!valid_primitive(VERSION, 9 | (31 << 8), 1));
+        for (kind, expected, wrong) in [(0, Number, P(9)), (9, P(9), Number)] {
+            // pow requires both registers, including a right operand at r0.
+            shape(VERSION, kind, 37, 1).unwrap();
+            assert!(shape(38, kind, 37, 1).is_err());
+            assert!(shape(VERSION, kind, 37, 0)
+                .unwrap_err()
+                .contains("uninitialized"));
+            assert!(shape(VERSION, kind, 37, 3).is_err());
+            let inst = op(60, 4, 1, kind | (37 << 8) | (2 << 16));
+            check(VERSION, inst, &[expected, expected], expected).unwrap();
+            check(VERSION, inst, &[Dyn, Dyn], expected).unwrap();
+            assert!(check(VERSION, inst, &[expected, wrong], expected).is_err());
+            assert!(check(VERSION, inst, &[wrong, expected], expected).is_err());
+            assert!(check(VERSION, inst, &[expected, expected], wrong).is_err());
+        }
+        assert!(!valid_primitive(VERSION, 6 | (37 << 8), 1));
+        assert!(!valid_primitive(VERSION, 9 | (38 << 8), 1));
     }
 
     #[test]

@@ -124,11 +124,18 @@ fn extrema(left: &Value, right: &Value, minimum: bool) -> Value {
 
 // Use each operation at the original width. Even a temporary x + 0.5
 // rounds the representable predecessor of 0.5 up to the wrong integer.
-fn float_math(op: usize, value: &Value) -> Value {
+fn float_math(op: usize, value: &Value, rhs: Option<&Value>) -> Result<Value> {
     macro_rules! compute {
-        ($x:expr) => {{
+        ($x:expr, $sin:ident, $cos:ident, $tan:ident, $exp:ident, $log:ident) => {{
             let x = $x;
             match op {
+                // The identity on zero below applies only to rounding and sign.
+                31 => libm::$sin(x),
+                32 => libm::$cos(x),
+                33 => libm::$tan(x),
+                34 => x.sqrt(),
+                35 => libm::$exp(x),
+                36 => libm::$log(x),
                 _ if x.is_nan() || x == 0.0 => x,
                 26 => x.floor(),
                 27 => x.ceil(),
@@ -150,18 +157,36 @@ fn float_math(op: usize, value: &Value) -> Value {
             }
         }};
     }
-    match value {
-        Value::Number(x) => Value::Number(compute!(*x)),
-        Value::Primitive(9, bits) => {
-            let x = f32::from_bits(bits.unpack(9).bits as u32);
-            Value::primitive(Primitive::wrapped(9, u64::from(compute!(x).to_bits())))
-        }
-        _ => unreachable!("float selector and operand checked before execution"),
+    // Unlike C pow, JS returns NaN for 1 ** NaN and (±1) ** (±Infinity).
+    macro_rules! power {
+        ($x:expr, $y:expr, $pow:ident, $float:ty) => {{
+            let (x, y) = ($x, $y);
+            if !y.is_finite() && x.abs() == 1.0 {
+                <$float>::NAN
+            } else {
+                libm::$pow(x, y)
+            }
+        }};
     }
+    let single = |x: f32| Value::primitive(Primitive::wrapped(9, u64::from(x.to_bits())));
+    Ok(match (value, rhs) {
+        (Value::Number(x), None) => Value::Number(compute!(*x, sin, cos, tan, exp, log)),
+        (Value::Primitive(9, bits), None) => {
+            let x = f32::from_bits(bits.unpack(9).bits as u32);
+            single(compute!(x, sinf, cosf, tanf, expf, logf))
+        }
+        (Value::Number(x), Some(Value::Number(y))) => Value::Number(power!(*x, *y, pow, f64)),
+        (Value::Primitive(9, a), Some(Value::Primitive(9, b))) => {
+            let x = f32::from_bits(a.unpack(9).bits as u32);
+            let y = f32::from_bits(b.unpack(9).bits as u32);
+            single(power!(x, y, powf, f32))
+        }
+        _ => return Err("primitive numeric kind mismatch".into()),
+    })
 }
 
 pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> Result<Value> {
-    if op > 30
+    if op > 37
         || !valid_primitive(VERSION, usize::from(kind) | op << 8, 1)
         || unary(op) != rhs.is_none()
     {
@@ -180,7 +205,7 @@ pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> R
         return Err("primitive numeric kind mismatch".into());
     }
     if op >= 26 {
-        return Ok(float_math(op, left));
+        return float_math(op, left, rhs);
     }
     if op == 20 {
         return absolute(left);
@@ -300,6 +325,69 @@ mod tests {
         }
         assert_eq!(single(29, f32::from_bits(0.5f32.to_bits() - 1)), 0);
         assert_eq!(double(29, f64::from_bits(0.5f64.to_bits() - 1)), 0);
+    }
+
+    #[test]
+    fn real_math_uses_the_selected_width_and_handles_special_values() {
+        let single = |x: f32| Value::primitive(Primitive::wrapped(9, u64::from(x.to_bits())));
+        let run = |kind, op, x: f64, y: Option<f64>| {
+            let arg = |n: f64| {
+                if kind == 0 {
+                    Value::Number(n)
+                } else {
+                    single(n as f32)
+                }
+            };
+            match apply(kind, op, &arg(x), y.map(arg).as_ref()).unwrap() {
+                Value::Number(v) if kind == 0 => v,
+                Value::Primitive(9, bits) if kind == 9 => {
+                    f32::from_bits(bits.unpack(9).bits as u32) as f64
+                }
+                _ => panic!("wrong floating result kind"),
+            }
+        };
+        for (op, double, float) in [
+            (31, libm::sin(0.75), libm::sinf(0.75)),
+            (32, libm::cos(0.75), libm::cosf(0.75)),
+            (33, libm::tan(0.75), libm::tanf(0.75)),
+            (34, 0.75f64.sqrt(), 0.75f32.sqrt()),
+            (35, libm::exp(0.75), libm::expf(0.75)),
+            (36, libm::log(0.75), libm::logf(0.75)),
+            (37, libm::pow(0.75, 1.5), libm::powf(0.75, 1.5)),
+        ] {
+            let exponent = (op == 37).then_some(1.5);
+            assert_eq!(run(0, op, 0.75, exponent), double);
+            assert_eq!(run(9, op, 0.75, exponent), f64::from(float));
+            assert!(apply(6, op, &int(6, 1), exponent.map(Value::Number).as_ref()).is_err());
+        }
+        for k in [0, 9] {
+            for op in [31, 33, 34] {
+                assert_eq!(run(k, op, -0.0, None).to_bits(), (-0.0f64).to_bits());
+            }
+            for op in [32, 35] {
+                assert_eq!(run(k, op, -0.0, None), 1.0);
+            }
+            assert_eq!(run(k, 36, 0.0, None), f64::NEG_INFINITY);
+            for op in [34, 36] {
+                assert!(run(k, op, -1.0, None).is_nan());
+            }
+            let pow = |x, y| run(k, 37, x, Some(y));
+            assert_eq!(pow(f64::NAN, 0.0), 1.0);
+            assert_eq!(pow(-0.0, 3.0).to_bits(), (-0.0f64).to_bits());
+            assert_eq!(pow(-0.0, -3.0), f64::NEG_INFINITY);
+            assert!(pow(-2.0, 0.5).is_nan());
+            for exponent in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert!(pow(1.0, exponent).is_nan());
+                assert!(pow(-1.0, exponent).is_nan());
+            }
+        }
+        let x = Value::Number(1.0);
+        let y = single(1.0);
+        assert!(apply(0, 37, &x, Some(&y)).is_err());
+        assert!(apply(9, 37, &y, Some(&x)).is_err());
+        assert!(apply(0, 37, &x, None).is_err());
+        assert!(apply(9, 31, &y, Some(&y)).is_err());
+        assert!(apply(9, 38, &y, Some(&y)).is_err());
     }
 
     #[test]

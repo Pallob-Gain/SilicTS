@@ -351,6 +351,40 @@ test('floating rounding and sign keep the source width until the final store', (
 	assert.deepEqual(run('nested').ops, [[M.TRUNC_FLOAT, 0], [M.SIGN, 0]]);
 });
 
+test('real Math emits the selected hardware width and never folds using host Math', () => {
+	const run = fixtures(`const a=Math.sin(0.25); const c=Math.cos(d); const e=Math.tan(x);
+		const g=Math.sqrt(i); const h:f64=Math.sqrt(i); const j:f64=Math.exp(x); const k=Math.log(u);
+		const l=Math.sqrt(Math.sin(x)+Math.cos(x)); const r=Math.sin(0.0);`);
+	assert.deepEqual(run('a').constants, [single(0.25)]);
+	assert.deepEqual(run('a').ops, [[M.SIN, 9]]);
+	assert.deepEqual(run('c').ops, [[M.COS, 0]]);
+	assert.deepEqual(run('e').ops, [[M.TAN, 9]]);
+	assert.deepEqual(run('g').ops, [[M.CONVERT, 9], [M.SQRT, 9]]);
+	assert.deepEqual(run('h').ops, [[M.CONVERT, 0], [M.SQRT, 0]]);
+	assert.deepEqual(run('j').ops, [[M.EXP, 9], [M.CONVERT, 0]]);
+	assert.deepEqual(run('k').ops, [[M.CONVERT, 9], [M.LOG, 9]]);
+	assert.deepEqual(run('l').ops, [[M.SIN, 9], [M.COS, 9], [M.ADD, 9], [M.SQRT, 9]]);
+	assert.deepEqual(run('r').ops, [[M.SIN, 9]]);
+});
+
+test('pow, exponentiation and compound power preserve order, rounding and integer constant powers', () => {
+	const run = fixtures(`const a=Math.pow(x,i); const c=x**i; const e=Math.pow(i,u); const g=d**x;
+		const h:f64=Math.pow(i,b); const j=i**=b; const k=2**8; const l=2.5**0.5; const r=Math.pow(2.5,0.5);`);
+	for (const name of ['a', 'c']) {
+		assert.deepEqual(run(name).reads, ['x', 'i']);
+		assert.deepEqual(run(name).ops, [[M.CONVERT, 9], [M.POW, 9]]);
+	}
+	assert.deepEqual(run('e').ops, [[M.CONVERT, 9], [M.CONVERT, 9], [M.POW, 9]]);
+	assert.deepEqual(run('g').ops, [[M.CONVERT, 0], [M.POW, 0]]);
+	assert.deepEqual(run('h').ops, [[M.CONVERT, 0], [M.CONVERT, 0], [M.POW, 0]]);
+	const compound = run('j');
+	assert.deepEqual(compound.ops, [[M.CONVERT, 9], [M.CONVERT, 9], [M.POW, 9], [M.SATURATE, 6]]);
+	assert.deepEqual(compound.reads, ['i', 'b']);
+	assert.deepEqual(compound.stores, [compound.result]);
+	assert.deepEqual(run('k').constants, [scalar(6, '256')]);
+	for (const name of ['l', 'r']) assert.deepEqual(run(name).ops, [[M.POW, 9]]);
+});
+
 test('floating Math folds literals at their selected width including negative zero and half ties', () => {
 	const run = fixtures(`const a=Math.round(-0.5); const c=Math.round(-1.5); const e=Math.ceil(-0.2);
 		const g=Math.floor(-0.2); const h=Math.sign(-0.0); const j=Math.trunc(-0.8);

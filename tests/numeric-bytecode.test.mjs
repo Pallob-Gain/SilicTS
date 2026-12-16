@@ -63,7 +63,7 @@ test('field receivers must be opaque and writes must agree with the storage kind
 });
 
 test('floating Math selectors require a single matching f32 or Number operand', () => {
-	for (const op of [M.FLOOR, M.CEIL, M.TRUNC_FLOAT, M.ROUND, M.SIGN]) {
+	for (const op of [M.FLOOR, M.CEIL, M.TRUNC_FLOAT, M.ROUND, M.SIGN, M.SIN, M.COS, M.TAN, M.SQRT, M.EXP, M.LOG]) {
 		for (const kind of [0, 9]) {
 			assert.equal(primitive(kind, op), result(kind));
 			assert.throws(() => primitive(kind, op, scalar(9 - kind)), bad);
@@ -71,7 +71,21 @@ test('floating Math selectors require a single matching f32 or Number operand', 
 		}
 		assert.throws(() => primitive(6, op), bad);
 	}
-	assert.throws(() => primitive(9, 31), bad);
+	assert.throws(() => primitive(9, 38), bad);
+});
+
+test('power requires two same-width floats and admits register zero for the exponent', () => {
+	for (const kind of [0, 9]) {
+		const value = scalar(kind);
+		assert.equal(primitive(kind, M.POW, value, value), result(kind));
+		for (const other of [scalar(9 - kind), scalar(6), true, '1']) {
+			assert.throws(() => primitive(kind, M.POW, value, other), bad);
+			assert.throws(() => primitive(kind, M.POW, other, value), bad);
+		}
+		assert.equal(derive([[OP.CONST, 0, 0, 0], [OP.PRIMITIVE, 1, 0, packed(kind, M.POW)]], [value])[1], result(kind));
+		assert.throws(() => derive([[OP.PRIMITIVE, 1, 0, packed(kind, M.POW, 5)]]), bad);
+	}
+	assert.throws(() => primitive(6, M.POW, scalar(6), scalar(6)), bad);
 });
 
 test('numeric selectors preserve widths, checked conversions and exact comparisons', () => {

@@ -8,12 +8,15 @@ import { compare, convert, convertConstant, integerLayout, isFloat, machineType,
 
 const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
 const arithmetic = new Map([
-	['+', M.ADD], ['-', M.SUB], ['*', M.MUL], ['/', M.DIV], ['%', M.MOD],
+	['+', M.ADD], ['-', M.SUB], ['*', M.MUL], ['/', M.DIV], ['%', M.MOD], ['**', M.POW],
 	['&', M.AND], ['|', M.OR], ['^', M.XOR], ['<<', M.SHL], ['>>', M.SHR], ['>>>', M.SHR],
 ]);
 const modularOps = new Set(['+', '-', '*', '&', '|', '^', '<<']);
 const floatMath = new Map([
 	['floor', M.FLOOR], ['ceil', M.CEIL], ['trunc', M.TRUNC_FLOAT], ['round', M.ROUND], ['sign', M.SIGN],
+]);
+const realMath = new Map([
+	['sin', M.SIN], ['cos', M.COS], ['tan', M.TAN], ['sqrt', M.SQRT], ['exp', M.EXP], ['log', M.LOG], ['pow', M.POW],
 ]);
 const comparison = new Map([
 	['==', M.EQ], ['===', M.EQ], ['!=', M.EQ], ['!==', M.EQ],
@@ -346,6 +349,15 @@ export class NumericEmission {
 			}
 			if (ts.isCallExpression(node)) {
 				if (node.arguments.length !== (op === 'imul' || op === 'pow' ? 2 : 1)) return fn.fail(node, 'Invalid Math argument count');
+				const real = realMath.get(op);
+				if (real !== undefined) {
+					// Keep transcendental operations out of the build machine's
+					// Math library. Only the inputs are eligible for conversion.
+					const input = (arg, from) => this.coerce(fn, arg, fn.expression(arg), from, result);
+					const a = input(node.arguments[0], left);
+					const b = real === M.POW ? input(node.arguments[1], operation.right) : 0;
+					return emit(fn, node, this.kind(result), real, a, b);
+				}
 				if (op === 'abs') return emit(fn, node, this.kind(result), M.ABS, fn.expression(node.arguments[0]));
 				if (!isFloat(left)) return this.integerMath(fn, node, operation);
 				const selector = floatMath.get(op);

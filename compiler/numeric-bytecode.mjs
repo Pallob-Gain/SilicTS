@@ -11,10 +11,11 @@ export const MACHINE_OP = Object.freeze({
 	SHL: 10, SHR: 11, EQ: 12, LT: 13, LE: 14, NOT: 15, WRAP: 16, TRUNC: 17, SATURATE: 18,
 	FITS: 19, ABS: 20, MIN: 21, MAX: 22, MIXED_EQ: 23, MIXED_LT: 24, MIXED_LE: 25,
 	FLOOR: 26, CEIL: 27, TRUNC_FLOAT: 28, ROUND: 29, SIGN: 30,
+	SIN: 31, COS: 32, TAN: 33, SQRT: 34, EXP: 35, LOG: 36, POW: 37,
 });
 const M = MACHINE_OP;
 export const unaryMachineOp = op => op === M.CONVERT || op === M.NEG || (op >= M.NOT && op <= M.ABS) ||
-	(op >= M.FLOOR && op <= M.SIGN);
+	(op >= M.FLOOR && op <= M.LOG);
 const integer = rep => rep >= REP.U8 && rep <= REP.I64;
 const native = rep => rep >= REP.U8 && rep <= REP.F32;
 const numeric = rep => rep === REP.NUMBER || native(rep);
@@ -42,7 +43,7 @@ export function checkMachineInputs({ constants, functions }) {
 function primitiveResult(c) {
 	const kind = c & 255, op = (c >>> 8) & 255;
 	const integerOnly = (op >= M.AND && op <= M.SHR) || (op >= M.NOT && op <= M.FITS);
-	if (kind > 9 || op > M.SIGN || (unaryMachineOp(op) && c >>> 16) ||
+	if (kind > 9 || op > M.POW || (unaryMachineOp(op) && c >>> 16) ||
 		(op >= M.FLOOR && kind !== 0 && kind !== 9) ||
 		(integerOnly && !integer(scalarRep(kind))))
 		throw new Error('Invalid UVM39 primitive instruction');
@@ -93,7 +94,7 @@ function validPrimitive(b, c, reps) {
 	const right = reps[c >>> 16];
 	if (right === REP.DYN) return true;
 	if (op === M.SHL || op === M.SHR) return integer(right);
-	if (op >= M.MIXED_EQ) return numeric(right);
+	if (op >= M.MIXED_EQ && op <= M.MIXED_LE) return numeric(right);
 	return right === want;
 }
 

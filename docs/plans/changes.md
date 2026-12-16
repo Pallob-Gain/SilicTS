@@ -4156,3 +4156,9 @@ Twenty targeted Rust checks passed. The interpreter and both fixed and budgeted 
 Use f32 for inferred TypeScript decimals, real Math results, generic defaults and mixed arithmetic with integers. Preserve explicit f64 inputs, double contexts for untyped decimal calculations and the JavaScript dialect. Report possible loss when converting large integers to single precision. Updated the generated SDK rules, numeric specification and independent reference cases.
 
 The focused N1 run passed 166 checks and all nine numeric reference tests passed. These checks cover the private UVM39 preview. Public builds still emit UVM38. No device timing was measured. Resume from the N1 gates in NEXT.md.
+
+### N1 real Math and exponentiation (2026-12-16)
+
+Added draft selectors 31–37 to the source emitter, both verifiers and the host executor. Inputs retain the selected precision and source order. Exact constant integer powers still fold. Real operations run at the target width, including the special cases for non-finite exponents. The portable library is a host-only candidate pending native measurements.
+
+All 32 targeted compiler and 11 Rust checks passed. The locked ESP32-S3 dependency tree excludes the host library. No firmware or board results are claimed.

@@ -53,7 +53,7 @@ Use local `dev` and the [wave 2 order](design/numeric/waves.md#83-merge-order-fo
 
 The N1 default for inferred TypeScript floating values is `f32` as of 2026-12-16. Preserve explicitly typed `f64`, existing double-precision data and the JavaScript dialect. A wide integer alone does not request `f64`. Warn on a potentially lossy integer conversion. See [the numeric rules](design/numeric/spec.md#25-constant-next-to-a-typed-operand).
 
-Both isolated SDK targets report zero diagnostics. The previous combined run against the UVM38 source checker reported 495 diagnostics with code 98002 and 21 with 98016. Rerun with the version-selected checker and migrated sources. Keep strict UVM38 checks in place. Private UVM39 emits floating selectors 26–30 at the checked width. Nullable equality separates absent values before comparing numeric operands. Folded `tryFrom` calls carry the known result into comparisons and conversions. Keep these cases in the interpreter and AOT parity checks before switching package versions.
+Both isolated SDK targets report zero diagnostics. The previous combined run against the UVM38 source checker reported 495 diagnostics with code 98002 and 21 with 98016. Rerun with the version-selected checker and migrated sources. Keep strict UVM38 checks in place. Private UVM39 emits floating selectors 26–37 at the checked width. The portable Math candidate is host-only pending native parity and measurements. Nullable equality separates absent values before comparing numeric operands. Folded `tryFrom` calls carry the known result into comparisons and conversions. Keep these cases in the interpreter and AOT parity checks before switching package versions.
 
 #### Offline verification
 
