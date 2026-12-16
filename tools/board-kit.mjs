@@ -9,6 +9,7 @@ import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, comp
 	parseCapture, renderReport } from './board-kit-analysis.mjs';
 import { allowed, buildImage, checkImage, createFolder, existing, key, output, readJson, requireKit,
 	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
+import { analyzeControl, controlJob } from './board-kit-controls.mjs';
 import { analyzeProfile, diagnosticJob } from './board-kit-profile.mjs';
 import { uploadFirmware } from './upload-firmware.mjs';
 import { withHostLock } from './host-lock.mjs';
@@ -64,12 +65,11 @@ export function plan(config) {
 			images: ['control', 'candidate'].map(role => add('work-' + name + '-' + role, source, config.commits[role],
 				{ testMode: true, profile: !!profileIntervalMs, external: !!spec.external })) };
 	});
-	const diagnostics = (config.diagnostics ?? []).map(entry => {
-		const job = diagnosticJob(entry);
-		add(job.name, 'examples/benchmark/' + entry + '.ts', config.commits.candidate, { profile: true });
-		return job;
-	});
-	return { images, batches, restore, workloads, diagnostics };
+	const probes = [...(config.diagnostics ?? []).map(diagnosticJob), ...(config.controls ?? []).map(controlJob)];
+	for (const job of probes) {
+		add(job.name, 'examples/benchmark/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone });
+	}
+	return { images, batches, restore, workloads, probes };
 }
 
 export function confirmDisplay(bytes) {
@@ -135,7 +135,7 @@ function verifiedRun(dir, id, spec) {
 }
 
 export function analyze(config, dir) {
-	const { images, batches, diagnostics } = plan(config);
+	const { images, batches, probes } = plan(config);
 	const data = Object.create(null), records = new Map();
 	const seal = readJson(existing(dir, 'session.json'));
 	requireKit(seal.drift?.historical?.passed === true && seal.drift?.repeat?.passed === true, 'Missing control checks');
@@ -161,12 +161,14 @@ export function analyze(config, dir) {
 	}
 	report.drift = seal.drift;
 	report.diagnostics = {};
-	for (const { name, id, entry } of diagnostics) {
+	report.controls = {};
+	for (const { name, id, entry, standalone } of probes) {
 		const { bytes, record } = verifiedRun(dir, id, images.get(name));
 		const image = seal.images[name];
-		requireKit(image.binary === record.binary && image.spec.profile && image.spec.source === images.get(name).source,
-			'Wrong diagnostic image');
-		report.diagnostics[entry] = analyzeProfile(bytes, entry);
+		requireKit(image.binary === record.binary && image.spec.profile === !standalone && image.spec.source === images.get(name).source,
+			'Wrong probe image');
+		if (standalone) report.controls[entry] = analyzeControl(bytes, entry);
+		else report.diagnostics[entry] = analyzeProfile(bytes, entry);
 	}
 	if (data.placement) {
 		const suite = config.suites.find(s => s.name === 'async');
@@ -210,7 +212,7 @@ function serial(python, action, data) {
 
 async function runSession(config, base, session) {
 	const { board } = config;
-	const { batches, images, restore, workloads, diagnostics } = plan(config);
+	const { batches, images, restore, workloads, probes } = plan(config);
 	requireFreeze(images);
 	const { python } = await ensureEspTools();
 	const { port } = board;
@@ -268,7 +270,8 @@ async function runSession(config, base, session) {
 				await touch(() => flash(job.name));
 				try {
 					const { bytes, file } = record(job, attempt);
-					const result = job.entry ? analyzeProfile(bytes, job.entry) : suite && parseCapture(bytes, suite);
+					const result = job.standalone ? analyzeControl(bytes, job.entry) :
+						job.entry ? analyzeProfile(bytes, job.entry) : suite && parseCapture(bytes, suite);
 					writeJson(join(folder, job.id + '.json'), { name: job.name, commit: images.get(job.name).commit,
 						binary: records[job.name].binary, sha256: sha256(bytes), file });
 					return result;
@@ -292,7 +295,7 @@ async function runSession(config, base, session) {
 				if (batch.name !== 'placement' && compareSuite(batch.suite, samples, config).flags.length)
 					flagged.push(batch.suite);
 			}
-			for (const job of diagnostics) await take(touch, job);
+			for (const job of probes) await take(touch, job);
 			for (const work of workloads) for (const job of selectedImages(work, work.capture)) await take(touch, job);
 			for (const suite of flagged) for (const batch of stagePairs(config, suite)) {
 				inspectPair(records[batch.images[0]], records[batch.images[1]]);
@@ -324,12 +327,12 @@ async function main() {
 	requireKit(!(values.only && command !== 'build'), 'Only build accepts a partial image selection');
 	const config = readJson(values.config);
 	requireKit(!values.evidence || command === 'analyze', 'Evidence needs a finished session');
-	const { images, batches, workloads, diagnostics } = plan(config);
+	const { images, batches, workloads, probes } = plan(config);
 	const baseName = key(config.freeze);
 	if (command === 'plan') {
-		const runs = 3 + 4 * batches.length + 2 * workloads.length + diagnostics.length;
+		const runs = 3 + 4 * batches.length + 2 * workloads.length + probes.length;
 		const expected = batches.reduce((sum, b) => sum + 4 * b.suite.timeoutSec, 2 * batches[0].suite.timeoutSec + 45)
-			+ diagnostics.reduce((sum, job) => sum + job.capture.timeoutSec, 0)
+			+ probes.reduce((sum, job) => sum + job.capture.timeoutSec, 0)
 			+ workloads.reduce((sum, w) => sum + 2 * w.capture.timeoutSec, 0);
 		console.log('Planned captures', runs, 'maximum minutes before uploads and retries', Math.ceil(expected / 60));
 		for (const [name, spec] of images) console.log(name, spec.commit, existsSync(join(root, 'out', 'waves', baseName, name, 'device', 'image.json')) ? 'prepared' : 'missing');

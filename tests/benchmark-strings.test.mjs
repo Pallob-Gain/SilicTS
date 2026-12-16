@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileFile } from '../compiler/index.mjs';
+import { analyzeControl } from '../tools/board-kit-controls.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
@@ -29,6 +30,11 @@ test('NG5 changing string inputs retain distinct collision keys and match JavaSc
 	const frames = decodeOutput(result.stdout);
 	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
 	const logs = frames.flatMap(frame => frame.logs);
+	const capture = logs.map(line => 'console.log: ' + line).join('\r\n');
+	const report = analyzeControl(capture, 'strings');
+	assert.deepEqual(report.rounds, [2, 26]);
+	assert.throws(() => analyzeControl(capture.replace('CHECK 26 ', 'CHECK 27 '), 'strings'), /Inconsistent/);
+	assert.throws(() => analyzeControl(capture.replace('ROUNDEND 27', ''), 'strings'), /Inconsistent/);
 	let line = 0;
 	for (let round = 1; round <= 27; round++) {
 		const checks = {

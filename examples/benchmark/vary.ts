@@ -97,7 +97,8 @@ function runRound(): void {
 	clockTest([2000, 4000, 8000, 16000][slot]);
 	mapTest([8, 64, 256][phase]);
 	generatorTest([4, 16, 256][phase]);
-	setTimeout(runRound, 60);
+	console.log('ROUNDEND ' + round);
+	if (round < 27) setTimeout(runRound, 60);
 }
 
 runRound();

@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { compileFile } from '../compiler/index.mjs';
+import { analyzeControl } from '../tools/board-kit-controls.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
@@ -22,6 +23,11 @@ test('typed JSON keeps the same dispatch result across if and switch with rotate
 	const frames = decodeOutput(result.stdout);
 	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
 	const logs = frames.flatMap(frame => frame.logs);
+	const capture = logs.map(line => 'console.log: ' + line).join('\r\n');
+	const report = analyzeControl(capture, 'dispatch');
+	assert.deepEqual(report.rounds, [2, 26]);
+	assert.throws(() => analyzeControl(capture.replace('CHECK 26 ', 'CHECK 27 '), 'dispatch'), /Inconsistent/);
+	assert.throws(() => analyzeControl(capture.replace('ROUNDEND 27', ''), 'dispatch'), /Inconsistent/);
 	const order = [1, 2, 3, 4, 5, 6, 7, 8, 3, 1, 8, 4, 7, 2, 6, 5];
 	const sum = order.reduce((total, code, index) => total + code * (index + 1), 0) * 48;
 	let line = 0;

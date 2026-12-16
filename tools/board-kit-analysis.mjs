@@ -223,6 +223,15 @@ const spread = item => fmt(item.inclusive) + ' (' + fmt(item.p10) + '–' + fmt(
 export function renderReport(report) {
 	const lines = ['# Timing on ' + report.board, '', report.passed ? 'Timing gates passed.' : 'Timing gates need review.'];
 	if (report.board === 'COM8') lines.push('', 'Reference board results cannot be compared with COM46.');
+	if (Object.keys(report.controls ?? {}).length) {
+		lines.push('', '## Stand-alone controls', '', 'All 27 rounds passed their checksums. Medians use rounds 2–26. ' +
+			'These programs have no NG1 counterpart and do not contribute to the paired comparison.',
+			'', '| Program | Case | µs/op |', '|---|---|---:|');
+		for (const [name, probe] of Object.entries(report.controls)) {
+			for (const [key, row] of Object.entries(probe.cases))
+				lines.push('| ' + name + ' | ' + key + ' | ' + fmt(row.median) + ' |');
+		}
+	}
 	if (Object.keys(report.diagnostics ?? {}).length) {
 		lines.push('', '## Diagnostic builds', '', 'These captures are excluded from the speed comparisons.');
 		for (const [name, p] of Object.entries(report.diagnostics)) {

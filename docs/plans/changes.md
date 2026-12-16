@@ -4128,3 +4128,7 @@ Decode 16 typed messages covering eight event names per round. Time the two ways
 ### Wave 2 verification checkpoint (2026-12-16)
 
 Document the pinned ABI 10 results and the remaining UVM39 integration gates. Production main and async at c71e83473 were 15,616 and 8,384 bytes above the ABI 9 binaries. After the native bounds changes, the separate main profiling build linked and passed offline firmware verification. No device timings inferred. No full suite or device upload.
+
+### T6 standalone benchmark validation (2026-12-16)
+
+Require complete 27-round captures and independent checksums for the separate changing input, string and dispatch programs. Each candidate entry has no historical NG1 counterpart, so its times remain outside the paired speed verdict. All 378 simulator results passed the analyzer. Fifteen focused JS checks and seven fake-port checks passed. No live board session.

@@ -113,6 +113,8 @@ class BoardCaptureTests(unittest.TestCase):
     def test_cycle_and_async_markers(self):
         raw = b'CYC 2 x 1\nROUNDEND 2\nCYC 3 x 2\nROUNDEND 3\nROUNDEND 4\n'
         capture(Port([raw]), {**JOB, 'final': 'ROUNDEND 4'})
+        console = raw.replace(b'CYC', b'BENCH').replace(b'ROUNDEND', b'console.log: ROUNDEND')
+        capture(Port([console]), {**JOB, 'prefix': 'BENCH', 'final': 'ROUNDEND 4'})
         raw = b''.join(b'BENCH %d async-steady-us 0.123\n' % n for n in range(2, 45))
         capture(Port([raw]), {**JOB, 'rounds': [2, 43], 'final': 'BENCH 44 async-steady-us'})
 

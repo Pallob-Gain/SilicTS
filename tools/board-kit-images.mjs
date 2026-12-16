@@ -48,7 +48,7 @@ export function writeJson(file, value) {
 	writeFileSync(file, JSON.stringify(value, null, '\t') + '\n', { flag: 'wx' });
 }
 
-const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|vary)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
+const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|vary|strings|dispatch)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
 export function validateSource(source) {
 	requireKit(sourcePattern.test(allowed(source)), 'Unsupported board source. Network and audio fixtures must be isolated first.');
 }

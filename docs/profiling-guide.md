@@ -24,7 +24,9 @@ With profiling enabled, `profile` reports four native buffer paths. The `index` 
 
 ## Board sessions
 
-Use a private copy of [the session template](../tools/board-kit.example.json) under `out/`. The template covers the main, extended and async suites and an isolated placement comparison. Its full candidate commit, historical control capture and local USB identity must be supplied before a run. The optional `diagnostics` list builds three separate candidate images with `--profile`. Each receives a single profile request after its 26th round. The collector waits through the final counter row. The report keeps diagnostic times out of the production comparison.
+Use a private copy of [the session template](../tools/board-kit.example.json) under `out/`. The template covers the main, extended and async suites and an isolated placement comparison. Its full candidate commit, historical control capture and local USB identity must be supplied before a run. The optional `controls` list runs the standalone `vary`, `strings` and `dispatch` benchmarks only on the candidate. The NG1 pin predates these sources. Keep them outside the paired speed result. The kit checks all samples and checksums, then reports medians for rounds 2–26. Compare the matching native references separately.
+
+The optional `diagnostics` list builds three separate candidate images with `--profile`. Each receives a single profile request after its 26th round. The collector waits through the final counter row. The report keeps diagnostic times out of the production comparison.
 
 - `async-handoff` reports the share of active handoff cycles spent selecting the next job. Only consecutive callee and waiter resumes qualify. An absent ratio means there were no measurable pairs. Review the 10% threshold on this entry alone.
 - `async-controls` compares completed repeat paths. Other counters include attempted awaits and retries. Their sum is not the number of source awaits.

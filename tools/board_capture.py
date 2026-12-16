@@ -163,7 +163,7 @@ class Session:
                 item['next'] = now
         if self.final:
             if TERMINAL.fullmatch(self.final):
-                tag = b' '.join(match.groups()[:3]) if match else line
+                tag = b' '.join(match.groups()[:3]) if match else line.removeprefix(b'console.log: ')
                 self.complete |= tag == self.final
             else:
                 self.complete |= self.final in line

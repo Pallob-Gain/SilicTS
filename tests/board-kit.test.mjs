@@ -22,6 +22,9 @@ test('plan separates production, placement and restore, pins hardware, rejects u
 	assert.equal(images.get(restore).testMode, true);
 	assert.equal(images.get('async-iram').placement, 'iram');
 	assert.equal(images.get('profile-async-handoff').profile, true);
+	assert.equal(images.get('control-only-dispatch').commit, setup.commits.candidate);
+	assert.equal(images.get('control-only-strings').profile, false);
+	assert.throws(() => plan({ ...setup, controls: ['constructor'] }), /Unknown stand-alone/);
 	assert.equal(images.get('profile-async-handoff').commit, setup.commits.candidate);
 	assert.equal(images.get('profile-main').source, images.get('main-candidate').source);
 	assert.ok(!images.get('main-candidate').profile);
@@ -78,6 +81,7 @@ test('offline analysis revalidates captures and refuses an unconfirmed session',
 	assert.throws(() => existing(dir, '..'), /outside/);
 	const c = config();
 	c.diagnostics = [];
+	c.controls = [];
 	c.suites = c.suites.slice(1, 2);
 	c.gates = [];
 	const { images, batches: [batch] } = plan(c);

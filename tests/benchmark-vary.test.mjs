@@ -2,10 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { compileSource } from '../compiler/index.mjs';
+import { compileFile } from '../compiler/index.mjs';
+import { analyzeControl } from '../tools/board-kit-controls.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
@@ -14,10 +15,7 @@ test('changing-input controls exercise every depth, message, deadline and iterat
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const binary = join(directory, 'vary.uvm');
 	const fileName = join(root, 'examples', 'benchmark', 'vary.ts');
-	const source = readFileSync(fileName, 'utf8');
-	const bounded = source.replace('setTimeout(runRound, 60);', 'if (round < 4) setTimeout(runRound, 1);');
-	assert.notEqual(bounded, source);
-	writeFileSync(binary, compileSource(bounded, { fileName, target: 'ES3C28P' }));
+	writeFileSync(binary, compileFile(fileName, { target: 'ES3C28P' }));
 	const result = spawnSync(runtime, [binary], {
 		input: '', encoding: 'latin1', windowsHide: true, timeout: 30000,
 	});
@@ -26,20 +24,26 @@ test('changing-input controls exercise every depth, message, deadline and iterat
 	const frames = decodeOutput(result.stdout);
 	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
 	const logs = frames.flatMap(frame => frame.logs);
+	const capture = logs.map(line => 'console.log: ' + line).join('\r\n');
+	const report = analyzeControl(capture, 'vary');
+	assert.deepEqual(report.rounds, [2, 26]);
+	assert.throws(() => analyzeControl(capture.replace('CHECK 26 ', 'CHECK 27 '), 'vary'), /Inconsistent/);
+	assert.throws(() => analyzeControl(capture.replace('ROUNDEND 27', ''), 'vary'), /Inconsistent/);
 	// Check the work independently. Only the physical board measures latency.
 	let line = 0;
-	for (let round = 1; round <= 4; round++) {
+	for (let round = 1; round <= 27; round++) {
+		const slot = (round - 1) % 4, phase = (round - 1) % 3;
 		const expected = {
-			'array-push-pop-vary': [0, 3, 17, 64][round - 1],
-			'string-equals-vary': [256, 128, 384, 256][round - 1],
-			'clock-read-vary': [2000, 4000, 8000, 16000][round - 1],
+			'array-push-pop-vary': [0, 3, 17, 64][slot],
+			'string-equals-vary': [256, 128, 384][phase],
+			'clock-read-vary': [2000, 4000, 8000, 16000][slot],
 			'map-for-of-vary': 0,
 			'generator-for-of-vary': 0,
 		};
 		for (let i = 0; i < 1024; i++) expected['array-push-pop-vary'] += (i * 7) ^ round;
 		for (let i = 0; i < 512; i++) {
-			expected['map-for-of-vary'] += 2 * (i % [8, 64, 256, 8][round - 1]) + round;
-			expected['generator-for-of-vary'] += i % [4, 16, 256, 4][round - 1];
+			expected['map-for-of-vary'] += 2 * (i % [8, 64, 256][phase]) + round;
+			expected['generator-for-of-vary'] += i % [4, 16, 256][phase];
 		}
 		for (const [name, checksum] of Object.entries(expected)) {
 			const prefix = round + ' ' + name + ' ';
@@ -49,6 +53,7 @@ test('changing-input controls exercise every depth, message, deadline and iterat
 			assert.ok(Number.isFinite(time) && time >= 0, sample);
 			assert.equal(logs[line++], 'CHECK ' + prefix + checksum);
 		}
+		assert.equal(logs[line++], 'ROUNDEND ' + round);
 	}
 	assert.equal(logs.length, line);
 });
