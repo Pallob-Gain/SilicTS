@@ -99,9 +99,18 @@ function single(n, d = 1n) {
 	return Math.fround(Number(rounded) * 2 ** scale);
 }
 
-function singleLiteral(text) {
+// Validated decimal text or an integer literal with separators removed.
+// An explicit binary64 intermediate instead goes through roundTo below.
+export function singleLiteral(text) {
 	const sign = text.startsWith('-') ? -1 : 1;
-	const [digits, power = '0'] = text.replace(/^[+-]/, '').toLowerCase().split('e');
+	const unsigned = text.replace(/^[+-]/, '');
+	if (/^0[xbo]/i.test(unsigned)) {
+		const significant = unsigned.slice(2).replace(/^0+/, '');
+		if (!significant) return sign * 0;
+		if (significant.length > 128) return sign * Infinity;
+		return sign * single(BigInt(unsigned.slice(0, 2) + significant));
+	}
+	const [digits, power = '0'] = unsigned.toLowerCase().split('e');
 	const [whole, fraction = ''] = digits.split('.');
 	const significant = (whole + fraction).replace(/^0+/, '');
 	if (!significant) return sign * 0;

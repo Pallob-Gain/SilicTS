@@ -42,18 +42,8 @@ pub(super) fn emit(out: &mut String, source: Kind, dest: Kind, pc: usize) -> Str
         _ if signed => "sitofp",
         _ => "uitofp",
     };
-    // Primitive::float() first rounds a 64-bit integer to binary64. For
-    // inputs just beyond a binary32 midpoint the two roundings can differ
-    // from a single i64-to-float conversion. Narrower integers are exact
-    // binary64 values, so emit a single conversion for them.
-    if src == "i64" && dst == "float" {
-        writeln!(out, "  %wide_{pc} = {operation} i64 %left_{pc} to double").unwrap();
-        writeln!(
-            out,
-            "  %converted_{pc} = fptrunc double %wide_{pc} to float"
-        )
-        .unwrap();
-    } else if src == "float" && dst == "double" {
+    // Direct sitofp/uitofp to binary32 must round a wide integer only once.
+    if src == "float" && dst == "double" {
         // Widening quiets a signaling NaN. Keep LLVM from folding
         // fptrunc(fpext(x)) to x and preserving the signaling bit.
         writeln!(out, "  %wide_{pc} = fpext float %left_{pc} to double").unwrap();
@@ -75,6 +65,16 @@ pub(super) fn emit(out: &mut String, source: Kind, dest: Kind, pc: usize) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_integer_to_single_has_no_double_intermediate() {
+        for (kind, op) in [(7, "uitofp"), (8, "sitofp")] {
+            let mut out = String::new();
+            emit(&mut out, Kind::Primitive(kind), Kind::Primitive(9), 7);
+            assert!(out.contains(&format!("{op} i64 %left_7 to float")));
+            assert!(!out.contains("double"));
+        }
+    }
 
     #[test]
     fn integer_conversions_only_skip_checks_when_the_source_range_fits() {

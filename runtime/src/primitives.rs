@@ -223,7 +223,28 @@ pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
             return Ok(bits.unpack(kind));
         }
     }
-    if kind >= 9 {
+    if kind == 9 {
+        // Convert directly to binary32. Going through a double can round a
+        // wide integer or decimal to a midpoint and then to the wrong side.
+        let single = match value {
+            Value::String(s) => s.trim().parse::<f32>()
+                .map_err(|_| "invalid primitive floating string")?,
+            Value::Number(n) => *n as f32,
+            Value::Primitive(k, b) => {
+                let source = b.unpack(*k);
+                match k {
+                    7 => source.bits as f32,
+                    8 => source.bits as i64 as f32,
+                    1 | 3 | 5 => source.bits as u32 as f32,
+                    2 | 4 | 6 => source.integer() as i32 as f32,
+                    _ => source.float() as f32,
+                }
+            }
+            _ => return Err("primitive conversion requires a number, primitive or numeric string".into()),
+        };
+        return Ok(Primitive { kind, bits: single.to_bits() as u64 });
+    }
+    if kind == 10 {
         let number = match value {
             Value::String(s) => s
                 .trim()
@@ -239,11 +260,7 @@ pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
         };
         return Ok(Primitive {
             kind,
-            bits: if kind == 9 {
-                (number as f32).to_bits() as u64
-            } else {
-                number.to_bits()
-            },
+            bits: number.to_bits(),
         });
     }
     let (min, max) = bounds(kind);
@@ -439,6 +456,21 @@ mod tests {
         assert!(operation(6, 4, &n(6, "1"), Some(&n(6, "0"))).is_err());
         assert_eq!(op(1, 10, &n(1, "1"), &n(1, "8")).display(), "1");
     }
+    #[test]
+    fn f32_rounds_wide_and_text_inputs_only_once() {
+        let single = |v: &Value| convert(9, v).unwrap().bits;
+        let above = "9223372586610589697";
+        assert_eq!(single(&n(7, above)), 0x5f00_0001);
+        assert_eq!(single(&Value::String(above.into())), 0x5f00_0001);
+        assert_eq!(single(&n(8, "-4611686293305294849")), 0xde80_0001);
+        assert_eq!(single(&Value::String("1.000000059604644775390626".into())), 0x3f80_0001);
+        // A deliberate intermediate f64 has already rounded to the tie.
+        assert_eq!(single(&n(10, above)), 0x5f00_0000);
+        assert_eq!(single(&Value::Number(1.0 + 2f64.powi(-24))), 0x3f80_0000);
+        assert_eq!(single(&n(2, "-128")), (-128f32).to_bits() as u64);
+        assert_eq!(single(&n(5, "4294967295")), (u32::MAX as f32).to_bits() as u64);
+    }
+
     #[test]
     fn f32_rounds_each_operation_and_keeps_signed_zero() {
         assert_eq!(

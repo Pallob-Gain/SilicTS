@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
+import { singleLiteral } from './numeric-rules.mjs';
 
 const names = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64'];
 const binaryOps = new Map([
@@ -188,7 +189,10 @@ export class PrimitiveLanguage {
 		} else {
 			if (ts.isStringLiteral(source) && !/^[+-]?(?:inf(?:inity)?|nan|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)$/i.test(text))
 				this.compiler.fail(node, 'Invalid primitive floating string');
-			const special = /^[+-]?inf(?:inity)?$/i.test(text) ? (text.startsWith('-') ? -Infinity : Infinity) : /^[+-]?nan$/i.test(text) ? NaN : Number(text);
+			// Round bare literals and numeric strings once at the requested
+			// precision. A nested f64(...) remains a separate conversion.
+			const special = /^[+-]?inf(?:inity)?$/i.test(text) ? (text.startsWith('-') ? -Infinity : Infinity) :
+				/^[+-]?nan$/i.test(text) ? NaN : kind === 9 ? singleLiteral(text) : Number(text);
 			const value = special * (negative ? -1 : 1), bytes = Buffer.alloc(8);
 			if (kind === 9) { bytes.writeFloatLE(value); bits = BigInt(bytes.readUInt32LE()).toString(); }
 			else { bytes.writeDoubleLE(value); bits = bytes.readBigUInt64LE().toString(); }

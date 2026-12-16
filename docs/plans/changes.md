@@ -4046,3 +4046,7 @@ The compiler now selects direct literal writes, plain copies and joins using reg
 ### N1 step 8 numeric register rules (2026-12-16)
 
 Add version-selected numeric selectors, typed view read and width checks to the compiler and the independent Rust verifier. The draft records the operands and their meanings. Reject incompatible concrete operands and forged register results. Six JS checks and 23 Rust tests passed, including the private type section, and both pinned UVM38 inputs are unchanged. UVM39 execution and the public format switch remain gated.
+
+### N1 single rounding repair (2026-12-16)
+
+Use exact rational conversion for folded literals and direct binary32 parsing for runtime text. Convert integer slots to f32 at their own width, including LLVM signed and unsigned 64-bit inputs. An explicit binary64 intermediate still rounds at that boundary. Three focused compiler, six primitive and two AOT conversion checks passed. The two pinned packages still match their control bytes.

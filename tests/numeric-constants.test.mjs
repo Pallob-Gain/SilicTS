@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import { compileSource } from '../compiler/index.mjs';
 import { createBuiltinRegistry, standardLibraryFile } from '../compiler/builtins.mjs';
 import { createNumericConstantResolver } from '../compiler/numeric-constants.mjs';
 import { convertConstant, defaultType } from '../compiler/numeric-rules.mjs';
@@ -35,6 +36,23 @@ function fixture(source, imports = {}) {
 	const constant = name => resolve(nodes.get(name).initializer);
 	return { checker, nodes, resolve, warnings, constant };
 }
+
+test('emitted f32 literals round once but preserve an explicit f64 intermediate', () => {
+	const pack = args => compileSource('console.log(' + args + ');', { fileName: 'numbers.ts', packageVersion: 38 });
+	// The first five inputs lie just beyond a midpoint. Going through
+	// Number first rounds each of them to that midpoint and loses one bit.
+	const actual = pack([
+		'f32(1.00000005960464477539062501)', "f32('-1.00000005960464477539062501')",
+		'f32(9223372586610589697)', 'f32(-0x4000_0040_0000_0001)', "f32('7.006492321624086e-46')",
+		'f32(f64(1.00000005960464477539062501))',
+	]);
+	const expected = pack([
+		'f32(1.00000011920928955078125)', 'f32(-1.00000011920928955078125)',
+		'f32(0x8000_0100_0000_0000)', 'f32(-0x4000_0080_0000_0000)', 'f32(1.401298464324817e-45)',
+		'f32(f64(1.000000059604644775390625))',
+	]);
+	assert.deepEqual(actual, expected);
+});
 
 test('source tokens survive imports, renamed exports, namespace imports and contextual f32 rounding', () => {
 	const { constant } = fixture(`
