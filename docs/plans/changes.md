@@ -4074,3 +4074,7 @@ Add identity-checked, time-limited serial capture with raw events, script and sn
 ### NG4.7a opt-in flash and IRAM comparison (2026-12-16)
 
 Add a build-only trial for two standalone async benchmark sources. Both arms use one Rust feature and differ in their linker fragment. The verifier measures the linked address bounds and recomputes the archive fingerprint. Four focused fixtures passed. Offline ES3C28P async A/B builds both verify, use 840 bytes for the group including literals, have matching fingerprints and produce 501,488-byte applications. The 4 KiB cap holds. This proves neither speed nor runtime headroom. Normal builds keep their previous placement. The board gates must precede NG4.7b.
+
+### B0 changing inputs (2026-12-16)
+
+Add isolated cases for push/pop, string equality, clock reads, map iteration and generator iteration. The simulator checked all five across four input rotations. The ES3C28P package compiled. Floor ports and hardware comparisons remain open.
