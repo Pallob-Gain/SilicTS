@@ -22,6 +22,7 @@
 
 import { OP, writes, writesA } from './opcodes.mjs';
 import { registerRepresentations, markBoundaries, markBoxes, programTypes, REP } from './types.mjs';
+import { MACHINE_PACKAGE_VERSION, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
 
 export const MAX_REGISTERS = 256;
@@ -63,7 +64,7 @@ function kernelEnd(code, typed) {
 	return first;
 }
 
-const unaryPrimitive = operation => operation === 0 || operation === 6 || operation === 15;
+const typedVersion = version => version === 38 || version === MACHINE_PACKAGE_VERSION;
 const window = c => {
 	const count = c >>> 16;
 	return count ? { base: c & 0xffff, count } : undefined;
@@ -77,7 +78,7 @@ function reads(instruction) {
 	// SEQ_OP stores a mode and a one-based source register. Zero reads length.
 	if (opcode === OP.SEQ_OP && c !== 0) result.push((c & 0xffff) - 1);
 	if (opcode === 46) result.push(c & 0xffff);
-	if (opcode === 60 && !unaryPrimitive((c >>> 8) & 255)) result.push(c >>> 16);
+	if (opcode === 60 && !unaryMachineOp((c >>> 8) & 255)) result.push(c >>> 16);
 	const args = WINDOWS.has(opcode) ? window(c) : undefined;
 	if (args) for (let i = 0; i < args.count; i++) result.push(args.base + i);
 	return result;
@@ -91,7 +92,7 @@ function rename(instruction, map) {
 	if (READS_C.has(opcode)) next[3] = map[c];
 	else if (opcode === OP.SEQ_OP && c !== 0) next[3] = (c & 0xffff0000) | (map[(c & 0xffff) - 1] + 1);
 	else if (opcode === 46 || opcode === 63) next[3] = ((c & 0xffff0000) | map[c & 0xffff]) >>> 0;
-	else if (opcode === 60 && !unaryPrimitive((c >>> 8) & 255)) next[3] = ((map[c >>> 16] << 16) | (c & 0xffff)) >>> 0;
+	else if (opcode === 60 && !unaryMachineOp((c >>> 8) & 255)) next[3] = ((map[c >>> 16] << 16) | (c & 0xffff)) >>> 0;
 	else if (WINDOWS.has(opcode) && window(c)) next[3] = ((c & 0xffff0000) | map[c & 0xffff]) >>> 0;
 	return next;
 }
@@ -207,7 +208,7 @@ function information(compiler) {
 	// A kernel's prefix holds only scalar constants (pure in aot/src/scalar.rs)
 	// and calls to other kernels, so iterate to the greatest fixed point.
 	const prefixes = compiler.functions.map(fn => {
-		const code = fn.instructions, typed = compiler.packageVersion === 38, ret = kernelEnd(code, typed);
+		const code = fn.instructions, typed = typedVersion(compiler.packageVersion), ret = kernelEnd(code, typed);
 		const shape = !fn.async && !fn.generator && !fn.captureCount && !fn.receivesThis && (fn.restIndex ?? 255) === 255 &&
 			!handlers.has(fn.id) && ret >= 0 && ret < KERNEL_INSTRUCTIONS &&
 			code.slice(0, ret).every(([opcode, , b, target], pc) =>
@@ -244,7 +245,7 @@ function requiredRegisters(code, registers, kernel, text) {
 		if (opcode >= 4 && opcode <= 11) { required[b] = 1; required[c] = 1; }
 		else if (opcode === 12 || opcode === 13) required[b] = 1;
 		else if (opcode === 15) required[a] = 1;
-		else if (opcode === 60) { required[b] = 1; if (!unaryPrimitive((c >>> 8) & 255)) required[c >>> 16] = 1; }
+		else if (opcode === 60) { required[b] = 1; if (!unaryMachineOp((c >>> 8) & 255)) required[c >>> 16] = 1; }
 		else if (opcode === 33 && kernel[b] || scalarWindow(opcode, b)) { const args = window(c); if (args) for (let i = 0; i < args.count; i++) required[args.base + i] = 1; }
 	}
 	for (let changed = true; changed;) {
@@ -341,7 +342,8 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
-	const reps = compiler.packageVersion === 38 ? registerRepresentations(fn, compiler.constants, arity, handlers) : undefined;
+	const reps = typedVersion(compiler.packageVersion)
+		? registerRepresentations(fn, compiler.constants, arity, handlers, undefined, undefined, compiler.packageVersion) : undefined;
 	const handlerAt = handlerTable(handlers, code.length);
 	const { first, last } = intervals(code, registers, handlerAt);
 	const required = requiredRegisters(code, registers, info.kernel);

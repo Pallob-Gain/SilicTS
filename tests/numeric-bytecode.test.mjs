@@ -34,6 +34,34 @@ test('machine proof is package-selected and preserves UVM38 scalar and Number st
 	assert.throws(() => derive([[OP.CONST, 1, 0, 0], [OP.FIELD_SET, 1, 0, 10 << 16]], [scalar(9)]), bad);
 });
 
+test('machine proof rejects invalid constant kinds and register indices even on unused writes', () => {
+	for (const primitive of [0, -1, 1.5, 10, 11, 250])
+		assert.throws(() => derive([], [{ primitive, bits: '0' }]), bad);
+	for (const slot of [-1, 1.5, 5, 55]) {
+		for (const op of [
+			[OP.PRIMITIVE, slot, 0, packed(0, M.CONVERT)],
+			[OP.BUFFER_OP, slot, 58, 2 << 16], [OP.FIELD_GET, slot, 0, 10 << 16],
+			[OP.FIELD_SET, slot, 0, 13 << 16], [OP.ADD, 1, slot, 0], [OP.NEG, 1, slot, 0],
+		]) assert.throws(() => derive([op]), bad);
+	}
+});
+
+test('field receivers must be opaque and writes must agree with the storage kind', () => {
+	const constant = [OP.CONST, 1, 0, 0];
+	for (let kind = 1; kind <= 13; ++kind) {
+		const field = kind << 16;
+		const get = [OP.FIELD_GET, 1, 0, field], set = [OP.FIELD_SET, 1, 0, field];
+		const expected = kind === 13 ? REP.DYN : kind === 12 ? REP.BOOL : kind >= 10 ? REP.NUMBER : result(kind);
+		assert.equal(derive([get, set])[1], expected);
+		assert.throws(() => derive([constant, [OP.FIELD_GET, 2, 1, field]], [1]), bad);
+		assert.throws(() => derive([constant, [OP.FIELD_SET, 2, 1, field]], [1]), bad);
+		if (kind === 13) assert.doesNotThrow(() => derive([constant, set], [1]));
+		else assert.throws(() => derive([constant, set], [kind === 12 ? 1 : true]), bad);
+	}
+	for (const kind of [0, 14])
+		for (const op of [OP.FIELD_GET, OP.FIELD_SET]) assert.throws(() => derive([[op, 1, 0, kind << 16]]), bad);
+});
+
 test('numeric selectors preserve widths, checked conversions and exact comparisons', () => {
 	for (let kind = 0; kind <= 9; ++kind) {
 		const value = scalar(kind), width = result(kind);

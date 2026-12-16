@@ -1,0 +1,213 @@
+// SilicTS internal UVM39 scalar lowering. Project license not selected.
+// Keep this path separate from the public UVM38 emitter until execution,
+// native bindings and the migrated SDK agree on the machine representation.
+import ts from 'typescript';
+import { OP, REP } from './opcodes.mjs';
+import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
+import { convert, convertConstant, isFloat, machineType, numericTypes, resultType } from './numeric-rules.mjs';
+
+const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
+const arithmetic = new Map([
+	['+', M.ADD], ['-', M.SUB], ['*', M.MUL], ['/', M.DIV], ['%', M.MOD],
+	['&', M.AND], ['|', M.OR], ['^', M.XOR], ['<<', M.SHL], ['>>', M.SHR], ['>>>', M.SHR],
+]);
+const comparison = new Map([
+	['==', M.EQ], ['===', M.EQ], ['!=', M.EQ], ['!==', M.EQ],
+	['<', M.LT], ['>', M.LT], ['<=', M.LE], ['>=', M.LE],
+]);
+const conversions = new Map([['checked', M.CONVERT], ['wrap', M.WRAP], ['trunc', M.TRUNC],
+	['saturate', M.SATURATE], ['tryFrom', M.FITS]]);
+
+function requireMachine(fn) {
+	if (fn.compiler.packageVersion !== MACHINE_PACKAGE_VERSION)
+		throw new Error('Machine numeric lowering requires UVM39');
+}
+
+function emit(fn, node, kind, op, left, right = 0) {
+	const dest = fn.register(node);
+	fn.emit(OP.PRIMITIVE, dest, left, (kind | op << 8 | right << 16) >>> 0, node);
+	return dest;
+}
+
+function load(fn, node, kind, value) {
+	if (!kind) {
+		if (Number.isFinite(value)) return fn.loadConstant(value, node);
+		// The Number constant table accepts only finite values.
+		return emit(fn, node, kind, M.CONVERT, fn.loadConstant(String(value), node));
+	}
+	let bits;
+	if (kind === 9) {
+		const bytes = Buffer.alloc(4);
+		bytes.writeFloatLE(value);
+		bits = bytes.readUInt32LE();
+	} else bits = BigInt.asUintN(Number(scalars[kind].slice(1)), value);
+	return fn.loadConstant({ primitive: kind, bits: String(bits) }, node);
+}
+
+export class NumericEmission {
+	constructor(report, pointer = 32) {
+		this.report = report;
+		this.pointer = pointer;
+	}
+	kind(type) { return scalars.indexOf(machineType(type, this.pointer)); }
+
+	// BufferLanguage resolves the actual builtin and evaluates its receiver,
+	// offset and optional byte order first. A numeric return type by itself
+	// must never turn an arbitrary property access into a binary view load.
+	viewRead(fn, node, receiver, index, littleEndian) {
+		requireMachine(fn);
+		const storage = this.kind(this.report.kinds.get(node)) || 10;
+		return littleEndian === undefined
+			? fn.callValues(OP.BUFFER_OP, 57 + storage, [receiver, index], node)
+			: fn.callValues(OP.BUFFER_OP, 67 + storage, [receiver, index, littleEndian], node);
+	}
+
+	coerce(fn, node, value, from, to, mode) {
+		const kind = this.kind(to);
+		if (from && this.kind(from) === kind) return value;
+		const op = mode ? conversions.get(mode) : isFloat(to) ? M.CONVERT : isFloat(from) ? M.SATURATE : M.WRAP;
+		if (op === undefined || (!mode && !from)) throw new Error('Missing machine conversion decision');
+		if (op !== M.FITS) return emit(fn, node, kind, op, value);
+		// Test the original register; never re-evaluate the argument on success.
+		const fits = emit(fn, node, kind, M.FITS, value);
+		const missing = fn.emit(OP.JUMP_FALSE, fits);
+		const result = emit(fn, node, kind, M.CONVERT, value);
+		const end = fn.emit(OP.JUMP);
+		fn.patch(missing);
+		fn.emit(OP.MOVE, result, fn.compiler.libraryLanguage.undefined(fn, node));
+		fn.patch(end);
+		return result;
+	}
+
+	explicit(fn, node, arg, to, mode) {
+		const constant = this.report.constant(arg);
+		if (constant) {
+			if (isFloat(to)) return load(fn, node, this.kind(to), convertConstant(constant, to, this.pointer).value);
+			let folded;
+			try { folded = convert(constant, to, this.pointer, mode); }
+			catch (error) {
+				if (!(error instanceof RangeError)) throw error;
+				// Even an always-failing checked conversion traps at the call,
+				// only on a taken path. Never first wrap it to the destination.
+				if (typeof constant.value === 'bigint')
+					return emit(fn, node, this.kind(to), M.CONVERT, fn.loadConstant(String(constant.value), arg));
+				return emit(fn, node, this.kind(to), conversions.get(mode), load(fn, arg, 0, constant.value));
+			}
+			return folded ? load(fn, node, this.kind(to), folded.value) : fn.compiler.libraryLanguage.undefined(fn, node);
+		}
+		return this.coerce(fn, node, fn.expression(arg), this.report.kinds.get(arg), to, mode);
+	}
+
+	binary(fn, node, { op, left, right, result }) {
+		const comparisonOp = comparison.get(op);
+		const compound = comparisonOp === undefined && ts.tokenToString(node.operatorToken.kind) === op + '=';
+		const ref = compound && fn.compiler.primitiveLanguage.reference(fn, node.left);
+		const a = ref ? ref.get() : fn.expression(node.left);
+		if (comparisonOp !== undefined) {
+			const b = fn.expression(node.right);
+			// Reverse register operands, never source evaluation. Avoid a
+			// lossy common conversion, even when an operand is binary64.
+			const reverse = op === '>' || op === '>=';
+			const selector = this.kind(left) === this.kind(right) ? comparisonOp : comparisonOp + M.MIXED_EQ - M.EQ;
+			const test = emit(fn, node, this.kind(reverse ? right : left), selector, reverse ? b : a, reverse ? a : b);
+			if (op !== '!=' && op !== '!==') return test;
+			const inverse = fn.register(node);
+			fn.emit(OP.NOT, inverse, test, 0, node);
+			return inverse;
+		}
+		const lhs = this.coerce(fn, node.left, a, left, result);
+		const b = fn.expression(node.right), selector = arithmetic.get(op);
+		// A shift masks its count without first narrowing to the left kind.
+		const rhs = selector === M.SHL || selector === M.SHR ? b : this.coerce(fn, node.right, b, right, result);
+		const output = emit(fn, node, this.kind(result), selector, lhs, rhs);
+		if (!ref) return output;
+		const stored = this.coerce(fn, node, output, result, left);
+		ref.set(stored);
+		return stored;
+	}
+
+	update(fn, node, kind) {
+		const ref = fn.compiler.primitiveLanguage.reference(fn, node.operand);
+		const old = ref.get(), inc = node.operator === ts.SyntaxKind.PlusPlusToken;
+		const result = resultType(inc ? '+' : '-', kind, 'i32', this.pointer);
+		const lhs = this.coerce(fn, node, old, kind, result);
+		const one = load(fn, node, this.kind(result), isFloat(result) ? 1 : 1n);
+		const value = emit(fn, node, this.kind(result), inc ? M.ADD : M.SUB, lhs, one);
+		const stored = this.coerce(fn, node, value, result, kind);
+		ref.set(stored);
+		return ts.isPostfixUnaryExpression(node) ? old : stored;
+	}
+
+	value(fn, node, kind) {
+		const constant = kind && this.report.constant(node);
+		if (constant) return load(fn, node, this.kind(kind), convertConstant(constant, kind, this.pointer).value);
+		const operation = this.report.operations.get(node);
+		if (operation) {
+			const { op, left, result } = operation;
+			if (ts.isBinaryExpression(node) && (comparison.has(op) || arithmetic.has(op)))
+				return this.binary(fn, node, operation);
+			if (ts.isPrefixUnaryExpression(node)) {
+				const operand = this.coerce(fn, node, fn.expression(node.operand), left, result);
+				return op === '+' ? operand : emit(fn, node, this.kind(result), op === '-' ? M.NEG : M.NOT, operand);
+			}
+			if (op === 'abs') return emit(fn, node, this.kind(result), M.ABS, fn.expression(node.arguments[0]));
+		}
+		if (!kind) return;
+		if (ts.isParenthesizedExpression(node)) return fn.expression(node.expression);
+		if (ts.isConditionalExpression(node)) {
+			const result = fn.register(node);
+			const branch = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));
+			fn.emit(OP.MOVE, result, fn.expression(node.whenTrue));
+			const done = fn.emit(OP.JUMP);
+			fn.patch(branch);
+			fn.emit(OP.MOVE, result, fn.expression(node.whenFalse));
+			fn.patch(done);
+			return result;
+		}
+		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+			(node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken))
+			return this.update(fn, node, kind);
+		if (ts.isCallExpression(node) && node.arguments.length === 1) {
+			const arg = node.arguments[0], mode = this.report.conversions.get(arg)?.mode;
+			if (conversions.has(mode)) return this.explicit(fn, node, arg, kind, mode);
+			// Text, BigInt and generic arguments have no numeric kind. Trust
+			// only the actual SDK symbol, never a method name in application code.
+			const symbol = fn.compiler.checker.getSymbolAtLocation(node.expression);
+			if (fn.compiler.builtins.isPrimitiveSymbol(symbol)) {
+				const name = symbol.name;
+				if (numericTypes.includes(name) || name === 'int' || name === 'uint')
+					return this.explicit(fn, node, arg, kind, 'checked');
+				if (conversions.has(name)) return this.explicit(fn, node, arg, kind, name);
+			}
+		}
+	}
+
+	// Called from the expression dispatcher. The caller handles an unclaimed
+	// expression normally. skipPrimitive bypasses this hook only for the
+	// current value, leaving nested expressions and their conversions intact.
+	expression(fn, node) {
+		requireMachine(fn);
+		const kind = this.report.kinds.get(node);
+		const boundary = this.report.conversions.get(node);
+		const value = this.value(fn, node, kind);
+		if (!kind || !boundary || boundary.writeBack || boundary.mode === 'search' ||
+			boundary.mode === 'copy' || conversions.has(boundary.mode) || this.kind(kind) === this.kind(boundary.to))
+			return value;
+		// Math.min/max must choose a winner before converting it.
+		if (boundary.mode === 'common' && ts.isCallExpression(node.parent)) return value;
+		const source = value ?? fn.expression(node, 0, true);
+		const type = fn.compiler.checker.getTypeAtLocation(node);
+		if (!type.isUnion() || !type.types.some(t => t.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)))
+			return this.coerce(fn, node, source, kind, boundary.to);
+		// A conversion of T | null | undefined applies only to the T arm.
+		const empty = fn.register(node), result = fn.register(node);
+		fn.emit(OP.TAG_TEST, empty, source, (1 << REP.NULL) | (1 << REP.UNDEFINED), node);
+		const present = fn.emit(OP.JUMP_FALSE, empty);
+		fn.emit(OP.MOVE, result, source);
+		const done = fn.emit(OP.JUMP);
+		fn.patch(present);
+		fn.emit(OP.MOVE, result, this.coerce(fn, node, source, kind, boundary.to));
+		fn.patch(done);
+		return result;
+	}
+}

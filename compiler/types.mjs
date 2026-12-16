@@ -1,6 +1,6 @@
 // SilicTS register representations for UVM38. Project license not selected.
 import { OP, REP, writes } from './opcodes.mjs';
-import { MACHINE_PACKAGE_VERSION, machineResult, checkMachineOperands } from './numeric-bytecode.mjs';
+import { MACHINE_PACKAGE_VERSION, machineResult, checkMachineInputs, checkMachineOperands } from './numeric-bytecode.mjs';
 
 export { REP } from './opcodes.mjs';
 const UNSEEN = 255;
@@ -166,8 +166,7 @@ function indirectEntries(program) {
 
 export function programTypes(program) {
 	const { functions, constants, packageVersion } = program;
-	if (packageVersion === MACHINE_PACKAGE_VERSION && constants.some(value => value?.primitive === 10))
-		throw new Error('UVM39 f64 constants use Number storage');
+	if (packageVersion === MACHINE_PACKAGE_VERSION) checkMachineInputs(program);
 	const arity = functions.map(() => 0);
 	for (const item of program.callables ?? []) arity[item.fn] = item.arity;
 	const handlers = functions.map(() => []);

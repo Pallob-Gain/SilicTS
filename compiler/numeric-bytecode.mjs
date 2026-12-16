@@ -1,6 +1,6 @@
 // SilicTS machine numeric bytecode rules. Project license not selected.
 // Internal UVM39 derivation only. The public package writer still emits UVM38.
-import { OP, REP } from './opcodes.mjs';
+import { OP, REP, writes } from './opcodes.mjs';
 
 export const MACHINE_PACKAGE_VERSION = 39;
 
@@ -12,17 +12,35 @@ export const MACHINE_OP = Object.freeze({
 	FITS: 19, ABS: 20, MIN: 21, MAX: 22, MIXED_EQ: 23, MIXED_LT: 24, MIXED_LE: 25,
 });
 const M = MACHINE_OP;
-const unary = op => op === M.CONVERT || op === M.NEG || (op >= M.NOT && op <= M.ABS);
+export const unaryMachineOp = op => op === M.CONVERT || op === M.NEG || (op >= M.NOT && op <= M.ABS);
 const integer = rep => rep >= REP.U8 && rep <= REP.I64;
 const native = rep => rep >= REP.U8 && rep <= REP.F32;
 const numeric = rep => rep === REP.NUMBER || native(rep);
 const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
 const storageRep = kind => kind === 10 ? REP.NUMBER : scalarRep(kind);
 
+// Check destinations before fixed-point inference. An out-of-range write
+// to a JS typed array is ignored and cannot establish a representation.
+export function checkMachineInputs({ constants, functions }) {
+	for (const value of constants) {
+		const kind = value?.primitive;
+		if (kind === undefined) continue;
+		if (!Number.isInteger(kind) || kind < 1 || kind > 9)
+			throw new Error('Invalid UVM39 primitive constant kind. Use 1 through 9 or Number for f64');
+	}
+	for (const [id, fn] of functions.entries()) {
+		const count = Math.max(fn.registers, 1);
+		for (const [pc, instruction] of fn.instructions.entries())
+			for (const slot of writes(instruction))
+				if (!Number.isInteger(slot) || slot < 0 || slot >= count)
+					throw new Error('Invalid UVM39 destination in function ' + id + ' at ' + pc);
+	}
+}
+
 function primitiveResult(c) {
 	const kind = c & 255, op = (c >>> 8) & 255;
 	const integerOnly = (op >= M.AND && op <= M.SHR) || (op >= M.NOT && op <= M.FITS);
-	if (kind > 9 || op > M.MIXED_LE || (unary(op) && c >>> 16) ||
+	if (kind > 9 || op > M.MIXED_LE || (unaryMachineOp(op) && c >>> 16) ||
 		(integerOnly && !integer(scalarRep(kind))))
 		throw new Error('Invalid UVM39 primitive instruction');
 	if ((op >= M.EQ && op <= M.LE) || op === M.FITS || op >= M.MIXED_EQ) return REP.BOOL;
@@ -68,7 +86,7 @@ function validPrimitive(b, c, reps) {
 	if (op === M.CONVERT || (op >= M.WRAP && op <= M.FITS))
 		return left === REP.DYN || numeric(left);
 	if (left !== REP.DYN && left !== want) return false;
-	if (unary(op)) return true;
+	if (unaryMachineOp(op)) return true;
 	const right = reps[c >>> 16];
 	if (right === REP.DYN) return true;
 	if (op === M.SHL || op === M.SHR) return integer(right);
@@ -86,20 +104,30 @@ function validView(b, c, reps) {
 	return (index === REP.DYN || index === REP.I32) && (endian === REP.DYN || endian === REP.BOOL);
 }
 
+// A successful field read requires an object. For a write, the value
+// must match the declared storage kind unless that field is traced (13).
+function validField(op, a, b, c, reps) {
+	const kind = c >>> 16;
+	if (kind < 1 || kind > 13 || reps[b] !== REP.DYN) return false;
+	if (op === OP.FIELD_GET) return true;
+	if (kind === 13 || reps[a] === REP.DYN) return true;
+	const want = kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : storageRep(kind);
+	return reps[a] === want;
+}
+
 export function checkMachineOperands(code, reps, id) {
+	const reg = r => Number.isInteger(r) && r >= 0 && r < reps.length;
 	for (const [pc, [op, a, b, c]] of code.entries()) {
 		let valid;
 		switch (op) {
-			case OP.PRIMITIVE: valid = validPrimitive(b, c, reps); break;
+			case OP.PRIMITIVE: valid = reg(b) && validPrimitive(b, c, reps); break;
 			case OP.ADD: case OP.SUB: case OP.MUL: case OP.DIV: case OP.MOD: case OP.LT: case OP.LE:
-				valid = !native(reps[b]) && !native(reps[c]); break;
-			case OP.NEG: valid = !native(reps[b]); break;
-			case OP.UNBOX: valid = c > REP.DYN && c < REP.F64; break;
-			case OP.TAG_TEST: valid = c > 0 && c < (1 << REP.F64); break;
+				valid = reg(b) && reg(c) && !native(reps[b]) && !native(reps[c]); break;
+			case OP.NEG: valid = reg(b) && !native(reps[b]); break;
+			case OP.UNBOX: valid = reg(b) && c > REP.DYN && c < REP.F64; break;
+			case OP.TAG_TEST: valid = reg(b) && c > 0 && c < (1 << REP.F64); break;
 			case OP.BUFFER_OP: valid = b < 58 ? b !== 56 : validView(b, c, reps); break;
-			case OP.FIELD_SET:
-				valid = c >>> 16 !== 10 || reps[a] === REP.DYN || reps[a] === REP.NUMBER;
-				break;
+			case OP.FIELD_GET: case OP.FIELD_SET: valid = reg(b) && reg(a) && validField(op, a, b, c, reps); break;
 			default: continue;
 		}
 		if (!valid) throw new Error('UVM39 numeric operand mismatch in function ' + id + ' at ' + pc);

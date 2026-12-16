@@ -4054,3 +4054,7 @@ Use exact rational conversion for folded literals and direct binary32 parsing fo
 ### NG5-D empty joins and linked helper audit (2026-12-16)
 
 Joining an empty string can retain the existing owner. Removed the unused bool alias and kept the canonical condition function. The prelude vector and runtime scalar checks pass. Both offline ESP32-S3 benchmark images passed verify-firmware with the existing limits (67 and 31 linked helpers). Main is 713,472 bytes against 696,928 at ABI 9, async 501,440 against 493,040. Static IR helper sites fell from 1,853 to 1,688 and from 145 to 136. These are size and code generation results only. Board performance, stack and internal memory gates remain open.
+
+### N1 private machine expressions and register allocation (2026-12-16)
+
+The draft UVM39 emitter selects machine arithmetic, casts, comparisons, updates, conditionals and checked conversions from numeric analysis. Check receiver, constant kind and destination before emission and distinguish unary sources during register allocation. All 16 focused JS tests passed. Full function lowering and the public switch remain pending. UVM38 is still the only public format.
