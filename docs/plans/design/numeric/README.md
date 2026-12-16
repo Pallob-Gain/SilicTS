@@ -20,15 +20,7 @@ name local scratch that is not committed.
 
 They come from the reconciliation with wave 2 and take precedence over `spec.md` and `migration.md`.
 
-1. **Decide the slot encoding before NG5-A, not before NG5-C** (migration O2, R7 and section 4). NG5-A creates the layout table
-   and its fingerprint, and B1 implements them.
-   - One tag per kind turns one enum variant into ten, across 203 places in 37 Rust files.
-   - **Recommendation:** keep one tag and put the kind in the byte after it. Generated code can then test both with one 16-bit
-     load. Either make `Primitive` byte-aligned, so that all 203 places keep their form, or use a variant with two fields.
-   - Today's comment wants two word accesses for the payload (`runtime/src/primitives.rs:5-8`). NG5-A must compile both forms
-     for Xtensa and take one that still does that.
-   - In both cases correct the sentence in `ng5.md` section 4.6. Tags 1 to 5 equal the `Rep` codes, tag 6 is a native kind with
-     `Rep` = 5 + kind, and Buffers are not `Rep` codes.
+1. **Slot encoding decided before NG5-A.** [The Xtensa probe](slot-encoding.md) selects tag 6, a kind at byte 1 and a separate four-byte-aligned payload at byte 4. NG5-A fingerprints this layout and B1 verifies it in the runtime. Only tags 1–5 equal the representation codes.
 2. **Step 2's gate is wrong as written.** Packages that already use `f64` change when `f64` becomes an alias of Number
    ([waves.md](waves.md), section 2.2). Keep the helper byte-identical and put the alias behind the internal switch. Run the "rename `number` to `f64`"
    check with the switch on.

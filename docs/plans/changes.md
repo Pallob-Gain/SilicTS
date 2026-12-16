@@ -3952,3 +3952,7 @@ The 84 runtime comparisons, LLVM executor comparison and ten integer-loop checks
 The optional `--helper-limits` check matches a verified build to its input package hash, board, ABI, integer loop setting and performance profile. It checks linked helpers separately from static IR calls. Both rejection tests and both real speed-profile images passed. Main linked 67 helpers with 1,853 call sites. Async linked 31 with 145. The production verifier still performs its existing symbol and re-emission checks.
 
 See NEXT.md for the remaining source, ABI, asynchronous ordering and physical board work. The system allocator stays in place. The aggregate suites and the independent Map/Set comparison are deferred as requested.
+
+### N1 O2 numeric slot encoding (2026-12-16)
+
+The standalone Xtensa probe verified two 32-bit payload accesses for both 16- and 24-byte slot models at opt-level 2 and s. The NG5 layout uses separate kind and payload fields. Actual runtime layout assertions and the ABI fingerprint remain prerequisites for direct access. No production ABI or package change.

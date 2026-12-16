@@ -52,7 +52,7 @@ The limits apply only to the two pinned package hashes on ES3C28P with ABI 9, in
 
 Next dependencies in [the wave plan](design/numeric/waves.md#83-merge-order-for-wave-2):
 
-- Establish NG4.0 async ordering and profiling controls, then implement NG4.1–4.4, with the evidence conditions on the optional paths. NG5-0 has its reference fixture. The NG5 slot encoding decision, headers, lifetime rules and native strings precede the numeric package changes.
+- Establish NG4.0 async ordering and profiling controls, then implement NG4.1–4.4, with the evidence conditions on the optional paths. NG5-0 has its reference fixture. The [NG5 slot encoding decision](design/numeric/slot-encoding.md) is recorded. The headers, lifetime rules and native strings precede the numeric package changes.
 - Land F3a and the version-selected N1 step 8 checks after NG5-B1, NG5-C and NG4.6. Keep range diagnostics separate from AOT safety proofs. Finish the migration measurements, editor support and source conversion against the final SDK before switching the public toolchain in wave 3.
 - Retain the current position stores unless measurements justify NG3.11. String equality belongs to NG5-C unless that misses the freeze. The numeric plan retires 3.4b and 3.6b, and moves strip-mining to N1 step 11c. Record NG3.12 after the combined board session.
 

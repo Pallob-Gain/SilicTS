@@ -423,8 +423,7 @@ header loads return native kinds from the start. NG7 keeps its contents, with tw
 typed-array loads are named as an item, because the gate of guideline 7 depends on them.
 
 **Conflicts to plan for.** ng1f F1 gives lengths and similar results the representation Number; step 8 changes them to `I32`, and its tests change with it. NG3.4a's `i64` clock entry
-is what S15 needs. NG5 gives all native kinds one tag plus a kind byte; the toolchain study recommends one tag per kind (tags 6 to 15), which makes a kind test one compare. It is
-cheapest to decide that **before** NG5-C freezes the layouts.
+is what S15 needs. [Decision O2](slot-encoding.md) fixes the kind and payload offsets before NG5-A.
 
 ## 5. Test plan
 
@@ -594,7 +593,7 @@ If the schedule must shrink, defer in this order: step 16, the portable math fun
 | R4 | Too many warnings, and users ignore them | medium, medium | measure in step 5; better facts and SDK types before anything else; each category can be switched off by a project |
 | R5 | Checker and `tsc` disagree: `tsc` sees `number` | medium, medium | own types are the authority; goldens for hovers; a `tsc` update needs the plugin tests |
 | R6 | Wave 2 moves files under N1b | certain, medium | N1b starts from the integration commit; N1a has no shared files |
-| R7 | NG5 freezes a value layout with one tag for all native kinds | medium, medium | decide one tag per kind before NG5-C ([section 12](#12-decisions-and-measurements-still-due)) |
+| R7 | Numeric payload loses word alignment | medium, medium | [Gate both candidate layouts on Xtensa](slot-encoding.md) and verify the runtime offsets in NG5-B1 |
 | R8 | The JavaScript dialect and TypeScript meet in one call graph | medium, medium | conversions only at calls; library tests; no shared inference across dialects |
 | R9 | Portable math functions are slower than newlib's | medium, low | measure `sinf` and `sin` on the board first; `f32` variants |
 | R10 | Compile time grows | low, low | budget per function (4,096 blocks), measured in step 5 |
@@ -627,7 +626,7 @@ No question for the user is open. The questions of the first draft are answered 
 | # | Question | Answer | Who, when |
 |---|---|---|---|
 | O1 | Must arithmetic that is written back to the same `u8` (`level += 10`) warn by default? | **Yes** (98119), by guidelines 3 and 4. A project can switch the category off. | decided |
-| O2 | One value tag per native kind in NG5's layout? | Yes. A kind test is then one compare. | lead, before NG5-C merges |
+| O2 | One value tag per native kind in NG5’s layout? | Keep tag 6 and an adjacent kind byte with a separate word-aligned payload. | [Decided before NG5-A](slot-encoding.md) |
 | O3 | N1 takes UVM39, and NG6 takes UVM40? | Yes, because N1 merges first. `docs/plans/NEXT.md:257` and `native-gap-analysis.md:1100-1116` name UVM39 for NG6 and must change. | lead, before step 8 |
 | O4 | Default of the warnings for integers converted to `f32` | On, as 98108 for 64-bit and 98123 for 32-bit sources. Noise is reduced by better facts and SDK types. | decided; counted in step 5 |
 | O5 | Default of 98113 for text and JSX (`${raw / 16}`) | On, because a TypeScript reader expects the fraction. | decided |
