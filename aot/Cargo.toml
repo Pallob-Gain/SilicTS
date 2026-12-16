@@ -8,6 +8,9 @@ publish = false
 [dependencies]
 uvm-runtime = { path = "../runtime" }
 
+[dev-dependencies]
+serde_json = "1"
+
 [lib]
 name = "uvm_aot"
 path = "src/lib.rs"

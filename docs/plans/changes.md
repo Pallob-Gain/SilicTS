@@ -4092,3 +4092,7 @@ Resolve an unknown MOVE length once in the existing overwrite function after its
 Use separate offline preparation, capture and replay commands. Verify each pin using a clean registered worktree, refuse forbidden sources, compare all flash segments under the output lock, allow a brief USB disconnect and stop on a changed device. Compare ordered pairs only for flagged cases. Restore a freshly verified test-mode Display package and require its active snapshot. Keep evidence in the session for review. No full flash backup or NVS restore. The example uses 1dec344fc, identical in executable sources to d97ed7c04.
 
 Eleven board-kit fixtures, seven upload checks and seven fake-serial checks passed. Both linked async trials passed the image-pair check. Historical timings replayed without new serial access. Hardware acceptance, offline media, floor, parity, race, reset and soak trials remain outstanding. See the profiling guide.
+
+### N1 native integer intervals (2026-12-16)
+
+Keep primitive integer ranges separate from binary64 narrowing. Synchronous typed operations can use native division and remainder if every definition proves the divisor nonzero. Any possible wrap invalidates the endpoint bounds. Cycles, catches and unknown producers stay conservative. Three interval and seven divisor tests passed, including shared fixtures and generated Xtensa LLVM. Relational array bounds still need separate proofs.

@@ -1578,6 +1578,13 @@ fn nonzero_constants(program: &Program, function: &Function) -> Vec<bool> {
             }
         }
     }
+    // Literal joins remain more precise for a union such as {-1, 1}.
+    // Derive computed divisors separately, using only integer producer facts.
+    if typed && function.blocks.iter().any(|block| matches!(block.operation,
+        Operation::Value { opcode: 60, c, .. }
+            if matches!(primitive::decode(c), (1..=8, 4 | 5, r) if !nonzero[r]))) {
+        crate::integer::prove_nonzero(program, function, &live, kind, &mut nonzero);
+    }
     nonzero
 }
 
@@ -5620,6 +5627,44 @@ mod tests {
             ],
             functions: vec![function],
         }
+    }
+
+    #[test]
+    fn native_interval_divisor_requires_every_reaching_definition() {
+        // numerator / ((flag ? 3 : 5) + 1)
+        let mut p = guard_program(vec![
+            Operation::Branch { register: 0, when_false: 3 },
+            constant(2), Operation::Jump { target: 4 }, op(0, 2, 1, 0), op(0, 3, 2, 0),
+            op(60, 4, 2, 5 | (1 << 8) | (3 << 16)),
+            op(60, 5, 1, 5 | (4 << 8) | (4 << 16)),
+            Operation::Return { register: 5 },
+        ], 6, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(10); 6];
+        p.functions[0].verified_tags[0] = Some(2);
+        p.constants = [3, 5, 1].map(|bits| Constant::Primitive { kind: 5, bits }).to_vec();
+        let proven = |p: &Program| nonzero_constants(p, &p.functions[0])[4];
+        p.validate().unwrap();
+        assert!(proven(&p));
+        assert!(kernels(&p)[0].is_some());
+        assert!(crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap().contains(" = udiv i32 "));
+        for replacement in [op(3, 2, 1, 0), op(3, 2, 4, 0), Operation::Poll] {
+            let mut bad = p.clone();
+            bad.functions[0].blocks[3].operation = replacement;
+            assert!(!proven(&bad));
+        }
+        let mut bad = p.clone();
+        bad.functions[0].blocks[3].catch = Some(CatchTarget { block: 4, register: 2 });
+        assert!(!proven(&bad));
+        let mut bad = p.clone();
+        bad.functions[0].verified_tags[2] = None;
+        assert!(!proven(&bad));
+        let mut bad = p.clone();
+        bad.functions[0].is_async = true;
+        assert!(!proven(&bad));
+        p.constants[1] = Constant::Primitive { kind: 5, bits: u32::MAX.into() };
+        assert!(!proven(&p)); // One path wraps to zero, retain the exception.
+        assert!(kernels(&p)[0].is_none());
     }
 
     fn parameter_kinds(program: &Program) -> Vec<Kind> {

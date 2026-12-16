@@ -4,6 +4,9 @@
 use crate::ir::{Function, Operation, Program};
 use uvm_runtime::aot::Constant;
 
+mod native;
+pub(crate) use native::prove_nonzero;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Symbol {
     Constant(i64),
