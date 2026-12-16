@@ -4096,3 +4096,7 @@ Eleven board-kit fixtures, seven upload checks and seven fake-serial checks pass
 ### N1 native integer intervals (2026-12-16)
 
 Keep primitive integer ranges separate from binary64 narrowing. Synchronous typed operations can use native division and remainder if every definition proves the divisor nonzero. Any possible wrap invalidates the endpoint bounds. Cycles, catches and unknown producers stay conservative. Three interval and seven divisor tests passed, including shared fixtures and generated Xtensa LLVM. Relational array bounds still need separate proofs.
+
+### N1 floating result contracts (2026-12-16)
+
+Both private verifiers and the host interpreter handle PRIMITIVE 26 through 30 for floor, ceil, trunc, round and sign. Check negative zero, NaN, ties and adjacent inputs at both widths. Ten focused Rust and nine JS checks passed. These private selectors are not yet emitted by source lowering. Public UVM38 is unchanged.

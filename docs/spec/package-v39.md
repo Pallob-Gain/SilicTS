@@ -39,6 +39,9 @@ In this table, *numeric* includes Number and 1–9. *Integer* includes kinds 1�
 | 20 | Absolute value | Numeric | One K | K |
 | 21–22 | Minimum, maximum | Numeric | Both K | K |
 | 23–25 | Exact equal, less, less or equal across kinds | Numeric | Left K, right any numeric kind | Bool |
+| 26–30 | Floor, ceiling, floating truncation, round, sign | 0 or 9 | One K | K |
+
+Selectors 26–30 keep their input precision, propagate NaN and preserve signed zero. Selector 28 drops the fraction and keeps the floating kind. Selector 29 rounds ties toward positive infinity, so the result for −0.5 is −0. Selector 30 maps nonzero values, including infinities, to −1 or +1 according to their sign.
 
 Integer conversions can also consume a BigInt held in dynamic storage under [section 6](../plans/design/numeric/spec.md#6-explicit-conversions). `fits` checks whether the checked conversion would succeed, without trapping on a numeric value outside the range. The integer shift count is masked by the width of K. Mixed comparisons preserve exact integer magnitude and handle unordered floating values. They never round a 64-bit integer through a float for comparison. For heterogeneous extrema, select using exact ordering before converting the winner. Preserve NaN propagation and the order of signed zeros.
 

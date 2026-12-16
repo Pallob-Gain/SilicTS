@@ -62,6 +62,18 @@ test('field receivers must be opaque and writes must agree with the storage kind
 		for (const op of [OP.FIELD_GET, OP.FIELD_SET]) assert.throws(() => derive([[op, 1, 0, kind << 16]]), bad);
 });
 
+test('floating Math selectors require a single matching f32 or Number operand', () => {
+	for (const op of [M.FLOOR, M.CEIL, M.TRUNC_FLOAT, M.ROUND, M.SIGN]) {
+		for (const kind of [0, 9]) {
+			assert.equal(primitive(kind, op), result(kind));
+			assert.throws(() => primitive(kind, op, scalar(9 - kind)), bad);
+			assert.throws(() => primitive(kind, op, scalar(kind), scalar(kind)), bad);
+		}
+		assert.throws(() => primitive(6, op), bad);
+	}
+	assert.throws(() => primitive(9, 31), bad);
+});
+
 test('numeric selectors preserve widths, checked conversions and exact comparisons', () => {
 	for (let kind = 0; kind <= 9; ++kind) {
 		const value = scalar(kind), width = result(kind);

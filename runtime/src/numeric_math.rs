@@ -122,8 +122,46 @@ fn extrema(left: &Value, right: &Value, minimum: bool) -> Value {
     }
 }
 
+// Use each operation at the original width. Even a temporary x + 0.5
+// rounds the representable predecessor of 0.5 up to the wrong integer.
+fn float_math(op: usize, value: &Value) -> Value {
+    macro_rules! compute {
+        ($x:expr) => {{
+            let x = $x;
+            match op {
+                _ if x.is_nan() || x == 0.0 => x,
+                26 => x.floor(),
+                27 => x.ceil(),
+                28 => x.trunc(),
+                29 if x.is_infinite() => x,
+                29 => {
+                    let whole = x.trunc();
+                    let fraction = x - whole;
+                    if fraction >= 0.5 {
+                        whole + 1.0
+                    } else if fraction < -0.5 {
+                        whole - 1.0
+                    } else {
+                        whole
+                    }
+                }
+                30 => x.signum(),
+                _ => unreachable!(),
+            }
+        }};
+    }
+    match value {
+        Value::Number(x) => Value::Number(compute!(*x)),
+        Value::Primitive(9, bits) => {
+            let x = f32::from_bits(bits.unpack(9).bits as u32);
+            Value::primitive(Primitive::wrapped(9, u64::from(compute!(x).to_bits())))
+        }
+        _ => unreachable!("float selector and operand checked before execution"),
+    }
+}
+
 pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> Result<Value> {
-    if op > 25
+    if op > 30
         || !valid_primitive(VERSION, usize::from(kind) | op << 8, 1)
         || unary(op) != rhs.is_none()
     {
@@ -140,6 +178,9 @@ pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> R
     }
     if !matches_kind(kind, left) {
         return Err("primitive numeric kind mismatch".into());
+    }
+    if op >= 26 {
+        return Ok(float_math(op, left));
     }
     if op == 20 {
         return absolute(left);
@@ -223,6 +264,44 @@ mod tests {
     fn unary_value(k: u8, op: usize, v: Value) -> Value {
         apply(k, op, &v, None).unwrap()
     }
+    #[test]
+    fn floating_math_preserves_width_and_signed_zero() {
+        let f32_value = |x: f32| Value::primitive(Primitive::wrapped(9, u64::from(x.to_bits())));
+        let single = |op, x| match unary_value(9, op, f32_value(x)) {
+            Value::Primitive(9, bits) => bits.unpack(9).bits as u32,
+            _ => panic!("expected an f32"),
+        };
+        let double = |op, x| match unary_value(0, op, Value::Number(x)) {
+            Value::Number(value) => value.to_bits(),
+            _ => panic!("expected an f64"),
+        };
+        for op in 26..=30 {
+            for x in [0.0, -0.0, f64::from_bits(0x7ff8_0000_0000_0001)] {
+                assert_eq!(double(op, x), x.to_bits());
+                assert_eq!(single(op, x as f32), (x as f32).to_bits());
+            }
+            assert!(apply(0, op, &f32_value(1.5), None).is_err());
+            assert!(apply(9, op, &Value::Number(1.5), None).is_err());
+        }
+        for (op, x, expected) in [
+            (26, -0.25, -1.0f64),
+            (27, -0.25, -0.0),
+            (28, -0.75, -0.0),
+            (29, -0.5, -0.0),
+            (29, 0.5, 1.0),
+            (29, -1.5, -1.0),
+            (29, -1.75, -2.0),
+            (29, f64::INFINITY, f64::INFINITY),
+            (30, f64::NEG_INFINITY, -1.0),
+            (30, 0.25, 1.0),
+        ] {
+            assert_eq!(double(op, x), expected.to_bits());
+            assert_eq!(single(op, x as f32), (expected as f32).to_bits());
+        }
+        assert_eq!(single(29, f32::from_bits(0.5f32.to_bits() - 1)), 0);
+        assert_eq!(double(29, f64::from_bits(0.5f64.to_bits() - 1)), 0);
+    }
+
     #[test]
     fn float_to_integer_modes_keep_low_bits_and_bound_failures() {
         for (x, wrapped, clamped, fits) in [

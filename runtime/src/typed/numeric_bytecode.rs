@@ -25,7 +25,7 @@ pub(super) fn decode(version: usize, id: usize) -> Result<Rep> {
 // Callers of instruction_reads, including liveness and suspension, operate
 // only on validated code. No older version admits these new selectors.
 pub(crate) fn unary(selector: usize) -> bool {
-    primitives::unary(selector) || matches!(selector, 16..=20)
+    primitives::unary(selector) || matches!(selector, 16..=20 | 26..=30)
 }
 
 pub(crate) fn valid_primitive(version: usize, operand: usize, registers: usize) -> bool {
@@ -33,7 +33,11 @@ pub(crate) fn valid_primitive(version: usize, operand: usize, registers: usize) 
     let op = (operand >> 8) & 255;
     let valid = if version == VERSION {
         // 0 designates Number (f64). 10 is a storage kind only.
-        kind <= 9 && op <= 25 && (!matches!(op, 7..=11 | 15..=19) || (1..=8).contains(&kind))
+        match op {
+            7..=11 | 15..=19 => (1..=8).contains(&kind),
+            26..=30 => matches!(kind, 0 | 9),
+            _ => kind <= 9 && op <= 25,
+        }
     } else {
         primitives::valid_operation(kind, op)
     };
@@ -217,7 +221,20 @@ mod tests {
                 assert!(!valid_primitive(VERSION, kind | (selector << 8), 1));
             }
         }
-        assert!(!valid_primitive(VERSION, 6 | (26 << 8), 1));
+        for selector in 26..=30 {
+            for (kind, expected, wrong) in [(0, Number, P(9)), (9, P(9), Number)] {
+                shape(VERSION, kind, selector, 0).unwrap();
+                assert!(shape(VERSION, kind, selector, 1).is_err());
+                assert!(shape(38, kind, selector, 0).is_err());
+                let inst = op(60, 4, 1, kind | (selector << 8));
+                check(VERSION, inst, &[expected], expected).unwrap();
+                check(VERSION, inst, &[Dyn], expected).unwrap();
+                assert!(check(VERSION, inst, &[wrong], expected).is_err());
+                assert!(check(VERSION, inst, &[expected], wrong).is_err());
+            }
+            assert!(!valid_primitive(VERSION, 6 | (selector << 8), 1));
+        }
+        assert!(!valid_primitive(VERSION, 9 | (31 << 8), 1));
     }
 
     #[test]
