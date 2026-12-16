@@ -311,7 +311,7 @@ uncommitted work in the tree, so locations are given by function.
 
 | Fact | Where | Consequence |
 |---|---|---|
-| TLSF guarantees only **4-byte** alignment (`ALIGN_SIZE_LOG2 = 2`) | ESP-IDF 5.5.1 `components/heap/tlsf/tlsf_control_functions.h` | Plain `malloc` can never serve 8-aligned Rust types. A pool or an offset header is mandatory. |
+| TLSF guarantees only **4-byte** alignment (`ALIGN_SIZE_LOG2 = 2`) | ESP-IDF 5.5.1 `components/heap/tlsf/tlsf_control_functions.h` | Plain `malloc` can never serve 8-aligned Rust types. Rely on the toolchain allocator to honor the requested layout. |
 | Rust std on xtensa-espidf treats 4 as malloc's minimum alignment | profile disassembly of `__rdl_alloc`/`__rdl_realloc` | `Value`, table entries and typed-heap words go through `posix_memalign`. `Vec` growth is always alloc + copy + free. |
 | `entry_capacity`: powers of two up to 8, then `(len + 7) & !7` | `runtime/src/collections.rs` | Table filling is quadratic in copying: about 35 reallocations for 256 inserts. |
 | `Totals::words` builds an `Rc<[Cell<u64>]>` with `collect()` | `runtime/src/typed/heap.rs` | The 415 cycles are allocation, not recomputation. |
@@ -466,7 +466,10 @@ elision until NG10.
 For each step: what could make it fail to deliver, or be unsound, and the fix adopted in
 section 5.
 
-### A1. Allocator (becomes NG2)
+### A1. Allocator (historical NG2 review)
+
+[Revised D2](design/ng2-system-heap.md) retires the custom allocator design below.
+The platform's standard allocator remains responsible for layout alignment.
 
 **Failure modes:**
 
@@ -1098,7 +1101,7 @@ These apply to every representation stage.
     live in flash.
   - **Prelude.** A small C file compiled to bitcode by the same LLVM 20 and linked into
     the generated module before one `-O2` pass. It holds the inline fast paths:
-    refcount, string equality and hash, and pool allocation.
+    reference counting, string equality and hashing. Allocation uses the platform heap.
   - **Concatenation and formatting.** Exact-size concatenation. In-place append when
     the refcount is 1, a run-time check that needs no proof. An integer formatting
     fast path.

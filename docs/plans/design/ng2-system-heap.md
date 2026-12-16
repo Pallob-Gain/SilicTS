@@ -2,7 +2,8 @@
 
 # NG2 decision on 2026-12-15
 
-**Keep ESP-IDF's default system heap.** This replaces the custom allocator
+**Use the target platform's default heap.** On ESP32 use ESP-IDF's system
+heap. On desktop keep the system allocator. This replaces the custom allocator
 part of D2. The accepted NG1 code on local `dev` already uses the standard
 Rust allocation path on ESP-IDF. Keep Rust's alignment guarantees and the
 existing internal RAM, DMA and PSRAM placement policies. Do not introduce a

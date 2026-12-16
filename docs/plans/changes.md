@@ -3740,3 +3740,10 @@ the system heap with table growth versus 0.9587 for the pooled variant
 with growth, relative to the system baseline. The four test images passed
 verification. The original COM46 flash was restored and verified. Production
 table growth remains a separate item. This commit changes plans only.
+
+### Platform allocation guidance (2026-12-15)
+
+The target's allocator owns alignment and placement. Keep the system heap,
+evaluate established Rust and C++ approaches first and reduce allocation
+demand in generated code. The earlier A1 custom heap review is historical.
+NG5's inline prelude no longer includes pool allocation.
