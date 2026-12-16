@@ -3489,3 +3489,13 @@ does not enforce the promised parse errors. Numeric inputs after narrowing,
 Number(text) and the existing integer conversions remain available. The user
 language and firmware format have not switched. All four declaration tests
 passed, including the new conversion boundary cases.
+
+### N1 step 7a - SDK-only numeric projection (2026-12-15)
+
+Run node tools/numeric-codemod.mjs --sdk to produce an ignored SDK mirror and
+a review report under out/n1. The current 83 files produce 1,450 source edits.
+The second run made zero writes. Types are selected from SDK declarations,
+including Math and binary storage signatures. The installed SDK, public CLI and
+emitted packages are unchanged. All nine focused preview and declaration tests
+passed. The ordinary TypeScript and projected declaration checks do not replace
+the pending step 4 SilicTS assignment, conversion and range checks.
