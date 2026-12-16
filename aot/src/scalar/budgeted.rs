@@ -55,6 +55,7 @@ impl<'a> Islands<'a> {
         let mut budget = MAX_BRIDGE_SLOTS;
         while first < function.blocks.len() {
             let mut end = first;
+            let mut primitive = false;
             let mut defined = BTreeSet::new();
             let mut inputs = BTreeMap::new();
             while let Some(block) = function.blocks.get(end) {
@@ -72,6 +73,7 @@ impl<'a> Islands<'a> {
                         inputs.entry(reg).or_insert(end);
                     }
                 });
+                primitive |= matches!(operation, Operation::Value { opcode: 60, .. });
                 defined.insert(writes(operation)[0].expect("scalar operation writes a register"));
                 end += 1;
             }
@@ -80,7 +82,11 @@ impl<'a> Islands<'a> {
             // prolong the lifetime of a managed object in a reused slot.
             let outputs: Vec<_> = defined.into_iter().filter(|&r| live.needs(end, r)).collect();
             let cost = inputs.len() + outputs.len();
-            if end - first >= 2 && cost < end - first && cost <= budget {
+            // When each move and the primitive itself would otherwise need
+            // one helper, a tie still removes the generic operation without
+            // adding frame calls. Keep ticks and the bridge cap unchanged.
+            let tie = primitive && function.bindings.machine_numbers && cost == end - first;
+            if end - first >= 2 && (cost < end - first || tie) && cost <= budget {
                 plan.native[first..end].fill(true);
                 budget -= cost;
                 for (reg, pc) in inputs {
@@ -144,7 +150,7 @@ impl<'a> Islands<'a> {
             }
         }
         let operation = self.function.blocks[pc].operation;
-        emit_scalar(out, operation, &self.kinds, &self.program.constants, pc, None, &[], self.arithmetic[pc]);
+        emit_scalar(out, operation, &self.kinds, self.program, pc, None, &[], self.arithmetic[pc]);
         if let Some(outputs) = self.outputs.get(&pc) {
             flush(out, &self.kinds, outputs, pc);
         }
@@ -207,6 +213,28 @@ mod tests {
             tail = tail.split_once(marker).unwrap().1;
         }
         assert!(!ir.contains("uvm_aot_checkpoint"));
+    }
+
+    #[test]
+    fn budgeted_machine_primitive_break_even_regions_keep_per_pc_ticks() {
+        let mut program = fixture(vec![
+            value(3, 2, 0, 0),
+            value(3, 3, 1, 0),
+            value(60, 4, 2, 6 | (13 << 8) | (3 << 16)),
+            Operation::Return { register: 4 },
+        ]);
+        let f = &mut program.functions[0];
+        f.bindings.machine_numbers = true;
+        f.registers = 5;
+        f.verified_tags = vec![Some(11), Some(11), Some(11), Some(11), Some(2)];
+        let mut ir = String::new();
+        crate::emit_strict(&mut ir, &program.functions[0], 0, "i32 @test", &[], usize::MAX, Some(&program)).unwrap();
+        assert_eq!(ir.matches("call i32 @uvm_aot_tick(").count(), 4);
+        assert!(!ir.contains("@uvm_aot_primitive_op"));
+        assert!(ir.split_once("%tick_2 =").unwrap().1.split_once("%tick_3 =").unwrap().0.contains("icmp slt i32"));
+        // Unproven source kinds still require the checked operation.
+        program.functions[0].verified_tags[1] = None;
+        assert!(!Islands::new(&program, &program.functions[0]).native[2]);
     }
 
     #[test]

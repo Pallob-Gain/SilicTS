@@ -108,6 +108,8 @@ fn slot(key: &Value, mask: usize) -> usize {
         Value::Heap(o) => o.init_address() as usize as u32,
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => Rc::as_ptr(list) as usize as u32,
+        #[cfg(not(target_os = "espidf"))]
+        Value::PrimitiveList(list) => list.identity() as u32,
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
         Value::RegExp(r) => Rc::as_ptr(r) as usize as u32,
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]

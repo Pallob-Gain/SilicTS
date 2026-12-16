@@ -26,10 +26,10 @@ pub(crate) fn signed(kind: u8) -> bool {
     matches!(kind, 2 | 4 | 6 | 8)
 }
 pub(crate) fn unary(operation: u8) -> bool {
-    matches!(operation, 0 | 6 | 15)
+    matches!(operation, 0 | 6 | 15..=20 | 26..=36)
 }
 pub(crate) fn comparison(operation: u8) -> bool {
-    matches!(operation, 12..=14)
+    matches!(operation, 12..=14 | 19 | 23..=25)
 }
 
 pub(crate) fn llvm(kind: u8) -> &'static str {

@@ -7,7 +7,9 @@ mod seq;
 pub(super) mod scaling;
 mod fp;
 mod arithmetic;
+mod machine_plan;
 pub(crate) mod bitwise;
+pub(crate) mod machine;
 mod construct;
 mod conversion;
 mod flow;
@@ -99,6 +101,15 @@ impl Kind {
 fn verified_kind(function: &Function, register: usize) -> Option<Kind> {
     let tag = function.verified_tags.get(register).copied().flatten()?;
     Some(rep_kind(usize::from(tag)))
+}
+
+// UVM39 encodes f64 as zero, which is not a legal primitive width.
+fn numeric_kind(function: &Function, code: u8) -> Kind {
+    if function.bindings.machine_numbers {
+        machine_plan::kind(code)
+    } else {
+        Kind::Primitive(code)
+    }
 }
 
 // FIELD_GET encodes its checked result in the scalar ABI's kind space,
@@ -433,7 +444,7 @@ pub(crate) fn emit_kernels(
                         out,
                         block.operation,
                         &kernel.kinds,
-                        &program.constants,
+                        program,
                         block.pc,
                         None,
                         &program.functions[id].blocks[..block.pc],
@@ -1064,7 +1075,19 @@ fn requirements(
                         // A conversion's destination is not evidence of its input
                         // kind. Prefer the verified source kind to an identity guard.
                         let source = verified_kind(function, b);
-                        if let Some(input) = source.filter(|&k| {
+                        if function.bindings.machine_numbers {
+                            // Conversions, mixed comparisons and shift counts can have
+                            // distinct source and result kinds. A destination proves none.
+                            let operand = machine_plan::kind(kind);
+                            let left = if matches!(operation, 0 | 16..=19) { source } else { Some(operand) };
+                            if let Some(k) = left.filter(|k| k.native()) { require(b, k, &mut need); }
+                            if !primitive::unary(operation) {
+                                let input = if matches!(operation, 10 | 11 | 23..=25) {
+                                    verified_kind(function, right)
+                                } else { Some(operand) };
+                                if let Some(k) = input.filter(|k| k.native()) { require(right, k, &mut need); }
+                            }
+                        } else if let Some(input) = source.filter(|&k| {
                             operation == 0 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                                 && conversion::total(k, Kind::Primitive(kind))
                         }) {
@@ -1248,7 +1271,7 @@ fn infer_values(
                     (function.blocks[pc].operation, function.blocks.get(pc + 2).map(|b| b.operation))
                 {
                     let (dest, operation, _) = primitive::decode(c);
-                    if a == b && operation == 0 && conversion::total(source, Kind::Primitive(dest)) {
+                    if a == b && operation == 0 && conversion::total(source, numeric_kind(function, dest)) {
                         return source;
                     }
                 }
@@ -1376,7 +1399,7 @@ fn infer_values(
                             if primitive::comparison(operation) {
                                 Kind::Bool
                             } else {
-                                Kind::Primitive(kind)
+                                numeric_kind(function, kind)
                             }
                         }
                         // Run the checked read once. A mismatched kind resumes
@@ -1498,6 +1521,10 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
             c,
         } => {
             let (kind, operation, right) = primitive::decode(c);
+            if program.machine_numbers() {
+                let proven = !primitive::unary(operation) && nonzero[right];
+                return machine_plan::select(c, kinds, b, proven) == Some(kinds[a]);
+            }
             let input = Kind::Primitive(kind);
             if operation == 0 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
                 return kinds[a] == input && conversion::total(kinds[b], input);
@@ -2506,6 +2533,21 @@ impl Analysis {
             }
         }
         seq::narrow_counters(program, function, &mut kinds);
+        if function.bindings.machine_numbers {
+            // UInt32 is a private representation of an exact Number, not
+            // the machine u32 kind. Keep e.g. the literal exponent of a
+            // double power at its original width instead of forcing both
+            // operands through the managed call path.
+            for block in &function.blocks {
+                if matches!(block.operation, Operation::Value { opcode: 60, .. }) {
+                    crate::values::reads(block.operation, |r| {
+                        if kinds[r] == Kind::UInt32 {
+                            kinds[r] = Kind::Number;
+                        }
+                    });
+                }
+            }
+        }
         let nonzero = nonzero_constants(program, function);
         let omitted: Vec<Option<usize>> = function
             .blocks
@@ -2947,12 +2989,13 @@ fn emit_scalar(
     out: &mut String,
     operation: Operation,
     kinds: &[Kind],
-    constants: &[Constant],
+    program: &Program,
     pc: usize,
     omitted: Option<usize>,
     prefix: &[crate::ir::Block],
     plan: arithmetic::Plan,
 ) {
+    let constants = &program.constants;
     if let Operation::KnownTagTest { destination, result } = operation {
         writeln!(out, "  ; silicts-pc {pc}\n  store i1 {result}, ptr %r{destination}\n  store i1 true, ptr %dirty_{destination}").unwrap();
         return;
@@ -2988,7 +3031,9 @@ fn emit_scalar(
         let b = if opcode == 55 { c & 0xffff } else { b };
         let left_type = kinds[b].llvm();
         writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
-        if opcode == 55 && selector != 35 {
+        if opcode == 60 && program.machine_numbers() {
+            machine_plan::emit(out, c, kinds, b, pc)
+        } else if opcode == 55 && selector != 35 {
             fp::emit_unary(out, selector, kinds[b], pc)
         } else if opcode == 55 || (opcode == 60 && primitive::decode(c).1 == 0) {
             conversion::emit(out, kinds[b], kinds[a], pc)
@@ -4143,7 +4188,7 @@ pub(super) fn emit(
                     out,
                     block.operation,
                     &analysis.kinds,
-                    &program.constants,
+                    program,
                     block.pc,
                     analysis.omitted[block.pc],
                     &function.blocks[start..block.pc],
@@ -5640,6 +5685,53 @@ mod tests {
             ],
             functions: vec![function],
         }
+    }
+
+    #[test]
+    fn machine_operations_widen_checked_packed_reads_to_f64() {
+        let mut p = guard_program(vec![
+            // Fused reads replace the in-place u8 check with ProvenUnwrap
+            // and pass its original tag separately in NumericEvidence.
+            op(54, 2, 36, 2 << 16), Operation::ProvenUnwrap,
+            op(60, 3, 2, 0), Operation::Return { register: 3 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].bindings.machine_numbers = true;
+        p.functions[0].verified_tags = vec![None, Some(11), Some(6), Some(1)];
+        let evidence = NumericEvidence::default().with_reads(&BTreeMap::from([(1, (2, 6))]));
+        let inferred = infer_values(&p, &p.functions[0], Proof::Function, &[], &[None],
+            &OptionalReads::new(), evidence);
+        assert_eq!(inferred.kinds[2], Kind::Primitive(1));
+        assert_eq!(inferred.kinds[3], Kind::Number);
+    }
+
+    #[test]
+    fn machine_operations_reject_legacy_f64_field_tags() {
+        for opcode in [73, 74] {
+            let mut p = guard_program(vec![
+                op(opcode, 1, 0, (10 << 16) | 3), Operation::Return { register: 1 },
+            ], 2, 2);
+            p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+            p.functions[0].verified_tags = vec![None, Some(15)];
+            p.validate().unwrap();
+            p.functions[0].bindings.machine_numbers = true;
+            p.functions[0].verified_tags[1] = Some(1);
+            assert!(p.validate().unwrap_err().contains("UVM39 f64 field"));
+        }
+    }
+
+    #[test]
+    fn machine_operations_keep_number_operands_at_their_declared_width() {
+        let mut p = guard_program(vec![
+            constant(0), op(0, 1, 4, 0), op(60, 2, 0, (37 << 8) | (1 << 16)),
+            op(60, 3, 2, 1 << 8), Operation::Return { register: 3 },
+        ], 4, 0);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].bindings.machine_numbers = true;
+        p.functions[0].verified_tags = vec![Some(1); 4];
+        let analysis = Analysis::with_kernels(&p, &p.functions[0], &[]).unwrap();
+        assert_eq!(analysis.kinds, [Kind::Number; 4]);
+        assert!(analysis.pure[..4].iter().all(|&pure| pure));
     }
 
     #[test]

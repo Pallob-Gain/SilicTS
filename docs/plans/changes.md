@@ -4186,3 +4186,11 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - An explicit f64 result selects double precision for sqrt, sin, cos, tan, log, exp, pow and nonconstant powers even with f32 arguments. A double operand keeps its precision. Inferred work defaults to single precision. Preserve integer arithmetic, ordinary typed operations and the public UVM38 build.
 - Updated the independent model, C++ overloads and generated probes. All 82 focused tests passed, including 345 pinned Clang reference cases, both pointer widths, nested calls and powers with constants on either side. Hardware verification and the public package switch remain pending.
+
+### N1 host execution and foreign numeric signatures (2026-12-16)
+
+- The private UVM39 path uses the checked numeric kinds for scalar functions, loops, Math, typed views and foreign calls. Eligible LLVM operations keep their native widths. Checked operations retain the original fault path and instruction budget.
+- Closed scalar arrays use eight-byte slots across all ten numeric kinds. The compiler specializes eligible for-of, map and reduce cases. Storage kind 10 uses the binary64 field representation after loading.
+- Projected declarations use f64 for ABI1 and the exact C widths for ABI2. The compiler checks resolved parameter and result kinds, and the independent verifier checks registry compatibility. Target-sized arguments use the target pointer width. See [the ABI notes](../spec/native-library-abi-v2.md#machine-numeric-preview).
+- The 51 focused Node checks passed, along with targeted Rust checks for scalar lowering, storage, field loading and ABI calls. The [compiled C++ probe](../../tests/numeric-machine-preview.mjs) matched interpreter output and all 454 instructions under LLVM O0 and O2. A 32-bit target package accepted its board bindings and rejected a 64-bit host signature.
+- The default loader rejects the draft. No firmware flash, timing claim or public SDK switch. Keep the [remaining gates](NEXT.md#local-progress-on-2026-12-16) open and reserve full suites for wave 6.

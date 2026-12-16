@@ -5,6 +5,9 @@ edition = "2021"
 description = "uVM verified package to LLVM ahead-of-time compiler"
 publish = false
 
+[features]
+machine-preview = ["uvm-runtime/machine-preview"]
+
 [dependencies]
 uvm-runtime = { path = "../runtime" }
 

@@ -6,6 +6,8 @@ import { inSdkDirectory, selectSdk } from './sdk-selection.mjs';
 import { installExceptionTypeProjection } from './exception-types.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
+import { installedLibraries, machineLibraryFiles, projectDirectory } from './libraries.mjs';
+import { hostWordBits } from './native-signatures.mjs';
 import { readNumericConfig } from './numeric-config.mjs';
 import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
 /** Type-check only; no lowering, package generation, runtime execution or board access. */
@@ -28,6 +30,10 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 		options.paths = Object.fromEntries(Object.entries(options.paths ?? {}).map(([key, paths]) =>
 			[key, paths.map(entry => catalog.source(path.resolve(base, entry)))]));
 		parsed.fileNames = parsed.fileNames.map(catalog.source);
+	}
+	if (catalog.generated && !sdkOnly) {
+		const project = installedLibraries(projectDirectory(entryFile ?? file));
+		virtualFiles = machineLibraryFiles(project, virtualFiles);
 	}
 	const host = ts.createCompilerHost(options);
 	const originalRead = host.readFile.bind(host), originalExists = host.fileExists.bind(host);
@@ -68,18 +74,21 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 
 // Both development entry points use the same configuration and target.
 // Public applications retain the current source and package rules.
-export function machineDiagnostics(program, catalog, builtins, entry, {
+export function machineDiagnostics(...args) {
+	return machineReport(...args)?.diagnostics ?? [];
+}
+export function machineReport(program, catalog, builtins, entry, {
 	projectRoot = path.dirname(entry), target, pointer, softwareDouble, ...policy
 } = {}) {
-	if (!catalog.generated || catalog.numerics !== 'machine' || !builtins.type('int')) return [];
+	if (!catalog.generated || catalog.numerics !== 'machine' || !builtins.type('int')) return;
 	const settings = readNumericConfig(entry, projectRoot, policy);
-	if (settings.diagnostics.length) return settings.diagnostics;
+	if (settings.diagnostics.length) return { diagnostics: settings.diagnostics };
 	const desktop = (target ?? settings.target) === 'desktop';
 	return previewMachineTypes(program, {
 		numerics: catalog.numerics, primitiveFile: path.join(catalog.root, 'primitives.d.ts'), builtins,
-		pointer: pointer ?? (desktop ? 64 : 32), softwareDouble: softwareDouble ?? !desktop,
+		pointer: pointer ?? (desktop ? hostWordBits() : 32), softwareDouble: softwareDouble ?? !desktop,
 		numericWarnings: settings.numericWarnings, warningsAsErrors: settings.warningsAsErrors,
-	}).diagnostics;
+	});
 }
 export function formatSourceDiagnostic(diagnostic) {
 	const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');

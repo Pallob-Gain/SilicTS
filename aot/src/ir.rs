@@ -179,7 +179,7 @@ impl Function {
     /// Raw IR has neither verified tags nor the loader-resolved SDK import.
     /// Never classify an external registry entry by its name or return type.
     pub(crate) fn clock_binding(&self, op: Operation) -> Option<u32> {
-        if self.verified_tags.is_empty() {
+        if self.verified_tags.is_empty() || self.bindings.machine_numbers {
             return None;
         }
         match op {
@@ -331,8 +331,12 @@ fn local_field_positions(function: &mut Function, constants: &[aot::Constant]) {
 }
 
 impl Program {
+    pub(crate) fn machine_numbers(&self) -> bool {
+        self.functions.first().is_some_and(|f| f.bindings.machine_numbers)
+    }
+
     pub fn from_package(package: &Package) -> Result<Self, String> {
-        let mut program = Self::lower(package.aot_ir())?;
+        let mut program = Self::lower_checked(package.aot_ir(), package.aot_machine_numbers())?;
         let Some(fingerprint) = package.aot_typed_fingerprint() else {
             return Ok(program);
         };
@@ -385,6 +389,9 @@ impl Program {
     /// Rollback for a fully verified package. Keep the raw ABI v8 operations
     /// and identity without deriving optimizations from its type section.
     pub fn from_legacy_package(package: &Package) -> Result<Self, String> {
+        if package.aot_machine_numbers() {
+            return Err("machine numbers require typed AOT".into());
+        }
         let mut program = Self::lower(package.aot_ir())?;
         for (id, function) in program.functions.iter_mut().enumerate() {
             function.releases = package.aot_releases(id).to_vec();
@@ -398,6 +405,10 @@ impl Program {
     /// fingerprint. Executable builds must use an unmodified `from_package`
     /// or `from_legacy_package` result with its identical source package.
     pub fn lower(program: aot::Program) -> Result<Self, String> {
+        Self::lower_checked(program, false)
+    }
+
+    fn lower_checked(program: aot::Program, machine_numbers: bool) -> Result<Self, String> {
         if program.abi_version != aot::ABI_VERSION {
             return Err("unsupported uVM AOT runtime ABI".into());
         }
@@ -512,6 +523,9 @@ impl Program {
                 blocks,
             });
         }
+        for function in &mut functions {
+            function.bindings.machine_numbers = machine_numbers;
+        }
         let lowered = Self {
             fingerprint: program.fingerprint,
             abi_version: program.abi_version,
@@ -529,6 +543,10 @@ impl Program {
     pub fn validate(&self) -> Result<(), String> {
         if !matches!(self.abi_version, aot::ABI_VERSION | aot::TYPED_ABI_VERSION) {
             return Err("unsupported uVM AOT runtime ABI".into());
+        }
+        let machine = self.machine_numbers();
+        if self.functions.iter().any(|f| f.bindings.machine_numbers != machine) {
+            return Err("inconsistent AOT numeric formats".into());
         }
         if self.functions.len() > 4096 {
             return Err("AOT program exceeds 4096 functions".into());
@@ -692,6 +710,11 @@ impl Program {
                             }
                         }
                         if matches!(opcode, 73 | 74) {
+                            // The UVM39 verifier proves Number for field code 10, but
+                            // checked field storage still requires the legacy primitive tag.
+                            if machine && ((c >> 16) & 255) == 10 {
+                                return Err("unsupported UVM39 f64 field storage".into());
+                            }
                             if !(1..=13).contains(&((c >> 16) & 255)) || c >> 24 > uvm_runtime::MAX_RECORD_FIELDS
                                 || (c >> 24 != 0 && self.abi_version != aot::TYPED_ABI_VERSION) {
                                 return Err("invalid AOT field kind".into());
@@ -726,13 +749,16 @@ impl Program {
                         }
                         if opcode == 54 {
                             let count = argument_window(c, function.registers)?;
-                            if !uvm_runtime::valid_buffer_operation(b, count) {
+                            let valid = if machine { aot::valid_machine_buffer(b, count) }
+                                else { uvm_runtime::valid_buffer_operation(b, count) };
+                            if !valid {
                                 return Err("invalid AOT buffer operation or argument count".into());
                             }
                         }
                         if opcode == 55 {
                             let count = argument_window(c, function.registers)?;
                             if !function.modern_values
+                                || (!machine && b == 219)
                                 || !uvm_runtime::valid_value_operation(b, count)
                             {
                                 return Err(
@@ -780,7 +806,11 @@ impl Program {
                         if opcode == 60 {
                             register(b)?;
                             let (kind, operation, right) = crate::primitive::decode(c);
-                            if !(1..=10).contains(&kind)
+                            if machine {
+                                if !aot::valid_machine_primitive(c, function.registers) {
+                                    return Err("invalid AOT machine numeric operation".into());
+                                }
+                            } else if !(1..=10).contains(&kind)
                                 || operation > 15
                                 || (kind >= 9 && matches!(operation, 7..=11 | 15))
                             {

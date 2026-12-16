@@ -208,7 +208,7 @@ pub(super) fn emit(
                 count += callee.instructions;
             }
         } else if !matches!(b.operation, Operation::Value { opcode: 70, .. }) {
-            emit_scalar(out, b.operation, kinds, &program.constants, pc, None, &blocks[first..pc], arithmetic[pc]);
+            emit_scalar(out, b.operation, kinds, program, pc, None, &blocks[first..pc], arithmetic[pc]);
         }
         if !matches!(
             b.operation,

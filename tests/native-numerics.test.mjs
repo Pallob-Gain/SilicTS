@@ -7,17 +7,35 @@ import {spawnSync} from 'node:child_process';
 import {compileSource} from '../compiler/index.mjs';
 import {bindLibrary,prepareNativeBuild} from '../tools/libraries.mjs';
 import {buildAot,findClang} from '../tools/aot.mjs';
-import {nativeType} from '../tools/bindgen.mjs';
+import {declarations,nativeType} from '../tools/bindgen.mjs';
 import {root} from './thread-fixtures.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
 test('exact native signatures retain integer widths and float precision',()=>{
 	for(const [c,type] of [['uint64_t','u64'],['int64_t','i64'],['float','f32'],['double','f64'],['uint8_t','u8'],['int16_t','i16']])assert.equal(nativeType(c,c,true,{abiVersion:2}).type,type);
-	assert.equal(nativeType('size_t','unsigned long long',true,{abiVersion:2,wordBits:32}).type,'u32');
+	for (const wordBits of [32,64]) {
+		for (const [c,sign] of [['size_t','u'],['std::size_t','u'],['std::uintptr_t','u'],['intptr_t','i'],['std::ptrdiff_t','i']]) {
+			const type = nativeType(c,'unsigned long long',true,{abiVersion:2,wordBits});
+			assert.equal(type.type,sign+wordBits);
+			assert.equal(type.cType,c);
+		}
+	}
+	assert.throws(()=>nativeType('size_t','unsigned long',true,{abiVersion:2,wordBits:16}),/pointer width/);
 	assert.equal(nativeType('long','long',true,{abiVersion:2,longBits:32}).type,'i32');
 	assert.equal(nativeType('long','long',true,{abiVersion:2,longBits:64}).type,'i64');
 	assert.equal(nativeType('float').type,'number','legacy signature discovery stays available');
 	assert.throws(()=>nativeType('long double','long double',true,{abiVersion:2}),/unsupported/);
+});
+
+test('machine library declarations distinguish transport widths from C source aliases', () => {
+	const parameters = [['length','u32','size_t'], ['offset','i32','std::ptrdiff_t'], ['port','i32','int'],
+		['sample','f32','float']].map(([name,type,cType]) => ({name,type,cType}));
+	const manifest = {exports:[{name:'measure',parameters,result:{type:'f64',cType:'double'}}]};
+	assert.match(declarations(manifest,{numerics:'machine'}), /measure\(length: usize, offset: isize, port: int, sample: f32\): f64/);
+	assert.match(declarations(manifest),/length: u32, offset: i32/);
+	const legacy = {exports:[{name:'echo',parameters:[{name:'x',type:'number'}],result:{type:'number'}}]};
+	assert.match(declarations(legacy,{numerics:'machine'}),/echo\(x: f64\): f64/);
+	assert.match(declarations(legacy),/echo\(x: number\): number/);
 });
 
 test('compiled C++ ABI2 preserves exact values, f32 bits, reset and checked arguments',{timeout:240000},async()=>{

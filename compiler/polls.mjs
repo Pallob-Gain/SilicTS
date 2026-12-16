@@ -68,7 +68,7 @@ function insertFunctionPolls(compiler, fn, handlers) {
 
 /** Run after allocation and all other instruction edits, before encoding. */
 export function insertPolls(compiler) {
-	if (compiler.packageVersion !== 38) return;
+	if (compiler.packageVersion !== 38 && !compiler.machine) return;
 	const handlers = compiler.functions.map(() => []);
 	for (const handler of compiler.handlers ?? []) handlers[handler.function].push(handler);
 	for (const fn of compiler.functions) insertFunctionPolls(compiler, fn, handlers[fn.id]);

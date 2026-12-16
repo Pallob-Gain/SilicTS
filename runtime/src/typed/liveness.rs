@@ -113,7 +113,7 @@ impl Function {
         let fresh = |op: &crate::Instruction| match op.opcode {
             23 | 36 | 37 | 41 | 43 | 50 | 61 | 72 => true,
             54 => matches!(op.b, 0..=2 | 31..=33),
-            55 => matches!(op.b, 0 | 5 | 129 | 160 | 167 | 192 | 208..=210 | 212),
+            55 => matches!(op.b, 0 | 5 | 129 | 160 | 167 | 192 | 208..=210 | 212 | 219),
             _ => false,
         };
         if self.register_reps.is_none() || !self.code.iter().any(fresh) { return; }

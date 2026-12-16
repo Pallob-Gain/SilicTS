@@ -125,7 +125,7 @@ class SoundValidator {
 			if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
 			ts.forEachChild(node, visitSource);
 		};
-		this.numericDestinations = checkNumericBindings(this, numericBindings, name => this.error(name, SOUND_CODES.numeric,
+		if (!this.options.machineReport) this.numericDestinations = checkNumericBindings(this, numericBindings, name => this.error(name, SOUND_CODES.numeric,
 			`Cannot infer a single integer or floating-point representation for '${name.text}'. Declare '${name.text}: number' for binary64 or choose an explicit numeric type such as i32 or f64.`));
 		for (const file of this.files) visitSource(file);
 		this.diagnostics.sort((a, b) => a.file.fileName.localeCompare(b.file.fileName) || a.start - b.start || a.code - b.code);
@@ -254,6 +254,12 @@ class SoundValidator {
 		let ref = node;
 		while (ts.isParenthesizedExpression(ref.parent)) ref = ref.parent;
 		const call = ref.parent;
+		if (this.options.machineReport) {
+			const callee = ts.isPropertyAccessExpression(call) && call.expression === ref ? call : ref;
+			let parent = callee;
+			while (ts.isParenthesizedExpression(parent.parent)) parent = parent.parent;
+			if (this.options.machineReport.casts?.has(parent.parent)) return;
+		}
 		if (ts.isCallExpression(call) && call.expression === ref && call.arguments.length === 1
 			&& symbol.name !== 'int' && symbol.name !== 'uint' && !ts.isSpreadElement(call.arguments[0])) {
 			const arg = this.checker.getTypeAtLocation(call.arguments[0]);
@@ -564,7 +570,7 @@ class SoundValidator {
 			}
 		} else {
 			const left = this.types.expression(node.left), right = this.types.expression(node.right);
-			if ((left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
+			if (!this.options.machineReport?.operations?.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
 				this.error(node, SOUND_CODES.assignment, 'Compound arithmetic requires the same native numeric kind; convert explicitly');
 		}
 		if (ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'length' && this.isArray(node.left.expression)) {
@@ -600,6 +606,7 @@ class SoundValidator {
 		}
 	}
 	checkNumericOperands(node) {
+		if (this.options.machineReport?.operations?.has(node)) return;
 		if (![ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken,ts.SyntaxKind.AmpersandToken,ts.SyntaxKind.BarToken,ts.SyntaxKind.CaretToken,ts.SyntaxKind.LessThanLessThanToken,ts.SyntaxKind.GreaterThanGreaterThanToken,ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(node.operatorToken.kind)) return;
 		const left = this.types.expression(node.left), right = this.types.expression(node.right);
 		if (node.operatorToken.kind === ts.SyntaxKind.PlusToken && [left, right].some(value =>
@@ -751,7 +758,9 @@ class SoundValidator {
 			}
 		}
 		if (!signature) return;
-		const conversion = ['number-conversion', 'numeric-conversion'].includes(intrinsic?.kind) ||
+		// The trusted console's variadic tuple preserves each argument.
+		// Its A[int] constraint is an editor projection, not a conversion.
+		const conversion = this.options.machineConsole?.(node) || ['number-conversion', 'numeric-conversion'].includes(intrinsic?.kind) ||
 			this.types.isPrimitiveSymbol(this.types.symbol(node.expression)) && this.types.nativeKind(this.checker.getReturnTypeOfSignature(signature));
 		if (!conversion) {
 			const bindings = this.types.callBindings(node);

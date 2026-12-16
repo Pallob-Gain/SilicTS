@@ -135,12 +135,7 @@ export function discoverBindings(header,{clang,className,language='c++',includeD
 	return {exports:kept,rejected};
 }
 
-export function declarations(manifest) {
-	const type=(value,parameter=false)=>value==='buffer'?(parameter?'SerialBuffer | ArrayBuffer | ArrayBufferView':'SerialBuffer'):value;
-	const buffer=manifest.exports.some(binding=>binding.result.type==='buffer'||binding.parameters.some(p=>p.type==='buffer'));
-	return '// SilicTS generated native library declarations for uVM. Project license not yet selected.\n'+(buffer?'import type { SerialBuffer } from "@silicts/hardware";\n':'')+
-		manifest.exports.map(binding=>`export declare function ${binding.name}(${binding.parameters.map(p=>`${p.name}: ${type(p.type,true)}`).join(', ')}): ${type(binding.result.type)};`).join('\n')+'\n';
-}
+export { declarations } from '../compiler/native-signatures.mjs';
 
 function includeName(value) {
 	if(typeof value!=='string'||/["\r\n<>]/.test(value))throw new Error('Invalid native include path');

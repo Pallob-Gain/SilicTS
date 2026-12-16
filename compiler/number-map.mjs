@@ -1,8 +1,9 @@
-// SilicTS UVM38 dense numeric Array.map and Array.reduce specialization. Project license not selected.
+// SilicTS dense numeric Array.map and Array.reduce specialization. Project license not selected.
 import ts from 'typescript';
 import { isNumberAnnotation, numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
+import { MACHINE_OP as M } from './numeric-bytecode.mjs';
 
 const K = ts.SyntaxKind;
 const arithmetic = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken,
@@ -15,28 +16,36 @@ const plans = new WeakMap();
 
 // The callback can see its current element and the snapshotted length,
 // but cannot change the source, expose a partial result or invoke user code.
-export function numberCallback(compiler, call, numberProducer) {
+export function numberCallback(compiler, call, numberProducer, machine) {
 	const { checker } = compiler, reduce = call.expression.name.text === 'reduce';
 	if (call.questionDotToken || call.arguments.length !== (reduce ? 2 : 1)) return false;
-	if (call.typeArguments && !(reduce && call.typeArguments.length === 1 &&
+	if (!machine && call.typeArguments && !(reduce && call.typeArguments.length === 1 &&
 		isNumberAnnotation(compiler, call.typeArguments[0]))) return false;
 	// An explicit scalar seed keeps the empty-input path identical. An
 	// overload or annotation alone cannot prove its runtime representation.
-	if (reduce && (!numberProducer(call.arguments[1]) ||
-		!numericRepresentation(checker.getTypeAtLocation(call)).exact)) return false;
+	if (reduce && (machine ? machine.output(call.arguments[1]) !== machine.target :
+		!numberProducer(call.arguments[1]) || !numericRepresentation(checker.getTypeAtLocation(call)).exact)) return false;
 	const arrow = call.arguments[0];
 	if (!ts.isArrowFunction(arrow) || arrow.modifiers?.length || arrow.typeParameters ||
 		arrow.parameters.length < 1 || arrow.parameters.length > (reduce ? 4 : 3) ||
-		arrow.type && !isNumberAnnotation(compiler, arrow.type)) return false;
+		!machine && arrow.type && !isNumberAnnotation(compiler, arrow.type)) return false;
 	const body = ts.isBlock(arrow.body) ? (arrow.body.statements.length === 1 &&
 		ts.isReturnStatement(arrow.body.statements[0]) && arrow.body.statements[0].expression) : arrow.body;
 	if (!body) return false;
+	if (machine) {
+		const emitted = machine.output(body);
+		if (emitted === undefined || !machine.infer && emitted !== machine.target) return false;
+		machine.target = emitted;
+	}
 	const params = new Set(), sources = new Set(), reads = new Map();
 	const sourceIndex = reduce ? 3 : 2;
 	let index;
 	for (const [i, param] of arrow.parameters.entries()) {
-		if (!ts.isIdentifier(param.name) || param.dotDotDotToken || param.questionToken || param.initializer ||
-			(i !== sourceIndex && !numericRepresentation(checker.getTypeAtLocation(param.name)).exact)) return false;
+		if (!ts.isIdentifier(param.name) || param.dotDotDotToken || param.questionToken || param.initializer) return false;
+		if (machine) {
+			const kind = i === sourceIndex - 1 ? 6 : reduce && !i ? machine.target : machine.kind;
+			if (i === sourceIndex || machine.output(param.name) !== kind) return false;
+		} else if (i !== sourceIndex && !numericRepresentation(checker.getTypeAtLocation(param.name)).exact) return false;
 		const symbol = compiler.resolveSymbol(param.name);
 		if (!symbol) return false;
 		if (i === sourceIndex) sources.add(symbol);
@@ -59,7 +68,7 @@ export function numberCallback(compiler, call, numberProducer) {
 		if (--remaining < 0) return false;
 		if (ts.isParenthesizedExpression(node)) return simple(node.expression);
 		if (ts.isIdentifier(node)) return params.has(compiler.resolveSymbol(node));
-		if (ts.isNumericLiteral(node)) return !compiler.primitiveLanguage.context(node);
+		if (ts.isNumericLiteral(node)) return !!machine || !compiler.primitiveLanguage.context(node);
 		if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
 			!node.questionDotToken && ts.isIdentifier(node.expression) && sources.has(compiler.resolveSymbol(node.expression))) {
 			if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') reads.set(node, 'length');
@@ -76,20 +85,39 @@ export function numberCallback(compiler, call, numberProducer) {
 		if (ts.isPrefixUnaryExpression(node)) return (node.operator === K.MinusToken || node.operator === K.PlusToken || node.operator === K.TildeToken) && simple(node.operand);
 		return ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && simple(node.left) && simple(node.right);
 	}
-	if (!simple(body) || compiler.primitiveLanguage.context(body) || compiler.primitiveLanguage.kind(body)) return false;
+	if (!simple(body) || (machine ? reads.size : compiler.primitiveLanguage.context(body) || compiler.primitiveLanguage.kind(body))) return false;
 	plans.set(call, { body, reads });
 	return true;
 }
 
+// Sequence lengths and indices are i32 in the machine package. Keep this
+// invariant across map/reduce and for-of without a conversion per item.
+export function listCounter(fn, node, kind) {
+	const machine = kind !== undefined;
+	const index = fn.loadConstant(machine ? { primitive: 6, bits: '0' } : 0, node);
+	const one = fn.loadConstant(machine ? { primitive: 6, bits: '1' } : 1, node);
+	return {
+		index, rep: kind ? REP.U8 + kind - 1 : REP.NUMBER,
+		test(more, length) {
+			if (machine) fn.emit(OP.PRIMITIVE, more, index, (6 | M.LT << 8 | length << 16) >>> 0, node);
+			else fn.emit(OP.LT, more, index, length);
+		},
+		advance() {
+			if (machine) fn.emit(OP.PRIMITIVE, index, index, (6 | M.ADD << 8 | one << 16) >>> 0, node);
+			else fn.emit(OP.ADD, index, index, one);
+		},
+	};
+}
+
 // The caller snapshotted length and initialized a fresh output or accumulator.
-export function emitNumberCallback(fn, array, node, length, result) {
+export function emitNumberCallback(fn, array, node, length, result, kind) {
 	const arrow = node.arguments[0], reduce = node.expression.name.text === 'reduce';
-	const index = fn.loadConstant(0, node), one = fn.loadConstant(1, node);
+	const counter = listCounter(fn, node, kind), index = counter.index;
 	const start = fn.instructions.length, more = fn.register(node), item = fn.register(node);
-	fn.emit(OP.LT, more, index, length);
+	counter.test(more, length);
 	const end = fn.emit(OP.JUMP_FALSE, more);
 	fn.emit(OP.SEQ_GET, item, array, index);
-	fn.emit(OP.UNBOX, item, item, REP.NUMBER, arrow.parameters[reduce ? 1 : 0] ?? node);
+	fn.emit(OP.UNBOX, item, item, counter.rep, arrow.parameters[reduce ? 1 : 0] ?? node);
 	const { body, reads } = plans.get(node), previous = fn.expressionValues;
 	fn.scopes.push(new Map());
 	try {
@@ -105,7 +133,7 @@ export function emitNumberCallback(fn, array, node, length, result) {
 		if (reduce) fn.emit(OP.MOVE, result, next);
 		else fn.emit(OP.SEQ_SET, result, index, next);
 	} finally { fn.expressionValues = previous; fn.scopes.pop(); }
-	fn.emit(OP.ADD, index, index, one);
+	counter.advance();
 	fn.emit(OP.JUMP, 0, 0, start);
 	fn.patch(end);
 	return result;

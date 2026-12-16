@@ -5,11 +5,13 @@ use super::{
 };
 use crate::typed::panic;
 
-fn len(target: &Value) -> Result<usize> {
+pub(crate) fn len(target: &Value) -> Result<usize> {
     match target {
         Value::Array(array) => Ok(array.borrow().items.len()),
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => Ok(list.len()),
+        #[cfg(not(target_os = "espidf"))]
+        Value::PrimitiveList(list) => Ok(list.len()),
         Value::String(text) => Ok(text.utf16_len()),
         #[cfg(feature = "threading")]
         Value::Frozen(frozen) => frozen
@@ -17,10 +19,6 @@ fn len(target: &Value) -> Result<usize> {
             .ok_or_else(|| "sequence requires an array or string".into()),
         _ => Err("sequence requires an array or string".into()),
     }
-}
-
-pub(crate) fn length(target: &Value) -> Result<Value> {
-    Ok(Value::Number(len(target)? as f64))
 }
 
 // Bracket syntax accepts only numeric indices or canonical decimal keys.
@@ -86,6 +84,8 @@ pub(crate) fn read(target: &Value, index: &Value, optional: bool) -> Result<Valu
     let item = match target {
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => position.and_then(|i| list.get(i)),
+        #[cfg(not(target_os = "espidf"))]
+        Value::PrimitiveList(list) => position.and_then(|i| list.get(i)),
         Value::Array(array) => position.and_then(|i| {
             array
                 .borrow()
@@ -127,6 +127,16 @@ pub(crate) fn truncate(target: &Value, requested: &Value) -> Result<Value> {
         list.truncate(size);
         return Ok(Value::Number(size as f64));
     }
+    #[cfg(not(target_os = "espidf"))]
+    if let Value::PrimitiveList(list) = target {
+        let n = requested.number()?;
+        let size = n as usize;
+        if size as f64 != n || size > list.len() {
+            return Err(panic::length(n, list.len()));
+        }
+        list.truncate(size);
+        return Ok(Value::Number(size as f64));
+    }
     let array = array(target)?;
     let n = requested.number()?;
     let size = n as usize;
@@ -153,6 +163,13 @@ impl Registry {
         }
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         if let Value::List(list) = target {
+            let i = position(target, index, false)?
+                .filter(|&i| i <= list.len())
+                .ok_or_else(|| bounds_error(index, list.len()))?;
+            return list.store(i, value, self, other);
+        }
+        #[cfg(not(target_os = "espidf"))]
+        if let Value::PrimitiveList(list) = target {
             let i = position(target, index, false)?
                 .filter(|&i| i <= list.len())
                 .ok_or_else(|| bounds_error(index, list.len()))?;
@@ -266,7 +283,7 @@ mod tests {
     #[test]
     fn string_indices_are_utf16_offsets_without_lone_surrogates() {
         let s = text("a\u{1f680}\u{e9}");
-        assert_eq!(length(&s).unwrap().number().unwrap(), 4.0);
+        assert_eq!(len(&s).unwrap(), 4);
         for (index, optional) in [(3.0, false), (-1.0, true)] {
             assert!(matches!(read(&s, &N(index), optional), Ok(Value::String(v)) if v == "\u{e9}"));
         }
@@ -303,7 +320,7 @@ mod tests {
         assert_eq!(truncate(&list, &N(0.0)).unwrap().number().unwrap(), 0.0);
         // Legacy helper writes continue to support sparse array initialization.
         registry.set_key(&list, "2", N(3.0), 0).unwrap();
-        assert_eq!(length(&list).unwrap().number().unwrap(), 3.0);
+        assert_eq!(len(&list).unwrap(), 3);
         assert!(read(&list, &N(0.0), false).is_err());
     }
 
@@ -321,7 +338,7 @@ mod tests {
         assert!(registry
             .sequence_set(&list, &N(1.0), &Undefined, full)
             .is_err());
-        assert_eq!(length(&list).unwrap().number().unwrap(), 1.0);
+        assert_eq!(len(&list).unwrap(), 1);
         assert!(matches!(read(&list, &N(0.0), false), Ok(Value::String(v)) if v == "cd"));
         registry
             .sequence_set(&list, &N(1.0), &Undefined, full - VALUE_BYTES)
@@ -341,7 +358,7 @@ mod tests {
             .new_array(vec![None, Some(Undefined), Some(N(6.0))], 0)
             .unwrap();
         let frozen = Value::Frozen(crate::frozen::freeze(&list).unwrap().unwrap());
-        assert_eq!(length(&frozen).unwrap().number().unwrap(), 3.0);
+        assert_eq!(len(&frozen).unwrap(), 3);
         assert_eq!(
             read(&frozen, &N(0.0), false).unwrap_err(),
             panic::index(0.0, 3)

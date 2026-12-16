@@ -122,6 +122,31 @@ fn extrema(left: &Value, right: &Value, minimum: bool) -> Value {
     }
 }
 
+// Native code calls these scalar math entry points directly. There are no
+// tagged values, operand windows or per-call precision decisions at this ABI.
+#[cfg(feature = "machine-preview")]
+macro_rules! export_real {
+    ($ty:ty, $power:ident, $pow:ident, $($name:ident => $implementation:ident),+) => {
+        $(
+            #[no_mangle]
+            pub extern "C" fn $name(x: $ty) -> $ty { libm::$implementation(x) }
+        )+
+        #[no_mangle]
+        pub extern "C" fn $power(x: $ty, y: $ty) -> $ty {
+            if !y.is_finite() && x.abs() == 1.0 { <$ty>::NAN } else { libm::$pow(x, y) }
+        }
+    };
+}
+
+#[cfg(feature = "machine-preview")]
+export_real!(f32, uvm_machine_pow_f32, powf, uvm_machine_sin_f32 => sinf,
+    uvm_machine_cos_f32 => cosf, uvm_machine_tan_f32 => tanf,
+    uvm_machine_exp_f32 => expf, uvm_machine_log_f32 => logf);
+#[cfg(feature = "machine-preview")]
+export_real!(f64, uvm_machine_pow_f64, pow, uvm_machine_sin_f64 => sin,
+    uvm_machine_cos_f64 => cos, uvm_machine_tan_f64 => tan,
+    uvm_machine_exp_f64 => exp, uvm_machine_log_f64 => log);
+
 // Use each operation at the original width. Even a temporary x + 0.5
 // rounds the representable predecessor of 0.5 up to the wrong integer.
 fn float_math(op: usize, value: &Value, rhs: Option<&Value>) -> Result<Value> {

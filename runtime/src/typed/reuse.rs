@@ -18,7 +18,7 @@ impl Block for Rc<[Cell<u64>]> {
 }
 
 #[cfg(feature = "reuse-list-block")]
-impl Block for Vec<Cell<f64>> {
+impl Block for Vec<Cell<u64>> {
     fn words(&self) -> usize {
         self.capacity()
     }
@@ -159,7 +159,7 @@ mod tests {
     #[cfg(feature = "reuse-list-block")]
     #[test]
     fn mixed_list_releases_keep_the_compatible_capacity() {
-        mixed_releases(Vec::<Cell<f64>>::with_capacity, Blocks::put);
+        mixed_releases(Vec::<Cell<u64>>::with_capacity, Blocks::put);
     }
 
     #[cfg(feature = "reuse-scalar-block")]

@@ -19,7 +19,8 @@ import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
 import { sequenceAt, sequenceReference } from './sequence-at.mjs';
-import { emitNumberCallback } from './number-map.mjs';
+import { machineListSites } from './typed-heap.mjs';
+import { emitNumberCallback, listCounter } from './number-map.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
@@ -27,7 +28,7 @@ export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	GETTER: 18, SETTER: 19, ACCESSOR: 20, GET_PROTO: 21, SET_PROTO: 22, IS_PROTOTYPE: 23,
 	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
 	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44,
-	NUMBER_LIST: 212, NUMBER_POP_OR: 213, CLASS_TAG: 218 });
+	NUMBER_LIST: 212, NUMBER_POP_OR: 213, CLASS_TAG: 218, PRIMITIVE_LIST: 219 });
 
 // Name and type lookup can see through every assertion. Runtime evaluation
 // must stop at each checked non-null assertion in a typed package.
@@ -38,7 +39,9 @@ export function unwrapValue(node, preserveNonNull = false) {
 }
 
 export class LibraryLanguage {
-	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); this.equality = new EqualityLanguage(this); this.bigint = new BigIntLanguage(compiler); this.regexp = new RegExpLanguage(compiler); }
+	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); this.equality = new EqualityLanguage(this); this.bigint = new BigIntLanguage(compiler); this.regexp = new RegExpLanguage(compiler);
+		if (compiler.machine) this.machineLists = machineListSites(compiler);
+	}
 	exportAssignment(fn, node) {
 		if(node.isExportEquals)fn.fail(node,'CommonJS export assignments are unsupported');
 		const symbol=this.compiler.checker.getExportsOfModule(node.getSourceFile().symbol).find(item=>item.name==='default');
@@ -445,13 +448,18 @@ export class LibraryLanguage {
 			return value;
 		}
 		if (ts.isArrayLiteralExpression(node)) {
-			const selector = this.compiler.typedHeap?.lists.has(node) ? VALUE.NUMBER_LIST : VALUE.ARRAY;
-			const value = this.op(fn, selector, [], node, true);
+			const kind = this.machineLists?.lists.get(node);
+			const selector = kind ? VALUE.PRIMITIVE_LIST : kind === 0 || this.compiler.typedHeap?.lists.has(node) ? VALUE.NUMBER_LIST : VALUE.ARRAY;
+			const values = kind ? [fn.loadConstant({ primitive: kind, bits: '0' }, node)] : [];
+			const value = this.op(fn, selector, values, node, true);
 			for (const element of node.elements) {
 				if (ts.isSpreadElement(element)) {
 					this.copyArray(fn, value, fn.expression(element.expression), element); continue;
 				}
-				if(ts.isOmittedExpression(element)) {
+				if (kind !== undefined) {
+					const item = fn.expression(element);
+					fn.emit(OP.SEQ_OP, fn.register(element), value, 0x10000 + item + 1, element);
+				} else if(ts.isOmittedExpression(element)) {
 					const length=this.get(fn,value,fn.loadConstant('length',element),element),next=fn.register(element);fn.emit(OP.ADD,next,length,fn.loadConstant(1,element));this.set(fn,value,fn.loadConstant('length',element),next,element);
 				}else this.op(fn, VALUE.PUSH, [value,fn.expression(element)], element);
 			}
@@ -694,22 +702,24 @@ export class LibraryLanguage {
 		}
 	}
 	arrayCallback(fn, name, object, args, node) {
-		if (name === 'reduce' && this.compiler.typedHeap?.listReductions.has(node)) {
+		if (name === 'reduce' && (this.machineLists?.listReductions.has(node) || this.compiler.typedHeap?.listReductions.has(node))) {
 			this.use(fn, node);
 			// Snapshot after evaluating the initial value. Never overwrite its
 			// source register, even when it names a mutable local.
 			const seed = fn.expression(args[1]), result = fn.register(node), length = fn.register(node);
 			fn.emit(OP.MOVE, result, seed);
 			fn.emit(OP.SEQ_OP, length, object, 0);
-			return emitNumberCallback(fn, object, node, length, result);
+			return emitNumberCallback(fn, object, node, length, result, this.machineLists?.listReductions.get(node));
 		}
-		if (name === 'map' && this.compiler.typedHeap?.listMaps.has(node)) {
+		if (name === 'map' && (this.machineLists?.listMaps.has(node) || this.compiler.typedHeap?.listMaps.has(node))) {
 			const length = fn.register(node);
 			fn.emit(OP.SEQ_OP, length, object, 0);
-			const compact = this.compiler.typedHeap.lists.has(node);
-			const result = compact ? this.op(fn, VALUE.NUMBER_LIST, [length], node, true) : this.op(fn, VALUE.ARRAY, [], node);
+			const kind = this.machineLists?.lists.get(node);
+			const compact = kind !== undefined || this.compiler.typedHeap?.lists.has(node);
+			const result = kind ? this.op(fn, VALUE.PRIMITIVE_LIST, [fn.loadConstant({ primitive: kind, bits: '0' }, node), length], node, true) :
+				compact ? this.op(fn, VALUE.NUMBER_LIST, [length], node, true) : this.op(fn, VALUE.ARRAY, [], node);
 			if (!compact) this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
-			return emitNumberCallback(fn, object, node, length, result);
+			return emitNumberCallback(fn, object, node, length, result, this.machineLists?.listMaps.get(node));
 		}
 		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
 		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
@@ -718,12 +728,15 @@ export class LibraryLanguage {
 			helper=this.compiler.makeFunction(`__array_${name}`);this.arrayHelpers.set(name,helper);
 			const array=helper.register(node),operation=helper.register(node),context=helper.register(node),provided=helper.register(node);
 			this.compiler.callables.push({fn:helper.id,arity:4});
-			const length=this.get(helper,array,helper.loadConstant('length',node),node),index=helper.loadConstant(0,node),one=helper.loadConstant(1,node);
+			const machine = this.compiler.machine;
+			const length = machine ? helper.register(node) : this.get(helper, array, helper.loadConstant('length', node), node);
+			if (machine) helper.emit(OP.SEQ_OP, length, array, 0, node);
+			const counter = listCounter(helper, node, machine ? 6 : undefined), index = counter.index;
 			const reduce=name==='reduce',seen=helper.register(node);helper.emit(OP.MOVE,seen,provided);
 			const result=reduce?helper.register(node):name==='map'||name==='filter'?this.op(helper,VALUE.ARRAY,[],node):this.undefined(helper,node);
 			if(reduce)helper.emit(OP.MOVE,result,context);
 			if(name==='map')this.set(helper,result,helper.loadConstant('length',node),length,node);
-			const start=helper.instructions.length,condition=helper.register(node);helper.emit(OP.LT,condition,index,length);const end=helper.emit(OP.JUMP_FALSE,condition);
+			const start=helper.instructions.length,condition=helper.register(node);counter.test(condition, length);const end=helper.emit(OP.JUMP_FALSE,condition);
 			let skip;
 			if(!['find','findIndex'].includes(name))skip=helper.emit(OP.JUMP_FALSE,this.op(helper,VALUE.HAS,[array,index],node));
 			const value=this.get(helper,array,index,node);
@@ -742,9 +755,9 @@ export class LibraryLanguage {
 				}
 			}
 			if(skip!==undefined)helper.patch(skip);
-			helper.emit(OP.ADD,index,index,one);helper.emit(OP.JUMP,0,0,start);helper.patch(end);
+			counter.advance();helper.emit(OP.JUMP,0,0,start);helper.patch(end);
 			if(reduce){const missing=helper.emit(OP.JUMP_FALSE,seen);helper.emit(OP.RETURN,result);helper.patch(missing);const error=helper.register(node);helper.emit(OP.NEW_ERROR,error,helper.loadConstant('Reduce of empty array with no initial value',node));helper.emit(OP.THROW,error);}
-			else helper.emit(OP.RETURN,name==='every'?helper.loadConstant(true,node):name==='some'?helper.loadConstant(false,node):name==='findIndex'?helper.loadConstant(-1,node):result);
+			else helper.emit(OP.RETURN,name==='every'?helper.loadConstant(true,node):name==='some'?helper.loadConstant(false,node):name==='findIndex'?helper.loadConstant(machine ? { primitive: 6, bits: '4294967295' } : -1,node):result);
 		}
 		fn.calls.add(helper.id);this.use(fn,node);
 		return fn.callValues(OP.CALL,helper.id,[object,callback,extra,fn.loadConstant(args.length>1,node)],node);
@@ -1090,7 +1103,7 @@ export class LibraryLanguage {
 			if(['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name))return this.arrayCallback(fn,name,object,args,node);
 			const operations={pop:[VALUE.POP,0,0],shift:[VALUE.SHIFT,0,0],slice:[VALUE.SLICE,0,2,[0]],indexOf:[VALUE.INDEX_OF,1,2,[undefined,0]],includes:[VALUE.INCLUDES,1,2,[undefined,0]],join:[VALUE.JOIN,0,1,[',']],reverse:[VALUE.REVERSE,0,0]};
 			if(operations[name]) {const [op,min,max,defaults]=operations[name];return this.op(fn,op,[object,...values(min,max,defaults)],node);}
-			if (name === 'push' && this.compiler.typedHeap?.listPushes?.has(node)) {
+			if (name === 'push' && (this.machineLists?.listPushes.has(node) || this.compiler.typedHeap?.listPushes?.has(node))) {
 				this.use(fn, node);
 				const value = fn.expression(args[0]), result = fn.register(node);
 				fn.emit(OP.SEQ_OP, result, object, 0x10000 + value + 1, node);

@@ -288,6 +288,8 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         200 | 201 | 204..=206 | 209..=211 | 213 => count == 2,
         202 | 203 => count == 3,
         212 => count <= 1,
+        #[cfg(not(target_os = "espidf"))]
+        219 => matches!(count, 1 | 2),
         207 => count == 1,
         208 | 220..=224 => count == 1,
         0
@@ -1678,6 +1680,18 @@ impl Registry {
                 self.room(super::typed::list::cost(len), other)?;
                 Value::List(self.lists.new_list(len)?)
             }
+            #[cfg(not(target_os = "espidf"))]
+            219 => {
+                let len = match args.get(1) {
+                    None => 0,
+                    Some(Value::Primitive(6, bits)) if bits.0 <= MAX_ITEMS as u64 => bits.0 as usize,
+                    Some(Value::Number(n)) if (0.0..=MAX_ITEMS as f64).contains(n)
+                        && *n as usize as f64 == *n => *n as usize,
+                    _ => return Err("invalid primitive list length".into()),
+                };
+                self.room(super::typed::list::cost(len), other)?;
+                Value::PrimitiveList(super::typed::list::PrimitiveList::new(&mut self.lists, args[0], len)?)
+            }
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-new")))]
             0 => self.new_object(
                 match args[0] {
@@ -1719,6 +1733,11 @@ impl Registry {
                 )?
             }
             5 => self.new_array(args.iter().map(|v| Some((*v).clone())).collect(), other)?,
+            #[cfg(not(target_os = "espidf"))]
+            6 | 7 if matches!(args[0], Value::PrimitiveList(_)) => {
+                let Value::PrimitiveList(list) = args[0] else { unreachable!() };
+                if op == 7 { list.pop() } else { list.push(&args[1..], self, other)? }
+            }
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-ends")))]
             6 | 7 if matches!(args[0], Value::List(_)) => {

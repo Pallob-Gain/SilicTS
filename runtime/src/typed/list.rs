@@ -1,4 +1,4 @@
-// SilicTS UVM38 closed number lists. Project license not selected.
+// SilicTS closed numeric lists. Project license not selected.
 //! A list is accepted only for allocations whose observable operations are
 //! all known. It has no outgoing application references and cannot form cycles.
 //! The owner keeps counters, never a weak reference per list or per element.
@@ -8,7 +8,14 @@ use std::rc::Rc;
 
 // Logical ESP32 layout: RC header, borrow flag, Vec and owner pointer.
 const HEADER: usize = 8 + 4 + 12 + 4;
-const WIDTH: usize = std::mem::size_of::<f64>();
+// Native payloads must never pass through a float or a tagged value in
+// storage. Only the Number owner exposes the legacy f64 window.
+type Word = Cell<u64>;
+const WIDTH: usize = std::mem::size_of::<Word>();
+const _: () = {
+    assert!(WIDTH == 8);
+    assert!(std::mem::align_of::<Word>() >= std::mem::align_of::<f64>());
+};
 
 // Cache empty backing vectors only, never a List or a managed value.
 #[cfg(feature = "reuse-list-block")]
@@ -23,7 +30,7 @@ struct Counter {
     bytes: Cell<usize>,
     live: Cell<usize>,
     #[cfg(feature = "reuse-list-block")]
-    spare: RefCell<super::reuse::Blocks<Vec<Cell<f64>>>>,
+    spare: RefCell<super::reuse::Blocks<Vec<Word>>>,
     #[cfg(feature = "reuse-list-block")]
     draining: Cell<bool>,
 }
@@ -90,7 +97,7 @@ impl Lists {
 
 #[derive(Debug)]
 pub(crate) struct List {
-    data: RefCell<Vec<Cell<f64>>>,
+    data: RefCell<Vec<Word>>,
     owner: Rc<Counter>,
 }
 
@@ -125,7 +132,7 @@ impl List {
         self.data
             .borrow()
             .get(index)
-            .map(|n| Value::Number(n.get()))
+            .map(|n| Value::Number(f64::from_bits(n.get())))
     }
     // No reference escapes this call. The AOT proof excludes changes to
     // length, backing storage or ownership until the last native access.
@@ -141,13 +148,14 @@ impl List {
         self.data.borrow_mut().truncate(len);
         self.release(old - len);
     }
+    fn pop_bits(&self) -> Option<u64> {
+        let last = self.data.borrow_mut().pop()?;
+        self.release(1);
+        Some(last.get())
+    }
+
     pub(crate) fn pop(&self) -> Value {
-        if let Some(last) = self.data.borrow_mut().pop() {
-            self.release(1);
-            Value::Number(last.get())
-        } else {
-            Value::Undefined
-        }
+        self.pop_bits().map_or(Value::Undefined, |bits| Value::Number(f64::from_bits(bits)))
     }
     pub(crate) fn store(
         &self,
@@ -159,26 +167,36 @@ impl List {
         let Value::Number(n) = value else {
             return Err(panic::typed_violation());
         };
+        self.store_bits(index, n.to_bits(), registry, other)
+    }
+
+    fn store_bits(
+        &self,
+        index: usize,
+        bits: u64,
+        registry: &crate::values::Registry,
+        other: usize,
+    ) -> Result<()> {
         if index == self.len() {
-            return self.push(&[value], registry, other).map(|_| ());
+            return self.push_bits(bits, registry, other).map(|_| ());
         }
         self.data
             .borrow()
             .get(index)
             .ok_or_else(panic::typed_violation)?
-            .set(*n);
+            .set(bits);
         Ok(())
     }
     // A register-to-register push avoids an argument slice, dynamic
     // iteration and a second borrow. Check the logical limit before growing
     // storage, including when the Vec already has room.
     #[inline]
-    pub(crate) fn push_number(
+    fn push_bits(
         &self,
-        number: f64,
+        bits: u64,
         registry: &crate::values::Registry,
         other: usize,
-    ) -> Result<Value> {
+    ) -> Result<usize> {
         let mut data = self.data.borrow_mut();
         if data.len() >= crate::values::MAX_ITEMS {
             return Err("ordinary array exceeds 65536 elements".into());
@@ -186,9 +204,9 @@ impl List {
         // Accounting reads the owner's byte counter, never the borrowed Vec.
         registry.check_growth(WIDTH, other)?;
         data.try_reserve(1).map_err(|_| "number list allocation failed")?;
-        data.push(Cell::new(number));
+        data.push(Cell::new(bits));
         self.owner.bytes.set(self.owner.bytes.get() + WIDTH);
-        Ok(Value::Number(data.len() as f64))
+        Ok(data.len())
     }
     pub(crate) fn push(
         &self,
@@ -196,11 +214,24 @@ impl List {
         registry: &crate::values::Registry,
         other: usize,
     ) -> Result<Value> {
+        self.extend(items, registry, other, |v| match v {
+            Value::Number(n) => Some(n.to_bits()),
+            _ => None,
+        })
+    }
+
+    fn extend(
+        &self,
+        items: &[&Value],
+        registry: &crate::values::Registry,
+        other: usize,
+        encode: impl Fn(&Value) -> Option<u64>,
+    ) -> Result<Value> {
         let count = self.len() + items.len();
         if count > crate::values::MAX_ITEMS {
             return Err("ordinary array exceeds 65536 elements".into());
         }
-        if items.iter().any(|v| !matches!(v, Value::Number(_))) {
+        if items.iter().any(|v| encode(v).is_none()) {
             return Err(panic::typed_violation());
         }
         let bytes = WIDTH * items.len();
@@ -208,12 +239,112 @@ impl List {
         let mut data = self.data.borrow_mut();
         data.try_reserve(items.len())
             .map_err(|_| "number list allocation failed")?;
-        data.extend(items.iter().map(|v| match v {
-            Value::Number(n) => Cell::new(*n),
-            _ => unreachable!(),
-        }));
+        data.extend(items.iter().map(|v| Cell::new(encode(v).unwrap())));
         self.owner.bytes.set(self.owner.bytes.get() + bytes);
         Ok(Value::Number(count as f64))
+    }
+}
+
+// Verify the source before observing the external storage budget. Preparing
+// a push does not borrow the backing Vec or mutate the receiver.
+pub(crate) struct PendingPush<'a>(&'a List, u64);
+
+impl<'a> PendingPush<'a> {
+    #[inline]
+    pub(crate) fn prepare(receiver: &'a Value, value: &Value) -> Result<Self> {
+        match (receiver, value) {
+            (Value::List(list), Value::Number(n)) => Ok(Self(list, n.to_bits())),
+            #[cfg(not(target_os = "espidf"))]
+            (Value::PrimitiveList(list), item) => {
+                let bits = list.encode(item).ok_or_else(panic::typed_violation)?;
+                Ok(Self(&list.words, bits))
+            }
+            _ => Err(panic::typed_violation()),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn commit(self, registry: &crate::values::Registry, other: usize) -> Result<usize> {
+        self.0.push_bits(self.1, registry, other)
+    }
+}
+
+// Keep the storage kind in the owning slot, outside the shared backing.
+// The two owner types have disjoint APIs. In particular a primitive list
+// cannot be borrowed by a Number-only AOT window, even for forged input.
+#[cfg(not(target_os = "espidf"))]
+#[derive(Clone, Debug)]
+pub(crate) struct PrimitiveList {
+    kind: u8,
+    words: Rc<List>,
+}
+
+#[cfg(not(target_os = "espidf"))]
+impl PrimitiveList {
+    pub(crate) fn new(lists: &mut Lists, exemplar: &Value, len: usize) -> Result<Self> {
+        let Value::Primitive(kind @ 1..=9, bits) = exemplar else {
+            return Err(panic::typed_violation());
+        };
+        if bits.0 != 0 {
+            return Err(panic::typed_violation());
+        }
+        Ok(Self { kind: *kind, words: lists.new_list(len)? })
+    }
+
+    #[inline]
+    fn encode(&self, value: &Value) -> Option<u64> {
+        match value {
+            Value::Primitive(k, bits) if *k == self.kind => Some(bits.0),
+            _ => None,
+        }
+    }
+
+    fn decode(&self, bits: u64) -> Value {
+        Value::Primitive(self.kind, crate::primitives::Bits(bits))
+    }
+
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.words, &other.words)
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        Rc::as_ptr(&self.words) as usize
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    pub(crate) fn truncate(&self, len: usize) {
+        self.words.truncate(len);
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<Value> {
+        self.words.data.borrow().get(index).map(|n| self.decode(n.get()))
+    }
+
+    pub(crate) fn pop(&self) -> Value {
+        self.words.pop_bits().map_or(Value::Undefined, |bits| self.decode(bits))
+    }
+
+    pub(crate) fn store(
+        &self,
+        index: usize,
+        value: &Value,
+        registry: &crate::values::Registry,
+        other: usize,
+    ) -> Result<()> {
+        let bits = self.encode(value).ok_or_else(panic::typed_violation)?;
+        self.words.store_bits(index, bits, registry, other)
+    }
+
+    pub(crate) fn push(
+        &self,
+        items: &[&Value],
+        registry: &crate::values::Registry,
+        other: usize,
+    ) -> Result<Value> {
+        self.words.extend(items, registry, other, |v| self.encode(v))
     }
 }
 
@@ -358,6 +489,54 @@ mod tests {
         assert_eq!(owner.spare.borrow().retained(), MAX_SPARE);
         lists.clear_spare();
         assert_eq!(owner.spare.borrow().retained(), 0);
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn machine_list_words_are_exact_and_accounted_once_across_aliases() {
+        use crate::values::sequence;
+        let p = |k, b| Value::primitive(crate::primitives::Primitive::new(k, b).unwrap());
+        let mut registry = crate::values::Registry::default();
+        let baseline = registry.storage_bytes();
+        for (kind, raw) in [
+            (1, 255), (2, 128), (3, 65535), (4, 32768), (5, 0xffff_ffff),
+            (6, 0x8000_0000), (7, u64::MAX), (8, 0x8000_0000_0000_0001),
+            (9, 0xffa0_0001), (9, 0x8000_0000),
+        ] {
+            let check = |value| {
+                let Value::Primitive(tag, bits) = value else { panic!("expected primitive") };
+                assert_eq!((tag, bits.0), (kind, raw));
+            };
+            let zero = p(kind, 0);
+            let list = registry.operation(219, &[&zero, &p(6, 2)], 0).unwrap();
+            let alias = list.clone();
+            assert_eq!(registry.storage_bytes(), baseline + HEADER + 16);
+            let at = p(6, 0);
+            assert_eq!(sequence::read(&list, &at, false).unwrap(), zero);
+            let item = p(kind, raw);
+            registry.sequence_set(&list, &at, &item, 0).unwrap();
+            check(sequence::read(&alias, &at, false).unwrap());
+            let push = PendingPush::prepare(&alias, &item).unwrap();
+            assert_eq!(push.commit(&registry, 0).unwrap(), 3);
+            drop(list);
+            check(registry.operation(7, &[&alias], 0).unwrap());
+            let wrong = p(if kind == 1 { 2 } else { 1 }, 0);
+            assert!(PendingPush::prepare(&alias, &wrong).is_err());
+            assert!(registry.operation(6, &[&alias, &item, &wrong], 0).is_err());
+            assert!(registry.sequence_set(&alias, &at, &wrong, 0).is_err());
+            assert!(matches!(&alias, Value::PrimitiveList(data) if data.len() == 2));
+            assert_eq!(sequence::read(&alias, &p(6, 2), true).unwrap(), Value::Undefined);
+            check(sequence::read(&alias, &at, false).unwrap());
+            drop(alias);
+            assert_eq!(registry.storage_bytes(), baseline);
+        }
+        for bad in [p(1, 1), p(10, 0), Value::Number(0.0)] {
+            assert!(registry.operation(219, &[&bad], 0).is_err());
+        }
+        let zero = p(1, 0);
+        assert!(registry.operation(219, &[&zero, &p(6, u32::MAX as u64)], 0).is_err());
+        assert!(registry.operation(219, &[&zero, &p(6, 2)], usize::MAX).is_err());
+        assert_eq!(registry.storage_bytes(), baseline);
     }
 
     #[test]

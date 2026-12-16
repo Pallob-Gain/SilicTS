@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { COLLECTION } from './collections.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
+import { listCounter } from './number-map.mjs';
 
 // Fold only inert string leaves. Check each operand independently so a
 // malformed surrogate pair cannot be hidden by concatenating its halves.
@@ -433,6 +434,7 @@ export class ControlFlowLanguage {
 		// is one at run time (arrayLoop); every other source keeps the iterator.
 		const indexed=!isIn&&!awaiting&&this.compiler.libraryLanguage.array(type);
 		const retained = indexed && this.compiler.typedHeap?.retainedLoops?.has(node);
+		const dense = this.compiler.libraryLanguage.machineLists?.listLoops.get(node);
 		fn.scopes.push(new Map());
 		const source=fn.expression(node.expression);
 		let record,start,value,exits,tail,indexing,pair;
@@ -442,21 +444,21 @@ export class ControlFlowLanguage {
 			({ record, start, value, exits } = range);
 		} else if (privateAsync) {
 			({ record, start, value, exits } = protocol.privateAsyncLoop(fn, node, source, privateAsync));
-		} else if (retained || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
+		} else if (dense !== undefined || retained || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
 			// length after every body, including push, pop and truncation.
-			const index = fn.loadConstant(0, node), one = fn.loadConstant(1, node);
+			const counter = listCounter(fn, node, dense);
 			const length = fn.register(node), more = fn.register(node);
 			value = fn.register(node);
 			record = { builtin: true };
 			start = fn.instructions.length;
 			fn.emit(OP.SEQ_OP, length, source, 0);
-			fn.emit(OP.LT, more, index, length);
+			counter.test(more, length);
 			exits = [fn.emit(OP.JUMP_FALSE, more)];
-			fn.emit(OP.SEQ_GET, value, source, index);
-			if (!retained) fn.emit(OP.UNBOX, value, value, REP.NUMBER, node);
-			fn.emit(OP.ADD, index, index, one);
+			fn.emit(OP.SEQ_GET, value, source, counter.index);
+			if (!retained) fn.emit(OP.UNBOX, value, value, counter.rep, node);
+			counter.advance();
 		} else if (!isIn && this.plainGenerator(fn, node, source)) {
 			protocol.use(fn, node);
 			record = { iterator: source, builtin: false, awaiting, knownSync: true };

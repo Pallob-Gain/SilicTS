@@ -1235,6 +1235,51 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
 }
 
 #[test]
+#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+fn machine_f64_field_storage_normalizes_only_in_uvm39() {
+    let package = |machine: bool, get_kind: u16, set_kind: u16| {
+        let mut bytes = typed_package();
+        let end = typed_constant_end(&bytes);
+        let rep = if machine { 1 } else { 15 };
+        if machine {
+            bytes[..8].copy_from_slice(b"UVMd\x27\0\x27\0");
+        }
+        // Replace the startup proof and body. r0 is the null prototype, r1
+        // is f64, r2 is the record and r3 gets the checked field value.
+        bytes.truncate(bytes.len() - 14);
+        bytes.extend_from_slice(&[3, 1, 0, 0, 1, 0, 4, 0, 4, 0, rep, 0, 0, 0, rep, 0, 0, 4, 0, 0]);
+        let mut body = vec![4, 0, 6, 0, 0, 0];
+        for (op, a, b, lo, hi) in [
+            (0, 0, 7, 0, 0), (0, 1, 9, 0, 0), (72, 2, 8, 0, 2),
+            (74, 1, 2, 2, set_kind), (73, 3, 2, 2, get_kind), (16, 3, 0, 0, 0),
+        ] {
+            body.extend_from_slice(&[op, a, b, 0, lo, 0]);
+            body.extend_from_slice(&hi.to_le_bytes());
+        }
+        // Skip the state and function counts and name, replace two instructions.
+        bytes.splice(end + 6..end + 12 + 16, body);
+        let mut constants = vec![8, 1, 10, 5, 0, b'c', b'o', b'u', b'n', b't'];
+        if machine { constants.push(1); } else { constants.extend_from_slice(&[5, 10]); }
+        constants.extend_from_slice(&1.5f64.to_le_bytes());
+        bytes.splice(end..end, constants);
+        bytes[16..18].copy_from_slice(&10u16.to_le_bytes());
+        repair(&mut bytes);
+        Package::from_bytes(&bytes)
+    };
+    for (machine, expected) in [(true, 11), (false, 10)] {
+        let checked = package(machine, 10, 10).unwrap();
+        let ir = checked.aot_ir();
+        assert!(matches!(&ir.constants[8], aot::Constant::RecordLayout(fields, _) if fields[0].1 == expected));
+        for op in &checked.functions[0].code[3..=4] {
+            assert_eq!(op.c, (usize::from(expected) << 16) | 2);
+        }
+        assert!(!Runtime::new(checked, 100).unwrap().faulted);
+    }
+    assert!(package(true, 0x10a, 10).is_err());
+    assert!(package(true, 10, 0x10a).is_err());
+}
+
+#[test]
 fn class_layout_header_rejects_zero_ids_bad_counts_root_only_fields_and_older_packages() {
     let reject = |tag: &[u8], older: bool, message: &str| {
         let mut bytes = typed_package();

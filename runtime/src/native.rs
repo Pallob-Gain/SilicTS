@@ -125,7 +125,7 @@ fn external(
     state: &mut ExternalState,
 ) -> Result<Value> {
     if let Invoke::V2(invoke) = binding.invoke {
-        return exact::external(binding, values, state, invoke);
+        return exact::external::<false>(binding, values, state, invoke);
     }
     if values.len() != binding.parameters.len() || values.len() > 32 {
         return Err("native call argument count mismatch".into());
@@ -628,6 +628,23 @@ pub(super) fn read_resource(
         values[index] = value as usize;
     }
     assets.read_resource(values[0], values[1], values[2])
+}
+
+// A machine-number caller already converted each argument to the declared
+// kind. ABI1 still transports doubles, never a second implicit integer cast.
+#[cfg(all(any(test, feature = "machine-preview"), not(target_os = "espidf")))]
+pub(super) fn machine_external(
+    binding: &'static Binding,
+    values: &[&Value],
+    state: &mut ExternalState,
+) -> Result<Value> {
+    if let Invoke::V2(invoke) = binding.invoke {
+        return exact::external::<true>(binding, values, state, invoke);
+    }
+    if values.iter().any(|v| matches!(v, Value::Primitive(..))) {
+        return Err("machine ABI1 requires an explicit f64 argument".into());
+    }
+    external(binding, values, state)
 }
 
 pub(super) fn invoke(

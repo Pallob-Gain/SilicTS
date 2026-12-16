@@ -4,7 +4,7 @@ UVM39 is the internal format for the [N1 numeric rules](../plans/design/numeric/
 
 ## Version selection
 
-The proposed header uses magic `UVMd` and little-endian version 39 in both version fields. Retain the UVM38 instruction width, register table, signatures, feature bits, bounds, definite-assignment rules, checkpoints and exception handling. The package version selects the proof rules. Never apply a UVM39 result rule to an existing UVM38 instruction.
+The preview header uses magic `UVMd` and little-endian version 39 in both version fields. Retain the UVM38 instruction width, register table, signatures, feature bits, bounds, definite-assignment rules, checkpoints and exception handling. The package version selects the proof rules. Never apply a UVM39 result rule to an existing UVM38 instruction.
 
 A compiler or verifier derives each register type independently across all writes, including exceptional entries. Direct call parameters and results use the same four rounds as UVM38. Check operand compatibility against the final facts. Serialized assertions and source annotations cannot establish a representation. A successful instruction produces the contracted result. A failed check traps at that instruction before assigning its destination.
 
@@ -86,8 +86,29 @@ The receiver is dynamic. For indexed loads the runtime must match its element ki
 
 Earlier load selectors 7, 26, 32, 36 and 38–46 remain dynamic. Their runtime operands or width hints alone cannot authorize a typed load. Selector 56 stays reserved.
 
+## Dense lists
+
+A closed list of `f64` uses `VALUE_OP 212`. Selector 219 constructs a list of one of the other nine kinds from a positive-zero exemplar of that kind and an optional preallocated length. The compiler supplies an `i32` count. The runtime checks the exemplar, length, allocation quota and element kind on writes. Each backing slot holds eight bytes, including the full bits of a 64-bit integer. An alias retains the same backing and element kind. Binary64-only AOT windows cannot borrow these other lists.
+
+The compiler recognizes eligible local array literals, indexed reads and writes, push, for-of and simple map/reduce callbacks. Escaped arrays keep general storage. The private compiler rejects unsupported callback conversions, numeric searches and mixed-width array copies.
+
+## Native interfaces
+
+The [native library ABI](native-library-abi-v2.md) keeps its existing wire tags. The caller converts arguments before calling, using the declared parameter to choose the precision of a Math expression. After the compiler checks the signature it emits a checked result conversion for an opaque numeric reply. The loader checks the independently inferred argument kinds and adjacent result checks against the resolved registry before startup. Dynamic arguments still require a checked boundary.
+
+Field storage code 10 is normalized to the existing binary64 field tag 11 while reading the layout and field instructions. The instruction kind, field tag, register representation and foreign ABI tag are separate namespaces. Only UVM39 uses this normalization.
+
 ## Implementation boundary
 
 [Compiler numeric rules](../../compiler/numeric-bytecode.mjs) participate in [program representation derivation](../../compiler/types.mjs) only for internal version 39 inputs. [Numeric bytecode tests](../../tests/numeric-bytecode.test.mjs) cover the result rules and conflicting operand types. The [independent Rust verifier](../../runtime/src/typed/numeric_bytecode.rs) checks these rules separately. The [host arithmetic harness](../../runtime/src/numeric_math.rs) and [typed view reads](../../runtime/src/buffers/numeric.rs) exercise draft operations. The [expression emitter](../../compiler/numeric-emission.mjs) lowers floating selectors 26–37 at the checked width and folds literal arguments to 26–30 using the numeric rules. The host preview uses the pinned Rust libm crate for the transcendental functions. MCU cost and parity still require verification. Nullable equality evaluates both sides once in source order. Only two present values reach the numeric selector. If either is absent, strict equality compares tags and loose equality accepts any pair of nullish values. Unions with other nonnumeric members use the general equality path. The [emission tests](../../tests/numeric-emission.test.mjs) cover these cases.
 
-There is no public UVM39 package or MCU execution path yet. Complete function lowering, representation checks across native interfaces and interpreter/AOT parity before the SDK and package switch.
+The [host probe](../../tests/numeric-machine-preview.mjs) builds the opt-in Rust tools under `target/n1-preview`. Generate the preview SDK and run it from the project root.
+
+```sh
+node tools/numeric-codemod.mjs --sdk
+node tests/numeric-machine-preview.mjs
+```
+
+It needs the host C++ and Rust tools, the pinned Clang and cached Cargo dependencies. It compares interpreter and LLVM output at O0 and O2, including instruction counts, with a compiled C++ library. It also checks each target's pointer-sized signatures and rejects incompatible registry entries. It does not produce firmware.
+
+Public builds still use UVM38. The draft requires `numerics: 'machine'`, the separate SDK and explicit package version 39. Only the host `machine-preview` feature accepts the draft. Keep firmware, the shipped SDK and the default package version unchanged until the remaining [migration gates](../plans/design/numeric/migration.md) pass.

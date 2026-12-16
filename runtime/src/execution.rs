@@ -344,6 +344,8 @@ impl Machine<'_> {
                 Some(Value::Array(root)) => drop(root),
                 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                 Some(Value::List(root)) => drop(root),
+                #[cfg(not(target_os = "espidf"))]
+                Some(Value::PrimitiveList(root)) => drop(root),
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 Some(Value::Heap(root)) => drop(root),
                 Some(old) => self.invocation.register_strings -= old.string_bytes(),
@@ -664,7 +666,7 @@ impl Machine<'_> {
         call_pc: usize, slot: usize, read_pc: usize, work: u32,
     ) -> i32 {
         self.try_selected_read(wrapper, destination, window, selector, call_pc, slot, read_pc, work,
-            |m, source| register(&m.registers, source).and_then(values::sequence::length))
+            |m, source| m.sequence_count(values::sequence::len(register(&m.registers, source)?)?))
     }
 
     #[inline]
@@ -1050,7 +1052,15 @@ impl Machine<'_> {
         let Some(args) = self.registers.get(first..first.saturating_add(N)) else {
             return self.trap(typed::panic::BAD_ARGUMENTS);
         };
-        let result = native::exact::direct::<N, BUFFERS>(entry, args, &mut self.native.external_states);
+        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+        let machine = self.functions[self.function_id].machine_numbers;
+        #[cfg(any(not(feature = "machine-preview"), target_os = "espidf"))]
+        let machine = false;
+        let result = if machine {
+            native::exact::direct::<N, BUFFERS, true>(entry, args, &mut self.native.external_states)
+        } else {
+            native::exact::direct::<N, BUFFERS, false>(entry, args, &mut self.native.external_states)
+        };
         match result.and_then(|value| self.assign(destination, value)) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
@@ -1880,13 +1890,23 @@ impl Machine<'_> {
         active.saturating_add(bound).saturating_add(std::mem::size_of::<f64>()) < MAX_STRING_STORAGE_BYTES * 3 / 4
     }
 
+    // Length, push and projected length calls share the same checked
+    // result. Native i32 lengths never make a round trip through f64.
+    #[inline]
+    fn sequence_count(&self, n: usize) -> Result<Value> {
+        #[cfg(not(target_os = "espidf"))]
+        if self.functions[self.function_id].machine_numbers {
+            let count = i32::try_from(n).map_err(|_| typed::panic::typed_violation())?;
+            return Ok(Value::Primitive(6, primitives::Bits(count as u64)));
+        }
+        Ok(Value::Number(n as f64))
+    }
+
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     fn push_number(&mut self, receiver: usize, source: usize) -> Result<Value> {
-        let (Value::List(list), Value::Number(number)) =
-            (register(&self.registers, receiver)?, register(&self.registers, source)?)
-        else {
-            return Err(typed::panic::typed_violation());
-        };
+        let push = typed::list::PendingPush::prepare(
+            register(&self.registers, receiver)?, register(&self.registers, source)?,
+        )?;
         const GROWTH: usize = std::mem::size_of::<f64>();
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
@@ -1900,7 +1920,7 @@ impl Machine<'_> {
             self.retained_storage = None;
             active + self.native.non_value_storage_bytes()
         };
-        list.push_number(*number, &self.native.values, other)
+        self.sequence_count(push.commit(&self.native.values, other)?)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
@@ -2108,6 +2128,17 @@ impl Machine<'_> {
         for (slot, id) in slots.iter_mut().zip(range) {
             *slot = register(&self.registers, id)?;
         }
+        // A UVM39 map takes its preallocated length directly from SEQ_OP
+        // (i32). Keep the existing Number-list constructor strict in UVM38.
+        #[cfg(not(target_os = "espidf"))]
+        let length;
+        #[cfg(not(target_os = "espidf"))]
+        if operation == 212 && count == 1 && self.functions[self.function_id].machine_numbers {
+            if let Value::Primitive(6, bits) = slots[0] {
+                length = Value::Number(bits.0 as u32 as i32 as f64);
+                slots[0] = &length;
+            }
+        }
         let args = &slots[..count];
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-set")))]
         if operation == 2 {
@@ -2296,6 +2327,8 @@ impl Machine<'_> {
                         Value::Heap(_) => return self.transfer_value(a, b),
                         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                         Value::List(_) => return self.transfer_value(a, b),
+                        #[cfg(not(target_os = "espidf"))]
+                        Value::PrimitiveList(_) => return self.transfer_value(a, b),
                         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                         Value::BigInt(_) => return self.transfer_value(a, b),
                         _ => {}
@@ -2610,12 +2643,13 @@ impl Machine<'_> {
                             .saturating_sub(native.buffers.storage_bytes());
                     Some(native.buffers.adopt_bytes(bytes, other)?)
                 } else {
-                    Some(native::invoke(
-                        import,
-                        &slots[..count],
-                        native,
-                        self.assets,
-                    )?)
+                    let arguments = &slots[..count];
+                    Some(match import {
+                        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+                        native::Import::External(binding) if function.machine_numbers =>
+                            native::machine_external(binding, arguments, &mut native.external_states)?,
+                        _ => native::invoke(import, arguments, native, self.assets)?,
+                    })
                 }
             }
             60 => Some(Self::primitive_result(
@@ -2679,18 +2713,15 @@ impl Machine<'_> {
                 if c >> 16 == 1 {
                     let source = (c & 0xffff).checked_sub(1).ok_or(typed::panic::BAD_NUMERIC_SOURCE)?;
                     let value = self.push_number(b, source)?;
-                    #[cfg(not(target_os = "espidf"))]
-                    let value = if function.machine_numbers {
-                        primitives::machine::result(84, b, c, value)?
-                    } else { value };
                     return self.assign(a, value);
                 }
                 let target = register(registers, b)?;
-                Some(if c == 0 {
-                    values::sequence::length(target)?
-                } else {
-                    values::sequence::truncate(target, register(registers, c - 1)?)?
-                })
+                if c == 0 {
+                    let length = values::sequence::len(target)?;
+                    let count = self.sequence_count(length)?;
+                    return self.assign(a, count);
+                }
+                Some(values::sequence::truncate(target, register(registers, c - 1)?)?)
             }
             _ => return Err(typed::panic::BAD_OPCODE.into()),
         };
@@ -5358,6 +5389,26 @@ mod accounting_tests {
         assert!(
             matches!(failure.error, ExecutionError::Trap(message) if message.contains("4 MiB"))
         );
+    }
+
+    #[test]
+    fn machine_list_direct_push_and_length_are_i32() {
+        let mut native = NativeState::default();
+        let mut f = function(vec![instruction(16, 0, 0, 0)], 16);
+        f.machine_numbers = true;
+        with_function(&mut native, &[], &[], &[f], |m| {
+            let value = |kind, bits| Value::primitive(primitives::Primitive::new(kind, bits).unwrap());
+            m.assign(0, value(7, 0)).unwrap();
+            m.value_operation(1, 219, 1 << 16).unwrap();
+            m.assign(0, value(7, u64::MAX)).unwrap();
+            m.operation::<84>(2, 1, 0x10001).unwrap();
+            m.operation::<84>(3, 1, 0).unwrap();
+            assert_eq!(m.registers[2], Some(value(6, 1)));
+            assert_eq!(m.registers[3], Some(value(6, 1)));
+            m.assign(4, value(6, 0)).unwrap();
+            m.operation::<81>(5, 1, 4).unwrap();
+            assert_eq!(m.registers[5], Some(value(7, u64::MAX)));
+        });
     }
 
     #[test]

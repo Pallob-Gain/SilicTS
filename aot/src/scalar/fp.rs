@@ -206,6 +206,7 @@ pub(super) fn plan(program: &Program, function: &Function) -> Vec<Fences> {
                 55 if b == 35 && c >> 16 == 1 => values[c & 0xffff],
                 60 => {
                     let (kind, op, right) = primitive::decode(c);
+                    let kind = if kind == 0 { 10 } else { kind };
                     match (kind, op) {
                         (9, 0) => values[b].map(|n| (n as f32) as f64),
                         (10, 0) => values[b],

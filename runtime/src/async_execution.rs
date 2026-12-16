@@ -50,6 +50,8 @@ fn await_reference(value: &Value) -> bool {
         Value::Heap(_) => true,
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(_) => true,
+        #[cfg(not(target_os = "espidf"))]
+        Value::PrimitiveList(_) => true,
         _ => false,
     }
 }

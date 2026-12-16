@@ -6,6 +6,8 @@ description = "Experimental uVM bytecode interpreter and desktop protocol host"
 publish = false
 
 [features]
+# Private host checker and execution gate. Production firmware stays on UVM38.
+machine-preview = []
 default = ["native-widgets", "threading", "canvas2d", "simulation"]
 # Simulator bench inputs: injected GPIO/ADC/PCNT values, encoder edges,
 # simulated encoder generators and RMT/encoder loopback wires. Firmware never

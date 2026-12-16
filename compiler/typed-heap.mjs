@@ -229,6 +229,141 @@ function methodProjection(compiler, call, method, receiver, own, scalar) {
 	if (left && right && (left.key || right.key)) return { decl: method, receiver, left, right, op };
 }
 
+// UVM39 dense arrays carry one element kind outside the backing words.
+// Confine them to operations that implement the compact sequence protocol.
+// A declared element type alone cannot authorize an escaped or sparse array.
+export function machineListSites(compiler) {
+	const { checker, machine, primitiveLanguage } = compiler;
+	const lists = new Map(), listLoops = new Map(), listPushes = new Set(), reads = new Map();
+	const listMaps = new Map(), listReductions = new Map(), mapKinds = new Map();
+	const roots = [], uses = new Map();
+	function visit(node) {
+		node = compiledNode(compiler, node);
+		if (!node) return;
+		if (binding(node) && node.initializer) {
+			const init = inner(node.initializer);
+			if (ts.isArrayLiteralExpression(init) || ts.isCallExpression(init)) roots.push(node);
+		}
+		if (ts.isIdentifier(node)) {
+			const symbol = compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
+			if (decl && decl.name !== node && binding(decl)) {
+				if (!uses.has(symbol)) uses.set(symbol, []);
+				uses.get(symbol).push(node);
+			}
+		}
+		ts.forEachChild(node, visit);
+	}
+	for (const file of compiler.graph.files) visit(file);
+
+	function listKind(name) {
+		const type = checker.getTypeAtLocation(name);
+		if (!checker.isArrayType(type)) return;
+		const element = checker.getTypeArguments(type)[0];
+		const storage = primitiveLanguage.typeKind(element);
+		if (storage) return storage === 10 ? 0 : storage;
+		// f64 is the unbranded scalar. TS also infers number[] for some
+		// literals. Only accept this after every producer proves kind 0.
+		if (element.flags === ts.TypeFlags.Number) return 0;
+	}
+	function output(node) {
+		const kind = machine.report.kinds.get(node), boundary = machine.report.conversions.get(node);
+		if (!kind || !checker.isTypeAssignableTo(checker.getTypeAtLocation(node), checker.getNumberType())) return;
+		if (boundary?.mode === 'copy' || boundary?.mode === 'search') return;
+		const result = machine.kind(boundary?.to ?? kind);
+		if (result >= 0) return result;
+	}
+	function callback(call, kind) {
+		const reduce = call.expression.name.text === 'reduce';
+		const result = reduce ? machine.report.kinds.get(call) : undefined;
+		const target = reduce ? result && machine.kind(result) : listKind(call);
+		if (target === undefined) return false;
+		// For an inferred map, TypeScript may erase a branded arithmetic
+		// result into number[]. Use the actual emitted callback conversion.
+		const plan = { kind, target, output, infer: !reduce && !call.typeArguments && target === 0 };
+		if (!numberCallback(compiler, call, undefined, plan)) return false;
+		if (!reduce) mapKinds.set(call, plan.target);
+		return true;
+	}
+	function prove(root) {
+		const literal = inner(root.initializer), kind = listKind(root.name);
+		if (kind === undefined) return;
+		if (ts.isArrayLiteralExpression(literal)) {
+			if (literal.elements.some(item => output(item) !== kind)) return;
+		} else if (!listMaps.has(literal) || mapKinds.get(literal) !== kind) return;
+		const aliases = [root], seen = new Set(), loops = [], pushes = [], indices = [], callbacks = [];
+		for (const declaration of aliases) {
+			if (!(declaration.parent.flags & ts.NodeFlags.Const) || listKind(declaration.name) !== kind ||
+				declaration.parent.parent.modifiers?.some(m => m.kind === K.ExportKeyword)) return;
+			const symbol = compiler.resolveSymbol(declaration.name);
+			if (symbol?.declarations?.length !== 1 || seen.has(symbol)) return;
+			seen.add(symbol);
+			for (const use of uses.get(symbol) ?? []) {
+				const target = outer(use), access = target.parent;
+				if (binding(access) && access.initializer === target) {
+					aliases.push(access);
+					continue;
+				}
+				if (ts.isForOfStatement(access) && !access.awaitModifier && access.expression === target) {
+					loops.push(access);
+					continue;
+				}
+				if (access.expression !== target || chainRead(access) ||
+					!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return;
+				const key = keyOf(access), prop = outer(access), parent = prop.parent;
+				if (asserted(parent) || ts.isDeleteExpression(parent)) return;
+				if (key === 'map' || key === 'reduce') {
+					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) ||
+						parent.expression !== access || !callback(parent, kind)) return;
+					callbacks.push(parent);
+					continue;
+				}
+				if (key === 'push' || key === 'pop' || key === 'at') {
+					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) || parent.expression !== access ||
+						parent.arguments.some(ts.isSpreadElement)) return;
+					if (key === 'push') {
+						if (parent.arguments.some(arg => output(arg) !== kind)) return;
+						if (parent.arguments.length === 1) pushes.push(parent);
+					}
+					continue;
+				}
+				if (key !== 'length') {
+					if (!ts.isElementAccessExpression(access) || output(access.argumentExpression) === undefined) return;
+					indices.push(access);
+				}
+				if (!ts.isAssignmentTarget(prop)) continue;
+				const expected = key === 'length' ? 6 : kind;
+				if (ts.isBinaryExpression(parent) && parent.left === prop && !ts.isAssignmentTarget(parent)) {
+					if (parent.operatorToken.kind === K.EqualsToken && output(parent.right) === expected) continue;
+					// Compound numeric operations explicitly convert back to the
+					// original left kind before storing, even after promotion.
+					const op = machine.report.operations.get(parent);
+					if (op?.left && machine.kind(op.left) === expected) continue;
+				}
+				if (!update(parent) || output(access) !== expected) return;
+			}
+		}
+		lists.set(literal, kind);
+		for (const loop of loops) listLoops.set(loop, kind);
+		for (const access of indices) reads.set(access, kind);
+		for (const push of pushes) listPushes.add(push);
+		for (const call of callbacks) {
+			if (call.expression.name.text === 'reduce') {
+				listReductions.set(call, kind);
+				continue;
+			}
+			listMaps.set(call, kind);
+			const access = outer(call).parent, target = mapKinds.get(call);
+			if (ts.isPropertyAccessExpression(access) && access.name.text === 'reduce' && !chainRead(access) &&
+				ts.isCallExpression(access.parent) && access.parent.expression === access && callback(access.parent, target)) {
+				lists.set(call, target);
+				listReductions.set(access.parent, target);
+			}
+		}
+	}
+	for (const root of roots) prove(root);
+	return { lists, listLoops, reads, listPushes, listMaps, listReductions };
+}
+
 // A layout is only an allocation hint. FIELD_GET/SET additionally require a
 // closed family of concrete allocations, stable data descriptors and exact
 // values on every write. Never derive that proof from a structural annotation.

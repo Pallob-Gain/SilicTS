@@ -15,13 +15,17 @@ export class BindingRegistry {
 	nativeSources = new Set();
 	records = Object.create(null);
 	#issued = new WeakMap();
-	constructor(program, checker, { natives, resources, methods, callbacks }) {
+	constructor(program, checker, { natives, resources, methods, callbacks, nativeProjections }) {
 		const resolve = symbol => symbol?.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 		const verifiedSources = new Set();
 		const sourceFor = descriptor => {
 			const source = program.getSourceFile(descriptor.source);
 			if (source && !verifiedSources.has(source)) {
-				if (source.text !== fs.readFileSync(descriptor.source, 'utf8'))
+				// A preview projection must match both the original on disk and
+				// the exact generated declaration seen by TypeScript.
+				const raw = fs.readFileSync(descriptor.source, 'utf8');
+				const projection = nativeProjections?.get(descriptor.source);
+				if (projection ? projection.original !== raw || projection.text !== source.text : source.text !== raw)
 					throw new Error('Native binding source contents were replaced: ' + descriptor.source);
 				verifiedSources.add(source);
 			}

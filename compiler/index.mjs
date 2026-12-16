@@ -33,7 +33,8 @@ import { BindingRegistry } from './bindings.mjs';
 import { CallbackContracts } from './callback-contracts.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { FontAssets, fontSourceBrand } from './fonts.mjs';
-import { compilerLibraries } from './libraries.mjs';
+import { compilerLibraries, machineLibraryFiles } from './libraries.mjs';
+import { hostWordBits } from './native-signatures.mjs';
 import { DYNAMIC_STYLE, STYLE_CHOICES, encodeStyle, resolveColor, styleBindingCode, styleCode, styleSelectsBold } from './widget-records.mjs';
 import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../hardware/catalog.mjs';
 import { selectSdk } from './sdk-selection.mjs';
@@ -41,7 +42,9 @@ import { installMachineDeclarations, numericRepresentation } from './numeric-rep
 import { analyzeTypeFlow } from './typeflow.mjs';
 import { referenceCycleWarnings } from './reference-cycles.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
-import { machineDiagnostics } from './source-check.mjs';
+import { machineReport } from './source-check.mjs';
+import { NumericEmission } from './numeric-emission.mjs';
+import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
 
 const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
@@ -74,7 +77,8 @@ function throwSourceDiagnostics(diagnostics) {
 
 export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion, numerics, sdkDirectory: directory,
 	projectRoot, numericWarnings, warningsAsErrors } = {}) {
-	if (packageVersion !== undefined && packageVersion !== 37 && packageVersion !== 38)
+	const machine = packageVersion === MACHINE_PACKAGE_VERSION && numerics === 'machine' && directory !== undefined;
+	if (!machine && packageVersion !== undefined && packageVersion !== 37 && packageVersion !== 38)
 		throw new Error('packageVersion must be 37 or 38');
 	assets = assetMode(assets);
 	fileName = path.resolve(fileName);
@@ -84,9 +88,11 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		for (const binding of libraries.natives) binding.source = catalog.source(binding.source);
 	}
 	const sourceModules = { ...catalog.sourceModules, ...libraries.modules };
-	const virtualFiles = new Map(Object.entries(files).map(([name, text]) => [path.resolve(path.dirname(fileName), name), text]));
+	let virtualFiles = new Map(Object.entries(files).map(([name, text]) => [path.resolve(path.dirname(fileName), name), text]));
 	virtualFiles.set(fileName, source);
 	rejectTrustedOverrides(virtualFiles, sdkDirectory);
+	const nativeProjections = machine ? new Map() : undefined;
+	if (machine) virtualFiles = machineLibraryFiles(libraries.project, virtualFiles, nativeProjections);
 	const options = { strict: true, noImplicitOverride: true, noImplicitReturns: true, exactOptionalPropertyTypes: true,
 		noEmit: true, allowJs: true, checkJs: true, maxNodeModuleJsDepth: 32, target: ts.ScriptTarget.ES2022,
 		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -120,7 +126,11 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 			: originalGetSourceFile(name, languageVersion, onError, shouldCreateNewSourceFile);
 	installExceptionTypeProjection(host);
 	if (numerics === 'machine') installMachineDeclarations(host, sdkDirectory);
-	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']);
+	// The machine SDK imports implementation files from native declaration
+	// modules. Root the globals and resolve each dependency through its import.
+	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>
+		!machine || path.dirname(path.resolve(file)) === sdkDirectory ||
+		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
 	const diagnostics = ts.getPreEmitDiagnostics(program);
 	// Keep semantic errors from TypeScript. In the isolated N1 preview
@@ -132,26 +142,40 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		ts.isFunctionDeclaration(statement) && statement.name?.text === 'App' && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword));
 	if (legacy) throw new Error(`${fileName}: an entry that exports App is a component module; compile its main.ts bootstrap, which calls render(App, { display }). Direct App.tsx packages (UVM1) are no longer produced`);
 	const compiler = new BootstrapCompiler(sourceFile, program.getTypeChecker(), program, target, assets, {
-		...catalog, sourceModules, natives: [...catalog.natives, ...libraries.natives],
+		...catalog, sourceModules, nativeProjections, natives: [...catalog.natives, ...libraries.natives],
 	});
 	// Runtime representations are proved from source and exact binding identities.
 	// Stage P reachability facts alone never authorize removing a native guard.
 	const nativeSymbols = [...compiler.sdk.natives.keys(), ...compiler.sdk.resources.keys(),
 		...compiler.sdk.methods.keys(), ...compiler.sdk.callbacks.keys(), ...compiler.sdk.nativeMethods.keys()];
 	compiler.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics, nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
-	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
-		numerics,
-		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
-	});
-	const numeric = catalog.generated ? machineDiagnostics(program, catalog, compiler.builtins, fileName, {
-		projectRoot, pointer: compiler.profile.chip === 'desktop' ? 64 : 32,
+	const pointer = compiler.profile.chip === 'desktop' ? hostWordBits() : 32;
+	const report = catalog.generated && machineReport(program, catalog, compiler.builtins, fileName, {
+		projectRoot, pointer,
 		softwareDouble: compiler.profile.chip !== 'desktop',
 		...(numericWarnings !== undefined ? { numericWarnings } : {}),
 		...(warningsAsErrors !== undefined ? { warningsAsErrors } : {}),
-	}) : [];
+	});
+	const numeric = report?.diagnostics ?? [];
+	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
+		numerics, machineReport: machine ? report : undefined,
+		machineConsole: machine ? node => compiler.consoleKind(node) : undefined,
+		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
+	});
 	for (const diagnostic of numeric)
 		if (diagnostic.category === ts.DiagnosticCategory.Error) soundDiagnostics.push(diagnostic);
 	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
+	if (machine) {
+		if (!report?.kinds) throw new Error('UVM39 preview requires the generated machine SDK');
+		for (const node of report.adapters.keys())
+			compiler.fail(node, 'UVM39 preview requires matching callback signatures. Use an explicit adapter function.');
+		for (const [node, conversion] of report.conversions) {
+			if (conversion.mode === 'search' || (conversion.mode === 'copy' && conversion.from !== conversion.to))
+				compiler.fail(node, 'UVM39 preview cannot yet lower this numeric ' + conversion.mode + ' operation');
+		}
+		compiler.machine = new NumericEmission(report, pointer);
+		compiler.minimumVersion = MACHINE_PACKAGE_VERSION;
+	}
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
 	// The CLI always requests the current format. Low-level callers may
@@ -901,7 +925,17 @@ class BootstrapCompiler extends Compiler {
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
 			for (const [index, { parameter, register }] of parameters.entries()) {
 				if (fn.recordSignature?.params.has(index)) continue;
-				const value = parameter.initializer ? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
+				let value = parameter.initializer ? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
+				// Indirect array callbacks enter with opaque parameters. Narrow
+				// required numeric inputs once, before binding or capturing them.
+				if (this.machine?.report.callbacks.has(declaration) && !parameter.questionToken && !parameter.initializer) {
+					const type = this.machine.report.bindings.get(parameter);
+					if (type && this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(parameter), this.checker.getNumberType())) {
+						const kind = this.machine.kind(type);
+						value = fn.register(parameter);
+						fn.emit(OP.UNBOX, value, register, kind ? REP.U8 + kind - 1 : REP.NUMBER, parameter);
+					}
+				}
 				this.libraryLanguage.bindPattern(fn,parameter.name,value,false,parameter);
 				if (!fn.fixedRegisters && this.localClassTags?.has(parameter)) {
 					const local = fn.local(parameter.name);
@@ -1078,7 +1112,7 @@ class BootstrapCompiler extends Compiler {
 					this.isApiCall(init, '@uvm/ui', 'stateTuple') || this.isApiCall(init, '@uvm/ui', 'stateObject')) {
 				if (declarations.length !== 1) this.fail(statement, 'Declare each startup state in its own const statement');
 				this.stateDeclaration(statement);
-			} else if ((!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(declaration.initializer) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
+			} else if (!this.machine?.report.kinds.has(declaration.name) && (!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(declaration.initializer) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
 				const value = this.staticValue(init), symbol = this.resolveSymbol(declaration.name);
 				if (this.sdk.isHandle(value)) this.handles.set(symbol, value);
 				else this.staticValues.set(symbol, value);
@@ -1378,6 +1412,21 @@ class BootstrapCompiler extends Compiler {
 		}
 		return fn.loadConstant(this.staticRead(node), node);
 	}
+	// The ABI controls the value actually returned by a native library.
+	// Check it independently of the declaration before trusting its kind.
+	machineLibraryRep(binding, type, node, argument = false) {
+		if (!this.machine || binding.effect !== 'native-library') return;
+		const expected = type === 'number' || type === 'f64' ? 0 : this.primitiveLanguage.nameKind(type) || undefined;
+		const { kinds, conversions } = this.machine.report;
+		const actual = (argument && conversions.get(node)?.to) || kinds.get(node);
+		if (expected === undefined) {
+			if (actual) this.fail(node, `Native library ${binding.id} expects ${type}, received a numeric declaration`);
+			return;
+		}
+		if (!actual || this.machine.kind(actual) !== expected)
+			this.fail(node, `Native library ${binding.id} ${argument ? 'argument' : 'result'} requires ${type}`);
+		return expected === 0 ? REP.NUMBER : REP.U8 + expected - 1;
+	}
 	boundNativeCall(fn, binding, arguments_, node) {
 		if (fn.pure) this.fail(node, 'Reactive bindings cannot call console.log, log, GPIO or UART APIs');
 		if (binding.asynchronous === true) this.minimumVersion = Math.max(this.minimumVersion, 14);
@@ -1385,6 +1434,7 @@ class BootstrapCompiler extends Compiler {
 		if (!binding.options && arguments_.length !== binding.parameters.length) this.fail(node, 'Native call argument count does not match its binding');
 		for (let index = 0; !binding.options && index < arguments_.length; index++) {
 			const argument = arguments_[index], type = binding.parameters[index];
+			if (this.machineLibraryRep(binding, type, argument, true) !== undefined) continue;
 			if (Array.isArray(type)) {
 				if (!this.matchesBindingType(this.checker.getTypeAtLocation(argument),type)) this.fail(argument,`Native argument requires ${type.join(' or ')}`);
 			} else if ([...this.sdk.nativeTypes.values()].includes(type)) {
@@ -1416,7 +1466,12 @@ class BootstrapCompiler extends Compiler {
 			const primitive = Array.isArray(type) ? type.find(name => this.primitiveLanguage.nameKind(name) && (actualKind === this.primitiveLanguage.nameKind(name) || numericRepresentation(actual).like)) : type;
 			return fn.expression(argument, this.primitiveLanguage.nameKind(primitive));
 		});
-		return fn.callValues(OP.NATIVE_CALL, index, values, node);
+		const rep = this.machineLibraryRep(binding, binding.result, node);
+		const raw = fn.callValues(OP.NATIVE_CALL, index, values, node);
+		if (rep === undefined) return raw;
+		const result = fn.register(node);
+		fn.emit(OP.UNBOX, result, raw, rep, node);
+		return result;
 	}
 	nativeImport(binding, node) {
 		for (const requirement of binding.hardware ?? []) this.hardwareRequirements.add(requirement);
@@ -1700,7 +1755,7 @@ class FunctionCompiler {
 	// A read-only guard preserves the value and its register. A checked
 	// reference read (e.g. obj.field!++) must not re-evaluate its receiver.
 	checkPresent(input, value) {
-		if (this.compiler.packageVersion === 38) {
+		if (this.compiler.packageVersion >= 38) {
 			const node = unwrapValue(input, true);
 			if (ts.isNonNullExpression(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
 		}
@@ -1823,7 +1878,7 @@ class FunctionCompiler {
 		// A dead implicit return otherwise occupies a dedicated undefined slot
 		// in every typed frame. A patched branch may still enter this epilogue.
 		const last = this.instructions.at(-1)?.[0];
-		if (this.compiler.packageVersion === 38 && (last === OP.RETURN || last === OP.THROW) &&
+		if (this.compiler.packageVersion >= 38 && (last === OP.RETURN || last === OP.THROW) &&
 			!this.instructions.some(([op, , , target]) =>
 				(op === OP.JUMP || op === OP.JUMP_FALSE) && target === this.instructions.length) &&
 			!this.compiler.handlers.some(handler => handler.function === this.id)) return;
@@ -1946,13 +2001,16 @@ class FunctionCompiler {
 		} finally { this.sourceNode = previous; }
 	}
 	compileExpression(node, primitiveKind = 0, skipPrimitive = false) {
-		if (!skipPrimitive) {
+		if (!skipPrimitive && this.compiler.machine) {
+			const value = this.compiler.machine.expression(this, node);
+			if (value !== undefined) return value;
+		} else if (!skipPrimitive) {
 			if (ts.isCallExpression(node)) this.compiler.primitiveLanguage.checkCall(node);
 			const primitive = this.compiler.primitiveLanguage.expression(this, node, primitiveKind);
 			if (primitive !== undefined) return primitive;
 		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
-		node = unwrapValue(node, this.compiler.packageVersion === 38);
+		node = unwrapValue(node, this.compiler.packageVersion >= 38);
 		if (ts.isNonNullExpression(node)) {
 			// Optional built-in chains cache a receiver including its assertions.
 			const cached = this.expressionValues?.get(unwrap(node));
@@ -2133,7 +2191,7 @@ class FunctionCompiler {
 		for (const declaration of list.declarations) this.variable(declaration, !!(list.flags & ts.NodeFlags.Const));
 	}
 	discardExpression(node) {
-		node = unwrapValue(node, this.compiler.packageVersion === 38);
+		node = unwrapValue(node, this.compiler.packageVersion >= 38);
 		const assign = this.recordAssignments?.get(node);
 		if (assign) return assign();
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {

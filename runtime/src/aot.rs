@@ -15,6 +15,19 @@ use super::{execution::Machine, Package};
 
 /// Legacy ABI and the version of the raw public inspection IR.
 pub const ABI_VERSION: u32 = 8;
+
+/// Reuse the checked instruction grammar in the AOT structural pass.
+#[cfg(not(target_os = "espidf"))]
+pub fn valid_machine_primitive(operand: usize, registers: usize) -> bool {
+    use crate::typed::numeric_bytecode as n;
+    n::valid_primitive(n::VERSION, operand, registers)
+}
+
+#[cfg(not(target_os = "espidf"))]
+pub fn valid_machine_buffer(selector: usize, argc: usize) -> bool {
+    use crate::typed::numeric_bytecode as n;
+    n::valid_buffer(n::VERSION, selector, argc)
+}
 /// Additive registration contract for independently verified UVM38 code.
 /// This feature word is separate from the package's type-section flags.
 pub const TYPED_ABI_VERSION: u32 = 10;
@@ -885,6 +898,12 @@ impl Package {
                 .any(|op| op.opcode == 55 && (134..=138).contains(&op.b))
     }
 
+    /// Private draft format. Never infer it from instruction contents or user metadata.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_machine_numbers(&self) -> bool {
+        self.functions.first().is_some_and(|function| function.machine_numbers)
+    }
+
     /// Only the checked loader can supply the ABI v10 identity to the emitter.
     /// The fixed loader accepts a host-derived identity and cannot issue one.
     #[cfg(not(target_os = "espidf"))]
@@ -1167,6 +1186,11 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
         }
     }
     let mut hash = Identity(0xcbf29ce484222325, features & FEATURE_HEAP != 0);
+    // Identical instruction bytes can have different result representations.
+    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    if package.aot_machine_numbers() {
+        hash.bytes(b"UVMd");
+    }
     if features & FEATURE_TYPED != 0 {
         hash.number(TYPED_ABI_VERSION as usize);
         hash.number(features as usize);

@@ -1,0 +1,170 @@
+// SilicTS private machine package integration. Project license not selected.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP, REP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP as M } from '../compiler/numeric-bytecode.mjs';
+import { declarations } from '../tools/bindgen.mjs';
+import { previewSdk } from '../tools/numeric-codemod.mjs';
+import { instructionOffset, packageSections } from './package-sections.mjs';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-machine-program-'));
+after(() => fs.rmSync(root, { recursive: true, force: true }));
+const sdkDirectory = path.join(root, 'sdk');
+for (const [name, source] of previewSdk().files) {
+	const file = path.join(sdkDirectory, name);
+	fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, source);
+}
+function compile(source, fileName = path.join(root, 'main.ts')) {
+	const { binary, sourceMap } = compileSourceArtifact(source, {
+		fileName, sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 39,
+	});
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.readUInt16LE(4), 39);
+	assert.equal(binary.readUInt16LE(6), 39);
+	let signature = packageSections(binary).signatures;
+	const functions = new Map();
+	for (const { name, id } of sourceMap.functions) {
+		const first = instructionOffset(binary, id), arity = binary[signature];
+		const code = Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
+			const offset = first + 8 * pc, c = binary.readUInt32LE(offset + 4);
+			return { op: binary[offset], a: binary[offset + 1], b: binary.readUInt16LE(offset + 2), c,
+				selector: c >>> 8 & 255, kind: c & 255 };
+		});
+		const result = binary.readUInt16LE(signature + 2);
+		const parameters = Array.from({ length: arity }, (_, i) => binary.readUInt16LE(signature + 4 + i * 2));
+		functions.set(name, { result, parameters, code });
+		signature += 4 + arity * 2;
+	}
+	return name => functions.get(name);
+}
+function selects(code, op, kind) {
+	return code.some(ins => ins.op === OP.PRIMITIVE && ins.selector === op && ins.kind === kind);
+}
+
+test('machine artifact requires explicit opt-in and a generated SDK', () => {
+	for (const options of [{packageVersion:39}, {packageVersion:39, sdkDirectory}, {packageVersion:39, numerics:'machine'}])
+		assert.throws(() => compileSourceArtifact('const x = 3;', options), /packageVersion/);
+	assert.throws(() => compile('const x:number = 2;'), /instead of number/);
+	const { binary } = compileSourceArtifact('const x:number = 2;', { packageVersion: 38 });
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMc');
+});
+
+test('source types drive package contracts, integer loops, narrowing and checkpoint placement', () => {
+	const fn = compile(`
+		function sum(n:i32):u8 {
+			let total:i32=0;
+			for(let i=0; i<n; i++) total+=i;
+			return total;
+		}
+		console.log(sum(25));
+	`)('sum');
+	assert.equal(fn.result, REP.U8);
+	assert.deepEqual(fn.parameters, [REP.I32]);
+	assert.ok(selects(fn.code, M.LT, 6) && selects(fn.code, M.ADD, 6) && selects(fn.code, M.WRAP, 1));
+	assert.ok(fn.code.some(ins => ins.op === OP.JUMP && fn.code[ins.c].op === OP.POLL));
+	assert.ok(!fn.code.some(ins => [OP.LT, OP.ADD].includes(ins.op)));
+});
+
+test('an explicit f64 destination chooses double precision even with a single-precision argument', () => {
+	const body = compile(`
+		function narrow(x:f32):f32 {return Math.sqrt(x);}
+		function wide(x:f32):f64 {return Math.sqrt(x);}
+		console.log(narrow(2),wide(2));
+	`);
+	assert.ok(selects(body('narrow').code, M.SQRT, 9));
+	assert.ok(selects(body('wide').code, M.SQRT, 0));
+	assert.equal(body('wide').result, REP.NUMBER);
+});
+
+test('binary views distinguish element loads from explicit byte offsets', () => {
+	const { code } = compile(`
+		const bytes = new Uint8Array([42]);
+		const view = new DataView(new ArrayBuffer(8));
+		view.setUint32(0, bytes[0], true);
+		const floats = new PackedArray<f64>(1);
+		floats[0] = view.getUint32(0, true);
+		console.log(floats[0]);
+	`)('startup');
+	assert.deepEqual(code.filter(ins => ins.op === OP.BUFFER_OP && ins.b >= 58).map(ins => ins.b), [58, 72, 67]);
+});
+
+test('machine console formatting preserves u64 arithmetic beyond the exact range of binary64', () => {
+	const { code } = compile('const x:u64=0xffffffffffffffff; console.log(x+0);')('startup');
+	assert.ok(selects(code, M.ADD, 7));
+	assert.ok(!selects(code, M.CONVERT, 0));
+});
+
+test('binary width constants and inline array callbacks retain their machine result types', () => {
+	const body = compile(`
+		const a:i32[] = [1,2];
+		const b:i32[] = a.map((v,i)=>v+i);
+		const sum = b.reduce((s,v)=>s+v,0);
+		console.log(sum, new Uint8Array(8).BYTES_PER_ELEMENT+1);
+	`);
+	assert.ok(selects(body('startup').code, M.ADD, 6));
+	assert.throws(() => compile('const a:i32[]=[1,2]; const b:u8[]=a.map((v,i)=>v+i); console.log(b);'), /cannot change its numeric element/);
+});
+
+function install(type, abiVersion = 2) {
+	const project = path.join(root, type);
+	const dir = path.join(project, '.uvm', 'libraries', 'fixture');
+	fs.mkdirSync(dir, { recursive: true });
+	const binding = { format: 'uvm-native-binding-v1', id: 'fixture', module: '@silicts-libs/fixture', abiVersion,
+		exports: [{ name:'echo', id:'native.fixture.echo', version:1, parameters:[{ name:'x', type }], result:{ type } }] };
+	fs.writeFileSync(path.join(project, 'uvm.lock.json'), JSON.stringify({ format: 'uvm-libraries-v1',
+		libraries: [{ id: 'fixture', manifest: '.uvm/libraries/fixture/binding.json' }] }));
+	fs.writeFileSync(path.join(dir, 'binding.json'), JSON.stringify(binding));
+	const declaration = path.join(dir, 'index.d.ts');
+	fs.writeFileSync(declaration, declarations(binding));
+	return { fileName: path.join(project, 'main.ts'), declaration };
+}
+
+test('library ABI controls parameter conversion and checks opaque return values before arithmetic', () => {
+	const { fileName, declaration } = install('u8');
+	const source = `
+		import { echo } from '@silicts-libs/fixture';
+		function send(x:i32):i32 { return echo(x)+1; }
+		console.log(send(300));
+	`;
+	const { code } = compile(source, fileName)('send');
+	const call = code.findIndex(ins => ins.op === OP.NATIVE_CALL);
+	assert.ok(call > 0 && selects(code.slice(0,call), M.WRAP, 1));
+	assert.equal(code[call+1].op, OP.UNBOX);
+	assert.equal(code[call+1].b, code[call].a);
+	assert.equal(code[call+1].c, REP.U8);
+	assert.ok(selects(code.slice(call+2), M.ADD, 6));
+	fs.writeFileSync(declaration, 'export declare function echo(x:u8):u16;');
+	assert.throws(() => compile(source, fileName), /result requires u8/);
+});
+
+test('ABI1 potential integer precision loss is diagnosed before the native call', () => {
+	const { fileName, declaration } = install('number', 1);
+	assert.throws(() => compileSourceArtifact('import { echo } from "@silicts-libs/fixture"; echo(1);', {
+		fileName, sdkDirectory, numerics:'machine', packageVersion:39,
+		files: { [declaration]: 'export declare function echo(x:u8):u8;' },
+	}), /binding source contents were replaced/);
+	const { warnings } = compileSourceArtifact(`
+		import { echo } from '@silicts-libs/fixture';
+		function send(x:u64):f64 {return echo(x);}
+		console.log(send(18446744073709551615));
+	`, { fileName, sdkDirectory, target:'desktop', numerics:'machine', packageVersion:39 });
+	assert.ok(warnings.some(w => w.code === 98108));
+});
+
+test('library ABI1 number and ABI2 f64 import as binary64', () => {
+	for (const [kind, abi] of [['number', 1], ['f64', 2]]) {
+		const { fileName } = install(kind, abi);
+		const { code } = compile(`
+			import { echo } from '@silicts-libs/fixture';
+			function send(x:i32):f64 {return echo(x)+1;}
+			console.log(send(5));
+		`, fileName)('send');
+		assert.ok(code.some(ins => ins.op === OP.UNBOX && ins.c === REP.NUMBER));
+		assert.ok(selects(code, M.ADD, 0));
+	}
+});

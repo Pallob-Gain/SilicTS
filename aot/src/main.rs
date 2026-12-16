@@ -463,6 +463,9 @@ fn run() -> Result<(), String> {
             None,
         )
     };
+    if package.aot_machine_numbers() && options.registration.is_some() {
+        return Err("UVM39 machine preview is host only".into());
+    }
     if options.validate_fonts || options.fixed_firmware {
         let asset_package = options
             .asset_root

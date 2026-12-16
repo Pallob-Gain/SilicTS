@@ -17,6 +17,7 @@ const normalPath = path => resolve(path).replace(/\\/g, '/').toLowerCase();
 export class SoundTypes {
 	constructor(checker, options = {}) {
 		this.checker = checker;
+		this.machine = options.machineReport;
 		this.literalLanguage = new PrimitiveLanguage({ checker, profile: options.profile, target: options.target ?? 'esp32s3', sdk: true, minimumVersion: 0, fail: (_node, message) => { throw new Error(message); } });
 		this.primitiveFile = normalPath(options.primitiveFile ?? fileURLToPath(new URL('../sdk/primitives.d.ts', import.meta.url)));
 		this.trustedIntrinsics = options.trustedIntrinsics ?? new Map();
@@ -124,7 +125,7 @@ export class SoundTypes {
 	indexedType(object,index) {
 		if(index.kind==='union'){const items=index.items.map(item=>this.indexedType(object,item));return items.every(Boolean)?this.union(items):undefined;}
 		if(object.kind==='union'){const items=object.items.map(item=>this.indexedType(item,index));return items.every(Boolean)?this.union(items):undefined;}
-		if(['array','tuple'].includes(object.kind)&&index.kind==='number')return this.element(object,index.literal);
+		if(['array','tuple'].includes(object.kind)&&(index.kind==='number'||(this.machine && index.kind==='native' && index.name==='i32')))return this.element(object,index.literal);
 		if(object.kind==='object'&&['string','number'].includes(index.kind)&&index.literal!==undefined)return this.property(object,String(index.literal))?.value;
 	}
 	union(items) {
@@ -235,6 +236,15 @@ export class SoundTypes {
 		return result.length ? this.union(result) : { kind: 'undefined' };
 	}
 	expression(node, bindings = new Map(), seen = new Set()) {
+		const boundary = this.machine?.conversions?.get(node);
+		if (boundary && !boundary.mode && !boundary.writeBack) {
+			const source = this.type(this.checker.getTypeAtLocation(node), bindings);
+			const stored = part => part.kind === 'number' || part.kind === 'native'
+				? boundary.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: boundary.to }
+				: part;
+			if (source.kind === 'number' || source.kind === 'native') return stored(source);
+			if (source.kind === 'union') return this.union(source.items.map(stored));
+		}
 		node = unwrap(node);
 		if (!node) return { kind: 'undefined' };
 		if (!bindings.size && this.expressionCache.has(node)) return this.expressionCache.get(node);
@@ -567,7 +577,7 @@ export class SoundTypes {
 			return issue ?? this.assignable(target.args[2] ?? {kind:'undefined'},{kind:'undefined'},new Set(state),path+'iterator input: ') ?? (hidden?undefined:this.assignable({kind:'undefined'},completion ?? {kind:'undefined'},new Set(state),path+'iterator completion: '));
 		}
 		if (['array','tuple'].includes(source.kind) && target.kind==='object' && !target.nativeOrigin) {
-			const indices=target.type ? this.checker.getIndexInfosOfType(target.type) : [], index=indices.find(item=>numericRepresentation(item.keyType).exact);
+			const indices=target.type ? this.checker.getIndexInfosOfType(target.type) : [], index=indices.find(item=>numericRepresentation(item.keyType).exact || (this.machine && this.nativeKind(item.keyType)==='i32'));
 			const properties=target.type?.getProperties() ?? [];
 			if(!target.classType && !indices.length && !properties.length && !target.type?.getCallSignatures().length && !target.type?.getConstructSignatures().length)return;
 			if(index?.isReadonly && indices.length===1 && properties.every(item=>item.name==='length' && this.property(target,item.name)?.readonly) && !target.type.getCallSignatures().length && !target.type.getConstructSignatures().length) return this.assignable(this.element(source),this.type(index.type,target.substitutions),new Set(state),path+'readonly array-like element: ');
@@ -712,6 +722,12 @@ export class SoundTypes {
 		for (let index = 0; index < Math.min(sourceParameters.length, targetParameters.length); index++) {
 			const a = sourceParameters[index], b = targetParameters[index];
 			let sourceType = this.type(this.checker.getTypeOfSymbolAtLocation(a, a.valueDeclaration ?? a.declarations[0]), sourceBindings);
+			const parameter = a.valueDeclaration;
+			if (sourceType.kind === 'number' && parameter && !parameter.type &&
+				this.machine?.callbacks?.has(parameter.parent)) {
+				const kind = this.machine.bindings.get(parameter);
+				if (kind && kind !== 'f64') sourceType = { kind: 'native', name: kind };
+			}
 			if (a.valueDeclaration?.initializer) sourceType = this.union([sourceType, {kind:'undefined'}]);
 			const targetType = this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings);
 			const issue = this.assignable(targetType, sourceType, new Set(state), 'contravariant parameter: ');

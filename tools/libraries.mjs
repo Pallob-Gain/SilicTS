@@ -7,6 +7,7 @@ import { gunzipSync } from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 import { checkPlatformNeeds, libraryPlatformNeeds, nativeLibraries, SDK_LIBRARY_PREFIX } from '../compiler/libraries.mjs';
 import { declarations, discoverBindings, disposeSymbol, nativeType, wrappers } from './bindgen.mjs';
+import { hostWordBits, nativeWordType } from '../compiler/native-signatures.mjs';
 import { primitiveKind } from './native-numerics.mjs';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
@@ -134,9 +135,10 @@ function bindingTargets(targets,abiVersion) {
 	return [...new Set(targets)];
 }
 async function discoverForTargets(header,{clang,className,language,includeDirectories,defines,targets,abiVersion}) {
-	const numeric={abiVersion,wordBits:targets.includes('esp32s3')?32:process.arch==='ia32'?32:64,longBits:targets.includes('esp32s3')||process.platform==='win32'?32:64};
+	const wordBits=targets.includes('esp32s3') ? 32 : hostWordBits();
+	const numeric={abiVersion,wordBits,longBits:process.platform==='win32'?32:wordBits};
 	const discovered=discoverBindings(header,{clang:await clangPath(clang),className,language,includeDirectories,defines,numeric});
-	if(abiVersion===2&&targets.length>1&&discovered.exports.some(binding=>[...binding.parameters,binding.result].some(p=>/^(?:size_t|ssize_t|ptrdiff_t|uintptr_t|intptr_t)$/.test(p.cType)||(process.platform!=='win32'&&/\blong\b/.test(p.cType)&&!/long long/.test(p.cType)))))throw new Error('Target-sized native signatures require separate host and ESP32-S3 bindings');
+	if(abiVersion===2&&targets.length>1&&discovered.exports.some(binding=>[...binding.parameters,binding.result].some(p=>nativeWordType(p.cType)||(process.platform!=='win32'&&/\blong\b/.test(p.cType)&&!/long long/.test(p.cType)))))throw new Error('Target-sized native signatures require separate host and ESP32-S3 bindings');
 	return discovered;
 }
 export async function bindLibrary(project,{header,name,sources=[],className,language='c++',clang,includeDirectories=[],defines=[],targets=['host'],abiVersion=2,platformNeeds}) {

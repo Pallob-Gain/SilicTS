@@ -1003,6 +1003,7 @@ fn emit_llvm_reporting(
         out.push_str("declare ptr @uvm_aot_cursor_numbers(ptr, i32, i64, ptr)\n");
     }
     primitive::declarations(&mut out);
+    if program.machine_numbers() { scalar::machine::declarations(&mut out); }
     let operations = (0..=64).filter_map(operation_name).chain(typed_operations(program));
     for name in operations {
         let attr = if name == "panic" { " cold" } else { "" };

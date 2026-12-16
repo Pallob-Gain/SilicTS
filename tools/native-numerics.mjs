@@ -1,4 +1,5 @@
 // SilicTS exact native scalar bindings. Project license not yet selected.
+import { nativeWordType } from '../compiler/native-signatures.mjs';
 export const primitiveNames = ['u8','i8','u16','i16','u32','i32','u64','i64','f32','f64'];
 export function primitiveKind(name) { return primitiveNames.indexOf(name) + 1; }
 
@@ -44,9 +45,12 @@ export function exactNativeType(cType, desugared, {wordBits=64,longBits=process.
 		float:'f32',double:'f64','signed char':'i8','unsigned char':'u8',short:'i16','short int':'i16','signed short':'i16','signed short int':'i16',
 		'unsigned short':'u16','unsigned short int':'u16',int:'i32','signed int':'i32',unsigned:'u32','unsigned int':'u32',
 		'long long':'i64','long long int':'i64','signed long long':'i64','signed long long int':'i64','unsigned long long':'u64','unsigned long long int':'u64'};
-	let type=fixed[name];
-	if (['size_t','uintptr_t'].includes(name)) type=`u${wordBits}`;
-	else if (['ptrdiff_t','intptr_t','ssize_t'].includes(name)) type=`i${wordBits}`;
+	const word=nativeWordType(name);
+	let type=fixed[name.replace(/^std::/,'')];
+	if (word) {
+		if (wordBits !== 32 && wordBits !== 64) throw new Error('Native pointer width must be 32 or 64 bits');
+		type=word+wordBits;
+	}
 	else if (!type) {
 		const signedLong=/^(?:signed )?long(?: int)?$/;
 		const unsignedLong=/^unsigned long(?: int)?$/;

@@ -26,6 +26,7 @@ export function machineExpressions(validator, declarations, options) {
 	const { pointer = 32, builtins } = options;
 	const constant = createNumericConstantResolver(checker, { builtins });
 	const kinds = new Map(), conversions = new Map(), casts = new Map(), operations = new Map(), adapters = new Map();
+	const callbacks = new Set();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	const typeAt = node => checker.getTypeAtLocation(node);
 	const symbolOf = node => types.symbol(node);
@@ -238,10 +239,19 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function arrayElement(node, infer = false) {
 		node = unwrap(node);
+		if (ts.isCallExpression(node) && !arrayKinds.has(node) && ts.isPropertyAccessExpression(node.expression) &&
+			node.expression.name.text === 'map' && checker.isArrayType(typeAt(node))) {
+			// Only the builtin map projection below can establish a result
+			// width when TypeScript presents its arithmetic callback as number.
+			expression(node);
+		}
 		if (arrayKinds.has(node)) return arrayKinds.get(node);
 		const declaration = symbolOf(node)?.valueDeclaration;
-		if (declaration && !declaration.type && declaration.initializer && ts.isArrayLiteralExpression(declaration.initializer))
-			return arrayElement(declaration.initializer);
+		if (declaration && !declaration.type && declaration.initializer) {
+			const init = unwrap(declaration.initializer);
+			if (ts.isArrayLiteralExpression(init) || ts.isCallExpression(init) && declaration.parent.flags & ts.NodeFlags.Const)
+				return arrayElement(init);
+		}
 		if (ts.isArrayLiteralExpression(node)) {
 			const context = !infer && checker.getContextualType(node);
 			const to = context ? annotated(indexType(context)) : undefined;
@@ -289,6 +299,13 @@ export function machineExpressions(validator, declarations, options) {
 		const args = node.arguments ?? [];
 		const prop = ts.isPropertyAccessExpression(callee) && callee;
 		const name = prop && prop.name.text;
+		// The SDK console accepts a heterogeneous tuple. Its projected TS
+		// index type must not convert a wide expression to binary64.
+		if ((name === 'log' || name === 'error') && builtins?.value('console') &&
+			symbolOf(unwrap(prop.expression)) === builtins.value('console')) {
+			for (const arg of args) expression(arg);
+			return;
+		}
 		if (prop && builtins && symbolOf(unwrap(prop.expression)) === builtins.value('Math') &&
 			builtins.value('Math') && mathOps.has(name) && args.length) {
 			const param = args.find(parameterValue);
@@ -314,6 +331,11 @@ export function machineExpressions(validator, declarations, options) {
 				return result;
 			}
 		}
+		const arrayCallback = decl && builtins?.isOwnedSource(decl.getSourceFile()) &&
+			['Array','ReadonlyArray'].includes(decl.parent?.name?.text) &&
+			['map','filter','reduce'].includes(name) && args[0] && unwrap(args[0]);
+		const inline = arrayCallback && (ts.isFunctionExpression(arrayCallback) || ts.isArrowFunction(arrayCallback));
+		if (inline) callbacks.add(arrayCallback);
 		const accumulator = args[0] && (ts.isFunctionExpression(args[0]) || ts.isArrowFunction(args[0]))
 			? args[0].parameters[0] : undefined;
 		if (name === 'reduce' && decl && builtins?.isOwnedSource(decl.getSourceFile()) && bindings.has(accumulator)) {
@@ -324,6 +346,10 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const resolved = resolveNumericSignature(node, signature, signatureTools);
 		if (resolved.awaited || resolved.state) projected.set(node, resolved);
+		if (inline && name === 'map' && numeric(indexType(typeAt(node)))) {
+			const element = returns(arrayCallback);
+			if (element) arrayKinds.set(node, element);
+		}
 		if (resolved.copy) conversions.set(args[0], resolved.copy);
 		const params = signature.getParameters();
 		const owned = decl && builtins?.isOwnedSource(decl.getSourceFile());
@@ -575,8 +601,18 @@ export function machineExpressions(validator, declarations, options) {
 		if (code) report(node, code, code === 98020 ? 'Stored functions and overrides must have identical numeric signatures.'
 			: 'Numeric storage types differ. Copy the values or use the same numeric representation.');
 	}
+	// ABI1 generated declarations spell a binary64 parameter/result as
+	// "number". Restrict this exemption to direct slots on registered native
+	// symbols. The emitter cross-checks each use against the ABI descriptor.
+	function nativeAbiNumber(node) {
+		if (!node.getSourceFile().isDeclarationFile) return false;
+		const owner = node.parent;
+		const signature = ts.isParameter(owner) ? owner.parent : owner;
+		return owner.type === node && ts.isFunctionDeclaration(signature) && signature.name &&
+			builtins?.intrinsics.get(symbolOf(signature.name))?.kind === 'declaration';
+	}
 	function check(node) {
-		if (node.kind === ts.SyntaxKind.NumberKeyword && !js(node) && !(node.flags & ts.NodeFlags.JSDoc)) {
+		if (node.kind === ts.SyntaxKind.NumberKeyword && !js(node) && !(node.flags & ts.NodeFlags.JSDoc) && !nativeAbiNumber(node)) {
 			report(node, 98017, 'Choose int, uint, a fixed-width type, f32 or f64 instead of number.');
 		}
 		checkNumericConstraint(node, signatureTools);
@@ -655,5 +691,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { bindings, kinds, conversions, casts, operations, adapters, facts, constant, diagnostics: validator.diagnostics };
+	return { bindings, kinds, conversions, casts, operations, adapters, callbacks, facts, constant, diagnostics: validator.diagnostics };
 }

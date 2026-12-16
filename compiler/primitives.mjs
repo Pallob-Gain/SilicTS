@@ -27,6 +27,7 @@ export class PrimitiveLanguage {
 	constructor(compiler) { this.compiler = compiler; }
 	trusted(symbol) { return this.compiler.builtins.isPrimitiveSymbol(symbol); }
 	nameKind(name) {
+		if (this.compiler.machine && (name === 'usize' || name === 'isize')) return this.compiler.machine.kind(name);
 		if (name === 'usize') return this.compiler.profile?.chip?.id === 'esp32s3' || this.compiler.target !== 'desktop' ? 5 : 7;
 		if (name === 'isize') return this.compiler.profile?.chip?.id === 'esp32s3' || this.compiler.target !== 'desktop' ? 6 : 8;
 		return names.indexOf(name) + 1;
@@ -55,6 +56,7 @@ export class PrimitiveLanguage {
 		return 0;
 	}
 	functionReturn(fn, declaration) {
+		if (this.compiler.machine) return;
 		if (!declaration?.parameters || !declaration.body || declaration.asteriskToken) return;
 		const signature = this.compiler.checker.getSignatureFromDeclaration(declaration);
 		if (!signature) return;
@@ -78,6 +80,7 @@ export class PrimitiveLanguage {
 		return kinds.length && kinds.every(kind => kind && kind === kinds[0]) ? kinds[0] : 0;
 	}
 	checkNumberBoundary(target, source) {
+		if (this.compiler.machine) return;
 		if (!this.kind(source) || this.kind(target)) return;
 		const type = this.compiler.checker.getTypeAtLocation(target);
 		if (!this.typeKind(type) && numericRepresentation(type).like)
@@ -103,6 +106,11 @@ export class PrimitiveLanguage {
 		return type.isUnion() ? type.types.some(member => member.flags & ts.TypeFlags.StringLike) : !!(type.flags & ts.TypeFlags.StringLike);
 	}
 	kind(node, seen = new Set()) {
+		const machine = this.compiler.machine;
+		if (machine) {
+			const type = machine.report.kinds.get(node);
+			return type ? machine.kind(type) : 0;
+		}
 		if (!node || seen.has(node)) return 0;
 		seen.add(node); node = unparen(node);
 		const own = this.typeKind(this.compiler.checker.getTypeAtLocation(node));
@@ -207,7 +215,7 @@ export class PrimitiveLanguage {
 	}
 	reference(fn, node) {
 		node = unparen(node);
-		if (this.compiler.packageVersion === 38 && ts.isNonNullExpression(node)) {
+		if (this.compiler.packageVersion >= 38 && ts.isNonNullExpression(node)) {
 			const ref = this.reference(fn, node.expression);
 			return { get: () => fn.checkPresent(node, ref.get()), set: ref.set };
 		}
@@ -292,7 +300,7 @@ export class PrimitiveLanguage {
 			return fn.expression(node, 0, true);
 		return this.convert(fn, fn.expression(node, 0, true), kind, node);
 	}
-	boundary(fn, node, value) { return this.convert(fn, value, this.kind(node), node); }
+	boundary(fn, node, value) { return this.compiler.machine ? value : this.convert(fn, value, this.kind(node), node); }
 	stateValue(call) {
 		const kind = call.typeArguments?.length === 1 ? this.typeKind(this.compiler.checker.getTypeFromTypeNode(call.typeArguments[0])) : 0;
 		let value = unparen(call.arguments[0]);

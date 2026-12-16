@@ -801,6 +801,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			}
 			for (const [fn, sites] of boxSites) markBoxes(fn, sites, registers[fn.id]);
 		}
-		insertPolls(compiler);
 	}
+	// The machine preview shares the poll contract, but not the UVM38
+	// Number-only entry and leaf optimizations.
+	if (typedVersion(compiler.packageVersion)) insertPolls(compiler);
 }

@@ -183,6 +183,8 @@ enum Value {
     Heap(typed::heap::ObjRef),
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     List(Rc<typed::list::List>),
+    #[cfg(not(target_os = "espidf"))]
+    PrimitiveList(typed::list::PrimitiveList),
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     Symbol(u8),
     #[cfg(any(not(target_os = "espidf"), feature = "regexp-strings"))]
@@ -243,6 +245,8 @@ impl PartialEq for Value {
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             (Self::List(a), Self::List(b)) => Rc::ptr_eq(a, b),
+            #[cfg(not(target_os = "espidf"))]
+            (Self::PrimitiveList(a), Self::PrimitiveList(b)) => a.same(b),
             (Self::Map(a), Self::Map(b)) => Rc::ptr_eq(a, b),
             (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
             (Self::Iterator(a), Self::Iterator(b)) => Rc::ptr_eq(a, b),
@@ -368,6 +372,8 @@ impl Value {
             Self::Array(array) => format!("[Array length={}]", array.borrow().items.len()),
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             Self::List(list) => format!("[Array length={}]", list.len()),
+            #[cfg(not(target_os = "espidf"))]
+            Self::PrimitiveList(list) => format!("[Array length={}]", list.len()),
             Self::Map(_) => "[object Map]".into(),
             Self::Set(_) => "[object Set]".into(),
             Self::Iterator(_) => "[object Iterator]".into(),
@@ -809,6 +815,14 @@ const LATEST_PACKAGE_VERSION: usize = PACKAGE_MAGICS.len();
 /// Magic and both version fields of a complete `.uvm` package header.
 fn package_version(header: &mut Reader<'_>) -> Result<usize> {
     let magic = header.bytes(4)?;
+    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    if magic.as_slice() == b"UVMd" {
+        let version = typed::numeric_bytecode::VERSION;
+        if header.u16()? != version || header.u16()? != version {
+            return Err("unsupported machine package version or native ABI".into());
+        }
+        return Ok(version);
+    }
     let version = PACKAGE_MAGICS
         .iter()
         .position(|candidate| candidate[..] == magic[..])
@@ -818,6 +832,14 @@ fn package_version(header: &mut Reader<'_>) -> Result<usize> {
         return Err("unsupported package version or native ABI".into());
     }
     Ok(version)
+}
+
+// UVM39 permits storage code 10 for f64 fields, but the only runtime
+// representation of these values is Number (scalar ABI tag 11). Compare
+// the entire wire kind so reserved high bits still fail validation.
+#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+fn loaded_field_kind(version: usize, kind: usize) -> usize {
+    if version == typed::numeric_bytecode::VERSION && kind == 10 { 11 } else { kind }
 }
 
 /// Copy a checked package without its `elided` body ranges (instruction bytes,
@@ -1328,6 +1350,10 @@ impl Package {
             Some(&mut elided),
         )?;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
+        #[cfg(feature = "machine-preview")]
+        if package.aot_machine_numbers() {
+            return Err("UVM39 machine preview is host only".into());
+        }
         let image = fixed_image(&image_source, &elided)?;
         Ok((package, image))
     }
@@ -1632,7 +1658,9 @@ impl Package {
                     let mut fields = Vec::with_capacity(count);
                     let mut total = 0usize;
                     for _ in 0..count {
-                        let kind = reader.u8()? as u8;
+                        let kind = reader.u8()?;
+                        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+                        let kind = loaded_field_kind(version, kind.into()) as u8;
                         if kind == 13 && version < 38 {
                             return Err("mixed record layouts require UVM38".into());
                         }
@@ -1774,12 +1802,15 @@ impl Package {
                 }
                 let mut code = Vec::with_capacity(count);
                 for _ in 0..count {
-                    code.push(Instruction {
-                        opcode: reader.u8()?,
-                        a: reader.u8()? as usize,
-                        b: reader.u16()?,
-                        c: reader.u32()?,
-                    });
+                    let opcode = reader.u8()?;
+                    let a = reader.u8()? as usize;
+                    let b = reader.u16()?;
+                    let c = reader.u32()?;
+                    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+                    let c = if matches!(opcode, 73 | 74) {
+                        (loaded_field_kind(version, c >> 16) << 16) | (c & 0xffff)
+                    } else { c };
+                    code.push(Instruction { opcode, a, b, c });
                 }
                 (code, None)
             } else {
@@ -2564,6 +2595,9 @@ impl Package {
         if let Some(contracts) = _contracts {
             let external = external_entries(startup, &events, &bindings, on_data.as_deref(), hardware.as_ref());
             typed::verify_program(&functions, &constants, external, &contracts, version)?;
+            if version == typed::numeric_bytecode::VERSION {
+                native::exact::verify_machine_imports(&functions, &native_imports)?;
+            }
             for function in &mut functions {
                 function.prepare_final_moves();
                 function.prepare_suspensions();
@@ -2572,7 +2606,7 @@ impl Package {
         }
         Ok(Self {
             identity: if CHECK_CODE {
-                aot::Identity::Checked(aot::fingerprint, version == 38 && cfg!(not(target_os = "espidf")))
+                aot::Identity::Checked(aot::fingerprint, matches!(version, 38 | typed::numeric_bytecode::VERSION) && cfg!(not(target_os = "espidf")))
             } else {
                 aot::Identity::Fixed(fixed.unwrap().fingerprint, version == 38)
             },
@@ -3055,6 +3089,7 @@ fn verify_function_full(
                 version >= 13
                     && (!(130..=133).contains(&b) || version >= 32)
                     && (!matches!(b, 209..=217) || version >= 38)
+                    && (b != 219 || version == typed::numeric_bytecode::VERSION)
                     && (!(134..=139).contains(&b) && !(192..=199).contains(&b) || version >= 33)
                     && (b < 200 || version >= 34)
                     && (b < 160 || version >= 14)
