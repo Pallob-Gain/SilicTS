@@ -953,6 +953,11 @@ verified package and checks the following:
   except the guard's `uvm_aot_byte_window` query (only in the preheader
   block, once per window leaf), and use no tick, budget dispatch, strict
   copy or speculative read;
+- the two argument forms of a [fixed indexed read](#fixed-indexed-reads)
+  count as the same operation only at matching result sites, with the same
+  receiver, flags and output. The i64 operand must come from the original
+  index register's reported integer shadow. A 32-bit shadow requires sign
+  extension. The binary64 fallback retains the original call;
 - checkpoints, position stores and charges appear once per version;
 - per iteration, the integer versions perform no binary64 addition,
   subtraction or ordered comparison (`__adddf3`, `__subdf3`, `__ltdf2`,
@@ -1156,6 +1161,17 @@ collection decision. A window that bypasses the earlier helper cannot establish
 this fact. Calls, mutation, unclassified operations, resumes and handler entries
 must reestablish freshness. The hint never skips a quota check, scheduler
 checkpoint, cancellation observation, argument check or assignment.
+
+## Fixed Math calls
+
+Typed applications use a separate entry for each of selectors 99,
+103–111 and 114–115. The verified selector fixes the argument count.
+`imul` and `parseInt` take two source registers. The other entries take one
+and ignore the second register field. Poll before fetching inputs, fetch
+both before conversion and assign only after success. The interpreter and
+native entry use the same conversion and arithmetic definitions. A frozen
+receiver retains its error path. The builder's existing feature gates
+still exclude unselected math groups from firmware.
 
 ## Fixed indexed reads
 

@@ -2836,6 +2836,15 @@ impl Registry {
 // arms stay out of line there so the linked Rust names show what remains.
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math")))]
 fn math(op: usize, args: &[&Value]) -> Result<Value> {
+    math_value(op, args)
+}
+
+// One implementation of numeric conversions, signed zero and argument
+// order. The fixed caller supplies a constant selector and a tiny slice.
+// Leave libm and parsing kernels out of line in firmware.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math")))]
+#[inline(always)]
+pub(super) fn math_value(op: usize, args: &[&Value]) -> Result<Value> {
     if op == 112 {
         return Ok(Value::Bool(match args[0] {
             Value::Number(v) => v.is_finite(),

@@ -1348,6 +1348,37 @@ impl Machine<'_> {
         }
     }
 
+    // The verified selector fixes the exact arity. Fetch both inputs
+    // before converting either and before replacing an aliased destination.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math")))]
+    #[inline(always)]
+    pub(super) fn fixed_math<const OP: usize>(
+        &mut self, destination: usize, first: usize, second: usize,
+    ) -> i32 {
+        let dst = self.gc_operand(destination);
+        #[allow(unused_mut)]
+        let mut compute = || -> Result<Value> {
+            let left = register(&self.registers, first)?;
+            let pair;
+            let args = if matches!(OP, 110 | 114) {
+                pair = [left, register(&self.registers, second)?];
+                &pair[..]
+            } else {
+                std::slice::from_ref(&left)
+            };
+            #[cfg(feature = "threading")]
+            if matches!(left, Value::Frozen(_)) {
+                // The general error path may need to materialize a frozen receiver.
+                return self.native.values.operation(OP, args, 0);
+            }
+            values::math_value(OP, args)
+        };
+        match compute().and_then(|value| self.assign(dst, value)) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     // The selector is constant in each fixed entry. Buffer accesses do
     // not allocate and never require a general argument window.
     #[inline(always)]
@@ -3946,6 +3977,54 @@ mod accounting_tests {
         object.borrow_mut().properties.dictionary()[0].accessor = true;
         trap(&mut native, 73, operand);
         trap(&mut native, 74, operand);
+    }
+
+    #[test]
+    fn fixed_math_preserves_argument_order_and_original_result_bits() {
+        type Entry = unsafe extern "C" fn(*mut aot::Context, u32, u32, u32) -> i32;
+        let cases: &[(usize, Entry)] = &[
+            (99, aot::uvm_aot_math_round),
+            (103, aot::uvm_aot_math_sqrt),
+            (104, aot::uvm_aot_math_sign),
+            (105, aot::uvm_aot_math_sin),
+            (106, aot::uvm_aot_math_cos),
+            (107, aot::uvm_aot_math_tan),
+            (108, aot::uvm_aot_math_log),
+            (109, aot::uvm_aot_math_exp),
+            (110, aot::uvm_aot_math_imul),
+            (111, aot::uvm_aot_math_clz32),
+            (114, aot::uvm_aot_math_parse_int),
+            (115, aot::uvm_aot_math_parse_float),
+        ];
+        for &(op, entry) in cases {
+            let arity = if matches!(op, 110 | 114) { 2 } else { 1 };
+            assert!(values::valid_value_operation(op, arity));
+            assert!(!values::needs_storage_budget(op));
+            for input in [
+                Value::Number(-0.0), Value::Number(-0.5), Value::Number(1.25),
+                Value::Number(f64::from_bits(0x7ff8000000000001)), Value::Number(f64::INFINITY),
+                Value::String("-42.125".into()), Value::Bool(false),
+            ] {
+                with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+                    machine.assign(0, input.clone()).unwrap();
+                    machine.assign(1, Value::Number(10.0)).unwrap();
+                    let expected = machine.perform::<55>(2, op, arity << 16);
+                    let failure = machine.error.take();
+                    let actual = unsafe { entry((machine as *mut Machine<'_>).cast(), 0, 0, 1) };
+                    assert_eq!(actual, expected, "selector {op}");
+                    if expected == OK {
+                        let bits = |v: &Option<Value>| match v {
+                            Some(Value::Number(n)) => n.to_bits(),
+                            _ => panic!("math returned a non-number"),
+                        };
+                        assert_eq!(bits(&machine.registers[0]), bits(&machine.registers[2]), "selector {op}");
+                    } else {
+                        assert!(matches!((failure, machine.error.take()),
+                            (Some(ExecutionError::Trap(a)), Some(ExecutionError::Trap(b))) if a == b));
+                    }
+                });
+            }
+        }
     }
 
     #[test]

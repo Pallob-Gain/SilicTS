@@ -351,3 +351,26 @@ async function verifyControl(emitter, dir) {
 	assert.equal(result.status, 0, result.stderr);
 	return readFile(control, 'utf8');
 }
+
+test('an integer shadow may replace only its matching binary64 indexed read', () => {
+	for (const helper of ['view_read', 'dataview_get', 'sequence_read']) {
+		for (const [reg, kind] of [[5, 'i32'], [3, 'i64']]) {
+			const number = '  %index_arg_16 = load double, ptr %r' + reg + '\n' +
+				'  %producer_16 = call i32 @uvm_aot_' + helper + '_number(ptr %ctx, i32 7, double %index_arg_16, i32 4, ptr %produced_bits)\n';
+			const read = '  %index_arg_16.iv.i = load ' + kind + ', ptr %ng1_s5_' + reg + '\n' +
+				(kind === 'i32' ? '  %ng1_index_16.i = sext i32 %index_arg_16.iv.i to i64\n' : '') +
+				'  %producer_16.i = call i32 @uvm_aot_' + helper + '(ptr %ctx, i32 7, i64 %' +
+				(kind === 'i32' ? 'ng1_index_16.i' : 'index_arg_16.iv.i') + ', i32 4, ptr %produced_bits)\n';
+			const source = control.replace('  %next_16 =', number + '  %next_16 =');
+			const emitted = guarded().replace('  %next_16 =', number + '  %next_16 =')
+				.replace('  %next_16_int =', read + '  %next_16_int =');
+			const verify = llvm => validateIntegerLoopIr({ llvm, control: source, report: report() });
+			assert.doesNotThrow(() => verify(emitted));
+			for (const bad of ['', read + read, read.replace('producer_16', 'producer_17'),
+				read.replace('i64 %', 'i64 %other_'), read.replace('i32 7,', 'i32 8,'),
+				read.replace('i32 4,', 'i32 5,'), read.replace('ng1_s5_', 'ng1_s6_'),
+				...(kind === 'i32' ? [read.replace('sext', 'zext')] : [])])
+				assert.throws(() => verify(emitted.replace(read, bad)), /Unverified integer index/);
+		}
+	}
+});

@@ -217,6 +217,53 @@ function calls(text) {
 	return new Set([...text.matchAll(/\bcall\b[^@\n]*@([\w.$-]+)\(/g)].map(match => match[1]));
 }
 
+// NG3 fixed reads have two ABI forms. Account for a rewritten call as
+// the original reader only after proving the same source register, PC,
+// selector, receiver, flags and output. Match each source use at most once.
+function versionCalls(text, original, owner) {
+	const call = /\bcall\b[^@\n]*@uvm_aot_(?:view_read|dataview_get|sequence_read)(?:_number)?\(/;
+	if (!call.test(text) && !call.test(original)) return calls(text);
+	const shape = /^%(producer|numeric)_(\d+)(\.i)? = call i32 @(uvm_aot_(?:view_read|dataview_get|sequence_read))(_number)?\(ptr %ctx, i32 (\d+), (double|i64) %([\w.]+), i32 (\d+), ptr %produced_bits\)(?:, !.*)?$/;
+	const expected = new Map();
+	const fail = () => { throw new Error('Unverified integer index in ' + owner.name); };
+	for (const line of original.split('\n')) {
+		if (!call.test(line)) continue;
+		const source = shape.exec(line.trim()) ?? fail();
+		const pc = source[2];
+		const nest = owner.nests.find(n => n.header <= Number(pc) && Number(pc) <= n.end);
+		expected.set(pc, { source, nest });
+		if (nest?.class === 'guarded') expected.set(pc + '.i', { source, nest });
+	}
+	const result = new Set();
+	for (const line of text.split('\n')) {
+		if (!call.test(line)) {
+			for (const name of calls(line)) result.add(name);
+			continue;
+		}
+		const [, role, pc, suffix = '', helper, number, receiver, type, arg, flags] = shape.exec(line.trim()) ?? fail();
+		const key = pc + suffix;
+		const { source, nest } = expected.get(key) ?? fail();
+		expected.delete(key);
+		if (role !== source[1] || helper !== source[4] || receiver !== source[6] || flags !== source[9]) fail();
+		result.add(helper + (source[5] ?? ''));
+		if (type === source[7] && arg === source[8] + suffix && number === source[5]) continue;
+		// The sole alternate spelling is a verified Number shadow in the
+		// integer copy. The guarded binary64 fallback must remain unchanged.
+		if (!nest || suffix !== (nest.class === 'guarded' ? '.i' : '') || number || type !== 'i64'
+			|| !source[5] || source[7] !== 'double' || source[8] !== 'index_arg_' + pc) fail();
+		const narrow = arg === 'ng1_index_' + pc + suffix;
+		const shadow = 'index_arg_' + pc + '.iv' + suffix;
+		if (!narrow && arg !== shadow) fail();
+		const kind = narrow ? 'i32' : 'i64';
+		const load = original.match(new RegExp('%index_arg_' + pc + ' = load double, ptr %r(\\d+)\\b'));
+		if (!load || !nest.shadows.includes('r' + load[1] + ':' + kind)
+			|| !text.includes('%' + shadow + ' = load ' + kind + ', ptr %ng1_s' + nest.header + '_' + load[1] + '\n')
+			|| narrow && !text.includes('%' + arg + ' = sext i32 %' + shadow + ' to i64\n')) fail();
+	}
+	if (expected.size) fail();
+	return result;
+}
+
 // Checkpoints carry their function id and PC; position stores carry a PC.
 function sites(text, fn, into = new Map()) {
 	const add = key => into.set(key, (into.get(key) ?? 0) + 1);
@@ -329,6 +376,8 @@ const tally = (operations, ranges, filter = () => true) => operations.filter(({ 
  *   retains no tick, budget dispatch, strict copy or speculative read; only a
  *   guarded nest's preheader block may add uvm_aot_byte_window, once per
  *   window leaf of its guard, and a preheader calls nothing else;
+ * - an indexed read can use the same operation's exact i64 entry only
+ *   when its index comes from the corresponding verified integer shadow;
  * - every checkpoint and position store of a guarded nest appears once per
  *   version with its original function id and PC, and none appears elsewhere;
  * - each version of a nest charges the same instructions at the same PCs;
@@ -391,7 +440,7 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 				throw new Error(`Integer loop preheader ${header} of ${owner.name} (fn ${id}) makes ${used} window queries for ${nest ? windowLeaves(nest) : 0} window leaves`);
 		}
 		const allowed = calls(definition.text);
-		for (const callee of calls(rest))
+		for (const callee of versionCalls(rest, definition.text, owner))
 			if (!allowed.has(callee) && !callee.startsWith('llvm.') && !outlined.has(callee))
 				throw new Error(`Integer loop version of ${owner.name} (fn ${id}) calls ${callee}, which its binary64 code does not`);
 		const guarded = owner.nests.filter(nest => nest.class === 'guarded').map(nest => [nest.header, nest.end]);

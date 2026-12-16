@@ -153,6 +153,19 @@ fn scalar_readers(program: &Program) -> std::collections::BTreeSet<&'static str>
 // operation and the argument register numbers at compile time.
 fn direct_value_name(selector: usize) -> Option<&'static str> {
     Some(match selector {
+        // Fixed-arity calls left outside the planned N1 inline Math set.
+        99 => "math_round",
+        103 => "math_sqrt",
+        104 => "math_sign",
+        105 => "math_sin",
+        106 => "math_cos",
+        107 => "math_tan",
+        108 => "math_log",
+        109 => "math_exp",
+        110 => "math_imul",
+        111 => "math_clz32",
+        114 => "math_parse_int",
+        115 => "math_parse_float",
         129 => "json_parse",
         209 => "json_parse_typed",
         210 => "json_decode",
@@ -220,7 +233,7 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
     (65..=u8::MAX)
         .filter(move |&op| used[op as usize])
         .filter_map(operation_name)
-        .chain((129..=218).filter(move |&op| reads[op]).filter_map(direct_value_name))
+        .chain((96..=218).filter(move |&op| reads[op]).filter_map(direct_value_name))
         .chain(fixed)
 }
 

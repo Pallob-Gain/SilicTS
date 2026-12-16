@@ -2399,6 +2399,47 @@ pub unsafe extern "C" fn uvm_aot_class_tag(ctx: *mut Context, dst: u32, source: 
     machine(ctx).class_tag(dst as usize, source as usize)
 }
 
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math")))]
+mod math_calls {
+    use super::{machine, Context};
+
+    macro_rules! entry {
+        ($name:ident, $selector:literal) => {
+            /// # Safety
+            /// The verified argument registers belong to the active frame.
+            /// See the module's native execution contract.
+            #[no_mangle]
+            pub unsafe extern "C" fn $name(ctx: *mut Context, dst: u32, first: u32, second: u32) -> i32 {
+                machine(ctx).fixed_math::<$selector>(dst as usize, first as usize, second as usize)
+            }
+        };
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-rounding")))]
+    entry!(uvm_aot_math_round, 99);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-sqrt")))]
+    entry!(uvm_aot_math_sqrt, 103);
+    entry!(uvm_aot_math_sign, 104);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-trig")))]
+    entry!(uvm_aot_math_sin, 105);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-trig")))]
+    entry!(uvm_aot_math_cos, 106);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-tan")))]
+    entry!(uvm_aot_math_tan, 107);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-log")))]
+    entry!(uvm_aot_math_log, 108);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-exp")))]
+    entry!(uvm_aot_math_exp, 109);
+    entry!(uvm_aot_math_imul, 110);
+    entry!(uvm_aot_math_clz32, 111);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-int")))]
+    entry!(uvm_aot_math_parse_int, 114);
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-math-parse-float")))]
+    entry!(uvm_aot_math_parse_float, 115);
+}
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-math")))]
+pub use math_calls::*;
+
 macro_rules! collection_build {
     ($name:ident, $selector:literal) => {
         /// # Safety

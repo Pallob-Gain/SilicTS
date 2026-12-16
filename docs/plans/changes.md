@@ -3940,3 +3940,9 @@ All 122 numeric tests passed together, including 23 exact warning fixtures with 
 Verified buffer and value reads can use selected native entries. Eligible scalar reads pass the index by value without a frame spill. Integer shadows preserve the high bits, and a wide unsigned value cannot turn into a relative index. The fallback preserves the original check and never replays a getter.
 
 The 46 focused Rust checks, typed reads, retained inheritance, helper census and balanced pairs passed. ES3C28P benchmark application images linked and verified at 640,304 bytes in production and 682,832 bytes in test mode. These sizes describe two build modes, with no board timing claim. Residual math selection is separate.
+
+### NG3.8 fixed Math and register-specific read verification (2026-12-16)
+
+Twelve fixed-arity numeric and parsing selectors now pass one or two input slots directly. The shared arithmetic definitions preserve signed zero, NaNs and conversion failures. The verifier checks both forms of an indexed read at each result site. It rejects a different receiver, width, register, extension, flags, missing site or duplicate read. The contributor rules cover outlined integer loops and their allowed calls.
+
+The 84 runtime comparisons, LLVM executor comparison and ten integer-loop checks passed. The same ES3C28P package linked and verified at 640,608 bytes in production (+304) and 683,168 bytes in test mode (+336). The speed-profile main and async checkpoint images linked and verified at 696,928 and 493,040 bytes. All are application image sizes. No MCU measurements were made in this step.
