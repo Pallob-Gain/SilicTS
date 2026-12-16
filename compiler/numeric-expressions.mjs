@@ -5,7 +5,7 @@ import ts from 'typescript';
 import { analyzeNumericRanges, numericAccessorNames } from './numeric-ranges.mjs';
 import { createNumericConstantResolver } from './numeric-constants.mjs';
 import { checkNumericConstraint, resolveNumericSignature } from './numeric-overloads.mjs';
-import { inferConstantBindings } from './numeric-assignment.mjs';
+import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
 import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
@@ -108,6 +108,18 @@ export function machineExpressions(validator, declarations, options) {
 	const bindings = guarded(undefined, () => inferConstantBindings(validator, declarations, {
 		constant, builtins, typeOf: leaf, inferUninitialized: true, contexts, seeds,
 	})) ?? new Map();
+	function fractionalWrite(node) {
+		const c = constant(node);
+		if (c) return c.family === 'floating' && !Number.isInteger(c.value);
+		if (!isFloat(expression(node))) return false;
+		const math = builtins?.value('Math');
+		return !integralExpression(node, constant, call => {
+			if (!math || !ts.isCallExpression(call)) return;
+			const callee = unwrap(call.expression);
+			if (ts.isPropertyAccessExpression(callee) && symbolOf(unwrap(callee.expression)) === math)
+				return callee.name.text;
+		}, arm => expression(arm));
+	}
 	function record(node, kind) {
 		if (kind && kind !== 'bool') kinds.set(node, kind);
 		return kind;
@@ -133,16 +145,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (declaredKind || decl.type || !decl.body) return declaredKind;
 		if (results.has(decl)) return results.get(decl);
 		results.set(decl, undefined);
-		const arms = [];
-		const collect = node => {
-			if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
-			if (ts.isReturnStatement(node)) {
-				if (node.expression) arms.push(node.expression);
-			} else ts.forEachChild(node, collect);
-		};
-		if (ts.isBlock(decl.body)) collect(decl.body);
-		else arms.push(decl.body);
-		const variants = arms.map(n => term(n)).filter(Boolean);
+		const variants = numericReturns(decl.body).map(n => term(n)).filter(Boolean);
 		const result = variants.length ? commonType(variants.map(t => typeof t === 'string' ? t : constantType(t)), { pointer }) : undefined;
 		results.set(decl, result);
 		return result;
@@ -241,8 +244,11 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isArrayLiteralExpression(node)) {
 			const context = !infer && checker.getContextualType(node);
 			const to = context ? annotated(indexType(context)) : undefined;
-			const items = node.elements.filter(e => !ts.isSpreadElement(e) && !ts.isOmittedExpression(e));
-			const terms = items.map(n => term(n, to)).filter(Boolean);
+			// An element copied from a spread contributes its actual storage
+			// kind to the common type. Break cycles in self-referential input.
+			arrayKinds.set(node, undefined);
+			const items = node.elements.filter(e => !ts.isOmittedExpression(e));
+			const terms = items.map(n => ts.isSpreadElement(n) ? arrayElement(n.expression) : term(n, to)).filter(Boolean);
 			const integerConstants = terms.length && terms.every(t => typeof t !== 'string' && t.family !== 'floating');
 			const kind = to ?? (integerConstants ? underlyingType(terms) : terms.length ? commonType(terms, { pointer }) : undefined);
 			arrayKinds.set(node, kind);
@@ -333,8 +339,7 @@ export function machineExpressions(validator, declarations, options) {
 			} else if (formal?.initializer && !formal.type) {
 				const initial = constant(formal.initializer);
 				if (initial && initial.family !== 'floating' && arg.getSourceFile() === formal.getSourceFile()) {
-					const c = constant(arg);
-					if (c ? c.family === 'floating' && !Number.isInteger(c.value) : isFloat(expression(arg)))
+					if (fractionalWrite(arg))
 						report(formal, 98016, 'A floating argument needs an explicit type on this integer default parameter.');
 				}
 				convert(arg, binding(formal));
@@ -551,14 +556,14 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isArrayLiteralExpression(node)) arrayElement(node);
 		if (ts.isFunctionLike(node) && node.body && !ts.isBlock(node.body)) {
 			const to = returns(node);
-			if (to) convert(node.body, to);
+			if (to) convert(node.body, to, { inferred: !signatureResult(node) });
 			else if (node.type) matchStorage(node.body, checker.getTypeFromTypeNode(node.type));
 		}
 		if (ts.isReturnStatement(node) && node.expression) {
 			const owner = ts.findAncestor(node, ts.isFunctionLike);
 			if (owner) {
 				const to = returns(owner);
-				if (to) convert(node.expression, to);
+				if (to) convert(node.expression, to, { inferred: !signatureResult(owner) });
 				else if (owner.type) matchStorage(node.expression, checker.getTypeFromTypeNode(owner.type));
 			}
 		}
@@ -571,8 +576,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (!initial || initial.family === 'floating') return;
 			for (const write of validator.assignments.get(symbolOf(node.name)) ?? []) {
 				if (!ts.isBinaryExpression(write)) continue;
-				const c = constant(write.right);
-				if (c ? c.family === 'floating' && !Number.isInteger(c.value) : isFloat(expression(write.right)))
+				if (fractionalWrite(write.right))
 					report(node, 98016, 'A floating write needs an explicit type on this integer default parameter.');
 			}
 		}

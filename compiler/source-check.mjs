@@ -10,7 +10,7 @@ import { readNumericConfig } from './numeric-config.mjs';
 import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
 /** Type-check only; no lowering, package generation, runtime execution or board access. */
 export function checkProject(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics, sdkDirectory,
-	entryFile, pointer, softwareDouble, ...policy } = {}) {
+	entryFile, target, pointer, softwareDouble, ...policy } = {}) {
 	const catalog = selectSdk(numerics, sdkDirectory), sdk = catalog.root;
 	rejectTrustedOverrides(virtualFiles, sdk);
 	const file = path.resolve(configFile);
@@ -42,7 +42,11 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	installExceptionTypeProjection(host);
 	if (numerics === 'machine') installMachineDeclarations(host, sdk);
 	const roots = sdkOnly ? parsed.fileNames.filter(name => inSdkDirectory(sdk, name)) : parsed.fileNames;
-	const program = ts.createProgram([...roots, path.join(sdk, 'lib/silicts.d.ts')], options, host);
+	// A project may list only its entry in files. In the generated SDK
+	// the primitive declarations are compiler inputs even with no imports.
+	const standard = [path.join(sdk, 'lib/silicts.d.ts')];
+	if (catalog.generated) standard.push(path.join(sdk, 'primitives.d.ts'));
+	const program = ts.createProgram([...roots, ...standard], options, host);
 	const ordinary = ts.getPreEmitDiagnostics(program);
 	if (ordinary.length && (!catalog.generated || program.getSyntacticDiagnostics().length)) return ordinary;
 	const checker = program.getTypeChecker();
@@ -58,11 +62,24 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	if (!catalog.generated || !builtins.type('int') || sdkOnly) return diagnostics;
 	const entry = entryFile ?? roots.find(name => !inSdkDirectory(sdk, name) && !program.getSourceFile(name)?.isDeclarationFile);
 	if (!entry) return diagnostics;
-	const settings = readNumericConfig(entry, path.dirname(file), policy);
-	if (settings.diagnostics.length) return diagnostics.concat(settings.diagnostics);
-	const report = previewMachineTypes(program, { ...sound, builtins, pointer, softwareDouble,
-		numericWarnings: settings.numericWarnings, warningsAsErrors: settings.warningsAsErrors });
-	return diagnostics.concat(report.diagnostics);
+	return diagnostics.concat(machineDiagnostics(program, catalog, builtins, entry, {
+		target, pointer, softwareDouble, projectRoot: path.dirname(file), ...policy }));
+}
+
+// Both development entry points use the same configuration and target.
+// Public applications retain the current source and package rules.
+export function machineDiagnostics(program, catalog, builtins, entry, {
+	projectRoot = path.dirname(entry), target, pointer, softwareDouble, ...policy
+} = {}) {
+	if (!catalog.generated || catalog.numerics !== 'machine' || !builtins.type('int')) return [];
+	const settings = readNumericConfig(entry, projectRoot, policy);
+	if (settings.diagnostics.length) return settings.diagnostics;
+	const desktop = (target ?? settings.target) === 'desktop';
+	return previewMachineTypes(program, {
+		numerics: catalog.numerics, primitiveFile: path.join(catalog.root, 'primitives.d.ts'), builtins,
+		pointer: pointer ?? (desktop ? 64 : 32), softwareDouble: softwareDouble ?? !desktop,
+		numericWarnings: settings.numericWarnings, warningsAsErrors: settings.warningsAsErrors,
+	}).diagnostics;
 }
 export function formatSourceDiagnostic(diagnostic) {
 	const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');

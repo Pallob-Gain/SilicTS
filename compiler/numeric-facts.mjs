@@ -42,8 +42,10 @@ export function join(...incoming) {
 	for (const state of states.slice(1)) {
 		for (const [place, a] of result) {
 			const fact = hull(a, state.get(place));
-			if (fact) result.set(place, fact);
-			else result.delete(place);
+			if (fact) {
+				if (a.origin && a.origin === state.get(place).origin) fact.origin = a.origin;
+				result.set(place, fact);
+			} else result.delete(place);
 		}
 	}
 	return result;
@@ -53,7 +55,7 @@ export function equal(a, b) {
 	if (a.size !== b.size) return false;
 	for (const [place, x] of a) {
 		const y = b.get(place);
-		if (!y || x.kind !== y.kind || x.lo !== y.lo || x.hi !== y.hi || x.factor !== y.factor ||
+		if (!y || x.kind !== y.kind || x.lo !== y.lo || x.hi !== y.hi || x.factor !== y.factor || x.origin !== y.origin ||
 			x.integral !== y.integral || x.mayNaN !== y.mayNaN || x.single !== y.single) return false;
 	}
 	return true;
@@ -95,6 +97,11 @@ export function comparison(op, a, b) {
 	if (op === '<=') return a.lo > b.hi ? false : !mayNaN && a.hi <= b.lo ? true : undefined;
 	const negative = op === '!=' || op === '!==';
 	if (a.hi < b.lo || a.lo > b.hi) return negative;
+	// The two intervals can overlap without sharing an integer, e.g.
+	// Uint8Array.includes(0.5). Comparisons never truncate the search key.
+	if ((!isFloat(a.kind) || a.integral || !isFloat(b.kind) || b.integral) &&
+		((isFloat(a.kind) && Math.ceil(a.lo) > Math.floor(a.hi)) ||
+		 (isFloat(b.kind) && Math.ceil(b.lo) > Math.floor(b.hi)))) return negative;
 	if (!mayNaN && a.lo === a.hi && b.lo === b.hi) return !negative;
 }
 

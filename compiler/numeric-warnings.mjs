@@ -1,6 +1,6 @@
 // SilicTS machine numeric warnings (§11). Project license not selected.
 import ts from 'typescript';
-import { convert, convertConstant, isFloat, mixedBitWarning, promote, ringSilent, storageType, typeFact } from './numeric-rules.mjs';
+import { convert, convertConstant, defaultType, isFloat, mixedBitWarning, promote, ringSilent, storageType, typeFact } from './numeric-rules.mjs';
 import { abs, comparison, contains, layout, max, width } from './numeric-facts.mjs';
 
 export const numericCategories = Object.freeze({
@@ -131,13 +131,43 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 		const item = conversions.get(node);
 		return typeof item === 'string' ? { to: item } : item;
 	};
+	// Follow arithmetic to its outermost destination. A storage kind which
+	// was inferred from the operation is not an explicit request for f64.
 	const lostPrecision = new Set();
+	function context(node) {
+		let typedDouble = false;
+		while (true) {
+			const conversion = destination(node);
+			if (conversion && conversion.mode !== 'common') return { node, conversion, typedDouble };
+			const parent = node.parent;
+			if (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== node) {
+				node = parent;
+				continue;
+			}
+			const op = operations.get(parent);
+			if (!op?.result || op.left !== node && op.right !== node) return { node, typedDouble };
+			const sibling = op.left === node ? op.right : op.left;
+			if (sibling && facts.get(sibling)?.kind === 'f64' && !constant(sibling)) typedDouble = true;
+			node = parent;
+		}
+	}
+	function doublePromotion(node, trigger, reason) {
+		const { node: expression, conversion, typedDouble } = context(node);
+		if (lostPrecision.has(expression)) return;
+		if (reason !== 'mixed' && (typedDouble || conversion?.to === 'f64' && !conversion.inferred)) return;
+		const detail = reason === 'mixed' ? "This calculation promotes 'f32' to software 'f64'. Convert the 'f64' operand to f32 if that precision is sufficient."
+			: "This calculation uses software 'f64'. Convert the integer operand to f32 or specify f64 explicitly.";
+		warn(trigger, 98115, detail);
+		if (messages.get(trigger)?.code === 98115) lostPrecision.add(expression);
+	}
 	function quotient(node, to, round) {
 		const origin = origins.get(node) ?? node;
 		const q = operations.get(origin);
 		if (!q || !quotientLoss(q) || constant(origin)) return;
 		if (round === 'floor' && q.a.lo >= 0n && q.b.lo > 0n) return;
-		warn(origin, 98113, explain(98113, q.result.kind, to, pointer));
+		const detail = round ? `The integer division already rounds toward zero, so Math.${round} has no effect. Convert an operand to f32 before dividing.`
+			: explain(98113, q.result.kind, to, pointer);
+		warn(origin, 98113, detail);
 	}
 	function silentRing(node) {
 		let current = node;
@@ -168,28 +198,38 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 		if (op === 'floor' || op === 'ceil' || op === 'round') quotient(left, op, op);
 		const kind = result.kind;
 		if (isFloat(kind)) {
-			if (b && !['min', 'max'].includes(op)) {
-				quotient(left, kind);
-				quotient(right, kind);
-			}
-			if (kind !== 'f64' || !softwareDouble || literal) continue;
+			if (literal) continue;
 			const operands = b ? [[a, left], [b, right]] : [[a, left]];
 			const typed = t => operands.some(([fact, n]) => fact.kind === t && !constant(n));
 			const real = operands.find(([, n]) => constant(n)?.family === 'floating');
-			const mixed = typed('f32') && typed('f64');
-			if (mixed || !typed('f64') && destination(node)?.to !== 'f64'
-				&& (real && operands.some(([fact]) => !isFloat(fact.kind))
-					|| (ts.isCallExpression(node) || op === '**') && operands.every(([fact]) => !isFloat(fact.kind)))) {
-				warn(real?.[1] ?? node, 98115, "This calculation uses software 'f64'. Convert the integer operand to f32 or specify f64 explicitly.");
-				lostPrecision.add(node);
+			// Operands of an arithmetic operation have no separate store.
+			// Common-type arms (including min/max) already have conversions.
+			if (b && op !== 'min' && op !== 'max') for (const [fact, operand] of operands) {
+				quotient(operand, kind);
+				if (messages.get(origins.get(operand) ?? operand)?.code === 98113) continue;
+				// A contextual f32 destination with an adapting decimal, e.g.
+				// moveTo(x - 12.5, y), requests FPU arithmetic (§2.5).
+				if (real && kind === 'f32' && !typed('f32')) continue;
+				const c = constant(operand);
+				const code = conversionWarning(fact, kind, { pointer, constant: c });
+				if (code === 98108 || code === 98123 || code === 98110)
+					conversionDiagnostic(operand, code, fact.kind, kind, c);
 			}
+			if (kind !== 'f64' || !softwareDouble) continue;
+			if (typed('f32') && typed('f64')) doublePromotion(node, node, 'mixed');
+			else if (!typed('f64') && real && operands.some(([fact]) => !isFloat(fact.kind)))
+				doublePromotion(node, real[1], 'decimal');
+			else if ((ts.isCallExpression(node) || op === '**') && operands.every(([fact]) => !isFloat(fact.kind)))
+				doublePromotion(node, node, 'integer');
 			continue;
 		}
 		const k = layout(kind, pointer);
 		if (op === '-' && !b && !k.signed && (a.lo !== 0n || a.hi !== 0n))
 			warn(node, 98117, `Negating a '${kind}' wraps. Convert to a signed type first.`);
-		if (['<<', '>>', '>>>'].includes(op) && (b.lo >= k.width || b.hi < 0n))
-			warn(right, 98116, `Shift count is outside 0..${k.width - 1} for '${kind}'. Check the count before shifting.`);
+		if (['<<', '>>', '>>>'].includes(op) && (b.lo >= k.width || b.hi < 0n)) {
+			const masked = b.lo === b.hi ? ` ${b.lo} becomes ${b.lo & BigInt(k.width - 1)}.` : '';
+			warn(right, 98116, `Shift count is outside 0..${k.width - 1} for '${kind}'.${masked} Check the count before shifting.`);
+		}
 		if ((op === '/' || op === '%') && b.lo === 0n && b.hi === 0n)
 			warn(right, 98118, 'This integer divisor is always 0. Supply a nonzero value.');
 		if (literal || silentRing(node)) continue;
@@ -200,8 +240,19 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 			}
 		}
 		const exact = proofs.get(node)?.exact;
-		if (exact && (exact.hi < k.lo || exact.lo > k.hi) && ['+', '-', '*', '<<'].includes(op))
-			warn(node, 98111, `This '${kind}' operation always wraps. Widen an operand before evaluating it.`);
+		if (exact && (exact.hi < k.lo || exact.lo > k.hi) && ['+', '-', '*', '<<'].includes(op)) {
+			const wrapped = k.signed ? BigInt.asIntN : BigInt.asUintN;
+			const detail = exact.lo === exact.hi ? ` ${exact.lo} becomes ${wrapped(k.width, exact.lo)}.` : '';
+			warn(node, 98111, `This '${kind}' operation always wraps.${detail} Widen an operand before evaluating it.`);
+		}
+	}
+	function conversionDiagnostic(node, code, from, to, c) {
+		if (c && [98102, 98106, 98108, 98110].includes(code)) {
+			const { value } = convertConstant(c, to, pointer);
+			const effect = code === 98106 ? 'is truncated or limited in' : code === 98108 ? 'is rounded in' : 'does not fit';
+			const fix = code === 98106 ? 'Round first or convert explicitly.' : 'Choose a wider type.';
+			warn(node, code, `The value ${c.text ?? c.value} ${effect} '${to}' and becomes ${value}. ${fix}`);
+		} else warn(node, code, explain(code, c && defaultType(c) || from, to, pointer));
 	}
 	for (const node of conversions.keys()) {
 		if (node.getSourceFile() !== file) continue;
@@ -225,10 +276,7 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 		}
 		if (!code || code === 98109 && lostPrecision.has(node)) continue;
 		if ([98108, 98123].includes(code) && messages.get(origins.get(node))?.code === 98113) continue;
-		if (code === 98102 || code === 98110) {
-			const { value } = convertConstant(c, to, pointer);
-			warn(node, code, `The value ${c.text ?? c.value} does not fit '${to}' and becomes ${value}. Choose a wider type.`);
-		} else warn(node, code, explain(code, a.kind, to, pointer));
+		conversionDiagnostic(node, code, a.kind, to, c);
 	}
 	return [...messages.values()].sort((a, b) => a.start - b.start || a.code - b.code);
 }

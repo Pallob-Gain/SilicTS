@@ -141,3 +141,20 @@ test('tryFrom may fail quietly and a fractional index warns before conversion', 
 	assert.deepEqual(r.diagnostics.map(d => [d.code, d.file.text.slice(d.start, d.start + d.length)]),
 		[[98111, '501'], [98121, '0.75']]);
 });
+
+test('integer defaults accept round-to-integer forms while rejecting fractional arguments and writes', () => {
+	for (const operand of ['Math.floor(x)', '-(Math.ceil(x))', 'flag ? Math.round(x) : 1', 'Math.trunc(x)']) {
+		const result = check('function f(x:f32,flag:boolean,n=0){n=' + operand + ';} function use(x:f32,flag:boolean){f(x,flag,' + operand + ');}');
+		assert.deepEqual(result.codes, [], operand);
+	}
+	for (const operand of ['Math.abs(x)', 'flag ? Math.ceil(x) : x', 'x', 'Math.floor(x) + 0.25'])
+		assert.ok(check('function f(n=0){} function use(x:f32,flag:boolean){f(' + operand + ');}').codes.includes(98016), operand);
+	assert.ok(check('function f(n=0){} function use(Math:{floor:(x:f32)=>f32},x:f32){f(Math.floor(x));}').codes.includes(98016));
+});
+
+test('spread operands contribute numeric storage to common array element inference', () => {
+	const r = check('function f(a:f32[],b:u16[]){const copy=[...a]; const mixed=[0,...a]; const both=[...b,...copy]; const narrow:u8[]=[...b]; const x=copy[0],y=mixed[0],z=both[0];}');
+	assert.deepEqual(r.codes, []);
+	for (const name of ['x', 'y', 'z']) assert.equal(r.bindings[name], 'f32', name);
+	assert.equal(r.diagnostics.filter(d => d.code === 98122).length, 1);
+});

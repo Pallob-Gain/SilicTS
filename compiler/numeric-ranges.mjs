@@ -43,17 +43,21 @@ export function numericAccessorNames(program) {
 		}
 		ts.forEachChild(node, visit);
 	}
-	for (const source of program.getSourceFiles()) if (!source.isDeclarationFile) visit(source);
+	for (const source of program.getSourceFiles()) visit(source);
 	return unsafe;
 }
 
 function scopes(source, symbol) {
 	const owners = new Map(), captured = new Set(), writes = new Set();
 	const bodies = [source], constants = new Map();
+	const protectedBlocks = [], modified = new Map();
 	function mark(target) {
 		target = unparen(target);
-		if (ts.isIdentifier(target)) writes.add(symbol(target));
-		else if (ts.isArrayLiteralExpression(target)) target.elements.forEach(mark);
+		if (ts.isIdentifier(target)) {
+			const id = symbol(target);
+			writes.add(id);
+			for (const block of protectedBlocks) block.add(id);
+		} else if (ts.isArrayLiteralExpression(target)) target.elements.forEach(mark);
 		else if (ts.isObjectLiteralExpression(target)) target.properties.forEach(mark);
 		else if (ts.isBinaryExpression(target)) mark(target.left);
 		else if (ts.isPropertyAssignment(target)) mark(target.initializer);
@@ -81,19 +85,35 @@ function scopes(source, symbol) {
 				constants.get(owner).push(BigInt(value));
 			}
 		}
+		const protectedBlock = ts.isBlock(node) && (ts.isCatchClause(node.parent) ||
+			ts.isTryStatement(node.parent) && node.parent.tryBlock === node);
+		if (protectedBlock) {
+			modified.set(node, new Set());
+			protectedBlocks.push(modified.get(node));
+		}
 		ts.forEachChild(node, child => walk(child, owner));
+		if (protectedBlock) protectedBlocks.pop();
 	}
 	walk(source, source);
-	return { captured, writes, bodies, constants };
+	return { captured, writes, bodies, constants, modified };
+}
+
+function container(node, checker, builtins) {
+	if (!builtins) return;
+	const type = checker.getTypeAtLocation(node);
+	if (type.flags & ts.TypeFlags.StringLike) return 'string';
+	if (builtins.isType(type, 'Array') || builtins.isType(type, 'ReadonlyArray')) return 'array';
+	const intrinsic = builtins.intrinsics.get(type.getSymbol());
+	if (intrinsic?.kind !== 'native-type') return;
+	const name = intrinsic.representation;
+	if (name === 'Map' || name === 'Set') return 'collection';
+	if (name === 'ArrayBuffer' || name === 'DataView') return 'storage';
+	if (name === 'Buffer' || name.endsWith('Array')) return 'array';
 }
 
 function trustedSize(node, checker, builtins) {
-	if (!builtins || !ts.isPropertyAccessExpression(node) ||
-		!['length', 'size', 'byteLength'].includes(node.name.text)) return false;
-	const type = checker.getTypeAtLocation(node.expression);
-	const intrinsic = builtins.intrinsics.get(type.getSymbol());
-	return intrinsic?.kind === 'native-type' || builtins.isType(type, 'Array')
-		|| builtins.isType(type, 'ReadonlyArray') || !!(type.flags & ts.TypeFlags.StringLike);
+	if (!ts.isPropertyAccessExpression(node) || !['length', 'size', 'byteLength'].includes(node.name.text)) return false;
+	return !!container(node.expression, checker, builtins);
 }
 
 // The numeric return type after a successful UTC access excludes invalid
@@ -113,7 +133,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 	const recorded = { facts, operations, proofs, origins };
 	const symbol = node => ts.isShorthandPropertyAssignment(node.parent)
 		? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
-	const { captured, writes, bodies, constants } = scopes(sourceFile, symbol);
+	const { captured, writes, bodies, constants, modified } = scopes(sourceFile, symbol);
 	const places = new Map(), roots = new Map(), immutable = new Map();
 	const kinds = new Map();
 	let owner, limits, flow = true, visits;
@@ -124,9 +144,43 @@ export function analyzeNumericRanges(sourceFile, options) {
 		}
 		return kinds.get(node);
 	}
+	// Read literal types from their source spelling. TypeScript rounds
+	// large integer literals to binary64 in its own type representation.
+	const literalBounds = new Map();
+	function literalFact(type, k) {
+		if (!type) return;
+		if (!literalBounds.has(k)) literalBounds.set(k, new Map());
+		const cache = literalBounds.get(k);
+		if (cache.has(type)) return cache.get(type);
+		cache.set(type, undefined);
+		let value;
+		if (ts.isLiteralTypeNode(type)) {
+			const c = constant(type);
+			if (c) value = singleton(convertConstant(c, k, pointer));
+		} else if (ts.isParenthesizedTypeNode(type)) value = literalFact(type.type, k);
+		else if (ts.isUnionTypeNode(type)) {
+			for (const part of type.types) {
+				const next = literalFact(part, k);
+				if (!next) return;
+				value = value ? hull(value, next) : next;
+			}
+		} else if (ts.isTypeReferenceNode(type)) {
+			let target = symbol(type.typeName);
+			if (target?.flags & ts.SymbolFlags.Alias) target = checker.getAliasedSymbol(target);
+			const decl = target?.declarations?.[0];
+			if (decl && ts.isTypeAliasDeclaration(decl)) value = literalFact(decl.type, k);
+		}
+		cache.set(type, value);
+		return value;
+	}
 	function full(node) {
 		const k = kind(node);
 		if (!k) return;
+		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+			const declared = symbol(ts.isIdentifier(node) ? node : node.name)?.valueDeclaration;
+			const literals = literalFact(declared?.type, k);
+			if (literals) return literals;
+		}
 		const base = typeFact(k, pointer);
 		if (!isFloat(k) && trustedSize(node, checker, builtins)) return { ...base, lo: 0n, hi: min(base.hi, 1048576n) };
 		if (!isFloat(k) && builtins && ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
@@ -167,20 +221,32 @@ export function analyzeNumericRanges(sourceFile, options) {
 	function invalidate(env, name) {
 		for (const loc of env.keys()) if (loc.names.length && (!name || loc.names.includes(name))) env.delete(loc);
 	}
-	function write(env, target, value) {
+	function indexed(node) {
+		const key = facts.get(node.argumentExpression);
+		return key && !isFloat(key.kind) && container(node.expression, checker, builtins) === 'array';
+	}
+	function write(env, target, value, source) {
 		target = unparen(target);
 		const loc = place(target);
 		if (ts.isIdentifier(target)) {
 			const root = symbol(target);
 			for (const key of env.keys()) if (key.root === root) env.delete(key);
 		} else if (ts.isPropertyAccessExpression(target)) invalidate(env, data(target) ? target.name.text : undefined);
-		else if (ts.isElementAccessExpression(target)) invalidate(env);
+		else if (ts.isElementAccessExpression(target)) invalidate(env, indexed(target) ? 'length' : undefined);
 		else env.clear(); // Destructuring or an unmodelled write.
 		// A property receiver is evaluated before its right-hand side. In
 		// p.a = (p = other, 0), the write targets the old p, not other.
 		// Retain only local stores and let a subsequent guard establish
 		// fresh facts for a property.
-		if (loc && value && !loc.names.length) env.set(loc, value);
+		if (loc && value && !loc.names.length) {
+			const decl = loc.root.valueDeclaration;
+			if (source && decl && !decl.type && !ts.getJSDocType(decl)) {
+				const origin = origins.get(source) ?? unparen(source);
+				if (operations.get(origin)?.op === '/') value = { ...value, origin };
+			}
+			env.set(loc, value);
+			return value;
+		}
 	}
 	function remember(node, value, proof) {
 		if (!value) return;
@@ -248,6 +314,9 @@ export function analyzeNumericRanges(sourceFile, options) {
 		if (!id) evaluate(node.expression, env);
 		const args = node.arguments.map(x => evaluate(x, env));
 		if (!id) {
+			const callee = unparen(node.expression);
+			if (args[0] && ts.isIdentifier(callee) && builtins?.isGlobal(callee, 'String'))
+				operations.set(node, { op: 'text', left: node.arguments[0] });
 			invalidate(env);
 			return;
 		}
@@ -284,9 +353,14 @@ export function analyzeNumericRanges(sourceFile, options) {
 				if (!data(node)) invalidate(env);
 			}
 			const key = place(node);
-			if (key && env.has(key)) return env.get(key);
-			if (key && !key.names.length && !writes.has(key.root)) return immutable.get(key.root);
-			return;
+			if (!key) return;
+			const value = env.get(key) ?? (!key.names.length && !writes.has(key.root) ? immutable.get(key.root) : undefined);
+			if (!value?.origin) return value;
+			// Origin belongs to this read, not the declaration. A later store
+			// or a join with an unrelated value ends this proof.
+			const { origin, ...fact } = value;
+			origins.set(node, origin);
+			return fact;
 		}
 		if (ts.isBinaryExpression(node)) {
 			const op = token(node);
@@ -304,7 +378,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 			const b = evaluate(node.right, env);
 			if (op === '=') {
 				const stored = cast(b, kind(node.left), pointer);
-				write(env, node.left, stored);
+				write(env, node.left, stored, node.right);
 				return stored;
 			}
 			if (ts.isAssignmentOperator(node.operatorToken.kind)) {
@@ -345,7 +419,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 		}
 		ts.forEachChild(node, child => { if (!ts.isTypeNode(child)) evaluate(child, env); });
 		if (ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isNewExpression(node)
-			|| ts.isTaggedTemplateExpression(node) || ts.isElementAccessExpression(node)
+			|| ts.isTaggedTemplateExpression(node) || ts.isElementAccessExpression(node) && !indexed(node)
 			|| ts.isSpreadElement(node) || ts.isSpreadAssignment(node)) invalidate(env);
 	}
 	function evaluate(node, env) {
@@ -354,6 +428,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 		facts.delete(node);
 		proofs.delete(node);
 		operations.delete(node);
+		origins.delete(node);
 		const value = expr(node, env);
 		// An optional chain may skip argument or index evaluation completely.
 		if (ts.isOptionalChain(node)) env.clear();
@@ -368,11 +443,12 @@ export function analyzeNumericRanges(sourceFile, options) {
 		if (key) {
 			const limited = refine(a, op, b, truth);
 			if (!limited) return false;
-			env.set(key, limited);
+			const origin = env.get(key)?.origin;
+			env.set(key, origin ? { ...limited, origin } : limited);
 			return true;
 		}
 		const proof = operations.get(node);
-		if (!proof || !['-', '+', 'abs'].includes(proof.op)) return true;
+		if (!proof || proof.write || !['-', '+', 'abs'].includes(proof.op)) return true;
 		const input = place(proof.left);
 		if (!input || proof.b && (proof.b.lo !== proof.b.hi || !constant(proof.right))) return true;
 		const bounded = refine(a, op, b, truth);
@@ -420,8 +496,10 @@ export function analyzeNumericRanges(sourceFile, options) {
 				env.set(key, { ...a, mayNaN: false, lo: max(a.lo, -bound), hi: min(a.hi, bound) });
 			}
 		} else if (ts.isBinaryExpression(node) && ['===', '!=='].includes(token(node)) && truth === (token(node) === '!==')) {
-			const x = unparen(node.left), y = unparen(node.right);
-			if (ts.isCallExpression(x) && resolveCall(x)?.mode === 'tryFrom' && builtins.isGlobal(y, 'undefined')) {
+			const left = unparen(node.left), right = unparen(node.right);
+			const [x, y] = ts.isCallExpression(left) ? [left, right] : [right, left];
+			if (ts.isCallExpression(x) && x.arguments.length === 1 && resolveCall(x)?.mode === 'tryFrom'
+				&& ts.isIdentifier(y) && builtins.isGlobal(y, 'undefined')) {
 				const arg = x.arguments[0], a = facts.get(arg), key = place(arg);
 				const k = typeFact(resolveCall(x).to, pointer);
 				if (key && a && !isFloat(k.kind)) {
@@ -464,13 +542,10 @@ export function analyzeNumericRanges(sourceFile, options) {
 		for (const decl of list.declarations) {
 			const fact = evaluate(decl.initializer, env);
 			const value = cast(fact, kind(decl.name), pointer);
-			write(env, decl.name, value);
-			if (value && ts.isIdentifier(decl.name)) {
+			const stored = write(env, decl.name, value, decl.initializer);
+			if (stored && ts.isIdentifier(decl.name)) {
 				const id = symbol(decl.name);
-				if (!writes.has(id)) {
-					if (owner === sourceFile && flow) immutable.set(id, value);
-					if (!decl.type && decl.initializer) origins.set(decl.name, origins.get(decl.initializer) ?? unparen(decl.initializer));
-				}
+				if (!writes.has(id) && (owner === sourceFile || captured.has(id))) immutable.set(id, stored);
 			}
 		}
 	}
@@ -483,6 +558,8 @@ export function analyzeNumericRanges(sourceFile, options) {
 	}
 	function loop(node, entry) {
 		const iterate = ts.isForOfStatement(node) || ts.isForInStatement(node);
+		const nativeStep = ts.isForOfStatement(node) && !node.awaitModifier &&
+			['array', 'string', 'collection'].includes(container(node.expression, checker, builtins));
 		const post = ts.isDoStatement(node);
 		const test = ts.isForStatement(node) ? node.condition : node.expression;
 		if (iterate) evaluate(node.expression, entry);
@@ -494,7 +571,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 			const edges = { breaks: [], continues: [] };
 			let back = new Map(head), exit;
 			if (iterate) {
-				invalidate(back);
+				if (!nativeStep) invalidate(back);
 				exit = new Map(back);
 				if (ts.isVariableDeclarationList(node.initializer)) declare(node.initializer, back);
 				else write(back, node.initializer);
@@ -568,15 +645,25 @@ export function analyzeNumericRanges(sourceFile, options) {
 			return;
 		} else if (ts.isTryStatement(node)) {
 			const out = { breaks: [], continues: [] };
-			const normal = statement(node.tryBlock, env, out);
-			// A throw may happen at any operation, even inside an expression.
-			// Finally also runs on return, break and continue.
-			const caught = node.catchClause && statement(node.catchClause.block, new Map(), out);
-			const cleanup = node.finallyBlock && statement(node.finallyBlock, new Map(), edges);
-			for (const name of ['breaks', 'continues']) {
-				for (const state of out[name]) edges[name]?.push(node.finallyBlock ? new Map() : state);
+			// A throw may occur inside any expression. A return or loop exit
+			// also visits finally. Keep only untouched locals from try entry.
+			const safe = new Map(env);
+			function forget(block) {
+				const changed = modified.get(block);
+				for (const key of safe.keys()) if (key.names.length || changed.has(key.root)) safe.delete(key);
 			}
-			return node.finallyBlock ? cleanup : join(normal, caught);
+			forget(node.tryBlock);
+			const normal = statement(node.tryBlock, env, out);
+			const caught = node.catchClause && statement(node.catchClause.block, new Map(safe), out);
+			if (node.catchClause) forget(node.catchClause.block);
+			const cleanup = node.finallyBlock && statement(node.finallyBlock, safe, edges);
+			for (const name of ['breaks', 'continues']) {
+				for (const state of out[name]) {
+					if (!node.finallyBlock) edges[name]?.push(state);
+					else if (cleanup) edges[name]?.push(new Map(cleanup));
+				}
+			}
+			return node.finallyBlock ? (normal || caught) && cleanup : join(normal, caught);
 		} else if (ts.isLabeledStatement(node)) return statement(node.statement, env, edges);
 		else if (!ts.isFunctionLike(node)) evaluate(node, env);
 		return env;
@@ -599,11 +686,6 @@ export function analyzeNumericRanges(sourceFile, options) {
 			flow = false;
 			visit();
 		}
-	}
-	for (const node of facts.keys()) {
-		if (!ts.isIdentifier(node)) continue;
-		const decl = symbol(node)?.valueDeclaration;
-		if (decl?.name && origins.has(decl.name)) origins.set(node, origins.get(decl.name));
 	}
 	const diagnostics = numericDiagnostics(sourceFile, { ...options, conversions, constant }, recorded);
 	return { facts, diagnostics };

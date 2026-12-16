@@ -41,6 +41,7 @@ import { installMachineDeclarations, numericRepresentation } from './numeric-rep
 import { analyzeTypeFlow } from './typeflow.mjs';
 import { referenceCycleWarnings } from './reference-cycles.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
+import { machineDiagnostics } from './source-check.mjs';
 import { validateSoundTypes } from './sound.mjs';
 
 const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
@@ -62,7 +63,17 @@ export function compileFileArtifact(fileName, options = {}) {
 	return compileSourceArtifact(fs.readFileSync(fileName, 'utf8'), { ...options, fileName });
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion, numerics, sdkDirectory: directory } = {}) {
+function throwSourceDiagnostics(diagnostics) {
+	throw new Error(diagnostics.map(diagnostic => {
+		const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
+		if (!diagnostic.file || diagnostic.start === undefined) return message;
+		const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
+		return diagnostic.file.fileName + ':' + (line + 1) + ':' + (character + 1) + ': ' + message;
+	}).join('\n'));
+}
+
+export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion, numerics, sdkDirectory: directory,
+	projectRoot, numericWarnings, warningsAsErrors } = {}) {
 	if (packageVersion !== undefined && packageVersion !== 37 && packageVersion !== 38)
 		throw new Error('packageVersion must be 37 or 38');
 	assets = assetMode(assets);
@@ -112,14 +123,10 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']);
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
 	const diagnostics = ts.getPreEmitDiagnostics(program);
-	if (diagnostics.length) {
-		throw new Error(diagnostics.map(diagnostic => {
-			const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
-			if (!diagnostic.file || diagnostic.start === undefined) return message;
-			const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
-			return `${diagnostic.file.fileName}:${line + 1}:${character + 1}: ${message}`;
-		}).join('\n'));
-	}
+	// Keep semantic errors from TypeScript. In the isolated N1 preview
+	// include the corresponding machine diagnostics in the same report.
+	if (diagnostics.length && (!catalog.generated || program.getSyntacticDiagnostics().length))
+		throwSourceDiagnostics(diagnostics);
 	const sourceFile = program.getSourceFile(fileName);
 	const legacy = !isHtmlSource(source) && fileName.toLowerCase().endsWith('.tsx') && sourceFile.statements.some(statement =>
 		ts.isFunctionDeclaration(statement) && statement.name?.text === 'App' && statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword));
@@ -132,16 +139,19 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	const nativeSymbols = [...compiler.sdk.natives.keys(), ...compiler.sdk.resources.keys(),
 		...compiler.sdk.methods.keys(), ...compiler.sdk.callbacks.keys(), ...compiler.sdk.nativeMethods.keys()];
 	compiler.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics, nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
-	const soundDiagnostics = validateSoundTypes(program, {
+	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
 		numerics,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
-	if (soundDiagnostics.length) throw new Error(soundDiagnostics.map(diagnostic => {
-		const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
-		if (!diagnostic.file || diagnostic.start === undefined) return message;
-		const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
-		return diagnostic.file.fileName + ':' + (line + 1) + ':' + (character + 1) + ': ' + message;
-	}).join('\n'));
+	const numeric = catalog.generated ? machineDiagnostics(program, catalog, compiler.builtins, fileName, {
+		projectRoot, pointer: compiler.profile.chip === 'desktop' ? 64 : 32,
+		softwareDouble: compiler.profile.chip !== 'desktop',
+		...(numericWarnings !== undefined ? { numericWarnings } : {}),
+		...(warningsAsErrors !== undefined ? { warningsAsErrors } : {}),
+	}) : [];
+	for (const diagnostic of numeric)
+		if (diagnostic.category === ts.DiagnosticCategory.Error) soundDiagnostics.push(diagnostic);
+	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
 	// The CLI always requests the current format. Low-level callers may
@@ -164,6 +174,11 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	}
 	const binary = compiler.compile();
 	const warnings = compiler.packageVersion === 38 ? referenceCycleWarnings(compiler, sdkDirectory) : [];
+	for (const d of numeric) {
+		const pos = d.file.getLineAndCharacterOfPosition(d.start);
+		warnings.push({ code: d.code, file: d.file.fileName, line: pos.line + 1, column: pos.character + 1,
+			message: ts.flattenDiagnosticMessageText(d.messageText, '\n') });
+	}
 	return { binary, warnings, assets: assets === 'external' ? [...(compiler.assets ?? []), ...compiler.resources, ...(compiler.fonts?.faces ?? [])] : [], sourceMap:compiler.sourceMap.finish(compiler,binary), typeFlow: compiler.typeFlow };
 }
 

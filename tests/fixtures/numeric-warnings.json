@@ -1,0 +1,209 @@
+[
+	{
+		"code": 98101,
+		"start": 29,
+		"length": 1,
+		"messageText": "Implicit conversion from 'i32' to 'u8' keeps only the low 8 bits. Use u8(x) to check the value, or u8.wrap(x) if this is intended.",
+		"source": "function f(x:i32){const n:u8=x;}",
+		"safe": "function f(x:i32){if(x>=0&&x<=255){const n:u8=x;}}",
+		"explicit": "function f(x:i32){const n=u8.wrap(x);}"
+	},
+	{
+		"code": 98102,
+		"start": 24,
+		"length": 3,
+		"messageText": "The value 300 does not fit 'u8' and becomes 44. Choose a wider type.",
+		"source": "function f(){const n:u8=300;}",
+		"safe": "function f(){const n:u8=255;}",
+		"explicit": "function f(){const n=u8.wrap(300);}"
+	},
+	{
+		"code": 98103,
+		"start": 30,
+		"length": 1,
+		"messageText": "Implicit conversion from 'i32' to 'u32' can change the sign. Use u32(x) to check the value or u32.wrap(x) to wrap it.",
+		"source": "function f(x:i32){const n:u32=x;}",
+		"safe": "function f(x:i32){if(x>=0){const n:u32=x;}}",
+		"explicit": "function f(x:i32){const n=u32.wrap(x);}"
+	},
+	{
+		"code": 98104,
+		"start": 29,
+		"length": 7,
+		"messageText": "The inferred 'u8' value can wrap on write-back. Declare the intended width explicitly.",
+		"source": "function f(x:u8){let level=x;level++;}",
+		"safe": "function f(x:u8){let level=x;if(level<255)level++;}",
+		"explicit": "function f(x:u8){let level=x;level=u8.wrap(level+1);}"
+	},
+	{
+		"code": 98105,
+		"start": 32,
+		"length": 1,
+		"messageText": "A negative 'i32' operand becomes a large positive value in 'u32'. Choose a common signed type or convert explicitly.",
+		"source": "function f(x:i32,y:u32){const n=x+y;}",
+		"safe": "function f(x:i32,y:u32){if(x>=0){const n=x+y;}}",
+		"explicit": "function f(x:i32,y:u32){const n=u32.wrap(x)+y;}"
+	},
+	{
+		"code": 98106,
+		"start": 30,
+		"length": 1,
+		"messageText": "Implicit conversion from 'f32' to 'i32' drops the fraction. Use i32.trunc(x), or round first.",
+		"source": "function f(x:f32){const n:i32=x;}",
+		"safe": "function f(x:f32){if(Math.round(x)===x&&x>=0&&x<=255){const n:i32=x;}}",
+		"explicit": "function f(x:f32){const n=i32.trunc(x);}"
+	},
+	{
+		"code": 98107,
+		"start": 29,
+		"length": 13,
+		"messageText": "Implicit conversion from 'f64' to 'u8' limits values to 0..255 and turns NaN into 0. Use u8.saturate(x) if this is intended, or u8(x) to check.",
+		"source": "function f(x:f64){const n:u8=Math.round(x);}",
+		"safe": "function f(x:f64){const n:u8=Math.min(255,Math.max(0,Math.round(x)));}",
+		"explicit": "function f(x:f64){const n=u8.saturate(Math.round(x));}"
+	},
+	{
+		"code": 98108,
+		"start": 30,
+		"length": 1,
+		"messageText": "Implicit conversion from 'i64' to 'f32' is exact only up to 16777216. Scale first or use f32(x).",
+		"source": "function f(x:i64){const n:f32=x;}",
+		"safe": "function f(x:i64){if(x>=0&&x<=16777216){const n:f32=x;}}",
+		"explicit": "function f(x:i64){const n=f32(x);}"
+	},
+	{
+		"code": 98109,
+		"start": 30,
+		"length": 1,
+		"messageText": "Implicit conversion from 'f64' to 'f32' keeps about 7 of 16 digits. Use f32(x) if this is intended.",
+		"source": "function f(x:f64){const n:f32=x;}",
+		"safe": "function f(x:f64){const g:f32=0;const n:f32=g;}",
+		"explicit": "function f(x:f64){const n=f32(x);}"
+	},
+	{
+		"code": 98110,
+		"start": 25,
+		"length": 4,
+		"messageText": "The value 1e40 does not fit 'f32' and becomes Infinity. Choose a wider type.",
+		"source": "function f(){const n:f32=1e40;}",
+		"safe": "function f(){const n:f32=1e30;}",
+		"explicit": "function f(){const n=f32(1e40);}"
+	},
+	{
+		"code": 98111,
+		"start": 24,
+		"length": 3,
+		"messageText": "The checked conversion from 'i32' to 'u8' always fails. Check the range or choose another type.",
+		"source": "function f(){const n=u8(500);}",
+		"safe": "function f(){const n=u8(200);}",
+		"explicit": "function f(){const n=u8.wrap(500);}"
+	},
+	{
+		"code": 98112,
+		"start": 30,
+		"length": 3,
+		"messageText": "Arithmetic in 'i32' can wrap before conversion to 'i64'. Convert one operand to i64 first.",
+		"source": "function f(x:i32){const n:i64=x*x;}",
+		"safe": "function f(x:i32){if(x>=0&&x<=255){const n:i64=x*x;}}",
+		"explicit": "function f(x:i32){const n=i64(x)*x;}"
+	},
+	{
+		"code": 98113,
+		"start": 30,
+		"length": 3,
+		"messageText": "Integer division in 'i32' can discard the fraction before conversion to f32. Convert an operand first or use Math.trunc to acknowledge the quotient.",
+		"source": "function f(x:i32){const n:f32=x/3;}",
+		"safe": "function f(x:i32){const n:f64=x/1;}",
+		"explicit": "function f(x:i32){const n:f32=f32(x)/3;}"
+	},
+	{
+		"code": 98114,
+		"start": 25,
+		"length": 3,
+		"messageText": "1 / 3 is an integer division and gives 0. Write a floating operand.",
+		"source": "function f(){const n:f64=1/3;}",
+		"safe": "function f(){const n:f64=3/3;}",
+		"explicit": "function f(){const n:f64=1.0/3;}"
+	},
+	{
+		"code": 98115,
+		"start": 39,
+		"length": 4,
+		"messageText": "This calculation uses software 'f64'. Convert the integer operand to f32 or specify f64 explicitly.",
+		"source": "function f(x:i32){const n=Math.floor(x*0.42);}",
+		"safe": "function f(x:i32){const n:f64=Math.floor(x*0.42);}",
+		"explicit": "function f(x:i32){const n=Math.floor(f32(x)*0.42);}"
+	},
+	{
+		"code": 98116,
+		"start": 29,
+		"length": 2,
+		"messageText": "Shift count is outside 0..31 for 'i32'. 40 becomes 8. Check the count before shifting.",
+		"source": "function f(x:i32){const n=x<<40;}",
+		"safe": "function f(x:i32){const n=x<<8;}",
+		"explicit": "function f(x:i32){const n=x<<(40&31);}"
+	},
+	{
+		"code": 98117,
+		"start": 26,
+		"length": 2,
+		"messageText": "Negating a 'u32' wraps. Convert to a signed type first.",
+		"source": "function f(x:u32){const n=-x;}",
+		"safe": "function f(x:u32){if(x===0){const n=-x;}}",
+		"explicit": "function f(x:u32){const n=-i64(x);}"
+	},
+	{
+		"code": 98118,
+		"start": 45,
+		"length": 4,
+		"messageText": "This integer divisor is always 0. Supply a nonzero value.",
+		"source": "function f(x:i32){const zero:i32=0;const n=x/zero;}",
+		"safe": "function f(x:i32){const one:i32=1;const n=x/one;}",
+		"explicit": "function f(x:i32){const n=f32(x)/0.0;}"
+	},
+	{
+		"code": 98119,
+		"start": 17,
+		"length": 5,
+		"messageText": "Writing the result back to 'u8' can wrap. Use u8.wrap(x) or u8.saturate(x) explicitly.",
+		"source": "function f(x:u8){x-=10;}",
+		"safe": "function f(x:u8){if(x>=10)x-=10;}",
+		"explicit": "function f(x:u8){x=u8.wrap(x-10);}"
+	},
+	{
+		"code": 98120,
+		"start": 25,
+		"length": 3,
+		"messageText": "This comparison between 'u8' and 'i32' is always false. Check the bounds.",
+		"source": "function f(x:u8){const n=x<0;}",
+		"safe": "function f(x:u8){const n=x<1;}",
+		"explicit": "function f(x:u8){const n=i8.wrap(x)<0;}"
+	},
+	{
+		"code": 98121,
+		"start": 35,
+		"length": 1,
+		"messageText": "An index of type 'f32' can drop its fraction or be NaN. Supply an integer index.",
+		"source": "function f(x:f32,y:u8[]){const n=y[x];}",
+		"safe": "function f(x:f32,y:u8[]){if(Math.trunc(x)===x){const n=y[x];}}",
+		"explicit": "function f(x:f32,y:u8[]){const n=y[i32(x)];}"
+	},
+	{
+		"code": 98122,
+		"start": 43,
+		"length": 1,
+		"messageText": "Copying 'i32' elements into 'u8' storage can lose values. Convert elements explicitly.",
+		"source": "function f(x:i32[]){const n=new Uint8Array(x);}",
+		"safe": "function f(x:i32[]){const n=new Int32Array(x);}",
+		"explicit": "function f(x:i32[]){const n=new Uint8Array(x.map(v=>u8.wrap(v)));}"
+	},
+	{
+		"code": 98123,
+		"start": 30,
+		"length": 1,
+		"messageText": "Implicit conversion from 'i32' to 'f32' is exact only up to 16777216. Scale first or use f32(x).",
+		"source": "function f(x:i32){const n:f32=x;}",
+		"safe": "function f(x:i32){if(x>=0&&x<=16777216){const n:f32=x;}}",
+		"explicit": "function f(x:i32){const n=f32(x);}"
+	}
+]

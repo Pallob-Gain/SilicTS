@@ -3565,3 +3565,9 @@ The 95 focused numeric cases passed including the Clang reference and both point
 Add source snapshots across the numeric chapters, 35 assignment cases, 288 ordered machine-kind pairs on the two pointer widths and a corpus of loop and checksum examples. The preview now retains f64 arrays and iteration, JavaScript return kinds, mathematical indexes and Date input handling. Method references no longer take their method result kind.
 
 The 58 focused source checks passed. Of the 26 checker-driven arithmetic examples, 19 match the reference model and seven correctly require explicit type information. These are source and model results, not end-to-end package execution.
+
+### N1 source diagnostics and range proofs (2026-12-15)
+
+The private generated SDK preview now uses one warning policy for project checks and artifact diagnostics. The checker handles return-site inference, uninitialized numeric bindings, integer defaults with rounding, spread storage and conversion diagnostics. Unknown warning keys fail the build. Runtime checks remain independent of the preview's range facts.
+
+All 122 numeric tests passed together, including 23 exact warning fixtures with 46 silent alternatives and 144 observation sites in generated flow cases. The entry fixture uses the core generated declarations. The full generated SDK still encounters the legacy soundness checks. The public SDK, package version and arithmetic semantics have not switched. The remaining migration and device checks are tracked separately.
