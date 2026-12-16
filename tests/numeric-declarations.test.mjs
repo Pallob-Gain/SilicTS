@@ -84,3 +84,21 @@ test('planned APIs are unavailable during translation, including extracted and i
 	const planned = errors.filter(error => error.code === SOUND_CODES.unsupported && /machine numeric/.test(error.messageText));
 	assert.deepEqual(planned.map(error => error.file.getLineAndCharacterOfPosition(error.start).line), [4, 5, 6, 7, 8, 9, 10, 11, 12]);
 });
+
+test('the preview withholds checked f64 text conversions until they have a lowering', () => {
+	const { program, diagnostics } = check(`
+		const bad = f64('bad');
+		const numericText = (f64)('42');
+		function mixed(x: string | number) { return f64(x); }
+		function bounded<T extends string>(x: T) { return f64(x); }
+		function narrowed(x: string | number) {
+			return typeof x === 'number' ? f64(x) : Number(x);
+		}
+		const ok = f64(1.5);
+		const checked = i64('42');
+	`);
+	assert.deepEqual(diagnostics, []);
+	const errors = validateSoundTypes(program, { primitiveFile, numerics: 'machine' });
+	const pending = errors.filter(error => error.code === SOUND_CODES.unsupported && /machine numeric/.test(error.messageText));
+	assert.deepEqual(pending.map(error => error.file.getLineAndCharacterOfPosition(error.start).line), [1, 2, 3, 4]);
+});

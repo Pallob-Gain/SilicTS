@@ -237,7 +237,9 @@ class SoundValidator {
 			const base = this.checker.getBaseConstraintOfType(arg) ?? arg;
 			if ((base.isUnion() ? base.types : [base]).every(t =>
 				this.checker.isTypeAssignableTo(t, this.checker.getNumberType()) ||
-				this.checker.isTypeAssignableTo(t, this.checker.getStringType()))) return;
+				// f64 currently lowers through Number, which accepts malformed
+				// text as NaN. Wait for the checked conversion before exposing it.
+				(symbol.name !== 'f64' && this.checker.isTypeAssignableTo(t, this.checker.getStringType())))) return;
 		}
 		this.error(node, SOUND_CODES.unsupported, 'This machine numeric conversion or constant requires runtime support that is not available yet');
 	}

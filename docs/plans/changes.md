@@ -3480,3 +3480,12 @@ signatures and constructor escapes. Review added tests for destructuring, indire
 calls, generic bigint inputs, local shadows and declaration files. All 21 focused
 declaration, representation and standard-library tests passed. Implement checked f64
 text parsing and the pending conversions in step 9 before permitting them.
+
+### N1 declaration preview - checked text inputs (2026-12-15)
+
+The internal machine-numeric preview now rejects text inputs to f64, including
+mixed unions and constrained generic parameters. The current Number lowering
+does not enforce the promised parse errors. Numeric inputs after narrowing,
+Number(text) and the existing integer conversions remain available. The user
+language and firmware format have not switched. All four declaration tests
+passed, including the new conversion boundary cases.
