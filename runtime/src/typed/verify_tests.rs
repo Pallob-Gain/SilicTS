@@ -125,7 +125,7 @@ fn uvm38_contract_rounds_are_synchronous_and_bounded() {
         functions.push(f);
     }
     let verify =
-        |claims: &[Signature]| verify_program(&functions, &[Value::Number(1.0)], [0], claims);
+        |claims: &[Signature]| verify_program(&functions, &[Value::Number(1.0)], [0], claims, 38);
     verify(&claims).unwrap();
     claims[5].inputs[0] = Number;
     assert!(verify(&claims).unwrap_err().contains("signature mismatch"));
@@ -135,7 +135,7 @@ fn uvm38_contract_rounds_are_synchronous_and_bounded() {
     claims[1].result = Dyn;
     functions[1].register_reps.as_mut().unwrap()[1] = Dyn;
     assert!(
-        verify_program(&functions, &[Value::Number(1.0)], [0], &claims)
+        verify_program(&functions, &[Value::Number(1.0)], [0], &claims, 38)
             .unwrap_err()
             .contains("register representation mismatch")
     );
@@ -172,17 +172,17 @@ fn uvm38_contracts_merge_calls_per_slot_and_exclude_dynamic_entries() {
             result: Number,
         },
     ];
-    verify_program(&functions, &constants, [0], &claims).unwrap();
-    assert!(verify_program(&functions, &constants, [0, 1], &claims).is_err());
+    verify_program(&functions, &constants, [0], &claims, 38).unwrap();
+    assert!(verify_program(&functions, &constants, [0, 1], &claims, 38).is_err());
     claims[1] = Signature {
         inputs: vec![Dyn, Dyn],
         result: Dyn,
     };
     functions[0].register_reps.as_mut().unwrap()[4] = Dyn;
     functions[1].register_reps.as_mut().unwrap()[1] = Dyn;
-    verify_program(&functions, &constants, [0, 1], &claims).unwrap();
+    verify_program(&functions, &constants, [0, 1], &claims, 38).unwrap();
     functions[0].code.insert(0, instruction(36, 5, 1, 0));
-    verify_program(&functions, &constants, [0], &claims).unwrap();
+    verify_program(&functions, &constants, [0], &claims, 38).unwrap();
 }
 
 #[test]

@@ -7,6 +7,7 @@ pub(crate) mod decode;
 pub(crate) mod heap;
 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
 pub(crate) mod list;
+pub(crate) mod numeric_bytecode;
 pub(crate) mod panic;
 #[cfg(any(feature = "reuse-scalar-block", feature = "reuse-list-block"))]
 mod reuse;
@@ -81,7 +82,9 @@ pub(super) fn read(
     reader: &mut Reader<'_>,
     functions: &mut [Function],
     constants: &[crate::Value],
+    version: usize,
 ) -> Result<Contracts> {
+    let decode = |id| numeric_bytecode::decode(version, id);
     let features = reader.u32()?;
     if features == TYPED {
         return Err(
@@ -91,17 +94,17 @@ pub(super) fn read(
     }
     verify_heap_features(features, functions, constants)?;
     if functions.is_empty() || reader.u16()? != functions.len() {
-        return Err("invalid UVM38 type function count".into());
+        return Err(format!("invalid UVM{version} type function count"));
     }
     for function in functions.iter_mut() {
         // The earlier code section already bounded these counts (1..=256).
         if reader.u16()? != function.registers {
-            return Err("invalid UVM38 type register count".into());
+            return Err(format!("invalid UVM{version} type register count"));
         }
         #[cfg(not(target_os = "espidf"))]
         {
             let reps = (0..function.registers)
-                .map(|_| Rep::decode(reader.u16()?))
+                .map(|_| decode(reader.u16()?))
                 .collect::<Result<Vec<_>>>()?;
             function.register_reps = Some(reps.into_boxed_slice());
         }
@@ -109,7 +112,7 @@ pub(super) fn read(
         // checks. It parses but never uses the compiler's representation claims.
         #[cfg(target_os = "espidf")]
         for _ in 0..function.registers {
-            Rep::decode(reader.u16()?)?;
+            decode(reader.u16()?)?;
         }
     }
     #[cfg(not(target_os = "espidf"))]
@@ -117,13 +120,13 @@ pub(super) fn read(
     for function in functions {
         let flags = MAY_FAIL | u8::from(function.is_async) | (u8::from(function.is_generator) << 1);
         if usize::from(reader.u8()?) != function.arity || reader.u8()? != flags {
-            return Err("invalid UVM38 signature arity or flags".into());
+            return Err(format!("invalid UVM{version} signature arity or flags"));
         }
-        let result = Rep::decode(reader.u16()?)?;
+        let result = decode(reader.u16()?)?;
         #[cfg(not(target_os = "espidf"))]
         {
             let inputs = (0..function.arity)
-                .map(|_| Rep::decode(reader.u16()?))
+                .map(|_| decode(reader.u16()?))
                 .collect::<Result<Vec<_>>>()?;
             signatures.push(Signature { inputs, result });
         }
@@ -131,7 +134,7 @@ pub(super) fn read(
         {
             let _ = result;
             for _ in 0..function.arity {
-                Rep::decode(reader.u16()?)?;
+                decode(reader.u16()?)?;
             }
         }
     }

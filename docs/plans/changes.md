@@ -4042,3 +4042,7 @@ Separate entry UNBOX placement from final BOX selection. Recheck existing dynami
 Both pinned ES3C28P speed images from 1a805991b and the F3a proof passed the unchanged helper caps offline. The ABI 10 applications before direct writes measured 702,576 and 499,424 bytes. No speed measurement is implied.
 
 The compiler now selects direct literal writes, plain copies and joins using register and control-flow proofs. A shared overwrite and join body bounds duplication. Checked growth traps once, aliases retain their owners and equal results reuse storage. Layout, native IR, C ownership and formatting vectors passed, along with a linked release host versus interpreter comparison including reset. The target ABI checks and board gates still apply to the final combined image. Growth headroom is not cached across operations.
+
+### N1 step 8 numeric register rules (2026-12-16)
+
+Add version-selected numeric selectors, typed view read and width checks to the compiler and the independent Rust verifier. The draft records the operands and their meanings. Reject incompatible concrete operands and forged register results. Six JS checks and 23 Rust tests passed, including the private type section, and both pinned UVM38 inputs are unchanged. UVM39 execution and the public format switch remain gated.

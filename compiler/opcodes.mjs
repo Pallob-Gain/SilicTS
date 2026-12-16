@@ -18,6 +18,13 @@ export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE:
 	POLL: 65, PANIC: 66, UNWRAP: 67, TAG_TEST: 68, BOX: 69, UNBOX: 70,
 	STRUCT_NEW: 72, FIELD_GET: 73, FIELD_SET: 74, SEQ_GET: 81, SEQ_SET: 82, SEQ_AT: 83, SEQ_OP: 84 });
 
+// Dyn is existing runtime storage, not a source type. Zero is an actual rep.
+// Unseen is a temporary dataflow state and must never appear on the wire.
+export const REP = Object.freeze({
+	DYN: 0, NUMBER: 1, BOOL: 2, STRING: 3, NULL: 4, UNDEFINED: 5,
+	U8: 6, I8: 7, U16: 8, I16: 9, U32: 10, I32: 11, U64: 12, I64: 13, F32: 14, F64: 15,
+});
+
 // Mirror runtime/src/lib.rs::writes. GENERATOR_YIELD also receives a resume status.
 const WRITES_A = new Set([0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17, 20, 21, 23, 24, 25, 26,
 	29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46,

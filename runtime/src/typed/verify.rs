@@ -1,17 +1,22 @@
 // SilicTS builder/simulator representation proofs. Project license not selected.
-use super::{Rep, Signature};
+use super::{numeric_bytecode as numeric, Rep, Signature};
 use crate::{arguments, writes, Function, Instruction, Result, Value};
 use std::collections::VecDeque;
 
 // No input from the serialized table participates in this computation. Operand
 // bounds, valid primitive selectors, catch ranges and definite assignment have
 // all been checked by verify_function_full before the proof runs.
-fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
+fn fixed_result(instruction: Instruction, constants: &[Value], version: usize) -> Rep {
+    if version == numeric::VERSION {
+        if let Some(rep) = numeric::result(instruction) {
+            return rep;
+        }
+    }
     match instruction.opcode {
         0 => Rep::of(&constants[instruction.b]),
         9..=12 | 20 | 26 | 68 => Rep::Bool,
         69 => Rep::Dyn, // BOX intentionally forgets the source representation.
-        73 => field_rep(instruction), // The successful read already checked the exact kind.
+        73 => field_rep(instruction, version), // The successful read already checked the exact kind.
         17 | 24 | 25 | 32 => Rep::String,
         30 | 31 | 48 | 49 | 52 | 53 | 84 => Rep::Number,
         // String switch returns a checked u8 ordinal, including 255 for a miss.
@@ -29,8 +34,9 @@ fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
     }
 }
 
-fn field_rep(instruction: Instruction) -> Rep {
+fn field_rep(instruction: Instruction, version: usize) -> Rep {
     match instruction.c >> 16 {
+        10 if version == numeric::VERSION => Rep::Number,
         11 => Rep::Number,
         12 => Rep::Bool,
         13 => Rep::Dyn, // A traced slot carries its actual Value without claiming a scalar tag.
@@ -92,6 +98,7 @@ fn derive_registers(
     constants: &[Value],
     inputs: &[Rep],
     previous: &[Signature],
+    version: usize,
 ) -> Result<Vec<Rep>> {
     let mut proof = Proof {
         facts: vec![None; function.registers],
@@ -129,8 +136,8 @@ fn derive_registers(
             }
             // Successful UNBOX proves exactly the requested tag, even when
             // the operand is opaque. The failed path traps before assignment.
-            70 => proof.merge(destination, Rep::decode(instruction.c)?),
-            _ => proof.merge(destination, fixed_result(instruction, constants)),
+            70 => proof.merge(destination, numeric::decode(version, instruction.c)?),
+            _ => proof.merge(destination, fixed_result(instruction, constants, version)),
         }
     }
     proof.propagate(&function.code);
@@ -143,22 +150,25 @@ fn derive_registers(
     Ok(proof.facts.into_iter().map(Option::unwrap).collect())
 }
 
-fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
+fn check_registers(function: &Function, facts: &[Rep], version: usize) -> Result<()> {
     // Concrete incompatible operands cannot be valid. Dyn values are checked
     // at consumption. STRUCT_NEW field kinds are storage hints, so a wider
     // initializer can still construct an ordinary data object without coercion.
     for (pc, op) in function.code.iter().enumerate() {
+        if version == numeric::VERSION && !numeric::compatible(*op, facts) {
+            return Err(format!("UVM39 numeric operand mismatch in {} at {pc}", function.name));
+        }
         let valid = match op.opcode {
             72 => matches!(facts[op.c & 0xffff], Rep::Dyn | Rep::Null | Rep::Undefined),
             73 | 74 => {
                 facts[op.b] == Rep::Dyn
-                    && (op.opcode == 73 || op.c >> 16 == 13 || facts[op.a] == Rep::Dyn || facts[op.a] == field_rep(*op))
+                    && (op.opcode == 73 || op.c >> 16 == 13 || facts[op.a] == Rep::Dyn || facts[op.a] == field_rep(*op, version))
             }
             _ => continue,
         };
         if !valid {
             return Err(format!(
-                "UVM38 heap operand mismatch in {} at {pc}",
+                "UVM{version} heap operand mismatch in {} at {pc}",
                 function.name
             ));
         }
@@ -167,11 +177,11 @@ fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
         .register_reps
         .as_deref()
         .filter(|reps| reps.len() == function.registers)
-        .ok_or("missing UVM38 register representations")?;
+        .ok_or_else(|| format!("missing UVM{version} register representations"))?;
     for (id, &claim) in claims.iter().enumerate() {
         if facts[id] != claim {
             return Err(format!(
-                "UVM38 register representation mismatch in {} r{id}: declared {claim:?}, derived {:?}",
+                "UVM{version} register representation mismatch in {} r{id}: declared {claim:?}, derived {:?}",
                 function.name, facts[id]
             ));
         }
@@ -181,8 +191,8 @@ fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn verify_registers(function: &Function, constants: &[Value]) -> Result<()> {
-    let facts = derive_registers(function, constants, &vec![Rep::Dyn; function.arity], &[])?;
-    check_registers(function, &facts)
+    let facts = derive_registers(function, constants, &vec![Rep::Dyn; function.arity], &[], 38)?;
+    check_registers(function, &facts, 38)
 }
 
 #[test]
@@ -284,6 +294,7 @@ fn derive_signatures(
     functions: &[Function],
     constants: &[Value],
     external: impl IntoIterator<Item = usize>,
+    version: usize,
 ) -> Result<Vec<Signature>> {
     let mut opaque: Vec<bool> = functions
         .iter()
@@ -322,7 +333,7 @@ fn derive_signatures(
             })
             .collect();
         for (id, function) in functions.iter().enumerate() {
-            let reps = derive_registers(function, constants, &previous[id].inputs, &previous)?;
+            let reps = derive_registers(function, constants, &previous[id].inputs, &previous, version)?;
             for op in &function.code {
                 match op.opcode {
                     33 if !opaque[op.b] => {
@@ -355,17 +366,18 @@ pub(crate) fn verify_program(
     constants: &[Value],
     external: impl IntoIterator<Item = usize>,
     claims: &[Signature],
+    version: usize,
 ) -> Result<()> {
-    let signatures = derive_signatures(functions, constants, external)?;
+    let signatures = derive_signatures(functions, constants, external, version)?;
     for (id, function) in functions.iter().enumerate() {
         if signatures[id] != claims[id] {
             return Err(format!(
-                "UVM38 signature mismatch in {} (function {id})",
+                "UVM{version} signature mismatch in {} (function {id})",
                 function.name
             ));
         }
-        let facts = derive_registers(function, constants, &signatures[id].inputs, &signatures)?;
-        check_registers(function, &facts)?;
+        let facts = derive_registers(function, constants, &signatures[id].inputs, &signatures, version)?;
+        check_registers(function, &facts, version)?;
     }
     Ok(())
 }

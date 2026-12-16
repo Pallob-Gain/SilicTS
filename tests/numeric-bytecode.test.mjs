@@ -1,0 +1,122 @@
+// SilicTS internal numeric package contract. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { CURRENT_PACKAGE_VERSION, OP, REP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from '../compiler/numeric-bytecode.mjs';
+import { programTypes } from '../compiler/types.mjs';
+
+const packed = (kind, op, right = 0) => (kind | op << 8 | right << 16) >>> 0;
+const scalar = kind => kind ? { primitive: kind, bits: '1' } : 1;
+const result = kind => kind ? REP.U8 + kind - 1 : REP.NUMBER;
+const bad = /UVM39/;
+function derive(instructions, constants = [], packageVersion = MACHINE_PACKAGE_VERSION, registers = 5) {
+	const program = { packageVersion, constants, startup: 0, handlers: [], callables: [{ fn: 0, arity: 1 }],
+		functions: [{ instructions, registers }] };
+	return programTypes(program).registers[0];
+}
+
+function primitive(kind, op, left = scalar(kind), right) {
+	const word = packed(kind, op, right === undefined ? 0 : 2);
+	return derive([[OP.CONST, 1, 0, 0], [OP.CONST, 2, 1, 0], [OP.PRIMITIVE, 3, 1, word]], [left, right])[3];
+}
+
+test('machine proof is package-selected and preserves UVM38 scalar and Number storage', () => {
+	assert.equal(CURRENT_PACKAGE_VERSION, 38);
+	assert.equal(MACHINE_PACKAGE_VERSION, 39);
+	const old = [[OP.CONST, 1, 0, 0], [OP.UNBOX, 2, 0, 15], [OP.PRIMITIVE, 3, 1, packed(10, M.NEG)]];
+	assert.deepEqual([...derive(old, [scalar(10)], 38)], [REP.DYN, REP.F64, REP.F64, REP.F64, REP.DYN]);
+	assert.throws(() => derive([], [scalar(10)]), bad);
+	for (const op of old.slice(1)) assert.throws(() => derive([op]), bad);
+	assert.throws(() => derive([[OP.TAG_TEST, 1, 0, 1 << 15]]), bad);
+	assert.equal(derive([[OP.TAG_TEST, 1, 0, 0x7fc2]])[1], REP.BOOL);
+	assert.equal(derive([[OP.FIELD_GET, 1, 0, 10 << 16]])[1], REP.NUMBER);
+	assert.equal(derive([[OP.FIELD_GET, 1, 0, 10 << 16]], [], 38)[1], REP.F64);
+	assert.throws(() => derive([[OP.CONST, 1, 0, 0], [OP.FIELD_SET, 1, 0, 10 << 16]], [scalar(9)]), bad);
+});
+
+test('numeric selectors preserve widths, checked conversions and exact comparisons', () => {
+	for (let kind = 0; kind <= 9; ++kind) {
+		const value = scalar(kind), width = result(kind);
+		assert.equal(primitive(kind, M.CONVERT, '1'), width);
+		assert.equal(primitive(kind, M.ABS), width);
+		for (const op of [M.ADD, M.SUB, M.MUL, M.DIV, M.MOD, M.MIN, M.MAX])
+			assert.equal(primitive(kind, op, value, value), width);
+		for (const op of [M.EQ, M.LT, M.LE]) assert.equal(primitive(kind, op, value, value), REP.BOOL);
+		for (const op of [M.MIXED_EQ, M.MIXED_LT, M.MIXED_LE])
+			for (let rhs = 0; rhs <= 9; rhs++) assert.equal(primitive(kind, op, value, scalar(rhs)), REP.BOOL);
+		if (kind === 0 || kind === 9) continue;
+		for (const op of [M.SHL, M.SHR]) {
+			for (let rhs = 1; rhs <= 8; rhs++) assert.equal(primitive(kind, op, value, scalar(rhs)), width);
+			assert.throws(() => primitive(kind, op, value, scalar(9)), bad);
+		}
+		for (const op of [M.WRAP, M.TRUNC, M.SATURATE, M.FITS]) {
+			for (const left of [scalar(0), scalar(9), scalar(7)])
+				assert.equal(primitive(kind, op, left), op === M.FITS ? REP.BOOL : width);
+			assert.throws(() => primitive(kind, op, '1'), bad);
+		}
+	}
+});
+
+test('invalid machine words or contradictory concrete operands fail even with unused results', () => {
+	for (const f of [
+		() => primitive(0, M.NOT), () => primitive(9, M.AND, scalar(9), scalar(9)),
+		() => primitive(0, M.FITS), () => primitive(9, M.WRAP), () => primitive(1, 26),
+		() => primitive(1, M.ABS, scalar(1), scalar(1)), () => primitive(2, M.ABS, scalar(1)),
+		() => primitive(3, M.MIN, scalar(3), scalar(2)), () => primitive(3, M.MIXED_EQ, scalar(2), scalar(3)),
+		() => primitive(3, M.MIXED_LT, scalar(3), '1'), () => primitive(3, M.CONVERT, true),
+		() => derive([[OP.PRIMITIVE, 1, 0, packed(1, M.ADD, 5)]]),
+	]) assert.throws(f, bad);
+	// A merged or opaque source is checked at execution, without assuming
+	// anything about the tag on a failing path.
+	assert.equal(derive([[OP.PRIMITIVE, 1, 0, packed(7, M.TRUNC)]])[1], REP.U64);
+});
+
+test('generic arithmetic rejects concrete native inputs after the four-round call proof', () => {
+	for (const op of [OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MOD, OP.LT, OP.LE, OP.NEG]) {
+		for (const [b, c] of (op === OP.NEG ? [[1, 0]] : [[1, 0], [0, 1]]))
+			assert.throws(() => derive([[OP.CONST, 1, 0, 0], [op, 2, b, c]], [scalar(7)]), bad);
+	}
+	assert.equal(derive([[OP.CONST, 1, 0, 0], [OP.EQ, 2, 0, 1]], [scalar(7)])[2], REP.BOOL);
+	const consumer = [OP.ADD, 1, 0, 0];
+	const program = { packageVersion: 39, startup: 0, constants: [scalar(8)], handlers: [],
+		callables: [{ fn: 1, arity: 1 }], functions: [
+			{ registers: 2, instructions: [[OP.CONST, 0, 0, 0], [OP.CALL, 1, 1, 1 << 16], [OP.RETURN, 1, 0, 0]] },
+			{ registers: 2, instructions: [consumer, [OP.RETURN, 1, 0, 0]] },
+		] };
+	assert.throws(() => programTypes(program), /function 1 at 0/);
+	consumer[0] = OP.PRIMITIVE;
+	consumer[3] = packed(8, M.ADD, 0);
+	assert.equal(programTypes(program).results[1], REP.I64);
+});
+
+test('clock, time field, size and character result rules select only the contracted variants', () => {
+	const tag = (op, b = 0, c = 0) => derive([[op, 1, b, c]])[1];
+	for (const op of [OP.MONOTONIC_US, OP.DATE_NOW]) assert.equal(tag(op), REP.I64);
+	for (const op of [OP.DATE_PARSE, OP.DATE_UTC, OP.DATE_GET]) assert.equal(tag(op), REP.NUMBER);
+	for (let field = 2; field <= 10; ++field) assert.equal(tag(OP.DATE_GET, 0, field), REP.I32);
+	for (const field of [1, 11]) assert.equal(tag(OP.DATE_GET, 0, field), REP.DYN);
+	assert.equal(tag(OP.SET_TIMER), REP.U32);
+	assert.equal(tag(OP.BUFFER_GET), REP.U8);
+	for (const op of [OP.BUFFER_LENGTH, OP.SEQ_OP]) assert.equal(tag(op), REP.I32);
+	for (const selector of [6, 9, 12, 64, 69, 110, 111, 166, 172, 201])
+		assert.equal(tag(OP.VALUE_OP, selector), REP.I32);
+	for (const selector of [3, 4, 5, 19]) assert.equal(tag(OP.BUFFER_OP, selector), REP.I32);
+	assert.equal(tag(OP.VALUE_OP, 66), REP.U16);
+	assert.equal(tag(OP.VALUE_OP, 65), REP.DYN);
+	assert.equal(derive([[OP.VALUE_OP, 1, 64, 1 << 16]], [], 38)[1], REP.NUMBER);
+});
+
+test('typed load selectors bind the element kind and validate the entire input window', () => {
+	const load = (selector, count, index = scalar(6), endian = false, base = 0) => derive([
+		[OP.CONST, 1, 0, 0], [OP.CONST, 2, 1, 0], [OP.BUFFER_OP, 3, selector, count << 16 | base],
+	], [index, endian])[3];
+	for (let k = 1; k <= 10; ++k) {
+		const expected = k === 10 ? REP.NUMBER : result(k);
+		assert.equal(load(57 + k, 2, scalar(7)), expected);
+		assert.equal(load(67 + k, 3), expected);
+	}
+	for (const b of [7, 26, 32, 36, 38, 46]) assert.equal(load(b, b === 26 || b === 32 ? 4 : 2), REP.DYN);
+	for (const args of [[56, 2], [78, 3], [58, 3], [68, 2], [58, 2, scalar(9)], [68, 3, scalar(5)],
+		[68, 3, scalar(6), 1], [68, 3, scalar(6), false, 1], [58, 2, scalar(5), false, 4]])
+		assert.throws(() => load(...args), bad);
+});

@@ -1,12 +1,8 @@
 // SilicTS register representations for UVM38. Project license not selected.
-import { OP, writes } from './opcodes.mjs';
+import { OP, REP, writes } from './opcodes.mjs';
+import { MACHINE_PACKAGE_VERSION, machineResult, checkMachineOperands } from './numeric-bytecode.mjs';
 
-// Dyn is existing runtime storage, not a source type. Zero is an actual rep.
-// Unseen is a temporary dataflow state and must never appear on the wire.
-export const REP = Object.freeze({
-	DYN: 0, NUMBER: 1, BOOL: 2, STRING: 3, NULL: 4, UNDEFINED: 5,
-	U8: 6, I8: 7, U16: 8, I16: 9, U32: 10, I32: 11, U64: 12, I64: 13, F32: 14, F64: 15,
-});
+export { REP } from './opcodes.mjs';
 const UNSEEN = 255;
 
 function constantRep(value) {
@@ -64,7 +60,7 @@ function dependentResult([opcode, , b, c], reps) {
  * The worklist includes back edges, disjoint lifetimes, unreachable writes and
  * implicit call/catch/resume inputs. Each slot changes at most twice.
  */
-export function registerRepresentations(fn, constants, arity, handlers, parameters, results) {
+export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38) {
 	const count = Math.max(fn.registers, 1);
 	const reps = new Uint8Array(count).fill(UNSEEN);
 	const dependents = new Array(count), pending = [];
@@ -87,7 +83,8 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 			if (binary && c !== b) (dependents[c] ??= []).push(instruction);
 		} else {
 			for (const destination of writes(instruction)) {
-				merge(destination, opcode === OP.CALL && results ? results[b] : directResult(instruction, constants));
+				const specific = version === MACHINE_PACKAGE_VERSION ? machineResult(instruction) : undefined;
+				merge(destination, opcode === OP.CALL && results ? results[b] : specific ?? directResult(instruction, constants));
 			}
 		}
 	}
@@ -168,14 +165,16 @@ function indirectEntries(program) {
 }
 
 export function programTypes(program) {
-	const { functions, constants } = program;
+	const { functions, constants, packageVersion } = program;
+	if (packageVersion === MACHINE_PACKAGE_VERSION && constants.some(value => value?.primitive === 10))
+		throw new Error('UVM39 f64 constants use Number storage');
 	const arity = functions.map(() => 0);
 	for (const item of program.callables ?? []) arity[item.fn] = item.arity;
 	const handlers = functions.map(() => []);
 	for (const handler of program.handlers ?? []) handlers[handler.function].push(handler);
 	const excluded = indirectEntries(program);
 	let parameters = arity.map(n => new Uint8Array(n)), results = new Uint8Array(functions.length);
-	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results);
+	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results, packageVersion);
 	// A bounded proof depth keeps host verification linear even on cyclic
 	// graphs. Round N reads only round N-1. A cycle cannot prove itself.
 	for (let round = 0; round < 4; ++round) {
@@ -200,7 +199,12 @@ export function programTypes(program) {
 		parameters = inputs;
 		results = outputs;
 	}
-	return { registers: functions.map(analyze), parameters, results };
+	const registers = functions.map(analyze);
+	// Check only the final proof. Intermediate rounds start with opaque
+	// parameters and results. A source annotation is never a wire guarantee.
+	if (packageVersion === MACHINE_PACKAGE_VERSION)
+		for (const [id, fn] of functions.entries()) checkMachineOperands(fn.instructions, registers[id], id);
+	return { registers, parameters, results };
 }
 
 export function writeRegisterTypes(writer, program) {

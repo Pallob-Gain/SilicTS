@@ -1576,7 +1576,9 @@ impl Package {
                     let kind = reader.u8()? as u8;
                     let mut bits = [0; 8];
                     bits.copy_from_slice(&reader.bytes(8)?);
-                    let primitive = primitives::Primitive::new(kind, u64::from_le_bytes(bits))?;
+                    let primitive = typed::numeric_bytecode::constant(
+                        version, kind, u64::from_le_bytes(bits),
+                    )?;
                     Value::primitive(primitive)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
@@ -2441,7 +2443,7 @@ impl Package {
         // entirely from the instruction-free fixed image.
         let _contracts = if CHECK_CODE && version >= 38 {
             let start = reader.position;
-            let contracts = typed::read(&mut reader, &mut functions, &constants)?;
+            let contracts = typed::read(&mut reader, &mut functions, &constants, version)?;
             if let Some(ranges) = elided.as_mut() {
                 ranges.push(start..reader.position);
             }
@@ -2557,7 +2559,7 @@ impl Package {
         #[cfg(not(target_os = "espidf"))]
         if let Some(contracts) = _contracts {
             let external = external_entries(startup, &events, &bindings, on_data.as_deref(), hardware.as_ref());
-            typed::verify_program(&functions, &constants, external, &contracts)?;
+            typed::verify_program(&functions, &constants, external, &contracts, version)?;
             for function in &mut functions {
                 function.prepare_final_moves();
                 function.prepare_suspensions();
@@ -2829,7 +2831,7 @@ fn reads(instruction: &Instruction) -> [Option<usize>; 2] {
         47 => [Some(instruction.a), None],
         60 => [
             Some(instruction.b),
-            (!primitives::unary((instruction.c >> 8) & 255)).then_some(instruction.c >> 16),
+            (!typed::numeric_bytecode::unary((instruction.c >> 8) & 255)).then_some(instruction.c >> 16),
         ],
         _ => [None, None],
     }
@@ -2924,12 +2926,7 @@ fn verify_function_full(
                 version >= 24
                     && a < function.registers
                     && b < function.registers
-                    && primitives::valid_operation((c & 255) as u8, (c >> 8) & 255)
-                    && if primitives::unary((c >> 8) & 255) {
-                        c >> 16 == 0
-                    } else {
-                        c >> 16 < function.registers
-                    }
+                    && typed::numeric_bytecode::valid_primitive(version, c, function.registers)
             }
             0 => a < function.registers && b < constants && c == 0,
             1 | 2 => a < function.registers && b < states && c == 0,
@@ -3048,7 +3045,7 @@ fn verify_function_full(
                     && (b < 36 || version >= 38)
                     && a < function.registers
                     && arguments(c, function.registers)
-                        .is_some_and(|v| valid_buffer_operation(b, v.len()))
+                        .is_some_and(|v| typed::numeric_bytecode::valid_buffer(version, b, v.len()))
             }
             55 => {
                 version >= 13
@@ -3122,8 +3119,10 @@ fn verify_function_full(
                     && a < function.registers
                     && b < function.registers
                     && match instruction.opcode {
+                        68 if version == typed::numeric_bytecode::VERSION => (1..=0x7fff).contains(&c),
                         68 => (1..=0xffff).contains(&c), // nonempty set of runtime tags
                         69 => c == 0,
+                        70 if version == typed::numeric_bytecode::VERSION => (1..=14).contains(&c),
                         _ => (1..=15).contains(&c), // exact scalar, never Dyn
                     }
             }
