@@ -21,7 +21,7 @@
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
 import { OP, writes, writesA } from './opcodes.mjs';
-import { registerRepresentations, markBoundaries, programTypes, REP } from './types.mjs';
+import { registerRepresentations, markBoundaries, markBoxes, programTypes, REP } from './types.mjs';
 import { insertPolls } from './polls.mjs';
 
 export const MAX_REGISTERS = 256;
@@ -747,6 +747,7 @@ function splitLookupSum(fn, compiler, info, baseline) {
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = compiler.packageVersion === 38;
 	const info = enabled || typed ? information(compiler) : undefined;
+	const boxSites = new Map();
 	for (const fn of compiler.functions) {
 		if (typed && enabled) simplifyLeaf(fn, compiler, info);
 		// Select scalar consumers while temporaries are still distinct. The
@@ -769,7 +770,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			for (const [handler, register] of result.handlers) handler.catchRegister = register;
 		}
 		if (typed && !fn.fixedRegisters) {
-			markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []);
+			const sites = markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []);
+			if (sites.length) boxSites.set(fn, sites);
 		}
 		if (fn.registers > MAX_REGISTERS) {
 			const name = compiler.constants[fn.name];
@@ -785,14 +787,17 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			});
 			for(const fn of compiler.functions)preferCallSuffix(fn,info,readers);
 		}
-		// The independent package proof also runs after allocation. Add
-		// contracts only for incoming values it cannot already establish.
-		if (compiler.functions.some(fn => fn.scalarInputs?.length)) {
-			const { parameters } = programTypes(compiler);
-			for (const fn of compiler.functions) {
-				fn.entryChecks = fn.scalarInputs?.filter(({ register }) => parameters[fn.id][register] === REP.DYN);
+		// Prove parameters and call results before discarding any facts.
+		// This must precede poll insertion, which changes instruction PCs.
+		const contracts = compiler.functions.some(fn => fn.scalarInputs?.length);
+		if (contracts || boxSites.size) {
+			const { registers, parameters } = programTypes(compiler);
+			if (contracts) {
+				for (const fn of compiler.functions)
+					fn.entryChecks = fn.scalarInputs?.filter(({ register }) => parameters[fn.id][register] === REP.DYN);
+				protectKernelBudgets(compiler.functions, info.kernel);
 			}
-			protectKernelBudgets(compiler.functions, info.kernel);
+			for (const [fn, sites] of boxSites) markBoxes(fn, sites, registers[fn.id]);
 		}
 		insertPolls(compiler);
 	}

@@ -4032,3 +4032,7 @@ Resolve reordered generic parameters through base constructors. Both package ver
 Fixed image v5 stores aligned immortal UTF-8 headers and payloads in one image. Publish the current window, constants and live string charge in the invocation. Use verified string slots, tag guards on mixed operands and native UTF-16 length, equality and byte-checked switches. Native and interpreted ADD now share bounded, alias-safe reuse and integer formatting. The host build checks layout and feature bits, rejects typed v9 registrations and retains ABI 8 comparisons. The pinned helper budgets have unchanged limits under the new identity.
 
 Passed 80 focused runtime, 10 fixed-image and 13 JS layout/build checks, string emitter and prelude tests. Cross-compiled the async speed image. The combined comparison and board gates are pending. No full suite or board deployment.
+
+### N1 F3a whole-program boxing decisions (2026-12-16)
+
+Separate entry UNBOX placement from final BOX selection. Recheck existing dynamic boundaries after whole-program inference. Nested-loop numeric returns can stay native while mixed returns retain required conversions. Both pinned speed packages rebuild byte-for-byte. All 11 focused checks passed.

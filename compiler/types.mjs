@@ -123,11 +123,25 @@ export function markBoundaries(fn, constants, arity, handlers) {
 		}
 		code[pc] = [OP.UNBOX, dest, input, 31 - Math.clz32(mask)];
 	}
-	// A merge into tagged storage is explicit without introducing a new PC.
-	const reps = registerRepresentations(fn, constants, arity, handlers);
-	for (const instruction of code) {
-		const [op, dest, source] = instruction;
-		if (op === OP.MOVE && reps[dest] === REP.DYN && reps[source] !== REP.DYN) instruction[0] = OP.BOX;
+	// Preserve existing boundary candidates. An argument or a call result
+	// can still be Dyn here simply because signatures are not available.
+	// A BOX now would make that provisional result permanent.
+	const local = registerRepresentations(fn, constants, arity, handlers);
+	const candidates = [];
+	for (let pc = 0; pc < code.length; ++pc) {
+		const [op, dest, source] = code[pc];
+		if (op === OP.MOVE && local[dest] === REP.DYN && local[source] !== REP.DYN) candidates.push(pc);
+	}
+	return candidates;
+}
+
+// The four-round program proof already assigns Dyn to each boxed slot.
+// Forgetting the source on that edge therefore cannot change any result.
+// The argument-window pass can rename slots, so read them at the saved PC.
+export function markBoxes(fn, candidates, reps) {
+	for (const pc of candidates) {
+		const copy = fn.instructions[pc];
+		if (reps[copy[1]] === REP.DYN && reps[copy[2]] !== REP.DYN) copy[0] = OP.BOX;
 	}
 }
 
@@ -156,9 +170,9 @@ function indirectEntries(program) {
 export function programTypes(program) {
 	const { functions, constants } = program;
 	const arity = functions.map(() => 0);
-	for (const item of program.callables) arity[item.fn] = item.arity;
+	for (const item of program.callables ?? []) arity[item.fn] = item.arity;
 	const handlers = functions.map(() => []);
-	for (const handler of program.handlers) handlers[handler.function].push(handler);
+	for (const handler of program.handlers ?? []) handlers[handler.function].push(handler);
 	const excluded = indirectEntries(program);
 	let parameters = arity.map(n => new Uint8Array(n)), results = new Uint8Array(functions.length);
 	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results);

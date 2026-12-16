@@ -155,6 +155,33 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	assert.ok(legacy.body('sum').some(ins => ins.op === OP.INVOKE_METHOD));
 });
 
+test('loop sums stay numeric after proving direct parameters and call results before boxing', () => {
+	const { binary, functions, body } = compile(`
+		function acc(n: number) {
+			let sum = 0;
+			for (let i = 0; i < n; ++i) sum += n;
+			return sum;
+		}
+		function nested(n: number) {
+			let sum = 0;
+			for (let i = 0; i < n; ++i) sum += acc(i);
+			return sum;
+		}
+		function mixed(flag: boolean) { return flag ? nested(2) : 'x'; }
+		console.log(acc(3), nested(4), mixed(false));
+	`);
+	const result = name => binary.readUInt16LE(functions.find(f => f.name === name).signature + 2);
+	for (const name of ['acc', 'nested']) {
+		assert.equal(result(name), REP.NUMBER);
+		assert.ok(!body(name).some(i => i.op === OP.BOX));
+		assert.ok(body(name).some(i => i.op === OP.POLL));
+	}
+	// The mixed join must remain dynamic. Keep the original string BOX,
+	// without adding a second one for the newly proven call result.
+	assert.equal(result('mixed'), REP.DYN);
+	assert.equal(body('mixed').filter(i => i.op === OP.BOX).length, 1);
+});
+
 test('closure producers prove only the immutable scalar prefix, independently of argument types', () => {
 	const { binary, functions, body } = compile(source);
 	for (const [name, expected] of [['makeOffset',[REP.NUMBER]], ['makeScaled',[REP.U16,REP.U16]]]) {
