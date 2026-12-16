@@ -1,5 +1,8 @@
 // SilicTS direct reference calls. Project license not selected.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { sourceLocation } from '../tools/aot-debug.mjs';
+import { compileSourceArtifact } from '../compiler/index.mjs';
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
 import { borrowedSource, borrowedLogs } from './fixtures/borrowed-loads.mjs';
@@ -642,4 +645,27 @@ test('selector wrappers read fields on caller roots and leave noisy selectors al
 		assert.match(ir, /br i1 %field_retry_\d+, label %field_slow_\d+, label %field_done_/);
 		assert.match(ir, /field_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_prepare_call/);
 	});
+});
+
+const escaped = readFileSync(new URL('./fixtures/escaping-record/quota.ts', import.meta.url), 'utf8');
+
+for (const [name, expected, trap, line] of [
+	['containers', ['row 0', 'row 256', 'row 512', 'row 768'],
+		'ordinary object/array/collection/iterator limit exceeded (1024)', 'new RecordItem'],
+	['lengthLimit', [], 'produced string exceeds 65536 bytes', 'text + text'],
+	['storageLimit', ['string 0', 'string 32', 'string 64', 'string 96'],
+		'managed value storage exceeds 4 MiB', 'rows.push'],
+]) {
+	test('escaping record quota parity for ' + name, async t => {
+		const source = escaped + '\ntry { ' + name + "(); } finally { console.log('finally must not run'); }";
+		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 38 });
+		await compareTyped(t, source, expected, (_, failure) => {
+			const location = sourceLocation(sourceMap, failure.function, failure.pc);
+			assert.ok(source.split('\n')[location.line - 1].includes(line), JSON.stringify(location));
+		}, trap);
+	});
+}
+
+test('escaping record aliases release in time for two thousand replacements', async t => {
+	await compareTyped(t, escaped + '\nreleased();', ['1999 2000'], () => {});
 });

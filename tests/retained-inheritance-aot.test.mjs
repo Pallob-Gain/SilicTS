@@ -1,4 +1,9 @@
 // SilicTS inherited layout and resumed record parity. Project license not selected.
+import { readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { helperCensus } from '../tools/escaping-record-baseline.mjs';
+import { buildAot } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
@@ -31,5 +36,39 @@ test('retained inherited calls keep checked indexes, object identity and overrid
 		await work();
 	`, ['119 3 next true true'], ir => {
 		assert.match(ir, /call .*@uvm_aot_(?:class_id|class_tag)\(/);
+	});
+});
+
+const fixture = file => readFileSync(new URL('./fixtures/escaping-record/' + file, import.meta.url), 'utf8');
+
+test('escaping records preserve alias, super, getter, catch and reentrant reads', async t => {
+	const expected = [
+		'finally a0=3', 'get scaled a0', 'a0 a0=3 6 true none',
+		'finally a1=5+1', 'get scaled a1', 'a1 a1=7+1 14 true over a1',
+		'finally a2=5', 'get scaled a2', 'b2 a2=5 10 false none',
+		'finally a3=7+1', 'get scaled a3', 'b3 a3=9+1 18 false over a3',
+		'5 42', '208',
+	];
+	await compareTyped(t, fixture('main.ts'), expected, ir => {
+		assert.deepEqual(helperCensus(ir), JSON.parse(fixture('ir-baseline.json')));
+	}, undefined, async ({ runtime, input, output, clang, check }) => {
+		function observe(exe, args) {
+			const run = spawnSync(exe, args, { input: 'quit\n', windowsHide: true, timeout: 15000 });
+			assert.ifError(run.error);
+			const [{ logs, failure, metrics, faulted }] = decodeOutput(run.stdout);
+			assert.equal(run.status, faulted ? 1 : 0, run.stderr.toString());
+			return { logs, failure, instructions: metrics.instructions };
+		}
+		const total = observe(runtime, [input]).instructions;
+		const budgets = new Set([total, total + 1]);
+		for (let n = 1; n < total; n += Math.ceil(total / 64)) budgets.add(n);
+		for (let n = total - 8; n < total; n++) budgets.add(n);
+		for (const n of budgets) {
+			const args = ['--budget', String(n)];
+			assert.deepEqual(observe(output, args), observe(runtime, [input, ...args]), 'budget ' + n);
+		}
+		check(runtime, [input, '--typed-debug'], expected);
+		await buildAot({ input, output, clang, legacyLowering: true }, { quiet: true, build: false });
+		check(output, [], expected);
 	});
 });

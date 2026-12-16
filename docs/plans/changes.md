@@ -3811,3 +3811,14 @@ passed, including the new conversion boundary cases.
 ### N1 foundation on dev (2026-12-15)
 
 Integrated steps 0 to 3 through 451a7820e. All 44 focused tests passed with LLVM required, including the independent C++ comparisons and sound library checks. The current package and public numeric rules stay active during the migration.
+
+### Mixed-record baseline for NG3 and NG5 (2026-12-15)
+
+The accepted NG1 release emitter produces 658 managed helper calls in 20
+functions. The five focused checks passed on this base. They cover retained
+aliases, real overrides and super, a reentrant write, throw order, sampled
+budgets, a two-owner release loop and three quota traps. The growing string
+array trips the managed-value budget on push. Its expected PC and message
+come from the interpreter. The ASan tool includes this fixture but was not
+run as part of this baseline. Regenerate the census intentionally with
+`node tools/escaping-record-baseline.mjs --update` after a release build.

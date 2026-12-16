@@ -24,7 +24,7 @@ function check(executable, args, expected, trap) {
 	assert.deepEqual(frames.flatMap(frame => frame.logs), [...expected, ...expected]);
 }
 
-export async function compareTyped(t, fixture, expected, inspect, trap) {
+export async function compareTyped(t, fixture, expected, inspect, trap, afterBudgeted) {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
@@ -40,7 +40,8 @@ export async function compareTyped(t, fixture, expected, inspect, trap) {
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const failure = check(app.runtime, [input], expected, trap);
 	assert.deepEqual(check(output, [], expected, trap), failure);
-	inspect(await readFile(emitIr, 'utf8'));
+	inspect(await readFile(emitIr, 'utf8'), failure);
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
 	assert.deepEqual(check(output, ['--budget', '100000'], expected, trap), failure);
+	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check });
 }
