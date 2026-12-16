@@ -131,6 +131,26 @@ test('dense arrays keep their storage across exact searches and mixed-width copi
 		/numeric (?:element type|kinds|storage)/i);
 });
 
+test('numeric spreads convert once into fresh list and rest storage', () => {
+	const { code } = compile(`
+		function accept(...items:u8[]) { console.log(items[0],items[1]); }
+		function copy() {
+			const items:i32[] = [300,-1];
+			const bytes:u8[] = [...items,...new Uint16Array([257])];
+			accept(...items);
+			console.log(bytes[0],items[0]);
+		}
+		copy();
+	`)('copy');
+	assert.ok(code.some(ins => ins.op === OP.VALUE_OP && ins.b === 219));
+	assert.ok(code.some(ins => ins.op === OP.BUFFER_OP && ins.b === 60));
+	assert.equal(code.filter(ins => ins.op === OP.PRIMITIVE && ins.selector === M.WRAP && ins.kind === 1).length, 3);
+	const literal = compile('function take(...a:u8[]){console.log(a[0]);} take(...[300,257]);')('startup');
+	assert.equal(literal.code.filter(i => i.op === OP.VALUE_OP && i.b === 5).length, 1);
+	assert.throws(() => compile("function bad(a:(i32|string)[]){const b:u8[]=[...a];}bad(['x']);"),
+		/not assignable|incompatible/);
+});
+
 function install(type, abiVersion = 2) {
 	const project = path.join(root, type);
 	const dir = path.join(project, '.uvm', 'libraries', 'fixture');

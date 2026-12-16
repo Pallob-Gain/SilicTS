@@ -109,7 +109,13 @@ Equal byte encodings use a bulk copy. Overlapping views with different encodings
 
 ### Callback conversions
 
-The [numeric adapter rules](../plans/design/numeric/spec.md#54-where-types-must-match-exactly) apply at direct arguments. The compiler reuses an adapter for a module function or static method with the same target signature. Built-in synchronous array callbacks may use a local adapter. A stateless module target can use a direct call. Captures keep their original callable and evaluation order. A clamped map keeps the callback result at its original width until the store. Stored function signatures and mutable array aliases must still agree. Mixed-width spreads remain unsupported in this preview.
+The [numeric adapter rules](../plans/design/numeric/spec.md#54-where-types-must-match-exactly) apply at direct arguments. The compiler reuses an adapter for a module function or static method with the same target signature. Built-in synchronous array callbacks may use a local adapter. A stateless module target can use a direct call. Captures keep their original callable and evaluation order. A clamped map keeps the callback result at its original width until the store. Stored function signatures and mutable array aliases must still agree.
+
+### Numeric spreads
+
+A spread into a fresh array or numeric rest parameter converts each copied element at the destination width. For example, `const bytes: u8[] = [...words]` copies the low bytes of an `i32[]` and leaves `words` unchanged. Assigning `words` directly to a `u8[]` would share incompatible storage and remains an error.
+
+The compiler uses an `i32` counter for numeric array and view copies. A typed view load supplies the element kind. A dynamic slot needs a matching unbox before a width change. Eligible short literal spreads emit their elements in order without an intermediate list. Code using the custom iterator protocol keeps that protocol and converts each yielded item.
 
 ## Native interfaces
 

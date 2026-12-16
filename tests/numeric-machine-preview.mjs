@@ -165,6 +165,20 @@ function mixedLiteral() {
 	console.log(bytes[0],bytes[1],clamp[0],clamp[1],floats[0]===precise);
 }
 mixedLiteral();
+function take(...items:u8[]) { console.log(items.length,items[0],items[1],items[2]); }
+function copySpreads() {
+	const raw:i32[] = [-1,300,257];
+	const packed = new PackedArray<u64>([9007199254740993,18446744073709551615]);
+	const view = new Float32Array([3.5,300.2,-1.5]);
+	const bytes:u8[] = [...raw, ...packed, ...view];
+	console.log(bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7]);
+	take(...raw);
+	take(...[300,257,-1]);
+	const f:f32[] = [1.25,3.5];
+	const wider:f64[] = [9,...f,6];
+	console.log(wider[1],wider[2],raw[1]);
+}
+copySpreads();
 `;
 const app = join(work, 'app.uvm'), host = join(work, 'host.rs'), ir = join(work, 'app.ll');
 const options = { fileName: join(work,'main.ts'), numerics: 'machine', sdkDirectory, packageVersion: 39, target: 'desktop' };
@@ -191,7 +205,8 @@ const expected = execute(runtime,[app,'--native-registry',shared.registry]);
 console.log('interpreter', expected.metrics.instructions, expected.logs);
 assert.deepEqual(expected.logs,['10 16785409 3 true 0','18446744073709551614 -9223372036854775808 '+(host64 ? '4294967297' : '4294967295'),'16777217 16777216 -1','16777217 -17','16785409 16785408 16785409','3 7','3 4','42',
 	'false 0 2 0','255 44 1 -1 true 1','0 0 255 255 0','2 4 0 255','2 3 0 255',
-	'2 4 255 0','4 255 255 255 0','-1 true 1 255','10 10 20 30','204 true','2 0 254','2 4 255 46 255 4 2','1 3 255 2 true']);
+	'2 4 255 0','4 255 255 255 0','-1 true 1 255','10 10 20 30','204 true','2 0 254','2 4 255 46 255 4 2','1 3 255 2 true',
+	'255 44 1 1 255 3 255 0','3 255 44 1','3 44 1 255','1.25 3.5 300']);
 // Keep the import ID and arity constant but change the resolved ABI.
 const originalRegistry = readFileSync(linked.registryTsv,'utf8');
 for (const [signature, message] of [['f32\tf64',/native argument/], ['f64\tf32',/native result/]]) {

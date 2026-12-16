@@ -454,7 +454,7 @@ export class ClassLanguage {
 		if (args.length <= 32 && !args.some(ts.isSpreadElement)) return this.op(fn, VALUE.ARRAY, args.map(argument => fn.expression(argument)), node);
 		const array = this.op(fn, VALUE.ARRAY, [], node);
 		for (const argument of args) {
-			if (ts.isSpreadElement(argument)) this.lib.copyArray(fn, array, fn.expression(argument.expression), argument);
+			if (ts.isSpreadElement(argument)) this.lib.copyArray(fn, array, argument);
 			else this.op(fn, VALUE.PUSH, [array, fn.expression(argument)], argument);
 		}
 		return array;

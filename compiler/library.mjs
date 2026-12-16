@@ -454,7 +454,7 @@ export class LibraryLanguage {
 			const value = this.op(fn, selector, values, node, true);
 			for (const element of node.elements) {
 				if (ts.isSpreadElement(element)) {
-					this.copyArray(fn, value, fn.expression(element.expression), element); continue;
+					this.copyArray(fn, value, element); continue;
 				}
 				if (kind !== undefined) {
 					const item = fn.expression(element);
@@ -485,15 +485,60 @@ export class LibraryLanguage {
 		if (target?.name) return fn.expression(target.name);
 		fn.fail(field, 'Cannot resolve shorthand property');
 	}
-	copyArray(fn, destination, source, node) {
-		if(ts.isSpreadElement(node)) {
-			const type=this.compiler.checker.getTypeAtLocation(node.expression),collections=this.compiler.collectionLanguage;
-			if(!this.array(type)||collections.protocol.protocols) {
-				if(!collections?.iterable(type)&&!collections.protocol.protocols)fn.fail(node,'Spread requires an iterable');
-				const record=collections.protocol.protocols?collections.protocol.prepare(fn,source,node):{iterator:collections.iterator(fn,source,0,node),builtin:true};
-				collections.protocol.iterate(fn,record,node,value=>this.op(fn,VALUE.PUSH,[destination,value],node));
-				return destination;
+	copyArray(fn, destination, node) {
+		const type = this.compiler.checker.getTypeAtLocation(node.expression);
+		const collections = this.compiler.collectionLanguage, protocols = collections.protocol.protocols;
+		const machine = this.compiler.machine, copy = machine?.report.conversions.get(node);
+		const numeric = copy?.mode === 'copy';
+		const put = (item, proven = false) => {
+			if (numeric && machine.kind(copy.from) !== machine.kind(copy.to)) {
+				if (!proven) {
+					const kind = machine.kind(copy.from), raw = fn.register(node);
+					fn.emit(OP.UNBOX, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
+					item = raw;
+				}
+				item = machine.coerce(fn, node, item, copy.from, copy.to);
 			}
+			this.op(fn, VALUE.PUSH, [destination, item], node);
+		};
+		// Short literal spreads cannot escape. Emit their elements in order,
+		// without allocating a second array or a dynamic iteration loop.
+		const literal = ts.skipParentheses(node.expression);
+		if (numeric && !protocols && ts.isArrayLiteralExpression(literal) && literal.elements.length <= 8 &&
+			literal.elements.every(item => !ts.isOmittedExpression(item) && !ts.isSpreadElement(item))) {
+			for (const item of literal.elements) put(fn.expression(item));
+			return destination;
+		}
+		const source = fn.expression(node.expression);
+		// Drive numeric spreads with a native i32 index. A view read already
+		// proves the element width. General arrays still check dynamic slots.
+		const buffers = this.compiler.bufferLanguage;
+		const view = numeric && buffers.kind(type) !== undefined;
+		if (numeric && !protocols && (view || this.array(type))) {
+			const length = view ? buffers.op(fn, 3, [source], node) : fn.register(node);
+			if (!view) fn.emit(OP.SEQ_OP, length, source, 0, node);
+			const counter = listCounter(fn, node, 6);
+			const start = fn.instructions.length, more = fn.register(node);
+			counter.test(more, length);
+			const end = fn.emit(OP.JUMP_FALSE, more);
+			if (view) {
+				const kind = machine.kind(copy.from) || 10;
+				put(buffers.op(fn, 57 + kind, [source, counter.index], node), true);
+			} else {
+				const item = fn.register(node);
+				fn.emit(OP.SEQ_AT, item, source, counter.index, node);
+				put(item);
+			}
+			counter.advance();
+			fn.emit(OP.JUMP, 0, 0, start);
+			fn.patch(end);
+			return destination;
+		}
+		if(!this.array(type)||protocols) {
+			if(!collections?.iterable(type)&&!protocols)fn.fail(node,'Spread requires an iterable');
+			const record=protocols?collections.protocol.prepare(fn,source,node):{iterator:collections.iterator(fn,source,0,node),builtin:true};
+			collections.protocol.iterate(fn,record,node,value=>put(value));
+			return destination;
 		}
 		const index = fn.loadConstant(0, node), length = this.get(fn, source, fn.loadConstant('length', node), node), one = fn.loadConstant(1, node);
 		const start = fn.instructions.length, condition = fn.register(node); fn.emit(OP.LT, condition, index, length);
@@ -668,7 +713,7 @@ export class LibraryLanguage {
 	argumentsArray(fn, arguments_, node) {
 		const value=this.op(fn,VALUE.ARRAY,[],node);
 		for(const argument of arguments_) {
-			if(ts.isSpreadElement(argument))this.copyArray(fn,value,fn.expression(argument.expression),argument);
+			if(ts.isSpreadElement(argument))this.copyArray(fn,value,argument);
 			else this.op(fn,VALUE.PUSH,[value,fn.expression(argument)],argument);
 		}
 		return value;

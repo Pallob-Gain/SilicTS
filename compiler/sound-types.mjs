@@ -172,6 +172,15 @@ export class SoundTypes {
 		if(!type){const yielded=this.iterationElement(description);if(yielded)return index===undefined?yielded:this.union([yielded,{kind:'undefined'}]);}
 		return this.type(type, description.substitutions);
 	}
+	// A spread creates fresh storage. Project only the numeric items that
+	// receive a checked copy conversion, never an existing array alias.
+	spreadItem(node, item) {
+		const copy = this.machine?.conversions?.get(node);
+		if (copy?.mode !== 'copy') return item;
+		if (item.kind === 'union') return this.union(item.items.map(t => this.spreadItem(node, t)));
+		if (item.kind !== 'number' && item.kind !== 'native') return item;
+		return copy.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: copy.to };
+	}
 	infer(pattern, actual, bindings) {
 		if (!pattern) return;
 		if (pattern.flags & ts.TypeFlags.TypeParameter) {
@@ -289,7 +298,9 @@ export class SoundTypes {
 			}
 			result = { ...checked, fields, fresh: true }; if (checked.nativeOrigin) result.nativeOrigin = null;
 		} else if (ts.isArrayLiteralExpression(node)) {
-			const items = node.elements.map(item => ts.isSpreadElement(item) ? this.element(this.expression(item.expression, bindings, seen)) : this.expression(item, bindings, seen));
+			const items = node.elements.map(item => ts.isSpreadElement(item)
+				? this.spreadItem(item, this.element(this.expression(item.expression, bindings, seen)))
+				: this.expression(item, bindings, seen));
 			result = { ...checked, kind: checked.kind === 'tuple' ? 'tuple' : 'array', items: checked.kind === 'tuple' ? items : [this.union(items)], fresh: true };
 		} else if (ts.isPropertyAccessExpression(node)) {
 			const property = this.property(this.expression(node.expression, bindings, seen), node.name.text, node)?.value;

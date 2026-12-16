@@ -307,6 +307,13 @@ export function machineListSites(compiler) {
 					loops.push(access);
 					continue;
 				}
+				// Spreading a numeric list reads its elements into fresh storage.
+				// No reference to the source backing reaches the destination.
+				if (ts.isSpreadElement(access)) {
+					const copy = machine.report.conversions.get(access);
+					if (copy?.mode === 'copy' && machine.kind(copy.from) === kind) continue;
+					return;
+				}
 				// The checker marks only built-in element copies. They read this
 				// list synchronously and never retain a reference to its storage.
 				if (machine.report.conversions.get(target)?.mode === 'copy' &&

@@ -803,10 +803,11 @@ class SoundValidator {
 						let expected=original && [...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.types.type(this.checker.getTypeAtLocation(original),bindings) : this.types.type(this.checker.getTypeOfSymbolAtLocation(destination,node));
 						if(parameterDeclaration?.dotDotDotToken)expected=expected.kind==='tuple'?expected.items[position-last] ?? {kind:'never'}:this.types.element(expected);
 						else if(parameterDeclaration?.initializer)expected=this.types.union([expected,{kind:'undefined'}]);
-						const issue=this.types.assignable(item,expected);if(issue)this.error(argument,SOUND_CODES.assignment,'Spread argument: '+issue);
+						const stored = parameterDeclaration?.dotDotDotToken ? this.types.spreadItem(argument, item) : item;
+						const issue=this.types.assignable(stored,expected);if(issue)this.error(argument,SOUND_CODES.assignment,'Spread argument: '+issue);
 					});
 					else if (!declaration?.dotDotDotToken) this.error(argument, SOUND_CODES.unsupported, 'A spread call needs a tuple or a matching rest parameter');
-					else { const issue = this.types.assignable(this.types.element(source), target); if (issue) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
+					else { const issue = this.types.assignable(this.types.spreadItem(argument, this.types.element(source)), target); if (issue) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
 				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument))) {
 					this.compare(argument, target, argument, 'Argument');
 				}

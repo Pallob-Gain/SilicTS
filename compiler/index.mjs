@@ -168,12 +168,6 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
 	if (machine) {
 		if (!report?.kinds) throw new Error('UVM39 preview requires the generated machine SDK');
-		for (const [node, conversion] of report.conversions) {
-			// A spread into a regular array/rest parameter is a separate conversion
-			// from the binary copy performed by a typed constructor or set().
-			if (conversion.mode === 'copy' && conversion.from !== conversion.to && ts.isSpreadElement(node))
-				compiler.fail(node, 'UVM39 preview cannot yet convert a mixed-width numeric spread');
-		}
 		compiler.machine = new NumericEmission(report, pointer);
 		if (report.adapters.size) compiler.numericAdapters = new NumericAdapters(compiler, report.adapters);
 		compiler.minimumVersion = MACHINE_PACKAGE_VERSION;

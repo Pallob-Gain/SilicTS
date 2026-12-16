@@ -4201,3 +4201,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Added width-aware construction, stores, fills and overlapping copies. Dense numeric lists copy under one borrow. A literal keeps each value at its own width until the destination conversion. Clamped map and assignment round once at the store.
 - Generated adapters for direct numeric callback arguments, preserving listener identity and evaluation order. Stateless module targets use direct calls where possible. Fixed the AOT length entry returning binary64 to a machine i32 loop.
 - Passed 131 focused JavaScript tests and 18 Rust tests. The C++ FFI probe matched all logs and instruction counts (1,842) in the interpreter and LLVM at O0 and O2. These checks used the private UVM39 host build. The shipped SDK and firmware remain on UVM38. See [the contract](../spec/package-v39.md) and [remaining gates](NEXT.md#local-progress-on-2026-12-16).
+
+### N1 mixed-width numeric spreads (2026-12-16)
+
+- Convert each copied element into the destination kind. Keep the source unchanged and reject mutable aliases across different kinds. Use a typed view load or a checked array slot with an i32 loop counter. Eligible short literal spreads avoid allocating an intermediate array.
+- Checked dense arrays, packed u64 values, f32 views, widening to f64, rest calls and literal spreads. The interpreter and LLVM at O0 and O2 matched all outputs and 2,257 instructions in the expanded host probe with the C++ FFI library. The final focused run passed 13 spread and array checks across UVM38 and UVM39.
+- This is still a host preview. [NEXT.md](NEXT.md#local-progress-on-2026-12-16) tracks the remaining migration and measurement work.
