@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
-import { OP } from '../compiler/opcodes.mjs';
+import { OP, REP } from '../compiler/opcodes.mjs';
 import { previewSdk } from '../tools/numeric-codemod.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
@@ -24,11 +24,14 @@ function compile(source, logs) {
 	const { binary, sourceMap } = compileSourceArtifact(source, {
 		fileName: path.join(root, 'main.ts'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40,
 	});
+	const functions = new Map(sourceMap.functions.map(fn => [fn.id, fn.name]));
 	const instructions = sourceMap.functions.flatMap(({ id, name }) => {
 		const first = instructionOffset(binary, id);
 		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
 			const pos = first + 8 * pc;
-			return { name, op: binary[pos], kind: binary.readUInt32LE(pos + 4) >>> 16 };
+			const op = binary[pos], operand = binary.readUInt32LE(pos + 4);
+			const kind = op === OP.UNBOX ? operand : operand >>> 16;
+			return { name, op, kind, callee: op === OP.CALL ? functions.get(binary.readUInt16LE(pos + 2)) : undefined };
 		});
 	});
 	if (process.env.SILICTS_MACHINE_RUNTIME) {
@@ -41,7 +44,9 @@ function compile(source, logs) {
 		assert.equal(frame.faulted, false, frame.failure);
 		assert.deepEqual(frame.logs, logs);
 	}
-	return (op, method = /.*/) => instructions.filter(i => i.op === op && method.test(i.name)).map(i => i.kind);
+	const fields = (op, method = /.*/) => instructions.filter(i => i.op === op && method.test(i.name)).map(i => i.kind);
+	fields.calls = name => instructions.filter(i => i.op === OP.CALL && i.name === name).map(i => i.callee);
+	return fields;
 }
 
 test('machine field reads and writes retain exact storage across aliases and a private helper', () => {
@@ -59,7 +64,7 @@ test('machine field reads and writes retain exact storage across aliases and a p
 });
 
 test('shorthand, narrow assignments and traced companion fields preserve their actual values', () => {
-	const fields = compile(`
+	const source = `
 		interface Pair { x:u8; y:f32; label:string; }
 		function show(x:i32,y:i32){
 			const pair:Pair={x,y,label:'before'};
@@ -67,7 +72,14 @@ test('shorthand, narrow assignments and traced companion fields preserve their a
 			console.log(pair.x,pair.y,pair.label);
 		}
 		show(299,2);
-	`, ['44 3 after']);
+	`;
+	const privateSlots = compile(source, ['44 3 after']);
+	for (const op of [OP.STRUCT_NEW, OP.FIELD_SET, OP.FIELD_GET, OP.VALUE_OP])
+		assert.deepEqual(privateSlots(op), []);
+	assert.deepEqual(new Set(privateSlots(OP.UNBOX, /^show$/)), new Set([REP.U8, REP.F32]));
+	// Returning the record requires storage for its numeric fields and traced label.
+	const fields = compile(source.replace('pair.label);', 'pair.label); return pair;'), ['44 3 after']);
+	assert.equal(fields(OP.STRUCT_NEW).length, 1);
 	assert.deepEqual(fields(OP.FIELD_SET), [1,9,13]);
 	assert.deepEqual(fields(OP.FIELD_GET), [1,9,1,9,13]);
 });
@@ -97,7 +109,14 @@ test('class storage preserves overrides, inherited methods, accessor effects and
 	assert.deepEqual(fields(OP.FIELD_SET, /^Derived_add_/), [6,7]);
 	assert.deepEqual(fields(OP.FIELD_GET, /^Derived_value_/), [6]);
 	assert.deepEqual(fields(OP.FIELD_SET, /^Derived_value_/), [6]);
-	assert.ok(fields(OP.CALL, /^startup$/).length >= 5);
+	// The inherited read is inlined. The observable derived calls still
+	// target the override, including distinct getter and setter bodies.
+	assert.deepEqual(fields(OP.FIELD_GET, /^startup$/), [6, 7]);
+	const calls = fields.calls('startup');
+	assert.deepEqual(calls.map(name => name.replace(/_\d+$/, '')),
+		['Derived_add', 'Derived_value', 'Derived_value', 'Derived_value']);
+	assert.equal(calls[1], calls[3]);
+	assert.notEqual(calls[1], calls[2]);
 });
 
 test('multiple owners of one class keep separate fields and one verified method body', () => {
@@ -114,7 +133,7 @@ test('multiple owners of one class keep separate fields and one verified method 
 	assert.deepEqual(fields(OP.FIELD_SET, /^Counter_step_/), [1]);
 });
 
-test('reassignment, open helper arguments and escaped receivers keep ordinary property semantics', () => {
+test('closed pair aliases keep native slots while escaped receivers retain ordinary property semantics', () => {
 	const fields = compile(`
 		interface Pair {x:i32; y:i32;}
 		function sum(p:Pair):i32 {return p.x+p.y;}
@@ -130,6 +149,13 @@ test('reassignment, open helper arguments and escaped receivers keep ordinary pr
 		other.x++;
 		console.log(sum(a),sum(b),box.read());
 	`, ['3 8 8']);
-	assert.deepEqual(fields(OP.FIELD_GET), []);
-	assert.deepEqual(fields(OP.FIELD_SET), []);
+	assert.deepEqual(fields(OP.FIELD_GET, /^startup$/), [6, 6, 6, 6, 6]);
+	assert.deepEqual(fields(OP.FIELD_SET, /^startup$/), [6]);
+	assert.deepEqual(fields(OP.UNBOX, /^sum$/), [REP.I32, REP.I32]);
+	assert.deepEqual(fields(OP.FIELD_GET, /^Box_/), []);
+	assert.deepEqual(fields(OP.FIELD_SET, /^Box_/), []);
+	const calls = fields.calls('startup');
+	assert.deepEqual(calls.map(name => name.replace(/_\d+$/, '')),
+		['Box_alias', '__get_property', '__set_property', 'sum', 'sum', 'Box_read']);
+	assert.deepEqual(fields.calls(calls.at(-1)), ['__get_property']);
 });

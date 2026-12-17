@@ -348,19 +348,28 @@ test('library ABI1 number and ABI2 f64 import as binary64', () => {
 	}
 });
 
-test('loop inputs narrow only at closed calls with an intact dense numeric row proof', () => {
+test('loop bounds require a scalar check and other inputs narrow only with a closed dense row proof', () => {
 	function entry(before, rows = '[[1],[2],[3]]') {
-		const { code } = compile(
-			'function count(n:f64) { let a:f64=0; for(let i:f64=0; i<n; i++) a+=i; return a; }' +
+		// Both slots receive the same value. Arithmetic requires an exact f64
+		// bound even if the source proof fails. Logging alone needs no guard.
+		const { parameters, code } = compile(
+			'function count(n:f64, logged:f64) { let a:f64=0; for(let i:f64=0; i<n; i++) a+=i; console.log(logged); return a; }' +
 			'function run() { const rows:f64[][]=' + rows + '; ' + before +
-			' for(const [n] of rows) console.log(count(n)); } run();')('count');
-		return code[0].op === OP.UNBOX && code[0].a === code[0].b && code[0].c === REP.NUMBER;
+			' for(const [n] of rows) console.log(count(n,n)); } run();')('count');
+		assert.deepEqual(parameters, [REP.DYN, REP.DYN]);
+		const checks = code.filter(ins => ins.op === OP.UNBOX);
+		for (const [pc, ins] of checks.entries()) {
+			assert.equal(code[pc], ins, 'in-place checks precede the loop');
+			assert.equal(ins.a, ins.b);
+			assert.equal(ins.c, REP.NUMBER);
+		}
+		return checks.map(ins => ins.a);
 	}
-	assert.equal(entry(''), true);
-	assert.equal(entry('rows[0]=[];'), false);
-	assert.equal(entry('const keep={rows}; keep.rows[0]=[];'), false);
-	assert.equal(entry('const indirect=count; console.log(indirect(5));'), false);
-	assert.equal(entry('', '[[1],[],[2]]'), false);
+	assert.deepEqual(entry(''), [0, 1]);
+	assert.deepEqual(entry('rows[0]=[];'), [0]);
+	assert.deepEqual(entry('const keep={rows}; keep.rows[0]=[];'), [0]);
+	assert.deepEqual(entry('const indirect=count; console.log(indirect(5,5));'), [0]);
+	assert.deepEqual(entry('', '[[1],[],[2]]'), [0]);
 });
 
 test('BigInt union ordering specializes only when all callers prove concrete machine values', () => {

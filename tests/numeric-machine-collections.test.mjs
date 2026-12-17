@@ -98,5 +98,6 @@ test('UVM40 keeps Map/Set literals, keys and private cursor projections native',
 	for (const source of [
 		'const keys:i32[] = [258,3]; new Set<u8>(keys);',
 		'const rows:[i32,i32][] = [[257,3]]; new Map<u8,i32>(rows);',
-	]) assert.throws(() => compileSourceArtifact(source, options), /array shape does not match|incompatible|assignable/i);
+	]) assert.throws(() => compileSourceArtifact(source, options),
+		/iterable element: (?:element: )?native numeric kinds are disjoint: i32 cannot become u8/);
 });

@@ -4318,3 +4318,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Use literal addresses and agreement across Xtensa predecessor blocks to identify register calls. Keep conflicting paths, opaque jumps and alias ambiguity visible. Report operation selectors alongside IR PCs.
 - All five targeted audit tests passed. Replaying the 15 earlier candidate ELF listings reduced unresolved transfers from 10,184 to 4,963. No scalar body had an unresolved transfer in this replay. This improves observability only. The numbers do not measure speed or certify the final device images.
+
+### Numeric optimizer coverage under UVM40 (2026-12-17)
+
+- Distinguish promoted fields from escaping records, optimized loop projections from observable iterator objects and dynamic argument guards from row provenance. Check actual method targets and exact-width mismatches.
+- Verify generic audio defaults and nullable checked input before the concrete integer ABI. All 34 focused cases passed.

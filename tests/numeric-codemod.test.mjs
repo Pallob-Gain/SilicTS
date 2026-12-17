@@ -249,11 +249,35 @@ test('S15 separates valid clock counters, fallible dates, calendar fields, timer
 	for (const name of ['clearTimeout', 'clearInterval', 'cancelAnimationFrame'])
 		assert.equal(timer(name).parameters[0].type.getText(), 'u32 | undefined');
 	assert.equal(timer('requestAnimationFrame').parameters[0].type.parameters[0].type.getText(), 'f64');
+	let validated = 0;
+	const exactTimeouts = [];
 	function checkTimeout(node) {
-		if (node.name?.text === 'timeoutMs' && node.type) assert.equal(node.type.getText(), 'int');
+		if (node.name?.text === 'timeoutMs' && node.type) {
+			// The private audio validator receives int.tryFrom(wait). Its
+			// result must be a definite int before the native call.
+			const file = node.getSourceFile().fileName;
+			const validator = file === 'audio/index.ts' && ts.isParameter(node) &&
+				ts.isFunctionDeclaration(node.parent) && node.parent.name?.text === 'timeout';
+			if (validator) {
+				assert.equal(node.type.getText(), 'int | undefined');
+				assert.equal(node.parent.type.getText(), 'int');
+				validated++;
+			} else if (file === 'audio/types.ts' && ts.isParameter(node) && ts.isMethodSignature(node.parent) &&
+				node.parent.parent.name?.text === 'AudioDevice') {
+				// Preserve the caller's width through the exact conversion so
+				// fractional timeouts cannot silently truncate to valid values.
+				const type = node.parent.typeParameters.find(p => p.name.text === node.type.getText());
+				assert.ok(node.questionToken);
+				assert.equal(type.constraint.getText(), 'NativeNumeric');
+				assert.equal(type.default.getText(), 'int');
+				exactTimeouts.push(node.parent.name.text);
+			} else assert.equal(node.type.getText(), 'int', file);
+		}
 		ts.forEachChild(node, checkTimeout);
 	}
 	for (const src of sources.values()) checkTimeout(src);
+	assert.equal(validated, 1);
+	assert.deepEqual(exactTimeouts.sort(), ['drain', 'read', 'write']);
 });
 
 test('S16 lengths and callback indexes are signed, code units are u16', () => {

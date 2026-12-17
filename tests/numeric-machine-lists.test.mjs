@@ -63,8 +63,15 @@ test('UVM40 dense numeric arrays preserve element kinds across aliases, loops an
 			console.log(it.next().value, it.next().value);
 			for (const pair of b.entries()) console.log(pair[0] + 1, pair[1] * 2);
 		}
+		function visibleResults() {
+			const a:u64[] = [9007199254740993];
+			const it = a.values();
+			const first = it.next(), second = it.next();
+			console.log(first === second, first.value, second.done);
+		}
 		privateCursors();
 		publicCursors();
+		visibleResults();
 		console.log(escapeAlias(), fold());`,
 		{ fileName: 'main.ts', numerics: 'machine', sdkDirectory, packageVersion: 40, target: 'desktop' });
 	function instructions(name) {
@@ -99,6 +106,13 @@ test('UVM40 dense numeric arrays preserve element kinds across aliases, loops an
 	const projected = instructions('publicCursors');
 	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST));
 	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST));
-	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === COLLECTION.NEXT));
-	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === COLLECTION.CURSOR_NEXT));
+	// The two direct .value projections and the entry loop do not expose
+	// the iterator result. Comparing result identities does.
+	const count = (rows, kind) => rows.filter(i => i.op === OP.VALUE_OP && i.b === kind).length;
+	assert.equal(count(projected, COLLECTION.NEXT), 0);
+	assert.equal(count(projected, COLLECTION.CURSOR_NEXT), 3);
+	assert.equal(count(projected, COLLECTION.CURSOR_DONE), 1);
+	const visible = instructions('visibleResults');
+	assert.equal(count(visible, COLLECTION.NEXT), 2);
+	assert.equal(count(visible, COLLECTION.CURSOR_NEXT), 0);
 });
