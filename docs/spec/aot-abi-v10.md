@@ -291,17 +291,23 @@ SameValueZero equality, including across different integer widths.
   callback, release or suspension may intervene. Each iteration still
   visits the original poll and charges the original executed instructions.
 
-* `uvm_aot_cursor_window(ctx, source, count)` returns a pointer to the
-  first of exactly `count` signed 32-bit projections at a 16-byte stride
-  or null without advancing. The first checked `next().value` has already
-  executed. The remaining count comes from a closed, zero-based signed loop
-  with one projection per trip. The runtime checks frame-local cursor
-  ownership, the compact column kind, extent and GC state before advancing.
-  It retains the source and insertion sequence for later appends. Only
-  terminal control checks can interrupt the borrowed span. Keep all polls,
-  instruction charges and ordinary exhaustion behavior. The emitter
-  currently opens a window only for trips of at least 24 items to
-  amortize setup. Shorter trips use the checked per-item path.
+* `uvm_aot_cursor_window(ctx, slots, count)` takes the cursor slot in
+  bits 15–0 and the destination slot in bits 31–16. On the first
+  projection of a closed zero-based signed loop with at least two
+  trips, pass the entire trip count **including the first read**.
+  There must be exactly one unconditional projection per trip.
+  Admission checks the scratch slot (empty or i32), active and retained
+  storage, GC state, frame-local ownership, compact column type and
+  the entire range. Success puts the first i32 in the scratch slot
+  and returns a pointer to that same word. Load exactly `count` i32
+  words at a 16-byte stride. The proof excludes further managed reads
+  of the scratch value. The cursor advances once for the span and
+  retains its source and insertion sequence for later appends.
+  A null result leaves the scratch slot and cursor unchanged. Run
+  `uvm_aot_value_scalar` with its original operands and GC flag for
+  that step and every later step. Only terminal control checks can
+  interrupt a borrowed span. Keep the original polls, instruction
+  charges and exhaustion behavior. Rebuild emitter and runtime together.
 
 For public and private cursor borrows, a pending native operation, an
 external host provider, an active worker or a pending thread prevents

@@ -16,10 +16,11 @@ ES3C28P comparison](native-integration-results.md#public-cursors-and-nested-awai
 covers `225600929` against `1dec344fc`. Both NG5 timing goals passed.
 The board kit restored Display. Session 45 was retired before upload.
 
-1. Measure the [follow-up](changes.md#follow-up-to-the-225600929-device-run)
-   against the same control. Check eight keys and short awaits alongside
-   large cursors, extended async iteration and sustained throughput.
-   Preserve real suspension, pressure, reaction order and quota checks.
+1. Check the [first cursor projection](changes.md#first-projection-of-a-counted-cursor)
+   against the same control. [Session 47](native-integration-results.md#focused-follow-up-on-3ecdda04d)
+   cleared the short await regression and met the 256-key target.
+   Eight keys still regressed. Scope the gate list to the suites
+   measured before sealing any new session.
 2. Continue the [open stage work](native-integration-results.md#evidence-and-remaining-work)
    and [remaining cycle goals](native-integration-results.md#outstanding-cycle-targets-on-225600929).
    Keep the standard ESP-IDF heap and await code in flash. Four ownership

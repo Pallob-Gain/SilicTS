@@ -2799,7 +2799,8 @@ pub unsafe extern "C" fn uvm_aot_dense_window(
     base
 }
 
-/// Borrow a counted prefix of a live cursor after one successful i32 step.
+/// Borrow a counted prefix of a live cursor, including its first i32
+/// projection. Low 16 bits select the cursor, high 16 its scratch slot.
 /// # Safety
 /// `ctx` must be active. On success consume exactly `count` signed words
 /// at 16-byte intervals before any managed operation, release, suspension
@@ -2807,9 +2808,10 @@ pub unsafe extern "C" fn uvm_aot_dense_window(
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_cursor_window(
-    ctx: *mut Context, source: u32, count: u32,
+    ctx: *mut Context, slots: u32, count: u32,
 ) -> *const u32 {
-    machine(ctx).cursor_window(source as usize, count as usize).unwrap_or(std::ptr::null())
+    machine(ctx).cursor_window((slots & 0xffff) as usize, (slots >> 16) as usize, count as usize)
+        .unwrap_or(std::ptr::null())
 }
 
 /// Borrow a compact table for a closed numeric reduction.

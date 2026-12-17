@@ -296,6 +296,7 @@ test('counted i32 cursor reads preserve partial tails, aliases, deletion and exh
 		for (let i = 0; i < count; i++) total += iter.next().value ?? 9;
 		console.log(total, alias.next().value, iter.next().done);
 	}
+	longer(8);
 	longer(23);
 	longer(24);
 	longer(32);
@@ -315,9 +316,9 @@ test('counted i32 cursor reads preserve partial tails, aliases, deletion and exh
 	}
 	partial(3);
 	`, ['0 -4 false', '0 -4 false', '-4 17 false', '13 1 false', '14 7 true', '32 undefined true',
-		'253 23 false', '276 24 false', '496 undefined true', '505 undefined true', '10 20'], ir => {
+		'28 8 false', '253 23 false', '276 24 false', '496 undefined true', '505 undefined true', '10 20'], ir => {
 		assert.equal(ir.match(/call ptr @uvm_aot_cursor_window\(/g)?.length, 2);
-		assert.match(ir, /icmp sge i32 %cursor_limit_\d+, 24/);
+		assert.match(ir, /icmp sge i32 %cursor_limit_\d+, 2\b/);
 		assert.match(ir, /load i32, ptr %cursor_data_\d+, align 4/);
 	}));
 

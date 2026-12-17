@@ -42,30 +42,29 @@ impl Windows {
         let Some(&(.., counter, bound)) = self.sites.get(&pc) else { return false };
         let source = c & 0xffff;
         debug_assert_eq!(tag, 6 | uvm_runtime::aot::SCALAR_OPTIONAL);
-        // The first projection still owns quota checks, old-slot drops, PC,
-        // wrong-tag and absent handling. A miss leaves all later steps checked.
-        // Opening a window scans for frame aliases and checks the whole
-        // range. On short loops even a successful probe costs more than the
-        // saved reads. Keep those on the existing single-word path.
-        writeln!(out, "  %cursor_data_{pc} = load ptr, ptr %cursor_pos_{pc}
-  %cursor_slow_{pc} = icmp eq ptr %cursor_data_{pc}, null
-  br i1 %cursor_slow_{pc}, label %cursor_check_{pc}, label %cursor_direct_{pc}
-cursor_check_{pc}:
-  %cursor_status_{pc} = call i32 @uvm_aot_value_scalar(ptr %ctx, i32 {slot}, i32 214, i32 {c}, i32 {tag}, ptr %produced_bits)
-  %cursor_ready_{pc} = icmp eq i32 %cursor_status_{pc}, 0
+        // A single checked probe handles the first word and advances the
+        // closed span. A refusal must leave the original next() untouched.
+        let slots = source | ((slot & !uvm_runtime::aot::GC_FRESH) << 16);
+        writeln!(out, "  %cursor_cached_{pc} = load ptr, ptr %cursor_pos_{pc}
+  %cursor_slow_{pc} = icmp eq ptr %cursor_cached_{pc}, null
+  br i1 %cursor_slow_{pc}, label %cursor_probe_{pc}, label %cursor_direct_{pc}
+cursor_probe_{pc}:
   %cursor_i_{pc} = load i32, ptr %r{counter}
   %cursor_limit_{pc} = load i32, ptr %r{bound}
   %cursor_first_{pc} = icmp eq i32 %cursor_i_{pc}, 0
-  %cursor_more_{pc} = icmp sge i32 %cursor_limit_{pc}, 24
+  %cursor_more_{pc} = icmp sge i32 %cursor_limit_{pc}, 2
   %cursor_begin_{pc} = and i1 %cursor_first_{pc}, %cursor_more_{pc}
-  %cursor_probe_{pc} = and i1 %cursor_ready_{pc}, %cursor_begin_{pc}
-  br i1 %cursor_probe_{pc}, label %cursor_open_{pc}, label %cursor_join_{pc}
+  br i1 %cursor_begin_{pc}, label %cursor_open_{pc}, label %cursor_check_{pc}
 cursor_open_{pc}:
-  %cursor_count_{pc} = sub i32 %cursor_limit_{pc}, 1
-  %cursor_base_{pc} = call ptr @uvm_aot_cursor_window(ptr %ctx, i32 {source}, i32 %cursor_count_{pc})
+  %cursor_base_{pc} = call ptr @uvm_aot_cursor_window(ptr %ctx, i32 {slots}, i32 %cursor_limit_{pc})
   store ptr %cursor_base_{pc}, ptr %cursor_pos_{pc}
+  %cursor_miss_{pc} = icmp eq ptr %cursor_base_{pc}, null
+  br i1 %cursor_miss_{pc}, label %cursor_check_{pc}, label %cursor_direct_{pc}
+cursor_check_{pc}:
+  %cursor_status_{pc} = call i32 @uvm_aot_value_scalar(ptr %ctx, i32 {slot}, i32 214, i32 {c}, i32 {tag}, ptr %produced_bits)
   br label %cursor_join_{pc}
 cursor_direct_{pc}:
+  %cursor_data_{pc} = load ptr, ptr %cursor_pos_{pc}
   %cursor_word_{pc} = load i32, ptr %cursor_data_{pc}, align 4, !noalias !2
   %cursor_bits_{pc} = zext i32 %cursor_word_{pc} to i64
   store i64 %cursor_bits_{pc}, ptr %produced_bits, align 8
@@ -73,7 +72,7 @@ cursor_direct_{pc}:
   store ptr %cursor_next_{pc}, ptr %cursor_pos_{pc}
   br label %cursor_join_{pc}
 cursor_join_{pc}:
-  %producer_{pc} = phi i32 [ %cursor_status_{pc}, %cursor_check_{pc} ], [ 0, %cursor_open_{pc} ], [ 0, %cursor_direct_{pc} ]").unwrap();
+  %producer_{pc} = phi i32 [ %cursor_status_{pc}, %cursor_check_{pc} ], [ 0, %cursor_direct_{pc} ]").unwrap();
         true
     }
 }

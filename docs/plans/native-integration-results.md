@@ -2,6 +2,41 @@
 
 # Native integration on the ES3C28P
 
+## Focused follow-up on 3ecdda04d
+
+Session `out/waves/native-integration-47/verify` compared `3ecdda04d`
+with `1dec344fc` on the ES3C28P at 240 MHz. Both drift checks passed
+(historical 1.000652 and repeat 0.999861). The historical comparison
+flagged 1024-byte JSON parsing. The kit restored and verified Display.
+
+The session ran extended and async only. Its configuration retained
+the main suite's gates, so combined analysis stopped at the missing
+`main:array-push-pop`. There is **no combined verdict**. For each
+recorded suite, the separate read-only analysis verified the original
+configuration hash, restore capture, ABBA order, commits, binary and
+capture hashes. It used `parseCapture` and `compareSuite` with the
+original configuration. The table uses medians from rounds 2–26.
+
+| Operation | Control (µs) | Candidate (µs) |
+| --- | ---: | ---: |
+| Keys, 8 (per key) | 7.250 | 8.250 |
+| Keys, 64 | 3.117 | 1.203 |
+| Keys, 256 | 2.703 | 0.395 |
+| Escaping class store | 8.045 | 4.127 |
+| Async iteration | 31.469 | 26.938 |
+| First await | 88 | 78.5 |
+| Short await | 4.438 | 4.375 |
+| Sustained await | 2.213 | 2.120 |
+
+Extended had a geometric mean ratio of 0.449215 and a round time
+of 96.818 → 75.314 ms. The 256-key case met its 100-cycle target
+at 94.8 cycles. The other 22 goals remain open. Eight keys still
+regressed. Async had a ratio of 0.944447 with no steady regression,
+but missed all six absolute goals. First-use flags remain for eight
+keys, async iteration, first await and short await. Compared with
+session 46 the extended image shrank 80 bytes, async grew 192 bytes
+and Display grew 224 bytes. All three used zero external asset bytes.
+
 ## Public cursors and nested awaits on 225600929
 
 The ES3C28P ran at 240 MHz with the standard ESP-IDF heap, await code

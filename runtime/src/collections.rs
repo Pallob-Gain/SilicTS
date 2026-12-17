@@ -747,7 +747,7 @@ pub(super) fn cursor_word(source: &Value, lane: u8) -> Option<u64> {
 /// every cursor field untouched, including its exhaustion state.
 pub(super) fn cursor_window(
     registers: &[Option<Value>], source: usize, count: usize,
-) -> Option<*const u32> {
+) -> Option<(*const u32, u32)> {
     let Value::Iterator(cursor) = registers.get(source)?.as_ref()? else { return None };
     if count == 0 { return None; }
     let owners = Rc::strong_count(cursor);
@@ -781,13 +781,14 @@ pub(super) fn cursor_window(
     // The next row after a deletion can have a nonconsecutive sequence.
     // Keep the source attached even when the window ends at today's tail.
     let sequence = rows.get(end - 1)?.sequence.checked_add(1)?;
+    let word = if key { rows[first].key } else { rows[first].value };
     let offset = if key { std::mem::offset_of!(entries::Words, key) }
         else { std::mem::offset_of!(entries::Words, value) };
     let ptr = rows.as_ptr().wrapping_add(first).cast::<u8>().wrapping_add(offset);
     drop(table);
     state.index = end;
     state.next_sequence = sequence;
-    Some(ptr.cast())
+    Some((ptr.cast(), word))
 }
 
 // Only a fresh, unaliased iterator can hand its remaining rows to the
@@ -1757,7 +1758,8 @@ mod tests {
         run(&mut registry, 164, &[map.clone(), Value::from(4i32)]);
         assert!(cursor_window(&frame, 0, 0).is_none());
         assert!(cursor_window(&frame, 0, 4).is_none());
-        let ptr = cursor_window(&frame, 1, 2).unwrap();
+        let (ptr, word) = cursor_window(&frame, 1, 2).unwrap();
+        assert_eq!(word, 3);
         // SAFETY: both compact rows stay live and unchanged for these reads.
         unsafe {
             assert_eq!(*ptr, 3);

@@ -1728,12 +1728,26 @@ impl Machine<'_> {
         Some(word)
     }
 
-    /// The first normal next() checked the quota and established a scalar
-    /// destination. No allocation or release is possible in the window.
+    /// Fuse the first checked projection with the range proof. No collection,
+    /// allocation or owner release may occur in a borrowed window. On a
+    /// refusal the original scalar operation still owns the entire step.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    pub(super) fn cursor_window(&self, source: usize, count: usize) -> Option<*const u32> {
-        if !self.native.external_storage_stable() || !self.native.gc_quiet_after(0) { return None; }
-        collections::cursor_window(&self.registers, source, count)
+    pub(super) fn cursor_window(&mut self, source: usize, dst: usize, count: usize) -> Option<*const u32> {
+        #[cfg(not(target_os = "espidf"))]
+        if self.compiled.is_none() && self.functions[self.function_id].register_reps.is_some() {
+            return None;
+        }
+        if !matches!(self.registers.get(dst)?, None | Some(Value::Primitive(6, _)))
+            || !self.native.external_storage_stable() || !self.native.gc_quiet_after(0)
+        { return None; }
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
+        let (ptr, word) = collections::cursor_window(&self.registers, source, count)?;
+        // Keep the same first scalar as the unfused register handoff.
+        // The optional-read proof excludes managed reads on later trips.
+        self.registers[dst] = Some(Value::from(word as i32));
+        Some(ptr)
     }
 
     /// Check old scratch owners before borrowing rows for native arithmetic.
@@ -4402,6 +4416,43 @@ mod accounting_tests {
             m.assign(1, Value::Number(9.)).unwrap();
             m.build_collection::<168>(3, 0).unwrap();
             assert!(m.retained_storage.is_none());
+        });
+    }
+
+    #[test]
+    fn counted_cursor_reserves_the_first_word_only_after_full_admission() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            m.build_collection::<160>(0, 0).unwrap();
+            for key in [-3, 17, 19] {
+                m.assign(1, Value::from(key as i32)).unwrap();
+                m.assign(2, Value::from(99i32)).unwrap();
+                m.build_collection::<162>(6, 0).unwrap();
+            }
+            m.assign(1, Value::Number(1.)).unwrap();
+            m.build_collection::<173>(3, 0).unwrap();
+            m.native.collect_cycles_if_needed();
+            m.assign(4, Value::String("kept".into())).unwrap();
+            assert!(m.cursor_window(3, 4, 2).is_none());
+            assert_eq!(m.invocation.register_strings, 4);
+            m.assign(4, Value::from(42i32)).unwrap();
+            assert!(m.cursor_window(3, 3, 2).is_none());
+            assert!(m.cursor_window(3, 4, 4).is_none());
+            *m.live_strings = MAX_STRING_STORAGE_BYTES;
+            assert!(m.cursor_window(3, 4, 2).is_none());
+            *m.live_strings = 0;
+            m.native.asynchronous.gc_requested.set(true);
+            assert!(m.cursor_window(3, 4, 2).is_none());
+            m.native.asynchronous.gc_requested.set(false);
+            assert_eq!(m.registers[4], Some(Value::from(42i32)));
+            let ptr = m.cursor_window(3, 4, 2).unwrap();
+            // SAFETY: the cursor retains both compact rows until the next step.
+            unsafe {
+                assert_eq!(*ptr as i32, -3);
+                assert_eq!(*ptr.add(4), 17);
+            }
+            assert_eq!(m.registers[4], Some(Value::from(-3i32)));
+            assert_eq!(m.repeat_cursor_word(4, 3, 6), Some(19));
         });
     }
 

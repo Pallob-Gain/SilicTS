@@ -13,6 +13,20 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## First projection of a counted cursor
+
+The [two-suite check](native-integration-results.md#focused-follow-up-on-3ecdda04d)
+met the 256-key target. Eight keys still cost an extra microsecond
+per key. The new emitter asks for the whole span at the first read,
+combining the scalar and range checks. It passes both frame slots to
+the runtime. A refusal still executes the original first read. Empty
+loops and single reads keep their original behavior.
+
+The profiling and scalar-block runtime build passed 52 focused tests.
+Three host LLVM tests passed, including the eight-key case, aliasing,
+deletion, partial consumption and exhaustion. These edits postdate
+the measured binary.
+
 ## Follow-up to the 225600929 device run
 
 These runtime changes came **after** the pinned board measurements.
