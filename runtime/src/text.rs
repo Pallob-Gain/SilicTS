@@ -278,6 +278,7 @@ const JSON_PREFIX: usize = 16;
 pub(crate) mod json_scan;
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 mod json_text {
+    use super::json_scan::string_flags;
     use super::{hash_byte, Builder, Str};
     pub(super) const PREFIX: usize = super::JSON_PREFIX;
 
@@ -300,21 +301,15 @@ mod json_text {
         // Combine two aligned checks before branching. On the first
         // suspect pair, restart with individual words to keep the byte
         // cursor and the UTF-16 count exact for either half.
-        #[inline(always)]
-        fn special(word: u32) -> u32 {
-            word | word.wrapping_sub(0x2020_2020)
-                | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
-                | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101)
-        }
         let mut remaining = words;
         while let [a, b, tail @ ..] = remaining {
-            if (special(*a) | special(*b)) & 0x8080_8080 != 0 {
+            if (string_flags(*a) | string_flags(*b)) & 0x8080_8080 != 0 {
                 break;
             }
             len += 8;
             remaining = tail;
         }
-        if remaining.first().is_some_and(|&w| special(w) & 0x8080_8080 == 0) {
+        if remaining.first().is_some_and(|&w| string_flags(w) & 0x8080_8080 == 0) {
             len += 4;
         }
         len
@@ -570,11 +565,7 @@ impl Str {
         let mut units = 0u32;
         while let Some(chunk) = bytes.first_chunk::<4>() {
             let word = u32::from_ne_bytes(*chunk);
-            if (word.wrapping_sub(0x2020_2020)
-                | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
-                | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101))
-                & !word & HI != 0
-            {
+            if json_scan::string_flags(word) & !word & HI != 0 {
                 break;
             }
             units += if word & HI == 0 {

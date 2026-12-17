@@ -262,8 +262,9 @@ test('S15 separates valid clock counters, fallible dates, calendar fields, timer
 				assert.equal(node.type.getText(), 'int | undefined');
 				assert.equal(node.parent.type.getText(), 'int');
 				validated++;
-			} else if (file === 'audio/types.ts' && ts.isParameter(node) && ts.isMethodSignature(node.parent) &&
-				node.parent.parent.name?.text === 'AudioDevice') {
+			} else if ((file === 'audio/types.ts' && ts.isParameter(node) && ts.isMethodSignature(node.parent) &&
+				node.parent.parent.name?.text === 'AudioDevice') ||
+				(file === 'sntp/index.ts' && ts.isPropertySignature(node) && node.parent.name?.text === 'QueryOptions')) {
 				// Preserve the caller's width through the exact conversion so
 				// fractional timeouts cannot silently truncate to valid values.
 				const type = node.parent.typeParameters.find(p => p.name.text === node.type.getText());
@@ -277,7 +278,7 @@ test('S15 separates valid clock counters, fallible dates, calendar fields, timer
 	}
 	for (const src of sources.values()) checkTimeout(src);
 	assert.equal(validated, 1);
-	assert.deepEqual(exactTimeouts.sort(), ['drain', 'read', 'write']);
+	assert.deepEqual(exactTimeouts.sort(), ['QueryOptions', 'drain', 'read', 'write']);
 });
 
 test('S16 lengths and callback indexes are signed, code units are u16', () => {

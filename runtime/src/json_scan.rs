@@ -13,6 +13,18 @@ fn advance<const SPACE: bool>(b: u8) -> bool {
     if SPACE { whitespace(b) } else { !matches!(b, 0..=31 | b'"' | b'\\') }
 }
 
+// Test the high bits of the result as a group, never as individual
+// positions: a borrow can flag a neighbouring byte. Non-ASCII bytes
+// already stop an ASCII run. Quote and backslash differ at bit 6, so
+// one XOR maps each high byte to >= 0xc0. Even subtracting 1 with
+// an incoming borrow leaves that high bit set.
+#[inline(always)]
+pub(super) fn string_flags(word: u32) -> u32 {
+    word.wrapping_sub(0x2020_2020)
+        | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
+        | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101)
+}
+
 #[inline(always)]
 fn group<const SPACE: bool>(word: u32) -> bool {
     if SPACE {
@@ -28,10 +40,7 @@ fn group<const SPACE: bool>(word: u32) -> bool {
     } else {
         // A borrow into the next byte is harmless. A suspect word always
         // restarts at its first byte rather than trusting individual lanes.
-        (word.wrapping_sub(0x2020_2020)
-            | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
-            | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101))
-            & !word & HI == 0
+        string_flags(word) & !word & HI == 0
     }
 }
 
@@ -105,6 +114,21 @@ pub(crate) fn small_double(n: u32, places: u32, negative: bool) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_string_flags_distinguish_ascii_runs_from_utf8_payloads() {
+        // Exercise every adjacent byte pair, including cross-lane borrows.
+        for lane in 0..3 {
+            for pair in 0..=u16::MAX {
+                let mut bytes = [b' '; 4];
+                bytes[lane..lane + 2].copy_from_slice(&pair.to_ne_bytes());
+                let word = u32::from_ne_bytes(bytes);
+                let plain = bytes.iter().all(|&b| advance::<false>(b));
+                assert_eq!(string_flags(word) & HI == 0, plain && bytes.is_ascii());
+                assert_eq!(group::<false>(word), plain);
+            }
+        }
+    }
 
     #[test]
     fn every_lane_and_tail_stops_at_the_first_nonmatching_byte() {

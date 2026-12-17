@@ -4390,3 +4390,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - The earlier fixed VALUE_OP selector did not cover UVM40 primitive calls. Record f32 and f64 operator masks in the host description and use them to omit unused trigonometric, logarithm, exponential and power routines on fixed ESP-IDF images. Missing evidence keeps all groups.
 - Check the exact selection and excluded SilicTS entry points when verifying the link. Preserve independently used native-library symbols. Tested cold callees, mixed widths, invalid evidence, selected-width arithmetic and special values.
+
+### JSON and numeric verification (2026-12-17)
+
+- Reuse high-bit detection across plain JSON strings and UTF-8 groups. Preserve delimiter/control detection and validate adjacent byte pairs and Unicode decoding against the reference.
+- Require the SNTP timeout to preserve the input type through checked narrowing, with int as the default. The focused SDK migration test passes.
