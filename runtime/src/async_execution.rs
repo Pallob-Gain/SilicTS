@@ -1035,16 +1035,17 @@ impl Machine<'_> {
                 }
                 return self.continue_await(pc);
             }
+            let consumed = self.completion.as_ref().is_some_and(|p| scheduler.consume_lone_await(p));
             if mode == aot::AWAIT_READY_SCALAR_FRAME {
-                // Seed a cross-site proof only after a complete scan released
-                // nothing. No subsequent scalar operation can drop a root.
-                if !scheduler.consume_scalar_transition()? { return Ok(false); }
+                // A shared registry still needs a complete sweep to prove
+                // that subsequent scalar operations can skip pruning.
+                if !consumed && !scheduler.consume_scalar_transition()? { return Ok(false); }
                 #[cfg(feature = "profiling")]
                 scheduler.await_profile.record(AwaitOutcome::NewSite);
                 self.resume = pc + 1;
                 return self.continue_await(pc);
             }
-            if !scheduler.consume_ready_await(None)? {
+            if !consumed && !scheduler.consume_ready_await(None)? {
                 return Ok(false);
             }
             // A new site still needs full suspension cleanup. The result
@@ -2086,7 +2087,7 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
         let m = &*ctx.cast::<Machine<'_>>();
         if m.call_depth() != 1 || m.native.asynchronous.depth != 0
             || m.native.asynchronous.closures[0].strong_count() != 0
-            || m.turn_jobs != 1022
+            || !m.native.asynchronous.repeat_ready() || m.turn_jobs != 1022
         {
             return TRAP;
         }

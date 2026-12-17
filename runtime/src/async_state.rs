@@ -993,6 +993,29 @@ impl Scheduler {
         Ok(true)
     }
 
+    /// A first private await can skip both the queue search and the Promise
+    /// sweep when this running frame owns the sole registered completion.
+    /// Its strong reference survives dead-slot and timer callback cleanup,
+    /// so the next proven scalar backedge can reuse this checkpoint too.
+    #[inline]
+    pub(super) fn consume_lone_await(&mut self, completion: &Rc<RefCell<Promise>>) -> bool {
+        if !matches!(self.promises.as_slice(), [only] if Rc::ptr_eq(only, completion))
+            || !self.tasks.is_empty() || self.has_reactions() || self.may_adopt()
+        {
+            return false;
+        }
+        #[cfg(feature = "profiling")]
+        let start = Stamp::start();
+        // One registered Promise and no tasks leave room for the logical
+        // wrapper. Keep both ticks, allocation pressure and saturation.
+        debug_assert!(self.promise_slot_guaranteed());
+        self.idle_through = self.commit_private_wait();
+        self.discard_stable = true;
+        #[cfg(feature = "profiling")]
+        self.await_profile.finish(Phase::Consume, start);
+        true
+    }
+
     /// Do not scan or prune on a speculative repeat. Counting all tasks
     /// conservatively covers both the task limit and the promise slot.
     #[inline(always)]
@@ -2550,6 +2573,47 @@ mod tests {
                 assert_eq!(bytes, 6);
             }
         }
+    }
+
+    #[test]
+    fn lone_await_requires_the_running_owner_and_no_peers() {
+        let mut s = Scheduler::default();
+        let owner = s.promise().unwrap();
+        let foreign = Scheduler::default().promise().unwrap();
+        let before = (s.allocations, s.clock.get());
+        assert!(!s.consume_lone_await(&foreign));
+        s.tasks.push_back(Task {
+            function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+            destination: 0, registered_order: 1, ready_order: 1,
+            waiting: None, completion: owner.clone(),
+        });
+        assert!(!s.consume_lone_await(&owner));
+        s.tasks.clear();
+        s.clock.adopting.set(1);
+        assert!(!s.consume_lone_await(&owner));
+        s.clock.adopting.set(0);
+        assert_eq!((s.allocations, s.clock.get()), before);
+        s.reaction(owner.clone(), ReactionAction::Finally {
+            callback: Value::Undefined, completion: owner.clone(),
+        }).unwrap();
+        let registered = s.clock.get();
+        assert!(!s.consume_lone_await(&owner));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, registered));
+        s.reactions.clear();
+        assert!(s.consume_lone_await(&owner));
+        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, registered + 2));
+        assert!(s.repeat_ready());
+        // A second entry needs the ordinary ordered sweep even if it
+        // is already dead and will leave exactly one registered Promise.
+        drop(s.promise().unwrap());
+        assert!(!s.consume_lone_await(&owner));
+        assert!(!s.repeat_ready());
+        assert!(s.consume_ready_await(None).unwrap());
+        assert_eq!(s.promises.len(), 1);
+        s.clock.set(u64::MAX - 1);
+        assert!(s.consume_lone_await(&owner));
+        assert_eq!(s.clock.get(), u64::MAX);
+        assert!(!s.repeat_ready());
     }
 
     #[test]

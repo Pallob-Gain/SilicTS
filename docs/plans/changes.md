@@ -4411,3 +4411,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - When a dense integer key names the next row and the compact columns and reservation match, write directly into the existing vector. Check logical growth first, including the exact-capacity retry. All other stores retain the general lookup, mutation, widening and allocation paths.
 - The 37 collection tests passed, including an exhausted-quota attempt followed by a successful single-row retry. No replacement allocator is involved.
+
+### First private await (2026-12-17)
+
+- For a private scalar await, an exact pointer match with the only registered completion and no tasks, reactions or adoptions prove that searching the queue and sweeping the registry would change nothing. Keep the original job accounting, two clock ticks, release and cancellation checkpoints.
+- All 17 focused tests passed under profiling, including peer jobs, identity mismatch, saturation and timer-owner cleanup.
