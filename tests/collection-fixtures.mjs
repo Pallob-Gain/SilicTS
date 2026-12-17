@@ -23,7 +23,7 @@ export const collectionCases=[
 		source:`const values=[1,2];for(const value of values){console.log('array',value);if(value===1)values.push(3);}
 			const missing:(i32|undefined)[]=[undefined,4,undefined];for(const value of missing)console.log('missing',value);
 			for(const letter of 'A😀B')console.log('codepoint',letter,letter.length);
-			let assigned=0;for(assigned of new Uint8Array([4,255,7]))console.log('byte',assigned);console.log('last',assigned);
+			let assigned:u8=0;for(assigned of new Uint8Array([4,255,7]))console.log('byte',assigned);console.log('last',assigned);
 			for(const value of Buffer.from([8,9]))console.log('buffer',value);`,
 	},
 	{
@@ -33,7 +33,7 @@ export const collectionCases=[
 			class Derived extends Base{'2'='two';'1'='one';override shadow=3;a=4;b?:i32=5;}
 			const object=new Derived();
 			for(const key in object){console.log('key',key);if(key==='a')delete object.b;}
-			class Parent{static shadow=()=>7;static visible=8;}
+			class Parent{static shadow=():i32=>7;static visible=8;}
 			class Child extends Parent{static override shadow(){return 1;}}
 			for(const key in Child)console.log('prototype',key);
 			for(const key in {a:1,b:2}){console.log('loop',key);break;}`,
@@ -82,14 +82,14 @@ export const collectionCases=[
 			for(const value of iterator)console.log('value',value);console.log(iterator.next().done,iterator.next().value===undefined);
 			for(const key of values.keys())console.log('key',key);for(const [key,value] of new Uint16Array([258,3]).entries())console.log('typed',key,value);
 			const empty=new Map<string,i32>();console.log(empty.size,new Set<i32>(null).size);
-			function optional(value:Map<string,i32>|undefined){return value?.get('key')??0;}console.log(optional(undefined),optional(new Map([['key',4]])));`,
+			function optional(value:Map<string,i32>|undefined){return value?.get('key')??0;}console.log(optional(undefined),optional(new Map<string,i32>([['key',4]])));`,
 	},
 	{
 		name:'collection constructors preserve entry getter order and supported iterable values',version:34,
-		source:`function entries(){const pair={get 0(){console.log('key getter');return 'key';},get 1(){console.log('value getter');return 12;}};
+		source:`function entries(){const pair={get 0(){console.log('key getter');return 'key';},get 1():i32{console.log('value getter');return 12;}};
 			function* pairs():Generator<[string,i32]>{yield [pair[0],pair[1]];}
 			const map=new Map(pairs());console.log(map.get('key'));
-			const failure={get 0():string{throw new Error('entry failure');},get 1(){console.log('unexpected');return 1;}};
+			const failure={get 0():string{throw new Error('entry failure');},get 1():i32{console.log('unexpected');return 1;}};
 			function* broken():Generator<[string,i32]>{yield [failure[0],failure[1]];}
 			try{new Map(broken());}catch(error){if(error instanceof Error)console.log(error.message);}finally{console.log('entry cleanup');}}
 			function values(){console.log(new Map<string,i32>(undefined).size,new Set<i32>(undefined).size);for(const character of new Set('A😀A'))console.log('character',character);
@@ -101,7 +101,7 @@ export const collectionCases=[
 		source:`function spreads(){const map=new Map([['a',1],['b',2]]);console.log([...map.keys()].join(','),[...map.values()].join(','));
 			console.log([...new Set([1,2,1])].join(','),[...'A😀B'].join('|'),[...new Uint8Array([7,8])].join(','));
 			const combine=(...values:i32[])=>values.join(':');console.log(combine(...new Set([4,5])));}
-			function assignments(){const holder={value:0};let calls=0;const target=()=>{calls++;return holder;};
+			function assignments(){const holder:{value:i32}={value:0};let calls=0;const target=()=>{calls++;return holder;};
 			for(target().value of [2,3])console.log('assigned',holder.value);console.log('calls',calls);
 			const captures:(()=>string)[]=[];for(const key in {one:1,two:2})captures.push(()=>key);console.log(captures[0](),captures[1]());}
 			spreads();assignments();`,
@@ -136,13 +136,13 @@ export const collectionCases=[
 		source:`function mutations(){const grow=[1,2,3],seen:i32[]=[];for(const value of grow){seen.push(value);if(value<3)grow.push(value+10);}console.log('grow',seen.join(','),grow.length);
 				const shrink=[1,2,3,4,5],kept:i32[]=[];for(const value of shrink){kept.push(value);shrink.pop();}console.log('shrink',kept.join(','),shrink.length);
 				const missing:(i32|undefined)[]=[1,undefined,3];missing.push(undefined,undefined);for(const value of missing)console.log('missing',value);
-				let list=[1,2,3];const read:i32[]=[];for(const value of list){read.push(value);list=[9,9,9,9];}console.log('source',read.join(','),list.length);
+				let list:i32[]=[1,2,3];const read:i32[]=[];for(const value of list){read.push(value);list=[9,9,9,9];}console.log('source',read.join(','),list.length);
 				const items=['a','b','c'];for(const item of items){if(item==='a')items.splice(0,1);console.log('splice',item);}}
 			function bindings(){const pairs:[string,i32][]=[['a',1],['b',2]];for(const [name,count] of pairs)console.log('pair',name,count);
-				const target={value:0};for(target.value of [4,5])console.log('member',target.value);
-				let assigned=0;for(assigned of [6,7,8])if(assigned===7)break;console.log('assigned',assigned);
+				const target:{value:i32}={value:0};for(target.value of [4,5])console.log('member',target.value);
+				let assigned:i32=0;for(assigned of [6,7,8])if(assigned===7)break;console.log('assigned',assigned);
 				const callbacks:(()=>i32)[]=[];for(let value of [1,2,3]){value*=10;callbacks.push(()=>value);}console.log('closures',callbacks.map(callback=>callback()).join(','));}
-			function control(){let total=0;outer:for(const row of [[1,2],[3,4],[5,6]]){for(const cell of row){if(cell===2)continue outer;if(cell===6)break outer;total+=cell;}total+=100;}console.log('labels',total);
+			function control(){let total:i32=0;outer:for(const row of [[1,2],[3,4],[5,6]]){for(const cell of row){if(cell===2)continue outer;if(cell===6)break outer;total+=cell;}total+=100;}console.log('labels',total);
 				const first=(values:readonly i32[],limit:i32)=>{for(const value of values)if(value>limit)return value;return -1;};console.log('return',first([1,5,9],4),first([],4));
 				try{for(const value of [1,2,3]){try{if(value===2)throw new Error('stop '+value);}finally{console.log('finally',value);}}}catch(error){if(error instanceof Error)console.log(error.message);}
 				const tuple:[i32,string]=[1,'two'];for(const value of tuple)console.log('tuple',value);}

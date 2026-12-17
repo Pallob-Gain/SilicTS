@@ -246,6 +246,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
 			...(typed ? ['--emit-layout', join(scratch, layoutHeader)] : []),
 			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs,
+			...(ownershipAudit ? ['--ownership-proof', ownershipAudit.proof] : []),
 			...integerLoopArgs({ report: fastOnly ? loops : undefined, enabled: integerLoops ?? true, fixed: fastOnly, legacyLowering: options.legacyLowering }),
 			...nativeArgs]);
 		const lowering = await readAotLowering(ir, binary, options);

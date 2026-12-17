@@ -1,6 +1,6 @@
 // SilicTS projected field loads shared by parity and sanitizer checks. Project license not selected.
 export const borrowedSource = `
-		interface Row { count: number; active: boolean; tiny: u8; ratio: f32; wide: u64 }
+		interface Row { count: f64; active: boolean; tiny: u8; ratio: f32; wide: u64 }
 		function pick(flag: boolean, a: Row, b: Row) { if (flag) return a; return b; }
 		function chain(x: boolean, y: boolean, a: Row, b: Row, c: Row) {
 			const prev = pick(x, b, a);

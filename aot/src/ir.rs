@@ -256,7 +256,15 @@ fn fold_verified_tags(blocks: &mut [Block], register_tag: impl Fn(usize) -> Opti
                      Operation::Branch { register, .. })
                         if flag == register && flag != b && source == b && mask == 1 << c
                 );
-                if guarded || register_tag(b) == Some(c as u8) {
+                // PromiseResolve of an immediate scalar preserves its exact
+                // bits even on a queued resume. No additional entry may
+                // bypass that AWAIT. Keep the MOVE and both original PCs.
+                let awaited = pc > 0 && !target[pc] && blocks[pc - 1].catch.is_none()
+                    && matches!(c, 1 | 2 | 6..=15)
+                    && matches!(blocks[pc - 1].operation,
+                        Operation::Value { opcode: 42, a: out, b: src, .. }
+                        if out == b && register_tag(src) == Some(c as u8));
+                if guarded || awaited || register_tag(b) == Some(c as u8) {
                     blocks[pc].operation = Operation::Value { opcode: 3, a, b, c: 0 };
                 }
             }
@@ -289,8 +297,8 @@ fn layout_position(constants: &[aot::Constant], layout: usize, key: &str, kind: 
 }
 
 // When unrelated layouts put a key at different positions, follow only
-// exact reaching allocations and their copies. Different definitions in a
-// live register (including catch writes) cannot supply a common position.
+// exact reaching allocations and their copies. A branch can preserve a
+// common ordinal across distinct layouts. Unknown/catch writes cannot.
 fn local_field_positions(function: &mut Function, constants: &[aot::Constant]) {
     use crate::values::{Definition, Values};
     use Operation::Value;
@@ -301,9 +309,10 @@ fn local_field_positions(function: &mut Function, constants: &[aot::Constant]) {
         return;
     }
     #[derive(Clone, Copy, PartialEq)]
-    enum Origin { Layout(usize), Copy(usize), Other }
+    enum Origin { Layout(usize), Copy(usize), Join(usize), Other }
     let values = Values::new(function);
     let mut origins = vec![None; values.len()];
+    let mut joins = Vec::new();
     for (definition, id) in values.definitions(function) {
         let origin = match definition {
             Definition::Instruction(pc, 0) => match function.blocks[pc].operation {
@@ -313,28 +322,78 @@ fn local_field_positions(function: &mut Function, constants: &[aot::Constant]) {
             },
             _ => Origin::Other,
         };
-        if origins[id].replace(origin).is_some_and(|other| other != origin) {
-            origins[id] = Some(Origin::Other);
+        if let Some(prior) = origins[id].replace(origin) {
+            if prior == Origin::Other || origin == Origin::Other {
+                origins[id] = Some(Origin::Other);
+            } else if prior != origin {
+                origins[id] = Some(Origin::Join(joins.len()));
+                joins.push((prior, origin));
+            }
         }
     }
     for block in &mut function.blocks {
         let Value { opcode: 73 | 74, b, c, .. } = &mut block.operation else { continue };
         if *c >> 24 != 0 { continue; }
         let aot::Constant::String(key) = &constants[*c & 0xffff] else { continue };
-        let Some(mut value) = values.read(block.pc, *b) else { continue };
-        // A cyclic copy chain or a distant origin keeps the checked search.
-        for _ in 0..16 {
-            match origins[value] {
-                Some(Origin::Copy(source)) => value = source,
-                Some(Origin::Layout(index)) => {
-                    if let Some(position) = layout_position(constants, index, key, (*c >> 16) as u8) {
-                        *c |= position << 24;
-                    }
-                    break;
+        let Some(value) = values.read(block.pc, *b) else { continue };
+        // Bound total expansion, including repeated diamonds and cycles.
+        // Do not publish the hint until every reaching origin agrees.
+        let mut pending = [Origin::Other; 32];
+        let mut len = 1;
+        pending[0] = Origin::Copy(value);
+        let mut ordinal = None;
+        for _ in 0..pending.len() {
+            len -= 1;
+            match pending[len] {
+                Origin::Layout(index) => {
+                    let Some(position) = layout_position(constants, index, key, (*c >> 16) as u8) else { break };
+                    if ordinal.replace(position).is_some_and(|seen| seen != position) { break; }
+                }
+                Origin::Copy(source) => {
+                    let Some(origin) = origins[source] else { break };
+                    pending[len] = origin;
+                    len += 1;
+                }
+                Origin::Join(index) if len + 2 <= pending.len() => {
+                    (pending[len], pending[len + 1]) = joins[index];
+                    len += 2;
                 }
                 _ => break,
             }
+            if len == 0 {
+                if let Some(position) = ordinal { *c |= position << 24; }
+                break;
+            }
         }
+    }
+}
+
+/// Capability for one fixed, typed emission. Building an emitter with the
+/// feature and a receipt never changes ordinary package lowering.
+#[doc(hidden)]
+pub struct FixedOwnershipProof(());
+
+impl FixedOwnershipProof {
+    pub fn requested(request: Option<&str>, fixed_llvm: bool) -> Result<Option<Self>, String> {
+        let compiled = if cfg!(all(feature = "ownership-elision", not(feature = "ownership-audit"))) {
+            option_env!("SILICTS_D7_AUDITED")
+        } else {
+            None
+        };
+        Self::check(request, fixed_llvm, compiled)
+    }
+
+    fn check(request: Option<&str>, fixed_llvm: bool, compiled: Option<&str>) -> Result<Option<Self>, String> {
+        let Some(proof) = request else { return Ok(None) };
+        if !fixed_llvm {
+            return Err("--ownership-proof requires fixed-shape or fixed-firmware typed LLVM emission".into());
+        }
+        if compiled != Some(proof) || proof.len() != 64
+            || !proof.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            return Err("--ownership-proof requires a matching audited production emitter".into());
+        }
+        Ok(Some(Self(())))
     }
 }
 
@@ -348,12 +407,12 @@ impl Program {
     }
 
     pub fn from_package(package: &Package) -> Result<Self, String> {
-        // Only the post-audit build step sets this at compile time. An
-        // ordinary feature build (including --all-features) stays safe.
-        let verified = cfg!(feature = "ownership-elision") && !cfg!(feature = "ownership-audit")
-            && option_env!("SILICTS_D7_AUDITED").is_some_and(|proof|
-                proof.len() == 64 && proof.bytes().all(|b| b.is_ascii_hexdigit()));
-        Self::from_package_with_loans(package, verified)
+        Self::from_package_with_loans(package, false)
+    }
+
+    #[doc(hidden)]
+    pub fn from_audited_fixed_package(package: &Package, _: FixedOwnershipProof) -> Result<Self, String> {
+        Self::from_package_with_loans(package, true)
     }
 
     #[cfg(feature = "ownership-audit")]
@@ -386,6 +445,8 @@ impl Program {
             function.bindings.direct_only = direct_only[id];
             function.bindings.discarded_calls = package.aot_discard_calls(id);
             function.bindings.depth_bound = Some(depths[id]);
+            function.bindings.stringify = crate::bindings::stringify_layouts(function,
+                |reg| package.aot_record_layout(id, reg));
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
@@ -948,6 +1009,22 @@ mod tag_tests {
     use super::*;
 
     #[test]
+    fn ownership_proof_requires_a_fixed_request_and_the_matching_approved_tool() {
+        let proof = "a1".repeat(32);
+        let expected = Some(proof.as_str());
+        assert!(FixedOwnershipProof::check(None, true, expected).unwrap().is_none());
+        assert!(FixedOwnershipProof::check(expected, true, expected).unwrap().is_some());
+        assert!(FixedOwnershipProof::check(expected, false, expected).is_err());
+        assert!(FixedOwnershipProof::check(expected, true, None).is_err());
+        assert!(FixedOwnershipProof::check(Some(&"7".repeat(64)), true, expected).is_err());
+        for invalid in ["".to_string(), "3".repeat(63), "g".repeat(64), "A".repeat(64)] {
+            assert!(FixedOwnershipProof::check(Some(&invalid), true, Some(&invalid)).is_err());
+        }
+        #[cfg(any(not(feature = "ownership-elision"), feature = "ownership-audit"))]
+        assert!(FixedOwnershipProof::requested(expected, true).is_err());
+    }
+
+    #[test]
     fn field_positions_only_specialize_one_ordinal_per_name_and_kind() {
         let layouts = [
             aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)], 0),
@@ -967,6 +1044,8 @@ mod tag_tests {
             aot::Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)], 0),
             aot::Constant::RecordLayout(vec![("y".into(), 11), ("x".into(), 11)], 0),
             aot::Constant::String("x".into()),
+            aot::Constant::RecordLayout(vec![("x".into(), 11), ("other".into(), 12)], 0),
+            aot::Constant::RecordLayout(vec![("x".into(), 12), ("other".into(), 11)], 0),
         ];
         let field = 11 << 16 | 2;
         let make = |b| Value { opcode: 72, a: 3, b, c: 3 << 16 };
@@ -998,6 +1077,15 @@ mod tag_tests {
         for (pc, ordinal) in [(2, 1), (4, 2), (9, 0), (12, 0)] {
             let Value { c, .. } = f.blocks[pc].operation else { panic!() };
             assert_eq!(c, field | ordinal << 24, "at {pc}");
+        }
+        // An unrelated layout disagrees globally, but both incoming
+        // allocations use slot zero. A differing scalar kind opts out.
+        for (other, ordinal) in [(3, 1), (4, 0)] {
+            f.blocks[8].operation = make(other);
+            f.blocks[9].operation = read(3);
+            local_field_positions(&mut f, &constants);
+            let Value { c, .. } = f.blocks[9].operation else { panic!() };
+            assert_eq!(c, field | ordinal << 24);
         }
     }
 
@@ -1092,6 +1180,28 @@ mod tag_tests {
                 Operation::Value { opcode: 70, a: 2, b: 0, c: 15 }
             };
             assert_eq!(code[2].operation, expected);
+        }
+    }
+
+    #[test]
+    fn await_proof_preserves_only_the_exact_scalar_on_an_exclusive_resume() {
+        for tag in [1, 2, 6, 13, 15] {
+            for case in 0..6 {
+                let mut code = guarded();
+                code[0].operation = Operation::Poll;
+                code[1].operation = Operation::Value { opcode: 42, a: 1, b: 0, c: 0 };
+                code[2].operation = Operation::Value { opcode: 70, a: 2, b: 1, c: tag };
+                match case {
+                    1 => code[0].operation = Operation::Jump { target: 2 },
+                    2 => code[1].catch = Some(CatchTarget { block: 2, register: 1 }),
+                    3 => code[1].operation = Operation::Value { opcode: 42, a: 2, b: 0, c: 0 },
+                    _ => {}
+                }
+                fold_verified_tags(&mut code, |r| (r == 0 && case != 4)
+                    .then_some(if case == 5 { 3 } else { tag as u8 }));
+                assert_eq!(matches!(code[2].operation,
+                    Operation::Value { opcode: 3, a: 2, b: 1, c: 0 }), case == 0);
+            }
         }
     }
 

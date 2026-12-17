@@ -63,7 +63,7 @@ const floats = Buffer.alloc(12);
 floats.writeFloatBE(-1.5, 4);
 function readFloats() {
 	const local = floats;
-	let sum = 0;
+	let sum: f32 = 0;
 	for (let i = 0; i < 12; i += 4) sum += local.readFloatBE(i);
 	return sum;
 }
@@ -105,22 +105,20 @@ console.log('wrap', view.getInt8(0), view.getInt8(7), retainedOffset());
 test('dense lists preserve aliasing, iteration growth and last-element reads across reset', { timeout: 300000 }, async t => {
 	await compareTyped(t, fixture, ['28 164', '8 0 3 21', '24', '28', '21 4 11 9', '13 0', '-31617 0 98691 -1.5',
 		'writes 2055 8 0', 'offset view 0 515 515 7', 'float 1.25 1.25', 'wrap -1 -1 14'], ir => {
-		assert.match(ir, /call ptr @uvm_aot_number_window\(/);
-		const weighted = ir.split('define i32 @uvm_aot_fn_2(')[1].split('\n}')[0];
-		assert.match(weighted, /call ptr @uvm_aot_number_window\(/);
-		assert.match(weighted, /load double, ptr %list_addr_/);
+		assert.match(ir, /call ptr @uvm_aot_machine_list_window\(/);
+		assert.match(ir, /load i64, ptr %list_addr_/);
+		assert.match(ir, /trunc i64 %list_word_\d+ to i32/);
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 3);
-		// readBytes' loop is a static integer nest (AOT ABI v9, "Integer loop
-		// versions"): its signed 16-bit read sign-extends into the exact i32
-		// accumulator in place, with no binary64 copy of the loop.
-		assert.match(ir, /%ng1_t\d+_\d+ = sext i16 %raw_\d+_1_or to i32/);
+		// Offset reads keep the machine width through the byte-order swap.
+		assert.match(ir, /%offset_bits_\d+ = load i16, ptr %offset_addr_\d+, align 1/);
+		assert.match(ir, /sext i16 %\w+ to i32/);
 		assert.doesNotMatch(ir, /%raw_value_\d+ = sitofp i16/);
-		assert.match(ir, /%raw_value_\d+ = uitofp i16/);
-		assert.match(ir, /%raw_float_\d+ = bitcast i32/);
+		assert.match(ir, /%offset_float_\d+ = bitcast i32/);
 		// The returned offset in retainedOffset remains observable.
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_store_window\(/g) ?? []).length, 4);
 		assert.match(ir, /store i8 %raw_byte_\d+_1, ptr %raw_out_\d+_1, align 1/);
-		assert.match(ir, /%raw_f32_\d+ = fptrunc double/);
+		assert.match(ir, /%raw_f32_\d+ = load float/);
+		assert.doesNotMatch(ir, /%raw_f32_\d+ = fptrunc double/);
 	});
 });
 
@@ -155,7 +153,7 @@ test('counted PackedArray reads retain exact widths, subview offsets and alias e
 		console.log(total_u16(part), mutate(part, part), total_u16(part), total_u16(part.subarray(1, 1)));
 	`;
 	await compareTyped(t, totals + alias, [...cases.map(row => row[3]), '11 22 22 0'], ir => {
-		assert.equal((ir.match(/call ptr @uvm_aot_packed_window\(/g) ?? []).length, cases.length);
+		assert.equal((ir.match(/call ptr @uvm_aot_machine_view_window\(/g) ?? []).length, cases.length);
 		assert.equal((ir.match(/%byte_inside_\d+ = icmp ne i32 %byte_limit_\d+, 0/g) ?? []).length, cases.length);
 		assert.deepEqual([...ir.matchAll(/%packed_value_\d+ = load (\w+), ptr %packed_addr_\d+, align 1/g)].map(m => m[1]),
 			['i8', 'i8', 'i16', 'i16', 'i32', 'i32', 'i64', 'i64', 'float', 'double']);

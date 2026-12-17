@@ -15,7 +15,7 @@ test('native reference windows keep identity through aliases, retries and unwind
 			for (let i = 0; i < 8; i++) result = select(first, chosen, last);
 			return result;
 		}
-		function update(values: number[], fail: boolean) {
+		function update(values: int[], fail: boolean) {
 			values[0] = values[0] + 1;
 			if (fail) throw new Error('again');
 			return values;
@@ -37,7 +37,7 @@ test('native reference windows keep identity through aliases, retries and unwind
 
 test('native typed JSON stages invariant inputs without caching results or changed strings', async t => {
 	await compareTyped(t, `
-		interface Sample { count: number }
+		interface Sample { count: int }
 		function read(source: string) {
 			let result = 0;
 			for (let i = 0; i < 5; i++) {
@@ -64,8 +64,8 @@ test('native typed JSON stages invariant inputs without caching results or chang
 test('conditional reference results preserve aliases, side effects and selection across calls', async t => {
 	await compareTyped(t, `
 		function choose(flag:boolean, a:string, b:string){if(flag)return a;return b;}
-		function select(flag:boolean, a:number[], b:number[]){return flag?a:b;}
-		function observable(flag:boolean, a:number[], b:number[]){
+		function select(flag:boolean, a:int[], b:int[]){return flag?a:b;}
+		function observable(flag:boolean, a:int[], b:int[]){
 			if(flag){a[0]++;return a;}
 			return b;
 		}
@@ -82,7 +82,7 @@ test('conditional reference results preserve aliases, side effects and selection
 
 test('multi-branch reference calls keep alias identity on every path, including shared returns', async t => {
 	await compareTyped(t, `
-		function route(x:boolean,y:boolean,z:boolean,a:number[],b:number[],c:number[],d:number[]) {
+		function route(x:boolean,y:boolean,z:boolean,a:int[],b:int[],c:int[],d:int[]) {
 			return x ? (y ? a : b) : (z ? c : d);
 		}
 		function chain(x:boolean,y:boolean,a:string,b:string,c:string) {
@@ -106,7 +106,7 @@ test('multi-branch reference calls keep alias identity on every path, including 
 
 test('mutable and throwing arms do not become eager borrowed projections', async t => {
 	await compareTyped(t, `
-		function mutate(first:boolean,second:boolean,a:number[],b:number[]) {
+		function mutate(first:boolean,second:boolean,a:int[],b:int[]) {
 			if (first) return a;
 			if (second) { b[0]++; return b; }
 			throw new Error('failed');
@@ -126,7 +126,7 @@ test('mutable and throwing arms do not become eager borrowed projections', async
 
 test('a shared suffix selects the original argument and charges the extra branch only on the longer edge', async t => {
 	await compareTyped(t, `
-		function select(x:boolean,y:boolean,z:boolean,a:number[],b:number[],c:number[]) {
+		function select(x:boolean,y:boolean,z:boolean,a:int[],b:int[],c:int[]) {
 			if (x) {
 				if (y) return a;
 			}
@@ -149,7 +149,7 @@ test('a shared suffix selects the original argument and charges the extra branch
 
 test('borrowed owners converge through distinct temporary slots but a changed arm keeps the copy', async t => {
 	await compareTyped(t, `
-		function check(a: number[], other: number[], flag: boolean) {
+		function check(a: int[], other: int[], flag: boolean) {
 			let item = other;
 			if (flag) item = a; else item = a;
 			item = a;
@@ -190,7 +190,7 @@ test('conflicting origins in a short-circuit join cannot become a shared input s
 
 test('multiple shared suffixes compose path costs without duplicating the tails', async t => {
 	await compareTyped(t, `
-		function route(x:boolean,y:boolean,z:boolean,u:boolean,v:boolean,a:number[],b:number[],c:number[],d:number[]) {
+		function route(x:boolean,y:boolean,z:boolean,u:boolean,v:boolean,a:int[],b:int[],c:int[],d:int[]) {
 			if (x) { if (y) return a; }
 			if (z) { if (u) return b; }
 			if (v) return c;
@@ -262,7 +262,7 @@ test('borrowed joins feed one checked scalar read, length or comparison without 
 			if(x) selected = reply;
 			return b === selected;
 		}
-		interface Box { count:number }
+		interface Box { count:int }
 		function pick(flag:boolean, a:Box, b:Box){ if(flag) return a; return b; }
 		function read(x:boolean, a:Box, b:Box){
 			const got = pick(x,b,a);
@@ -335,7 +335,7 @@ test('direct reads borrow caller roots across joins and keep effectful calls on 
 
 test('separate borrowed read exits preserve the selected PC, field, work and cold effects', async t => {
 	await compareTyped(t, `
-		interface Entry { x: number; y: number }
+		interface Entry { x: int; y: int }
 		function pick(f: boolean, a: Entry, b: Entry) { if (f) return b; return a; }
 		function nested(f: boolean, a: Entry, b: Entry) {
 			const selected = pick(f, a, b);
@@ -416,7 +416,7 @@ test('successive selectors keep physical roots through argument permutations and
 		assert.match(chain, /%joined_address = call ptr @uvm_aot_try_scalar_field\(ptr %ctx, i32 %joined_slot,/);
 		assert.equal(chain.match(/%terminal_retry = icmp/g)?.length, 1);
 		assert.doesNotMatch(chain.split('terminal_done:')[1].split('joined_load:')[0], /@uvm_aot_(?:move|prepare_call)\(/);
-		for (const [kind,width] of [[1,8],[7,64],[9,32],[11,64],[12,8]]) {
+		for (const [kind,width] of [[1,8],[7,64],[9,32],[10,64],[12,8]]) {
 			const body = ir.split('define i32 @uvm_aot_fn_').find(fn => fn.includes('@uvm_aot_return_scalar_counted(ptr %ctx, i32 ' + kind + ','));
 			assert.ok(body?.includes('%joined_bits = load i' + width + ', ptr %joined_address'), 'native field kind ' + kind);
 		}
@@ -432,13 +432,13 @@ test('a later selector can retry only before the first call and preserves earlie
 			const three = choose(z, one, two);
 			return three;
 		}
-		function first(flag:boolean, a:number[], b:number[]) { if (flag) return b; return a; }
-		function retry(ok:boolean, a:number[], b:number[]) {
+		function first(flag:boolean, a:int[], b:int[]) { if (flag) return b; return a; }
+		function retry(ok:boolean, a:int[], b:int[]) {
 			if (ok) return a;
 			a[0]++;
 			throw new Error('once');
 		}
-		function second(x:boolean, ok:boolean, a:number[], b:number[]) {
+		function second(x:boolean, ok:boolean, a:int[], b:int[]) {
 			const row = first(x, a, b);
 			return retry(ok, row, a);
 		}
@@ -479,10 +479,10 @@ test('borrowed named returns skip the local copies on success and keep real cont
 
 test('dual-entry methods keep the depth guard when invoked through a recursive callback', async t => {
 	await compareTyped(t, `
-		function leaf(n: number): number { return n + 1; }
-		class Ops { both(): number { return leaf(2); } }
-		function shallow(): number { return leaf(8); }
-		function descend(depth: number, invoke: () => number): number {
+		function leaf(n: int): int { return n + 1; }
+		class Ops { both(): int { return leaf(2); } }
+		function shallow(): int { return leaf(8); }
+		function descend(depth: int, invoke: () => int): int {
 			if (depth === 0) return invoke();
 			return descend(depth - 1, invoke);
 		}
@@ -508,7 +508,7 @@ test('dual-entry methods keep the depth guard when invoked through a recursive c
 test('counted callbacks reuse native control flow and report actual branch work', async t => {
 	await compareTyped(t, `
 		const values = [-3,0,4,9];
-		const adjust = (x:number) => x < 3 ? x * 2 : x + 3;
+		const adjust = (x:int) => x < 3 ? x * 2 : x + 3;
 		console.log(values.map(adjust).join(','));
 	`, ['-6,0,7,12'], ir => {
 		const adapters = [...ir.matchAll(/define i32 @uvm_aot_scalar_adapter_(\d+)\([^]*?\n\}/g)];
@@ -521,7 +521,7 @@ test('counted callbacks reuse native control flow and report actual branch work'
 
 test('borrowed selector joins keep native Booleans and scan only the managed arguments', async t => {
 	await compareTyped(t, `
-		function pick(x:boolean,y:boolean,z:boolean,a:number[],b:number[]) {
+		function pick(x:boolean,y:boolean,z:boolean,a:int[],b:int[]) {
 			let flag = y;
 			if (x) flag = z;
 			if (flag) return a;
@@ -546,7 +546,7 @@ test('borrowed selector joins keep native Booleans and scan only the managed arg
 
 test('borrowed aliases choose actual roots with partial overwrites at consecutive joins', async t => {
 	await compareTyped(t, `
-		function alias(x:boolean,y:boolean,a:number[],b:number[],c:number[]) {
+		function alias(x:boolean,y:boolean,a:int[],b:int[],c:int[]) {
 			let selected=a;
 			if (x) selected=b;
 			if (y) selected=c;
@@ -567,7 +567,7 @@ test('borrowed aliases choose actual roots with partial overwrites at consecutiv
 
 test('shared call arguments keep their owner across a thrown read and a retry', async t => {
 	await compareTyped(t, `
-		interface Box { count: number }
+		interface Box { count: int }
 		// Keep this a real call so both shared-window paths stay under test.
 		// The fully inlined variant is covered by guarded-references.test.mjs.
 		function choose(read: Box, selected: Box) {
@@ -614,7 +614,7 @@ test('shared call arguments keep their owner across a thrown read and a retry', 
 
 test('selector wrappers read fields on caller roots and leave noisy selectors alone', async t => {
 	await compareTyped(t, `
-		interface Reading { count: number; ok: boolean; ticks: u64 }
+		interface Reading { count: int; ok: boolean; ticks: u64 }
 		function choose(x: boolean, a: Reading, b: Reading) { if (x) return b; return a; }
 		function count(x: boolean, a: Reading, b: Reading) {
 			const selected = choose(x, b, a);

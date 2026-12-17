@@ -28,7 +28,7 @@ pub fn valid_machine_buffer(selector: usize, argc: usize) -> bool {
     use crate::typed::numeric_bytecode as n;
     n::valid_buffer(n::VERSION, selector, argc)
 }
-/// Additive registration contract for independently verified UVM38 code.
+/// Additive registration contract for independently verified typed code.
 /// This feature word is separate from the package's type-section flags.
 pub const TYPED_ABI_VERSION: u32 = 10;
 /// Fixed typed lowering only. Bit 31 of the first register operand (or
@@ -322,6 +322,17 @@ impl FixedField {
     }
 }
 
+/// The fixed host generator creates a callback only for small ordered
+/// layouts and only if the image actually uses JSON.stringify.
+#[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+pub use super::values::json_encode::RecordWriter;
+#[derive(Debug)]
+pub struct FixedEncoder {
+    pub(crate) fields: &'static [FixedField],
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub(crate) write: fn(&mut RecordWriter<'_>) -> Result<(), String>,
+}
+
 #[derive(Debug)]
 pub struct FixedLayout {
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -332,16 +343,21 @@ impl FixedLayout {
     /// Generated static initializers check the invariants required by the
     /// native loads here, at Rust compile time. No check runs on the device.
     pub const fn new(fields: &'static [FixedField]) -> Self {
-        Self::build(fields, 0)
+        Self::build(fields, 0, None)
     }
 
     /// Closed classes share a nonzero identity across scalar or mixed bodies.
     pub const fn with_class(fields: &'static [FixedField], tag: u16) -> Self {
         assert!(tag != 0);
-        Self::build(fields, tag)
+        Self::build(fields, tag, None)
     }
 
-    const fn build(fields: &'static [FixedField], class_id: u16) -> Self {
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub const fn encoded(plan: &'static FixedEncoder, class_id: u16) -> Self {
+        Self::build(plan.fields, class_id, Some(plan))
+    }
+
+    const fn build(fields: &'static [FixedField], class_id: u16, _encoder: Option<&'static FixedEncoder>) -> Self {
         assert!(!fields.is_empty() && fields.len() <= crate::MAX_RECORD_FIELDS);
         let (mut bytes, mut roots) = (0, 0);
         let mut i = 0;
@@ -359,7 +375,7 @@ impl FixedLayout {
         assert!(!FixedField::wide(bytes, roots));
         Self {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            layout: super::record_layout::Layout::linked(fields, ((bytes + 7) & !7) as u16, roots, class_id),
+            layout: super::record_layout::Layout::linked(fields, ((bytes + 7) & !7) as u16, roots, class_id, _encoder),
         }
     }
 
@@ -379,7 +395,7 @@ impl FixedLayout {
             if let Constant::RecordLayout(fields, class_id) = constant {
                 let checked = super::record_layout::Layout::checked(fields.clone(), *class_id)?;
                 let table = Box::leak(checked.fields().to_vec().into_boxed_slice());
-                layouts.push(Self::build(table, *class_id));
+                layouts.push(Self::build(table, *class_id, None));
             }
         }
         Ok(Box::leak(layouts.into_boxed_slice()))
@@ -1247,7 +1263,7 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
         hash.number(function.registers);
         #[cfg(not(target_os = "espidf"))]
         if features & FEATURE_TYPED != 0 {
-            let reps = function.register_reps.as_deref().expect("verified UVM38 register table");
+            let reps = function.register_reps.as_deref().expect("verified register table");
             hash.number(reps.len());
             for rep in reps {
                 hash.number(rep.wire_id());
@@ -1429,11 +1445,12 @@ pub unsafe extern "C" fn uvm_aot_machine_view_window(
     bytes
 }
 
-/// Return a read-only primitive list window, or null and zero on a mismatch.
+/// Return a primitive list window, or null and zero on a mismatch.
 /// # Safety
 /// The context must be live and length must point to an aligned output.
-/// Only read in-bounds words while the owner remains pinned. No alias
-/// writes, resizing, re-entry or suspension are allowed during that time.
+/// Only access in-bounds Cell<u64> words while the owner remains pinned.
+/// A writer must store the exact verified lane, zero-extended to u64.
+/// No alias writes, resizing, re-entry or suspension are allowed.
 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_machine_list_window(

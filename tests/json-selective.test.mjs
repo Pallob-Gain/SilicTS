@@ -71,7 +71,7 @@ test('private JSON consumers observe validated records and ordinary accessor rec
 		decode('{"head":{"id":1,"label":"ok","drop":false},"ok":true,"unused":"x"}');
 		decode('{"head":{"id":2,"label":"ok","drop":0},"ok":true}');
 		decode('{"head":{"id":3,"label":"ok","drop":0},"ok":true,"unused":"","unused":"x"}');
-		const obj={ get head(){ console.log('getter'); return {id:u64(7),label:'abc',drop:0}; },
+		const obj={ get head(){ console.log('getter'); return {id:u64(7),label:'abc',drop:f64(0)}; },
 			ok:false,unused:"x" };
 		report(obj);
 	`, ['9007199254740993 2 true','invalid','invalid','invalid','getter','7 3 false'], () => {});
@@ -188,7 +188,7 @@ test('a hot scalar projection evaluates the argument once and catches bad siblin
 		function extract(text: string) { return JSON.parse<Packet>(text).event.reading; }
 		const inputs = ['{"event":{"reading":5},"tag":"a"}', '{"event":{"reading":7},"tag":false}',
 			'{"tag":"b","event":{"reading":9}}', '{"event":{"reading":3}}'];
-		let i = 0, sum = 0;
+		let i = 0, sum: f64 = 0;
 		while (i < 4) {
 			try {
 				sum += extract(inputs[i++]);

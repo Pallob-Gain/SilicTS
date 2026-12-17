@@ -75,7 +75,7 @@ test('imported scalar layout constants and conditional styles adapt to compiled 
 test('static component scalar props allow arithmetic without mixing repeated instances', () => {
 	const binary = compile(`import {Panel} from './panel';export function App(){return <View>
 		<Panel width={display.getWidth()-40} compact={true}/><Panel width={200} compact={false}/></View>;}`, {
-		'panel.tsx': `import {View} from '@silicts/ui';export function Panel(props:{width:number;compact:boolean}){
+		'panel.tsx': `import {View} from '@silicts/ui';export function Panel(props:{width:int;compact:boolean}){
 			return <View style={{width:props.width-8,height:props.compact?20:40,gap:!props.compact?8:4}}/>;}`,
 	});
 	assert.deepEqual(execute(binary).widgets.slice(1).map(widget => widget.style), [

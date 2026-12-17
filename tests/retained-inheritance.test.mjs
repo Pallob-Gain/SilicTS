@@ -7,6 +7,7 @@ import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { VALUE } from '../compiler/library.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP as M } from '../compiler/numeric-bytecode.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
@@ -34,7 +35,7 @@ async function check(t, source, expected, name, panic) {
 	const start = instructionOffset(binary, functions.find(f => f.name === name).id);
 	const code = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, index) => {
 		const at = start + 8 * index;
-		return { op: binary[at], b: binary.readUInt16LE(at + 2), kind: binary.readUInt16LE(at + 6) };
+		return { op: binary[at], b: binary.readUInt16LE(at + 2), arithmetic: binary.readUInt16LE(at + 4), kind: binary.readUInt16LE(at + 6) };
 	});
 	const count = (op, operand) => code.filter(i => i.op === op && (operand === undefined || i.b === operand)).length;
 	return { code, count, names: functions.map(f => f.name) };
@@ -42,10 +43,10 @@ async function check(t, source, expected, name, panic) {
 
 test('retained sibling layouts keep identity across replacement and inherit the actual override', async t => {
 	const { names, code, count } = await check(t, `
-		interface Sample { n:number; name:string; read(d:number):number; }
-		class Base { constructor(public n:number, public name:string){} read(d:number){return this.n + d;} }
+		interface Sample { n:int; name:string; read(d:int):int; }
+		class Base { constructor(public n:int, public name:string){} read(d:int){return this.n + d;} }
 		class Offset extends Base { bias=7; }
-		class Scaled extends Base { override read(d:number){return this.n*d;} }
+		class Scaled extends Base { override read(d:int){return this.n*d;} }
 		class Remote extends Scaled { extra=true; }
 		function work() {
 			const first = new Offset(3,'low');
@@ -71,13 +72,13 @@ test('retained sibling layouts keep identity across replacement and inherit the 
 });
 
 test('retained accessors take one index snapshot and mutating overrides update the same instance', async t => {
-	const { names, count } = await check(t, `
-		class Meter { constructor(public n:number){} get level(){return this.n;} set level(v:number){this.n=v;} add(d:number){return this.n+=d;} }
-		class ScaledMeter extends Meter { override get level(){return this.n+10;} override set level(v:number){this.n=v*3;} override add(d:number){return this.n-=d;} }
+	const { names, count, code } = await check(t, `
+		class Meter { constructor(public n:int){} get level(){return this.n;} set level(v:int){this.n=v;} add(d:int){return this.n+=d;} }
+		class ScaledMeter extends Meter { override get level(){return this.n+10;} override set level(v:int){this.n=v*3;} override add(d:int){return this.n-=d;} }
 		class LeafMeter extends ScaledMeter {}
 		function run(){
 			const rows:Meter[]=[new Meter(2),new LeafMeter(5)];
-			let i=1, total=0;
+			let i=1, total:int=0;
 			rows[i++].level=7;
 			for(const row of rows) total+=row.add(2)+row.level;
 			console.log(total,i,rows[0].n,rows[1].n);
@@ -86,7 +87,10 @@ test('retained accessors take one index snapshot and mutating overrides update t
 	`, ['56 2 4 19'], 'run');
 	assert.deepEqual(names, ['startup', 'run']);
 	assert.equal(count(OP.FIELD_SET), 2);
-	assert.ok(count(OP.SUB) > 0 && count(OP.MUL) > 0);
+	for (const op of [M.SUB, M.MUL]) {
+		assert.ok(code.some(i => i.op === OP.PRIMITIVE && i.arithmetic === (6 | op << 8)));
+	}
+	assert.equal(count(OP.SUB) + count(OP.MUL), 0);
 	assert.equal(count(OP.SEQ_GET), 4);
 	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG), 2); // Index setter and one ID inside the loop.
 	assert.equal(count(OP.SEQ_OP), 1);
@@ -94,9 +98,9 @@ test('retained accessors take one index snapshot and mutating overrides update t
 
 test('a retained index trap precedes class selection', async t => {
 	const { names, count } = await check(t, `
-		class A { constructor(public n:number){} read(){return this.n+2;} }
+		class A { constructor(public n:int){} read(){return this.n+2;} }
 		class B extends A { override read(){return this.n*2;} }
-		function at(i:number){
+		function at(i:int){
 			const entries:A[]=[new A(3),new B(4)];
 			return entries[i].read();
 		}
@@ -110,7 +114,7 @@ test('a retained index trap precedes class selection', async t => {
 
 test('unproved stores and effectful overrides retain the actual class definitions', async t => {
 	const { names, count } = await check(t, `
-		class A { constructor(public n:number){} read(){return this.n+2;} }
+		class A { constructor(public n:int){} read(){return this.n+2;} }
 		class B extends A { override read(){console.log('effect');return this.n*2;} }
 		function supply(){return new B(5);}
 		function openList(){
@@ -131,7 +135,7 @@ test('unproved stores and effectful overrides retain the actual class definition
 
 test('retained array loops use the latest length and refresh the class ID after continue', async t => {
 	const { count } = await check(t, `
-		class Sensor { constructor(public n:number){} sample(){return this.n;} }
+		class Sensor { constructor(public n:int){} sample(){return this.n;} }
 		class Scaled extends Sensor { override sample(){return this.n*4;} }
 		function update(){
 			const inputs:Sensor[]=[new Sensor(3),new Scaled(2)];
@@ -150,7 +154,7 @@ test('retained array loops use the latest length and refresh the class ID after 
 
 test('conditional array stores keep one identity and run only the selected constructor', async t => {
 	const { names, count } = await check(t, `
-		class Base { constructor(public n:number){} read(){return this.n;} }
+		class Base { constructor(public n:int){} read(){return this.n;} }
 		class Scaled extends Base { override read(){return this.n*10;} }
 		function select(flag:boolean, useOld:boolean) {
 			const first = new Base(3);
@@ -172,7 +176,7 @@ test('conditional array stores keep one identity and run only the selected const
 
 test('one escaping conditional producer keeps the ordinary prototype', async t => {
 	const { count } = await check(t, `
-		class Base { constructor(public n:number){} read(){return this.n;} }
+		class Base { constructor(public n:int){} read(){return this.n;} }
 		class Scaled extends Base { override read(){return this.n*10;} }
 		function select(flag:boolean, external:Base) {
 			const rows:Base[]=[flag ? new Base(1) : external];

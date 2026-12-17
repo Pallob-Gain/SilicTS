@@ -130,11 +130,12 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 	const sourceMap=manifest.debug?.sourceMap??null;
 	check(sourceMap===null||sourceMap==='application.uvm.map.json','Invalid firmware source map name');
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
-	const {emitter}=await selectEmitter(hostTarget,true,manifest);
+	const {emitter,ownershipAudit}=await selectEmitter(hostTarget,true,manifest);
 	const packaged=join(directory,'application.uvm');
 	const scratch=await mkdtemp(join(tmpdir(),'silicts-loops-'));
 	const countArgs=firmwareInstructionCountArgs(firmwareManifestOwnerTurn(manifest,description));
 	const emit=(name,enabled)=>run(emitter,[packaged,'--emit-llvm',join(scratch,name+'.ll'),'--emit-layout',join(scratch,name+'.h'),'--emit-registration',join(scratch,name+'.rs'),
+		...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
 		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...countArgs,...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
 		...integerLoopArgs({report:join(scratch,name+'.json'),enabled,fixed:true}),'--target-triple','xtensa-esp-elf',
 		'--native-registry',join(directory,'native/native-registry.tsv'),'--native-module',join(directory,'native/native-registry.rs')],process.env);

@@ -3,6 +3,55 @@ use super::*;
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
 use crate::record_layout::Packed;
 
+impl Cursor<'_> {
+    // Preserve exact key matching, including UTF-8 byte length. Giving both
+    // operands the same compile-time extent lets LLVM use fixed-size loads.
+    #[inline]
+    fn fixed_member_key<const LEN: usize>(&mut self, name: &str) -> Option<()> {
+        if !self.eat(b',') { return None; }
+        self.space();
+        let input = self.text.as_bytes().get(self.pos..)?;
+        let [b'"', key @ .., b'"', b':'] = input.get(..LEN.checked_add(3)?)? else { return None };
+        let actual: &[u8; LEN] = key.try_into().ok()?;
+        let expected: &[u8; LEN] = name.as_bytes().try_into().ok()?;
+        if actual != expected { return None; }
+        self.pos += LEN + 3;
+        self.space();
+        Some(())
+    }
+
+    // A width-known integer up to u32 needs at most one final digit
+    // after the first 9-digit group. No 64-bit multiply, variable shift,
+    // or floating-point conversion runs in the narrow integer reader.
+    // A miss never advances the cursor, so the generic decoder can report
+    // syntax and range errors in their original order and at exact offsets.
+    #[inline]
+    fn ordered_primitive<const KIND: u8>(&mut self) -> Option<Primitive> {
+        let mask = match KIND {
+            1 | 2 => u32::from(u8::MAX),
+            3 | 4 => u32::from(u16::MAX),
+            5 | 6 => u32::MAX,
+            _ => return self.primitive_number(KIND),
+        };
+        let (mut n, mut end, negative) = self.first_group()?;
+        let bytes = self.text.as_bytes();
+        if let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
+            n = n.checked_mul(10)?.checked_add(u32::from(digit - b'0'))?;
+            end += 1;
+        }
+        if matches!(bytes.get(end), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) { return None; }
+        let bits = if KIND & 1 == 1 {
+            if negative || n > mask { return None; }
+            n
+        } else {
+            if n > (mask >> 1) + u32::from(negative) { return None; }
+            if negative { n.wrapping_neg() & mask } else { n }
+        };
+        self.pos = end;
+        Some(Primitive { kind: KIND, bits: u64::from(bits) })
+    }
+}
+
 /// Compiler-generated callbacks only see this bounded cursor and a fresh,
 /// unpublished record. The cursor and its fields cannot escape a decode.
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -20,15 +69,7 @@ impl OrderedReader<'_> {
         let cursor = &mut self.cursor;
         let i = self.record.len();
         let field = self.record.layout.fields().get(i)?;
-        if i > 0 {
-            if !cursor.eat(b',') { return None; }
-            cursor.space();
-            let input = cursor.text.as_bytes().get(cursor.pos..)?;
-            let [b'"', key @ .., b'"', b':'] = input.get(..LEN + 3)? else { return None };
-            if key != field.key.as_bytes() { return None; }
-            cursor.pos += LEN + 3;
-            cursor.space();
-        }
+        if i > 0 { cursor.fixed_member_key::<LEN>(&field.key)?; }
         let bits = match KIND {
             12 => match cursor.text.as_bytes().get(cursor.pos..)? {
                 [b't', b'r', b'u', b'e', ..] => { cursor.pos += 4; 1 }
@@ -36,7 +77,7 @@ impl OrderedReader<'_> {
                 _ => return None,
             },
             11 => cursor.short_number()?.to_bits(),
-            _ => cursor.primitive_number(KIND)?.bits,
+            _ => cursor.ordered_primitive::<KIND>()?.bits,
         };
         self.record.push_json(KIND, bits)?;
         cursor.space();
@@ -98,15 +139,7 @@ impl FlatReader<'_> {
     pub fn field<const KIND: u8, const LEN: usize, const KEEP: bool>(&mut self) -> Option<()> {
         let cursor = &mut self.cursor;
         let field = self.fields.get(self.index)?;
-        if self.index > 0 {
-            if !cursor.eat(b',') { return None; }
-            cursor.space();
-            let input = cursor.text.as_bytes().get(cursor.pos..)?;
-            let [b'"', key @ .., b'"', b':'] = input.get(..LEN + 3)? else { return None };
-            if key != field.key.as_bytes() { return None; }
-            cursor.pos += LEN + 3;
-            cursor.space();
-        }
+        if self.index > 0 { cursor.fixed_member_key::<LEN>(&field.key)?; }
         let item = match KIND {
             #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
             13 if !KEEP => {
@@ -131,7 +164,7 @@ impl FlatReader<'_> {
                 _ => return None,
             },
             11 => Value::Number(cursor.short_number()?),
-            _ => Value::primitive(cursor.primitive_number(KIND)?),
+            _ => Value::primitive(cursor.ordered_primitive::<KIND>()?),
         };
         if KEEP {
             self.charge += LEN;
@@ -247,6 +280,28 @@ mod tests {
     use crate::aot::FixedField;
 
     #[test]
+    fn native_integer_reader_agrees_with_the_general_scanner() {
+        fn check<const KIND: u8>(text: &str) {
+            let mut narrow = Cursor { text, pos: 0 };
+            let mut reference = Cursor { text, pos: 0 };
+            let result = narrow.ordered_primitive::<KIND>().map(|v| (v.kind, v.bits));
+            let expected = reference.primitive_number(KIND).map(|v| (v.kind, v.bits));
+            assert_eq!((result, narrow.pos), (expected, reference.pos), "{KIND} {text}");
+        }
+        for text in ["", "-", "00", "-0", "0,", "-128", "-129", "255", "256", "65535", "65536",
+            "32768", "-32768", "2147483647", "-2147483648", "-2147483649", "4294967295]",
+            "4294967296", "9999999999999999999999", "1.0", "2e0", "-1E+0"] {
+            check::<1>(text); check::<2>(text); check::<3>(text);
+            check::<4>(text); check::<5>(text); check::<6>(text);
+        }
+        let mut c = Cursor { text: ", \"é\": 3", pos: 0 };
+        c.fixed_member_key::<2>("é").unwrap();
+        assert_eq!(c.peek(), Some(b'3'));
+        let mut wrong = Cursor { text: ", \"é\": 3", pos: 0 };
+        assert!(wrong.fixed_member_key::<2>("ï").is_none());
+    }
+
+    #[test]
     fn generated_ordered_words_exact_offsets_and_fallback() {
         use FixedJsonSchema as S;
         use FixedJsonNode as N;
@@ -278,6 +333,10 @@ mod tests {
         assert!(control.has_packed_layout());
         let code = S::registration(PLAN.wire, 100).unwrap();
         assert!(code.contains("reader.field::<7, 1>()?;"));
+        assert!(!code.contains("FixedEncoder"));
+        let roundtrip = S::registration_with_encoding(PLAN.wire, 100, true).unwrap();
+        assert!(roundtrip.contains("FixedEncoder::new(FIELDS"));
+        assert!(roundtrip.contains("writer.field::<7>()?;"));
         let input = r#"{"x":9007199254740993,"y":-0.0,"z":true}"#;
         let record = PLAN.ordered_record(input, fast.nodes.last().unwrap()).unwrap();
         assert_eq!(record.native_scalar_at(0, 7), Some(9007199254740993));

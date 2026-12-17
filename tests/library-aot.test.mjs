@@ -66,8 +66,8 @@ function objects(): void {
 	console.log('arrays', queue.length, popped, queue.join('-'), copied.join(','));
 }
 function values(): void {
-	const missing: number | undefined = undefined;
-	const options: { value?: number } = {};
+	const missing: int | undefined = undefined;
+	const options: { value?: int } = {};
 	console.log('optional', typeof missing, missing === undefined, options.value ?? 9);
 	console.log('bitwise', -1 >>> 0, 1 << 33, 0xff & 0x3f, ~0, 0xffff ^ 0xff);
 	console.log('math', Math.imul(0xffffffff, 5), Math.clz32(16), Math.floor(2.9), Math.max(2, 9, 4));
@@ -80,7 +80,7 @@ function strings(): void {
 	console.log('split', parts.length, parts[1]);
 	console.log('json', JSON.stringify({ name: 'device', values: [1, 2, 3], ready: true }));
 }
-function add(this: { base: number }, first = 3, ...rest: number[]): number {
+function add(this: { base: int }, first = 3, ...rest: int[]): int {
 	let result = this.base + first;
 	for (let i = 0; i < rest.length; i++) result += rest[i];
 	return result;
@@ -136,42 +136,42 @@ test('LLVM source libraries preserve values, receivers, rest arguments and excep
 
 test('LLVM classes preserve inheritance, accessors, decorators and initializers at O0/O2', options,
 	() => compareSource(`
-function twice(method: (this: Child, n: number) => number, context: ClassMethodDecoratorContext<Child, (this: Child, n: number) => number>) {
+function twice(method: (this: Child, n: int) => int, context: ClassMethodDecoratorContext<Child, (this: Child, n: int) => int>) {
 	context.addInitializer(function(this: Child) { console.log('method initializer'); });
-	return function(this: Child, n: number) { return method.call(this, n) * 2; };
+	return function(this: Child, n: int) { return method.call(this, n) * 2; };
 }
-function adjust(_value: undefined, context: ClassFieldDecoratorContext<Child, number>) {
+function adjust(_value: undefined, context: ClassFieldDecoratorContext<Child, int>) {
 	context.addInitializer(function(this: Child) { console.log('field initializer', this.extra); });
-	return function(this: Child, value: number) { return value + 3; };
+	return function(this: Child, value: int) { return value + 3; };
 }
 class Base {
 	raw = 2;
-	constructor(n: number) { this.raw = n; }
+	constructor(n: int) { this.raw = n; }
 	get value() { return this.raw; }
-	set value(n: number) { this.raw = n * 2; }
+	set value(n: int) { this.raw = n * 2; }
 	fail() { try { throw new Error('class failure'); } finally { console.log('class cleanup'); } }
 }
 class Child extends Base {
 	@adjust extra = 4;
-	constructor(n: number) { super(n + 1); }
-	@twice read(n: number) { return super.value + this.extra + n; }
+	constructor(n: int) { super(n + 1); }
+	@twice read(n: int) { return super.value + this.extra + n; }
 }
 const c = new Child(5);
 c.value = 3;
 console.log('class', c.read(2), c.raw, c.extra, c instanceof Base, c instanceof Child);
-const read = function(this: Child, n: number) { return this.read(n); };
+const read = function(this: Child, n: int) { return this.read(n); };
 console.log('receiver', read.call(c, 1), Object.keys(c).join(','));
 try { c.fail(); } catch (error) { if (error instanceof Error) console.log(error.message); }
 `, 'class-library'));
 
 test('LLVM private fields and auto-accessor decorators preserve hidden storage at O0/O2', options,
 	() => compareSource(`
-function scaled(value: ClassAccessorDecoratorTarget<Counter, number>, context: ClassAccessorDecoratorContext<Counter, number>) {
+function scaled(value: ClassAccessorDecoratorTarget<Counter, int>, context: ClassAccessorDecoratorContext<Counter, int>) {
 	console.log(context.kind, String(context.name));
 	return {
-		init(initial: number) { return initial + 1; },
+		init(initial: int) { return initial + 1; },
 		get(this: Counter) { return value.get.call(this) * 2; },
-		set(this: Counter, next: number) { value.set.call(this, next + 1); }
+		set(this: Counter, next: int) { value.set.call(this, next + 1); }
 	};
 }
 class Counter {
@@ -196,13 +196,13 @@ const chain = Promise.resolve(2).then(value => { note('value' + value); return v
 const clock = Promise.resolve().then(() => note('tick1')).then(() => note('tick2'));
 await Promise.all([chain, clock]);
 console.log(trace.join(','));
-const results = await Promise.all([Promise.resolve(3), 4, Promise.resolve(5)]);
+const results = await Promise.all([Promise.resolve<int>(3), 4, Promise.resolve<int>(5)]);
 console.log('all', results.join(','));
-const settled = await Promise.allSettled([Promise.resolve(6), Promise.reject(new Error('no'))]);
+const settled = await Promise.allSettled([Promise.resolve<int>(6), Promise.reject(new Error('no'))]);
 if (settled[0].status === 'fulfilled' && settled[1].status === 'rejected')
 	console.log('settled', JSON.stringify({status:settled[0].status,value:settled[0].value}), settled[1].status, settled[1].reason.message);
-console.log('race', await Promise.race<Promise<number>[]>([Promise.resolve(7), Promise.resolve(8)]));
-console.log('any', await Promise.any<Promise<number>[]>([Promise.reject<number>(new Error('bad')), Promise.resolve(9)]));
+console.log('race', await Promise.race<Promise<int>[]>([Promise.resolve(7), Promise.resolve(8)]));
+console.log('any', await Promise.any<Promise<int>[]>([Promise.reject<int>(new Error('bad')), Promise.resolve(9)]));
 try { await Promise.resolve(1).finally(() => Promise.reject(new Error('cleanup failure'))); }
 catch (error) { console.log('finally reject', error.message); }
 try { await Promise.reject(new Error('initial')).finally(() => Promise.resolve(10)); }
@@ -214,18 +214,18 @@ console.log('done');
 
 test('LLVM fixed argument methods preserve receivers and argument evaluation at O0/O2', options,
 	() => compareSource(`
-function mark(label:string,value:number){console.log(label);return value;}
+function mark(label:string,value:int){console.log(label);return value;}
 class Calls {
  value=10;
- get chosen(){console.log('get');return (a:number,b:number,...rest:number[])=>this.sum(a,b,...rest);}
- sum(a:number=1,b:number=2,...rest:number[]){console.log('body',this.value,a,b,rest.join(','));return this.value+a+b;}
+ get chosen(){console.log('get');return (a:int,b:int,...rest:int[])=>this.sum(a,b,...rest);}
+ sum(a:int=1,b:int=2,...rest:int[]){console.log('body',this.value,a,b,rest.join(','));return this.value+a+b;}
  run(){return this.chosen(mark('first',3),mark('second',4),5,6);}
- wide(a:number,b:number,c:number,d:number,e:number,f:number,g:number,h:number,i:number,j:number,k:number){return this.value+a+b+c+d+e+f+g+h+i+j+k;}
- fail():number{throw new Error('argument');}
+ wide(a:int,b:int,c:int,d:int,e:int,f:int,g:int,h:int,i:int,j:int,k:int){return this.value+a+b+c+d+e+f+g+h+i+j+k;}
+ fail():int{throw new Error('argument');}
 }
 const calls=new Calls();
 console.log('direct',calls.run(),calls.sum(),calls.wide(1,2,3,4,5,6,7,8,9,10,11));
-const args:[number,number,number]=[3,4,5];console.log('spread',calls.sum(...args));
+const args:[int,int,int]=[3,4,5];console.log('spread',calls.sum(...args));
 try{calls.chosen(calls.fail(),mark('unreachable',9));}catch(error){console.log('caught');}
 `, 'direct-method-library'));
 
@@ -244,17 +244,17 @@ test('strict class source rejects unchecked property deletion, extraction, proto
 test('LLVM class instance layouts preserve accessors, inherited methods, deletion and null prototypes at O0/O2', options,
 	() => compareSource(`
 class Point {
-	x: number;
-	y: number;
+	x: int;
+	y: int;
 	label?: string = 'p';
-	constructor(x: number, y: number) { this.x = x; this.y = y; }
+	constructor(x: int, y: int) { this.x = x; this.y = y; }
 	get sum() { return this.x + this.y; }
-	set both(value: number) { this.x = value; this.y = value; }
-	scale(k: number): Point { this.x = this.x * k; this.y = this.y * k; return this; }
+	set both(value: int) { this.x = value; this.y = value; }
+	scale(k: int): Point { this.x = this.x * k; this.y = this.y * k; return this; }
 }
 class Point3 extends Point {
 	z = 3;
-	constructor(x: number) { super(x, 1); }
+	constructor(x: int) { super(x, 1); }
 	override get sum() { return super.sum + this.z; }
 }
 function layouts(): void {
@@ -286,7 +286,7 @@ function layouts(): void {
 	console.log('readded', Object.keys(q).join(','), labelOf(q), q.scale(2).sum);
 	class Child extends Point {
 		extra?: string;
-		constructor(x: number, y: number) { super(x, y); }
+		constructor(x: int, y: int) { super(x, y); }
 	}
 	const child = new Child(p.x, p.y);
 	console.log('inherited', child.x, child.sum, Object.keys(child).length);
@@ -294,7 +294,7 @@ function layouts(): void {
 	child.extra = 'own';
 	for (let i = 0; i < 3; i++) child.x = child.x + i;
 	console.log('updated', child.x, p.x, child.sum, Object.keys(child).join(','), JSON.stringify(child));
-	const other = Object.create<number>(null);
+	const other = Object.create<int>(null);
 	other.x = child.x;
 	console.log('prototype', other.x, Object.getPrototypeOf(other) === null, Object.getPrototypeOf(child) === Object.getPrototypeOf(p), Object.keys(other).join(','));
 }
@@ -318,15 +318,15 @@ class Plain {
 	#secret = init('#secret', 3);
 	static { order.push('static block ' + this.#count + ' ' + this.alpha); this.#count = 5; }
 	get #twice() { return this.#secret * 2; }
-	set #twice(value: number) { this.#secret = value / 2; }
+	set #twice(value: int) { this.#secret = value / 2; }
 	#bump() { return ++this.#secret; }
 	static create() { this.#count++; return new this(); }
 	static get count() { return this.#count; }
 	read() { return [this.#secret, this.#twice, this.#bump()].join('/'); }
-	write(value: number) { this.#twice = value; return this.#secret; }
+	write(value: int) { this.#twice = value; return this.#secret; }
 	static has(value: object) { return #secret in value; }
 }
-function makeClass(start: number) {
+function makeClass(start: int) {
 	return class { #value = start; static check(other: object) { return #value in other; } read() { return this.#value; } };
 }
 class Auto {
@@ -345,7 +345,7 @@ class Derived extends Base {
 	derived = 0;
 	#extra = '';
 	arrow = () => super.describe() + '!';
-	constructor(label: string, public count: number) { super(label + count); this.derived = this.base + 1; this.#extra = this.#describe(); }
+	constructor(label: string, public count: int) { super(label + count); this.derived = this.base + 1; this.#extra = this.#describe(); }
 	#describe() { return 'derived ' + this.label; }
 	override describe() { return this.#describe(); }
 	extra() { return this.#extra; }

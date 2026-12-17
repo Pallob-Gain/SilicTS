@@ -5,7 +5,7 @@ export const cases=[
 let result='';
 stop:{result+='a';for(let i=0;i<3;i++){if(i===1)break stop;result+='b';}result+='bad';}
 console.log('block',result);
-const captures:Array<()=>number>=[];
+const captures:Array<()=>int>=[];
 outer:again:for(let i=0;i<4;i++){
 	for(let j=0;j<3;j++){captures.push(()=>i);if(j===0)continue outer;}
 }
@@ -34,7 +34,7 @@ exits();
 `},
 	{name:'for await supports builtin values, promise unwrapping and lexical captures',source:`
 async function arrays(){
-	const captures:Array<()=>number>=[];
+	const captures:Array<()=>int>=[];
 	for await(const value of [Promise.resolve(2),Promise.resolve(3)]){captures.push(()=>value);await 0;console.log('value',value);}
 	console.log('captured',captures[0](),captures[1]());
 	const valuesWithUndefined=[1,undefined,3];for await(const value of valuesWithUndefined)console.log('element',value);
@@ -49,7 +49,7 @@ async function builtins(){
 async function collections(){
 	for await(const value of new Set([Promise.resolve(5),Promise.resolve(6)]))console.log('set',value);
 	for await(const [key,value] of new Map([['x',9],['y',10]]))console.log('map',key,value);
-	let item=0;for await(item of [11,12])console.log('assigned',item);
+	let item:int=0;for await(item of [11,12])console.log('assigned',item);
 }
 await arrays();await builtins();await collections();
 `},

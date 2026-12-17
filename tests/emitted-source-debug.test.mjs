@@ -33,7 +33,7 @@ test('actual strict fast and native-kernel LLVM retains exact imported lines at 
 },()=>{
 	assert.ok(clang,missing);assert.ok(existsSync(emitter),'Build uvm-aot before running emitted source-map tests');
 	mkdirSync(join(root,'out'),{recursive:true});const directory=mkdtempSync(join(root,'out','emitted-source-debug-'));
-	const math=`export function scale(value:number):number {\n const added=value+2;\n const multiplied=added*3;\n return multiplied;\n}\nexport function count(limit:u32):u32{let total:u32=0;for(let i:u32=0;i<limit;i++){total+=1;}return total;}`;
+	const math=`export function scale(value:int):int {\n const added=value+2;\n const multiplied=added*3;\n return multiplied;\n}\nexport function count(limit:u32):u32{let total:u32=0;for(let i:u32=0;i<limit;i++){total+=1;}return total;}`;
 	const source=`import {scale,count} from './math';console.log(scale(4),count(u32(3)));`;
 	const artifact=compileSourceArtifact(source,{fileName:join(directory,'main.ts'),files:{'math.ts':math},target:'desktop'});
 	validateSourceMap(artifact.sourceMap,artifact.binary);

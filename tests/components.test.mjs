@@ -40,10 +40,10 @@ test('imported components forward shared state and static scalar props without w
 		export function App(){const count=state(0);return <View><Controls count={count} label="Increment" width={120}/><Readout count={count}/></View>;}`, {
 		'public.ts': `export {Panel,Readout} from './panel';`,
 		'panel.tsx': `import {View,Text,Button,type State} from '@uvm/ui';import {ValueText} from './value';
-			export function Panel(props:{count:State<number>;label:string;width:number}){return <View style={{width:props.width}}>
+			export function Panel(props:{count:State<int>;label:string;width:int}){return <View style={{width:props.width}}>
 			<Button onClick={()=>props.count.value++}>{props.label}</Button><ValueText count={props.count}/></View>;}
-			export function Readout(props:{count:State<number>}){return <ValueText count={props.count}/>;}`,
-		'value.tsx': `import {Text,type State} from '@uvm/ui';export function ValueText(props:{count:State<number>}){return <Text>{props.count.value}</Text>;}`,
+			export function Readout(props:{count:State<int>}){return <ValueText count={props.count}/>;}`,
+		'value.tsx': `import {Text,type State} from '@uvm/ui';export function ValueText(props:{count:State<int>}){return <Text>{props.count.value}</Text>;}`,
 	});
 	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const initial = run(binary)[0];
@@ -57,7 +57,7 @@ test('repeated component instances preserve independent local state and delayed 
 	const binary = compile(`import {View,state} from '@uvm/ui';import {Counter} from './counter';
 		export function App(){const total=state(0);return <View><Counter label="Left" total={total}/><Counter label="Right" total={total}/></View>;}`, {
 		'counter.tsx': `import {View,Text,Button,state,type State} from '@uvm/ui';
-			export function Counter(props:{label:string;total:State<number>}){const count=state(1);return <View>
+			export function Counter(props:{label:string;total:State<int>}){const count=state(1);return <View>
 			<Button onClick={()=>setTimeout(async()=>{
 				await new Promise<void>(resolve=>setTimeout(resolve,1));count.value++;props.total.value++;console.log(props.label);
 			},1)}>{props.label}</Button><Text>{props.label}:{count.value}:{props.total.value}</Text></View>;}`,
@@ -72,7 +72,7 @@ test('repeated component instances preserve independent local state and delayed 
 
 test('root composition forwards props and decodes JSX attribute entities exactly once', () => {
 	const binary = compile(`import {View,Text,state,type State} from '@uvm/ui';
-		function Root(props:{count:State<number>;label:string;literal:string}){return <View><Text>{props.label}:{props.count.value}</Text><Text>{props.literal}</Text></View>;}
+		function Root(props:{count:State<int>;label:string;literal:string}){return <View><Text>{props.label}:{props.count.value}</Text><Text>{props.literal}</Text></View>;}
 		export function App(){const count=state(7);return <Root count={count} label="A &amp; B" literal={'A &amp; B'}/>;}`);
 	assert.deepEqual(run(binary)[0].widgets.map(widget=>widget.kind), ['View', 'Text', 'Text']);
 	assert.deepEqual(run(binary)[0].widgets.filter(widget=>widget.kind==='Text').map(widget=>widget.text), ['A & B:7', 'A &amp; B']);
@@ -82,8 +82,8 @@ test('component binding helpers remain pure and resolve each instance separately
 	const binary = compile(`import {View,state} from '@uvm/ui';import {Label} from './label';
 		export function App(){const left=state(2);const right=state(3);return <View><Label value={left}/><Label value={right}/></View>;}`, {
 		'label.tsx': `import {Text,type State} from '@uvm/ui';import {double} from './math';
-			export function Label(props:{value:State<number>}){return <Text>{double(props.value.value)}</Text>;}`,
-		'math.ts': `export function double(value:number){return value*2;}`,
+			export function Label(props:{value:State<int>}){return <Text>{double(props.value.value)}</Text>;}`,
+		'math.ts': `export function double(value:int){return value*2;}`,
 	});
 	assert.deepEqual(run(binary)[0].widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text), ['4', '6']);
 	assert.throws(() => compile(`import {View} from '@uvm/ui';import {Label} from './label';export function App(){return <View><Label/></View>;}`, {
@@ -94,10 +94,10 @@ test('component binding helpers remain pure and resolve each instance separately
 test('components reject recursion, dynamic props, render effects, slots and unsupported object values', () => {
 	for (const [source, expected] of [
 		[`function Child():JSX.Element{return <Child/>;}export function App(){return <View><Child/></View>;}`, /Recursive component/],
-		[`function Child(props:{value:number}){return <Text>{props.value}</Text>;}export function App(){const count=state(0);return <View><Child value={count.value}/></View>;}`, /static|configuration|scalar/i],
+		[`function Child(props:{value:int}){return <Text>{props.value}</Text>;}export function App(){const count=state(0);return <View><Child value={count.value}/></View>;}`, /static|configuration|scalar/i],
 		[`function Child(){console.log('render effect');return <Text>Bad</Text>;}export function App(){return <View><Child/></View>;}`, /Components support/],
 		[`function Child(props:{children?:JSX.Element}){return <Text>Bad</Text>;}export function App(){return <View><Child><Text>Slot</Text></Child></View>;}`, /children|slots/],
-		[`function Child(props:{value:{x:number}}){return <Text>Bad</Text>;}export function App(){return <View><Child value={{x:1}}/></View>;}`, /static scalar/],
+		[`function Child(props:{value:{x:int}}){return <Text>Bad</Text>;}export function App(){return <View><Child value={{x:1}}/></View>;}`, /static scalar/],
 		[`function Child(props:{callback:()=>void}){return <Button onClick={props.callback}>Bad</Button>;}export function App(){return <View><Child callback={()=>{}}/></View>;}`, /static|literal|scalar/i],
 		[`function Child(props:{label:string}){return <Text>{props.label}</Text>;}export function App(){return <View><Child {...{label:'spread'}}/></View>;}`, /spreads/],
 	]) assert.throws(() => compile(`import {View,Text,Button,state} from '@uvm/ui';${source}`), expected);
@@ -117,7 +117,7 @@ test('fixed state groups lower to scalar states for index, field, prop and map a
 			</View>;
 		}`, {
 		'row.tsx': `import {View,Text,type State} from '@uvm/ui';
-			export function Row(props:{slots:[State<string>,State<string>,State<string>];meta:{readonly title:State<string>;readonly count:State<number>;readonly ready:State<boolean>}}){
+			export function Row(props:{slots:[State<string>,State<string>,State<string>];meta:{readonly title:State<string>;readonly count:State<int>;readonly ready:State<boolean>}}){
 				return <View>{props.slots.map((slot,index)=><Text>{index}:{slot.value}</Text>)}<Text>{props.meta.title.value}:{props.meta.count.value}</Text></View>;
 			}`,
 	});
@@ -151,7 +151,7 @@ const indexedTuples = `import {View,Text,Button,state,stateTuple} from '@uvm/ui'
 	const report = state('');
 	const selected = state(0);
 	const slot = state<u8>(1);
-	function pick(index: number): number { touched.value++; return index; }
+	function pick(index: int): int { touched.value++; return index; }
 	function fill(): void {
 		for (let i = 0; i < ROWS; i++) rows[i].value = 'row' + i;
 		for (let i = 0; i < tail.length; i++) tail[i].value = 'tail' + i;
@@ -162,7 +162,7 @@ const indexedTuples = `import {View,Text,Button,state,stateTuple} from '@uvm/ui'
 		const read = rows[pick(3)].value;
 		rows[pick(0)].value = 'n' + touched.value;
 		let caught = '';
-		let index: number = ROWS;
+		let index: int = ROWS;
 		try { rows[index].value = 'x'; } catch (error) { if (error instanceof Error) caught += error.message; }
 		index = index / 8;
 		try { caught += rows[index].value; } catch (error) { if (error instanceof Error) caught += '|' + error.message; }
@@ -215,7 +215,7 @@ test('state groups reject non-literal, empty, indexed-object and unknown-field a
 		[`const meta=stateObject({title:'a'});meta.title=state('b');export function App(){return <View/>;}`, /'title'.*read-only property/],
 		[`const meta=stateObject({title:'a'});meta.title.value=42;export function App(){return <View/>;}`, /'number' is not assignable to type 'string'/],
 		[`const meta=stateObject({song:{title:'a'}});export function App(){return <View/>;}`, /not assignable to type 'StateScalar'/],
-		[`const names=stateTuple(['a',{title:'b'}]);export function App(){return <View/>;}`, /not assignable to type 'StateScalar'/],
+		[`const names=stateTuple(['a',{title:'b'}]);export function App(){return <View/>;}`, /not assignable to type 'StateScalar'|Generic constraint: element: \{ title: "b"; \} is not assignable/],
 		[`export function App(){const bad=state([]);return <View/>;}`, /No overload matches this call/],
 		[`const names=stateTuple(['a','b']);export function App(){return <View><Text>{names[2].value}</Text></View>;}`, /has no element at index '2'/],
 		// The filled-array overload has no static tuple length in TypeScript.
@@ -225,7 +225,7 @@ test('state groups reject non-literal, empty, indexed-object and unknown-field a
 		[`const names=stateTuple(new Array<string>(2).fill('a'));export function App(){return <View><Text>{names[0.5].value}</Text></View>;}`, /State index 0\.5 is outside names/],
 		[`const names=stateTuple(0,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
 		[`const names=stateTuple(65,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
-		[`const names=stateTuple(1.5,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
+		[`const names=stateTuple(1.5,'a');export function App(){return <View/>;}`, /constant integer length from 1 to 64|f32 cannot become i32/],
 		[`const names=stateTuple(new Array<string>(0).fill(''));export function App(){return <View/>;}`, /constant integer length from 1 to 64/],
 		[`const names=stateTuple(['a','b']);function Row(props:{label:State<string>}){return <Text>x</Text>;}export function App(){return <View><Row label={names[Number('1')]}/></View>;}`, /A component prop needs names\[index\] with a build-time index/],
 	]) assert.throws(() => compile(`import {View,Text,state,stateTuple,stateObject,type State} from '@uvm/ui';${source}`), expected);

@@ -40,7 +40,19 @@ function dispatch() {
 	return { 'message-dispatch-if': 31968, 'message-dispatch-switch': 31968 };
 }
 
-const checks = { strings, vary, dispatch };
+function ownership(round) {
+	// Compute the expected sums independently of the device's closed forms.
+	let mixed = 0, repeat = 0, conditional = 0;
+	for (let i = 0; i < 128; i++) {
+		const x = i + round, y = i * 3 + round * 2 + 1;
+		mixed += x - y;
+		repeat += 2 * (x + y);
+		conditional += i % 2 ? y : 2 * (x + y);
+	}
+	return { 'ownership-mixed': mixed, 'ownership-repeat': repeat, 'ownership-conditional': conditional };
+}
+
+const checks = { strings, vary, dispatch, ownership };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');
 	const name = 'control-only-' + entry;
@@ -63,6 +75,7 @@ export function analyzeControl(bytes, entry) {
 			const sample = rows[line++]?.split(/\bBENCH /);
 			if (sample?.length !== 2 || !sample[1].startsWith(prefix) || !(Number(sample[1].slice(prefix.length)) >= 0) ||
 				rows[line++]?.split(/\bCHECK /)[1] !== prefix + expected) invalid();
+			if (entry === 'ownership' && Number(sample[1].slice(prefix.length)) <= 0) invalid();
 		}
 		if (rows[line++]?.split(/\bROUNDEND /)[1] !== String(i)) invalid();
 	}

@@ -48,7 +48,7 @@ if (late.kind === 'b') console.log('late', late.text);
 const unknown = decode<Packet>('{"kind":"c"}');
 if (!unknown.ok) console.log('variant', unknown.code);
 function recovery() {
-	let done = 0;
+	let done: f64 = 0;
 	try { const n = JSON.parse<{x:f64}>('{"x":false}'); done = n.x; }
 	catch (e) { if (e instanceof Error) console.log('caught', e.name, e.message); done = 1; }
 	finally { done += 2; }

@@ -247,7 +247,7 @@ test('factory fallback preserves alternate object descriptors and early closure 
 });
 
 test('projecting views never overflows the direct call argument window', t => {
-	const args=Array.from({length:30}, (_,i)=>'x'+i+':number').join(',');
+	const args=Array.from({length:30}, (_,i)=>'x'+i+':int').join(',');
 	const inputs=Array.from({length:30},(_,i)=>i).join(',');
 	const has=check(t,`
 		function build(){return {a:new Uint8Array([2]),b:new Uint8Array([3]),count:0};}

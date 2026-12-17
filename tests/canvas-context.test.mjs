@@ -122,7 +122,7 @@ test('native method projections reject malformed entries and argument indexes',(
 
 test('Canvas context identity rejects structural adapters before native projection',()=>{
  const ready=setup+`render(App,{display});const original=ref.current!.getContext('2d')!;`;
- const body=`{...original,fillRect:(x:number,y:number,w:number,h:number)=>console.log('CUSTOM',x,y,w,h)}`;
+ const body=`{...original,fillRect:(x:f32,y:f32,w:f32,h:f32)=>console.log('CUSTOM',x,y,w,h)}`;
  for(const source of [
   `const adapted:import('@silicts/canvas').CanvasRenderingContext2D=${body};adapted.fillRect(1,2,3,4);`,
   `type Base=import('@silicts/canvas').CanvasRenderingContext2D;interface Adapter extends Base{};const adapted:Adapter=${body};adapted.fillRect(1,2,3,4);`,
@@ -134,9 +134,9 @@ test('Canvas context identity rejects structural adapters before native projecti
 
 test('ordinary wrappers keep their own method and can delegate to a Canvas context',()=>{
  const snapshot=run(setup+`render(App,{display});const original=ref.current!.getContext('2d')!;
- const adapted={original,fillRect:(x:number,y:number,w:number,h:number)=>console.log('CUSTOM',x,y,w,h)};
+ const adapted={original,fillRect:(x:f32,y:f32,w:f32,h:f32)=>console.log('CUSTOM',x,y,w,h)};
  adapted.fillRect(1,2,3,4);
- const wrapper={fillRect:(x:number,y:number,w:number,h:number)=>original.fillRect(x,y,w,h)};
+ const wrapper={fillRect:(x:f32,y:f32,w:f32,h:f32)=>original.fillRect(x,y,w,h)};
  wrapper.fillRect(5,6,7,8);`)[0];
  assert.equal(snapshot.faulted,false,JSON.stringify(snapshot.failure));assert.deepEqual(snapshot.logs,['CUSTOM 1 2 3 4']);
  const commands=snapshot.widgets[1].value.commands;assert.equal(commands.length,1);assert.equal(commands[0].opcode,11);assert.deepEqual(commands[0].args.slice(0,4),[5,6,7,8]);

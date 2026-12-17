@@ -904,6 +904,13 @@ class BootstrapCompiler extends Compiler {
 			if (fn.parameterDispatch) {
 				fn.receiverTags = new Map(fn.parameterDispatch.map(({ selector }) => [selector, fn.register(selector)]));
 			}
+			// A consecutive in-place UNBOX prefix is independently checked
+			// and folded into the fast entry's native argument loads. Keep
+			// the original instructions for strict execution and accounting.
+			if (this.machine && !fn.recordSignature) for (const { parameter, register } of parameters) {
+				if (this.machine.loopInput(this, declaration, parameter, captures.size > 0))
+					fn.emit(OP.UNBOX, register, register, REP.NUMBER, parameter);
+			}
 			if(capturedThisCell!==undefined){fn.thisRegister=fn.register(declaration);fn.emit(OP.CELL_GET,fn.thisRegister,capturedThisCell);}
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
 			for (const [index, { parameter, register }] of parameters.entries()) {
@@ -946,9 +953,10 @@ class BootstrapCompiler extends Compiler {
 			fn.finish();
 		}
 		this.validateCallEffects();
-		// UVM26 metadata must not turn formerly synchronous startup into a Promise.
-		// Async flags were only serialized once language features required UVM10.
-		if (this.minimumVersion < 10) startup.async = false;
+		// A wire-version floor says nothing about startup suspension. Keep
+		// synchronous failures and cleanup synchronous even if a later event
+		// handler uses a promise. Nested awaits have their own function.
+		startup.async = startup.instructions.some(([op]) => op === OP.AWAIT);
 		if(this.minimumVersion>=13) for(const fn of this.functions) for(const pc of fn.implicitReturns??[]) fn.instructions[pc][2]=this.constant(undefined);
 		try {
 			this.application = validateHardwareConfig({ target: this.profile, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });

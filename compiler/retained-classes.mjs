@@ -230,10 +230,10 @@ export function retainedClasses(compiler, roots, facts) {
 			if (call) return;
 			const actual = checker.getTypeAtLocation(access);
 			if (kind === 13) {
-				if (kindOf(actual) || !(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))) return;
+				if (kindOf(actual, access) || !(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))) return;
 				proven.push([access, { key, origins }]);
 			} else {
-				if (kindOf(actual) !== kind) return;
+				if (kindOf(actual, access) !== kind) return;
 				if (ts.isAssignmentTarget(target)) writes.push([target, kind]);
 				else ownReads.set(access, kind);
 				proven.push([access, { key, kind }]);
@@ -244,6 +244,11 @@ export function retainedClasses(compiler, roots, facts) {
 		const source = value => scalar(value, ownReads);
 		for (const [target, kind] of writes) if (!stableWrite(target, kind, 0, source)) return;
 		if (!planFieldDispatch(members)) return;
+		// Rooted slots require physical mixed layouts, even when another
+		// allocation prevents erasure of the class's prototype. The ordinary
+		// object fallback has no slot that a traced FIELD_GET/SET can borrow.
+		if (state.reserveRoots && proven.some(([, field]) => field.origins) &&
+			!state.reserveRoots(allocations)) return;
 		const needsIdentity = members.some(m => m.thresholds) ||
 			[...guards].some(guard => compiler.classGuards.get(guard).value === undefined);
 		// IDs come from the global class preorder. Keep one for each

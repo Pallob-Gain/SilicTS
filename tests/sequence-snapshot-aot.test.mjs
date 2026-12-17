@@ -47,16 +47,23 @@ console.log(primitiveSnapshot(bytes), primitiveSnapshot(bytes.subarray(0, 0)));
 console.log(transform(), fromList(), empty());
 `, ['7 0 6 7', '7 0', '-6 10 0'], ir => {
 		const functions = ir.split(/define i32 @uvm_aot_fn_\d+\(/).slice(1).map(text => text.split('\n}')[0]);
-		const snapshots = functions.filter(f => f.includes('call ptr @uvm_aot_byte_window('));
+		const views = functions.filter(f => f.includes('call ptr @uvm_aot_machine_view_window('));
+		assert.equal(views.length, 3);
+		const snapshots = views.filter(f => f.includes('%byte_inside_') && !/%byte_inside_\d+ = icmp ult/.test(f));
 		assert.equal(snapshots.length, 2);
 		for (const snapshot of snapshots) {
 			assert.match(snapshot, /%byte_inside_\d+ = icmp ne i32 %byte_limit_\d+, 0/);
-			assert.doesNotMatch(snapshot, /%byte_inside_\d+ = icmp ult/);
+			assert.match(snapshot, /%packed_value_\d+ = load i8, ptr %packed_addr_\d+, align 1/);
 		}
-		const list = functions.find(f => f.includes('call ptr @uvm_aot_number_window(') && !f.includes('%map_valid_'));
-		for (const body of [snapshots[0], list]) {
+		const adjusted = views.find(f => !snapshots.includes(f));
+		assert.match(adjusted, /%byte_inside_\d+ = icmp ult i32 %byte_index_\d+, %byte_limit_\d+/);
+		const list = functions.find(f => f.includes('call ptr @uvm_aot_machine_list_window(') && !f.includes('%map_valid_'));
+		assert.match(list, /%byte_inside_\d+ = icmp ne i32 %byte_limit_\d+, 0/);
+		assert.match(snapshots[0], /%primitive_\d+ = icmp slt i32/);
+		assert.match(snapshots[1], /%primitive_\d+ = icmp ult i32/);
+		assert.match(list, /%primitive_\d+ = icmp slt i32/);
+		for (const body of [...snapshots, list]) {
 			assert.ok(body);
-			assert.match(body, /%scalar_\d+ = icmp ult i32/);
 			assert.doesNotMatch(body, /call i32 @uvm_aot_lt\(/);
 		}
 		const map = functions.find(f => f.includes('%map_valid_'));
@@ -80,7 +87,7 @@ function add(bytes: Uint8Array, count: Uint8Array) {
 }
 console.log(add(new Uint8Array([5, 1]), new Uint8Array(3)));
 `, [], ir => {
-		assert.match(ir, /call ptr @uvm_aot_byte_window\(/);
+		assert.match(ir, /call ptr @uvm_aot_machine_view_window\(/);
 		assert.match(ir, /%byte_inside_\d+ = icmp ult i32 %byte_index_\d+, %byte_limit_\d+/);
-	}, 'panic: index 2.0 outside sequence of length 2');
+	}, 'panic: index 2 outside sequence of length 2');
 });

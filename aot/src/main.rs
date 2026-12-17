@@ -6,7 +6,7 @@ use uvm_aot::{
     emit_fixed_llvm_configured, emit_fixed_llvm_with_loop_report,
     emit_fixed_registration_with_registries, emit_fixed_shape_host_with_registries,
     emit_host_with_registries, emit_llvm_configured, emit_registration_with_registries,
-    ir::Program,
+    ir::{FixedOwnershipProof, Program},
 };
 use uvm_runtime::{AssetStorage, FontStorage, Package, MAX_PACKAGE_BYTES};
 #[path = "../../platforms/common/asset_files.rs"]
@@ -33,6 +33,8 @@ struct Options {
     fixed_firmware: bool,
     fixed_shape: bool,
     legacy_lowering: bool,
+    ownership_proof: Option<FixedOwnershipProof>,
+    ownership_trial: bool,
     validate_fonts: bool,
     asset_root: Option<PathBuf>,
     loop_report: Option<PathBuf>,
@@ -104,6 +106,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut fixed_firmware = false;
     let mut fixed_shape = false;
     let mut legacy_lowering = false;
+    let mut ownership_proof = None;
     let mut validate_fonts = false;
     let mut asset_root = None;
     let mut loop_report = None;
@@ -175,6 +178,7 @@ fn parse() -> Result<Option<Options>, String> {
             "--async-native-module",
             "--asset-root",
             "--emit-loop-report",
+            "--ownership-proof",
         ]
         .contains(&option)
         {
@@ -187,6 +191,9 @@ fn parse() -> Result<Option<Options>, String> {
             return Err(format!("missing value for {option}"));
         }
         match option {
+            "--ownership-proof" if ownership_proof.is_none() => {
+                ownership_proof = Some(value.into_string().map_err(|_| "ownership proof must be UTF-8")?);
+            }
             "--asset-root" if asset_root.is_none() => asset_root = Some(PathBuf::from(value)),
             "--emit-loop-report" if loop_report.is_none() => {
                 loop_report = Some(PathBuf::from(value))
@@ -230,6 +237,16 @@ fn parse() -> Result<Option<Options>, String> {
     {
         return Err("--fixed-shape requires --emit-llvm and excludes --fixed-firmware, --emit-registration and --emit-fixed-image".into());
     }
+    // A trial emitter can only process its one compiled-in board probe.
+    // A production proof never grants entry to this path, or vice versa.
+    let ownership_trial = cfg!(feature = "ownership-audit")
+        && fixed_firmware && !legacy_lowering && llvm.is_some() && fixed_image.is_some()
+        && ownership_proof.as_ref().is_some_and(|value| value.len() == 64
+            && option_env!("SILICTS_D7_TRIAL") == Some(value.as_str()));
+    let ownership_proof = FixedOwnershipProof::requested(
+        ownership_proof.as_deref().filter(|_| !ownership_trial),
+        llvm.is_some() && (fixed_firmware || fixed_shape) && !legacy_lowering,
+    )?;
     if no_instruction_count
         && (llvm.is_none() || !(fixed_firmware || fixed_shape) || legacy_lowering || host.is_some())
     {
@@ -362,6 +379,8 @@ fn parse() -> Result<Option<Options>, String> {
         fixed_firmware,
         fixed_shape,
         legacy_lowering,
+        ownership_proof,
+        ownership_trial,
         validate_fonts,
         asset_root,
         loop_report,
@@ -454,6 +473,16 @@ fn run() -> Result<(), String> {
         if bytes.len() > MAX_PACKAGE_BYTES {
             return Err("package exceeds 8 MiB".into());
         }
+        if options.ownership_trial {
+            let expected = option_env!("SILICTS_D7_TRIAL_PACKAGE").unwrap_or_default().as_bytes();
+            let hex = b"0123456789abcdef";
+            if expected.len() != bytes.len() * 2 || bytes.is_empty()
+                || bytes.iter().zip(expected.chunks_exact(2)).any(|(&byte, pair)|
+                    pair != [hex[(byte >> 4) as usize], hex[(byte & 15) as usize]])
+            {
+                return Err("D7 trial emitter only accepts the audited device probe".into());
+            }
+        }
         let (package, image) =
             Package::from_bytes_with_fixed_image(bytes, bindings, async_bindings)?;
         (package, Some(image))
@@ -496,9 +525,13 @@ fn run() -> Result<(), String> {
     }
     let program = if options.legacy_lowering {
         Program::from_legacy_package(&package)?
+    } else if let Some(proof) = options.ownership_proof {
+        Program::from_audited_fixed_package(&package, proof)?
     } else {
         #[cfg(feature = "ownership-audit")]
-        let lower = if std::env::var_os("SILICTS_D7_AUDIT").is_some() {
+        let lower = if options.ownership_trial {
+            Program::from_ownership_audit
+        } else if std::env::var_os("SILICTS_D7_AUDIT").is_some() {
             if options.triple != "x86_64-pc-windows-msvc" || options.host.is_none() || options.llvm.is_none()
                 || options.registration.is_some() || options.fixed_image.is_some() || options.fixed_firmware
             {

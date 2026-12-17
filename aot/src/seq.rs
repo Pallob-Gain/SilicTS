@@ -330,8 +330,8 @@ fn saved_view_bound(
         return None;
     }
 
-    // UVM38 integer casts check the range before returning. The original
-    // cast stays in place, including the trap on an out-of-range length.
+    // Keep the original cast. For an unsigned index, converting a
+    // nonnegative length to this same width cannot increase its bound.
     let mut source = saved;
     for b in f.blocks[head.saturating_sub(32)..head].iter().rev() {
         match b.operation {
@@ -763,6 +763,19 @@ impl Numeric {
     fn emit_write(&self, out: &mut String, pc: usize, source: Kind) {
         let bits = self.width() * 8;
         let value = self.base + 3;
+        if let Kind::Primitive(tag) = source {
+            if tag == 9 {
+                // Match the checked writer's f32 -> f64 -> f32 NaN handling.
+                writeln!(out, "  %raw_f32_{pc} = load float, ptr %r{value}
+  %raw_ordered_{pc} = fcmp ord float %raw_f32_{pc}, %raw_f32_{pc}
+  br i1 %raw_ordered_{pc}, label %raw_cast_{pc}, label %fixed_read_{pc}
+raw_cast_{pc}:
+  %raw_data_{pc} = bitcast float %raw_f32_{pc} to i32").unwrap();
+            } else {
+                writeln!(out, "  %raw_data_{pc} = load i{bits}, ptr %r{value}").unwrap();
+            }
+            return self.store_bytes(out, pc, bits);
+        }
         let unsigned = source == Kind::UInt32;
         if unsigned {
             writeln!(out, "  %raw_int_{pc} = load i32, ptr %r{value}").unwrap();
@@ -807,6 +820,10 @@ raw_cast_{pc}:").unwrap();
                 writeln!(out, "  %raw_data_{pc} = {cast} double %raw_arg_{pc} to i{bits}").unwrap();
             }
         }
+        self.store_bytes(out, pc, bits);
+    }
+
+    fn store_bytes(&self, out: &mut String, pc: usize, bits: usize) {
         for i in 0..self.width() {
             let byte = if self.little { i } else { self.width() - i - 1 };
             let octet = if bits == 8 { format!("raw_data_{pc}") } else {
@@ -900,12 +917,13 @@ impl Fixed {
     // the loop. The receiver copy, four simple operands and five-argument
     // window must be a single-entry straight line. Neither the return value
     // (Buffer offset or DataView null) nor the operand window may escape.
-    fn writer(program: &Program, f: &Function, analysis: &Analysis, start: usize, end: usize, pc: usize) -> Option<Self> {
+    fn writer(program: &Program, f: &Function, analysis: &Analysis, start: usize, end: usize, alias: usize, pc: usize) -> Option<Self> {
         use Operation::Value as V;
         let op = |index: usize| f.blocks[index].operation;
         let V { opcode: 54, a: dest, b: 27, c } = op(pc) else { return None };
-        let alias = pc.checked_sub(10)?;
-        if alias < start || c >> 16 != 5 { return None; }
+        if alias < start || !(alias + 10..=alias + 12).contains(&pc) || c >> 16 != 5 ||
+            f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
+        { return None; }
         let base = c & 0xffff;
         let V { opcode: 3, a: tmp, b: owner, c: 0 } = op(alias) else { return None };
         if dest == owner || tmp == owner || (base..base + 5).contains(&owner)
@@ -915,14 +933,24 @@ impl Fixed {
             || analysis.dirty_at[pc].iter().any(|&r| !(base + 1..base + 5).contains(&r)) {
             return None;
         }
-        let operand = |at| match op(at) {
-            V { opcode: 0 | 3, a, .. } => Some(a),
-            _ => None,
+        // UVM40 can insert one explicit narrowing per value. Execute
+        // those conversions normally and use only their final widths.
+        let mut at = alias + 1;
+        let mut operand = || {
+            let V { opcode: 0 | 3, a: reg, c: 0, .. } = op(at) else { return None };
+            at += 1;
+            if let V { opcode: 60, a, b, c } = op(at) {
+                if reg != b || c >> 8 != 16 { return None; }
+                at += 1;
+                return Some(a);
+            }
+            Some(reg)
         };
-        let first = operand(alias + 1)?;
-        let second = operand(alias + 2)?;
-        let V { opcode: 0, a: order, b: order_id, .. } = op(alias + 3) else { return None };
-        let V { opcode: 0, a: tag, b: tag_id, .. } = op(alias + 4) else { return None };
+        let first = operand()?;
+        let second = operand()?;
+        if at != pc - 7 { return None; }
+        let V { opcode: 0, a: order, b: order_id, .. } = op(pc - 7) else { return None };
+        let V { opcode: 0, a: tag, b: tag_id, .. } = op(pc - 6) else { return None };
         let kind = crate::integer::unsigned_literal(program, tag_id)?;
         if !matches!(kind, 0 | 1 | 3..=8) { return None; }
         let uvm_runtime::aot::Constant::Bool(little) = program.constants.get(order_id)? else { return None };
@@ -965,11 +993,18 @@ impl Fixed {
         }
         let index = analysis.kinds[base + 2];
         let source = analysis.kinds[base + 3];
-        if !matches!(index, Kind::UInt32 | Kind::Number) || !matches!(source, Kind::UInt32 | Kind::Number) {
+        let integer = matches!(index, Kind::UInt32 | Kind::Primitive(5 | 6));
+        if !integer && index != Kind::Number { return None; }
+        // Buffer's checked writer rejects integer overflow. Only trust
+        // an already converted signedness and width for the direct store.
+        if !matches!(source, Kind::UInt32 | Kind::Number) &&
+            !matches!((kind, source), (0, Kind::Primitive(2)) | (1, Kind::Primitive(1))
+                | (3, Kind::Primitive(4)) | (4, Kind::Primitive(3)) | (5, Kind::Primitive(6))
+                | (6, Kind::Primitive(5)) | (7, Kind::Primitive(9))) {
             return None;
         }
         Some(Self { alias, pc, numeric: Some(Numeric { base, dest, kind, little: *little,
-            integer: index == Kind::UInt32, store: Some(source) }) })
+            integer, store: Some(source) }) })
     }
 
     // Buffer.readInt16LE(4) and friends lower to a receiver copy, the
@@ -1182,6 +1217,7 @@ enum Mode {
     MachineView(u8, Option<usize>),
     MachineOffset(u8, Option<usize>),
     MachineList(u8),
+    ListStore(u8, u8), // destination lane, paired source lane (zero for a single store)
     TransformRead(u8, Option<usize>, Transform),
     TransformStore(u8, Option<usize>, Transform),
     Numeric(usize),
@@ -1241,12 +1277,44 @@ impl Loops {
             }
             let effects: Vec<_> = region.iter().filter(|b| !analysis.pure[b.pc]).collect();
             if function.bindings.machine_numbers {
-                if let Some(read) = Read::machine_read(function, analysis, start, end, &effects) {
+                // Captured functions may keep an unproven bound in the
+                // frame. The copy and checked integer comparison at the
+                // loop head still run and cannot change a backing store.
+                use Operation::{Branch, Value as V};
+                let payload = match effects.as_slice() {
+                    [bound, cmp, rest @ ..] if bound.pc == start + 2 && cmp.pc == start + 3
+                        && cmp.pc < end && matches!(
+                            (bound.operation, cmp.operation, function.blocks[cmp.pc + 1].operation),
+                            (V { opcode: 3, a, c: 0, .. }, V { opcode: 60, a: flag, c, .. },
+                             Branch { register, when_false }) if flag == register && when_false == end + 1
+                                && matches!(crate::primitive::decode(c), (5 | 6, 13, rhs) if rhs == a)
+                        ) => rest,
+                    _ => effects.as_slice(),
+                };
+                if let Some(read) = Read::machine_read(program, function, analysis, start, end, payload) {
                     result.indexed.push(read);
                     continue;
                 }
+                if let [alias, copy, store] = payload {
+                    if copy.pc + 5 == store.pc {
+                        if let Some(writer) = Fixed::writer(program, function, analysis, start, end, alias.pc, store.pc) {
+                            result.fixed.push(writer);
+                            continue;
+                        }
+                    }
+                }
             }
             let available = 4 - result.indexed.len() - result.fixed.len();
+            if function.bindings.machine_numbers {
+                if let Some(access) = Read::machine_dense(program, function, analysis, start, end, &effects, available) {
+                    result.indexed.extend(access);
+                    continue;
+                }
+                if let Some(store) = Read::machine_store(function, analysis, start, end, &effects) {
+                    result.indexed.push(store);
+                    continue;
+                }
+            }
             if available >= 2 {
                 if let Some(group) = Read::packed_transform(function, analysis, start, end, &effects, available) {
                     result.indexed.extend(group);
@@ -1286,8 +1354,8 @@ impl Loops {
                     }
                     continue;
                 }
-                if read.pc == alias.pc + 10 && copy.pc == alias.pc + 5 {
-                    if let Some(writer) = Fixed::writer(program, function, analysis, start, end, read.pc) {
+                if !function.bindings.machine_numbers && copy.pc + 5 == read.pc {
+                    if let Some(writer) = Fixed::writer(program, function, analysis, start, end, alias.pc, read.pc) {
                         result.fixed.push(writer);
                     }
                 } else if read.pc == alias.pc + 8 && copy.pc == alias.pc + 4 {
@@ -1565,7 +1633,8 @@ impl Loops {
         if let Some(read) = self
             .indexed
             .iter()
-            .find(|r| r.mode == Mode::Number && r.length == Some(pc))
+            .find(|r| (r.mode == Mode::Number || matches!(r.mode, Mode::MachineList(_)) && r.bounded)
+                && r.length == Some(pc))
         {
             // The hidden for-of index is normally flushed before SEQ_OP.
             // A nonempty dense window proves every later read in this loop
@@ -1612,7 +1681,8 @@ fixed_read_{pc}:
     // The machine guard already covers staged copies on the hot path.
     // Tell Staged to invalidate dependents only on an actual write.
     pub(super) fn reuse_operands(&self, out: &mut String, pc: usize) -> bool {
-        if let Some(read) = self.fixed.iter().find(|r| r.alias == pc || r.pc == pc + (r.pc - r.alias) / 2) {
+        if let Some(read) = self.fixed.iter().find(|r| r.alias == pc ||
+            r.pc == pc + if r.numeric.as_ref().is_some_and(|n| n.store.is_some()) { 5 } else { 4 }) {
             writeln!(
                 out,
                 "  %fixed_cached_{pc} = load i1, ptr %fixed_seen_{}
@@ -1628,7 +1698,7 @@ fixed_move_{pc}:",
                 || matches!(r.mode, Mode::TransformRead(_, Some(p), _) | Mode::TransformStore(_, Some(p), _) if p == pc)
                 || r.alias == Some(pc)
                 || matches!(r.mode, Mode::MachineView(_, Some(p)) | Mode::MachineOffset(_, Some(p)) if p == pc)
-                || matches!(r.mode, Mode::MachineList(_)) && r.length == Some(pc)
+                || matches!(r.mode, Mode::MachineList(_)) && !r.bounded && r.length == Some(pc)
                 || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..) | Mode::MachineView(..) | Mode::MachineOffset(..))
                     && (r.length == Some(pc) || r.length == Some(pc + 1))
         }) {
@@ -1664,13 +1734,61 @@ fn dense_callback(body: &[crate::ir::Block], analysis: &Analysis) -> bool {
     })
 }
 
+// A saved element count can remove a per-access bound only when the
+// read owner is still the same object. Walk straight-line definitions
+// through exact 32-bit copies. Mutations, alternative entries and even
+// a byteLength on the correct owner must retain the index check.
+fn machine_snapshot(
+    f: &Function, head: usize, end: usize, owner: usize, mut limit: usize, list: bool,
+) -> Option<()> {
+    use Operation::Value as V;
+    for block in f.blocks[head.saturating_sub(32)..head].iter().rev() {
+        let at = block.pc;
+        let receiver = match block.operation {
+            V { opcode: 84, a, b, c: 0 } if list && a == limit => b,
+            V { opcode: 54, a, b: 3, c } if !list && a == limit && c >> 16 == 1 => c & 0xffff,
+            V { opcode: 3, a, b, c: 0 } if a == limit => {
+                limit = b;
+                continue;
+            }
+            // A machine cast carries selector 16. The verifier can
+            // also fold a same-width conversion to the identity.
+            V { opcode: 60, a, b, c } if a == limit
+                && matches!(crate::primitive::decode(c), (5 | 6, 0 | 16, 0)) => {
+                limit = b;
+                continue;
+            }
+            V { opcode: 0 | 3 | 60, a, c: 0, .. } if a != limit && a != owner => continue,
+            // A map allocates its fresh destination from this same count.
+            V { opcode: 55, a, b: 219 | 212, .. } if list && a != limit && a != owner => continue,
+            _ => return None,
+        };
+        let first = if receiver == owner { at } else {
+            let copy = at.checked_sub(1)?;
+            if f.blocks[copy].operation != (V { opcode: 3, a: receiver, b: owner, c: 0 }) {
+                return None;
+            }
+            copy
+        };
+        if f.releases.iter().any(|mask| (first..=end).contains(&(mask.pc as usize))
+            && usize::from(mask.first) / 32 == owner / 32 && mask.dead & (1 << (owner % 32)) != 0)
+            || f.blocks.iter().any(|b| {
+                (first..head).contains(&b.pc) && writes(b.operation).contains(&Some(owner))
+                    || b.pc != end && target(b.operation).is_some_and(|t| (first + 1..=head).contains(&t))
+            })
+        { return None; }
+        return Some(());
+    }
+    None
+}
+
 impl Read {
     // A UVM40 loop may stage its invariant view for .length and for the
     // access, or use an independent loop limit. Pin only after a successful
     // checked read. All subsequent byte offsets still use the actual view
     // bounds, including when the loop limit is larger than the view.
     fn machine_read(
-        f: &Function, a: &Analysis, start: usize, end: usize, effects: &[&crate::ir::Block],
+        p: &Program, f: &Function, a: &Analysis, start: usize, end: usize, effects: &[&crate::ir::Block],
     ) -> Option<Self> {
         use Operation::Value as V;
         let read = *effects.last()?;
@@ -1685,6 +1803,9 @@ impl Read {
             (V { opcode: 54, .. }, [copy, _]) => (None, None, None, Some(*copy)),
             (V { opcode: 81, .. }, [alias, length, body, _]) =>
                 (Some((*alias, *body)), None, Some(*length), None),
+            (V { opcode: 81, .. }, [body, _]) if matches!(body.operation, V { opcode: 3, .. }) =>
+                (Some((*body, *body)), None, None, None),
+            (V { opcode: 81, .. }, [_]) => (None, None, None, None),
             (V { opcode: 81, .. }, [length, _]) => (None, None, Some(*length), None),
             _ => return None,
         };
@@ -1735,7 +1856,7 @@ impl Read {
                     let order = receiver + 2;
                     if a.kinds[receiver + 1] != Kind::Primitive(6) || a.kinds[order] != Kind::Bool
                         || !a.pure[pc - 1] || !matches!(f.blocks[pc - 1].operation,
-                            V { opcode: 3, a, .. } if a == order)
+                            V { opcode: 0 | 3, a, .. } if a == order)
                     { return None; }
                     endian = Some(order);
                     Mode::MachineOffset(tag, body)
@@ -1743,9 +1864,13 @@ impl Read {
                 (mode, staged, receiver, len, dst, receiver + 1)
             }
             (V { opcode: 81, a: dst, b: receiver, c: index }, None) => {
-                let V { opcode: 84, a: len, b: staged, c: 0 } = length?.operation else { return None };
+                let len = match length.map(|l| l.operation) {
+                    Some(V { opcode: 84, a, b, c: 0 }) if b == receiver => Some(a),
+                    None => None,
+                    _ => return None,
+                };
                 let &(reg, rep) = a.read_checks.get(&(pc + 1))?;
-                if receiver != staged || reg != dst || super::rep_kind(rep) != a.kinds[dst]
+                if reg != dst || super::rep_kind(rep) != a.kinds[dst]
                     || !a.buffer_reads[pc] || !matches!(f.blocks[pc + 1].operation, Operation::ProvenUnwrap)
                 { return None; }
                 let tag = match a.kinds[dst] {
@@ -1753,7 +1878,7 @@ impl Read {
                     Kind::Number => 10,
                     _ => return None,
                 };
-                (Mode::MachineList(tag), staged, receiver, Some(len), dst, index)
+                (Mode::MachineList(tag), receiver, receiver, len, dst, index)
             }
             _ => return None,
         };
@@ -1797,8 +1922,42 @@ impl Read {
             });
             if !valid { return None; }
         }
+        // For a canonical unit-stride element walk the first checked
+        // access establishes nonnegativity. A later signed i++ cannot
+        // overflow while i < length. Never use a byte length here.
+        let bounded = !matches!(mode, Mode::MachineOffset(..)) && (|| {
+            let op = |i: usize| f.blocks[i].operation;
+            let Kind::Primitive(lane @ (5 | 6)) = a.kinds[index] else { return false };
+            if test < start + 4 || pc + 4 >= end { return false; }
+            let V { opcode: 3, a: left, b: i, c: 0 } = op(start + 1) else { return false };
+            let V { opcode: 60, a: flag, b, c } = op(test - 1) else { return false };
+            let (k, 13, rhs) = crate::primitive::decode(c) else { return false };
+            if k != lane || a.kinds[left] != a.kinds[index] || a.kinds[rhs] != a.kinds[index]
+                || left == rhs || !a.pure[test - 1] { return false; }
+            if let Some(l) = length {
+                if !matches!(l.operation, V { opcode: 54, b: 3, .. }) || Some(rhs) != len ||
+                    l.pc != start + 3 || test != start + 5 { return false; }
+            } else {
+                let V { opcode: 3, a: copied, b: saved, c: 0 } = op(start + 2) else { return false };
+                if test != start + 4 || copied != rhs || saved == i ||
+                    f.blocks[start..=end].iter().any(|b| writes(b.operation).contains(&Some(saved))) ||
+                    machine_snapshot(f, start, end, owner, saved, matches!(mode, Mode::MachineList(_))).is_none()
+                { return false; }
+            }
+            let V { opcode: 3, a: tmp, b: old, c: 0 } = op(end - 4) else { return false };
+            let V { opcode: 0, a: step, b: one, .. } = op(end - 3) else { return false };
+            let V { opcode: 60, a: next, b: lhs, c: add } = op(end - 2) else { return false };
+            left == b && old == i && lhs == tmp && step != tmp
+                && a.kinds[i] == Kind::Primitive(lane)
+                && matches!(op(test), Operation::Branch { register, .. } if register == flag)
+                && op(index_pc) == (V { opcode: 3, a: index, b: i, c: 0 })
+                && p.constants.get(one) == Some(&uvm_runtime::aot::Constant::Primitive { kind: lane, bits: 1 })
+                && crate::primitive::decode(add) == (lane, 1, step)
+                && op(end - 1) == (V { opcode: 3, a: i, b: next, c: 0 })
+                && f.blocks[start..end - 1].iter().all(|b| !writes(b.operation).contains(&Some(i)))
+        })();
         used.then_some(Self {
-            pc, pair: None, mode, receiver, destination, index, index_type: "i32", bounded: false,
+            pc, pair: None, mode, receiver, destination, index, index_type: "i32", bounded,
             alias: aliases.map(|(first, _)| first.pc), length: length.map(|l| l.pc),
             copy: copy.map(|copy| copy.pc).or_else(|| aliases.map(|(_, body)| body.pc)),
         })
@@ -2001,6 +2160,176 @@ impl Read {
             Read { pc, pair: None, alias: None, length: None, copy: Some(copy), receiver, destination,
                 index: receiver + 1, index_type: "i32", bounded: false, mode }
         }).collect())
+    }
+
+    // One indexed replacement per iteration. No skipped helper may change
+    // backing storage. An append misses the length check, follows the normal
+    // quota/trap path, then refreshes the pointer after a possible relocation.
+    fn machine_store(
+        f: &Function, a: &Analysis, start: usize, end: usize, effects: &[&crate::ir::Block],
+    ) -> Option<Self> {
+        use Operation::{Branch, Jump, Value as V};
+        let (store, preceding) = effects.split_last()?;
+        let V { opcode: 82, a: receiver, b: index, c: value } = store.operation else { return None };
+        let pc = store.pc;
+        let tag = match a.kinds[value] {
+            Kind::Primitive(k @ 1..=9) if f.bindings.primitive_lists => k,
+            Kind::Number => 10,
+            _ => return None,
+        };
+        if !matches!(a.kinds[index], Kind::Primitive(5 | 6))
+            || index < f.arity || value < f.arity || index == value
+            || a.dirty_at[pc].iter().any(|&r| r != index && r != value)
+            || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
+            || !matches!(f.blocks[end].operation, Jump { target } if target == start)
+        { return None; }
+        // A captured owner may be staged twice, for .length and the store.
+        // Leave the length operation itself checked, even after an append.
+        let mut copies = Vec::new();
+        let mut owner = None;
+        for effect in preceding {
+            match effect.operation {
+                V { opcode: 3, a, b, c: 0 } if a == receiver && a != b && a >= f.arity => {
+                    if *owner.get_or_insert(b) != b || copies.len() == 2 { return None; }
+                    copies.push(effect.pc);
+                }
+                V { opcode: 84, b, c: 0, .. } if b == receiver => {}
+                _ => return None,
+            }
+        }
+        let owner = owner.unwrap_or(receiver);
+        let mut definitions = [None; 2];
+        let mut branch = None;
+        for block in &f.blocks {
+            let n = block.pc;
+            if n != end {
+                if let Some(loc) = target(block.operation) {
+                    if (start..end).contains(&n) {
+                        if !matches!(block.operation, Branch { .. }) || loc != end + 1 || n >= pc
+                            || branch.replace(n).is_some() { return None; }
+                    } else if (start..=end).contains(&loc) || n > end && loc <= end {
+                        return None;
+                    }
+                }
+            }
+            for r in writes(block.operation).into_iter().flatten() {
+                if (start..=end).contains(&n) && (r == owner || r == receiver && !copies.contains(&n)) {
+                    return None;
+                }
+                if r == index || r == value {
+                    if !(start..pc).contains(&n) || !a.pure[n] ||
+                        definitions[usize::from(r == value)].replace(n).is_some() { return None; }
+                }
+            }
+            let mut valid = true;
+            if n != pc {
+                reads(block.operation, |r| {
+                    if r == index || r == value || r == receiver && !copies.is_empty() &&
+                        !matches!(block.operation, V { opcode: 84, c: 0, .. }) { valid = false; }
+                });
+            }
+            if !valid { return None; }
+        }
+        let branch = branch?;
+        if definitions.iter().any(|d| d.is_none_or(|n| n <= branch)) { return None; }
+        Some(Self {
+            pc, pair: None, mode: Mode::ListStore(tag, 0), receiver, destination: value,
+            index, index_type: "i32", bounded: false, length: None,
+            alias: copies.get(1).copied(), copy: copies.first().copied(),
+        })
+    }
+
+    // The compiler emits the same private, ascending counter for dense
+    // machine for-of, map and reduce. The first successful checked access
+    // must confirm the real storage and lane. No effect can change length,
+    // backing or ownership while the generated pointers are live.
+    fn machine_dense(
+        p: &Program, f: &Function, a: &Analysis, start: usize, end: usize,
+        effects: &[&crate::ir::Block], available: usize,
+    ) -> Option<Vec<Self>> {
+        use Operation::{Branch, Jump, Poll, ProvenUnwrap, Value as V};
+        if start < 2 || end - start > 48 { return None; }
+        let (length_pc, read, store) = match effects {
+            [read] => (None, read.pc, None),
+            [len, read] if matches!(len.operation, V { opcode: 84, c: 0, .. }) =>
+                (Some(len.pc), read.pc, None),
+            [read, store] if available >= 2 => (None, read.pc, Some(store.pc)),
+            _ => return None,
+        };
+        let op = |i: usize| f.blocks.get(i).map(|b| b.operation);
+        let V { opcode: 81, a: item, b: source, c: index } = op(read)? else { return None };
+        let V { opcode: 0, a: counter, b: zero, .. } = op(start - 2)? else { return None };
+        let V { opcode: 0, a: step, b: one, .. } = op(start - 1)? else { return None };
+        let check = start + 1 + usize::from(length_pc.is_some());
+        let V { opcode: 60, a: flag, b: lhs, c } = op(check)? else { return None };
+        let (6, 13, limit) = crate::primitive::decode(c) else { return None };
+        let at = if let Some(len) = length_pc {
+            if len != start + 1 || op(len)? != (V { opcode: 84, a: limit, b: source, c: 0 })
+                || a.dirty_at[len].iter().any(|&r| r != index) { return None; }
+            read + 2
+        } else { end - 1 };
+        let V { opcode: 60, a: dest, b: prev, c } = op(at)? else { return None };
+        let &(checked, rep) = a.read_checks.get(&(read + 1))?;
+        if counter != index || lhs != index || checked != item || read != check + 2 || read + 2 >= end
+            || [step, source, limit, item, flag].contains(&index)
+            || p.constants.get(zero) != Some(&uvm_runtime::aot::Constant::Primitive { kind: 6, bits: 0 })
+            || p.constants.get(one) != Some(&uvm_runtime::aot::Constant::Primitive { kind: 6, bits: 1 })
+            || op(start)? != Poll || op(check + 1)? != (Branch { register: flag, when_false: end + 1 })
+            || op(read + 1)? != ProvenUnwrap || op(end)? != (Jump { target: start })
+            || dest != index || prev != index || crate::primitive::decode(c) != (6, 1, step)
+            || !a.buffer_reads[read] || super::rep_kind(rep) != a.kinds[item]
+            || a.kinds[index] != Kind::Primitive(6) || a.kinds[limit] != Kind::Primitive(6)
+            || a.dirty_at[read].iter().any(|&r| r != index)
+            || index < f.arity || item < f.arity
+            || f.releases.iter().any(|row| (start - 2..=end).contains(&(row.pc as usize)))
+        { return None; }
+        let tag = |r: usize| match a.kinds[r] {
+            Kind::Primitive(k @ 1..=9) if f.bindings.primitive_lists => Some(k),
+            Kind::Number => Some(10),
+            _ => None,
+        };
+        let input = tag(item)?;
+        let bounded = length_pc.is_some() || machine_snapshot(f, start, end, source, limit, true).is_some();
+        let access = |pc, receiver, destination, mode, pair| Self {
+            pc, receiver, destination, mode, pair, index, index_type: "i32",
+            alias: None, length: length_pc, copy: None, bounded,
+        };
+        let mut value = None;
+        let mut result = None;
+        let mut pair = None;
+        let mut output = None;
+        if let Some(pc) = store {
+            let V { opcode: 82, a: dst, b: pos, c: word } = op(pc)? else { return None };
+            if pc != end - 2 || pos != index || dst == source || word < f.arity || word == index
+                || !writes(op(pc - 1)?).contains(&Some(word))
+                || a.dirty_at[pc].iter().any(|&r| r != word) { return None; }
+            // Pair only equally sized, disjoint backing arrays, checked
+            // together after the first write. A miss keeps both checked.
+            value = Some(word);
+            result = Some(dst);
+            pair = Some((pc, dst));
+            output = Some(access(pc, dst, word, Mode::ListStore(tag(word)?, input), Some((read, source))));
+        }
+        for block in &f.blocks {
+            let pc = block.pc;
+            if pc != end && target(block.operation).is_some_and(|t|
+                (start - 1..=end).contains(&t) || pc > end && t <= end) { return None; }
+            for r in writes(block.operation).into_iter().flatten() {
+                if (start - 2..=end).contains(&pc) && (r == source || result == Some(r)
+                    || r == step && pc != start - 1 || r == limit && length_pc != Some(pc))
+                    || r == item && pc != read || value == Some(r) && store != Some(pc + 1)
+                    || r == index && pc != start - 2 && pc != at { return None; }
+            }
+            let mut valid = true;
+            reads(block.operation, |r| {
+                if (r == item || r == index || value == Some(r)) && pc != read && Some(pc) != store
+                    && (!(start..=end).contains(&pc) || !a.pure[pc]) { valid = false; }
+            });
+            if !valid { return None; }
+        }
+        let mut accesses = vec![access(read, source, item, Mode::MachineList(input), pair)];
+        accesses.extend(output);
+        Some(accesses)
     }
 
     // A reduce over a closed number list has one checked access. The seed
@@ -2606,7 +2935,7 @@ clamp_{pc}:").unwrap();
     }
 
     pub(super) fn store(self) -> bool {
-        matches!(self.mode, Mode::Store(_))
+        matches!(self.mode, Mode::Store(_) | Mode::ListStore(..))
     }
 
     pub(super) fn emit(self, out: &mut String) {
@@ -2625,7 +2954,7 @@ clamp_{pc}:").unwrap();
         let gate = match (self.mode, self.pair) {
             // map_pair acquired equally sized, distinct windows together.
             // Its read dominates this store even on the checked path.
-            (Mode::Store(_), Some((read, _))) => read,
+            (Mode::Store(_) | Mode::ListStore(..), Some((read, _))) => read,
             (Mode::TransformRead(_, _, group) | Mode::TransformStore(_, _, group), _)
                 if group.shared_index => group.first.pc,
             _ => pc,
@@ -2761,6 +3090,13 @@ byte_load_{pc}:
   store double %list_value_{pc}, ptr %r{destination}"
             )
             .unwrap(),
+            Mode::ListStore(tag, _) => {
+                let ty = crate::primitive::llvm(tag);
+                writeln!(out, "  %list_addr_{pc} = getelementptr i64, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %list_input_{pc} = load {ty}, ptr %r{destination}").unwrap();
+                let bits = crate::primitive::to_bits(out, tag, &format!("%list_input_{pc}"), &format!("list_store_{pc}"));
+                writeln!(out, "  store i64 {bits}, ptr %list_addr_{pc}, align 4, !noalias !2").unwrap();
+            }
             Mode::Store(kind) => {
                 writeln!(out, "  %list_addr_{pc} = getelementptr double, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}").unwrap();
                 if kind == Kind::UInt32 {
@@ -2851,8 +3187,8 @@ byte_checked_{pc}:",
                 return;
             }
             Mode::MachineView(tag, _) => ("machine_view", format!("i32 {tag}, ")),
-            Mode::MachineList(10) => ("number", String::new()),
-            Mode::MachineList(tag) => ("machine_list", format!("i32 {tag}, ")),
+            Mode::MachineList(10) | Mode::ListStore(10, _) => ("number", String::new()),
+            Mode::MachineList(tag) | Mode::ListStore(tag, _) => ("machine_list", format!("i32 {tag}, ")),
             Mode::Byte | Mode::MachineOffset(..) => ("byte", String::new()),
             Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
             Mode::Numeric(view) | Mode::ViewStore(view, _) => ("numeric", format!("i32 {view}, ")),
@@ -2861,7 +3197,7 @@ byte_checked_{pc}:",
         // Even a signed or wider view can reuse its receiver and length.
         // A declined window has length zero and all reads stay checked.
         writeln!(out, "byte_pin_{pc}:").unwrap();
-        if matches!(self.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_)) {
+        if self.pair.is_none() && matches!(self.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_) | Mode::ListStore(..)) {
             // A declined acquisition leaves *all* operations checked. Re-pin
             // after each slow read, never carry its previous bound forward.
             writeln!(out, "  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
@@ -2899,8 +3235,12 @@ byte_checked_{pc}:",
             }
             // Reacquire both pointers only after a successful checked
             // store. A declined or mismatched window disables both sites.
-            writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_number_window(ptr %ctx, i32 {source}, ptr %byte_len_{read})
-  %map_result_{pc} = call ptr @uvm_aot_number_window(ptr %ctx, i32 {receiver}, ptr %byte_len_{pc})
+            let (read_window, read_kind) = match self.mode {
+                Mode::ListStore(_, tag @ 1..=9) => ("machine_list", format!("i32 {tag}, ")),
+                _ => ("number", String::new()),
+            };
+            writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_{read_window}_window(ptr %ctx, i32 {source}, {read_kind}ptr %byte_len_{read})
+  %map_result_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
   %map_input_size_{pc} = load i32, ptr %byte_len_{read}
   %map_output_size_{pc} = load i32, ptr %byte_len_{pc}
   %map_equal_{pc} = icmp eq i32 %map_input_size_{pc}, %map_output_size_{pc}

@@ -61,7 +61,7 @@ test('field initializers define own properties and preserve base/derived initial
 `));
 
 test('explicit method receivers and initialized arrow fields preserve receiver behavior', () => compare(`
-	class Counter { value=3;arrow:()=>number=()=>0;constructor(){this.arrow=()=>this.value;}read(){return this.value;} }
+	class Counter { value=3;arrow:()=>int=()=>0;constructor(){this.arrow=()=>this.value;}read(){return this.value;} }
 	const c=new Counter(),d=new Counter();d.value=7;
 	const arrow=c.arrow;console.log(c.read.call(d),arrow(),c.arrow===c.arrow,c.arrow===d.arrow);
 `));
@@ -72,7 +72,7 @@ test('this-using methods cannot be extracted without a receiver', () => reject(`
 `, /this-using method cannot be extracted/));
 
 test('modern method decorators replace methods with receiver-aware functions', () => compare(`
-	function double(method:(this:Counter,n:int)=>number,context:ClassMethodDecoratorContext<Counter,(this:Counter,n:int)=>number>){
+	function double(method:(this:Counter,n:int)=>int,context:ClassMethodDecoratorContext<Counter,(this:Counter,n:int)=>int>){
 		console.log(context.kind,String(context.name));
 		return function(this:Counter,n:int){return method.call(this,n)*2;};
 	}
@@ -90,7 +90,7 @@ test('modern field decorators transform each instance and run extra initializers
 `));
 
 test('modern method decorator addInitializer runs before instance fields', () => compare(`
-	function observe(method:(this:Counter)=>number,context:ClassMethodDecoratorContext<Counter,(this:Counter)=>number>){
+	function observe(method:(this:Counter)=>int,context:ClassMethodDecoratorContext<Counter,(this:Counter)=>int>){
 		context.addInitializer(function(this:Counter){console.log('initializer');});return method;
 	}
 	function initial(){console.log('field');return 4;}
@@ -99,7 +99,7 @@ test('modern method decorator addInitializer runs before instance fields', () =>
 `));
 
 test('method decorator initializers cannot read fields before initialization', () => reject(`
-	function observe(method:(this:Counter)=>number,context:ClassMethodDecoratorContext<Counter,(this:Counter)=>number>){
+	function observe(method:(this:Counter)=>int,context:ClassMethodDecoratorContext<Counter,(this:Counter)=>int>){
 		context.addInitializer(function(this:Counter){console.log(this.value);});return method;
 	}
 	class Counter { value=4;@observe read(){return this.value;} }
@@ -155,7 +155,7 @@ test('stacked field decorators preserve evaluation, application and initializer 
 `));
 
 test('getter and setter decorators preserve receiver and return semantics', () => compare(`
-	function double(get:(this:Counter)=>number,context:ClassGetterDecoratorContext<Counter,int>){return function(this:Counter){return get.call(this)*2;};}
+	function double(get:(this:Counter)=>int,context:ClassGetterDecoratorContext<Counter,int>){return function(this:Counter){return get.call(this)*2;};}
 	function adjust(set:(this:Counter,n:int)=>void,context:ClassSetterDecoratorContext<Counter,int>){return function(this:Counter,n:int){set.call(this,n+1);};}
 	class Counter {raw=2;@double get value(){return this.raw;}@adjust set value(n:int){this.raw=n;}}
 	const c=new Counter();c.value=4;console.log(c.value,c.raw);
@@ -251,7 +251,7 @@ class Calls {
 }
 const calls=new Calls();
 console.log('direct',calls.run(),calls.sum(),calls.wide(1,2,3,4,5,6,7,8,9,10,11));
-const args:[number,int,int]=[3,4,5];console.log('spread',calls.sum(...args));
+const args:[int,int,int]=[3,4,5];console.log('spread',calls.sum(...args));
 try{calls.chosen(calls.fail(),mark('unreachable',9));}catch(error){console.log('caught');}
 `));
 
@@ -353,7 +353,7 @@ test('undecorated classes keep symbol-keyed generator methods', () => compare(`
 test('parameter properties are declared before fields and their parameters stay ordinary locals', () => compare(`
 	class Base {label:string;constructor(label:string){this.label=label;}}
 	class Derived extends Base {
-		read:()=>number;
+		read:()=>int;
 		constructor(label:string,public count:int,private readonly step=count*2){
 			super(label+count);this.read=()=>count+this.step;count++;
 		}

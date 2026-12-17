@@ -92,7 +92,10 @@ writes an immortal header. All other references belong to one execution owner.
 Rust `KRef` uses raw pointer operations, cannot cross threads and transfers one
 count when converted to or from a raw pointer. Each copy owns a count. The last
 release frees once. A count of one only permits mutation after all borrowed
-views have ended. Thread messages still transfer owned data.
+views have ended. Thread messages still transfer owned data. An exhausted
+mortal count cannot become immortal. Retaining zero or overflowing the
+31-bit count is a fatal ownership invariant violation. The final release
+reads allocation metadata and frees without first storing zero.
 
 D7 receiver borrowing is an opt-in host compiler transformation and adds
 no ABI field or opcode. The checked package supplies liveness candidates.
@@ -100,9 +103,14 @@ The AOT verifier checks the actual receiver definition, physical slot
 writes, incoming transfers, release masks and lifetime independently.
 Only a fresh record feeding one adjacent, checked scalar field load can
 qualify. The original copy becomes a charged no-op and the read uses the
-live owner directly. No outstanding previous destination payload, unknown
-receiver, handler, join or suspension may cross a loan. All original
-instruction positions and release rows survive.
+live owner directly. Reconstruct each basic block from its incoming jump
+targets and terminators. A loan and every receiver alias back to the fresh
+allocation must lie in one block through physical expiry. A consuming
+transfer may establish an alias only on its receiving side and only with
+the matching release row. Outside the entry prefix a release mask must
+also prove the prior destination empty at the copy. No outstanding previous
+payload, unknown receiver, handler, join or suspension may cross a loan.
+All original instruction positions and release rows survive.
 
 The `ownership-audit` feature adds host interpreter shadow counts. The
 [isolated Windows x64 audit](../../tools/check-ownership-asan.mjs) requires
@@ -110,13 +118,26 @@ mutation rejections and probes real field addresses in the selected LLVM
 functions under AddressSanitizer. Both the generated application and its
 Rust runtime use ASan. A second run adds width-matched probes of the
 selected field addresses at their original read PCs. Dependencies and the
-shadow interpreter remain outside ASan. After parity checks, running
-`node tools/check-ownership-asan.mjs --enable` builds an opt-in tool only
-if the audit succeeds. Production emission must match the audited LLVM.
+shadow interpreter remain outside ASan. At each selected read the audit
+compares the real native count and owner identity before and after the
+field access and checks the count against the interpreter's shadow.
+
+1. Run `node tools/check-ownership-asan.mjs --prepare` to produce an
+   isolated trial emitter. It accepts only the exact bytes of the
+   ES3C28P ownership benchmark for a fixed firmware trial.
+2. Include `ownership` in the board kit's `controls` list. The kit
+   validates the compiled package, the mixed, repeated and conditional
+   read checksums for 27 rounds, the overall session and Display restore.
+   It saves local evidence only after a successful live run.
+3. Run `node tools/check-ownership-asan.mjs --enable` after device parity.
+   A separate production tool must reproduce the audited LLVM. Production
+   use requires an explicit matching proof for typed, fixed LLVM emission.
+
 `SILICTS_D7=1` selects that emitter for fixed-shape builds. Verification
-uses the recorded policy, source and toolchain fingerprint and emitter
-digest, requiring a matching local audit receipt. Ordinary builds leave
-the transformation disabled.
+checks the source and toolchain fingerprint, the emitter, the device
+record and the local receipt again. Ordinary builds leave borrowing off.
+A changed input requires fresh evidence. No sanitizer or shadow-count
+instrumentation is linked into production firmware.
 
 A string has the common header, then three 32-bit words at 8, 12 and 16 for
 byte length, UTF-16 units and FNV-1a 32 of the UTF-8 bytes. Bytes begin at 20.
@@ -177,9 +198,10 @@ borrows out of generated code, and keep view geometry immutable.
 
 ## Machine table reads
 
-Homogeneous primitive key and value columns of up to 32 bits can use
-16-byte rows. An eight-byte insertion sequence precedes the key and value
-words. Mixed writes widen to general storage before publishing the change.
+Homogeneous primitive key and value columns of up to 32 bits use 16-byte
+rows. When either column needs 64 bits, both use 64-bit words in a 24-byte
+row. An eight-byte insertion sequence precedes the key and value words.
+Mixed writes widen to general storage before publishing the change.
 The runtime charges full logical rows throughout. Numeric keys retain
 SameValueZero equality, including across different integer widths.
 
@@ -188,6 +210,11 @@ SameValueZero equality, including across different integer widths.
   of the flags identify its primitive kind (1–6 or 9). The low 16 bits
   identify the expected result and optional flag. Pass the low word of
   the payload without converting it to floating point.
+* Selector 213 implements `list.pop() ?? literal` on closed numeric lists.
+  The fallback operand determines the verified numeric lane. The receiver
+  must match it even when empty. A mismatched request traps before the
+  pop. A closed balanced push/pop loop may forward the pushed bits after
+  a checked iteration, a successful quota probe and a fresh checkpoint.
 * `uvm_aot_dense_window` accepts the lookup selector in the low half.
   The high half requests a specific primitive result kind or zero for
   binary64. A successful first checked step and exact storage validation
@@ -195,18 +222,21 @@ SameValueZero equality, including across different integer widths.
   trip, including after wraparound.
 * The last argument of `uvm_aot_map_set` and `uvm_aot_set_add` is a
   physical reserve hint for a zero-based, unit-step insertion loop. Zero
-  disables it. A literal supplies up to 256 rows. Bit 16 marks an unwritten
-  argument register in the low half. Only a fresh table at its first
-  insertion may reserve extra compact storage, bounded to 4 KiB per table.
-  Failed reservations retry ordinary growth. Each write still checks
-  quotas at the original logical capacity and insertion sequence. Widening
-  copies only the charged capacity.
-* `uvm_aot_cursor_words` accepts the cursor register in bits 0–7, kind 5
-  or 6 in bits 8–15, a pair flag at bit 16 and the usual GC hint. The low
+  disables it. A literal supplies up to 65,535 rows. Bit 16 marks an
+  unwritten argument register in the low half. Only a fresh numeric table
+  uses this hint at its first insertion, bounded to 32 KiB. Physical growth
+  on the system heap doubles through 32 KiB, then grows by half, adding at
+  most 32 KiB per step. ESP-IDF checks headroom before speculative growth.
+  Failure retries the original reservation, then the exact minimum.
+  Each write checks quotas at the original logical capacity and insertion
+  sequence. Widening copies only live entries.
+* `uvm_aot_cursor_words` accepts the cursor register in bits 0–7, machine
+  kind 0–9 in bits 8–15, a pair flag at bit 16 and the usual GC hint. The low
   byte of the scratch word counts up to seven following register bytes.
   An unmatched layout or live scratch owner returns null and count zero.
   Success borrows the first projected word, with a 16-byte row stride
-  and an adjacent value for Map pairs. Only a private fresh iterator in
+  for kinds 1–6 and 9, or 24 bytes for kinds 0, 7 and 8. Map pairs read
+  the adjacent value of the same kind. Only a private fresh iterator in
   a closed reduction qualifies. It advances to the end while retaining
   the source until the ordinary exhaustion operation. No mutation,
   callback, release or suspension may intervene. Each iteration still

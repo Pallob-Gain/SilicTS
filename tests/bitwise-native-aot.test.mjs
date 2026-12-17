@@ -46,10 +46,10 @@ test('typed shifts and division drop only proven guards in emitted code', { time
 
 test('a bounded loop passes i & 1 to a local callback as native arithmetic', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
-		function count(seed: number): number {
+		function count(seed: i32): i32 {
 			let total = seed;
 			{
-				const add = (n: number) => { total += n; return total; };
+				const add = (n: i32) => { total += n; return total; };
 				for (let i = 0; i < 17; i++) add(i & 1);
 			}
 			return total;
@@ -73,7 +73,7 @@ test('Number bitwise operators truncate and wrap both operands and mask shift co
 	];
 	const expected = cases.map(([a, b]) => [a & b, a | b, a ^ b, ~a, a << b, a >> b, a >>> b].join(' '));
 	await compareTyped(t, `
-		function show(a: number, b: number) {
+		function show(a: f64, b: f64) {
 			console.log(a & b, a | b, a ^ b, ~a, a << b, a >> b, a >>> b);
 		}
 		${cases.map(([a, b]) => `show(${a}, ${b});`).join('\n')}
@@ -99,9 +99,9 @@ test('signed chains reuse low words and fold wrapped and fractional constants', 
 test('dense map and reduce preserve unsigned elements and signed accumulators', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
 		function checksum() {
-			const values: number[] = [0x80000003, -1.75, 0x100000001, 8];
-			const words = values.map((x: number) => x >>> 0);
-			const hash = words.reduce((sum: number, x: number) => (sum << 8) ^ x, 0);
+			const values: f64[] = [0x80000003, -1.75, 0x100000001, 8];
+			const words = values.map((x: f64) => x >>> 0);
+			const hash = words.reduce((sum: i32, x: u32) => (sum << 8) ^ x, 0);
 			console.log(words[0], words[1], words[2], words[3], hash);
 		}
 		checksum();
@@ -116,7 +116,7 @@ test('dense map and reduce preserve unsigned elements and signed accumulators', 
 
 test('bitwise assignments preserve the previous value, evaluate references once and keep BigInt width', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
-		function update(n: number) {
+		function update(n: i32) {
 			const a = n &= 63;
 			const b = n |= 64;
 			const c = n ^= 32;
@@ -128,12 +128,12 @@ test('bitwise assignments preserve the previous value, evaluate references once 
 		update(243);
 		class Bits {
 			value = -9;
-			get bits(): number { console.log('get'); return this.value; }
-			set bits(n: number) { console.log('set', n); this.value = n; }
+			get bits(): i32 { console.log('get'); return this.value; }
+			set bits(n: i32) { console.log('set', n); this.value = n; }
 		}
 		const box = new Bits();
 		function receiver(): Bits { console.log('receiver'); return box; }
-		function shift(): number { console.log('shift'); box.value = 5; return 33; }
+		function shift(): i32 { console.log('shift'); box.value = 5; return 33; }
 		const result = receiver().bits >>>= shift();
 		console.log(result, box.value);
 		let wide = 1n << 65n;

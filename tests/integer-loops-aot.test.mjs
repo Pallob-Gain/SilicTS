@@ -23,9 +23,10 @@ const VERSIONED = [
 	'fillAndSum',
 	'inclusive', 'offsetInclusive', 'unevenStep', 'finalUpdate', 'nearPowerOf31', 'descendingPastMinimum', 'notEqual',
 	'notEqualDescending', 'fractional', 'fractionalDescending', 'literalFractional', 'nonFinite', 'accumulate',
+	'countDown', 'skipSpaces', 'countSpaces',
 	'negativeZeroLiteral', 'bigAccumulator', 'scaledSum', 'intermediates', 'wideProducts', 'countDownLocal',
 	'descendingByThree', 'stepped', 'steppedDown', 'passes', 'overflowingNest', 'skipSpacesLocal', 'countSpacesLocal',
-	'monotone', 'steppedSum', 'findByteLocal', 'labelled', 'throwAt', 'throwAtStatic', 'negativeProduct', 'negated',
+	'monotone', 'steppedSum', 'findByte', 'findByteLocal', 'labelled', 'throwAt', 'throwAtStatic', 'negativeProduct', 'negated',
 	// Counters written inside their own loops (soundness review): the ranges
 	// cover exit-path, temporary and inner-break writes and updates before
 	// the failing test, so these keep versions with wider shadows.
@@ -44,14 +45,11 @@ const STATIC = ['exclusiveZero', 'literalFractional', 'throwAtStatic', 'descendi
 const WIDE = { bigOnBreakStatic: 1, preDecrementStatic: 1, preDecStaticSmall: 1, stepFirstStatic: 1, notEqualPre: 1, advancedOuterStatic: 1 };
 // Never versioned: the bound of notEqualUnreachable cannot be reached by its
 // step, and the counter of notEqualNearPowerOf53 passes 2^53, where binary64
-// increments stop being exact. The module-binding scans read their Buffer
-// through its closure cell and index it with a managed helper on every
-// iteration, so a binary64 compare or add would remain (NG7 in the plan);
-// their Local variants above index a local Buffer through the byte window.
+// increments stop being exact. Module-bound buffers can now be scanned
+// with an integer counter while retaining each checked load at its PC.
 const REJECTED = {
 	fillMap: 'boxed-fill-cost', fillSet: 'boxed-fill-cost',
 	notEqualUnreachable: 'not-equal-unreachable', notEqualNearPowerOf53: 'guard-always-fails',
-	countDown: 'binary64-remains', skipSpaces: 'binary64-remains', countSpaces: 'binary64-remains', findByte: 'binary64-remains',
 };
 
 function nodeLogs(source) {
@@ -96,7 +94,10 @@ async function build(t, name, source, options) {
 	const control = join(dir, 'control.ll'), controlLoops = join(dir, 'control.loops.json');
 	const emitter = join(dirname(fast.runtime), 'uvm-aot' + executable);
 	const triple = /^target triple = "([^"]+)"/m.exec(llvm)[1];
-	const emitted = spawnSync(emitter, [input, '--emit-llvm', control, '--fixed-shape', '--target-triple', triple,
+	// buildAot emits a layout header, enabling direct native memory access.
+	// Keep that ABI identical on both sides of the integer-loop comparison.
+	const emitted = spawnSync(emitter, [input, '--emit-llvm', control, '--emit-layout', join(dir, 'control.h'),
+		'--fixed-shape', '--target-triple', triple,
 		'--emit-loop-report', controlLoops, '--no-integer-loops'], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	assert.equal(emitted.status, 0, emitted.stderr);
 	// readLoopReport rejects a disabled report with any versioned nest.
@@ -156,7 +157,9 @@ test('integer loop versions keep Node values, interpreter instruction counts and
 		assert.deepEqual(nests(app.report, name).map(nest => nest.reason), [reason], name);
 	// A receiver written in its nest (even by a MOVE from an invariant
 	// register) gets no window guard: it could check the wrong buffer.
-	assert.ok(nests(app.report, 'swappedWindow').every(nest => nest.class === 'rejected'), JSON.stringify(nests(app.report, 'swappedWindow')));
+	// Its mixed u8/f64 comparison remains a native floating operation and
+	// blocks a partial integer version even after the entry checks fuse.
+	assert.deepEqual(nests(app.report, 'swappedWindow').map(nest => nest.reason), ['binary64-remains']);
 	// The guard of a variable step requires a positive integral step: zero,
 	// negative and NaN steps take the binary64 loop.
 	const [stepped] = nests(app.report, 'stepped');
@@ -224,10 +227,11 @@ test('traps, panics and watchdog cancellation inside integer nests keep their PC
 			assert.ok(pc >= nest.header && pc <= nest.end, `${name}: watchdog pc ${pc} outside ${nest.header}-${nest.end}`);
 		}
 	}
-	// The trapping nests index their Buffer through the byte window, whose
-	// view kind (and so the element range) only the guard can establish.
+	// The checked u8 load proves its range at the read. The grid has
+	// constant bounds and needs no guard or speculative buffer access.
 	const strictCases = trapCases.filter(([name]) => !watchdogs.has(name));
 	assert.deepEqual(run(app.strict, ['--budget', '100000'], strictCases), interpreter.slice(0, 1 + 2 * strictCases.length));
-	for (const name of ['sumThrough', 'steppedPast', 'grid']) assert.equal(nests(app.report, name)[0].class, 'guarded', name);
+	assert.equal(nests(app.report, 'grid')[0].class, 'static');
+	for (const name of ['sumThrough', 'steppedPast']) assert.equal(nests(app.report, name)[0].class, 'guarded', name);
 	checkIr(app);
 });

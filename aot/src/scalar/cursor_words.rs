@@ -1,4 +1,4 @@
-// SilicTS closed i32/u32 table reductions. Project license not selected.
+// SilicTS closed machine-number table reductions. Project license not selected.
 use super::{verified_kind, Analysis, BTreeMap, Function, Kind, NativeUses, Operation};
 use std::fmt::Write;
 
@@ -39,7 +39,7 @@ pub(super) fn plan(
 fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses, pc: usize) -> Option<Window> {
     use Operation::{Branch, Jump, Poll, Value as V};
     let op = |i: usize| f.blocks.get(i).map(|block| block.operation);
-    let V { opcode: 55, a: cursor, b: 173, .. } = op(pc - 2)? else { return None };
+    let V { opcode: 55, a: cursor, b: 173, c: args } = op(pc - 2)? else { return None };
     let V { opcode: 55, a: first, b: selector, c: window } = op(pc)? else { return None };
     let V { opcode: 55, a: flag, b: 215, c } = op(pc + 1)? else { return None };
     let pair = selector == 216;
@@ -53,7 +53,19 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
     let start = a.groups.binary_search_by_key(&pc, |g| g.0).ok()?;
     let end = a.groups.binary_search_by_key(&exit, |g| g.0).ok()?;
     if sites[start + 1..end].iter().any(Option::is_some)
-        || (pc - 1..exit).any(|i| f.releases_at(i).next().is_some()) { return None; }
+        || (pc..exit).any(|i| f.releases_at(i).next().is_some()) { return None; }
+    // An already materialized iterator can be observed through its
+    // original name. Avoid even probing a word window in this case.
+    // The runtime checks uniqueness again for indirect aliases.
+    let mut receiver = args & 0xffff;
+    for b in f.blocks[..pc - 2].iter().rev() {
+        if !crate::values::writes(b.operation).contains(&Some(receiver)) { continue; }
+        match b.operation {
+            V { opcode: 3, b: src, .. } => receiver = src,
+            V { opcode: 55, b: 173, .. } => return None,
+            _ => break,
+        }
+    }
     for block in &f.blocks {
         if let Jump { target } | Branch { when_false: target, .. } = block.operation {
             if (pc - 1..exit).contains(&target) && ![pc + 2, exit - 1].contains(&block.pc) {
@@ -63,7 +75,8 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
     }
 
     // SSA inputs 0,1 are projected words, 2 is the sole loop-carried
-    // accumulator. Keep exact evaluation order and integer wraparound.
+    // accumulator. Keep exact evaluation order, float fences and integer
+    // wraparound. Never reinterpret a narrower source as an accumulator.
     let mut values = BTreeMap::from([(first, Some(0)), (flag, None)]);
     let mut at = pc + 4;
     if pair {
@@ -87,11 +100,24 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
         };
         let result = match opcode {
             3 if c == 0 => read(b)?,
+            // A checked projection is redundant only when the acquired
+            // window has the exact numeric lane requested by UNBOX.
+            70 => {
+                let kind = match super::rep_kind(c) {
+                    Kind::Number => 0,
+                    Kind::Primitive(k @ 1..=9) => k,
+                    _ => return None,
+                };
+                if *lane.get_or_insert(kind) != kind { return None; }
+                read(b)?
+            }
             60 => {
                 let (kind, operation, right) = crate::primitive::decode(c);
-                if !matches!(kind, 5 | 6) || *lane.get_or_insert(kind) != kind { return None; }
-                let instr = match operation {
-                    1 => "add", 2 => "sub", 3 => "mul", 7 => "and", 8 => "or", 9 => "xor",
+                if kind > 9 || *lane.get_or_insert(kind) != kind { return None; }
+                let instr = match (matches!(kind, 0 | 9), operation) {
+                    (true, 1) => "fadd", (true, 2) => "fsub", (true, 3) => "fmul",
+                    (false, 1) => "add", (false, 2) => "sub", (false, 3) => "mul",
+                    (false, 7) => "and", (false, 8) => "or", (false, 9) => "xor",
                     _ => return None,
                 };
                 arithmetic.push((instr, read(b)?, read(right)?));
@@ -103,8 +129,14 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
         at += 1;
     }
     let acc = accumulator?;
+    // A release of the temporary source at the original poll stays on
+    // both paths. Never pin across a release of any participating slot.
+    for mask in f.releases_at(pc - 1) {
+        let clears = |r: usize| r / 32 == usize::from(mask.first) / 32 && mask.dead & (1 << (r % 32)) != 0;
+        if clears(cursor) || values.keys().copied().any(clears) { return None; }
+    }
     let kind = lane?;
-    let expected = Kind::Primitive(kind);
+    let expected = super::machine_plan::kind(kind);
     if arithmetic.is_empty() || a.kinds[acc] != expected || verified_kind(f, acc) != Some(expected)
         || !matches!(op(exit - 2)?, V { a, .. } if a == acc) || !a.pure[exit - 2]
         || values.get(&acc) != Some(&Some(arithmetic.len() + 2))
@@ -118,7 +150,7 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
         if r == acc { continue; }
         if r < f.arity || live.needs(pc - 1, r) || live.needs(exit, r) { return None; }
         if !verified_kind(f, r).is_some_and(Kind::native) {
-            if count == 7 { return None; }
+            if count == 7 || r > u8::MAX as usize { return None; }
             scratch = (scratch << 8) | r as u64;
             count += 1;
         }
@@ -145,6 +177,9 @@ cw_acquire_{pc}:").unwrap();
 
     pub(super) fn emit(&self, out: &mut String, pc: usize, hint: usize) {
         let acc = self.acc;
+        let lane = (self.flags >> 8) as u8;
+        let ty = super::machine_plan::kind(lane).llvm();
+        let (row, column) = if matches!(lane, 0 | 7 | 8) { (24, 8) } else { (16, 4) };
         writeln!(out, "  %cw_ptr_{pc} = call ptr @uvm_aot_cursor_words(ptr %ctx, i32 {}, i64 {}, ptr %cw_left_{pc})
   %cw_ready_{pc} = icmp ne ptr %cw_ptr_{pc}, null
   store ptr %cw_ptr_{pc}, ptr %cw_row_{pc}
@@ -152,18 +187,25 @@ cw_acquire_{pc}:").unwrap();
 cw_step_{pc}:
   %cw_n_{pc} = load i32, ptr %cw_left_{pc}
   %cw_addr_{pc} = load ptr, ptr %cw_row_{pc}
-  %cw_{pc}_0 = load i32, ptr %cw_addr_{pc}, align 4, !noalias !2", self.flags | hint as u32, self.scratch).unwrap();
+  %cw_{pc}_0 = load {ty}, ptr %cw_addr_{pc}, align 4, !noalias !2", self.flags | hint as u32, self.scratch).unwrap();
         if self.flags & (1 << 16) != 0 {
-            writeln!(out, "  %cw_second_{pc} = getelementptr i32, ptr %cw_addr_{pc}, i32 1
-  %cw_{pc}_1 = load i32, ptr %cw_second_{pc}, align 4, !noalias !2").unwrap();
+            writeln!(out, "  %cw_second_{pc} = getelementptr i8, ptr %cw_addr_{pc}, i32 {column}
+  %cw_{pc}_1 = load {ty}, ptr %cw_second_{pc}, align 4, !noalias !2").unwrap();
         }
-        writeln!(out, "  %cw_{pc}_2 = load i32, ptr %r{acc}").unwrap();
-        for (i, (op, l, r)) in self.arithmetic.iter().enumerate() {
-            writeln!(out, "  %cw_{pc}_{} = {op} i32 %cw_{pc}_{l}, %cw_{pc}_{r}", i + 3).unwrap();
+        writeln!(out, "  %cw_{pc}_2 = load {ty}, ptr %r{acc}").unwrap();
+        for (i, &(op, l, r)) in self.arithmetic.iter().enumerate() {
+            if lane == 9 && matches!(op, "fadd" | "fsub") {
+                // Match machine::emit_with_proof on Xtensa. No implicit FMA.
+                writeln!(out, "  %cw_l_{pc}_{i} = call float @llvm.arithmetic.fence.f32(float %cw_{pc}_{l})
+  %cw_r_{pc}_{i} = call float @llvm.arithmetic.fence.f32(float %cw_{pc}_{r})
+  %cw_{pc}_{} = {op} float %cw_l_{pc}_{i}, %cw_r_{pc}_{i}", i + 3).unwrap();
+            } else {
+                writeln!(out, "  %cw_{pc}_{} = {op} {ty} %cw_{pc}_{l}, %cw_{pc}_{r}", i + 3).unwrap();
+            }
         }
-        writeln!(out, "  store i32 %cw_{pc}_{}, ptr %r{acc}
+        writeln!(out, "  store {ty} %cw_{pc}_{}, ptr %r{acc}
   store i1 true, ptr %dirty_{acc}
-  %cw_next_{pc} = getelementptr i8, ptr %cw_addr_{pc}, i32 16
+  %cw_next_{pc} = getelementptr i8, ptr %cw_addr_{pc}, i32 {row}
   store ptr %cw_next_{pc}, ptr %cw_row_{pc}
   %cw_dec_{pc} = sub i32 %cw_n_{pc}, 1
   store i32 %cw_dec_{pc}, ptr %cw_left_{pc}

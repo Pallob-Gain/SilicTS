@@ -1,4 +1,4 @@
-// SilicTS UVM39 panic/Option parity probe. Project license not selected.
+// SilicTS UVM40 panic/Option parity probe. Project license not selected.
 import { Button, View, render } from '@silicts/ui';
 import { createDisplay } from '@silicts/display';
 

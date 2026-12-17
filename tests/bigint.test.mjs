@@ -45,16 +45,16 @@ const fixtures = [
 		let value=0n;for(let i=0n;i<100n;i++){value+=i;}console.log(value);
 		function twice(v:bigint):bigint{return v*2n;}console.log(twice(large));
 		const box={value:large};console.log(box.value++,box.value);box.value+=2n;console.log(box.value);
-		function dynamicUpdates(dynamic:number|bigint){
+		function dynamicUpdates(dynamic:int|bigint){
 			const dynamicBox={value:dynamic};console.log(dynamic++,dynamic,++dynamic);console.log(dynamicBox.value++,dynamicBox.value);
 			let text=Number('4');const previous=text++;console.log(previous,typeof previous,text,typeof text);
 			text=Number('-0');const zero=text++;console.log(1/zero,text);
 		}dynamicUpdates(large);
 	` },
 	{ name: 'mixed numeric union updates retain the actual runtime kind', source: `
-		function update(value:number|bigint){const previous=value++;console.log(previous,typeof previous,value,typeof value);const result=--value;console.log(result,typeof result);}
+		function update(value:int|bigint){const previous=value++;console.log(previous,typeof previous,value,typeof value);const result=--value;console.log(result,typeof result);}
 		update(4);update(18446744073709551616n);
-		function field(value:number|bigint){const box={value};console.log(box.value++,box.value);}
+		function field(value:int|bigint){const box={value};console.log(box.value++,box.value);}
 		field(9);field(99n);
 	` },
 	{ name: 'construction, conversion and chosen-width operations', source: `
@@ -68,9 +68,9 @@ const fixtures = [
 	` },
 	{ name: 'strict and loose comparisons, exact mixed numeric comparisons', source: `
 		const texts=['1','1.0','1e0','0x1','9007199254740993','9007199254740992','-0x1',''];
-		type Operand=bigint|number|string|boolean|null|undefined|{valueOf():bigint}|string[];
+		type Operand=bigint|int|string|boolean|null|undefined|{valueOf():bigint}|string[];
 		function equal(left:Operand,right:Operand){return left==right;}
-		function strict(left:bigint|number,right:bigint|number){return left===right;}
+		function strict(left:bigint|int,right:bigint|int){return left===right;}
 		for(let i=0;i<texts.length;i++) console.log(equal(1n,texts[i]),equal(9007199254740993n,texts[i]));
 		console.log(equal(1n,true),equal(0n,false),equal(0n,null),equal(0n,undefined),equal(1n,1),strict(1n,1),1n===1n);
 		console.log(9007199254740993n>9007199254740992,9007199254740993n<9007199254740994,1n<1.5,-1n>-1.5,1n<Infinity,1n>NaN);
@@ -80,7 +80,7 @@ const fixtures = [
 	{ name: 'immutable values and Map/Set key identity', source: `
 		const key=2n**100n;const map=new Map<bigint,string>();map.set(key,'first');map.set(BigInt(key.toString()),'same');
 		console.log(map.size,map.get(key),map.has(key+1n));
-		const set=new Set<bigint|number>([1n,1,BigInt('1'),2n**100n,BigInt((2n**100n).toString())]);console.log(set.size,set.has(1n),set.has(1));
+		const set=new Set<bigint|int>([1n,1,BigInt('1'),2n**100n,BigInt((2n**100n).toString())]);console.log(set.size,set.has(1n),set.has(1));
 		let total=0n;for(const v of [1n,2n,3n])total+=v;console.log(total);
 		const values=[key];const copy=values.slice();values[0]=1n;console.log(copy[0],values[0]);
 		const callbacks:Array<()=>bigint>=[];for(let i=0n;i<3n;i++)callbacks.push(()=>i);console.log(callbacks[0](),callbacks[1](),callbacks[2]());

@@ -63,7 +63,7 @@ test('numeric reduce preserves order, index, the seed binding and empty negative
 	assert.throws(() => compileSourceArtifact(ordered, { packageVersion: 37 }), /Package version must be/);
 });
 
-test('reduce keeps ordinary dispatch for effects, captures, missing or non-number seeds and escapes', async t => {
+test('reduce snapshots after a seed effect and keeps checked dispatch for callbacks with effects, captures or escapes', async t => {
 	const code = await check(t, `
 		const a = [1];
 		function seed() { a.push(3); return 7; }
@@ -83,7 +83,7 @@ test('reduce keeps ordinary dispatch for effects, captures, missing or non-numbe
 			g?.reduce((x, y) => x + y, 3),
 			h.reduce((x, y) => x + i32(y), i32(1)));
 	`, ['11 6 6 6 3', '3 1,2', 'hello!! 6 4']);
-	assert.ok(!code.some(list));
+	assert.equal(code.filter(list).length, 1); // Only a.reduce() has a pure, isolated callback with a typed seed.
 	assert.ok(code.some(i => i.op === OP.INVOKE));
 });
 
@@ -95,5 +95,6 @@ test('single numeric pushes use direct operands and preserve alias and evaluatio
 	`;
 	const code = await check(t, source, ['2 2 5 4 23']);
 	assert.equal(code.filter(i => i.op === OP.SEQ_OP && i.c >>> 16 === 1).length, 2);
+	assert.equal(code.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_POP_OR).length, 3);
 	assert.ok(!code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.PUSH));
 });

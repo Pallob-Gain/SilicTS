@@ -40,13 +40,13 @@ test('echo bot detector records pre-roll, rejects clicks and caps utterances at 
 	const logs = run(`import {createRecorder, listen, CHUNK_BYTES, NONE} from './echo';
 const recorder = createRecorder();
 const counter = {fed: 0};
-function chunkOf(amplitude: number): Buffer {
+function chunkOf(amplitude: f32): Buffer {
 	const chunk = Buffer.alloc(CHUNK_BYTES);
 	const start = counter.fed * 512;
 	for (let index = 0; index < 512; index++) chunk.writeInt16LE(Math.round(amplitude * Math.sin(2 * Math.PI * 200 * (start + index) / 16000)), index * 2);
 	return chunk;
 }
-function feed(label: string, count: number, amplitude: number): void {
+function feed(label: string, count: int, amplitude: f32): void {
 	for (let index = 0; index < count; index++) {
 		const event = listen(recorder, chunkOf(amplitude));
 		counter.fed++;
@@ -140,8 +140,8 @@ test('echo bot ear thread hands over the same take and envelope as the detector 
 import type {Recorder} from './echo';
 import {startEar, resumeEar, nextNews, awaitNews, GIGGLE, TAKE, SPEECH_STARTED, SPEECH_LEVEL, SPEECH_DROPPED, SOUND_HEADER} from './worker';
 import type {Ear} from './worker';
-interface Heard { header: Buffer | null; take: Buffer; got: number; started: number; levels: number; dropped: number }
-function sleep(ms: number): Promise<void> {
+interface Heard { header: Buffer | null; take: Buffer; got: int; started: int; levels: int; dropped: int }
+function sleep(ms: int): Promise<void> {
 	return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 // One second of silence, the two-syllable phrase, then two seconds of silence.
@@ -191,12 +191,12 @@ async function giggle(ear: Ear): Promise<void> {
 	while (got < header.readUInt32LE(4)) got += (await awaitNews(ear, 10000000)).length;
 	console.log('giggle ' + (header[0] === GIGGLE) + ' ' + header[1] + ' ' + header.readUInt16LE(2) + ' ' + got);
 }
-function same(left: Buffer, right: Buffer, bytes: number): boolean {
+function same(left: Buffer, right: Buffer, bytes: int): boolean {
 	if (left.length < bytes || right.length < bytes) return false;
 	for (let index = 0; index < bytes; index++) if (left[index] !== right[index]) return false;
 	return true;
 }
-function envelopeMatches(header: Buffer, reference: Recorder, chunks: number): boolean {
+function envelopeMatches(header: Buffer, reference: Recorder, chunks: int): boolean {
 	if (header.readUInt16LE(2) !== chunks || header.length !== SOUND_HEADER + chunks) return false;
 	for (let chunk = 0; chunk < chunks; chunk++) {
 		if (header[SOUND_HEADER + chunk] !== mouthFor(reference.levels[chunk], gainFor(reference.peak))) return false;
@@ -214,7 +214,7 @@ function detect(all: Buffer): Recorder {
 async function check(ear: Ear, all: Buffer): Promise<Heard> {
 	const reference = detect(all);
 	const keep = reference.keep - reference.keep % 2;
-	const chunks = Math.ceil(keep / CHUNK_BYTES);
+	const chunks = (keep + CHUNK_BYTES - 1) / CHUNK_BYTES;
 	const heard = await listenTo(ear, all);
 	const header = heard.header;
 	if (header === null) throw new Error('No take arrived');

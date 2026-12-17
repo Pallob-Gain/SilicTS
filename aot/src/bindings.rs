@@ -21,6 +21,7 @@ pub(crate) struct Bindings {
     pub direct_only: bool,
     /// AOT-only sink PCs, populated solely by the verified package path.
     pub discarded_calls: Vec<usize>,
+    pub stringify: Vec<usize>,
     pub metadata: Option<([usize; 2], usize, usize)>,
     /// None for raw, legacy and otherwise unverified program views.
     pub depth_bound: Option<usize>,
@@ -38,7 +39,7 @@ impl Bindings {
             matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
-            discarded_calls: Vec::new(),
+            discarded_calls: Vec::new(), stringify: Vec::new(),
             metadata: package.aot_metadata() }
     }
 
@@ -50,6 +51,57 @@ impl Bindings {
         let entry = self.exact.get(&id)?;
         (window >> 16 == entry.binding.parameters.len()).then_some(entry.name.as_str())
     }
+}
+
+/// These host-only hints select which *descriptors* get a writer. They
+/// never specialize a variable's identity. If a value changes shape, its
+/// live descriptor still selects the general serializer. In particular,
+/// walking through a JSON call follows the schema input, not the text.
+pub(crate) fn stringify_layouts(
+    function: &crate::ir::Function,
+    exact: impl Fn(usize) -> Option<usize>,
+) -> Vec<usize> {
+    use crate::values::{Definition, Values};
+    use Operation::Value;
+    let sites = function.blocks.iter().filter_map(|block| match block.operation {
+        Value { opcode: 55, b: 128, c, .. } if c >> 16 == 1 => Some((block.pc, c & 0xffff)),
+        _ => None,
+    });
+    if sites.clone().next().is_none() { return Vec::new(); }
+    let values = Values::new(function);
+    // Prefer the verifier's record proof, including across calls. For
+    // dynamic slots follow only a single reaching definition across moves.
+    let mut producer = vec![None; values.len()];
+    for (definition, id) in values.definitions(function) {
+        let pc = match definition {
+            Definition::Instruction(pc, 0) => pc,
+            _ => usize::MAX,
+        };
+        producer[id] = Some(if producer[id].is_none() { pc } else { usize::MAX });
+    }
+    let mut selected = Vec::new();
+    for (mut pc, mut reg) in sites {
+        let mut schema = false;
+        for _ in 0..24 {
+            if !schema {
+                if let Some(index) = exact(reg) { selected.push(index); break; }
+            }
+            let Some(id) = values.read(pc, reg) else { break };
+            let Some(source) = producer[id].and_then(|i| function.blocks.get(i)) else { break };
+            pc = source.pc;
+            match source.operation {
+                Value { opcode: 3, b, .. } => reg = b,
+                Value { opcode: 72, b, .. } if !schema => { selected.push(b); break; }
+                Value { opcode: 55, b: 209, c, .. } if !schema && c >> 16 == 2 => {
+                    schema = true;
+                    reg = (c & 0xffff) + 1;
+                }
+                Value { opcode: 0, b, .. } if schema => { selected.push(b); break; }
+                _ => break,
+            }
+        }
+    }
+    selected
 }
 
 fn entries(program: &Program) -> BTreeMap<usize, &Entry> {

@@ -191,7 +191,7 @@ test('display metadata queries use resolved explicit geometry including zero rot
 test('display metadata queries reject forged handles and invalid argument forms', () => {
 	for (const call of [
 		`// @ts-expect-error: validate the trusted accessor's arity too.\nconsole.log(display.getWidth(1));`,
-		`// @ts-expect-error: getters do not accept type arguments.\nconsole.log(display.getHeight<number>());`,
+		`// @ts-expect-error: getters do not accept type arguments.\nconsole.log(display.getHeight<int>());`,
 		`console.log(display.getRotation?.());`,
 	]) assert.throws(() => compile(`const display=createDisplay();${call}render(App,{display});`), /argument|generic|optional|configuration|accessor|runtime handle/i);
 	assert.throws(() => compile(`import type {Display} from '@silicts/display';

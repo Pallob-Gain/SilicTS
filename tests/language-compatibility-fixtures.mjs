@@ -12,21 +12,21 @@ export const languageCases = [
 	{
 		name:'const enums erase and local enums preserve activation identity',
 		source:`const enum Flags{A=1,B=A<<2,Text='yes'}console.log(Flags.A,Flags.B,Flags.Text);
-		function local(n:number){enum Values{A=n,B=A+2}return ()=>Values;}
+		function local(n:i32){enum Values{A=n,B=A+2}return ()=>Values;}
 		const a=local(3),b=local(7);console.log(a().A,a().B,b().A,a()===a(),a()===b());
 		function forward(){function get(){return E.A;}enum E{A=4}return get();}console.log(forward());`,
 	},
 	{
 		name:'nested declarations hoist mutual recursion and retain lexical captures',
 		source:`function outer(){let n=4;console.log(f(3));
-		function f(x:number):number{return x?g(x-1):n;}function g(x:number):number{return x?f(x-1):2;}
+		function f(x:i32):i32{return x?g(x-1):n;}function g(x:i32):i32{return x?f(x-1):2;}
 		const first=f;n=8;console.log(first===f);return f;}const f=outer();console.log(f(0));
-		function factory(value:number){return add;function add(delta:number){value+=delta;return value;}}
+		function factory(value:i32){return add;function add(delta:i32){value+=delta;return value;}}
 		const a=factory(1),b=factory(20);console.log(a(2),b(3),a(4),a===b);`,
 	},
 	{
 		name:'nested declarations preserve block scope iteration identity and later patterns',
-		source:`function scopes(){const callbacks:(()=>number)[]=[];for(let i=0;i<3;i++){callbacks.push(read);function read(){return i;}}
+		source:`function scopes(){const callbacks:(()=>i32)[]=[];for(let i=0;i<3;i++){callbacks.push(read);function read(){return i;}}
 		console.log(callbacks.map(fn=>fn()).join(','),callbacks[0]===callbacks[1]);
 		{console.log(read());function read(){return 9;}}{function read(){return 11;}console.log(read());}}
 		function patterns(){const get=read;const {value}={value:7};function read(){return value;}return get();}
@@ -35,7 +35,7 @@ export const languageCases = [
 	},
 	{
 		name:'nested async declarations preserve independent awaited environments',
-		source:`async function outer(n:number){let value=n;const result=inner();await Promise.resolve();return await result;
+		source:`async function outer(n:i32){let value=n;const result=inner();await Promise.resolve();return await result;
 		async function inner(){await Promise.resolve();return value;}}
 		console.log(await outer(3),await outer(7));`,
 	},
@@ -57,20 +57,20 @@ export const languageCases = [
 		name:'object rest preserves computed key getter and default order',
 		source:`function bindings(){const events:string[]=[];
 		const key=():'a'=>{events.push('key');return 'a';},fallback=()=>{events.push('default');return 8;};
-		const source={get a():number|undefined{events.push('a');return undefined;},get b(){events.push('b');return 2;},keep:3};
+		const source={get a():i32|undefined{events.push('a');return undefined;},get b(){events.push('b');return 2;},keep:3};
 		const {[key()]:selected=fallback()}=source;
 		const {a,...rest}={a:selected,b:source.b,keep:source.keep};
 		console.log(selected,Object.keys(rest).join(','),rest.b,rest.keep,events.join(','));}
 		function numeric(){const {1:first,...rest}={1:'one',2:'two',label:'yes'};console.log(first,Object.keys(rest).join(','),rest[2]);}
-		function parameter({a,b,c}:{a:number,b:number,c:number}){const {a:first,...rest}={a,b,c};return first+rest.b+rest.c;}
+		function parameter({a,b,c}:{a:i32,b:i32,c:i32}){const {a:first,...rest}={a,b,c};return first+rest.b+rest.c;}
 		bindings();numeric();console.log(parameter({a:1,b:2,c:3}));`,
 	},
 	{
 		name:'object rest copies own properties as data and skips deleted keys',
-		source:`function copy(){const source=Object.create<number>(null);source.own=2;
+		source:`function copy(){const source=Object.create<i32>(null);source.own=2;
 		const {...rest}=source;console.log(Object.keys(rest).join(','),Object.hasOwn(rest,'inherited'),rest.own);}
-		function special(){const source=Object.create<number>(null);source['__proto__']=5;source.a=1;const {a,...rest}=source;console.log(a,Object.hasOwn(rest,'__proto__'),rest['__proto__']);}
-		function mutate(){const source:{a:number,b?:number,c:number}={a:1,b:2,c:3};
+		function special(){const source=Object.create<i32>(null);source['__proto__']=5;source.a=1;const {a,...rest}=source;console.log(a,Object.hasOwn(rest,'__proto__'),rest['__proto__']);}
+		function mutate(){const source:{a:i32,b?:i32,c:i32}={a:1,b:2,c:3};
 		const trigger={get value(){delete source.b;return 1;}};
 		const {value}=trigger;const {...rest}=source;console.log(Object.keys(rest).join(','),rest.a,rest.c);}
 		copy();special();mutate();`,
@@ -80,12 +80,12 @@ export const languageCases = [
 		source:`function objectAssignment(){const events:string[]=[],box={value:0};
 		const receiver=()=>{events.push('receiver');return box;},key=():'item'=>{events.push('key');return 'item';};
 		const fallback=()=>{events.push('default');return 9;};
-		const source=()=>{events.push('rhs');return {get item():number|undefined{events.push('getter');return undefined;},keep:2};};
+		const source=()=>{events.push('rhs');return {get item():i32|undefined{events.push('getter');return undefined;},keep:2};};
 		const returned=({[key()]:receiver().value=fallback()}=source());const {...rest}={keep:returned.keep};
 		console.log(box.value,rest.keep,Object.keys(returned).join(','),events.join(','));}
-		function arrays(){let a=1,b=2,skipped=0;const values:[number,number,number]=[5,6,7];
+		function arrays(){let a=1,b=2,skipped=0;const values:[i32,i32,i32]=[5,6,7];
 		console.log(([a,b]=[b,a]).join(','),a,b);const returned=([a,skipped,b=8]=values);const [,,,...tail]=values;
-		console.log(a,b,tail.length,returned===values);const short:[number,undefined]=[3,undefined];[a,b=8]=short;const [,,...empty]=[3];console.log(a,b,empty.length);}
+		console.log(a,b,tail.length,returned===values);const short:[i32,undefined]=[3,undefined];[a,b=8]=short;const [,,...empty]=[3];console.log(a,b,empty.length);}
 		objectAssignment();arrays();`,
 	},
 	{

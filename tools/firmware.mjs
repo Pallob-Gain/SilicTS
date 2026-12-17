@@ -348,7 +348,9 @@ export async function buildFirmware(options) {
 	let lowering,loopReport,prelude;
 	const typed=expectedLowering?.aotAbiVersion===TYPED_AOT_ABI_VERSION;
 	if(mode==='aot'||features.threading) {
-		run(emitter,[packaged,'--emit-llvm',ir,...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+		run(emitter,[packaged,'--emit-llvm',ir,
+			...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
+			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...loweringArgs,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary,options);
 		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,sourceMap);

@@ -33,7 +33,10 @@ export function machineFieldKind(compiler, node, stored = true) {
 		if (declaration?.name) input = kinds.get(declaration.name);
 	}
 	const boundary = conversions.get(node);
-	if (!input || boundary?.mode) return 0;
+	// A conditional arm carries a common conversion even for identical
+	// input/output tags. No conversion runs in that case, so it is still
+	// a proven scalar read. Widening and other boundary modes stay guarded.
+	if (!input || boundary?.mode && !(boundary.mode === 'common' && boundary.to === input)) return 0;
 	const kind = machine.kind(stored ? boundary?.to ?? input : input);
 	return kind >= 0 ? kind || 10 : 0;
 }

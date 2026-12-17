@@ -49,7 +49,7 @@ test(nativeEqualityCase.name, () => {
 	assert.deepEqual(logs(run(runtime, [compile(nativeEqualityCase.source).input])), nativeEqualityCase.logs);
 });
 test('loose equality has a version gate and strict-only programs retain their earlier package version', () => {
-	const app = compile('function compare(value:number|string){console.log(value=="1",value!="2");}compare(1);');
+	const app = compile('function compare(value:int|string){console.log(value=="1",value!="2");}compare(1);');
 	assert.equal(app.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	const downgraded = Buffer.from(app.binary);
 	downgraded.write('UVMV', 0); downgraded.writeUInt16LE(31, 4); downgraded.writeUInt16LE(31, 6);
@@ -72,14 +72,14 @@ test('proven scalar UI equality is pure while asserted mutable values cannot inv
 	assert.match(JSON.stringify(result.replies), /zero/);
 	assert.throws(() => compile(prefix + `let value:any={valueOf(){return 0;}};function App(){return <Text>{(value as number)==0?'zero':'nonzero'}</Text>;}render(App,{display:createDisplay()});`), /any is not supported/);
 	assert.throws(() => compile(prefix + `
-		function coerce(value:number|{valueOf():number}){return value==0;}
+		function coerce(value:int|{valueOf():int}){return value==0;}
 		function App(){return <Text>{coerce({valueOf(){return 0;}})?'zero':'nonzero'}</Text>;}
 		render(App,{display:createDisplay()});
 	`), /Reactive bindings cannot access mutable objects/);
 });
 
-const asyncSource = `function equal(a:number|{valueOf():number},b:number|{valueOf():number}){return a==b;}let calls=0;const value={valueOf(){calls++;return 3;}};
-	async function check(){await Promise.resolve();console.log('async',equal(value,3),calls);const bad={valueOf():number{throw new Error('coercion');}};return equal(bad,0);}
+const asyncSource = `function equal(a:int|{valueOf():int},b:int|{valueOf():int}){return a==b;}let calls=0;const value={valueOf(){calls++;return 3;}};
+	async function check(){await Promise.resolve();console.log('async',equal(value,3),calls);const bad={valueOf():int{throw new Error('coercion');}};return equal(bad,0);}
 	check().then(()=>console.log('unexpected'),error=>console.log('rejected',error.message)).finally(()=>console.log('equality done'));`;
 const asyncLogs = ['async true 1', 'rejected coercion', 'equality done'];
 async function observe(executable, args) {
@@ -170,7 +170,7 @@ test('LLVM O0/O2 loose equality matches JavaScript and interpreter effects, budg
 		const interpreted = run(app.runtime, [app.input]), compiled = run(app.output);
 		assert.deepEqual(logs(compiled), expected);
 		assert.deepEqual(compiled, interpreted);
-		const budget = await native(`function equal(a:number|{valueOf():number},b:number|{valueOf():number}){return a==b;}let calls=0;const value={valueOf(){calls++;return 2;}};console.log(equal(value,2),calls);`, opt);
+		const budget = await native(`function equal(a:int|{valueOf():int},b:int|{valueOf():int}){return a==b;}let calls=0;const value={valueOf(){calls++;return 2;}};console.log(equal(value,2),calls);`, opt);
 		const complete = run(budget.runtime, [budget.input]);
 		assert.deepEqual(logs(complete), ['true 1']);
 		const count = complete.replies[0].metrics.instructions;

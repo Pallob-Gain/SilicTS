@@ -9,8 +9,17 @@ test('ordinary compilation rejects any and unsupported value assertions before l
 	for (const source of [
 		'const value: any = 1; console.log(value);',
 		'function unused(value: any) { return value; } console.log(1);',
-		'const value: unknown = JSON.parse("{}"); const object = value as { id: number }; console.log(object.id);',
-	]) assert.throws(() => compile(source), /any|Unsafe type assertion/);
+	]) assert.throws(() => compile(source), /any is not supported|any is forbidden/);
+	assert.throws(() => compile('const value: unknown = JSON.parse("{}"); const object = value as { id: int }; console.log(object.id);'),
+		/unknown is not supported/);
+	assert.throws(() => compile('const value:u16=1; const byte=value as u8; console.log(byte);'),
+		/Unsafe type assertion: native numeric kinds are disjoint/);
+});
+
+test('compound string concatenation accepts native operands only for string destinations', () => {
+	assert.ok(compile("let s=''; const box={s:''}; const n:u64=u64(7); s+=n; box.s+=n; console.log(s,box.s);").length);
+	assert.throws(() => compile("let n:int=3; n+='4';"), /assignable|compound arithmetic|numeric kind/i);
+	assert.throws(() => compile("let s='4'; s-=i32(3);"), /arithmetic operation|compound arithmetic|numeric kind/i);
 });
 
 test('ordinary compilation rejects holes and consumed void results', () => {
@@ -18,13 +27,13 @@ test('ordinary compilation rejects holes and consumed void results', () => {
 	assert.throws(() => compile('const result = console.log(1);'), /void result/);
 });
 
-test('native numeric representations cannot silently cross ordinary number boundaries', () => {
-	assert.throws(() => compile('let value: number = u8(1); console.log(value);'), /native numeric kinds|Number\(value\)/);
-	assert.ok(compile('const value = u8(1); console.log(Number(value));').length > 0);
+test('the number type is rejected while explicit conversions remain valid', () => {
+	assert.throws(() => compile('let value: number = u8(1); console.log(value);'), /instead of number/);
+	assert.ok(compile('const value = u8(1); console.log(Number(value), f64(value));').length > 0);
 });
 
 test('mutable aliases cannot erase readonly element ownership', () => {
-	assert.throws(() => compile('const input: readonly number[] = [1, 2]; const output = input as number[]; output[0] = 3;'), /readonly|Unsafe type assertion/);
+	assert.throws(() => compile('const input: readonly int[] = [1, 2]; const output = input as int[]; output[0] = 3;'), /readonly|Unsafe type assertion/);
 });
 
 test('methods that use this require their receiver at call sites', () => {
@@ -37,5 +46,5 @@ test('genuine promises and native byte views compile under the same default gate
 });
 
 test('unsupported class index signatures produce a source diagnostic, not an internal exception', () => {
-	assert.throws(() => compile("class C { [key: number]: () => string; '-1'() { return 'x'; } } const key: i8 = -1; console.log(new C()[key]());"), /main\.ts:\d+:\d+: Class index signatures are unsupported/);
+	assert.throws(() => compile("class C { [key: int]: () => string; '-1'() { return 'x'; } } const key: i8 = -1; console.log(new C()[key]());"), /main\.ts:\d+:\d+: Class index signatures are unsupported/);
 });

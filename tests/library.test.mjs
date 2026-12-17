@@ -26,7 +26,7 @@ for(const fixture of libraryCases)test(fixture.name,()=>{
 });
 
 test('computed destructuring keys retain narrowing checks across calls',()=>{
-	const source=`function read(data:{a:number;b:number}){
+	const source=`function read(data:{a:int;b:int}){
 			let key:'a'|'b'='a';
 			function change(){key='b';}
 			if(key==='a'){change();const {[key]:value}=data;console.log(value);}
@@ -40,10 +40,10 @@ test('computed destructuring keys retain narrowing checks across calls',()=>{
 test('strict library sources reject accessors as records, array holes and unchecked tuple spreads',()=>{
 	const getter='const source={get value(){return 4;}};';
 	for (const [source,message] of [
-		[getter+'const target={set value(value:number){}};Object.assign(target,source);',/Object\.assign sources need proven own data properties/],
+		[getter+'const target={set value(value:int){}};Object.assign(target,source);',/Object\.assign sources need proven own data properties/],
 		[getter+'const copy={...source};console.log(copy.value);',/Object spread requires a proven plain record/],
 		['const sparse=[,2,,];console.log(sparse.length);',/Sparse array literals are forbidden/],
-		[`const sum=(first:number,...tail:number[])=>first+tail.length;const inputs=[2,3,4];
-			console.log(sum(...inputs as [number,...number[]]));`,/Unsafe type assertion: variadic tuple/],
+		[`const sum=(first:int,...tail:int[])=>first+tail.length;const inputs=[2,3,4];
+			console.log(sum(...inputs as [int,...int[]]));`,/Unsafe type assertion: variadic tuple/],
 	]) assert.throws(()=>compileSource(source,{fileName:join(temporary,'invalid.ts')}),message);
 });

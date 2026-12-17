@@ -164,12 +164,12 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('scalar operations, direct helper calls and error identity match at O0 and O2', async () => {
 			const binary = compileSource(`
-				function arithmetic(x:number,y:number):number{let n=0;while(n<4){x=x+y;n++;}return -x%3;}
+				function arithmetic(x:int,y:int):int{let n=0;while(n<4){x=x+y;n++;}return -x%3;}
 				function identity(error:Error):Error{return error;}
 				const error=new Error('same');console.log(identity(error)===error,error.name,error.message,error instanceof Error);
 				console.log(arithmetic(2,3), 5-2, 5*2, 5/2, 5%2, 2<=2, 2<1, !false);
 				console.log(0/0,1/0,1/-0,(0/0)===(0/0),'x'+3,true,null);
-				function answer():number{try{throw new Error('discarded');}finally{return 9;}}
+				function answer():int{try{throw new Error('discarded');}finally{return 9;}}
 				console.log(answer());`, { fileName: join(directory, 'scalar.ts') });
 			for (const opt of ['0', '2']) {
 				const result = equal(await compile(binary, opt));
@@ -180,10 +180,10 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('cross-function catches, rethrows and finalizer replacement preserve order', async () => {
 			const binary = compileSource(`
-				function leaf(error:Error):number{try{throw error;}finally{console.log('leaf finally');}}
-				function middle(error:Error):number{try{return leaf(error);}catch(caught){console.log('middle',caught===error);throw caught;}finally{console.log('middle finally');}}
+				function leaf(error:Error):int{try{throw error;}finally{console.log('leaf finally');}}
+				function middle(error:Error):int{try{return leaf(error);}catch(caught){console.log('middle',caught===error);throw caught;}finally{console.log('middle finally');}}
 				try{middle(new Error('original'));}catch(error){console.log('outer',error);}finally{console.log('outer finally');}
-				function replace():number{try{return 1;}finally{throw new Error('replacement');}}
+				function replace():int{try{return 1;}finally{throw new Error('replacement');}}
 				try{replace();}catch(error){console.log(error);}
 				try{try{throw new Error('first');}finally{throw new Error('last');}}catch(error){console.log(error);}
 			`, { fileName: join(directory, 'finally.ts') });
@@ -197,20 +197,20 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			// failed (a string or null operand, a class temporary reused for the
 			// receiver, an omitted default). Results must match the interpreter,
 			// including explicit undefined taking the same path as an omitted default.
-			const artifact = compileSourceArtifact(`interface Handle { readonly id: number }
+			const artifact = compileSourceArtifact(`interface Handle { readonly id: int }
 				class Channel {
 					private closed = false;
 					private total = 0;
 					constructor(private handle: Handle) {}
-					add(step = 1): number { this.total += step; return this.total; }
+					add(step = 1): int { this.total += step; return this.total; }
 					describe(): string { return 'channel ' + this.handle.id + (this.closed ? ' closed' : ' open') + ' ' + this.total; }
 				}
-				function greet(name: string, count: number): string { return 'hi ' + name + count; }
+				function greet(name: string, count: int): string { return 'hi ' + name + count; }
 				function missing(value: string | null): boolean { return value === null; }
-				function scaled(value: number, factor = 2): number { return value * factor; }
+				function scaled(value: int, factor = 2): int { return value * factor; }
 				function same(value = 0): boolean { return value === 1; }
 				function flag(on = false): string { return on ? 'on' : 'off'; }
-				function total(values: number[]): number { let sum = 0; for (let i = 0; i < values.length; i++) sum += values[i]; return sum; }
+				function total(values: int[]): int { let sum = 0; for (let i = 0; i < values.length; i++) sum += values[i]; return sum; }
 				const channel = new Channel({ id: 7 });
 				const enabled = true;
 				console.log(greet('a', 2), missing(null), missing('b'), scaled(3), scaled(3, 4), scaled(3, undefined));
@@ -239,7 +239,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('for loops in helpers preserve continue increments and nearest-loop breaks at O0 and O2', async () => {
 			const binary = compileSource(`
-				function total(n:number):number {
+				function total(n:int):int {
 					let value=0;
 					for(let i=0;i<n;i++) {
 						if(i===1)continue;
@@ -248,7 +248,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					}
 					return value;
 				}
-				function nested():number {
+				function nested():int {
 					let value=0;
 					for(let i=0;i<3;i++) {
 						let j=0;
@@ -268,18 +268,18 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('loop exits unwind finalizers and replace pending completions identically', async () => {
 			const binary = compileSource(`
-				function cleanup():number {
+				function cleanup():int {
 					for(let i=0;i<3;i++) {
 						try { try { if(i===0)continue; break; } finally { console.log('inner',i); } }
 						finally { console.log('outer',i); }
 					}
 					return 7;
 				}
-				function replaceReturn():number {
+				function replaceReturn():int {
 					for(let i=0;i<3;i++) { try { return 10; } finally { if(i<2)continue; break; } }
 					return 20;
 				}
-				function retainReturn():number {
+				function retainReturn():int {
 					try { return 42; } finally { for(let i=0;i<3;i++) { if(i===0)continue; break; } }
 				}
 				console.log(cleanup(),replaceReturn(),retainReturn());
@@ -296,7 +296,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('unlimited startup, optional yielding and watchdog ownership match native execution', async () => {
 			const binary = compileSource(`import {scheduler,watchdog,type Watchdog} from '@uvm/system';
-				function work(wdt:Watchdog):number {
+				function work(wdt:Watchdog):int {
 					let sum=0;
 					try { for(let i=0;i<1000000;i++) {sum+=i;if(i%10000===0){scheduler.yield();wdt.feed();}} return sum; }
 					finally { console.log('cleanup'); }
@@ -340,7 +340,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('every instruction budget boundary preserves side effects and fatal trap behavior', async () => {
 			const app = await compile(compileSource(`
-				function sum(n:number):number{let value=0;for(;n>0;n--){if(n===2)continue;value+=n;}return value;}
+				function sum(n:int):int{let value=0;for(;n>0;n--){if(n===2)continue;value+=n;}return value;}
 				try{console.log('before');console.log(sum(3));}finally{console.log('finally');}`,
 			{ fileName: join(directory, 'budget.ts') }));
 			const count = equal(app).replies[0].metrics.instructions;
@@ -349,7 +349,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('recursion depth and string limits remain fatal and bounded', async () => {
 			for (const source of [
-				`function recurse(n:number):number{return recurse(n+1);}try{recurse(0);}finally{console.log('must not run');}`,
+				`function recurse(n:int):int{return recurse(n+1);}try{recurse(0);}finally{console.log('must not run');}`,
 				`function grow(text:string):string{return text+text;}let text='x';try{while(true){text=grow(text);}}finally{console.log('must not run');}`,
 			]) {
 				const app = await compile(compileSource(source, { fileName: join(directory, 'limits.ts') }));
@@ -363,7 +363,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 		await t.test('serial buffers cross helper calls with unchanged binary bytes and callback lifetime', async () => {
 			const app = await compile(compileSource(`import {uart,type SerialBuffer} from '@uvm/hardware';
 				const port=uart.open({port:'UART1',pins:{tx:17,rx:18}});
-				function checksum(buffer:SerialBuffer):number{let value=0;let i=0;while(i<buffer.length){value+=buffer[i];i++;}return value;}
+				function checksum(buffer:SerialBuffer):int{let value=0;let i=0;while(i<buffer.length){value+=buffer[i];i++;}return value;}
 				port.onData((buffer)=>{console.log(buffer.length,checksum(buffer),buffer.toString('hex'));port.write(buffer);});`,
 			{ fileName: join(directory, 'serial.ts') }));
 			const result = equal(app, ['serial 0 00017fff', 'serial 0 68c3a9', 'reset']);

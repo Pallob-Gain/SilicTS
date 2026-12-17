@@ -1,13 +1,13 @@
 // SilicTS isolated D7 audit. Instrument the application and Rust runtime.
-// Only --enable selects a separate production build after all checks pass.
+// --prepare issues a package-locked board probe. --enable also requires device evidence.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { cargoNativeLinkArgs, findClang } from './aot.mjs';
-import { auditFingerprint, auditReceipt } from './ownership-audit.mjs';
+import { auditFingerprint, auditReceipt, deviceDigest, trialReceipt } from './ownership-audit.mjs';
 import { decodeOutput } from './protocol.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -23,7 +23,11 @@ const exec = (cmd, args, options = {}) => execFileSync(cmd, args, {
 if (!exec(rustc, ['-vV']).split(/\r?\n/).includes('host: ' + triple))
 	throw new Error('This AddressSanitizer host link requires Windows x64 with MSVC');
 const enable = process.argv.includes('--enable');
-const proof = enable ? await auditFingerprint() : undefined;
+const prepare = process.argv.includes('--prepare');
+if (enable && prepare) throw new Error('Prepare the isolated probe before the board session. Enable only after it passes.');
+const trial = join(target, 'trial');
+const proof = enable || prepare ? await auditFingerprint() : undefined;
+const deviceSha256 = enable ? await deviceDigest(trial, proof) : undefined;
 const clang = findClang();
 const lib = join(exec(clang, ['-print-resource-dir']).trim(), 'lib', 'windows');
 for (const [pkg, filter] of [['uvm-runtime', 'borrow_report_requires'], ['uvm-aot', 'ownership::tests']]) {
@@ -36,7 +40,7 @@ exec('cargo', ['build', '--release', '-p', 'uvm-runtime', '-p', 'uvm-aot',
 // the control interpreter and the compiler are ordinary host executables.
 const sanitizer = ['-Zsanitizer=address', '-Zexternal-clangrt'];
 const messages = exec('cargo', ['rustc', '--lib', '--release', '-p', 'uvm-runtime',
-	'--message-format=json', '--', ...sanitizer, '--emit=llvm-ir']);
+	'--features', 'ownership-audit', '--message-format=json', '--', ...sanitizer, '--emit=llvm-ir']);
 const nativeArgs = await cargoNativeLinkArgs(target, { messages });
 const deps = join(release, 'deps');
 // Check only the codegen units from the rlib actually passed to rustc.
@@ -54,7 +58,7 @@ const sanitized = entries.filter(name => name.startsWith(prefix + '.') && name.e
 	const ir = readFileSync(join(deps, name), 'utf8');
 	return ir.split(/^define /m).some(fn => {
 		const head = fn.slice(0, fn.indexOf('\n'));
-		return /uvm_aot_field_get(?:_scalar)?|checked_field|native_scalar_at|ObjRef.*access/.test(head) &&
+		return /checked_field_body/.test(head) &&
 			/@__asan_(?:report_)?load/.test(fn.slice(0, fn.indexOf('\n}')));
 	});
 });
@@ -82,7 +86,12 @@ function repeat(x:i32, y:i32):i32 {
 	let p={x,y};
 	return p.x+p.y+p.x+p.y;
 }
-console.log(inspect(17,25), mixed(17,25,'clock'), repeat(17,25));
+function conditional(x:i32,y:i32):i32 {
+	if (x<0) return y;
+	let p={x,y};
+	return p.x+p.y+p.x+p.y;
+}
+console.log(inspect(17,25), mixed(17,25,'clock'), repeat(17,25), conditional(17,25), conditional(-1,25));
 `;
 // Insert one extra checked, read-only probe for each actual loan. The
 // scalar helper itself is in Rust. Instrumenting the caller's stack slot
@@ -119,7 +128,7 @@ function frames(run) {
 	assert.equal(result.length, 11);
 	for (const frame of result) {
 		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-		assert.deepEqual(frame.logs, ['42 -8 84']);
+		assert.deepEqual(frame.logs, ['42 -8 84 84 25']);
 	}
 }
 try {
@@ -141,7 +150,7 @@ try {
 	const loans = selected.map(m => m[0]);
 	assert.ok(loans.length, 'No verified receiver loan. An unexercised audit is a failure.');
 	const lifetime = JSON.parse(capture(join(release, 'uvm-aot.exe'), ['check.uvm', '--describe-lifetimes']).stdout);
-	for (const name of ['mixed', 'repeat']) {
+	for (const name of ['mixed', 'repeat', 'conditional']) {
 		const id = lifetime.functions.find(fn => fn.name === name)?.id;
 		assert.ok(id >= 0 && selected.some(([, fn]) => Number(fn) === id), 'No exercised loan for ' + name);
 	}
@@ -152,12 +161,16 @@ try {
 	}
 	const interpreted = capture(join(release, 'uvm-runtime.exe'), ['check.uvm'], input);
 	frames(interpreted);
+	const expectedCounts = new Map();
 	for (const site of loans) {
 		const records = interpreted.stderr.split(/\r?\n/).filter(line => line.startsWith('D7 shadow ' + site + ' '));
 		assert.equal(records.length, 11, site);
+		const countsAtSite = [];
+		expectedCounts.set(site, countsAtSite);
 		for (const record of records) {
 			const counts = /present=(\d+) loaned=(\d+)/.exec(record);
 			assert.ok(counts && Number(counts[2]) > 0 && Number(counts[1]) === Number(counts[2]) + 1, record);
+			countsAtSite.push(Number(counts[2]));
 		}
 	}
 	// First link and run the unmodified generated code and its sanitized
@@ -180,9 +193,48 @@ try {
 		run(rustc, [...sanitizer, '--edition=2021', '--crate-name', 'uvm_aot_application', 'check.rs', '--extern',
 			'uvm_runtime=' + rlib, '-L', 'dependency=' + join(release, 'deps'),
 			...nativeArgs, '-C', 'lto=off', '-C', 'opt-level=2', ...link.flatMap(arg => ['-C', 'link-arg=' + arg]), '-o', 'check.exe']);
-		frames(capture(join(tmp, 'check.exe'), [], input));
+		const native = capture(join(tmp, 'check.exe'), [], input);
+		frames(native);
+		const observations = native.stderr.split(/\r?\n/);
+		for (const [site, id, pc, owner, operand] of selected) {
+			const prefix = 'D7 native function=' + id + ' read=' + pc + ' owner=' + owner +
+				' operand=' + operand + ' count=';
+			const counts = observations.filter(line => line.startsWith(prefix)).map(line => Number(line.slice(prefix.length)));
+			assert.deepEqual(counts, expectedCounts.get(site), 'Actual native reference counts disagree at ' + site +
+				'\n' + observations.filter(line => line.startsWith('D7 native')).slice(0, 12).join('\n'));
+		}
 	}
 	console.log('Checked', loans.length, 'verified loans, shadow counts and instrumented Rust and LLVM reads across 11 starts per executable.');
+	if (prepare) {
+		// Compile the same source and board as the frozen control. Pin all
+		// bytes in this audit emitter, including the target and driver IDs.
+		mkdirSync(trial, { recursive: true });
+		const file = join(trial, 'probe.uvm');
+		exec(process.execPath, ['tools/silicts.mjs', 'build', 'examples/benchmark/ownership.ts',
+			'--target', 'ES3C28P', '-o', file]);
+		const bytes = readFileSync(file).toString('hex');
+		assert.ok(bytes.length > 0 && bytes.length < 32700, 'D7 board probe exceeds the build environment limit');
+		exec('cargo', ['build', '--release', '-p', 'uvm-aot', '--features', 'ownership-audit'],
+			{ env: { ...process.env, CARGO_TARGET_DIR: trial, SILICTS_D7_TRIAL: proof, SILICTS_D7_TRIAL_PACKAGE: bytes } });
+		const emitter = join(trial, 'release', 'uvm-aot.exe');
+		const args = ['--ownership-proof', proof, '--emit-llvm', 'probe.ll', '--fixed-firmware',
+			'--emit-registration', 'probe.rs', '--emit-fixed-image', 'probe.fixed', '--target-triple', 'xtensa-esp-elf'];
+		const board = capture(emitter, [file, ...args]);
+		const plan = JSON.parse(capture(emitter, [file, '--describe-lifetimes']).stdout);
+		for (const name of ['mixed', 'repeat', 'conditional']) {
+			const fn = plan.functions.find(f => f.name === name);
+			assert.ok(fn && board.stderr.includes('D7 borrow function=' + fn.id + ' '),
+				'Missing D7 device coverage for ' + name);
+		}
+		// Even with the right proof an unrelated program must be rejected.
+		assert.throws(() => run(emitter, ['check.uvm', ...args], { env: process.env, stdio: 'pipe' }),
+			/only accepts the audited device probe/);
+		assert.equal(await auditFingerprint(), proof, 'Sources changed during board probe preparation');
+		const previous = join(trial, 'parity.json');
+		if (existsSync(previous)) renameSync(previous, join(trial, 'parity-' + Date.now() + '.json'));
+		writeFileSync(join(trial, 'checked.json'), JSON.stringify(trialReceipt(proof, trial)) + '\n');
+		console.log('D7 device probe ready. Include ownership in the board session controls.');
+	}
 	if (enable) {
 		// A separate target keeps ordinary builds unmodified. Refuse to
 		// promote a tool if its inputs changed during either build.
@@ -191,12 +243,12 @@ try {
 		assert.equal(await auditFingerprint(), proof, 'Sources or toolchain changed during the audit');
 		exec('cargo', ['build', '--release', '-p', 'uvm-aot', '--features', 'ownership-elision'],
 			{ env: { ...process.env, CARGO_TARGET_DIR: approved, SILICTS_D7_AUDITED: proof } });
-		const receipt = auditReceipt(proof, emitter);
-		run(emitter, emitArgs, { env: process.env });
+		const receipt = { ...auditReceipt(proof, emitter), deviceSha256 };
+		run(emitter, [...emitArgs, '--ownership-proof', proof], { env: process.env });
 		assert.ok(original === readFileSync(join(tmp, 'check.ll'), 'utf8'),
 			'Production and audited D7 code generation differ');
 		assert.equal(await auditFingerprint(), proof, 'Sources or toolchain changed during production build');
-		assert.deepEqual(auditReceipt(proof, emitter), receipt, 'Production emitter changed during verification');
+		assert.deepEqual({ ...auditReceipt(proof, emitter), deviceSha256: await deviceDigest(trial, proof) }, receipt, 'Production emitter changed during verification');
 		writeFileSync(join(approved, 'checked.json'), JSON.stringify(receipt) + '\n');
 		console.log('Audited emitter ready. Use SILICTS_D7=1 for fixed-shape AOT or native firmware builds.');
 	}

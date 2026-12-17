@@ -90,17 +90,18 @@ test('Map and Set validate callbacks even when empty and retain fatal operand po
 		const fileName=join(temporary,'main.ts');
 		assert.throws(()=>compileSource(`${constructor}.forEach(123);`,{fileName}),/not assignable|callback/);
 		// Feed an invalid operand through a checked package to exercise runtime validation
-		// independently of the source checker. The first constant load initializes invalid.
+		// independently of the source checker. Keep the closure definition
+		// and its capture metadata but point REQUIRE_CALLABLE to the scalar.
 		const source=`let invalid=123;try{${constructor}.forEach(()=>{});console.log('unexpected',invalid);}catch(error){console.log('unexpected catch');}finally{console.log('unexpected finally');}`;
 		const binary=compileSource(source,{fileName}),start=instructionOffset(binary,0),length=binary.readUInt32LE(start-4);
 		assert.equal(binary[start],OP.CONST);
-		const closures=Array.from({length},(_,pc)=>pc).filter(pc=>binary[start+8*pc]===OP.CLOSURE);
-		assert.equal(closures.length,1);
-		const pc=closures[0],invalid=patchInstruction(binary,0,pc,[OP.CONST,binary[start+8*pc+1],binary.readUInt16LE(start+2)]);
+		const checks=Array.from({length},(_,pc)=>pc).filter(pc=>binary[start+8*pc]===OP.VALUE_OP&&binary.readUInt16LE(start+8*pc+2)===179);
+		assert.equal(checks.length,1);
+		const pc=checks[0],invalid=patchInstruction(binary,0,pc,[OP.VALUE_OP,binary[start+8*pc+1],179,0x10000|binary[start+1]]);
 		const file=join(temporary,`invalid-${sequence++}.uvm`);writeFileSync(file,invalid);
 		const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
 		assert.equal(result.status,1,result.stderr||result.stdout);
-		const snapshot=decodeOutput(result.stdout)[0];assert.equal(snapshot.faulted,true);
+		const snapshot=decodeOutput(result.stdout)[0];assert.ok(snapshot,result.stderr||result.stdout);assert.equal(snapshot.faulted,true);
 		assert.deepEqual(snapshot.logs,[]);assert.match(snapshot.failure.message,/callable|callback|function/i);
 	}
 });

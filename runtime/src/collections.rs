@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 mod entries;
+mod growth;
 use entries::Entries;
 
 const MAX_ENTRIES: usize = 65536;
@@ -45,6 +46,9 @@ pub(super) struct Table {
     payload: u32,
     order: KeyOrder,
     mixed_values: bool,
+    // Physical rows beyond the quota-visible capacity. Even the largest
+    // table can have at most 65,535 spares. Fits in existing padding.
+    spare: u16,
 }
 
 const _: () = {
@@ -182,6 +186,17 @@ fn entry_capacity(len: usize) -> usize {
 
 impl Table {
     #[inline]
+    fn charged_capacity(&self) -> usize {
+        self.entries.capacity() - usize::from(self.spare)
+    }
+
+    #[inline]
+    fn set_charge(&mut self, charged: usize) {
+        // Physical allocation may have retried with the exact minimum.
+        self.spare = self.entries.capacity().saturating_sub(charged) as u16;
+    }
+
+    #[inline]
     pub(super) fn fresh(&self) -> bool { self.next_sequence == 0 }
     pub(super) fn visit_values<E>(
         &self,
@@ -200,12 +215,13 @@ impl Table {
         // Charge full logical rows even when the physical rows are smaller.
         // Widening in place must never introduce a new logical quota failure.
         std::mem::size_of::<Self>()
-            + self.entries.capacity() * std::mem::size_of::<Entry>()
+            + self.charged_capacity() * std::mem::size_of::<Entry>()
             + self.slots.len() * std::mem::size_of::<u16>()
             + self.payload as usize
     }
     pub fn clear_storage(&mut self) {
         self.entries = Entries::default();
+        self.spare = 0;
         self.slots = Box::default();
         self.payload = 0;
         self.order = KeyOrder::Dense;
@@ -329,7 +345,7 @@ impl Table {
         let len = self.entries.len();
         let index = key_index(key)?;
         if index > len { return None; }
-        let extra = if index == len && len == self.entries.capacity() {
+        let extra = if index == len && len == self.charged_capacity() {
             entry_capacity(len + 1) - len
         } else { 0 };
         Some(extra * std::mem::size_of::<Entry>() + value.string_bytes())
@@ -538,6 +554,12 @@ pub(super) fn dense_window(receiver: &Value, selector: usize) -> Option<(*const 
     if table.order != KeyOrder::Dense { return None; }
     let len = table.entries.len() as u32;
     if selector != 161 { return Some((std::ptr::null(), len, 0)); }
+    if let Entries::Wide { rows, values, .. } = &table.entries {
+        let expected = match lane { 0 => 10, 7 | 8 => lane as u8, _ => return None };
+        if *values != expected || rows.is_empty() { return None; }
+        let base = rows.as_ptr().cast::<u8>().wrapping_add(std::mem::offset_of!(entries::WideWords, value));
+        return Some((base, len, std::mem::size_of::<entries::WideWords>() as u32));
+    }
     if lane != 0 {
         let Entries::Compact { rows, values, .. } = &table.entries else { return None };
         if *values as usize != lane { return None; }
@@ -632,7 +654,8 @@ pub(super) fn scalar_cursor<const OP: usize>(source: &Value) -> Option<Value> {
 // the iterator immediately before the final ordinary exhaustion step.
 pub(super) fn cursor_words(source: &Value, pair: bool, lane: u8) -> Option<(*const u32, u32)> {
     let Value::Iterator(cursor) = source else { return None };
-    if !matches!(lane, 5 | 6) || Rc::strong_count(cursor) != 1 { return None; }
+    if lane > 9 || Rc::strong_count(cursor) != 1 { return None; }
+    let lane = if lane == 0 { 10 } else { lane };
     let mut state = cursor.borrow_mut();
     if state.index != 0 || state.next_sequence != 0 { return None; }
     let (table, value) = match (&state.source, state.mode, pair) {
@@ -642,15 +665,23 @@ pub(super) fn cursor_words(source: &Value, pair: bool, lane: u8) -> Option<(*con
         _ => return None,
     };
     let table = table.borrow();
-    let Entries::Compact { rows, keys, values, .. } = &table.entries else { return None };
-    if rows.is_empty() || (!value && *keys != lane) || ((value || pair) && *values != lane) {
+    // Derive from the entire allocation and require the exact stride the
+    // native reduction selected. A narrow column on a wide row declines.
+    let (rows, count, keys, values, offset) = match &table.entries {
+        Entries::Compact { rows, keys, values } if !matches!(lane, 7 | 8 | 10) => (
+            rows.as_ptr().cast::<u8>(), rows.len(), *keys, *values,
+            if value { std::mem::offset_of!(entries::Words, value) }
+            else { std::mem::offset_of!(entries::Words, key) }),
+        Entries::Wide { rows, keys, values } if matches!(lane, 7 | 8 | 10) => (
+            rows.as_ptr().cast::<u8>(), rows.len(), *keys, *values,
+            if value { std::mem::offset_of!(entries::WideWords, value) }
+            else { std::mem::offset_of!(entries::WideWords, key) }),
+        _ => return None,
+    };
+    if count == 0 || (!value && keys != lane) || ((value || pair) && values != lane) {
         return None;
     }
-    // Derive from the entire allocation, never a borrow of one row/field.
-    let offset = if value { std::mem::offset_of!(entries::Words, value) }
-        else { std::mem::offset_of!(entries::Words, key) };
-    let base = rows.as_ptr().cast::<u8>().wrapping_add(offset).cast::<u32>();
-    let count = rows.len();
+    let base = rows.wrapping_add(offset).cast::<u32>();
     let sequence = table.next_sequence;
     drop(table);
     state.index = count;
@@ -673,17 +704,27 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
     };
     let table = table.borrow();
     let i = table.position(&state);
-    let Entries::General(rows) = &table.entries else { return None };
-    let entry = rows.get(i)?;
-    let Value::Number(first) = (if value_first { &entry.value } else { &entry.key }) else { return None };
-    let second = if pair && !set {
-        let Value::Number(v) = &entry.value else { return None };
-        *v
-    } else {
-        *first
+    let (result, sequence) = match &table.entries {
+        Entries::General(rows) => {
+            let entry = rows.get(i)?;
+            let Value::Number(first) = (if value_first { &entry.value } else { &entry.key }) else { return None };
+            let second = if pair && !set {
+                let Value::Number(v) = &entry.value else { return None };
+                *v
+            } else { *first };
+            ((*first, second), entry.sequence + 1)
+        }
+        Entries::Wide { rows, keys, values } => {
+            if !value_first && *keys != 10 || (value_first || pair && !set) && *values != 10 {
+                return None;
+            }
+            let row = rows.get(i)?;
+            let first = f64::from_bits(if value_first { row.value } else { row.key });
+            let second = if pair && !set { f64::from_bits(row.value) } else { first };
+            ((first, second), row.sequence + 1)
+        }
+        Entries::Compact { .. } => return None,
     };
-    let result = (*first, second);
-    let sequence = entry.sequence + 1;
     drop(table);
     state.index = i + 1;
     state.next_sequence = sequence;
@@ -731,7 +772,9 @@ impl values::Registry {
             }
             drop(current);
             let mut table = table.borrow_mut();
-            table.entries.replace(index, value)?;
+            let capacity = table.charged_capacity();
+            table.entries.replace(index, value, capacity)?;
+            table.set_charge(capacity);
             table.payload = table.payload - previous as u32 + bytes as u32;
             table.mixed_values |= !matches!(value, Value::Number(_));
             return Ok(());
@@ -745,9 +788,9 @@ impl values::Registry {
             return Err("Map/Set insertion identity limit exceeded".into());
         }
         let len = index + 1;
-        let old_capacity = current.entries.capacity();
-        // Grow tiny tables through 1, 2, 4 and 8 entries, avoiding a
-        // reallocation per key. Larger tables keep at most seven spares.
+        let old_capacity = current.charged_capacity();
+        // Logical charges retain their original schedule, even when the
+        // physical vector grows geometrically or a loop provides a hint.
         let mut capacity = if len <= old_capacity {
             old_capacity
         } else {
@@ -776,7 +819,8 @@ impl values::Registry {
         }
         let mut table = table.borrow_mut();
         let sequence = table.next_sequence;
-        table.entries.append(capacity, sequence, key, value, hint)?;
+        table.entries.append(capacity, old_capacity.max(len), sequence, key, value, hint)?;
+        table.set_charge(capacity);
         table.payload += payload as u32;
         if !appending { table.order = KeyOrder::Other; }
         table.mixed_values |= !matches!(value, Value::Number(_));
@@ -1570,7 +1614,7 @@ mod tests {
             let state = table.borrow();
             let Entries::Compact { rows, .. } = &state.entries else { panic!("missing compact rows") };
             assert_eq!(rows.capacity(), 256);
-            assert_eq!(state.entries.capacity(), charged);
+            assert_eq!(state.charged_capacity(), charged);
         }
 
         let other = run(&mut registry, 160, &[]);
@@ -1581,6 +1625,50 @@ mod tests {
         assert_eq!(registry.storage_bytes(), before);
         assert_eq!(table.borrow().entries.capacity(), 1);
         assert_eq!(lookup::<161>(&other, &Value::from(0i32)).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn large_hints_limit_physical_growth_and_keep_logical_quota() {
+        let mut registry = values::Registry::default();
+        let owner = run(&mut registry, 160, &[]);
+        let table = map(&owner).unwrap();
+        let initial = registry.storage_bytes();
+        for i in 0..2050i32 {
+            registry.table_set_hint(table, &Value::from(i), &Value::from(i), 0, 4096).unwrap();
+            if i == 0 { assert_eq!(table.borrow().entries.capacity(), 2048); }
+        }
+        assert_eq!(table.borrow().entries.capacity(), 3072);
+        assert_eq!(table.borrow().charged_capacity(), 2056);
+        assert_eq!(registry.storage_bytes(), initial + 2056 * std::mem::size_of::<Entry>());
+        registry.table_set(table, &Value::from(2i32), &Value::Null, 0).unwrap();
+        assert_eq!(table.borrow().charged_capacity(), 2056);
+        assert_eq!(lookup::<161>(&owner, &Value::from(2049i32)).unwrap(), Value::from(2049i32));
+    }
+
+    #[test]
+    fn wide_windows_preserve_exact_words_and_decline_mismatches_without_advancing() {
+        let mut registry = values::Registry::default();
+        let owner = run(&mut registry, 160, &[]);
+        let table = map(&owner).unwrap();
+        let values = [u64::MAX, (1u64 << 53) + 1];
+        for (i, v) in values.into_iter().enumerate() {
+            registry.table_set(table, &Value::from(i as i32), &Value::from(v), 0).unwrap();
+        }
+        assert!(dense_window(&owner, 161 | (6 << 16)).is_none());
+        let (first, count, stride) = dense_window(&owner, 161 | (7 << 16)).unwrap();
+        assert_eq!((count, stride), (2, 24));
+        // SAFETY: the table remains owned and unmodified for both reads.
+        assert_eq!(unsafe { first.add(stride as usize).cast::<u64>().read() }, values[1]);
+        let it = run(&mut registry, 173, &[owner.clone(), number(2.)]);
+        assert!(cursor_words(&it, false, 8).is_none());
+        let (base, len) = cursor_words(&it, false, 7).unwrap();
+        assert_eq!(len, 2);
+        assert_eq!(unsafe { base.cast::<u64>().read() }, values[0]);
+        // A cursor can still see an insertion before its exhaustion step.
+        run(&mut registry, 165, &[owner.clone()]);
+        registry.table_set(table, &Value::from(0i32), &Value::from(41u64), 0).unwrap();
+        assert_eq!(scalar_cursor::<214>(&it), Some(Value::from(41u64)));
+        assert_eq!(scalar_cursor::<214>(&it), Some(Value::Undefined));
     }
 
     #[test]
@@ -1845,7 +1933,7 @@ mod tests {
             let key = number(i as f64);
             registry.table_set(table, &key, &Value::Undefined, 0).unwrap();
             registry.table_set(table, &key, &Value::Undefined, 0).unwrap();
-            assert_eq!(table.borrow().entries.capacity(), capacity);
+            assert_eq!(table.borrow().charged_capacity(), capacity);
             assert_eq!(table.borrow().entries.len(), i + 1);
         }
         let owner = run(&mut registry, 160, &[]);
@@ -1860,7 +1948,7 @@ mod tests {
         assert_eq!(registry.storage_bytes(), before);
         registry.table_set(table, &number(2.), &text("abc"), room).unwrap();
         assert_eq!(registry.storage_bytes(), before + cost);
-        assert_eq!(table.borrow().entries.capacity(), 3);
+        assert_eq!(table.borrow().charged_capacity(), 3);
         assert_eq!(lookup::<161>(&owner, &number(2.)).unwrap(), text("abc"));
     }
 

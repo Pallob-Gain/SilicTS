@@ -51,8 +51,8 @@ function screen(declarations, text, handler = 'count.value++;', files = {}) {
 test('ordinary imported functions and named reexports resolve aliases and scalar return types', () => {
 	const binary = compile(`import {scale as times,words,empty} from './api';import {numbers} from './math';
 		console.log(times(5),numbers.add(2,3),words(true),words(false),empty());`, {
-		'math.ts': `export function double(value:number):number{return value*2;}
-			export function add(left:number,right:number):number{return left+right;}
+		'math.ts': `export function double(value:int):int{return value*2;}
+			export function add(left:int,right:int):int{return left+right;}
 			export const numbers={add};
 			export function words(value:boolean):string{return value?'yes':'no';}
 			export function empty():null{return null;}`,
@@ -70,10 +70,10 @@ test('ordinary imported functions and named reexports resolve aliases and scalar
 
 test('arguments are copied once in left-to-right order and callee locals do not alias caller registers', () => {
 	const result = execute(compile(`
-		function first(left:number,right:number):number{return left;}
-		function pair(left:number,right:number):number{return left*10+right;}
-		function next(value:number):number{console.log('argument',value);return value+1;}
-		function mutate(value:number):number{value+=10;return value;}
+		function first(left:int,right:int):int{return left;}
+		function pair(left:int,right:int):int{return left*10+right;}
+		function next(value:int):int{console.log('argument',value);return value+1;}
+		function mutate(value:int):int{value+=10;return value;}
 		let value=7;console.log(first(value,value=9),value);
 		let index=0;console.log(pair(index++,index++),index);
 		console.log(pair(next(1),next(2)));
@@ -87,9 +87,9 @@ test('arguments are copied once in left-to-right order and callee locals do not 
 
 test('module constants and same-named caller parameters resolve by declaration rather than text', () => {
 	const result = execute(compile(`import {readBase} from './logic';
-		function combine(base:number):number{let result=readBase();{const base=40;result+=base;}return result+base;}
+		function combine(base:int):int{let result=readBase();{const base=40;result+=base;}return result+base;}
 		console.log(combine(7));`, {
-		'logic.ts': `const base=2;export function readBase():number{return base;}`,
+		'logic.ts': `const base=2;export function readBase():int{return base;}`,
 	}));
 	healthy(result);
 	assert.deepEqual(result.replies[0].logs, ['49']);
@@ -97,9 +97,9 @@ test('module constants and same-named caller parameters resolve by declaration r
 
 test('unused helpers are omitted and changing only a local helper source changes packaged behavior', () => {
 	const source = `import {compute} from './logic';console.log(compute(4));`;
-	const first = compile(source, { 'logic.ts': `export function compute(value:number):number{return value+1;}
+	const first = compile(source, { 'logic.ts': `export function compute(value:int):int{return value+1;}
 		export function unused():void{console.log('UNREACHABLE_MODULE_SENTINEL');}` });
-	const second = compile(source, { 'logic.ts': `export function compute(value:number):number{return value*3;}
+	const second = compile(source, { 'logic.ts': `export function compute(value:int):int{return value*3;}
 		export function unused():void{console.log('UNREACHABLE_MODULE_SENTINEL');}` });
 	assert.equal(first.includes(Buffer.from('UNREACHABLE_MODULE_SENTINEL')), false);
 	assert.equal(second.includes(Buffer.from('UNREACHABLE_MODULE_SENTINEL')), false);
@@ -137,7 +137,7 @@ test('ordinary function tables preserve receiver effects while optional resource
 	const result=execute(compile(`import {numbers} from './math';
 		function factory(){console.log('must execute');return numbers;}
 		console.log(factory().add(1,2));`, {
-		'math.ts': 'export function add(a:number,b:number):number{return a+b;}export const numbers={add};',
+		'math.ts': 'export function add(a:int,b:int):int{return a+b;}export const numbers={add};',
 	}));
 	healthy(result);assert.deepEqual(result.replies[0].logs,['must execute','3']);
 	assert.throws(() => compile(`import {gpio} from '@uvm/hardware';gpio?.output({pin:7});`), /optional|unsupported/i);
@@ -167,8 +167,8 @@ test('GPIO handles cross helper parameters and returns while SDK namespace calls
 
 test('pure imported helpers support local loops and preserve reactive state batching across calls', () => {
 	const binary = screen(`import {label} from './logic';`, 'label(count.value)', 'count.value++;count.value++;', {
-		'logic.ts': `function doubled(value:number):number{let result=0;let index=0;while(index<value){result+=2;index++;}return result;}
-			export function label(value:number):string{return 'Value '+doubled(value);}`,
+		'logic.ts': `function doubled(value:int):int{let result=0;let index=0;while(index<value){result+=2;index++;}return result;}
+			export function label(value:int):string{return 'Value '+doubled(value);}`,
 	});
 	const result = execute(binary, ['click 2', 'click 2', 'reset']);
 	healthy(result);
@@ -191,17 +191,17 @@ test('reactive bindings reject transitive logging, hardware, state writes and ex
 		['', `if(value<0)throw new Error('negative');return value;`],
 		['', `const error=new Error('allocation');return value;`],
 	]) {
-		assert.throws(() => screen(`${setup}function effect(value:number):number{${effect}}
-			function middle(value:number):number{return effect(value);}`, 'middle(count.value)'), /Reactive bindings.*(helper|hardware|logging|state|exception)/i, effect);
+		assert.throws(() => screen(`${setup}function effect(value:int):int{${effect}}
+			function middle(value:int):int{return effect(value);}`, 'middle(count.value)'), /Reactive bindings.*(helper|hardware|logging|state|exception)/i, effect);
 	}
-	assert.throws(() => screen(`${hardware}const pin=gpio.input({pin:6});function ignore(pin:GpioInput):number{return 1;}`,
+	assert.throws(() => screen(`${hardware}const pin=gpio.input({pin:6});function ignore(pin:GpioInput):int{return 1;}`,
 		'ignore(pin)'), /Reactive bindings.*(helper|hardware|handle)/i);
 });
 
 test('state reads inside nested helpers retain only the active reactive dependencies', () => {
 	const binary = compile(`import {View,Text,Button,state,render} from '@uvm/ui';import {createDisplay} from '@uvm/display';
 		const left=state(2);const right=state(10);const first=state(true);
-		function current():number{if(first.value)return left.value;return right.value;}
+		function current():int{if(first.value)return left.value;return right.value;}
 		function label():string{return 'Value '+current();}
 		const display=createDisplay({driver:'virtual',width:320,height:240});
 		function Screen(){return <View><Text>{label()}</Text><Button onClick={()=>left.value++}>Left</Button>
@@ -220,10 +220,10 @@ test('cross-call exceptions preserve identity and run callee then caller finaliz
 		try{bridge(original);}catch(error){console.log(error===original);if(error instanceof Error)console.error(error.message);}
 		finally{console.log('caller cleanup');}
 		console.log('returned',early(2),replaced());`, {
-		'logic.ts': `function leaf(error:Error):number{console.log('leaf');throw error;}
-			export function bridge(error:Error):number{try{return leaf(error);}finally{console.log('bridge cleanup');}}
-			export function early(value:number):number{try{return value++;}finally{value+=10;console.log('return cleanup',value);}}
-			export function replaced():number{try{throw new Error('discarded');}finally{return 7;}}`,
+		'logic.ts': `function leaf(error:Error):int{console.log('leaf');throw error;}
+			export function bridge(error:Error):int{try{return leaf(error);}finally{console.log('bridge cleanup');}}
+			export function early(value:int):int{try{return value++;}finally{value+=10;console.log('return cleanup',value);}}
+			export function replaced():int{try{throw new Error('discarded');}finally{return 7;}}`,
 	});
 	const result = execute(binary, ['reset']);
 	healthy(result);
@@ -233,22 +233,22 @@ test('cross-call exceptions preserve identity and run callee then caller finaliz
 });
 
 test('recursive helpers share call-depth and instruction budgets and fatal traps bypass cleanup', () => {
-	const functions = `function factorial(value:number):number{if(value<=1)return 1;return value*factorial(value-1);}
-		function even(value:number):boolean{if(value===0)return true;return odd(value-1);}
-		function odd(value:number):boolean{if(value===0)return false;return even(value-1);}`;
+	const functions = `function factorial(value:int):int{if(value<=1)return 1;return value*factorial(value-1);}
+		function even(value:int):boolean{if(value===0)return true;return odd(value-1);}
+		function odd(value:int):boolean{if(value===0)return false;return even(value-1);}`;
 	const ordinary = execute(compile(`${functions}console.log(factorial(5),even(8),odd(9));`));
 	healthy(ordinary); assert.deepEqual(ordinary.replies[0].logs, ['120 true true']);
-	const countdown = `function descend(value:number):number{if(value===0)return 0;return descend(value-1);}`;
+	const countdown = `function descend(value:int):int{if(value===0)return 0;return descend(value-1);}`;
 	healthy(execute(compile(`${countdown}console.log(descend(30));`)));
 	const depth = execute(compile(`${countdown}try{descend(31);}finally{console.log('must not run');}`));
 	assert.equal(depth.status, 1); assert.equal(depth.replies[0].failure.kind, 'runtime');
 	assert.match(depth.replies[0].failure.message, /call.*depth|stack|frame/i);
 	assert.deepEqual(depth.replies[0].logs, []);
-	const recursive = execute(compile(`function again():number{try{return again();}finally{console.log('must not run');}}again();`));
+	const recursive = execute(compile(`function again():int{try{return again();}finally{console.log('must not run');}}again();`));
 	assert.equal(recursive.status, 1); assert.equal(recursive.replies[0].failure.kind, 'runtime');
 	assert.match(recursive.replies[0].failure.message, /call.*depth|stack|frame/i);
 	assert.deepEqual(recursive.replies[0].logs, []);
-	const budget = execute(compile(`function work(value:number):number{let sum=0;while(value>0){sum+=value;value--;}return sum;}
+	const budget = execute(compile(`function work(value:int):int{let sum=0;while(value>0){sum+=value;value--;}return sum;}
 		try{let index=0;while(index<100){work(10);index++;}}finally{console.log('must not run');}`), [], ['--budget', '100']);
 	assert.equal(budget.status, 1); assert.equal(budget.replies[0].failure.kind, 'runtime');
 	assert.match(budget.replies[0].failure.message, /budget/); assert.deepEqual(budget.replies[0].logs, []);
@@ -259,7 +259,7 @@ test('SerialBuffer helpers preserve chunk identity and binary data without escap
 		serial.onData(buffer=>{const copy=identity(buffer);console.log(copy===buffer,checksum(copy));serial.write(copy);});`, {
 		'bytes.ts': `import type {SerialBuffer} from '@uvm/hardware';
 			export function identity(buffer:SerialBuffer):SerialBuffer{return buffer;}
-			export function checksum(buffer:SerialBuffer):number{let total=0;let index=0;while(index<buffer.length){total+=buffer[index];index++;}return total;}`,
+			export function checksum(buffer:SerialBuffer):int{let total=0;let index=0;while(index<buffer.length){total+=buffer[index];index++;}return total;}`,
 	});
 	const bytes = Buffer.from(Array.from({ length: 256 }, (_, index) => index)).toString('hex');
 	const result = execute(binary, [`serial 1 ${bytes}`, 'snapshot', 'reset', 'serial 1 00ff']);
@@ -276,7 +276,7 @@ test('SerialBuffer helpers preserve chunk identity and binary data without escap
 });
 
 test('uncaught helper exceptions and fatal buffer traps retain callback phase and reset behavior', () => {
-	const click = execute(screen(`function fail():number{throw new Error('helper failed');}`, 'count.value',
+	const click = execute(screen(`function fail():int{throw new Error('helper failed');}`, 'count.value',
 		`try{count.value=fail();}finally{console.log('click cleanup');}`), ['click 2', 'reset']);
 	assert.equal(click.status, 0, click.stderr);
 	assert.equal(click.replies[1].faulted, true);
@@ -285,7 +285,7 @@ test('uncaught helper exceptions and fatal buffer traps retain callback phase an
 	assert.equal(click.replies[1].failure.message, 'helper failed');
 	assert.deepEqual(click.replies[1].logs, ['click cleanup']);
 	assert.equal(click.replies[2].faulted, false);
-	const serial = execute(compile(`${uart}function pastEnd(buffer:SerialBuffer):number{return buffer[buffer.length];}
+	const serial = execute(compile(`${uart}function pastEnd(buffer:SerialBuffer):int{return buffer[buffer.length];}
 		serial.onData(buffer=>{try{console.log(pastEnd(buffer));}catch(error){console.log('must not catch');}
 		finally{console.log('must not finalize');}});`), ['serial 1 00ff', 'reset']);
 	assert.equal(serial.status, 0, serial.stderr);
@@ -299,29 +299,29 @@ test('uncaught helper exceptions and fatal buffer traps retain callback phase an
 });
 
 test('32 arguments, library parameter forms, nested declarations and synchronous generators work', () => {
-	const parameters = count => Array.from({ length: count }, (_, index) => `p${index}:number`).join(',');
+	const parameters = count => Array.from({ length: count }, (_, index) => `p${index}:int`).join(',');
 	const arguments_ = count => Array.from({ length: count }, (_, index) => index).join(',');
-	const result = execute(compile(`function edges(${parameters(32)}):number{return p0+p31;}console.log(edges(${arguments_(32)}));`));
+	const result = execute(compile(`function edges(${parameters(32)}):int{return p0+p31;}console.log(edges(${arguments_(32)}));`));
 	healthy(result); assert.deepEqual(result.replies[0].logs, ['31']);
-	const indirect = count => `function size(...xs:number[]){return xs.length;}
-		function forward(callback:(...xs:number[])=>number){return callback(${arguments_(count)});}
+	const indirect = count => `function size(...xs:int[]){return xs.length;}
+		function forward(callback:(...xs:int[])=>int){return callback(${arguments_(count)});}
 		console.log(forward(size));`;
 	const limit = execute(compile(indirect(32)));
 	healthy(limit); assert.deepEqual(limit.replies[0].logs, ['32']);
 	assert.throws(() => compile(indirect(33)), /at most 32 arguments/);
-	assert.throws(() => compile(`function tooMany(${parameters(33)}):number{return p0;}console.log(tooMany(${arguments_(33)}));`), /32.*(argument|parameter)|(argument|parameter).*32/i);
+	assert.throws(() => compile(`function tooMany(${parameters(33)}):int{return p0;}console.log(tooMany(${arguments_(33)}));`), /32.*(argument|parameter)|(argument|parameter).*32/i);
 	for (const source of [
-		`function f(value:number=1):number{return value;}console.log(f());`,
-		`function f(value?:number):number{return 0;}console.log(f());`,
-		`function f(...values:number[]):number{return 0;}console.log(f(1));`,
-		`function f({value}:{value:number}):number{return value;}console.log(f({value:1}));`,
+		`function f(value:int=1):int{return value;}console.log(f());`,
+		`function f(value?:int):int{return 0;}console.log(f());`,
+		`function f(...values:int[]):int{return 0;}console.log(f(1));`,
+		`function f({value}:{value:int}):int{return value;}console.log(f({value:1}));`,
 		`function f<T>(value:T):T{return value;}console.log(f(1));`,
-		`function f(value:number):number{return value;}const callbacks=[f];console.log(callbacks[0](1));`,
-		`function outer(value:number):number{function inner():number{return value;}return inner();}console.log(outer(1));`,
+		`function f(value:int):int{return value;}const callbacks=[f];console.log(callbacks[0](1));`,
+		`function outer(value:int):int{function inner():int{return value;}return inner();}console.log(outer(1));`,
 	]) healthy(execute(compile(source)));
-	const generated=execute(compile(`function* f():Generator<number,void,undefined>{yield 1;}console.log(f().next().value);`));
+	const generated=execute(compile(`function* f():Generator<int,void,undefined>{yield 1;}console.log(f().next().value);`));
 	healthy(generated);assert.deepEqual(generated.replies[0].logs,['1']);
-	assert.throws(()=>compile(`async function* f():AsyncGenerator<number,void,undefined>{yield 1;}f();`),/Async generators are not implemented/i);
+	assert.throws(()=>compile(`async function* f():AsyncGenerator<int,void,undefined>{yield 1;}f();`),/Async generators are not implemented/i);
 });
 
 test('module initialization executes once while GPIO capabilities cannot be forged or constructed in helpers', () => {
@@ -340,10 +340,10 @@ test('module initialization executes once while GPIO capabilities cannot be forg
 
 test('bootstrap entry styles carry board policy while direct App.tsx entries are rejected', () => {
 	assert.equal(compile('console.log("startup");').toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
-	assert.equal(compile(`${hardware}const pin=gpio.output({pin:7});pin.write(true);console.log(pin.read());`).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile(`${hardware}const pin=gpio.output({pin:7});pin.write(true);console.log(pin.read());`).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.equal(compile(`${uart}serial.onReadable(()=>{});`).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.equal(compile(`try{console.log('body');}finally{console.log('cleanup');}`).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
-	assert.equal(compile(`${uart}serial.onData(buffer=>serial.write(buffer));`).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile(`${uart}serial.onData(buffer=>serial.write(buffer));`).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.throws(() => compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });
 

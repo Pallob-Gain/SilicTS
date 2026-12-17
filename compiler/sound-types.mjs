@@ -25,7 +25,9 @@ export class SoundTypes {
 	}
 	symbol(node) {
 		if(!node)return undefined;
-		let result = this.checker.getSymbolAtLocation(node);
+		let result = ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) &&
+			node.parent.name === node ? this.checker.getShorthandAssignmentValueSymbol(node.parent) :
+			this.checker.getSymbolAtLocation(node);
 		if (result?.flags & ts.SymbolFlags.Alias) result = this.checker.getAliasedSymbol(result);
 		return result;
 	}
@@ -172,6 +174,11 @@ export class SoundTypes {
 			optional: !!(symbol.flags & ts.SymbolFlags.Optional), symbol, declaration };
 	}
 	element(description, index) {
+		// The compiler SDK uses [] | [TNext] when callers may omit the
+		// next() argument. An actual argument still has exactly TNext.
+		if (this.machine && description.kind === 'unresolved' && description.symbol?.name === 'IteratorArguments' &&
+			this.intrinsic(description.symbol, 'declaration') && description.args?.length === 1)
+			return description.args[0];
 		if (description.kind === 'array') return description.items[0] ?? { kind: 'unknown' };
 		if (description.kind === 'tuple') return index !== undefined ? description.items[index] ?? { kind: 'undefined' } : this.union(description.items);
 		if (description.kind === 'union') return this.union(description.items.map(item => this.element(item, index)));
@@ -212,9 +219,25 @@ export class SoundTypes {
 			args.forEach((arg, index) => { if (actual.args?.[index]) this.infer(arg, actual.args[index], bindings); });
 		}
 	}
+	// Sound checking also runs against the original TS program, where
+	// the Set constructor's contextual element may still be widened.
+	setElement(node) {
+		const projected = this.machine?.inferredSets?.get(node);
+		if (!projected) return;
+		const value = { kind: 'native', name: projected.name };
+		if (!projected.promise) return value;
+		const [element] = this.checker.getTypeArguments(this.checker.getTypeAtLocation(node));
+		const promise = this.type(element);
+		if (this.isPromise(promise)) return { ...promise, args: [value] };
+	}
 	callBindings(node, outer = new Map(), seen = new Set()) {
 		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer);
 		if (!declaration) return result;
+		const setKind = this.setElement(node);
+		if (setKind && declaration.typeParameters?.length === 1) {
+			result.set(this.checker.getTypeAtLocation(declaration.typeParameters[0]), setKind);
+			return result;
+		}
 		const parameters=declaration.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'));
 		const thisParameter=declaration.parameters.find(item=>ts.isIdentifier(item.name) && item.name.text==='this');
 		if(thisParameter && ts.isPropertyAccessExpression(node.expression)) this.infer(this.checker.getTypeAtLocation(thisParameter),this.expression(node.expression.expression,outer,seen),result);
@@ -228,12 +251,48 @@ export class SoundTypes {
 			if (!node.typeArguments?.length) {
 				if(parameter.dotDotDotToken){const items=[];let rest=false;for(const argument of node.arguments.slice(index)){if(ts.isSpreadElement(argument)){const value=this.expression(argument.expression,outer,seen);if(value.kind==='tuple'&&!value.rest)items.push(...value.items);else{items.push(this.element(value));rest=true;}}else items.push(this.expression(argument,outer,seen));}this.infer(this.checker.getTypeAtLocation(parameter),{kind:rest?'array':'tuple',items:rest?[this.union(items)]:items},result);break;}
 				let actual = this.expression(node.arguments[index],outer,seen);
+				// Promise.resolve<T>(T | Promise<T>) has two generic arms.
+				// The intrinsic forwards an existing promise or wraps exactly
+				// the converted scalar. Never infer this from a user method.
+				if (this.machine && !index && this.intrinsic(node.expression, 'promise-resolve') &&
+					declaration.typeParameters?.length === 1) {
+					const scalar = this.isPromise(actual) ? actual.args[0] : actual;
+					if (scalar?.kind === 'native') {
+						result.set(this.checker.getTypeAtLocation(declaration.typeParameters[0]), scalar);
+						continue;
+					}
+				}
+				// Only the SDK's Promise methods unwrap TResult | Promise<TResult>.
+				// TypeScript loses machine widths while instantiating the callback
+				// signature. Derive the result from its checked body instead.
+				const reaction = this.machine && ts.isInterfaceDeclaration(declaration.parent) &&
+					this.intrinsic(declaration.parent.name, 'promise') &&
+					['then', 'catch'].includes(declaration.name?.text);
+				const callback = reaction && actual.type?.getCallSignatures();
+				const output = declaration.typeParameters?.[index];
+				if (output && callback?.length === 1) {
+					const signature = callback[0], fn = signature.declaration;
+					const value = fn?.body && !fn.type
+						? this.returns(fn, new Map(result), new Set(seen))
+						: this.type(this.checker.getReturnTypeOfSignature(signature), result);
+					if (value) {
+						result.set(this.checker.getTypeAtLocation(output), this.promiseValue(value));
+						continue;
+					}
+				}
 				// Explicit undefined triggers the default and supplies no generic value evidence.
 				if (parameter.initializer) {
 					if (actual.kind === 'undefined') continue;
 					if (actual.kind === 'union') actual = this.union(actual.items.filter(item => item.kind !== 'undefined'));
 				}
 				this.infer(this.checker.getTypeAtLocation(parameter),actual,result);
+			}
+		}
+		if (this.machine && ts.isInterfaceDeclaration(declaration.parent) && this.intrinsic(declaration.parent.name, 'promise')) {
+			for (const parameter of declaration.typeParameters ?? []) {
+				const key = this.checker.getTypeAtLocation(parameter);
+				if (!result.has(key) && parameter.default)
+					result.set(key, this.type(this.checker.getTypeFromTypeNode(parameter.default), result));
 			}
 		}
 		return result;
@@ -286,7 +345,12 @@ export class SoundTypes {
 		else if(ts.isYieldExpression(node)&&node.asteriskToken&&node.expression){let owner=node.parent;while(owner&&!ts.isFunctionLike(owner))owner=owner.parent;result=this.iterationCompletion(this.expression(node.expression,bindings,seen),this.isAsync(owner));}
 		else if (ts.isIdentifier(node)) {
 			const declaration = this.symbol(node)?.valueDeclaration;
-			if (declaration && ts.isBindingElement(declaration)) {
+			const callbackSource = this.machine?.callbackReceivers?.get(declaration);
+			if (callbackSource && !seen.has(declaration)) {
+				// A callback's last argument aliases the receiver. Keep its
+				// inferred storage width for indexed writes and nested calls.
+				result = this.alias(this.expression(callbackSource, bindings, new Set([...seen, declaration])));
+			} else if (declaration && ts.isBindingElement(declaration)) {
 				result = this.bindingValue(declaration, bindings, seen) ?? checked;
 			} else if (declaration && ts.isVariableDeclaration(declaration) && ts.isForOfStatement(declaration.parent.parent)) {
 				result = this.iterationElement(this.expression(declaration.parent.parent.expression, bindings, seen),!!declaration.parent.parent.awaitModifier) ?? checked;
@@ -338,15 +402,24 @@ export class SoundTypes {
 			result=this.union([...selected,this.expression(node.right,bindings,seen)]);
 		} else if (ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && checked.kind !== 'string') {
 			const left = this.expression(node.left, bindings, seen), right = this.expression(node.right, bindings, seen);
-			result = left.kind === 'native' ? left : right.kind === 'native' ? right : checked;
+			// Use the same promoted result as the emitter. In particular an
+			// integer operand can participate in a floating operation.
+			const promoted = this.machine?.operations?.get(node)?.result;
+			if (promoted && promoted !== 'bool')
+				result = promoted === 'f64' ? { kind: 'number' } : { kind: 'native', name: promoted };
+			else result = left.kind === 'native' ? left : right.kind === 'native' ? right : checked;
 		} else if (ts.isPrefixUnaryExpression(node) && node.operator !== ts.SyntaxKind.ExclamationToken || ts.isPostfixUnaryExpression(node)) {
 			const operand = this.expression(node.operand, bindings, seen); result = operand.kind === 'native' ? operand : checked;
 		} else if (ts.isConditionalExpression(node)) result = this.union([this.expression(node.whenTrue, bindings, seen), this.expression(node.whenFalse, bindings, seen)]);
 		else if (ts.isAwaitExpression(node)) {
 			const promise = this.expression(node.expression, bindings, seen);
-			result = this.isPromise(promise) ? promise.args[0] ?? checked : checked;
+			result = this.isPromise(promise) ? promise.args[0] ?? checked :
+				promise.kind === 'native' ? promise : checked;
 		} else if (ts.isYieldExpression(node) && !node.asteriskToken) result = this.union([checked, { kind: 'undefined' }]);
-		else if (ts.isCallExpression(node)) {
+		else if (ts.isNewExpression(node) && this.machine?.inferredSets?.has(node)) {
+			const element = this.setElement(node);
+			result = element ? { ...checked, args: [element] } : checked;
+		} else if (ts.isCallExpression(node)) {
 			const signature = this.checker.getResolvedSignature(node), declaration = signature?.declaration, intrinsic = this.intrinsic(node.expression);
 			if (intrinsic?.kind === 'object-assign') { const target=this.expression(node.arguments[0],bindings,seen),fields=new Map();for(const argument of node.arguments){const value=this.expression(argument,bindings,seen);for(const symbol of value.type?.getProperties() ?? []){const field=this.property(value,symbol.name,argument);if(field)fields.set(symbol.name,field);}for(const [name,field]of value.fields ?? [])fields.set(name,field);}result={...checked,fields,nativeOrigin:target.nativeOrigin ?? null,fresh:target.fresh}; }
 			else if (intrinsic?.kind === 'number-conversion') result = { ...checked, kind: 'number' };
@@ -365,7 +438,8 @@ export class SoundTypes {
 				if (returnType) {
 					const effective = this.type(returnType, inferred);
 					// Resolved signatures handle conditional/mapped types; explicit generic references use our effective kinds.
-					if (this.needsEffective(effective) || [...inferred.values()].some(value=>this.needsEffective(value))) result = effective;
+					if (this.needsEffective(effective) || [...inferred.values()].some(value=>this.needsEffective(value)))
+						result = this.readonlyTupleContract(effective, checked);
 				} else if (declaration.asteriskToken) {
 					const yielded = [];
 					const visit = child => {
@@ -380,6 +454,12 @@ export class SoundTypes {
 					if (returned) result = this.isAsync(declaration) && this.isPromise(checked) ? { ...checked, args: [this.promiseValue(returned)] } : returned;
 				}
 			}
+		}
+		// The numeric pass knows which canonical promise producer ran and
+		// the actual representation after each implicit conversion.
+		const settled = this.machine?.projected?.get(node)?.awaited;
+		if (settled && this.isPromise(result)) {
+			result = { ...result, args: [settled === 'f64' ? { kind: 'number' } : { kind: 'native', name: settled }] };
 		}
 		this.inProgress.delete(node);
 		if (!bindings.size) this.expressionCache.set(node, result);
@@ -524,6 +604,38 @@ export class SoundTypes {
 		return asynchronous&&!protocol.asynchronous?this.promiseValue(yielded):yielded;
 	}
 
+	parameterContract(node, original, parameter, bindings) {
+		const checked = () => this.type(this.checker.getTypeOfSymbolAtLocation(parameter, node));
+		if (!original || ![...bindings.values()].some(value => this.needsEffective(value))) return checked();
+		// A declared primitive T is already exact in the SDK constructor.
+		// Preserve the checker's instantiated resolver overloads, including
+		// the conditional [] vs [value] rest tuple.
+		if (this.machine && ts.isNewExpression(node) && node.typeArguments?.length === 1 &&
+			this.intrinsic(node.expression, 'promise') &&
+			this.nativeKind(this.checker.getTypeFromTypeNode(node.typeArguments[0]))) return checked();
+		const target = this.type(this.checker.getTypeAtLocation(original), bindings);
+		return target.kind === 'unresolved' ? this.readonlyTupleContract(target, checked()) : target;
+	}
+
+	// SharedData<T> and Frozen<T> can map a fixed scalar tuple, or an array
+	// of these tuples, to its readonly view. Require the original checker
+	// type and identity of every scalar descriptor in that view. Coercions,
+	// variadic tuples, unions and widened fields keep the original checks.
+	readonlyTupleContract(target, resolved) {
+		if (!this.machine || target.kind !== 'unresolved' || !(target.type?.flags & ts.TypeFlags.Conditional) ||
+			target.args?.length !== 1) return target;
+		const input = target.args[0];
+		if (!input.type || input !== this.type(input.type)) return target;
+		const array = input.kind === 'array';
+		if (array && (resolved.kind !== 'array' || !resolved.readonly)) return target;
+		const tuple = array ? input.items[0] : input;
+		const view = array ? resolved.items[0] : resolved;
+		if (tuple?.kind !== 'tuple' || tuple.rest || !tuple.items.length ||
+			view?.kind !== 'tuple' || view.rest || !view.readonly || view.items.length !== tuple.items.length) return target;
+		return tuple.items.every((item, i) =>
+			['native', 'string', 'boolean'].includes(item.kind) && item === view.items[i]) ? resolved : target;
+	}
+
 	needsEffective(value, seen=new Set()) {
 		if(!value||seen.has(value))return false;seen.add(value);
 		return value.kind==='native'||value.nativeOrigin===null||[...(value.items??[]),...(value.args??[]),...[...(value.fields?.values()??[])].map(field=>field.value)].some(item=>this.needsEffective(item,seen));
@@ -580,6 +692,16 @@ export class SoundTypes {
 			if(source.kind==='boolean'&&source.literal===undefined)return this.assignable({kind:'boolean',literal:'true'},target,new Set(state),path,fresh) ?? this.assignable({kind:'boolean',literal:'false'},target,new Set(state),path,fresh);
 			const issues = target.items.map(part => this.assignable(source, part, new Set(state), path, fresh));
 			if (issues.some(issue => issue === undefined)) return;
+			if (source.kind === 'array' || source.kind === 'tuple') {
+				const iterable = target.items.findIndex(item => item.symbol?.name === 'Iterable' && this.trustedIntrinsics.has(item.symbol));
+				if (iterable >= 0) return issues[iterable];
+			}
+			// Optional callbacks include null and undefined as alternatives.
+			// Report the mismatched signature instead of the first empty arm.
+			if (source.type?.getCallSignatures().length) {
+				const fn = target.items.findIndex(item => item.type?.getCallSignatures().length);
+				if (fn >= 0) return issues[fn];
+			}
 			return issues[0];
 		}
 		if (source.kind === 'unknown') return path + 'unknown is forbidden; provide a concrete type or an explicit union';
@@ -687,7 +809,10 @@ export class SoundTypes {
 		}
 		const sourceCalls = source.type?.getCallSignatures() ?? [], targetCalls = target.type?.getCallSignatures() ?? [];
 		for (const targetCall of targetCalls) {
-			if (!sourceCalls.some(sourceCall => !this.signature(sourceCall, targetCall, source, target, new Set(state)))) return path + 'function parameters/return are incompatible or optional parameters were dropped';
+			let cause;
+			if (!sourceCalls.some(sourceCall => !(cause = this.signature(sourceCall, targetCall, source, target, new Set(state)))))
+				return path + 'function parameters/return are incompatible or optional parameters were dropped' +
+					(sourceCalls.length === 1 && cause ? ' (' + cause + ')' : '');
 		}
 		const sourceConstructs = source.type?.getConstructSignatures() ?? [], targetConstructs = target.type?.getConstructSignatures() ?? [];
 		for (const targetCall of targetConstructs) {
@@ -743,6 +868,8 @@ export class SoundTypes {
 	// TypeScript widens numeric defaults to number. Use the same inferred
 	// storage for direct callers and function-value compatibility checks.
 	parameterType(type, parameter) {
+		const receiver = this.machine?.callbackReceivers?.get(parameter);
+		if (receiver) return this.expression(receiver);
 		if (this.machine && parameter && !parameter.type &&
 			(parameter.initializer || this.machine.callbacks?.has(parameter.parent))) {
 			const kind = this.machine.bindings.get(parameter);
@@ -783,13 +910,23 @@ export class SoundTypes {
 			const a = sourceParameters[index], b = targetParameters[index];
 			let sourceType = this.type(this.checker.getTypeOfSymbolAtLocation(a, a.valueDeclaration ?? a.declarations[0]), sourceBindings);
 			sourceType = this.parameterType(sourceType, a.valueDeclaration);
-			const targetType = this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings);
+			let targetType = this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings);
+			if (this.machine && b.valueDeclaration?.initializer) targetType = this.parameterType(targetType, b.valueDeclaration);
 			const issue = this.assignable(targetType, sourceType, new Set(state), 'contravariant parameter: ');
 			if (issue) return issue;
 		}
 		let returnSource = this.type(this.checker.getReturnTypeOfSignature(source), sourceBindings);
 		if (!source.declaration?.type && source.declaration?.body && !source.declaration.asteriskToken) { const inferred = this.returns(source.declaration, sourceBindings); if (inferred) returnSource = this.isAsync(source.declaration) && this.isPromise(returnSource) ? {...returnSource, args:[this.promiseValue(inferred)]} : inferred; }
-		const returnTarget = this.type(this.checker.getReturnTypeOfSignature(target), targetBindings);
+		let returnTarget = this.type(this.checker.getReturnTypeOfSignature(target), targetBindings);
+		// TS widens an unannotated method's integer arithmetic to number.
+		// Compare the actual inferred machine width on both sides, including
+		// an inherited declaration checked against itself. Explicit f64 and
+		// method signatures without implementations keep their declared ABI.
+		const declared = target.declaration;
+		if (this.machine && returnTarget.kind === 'number' && !declared?.type && declared?.body && !declared.asteriskToken) {
+			const inferred = this.returns(declared, targetBindings);
+			if (inferred?.kind === 'native') returnTarget = inferred;
+		}
 		if (returnTarget.kind === 'void') return; // call sites must discard this result
 		return this.assignable(returnSource, returnTarget, new Set(state), 'return: ');
 	}

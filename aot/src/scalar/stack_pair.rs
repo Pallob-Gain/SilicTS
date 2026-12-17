@@ -94,7 +94,8 @@ pair_native_{pc}:
             writeln!(out, "  %stack_index_{pc} = load i32, ptr %r{source}
   %stack_value_{pc} = uitofp i32 %stack_index_{pc} to double").unwrap();
         } else {
-            writeln!(out, "  %stack_value_{pc} = load double, ptr %r{source}").unwrap();
+            let ty = kinds[source].llvm();
+            writeln!(out, "  %stack_value_{pc} = load {ty}, ptr %r{source}").unwrap();
         }
         if let Some((dest, input)) = saved {
             let ty = kinds[input].llvm();
@@ -104,14 +105,14 @@ pair_native_{pc}:
   store i1 true, ptr %dirty_{dest}", pc + 3).unwrap();
         }
         writeln!(out, "  ; silicts-pc {}
-  store double %stack_value_{pc}, ptr %r{result}
+  store {} %stack_value_{pc}, ptr %r{result}
   store i1 false, ptr %dirty_{result}
   %stack_pending_{pc} = load i32, ptr %pending
   %stack_charge_{pc} = add i32 %stack_pending_{pc}, {}
   store i32 %stack_charge_{pc}, ptr %pending
   br label %pc_{end}
 pair_checked_{pc}:
-  store i8 {CHECKED}, ptr %pair_state_{pc}", end - 1, end - pc).unwrap();
+  store i8 {CHECKED}, ptr %pair_state_{pc}", end - 1, kinds[result].llvm(), end - pc).unwrap();
     }
 }
 
@@ -122,13 +123,14 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
     let V { opcode: 3, a: receiver, b: owner, c: 0 } = op(first)? else { return None };
     let V { opcode: 3, a: key, b: source, c: 0 } = op(push - 1)? else { return None };
     let V { a: length, b, c, .. } = op(push)? else { return None };
+    let numeric = |kind: Kind| kind.numeric() || matches!(kind, Kind::Primitive(1..=9));
     if b != receiver || c != (1 << 16) + key + 1 || !a.pure[push - 1]
-        || !a.kinds[source].numeric() || a.kinds[source] != a.kinds[key]
+        || !numeric(a.kinds[source]) || a.kinds[source] != a.kinds[key]
     { return None; }
     // A compound assignment snapshots its left operand before pop().
     let saved = match op(push + 1)? {
         V { opcode: 3, a: dest, b: input, c: 0 } if a.pure[push + 1]
-            && a.kinds[input].numeric() && a.kinds[dest] == a.kinds[input] => Some((dest, input)),
+            && numeric(a.kinds[input]) && a.kinds[dest] == a.kinds[input] => Some((dest, input)),
         _ => None,
     };
     let pop = push + 3 + usize::from(saved.is_some());
@@ -136,9 +138,12 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
     if b != owner { return None; }
     let V { opcode: 0, a: fallback, .. } = op(pop - 1)? else { return None };
     let V { opcode: 55, a: result, b: 213, c } = op(pop)? else { return None };
+    // A native UInt32 is an exact subset of binary64. Every primitive
+    // list requires the same actual width on push, fallback and pop.
+    let lane = |k| if k == Kind::UInt32 { Kind::Number } else { k };
     if c != (2 << 16) + base || fallback != base + 1 || !a.pure[pop - 1]
-        || !a.kinds[fallback].numeric() || a.kinds[result] != Kind::Number
-        || verified_kind(f, result) != Some(Kind::Number) { return None; }
+        || lane(a.kinds[fallback]) != a.kinds[result] || lane(a.kinds[source]) != a.kinds[result]
+        || verified_kind(f, result) != Some(a.kinds[result]) { return None; }
     let temps = [receiver, key, length, base, fallback, result];
     for (i, r) in temps.iter().enumerate() {
         if *r < f.arity || *r == owner || *r == source || temps[..i].contains(r)
@@ -169,9 +174,18 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
                 if at != back && (at >= first || target != exit) { return None; }
             } else if (start + 1..=back).contains(&target) { return None; }
         }
-        if inside && ![first, push, pop - 2, pop].contains(&at)
+        // A captured list can share a function with an externally
+        // supplied count. Its checked comparison still runs on every
+        // iteration, outside the forwarded region. Neither the simple
+        // bound copy nor integer less-than can observe or mutate a list.
+        let checked_bound = at < first && match block.operation {
+            V { opcode: 3, c: 0, .. } => true,
+            V { opcode: 60, c, .. } => matches!(crate::primitive::decode(c), (5 | 6, 13, _)),
+            _ => false,
+        };
+        if inside && !checked_bound && ![first, push, pop - 2, pop].contains(&at)
             && (!a.pure[at] || !matches!(block.operation, Poll | Jump { .. } | Branch { .. }
-                | V { opcode: 0 | 4..=13, .. } | V { opcode: 3, c: 0, .. }))
+                | V { opcode: 0 | 4..=13 | 60, .. } | V { opcode: 3, c: 0, .. }))
         { return None; }
         for r in writes(block.operation).into_iter().flatten() {
             if inside && (r == owner || r == receiver && at != first || r == base && at != pop - 2)

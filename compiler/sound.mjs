@@ -329,7 +329,14 @@ class SoundValidator {
 		if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
 			const inferredBinding=ts.isVariableDeclaration(node.parent)&&ts.isBindingPattern(node.parent.name)&&!node.parent.type;
 			const contextual = inferredBinding || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : this.checker.getContextualType(node);
-			if (contextual) this.compare(node, this.types.type(contextual), node, 'Literal');
+			// checkCall already compared this literal with the instantiated
+			// Set<T> parameter. TS's original contextual Iterable<number>
+			// predates the constructor's machine-width projection.
+			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent)) {
+				const exact = this.options.machineReport && ts.isObjectLiteralExpression(node) &&
+					(contextual.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
+				this.compare(node, exact ?? this.types.type(contextual), node, 'Literal');
+			}
 		}
 		if (ts.isJsxExpression(node) && node.expression) {
 			const contextual = this.checker.getContextualType(node.expression);
@@ -583,7 +590,12 @@ class SoundValidator {
 			}
 		} else {
 			const left = this.types.expression(node.left), right = this.types.expression(node.right);
-			if (!this.options.machineReport?.operations?.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
+			// The emitter concatenates a numeric RHS only for a proven string
+			// destination. A number += string must still fail the write check.
+			const concat = this.options.machineReport && op === ts.SyntaxKind.PlusEqualsToken && left.kind === 'string' &&
+				(this.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.StringLike) &&
+				(this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.StringLike);
+			if (!concat && !this.options.machineReport?.operations?.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
 				this.error(node, SOUND_CODES.assignment, 'Compound arithmetic requires the same native numeric kind; convert explicitly');
 		}
 		if (ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'length' && this.isArray(node.left.expression)) {
@@ -622,6 +634,9 @@ class SoundValidator {
 		if (this.options.machineReport?.operations?.has(node)) return;
 		if (![ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken,ts.SyntaxKind.AmpersandToken,ts.SyntaxKind.BarToken,ts.SyntaxKind.CaretToken,ts.SyntaxKind.LessThanLessThanToken,ts.SyntaxKind.GreaterThanGreaterThanToken,ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(node.operatorToken.kind)) return;
 		const left = this.types.expression(node.left), right = this.types.expression(node.right);
+		if (this.options.machineReport &&
+			(node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken || node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) &&
+			[left, right].some(t => t.kind === 'undefined' || t.kind === 'null')) return;
 		if (node.operatorToken.kind === ts.SyntaxKind.PlusToken && [left, right].some(value =>
 			value.kind === 'string' || value.kind === 'union' && value.items.every(item => item.kind === 'string'))) return;
 		if (left.kind !== 'native' && right.kind !== 'native') return;
@@ -641,7 +656,10 @@ class SoundValidator {
 		if (this.options.machineReport && !owner.type && !hasModifier(owner, ts.SyntaxKind.AsyncKeyword) &&
 			(ts.isArrowFunction(owner) || ts.isFunctionExpression(owner))) {
 			const target = this.checker.getContextualType(owner);
-			const signatures = target && this.checker.getNonNullableType(target).getCallSignatures();
+			// Uncontextualized arrows have no declared return boundary.
+			// The numeric pass assigns their inferred machine result.
+			if (!target) return;
+			const signatures = this.checker.getNonNullableType(target).getCallSignatures();
 			if (signatures?.length === 1 && this.checker.getReturnTypeOfSignature(signatures[0]).flags & ts.TypeFlags.Void)
 				return { kind: 'void' };
 		}
@@ -650,7 +668,15 @@ class SoundValidator {
 			const parameter = declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'))[index];
 			const bindings=this.types.callBindings(call), resolved=this.checker.getResolvedSignature(call)?.parameters[index];
 			const type = resolved && ![...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.checker.getTypeOfSymbolAtLocation(resolved,call) : parameter && this.checker.getTypeAtLocation(parameter);
-			const signature = type?.getCallSignatures()[0];
+			// With callbacks.push(() => v), the rest slot is an array
+			// of functions, not the callback itself. Select its declared
+			// element before testing the callback's result type.
+			const rest = resolved?.valueDeclaration?.dotDotDotToken && this.checker.getTypeOfSymbolAtLocation(resolved, call);
+			const callback = rest ? this.checker.isArrayType(rest) ? this.checker.getTypeArguments(rest)[0]
+				: this.checker.getIndexTypeOfType(rest, ts.IndexKind.Number) : type;
+			// Promise reaction operands include null and undefined. Obtain the
+			// actual callback signature before instantiating its result.
+			const signature = callback && this.checker.getNonNullableType(callback).getCallSignatures()[0];
 			if (signature) { let returned=this.checker.getReturnTypeOfSignature(signature);if(hasModifier(owner,ts.SyntaxKind.AsyncKeyword))returned=this.checker.getPromisedTypeOfPromise(returned) ?? returned;return this.types.type(returned,bindings); }
 		}
 		const signature = this.checker.getSignatureFromDeclaration(owner);
@@ -748,6 +774,23 @@ class SoundValidator {
 			if (issue) return issue;
 		}
 	}
+	// The minimal SDK library can give a push argument a contextual
+	// `any` despite an exact instantiated rest parameter. Check the literal
+	// again against that element, only after proving receiver identity.
+	// An inferred union including the new value is never proof of T.
+	arrayPushLiteral(node) {
+		const call = node.parent;
+		if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)) return;
+		const signature = this.checker.getResolvedSignature(call), method = signature?.declaration;
+		if (method?.name?.text !== 'push' || !method.parameters[0]?.dotDotDotToken ||
+			!this.types.intrinsic(method.parent.name, 'array-constructor') ||
+			!this.types.intrinsic(method.name, 'declaration') || signature.parameters.length !== 1) return;
+		const array = this.types.expression(call.expression.expression);
+		const rest = this.types.type(this.checker.getTypeOfSymbolAtLocation(signature.parameters[0], call));
+		if (array.kind !== 'array' || array.readonly || rest.kind !== 'array') return;
+		const element = this.types.element(rest);
+		if (element.kind === 'object' && element.type && element === this.types.element(array)) return element;
+	}
 	checkCall(node) {
 		if(ts.isCallExpression(node))this.checkDecoratorInitialization(node);
 		const intrinsic = this.types.intrinsic(node.expression), signature = this.checker.getResolvedSignature(node);
@@ -798,7 +841,7 @@ class SoundValidator {
 				if (index >= signature.parameters.length && !declaration?.dotDotDotToken) continue;
 				const originalParameters=signature.declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'));
 				const original = originalParameters?.[Math.min(index,originalParameters.length-1)];
-				let target = original && [...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.types.type(this.checker.getTypeAtLocation(original), bindings) : this.types.type(this.checker.getTypeOfSymbolAtLocation(parameter, node));
+				let target = this.types.parameterContract(node, original, parameter, bindings);
 				if (declaration?.dotDotDotToken) target = target.kind==='tuple'?target.items[index-(signature.parameters.length-1)] ?? {kind:'never'}:this.types.element(target);
 				// Parameter-body types exclude undefined after a default runs; callers may still supply it.
 				else target = this.types.parameterType(target, declaration);
@@ -810,7 +853,7 @@ class SoundValidator {
 						const parameterDeclaration=destination?.valueDeclaration ?? destination?.declarations?.[0];
 						if(!destination || position>last && !parameterDeclaration?.dotDotDotToken)return;
 						const original=signature.declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name)&&item.name.text==='this'))[Math.min(position,last)];
-						let expected=original && [...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.types.type(this.checker.getTypeAtLocation(original),bindings) : this.types.type(this.checker.getTypeOfSymbolAtLocation(destination,node));
+						let expected = this.types.parameterContract(node, original, destination, bindings);
 						if(parameterDeclaration?.dotDotDotToken)expected=expected.kind==='tuple'?expected.items[position-last] ?? {kind:'never'}:this.types.element(expected);
 						else expected=this.types.parameterType(expected,parameterDeclaration);
 						const stored = parameterDeclaration?.dotDotDotToken ? this.types.spreadItem(argument, item) : item;

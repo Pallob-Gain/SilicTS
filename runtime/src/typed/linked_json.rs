@@ -165,6 +165,10 @@ impl FixedJsonSchema {
 #[cfg(not(target_os = "espidf"))]
 impl FixedJsonSchema {
     pub fn registration(wire: &[u8], start: usize) -> crate::Result<String> {
+        Self::registration_with_encoding(wire, start, false)
+    }
+
+    pub fn registration_with_encoding(wire: &[u8], start: usize, encode: bool) -> crate::Result<String> {
         use std::fmt::Write;
         let schema = Schema::from_wire(Cow::Owned(wire.to_vec()))?;
         let mut at = 0;
@@ -181,7 +185,7 @@ impl FixedJsonSchema {
             Ok(format!("S::text(FIXED_IMAGE, {offset}, {len})"))
         };
         let mut rows = String::new();
-        for node in &*schema.nodes {
+        for (index, node) in schema.nodes.iter().enumerate() {
             let entry = match node {
                 Node::Any => "Any".into(),
                 Node::Bool => "Bool".into(),
@@ -226,7 +230,13 @@ impl FixedJsonSchema {
                     let direct = obj.direct.as_ref().map(|d|
                         (d.key_bytes, d.shape_len, d.required_count, d.alternate.is_some()));
                     let layout = if layout.is_empty() { "None".into() } else {
-                        format!("{{\n            static FIELDS: &[uvm_runtime::aot::FixedField] = &[\n{layout}            ];\n            static LAYOUT: uvm_runtime::aot::FixedLayout = uvm_runtime::aot::FixedLayout::new(FIELDS);\n            Some(&LAYOUT)\n        }}")
+                        let init = obj.layout.as_ref().filter(|_| encode && index + 1 == schema.nodes.len())
+                            .and_then(|plan| {
+                                let fields: Vec<_> = plan.fields().iter()
+                                    .map(|f| (f.key.to_string(), f.kind)).collect();
+                                crate::aot::FixedEncoder::registration(&fields, "FIELDS", 0)
+                            }).unwrap_or_else(|| "uvm_runtime::aot::FixedLayout::new(FIELDS)".into());
+                        format!("{{\n            static FIELDS: &[uvm_runtime::aot::FixedField] = &[\n{layout}            ];\n            static LAYOUT: uvm_runtime::aot::FixedLayout = {init};\n            Some(&LAYOUT)\n        }}")
                     };
                     format!("Object {{ fields: &[\n{fields}        ], direct: {direct:?}, layout: {layout} }}")
                 }

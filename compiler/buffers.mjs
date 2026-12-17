@@ -100,7 +100,17 @@ export class BufferLanguage {
 			const element = elements[i];
 			fn.assertType(element, 'number');
 			fn.emit(OP.CONST, index, this.compiler.constant({ primitive: 6, bits: String(i) }, node));
-			fn.emit(OP.MOVE, value, fn.expression(element, primitiveKind));
+			// The machine allocator keeps scalar definitions separate for range
+			// proofs. Emit each folded constant directly in the reusable store
+			// window, retaining the exact width selected by numeric lowering.
+			const pc = fn.instructions.length, next = fn.registers;
+			const input = fn.expression(element, primitiveKind);
+			const instruction = fn.instructions[pc];
+			if (input === next && fn.registers === next + 1 && fn.instructions.length === pc + 1 &&
+				instruction[0] === OP.CONST && instruction[1] === input) {
+				instruction[1] = value;
+				fn.registers = next;
+			} else fn.emit(OP.MOVE, value, input);
 			fn.emit(OP.BUFFER_OP, ignored, 8, (3 << 16) | base);
 		}
 		return result;

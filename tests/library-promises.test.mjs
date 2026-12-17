@@ -44,7 +44,7 @@ const ready=Promise.resolve(2);
 const chain=ready.then(value=>{console.log('then',value);return Promise.resolve(value+3);});
 ready.then(value=>console.log('sibling',value));console.log('sync');
 console.log('value',await chain);
-const thrown=Promise.resolve(1).then(():number=>{throw new Error('callback');},()=>{console.log('wrong handler');return 0;});
+const thrown=Promise.resolve(1).then(():int=>{throw new Error('callback');},()=>{console.log('wrong handler');return 0;});
 console.log('caught',await thrown.catch(error=>error.message));
 console.log('missing',await Promise.resolve(7).then(),await Promise.resolve().then(value=>value===undefined));
 console.log('recover',await Promise.reject(new Error('no')).catch(reason=>reason.message+'!'));
@@ -59,19 +59,19 @@ console.log('later',await Promise.resolve(3).finally(()=>Promise.reject(new Erro
 `));
 test('Promise combinators register all inputs and preserve array order, rejection reasons and empty cases',()=>compare(`
 async function values(){
-const slow=new Promise<number>(resolve=>setTimeout(()=>resolve(9),2));
-console.log('all',(await Promise.all([slow,Promise.resolve(2),3])).join(','));
-console.log('race',await Promise.race<Promise<number>[]>([Promise.resolve(4),Promise.resolve(5)]));
-console.log('reject',await Promise.all([Promise.resolve(1),Promise.reject(new Error('failure'))]).catch(error=>error.message));
+const slow=new Promise<int>(resolve=>setTimeout(()=>resolve(9),2));
+console.log('all',(await Promise.all([slow,Promise.resolve<int>(2),3])).join(','));
+console.log('race',await Promise.race<Promise<int>[]>([Promise.resolve(4),Promise.resolve(5)]));
+console.log('reject',await Promise.all([Promise.resolve<int>(1),Promise.reject(new Error('failure'))]).catch(error=>error.message));
 }
 async function outcomes(){
-const results=await Promise.allSettled([Promise.resolve(1),Promise.reject(new Error('bad'))]);
+const results=await Promise.allSettled([Promise.resolve<int>(1),Promise.reject(new Error('bad'))]);
 console.log(results[0].status,results[1].status);
 if(results[0].status==='fulfilled')console.log('fulfilled',results[0].value);
 if(results[1].status==='rejected')console.log('rejected',results[1].reason.message);
 }
 async function first(){
-console.log('any',await Promise.any<Promise<number>[]>([Promise.reject<number>(new Error('first')),Promise.resolve(8)]));
+console.log('any',await Promise.any<Promise<int>[]>([Promise.reject<int>(new Error('first')),Promise.resolve(8)]));
 try{await Promise.any([Promise.reject(new Error('left')),Promise.reject(new Error('right'))]);}catch(error){if(error instanceof AggregateError)console.log(error.name,error.errors.map(item=>item.message).join(','));}
 }
 async function empty(){
@@ -83,16 +83,16 @@ await values();await outcomes();await first();await empty();
 `));
 test('Promise reactions preserve undefined receivers, self-resolution errors and immediate combinator rejection handling',()=>compare(`
 async function callbacks(){
-function receiver(this:undefined,value:number){return this===undefined&&value===1;}
+function receiver(this:undefined,value:int){return this===undefined&&value===1;}
 console.log('receiver',await Promise.resolve(1).then(value=>receiver.call(undefined,value)));
-console.log('second error',await Promise.reject(new Error('first')).catch(():number=>{throw new Error('second');}).catch(error=>error.message));
-let cycle:Promise<number>;cycle=Promise.resolve(1).then(()=>cycle);
+console.log('second error',await Promise.reject(new Error('first')).catch(():int=>{throw new Error('second');}).catch(error=>error.message));
+let cycle:Promise<int>;cycle=Promise.resolve(1).then(()=>cycle);
 console.log('cycle',await cycle.catch(error=>error.name));
 }
 async function immediate(){
-const later=new Promise<number>((resolve,reject)=>setTimeout(()=>reject(new Error('later')),2));
+const later=new Promise<int>((resolve,reject)=>setTimeout(()=>reject(new Error('later')),2));
 console.log('early',await Promise.all([Promise.reject(new Error('early')),later]).catch(reason=>reason.message));
-console.log('undefined',await Promise.race<readonly (Promise<number>|undefined)[]>([undefined,Promise.resolve(9)]));
+console.log('undefined',await Promise.race<readonly (Promise<int>|undefined)[]>([undefined,Promise.resolve(9)]));
 }
 await callbacks();await immediate();
 `));

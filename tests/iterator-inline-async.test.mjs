@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
 import { compileSourceArtifact } from '../compiler/index.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
@@ -21,6 +22,8 @@ async function check(t, source, functionName = 'consume') {
 	const base = instructionOffset(binary, id);
 	const ops = Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => binary[base + pc * 8]);
 
+	const primitives = ops.flatMap((op, pc) => op === OP.PRIMITIVE ? [binary[base + pc * 8 + 5]] : []);
+	Object.defineProperty(ops, 'primitives', { value: primitives });
 	const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
 	const oracle = spawnSync(process.execPath, ['--input-type=module', '-e', js.outputText],
 		{ encoding: 'utf8', windowsHide: true, timeout: 5000 });
@@ -189,14 +192,14 @@ async function consume() {
 	const stream = {
 		[Symbol.asyncIterator]() {
 			let index = 0;
-			return { async next(): Promise<IteratorResult<i32, i32>> {
+			return { async next(): Promise<IteratorResult<f32, i32>> {
 				const n = index++;
 				if ((n === 0 || ++guards > 0) && n < 2) {
 					const base: i32 = ++effects;
-					return { done: false, value: base ** 2 / 2 };
+					return { done: false, value: base ** 2 / 2.0 };
 				}
 				const remainder = ++effects % 3;
-				if (n === 2) return { value: remainder };
+				if (n === 2) return { value: remainder * 1.5 };
 				return { done: true, value: ++effects };
 			} };
 		}
@@ -209,7 +212,7 @@ console.log('caller');
 await pending;
 `);
 	assert.equal(ops.filter(op => op === OP.AWAIT).length, 1);
-	assert.ok(ops.includes(OP.DIV) && ops.includes(OP.MOD));
+	assert.ok(ops.primitives.includes(MACHINE_OP.DIV) && ops.primitives.includes(MACHINE_OP.MOD));
 	for (const op of [OP.CLOSURE, OP.INVOKE_METHOD, OP.CELL, OP.STRUCT_NEW]) assert.ok(!ops.includes(op));
 });
 
@@ -326,7 +329,7 @@ try { alternate.throw(new Error('stop')); } catch(e) { console.log(e.message); }
 	const generator = ir.split(/\ndefine /).find(body => body.includes('call i32 @uvm_aot_generator_yield('));
 	assert.ok(generator);
 	assert.match(generator, /call i32 @uvm_aot_generator_start\(/);
-	assert.match(generator, /%scalar_\d+ = fadd double /);
+	assert.match(generator, /%primitive_\d+ = fadd double /);
 	assert.match(generator, /%scalar_\d+ = fcmp oeq double /);
 	assert.match(generator, /%restore_\d+_/);
 }));
@@ -356,8 +359,8 @@ console.log('end');
 	assert.ok(spill > probe.index);
 	assert.ok(ir.indexOf('%flushed_status_' + pc + '_' + input + ' =', spill) > spill);
 	assert.ok(ir.includes('store i1 true, ptr %dirty_' + result));
-	assert.match(ir, new RegExp('%await_bits_' + pc + ' = load (double|i32), ptr %r' + input + '\\b'));
-	assert.match(ir, new RegExp('store double %await_(?:bits|number)_' + pc + ', ptr %r' + result + '\\b'));
+	assert.match(ir, new RegExp('%await_bits_' + pc + ' = load i32, ptr %r' + input + '\\b'));
+	assert.match(ir, new RegExp('store i32 %await_bits_' + pc + ', ptr %r' + result + '\\b'));
 }));
 
 test('a scalar-only frame skips the empty release sweep across distinct ready sites',
@@ -476,7 +479,7 @@ console.log('finished');
 `, ['started', '130816 512', 'finished'], ir => {
 	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 2\)/.exec(ir);
 	assert.ok(probe, 'expected an effect-free ready checkpoint');
-	assert.match(ir, /%scalar_\d+ = add i32 /);
+	assert.match(ir, /%primitive_\d+ = add i32 /);
 	assert.doesNotMatch(ir, /%restore_\d+_roundtrip/);
 	const [, pc, flag] = probe;
 	const spill = ir.indexOf('spill_' + pc + ':', probe.index);

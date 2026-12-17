@@ -183,11 +183,27 @@ export class LibraryLanguage {
 		const { node, keys, sites } = plan;
 		// Only erased, copy-only constructors have no prototype work,
 		// side effects or class-initialization check left at the new site.
-		if (!ts.isObjectLiteralExpression(node) && !heap.layouts.has(node)) return false;
-		const slots = this.recordValues(fn, node, keys);
+		let slots;
+		if (plan.sources) {
+			this.checkArguments(node);
+			const args = node.arguments.map(arg => {
+				this.compiler.assertRuntimeValue(arg);
+				return fn.expression(arg);
+			});
+			slots = new Map();
+			for (const [i, { value, index, tag }] of plan.sources.entries()) {
+				const slot = fn.register(value);
+				copyField(fn, slot, index === undefined ? fn.expression(value) : args[index], tag, value);
+				slots.set(keys[i], slot);
+			}
+		} else {
+			if (!ts.isObjectLiteralExpression(node) && !heap.layouts.has(node)) return false;
+			slots = this.recordValues(fn, node, keys);
+		}
 		fn.recordSlots ??= new Map();
 		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
-		for (const [call] of plan.projected) fn.recordSlots.set(call, slots);
+		for (const [call, projection] of plan.projected)
+			fn.recordSlots.set(projection?.signature ? call.arguments[0] : call, slots);
 		// Only skip alias declarations after the root really was promoted.
 		// A failed layout reservation must leave the original object live.
 		for (const alias of plan.aliases) (fn.promotedAliases ??= new Set()).add(alias);
@@ -230,7 +246,7 @@ export class LibraryLanguage {
 			const slots = fn.recordSlots?.get(arg);
 			if (slots) return slots;
 			const heap = this.compiler.typedHeap;
-			if (!fn.fixedRegisters && heap.sealed.has(arg)) {
+			if (!fn.fixedRegisters && heap?.sealed.has(arg)) {
 				if (ts.isObjectLiteralExpression(arg))
 					return this.recordValues(fn, arg, arg.properties.map(field => field.name.text));
 				if (heap.layouts.has(arg))
@@ -255,7 +271,10 @@ export class LibraryLanguage {
 		const slots = fn.recordSlots?.get(node);
 		// Read the receiver once, including a possible TDZ check on a cell.
 		const object = slots ? undefined : fn.expression(plan.receiver ?? node.arguments[0]);
-		const args = plan.receiver ? node.arguments.map(arg => fn.expression(arg)) : [];
+		// Evaluate every argument once before any field read. In particular,
+		// a later argument can mutate one of the record's fields.
+		const args = ts.isCallExpression(node) ? node.arguments.map((arg, i) =>
+			i || plan.receiver ? fn.expression(arg) : object) : [];
 		const read = ({ key, kind, arg, literal }) => {
 			if (arg !== undefined) return args[arg];
 			if (literal !== undefined) return fn.loadConstant(literal, node);
@@ -264,6 +283,18 @@ export class LibraryLanguage {
 			else fn.emit(OP.FIELD_GET, result, object, (kind << 16) | this.compiler.constant(key, node), node);
 			return result;
 		};
+		if (plan.result) {
+			const previous = fn.expressionValues, values = new Map(previous);
+			const loaded = new Map();
+			for (const [expr, index] of plan.args) values.set(expr, args[index]);
+			for (const [expr, field] of plan.reads) {
+				if (!loaded.has(field.key)) loaded.set(field.key, read(field));
+				values.set(expr, loaded.get(field.key));
+			}
+			fn.expressionValues = values;
+			try { return fn.expression(plan.result); }
+			finally { fn.expressionValues = previous; }
+		}
 		const left = read(plan.left);
 		if (!plan.right) return left;
 		const right = read(plan.right), result = fn.register(node);
@@ -1028,6 +1059,14 @@ export class LibraryLanguage {
 		if (plan.dataSites) {
 			fn.jsonDataSites ??= new Set();
 			for (const site of plan.dataSites) fn.jsonDataSites.add(site);
+		}
+		if (!resultForm && plan.kind !== undefined) {
+			// The decoder operation has a dynamic result. Check its scalar
+			// representation once for every subsequent alias and use.
+			const dest = fn.register(node);
+			const rep = plan.kind === 'boolean' ? REP.BOOL : plan.kind ? REP.U8 + plan.kind - 1 : REP.NUMBER;
+			fn.emit(OP.UNBOX, dest, value, rep, node);
+			return dest;
 		}
 		return value;
 	}

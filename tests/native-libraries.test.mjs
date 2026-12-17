@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { compileSource } from '../compiler/index.mjs';
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { bindLibrary, nativeRegistryForProject, prepareNativeBuild, versionMatches } from '../tools/libraries.mjs';
 import { sdkLibraries } from '../compiler/libraries.mjs';
@@ -162,7 +163,7 @@ test('bind CLI forwards repeatable deployment targets and rejects unknown target
 	} finally { removeTargetFixture(directory); }
 });
 
-test('Clang bindings execute real C++ code through compiled UVM9 native imports',{
+test('Clang bindings execute real C++ code through ABI1 native imports in a current package',{
 	skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false,timeout:180000,
 },async t=>{
 	assert.ok(clang,missing);fs.mkdirSync(path.join(root,'out'),{recursive:true});
@@ -203,10 +204,14 @@ void State::dispose() { count = 0; }
 		const empty=await prepareNativeBuild(directory,{target:'esp32s3',directory:path.join(directory,'unused'),usedImports:[]});
 		assert.deepEqual(empty.sources,[]);
 		await assert.rejects(prepareNativeBuild(directory,{target:'esp32s3',directory:path.join(directory,'unsupported'),usedImports:[manifest.exports[0].id]}),/no esp32s3 native implementation/);
-		const source=`import {increment,length,positive,byte,dispose} from '@uvm-libs/sample';
+		const source=`import {increment,length,positive,byte,dispose} from '@silicts-libs/sample';
 console.log('calls',increment(1),increment(2),length('native'),positive(-1),byte(255));
 dispose(); console.log('explicit dispose',increment(4));`;
-		const input=path.join(directory,'sample.uvm');fs.writeFileSync(input,compileSource(source,{fileName:path.join(directory,'main.ts'),target:'desktop'}));
+		const input=path.join(directory,'sample.uvm');
+		const binary=compileSource(source,{fileName:path.join(directory,'main.ts'),target:'desktop'});
+		assert.equal(binary.toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);
+		assert.equal(binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
+		fs.writeFileSync(input,binary);
 		const app=await buildAot({input,output:path.join(directory,process.platform==='win32'?'sample.exe':'sample.native'),clang,projectRoot:directory},{quiet:true});
 		const result=spawnSync(app.output,[],{input:'reset\ndispose\nreset\nquit\n',encoding:'latin1',windowsHide:true,timeout:10000});
 		assert.equal(result.status,0,result.stderr);

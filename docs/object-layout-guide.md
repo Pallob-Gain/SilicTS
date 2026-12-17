@@ -14,6 +14,25 @@ rendering. Neither boundary changes ordinary argument passing or network wire
 formats. See [native replies](native-async-guide.md#typed-metadata-replies) and
 [SSR snapshots](ssr-guide.md).
 
+## Fixed JSON readers and writers
+
+The firmware builder can generate an ordered reader for a verified flat
+schema. It checks each UTF-8 key and scans integers up to 32 bits using
+32-bit arithmetic. A miss returns to the full decoder for validation,
+diagnostics, and any required object construction.
+
+For `JSON.stringify`, AOT follows verified record types, local construction,
+and direct `JSON.parse<T>` results through copies. An ordered layout of up
+to eight fields can receive a generated writer. The output path borrows
+the live descriptor and its payload together. It reads scalar fields at
+their native widths and visits reference fields recursively. Floating-point
+output uses the original precision and appends to the output string.
+
+A changed shape, an index-like key, or a key requiring escapes keeps ordinary
+enumeration. Larger ordered records use a shared writer. All paths preserve
+key order, string escaping, cycle detection, nesting limits and byte limits.
+These choices require no new package section.
+
 ## Packed scalar records
 
 UVM34 can carry a checked layout hint for an eligible plain object literal.
@@ -167,8 +186,12 @@ does not authorize a rewrite. An independent AOT verifier follows the
 physical register definitions to a fresh record, checks the old destination
 is empty, ensures the copy has one adjacent scalar reader, and checks
 physical lifetime through reuse or return. The original instruction and
-source position remain charged. A join, handler, possible suspension,
-unresolved owner, traced read or conflicting release keeps the normal copy.
+source position remain charged. A function may branch elsewhere. Allocation,
+any aliases, the copy, the read and physical expiry must remain inside one
+single-entry block. A jump into the copy or reader, including a backedge,
+invalidates the proof. Outside the entry block a release mask on the copy
+must also prove the old temporary empty. Handlers, possible suspension,
+unresolved owners, traced reads or conflicting releases keep the normal copy.
 
 Only after the audit, parity and hardware gates pass should a production
 builder opt in by running `node tools/check-ownership-asan.mjs --enable`.

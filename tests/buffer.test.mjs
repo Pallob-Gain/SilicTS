@@ -50,16 +50,20 @@ test('ArrayBuffer views share storage while typed-array slices and constructors 
 test('numeric typed-array conversion matches JavaScript including clamping and float32 rounding', () => compare(`
 	function integers(){const a=new Int8Array([-129,-1,127,128,257]);const b=new Uint16Array([-1,65536,1.9]);console.log(a.join(),b.join());
 		const c=new Int32Array([2147483648,4294967295]);const d=new Uint32Array([-1,4294967296]);console.log(c.join(),d.join());}
-	function floats(){const a=new Uint8ClampedArray([-2,0.5,1.5,2.5,3.5,300]);const b=new Float32Array([1.1,3.5]);const c=new Float64Array([1.1]);console.log(a.join(),b[0],b[1],c[0]);}
+	function floats(){const a=new Uint8ClampedArray([-2,0.5,1.5,2.5,3.5,300]);const b=new Float32Array([1.1,3.5]);const c=new Float64Array([1.1]);console.log(a.join(),new DataView(b.buffer).getUint32(0,true),b[1],c[0]);}
 	integers();floats();
 `));
 
-test('indexed writes evaluate receiver and index once before RHS, and return the unconverted value', () => compare(`
+test('indexed writes evaluate receiver and index once before RHS and return the stored machine value', () => {
+	const result = run(`
 	const bytes=new Uint8Array(3);let calls=0;let index=0;
 	function get(){calls++;return bytes;}function next(){return index++;}function value(){console.log('rhs',calls,index);return 300;}
 	console.log('assignment',get()[next()]=value());console.log('compound',get()[next()]+=258);
 	console.log('post',get()[0]++,'pre',++get()[1]);console.log(bytes.join(),calls,index);
-`));
+	`);
+	assert.equal(result.status, 0, result.stderr);
+	assert.deepEqual(result.logs, ['rhs 1 1', 'assignment 44', 'compound 2', 'post 44 pre 3', '45,3,0 4 2']);
+});
 
 test('overlapping set, copyWithin, reverse, subarray and large literal initialization work', () => {
 	compare(`const a=Uint16Array.of(1,2,3,4,5);a.set(a.subarray(0,3),1);console.log(a.join('-'));a.copyWithin(0,2,5);a.reverse();console.log(a.join(),a.at(-1),Uint16Array.BYTES_PER_ELEMENT,a.BYTES_PER_ELEMENT);
@@ -97,17 +101,25 @@ test('serial receive buffers remain immutable and can be copied into mutable UAR
 	assert.throws(() => compile(source.replace('const copy=Buffer.from(received);', 'received[0]=0;const copy=Buffer.from(received);')), /only permits reading|read.only/);
 });
 
-test('out-of-range indexed access follows JavaScript while explicit accessors trap and clean up', () => {
-	const normal = run(`const b=new Uint8Array(1);b[2]=4;console.log(b[2]===undefined,b[0]);`);
+test('out-of-range .at returns undefined while direct reads, writes and DataView trap', () => {
+	const normal = run(`const b=new Uint8Array(1);console.log(b.at(2)===undefined,b[0]);`);
 	assert.equal(normal.status, 0, normal.stderr); assert.deepEqual(normal.logs, ['true 0']);
+	for (const op of ['console.log(b[i])', 'b[i]=4']) {
+		const bad = run(`function access(i:i32){const b=new Uint8Array(1);${op};}access(2);`);
+		assert.equal(bad.status, 1, bad.stderr); assert.equal(bad.replies[0].faulted, true);
+	}
 	const fault = run(`try { new DataView(new ArrayBuffer(1)).getUint32(0); } catch(error) { console.log('caught'); } finally {console.log('finally');}`);
 	assert.equal(fault.status, 1); assert.equal(fault.replies[0].faulted, true); assert.deepEqual(fault.logs, []);
 });
 
 test('unsupported binary-memory operations and transitive mutable bindings fail explicitly', () => {
-	assert.throws(() => compile(`const a=[1,2];Buffer.from(a);`), /Unsupported|unsupported|Buffer.from/);
-	assert.throws(() => compile(`const a=[1,2];new Uint8Array(a);`), /Dynamic ordinary array/);
-	assert.throws(() => compile(`const a=[1,2];Uint8Array.from(a);`), /Dynamic ordinary array/);
+	assert.throws(() => compile(`const a:u8[]=[1,2];Buffer.from(a);`), /Dynamic ordinary array/);
+	// Element copies convert to the destination width. Reject incompatible
+	// source elements and keep the conversion behavior for numeric sources.
+	compare(`const a=[257,258];const b=new Uint8Array(a),c=Uint8Array.from(a);console.log(b.join(),c.join());`);
+	assert.throws(() => compile(`const a=['x'];new Uint8Array(a);`), /numeric|assignable|overload/);
+	assert.throws(() => compile(`const a=['x'];Uint8Array.from(a);`), /numeric|assignable|overload/);
+	compare(`const a:u8[]=[1,2];const b=new Uint8Array(a),c=Uint8Array.from(a);a[0]=3;console.log(b.join(),c.join());`);
 	assert.throws(() => compile(`const b=new BigInt64Array(4);`), /Cannot find name.*BigInt64Array/);
 	compare(`const Buffer={alloc:()=>1};console.log(Buffer.alloc());`);
 	assert.throws(() => compile(`function fill(offsetOrEncoding:i32|'utf8'){Buffer.alloc(4).fill('x',offsetOrEncoding);}fill(1);`), /statically known string or numeric/);

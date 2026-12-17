@@ -10,7 +10,7 @@ import { OP } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-// Compare with the pre-layout implementation on the same input and reset.
+// Compare unpruned and production builds on the same input and reset.
 async function compare(t, source, expected) {
 	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
@@ -18,9 +18,9 @@ async function compare(t, source, expected) {
 	const dir = await mkdtemp(resolve('out', 'retained-helpers-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
-	for (const packageVersion of [37, 38]) {
+	for (const prune of [false, true]) {
 		const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-			fileName: 'retained-helpers.ts', packageVersion,
+			fileName: 'retained-helpers.ts', prune,
 		});
 		await writeFile(input, binary);
 		const run = spawnSync(runtime, [input, '--typed-debug'], { input: 'reset\nquit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
@@ -30,9 +30,9 @@ async function compare(t, source, expected) {
 		assert.equal(frames.length, 2);
 		for (const frame of frames) {
 			assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-			assert.deepEqual(frame.logs, expected, 'UVM' + packageVersion);
+			assert.deepEqual(frame.logs, expected, prune ? 'pruned' : 'unpruned');
 		}
-		if (packageVersion === 37) continue;
+		if (!prune) continue;
 		function count(name, op, operand) {
 			const start = instructionOffset(binary, functions.find(f => f.name === name).id);
 			let total = 0;
@@ -48,16 +48,16 @@ async function compare(t, source, expected) {
 }
 
 const family = `
-	interface Reader { label:string; n:number; read(d:number):number; }
-	class Base {constructor(public n:number, public label:string){} read(d:number){return this.n+d;}}
+	interface Reader { label:string; n:int; read(d:int):int; }
+	class Base {constructor(public n:int, public label:string){} read(d:int){return this.n+d;}}
 	class Offset extends Base {extra=true;}
-	class Scaled extends Base {override read(d:number){return this.n*d;}}
+	class Scaled extends Base {override read(d:int){return this.n*d;}}
 	class Remote extends Scaled {}
 `;
 
 test('retained interface helpers relay the live mixed instance and dispatch inherited overrides', async t => {
 	const { names, count } = await compare(t, family + `
-	function sample(p:Reader, d:number) {const x=p; x.label=x.label+'!'; return x.read(d)+(x instanceof Scaled?100:0);}
+	function sample(p:Reader, d:int) {const x=p; x.label=x.label+'!'; return x.read(d)+(x instanceof Scaled?100:0);}
 	function relay(p:Reader) { const copy=p; return sample(copy,4); }
 	function run(flag:boolean) {
 		const a = new Offset(2,'a'), b = new Remote(3,'b');
@@ -73,7 +73,7 @@ test('retained interface helpers relay the live mixed instance and dispatch inhe
 	assert.deepEqual(names, ['startup','run','sample','relay']);
 	assert.equal(count('run', OP.SEQ_OP), 1);
 	assert.equal(count('sample', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	assert.equal(count('sample', OP.FIELD_GET, 11), 1);
+	assert.equal(count('sample', OP.FIELD_GET, 6), 1);
 	assert.equal(count('sample', OP.FIELD_GET, 13), 1);
 	assert.equal(count('sample', OP.FIELD_SET, 13), 1);
 	assert.equal(count('sample', OP.INVOKE_METHOD) + count('sample', OP.CALL), 0);
@@ -81,10 +81,10 @@ test('retained interface helpers relay the live mixed instance and dispatch inhe
 
 test('each indexed helper argument is evaluated once across setters, getters and mutations', async t => {
 	const { names, count } = await compare(t, `
-	class Gauge { constructor(public n:number,public label:string){} get level(){return this.n;} set level(v:number){this.n=v;} add(d:number){return this.n+=d;} }
-	class Hot extends Gauge {override get level(){return this.n+100;} override set level(v:number){this.n=v*10;} override add(d:number){return this.n-=d;} }
+	class Gauge { constructor(public n:int,public label:string){} get level(){return this.n;} set level(v:int){this.n=v;} add(d:int){return this.n+=d;} }
+	class Hot extends Gauge {override get level(){return this.n+100;} override set level(v:int){this.n=v*10;} override add(d:int){return this.n-=d;} }
 	class Rear extends Hot {}
-	function change(p:Gauge,d:number){ p.level=d; const prior=p.level; return p.add(3)+prior; }
+	function change(p:Gauge,d:int){ p.level=d; const prior=p.level; return p.add(3)+prior; }
 	function run() {
 		const rows:Gauge[]=[new Gauge(1,'a'),new Rear(2,'b')];
 		let i=0;
@@ -95,12 +95,12 @@ test('each indexed helper argument is evaluated once across setters, getters and
 	`, ['11 257 2 7 77']);
 	assert.deepEqual(names, ['startup','run','change']);
 	assert.equal(count('change', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	assert.ok(count('change', OP.FIELD_SET, 11) >= 2);
+	assert.ok(count('change', OP.FIELD_SET, 6) >= 2);
 	assert.equal(count('change', OP.INVOKE_METHOD) + count('change', OP.CALL), 0);
 });
 
 const updating = `
-	function advance(x:Reader,d:number) {
+	function advance(x:Reader,d:int) {
 		x.n+=d;
 		x.n=x.n+d;
 		return x.read(4)+(x instanceof Scaled?100:0);
@@ -119,17 +119,17 @@ test('verified helper operands and retained data fields preserve numeric stores'
 	assert.deepEqual(names, ['startup','run','advance']);
 	assert.equal(count('run', OP.SEQ_OP), 1);
 	assert.equal(count('advance', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	assert.equal(count('advance', OP.FIELD_SET, 11), 2);
+	assert.equal(count('advance', OP.FIELD_SET, 6), 2);
 	assert.equal(count('advance', OP.INVOKE_METHOD) + count('advance', OP.CALL), 0);
 });
 
-test('a number annotation alone cannot justify a store through a retained parameter', async t => {
+test('an integer annotation alone cannot justify a store through a retained parameter', async t => {
 	const { names, count } = await compare(t, family + `
-	function supply():number {console.log('effect');return 4;}
+	function supply():int {console.log('effect');return 4;}
 	` + updating.replace('advance(x,4)', 'advance(x,supply())'), ['effect','effect','158 10 11']);
 	assert.ok(names.some(name => name.includes('_definition')));
 	assert.equal(count('run', OP.SEQ_OP), 0);
-	assert.equal(count('advance', OP.FIELD_SET, 11), 0);
+	assert.equal(count('advance', OP.FIELD_SET, 6), 0);
 });
 
 test('module arrays pass their elements to a closed consumer across repeated calls', async t => {
@@ -147,7 +147,7 @@ test('module arrays pass their elements to a closed consumer across repeated cal
 	assert.equal(count('run', OP.SEQ_OP), 1);
 	assert.equal(count('run', OP.FIELD_GET, 13), 1);
 	assert.equal(count('score', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	assert.equal(count('score', OP.FIELD_GET, 11), 1);
+	assert.equal(count('score', OP.FIELD_GET, 6), 1);
 });
 
 test('one conditional seed preserves selected constructor effects through push and mutation', async t => {
@@ -173,8 +173,8 @@ test('one conditional seed preserves selected constructor effects through push a
 
 test('unrelated retained implementations share dispatch while preserving each class identity', async t => {
 	const { names, count } = await compare(t, family + `
-	class Backwards { constructor(public label:string, public n:number){} read(d:number){return this.n-d;} }
-	class Twin { constructor(public n:number, public label:string){} read(d:number){return this.n*d;} }
+	class Backwards { constructor(public label:string, public n:int){} read(d:int){return this.n-d;} }
+	class Twin { constructor(public n:int, public label:string){} read(d:int){return this.n*d;} }
 	function score(x:Reader){
 		const copy=x;
 		copy.n+=1;
@@ -196,13 +196,13 @@ test('unrelated retained implementations share dispatch while preserving each cl
 	assert.equal(count('run', OP.SEQ_OP), 1);
 	assert.equal(count('run', OP.FIELD_SET, 13), 1);
 	assert.equal(count('score', OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	assert.equal(count('score', OP.FIELD_SET, 11), 1);
+	assert.equal(count('score', OP.FIELD_SET, 6), 1);
 	assert.equal(count('score', OP.INVOKE_METHOD) + count('score', OP.CALL), 0);
 });
 
 test('a retained prototype and an erased unrelated hierarchy use the same ID order', async t => {
 	const { names, count } = await compare(t, family + `
-	class Manual { static {console.log('init');} constructor(public n:number,public label:string){} read(d:number){return this.n-d;} }
+	class Manual { static {console.log('init');} constructor(public n:int,public label:string){} read(d:int){return this.n-d;} }
 	function run(){
 		const rows:Reader[]=[new Manual(7,'x'),new Remote(3,'y')];
 		let sum=0;
@@ -220,7 +220,7 @@ test('a retained prototype and an erased unrelated hierarchy use the same ID ord
 test('an own data field on one root cannot substitute for a getter on another root', async t => {
 	const { names, count } = await compare(t, family + `
 	class Sample extends Scaled { extra=42; }
-	class Hidden { constructor(public n:number, public label:string){} get extra(){console.log('get');return 7;} read(d:number){return this.extra-d;} }
+	class Hidden { constructor(public n:int, public label:string){} get extra(){console.log('get');return 7;} read(d:int){return this.extra-d;} }
 	function run(){
 		const rows:Reader[]=[new Sample(3,'b'),new Hidden(2,'a')];
 		let sum=0;
@@ -235,8 +235,8 @@ test('an own data field on one root cannot substitute for a getter on another ro
 
 test('equal private spellings on separate roots retain their original brands', async t => {
 	const { names, count } = await compare(t, family + `
-	class Secret { #n=6; constructor(public n:number,public label:string){} read(d:number){return this.#n+d;} }
-	class SecretOther { #n=9; constructor(public n:number,public label:string){} read(d:number){return this.#n+d;} }
+	class Secret { #n=6; constructor(public n:int,public label:string){} read(d:int){return this.#n+d;} }
+	class SecretOther { #n=9; constructor(public n:int,public label:string){} read(d:int){return this.#n+d;} }
 	function run(){
 		const rows:Reader[]=[new Secret(2,'a'),new SecretOther(3,'b'),new Remote(5,'c')];
 		let sum=0;

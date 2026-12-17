@@ -31,9 +31,9 @@ fn passive(op: Operation, owner: usize) -> bool {
 // Fresh STRUCT_NEW results are records even if a packed layout has to use
 // its ordinary-object fallback. A bare Dyn input could be a string with a
 // per-register byte charge, so follow actual definitions, never the tag.
-fn fresh(f: &Function, mut end: usize, mut r: usize) -> bool {
+fn fresh(f: &Function, first: usize, mut end: usize, mut r: usize) -> bool {
     for _ in 0..8 {
-        let Some(def) = f.blocks[..end].iter().rev().find(|b| writes_slot(b.operation, r)) else {
+        let Some(def) = f.blocks[first..end].iter().rev().find(|b| writes_slot(b.operation, r)) else {
             return false;
         };
         // A consuming MOVE clears its source without writing that register.
@@ -69,14 +69,39 @@ struct Loan {
     temp: usize,
 }
 
-// Only a single-entry straight-line body for this first ownership pass.
-// The temporary must previously be empty and the original owner must still
-// be present at the exact physical end of the temporary's lifetime. No
-// release is moved, even when the logical value would die much earlier.
+// Reconstruct the local single-entry block from lowered control flow.
+// Include targets reached by later backedges, even those pointing to PC 0.
+// A prefix whose first instruction is a branch target cannot assume its
+// non-parameter slots are still empty from frame initialization.
+fn interval(f: &Function, pc: usize) -> Option<(usize, usize, bool)> {
+    let mut start: Option<usize> = None;
+    let mut end = f.blocks.len();
+    let mut split = |at| {
+        if at <= pc {
+            start = Some(start.map_or(at, |first| first.max(at)));
+        } else {
+            end = end.min(at);
+        }
+    };
+    for (i, block) in f.blocks.iter().enumerate() {
+        if block.pc != i || block.catch.is_some() { return None; }
+        match block.operation {
+            Operation::Jump { target } | Operation::Branch { when_false: target, .. } => {
+                if target >= f.blocks.len() { return None; }
+                split(target);
+            }
+            Operation::Return { .. } | Operation::Throw { .. } | Operation::Panic { .. } => {}
+            _ => continue,
+        }
+        split(i + 1);
+    }
+    Some((start.unwrap_or(0), end, start.is_none()))
+}
+
+// Require the physical lifetime to fit one block. No release is moved,
+// even when the logical value would die much earlier.
 fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
     if f.is_async || f.is_generator || f.rest_index.is_some() || !f.handlers.is_empty()
-        || f.blocks.iter().enumerate().any(|(i, b)| b.pc != i || b.catch.is_some() ||
-            matches!(b.operation, Operation::Jump { .. } | Operation::Branch { .. }))
         || read != pc.checked_add(1)?
     {
         return None;
@@ -87,21 +112,22 @@ fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
     let Operation::Value { opcode: 73, a, b, c } = f.blocks.get(read)?.operation else {
         return None;
     };
-    if b != temp || temp == owner || temp < f.arity || temp >= f.registers || owner >= f.registers
+    let (first, end, entry) = interval(f, pc)?;
+    if pc == first || read >= end || b != temp || temp == owner || temp < f.arity || temp >= f.registers || owner >= f.registers
         || a == owner || !(1..=12).contains(&((c >> 16) & 255))
         || released(f, pc, owner) || released(f, read, owner) || released(f, read, temp)
-        || !fresh(f, pc, owner)
+        || !fresh(f, first, pc, owner)
     {
         return None;
     }
     // A previous definition may have a destructor. Only a proven release
     // at this exact entry may clear such a slot before its omitted write.
-    if !released(f, pc, temp) && f.blocks[..pc].iter().any(|b| writes_slot(b.operation, temp)) {
+    if !released(f, pc, temp) && (!entry || f.blocks[..pc].iter().any(|b| writes_slot(b.operation, temp))) {
         return None;
     }
     let loan = Loan { owner, temp };
     if a == temp { return Some(loan); }
-    for block in &f.blocks[read + 1..] {
+    for block in &f.blocks[read + 1..end] {
         if released(f, block.pc, temp) && !released(f, block.pc, owner) { return Some(loan); }
         if released(f, block.pc, owner) { return None; }
         let op = block.operation;
@@ -201,6 +227,36 @@ mod tests {
             f.blocks[2].operation = value(73, 1, 1, 6 << 16); // read overwrites the temp itself
             assert!(verify(&f, 1, 2).is_none());
         }
+    }
+
+    #[test]
+    fn control_flow_must_never_split_a_definition_loan_or_expiry() {
+        let mut f = fixture();
+        f.blocks.insert(0, Block {
+            pc: 0, operation: Operation::Branch { register: 3, when_false: 5 }, catch: None,
+        });
+        f.blocks.push(Block { pc: 5, operation: Operation::Return { register: 3 }, catch: None });
+        for (pc, block) in f.blocks.iter_mut().enumerate() { block.pc = pc; }
+        // The fallthrough is a new block. No proof that temp is empty.
+        assert!(verify(&f, 2, 3).is_none());
+        f.releases.push(uvm_runtime::aot::SuspendMask { pc: 2, dead: 2, first: 0 });
+        assert!(verify(&f, 2, 3).is_some());
+        for target in [2, 3, 4] {
+            f.blocks[0].operation = Operation::Branch { register: 3, when_false: target };
+            assert!(verify(&f, 2, 3).is_none(), "forward entry {target}");
+            f.blocks[0].operation = Operation::Branch { register: 3, when_false: 5 };
+            f.blocks[5].operation = Operation::Jump { target };
+            assert!(verify(&f, 2, 3).is_none(), "backedge {target}");
+        }
+        // A backedge into the allocation is safe with a release after it.
+        f.blocks[5].operation = Operation::Jump { target: 1 };
+        assert!(verify(&f, 2, 3).is_some());
+        // A lower target cannot hide an earlier split into the reader.
+        f.blocks[0].operation = Operation::Branch { register: 3, when_false: 3 };
+        assert!(verify(&f, 2, 3).is_none());
+        let mut loop_body = fixture();
+        loop_body.blocks.push(Block { pc: 4, operation: Operation::Jump { target: 0 }, catch: None });
+        assert!(verify(&loop_body, 1, 2).is_none());
     }
 
     #[test]

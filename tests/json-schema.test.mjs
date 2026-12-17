@@ -3,7 +3,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
-import { VALUE } from '../compiler/library.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
 const compile = (source, packageVersion = 40) =>
@@ -107,9 +106,15 @@ test('immutable text aliases preserve fresh records without treating mutable pro
 		const offsets = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => start + 8 * i);
 		assert.equal(offsets.filter(i => binary[i] === OP.STRUCT_NEW).length, opcode ? 0 : 1, name);
 		const calls = offsets.filter(i => binary[i] === OP.VALUE_OP).map(i => binary.readUInt16LE(i + 2));
-		// The alias write rules out constant folding. The proven own field
-		// is read directly, then the typed decoder must consume its live text.
-		const expected = name === 'aliased' ? [VALUE.GET, opcode] : opcode ? [opcode] : [];
+		// The alias write rules out folding. The generic property read must
+		// precede the decoder so it consumes the current text.
+		if (name === 'aliased') {
+			const get = sourceMap.functions.find(f => f.name === '__get_property').id;
+			const reads = offsets.filter(i => binary[i] === OP.CALL && binary.readUInt16LE(i + 2) === get);
+			assert.equal(reads.length, 1);
+			assert.ok(reads[0] < offsets.find(i => binary[i] === OP.VALUE_OP));
+		}
+		const expected = opcode ? [opcode] : [];
 		assert.deepEqual(calls, expected, name);
 	}
 	assert.throws(() => compile(`
@@ -215,14 +220,14 @@ test('schema DAG keeps exact primitive widths, tuple literals and SDK dynamic no
 	const { schemas } = inspect(`
 		import type { JsonObject, JsonValue } from '@silicts/json';
 		const widths = JSON.parse<[u8, i8, u16, i16, u32, i32, u64, i64, f32, f64]>('[]');
-		const tuple = JSON.parse<readonly [number, false, 3.5, 'µ', null, f64]>('[]');
+		const tuple = JSON.parse<readonly [f64, false, 3.5, 'µ', null, f64]>('[]');
 		const dynamic = JSON.parse<JsonValue>('null');
 		const object = JSON.parse<JsonObject>('{}');
-		const rows = JSON.parse<Record<string, readonly number[]>>('{}');
+		const rows = JSON.parse<Record<string, readonly f64[]>>('{}');
 	`);
 	const sequence = Array.from({ length: 10 }, (_, i) => i);
 	assert.deepEqual(schemas, [
-		[1, 0, 11, 0, ...sequence.flatMap(i => [4, i + 1]), 11, 10, 0, ...sequence.flatMap(i => [i, 0])],
+		[1, 0, 11, 0, ...sequence.slice(0, 9).flatMap(i => [4, i + 1]), 2, 11, 10, 0, ...sequence.flatMap(i => [i, 0])],
 		[1, 0, 6, 0, 2, 12, 0, 13, 0, 0, 0, 0, 0, 0, 12, 64, 8, 2, 0, 194, 181, 0, 11, 6, 0, 0, 0, 1, 0, 2, 0, 3, 0, 4, 0, 0, 0],
 		[1, 0, 1, 0, 10],
 		[1, 0, 2, 0, 10, 7, 0, 0],
@@ -261,7 +266,8 @@ test('unions require disjoint token kinds, distinct literals or a required discr
 	`);
 	assert.equal(schemas.length, 2);
 	assert.deepEqual(schemas[0].slice(-7), [9, 2, 0, 2, 0, 5, 0]);
-	for (const type of ['u8 | i32', 'string[] | f64[]', '{ a: f64 } | { b: f64 }', "{ k?: 'x' } | { k: 'y' }"]) {
+	assert.throws(() => compile("const a = JSON.parse<u8 | i32>('{}');"), /union cannot contain multiple machine number types/);
+	for (const type of ['string[] | f64[]', '{ a: f64 } | { b: f64 }', "{ k?: 'x' } | { k: 'y' }"]) {
 		assert.throws(() => compile(`const a = JSON.parse<${type}>('{}');`), /ambiguous JSON union|one shared required field/);
 	}
 });
@@ -271,7 +277,7 @@ test('schemas reject non-data, recursive, unresolved and unbounded layouts', () 
 		"class C { x = 1 } const c = JSON.parse<C>('{}');",
 		"interface A { get key(): f64 } const a = JSON.parse<A>('{}');",
 		"interface A { next?: A } const a = JSON.parse<A>('{}');",
-		"const a = JSON.parse<[number, string?]>('[]');",
+		"const a = JSON.parse<[f64, string?]>('[]');",
 		"const a = JSON.parse<Uint8Array>('[]');",
 		"function f<T>() { return JSON.parse<T>('{}'); } f<f64>();",
 		"function f<T>() { return JSON.parse<{ [K in keyof T]: T[K] }>('{}'); } f<{ x: f64 }>();",

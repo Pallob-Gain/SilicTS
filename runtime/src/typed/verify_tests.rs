@@ -1,4 +1,4 @@
-// SilicTS independent UVM38 proof tests. Project license not selected.
+// SilicTS independent verifier proof tests. Project license not selected.
 use super::{verify_program, verify_registers, Rep, Signature};
 use crate::tests::{function, instruction};
 use crate::{primitives::Primitive, Handler, Value};

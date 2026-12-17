@@ -12,8 +12,8 @@ export function Heading(props) { return <><h1 className="title">{props.title}</h
 export const props = { title: '<Lamp & "shade">', active: true, items: ['A&B', '<C>'], url: '/settings?x=1&y=2' };
 export const expected = '<!doctype html><html><head><title>&lt;Lamp &amp; "shade"&gt;</title><link rel="stylesheet" href="/app.css"><script src="/app.js" defer></script></head><body><h1 class="title">&lt;Lamp &amp; "shade"&gt;</h1><hr><pre> first\n  second &amp; &lt; </pre><input disabled value="&lt;Lamp &amp; &quot;shade&quot;&gt;"><a href="/settings?x=1&amp;y=2">Link</a><b>On</b><ul><li data-index="0">A&amp;B</li><li data-index="1">&lt;C&gt;</li></ul>0</body></html>';
 export const snapshotChecks = `
-type NestedSnapshot = number | NestedSnapshot[];
-interface MarkerSnapshot { marker: number; }
+type NestedSnapshot = int | NestedSnapshot[];
+interface MarkerSnapshot { marker: int; }
 async function checkSnapshot<T>(data: T, failure: string, check: (copy: T) => void): Promise<void> {
 	let accepted = false;
 	try {
@@ -28,15 +28,15 @@ async function checkSnapshot<T>(data: T, failure: string, check: (copy: T) => vo
 	if (accepted !== (failure === '')) throw new Error('Snapshot limit mismatch');
 }
 async function checkSnapshots(): Promise<void> {
-	const values: number[] = [];
+	const values: int[] = [];
 	for (let index = 0; index < 255; index++) values.push(index);
-	await checkSnapshot(values, '', (copy: number[]): void => {
+	await checkSnapshot(values, '', (copy: int[]): void => {
 		if (copy === values || copy.length !== values.length) throw new Error('Snapshot array mismatch');
 		for (let index = 0; index < values.length; index++) {
 			if (copy[index] !== values[index]) throw new Error('Snapshot array contents mismatch');
 		}
 	});
-	values.push(255); await checkSnapshot(values, 'value limit', (copy: number[]): void => {});
+	values.push(255); await checkSnapshot(values, 'value limit', (copy: int[]): void => {});
 	let nested: NestedSnapshot = 0;
 	for (let index = 0; index < 8; index++) nested = [nested];
 	await checkSnapshot(nested, '', (copy: NestedSnapshot): void => {

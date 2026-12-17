@@ -51,9 +51,9 @@ test('pure callback source reads reuse the current element and snapshotted lengt
 		numeric(); packed();
 	`, ['9', '12 8,9 10,11,12 99,7,8,9,88']);
 	assert.equal(count(OP.SEQ_GET), 2);
-	assert.equal(count(OP.BUFFER_OP, 36), 2);
+	assert.equal(count(OP.BUFFER_OP, 62), 2); // u32
 	assert.equal(count(OP.BUFFER_OP, 37), 1);
-	assert.equal(count(OP.BUFFER_OP, 42), 2);
+	assert.equal(count(OP.BUFFER_OP, 60), 2); // u16
 	assert.equal(count(OP.BUFFER_OP, 51), 2);
 	assert.equal(count(OP.CLOSURE) + count(OP.INVOKE) + count(OP.INVOKE_METHOD), 0);
 	assert.equal(count(OP.THROW), 0); // both reductions have a seed

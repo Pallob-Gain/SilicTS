@@ -392,6 +392,12 @@ impl PrimitiveList {
         self.words.pop_bits().map_or(Value::Undefined, |bits| self.decode(bits))
     }
 
+    pub(crate) fn pop_or(&self, fallback: &Value) -> Result<Value> {
+        // Validate before popping, including for a malformed empty list call.
+        let bits = self.encode(fallback).ok_or_else(panic::typed_violation)?;
+        Ok(self.decode(self.words.pop_bits().unwrap_or(bits)))
+    }
+
     pub(crate) fn store(
         &self,
         index: usize,
@@ -416,6 +422,20 @@ impl PrimitiveList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_pop_rejects_wrong_fallback_before_mutating() {
+        let mut lists = Lists::default();
+        let list = PrimitiveList::new(&mut lists, &Value::from(0u64), 1).unwrap();
+        let value = Value::from((1u64 << 53) + 1);
+        list.store(0, &value, &crate::values::Registry::default(), 0).unwrap();
+        assert!(list.pop_or(&Value::from(0i64)).is_err());
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.pop_or(&Value::from(0u64)).unwrap(), value);
+        assert!(list.pop_or(&Value::Number(0.)).is_err());
+        assert_eq!(list.pop_or(&value).unwrap(), value);
+    }
+
     #[cfg(feature = "reuse-list-block")]
     #[test]
     fn reuse_preserves_live_aliases_preflight_and_zero_initialization() {

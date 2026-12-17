@@ -414,6 +414,10 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		else arbitraryKeys = true;
 	}
 	function choose(node, name, members, assigned) {
+		// Current machine code derives a shared immutable class ID. Never
+		// bypass a numeric parameter/return boundary via a source-level
+		// forwarding wrapper, or pass a private selector to an open ABI.
+		if (compiler.machine) return tags.virtual(members, name);
 		return assigned?.choice ?? (members ? receiverChoice(node, node.expression, name, choiceFacts) : undefined)
 			?? parameterChoice(node, name) ?? tags.virtual(members, name);
 	}
@@ -425,7 +429,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		ts.forEachChild(node, collectGuards);
 	}
 	for (const file of compiler.graph.files) collectGuards(file);
-	tags.resolve(compiler);
+	if (!compiler.machine) tags.resolve(compiler);
 	function visit(node) {
 		if (arbitraryKeys) return;
 		node = compiledNode(compiler, node);
@@ -490,6 +494,17 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	const budgets = new Map();
 	for (const [access, choice] of branches) {
 		if (mayWrite(choice.key) || !reserveClassDispatch(budgets, choice)) branches.delete(access);
+	}
+	if (compiler.machine) {
+		// Unconditional intersections and proven guards use direct call IDs.
+		// Distinct implementations share a bounded hierarchy dispatch tree.
+		// Decline before publishing tags when prototype writes are possible.
+		compiler.classGuards = tags.guards;
+		compiler.methodChoices = branches;
+		for (const plan of [...tags.guards.values(), ...branches.values()])
+			for (const row of plan.rows ?? []) row.record.classTag = row.id;
+		tags.publish(compiler, branches);
+		return sites;
 	}
 	// Resolve this.inner(...) on the actual class set, not the class
 	// declaring the wrapper. A lexical super call can have a more-derived

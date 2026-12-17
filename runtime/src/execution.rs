@@ -1308,7 +1308,31 @@ impl Machine<'_> {
 
     // FIELD_GET and FIELD_SET never walk the prototype, invoke an accessor
     // or change the shape. A missing or incompatible field is a fatal trap.
+    #[cfg(all(feature = "ownership-audit", not(target_os = "espidf")))]
     fn checked_field(&mut self, receiver: usize, operand: usize, store: Option<usize>) -> Result<Value> {
+        // Observe the real read from the compiled code without retaining a
+        // second owner. The probe and production emitter supply the same PC.
+        let before = self.shadow_owner(receiver);
+        let result = self.checked_field_body(receiver, operand, store);
+        if self.compiled.is_some() && store.is_none() && result.is_ok() {
+            let after = self.shadow_owner(receiver);
+            assert_eq!(before, after, "D7 changed ownership while reading");
+            if let Some((_, count)) = after {
+                eprintln!("D7 native function={} read={} owner={receiver} operand={} count={count}",
+                    self.function_id, self.failure_pc(), operand & 0xff_ffff);
+            }
+        }
+        result
+    }
+
+    #[cfg(not(all(feature = "ownership-audit", not(target_os = "espidf"))))]
+    #[inline]
+    fn checked_field(&mut self, receiver: usize, operand: usize, store: Option<usize>) -> Result<Value> {
+        self.checked_field_body(receiver, operand, store)
+    }
+
+    #[cfg_attr(all(feature = "ownership-audit", not(target_os = "espidf")), inline(never))]
+    fn checked_field_body(&mut self, receiver: usize, operand: usize, store: Option<usize>) -> Result<Value> {
         let Some(Value::String(key)) = self.constants.get(operand & 0xffff) else {
             return Err(typed::panic::typed_violation());
         };
@@ -1948,7 +1972,8 @@ impl Machine<'_> {
                 Err(error) => {
                     registry.put_data(object, "code", Value::String(error.code.into()), other)?;
                     registry.put_data(object, "path", Value::String(error.path.into()), other)?;
-                    registry.put_data(object, "offset", Value::Number(error.offset as f64), other)?;
+                    // Input and its byte offsets fit the SDK's signed int.
+                    registry.put_data(object, "offset", Value::from(error.offset as i32), other)?;
                 }
             }
             Ok(record)
@@ -2022,15 +2047,14 @@ impl Machine<'_> {
         if window >> 16 != 2 {
             return Err(typed::panic::BAD_LIST_WINDOW.into());
         }
-        let (Value::List(list), Value::Number(fallback)) =
-            (register(&self.registers, base)?, register(&self.registers, base + 1)?)
-        else {
-            return Err(typed::panic::typed_violation());
-        };
-        Ok(match list.pop() {
-            Value::Undefined => Value::Number(*fallback),
-            item => item,
-        })
+        match (register(&self.registers, base)?, register(&self.registers, base + 1)?) {
+            (Value::List(list), Value::Number(fallback)) => Ok(match list.pop() {
+                Value::Undefined => Value::Number(*fallback),
+                item => item,
+            }),
+            (Value::PrimitiveList(list), fallback) => list.pop_or(fallback),
+            _ => Err(typed::panic::typed_violation()),
+        }
     }
 
     // Match the VALUE_OP collection point without building a generic
@@ -2112,7 +2136,7 @@ impl Machine<'_> {
                 } else { hint };
                 drop(current);
                 let other = budget(growth);
-                native.values.table_set_hint(table, key, item, other, reserve.min(256))?;
+                native.values.table_set_hint(table, key, item, other, reserve)?;
                 receiver.clone()
             }
         };

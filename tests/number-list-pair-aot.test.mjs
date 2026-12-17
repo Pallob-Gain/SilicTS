@@ -10,7 +10,7 @@ test('only an unobserved balanced push/pop forwards its native value after the f
 	stack.push(40);
 	function balanced(count: i32) {
 		const list = stack;
-		let sum = 0;
+		let sum: i32 = 0;
 		for (let i = 0; i < count; i++) {
 			list.push(i);
 			sum += list.pop() ?? 99;
@@ -19,7 +19,7 @@ test('only an unobserved balanced push/pop forwards its native value after the f
 	}
 	function observed(count: i32) {
 		const list: i32[] = [];
-		let sum = 0;
+		let sum: i32 = 0;
 		for (let i = 0; i < count; i++) {
 			sum += list.push(i);
 			sum += list.pop() ?? 99;
@@ -29,7 +29,7 @@ test('only an unobserved balanced push/pop forwards its native value after the f
 	function mutated(count: i32) {
 		const list: i32[] = [];
 		const alias = list;
-		let sum = 0;
+		let sum: i32 = 0;
 		for (let i = 0; i < count; i++) {
 			list.push(i);
 			alias.push(11);
@@ -49,7 +49,7 @@ test('only an unobserved balanced push/pop forwards its native value after the f
 		assert.ok(ir.includes('%needs_poll_' + id + ' = icmp eq i8 %pair_status_' + id + ', 1'));
 		assert.match(ir, /after_checkpoint_group_(\d+):\n  store i32 0, ptr %pending\n  %prior_pair_\1 = load i8, ptr %pair_state_\d+\n  %had_room_\1 = icmp eq i8 %prior_pair_\1, 3\n  %expire_pair_\1 = select i1 %had_room_\1, i8 2, i8 %prior_pair_\1\n  store i8 %expire_pair_\1, ptr %pair_state_/);
 		assert.equal(ir.split('store i8 0, ptr %pair_state_' + id + '\n').length - 1, 2);
-		assert.match(ir, /store double %stack_value_\d+, ptr %r\d+/);
+		assert.match(ir, /store i32 %stack_value_\d+, ptr %r\d+/);
 		assert.match(ir, /call i32 @uvm_aot_seq_op\(/);
 		assert.match(ir, /call i32 @uvm_aot_number_pop_or_scalar\(/);
 	}));

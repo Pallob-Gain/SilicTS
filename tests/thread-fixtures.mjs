@@ -17,7 +17,7 @@ export const imports = `import {Thread,Shared,Mutex,Notify,Signal,SignalQueue} f
 export const iteratorWorkerSource = `
 const iteratorWorker=Thread.spawn(()=>{
     let closed=0;let sum=0;
-    const synchronous={*[Symbol.iterator]():Generator<number,void,undefined>{try{yield 2;yield 3;}finally{closed++;}}};
+    const synchronous={*[Symbol.iterator]():Generator<int,void,undefined>{try{yield 2;yield 3;}finally{closed++;}}};
     for(const value of synchronous){sum+=value;}
     return String(sum)+':'+String(closed);
 });
@@ -25,8 +25,8 @@ console.log('worker iterators',await iteratorWorker.join());
 const asyncIteratorWorker=Thread.spawn(async()=>{
     let closed=0;let sum=0;
     const asynchronous={ [Symbol.asyncIterator](){return {
-        async next():Promise<IteratorResult<number>>{return {done:false,value:7};},
-        async return():Promise<IteratorResult<number>>{closed++;return {done:true,value:undefined};}
+        async next():Promise<IteratorResult<int>>{return {done:false,value:7};},
+        async return():Promise<IteratorResult<int>>{closed++;return {done:true,value:undefined};}
     };}};
     for await(const value of asynchronous){sum+=value;break;}
     return String(sum)+':'+String(closed);

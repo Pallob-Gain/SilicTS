@@ -1,4 +1,4 @@
-// SilicTS UVM38 typed JSON schema compiler. Project license not selected.
+// SilicTS typed JSON schema compiler. Project license not selected.
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { fitsRecordBody, reserveLayout } from './records.mjs';
@@ -9,6 +9,10 @@ const N = Object.freeze({
 	TEXT: 8, UNION: 9, DYNAMIC: 10, TUPLE: 11, BOOLEAN: 12, NUMERIC: 13, BASE64: 14, PLANNED_OBJECT: 15,
 });
 const MAX_NODES = 256, MAX_DEPTH = 32, MAX_BYTES = 65536;
+// 0 is UVM40 binary64. Only an exact, required scalar may
+// establish a register representation at the decoder boundary.
+const scalarKind = leaf => leaf.tag === N.NUMBER ? 0 : leaf.tag === N.PRIMITIVE ? leaf.kind :
+	leaf.tag === N.BOOL ? 'boolean' : undefined;
 const scalarLeaf = node => [N.NULL, N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE, N.TEXT, N.BOOLEAN, N.NUMERIC].includes(node?.tag);
 const collection = node => node?.tag === N.ARRAY || node?.tag === N.TUPLE;
 const token = [N.NULL, N.BOOL, N.NUMBER, N.STRING, N.NUMBER, N.ARRAY, N.OBJECT, N.OBJECT,
@@ -102,7 +106,7 @@ function recordKeys(names) {
 // schema order. A subtree that escapes can never see a narrowed sibling.
 function nestedProjection(nodes, schema, kept) {
 	const root = nodes.length - 1, requests = new Map(), full = new Set();
-	let scalar = kept.immutable;
+	let scalar = kept.immutable, leaf;
 	const sites = [], dataSites = [];
 	function request(id) {
 		if (!requests.has(id)) requests.set(id, new Set());
@@ -155,7 +159,10 @@ function nestedProjection(nodes, schema, kept) {
 		for (const id of frontier) full.add(id);
 		scalar &&= frontier.size === 1 &&
 			[N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE].includes(nodes[frontier.values().next().value].tag);
-		if (scalar) for (let i = path.length - 1; i >= 0; --i) sites.push(path[i].access);
+		if (scalar) {
+			leaf = nodes[frontier.values().next().value];
+			for (let i = path.length - 1; i >= 0; --i) sites.push(path[i].access);
+		}
 	}
 	for (let id = root; id >= 0; --id) {
 		if (!full.has(id) && requests.has(id)) continue;
@@ -208,6 +215,7 @@ function nestedProjection(nodes, schema, kept) {
 	bytes.splice(4, 0, ...bitmap);
 	bytes.push(...masks);
 	return { schema: { jsonSchema: bytes }, sites: scalar ? sites : undefined,
+		kind: scalar ? scalarKind(leaf) : undefined,
 		// Fully retained children may escape and acquire accessors.
 		dataSites: scalar ? undefined : dataSites
 			.filter(({ id }) => bitmap[id >> 3] & (1 << (id & 7))).map(({ access }) => access) };
@@ -262,6 +270,7 @@ export function projectJsonSchema(compiler, call, { schema, nodes }) {
 	bytes[0] = scalar ? 3 : 2;
 	bytes.push(...mask);
 	return { schema: { jsonSchema: bytes }, sites: scalar ? kept.sites : undefined,
+		kind: scalar ? scalarKind(nodes[selected.id]) : undefined,
 		dataSites: scalar ? undefined : kept.dataSites };
 }
 
@@ -269,7 +278,7 @@ export function projectJsonSchema(compiler, call, { schema, nodes }) {
 // transports the schema across the asynchronous body read.
 export function requestSchema(compiler, call, declaration) {
 	if (call.arguments.length > 1 || call.arguments.some(ts.isSpreadElement))
-		compiler.fail(call, 'Request.json requires UVM38 and at most one literal options object');
+		compiler.fail(call, 'Request.json accepts at most one literal options object');
 	return buildJsonSchema(compiler, call.typeArguments?.[0] ?? declaration.typeParameters[0].default, call.arguments[0]).schema;
 }
 
@@ -366,7 +375,7 @@ function buildJsonSchema(compiler, source, options) {
 	}
 	add(checker.getTypeFromTypeNode(source), '$', 1);
 	const schema = { jsonSchema: Array.from(encode(nodes, mode, message => compiler.fail(source, message))) };
-	return { schema, nodes };
+	return { schema, nodes, kind: scalarKind(nodes.at(-1)) };
 }
 
 // Only choose valid, flat, closed records. Keep the original decimal

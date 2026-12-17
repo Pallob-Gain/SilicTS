@@ -25,8 +25,8 @@ fn fixed_result(instruction: Instruction, constants: &[Value], version: usize) -
         // String switch returns a checked u8 ordinal, including 255 for a miss.
         55 if instruction.b == 211 => Rep::Primitive(1),
         // A bad receiver fails before assignment. String length is a count
-        // of UTF-16 code units and the UVM38 operation returns a Number.
-        55 if matches!(instruction.b, 64 | 213 | 218) => Rep::Number,
+        // of UTF-16 code units. This fallback returns a Number.
+        55 if matches!(instruction.b, 64 | 218) => Rep::Number,
         60 => match (instruction.c >> 8) & 255 {
             12..=14 => Rep::Bool,
             _ => Rep::Primitive((instruction.c & 255) as u8),
@@ -50,6 +50,14 @@ fn field_rep(instruction: Instruction, version: usize) -> Rep {
 fn dependent_result(instruction: Instruction, reps: &[Option<Rep>]) -> Option<Rep> {
     let (left, right) = match instruction.opcode {
         3 => return reps[instruction.b],
+        55 if instruction.b == 213 => {
+            let args = arguments(instruction.c, reps.len())?;
+            let result = reps[args.start + 1]?;
+            return Some(match result {
+                Rep::Number | Rep::Primitive(1..=9) => result,
+                _ => Rep::Dyn,
+            });
+        }
         13 => (reps[instruction.b]?, Rep::Number),
         55 => {
             // The validated window contains one operand for ~ and two otherwise.
@@ -126,6 +134,12 @@ fn derive_registers(
                 }
             }
             33 => proof.merge(destination, previous[instruction.b].result),
+            // A successful pop produces exactly the checked fallback lane.
+            55 if instruction.b == 213 => {
+                let args = arguments(instruction.c, function.registers)
+                    .filter(|a| a.len() == 2).ok_or("invalid numeric list pop window")?;
+                proof.users[args.start + 1].push(pc);
+            }
             // Bitwise selectors also accept BigInt. Revisit every use if an
             // operand widens, including on loop edges and from implicit writes.
             55 if (37..=43).contains(&instruction.b) => {
@@ -236,6 +250,24 @@ fn string_length_proves_only_the_successful_result_and_widens_on_conflict() {
 }
 
 #[test]
+fn pop_result_is_proven_from_the_verified_fallback_and_requires_two_arguments() {
+    use crate::tests::{function, instruction};
+    use Rep::{Dyn, Primitive};
+    let constants = [Value::from(17u64)];
+    let mut f = function(vec![
+        instruction(0, 1, 0, 0),
+        instruction(55, 2, 213, 2 << 16),
+        instruction(16, 2, 0, 0),
+    ], 3);
+    let infer = |f: &Function| derive_registers(f, &constants, &[], &[], numeric::VERSION);
+    assert_eq!(infer(&f).unwrap(), vec![Dyn, Primitive(7), Primitive(7)]);
+    f.code.insert(1, instruction(3, 1, 0, 0));
+    assert_eq!(infer(&f).unwrap(), vec![Dyn, Dyn, Dyn]);
+    f.code[2].c = 0;
+    assert!(infer(&f).is_err());
+}
+
+#[test]
 fn bitwise_results_require_number_evidence_for_the_entire_window() {
     use crate::tests::{function, instruction};
     use Rep::{Dyn, Number};
@@ -319,7 +351,7 @@ fn derive_signatures(
         })
         .collect();
     for id in external {
-        *opaque.get_mut(id).ok_or("invalid UVM38 callback")? = true;
+        *opaque.get_mut(id).ok_or("invalid typed callback")? = true;
     }
     for op in functions.iter().flat_map(|f| &f.code) {
         if matches!(op.opcode, 36 | 41 | 61) {

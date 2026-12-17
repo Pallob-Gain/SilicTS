@@ -3093,7 +3093,7 @@ fn parse_float(input: &str) -> f64 {
 
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 #[path = "json_encode.rs"]
-mod json_encode;
+pub(crate) mod json_encode;
 
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 fn json_value(
@@ -3115,13 +3115,7 @@ fn json_value(
         Value::Undefined | Value::Callable(_) => return Ok(false),
         Value::Null => out.push_str("null"),
         Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-        Value::Number(v) => {
-            if v.is_finite() {
-                out.push_str(&value.display());
-            } else {
-                out.push_str("null");
-            }
-        }
+        Value::Number(v) => super::primitives::json_f64(out, *v),
         Value::Primitive(k, bits) => json_encode::primitive(out, bits.unpack(*k)),
         Value::String(v) => super::json_string(out, v),
         // Acyclic by construction: no seen-set entry is needed.

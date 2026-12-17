@@ -86,8 +86,13 @@ export class ClassLanguage {
 		}
 		if (this.compiler.machine) {
 			this.compiler.machineFields = machineRecordSites(this.compiler, this);
+			for (const decl of this.compiler.machineFields.erased)
+				this.compiler.asyncLanguage.captured.delete(this.compiler.resolveSymbol(decl.name));
 			this.directSites = this.compiler.machineFields.methodSites;
 			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
+			for (const choice of this.compiler.methodChoices?.values() ?? [])
+				for (const slot of choice.arms)
+					for (const member of Object.values(slot)) this.directOwners.add(member.parent);
 			this.directTargets = new Map();
 		}
 	}
@@ -504,7 +509,7 @@ export class ClassLanguage {
 		return current;
 	}
 	declaration(owner, node) {
-		if (this.compiler.typedHeap?.erased.has(node)) return;
+		if ((this.compiler.machineFields ?? this.compiler.typedHeap)?.erased.has(node)) return;
 		// Each definition has its own bounded register frame. Multiple classes in
 		// an entry do not accumulate all decorator temporaries in startup.
 		this.lib.use(owner, node);
@@ -1022,11 +1027,12 @@ export class ClassLanguage {
 		if (ts.isNewExpression(node)) {
 			const type = this.compiler.checker.getTypeAtLocation(node.expression);
 			if (!this.type(type) && !this.compiler.checker.getSignaturesOfType(type, ts.SignatureKind.Construct).some(signature => !signature.declaration?.getSourceFile().isDeclarationFile)) return;
-			const closed = this.compiler.typedHeap?.layouts.get(node);
+			const proven = this.compiler.machineFields ?? this.compiler.typedHeap;
+			const closed = proven?.layouts.get(node);
 			if (closed) {
-				const sealed = this.compiler.typedHeap.sealed.has(node);
+				const sealed = proven.sealed.has(node);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
-				const inputs = this.compiler.typedHeap.inputs.get(node) ?? node.arguments;
+				const inputs = proven.inputs.get(node) ?? node.arguments;
 				return this.lib.struct(fn, node, closed, prototype, inputs.map(arg => fn.expression(arg)));
 			}
 			// Operation 27 accepts only a class, whose own prototype property is a
@@ -1179,6 +1185,8 @@ export class ClassLanguage {
 		return result;
 	}
 	accessorReference(fn, node) {
+		const projection = this.compiler.machineFields?.fieldCalls.get(node);
+		if (projection?.receiver) return { get: () => this.lib.inlineFieldCall(fn, node, projection) };
 		const choice = this.compiler.methodChoices?.get(node);
 		if (choice) return this.choiceReference(fn, node, choice);
 		const direct = this.directAccessor(node);
@@ -1217,7 +1225,7 @@ export class ClassLanguage {
 			return value;
 		} };
 		if (scalar) return { get: () => emitReceiver(fn, node, scalar) };
-		const method = this.compiler.typedHeap?.fieldMethods.get(node);
+		const method = (this.compiler.machineFields ?? this.compiler.typedHeap)?.fieldMethods.get(node);
 		if (method?.arms[0].setter) {
 			// Snapshot the receiver before evaluating the assignment. The
 			// setter consumes that result once, even if its field also occurs
@@ -1345,12 +1353,12 @@ export class ClassLanguage {
 			this.lib.checkArguments(node);
 			return emitReceiver(fn, node, scalar);
 		}
-		const fieldMethod = this.compiler.typedHeap?.fieldMethods.get(node);
+		const fieldMethod = (this.compiler.machineFields ?? this.compiler.typedHeap)?.fieldMethods.get(node);
 		if (fieldMethod) {
 			this.lib.checkArguments(node);
 			return this.fieldMethod(fn, node, node.expression, fieldMethod);
 		}
-		const projection = this.compiler.typedHeap?.fieldCalls.get(node);
+		const projection = (this.compiler.machineFields ?? this.compiler.typedHeap)?.fieldCalls.get(node);
 		if (projection?.receiver) {
 			this.lib.use(fn, node);
 			this.lib.checkArguments(node);

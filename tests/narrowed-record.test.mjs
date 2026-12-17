@@ -18,7 +18,7 @@ test('checked JSON domain fields lower through ordinary record access', () => {
 		}
 		for (const text of ['{"id":7}', '{"id":"bad"}', '{}', 'null', '[]', '3'])
 			console.log(read(text));
-		const record: Record<'value', number> = { value: 2 };
+		const record: Record<'value', f64> = { value: 2 };
 		record.value = 4;
 		console.log(record.value);
 		interface Left { left: f64 }

@@ -936,7 +936,9 @@ fn gc_mixed_cells_and_scalar_captures_skip_leaf_edges_then_rejoin_actual_cycles(
     let live = collect(&mut native);
     assert_eq!((live.scanned_nodes, live.reclaimed_nodes), (3, 0));
     let guard = held.borrow();
-    assert!(collect(&mut native).deferred);
+    let deferred = native.collect_cycles();
+    assert!(deferred.deferred);
+    assert_eq!(deferred.reclaimed_nodes, 0);
     assert!(weak.upgrade().is_some());
     drop(guard);
     drop(held);

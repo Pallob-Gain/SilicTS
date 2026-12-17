@@ -33,6 +33,26 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 
+// Optional Map/Set spare capacity only. Existing rows still occupy memory
+// while the allocator obtains the replacement, so charge its entire size.
+// This is a free-space query, never a change to the allocation policy.
+bool uvm_table_reserve_ok(size_t bytes, size_t spare) {
+#if CONFIG_HEAP_ABORT_WHEN_ALLOCATION_FAILS
+    return false;
+#else
+    uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DEFAULT;
+    size_t floor = 48 * 1024;
+#if CONFIG_SPIRAM_USE_MALLOC
+    if (bytes > CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL) {
+        caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_DEFAULT;
+        floor = heap_caps_get_total_size(caps) / 8;
+    }
+#endif
+    const size_t free_bytes = heap_caps_get_free_size(caps);
+    return free_bytes >= floor && bytes <= free_bytes - floor && spare <= free_bytes / 8;
+#endif
+}
+
 #ifdef UVM_WITH_GUI
 static esp_lcd_panel_io_handle_t panel_io;
 static esp_lcd_panel_handle_t panel;

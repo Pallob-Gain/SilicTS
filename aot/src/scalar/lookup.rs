@@ -167,7 +167,7 @@ fn prove(p: &Program, f: &Function, analysis: &Analysis, pc: usize, key: usize) 
     // number/bool in its slot preserves both lifetime and logical storage.
     if selector == 161 {
         if !analysis.optional_reads.get(&pc).is_some_and(|read|
-            read.source == dst && matches!(read.tag, 1 | 6..=11 | 14)) {
+            read.source == dst && matches!(read.tag, 1 | 6..=14)) {
             return None;
         }
     } else if !analysis.read_checks.contains_key(&(pc + 1))
@@ -236,7 +236,9 @@ probe_{pc}:").unwrap();
     // the output kind requested by the expression's present arm.
     let result = tag & !uvm_runtime::aot::SCALAR_OPTIONAL;
     let word = selector == 161 && matches!(result, 1..=6 | 9);
-    let request = if word { selector | (result as usize) << 16 } else { selector };
+    let request = if selector == 161 && matches!(result, 1..=9) {
+        selector | (result as usize) << 16
+    } else { selector };
     // -2 starts a new loop. -1 permanently declines this pass. Only an
     // actual successful first read can pin storage; traps are never replayed.
     writeln!(out, "  %first_{pc} = icmp eq i32 %extent_{pc}, -2

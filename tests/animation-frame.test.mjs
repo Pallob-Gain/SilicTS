@@ -20,8 +20,8 @@ let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
 const source = `let frames = 0;
-let last = -1;
-function step(time: number): void {
+let last: f64 = -1;
+function step(time: f64): void {
 	frames++;
 	console.log('step ' + frames + ' ' + (time >= last ? 'later' : 'earlier'));
 	last = time;

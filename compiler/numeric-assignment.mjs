@@ -272,6 +272,28 @@ function expressionRules(validator, options) {
 		// so recursive calls cannot bootstrap a kind from a partial result.
 		const calls = new Map();
 		let depth = 0;
+		function reactionParameter(decl) {
+			const handler = decl.parent;
+			if (decl.type || decl.initializer || handler.parameters[0] !== decl ||
+				!ts.isCallExpression(handler.parent) || handler.parent.arguments[0] !== handler) return;
+			const then = handler.parent, signature = checker.getResolvedSignature(then)?.declaration;
+			if (!ts.isPropertyAccessExpression(then.expression) || then.expression.name.text !== 'then' ||
+				!signature || !ts.isInterfaceDeclaration(signature.parent) ||
+				!types.intrinsic(signature.parent.name, 'promise')) return;
+			let source = unparen(then.expression.expression);
+			const seen = new Set();
+			while (ts.isIdentifier(source)) {
+				const alias = types.symbol(source)?.valueDeclaration;
+				if (!alias || !ts.isVariableDeclaration(alias) || alias.type || !alias.initializer ||
+					!(alias.parent.flags & ts.NodeFlags.Const) || seen.has(alias)) return;
+				seen.add(alias);
+				source = unparen(alias.initializer);
+			}
+			if (!ts.isCallExpression(source) || source.typeArguments || source.arguments.length !== 1 ||
+				!types.intrinsic(source.expression, 'promise-resolve')) return;
+			const value = infer(source.arguments[0]);
+			return value && (typeof value === 'string' ? value : constantType(value));
+		}
 		function inferredCall(expr) {
 			const decl = checker.getResolvedSignature(expr)?.declaration;
 			if (!decl?.body || decl.type || decl.asteriskToken || decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
@@ -329,11 +351,24 @@ function expressionRules(validator, options) {
 				}
 				if (name === 'pow' && expr.arguments.length === 2)
 					return pair(name, infer(expr.arguments[0]), infer(expr.arguments[1]));
+				// Awaiting an ordinary scalar preserves its representation.
+				// Only unwrap the canonical resolve overload without a supplied
+				// type argument. A local lookalike has its own signature.
+				if (ts.isAwaitExpression(expr)) {
+					const operand = unparen(expr.expression);
+					if (ts.isCallExpression(operand) && !operand.typeArguments && operand.arguments.length === 1 &&
+						types.intrinsic(operand.expression, 'promise-resolve') &&
+						numericResult(checker.getTypeAtLocation(operand.arguments[0]), types))
+						return infer(operand.arguments[0]);
+					if (numericResult(checker.getTypeAtLocation(operand), types)) return infer(operand);
+				}
 				const direct = read(expr) ?? options.typeOf?.(expr, read, pointer)
 					?? types.nativeKind(checker.getTypeAtLocation(expr));
 				if (direct) return direct;
 				if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
 					const decl = types.symbol(expr)?.valueDeclaration;
+					if (decl && ts.isParameter(decl) && !decl.type && !decl.initializer)
+						return reactionParameter(decl);
 					if (decl?.initializer && !decl.type && !ts.getJSDocType(decl) && decl.getSourceFile() === expr.getSourceFile()) {
 						// Defaults have a fixed kind. An unannotated call initializer
 						// also fixes its binding without depending on later writes.

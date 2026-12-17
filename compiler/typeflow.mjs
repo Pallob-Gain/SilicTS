@@ -1681,7 +1681,7 @@ class TypeFlow {
 		return false;
 	}
 	pureExpression(node) {
-		// A non-null assertion is an observable UVM38 check, even when
+		// A non-null assertion is an observable check, even when
 		// neither the initialized property nor the class has any reader.
 		node = unwrap(node, true);
 		if (!node) return true;

@@ -522,12 +522,22 @@ impl Function {
     // The yielded value or awaited promise has its own root before this
     // runs. Drop only registers absent from *all* possible continuations.
     fn release_at_suspension(&self, pc: usize, slots: &mut [Option<Value>]) {
+        let _ = self.release_suspended::<false>(pc, slots, None);
+    }
+
+    // A queued scalar or non-Promise object is already in this frame.
+    // Move its owner directly into the continuation when the verified
+    // suspension mask kills it. Clone only if both slots must survive.
+    fn release_suspended<const FORWARD: bool>(
+        &self, pc: usize, slots: &mut [Option<Value>], source: Option<usize>,
+    ) -> Option<Value> {
+        let mut forwarded = None;
         let rows: &[aot::SuspendMask] = match self.fixed {
             Some(metadata) => metadata.suspensions,
             #[cfg(not(target_os = "espidf"))]
             None => &self.suspension_masks,
             #[cfg(target_os = "espidf")]
-            None => return,
+            None => &[],
         };
         let start = rows.partition_point(|row| (row.pc as usize) < pc);
         for row in &rows[start..] {
@@ -537,10 +547,15 @@ impl Function {
             let mut bits = row.dead;
             while bits != 0 {
                 let slot = row.first as usize + bits.trailing_zeros() as usize;
-                slots[slot] = None;
+                if FORWARD && Some(slot) == source {
+                    forwarded = slots[slot].take();
+                } else {
+                    slots[slot] = None;
+                }
                 bits &= bits - 1;
             }
         }
+        if FORWARD { forwarded.or_else(|| slots[source?].clone()) } else { None }
     }
 
     fn handler_count(&self) -> usize {

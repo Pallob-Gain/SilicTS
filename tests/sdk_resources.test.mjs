@@ -141,7 +141,7 @@ test('resource identity cannot be forged by a structurally matching SDK bus type
 	const typesPath = join(root, 'sdk/hardware/types.ts');
 	const types = readFileSync(typesPath, 'utf8');
 	const weakened = types.replace(/export interface SpiBus\s*\{[^}]*\}/,
-		`export interface SpiBus { readonly resource:'bus';readonly index:number;readonly kind:'spi' }`);
+		`export interface SpiBus { readonly resource:'bus';readonly index:int;readonly kind:'spi' }`);
 	assert.notEqual(weakened, types);
 	const files = { 'screen.tsx': component };
 	const program = bus => `import {spi,type SpiBus} from '@uvm/hardware';import {createDisplay} from '@uvm/display';
@@ -167,8 +167,8 @@ test('SDK method and callback declarations define UART dispatch without compiler
 		cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
 	const declarations = join(directory, 'sdk/hardware/types.ts');
 	const original = readFileSync(declarations, 'utf8');
-	const renamed = original.replace('read(): number | null;', 'receiveByte(): number | null;')
-		.replace('write(value: number |', 'send(value: number |')
+	const renamed = original.replace('read(): u8 | null;', 'receiveByte(): u8 | null;')
+		.replace('write(value: u8 |', 'send(value: u8 |')
 		.replace('onData(handler:', 'onChunk(handler:').replace('onReadable(handler:', 'onBytes(handler:');
 	assert.notEqual(renamed, original);
 	writeFileSync(declarations, renamed);
@@ -203,8 +203,8 @@ test('unsupported SDK instruction signatures fail before arguments can be silent
 		cpSync(join(root, sourceDirectory), join(directory, sourceDirectory), { recursive: true });
 	const declarations = join(directory, 'sdk/hardware/types.ts');
 	const original = readFileSync(declarations, 'utf8');
-	const updated = original.replace(/write\(value: (number \|[^)]+)\): void;/,
-		'write(value: $1, extra: number): void;');
+	const updated = original.replace(/write\(value: (u8 \|[^)]+)\): void;/,
+		'write(value: $1, extra: u8): void;');
 	assert.notEqual(updated, original);
 	writeFileSync(declarations, updated);
 	const bindings = join(directory, 'sdk/hardware/uart/bindings.mjs');
@@ -225,7 +225,7 @@ test('resource handles do not expose scalar descriptor properties to application
 	const typesPath = join(root, 'sdk/hardware/types.ts');
 	const types = readFileSync(typesPath, 'utf8');
 	const exposed = types.replace(/export interface SpiBus\s*\{[^}]*\}/,
-		`export interface SpiBus { readonly __spiBus:unique symbol;readonly index:number;readonly kind:string }`);
+		`export interface SpiBus { readonly __spiBus:unique symbol;readonly index:int;readonly kind:string }`);
 	assert.notEqual(exposed, types);
 	const isolated = await compilerWithSpiTypes('exposed-spi', exposed);
 	for (const property of ['index', 'kind']) {
@@ -272,7 +272,7 @@ test('metadata-resolved UART operations keep callback registration and binding p
 	]) assert.throws(() => compile(`${serial}${body}`), diagnostic);
 	assert.throws(() => compile(`${serial}import {createDisplay} from '@uvm/display';import {View,Text,render} from '@uvm/ui';
 		const display=createDisplay({driver:'virtual',width:320,height:240});
-		function readByte():number|null{return serial.read();}
+		function readByte():u8|null{return serial.read();}
 		function Screen(){return <View><Text>{readByte()}</Text></View>;}render(Screen,{display});`, {}, {
 		fileName: join(temporary, 'main.tsx'), target: 'desktop',
 	}), /reactive|binding|pure/i);

@@ -447,7 +447,8 @@ export class ControlFlowLanguage {
 		// A synchronous for-of over a value typed as an array indexes it when it
 		// is one at run time (arrayLoop); every other source keeps the iterator.
 		const indexed=!isIn&&!awaiting&&this.compiler.libraryLanguage.array(type);
-		const retained = indexed && this.compiler.typedHeap?.retainedLoops?.has(node);
+		const records = this.compiler.machineFields ?? this.compiler.typedHeap;
+		const retained = indexed && records?.retainedLoops?.has(node);
 		const lists = this.compiler.libraryLanguage.machineLists;
 		// Only a fresh synchronous cursor is private. Named cursors keep their
 		// position across breaks. Public pair objects retain distinct identities.
@@ -467,7 +468,7 @@ export class ControlFlowLanguage {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
 			// length after every body, including push, pop and truncation.
-			const counter = listCounter(fn, node, dense);
+			const counter = listCounter(fn, node, dense ?? (retained && this.compiler.machine ? 6 : undefined));
 			const length = fn.register(node), more = fn.register(node);
 			value = fn.register(node);
 			record = { builtin: true };
@@ -530,7 +531,7 @@ export class ControlFlowLanguage {
 					});
 				} else {
 					this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
-					if (retained && !fn.fixedRegisters && this.compiler.typedHeap.taggedItems.has(declaration)) {
+					if (retained && !fn.fixedRegisters && records.taggedItems.has(declaration)) {
 						// The element can change on every trip. Within one trip
 						// its ID is immutable across setters and field writes.
 						const item = fn.local(declaration.name);

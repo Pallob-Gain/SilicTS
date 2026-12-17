@@ -651,7 +651,7 @@ mod size_tests {
             Constant::RecordLayout(distinct, 9),
         ];
         let mut tables = String::new();
-        let entries = emit_fixed_layout_tables(&mut tables, &constants, b"x\xc3\xa9!", &[(1, 2)]).unwrap();
+        let entries = emit_fixed_layout_tables(&mut tables, &constants, b"x\xc3\xa9!", &[(1, 2)], &Default::default()).unwrap();
         assert_eq!(tables.matches("static FIXED_FIELDS_").count(), 2);
         assert_eq!(tables.matches("FixedField::new(").count(), 5);
         assert_eq!(tables.matches("fixed_field_name(1, 2)").count(), 2);
@@ -684,14 +684,14 @@ mod size_tests {
     fn fixed_layout_tables_omit_unused_helpers_and_recheck_shared_prefixes() {
         use uvm_runtime::aot::Constant;
         let mut tables = String::new();
-        assert!(emit_fixed_layout_tables(&mut tables, &[Constant::Null], &[], &[]).unwrap().is_empty());
+        assert!(emit_fixed_layout_tables(&mut tables, &[Constant::Null], &[], &[], &Default::default()).unwrap().is_empty());
         assert!(tables.is_empty());
         let full = Constant::RecordLayout(vec![("name".into(), 13), ("x".into(), 11)], 1);
         let prefix = Constant::RecordLayout(vec![("name".into(), 13)], 2);
-        emit_fixed_layout_tables(&mut tables, std::slice::from_ref(&full), b"x1", &[(0, 2)]).unwrap();
+        emit_fixed_layout_tables(&mut tables, std::slice::from_ref(&full), b"x1", &[(0, 2)], &Default::default()).unwrap();
         assert!(!tables.contains("fixed_field_name"));
         assert!(tables.contains(r#"FixedField::new("x", 11, 0)"#));
-        assert!(emit_fixed_layout_tables(&mut tables, &[prefix, full], &[], &[]).is_err());
+        assert!(emit_fixed_layout_tables(&mut tables, &[prefix, full], &[], &[], &Default::default()).is_err());
     }
 
     #[test]
@@ -739,6 +739,38 @@ mod size_tests {
             }
         }
         f
+    }
+
+    #[test]
+    fn writers_follow_verified_layouts_construction_and_typed_parse_only() {
+        use Operation::*;
+        use uvm_runtime::aot::Constant;
+        let print = |reg: usize| Value { opcode: 55, a: 7, b: 128, c: (1 << 16) | reg };
+        let f = suspension_fixture(&[
+            print(0), // argument has a verifier-proved descriptor
+            Value { opcode: 72, a: 1, b: 1, c: 1 << 16 },
+            Value { opcode: 3, a: 2, b: 1, c: 0 }, print(2),
+            Value { opcode: 0, a: 3, b: 2, c: 0 },
+            Value { opcode: 3, a: 5, b: 3, c: 0 },
+            Value { opcode: 3, a: 4, b: 0, c: 0 },
+            Value { opcode: 55, a: 6, b: 209, c: (2 << 16) | 4 }, print(6),
+            Value { opcode: 0, a: 2, b: 3, c: 0 }, print(2),
+            Return { register: 7 },
+        ], false);
+        let writers = crate::bindings::stringify_layouts(&f, |r| (r == 0).then_some(0));
+        assert_eq!(writers, vec![0, 1, 2]);
+        let constants = [
+            Constant::RecordLayout(vec![("x".into(), 5), ("text".into(), 13)], 17),
+            Constant::RecordLayout(vec![("1".into(), 9)], 0), // integer key requires enumeration
+            Constant::Null,
+            Constant::RecordLayout(vec![("unused".into(), 1)], 0),
+        ];
+        let code = emit_fixed_layout_tables(&mut String::new(), &constants, &[], &[],
+            &writers.into_iter().collect()).unwrap();
+        assert_eq!(code.matches("FixedEncoder::new(").count(), 1);
+        assert!(code.contains("writer.field::<5>()?;"));
+        assert!(code.contains("writer.field::<13>()?;"));
+        assert!(code.contains("FixedLayout::encoded(&PLAN, 17)"));
     }
 
     #[test]
@@ -1533,12 +1565,13 @@ fn emit_fixed_layout_tables(
     constants: &[uvm_runtime::aot::Constant],
     image: &[u8],
     spans: &[(usize, usize)],
+    writers: &std::collections::BTreeSet<usize>,
 ) -> Result<String, String> {
     use std::collections::BTreeMap;
     use uvm_runtime::aot::{Constant, FixedLayout};
 
-    let layouts: Vec<_> = constants.iter().filter_map(|constant| match constant {
-        Constant::RecordLayout(fields, class_id) => Some((fields.as_slice(), *class_id)),
+    let layouts: Vec<_> = constants.iter().enumerate().filter_map(|(index, constant)| match constant {
+        Constant::RecordLayout(fields, class_id) => Some((index, fields.as_slice(), *class_id)),
         _ => None,
     }).collect();
     if layouts.is_empty() { return Ok(String::new()); }
@@ -1552,7 +1585,7 @@ fn emit_fixed_layout_tables(
             .ok_or("invalid fixed field name span")?;
         names.entry(name).or_insert((start, len));
     }
-    let mut keys: Vec<_> = layouts.iter().map(|&(fields, _)| fields).collect();
+    let mut keys: Vec<_> = layouts.iter().map(|&(_, fields, _)| fields).collect();
     keys.sort_unstable_by(|a, b| b.cmp(a));
     keys.dedup();
     let mut tables = BTreeMap::new();
@@ -1592,13 +1625,19 @@ fn emit_fixed_layout_tables(
 "#);
     }
     let mut entries = String::new();
-    for (fields, id) in layouts {
+    for (index, fields, id) in layouts {
         let (table, width) = tables[fields];
         let slice = if fields.len() == width {
             format!("&FIXED_FIELDS_{table}")
         } else {
             format!("FIXED_FIELDS_{table}.split_at({}).0", fields.len())
         };
+        if writers.contains(&index) {
+            if let Some(entry) = uvm_runtime::aot::FixedEncoder::registration(fields, &slice, id) {
+                writeln!(entries, "        {entry},").unwrap();
+                continue;
+            }
+        }
         if id == 0 {
             writeln!(entries, "        uvm_runtime::aot::FixedLayout::new({slice}),").unwrap();
         } else {
@@ -1612,9 +1651,12 @@ fn emit_fixed_layout_tables(
 /// synchronous throws branch directly to their compiled catch blocks; only an
 /// asynchronous rejection consults this sparse flash table. The stripped image
 /// omits the package's own exception records, so these are the only copy.
-fn emit_fixed_execution(out: &mut String, program: &Program, image: &[u8]) -> Result<(), String> {
+fn emit_fixed_execution(
+    out: &mut String, program: &Program, image: &[u8],
+    writers: &std::collections::BTreeSet<usize>,
+) -> Result<(), String> {
     let spans = uvm_runtime::aot::FixedString::spans(image)?;
-    let layouts = emit_fixed_layout_tables(out, &program.constants, image, &spans)?;
+    let layouts = emit_fixed_layout_tables(out, &program.constants, image, &spans, writers)?;
     // Both sides are build-time constants: a mismatched runtime fails to compile.
     writeln!(
         out,
@@ -1941,16 +1983,17 @@ fn emit_registration_impl(
     let json_plans = fixed.is_some() && program.constants.iter()
         .any(|entry| matches!(entry, uvm_runtime::aot::Constant::JsonSchema(_)));
     if let Some(image) = fixed {
-        emit_fixed_execution(&mut out, program, image)?;
+        let writers = program.functions.iter().flat_map(|f| f.bindings.stringify.iter().copied()).collect();
+        emit_fixed_execution(&mut out, program, image, &writers)?;
         if json_plans {
             use uvm_runtime::aot::{Constant, FixedJsonSchema, FixedString};
             let mut spans = FixedString::image_spans(image, 10)?.into_iter();
             out.push_str("use uvm_runtime::aot::{FixedJsonSchema as S, FixedJsonNode as N};\nstatic FIXED_JSON: &[S] = &[\n");
-            for constant in &program.constants {
+            for (index, constant) in program.constants.iter().enumerate() {
                 let Constant::JsonSchema(wire) = constant else { continue };
                 let (start, len) = spans.next().ok_or("missing fixed schema")?;
                 if wire != &image[start..start + len] { return Err("mismatched fixed schema".into()); }
-                out.push_str(&FixedJsonSchema::registration(wire, start)?);
+                out.push_str(&FixedJsonSchema::registration_with_encoding(wire, start, writers.contains(&index))?);
             }
             if spans.next().is_some() { return Err("unexpected fixed schema".into()); }
             out.push_str("];\n");

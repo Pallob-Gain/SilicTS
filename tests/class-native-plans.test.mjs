@@ -921,7 +921,7 @@ test('structural setter writes through a wrapper keep their observable effect', 
 		}
 		function write() {
 			const view = new WithSetter();
-			(view.n as number) = 2;
+			(view.n as int) = 2;
 		}
 		write();
 	`);
@@ -1747,4 +1747,77 @@ test('inherited fixed-width updates share a single ID and preserve wrapping and 
 	}
 	await compareTyped(t, source, cases.flatMap(row => row.slice(2)), ir =>
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_invoke_method\(/));
+});
+
+const machineDispatch = `
+class Measure {
+	constructor(public base:i32) {}
+	read(k:i32):i32 { return this.base+k; }
+	get doubled():i32 { return this.base*2; }
+}
+class ScaledMeasure extends Measure {
+	override read(k:i32):i32 { return super.read(k)*2; }
+}
+class DirectMeasure extends Measure {}
+function selectMeasure(scale:boolean):Measure {
+	return scale ? new ScaledMeasure(4) : new DirectMeasure(5);
+}
+function measure(scale:boolean):i32 {
+	const point=selectMeasure(scale);
+	const n:i32=point.read(3)+point.doubled;
+	return point instanceof ScaledMeasure ? n+1 : n-1;
+}
+console.log(measure(true),measure(false));
+`;
+
+test('machine class ranges choose the actual override and reuse one tag for a later guard', () => {
+	const { body, targets } = inspect(machineDispatch);
+	assert.deepEqual(targets('measure').filter(n => n.endsWith('_read')).sort(), ['Measure_read','ScaledMeasure_read']);
+	assert.equal(body('measure').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+	assert.ok(!body('measure').some(i => i.op === OP.INVOKE_METHOD));
+});
+
+test('machine class ranges keep lexical super and inherited getter semantics', t =>
+	compareTyped(t, machineDispatch, ['23 17'], () => {}));
+
+const machineRetained = machineDispatch.split('function selectMeasure')[0] + `
+function retained(index:i32):i32 {
+	const sample:Measure[]=[new ScaledMeasure(3),new DirectMeasure(8)];
+	const other=sample;
+	const first=sample[index];
+	other[index]=new DirectMeasure(4);
+	let total=first.read(2);
+	for (const p of sample) total+=p.read(3);
+	return total;
+}
+console.log(retained(0),retained(1));
+`;
+
+test('retained machine classes preserve indexed reads and current override targets', () => {
+	const { body, targets } = inspect(machineRetained);
+	assert.ok(body('retained').some(i => i.op === OP.SEQ_GET));
+	assert.ok(body('retained').some(i => i.op === OP.SEQ_SET));
+	assert.ok(body('retained').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+	assert.ok(!body('retained').some(i => i.op === OP.INVOKE_METHOD));
+	assert.deepEqual(targets('retained').filter(n => n.endsWith('_read')).sort(),
+		['Measure_read','Measure_read','ScaledMeasure_read','ScaledMeasure_read']);
+});
+
+test('a retained alias still points at its original object after replacement', t =>
+	compareTyped(t, machineRetained, ['28 29'], () => {}));
+
+test('inherited inferred numeric signatures compare actual machine widths on both sides', () => {
+	const base = 'class Base { constructor(public n:int){} read(d=1){return this.n+d;} }';
+	assert.doesNotThrow(() => inspect(base + 'class Child extends Base {} console.log(new Child(2).read());'));
+	assert.doesNotThrow(() => inspect(base + 'class Child extends Base {override read(d=1){return this.n*d;}}'));
+	assert.throws(() => inspect(base + 'class Child extends Base {override read(d=1):f64{return this.n*d;}}'),
+		/Class heritage|incompatible|numeric kind/);
+});
+
+test('a retained mixed constructor over the layout budget keeps ordinary managed property reads', () => {
+	const field = 's'.repeat(4096);
+	const { body } = inspect(
+		'class Box { constructor(public ' + field + ':string, public n:int){} }' +
+		'function use() { const rows=[new Box("a",2)]; console.log(rows[0].' + field + '); } use();');
+	assert.ok(!body('use').some(i => i.op === OP.FIELD_GET && i.argc === 13));
 });

@@ -47,11 +47,11 @@ test('reusable libraries example checks a known CRC vector, unsubscribe and corr
 
 test('event registrations are distinct and dispatch handles listener removal and addition', () => {
 	const source = `import {createEmitter} from './event-emitter';
-		const events=createEmitter<number>(2);const callback=(value:number)=>console.log('shared',value);
+		const events=createEmitter<int>(2);const callback=(value:int)=>console.log('shared',value);
 		const first=events.on(callback);const second=events.on(callback);
 		try{events.on(callback);}catch(error){console.log(error);}
 		events.emit(1);first();first();events.emit(2);second();console.log('remaining',events.listenerCount());
-		const changing=createEmitter<number>();let remove=()=>{};let added=false;
+		const changing=createEmitter<int>();let remove=()=>{};let added=false;
 		changing.on(value=>{console.log('first',value);remove();if(!added){added=true;changing.on(next=>console.log('late',next));}});
 		remove=changing.on(value=>console.log('removed',value));
 		changing.emit(3);changing.emit(4);console.log('remaining',changing.listenerCount());`;
@@ -69,8 +69,8 @@ test('protocol validates framing and bytes, and decoded payload is an independen
 		try{decodeFrame([1,2,3]);}catch(error){console.log(error);}
 		try{decodeFrame([165,1,2,1,0,0]);}catch(error){console.log(error);}
 		try{encodeFrame(1,2,[-1]);}catch(error){console.log(error);}
-		try{encodeFrame(1,2,[1.5]);}catch(error){console.log(error);}
-		const large:number[]=[];for(let i=0;i<256;i++)large.push(0);
+		try{encodeFrame(1,2,[256]);}catch(error){console.log(error);}
+		const large:int[]=[];for(let i=0;i<256;i++)large.push(0);
 		try{encodeFrame(1,2,large);}catch(error){console.log(error);}`;
 	assert.deepEqual(execute(compile(source))[0].logs, [
 		'empty CRC 65535', 'copies 1 1 9', 'Error: Invalid frame header or length',

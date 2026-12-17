@@ -171,8 +171,12 @@ export class IteratorLanguage {
 		const captures = new Set(), privateLocals = new Set();
 		const { bindings, kinds, conversions } = this.compiler.machine.report;
 		const word = type => type === 'i32' || type === 'int';
-		const wordValue = expr => word(kinds.get(expr)) &&
-			(!conversions.has(expr) || word(conversions.get(expr).to));
+		const numeric = type => word(type) || type === 'f32' || type === 'f64';
+		const sourceKind = expr => kinds.get(expr) ?? (ts.isIdentifier(expr) &&
+			ts.isShorthandPropertyAssignment(expr.parent) ?
+			bindings.get(this.compiler.resolveSymbol(expr)?.valueDeclaration) : undefined);
+		const width = expr => conversions.get(expr)?.to ?? sourceKind(expr);
+		const scalar = expr => numeric(sourceKind(expr)) && numeric(width(expr));
 		const local = (id, write = false) => {
 			if (!ts.isIdentifier(id)) return false;
 			const symbol = this.compiler.resolveSymbol(id), decl = symbol?.valueDeclaration;
@@ -200,16 +204,23 @@ export class IteratorLanguage {
 			if (--budget < 0) return false;
 			if (ts.isParenthesizedExpression(expr)) return number(expr.expression);
 			// Never hoist a trap across the rejected-promise boundary.
-			if (!wordValue(expr)) return false;
+			if (!scalar(expr)) return false;
 			if (ts.isNumericLiteral(expr)) return true;
 			if (ts.isIdentifier(expr)) return local(expr);
 			if (ts.isPrefixUnaryExpression(expr) && [k.TildeToken, k.PlusToken, k.MinusToken].includes(expr.operator))
 				return number(expr.operand);
 			if (ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr))
 				return [k.PlusPlusToken, k.MinusMinusToken].includes(expr.operator) && local(expr.operand, true);
-			return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken,
-				k.AmpersandToken, k.BarToken, k.CaretToken].includes(expr.operatorToken.kind) &&
-				number(expr.left) && number(expr.right);
+			if (!ts.isBinaryExpression(expr)) return false;
+			const op = expr.operatorToken.kind;
+			if (op === k.SlashToken || op === k.PercentToken) {
+				// A positive, representable integer literal rules out both
+				// division by zero and the signed MIN / -1 trap.
+				if (!ts.isNumericLiteral(expr.right) || !Number.isSafeInteger(Number(expr.right.text)) ||
+					Number(expr.right.text) <= 0 || Number(expr.right.text) > 0x7fffffff) return false;
+			} else if (![k.PlusToken, k.MinusToken, k.AsteriskToken, k.AsteriskAsteriskToken,
+				k.AmpersandToken, k.BarToken, k.CaretToken].includes(op)) return false;
+			return number(expr.left) && number(expr.right);
 		};
 		const predicate = (expr, guard) => {
 			if (--budget < 0) return false;
@@ -243,7 +254,7 @@ export class IteratorLanguage {
 			return true;
 		};
 		if (!declarations(setup, true)) return;
-		let yieldsBoolean;
+		let yieldsBoolean, yieldedKind;
 		for (const step of steps) {
 			const { before, guard, inside, done, value } = step;
 			if (!declarations(before) || (guard && !predicate(guard, true)) || !declarations(inside)) return;
@@ -256,9 +267,16 @@ export class IteratorLanguage {
 			if (!done) {
 				if (yieldsBoolean !== undefined && yieldsBoolean !== boolean) return;
 				yieldsBoolean = boolean;
+				if (!boolean) {
+					const type = width(value) ?? width(ts.skipParentheses(value));
+					if (!numeric(type)) return;
+					const kind = this.compiler.machine.kind(type);
+					if (kind < 0 || yieldedKind !== undefined && yieldedKind !== kind) return;
+					yieldedKind = kind;
+				}
 			}
 		}
-		this.inlineSources.set(source, { steps, setup, yieldsBoolean });
+		this.inlineSources.set(source, { steps, setup, yieldsBoolean, yieldedKind });
 		for (const symbol of privateLocals) this.compiler.asyncLanguage.captured.delete(symbol);
 		// Eliding both factory closures makes their private captures ordinary
 		// registers. Preserve cells shared with any other callable, including
@@ -275,7 +293,7 @@ export class IteratorLanguage {
 			if (!ts.forEachChild(scope, child => elsewhere(child))) this.compiler.asyncLanguage.captured.delete(symbol);
 		}
 	}
-	inlineAsyncLoop(fn, node, { steps, setup, yieldsBoolean }) {
+	inlineAsyncLoop(fn, node, { steps, setup, yieldsBoolean, yieldedKind = 6 }) {
 		// enumerate() owns a fresh lexical scope. Initialize the private
 		// iterator state here, before the loop's back edge and first await.
 		for (const statement of setup) fn.variables(statement.declarationList);
@@ -290,7 +308,7 @@ export class IteratorLanguage {
 			// effects but publish the same scalar kind on every incoming path.
 			if (step.done) {
 				if (step.value) fn.discardExpression(step.value);
-				fn.emit(OP.CONST, value, this.compiler.constant(yieldsBoolean ? false : { primitive: 6, bits: '0' }, node));
+				fn.emit(OP.CONST, value, this.compiler.constant(yieldsBoolean ? false : yieldedKind === 0 ? 0 : { primitive: yieldedKind, bits: '0' }, node));
 			} else fn.emit(OP.MOVE, value, fn.expression(step.value));
 			if (step.guard) {
 				ready.push(fn.emit(OP.JUMP));

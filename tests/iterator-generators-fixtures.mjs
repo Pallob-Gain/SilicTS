@@ -11,14 +11,14 @@ class Counter { value=4; *values():Generator<i32,void,undefined>{yield this.valu
 const counter=new Counter();const iterator=counter.values();console.log(iterator.next().value,iterator.next().value,counter.value);
 const map=new Map([[1,2]]);const factory=()=>map[Symbol.iterator]();const entries=factory();console.log(JSON.stringify(entries.next()));
 // Builtin methods are sealed. Replace a writable callback, preserving the array receiver.
-const array=[7,8];
-const iterable={ [Symbol.iterator]:()=>array[Symbol.iterator]() };
+const array:i32[]=[7,8],replacement:i32[]=[9];
+const iterable={ [Symbol.iterator]:():ArrayIterator<i32>=>array[Symbol.iterator]() };
 console.log(iterable[Symbol.iterator]().next().value);
-iterable[Symbol.iterator]=function(){return [9].values();};
+iterable[Symbol.iterator]=function():ArrayIterator<i32>{return replacement.values();};
 for(const value of iterable)console.log(value);
 `},
 {name:'async iterator abrupt completion and sync rejected value cleanup',source:`
-let events='';const source={ [Symbol.asyncIterator](){return {async next(){return {value:1,done:false};},async return():Promise<IteratorResult<i32>>{events+='r';throw new Error('cleanup');}};}};
+let events='';const source={ [Symbol.asyncIterator](){return {async next():Promise<IteratorResult<i32>>{return {value:1,done:false};},async return():Promise<IteratorResult<i32>>{events+='r';throw new Error('cleanup');}};}};
 async function first(){try{for await(const value of source){throw new Error('original');}}catch(error){console.log(error.message,events);}}await first();
 async function second(){try{for await(const value of source){break;}}catch(error){console.log(error.message,events);}}await second();
 function* rejected():Generator<Promise<never>,void,undefined>{try{yield Promise.reject(new Error('rejected'));}finally{events+='f';}}
@@ -51,9 +51,9 @@ function* values():Generator<i32|string,i32,undefined>{try{try{yield 1;}catch(er
 const iterator=values();console.log(JSON.stringify(iterator.next()));console.log(JSON.stringify(iterator.throw(new Error('bad'))));console.log(JSON.stringify(iterator.return(9)));console.log(JSON.stringify(iterator.next()));console.log(JSON.stringify(iterator.next()));
 `},
 {name:'custom sync protocol getters receiver and close',source:`
-let events='';const source={count:0,[Symbol.iterator](){events+='i';const owner=this;return {get next(){events+='n';return function(){owner.count++;return {value:owner.count,done:owner.count>3};};},return(){events+='r';return {done:true,value:undefined};}};}};
+let events='';const source={count:0,[Symbol.iterator](){events+='i';const owner=this;return {get next(){events+='n';return function():IteratorResult<i32>{owner.count++;if(owner.count>3)return {done:true,value:undefined};return {value:owner.count,done:false};};},return(){events+='r';return {done:true,value:undefined};}};}};
 for(const value of source){console.log(value);if(value===2)break;}console.log(events,source.count);
-try{for(const value of ({[Symbol.iterator](){return {next(){return {done:false,value:1};},return():IteratorResult<i32>{throw new Error('close');}};}})){throw new Error('body');}}catch(error){console.log(error.message);}
+try{for(const value of ({[Symbol.iterator](){return {next():IteratorResult<i32>{return {done:false,value:1};},return():IteratorResult<i32>{throw new Error('close');}};}})){throw new Error('body');}}catch(error){console.log(error.message);}
 `},
 {name:'generator delegation next return throw and method syntax',source:`
 const source={*items():Generator<i32,i32,undefined>{yield 2;return 3;}};
@@ -62,10 +62,10 @@ function* caught():Generator<i32,void,undefined>{try{yield* [7,8];}catch(error){
 function* child():Generator<i32,i32|undefined,undefined>{try{yield 1;}finally{yield 2;}return undefined;}function* delegated():Generator<i32,i32|undefined,undefined>{return yield* child();}const third=delegated();console.log(JSON.stringify(third.next()),JSON.stringify(third.return(10)),JSON.stringify(third.next()));
 `},
 {name:'async protocol versus async from sync values and close',source:`
-let events='';let count=0;const promised=Promise.resolve(7);function samePromise(value:Promise<i32>|i32|undefined){return value===promised;}
+let events='';let count=0;const promised=Promise.resolve<i32>(7);function samePromise(value:Promise<i32>|i32|undefined){return value===promised;}
 const asynchronous={ [Symbol.asyncIterator](){events+='a';return {async next(){return {done:count++>0,value:promised};},async return(){events+='r';return {done:true,value:undefined};}};},[Symbol.iterator](){throw new Error('wrong');}};
 async function first(){for await(const value of asynchronous){console.log(samePromise(value));break;}console.log(events);}await first();
-const synchronous={*[Symbol.iterator]():Generator<Promise<i32>,void,undefined>{try{yield Promise.resolve(8);}finally{events+='f';}}};
+const synchronous={*[Symbol.iterator]():Generator<Promise<i32>,void,undefined>{try{yield Promise.resolve<i32>(8);}finally{events+='f';}}};
 async function second(){for await(const value of synchronous){console.log(value);break;}console.log(events);}await second();
 `},
 {name:'symbol descriptors spread and isolated string enumeration',source:`
@@ -84,5 +84,5 @@ outer:for(const a of values('a')){for(const b of values('b')){callbacks.push(()=
 // Reachability must retain every callable path that can customize iteration.
 cases.push({
   "name": "reachable declarations retain protocols through defaults callbacks namespaces and recursive generators",
-  "source": "\nconst values={ [Symbol.iterator]:()=>[1,2].values() };function install(){values[Symbol.iterator]=()=>[9].values();}\nfunction initialize(){install();return 0;}function throughDefault(value=initialize()){return value;}throughDefault();for(const item of values)console.log('overridden',item);\nfunction show(label:string,values:Iterable<i32>){for(const item of values)console.log(label,item);}\nfunction* readings(value=3):Generator<i32,void,undefined>{yield value;}\nconst handlers={readings};show('namespace',handlers.readings(4));\nfunction callback(){return readings(5);}function invoke(fn:()=>Generator<i32,void,undefined>){return fn();}show('callback',invoke(callback));\nfunction* recursive(value:i32):Generator<i32,void,undefined>{yield value;if(value>0)yield* recursive(value-1);}show('recursive',recursive(2));\nfunction outer(){function* nested():Generator<i32,void,undefined>{yield 6;}return nested();}show('nested',outer());\n"
+  "source": "\nconst original:i32[]=[1,2],replacement:i32[]=[9];const values={ [Symbol.iterator]:():ArrayIterator<i32>=>original.values() };function install(){values[Symbol.iterator]=():ArrayIterator<i32>=>replacement.values();}\nfunction initialize(){install();return 0;}function throughDefault(value=initialize()){return value;}throughDefault();for(const item of values)console.log('overridden',item);\nfunction show(label:string,values:Iterable<i32>){for(const item of values)console.log(label,item);}\nfunction* readings(value=3):Generator<i32,void,undefined>{yield value;}\nconst handlers={readings};show('namespace',handlers.readings(4));\nfunction callback(){return readings(5);}function invoke(fn:()=>Generator<i32,void,undefined>){return fn();}show('callback',invoke(callback));\nfunction* recursive(value:i32):Generator<i32,void,undefined>{yield value;if(value>0)yield* recursive(value-1);}show('recursive',recursive(2));\nfunction outer(){function* nested():Generator<i32,void,undefined>{yield 6;}return nested();}show('nested',outer());\n"
 });

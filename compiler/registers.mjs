@@ -21,7 +21,7 @@
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
 import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
-import { discardableResult, registerRepresentations, programTypes, REP } from './types.mjs';
+import { discardableResult, indirectEntries, registerRepresentations, programTypes, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
 
@@ -381,6 +381,14 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 		const [op, value, selector] = code[pc];
 		if (op !== OP.VALUE_OP || !shared[value]) continue;
 		const next = code[pc + 1];
+		// Keep a projected decoder's checked and unchecked slots separate
+		// from unrelated lifetimes. The native pass can fuse these only
+		// when neither has a competing definition or release.
+		if (selector === 209 && next[0] === OP.UNBOX && next[2] === value) {
+			shared[value] = 0;
+			grouped = true;
+			continue;
+		}
 		const optional = selector === 161 || selector >= 226 && selector <= 235;
 		const check = optional && next[0] === OP.TAG_TEST && next[2] === value && next[3] === 48
 			? code[pc + 5] : selector === 163 || selector === 169 ? next : undefined;
@@ -734,14 +742,85 @@ function markDiscardedCalls(compiler, info) {
 	}
 }
 
+// Private, non-suspending scalar callees can use the ordinary direct
+// convention. Their caller still executes AWAIT, which accounts for the
+// private promise and enqueues the original continuation. Keep the whole
+// function asynchronous if even one call can observe the promise.
+function lowerPrivateCompletions(compiler, proof, info) {
+	const candidates = new Map(), blocked = indirectEntries(compiler, true);
+	const M = MACHINE_OP;
+	const pure = new Set([M.ADD, M.SUB, M.MUL, M.NEG, M.AND, M.OR, M.XOR,
+		M.SHL, M.SHR, M.NOT, M.EQ, M.LT, M.LE, M.MIN, M.MAX]);
+	for (const [id, fn] of compiler.functions.entries()) {
+		if (!fn.async || blocked.has(id) || info.handlers.has(id) || fn.fixedRegisters ||
+			fn.instructions.length > 96) continue;
+		const arity = info.arity.get(id) ?? 0;
+		const expected = new Map(), reps = proof.registers[id];
+		const safe = fn.instructions.every(([op, a, b, c], pc) => {
+			switch (op) {
+				case OP.UNBOX:
+					// Converting a dynamic argument could throw. Prove the
+					// actual caller slots below before removing this boundary.
+					if (b >= arity || a < arity || !discardableResult(c) ||
+						expected.has(b) && expected.get(b) !== c) return false;
+					expected.set(b, c);
+					return true;
+				case OP.RETURN: return discardableResult(reps[a]);
+				case OP.JUMP: case OP.JUMP_FALSE: return c > pc;
+				case OP.CONST: return a >= arity && discardableResult(reps[a]);
+				case OP.MOVE: case OP.ADD: case OP.SUB: case OP.MUL:
+				case OP.NEG: case OP.EQ: case OP.NOT: case OP.LT: case OP.LE:
+					return a >= arity;
+				case OP.PRIMITIVE: return a >= arity && pure.has((c >>> 8) & 255);
+				default: return false;
+			}
+		});
+		if (safe) candidates.set(id, { fn, arity, expected, sites: [] });
+	}
+	if (!candidates.size) return false;
+	for (const [caller, fn] of compiler.functions.entries()) {
+		const code = fn.instructions, reps = proof.registers[caller];
+		if (!code.some(([op,,id]) => op === OP.ASYNC_CALL && candidates.has(id))) continue;
+		const uses = new Map(), targets = new Set();
+		for (const instruction of code) {
+			for (const reg of reads(instruction)) uses.set(reg, (uses.get(reg) ?? 0) + 1);
+			if (instruction[0] === OP.JUMP || instruction[0] === OP.JUMP_FALSE) targets.add(instruction[3]);
+		}
+		for (const [pc, call] of code.entries()) {
+			const [op, a, id, window] = call, entry = candidates.get(id);
+			if (!entry || op !== OP.ASYNC_CALL) continue;
+			const next = code[pc + 1], base = window & 0xffff;
+			if (next?.[0] !== OP.AWAIT || next[2] !== a || uses.get(a) !== 1 ||
+				targets.has(pc + 1) || (window >>> 16) !== entry.arity ||
+				!Array.from({ length: entry.arity }, (_, i) => reps[base + i])
+					.every((rep, i) => discardableResult(rep) &&
+						(!entry.expected.has(i) || entry.expected.get(i) === rep))) {
+				candidates.delete(id);
+			} else entry.sites.push(call);
+		}
+	}
+	let changed = false;
+	for (const { fn, sites } of candidates.values()) {
+		if (!sites.length) continue;
+		fn.async = false;
+		for (const call of sites) call[0] = OP.CALL;
+		changed = true;
+	}
+	return changed;
+}
+
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = typedVersion(compiler.packageVersion);
-	const info = enabled ? information(compiler) : undefined;
+	let info = enabled ? information(compiler) : undefined;
 	// Use a single program-wide proof before renumbering any slots. The
 	// local pass alone sees call results as Dyn. Recompute if a scalar leaf
 	// was simplified because path-local aliases may sharpen its return.
 	if (typed && enabled) {
-		const proof = programTypes(compiler);
+		let proof = programTypes(compiler);
+		if (lowerPrivateCompletions(compiler, proof, info)) {
+			info = information(compiler);
+			proof = programTypes(compiler);
+		}
 		info.machineReps = proof.registers;
 		let edited = false;
 		for (const fn of compiler.functions) {

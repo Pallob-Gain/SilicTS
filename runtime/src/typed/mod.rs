@@ -1,4 +1,4 @@
-// SilicTS UVM38 register and direct-call contracts. Project license not selected.
+// SilicTS register and direct-call contracts. Project license not selected.
 use crate::{Function, Reader, Result};
 
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
@@ -63,7 +63,7 @@ fn verify_heap_features(
             };
             if !valid {
                 return Err(format!(
-                    "invalid UVM38 heap operand in {} at {pc}",
+                    "invalid typed heap operand in {} at {pc}",
                     function.name
                 ));
             }
@@ -71,7 +71,7 @@ fn verify_heap_features(
         }
     }
     if features != expected {
-        return Err("unsupported UVM38 type features or inconsistent HEAP flag".into());
+        return Err("unsupported package type features or inconsistent HEAP flag".into());
     }
     Ok(())
 }
@@ -101,7 +101,7 @@ pub(super) fn read(
     let features = reader.u32()?;
     if features == TYPED {
         return Err(
-            "UVM38 package lacks direct-call contracts, rebuild it with the current compiler"
+            "Typed package lacks direct-call contracts, rebuild it with the current compiler"
                 .into(),
         );
     }

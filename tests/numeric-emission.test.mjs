@@ -551,3 +551,18 @@ test('allocation never reads or rewrites a phantom right register for unary sele
 		assert.equal(allocated.instructions[2][3], selector << 8 | kind);
 	}
 });
+
+test('integer bounds use the floating operand width only after an exact round trip', () => {
+	const run = fixtures('const a=d<9; const c=9>=d; const e=x===16777216; const g=x<16777217; const h=d<=9007199254740993; const j=f===0;');
+	for (const [name, selector] of [['a', M.LT], ['c', M.LE]]) {
+		const out = run(name);
+		assert.deepEqual(out.ops, [[selector, 0]]);
+		assert.deepEqual(out.reads, ['d']);
+		assert.equal(out.constants[1], 9);
+		assert.equal(out.words[0][2], 0);
+	}
+	assert.deepEqual(run('e').ops, [[M.EQ, 9]]);
+	assert.deepEqual(run('g').ops, [[M.MIXED_LT, 9]]);
+	assert.deepEqual(run('h').ops, [[M.MIXED_LE, 0]]);
+	assert.deepEqual(run('j').ops, [[M.MIXED_EQ, 0]]);
+});

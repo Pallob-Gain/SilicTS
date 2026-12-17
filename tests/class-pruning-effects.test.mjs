@@ -229,7 +229,7 @@ test('a throwing computed key prevents subsequent static effects', async t => {
 
 test('decorator targets and their sibling methods remain observable', async t => {
 	const [live] = await compare(t, `
-	function logged<T extends () => number>(value:T,context:ClassMethodDecoratorContext<Service,T>) {console.log('decorate',String(context.name));return value;}
+	function logged<T extends () => int>(value:T,context:ClassMethodDecoratorContext<Service,T>) {console.log('decorate',String(context.name));return value;}
 	class Service {
 		@logged ping() { return 7; }
 		extra() {return 'DECORATED_METHOD';}

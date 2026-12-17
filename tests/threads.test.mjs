@@ -44,7 +44,7 @@ test('worker busy loop progresses concurrently with the main async scheduler', a
 test('a worker owns timers and Promise ordering and join never blocks the main owner', async () => {
 	const result = await run(`
 		const mainReady=new Shared<boolean>(false);
-		const worker=Thread.spawn(async()=>{
+		const worker=Thread.spawn(async():Promise<int>=>{
 			let value=0;const cancelled=setTimeout(()=>{value=100;},1);clearTimeout(cancelled);
 			await Promise.resolve();
 			await new Promise<void>(resolve=>{const id=setInterval(()=>{value++;if(value===3){clearInterval(id);resolve();}},2);});
@@ -59,10 +59,10 @@ test('a worker owns timers and Promise ordering and join never blocks the main o
 
 test('Shared, Signal, SignalQueue and worker results share frozen plain arrays, objects and interfaces', async () => {
 	const result = await run(`
-		interface Track { title: string; seconds: number; tags: string[]; added?: Date }
+		interface Track { title: string; seconds: int; tags: string[]; added?: Date }
 		const playlist=new Shared<Track[]>([{title:'One',seconds:61,tags:['a']}]);
-		const latest=new Signal<{index:number;track:Track}>();
-		const queue=SignalQueue.create<[number,string][]>({capacity:2});
+		const latest=new Signal<{index:int;track:Track}>();
+		const queue=SignalQueue.create<[int,string][]>({capacity:2});
 		const echo=SignalQueue.create<Track[]>({capacity:1});
 		function work(){
 			const tracks=playlist.update(list=>[...list,{title:'Two',seconds:2,tags:[],added:new Date(86400000)}]);
@@ -71,7 +71,7 @@ test('Shared, Signal, SignalQueue and worker results share frozen plain arrays, 
 			echo.push(playlist.value);
 			return {count:tracks.length,first:tracks[0].tags[0]};
 		}
-		function report(summary:{readonly count:number;readonly first:string}){
+		function report(summary:{readonly count:int;readonly first:string}){
 			const list=playlist.value;
 			const signalled=latest.wait(1000);const pairs=queue.pop(1000);
 			console.log(summary.count,summary.first,list[0].title,list[1].added!.getTime(),
@@ -82,7 +82,7 @@ test('Shared, Signal, SignalQueue and worker results share frozen plain arrays, 
 				list.indexOf(list[1]),list[0].tags.includes('a'),list.slice(1)[0].title,renamed[0].title,renamed[0].tags[0],list[0].tags[0]);
 			console.log('json',JSON.stringify(pairs),String(list[0].tags),list.length);
 			console.log('shared',playlist.value===list,echo.pop(1000)===list,list[0]===list[0]);
-			const local=[...list];local.push({title:'Three',seconds:3,tags:[]});
+			const local=[...list];const extra:Track={title:'Three',seconds:3,tags:[]};local.push(extra);
 			playlist.write(local);console.log('written',playlist.value.length,list.length,playlist.value[1]===list[1]);
 		}
 		report(await Thread.spawn(work).join());
@@ -115,7 +115,7 @@ test('received thread data rejects writes forced past its read-only types', asyn
 
 test('Shared value, read, write and atomic update preserve cross-thread increments', async () => {
 	const result = await run(`
-		const total=new Shared<number>(0);total.value=1;total.write(total.read()+1);
+		const total=new Shared<int>(0);total.value=1;total.write(total.read()+1);
 		const first=Thread.spawn(()=>{for(let i=0;i<100;i++){total.update(value=>value+1);}return total.read();});
 		const second=Thread.spawn(()=>{for(let i=0;i<100;i++){total.update(value=>value+1);}return total.read();});
 		await first.join();await second.join();console.log('total',total.value);console.log('done');`);
@@ -124,7 +124,7 @@ test('Shared value, read, write and atomic update preserve cross-thread incremen
 
 test('mutex protects a multi-operation transaction across real workers', async () => {
 	const result = await run(`
-		const mutex=new Mutex();const value=new Shared<number>(0);
+		const mutex=new Mutex();const value=new Shared<int>(0);
 		const first=Thread.spawn(()=>{for(let i=0;i<40;i++){mutex.withLock(()=>{value.value=value.value+1;});}});
 		const second=Thread.spawn(()=>{for(let i=0;i<40;i++){mutex.lock();try{value.write(value.read()+1);}finally{mutex.unlock();}}});
 		await first.join();await second.join();console.log('locked',value.value);console.log('done');`);
@@ -133,8 +133,8 @@ test('mutex protects a multi-operation transaction across real workers', async (
 
 test('Shared update and mutex finally release locks after explicit exceptions', async () => {
 	const result = await run(`
-		const value=new Shared<number>(5);const mutex=new Mutex();
-		try{value.update((current):number=>{throw new Error('update failed');});}catch(error){console.log('caught update');}
+		const value=new Shared<int>(5);const mutex=new Mutex();
+		try{value.update((current):int=>{throw new Error('update failed');});}catch(error){console.log('caught update');}
 		try{mutex.withLock(():void=>{throw new Error('locked failed');});}catch(error){console.log('caught mutex');}
 		const worker=Thread.spawn(()=>mutex.withLock(()=>value.update(current=>current+2)));
 		console.log('after',await worker.join(),value.value);console.log('done');`);
@@ -143,7 +143,7 @@ test('Shared update and mutex finally release locks after explicit exceptions', 
 
 test('bounded queue blocks producers without blocking the main event loop', async () => {
 	const result = await run(`
-		const queue=SignalQueue.create<number>({capacity:1});
+		const queue=SignalQueue.create<int>({capacity:1});
 		const ready=new Shared<boolean>(false);
 		const worker=Thread.spawn(()=>{queue.push(10);ready.value=true;queue.push(20);return 30;});
 		while(!ready.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
@@ -157,7 +157,7 @@ test('Notify coalesces permits and Signal keeps the latest unread value', async 
 	const result = await run(`
 		const notify=new Notify();notify.notify();notify.notify();notify.wait(0);
 		try{notify.wait(0);}catch(error){console.log('notification consumed');}
-		const signal=new Signal<number>();signal.signal(1);signal.signal(2);console.log('latest',signal.wait(0));
+		const signal=new Signal<int>();signal.signal(1);signal.signal(2);console.log('latest',signal.wait(0));
 		try{signal.wait(0);}catch(error){console.log('signal consumed');}
 		const worker=Thread.spawn(()=>{Thread.sleep(5);signal.signal(3);notify.notify();});
 		notify.wait(1000);console.log('worker signal',signal.wait(0));await worker.join();console.log('done');`);
@@ -166,8 +166,8 @@ test('Notify coalesces permits and Signal keeps the latest unread value', async 
 
 test('Promise waits notify, signal, send and receive on the main thread without blocking it', async () => {
 	const result = await run(`
-		const queue=SignalQueue.create<{n:number}>({capacity:1});
-		const replies=SignalQueue.create<number>({capacity:4});
+		const queue=SignalQueue.create<{n:int}>({capacity:1});
+		const replies=SignalQueue.create<int>({capacity:4});
 		const notify=new Notify();const signal=new Signal<string>();
 		// Establish owner progress causally. A sleeping worker can wake up
 		// before the first timer dispatch on a loaded host. If next() ever
@@ -200,7 +200,7 @@ test('owner waits on one queue settle in registration order', async () => {
 	// The send waits behind the first receive; once it fills the queue, that
 	// earlier receive takes the value, not the receive registered after it.
 	const result = await run(`
-		const queue=SignalQueue.create<number>({capacity:1});
+		const queue=SignalQueue.create<int>({capacity:1});
 		const first=queue.receive();const sent=queue.send(7);const second=queue.receive();
 		await sent;await queue.send(8);
 		console.log('received',await first,await second);console.log('done');`);
@@ -225,7 +225,7 @@ test('worker console output is forwarded while work is running', async () => {
 
 test('reset creates fresh shared values and joins old worker resources', async () => {
 	const result = await run(`
-		const count=new Shared<number>(0);const worker=Thread.spawn(async()=>{await new Promise<void>(resolve=>setTimeout(resolve,1));count.value=1;return count.value;});
+		const count=new Shared<int>(0);const worker=Thread.spawn(async()=>{await new Promise<void>(resolve=>setTimeout(resolve,1));count.value=1;return count.value;});
 		console.log('reset result',await worker.join());console.log('done');`, {reset:true});
 	assert.deepEqual(result.logs, ['reset result 1', 'done', 'reset result 1', 'done']);
 });
@@ -285,14 +285,14 @@ test('leaving a manual mutex locked poisons it instead of silently exposing part
 
 test('shared wrappers cannot smuggle ordinary captures beyond the bounded transfer graph', async () => {
 	assert.throws(() => files.compile(`
-		const shared=new Shared<number>(1);const extra:number[]=[];
-		(shared as unknown as {extra:number[]}).extra=extra;
+		const shared=new Shared<int>(1);const extra:int[]=[];
+		(shared as unknown as {extra:int[]}).extra=extra;
 		await Thread.spawn(()=>shared.read()).join();console.log('must not run');`), /unknown is not supported|Unsafe type assertion/);
 	// More than 512 entries would exceed the transfer graph limit. Reject
 	// the additional wrapper property before traversing the payload.
 	const result = await forceAlias(`
-		function ordinary(owner:Shared<number>){const extra:number[]=[];return {extra};}
-		const shared=new Shared<number>(1);const extra:number[]=[];
+		function ordinary(owner:Shared<int>){const extra:int[]=[];return {extra};}
+		const shared=new Shared<int>(1);const extra:int[]=[];
 		for(let i=0;i<513;i++)extra.push(i);
 		ordinary(shared).extra=extra;
 		console.log('result',await Thread.spawn(()=>shared.read()).join());console.log('done');`,

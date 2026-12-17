@@ -5,8 +5,8 @@ export const looseEqualityCases = [
  {
   name: 'scalar cross-product, symmetry and inequality',
   operand: 'Scalar',
-  source: `type Scalar=undefined|null|boolean|number|string;
-   const values:Scalar[]=[undefined,null,false,true,-0,0,1,-1,2,0/0,1/0,-1/0,'','0','1','2','false','null','undefined','  ','0x10',16];
+  source: `type Scalar=undefined|null|boolean|f64|string;
+   const values:Scalar[]=[undefined,null,false,true,-0.0,0,1,-1,2,0.0/0.0,1.0/0.0,-1.0/0.0,'','0','1','2','false','null','undefined','  ','0x10',16];
    let equalBits='',unequalBits='';
    for(let i=0;i<values.length;i++)for(let j=0;j<values.length;j++){
     equalBits+=equal(values[i],values[j])?'1':'0';unequalBits+=different(values[i],values[j])?'1':'0';
@@ -15,16 +15,16 @@ export const looseEqualityCases = [
  },
  {
   name: 'numeric strings use ECMAScript whitespace and grammar',
-  operand: 'string | number',
+  operand: 'string | f64',
   source: `const texts=['\\uFEFF','\\u0085','\\u00A0','\\u2028','\\u2029','\\u2003','\\u001C','+0','-0','0x10','0X10','0b10','0o10','+0x10','-0x10','0x','0b2','1e2','.5','1.','1_0','Infinity','+Infinity','-Infinity','inf','NaN','1e',' 1 2 '];
-   const numbers=[0,2,8,16,100,0.5,1,1/0,-1/0];let output='';
+   const numbers:f64[]=[0,2,8,16,100,0.5,1,1.0/0.0,-1.0/0.0];let output='';
    for(let i=0;i<texts.length;i++)for(let j=0;j<numbers.length;j++)output+=equal(texts[i],numbers[j])?'1':'0';
    console.log(output);`,
  },
  {
   name: 'operands run once before coercion and hooks retain their receiver',
-  operand: 'Box | Other | number | null | undefined',
-  source: `interface Box {amount:number;readonly valueOf:(this:Box)=>number;toString():string;}
+  operand: 'Box | Other | int | null | undefined',
+  source: `interface Box {amount:int;readonly valueOf:(this:Box)=>int;toString():string;}
    interface Other {kind:string;}
    let trace='';const box:Box={amount:7,get valueOf(){trace+='G';return function(this:Box){trace+=this===box?'V':'!';return this.amount;};},toString(){trace+='S';return 'bad';}};
    function left(){trace+='L';return box;}function right(){trace+='R';return 7;}
@@ -33,7 +33,7 @@ export const looseEqualityCases = [
  },
  {
   name: 'object coercion falls through in order and observes mutation',
-  operand: 'typeof box | typeof skip | typeof plain | Base | number | string',
+  operand: 'typeof box | typeof skip | typeof plain | Base | int | string',
   source: `let trace='';const box={valueOf(){trace+='V';this.toString=function(){trace+='N';return '8';};return {kind:'nonprimitive'};},toString:function(){trace+='S';return '9';}};
    const skip={valueOf:4,get toString(){trace+='G';return function(){trace+='S';return '5';};}};
    const plain={kind:'plain'};
@@ -43,11 +43,11 @@ export const looseEqualityCases = [
  },
  {
   name: 'null prototypes and nonprimitive hook returns throw catchable TypeError',
-  operand: 'Bare | typeof blocked | typeof failed | number | string',
-  source: `type Hook=(()=>number)|(()=>string);interface Bare {[key:string]:Hook|undefined;}
+  operand: 'Bare | typeof blocked | typeof failed | int | string',
+  source: `type Hook=(()=>int)|(()=>string);interface Bare {[key:string]:Hook|undefined;}
    const bare:Bare=Object.create(null);function set(key:string,value:Hook){bare[key]=value;}function remove(key:string){delete bare[key];}
    const blocked={valueOf:undefined,toString:undefined};
-   const failed={valueOf(){return {kind:'nonprimitive'};},toString():number[]{return [];}};
+   const failed={valueOf(){return {kind:'nonprimitive'};},toString():int[]{return [];}};
    try{console.log(equal(bare,1));}catch(error){console.log(error.name);}finally{console.log('bare finally');}
    set('valueOf',()=>4);console.log(equal(bare,4));remove('valueOf');set('toString',()=> '5');console.log(equal(bare,5));
    try{console.log(equal(blocked,'[object Object]'));}catch(error){console.log(error.name);}
@@ -56,21 +56,21 @@ export const looseEqualityCases = [
  },
  {
   name: 'user-thrown getters and methods preserve catch and finally ordering',
-  operand: 'typeof getter | typeof method | number | null | undefined',
-  source: `let trace='';const getter={get valueOf():()=>number{trace+='G';throw new Error('getter');}};
-   const method={valueOf():number{trace+='M';throw new Error('method');}};
+  operand: 'typeof getter | typeof method | int | null | undefined',
+  source: `let trace='';const getter={get valueOf():()=>int{trace+='G';throw new Error('getter');}};
+   const method={valueOf():int{trace+='M';throw new Error('method');}};
    try{console.log(equal(getter,1));}catch(error){console.log(error.message,trace);}finally{console.log('getter finally');}
    try{console.log(different(method,0));}catch(error){console.log(error.message,trace);}finally{console.log('method finally');}
    console.log(equal(getter,null),equal(method,undefined),equal(getter,getter));`,
  },
  {
   name: 'arrays use string-hint conversion for nested objects and undefined slots',
-  operand: 'ArrayEntry[] | boolean | number | string | null | undefined',
-  source: `interface Element {valueOf():number;toString():string;}
-   type ArrayEntry=number|string|null|undefined|Element|ArrayEntry[];
+  operand: 'ArrayEntry[] | boolean | int | string | null | undefined',
+  source: `interface Element {valueOf():int;toString():string;}
+   type ArrayEntry=int|string|null|undefined|Element|ArrayEntry[];
    let trace='';const element:Element={valueOf(){trace+='V';return 9;},toString(){trace+='S';return '7';}};
    const values:ArrayEntry[][]=[[],[0],[null],[undefined],[1,2],[[[3]]],[element],[undefined,undefined,'x']];
-   const expected:(boolean|number|string)[]=[false,0,'','','1,2',3,7,',,x'];let output='';
+   const expected:(boolean|int|string)[]=[false,0,'','','1,2',3,7,',,x'];let output='';
    for(let i=0;i<values.length;i++)output+=equal(values[i],expected[i])?'1':'0';console.log(output,trace);
    function identities(){const first:ArrayEntry[]=[];const second:ArrayEntry[]=[];console.log(equal(first,first),equal(first,second),equal(first,null));}
    function cycles(){const cycle:ArrayEntry[]=[];cycle.push(cycle);console.log(equal(cycle,''));const repeated:ArrayEntry[]=[1];const pair:ArrayEntry[]=[repeated,repeated];console.log(equal(pair,'1,1'));}
@@ -87,15 +87,15 @@ export const looseEqualityCases = [
  },
  {
   name: 'supported built-in objects preserve identity and default primitive conversions',
-  operand: 'Map<string,number> | Set<number> | Error | ArrayBuffer | DataView | Uint8Array | Date | string | number | null',
-  source: `function tags(){const map=new Map<string,number>();const set=new Set<number>();const error=new Error('message');console.log(equal(map,'[object Map]'),equal(set,'[object Set]'),equal(error,'Error: message'),equal(map,map),equal(map,set));}
+  operand: 'Map<string,int> | Set<int> | Error | ArrayBuffer | DataView | Uint8Array | Date | string | int | null',
+  source: `function tags(){const map=new Map<string,int>();const set=new Set<int>();const error=new Error('message');console.log(equal(map,'[object Map]'),equal(set,'[object Set]'),equal(error,'Error: message'),equal(map,map),equal(map,set));}
    function binary(){const buffer=new ArrayBuffer(2);const view=new DataView(buffer);const array=new Uint8Array([1,2]);console.log(equal(buffer,'[object ArrayBuffer]'),equal(view,'[object DataView]'),equal(array,'1,2'),equal(array,array));}
-   function dates(){const date=new Date(0);const invalid=new Date(0/0);console.log(equal(date,date),equal(date,0),equal(invalid,'Invalid Date'),equal(date,null));}
+   function dates(){const date=new Date(0);const invalid=new Date(0.0/0.0);console.log(equal(date,date),equal(date,0),equal(invalid,'Invalid Date'),equal(date,null));}
    tags();binary();dates();`,
  },
  {
   name: 'class coercion follows overridden and inherited public methods',
-  operand: 'Base | number',
+  operand: 'Base | int',
   source: `class Base {amount=6;valueOf(){return this.amount;}}
    class Derived extends Base {override valueOf(){return this.amount+1;}}
    const base=new Base();const derived=new Derived();console.log(equal(base,6),equal(derived,7),equal(base,derived),equal(derived,derived));
@@ -105,12 +105,12 @@ export const looseEqualityCases = [
 
 export const nativeEqualityCase = {
  name: 'fixed-width numeric equality preserves exact integer operands',
- source: equalityHelpers('u8 | i8 | u16 | i32 | i64 | u64 | f32 | f64 | number | boolean | string | WideBox')+`interface WideBox {valueOf():u64;}
+ source: equalityHelpers('u8 | i8 | u16 | i32 | i64 | u64 | f32 | f64 | boolean | string | WideBox')+`interface WideBox {valueOf():u64;}
   const wide=u64('9007199254740993'),rounded=u64('9007199254740992');
   console.log(equal(wide,wide),equal(wide,rounded),equal(wide,9007199254740992),equal(wide,'9007199254740993'),different(wide,rounded));
   console.log(equal(rounded,'9007199254740993'),equal(i64('-9007199254740993'),-9007199254740992));
   console.log(equal(u8(1),true),equal(i8(0),false),equal(u16(16),'0x10'),equal(i32(-2),'-2'));
-  console.log(equal(f32(0.5),'0.5'),equal(f64(0.5),f32(0.5)),equal(f32(0/0),f32(0/0)),equal(f32(-0),f64(0)));
+  console.log(equal(f32(0.5),'0.5'),equal(f64(0.5),f32(0.5)),equal(f32(0.0/0.0),f32(0.0/0.0)),equal(f32(-0.0),f64(0)));
   const value:WideBox={valueOf(){return wide;}};console.log(equal(value,wide),equal(value,rounded));`,
  logs: ['true false false false true','true false','true true true true','true true false true','true false'],
 };

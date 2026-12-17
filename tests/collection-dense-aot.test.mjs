@@ -115,6 +115,26 @@ test('fresh word reductions use current ordered rows and preserve wraparound', {
 		assert.match(ir, /%cw_\d+_0 = load i32/);
 	}));
 
+test('wide cursor sums retain full precision and large literal trip counts survive lowering', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function run() {
+		const m = new Map<i32, i32>();
+		for (let i: i32 = 0; i < 1024; i++) m.set(i, i);
+		const s = new Set<u64>();
+		s.add(u64('18446744073709551615'));
+		s.add(u64('9007199254740994'));
+		let total: u64 = 0;
+		for (const n of s) total += n;
+		console.log(total, m.size);
+	}
+	run();
+	`, ['9007199254740993 1024'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 1024\)/);
+		assert.match(ir, /call ptr @uvm_aot_cursor_words\(/);
+		assert.match(ir, /%cw_\d+_0 = load i64/);
+	}));
+
 test('destructive and aliased cursor iteration keeps checked advancement', {
 	timeout: 360000,
 }, t => compareTyped(t, `

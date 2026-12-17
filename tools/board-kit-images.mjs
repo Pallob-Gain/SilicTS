@@ -48,9 +48,28 @@ export function writeJson(file, value) {
 	writeFileSync(file, JSON.stringify(value, null, '\t') + '\n', { flag: 'wx' });
 }
 
-const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|vary|strings|dispatch)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
+const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|vary|strings|dispatch|ownership)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
 export function validateSource(source) {
 	requireKit(sourcePattern.test(allowed(source)), 'Unsupported board source. Network and audio fixtures must be isolated first.');
+}
+
+export const ownershipSource = 'examples/benchmark/ownership.ts';
+
+function ownershipImage(spec) {
+	const trial = spec.name === 'control-only-ownership';
+	requireKit(trial === (spec.source === ownershipSource) && (!trial ||
+		(spec.target === 'ES3C28P' && !spec.placement && !spec.profile && !spec.testMode)),
+		'Ownership trial requires the dedicated uninstrumented ES3C28P control');
+	return trial;
+}
+
+// Never inherit a developer's opt-in for the control, display, package or
+// verifier processes. Re-verification uses the frozen manifest exclusively.
+export function imageEnvironment(spec, firmware, source = process.env) {
+	const env = { ...source };
+	for (const name of Object.keys(env)) if (name.toUpperCase() === 'SILICTS_D7') delete env[name];
+	if (ownershipImage(spec) && firmware) env.SILICTS_D7 = 'trial';
+	return env;
 }
 
 export function validateManifest(m, spec) {
@@ -63,6 +82,13 @@ export function validateManifest(m, spec) {
 	requireKit(!spec.placement || (!spec.testMode && !spec.profile && ['flash', 'iram'].includes(spec.placement)),
 		'Only uninstrumented async placement trials are permitted');
 	requireKit(/^[0-9a-f]{64}$/.test(m.packageSha256), 'Missing package digest');
+	if (ownershipImage(spec)) {
+		const audit = m.ownershipAudit;
+		requireKit(m.nativeDispatch === 'fast-only' && !m.legacyLowering && audit?.trial === true &&
+			audit.packageSha256 === m.packageSha256 &&
+			/^[0-9a-f]{64}$/.test(audit.proof) && /^[0-9a-f]{64}$/.test(audit.emitterSha256),
+			'Missing audited ownership trial');
+	} else requireKit(!m.ownershipAudit?.trial, 'Unexpected ownership trial');
 }
 
 export async function imageRecord(folder, spec) {
@@ -82,7 +108,8 @@ export async function imageRecord(folder, spec) {
 	requireKit(flash.some(s => s.offset === 0x10000 && s.hash === sha256(binary)), 'Application segment differs from firmware.bin');
 	return { version: 1, spec, package: map.packageSha256, binary: sha256(binary), firmware: sha256(json),
 		sourceMap: sha256(sourceMap), flash, cacheKiB: firmware.buildOptions.performance.instructionCacheKiB,
-		trial: firmware.asyncHotPathTrial ?? null };
+		trial: firmware.asyncHotPathTrial ?? null,
+		...(ownershipImage(spec) ? { ownershipAudit: firmware.ownershipAudit } : {}) };
 }
 
 export async function checkImage(folder, spec) {
@@ -145,7 +172,9 @@ export async function buildImage(parent, spec) {
 	if (spec.profile) flags.push('--profile');
 	const build = ['tools/silicts.mjs', 'build', spec.source, '--target', spec.target, '-o', pkg];
 	if (spec.external) build.push('--assets', 'external');
-	const node = args => runTool(process.execPath, args, { cwd, stdio: 'inherit' });
+	const node = (args, firmware = false) => runTool(process.execPath, args, {
+		cwd, stdio: 'inherit', env: imageEnvironment(spec, firmware),
+	});
 	node(build);
 	if (spec.placement) {
 		// Private option, deliberately absent from the public CLI. Resolve it
@@ -154,7 +183,7 @@ export async function buildImage(parent, spec) {
 			import { buildFirmware, parseFirmware } from './tools/firmware.mjs';
 			await buildFirmware({ ...parseFirmware(process.argv.slice(2)), asyncHotPathTrial: process.argv[1] });
 		`, '--', spec.placement, ...flags]);
-	} else node(['tools/silicts.mjs', 'firmware', ...flags]);
+	} else node(['tools/silicts.mjs', 'firmware', ...flags], true);
 	node(['tools/verify-firmware.mjs', image, '--output', join(folder, 'verified.json')]);
 	const record = await imageRecord(image, spec);
 	requireKit(sourceTree(spec) === cwd, 'Build inputs or checkout changed during the freeze');

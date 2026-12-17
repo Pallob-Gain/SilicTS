@@ -78,8 +78,8 @@ test('compiled typed amplitude windows preserve samples, reuse output and accept
 	for(let row=2;row<data.length;row++)for(let offset=0;offset<data[row].length;offset+=2)data[row].writeInt16LE(((offset*1009+row*701)%65536)-32768,offset);
 	data.push(Buffer.from([0,128]),Buffer.alloc(4096));
 	const source=`import {spectrumBands} from '../../examples/music/sources';
-function analyze(bytes:Buffer,bands:number,unaligned:boolean):void{const levels=new Float32Array(bands);levels.fill(99);let input=bytes;if(unaligned){const storage=Buffer.alloc(bytes.length+1);bytes.copy(storage,1);input=storage.subarray(1);}spectrumBands(input,levels);console.log('LEVELS',levels.join(','));spectrumBands(Buffer.alloc(0),levels);console.log('CLEARED',levels.join(','));}
-function reject(bytes:number,bands:number):void{try{spectrumBands(Buffer.alloc(bytes),new Float32Array(bands));}catch(error){console.log('INVALID',error instanceof Error);}}
+function analyze(bytes:Buffer,bands:int,unaligned:boolean):void{const levels=new Float32Array(bands);levels.fill(99);let input=bytes;if(unaligned){const storage=Buffer.alloc(bytes.length+1);bytes.copy(storage,1);input=storage.subarray(1);}spectrumBands(input,levels);console.log('LEVELS',levels.join(','));spectrumBands(Buffer.alloc(0),levels);console.log('CLEARED',levels.join(','));}
+function reject(bytes:int,bands:int):void{try{spectrumBands(Buffer.alloc(bytes),new Float32Array(bands));}catch(error){console.log('INVALID',error instanceof Error);}}
 const rows=${JSON.stringify(data.map(bytes=>bytes.toString('hex')))};for(const row of rows){const bytes=Buffer.from(row,'hex');for(const bands of [1,3,8]){analyze(bytes,bands,false);analyze(bytes,bands,true);}}
 reject(2,0);reject(2,9);reject(1,8);reject(4098,8);console.log('DONE');`;
 	const expected=[];
@@ -94,10 +94,10 @@ reject(2,0);reject(2,9);reject(1,8);reject(4098,8);console.log('DONE');`;
 test('compiled Music pipeline preserves overlapping operations and error cleanup',{timeout:60000},async()=>{
 	await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','music-pipeline-test-'));
 	const source=`import {writeAll,finishPrefetch,readStationChunk} from '../../examples/music/playback';
-function clock():number{return Date.now()*1000;}
+function clock():i64{return Date.now()*1000;}
 function sleep():Promise<void>{return new Promise<void>(resolve=>setTimeout(resolve,1));}
-class Writer {bytes=0;async write(pcm:Buffer):Promise<number>{await sleep();const count=Math.min(2,pcm.length);this.bytes+=count;return count;}}
-class Reader {index=0;async read(bytes:number,timeout:number):Promise<Buffer>{await sleep();this.index++;if(this.index===1)return Buffer.from([1]);if(this.index===2)return Buffer.from([2,3,4]);return Buffer.alloc(0);}}
+class Writer {bytes=0;async write(pcm:Buffer):Promise<int>{await sleep();const count=Math.min(2,pcm.length);this.bytes+=count;return count;}}
+class Reader {index=0;async read(bytes:int,timeout:int):Promise<Buffer>{await sleep();this.index++;if(this.index===1)return Buffer.from([1]);if(this.index===2)return Buffer.from([2,3,4]);return Buffer.alloc(0);}}
 async function normal():Promise<void>{const writer=new Writer();const reader=new Reader();const next=await finishPrefetch(writeAll(writer,Buffer.alloc(6)),readStationChunk(reader,clock));console.log('PIPELINE',writer.bytes,next.length,next.readUInt32LE(0));}
 let readFinished=false;async function delayedRead():Promise<Buffer>{await sleep();readFinished=true;return Buffer.alloc(0);}
 async function failedWrite():Promise<void>{try{await finishPrefetch(Promise.reject(new Error('output')),delayedRead());}catch(error){console.log('READ RETIRED',readFinished,error instanceof Error);}}
@@ -209,7 +209,7 @@ test('compiled encoded lookahead preserves fragmented order and EOF', {timeout:6
  const source=`import {feed} from '../../examples/music/compressed';
  function sleep():Promise<void>{return new Promise<void>(resolve=>setTimeout(resolve,1));}
  class Reader{count=0;closed=false;async read():Promise<Buffer>{await sleep();this.count++;return this.count<4?Buffer.from([this.count,this.count+10]):Buffer.alloc(0);}async close():Promise<void>{this.closed=true;}}
- class Sink{bytes=Buffer.alloc(0);ended=false;async write(bytes:Buffer):Promise<number>{await sleep();this.bytes=Buffer.concat([this.bytes,bytes.subarray(0,1)]);return 1;}async finish():Promise<void>{this.ended=true;}}
+ class Sink{bytes=Buffer.alloc(0);ended=false;async write(bytes:Buffer):Promise<int>{await sleep();this.bytes=Buffer.concat([this.bytes,bytes.subarray(0,1)]);return 1;}async finish():Promise<void>{this.ended=true;}}
  const reader=new Reader();const sink=new Sink();await feed(reader,sink,{paused:false,stopped:false,pauseEpoch:0});console.log('ENCODED',sink.bytes.toString('hex'),reader.count,sink.ended);console.log('DONE');`;
  const input=join(directory,'app.uvm');await writeFile(input,compileSource(source,{fileName:join(directory,'main.ts'),target:'desktop'}));
  const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');

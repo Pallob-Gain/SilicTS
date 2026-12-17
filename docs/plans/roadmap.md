@@ -124,16 +124,15 @@ pointer words. Its slot stride is 32 bytes. Encode the actual width in the
 target fingerprint to avoid a new heap indirection. Keep 16 bytes on ESP32-S3
 without BigInt and 24 with it. Rebuild typed artifacts from their packages.
 
-### Collection proposal for the end of the roadmap
+### Deferred collection idea
 
-After NG10, evaluate a growable segmented collection for numeric data. Rust's
+On 2026-12-16 the user put a growable vector API on hold. It is outside
+the NG10 work and has no scheduled implementation. The original idea
+was a segmented collection for numeric data. Rust's
 [`Vec<T>`](https://doc.rust-lang.org/std/vec/struct.Vec.html) stores elements
 contiguously. The proposed collection would use a table of fixed-size packed
 blocks. Growing it could allocate a block without copying earlier elements.
-Compare its extra lookup, allocation peaks and iteration speed with a
-contiguous growable vector on the ESP-IDF system heap. Expose individual
-contiguous spans to native calls. A whole-array pointer requires an explicit
-copy when multiple blocks are in use. Keep `PackedArray<T>` fixed and contiguous.
+SilicTS continues to use fixed, contiguous `PackedArray<T>` storage.
 
 ### Principles for the NG stages
 

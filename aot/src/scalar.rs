@@ -1129,7 +1129,15 @@ fn requirements(
                             let left = if matches!(operation, 0 | 16..=19) { source } else { Some(operand) };
                             if let Some(k) = left.filter(|k| k.native()) { require(b, k, &mut need); }
                             if !primitive::unary(operation) {
-                                let input = if matches!(operation, 10 | 11 | 23..=25) {
+                                let input = if matches!(operation, 23..=25) {
+                                    // A mixed comparison encodes only the left kind. On
+                                    // the right an exact f64 entry/read guard can supply
+                                    // the missing evidence through MOVE chains. Keep the
+                                    // normal checked load and reject conflicting demands.
+                                    verified_kind(function, right).or_else(|| {
+                                        (!never_number(right) && numeric(right, &need)).then_some(Kind::Number)
+                                    })
+                                } else if matches!(operation, 10 | 11) {
                                     verified_kind(function, right)
                                 } else { Some(operand) };
                                 if let Some(k) = input.filter(|k| k.native()) { require(right, k, &mut need); }
@@ -1418,7 +1426,11 @@ fn infer_values(
                                 kind if conversion::total(kind, Kind::Number) => Kind::Number,
                                 _ => Kind::Dynamic,
                             },
-                        55 if (b == 213 && c >> 16 == 2 || b == 218 && c >> 16 == 1)
+                        55 if b == 213 && c >> 16 == 2 && proof == Proof::Function
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
+                            verified_kind(function, a).filter(|k|
+                                matches!(k, Kind::Number | Kind::Primitive(1..=9))).unwrap_or(Kind::Dynamic),
+                        55 if b == 218 && c >> 16 == 1
                             && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                             && verified_kind(function, a) == Some(Kind::Number) => Kind::Number,
@@ -2443,9 +2455,39 @@ impl Analysis {
         let entry = Self::fused_entry(program, function, kernels);
         let base = entry.as_ref().map_or(function, |(fast, _)| fast);
         let mut reads = BTreeMap::new();
+        // The UVM40 wire proof gives the raw decoder result and the
+        // successful UNBOX different register types. Only redirect a
+        // private scratch with one consumer into a fresh scalar slot.
+        // Any other use, alias, exception entry or intervening release
+        // leaves the original pair intact, including its trap location.
+        let mut usage = None;
         for pair in base.blocks.windows(2) {
             let Operation::Value { opcode: 70, a, b, c } = pair[1].operation else { continue };
-            if a != b || !matches!(c, 1 | 2 | 6..=15)
+            if a != b {
+                if !matches!(pair[0].operation, Operation::Value { opcode: 55, a: dest, b: 209, c: args }
+                    if dest == b && args >> 16 == 2)
+                    || a < base.arity || b < base.arity
+                    || base.verified_tags.get(a).copied().flatten().map(usize::from) != Some(c)
+                { continue; }
+                let (uses, defs) = usage.get_or_insert_with(|| {
+                    let mut uses = vec![0usize; base.registers];
+                    let mut defs = vec![0usize; base.registers];
+                    for block in &base.blocks {
+                        crate::values::reads(block.operation, |r| uses[r] += 1);
+                        for r in crate::values::writes(block.operation).into_iter().flatten() {
+                            defs[r] += 1;
+                        }
+                        if let Some(catch) = block.catch { defs[catch.register] += 1; }
+                    }
+                    (uses, defs)
+                });
+                if uses[b] != 1 || defs[b] != 1 || defs[a] != 1 ||
+                    base.releases.iter().any(|row| row.pc as usize == pair[1].pc &&
+                        [a, b].into_iter().any(|r| row.first as usize / 32 == r / 32 &&
+                            row.dead & (1 << (r % 32)) != 0))
+                { continue; }
+            }
+            if !matches!(c, 1 | 2 | 6..=15)
                 // A throwing getter still takes its original exception edge
                 // before a result exists. Only fuse inside one protected region.
                 || pair[0].catch != pair[1].catch
@@ -2453,7 +2495,7 @@ impl Analysis {
                 continue;
             }
             let supported = match pair[0].operation {
-                Operation::Value { opcode: 55, a: dest, b: 209, c: args } => dest == a && args >> 16 == 2,
+                Operation::Value { opcode: 55, a: dest, b: 209, c: args } => dest == b && args >> 16 == 2,
                 Operation::Value { opcode, a: dest, b, .. } => dest == a && guarded_index_read(opcode, b),
                 Operation::Call { target, destination, .. } => destination == a
                     && properties[target].is_some_and(|kernel| kernel.operation == 1),
@@ -2481,7 +2523,10 @@ impl Analysis {
             return entry;
         }
         let mut fast = base.clone();
-        for &pc in reads.keys() {
+        for (&pc, &(reg, _)) in &reads {
+            if let Operation::Value { opcode: 55, a, b: 209, .. } = &mut fast.blocks[pc - 1].operation {
+                *a = reg;
+            }
             fast.blocks[pc].operation = Operation::ProvenUnwrap;
         }
         // Mixed functions can use only some read results natively. Retry
@@ -2495,6 +2540,7 @@ impl Analysis {
                 let exact = (analysis.property_reads[pc - 1] || analysis.buffer_reads[pc - 1])
                     && !analysis.pure[pc - 1] && analysis.kinds[reg] == rep_kind(tag);
                 if !exact {
+                    fast.blocks[pc - 1].operation = base.blocks[pc - 1].operation;
                     fast.blocks[pc].operation = base.blocks[pc].operation;
                 }
                 exact
@@ -3768,7 +3814,7 @@ pub(super) fn emit(
         construct::Constructors::default()
     };
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
-        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=67, .. }
+        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
             | Operation::Value { opcode: 81 | 82, .. }))
     {
         seq::Loops::analyze(program, function, analysis)
@@ -4540,6 +4586,8 @@ class_ready_{pc}:
                         (if opcode == 54 { "buffer_get_scalar" } else { "machine_length_scalar" }, kind)
                     } else if opcode == 73 {
                         ("field_get_scalar", field_kind(c))
+                    } else if b == 213 {
+                        ("value_scalar", verified_kind(function, a).unwrap_or(Kind::Dynamic))
                     } else {
                         ("value_scalar", if b == 211 { Kind::Primitive(1) } else { Kind::Number })
                     };

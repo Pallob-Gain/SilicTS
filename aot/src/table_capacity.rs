@@ -4,7 +4,8 @@ use uvm_runtime::aot::Constant;
 
 // The hint never replaces a lookup or growth check. Only a fresh compact
 // table accepts it, on its first actual insertion (no allocation on zero
-// trips). Literal counts occupy 1..256. Bit 16 denotes an immutable argument.
+// trips). Literal hints fit in 16 bits. Bit 16 denotes an immutable argument.
+// The runtime independently caps the speculative first batch to 32 KiB.
 pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     use Operation::{Branch, Jump, Poll, Value as V};
     if !f.bindings.machine_numbers || f.is_async || f.is_generator ||
@@ -54,12 +55,24 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     if origin(left, branch - 1)? != (counter, None) || origin(key, pc)? != (counter, None) {
         return None;
     }
-    let (reg, constant) = origin(right, branch - 1)?;
+    let (mut reg, constant) = origin(right, branch - 1)?;
+    // Parameter bindings start with a copy to a local register. Trace
+    // that copy only if it dominates the loop and neither slot can be
+    // reassigned. The helper still reads the original argument slot.
+    if constant.is_none() && reg >= f.arity {
+        let mut defs = code.iter().filter(|b| writes(b.operation).contains(&Some(reg)));
+        let def = defs.next()?;
+        let V { opcode: 3, b, c: 0, .. } = def.operation else { return None };
+        if b >= f.arity || defs.next().is_some() || def.pc >= head - 2 ||
+            !code[..def.pc].iter().all(|prefix| matches!(prefix.operation, V { opcode: 3, c: 0, .. }))
+        { return None; }
+        reg = b;
+    }
     let hint = match constant {
         Some(id) => {
             let &Constant::Primitive { kind, bits } = p.constants.get(id)? else { return None };
             if kind != lane || bits == 0 || bits > i32::MAX as u64 { return None; }
-            (bits as usize).min(256)
+            (bits as usize).min(usize::from(u16::MAX))
         }
         None if reg < f.arity && reg <= u16::MAX as usize => 0x10000 | reg,
         None => return None,

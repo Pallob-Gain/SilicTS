@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, compareSuite,
 	parseCapture, renderReport } from './board-kit-analysis.mjs';
-import { allowed, buildImage, checkImage, createFolder, existing, key, output, readJson, requireKit,
+import { allowed, buildImage, checkImage, createFolder, existing, key, output, ownershipSource, readJson, requireKit,
 	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
 import { analyzeControl, controlJob } from './board-kit-controls.mjs';
 import { analyzeProfile, diagnosticJob } from './board-kit-profile.mjs';
@@ -37,6 +37,7 @@ export function plan(config) {
 	}
 	for (const suite of suites) {
 		const { name, source, final, rounds, timeoutSec } = suite;
+		requireKit(source !== ownershipSource, 'Ownership is a standalone control only');
 		requireKit(!names.has(key(name)) && source.startsWith('examples/benchmark/') &&
 			/^BENCH [0-9]+ [a-zA-Z0-9_-]+$/.test(final) && rounds?.[0] === 2 &&
 			Number.isSafeInteger(rounds[1]) && rounds[1] >= 26 && Number(final.split(' ')[1]) > rounds[1] &&
@@ -67,6 +68,7 @@ export function plan(config) {
 	});
 	const probes = [...(config.diagnostics ?? []).map(diagnosticJob), ...(config.controls ?? []).map(controlJob)];
 	for (const job of probes) {
+		if (job.entry === 'ownership') requireKit(target === 'ES3C28P', 'Ownership trials require ES3C28P');
 		add(job.name, 'examples/benchmark/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone });
 	}
 	return { images, batches, restore, workloads, probes };
@@ -178,6 +180,20 @@ export function analyze(config, dir) {
 	return report;
 }
 
+// Only a live session supplies both the frozen image record and the original
+// serial bytes. Offline re-analysis must never publish promotion evidence.
+export function ownershipParity(config, dir, image, capture) {
+	const report = analyze(config, dir);
+	requireKit(report.passed && report.controls.ownership, 'Missing successful ownership control session');
+	const job = controlJob('ownership');
+	const { bytes, record } = verifiedRun(dir, job.id, image.spec);
+	const audit = image.ownershipAudit;
+	requireKit(image.spec.name === job.name && image.spec.source === ownershipSource && audit?.trial === true &&
+		record.binary === image.binary && bytes.equals(capture), 'Ownership trial does not match the live capture');
+	return { proof: audit.proof, emitterSha256: audit.emitterSha256, packageSha256: image.package,
+		capture: bytes.toString('utf8'), restored: true };
+}
+
 function commonLock(port) {
 	const git = runTool('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']).trim();
 	const parent = resolve(git, '..');
@@ -213,6 +229,8 @@ function serial(python, action, data) {
 async function runSession(config, base, session) {
 	const { board } = config;
 	const { batches, images, restore, workloads, probes } = plan(config);
+	const ownership = probes.find(job => job.standalone && job.entry === 'ownership');
+	let ownershipCapture;
 	requireFreeze(images);
 	const { python } = await ensureEspTools();
 	const { port } = board;
@@ -274,6 +292,7 @@ async function runSession(config, base, session) {
 						job.entry ? analyzeProfile(bytes, job.entry) : suite && parseCapture(bytes, suite);
 					writeJson(join(folder, job.id + '.json'), { name: job.name, commit: images.get(job.name).commit,
 						binary: records[job.name].binary, sha256: sha256(bytes), file });
+					if (job === ownership) ownershipCapture = bytes;
 					return result;
 				} catch (error) {
 					if (attempt === 2) throw error;
@@ -309,6 +328,11 @@ async function runSession(config, base, session) {
 		});
 		writeJson(join(folder, 'session.json'), { config: sha256(JSON.stringify(config)), images: records, drift, restored: true });
 	});
+	if (ownership) {
+		const evidence = ownershipParity(config, folder, records[ownership.name], ownershipCapture);
+		const target = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
+		writeJson(join(existing(target, 'ownership-audit/trial'), 'parity.json'), evidence);
+	}
 }
 
 

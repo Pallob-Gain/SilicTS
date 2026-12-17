@@ -1,4 +1,4 @@
-// SilicTS UVM38 register representations. Project license not selected.
+// SilicTS typed register representations. Project license not selected.
 use crate::{primitives, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,7 +27,7 @@ impl Rep {
             6..=15 if primitives::width((id - 5) as u8).is_some() => {
                 Ok(Self::Primitive((id - 5) as u8))
             }
-            _ => Err(format!("invalid UVM38 representation {id}")),
+            _ => Err(format!("invalid register representation {id}")),
         }
     }
 

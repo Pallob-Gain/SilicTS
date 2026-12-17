@@ -83,6 +83,24 @@ test('Current package policy preserves top-level await and explicit async Promis
 	assert.equal(result.snapshots.at(-1).gpio[0].value, false);
 });
 
+test('private scalar calls retain their await turn, escaped promises keep their identity and exact widths', async () => {
+	const result = await run(`
+		async function step(n:i32):Promise<i32> { const t = n + 2; return t * t; }
+		async function retain(n:u16):Promise<u16> { return n; }
+		const first = retain(u16(65535)), second = retain(u16(65535));
+		console.log(first === second);
+		const queued = Promise.resolve(u16(65535)).then(value => {
+			console.log('peer', value);
+			return value;
+		});
+		console.log('step', await step(3));
+		const result:u16 = await queued;
+		console.log(result, await first, await second);
+		console.log('done');
+	`);
+	assert.deepEqual(result.logs, ['false', 'peer 65535', 'step 25', '65535 65535 65535', 'done']);
+});
+
 test('microtasks run after their current task and before the next timer', async () => {
 	const result = await run(`async function one():Promise<int>{console.log('begin');await 1;console.log('resume');return 4;}
 		const pending=one();setTimeout(()=>console.log('timer'),0);console.log('caller');console.log('value',await pending);
@@ -109,7 +127,7 @@ test('for-let callbacks retain per-iteration bindings and function values share 
 });
 
 test('for-let initializer closures retain the initializer environment before the first iteration', async () => {
-	const result = await run(`let initial=()=>0;function capture(fn:()=>number):int{initial=fn;return 0;}
+	const result = await run(`let initial=():int=>0;function capture(fn:()=>int):int{initial=fn;return 0;}
 		for(let index=capture(()=>index);index<2;index++){index++;console.log('initial',initial(),'loop',index);}
 		console.log('done');`);
 	assert.deepEqual(result.logs, ['initial 0 loop 1', 'done']);

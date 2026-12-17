@@ -52,7 +52,7 @@ test('invalid labels, sync for-await and missing iterable protocols fail explici
 
 test('disposal cancels a pending for-await value without resuming stale finalizers',async()=>{
 	const file=join(temporary,'cancel.uvm');
-	writeFileSync(file,compileSource(`async function work(){try{for await(const value of [new Promise<number>(resolve=>setTimeout(()=>resolve(7),300))])console.log('resumed',value);}finally{console.log('cleanup');}console.log('${marker}');}work();console.log('pending');`,{fileName:join(temporary,'cancel.ts')}));
+	writeFileSync(file,compileSource(`async function work(){try{for await(const value of [new Promise<int>(resolve=>setTimeout(()=>resolve(7),300))])console.log('resumed',value);}finally{console.log('cleanup');}console.log('${marker}');}work();console.log('pending');`,{fileName:join(temporary,'cancel.ts')}));
 	const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 	let pending='',stderr='',starts=0,complete=false;const logs=[];
 	await new Promise((resolve,reject)=>{

@@ -591,7 +591,7 @@ fn replacement(
     widths: &HashMap<usize, Width>,
     chunk_uses: &HashMap<String, usize>,
 ) -> Option<String> {
-    let Operation::Value { opcode, a, .. } = operation else {
+    let Operation::Value { opcode, a, .. } = crate::intloop::number_operation(operation) else {
         return None;
     };
     let matches = match op {

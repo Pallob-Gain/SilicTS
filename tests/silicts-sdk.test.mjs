@@ -87,7 +87,7 @@ const motor=mcpwm.open({pin:8,frequencyHz:20000});
 const count=pcnt.open({pin:15});
 const pulse=rmt.open({pin:16});
 input.onChange((level)=>console.log(level));
-light.setDuty(sensor.read()/4095);motor.setDuty(0);
+light.setDuty(sensor.read()/4095.0);motor.setDuty(0);
 const symbols=new Uint32Array(1);symbols[0]=rmt.symbol(true,500,false,500);
 pulse.transmit(symbols);console.log(count.read());`;
 	const options = { target: 'uvm-esp32s3-reference' };
@@ -102,12 +102,12 @@ test('old and renamed native-library manifests resolve both scopes to the same d
 	mkdirSync(libraryDirectory, { recursive: true });
 	writeFileSync(join(directory, 'uvm.lock.json'), JSON.stringify({ format: 'uvm-libraries-v1',
 		libraries: [{ id: 'fixture', manifest: '.uvm/libraries/fixture/binding.json' }] }));
-	writeFileSync(join(libraryDirectory, 'index.d.ts'), 'export declare function twice(value:number):number;');
+	writeFileSync(join(libraryDirectory, 'index.d.ts'), 'export declare function twice(value:i32):i32;');
 	let expected;
 	for (const prefix of ['@uvm-libs', '@silicts-libs']) {
-		writeFileSync(join(libraryDirectory, 'binding.json'), JSON.stringify({ format: 'uvm-native-binding-v1',
+		writeFileSync(join(libraryDirectory, 'binding.json'), JSON.stringify({ format: 'uvm-native-binding-v1', abiVersion: 2,
 			id: 'fixture', module: `${prefix}/fixture`, exports: [{ name: 'twice', id: 'uvm.library.fixture.twice',
-				version: 1, parameters: [{ name: 'value', type: 'number' }], result: { type: 'number' } }] }));
+				version: 1, parameters: [{ name: 'value', type: 'i32' }], result: { type: 'i32' } }] }));
 		const source = `import {twice} from '@silicts-libs/fixture';console.log(twice(3));`;
 		const binary = compile(source);
 		assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);

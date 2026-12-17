@@ -1,5 +1,6 @@
 // SilicTS real-thread compiler contracts. Project license not yet selected.
-import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION, OP } from '../compiler/opcodes.mjs';
+import { instructionOffset, packageSections } from './package-sections.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
@@ -21,7 +22,7 @@ test('thread yield remains separate and does not link spawn or synchronization',
 });
 
 test('shared property access, atomic update and async worker entry compile together', () => {
-	const binary = compile(`import {Thread,Shared} from '@silicts/thread';const count=new Shared<number>(0);
+	const binary = compile(`import {Thread,Shared} from '@silicts/thread';const count=new Shared<int>(0);
 		const worker=Thread.spawn(async()=>{await new Promise<void>(resolve=>setTimeout(resolve,1));count.value=2;return count.update(value=>value+1);},{core:1,priority:Thread.Priority.low});
 		console.log(await worker.join(),count.read());`);
 	assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
@@ -33,10 +34,10 @@ test('shared property access, atomic update and async worker entry compile toget
 
 test('thread entry rejects ordinary mutable captures including indirect helpers', () => {
 	for (const body of [
-		`let value=0;Thread.spawn(()=>value++);`,
-		`const value={count:0};Thread.spawn(()=>value.count++);`,
+		`let value=0;Thread.spawn(()=>{value++;});`,
+		`const value={count:0};Thread.spawn(()=>{value.count++;});`,
 		`let value=0;function increment(){value++;}Thread.spawn(increment);`,
-		`let value=0;const increment=()=>value++;Thread.spawn(()=>increment());`,
+		`let value=0;const increment=()=>{value++;};Thread.spawn(()=>increment());`,
 	]) assert.throws(() => compile(`import {Thread} from '@silicts/thread';${body}`), /ordinary mutable variables and objects are not shared/);
 });
 
@@ -50,37 +51,71 @@ test('static namespace calls validate their helpers without capturing the namesp
 	const binary=compile(`import {Thread} from '@silicts/thread';import {scheduler,timer} from '@silicts/system';
 		console.log(await Thread.spawn(()=>{scheduler.yield();return timer.getMicroseconds();}).join());`);
 	assert.ok(binary.includes(Buffer.from('uvm.scheduler.yield')));
-	assert.ok(binary.includes(Buffer.from('uvm.clock.microseconds')));
+	// A clock read is a direct i64 instruction in UVM40. Count only
+	// instruction slots so a coincidental constant byte cannot satisfy it.
+	assert.ok(!binary.includes(Buffer.from('uvm.clock.microseconds')));
+	const count = binary.readUInt16LE(packageSections(binary).functions);
+	let clocks = 0;
+	for (let index = 0; index < count; index++) {
+		const offset = instructionOffset(binary, index);
+		for (let pc = 0; pc < binary.readUInt32LE(offset - 4); pc++) {
+			if (binary[offset + pc * 8] === OP.MONOTONIC_US) clocks++;
+		}
+	}
+	assert.equal(clocks, 1);
 	assert.throws(()=>compile(`import {Thread} from '@silicts/thread';let count=0;
-		function increment(){return ++count;}const helpers={increment};
+		function increment(){count++;}const helpers={increment};
 		Thread.spawn(()=>helpers.increment());`),/ordinary mutable variables and objects are not shared/);
-	assert.throws(()=>compile(`import {Thread} from '@silicts/thread';function read(){return 1;}
+	assert.throws(()=>compile(`import {Thread} from '@silicts/thread';function read():int{return 1;}
 		const helpers={read};const escaped=helpers;
 		Thread.spawn(()=>escaped.read());`),/ordinary mutable variables and objects are not shared/);
 });
 
 test('mutex callback is synchronous and queue capacity is explicit', () => {
-	assert.doesNotThrow(() => compile(`import {Mutex,Shared} from '@silicts/thread';const m=new Mutex();const x=new Shared<number>(0);m.withLock(()=>{x.value++;});`));
+	assert.doesNotThrow(() => compile(`import {Mutex,Shared} from '@silicts/thread';const m=new Mutex();const x=new Shared<int>(0);m.withLock(()=>{x.value++;});`));
 	assert.throws(() => compile(`import {Mutex} from '@silicts/thread';new Mutex().withLock(async()=>{});`), /Promise/);
-	assert.throws(() => compile(`import {SignalQueue} from '@silicts/thread';SignalQueue.create<number>();`), /Expected 1 arguments/);
+	assert.throws(() => compile(`import {SignalQueue} from '@silicts/thread';SignalQueue.create<int>();`), /Expected 1 arguments/);
 	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>0,{stackSize:4096});`), /stackSize/);
-	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>new Map<string,number>());`), /assignable/);
+	assert.throws(() => compile(`import {Thread} from '@silicts/thread';Thread.spawn(()=>new Map<string,int>());`), /assignable/);
 });
 
 test('shared payload types accept plain data, interfaces and tuples but reject functions, Map and class instances', () => {
 	assert.doesNotThrow(() => compile(`import {Thread,Shared,Signal,SignalQueue,Mutex} from '@silicts/thread';
 		interface Track{title:string;tags:string[];added?:Date}
-		const list=new Shared<Track[]>([]);const latest=new Signal<{n:number;track:Track}>();const pairs=SignalQueue.create<[number,string]>({capacity:1});
-		function send(){list.value=[{title:'a',tags:[]}];latest.signal({n:1,track:list.value[0]});pairs.push([1,'x']);}
+		const list=new Shared<Track[]>([]);const latest=new Signal<{n:int;track:Track}>();const pairs=SignalQueue.create<[int,string]>({capacity:1});
+		function send(){list.value=[{title:'a',tags:[]}];latest.signal({n:1,track:list.value[0]});const pair:[int,string]=[1,'x'];pairs.push(pair);}
 		function result(){return {count:list.value.length,when:new Date(0)};}
 		send();Thread.spawn(result);new Mutex().withLock(()=>({any:'local value'}));`));
 	for (const body of [
 		`new Shared<()=>void>(()=>{});`,
-		`new Shared<Map<string,number>>(new Map());`,
+		`new Shared<Map<string,int>>(new Map());`,
 		`class Box{n=1;get(){return this.n;}}new Shared<Box>(new Box());`,
 		`new Signal<{f:()=>void}>().signal({f:()=>{}});`,
-		`SignalQueue.create<Set<number>>({capacity:1}).push(new Set());`,
+		`SignalQueue.create<Set<int>>({capacity:1}).push(new Set());`,
 	]) assert.throws(() => compile(`import {Shared,Signal,SignalQueue} from '@silicts/thread';${body}`), /assignable/);
+});
+
+test('shared tuple parameters preserve native widths through aliases and spread', () => {
+	const setup = `import {SignalQueue} from '@silicts/thread';
+		type Pair = [i32, string];
+		const pairs = SignalQueue.create<Pair>({capacity:2});
+		const rows = SignalQueue.create<Pair[]>({capacity:1});`;
+	assert.doesNotThrow(() => compile(setup + `
+		const pair: Pair = [7, 'start'];
+		const args: [Pair] = [pair];
+		pairs.push(pair);
+		pairs.push(...args);
+		rows.push([pair]); console.log(rows.pop(0)[0][0]);`));
+	assert.throws(() => compile(setup + `rows.pop(0)[0][0] = 3;`), /read-only/);
+	assert.throws(() => compile(setup + `
+		const bad: [u32,string][] = [[u32(2),'x']];
+		rows.push(bad);`), /u32 cannot become i32|Numeric storage types differ/);
+	for (const width of ['i16', 'u32', 'f32']) {
+		assert.throws(() => compile(setup + `
+			const pair:[${width}, string]=[7,'wrong'];
+			const alias=pair;
+			pairs.push(alias);`), /assignable|incompatible|representation|native/i);
+	}
 });
 
 test('received thread data is deeply read-only at compile time and can be sent again', () => {

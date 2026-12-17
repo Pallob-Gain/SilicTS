@@ -10,7 +10,7 @@ import { lowerHtmlSource } from '../compiler/ssr.mjs';
 const hash=value=>createHash('sha256').update(value).digest('hex');
 test('compiler records exact imported function positions and hashes without embedding sources',()=>{
 	const source=`import {sum} from './math';\nconsole.log(sum(20,22));`;
-	const math=`export function sum(a:number,b:number){\n  return a+b;\n}\n`;
+	const math=`export function sum(a:int,b:int){\n  return a+b;\n}\n`;
 	const options={fileName:'out/source-map/main.ts',files:{'math.ts':math},target:'desktop'};
 	const artifact=compileSourceArtifact(source,options),map=validateSourceMap(artifact.sourceMap,artifact.binary);
 	assert.deepEqual(artifact.binary,compileSource(source,options));

@@ -200,8 +200,10 @@ test('typed map and set lookups and private steps preserve live iteration and pa
 				const [, receiver, pc, copy = ''] = /i32 (\d+), i32 %lookup_key_(\d+)(\.i)?,/.exec(line);
 				const start = ir.lastIndexOf('\npc_' + pc + copy + ':', ir.indexOf(line));
 				assert.ok(start >= 0);
-				assert.ok(!ir.slice(start, ir.indexOf(line)).includes(
-					'@uvm_aot_set_number(ptr %ctx, i32 ' + (Number(receiver) + 1) + ','));
+				const before = ir.slice(start, ir.indexOf(line));
+				for (const setter of ['set_primitive', 'set_number']) {
+					assert.ok(!before.includes('@uvm_aot_' + setter + '(ptr %ctx, i32 ' + (Number(receiver) + 1) + ','));
+				}
 			}
 		}
 		// Keeping the entire result still produces an ordinary object.

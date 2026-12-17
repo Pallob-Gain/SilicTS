@@ -157,6 +157,74 @@ export class NumericEmission {
 		return this.literalDefaults.has(parameter);
 	}
 
+	// Required f64 inputs can lose their verifier tag at closure invocation
+	// or nested array destructuring. Narrow once before the loop, only for
+	// a closed private function whose actual arguments are all exact f64.
+	// An annotation, an indirect call or an arbitrary array read is not proof.
+	loopInput(c, declaration, parameter, captured) {
+		if (!ts.isFunctionDeclaration(declaration) || this.report.bindings.get(parameter) !== 'f64') return false;
+		if (!this.loopArguments) this.loopArguments = this.proveLoopInputs(c);
+		const source = this.loopArguments.get(parameter);
+		return source === 'row' || captured && source === 'exact';
+	}
+
+	proveLoopInputs(c) {
+		const inputs = new Map(), aliases = new Map();
+		const callers = closedCalls(c.graph, id => c.resolveSymbol(id), (id, decl) => {
+			if (!ts.isVariableDeclaration(decl) || !decl.initializer || !ts.isArrayLiteralExpression(decl.initializer)) return;
+			aliases.set(decl, aliases.has(decl) ? undefined : id);
+		});
+		const literal = node => {
+			const kind = this.report.kinds.get(node), edge = this.report.conversions.get(node);
+			return !edge?.mode && (edge?.to ?? kind) === 'f64' && !!this.report.constant(node);
+		};
+		const source = node => {
+			const kind = this.report.kinds.get(node), edge = this.report.conversions.get(node);
+			if (edge?.mode || (edge?.to ?? kind) && (edge?.to ?? kind) !== 'f64') return;
+			if (literal(node)) return 'exact';
+			if (kind && kind !== 'f64' && edge?.to === 'f64' && !edge.writeBack &&
+				c.checker.isTypeAssignableTo(c.checker.getTypeAtLocation(node), c.checker.getNumberType())) return 'exact';
+			if (!ts.isIdentifier(node)) return;
+			const item = c.resolveSymbol(node)?.valueDeclaration;
+			if (!item) return;
+			const column = ts.isBindingElement(item) && ts.isArrayBindingPattern(item.parent)
+				? item.parent.elements.indexOf(item) : -1;
+			const decl = column < 0 ? item : item.parent.parent;
+			if (!ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const)) return;
+			const loop = decl.parent.parent;
+			if (!ts.isForOfStatement(loop) || loop.awaitModifier) return;
+			if (column >= 0 && (item.initializer || item.dotDotDotToken || !ts.isIdentifier(item.name))) return;
+			let rows = loop.expression;
+			if (ts.isIdentifier(rows)) {
+				const binding = c.resolveSymbol(rows)?.valueDeclaration;
+				if (!binding || aliases.get(binding) !== rows || !(binding.parent.flags & ts.NodeFlags.Const) ||
+					!ts.isVariableStatement(binding.parent.parent) || binding.parent.parent.modifiers?.length) return;
+				rows = binding.initializer;
+			}
+			if (!ts.isArrayLiteralExpression(rows) || !rows.elements.length) return;
+			for (const entry of rows.elements) {
+				if (column < 0) {
+					if (!literal(entry)) return;
+				} else if (!ts.isArrayLiteralExpression(entry) || entry.elements.length <= column ||
+					entry.elements.some(ts.isSpreadElement) || !literal(entry.elements[column])) return;
+			}
+			return 'row';
+		};
+		const loop = n => !ts.isFunctionLike(n) && (ts.isForStatement(n) || ts.isWhileStatement(n) ||
+			ts.isDoStatement(n) || ts.forEachChild(n, loop));
+		for (const [fn, calls] of callers) {
+			if (!fn.body || !calls.length || fn.typeParameters || c.asyncLanguage.namedValues.has(fn) ||
+				!loop(fn.body) || calls.some(call => c.graph.functionDeclaration(call.expression) !== fn)) continue;
+			for (const [index, p] of fn.parameters.entries()) {
+				if (this.report.bindings.get(p) !== 'f64' ||
+					!c.checker.isTypeAssignableTo(c.checker.getTypeAtLocation(p), c.checker.getNumberType())) continue;
+				const sources = calls.map(call => source(call.arguments[index]));
+				if (sources.every(Boolean)) inputs.set(p, sources.includes('row') ? 'row' : 'exact');
+			}
+		}
+		return inputs;
+	}
+
 	// BufferLanguage resolves the actual builtin and evaluates its receiver,
 	// offset and optional byte order first. A numeric return type by itself
 	// must never turn an arbitrary property access into a binary view load.
@@ -272,7 +340,22 @@ export class NumericEmission {
 		if (swapped === isFloat(right)) return;
 		const arg = swapped ? node.right : node.left, real = swapped ? node.left : node.right;
 		const literal = this.report.constant(real);
-		if (!literal || numericShape(fn, arg) !== 'numeric') return;
+		if (numericShape(fn, arg) !== 'numeric') return;
+		if (!literal) {
+			// A floating induction variable compared with an integer literal
+			// needs no mixed comparator when the literal round-trips exactly.
+			// First respect the original integer width, including wrapping.
+			const integer = this.report.constant(arg);
+			if (!integer || numericShape(fn, real) !== 'numeric') return;
+			const width = swapped ? left : right;
+			const original = convertConstant(integer, swapped ? right : left, this.pointer);
+			const bound = convert(original, width, this.pointer).value;
+			if (!Number.isInteger(bound) || BigInt(bound) !== original.value) return;
+			const value = fn.expression(real), kind = this.kind(width);
+			const limit = load(fn, arg, kind, bound);
+			const valueFirst = swapped !== (op === '>' || op === '>=');
+			return emit(fn, node, kind, comparison.get(op), valueFirst ? value : limit, valueFirst ? limit : value);
+		}
 		const value = convertConstant(literal, swapped ? left : right, this.pointer).value;
 		const type = machineType(swapped ? right : left, this.pointer);
 		const { lo, hi } = integerLayout(Number(type.slice(1)), type[0] === 'i');
@@ -447,6 +530,21 @@ export class NumericEmission {
 				? convertConstant(literal, kind === 'f64' ? 'f64' : 'f32', this.pointer).value : literal.value;
 			const takeLeft = op === '??' || (op === '||' ? !!original : !original);
 			return fn.expression(takeLeft ? left : right);
+		}
+		// A closed numeric list has no holes. A constant of the same width
+		// can be supplied to the checked pop without evaluating an effect
+		// from the otherwise skipped arm.
+		const pop = ts.skipParentheses(left);
+		if (op === '??' && this.kind(from) === this.kind(kind) &&
+			fn.compiler.libraryLanguage.machineLists?.listPops.get(pop) === this.kind(kind) &&
+			ts.isNumericLiteral(ts.skipParentheses(right))) {
+			const fallback = this.stateLiteral(right);
+			const target = this.report.conversions.get(right)?.to ?? this.report.kinds.get(right);
+			if (target && this.kind(target) === this.kind(kind) && fallback !== undefined &&
+				(typeof fallback !== 'number' || Number.isFinite(fallback))) {
+				const receiver = fn.expression(pop.expression.expression);
+				return fn.compiler.libraryLanguage.op(fn, 213, [receiver, fn.loadConstant(fallback, right)], node, true);
+			}
 		}
 		const value = this.value(fn, left, from) ?? fn.expression(left, 0, true);
 		const shape = this.foldedAttempts.get(ts.skipParentheses(left)) ?? numericShape(fn, left);

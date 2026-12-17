@@ -12,22 +12,22 @@ import { arithmetic, arithmeticLogs } from './primitive-fixtures.mjs';
 // One verified package for all executors. Zero is a present value for both
 // defaults. Getter side effects expose replay or dispatch to the wrong class.
 const source = arithmetic + `
-	interface Reading { readonly amount: number; }
+	interface Reading { readonly amount: int; }
 	class Scale {
 		count = 0;
-		get amount(): number { this.count++; return 2; }
-		adjust(n: number): number { return n + 1; }
+		get amount(): int { this.count++; return 2; }
+		adjust(n: int): int { return n + 1; }
 	}
 	class Double extends Scale {
-		override get amount(): number { this.count++; return 3; }
-		override adjust(n: number): number { return n * 2; }
+		override get amount(): int { this.count++; return 3; }
+		override adjust(n: int): int { return n * 2; }
 	}
 	function total(scale: Scale, reading: Reading, bytes: Uint8Array, bias = 5) {
 		let sum = bias;
 		for (let i = 0; i < 3; i++) sum += scale.adjust(reading.amount) + (bytes.at(i) ?? 7);
 		return sum;
 	}
-	async function resume(scale: Scale, n: number) {
+	async function resume(scale: Scale, n: int) {
 		let sum = n + 0.25;
 		try {
 			sum += await Promise.resolve(scale.adjust(4));
@@ -35,7 +35,7 @@ const source = arithmetic + `
 			return sum + more;
 		} finally { console.log('finally', sum); }
 	}
-	function checked(bytes: Uint8Array, i: number) { return bytes[i]; }
+	function checked(bytes: Uint8Array, i: int) { return bytes[i]; }
 	const a = new Scale(), b = new Double();
 	const bytes = new Uint8Array(2);
 	bytes[1] = 4;

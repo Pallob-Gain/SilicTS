@@ -87,6 +87,13 @@ impl<T: KernelObject> KRef<T> {
     }
 }
 
+// A corrupt or exhausted mortal count must never change the allocation
+// into flash storage. Check this even with overflow checks disabled.
+#[inline]
+fn retained(rc: u32) -> Option<u32> {
+    if rc.wrapping_sub(1) < IMMORTAL - 2 { Some(rc + 1) } else { None }
+}
+
 impl<T: KernelObject> Clone for KRef<T> {
     #[inline]
     fn clone(&self) -> Self {
@@ -95,9 +102,10 @@ impl<T: KernelObject> Clone for KRef<T> {
         unsafe {
             let count = self.0.cast::<u32>().as_ptr();
             let rc = count.read();
-            if rc & IMMORTAL == 0 {
-                debug_assert!(rc > 0 && rc < IMMORTAL - 1);
-                count.write(rc + 1);
+            if let Some(next) = retained(rc) {
+                count.write(next);
+            } else if rc & IMMORTAL == 0 {
+                std::process::abort();
             }
             Self(self.0, PhantomData)
         }
@@ -113,15 +121,18 @@ impl<T: KernelObject> Drop for KRef<T> {
             let header = self.0.cast::<Header>().as_ptr();
             let count = header.cast::<u32>();
             let rc = count.read();
-            if rc & IMMORTAL != 0 {
-                return;
-            }
-            debug_assert!(rc > 0);
-            count.write(rc - 1);
-            if rc == 1 {
+            if rc > 1 {
+                if rc & IMMORTAL == 0 {
+                    count.write(rc - 1);
+                }
+            } else if rc == 1 {
+                // The final owner consumes this allocation. No observer can
+                // read the count again, and the deallocator uses only metadata.
                 let kind = ptr::addr_of!((*header).kind).read();
                 let flags = ptr::addr_of!((*header).flags).read();
                 uvm_kernel_free(header.cast(), kind, flags);
+            } else {
+                std::process::abort();
             }
         }
     }
@@ -244,6 +255,36 @@ pub unsafe extern "C" fn uvm_kernel_free(ptr: *mut c_void, kind: u16, flags: u16
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retain_never_resurrects_or_sets_the_flash_bit() {
+        assert_eq!(retained(0), None);
+        assert_eq!(retained(1), Some(2));
+        assert_eq!(retained(IMMORTAL - 2), Some(IMMORTAL - 1));
+        for rc in [IMMORTAL - 1, IMMORTAL, u32::MAX] {
+            assert_eq!(retained(rc), None);
+        }
+    }
+
+    #[test]
+    fn nested_owners_and_raw_transfer_free_only_on_the_final_release() {
+        let before = FREES.get();
+        let root = private_str(37);
+        let mut owners = vec![root.clone(); 257];
+        let moved = owners.swap_remove(127).into_raw();
+        drop(root);
+        while owners.len() > 1 {
+            drop(owners.pop());
+        }
+        assert!(!owners[0].is_unique());
+        drop(owners);
+        assert_eq!(FREES.get(), before);
+        // SAFETY: the raw count was transferred out of the vector exactly once.
+        let last = unsafe { KRef::from_raw(moved) };
+        assert!(last.is_unique());
+        drop(last);
+        assert_eq!(FREES.get(), before + 1);
+    }
 
     #[test]
     fn immortal_clones_leave_static_header_untouched() {

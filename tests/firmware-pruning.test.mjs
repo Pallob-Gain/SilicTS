@@ -210,7 +210,7 @@ test('forwarded initializers keep receiver identity, arguments, super methods, e
 	const source = `
 		let calls = 0;
 		class Origin {
-			constructor(public id: number, public label: string = 'default') {
+			constructor(public id: int, public label: string = 'default') {
 				calls++;
 				if (id === 0) throw new Error('rejected');
 			}

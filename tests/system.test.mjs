@@ -36,7 +36,7 @@ function healthy(result) {
 }
 
 test('normal execution completes one million iterations without an explicit budget', () => {
-	const result = execute(compile(`let sum=0;for(let i=0;i<1000000;i++){sum+=i;}console.log(sum);`));
+	const result = execute(compile(`let sum:i64=0;for(let i=0;i<1000000;i++){sum+=i;}console.log(sum);`));
 	healthy(result);
 	assert.deepEqual(result.replies[0].logs, ['499999500000']);
 	assert.ok(result.replies[0].metrics.instructions > 10000000);
@@ -49,22 +49,22 @@ test('unused system imports stay inert and unreachable watchdog start never arms
 	healthy(execute(unused));
 	const result = execute(compile(`${system}
 		if(false){watchdog.start({timeoutMs:1});}
-		let sum=0;for(let i=0;i<1000000;i++){sum+=i;}console.log(sum);`));
+		let sum:i64=0;for(let i=0;i<1000000;i++){sum+=i;}console.log(sum);`));
 	healthy(result);
 	assert.deepEqual(result.replies[0].logs, ['499999500000']);
 });
 
 test('system options evaluate once, opaque handles cross helpers, and yield preserves finally ordering', () => {
 	const result = execute(compile(`${system}
-		function timeout():number{console.log('options');return 10000;}
-		function start(ms:number):Watchdog{return watchdog.start({timeoutMs:ms});}
-		function work(wdt:Watchdog):number{
+		function timeout():int{console.log('options');return 10000;}
+		function start(ms:int):Watchdog{return watchdog.start({timeoutMs:ms});}
+		function work(wdt:Watchdog):int{
 			try{for(let i=0;i<3;i++){scheduler.yield();wdt.feed();}return 7;}
 			finally{console.log('finally');}
 		}
 		const wdt=start(timeout());console.log(work(wdt));wdt.stop();
-		const options={timeoutMs:10000};const next=watchdog.start(options);watchdog.feed(next);watchdog.stop(next);
-		let timeoutMs=10000;const last=watchdog.start({timeoutMs});last.stop();
+		const options:{timeoutMs:int}={timeoutMs:10000};const next=watchdog.start(options);watchdog.feed(next);watchdog.stop(next);
+		let timeoutMs:int=10000;const last=watchdog.start({timeoutMs});last.stop();
 		console.log('done');`), ['reset', 'dispose', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	for (const index of [0, 1, 3]) {
@@ -146,10 +146,11 @@ test('watchdog validates timeout, single ownership and stale identities at runti
 	for (const [source, error] of [
 		[`watchdog.start({timeoutMs:0});`, /timeout|milliseconds/i],
 		[`watchdog.start({timeoutMs:-1});`, /timeout|milliseconds/i],
-		[`watchdog.start({timeoutMs:1.5});`, /timeout|milliseconds/i],
+		// A fractional timeout below 1 ms truncates to zero in the int option.
+		[`watchdog.start({timeoutMs:0.5});`, /timeout|milliseconds/i],
 		[`watchdog.start({timeoutMs:1073741824});`, /timeout|milliseconds/i],
 		[`watchdog.start({timeoutMs:2147483648});`, /timeout|milliseconds/i],
-		[`watchdog.start({timeoutMs:0/0});`, /timeout|milliseconds/i],
+		[`watchdog.start({timeoutMs:0.0/0.0});`, /timeout|milliseconds/i],
 		[`watchdog.start({timeoutMs:10000});watchdog.start({timeoutMs:10000});`, /already|active/i],
 		[`const wdt=watchdog.start({timeoutMs:10000});wdt.stop();wdt.feed();`, /stale|active|stopped/i],
 		[`const wdt=watchdog.start({timeoutMs:10000});wdt.stop();wdt.stop();`, /stale|active|stopped/i],
@@ -169,7 +170,7 @@ test('system bindings reject forged handles, option tricks and effects hidden in
 		`watchdog.start({timeoutMs:1000,extra:true});`,
 		`const options={timeoutMs:1000,extra:true};watchdog.start(options);`,
 		`const options={timeoutMs:1000};options.timeoutMs=2000;watchdog.start(options);`,
-		`const options={timeoutMs:1000};function change(value:{timeoutMs:number}){value.timeoutMs=2000;return value;}watchdog.start(change(options));`,
+		`const options={timeoutMs:1000};function change(value:{timeoutMs:int}){value.timeoutMs=2000;return value;}watchdog.start(change(options));`,
 		`watchdog.start({...{timeoutMs:1000}});`,
 		`watchdog.start({get timeoutMs(){return 1000;}});`,
 		`watchdog.start({['timeoutMs']:1000});`,
@@ -183,7 +184,7 @@ test('system bindings reject forged handles, option tricks and effects hidden in
 	assert.throws(() => compile(`${system}import {uart} from '@uvm/hardware';const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});
 		const wdt=watchdog.start({timeoutMs:1000});serial.onData((buffer)=>wdt.feed());`), /capture startup local/);
 	assert.throws(() => compile(`${system}import {View,Text,render} from '@uvm/ui';import {createDisplay} from '@uvm/display';
-		function value():number{scheduler.yield();return 1;}
+		function value():int{scheduler.yield();return 1;}
 		function App(){return <View><Text>{value()}</Text></View>;}
 		const display=createDisplay({driver:'virtual',width:100,height:100});render(App,{display});`, {},
 		{ fileName: join(temporary, 'effect.tsx') }), /Reactive bindings cannot/);

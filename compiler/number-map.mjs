@@ -44,7 +44,7 @@ export function numberCallback(compiler, call, numberProducer, machine) {
 		if (!ts.isIdentifier(param.name) || param.dotDotDotToken || param.questionToken || param.initializer) return false;
 		if (machine) {
 			const kind = i === sourceIndex - 1 ? 6 : reduce && !i ? machine.target : machine.kind;
-			if (i === sourceIndex || machine.output(param.name) !== kind) return false;
+			if (i !== sourceIndex && machine.output(param.name) !== kind) return false;
 		} else if (i !== sourceIndex && !numericRepresentation(checker.getTypeAtLocation(param.name)).exact) return false;
 		const symbol = compiler.resolveSymbol(param.name);
 		if (!symbol) return false;
@@ -85,7 +85,15 @@ export function numberCallback(compiler, call, numberProducer, machine) {
 		if (ts.isPrefixUnaryExpression(node)) return (node.operator === K.MinusToken || node.operator === K.PlusToken || node.operator === K.TildeToken) && simple(node.operand);
 		return ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && simple(node.left) && simple(node.right);
 	}
-	if (!simple(body) || (machine ? reads.size : compiler.primitiveLanguage.context(body) || compiler.primitiveLanguage.kind(body))) return false;
+	if (!simple(body)) return false;
+	if (machine) {
+		// A cached read replaces only the raw element or length. Keep the
+		// use site's normal numeric conversion and reject a mismatched lane.
+		for (const [node, field] of reads) {
+			const type = compiler.machine.report.kinds.get(node);
+			if (!type || compiler.machine.kind(type) !== (field === 'length' ? 6 : machine.kind)) return false;
+		}
+	} else if (compiler.primitiveLanguage.context(body) || compiler.primitiveLanguage.kind(body)) return false;
 	plans.set(call, { body, reads });
 	return true;
 }

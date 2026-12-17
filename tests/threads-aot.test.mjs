@@ -16,7 +16,7 @@ test('real workers, shared wrappers, async joins and throws agree under LLVM O0/
 	const files = fixture();
 	try {
 		const {file} = files.compile(`
-			const gate=new Shared<boolean>(false);const started=new Shared<boolean>(false);const total=new Shared<number>(0);
+			const gate=new Shared<boolean>(false);const started=new Shared<boolean>(false);const total=new Shared<int>(0);
 			const busy=Thread.spawn(()=>{started.value=true;while(!gate.value){}return 42;});
 			while(!started.value){await new Promise<void>(resolve=>setTimeout(resolve,1));}
 			gate.value=true;console.log('parallel',await busy.join());
@@ -26,7 +26,7 @@ test('real workers, shared wrappers, async joins and throws agree under LLVM O0/
 			const failed=Thread.spawn(async():Promise<void>=>{try{await Promise.resolve();throw new Error('native worker');}finally{total.update(value=>value+1);}});
 			try{await failed.join();}catch(error){console.log('failure',String(error));}
 			console.log('final',total.value);
-			const tracks=new Shared<{title:string;seconds:number;tags:string[]}[]>([{title:'a',seconds:2,tags:['x','y']},{title:'b',seconds:3,tags:[]}]);
+			const tracks=new Shared<{title:string;seconds:int;tags:string[]}[]>([{title:'a',seconds:2,tags:['x','y']},{title:'b',seconds:3,tags:[]}]);
 			const reader=Thread.spawn(()=>{const list=tracks.value;let text='';let seconds=0;
 				for(let i=0;i<list.length;i++){const track=list[i];seconds+=track.seconds;text+=track.title+track.tags.length;}
 				for(const track of list){text+=track.tags.join('');}
@@ -34,7 +34,7 @@ test('real workers, shared wrappers, async joins and throws agree under LLVM O0/
 				return {text,seconds,json:JSON.stringify(list[0]),keys:Object.keys(list[1]).join(),same:tracks.value===list,copy};});
 			const read=await reader.join();
 			console.log('frozen',read.text,read.seconds,read.json,read.keys,read.same,read.copy.length,read.copy[2].title,read.copy[2].tags[1]);
-			const requests=SignalQueue.create<number>({capacity:1});const answers=SignalQueue.create<number[]>({capacity:1});const ready=new Notify();
+			const requests=SignalQueue.create<int>({capacity:1});const answers=SignalQueue.create<int[]>({capacity:1});const ready=new Notify();
 			const echo=Thread.spawn(async()=>{ready.notify();let count=0;
 				try{while(true){const value=await requests.receive();await answers.send([value,value*2]);count++;}}catch(error){answers.close();}
 				return count;});

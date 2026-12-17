@@ -8,11 +8,35 @@ const MAX_KEY_BYTES: usize = 4096;
 use super::aot::FixedField as Field;
 use std::borrow::Cow;
 
+// Keep fixed descriptors and owner-created layouts at the same size as
+// Cow<[Field]>. Only the fixed, JSON-using image can point to an encoder.
+// Values, field offsets and logical accounting are independent of this choice.
+#[derive(Debug)]
+enum Fields {
+    Owner(Box<[Field]>),
+    Static(&'static [Field]),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    Encoded(&'static super::aot::FixedEncoder),
+}
+const _: () = assert!(std::mem::size_of::<Fields>() == std::mem::size_of::<Cow<'static, [Field]>>());
+impl std::ops::Deref for Fields {
+    type Target = [Field];
+    #[inline]
+    fn deref(&self) -> &[Field] {
+        match self {
+            Self::Owner(items) => items,
+            Self::Static(items) => items,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+            Self::Encoded(plan) => plan.fields,
+        }
+    }
+}
+
 /// Immutable, checked metadata shared by every record created from one hint.
 /// Wire metadata stores names, kinds and an optional ID. Offsets are always derived.
 #[derive(Debug)]
 pub(crate) struct Layout {
-    fields: Cow<'static, [Field]>,
+    fields: Fields,
     byte_len: u16,
     roots: u8,
     // Part of the generated output plan. Fits the existing alignment gap.
@@ -91,7 +115,7 @@ impl Layout {
         Ok(Self {
             #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
             json_ordered: Self::json_ordered(&output),
-            fields: Cow::Owned(output),
+            fields: Fields::Owner(output.into_boxed_slice()),
             byte_len: byte_len as u16,
             roots,
             class_id,
@@ -121,7 +145,10 @@ impl Layout {
     const fn body_charge(count: usize, keys: usize) -> usize {
         count * 3 * std::mem::size_of::<Value>() + keys
     }
-    pub(crate) const fn linked(fields: &'static [Field], byte_len: u16, roots: u8, class_id: u16) -> Self {
+    pub(crate) const fn linked(
+        fields: &'static [Field], byte_len: u16, roots: u8, class_id: u16,
+        _encoder: Option<&'static super::aot::FixedEncoder>,
+    ) -> Self {
         // Generated descriptors compute this once at Rust compile time.
         let mut keys = 0;
         let mut i = 0;
@@ -135,10 +162,21 @@ impl Layout {
             i += 1;
         }
         assert!(keys <= MAX_KEY_BYTES);
-        Self { fields: Cow::Borrowed(fields), byte_len, roots, class_id,
+        Self { fields: match _encoder {
+                #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+                Some(plan) => Fields::Encoded(plan),
+                _ => Fields::Static(fields),
+            }, byte_len, roots, class_id,
             #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
             json_ordered: Self::json_ordered(fields),
             body_charge: Self::body_charge(fields.len(), keys) as u16 }
+    }
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    pub(crate) fn encoder(&self) -> Option<&'static super::aot::FixedEncoder> {
+        match self.fields {
+            Fields::Encoded(plan) => Some(plan),
+            _ => None,
+        }
     }
     pub fn fields(&self) -> &[Field] {
         &self.fields
@@ -156,13 +194,15 @@ impl Layout {
         self.roots != 0
     }
     pub fn storage_bytes(&self) -> usize {
-        if matches!(self.fields, Cow::Borrowed(_)) { return 0; }
+        if !matches!(self.fields, Fields::Owner(_)) { return 0; }
         self.owned_storage_bytes()
     }
     pub(crate) const fn owned_storage_bytes(&self) -> usize {
         let count = match &self.fields {
-            Cow::Borrowed(fields) => fields.len(),
-            Cow::Owned(fields) => fields.len(),
+            Fields::Static(fields) => fields.len(),
+            Fields::Owner(fields) => fields.len(),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+            Fields::Encoded(plan) => plan.fields.len(),
         };
         let keys = self.body_charge as usize - Self::body_charge(count, 0);
         std::mem::size_of::<Self>() + count * std::mem::size_of::<Field>() + keys
@@ -189,6 +229,45 @@ fn value_bits(value: &Value, kind: u8) -> Option<u64> {
         Value::Number(value) if kind == 11 => Some(value.to_bits()),
         Value::Bool(value) if kind == 12 => Some(u64::from(*value)),
         _ => None,
+    }
+}
+
+// A single borrow of the complete body, including the reference table.
+// The descriptor and its backing words can only originate from the same
+// record. The writer supplies a kind, never a byte offset or a root index.
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+pub(crate) struct JsonFields<'a> {
+    fields: &'a [Field],
+    words: &'a [u64],
+    roots: &'a [Value],
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+pub(crate) enum JsonSlot<'a> { Bits(u64), Root(&'a Value) }
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+impl<'a> JsonFields<'a> {
+    pub(crate) fn packed(data: &'a Packed) -> Self {
+        Self { fields: &data.layout.fields()[..data.len()], words: &data.words, roots: &[] }
+    }
+    pub(crate) fn mixed(data: &'a Mixed) -> Self {
+        let (words, roots) = data.data.parts();
+        Self { fields: data.layout.fields(), words, roots }
+    }
+    #[inline]
+    pub(crate) fn len(&self) -> usize { self.fields.len() }
+
+    #[inline]
+    pub(crate) fn next<const KIND: u8>(&mut self) -> Option<(&'a Field, JsonSlot<'a>)> {
+        let (field, tail) = self.fields.split_first()?;
+        if KIND != 0 && KIND != field.kind { return None; }
+        let slot = if field.kind == 13 {
+            JsonSlot::Root(self.roots.get(usize::from(field.offset))?)
+        } else {
+            JsonSlot::Bits(Packed::read_field(self.words, field))
+        };
+        self.fields = tail;
+        Some((field, slot))
     }
 }
 

@@ -43,6 +43,34 @@ function compile(source, fileName = path.join(root, 'main.ts')) {
 	return name => functions.get(name);
 }
 
+test('inferred array returns and async Set elements preserve their original numeric slots', () => {
+	const body = compile(`
+		const items = [1, 2];
+		function values() { return items; }
+		async function arrays() { for await (const n of values()) console.log(n + 1); }
+		async function sets() {
+			const pending = new Set([Promise.resolve(5)]);
+			pending.add(Promise.resolve(7));
+			for await (const n of pending) console.log(n + 1);
+		}
+		await arrays();
+		await sets();
+	`);
+	for (const name of ['arrays', 'sets']) assert.ok(selects(body(name).code, M.ADD, 6), name);
+	assert.throws(() => compile(`
+		const pending = new Set([Promise.resolve(1)]);
+		pending.add(Promise.resolve(2.5));
+	`), /cannot change its fulfillment width/);
+	assert.throws(() => compile(`
+		function pick(flag: boolean) {
+			const ints = [1, 2], floats = [0.25];
+			if (flag) return ints;
+			return floats;
+		}
+		for (const n of pick(true)) console.log(n + 1);
+	`), /one array element width/);
+});
+
 test('immediate async arithmetic keeps the await boundary and escaping promises keep identity', () => {
 	const fn = compile(`
 		async function inc(n:i32):Promise<i32> { return n + 1; }
@@ -58,6 +86,31 @@ test('immediate async arithmetic keeps the await boundary and escaping promises 
 	assert.equal(count('later', OP.ASYNC_CALL), 1);
 	assert.equal(count('later', OP.AWAIT), 2);
 	assert.equal(count('guarded', OP.ASYNC_CALL), 1);
+});
+
+test('private multi-statement async leaves reuse one direct body and retain caller awaits', () => {
+	const fn = compile(`
+		async function scale(n:i32):Promise<i32> {
+			const term = n + 1;
+			return term * term;
+		}
+		async function shared(n:i32):Promise<i32> {
+			const term = n + 2;
+			return term * term;
+		}
+		async function compute():Promise<i32> {
+			const other = shared(4);
+			const x = await scale(2);
+			const y = await scale(3);
+			const z = await shared(5);
+			return x + y + z + (await other);
+		}
+		console.log(await compute());
+	`);
+	const body = fn('compute').code;
+	assert.equal(body.filter(i => i.op === OP.CALL).length, 2);
+	assert.equal(body.filter(i => i.op === OP.ASYNC_CALL).length, 2);
+	assert.equal(body.filter(i => i.op === OP.AWAIT).length, 4);
 });
 
 test('local machine arrows keep a narrow result and static string choices use int lengths', () => {
@@ -293,4 +346,19 @@ test('library ABI1 number and ABI2 f64 import as binary64', () => {
 		assert.ok(code.some(ins => ins.op === OP.UNBOX && ins.c === REP.NUMBER));
 		assert.ok(selects(code, M.ADD, 0));
 	}
+});
+
+test('loop inputs narrow only at closed calls with an intact dense numeric row proof', () => {
+	function entry(before, rows = '[[1],[2],[3]]') {
+		const { code } = compile(
+			'function count(n:f64) { let a:f64=0; for(let i:f64=0; i<n; i++) a+=i; return a; }' +
+			'function run() { const rows:f64[][]=' + rows + '; ' + before +
+			' for(const [n] of rows) console.log(count(n)); } run();')('count');
+		return code[0].op === OP.UNBOX && code[0].a === code[0].b && code[0].c === REP.NUMBER;
+	}
+	assert.equal(entry(''), true);
+	assert.equal(entry('rows[0]=[];'), false);
+	assert.equal(entry('const keep={rows}; keep.rows[0]=[];'), false);
+	assert.equal(entry('const indirect=count; console.log(indirect(5));'), false);
+	assert.equal(entry('', '[[1],[],[2]]'), false);
 });

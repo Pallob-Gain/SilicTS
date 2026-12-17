@@ -563,12 +563,11 @@ impl Machine<'_> {
         // Reserve the observable identity and quota first. The build host
         // admits only non-suspending, non-throwing scalar bodies here. Extra
         // arguments could carry a managed charge, so require exact arity.
-        if let Some(promise) = &completion {
-            if target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
-                if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
-                    async_state::settle(promise, result?, false);
-                    return Ok(Value::Promise(promise.clone()));
-                }
+        if target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
+            if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
+                let promise = completion.ok_or(crate::typed::panic::BAD_ASYNC_COMPLETION)?;
+                async_state::settle(&promise, result?, false);
+                return Ok(Value::Promise(promise));
             }
         }
         // Keep the caller roots in the hidden prefix. Async callees can
@@ -622,12 +621,15 @@ impl Machine<'_> {
             turn_jobs: 0,
             base_depth: self.base_depth + self.suspended.len() + 1,
             compiled: self.compiled,
-            completion: completion.clone(),
+            completion,
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             generator: None,
         };
         child.publish_invocation();
         let status = child.run_current();
+        // Suspension has already handed the scheduler its own root. Return
+        // the child's original root instead of cloning one for this scope.
+        let completion = child.completion.take();
         let value = child.returned.take().unwrap_or(Value::Null);
         let error = child.error.take();
         self.dependencies = std::mem::take(&mut child.dependencies);
@@ -782,8 +784,9 @@ impl Machine<'_> {
     }
 
     // Poll creates a fresh machine with no register owner for a timer,
-    // frame or Promise reaction. A synchronous compiled callback can run
-    // directly there. Keep the logical outer frame for depth and profiling.
+    // frame or Promise reaction. Compiled callbacks can use that frame.
+    // A suspended reaction transfers its live slots to the scheduler.
+    // Keep the logical outer frame for depth and profiling.
     // The callable itself stays rooted through the last application effect.
     fn invoke_job(
         &mut self, callable: Value, args: &mut [Value], spare: &mut Vec<Option<Value>>,
@@ -794,7 +797,7 @@ impl Machine<'_> {
             let mut slot = [const { Value::Undefined }; 2];
             if let Some((function, captures)) = root.function(&mut slot) {
                 let target = &self.functions[*function];
-                if self.compiled.is_some() && self.budget == 0 && !target.is_async
+                if self.compiled.is_some() && self.budget == 0
                     && !target.is_generator && target.rest_index.is_none()
                 {
                     if target.modern_values && args.len() + captures.len()
@@ -803,11 +806,24 @@ impl Machine<'_> {
                         return Err("call arguments and captures exceed 32".into());
                     }
                     let receiver = target.modern_values && target.receives_this;
-                    if !receiver {
+                    // An async reaction returns a promise even when its first
+                    // instruction throws. Allocate before executing anything.
+                    let completion = if target.is_async {
+                        self.retained_storage = None;
+                        Some(self.native.asynchronous.promise()?)
+                    } else {
+                        None
+                    };
+                    if !receiver && (!target.is_async || captures.len() + args.len() == target.arity) {
                         if let Some(result) = self.try_scalar_inputs(*function, captures, &CallbackArgs::Event(args)) {
+                            if let Some(promise) = completion {
+                                async_state::settle(&promise, result?, false);
+                                return Ok(Value::Promise(promise));
+                            }
                             return result;
                         }
                     }
+                    self.completion = completion;
                     self.invocation.register_strings = Self::fill_job_slots(target, captures, receiver, args, spare);
                     let owner = (self.function_id, self.invocation.position);
                     self.set_registers(std::mem::take(spare).into());
@@ -819,11 +835,23 @@ impl Machine<'_> {
                     let status = self.run_current();
                     self.native.asynchronous.depth -= 1;
                     self.base_depth = 0;
-                    if status == OK {
-                        // Follow-on work (e.g. registering a finally reaction)
-                        // belongs to the poll owner, not the completed callback.
+                    let completion = self.completion.take();
+                    if status == OK || completion.is_some() && matches!(status, THROWN | SUSPENDED) {
+                        // The scheduler owns the task after a suspension.
+                        // Leave reaction chaining and adoption to run_reaction.
                         (self.function_id, self.invocation.position) = owner;
                         let result = self.returned.take().unwrap_or(Value::Null);
+                        let result = if let Some(promise) = completion {
+                            match status {
+                                OK => async_state::settle(&promise, result, false),
+                                THROWN => match self.error.take() {
+                                    Some(ExecutionError::Thrown(reason)) => async_state::settle(&promise, reason, true),
+                                    _ => return Err(crate::typed::panic::MISSING_ASYNC_THROW.into()),
+                                },
+                                _ => debug_assert!(self.registers.is_empty()),
+                            }
+                            Value::Promise(promise)
+                        } else { result };
                         // No register roots may survive into the next job.
                         // Return only a small, cleared allocation to the poll owner.
                         let slots = self.take_registers().into_empty();
@@ -1312,28 +1340,31 @@ impl Machine<'_> {
                 if self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC {
                     return Err("suspended async task limit exceeded (256)".into());
                 }
-                let input = get(b)?;
+                let input = register(&self.registers, b)?;
                 // Transfer private ready payloads straight to the resume slot.
                 // Never replace an old managed owner before its ordinary resume.
                 // A real Promise keeps its identity and its reaction ordering.
                 let scalar = |v: &Value| matches!(v,
                     Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined);
-                let in_slot = (scalar(&input) || await_reference(&input)
+                let in_slot = (scalar(input) || await_reference(input)
                     || matches!(input, Value::String(_) | Value::Buffer(_)))
                     && self.registers[a].as_ref().is_none_or(scalar);
-                let bound = self.native.asynchronous.await_bound((!in_slot).then_some(&input));
-                let (waiting, registered_order, ready_order, inline) =
+                let bound = self.native.asynchronous.await_bound((!in_slot).then_some(input));
+                let (waiting, registered_order, ready_order) =
                     if in_slot {
                         let order = self.native.asynchronous.register_private_wait()?;
-                        (None, order, order, Some(input))
+                        (None, order, order)
                     } else {
-                        let waiting = self.native.asynchronous.settled_promise(input, false)?;
+                        let waiting = self.native.asynchronous.settled_promise(input.clone(), false)?;
                         let (registered, ready) = self.native.asynchronous.register_wait(&waiting);
-                        (Some(waiting), registered, ready, None)
+                        (Some(waiting), registered, ready)
                     };
                 let mut registers = self.registers.detach_await()?;
                 self.registers.publish(&mut self.invocation);
-                self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
+                let inline = self.functions[self.function_id].release_suspended::<true>(
+                    self.failure_pc(), &mut registers, in_slot.then_some(b),
+                );
+                debug_assert_eq!(inline.is_some(), in_slot);
                 let mut upper = self.invocation.register_strings;
                 if let Some(value) = inline {
                     // The source may still be live. A zero pre-suspension charge
@@ -1906,6 +1937,16 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
 #[cfg(test)]
 #[test]
 fn synchronous_owner_jobs_share_only_empty_storage_and_keep_order_depth_and_results() {
+    owner_job_reuse(false);
+}
+
+#[test]
+fn async_reactions_preserve_identity_rejection_and_callback_root_lifetimes() {
+    owner_job_reuse(true);
+}
+
+#[cfg(test)]
+fn owner_job_reuse(asynchronous: bool) {
     use crate::tests::{function, instruction};
     use crate::async_state::{Callable, ReactionAction, Settlement};
     thread_local! {
@@ -1913,6 +1954,7 @@ fn synchronous_owner_jobs_share_only_empty_storage_and_keep_order_depth_and_resu
     }
     let mut f = function(vec![instruction(16, 2, 0, 0)], 6);
     f.modern_values = true;
+    f.is_async = asynchronous;
     f.receives_this = true;
     f.captures = 1;
     f.arity = 3;
@@ -1936,7 +1978,8 @@ fn synchronous_owner_jobs_share_only_empty_storage_and_keep_order_depth_and_resu
     let mut native = NativeState::default();
     let scheduler = &mut native.asynchronous;
     let mut promises = Vec::new();
-    for i in 0..4 {
+    let jobs = if asynchronous { 3 } else { 4 };
+    for i in 0..jobs {
         let callback = scheduler.callable(Callable::closure(0, &[Some(Value::Number(i as f64))])).unwrap();
         if i == 3 {
             scheduler.animation_frame(callback).unwrap();
@@ -1960,7 +2003,7 @@ fn synchronous_owner_jobs_share_only_empty_storage_and_keep_order_depth_and_resu
         }
     }
     let seen = SEEN.with(|v| v.take());
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), jobs);
     for (i, &(which, _, strings, depth, clean)) in seen.iter().enumerate() {
         assert_eq!((which, strings, depth, clean), (i, if i == 3 { 0 } else { 2 }, 2, true));
     }

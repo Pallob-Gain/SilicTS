@@ -208,3 +208,100 @@ test('discarded calls still run effects and enter catch before unwinding', t =>
 	compareTyped(t, sink, ['1', '2', '-1', 'caught', '7', '8'], ir => {
 		assert.match(ir, /call i32 @uvm_aot_finish_call_discard\(/);
 	}));
+
+const nativeRecordCalls = `
+class Offset {
+	constructor(public x:i32, public y:i32) {}
+	scaled(k:i32):i32 { return (this.x + this.y) * k; }
+	get delta():i32 { return this.y - this.x; }
+}
+interface Pair { first:i32; second:i32; copy:i32 }
+function pair(a:i32, b:i32):Pair { return { first:b, second:a, copy:a }; }
+function weighted(p:Pair, k:i32):i32 { return p.first * k + p.second; }
+function construct(x:i32):i32 {
+	const p=pair(x++,x++);
+	const other=pair(x,10);
+	const alias=p;
+	alias.second+=7;
+	return weighted(p,p.first++)+weighted(other,2)+p.copy+x;
+}
+function methods(x:i32):i32 {
+	const p=new Offset(x,9);
+	const q=new Offset(1,2);
+	return p.scaled(p.x++) + p.delta + q.scaled(3);
+}
+function trace(n:i32):i32 { console.log(n); return n; }
+function repeated(x:i32):i32 {
+	const p=pair(trace(x),trace(x+1));
+	p.copy++;
+	return p.first + p.second + p.copy;
+}
+console.log(construct(3), methods(4), repeated(6));
+`;
+
+test('direct record factory returns, arithmetic helpers and small class members share scalar slots', () => {
+	const code = instructions(nativeRecordCalls);
+	const { sourceMap } = compileSourceArtifact(nativeRecordCalls, { fileName: 'fixture.ts' });
+	assert.ok(!sourceMap.functions.some(fn => fn.name.startsWith('Offset_')));
+	for (const name of ['construct', 'methods', 'repeated']) {
+		for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET])
+			assert.deepEqual(code(name, op), [], name + ' opcode ' + op);
+		assert.equal(code(name, OP.CALL).length, name === 'repeated' ? 2 : 0, name);
+	}
+});
+
+test('projected arguments finish before reads, factory slots are independent and reordered once', t =>
+	compareTyped(t, nativeRecordCalls, ['6', '7', '63 69 20'], () => {}));
+
+test('effectful, overridable and narrowed record calls retain observable behavior', t =>
+	compareTyped(t, `
+	class A {
+		constructor(public x:i32, public y:i32) {}
+		weight(k:i32):i32 { console.log(this.x); return this.x * k; }
+	}
+	class B extends A { override weight(k:i32):i32 { return this.y * k; } }
+	interface Pair { x:i32; y:i32 }
+	function add(p:Pair,k:i32):u8 { return p.x * k + p.y; }
+	function select(q:boolean):i32 {
+		const a:A=q ? new A(6,3) : new B(6,3);
+		const p:Pair={x:130,y:7};
+		return a.weight(2)+add(p,2);
+	}
+	console.log(select(true),select(false));
+	`, ['6', '23 17'], () => {}));
+
+const joinedRecordCalls = `
+interface Pair { x:i32; y:i32 }
+function choose(p:Pair, plus:boolean):i32 {
+	return plus ? p.x+p.y : p.x-p.y;
+}
+function weighted(p:Pair, k:i32):i32 {
+	return p.x*k+p.y;
+}
+function many(x:i32, plus:boolean):i32 {
+	const a:Pair={x,y:6};
+	const b:Pair={x:5,y:x};
+	return choose(a,plus)+choose(b,!plus)+weighted(a,2)+weighted(a,3)+weighted(b,4);
+}
+console.log(many(3,true),many(3,false));
+`;
+
+test('branch joins and repeated helpers share native scalar parameter slots', () => {
+	const code = instructions(joinedRecordCalls);
+	for (const name of ['many', 'choose', 'weighted']) {
+		for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.VALUE_OP]) {
+			assert.deepEqual(code(name, op), [], name + ' opcode ' + op);
+		}
+	}
+	// Both body sizes use one direct callee with two i32 fields and
+	// one regular parameter, preserving a single copy of the code.
+	assert.deepEqual(code('many', OP.CALL).map(window => window >>> 16), [3, 3, 3, 3, 3]);
+});
+
+test('scalar signatures preserve branches across independent owners', t =>
+	compareTyped(t, joinedRecordCalls, ['61 55'], () => {}));
+
+test('selector arms reading different fields keep the read at its original branch', () => {
+	const code = instructions(joinedRecordCalls.replace('p.x+p.y : p.x-p.y', 'p.x : p.y'));
+	assert.equal(code('choose', OP.FIELD_GET).length, 2);
+});

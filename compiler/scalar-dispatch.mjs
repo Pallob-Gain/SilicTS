@@ -24,8 +24,11 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 	// the physical destination and each operand before eliding the call.
 	const kind = setter && method.parameters.length === 1
 		? kindOf(checker.getTypeAtLocation(method.parameters[0].name))
-		: kindOf(checker.getReturnTypeOfSignature(signature));
+		: kindOf(checker.getReturnTypeOfSignature(signature), expression);
 	if (!kind || kind > NUMBER) return;
+	// Integer field formulas can be emitted directly at their native width.
+	// For narrow promotions, floats or changed result widths keep the call.
+	if (compiler.machine && (kind !== 6 && kind !== 5 || primitiveLanguage.kind(expression) !== kind)) return;
 	const parameters = new Map();
 	for (const [arg, param] of method.parameters.entries()) {
 		if (!ts.isIdentifier(param.name) || param.name.text === 'this' || param.dotDotDotToken ||
@@ -48,7 +51,7 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 			!node.questionDotToken) {
 			const name = constructorFieldKey(checker, node.name);
 			const field = fields.findIndex(([key, type]) => key === name && type === kind);
-			if (field >= 0 && kindOf(checker.getTypeAtLocation(node)) === kind) return { field };
+			if (field >= 0 && kindOf(checker.getTypeAtLocation(node), node) === kind) return { field };
 		} else if (ts.isBinaryExpression(node) && ++operations <= 4) {
 			const op = arithmetic.get(node.operatorToken.kind);
 			if (!op || (primitiveLanguage.kind(node) || NUMBER) !== kind) return;
@@ -103,7 +106,7 @@ export function memberOperands(compiler, site, member, origins, scalar, kindOf) 
 	const args = setter ? [site.parent.right] : ts.isCallExpression(site) ? site.arguments : [];
 	const fields = [...origins.values().next().value];
 	const result = formula(compiler, member, args, fields, scalar, kindOf, true);
-	if (!result || result.kind !== kindOf(compiler.checker.getTypeAtLocation(site))) return;
+	if (!result || result.kind !== kindOf(compiler.checker.getTypeAtLocation(site), site)) return;
 	if (ts.isCallExpression(site)) {
 		const sig = compiler.checker.getResolvedSignature(site);
 		if (!sig || sig.parameters.length !== args.length || sig.parameters.some(p =>

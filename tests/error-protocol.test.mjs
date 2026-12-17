@@ -78,7 +78,7 @@ test('direct builtin Error construction and immutable aliases retain dedicated p
 });
 
 test('catch and Promise rejection preserve the original concrete failure identity', () => compare(`
-	class HttpFailure { readonly name='HttpFailure'; constructor(readonly status:number,readonly message:string){} }
+	class HttpFailure { readonly name='HttpFailure'; constructor(readonly status:int,readonly message:string){} }
 	const failure=new HttpFailure(503,'offline');
 	function describe(error:Error){return error.name+':'+error.message;}
 	try{throw failure;}catch(error){console.log(error===failure,error instanceof HttpFailure,describe(error));}

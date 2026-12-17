@@ -25,7 +25,7 @@ function directResult([opcode, , b, c], constants) {
 		case OP.VALUE_OP:
 			if (b === 211) return REP.U8;
 			// Only successful string length reads produce a destination.
-			return b === 64 || b === 213 || b === 218 ? REP.NUMBER : REP.DYN;
+			return b === 64 || b === 218 ? REP.NUMBER : REP.DYN;
 		case OP.FIELD_GET: {
 			const kind = c >>> 16;
 			return kind === 13 ? REP.DYN : kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : REP.U8 + kind - 1;
@@ -45,6 +45,10 @@ function directResult([opcode, , b, c], constants) {
 
 function dependentResult([opcode, , b, c], reps) {
 	if (opcode === OP.MOVE) return reps[b];
+	if (opcode === OP.VALUE_OP && b === 213) {
+		const rep = reps[(c & 0xffff) + 1];
+		return rep === UNSEEN || rep === REP.NUMBER || rep >= REP.U8 && rep <= REP.F32 ? rep : REP.DYN;
+	}
 	// VALUE_OP uses a contiguous window. Unary ~ has the same first and last input.
 	const first = opcode === OP.VALUE_OP ? c & 0xffff : b;
 	const last = opcode === OP.VALUE_OP ? first + (c >>> 16) - 1 : opcode === OP.NEG ? b : c;
@@ -74,7 +78,10 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 	for (const instruction of fn.instructions) {
 		const [opcode, , b, c] = instruction;
 		const binary = opcode >= OP.ADD && opcode <= OP.MOD;
-		if (opcode === OP.VALUE_OP && b >= 37 && b <= 43) {
+		if (opcode === OP.VALUE_OP && b === 213) {
+			// The checked pop verifies the list kind against its fallback before mutation.
+			(dependents[(c & 0xffff) + 1] ??= []).push(instruction);
+		} else if (opcode === OP.VALUE_OP && b >= 37 && b <= 43) {
 			// BigInt uses these selectors too. Every operand must prove Number.
 			const base = c & 0xffff;
 			for (let i = 0; i < (c >>> 16); ++i) (dependents[base + i] ??= []).push(instruction);
@@ -163,17 +170,20 @@ function mergeRep(a, b) {
 
 // Never specialize an entry point that may also be called from outside
 // the visible set of direct calls, or through a saved callable.
-function indirectEntries(program) {
+export function indirectEntries(program, privateAsync = false) {
 	const excluded = new Set([program.startup]);
 	for (const list of [program.bindings, program.events, program.propertyBindings, program.dataCallbacks]) {
 		for (const entry of list ?? []) excluded.add(entry.fn);
 	}
-	for (const uart of program.application?.uarts ?? []) excluded.add(uart.onReadable);
+	for (const uart of program.application?.uarts ?? []) {
+		excluded.add(uart.onReadable);
+		excluded.add(uart.onData);
+	}
 	for (const pin of program.application?.gpios ?? []) excluded.add(pin.onChange);
 	for (const [id, fn] of program.functions.entries()) {
-		if (fn.async || fn.generator || fn.captureCount || fn.receivesThis || (fn.restIndex ?? 255) !== 255) excluded.add(id);
+		if ((!privateAsync && fn.async) || fn.generator || fn.captureCount || fn.receivesThis || (fn.restIndex ?? 255) !== 255) excluded.add(id);
 		for (const [op, , b] of fn.instructions) {
-			if (op === OP.CLOSURE || op === OP.ASYNC_CALL || op === OP.GENERATOR_CALL) excluded.add(b);
+			if (op === OP.CLOSURE || op === (privateAsync ? OP.CALL : OP.ASYNC_CALL) || op === OP.GENERATOR_CALL) excluded.add(b);
 		}
 	}
 	return excluded;

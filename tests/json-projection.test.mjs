@@ -7,6 +7,7 @@ import { createBuiltinRegistry } from '../compiler/builtins.mjs';
 import { jsonProjection } from '../compiler/json-projection.mjs';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
 // Inspect the proof before encoding so an accidental scalar selection, a
@@ -91,6 +92,9 @@ test('direct and aliased object bindings select the source keys and elide scalar
 		assert.deepEqual(body.filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209], name);
 		assert.ok(!body.some(i => i.op === OP.CALL || i.op === OP.FIELD_GET), name);
 		assert.equal(body.filter(i => i.op === OP.UNBOX).length, 1, name);
+		// Each renamed binding must preserve the actual binary64 width even
+		// where the other input is an unannotated integer literal.
+		assert.ok(body.some(i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === (MACHINE_OP.ADD << 8)), name);
 	}
 	assert.equal(code('subset').filter(i => i.op === OP.VALUE_OP && i.b === 1).length, 2);
 });
@@ -149,7 +153,7 @@ function emitted(source) {
 		const start = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === name).id);
 		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => {
 			const pos = start + i * 8;
-			return { op: binary[pos], b: binary.readUInt16LE(pos + 2) };
+			return { op: binary[pos], b: binary.readUInt16LE(pos + 2), c: binary.readUInt32LE(pos + 4) };
 		});
 	}
 	return { schemas, code, sourceMap };
@@ -234,7 +238,7 @@ test('nested required scalar paths bypass every intermediate property and inspec
 		function direct(text:string) { return JSON.parse<Message>(text).meta.sensor.id + 1; }
 		function child(text:string) { const meta = JSON.parse<Message>(text).meta; return meta.sensor.id; }
 		function deep(text:string) { const x = JSON.parse<Message>(text).meta.sensor; return x.id + x.id; }
-		function pair(text:string) { const p=JSON.parse<Message>(text); return p.meta.sensor.id+p.id.length; }
+		function pair(text:string) { const p=JSON.parse<Message>(text); return p.meta.sensor.id+f64(p.id.length); }
 		function destructure(text:string) { const { meta:{sensor:{id}} } = JSON.parse<Message>(text); return id+1; }
 		function split(text:string) {
 			const {meta:m}=JSON.parse<Message>(text), {sensor}=m;
@@ -255,8 +259,8 @@ test('nested required scalar paths bypass every intermediate property and inspec
 		const body = code(name);
 		assert.deepEqual(body.filter(i => i.op === OP.VALUE_OP).map(i => i.b), [209]);
 		assert.ok(!body.some(i => i.op === OP.CALL || i.op === OP.FIELD_GET));
-		// Only the arithmetic consumers require a scalar check.
-		assert.equal(body.filter(i => i.op === OP.UNBOX).length, name === 'child' ? 0 : 1);
+		// The projected leaf is checked once even across repeated aliases.
+		assert.equal(body.filter(i => i.op === OP.UNBOX).length, 1, name);
 	}
 });
 
@@ -476,7 +480,7 @@ test('private decoders combine all callers and retain objects for named bindings
 		function detail(s:string) {
 			const { head:{id} }=parse(s);
 			const copy=parse(s), {head:h}=copy;
-			return id+h.label.length;
+			return id+f64(h.label.length);
 		}
 		function one(s:string) { return JSON.parse<Packet>(s); }
 		function consume(p:Packet) { const { head:h }=p; return h.id; }
@@ -535,7 +539,7 @@ test('hot scalar decoder calls retain the complete schema and a bounded inline b
 		interface Packet { event: { reading: f64 }; tag: string }
 		function extract(text: string) { return JSON.parse<Packet>(text).event["reading"]; }
 		const inputs = ['{"event":{"reading":5},"tag":"a"}','{"tag":"b","event":{"reading":9}}'];
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 4; ++i) {
 			sum += extract(inputs[i & 1]);
 			sum += extract(inputs[0]);
@@ -568,7 +572,7 @@ test('hot scalar decoders follow only complete immutable chains and keep other s
 			return p.event.reading;
 		}
 		const inputs = ['{"event":{"reading":5},"tag":"a"}','{"tag":"b","event":{"reading":9}}'];
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 4; ++i) {
 			sum += extract(inputs[i & 1]);
 			sum += noisy(inputs[0]);

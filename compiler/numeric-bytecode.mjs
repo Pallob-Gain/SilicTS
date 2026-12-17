@@ -54,7 +54,7 @@ function primitiveResult(c) {
 	return scalarRep(kind);
 }
 
-// Return undefined for rules shared with UVM38. Legacy view selectors
+// Return undefined for the common verifier rules. Legacy view selectors
 // remain dynamic: their width hints alone do not prove a result tag.
 export function machineResult([op, , b, c]) {
 	switch (op) {

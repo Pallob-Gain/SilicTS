@@ -4254,3 +4254,10 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Added numeric and view lowering, local records and compact ordered storage, scalar async entries, continuation and FIFO changes, JSON scanning and encoding, immutable image data and native helper reports. Retained the system heap.
 - Added physical lifetime checks, per-type collector analysis and a separate instrumented D7 audit. Production borrowing remains disabled pending the safety and parity checks.
 - This is a local implementation checkpoint. Host compilation and the first focused checks exposed fixture and verification issues. Further focused fixes, the final integrated suite and the paired hardware run are pending. No device results are claimed here.
+
+### Native execution and checked ownership on UVM40 (2026-12-16)
+
+- Carry machine widths through async reactions, iterators and collection views. Transfer dead suspension owners, keep live aliases, and retain observable scheduler order. Restore the integer loop proof for exact binary64 expressions.
+- Extend monomorphic and inherited record calls, compact tables, list cursors, typed JSON encoding and decoding, and direct byte windows. Keep the platform heap and retry affordable growth when speculative spare rows do not fit.
+- Reject invalid mortal reference counts. Check compiler-proposed receiver loans against independent slot liveness, actual native counts, interpreter shadows and AddressSanitizer. The separate trial emitter accepts only a pinned board probe. Ordinary and dual output keep reference counting.
+- Focused checks covered native calls, JSON error offsets, ordered collections, numeric arithmetic, async ordering, checked panic locations and ownership. The isolated Windows row benchmark measured 9 versus 131 growth reservations for 1024 rows of 16 bytes. This is a host allocation observation only. The combined test run, trial and target timing are separate acceptance checks.

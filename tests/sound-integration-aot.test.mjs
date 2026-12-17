@@ -33,13 +33,13 @@ test('sound source lowering preserves checked records, native words and optional
 		const meter = new Meter();
 		console.log(meter.read());
 		class Point {
-			x: number; y: number;
-			constructor(a: number, b: number) { this.x = b; this.y = a; }
-			twice(n: number) { return n * 2; }
+			x: int; y: int;
+			constructor(a: int, b: int) { this.x = b; this.y = a; }
+			twice(n: int) { return n * 2; }
 			read() { const get = () => this.x; return get(); }
 		}
 		class Offset extends Point {
-			override twice(n: number) { return super.twice(n) + this.y; }
+			override twice(n: int) { return super.twice(n) + this.y; }
 		}
 		const point = new Point(3, 4);
 		const other = new Offset(2, 5);
@@ -48,8 +48,8 @@ test('sound source lowering preserves checked records, native words and optional
 		function count() { initialized++; return 42; }
 		class Counter {
 			value = count();
-			constructor(value: number) { this.value = value; }
-			current(fallback: number = this.value) { return fallback; }
+			constructor(value: int) { this.value = value; }
+			current(fallback: int = this.value) { return fallback; }
 		}
 		const counter = new Counter(7);
 		console.log(counter.current(), initialized);

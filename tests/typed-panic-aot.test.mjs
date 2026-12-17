@@ -31,13 +31,21 @@ test('UVM40 direct access is distinct from optional access', () => {
 	function code(packageVersion) {
 		const binary = compileSource(source, { fileName: 'main.ts', packageVersion });
 		const start = instructionOffset(binary, 0);
-		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + i * 8]);
+		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => {
+			const at = start + i * 8;
+			return { op: binary[at], selector: binary.readUInt32LE(at + 4) };
+		});
 	}
 	const typed = code(40);
-	assert.equal(typed.filter(op => op === OP.SEQ_AT).length, 2);
-	assert.equal(typed.filter(op => op === OP.SEQ_GET).length, 2);
-	assert.equal(typed.filter(op => op === OP.SEQ_SET).length, 1);
-	assert.equal(typed.filter(op => op === OP.SEQ_OP).length, 2);
+	assert.equal(typed.filter(({ op }) => op === OP.SEQ_AT).length, 2);
+	assert.equal(typed.filter(({ op }) => op === OP.SEQ_GET).length, 2);
+	assert.equal(typed.filter(({ op }) => op === OP.SEQ_SET).length, 1);
+	// The two literal entries each append one element. Keep initializer
+	// writes distinct from a length read (zero) and a length assignment.
+	const sequence = typed.filter(({ op }) => op === OP.SEQ_OP).map(({ selector }) => selector);
+	assert.deepEqual(sequence.map(selector => selector >>> 16), [1, 1, 0, 0]);
+	assert.equal(sequence[2], 0);
+	assert.ok(sequence[3] > 0);
 	assert.throws(() => code(38), /Package version/);
 });
 

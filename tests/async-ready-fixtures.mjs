@@ -18,7 +18,7 @@ async function first(): Promise<void> {
 }
 await first();
 
-async function cleanup(fail: boolean): Promise<number> {
+async function cleanup(fail: boolean): Promise<int> {
 	try {
 		const result = await 4;
 		if (fail) throw new Error('body');
@@ -36,10 +36,10 @@ async function closeEarly() {
 	const stream = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<int, undefined>> {
 					return { done: false, value: 5 };
 				},
-				async return(): Promise<IteratorResult<number, undefined>> {
+				async return(): Promise<IteratorResult<int, undefined>> {
 					console.log('T5 closing');
 					await 0;
 					console.log('T5 closed');
@@ -64,16 +64,16 @@ async function rejected(): Promise<void> {
 }
 await rejected();
 
-async function child(label: string): Promise<number> {
+async function child(label: string): Promise<int> {
 	await 0;
 	console.log('T8 child', label);
 	return 8;
 }
-async function waiter(p: Promise<number>, label: string): Promise<void> {
+async function waiter(p: Promise<int>, label: string): Promise<void> {
 	const value = await p;
 	console.log('T8 waiter', label, value);
 }
-async function adopt(): Promise<number> { return child('adopted'); }
+async function adopt(): Promise<int> { return child('adopted'); }
 console.log('T8 one', await child('one'));
 const shared = child('reaction');
 shared.then(n => console.log('T8 reaction', n));
@@ -90,10 +90,10 @@ const other = child('other ready job');
 Promise.resolve().then(() => console.log('T8 already ready'));
 console.log('T8 parent', await other);
 
-function* numbers(): Generator<number, void, undefined> {
+function* numbers(): Generator<int, void, undefined> {
 	try { yield 1; yield 2; } finally { console.log('T9 child done'); }
 }
-function* delegated(): Generator<number, void, undefined> {
+function* delegated(): Generator<int, void, undefined> {
 	yield* numbers();
 	console.log('T9 parent done');
 }
@@ -119,7 +119,7 @@ async function access(): Promise<void> {
 }
 await access();
 
-async function alternate(length: number): Promise<number> {
+async function alternate(length: int): Promise<int> {
 	let total = 0;
 	for (let i = 0; i < length; i++) {
 		if ((i & 1) === 0) total += await i;

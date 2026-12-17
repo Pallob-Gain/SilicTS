@@ -33,7 +33,7 @@ test('a stale control timeout cannot resolve a newer wait or consume a queued no
 test('compiled Music control wake preserves Promise ordering and retires cancelled timers',{timeout:60000},async()=>{
 	await mkdir(join(root,'out'),{recursive:true});const directory=await mkdtemp(join(root,'out','music-controls-'));
 	const source=`import {controlWake} from '../../examples/music/control-wake';
-const notifyControls=()=>controlWake.notify();const waitForControls=(ms:number)=>controlWake.wait(ms);
+const notifyControls=()=>controlWake.notify();const waitForControls=(ms:int)=>controlWake.wait(ms);
 let resumed=false;
 function hasResumed():boolean { return resumed; }
 const wait=waitForControls(1000).then(()=>{resumed=true;console.log('resumed');});

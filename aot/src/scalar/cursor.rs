@@ -195,6 +195,27 @@ fn prove(f: &Function, analysis: &Analysis, sites: &[Option<usize>], live: &Nati
                 arithmetic.push(("fneg", read(b, &values, &mut input)?, None));
                 arithmetic.len() + 2
             }
+            // A successful cursor_numbers check proves every external
+            // input is binary64. Never apply this proof to narrowed
+            // integer or f32 expressions, even with the same operators.
+            60 if f.bindings.machine_numbers => {
+                let (0, op, rhs) = crate::primitive::decode(c) else { return None };
+                let left = read(b, &values, &mut input)?;
+                match op {
+                    0 => left,
+                    1..=5 => {
+                        let right = read(rhs, &values, &mut input)?;
+                        let instr = ["fadd", "fsub", "fmul", "fdiv", "frem"][usize::from(op - 1)];
+                        arithmetic.push((instr, left, Some(right)));
+                        arithmetic.len() + 2
+                    }
+                    6 => {
+                        arithmetic.push(("fneg", left, None));
+                        arithmetic.len() + 2
+                    }
+                    _ => return None,
+                }
+            }
             _ => break,
         };
         if !analysis.dirty_at[at].is_empty() { return None; }

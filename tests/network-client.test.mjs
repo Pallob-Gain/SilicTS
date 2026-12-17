@@ -24,7 +24,7 @@ test('HTTP client validates outgoing options before connecting', {timeout:30000}
 	const server=await peer();let app;
 	try {
 		app=await fixture(`import {request,type RequestOptions} from '@silicts/http/client';
-		async function invalid(kind:number):Promise<void>{
+		async function invalid(kind:int):Promise<void>{
 			const options:RequestOptions={
 				host:'127.0.0.1',port:${server.port},path:kind===0?'/bad\\r\\nInjected: yes':'/',
 				headers:kind===1?{'Content-Length':'1'}:kind===2?{'x-test':'a\\0b'}:{},
@@ -54,7 +54,7 @@ test('HTTP client snapshots option accessors once before validation and wire fra
 		const options:RequestOptions={
 			get host():string{reads.host++;return reads.host===1?'127.0.0.1':'bad\\r\\nInjected: yes';},
 			set host(_:RequestOptions['host']){throw new Error('unexpected write: host');},
-			get port():number{reads.port++;return reads.port===1?${server.port}:1;},
+			get port():int{reads.port++;return reads.port===1?${server.port}:1;},
 			set port(_:RequestOptions['port']){throw new Error('unexpected write: port');},
 			get path():string{reads.path++;return reads.path===1?'/echo':'/unexpected';},
 			set path(_:RequestOptions['path']){throw new Error('unexpected write: path');},
@@ -64,7 +64,7 @@ test('HTTP client snapshots option accessors once before validation and wire fra
 			set headers(_:RequestOptions['headers']){throw new Error('unexpected write: headers');},
 			get body():Buffer{reads.body++;return reads.body===1?Buffer.from([0,128,255]):Buffer.alloc(0);},
 			set body(_:RequestOptions['body']){throw new Error('unexpected write: body');},
-			get timeoutMs():number{reads.timeout++;return reads.timeout===1?5000:0;},
+			get timeoutMs():int{reads.timeout++;return reads.timeout===1?5000:0;},
 			set timeoutMs(_:RequestOptions['timeoutMs']){throw new Error('unexpected write: timeoutMs');},
 		};
 		const response=await request(options);try{const bytes=await response.read();console.log('ECHO',response.status,bytes.toString('hex'));}finally{await response.close();}

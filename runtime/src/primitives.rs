@@ -162,7 +162,7 @@ impl Primitive {
 // Compare positive IEEE bit patterns so the MCU does not need software
 // double comparisons. Keep both decimal cutoffs in the original precision.
 macro_rules! float_format {
-    ($name:ident, $ty:ty) => {
+    ($name:ident, $write_json:ident, $scientific:ident, $ty:ty) => {
         pub(super) fn $name(value: $ty) -> String {
             let magnitude = value.abs().to_bits();
             if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
@@ -182,18 +182,41 @@ macro_rules! float_format {
             }
             // Rust supplies the shortest significand and omits a positive
             // exponent sign. Allow room for the sign without a second allocation.
-            use std::fmt::Write;
             let mut text = String::with_capacity(24);
-            write!(text, "{value:e}").unwrap();
-            if magnitude >= (1e21 as $ty).to_bits() {
-                text.insert(text.find('e').unwrap() + 1, '+');
-            }
+            $scientific(&mut text, value);
             text
+        }
+
+        // JSON writes straight into its existing allocation. Formatting
+        // stays in the source width, including for subnormal binary32.
+        #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+        pub(super) fn $write_json(out: &mut String, value: $ty) {
+            use std::fmt::Write;
+            let magnitude = value.abs().to_bits();
+            if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
+                write!(out, "{value}").unwrap();
+            } else if magnitude == 0 {
+                out.push('0');
+            } else if magnitude >= <$ty>::INFINITY.to_bits() {
+                out.push_str("null");
+            } else {
+                $scientific(out, value);
+            }
+        }
+
+        fn $scientific(out: &mut String, value: $ty) {
+            use std::fmt::Write;
+            let start = out.len();
+            write!(out, "{value:e}").unwrap();
+            if value.abs().to_bits() >= (1e21 as $ty).to_bits() {
+                let position = start + out[start..].find('e').unwrap() + 1;
+                out.insert(position, '+');
+            }
         }
     };
 }
-float_format!(format_f32, f32);
-float_format!(format_f64, f64);
+float_format!(format_f32, json_f32, scientific_f32, f32);
+float_format!(format_f64, json_f64, scientific_f64, f64);
 
 fn numeric(value: &Value) -> Option<Numeric> {
     match value {

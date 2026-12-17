@@ -19,9 +19,20 @@ test('SSR snapshots accept exact scalar kinds, optional fields and nested data',
 	`).length > 0);
 });
 
+test('snapshot record arrays check every literal against the exact rest element', () => {
+	const setup = snapshotImport + 'interface Row { marker:int } const rows:Row[]=[];';
+	assert.ok(compile(setup + 'let i=1;rows.push({marker:i},{marker:2});snapshot(rows);').length > 0);
+	for (const [body, diagnostic] of [
+		["rows.push({marker:1},{marker:'wrong'});", /not assignable to type 'i32'/],
+		["rows.push({other:1});", /'other' does not exist in type 'Row'/],
+		["const wrong:{marker:u16}={marker:1}; rows.push(wrong);", /native numeric kinds are disjoint|Numeric storage types differ/],
+		["const unsafe:any=0; rows.push({marker:unsafe});", /any is not supported/],
+	]) assert.throws(() => compile(setup + body), diagnostic);
+});
+
 test('SSR snapshots reject concrete unsupported nested payloads', () => {
 	for (const expression of [
-		'new Date()', 'new Map<string,number>()', 'new Uint8Array([1])',
+		'new Date()', 'new Map<string,int>()', 'new Uint8Array([1])',
 		'new Error("failure")', '()=>1', '{get n(){return 1;}}', '1n', 'Symbol.iterator',
 	]) rejected(snapshotImport + 'const copy=snapshot({nested:' + expression + '});');
 	rejected(snapshotImport + 'class Props {n=1;} const copy=snapshot(new Props());');
@@ -32,14 +43,14 @@ test('SSR render wrappers enforce the same props contract by declaration identit
 	for (const name of ['render', 'renderFragment']) rejected(`
 		import { ${name} as draw, type Writer } from '@silicts/ssr';
 		const writer:Writer={async write(chunk:string):Promise<void>{}};
-		interface Props { callback:()=>number }
+		interface Props { callback:()=>int }
 		function component(props:Props){return async(writer:Writer):Promise<void>=>{};}
 		draw(component,{callback:()=>1},writer);
 	`);
 	rejected(`
 		import { Response } from '@silicts/http';
 		import type { Writer } from '@silicts/ssr';
-		interface Props { callback:()=>number }
+		interface Props { callback:()=>int }
 		function component(props:Props){return async(writer:Writer):Promise<void>=>{};}
 		function serve(response:Response){return response.render(component,{callback:()=>1});}
 	`);
@@ -66,7 +77,7 @@ test('SSR plain concrete render props still compile without conversion wrappers'
 });
 
 test('SSR diagnostics terminate on recursive record and indexed types', () => {
-	assert.ok(compile(snapshotImport + 'interface Data{value:number;next?:Data}function copy(value:Data){return snapshot(value);}const result=copy({value:1});').length > 0);
+	assert.ok(compile(snapshotImport + 'interface Data{value:int;next?:Data}function copy(value:Data){return snapshot(value);}const result=copy({value:1});').length > 0);
 	rejected(snapshotImport + 'interface Data{next?:Data;callback:()=>void}function copy(value:Data){return snapshot(value);}');
-	rejected(snapshotImport + 'interface Bag{[key:string]:number|(()=>void)}const bag:Bag={};const copy=snapshot(bag);');
+	rejected(snapshotImport + 'interface Bag{[key:string]:int|(()=>void)}const bag:Bag={};const copy=snapshot(bag);');
 });

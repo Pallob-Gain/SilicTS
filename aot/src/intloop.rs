@@ -65,6 +65,22 @@ pub(crate) enum Rep {
     Other,
 }
 
+// A verified scalar producer, including a checked typed view read, may
+// supply an exact f64 conversion. Take only the proven integer value range.
+// Never hoist the read, its checks, or any assumptions about an aliased view.
+// No 64-bit source is admitted here: conversion could round past 2^53.
+fn widened_range(tag: Option<u8>) -> Option<(i64, i64)> {
+    match tag? {
+        6 => Some((0, u8::MAX as i64)),
+        7 => Some((i8::MIN as i64, i8::MAX as i64)),
+        8 => Some((0, u16::MAX as i64)),
+        9 => Some((i16::MIN as i64, i16::MAX as i64)),
+        10 => Some((0, u32::MAX as i64)),
+        11 => Some((I32_MIN, I32_MAX)),
+        _ => None,
+    }
+}
+
 /// Which operations a versioned nest may contain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Policy {
@@ -96,6 +112,26 @@ impl Default for Options {
             max_function_duplicate: 1024,
         }
     }
+}
+
+/// Decode verified binary64 PRIMITIVE values into the arithmetic operations
+/// used by this proof. The package, PCs, instruction charges, reads, writes
+/// and fallback stay untouched. In particular, *never* reinterpret wrapping
+/// machine integers, f32, mixed comparisons or numeric conversions this way.
+pub(crate) fn number_operation(op: Operation) -> Operation {
+    let Operation::Value { opcode: 60, a, b, c } = op else {
+        return op;
+    };
+    let (0, selector, rhs) = crate::primitive::decode(c) else {
+        return op;
+    };
+    let opcode = match selector {
+        1..=3 => selector + 3,   // ADD, SUB, MUL
+        6 if rhs == 0 => 13,     // NEG
+        12..=14 => selector - 3, // EQ, LT, LE
+        _ => return op,
+    };
+    Operation::Value { opcode, a, b, c: rhs }
 }
 
 /// One function body exactly as the fast-only emitter lowers it.
@@ -1822,7 +1858,7 @@ impl<'a> Ctx<'a> {
                 pc = c.end + 1;
                 continue;
             }
-            let operation = function.blocks[pc].operation;
+            let operation = number_operation(function.blocks[pc].operation);
             match operation {
                 Operation::Branch {
                     register,
@@ -2012,7 +2048,7 @@ fn classify_writes(
                 None => continue,
             }
         };
-        let operation = function.blocks[pc].operation;
+        let operation = number_operation(function.blocks[pc].operation);
         let view = |r: usize, ver: &[u32], val: &[Val]| match val[r] {
             Val::None => Val::Cur(r, ver[r]),
             other => other,
@@ -2362,7 +2398,7 @@ impl<'c, 'a> Nest<'c, 'a> {
             ) {
                 return Err((pc, Reason::Suspension));
             }
-            if !kernel_operation(block.operation, ctx.kernels) {
+            if !kernel_operation(number_operation(block.operation), ctx.kernels) {
                 if self.options.policy == Policy::Kernels {
                     return Err((pc, Reason::ManagedEffect));
                 }
@@ -2409,7 +2445,7 @@ impl<'c, 'a> Nest<'c, 'a> {
                 b,
                 c,
                 ..
-            } = self.ctx.function.blocks[pc].operation
+            } = number_operation(self.ctx.function.blocks[pc].operation)
             else {
                 continue;
             };
@@ -2530,7 +2566,7 @@ impl<'c, 'a> Nest<'c, 'a> {
             }
             let Some((dlo, dhi, dstep)) = delta(iv) else {
                 let managed = (l.header..=l.end).any(|pc| {
-                    let operation = ctx.function.blocks[pc].operation;
+                    let operation = number_operation(ctx.function.blocks[pc].operation);
                     writes(operation).contains(&Some(iv))
                         && !matches!(
                             operation,
@@ -2930,7 +2966,7 @@ impl<'c, 'a> Nest<'c, 'a> {
 
     /// Range of the value one write site gives `register`.
     fn site_fact(&mut self, pc: usize) -> Option<Fact> {
-        let operation = self.ctx.function.blocks[pc].operation;
+        let operation = number_operation(self.ctx.function.blocks[pc].operation);
         let site = self.site(pc);
         if let Some(site) = site {
             let l = self.innermost(pc);
@@ -3006,6 +3042,18 @@ impl<'c, 'a> Nest<'c, 'a> {
                     span,
                     needs,
                     narrow: x.narrow,
+                })
+            }
+            Operation::Value { opcode: 60, b, c: 0, .. } => {
+                let tag = self.ctx.function.verified_tags.get(b).copied().flatten();
+                let (lo, hi) = widened_range(tag)?;
+                Some(Fact {
+                    span: Span {
+                        lo: self.guard.constant(lo),
+                        hi: self.guard.constant(hi),
+                    },
+                    needs: Vec::new(),
+                    narrow: true,
                 })
             }
             Operation::Value {
@@ -3112,7 +3160,7 @@ impl<'c, 'a> Nest<'c, 'a> {
             }
             let mut source = None;
             for pc in self.h..=self.e {
-                let operation = self.ctx.function.blocks[pc].operation;
+                let operation = number_operation(self.ctx.function.blocks[pc].operation);
                 if !writes(operation).contains(&Some(current)) {
                     continue;
                 }
@@ -3344,7 +3392,7 @@ impl<'c, 'a> Nest<'c, 'a> {
             b,
             c,
             ..
-        } = self.ctx.function.blocks[pc].operation
+        } = number_operation(self.ctx.function.blocks[pc].operation)
         else {
             return false;
         };
@@ -3377,7 +3425,7 @@ impl<'c, 'a> Nest<'c, 'a> {
         shadows: &[Option<Width>],
         add_leaves: bool,
     ) -> Result<Option<IntOp>, usize> {
-        let operation = self.ctx.function.blocks[pc].operation;
+        let operation = number_operation(self.ctx.function.blocks[pc].operation);
         let site = self.site(pc).unwrap_or(Site {
             left: Sym::Unknown,
             right: Sym::Unknown,
@@ -3455,6 +3503,13 @@ impl<'c, 'a> Nest<'c, 'a> {
             Operation::Value { opcode: 13, b, .. } => self
                 .source(b, site.left, shadows)
                 .map(|from| IntOp::Negate { to, from }),
+            // The conversion still executes at the original PC. Only its
+            // already-checked, exact result flows into the integer copy.
+            Operation::Value { opcode: 60, b, c: 0, .. }
+                if widened_range(self.ctx.function.verified_tags.get(b).copied().flatten()).is_some() =>
+            {
+                Some(IntOp::Read { to })
+            }
             Operation::Value { opcode: 54, .. } => Some(IntOp::Read { to }),
             _ => None,
         };
@@ -3828,7 +3883,7 @@ impl<'c, 'a> Nest<'c, 'a> {
         let function = self.ctx.function;
         let is_kept = |r: usize| shadows.get(r).copied().flatten().is_some();
         for pc in self.h..=self.e {
-            let operation = function.blocks[pc].operation;
+            let operation = number_operation(function.blocks[pc].operation);
             let mut targets = Vec::new();
             successors(function, pc, |t| targets.push(t));
             for t in targets {
@@ -3902,7 +3957,7 @@ impl<'c, 'a> Nest<'c, 'a> {
 fn boxed_fill(blocks: &[crate::ir::Block]) -> bool {
     let (mut writes, mut adds, mut tests) = (0, 0, 0);
     for block in blocks {
-        match block.operation {
+        match number_operation(block.operation) {
             Operation::Value {
                 opcode: 55,
                 b: 162 | 168,
@@ -4179,6 +4234,29 @@ mod tests {
     use crate::ir::Block;
 
     // -- Builders -----------------------------------------------------------
+
+    #[test]
+    fn machine_loop_proofs_distinguish_binary64_from_mixed_and_wrapping_operations() {
+        for (selector, code) in [(1, 4), (2, 5), (3, 6), (12, 9), (13, 10), (14, 11)] {
+            let word = selector << 8 | 7 << 16;
+            assert_eq!(number_operation(v(60, 2, 3, word)), v(code, 2, 3, 7));
+            for kind in 1..=9 {
+                let op = v(60, 2, 3, word | kind);
+                assert_eq!(number_operation(op), op);
+            }
+        }
+        assert_eq!(number_operation(v(60, 2, 3, 6 << 8)), v(13, 2, 3, 0));
+        for selector in [0, 4, 5, 16, 17, 18, 23, 24, 25] {
+            let op = v(60, 2, 3, selector << 8);
+            assert_eq!(number_operation(op), op);
+        }
+        assert_eq!(widened_range(Some(6)), Some((0, 255)));
+        assert_eq!(widened_range(Some(9)), Some((-32768, 32767)));
+        assert_eq!(widened_range(Some(10)), Some((0, 4294967295)));
+        for tag in [None, Some(1), Some(5), Some(12), Some(13), Some(14), Some(15)] {
+            assert_eq!(widened_range(tag), None);
+        }
+    }
 
     fn v(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
         Operation::Value { opcode, a, b, c }
