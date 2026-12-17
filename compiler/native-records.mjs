@@ -168,7 +168,7 @@ function signature(fn, reads) {
 	return { arity, params: new Map([[0, [...fields.values()]]]), aliases: [], forwarded: [], members: [] };
 }
 
-export function machineFieldHelper(compiler, param, sites, uses) {
+export function machineFieldHelper(compiler, param, sites, uses, literals) {
 	const fn = param.parent;
 	if (fn.parameters[0] !== param || fn.modifiers?.length || compiler.asyncLanguage.namedValues.has(fn) ||
 		compiler.resolveSymbol(fn.name)?.declarations?.length !== 1) return;
@@ -178,7 +178,7 @@ export function machineFieldHelper(compiler, param, sites, uses) {
 	for (const use of uses.get(compiler.resolveSymbol(fn.name)) ?? []) {
 		const call = use.parent;
 		if (!ts.isCallExpression(call) || call.expression !== use || !body.accept(call) ||
-			!ts.isIdentifier(call.arguments[0]) ||
+			(!ts.isIdentifier(call.arguments[0]) && !literals.has(call)) ||
 			compiler.graph.functionDeclaration(use) !== fn || compiler.methodForwarders?.has(call)) return;
 		calls.push(call);
 	}

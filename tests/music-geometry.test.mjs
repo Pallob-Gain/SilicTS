@@ -23,16 +23,16 @@ function geometrySource(text){
 		+'\nconst bucketIds=motion.bucket;\nfunction geometry(levels:Float32Array):void {prepareGeometry(levels);updateGeometry(0,40,f32(artSize/2));}\n';
 }
 const f=Math.fround;
-const radians=0.017453292519943295;
+const radians=f(0.017453292519943295);
 // Independent model of the compiled arithmetic: every f32 operation rounds before the next.
 class Ring{
 	constructor(){
 		this.dx=new Float32Array(40);this.dy=new Float32Array(40);
-		for(let bar=0;bar<40;bar++){const angle=(4.5+9*bar)*radians;this.dx[bar]=f(Math.sin(angle));this.dy[bar]=f(-Math.cos(angle));}
+		for(let bar=0;bar<40;bar++){const angle=f(f(f(4.5)+f(9*bar))*radians);this.dx[bar]=f(Math.sin(angle));this.dy[bar]=f(-Math.cos(angle));}
 		this.taper=new Float32Array(34);let start=0;
 		for(let band=0;band<4;band++){
 			const width=[20,8,4,2][band];
-			for(let step=0;step<width;step++){const angle=(Math.trunc(step*360/width)+180)*radians;this.taper[start+step]=f((180+180*Math.cos(angle))/512);}
+			for(let step=0;step<width;step++){const angle=f(f(f(f(step*360)/width)+180)*radians);this.taper[start+step]=f(f(180+f(180*f(Math.cos(angle))))/512);}
 			start+=width;
 		}
 		this.dark=new Float32Array(80);this.light=new Float32Array(80);

@@ -102,12 +102,20 @@ test('native records preserve object behavior while specializing own scalar slot
 		delete dynamic.x;dynamic.z=8;dynamic.x=9;
 		console.log('mutation',same===dynamic,Object.keys(dynamic).join(','),same.x);
 		}
+		function adjust(d:Record<string,f64>,key:string) {
+			d[key]=d[key]+1;
+			d[key]+=2;
+			const before=d[key]++;
+			d.x+=0.25;
+			d['x']=d['x']+2;
+			console.log('dict',before,d[key],d.x);
+		}
 		function kinds(){const dynamic:{x:f64|string|{inside:f64}}={x:1};const same=dynamic;
 		dynamic.x='text';console.log('kind',same.x);dynamic.x={inside:7};
 		const nested=same.x;if(typeof nested==='object')console.log('nested',nested.inside);
 		}
 		function accessors(){
-		let backing=4;const accessor={get value(){return backing;},set value(v:f64){backing=v+1;}};
+		let backing:f64=4;const accessor={get value(){return backing;},set value(v:f64){backing=v+1;}};
 		accessor.value=8;console.log('accessor',accessor.value,backing);
 		class Base {get value(){return backing;}set value(v:f64){backing=v+1;}}
 		class Inherited extends Base {}
@@ -128,19 +136,19 @@ test('native records preserve object behavior while specializing own scalar slot
 		let calls=0;
 		function read(value:{readonly value:f64|string}){console.log('before');const x=value.value;console.log('sum',plusOne(x));}
 		const accessor={get value(){calls++;return 'text';}};
-		class Base {get value(){return 4;}} class Inherited extends Base {}
+		class Base {get value():f64{return 4;}} class Inherited extends Base {}
 		read({value:2});read(accessor);read({value:'changed'});read(new Inherited());
 		console.log('getter calls',calls);
 		const changed:{value:f64|string}={value:1};const alias=changed;
 		for(let i=0;i<3;i++){if(i===1)alias.value='late';console.log('change',plusOne(changed.value));}
 		}
-		typed();numeric();json();mutation();kinds();accessors();descriptors();exceptions();guarded();`;
+		typed();numeric();json();mutation();adjust({x:16777216,y:2},'x');kinds();accessors();descriptors();exceptions();guarded();`;
 	for (const opt of ['0', '2']) await t.test(`real compiler helpers and record semantics at LLVM O${opt}`, async () => {
 		const app = await compile(records, opt), snapshot = equal(app);
 		assert.equal(snapshot.faulted, false, JSON.stringify(snapshot.failure));
 		assert.deepEqual(snapshot.logs, ['record true 9 false 9007199254740995 0', 'number -Infinity true 1.25',
 			'duplicate SyntaxError JSON duplicate at $.first (byte 23)', 'json 4 0,2,first,last',
-			'keys 3 4', 'mutation true y,z,x 9', 'kind text', 'nested 7', 'accessor 9 9', 'prototype 11 11', 'descriptor 13 y,z,x', 'caught getter', 'finally', 'before', 'sum 3', 'before', 'sum text1', 'before', 'sum changed1', 'before', 'sum 5', 'getter calls 1', 'change 2', 'change late1', 'change late1']);
+			'keys 3 4', 'mutation true y,z,x 9', 'dict 16777219 16777222.25 16777222.25', 'kind text', 'nested 7', 'accessor 9 9', 'prototype 11 11', 'descriptor 13 y,z,x', 'caught getter', 'finally', 'before', 'sum 3', 'before', 'sum text1', 'before', 'sum changed1', 'before', 'sum 5', 'getter calls 1', 'change 2', 'change late1', 'change late1']);
 		const ir = readFileSync(app.ir, 'utf8');
 		assert.match(ir, /; Verified own-data property kernels: 2/);
 		assert.match(ir, /call i32 @uvm_aot_try_property_call/);
@@ -153,7 +161,7 @@ test('native records preserve object behavior while specializing own scalar slot
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_enter_strict/);
 	});
 	await t.test('a writable interface cannot bypass a rejecting setter', async () => {
-		const app = await compile(`const value={get x(){return 7;},set x(v:f64){throw new Error('read-only');}};console.log('before',value.x);(value as {x:f64}).x=9;console.log('unreachable');`);
+		const app = await compile(`const value={get x():f64{return 7;},set x(v:f64){throw new Error('read-only');}};console.log('before',value.x);(value as {x:f64}).x=9;console.log('unreachable');`);
 		const interpreted = run(app.runtime, [app.input]), native = run(app.output);
 		assert.deepEqual(native, interpreted);
 		assert.equal(native.status, 1);
@@ -164,7 +172,7 @@ test('native records preserve object behavior while specializing own scalar slot
 	});
 	await t.test('closures and async continuations preserve shared record identity', async () => {
 		const app = await compile(`
-			const record={count:1,flag:false};const alias=record;const read=()=>alias.count;
+			const record={count:f64(1),flag:false};const alias=record;const read=()=>alias.count;
 			async function update(){
 				record.count=3;await Promise.resolve();alias.count=5;record.flag=true;
 				console.log('resumed',read(),record===alias,alias.flag);
@@ -223,7 +231,13 @@ test('native records preserve object behavior while specializing own scalar slot
 		assert.deepEqual(snapshot.logs, ['catch-live 9 9 1 once', 'fallback text1 9 2', 'loop-live 9 10', 'loop-live 10 11', 'loop-live 11 12']);
 	});
 	await t.test('every explicit budget boundary retains property instruction charges and failure PCs', async () => {
-		const app = await compile(`const value={x:1};value.x=2;console.log(value.x);`), snapshot = equal(app);
+		// A parameter retains the actual field store and load. A closed
+		// startup literal could instead be entirely scalarized.
+		const app = await compile(`function write(value:{x:int}){value.x=2;console.log(value.x);}write({x:1});`), snapshot = equal(app);
+		const ir = readFileSync(app.ir, 'utf8');
+		assert.match(ir, /call i32 @uvm_aot_field_set\(/);
+		assert.match(ir, /call i32 @uvm_aot_field_get\(/);
+		assert.deepEqual(snapshot.logs, ['2']);
 		for (let budget = 1; budget <= snapshot.metrics.instructions + 1; budget++) equal(app,['--budget',String(budget)]);
 	});
 	await t.test('property helper specialization preserves the original call-depth limit', async () => {
@@ -233,7 +247,7 @@ test('native records preserve object behavior while specializing own scalar slot
 				return descend(depth-1,value);
 			}
 			// An indexed source keeps the guarded helper and its logical frame.
-			const inputs=[{x:4}];const value=inputs[0];
+			const inputs=[{x:f64(4)}];const value=inputs[0];
 			console.log(descend(29,value));console.log(descend(30,value));`);
 		const snapshot = equal(app);
 		assert.match(readFileSync(app.ir,'utf8'), /call i32 @uvm_aot_try_property_call/);
@@ -246,7 +260,7 @@ test('native records preserve object behavior while specializing own scalar slot
 				if(depth===0)return value.x;
 				return descend(depth-1,value);
 			}
-			const value={x:4};console.log(descend(30,value));console.log(descend(31,value));`);
+			const value={x:f64(4)};console.log(descend(30,value));console.log(descend(31,value));`);
 		const ir = readFileSync(app.ir, 'utf8');
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_try_property_call/);
 		assert.match(ir, /call i32 @uvm_aot_field_get/);

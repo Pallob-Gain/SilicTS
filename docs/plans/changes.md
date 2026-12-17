@@ -4295,3 +4295,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Preserve the verified primitive input representation for native calls and keep typed, counted stores on the direct path. The out-of-range edge still reports the failing instruction.
 - Honor the floating-point plan for machine opcodes, including Xtensa f32 rounding fences and exact binary64 power-of-two scaling. Emit i32 string lengths for both local and managed destinations.
 - Checked scalar and string lowering, direct stores across ten packed and ten typed-array lanes, negative index traps, the library example, native calls and kernel parity at LLVM O0/O2. Device validation remains separate.
+
+### UVM40 typed stores and module views (2026-12-17)
+
+- Preserve numeric widths through inferred object and array aliases, numeric dictionaries, indirect calls with literal argument lists, callbacks and getter returns. Check destructuring copies independently from their sources, including default evaluation and precision warnings.
+- Keep private immutable module views and record temporaries on their proven field paths. Reuse the loaded scalar for uncaptured constant dense loop bindings. Keep checks for captured or uncertain values and for reads before initialization.
+- Checked the affected interpreter and native regressions, including the signed zero and single rounding cases. The combined assignment, destructuring, library and loop batch passed 62 tests. Fixed-image generation passed for the 12 benchmark and interface sources. No hardware timing claims for this checkpoint.

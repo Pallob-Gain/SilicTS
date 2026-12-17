@@ -49,7 +49,7 @@ test('private callbacks retain one mixed receiver across suspension, generator y
 			return () => {last.label='ready'; last.count++; return ++last.samples[0];};
 		}
 		async function tick(){shared.count++;await Promise.resolve(0);return ++shared.count;}
-		function* steps():Generator<f64,void,undefined>{yield ++shared.count;yield ++shared.count;}
+		function* steps():Generator<i32,void,undefined>{yield ++shared.count;yield ++shared.count;}
 		const a=make(), b=make();
 		console.log(a(),b(),shared.label,shared.samples===samples);
 		console.log(await tick(),shared.count);
@@ -64,18 +64,26 @@ test('private callbacks retain one mixed receiver across suspension, generator y
 	assert.equal(has(OP.FIELD_SET, 'steps').length, 2);
 });
 
-test('only the field with an unverified value uses checked access', t => {
+test('array properties retain inferred i32 elements through shorthand and renamed references', t => {
+	check(t, `
+		const samples=[16777216], owner={samples,values:samples}, alias=owner;
+		function bump(){return ++alias.samples[0];}
+		console.log(bump(),++alias.values[0],samples[0],owner.samples===alias.values);
+	`, ['16777217 16777218 16777218 true']);
+});
+
+test('the store conversion preserves the original i32 slot across f64 updates', t => {
 	const has = check(t, `
 		const meter={value:5,ticks:0,label:'rpm'};
 		function add(n:f64){meter.value+=n;meter.ticks++;return meter.value*meter.ticks;}
-		console.log(add(5),add(4),meter.value,meter.ticks);
+		console.log(add(5.5),add(4),meter.value,meter.ticks);
 	`, ['10 28 14 2']);
 	assert.equal(has(OP.CELL).length, 0);
-	assert.equal(has(OP.FIELD_SET, 'add').length, 1);
-	assert.equal(has(OP.VALUE_OP, 'add').filter(i => i.kind === VALUE.SET).length, 1);
+	assert.deepEqual(has(OP.FIELD_SET, 'add').map(i => i.field), [6, 6]);
+	assert.equal(has(OP.VALUE_OP, 'add').filter(i => i.kind === VALUE.SET).length, 0);
 });
 
-test('module aliases keep a fresh mixed class owner and defer opaque constructor values', t => {
+test('module aliases keep a fresh mixed class owner with converted constructor values', t => {
 	const has = check(t, `
 		class Reading {constructor(public x:f64, public n:f64, public title:string){}}
 		function seed(){return 4;}
@@ -85,14 +93,15 @@ test('module aliases keep a fresh mixed class owner and defer opaque constructor
 	`, ['6 7 rpm 3']);
 	assert.equal(has(OP.CELL).length, 0);
 	assert.equal(has(OP.STRUCT_NEW).length, 1);
-	assert.equal(has(OP.FIELD_SET, 'tick').length, 1);
-	assert.equal(has(OP.VALUE_OP, 'tick').filter(i => i.kind === VALUE.GET).length, 1);
+	assert.deepEqual(has(OP.FIELD_SET, 'tick').map(i => i.field), [10]);
+	assert.deepEqual(has(OP.FIELD_GET, 'tick').map(i => i.field), [10, 10, 10]);
+	assert.equal(has(OP.VALUE_OP, 'tick').filter(i => i.kind === VALUE.GET).length, 0);
 });
 
 test('module arrays keep mixed elements live across element replacement and callbacks', t => {
 	const has = check(t, `
 		class Sample {constructor(public n:f64, public title:string, public bytes:f64[]){}}
-		const payload=[7];
+		const payload:f64[]=[7];
 		const samples=[new Sample(1,'init',payload),new Sample(3,'two',[8])];
 		function tick(){const first=samples[0];first.n++;first.title='x';first.bytes[0]++;return first.n;}
 		function change(){const alias=samples;alias[1]=new Sample(8,'end',[3]);alias[1].n++;}
@@ -101,7 +110,7 @@ test('module arrays keep mixed elements live across element replacement and call
 		change();console.log(inspect(),samples[1].n);
 	`, ['2 3 true 9','x-end 9']);
 	assert.equal(has(OP.CELL).length, 0);
-	assert.deepEqual(has(OP.FIELD_SET, 'tick').map(i => i.field), [11, 13]);
+	assert.deepEqual(has(OP.FIELD_SET, 'tick').map(i => i.field), [10, 13]);
 	assert.equal(has(OP.SEQ_SET, 'change').length, 1);
 	assert.equal(has(OP.STRUCT_NEW).length, 3);
 });
@@ -165,9 +174,12 @@ test('a private factory keeps effects and passes immutable views through repeate
 	assert.equal(has(OP.STRUCT_NEW, 'create').length, 1);
 	for (const name of ['write','pair']) {
 		assert.equal(has(OP.CELL_GET, name).length, 0);
+		assert.equal(has(OP.FIELD_GET, name).length, 0);
 		assert.equal(has(OP.VALUE_OP, name).filter(i => i.kind === VALUE.GET).length, 0);
 	}
 	assert.equal(has(OP.CALL, 'pair').length, 2);
+	assert.equal(has(OP.VALUE_OP, 'advance').filter(i => i.kind === VALUE.GET).length, 0);
+	assert.equal(has(OP.FIELD_GET, 'advance').filter(i => i.field === 13).length, 2);
 	assert.equal(has(OP.FIELD_SET, 'advance').length, 1);
 });
 
@@ -189,8 +201,8 @@ test('fixed-width owner arithmetic preserves wrapping and current values through
 	assert.equal(has(OP.VALUE_OP, 'advance').filter(i => i.kind === VALUE.GET || i.kind === VALUE.SET).length, 0);
 });
 
-test('unverified sibling writes propagate through field copies and const aliases', t => {
-	const has = check(t, `
+test('a checked packed index preserves sibling widths through field copies and const aliases', t => {
+	const source = `
 		interface State {first:u8; second:u8; third:u8; stable:u8; previous:u8}
 		function build():State{return {first:1,second:2,third:3,stable:254,previous:0};}
 		const s=build();
@@ -208,10 +220,14 @@ test('unverified sibling writes propagate through field copies and const aliases
 			s.first=source[i];
 		}
 		copy();change(0);copy();copy();
-	`, ['1 1 2 254 255','8 8 1 255 0','8 8 8 0 1']);
-	// Only the independent exact pair can use unchecked field operations.
-	assert.equal(has(OP.FIELD_SET, 'copy').length, 2);
-	assert.equal(has(OP.VALUE_OP, 'copy').filter(i => i.kind === VALUE.SET).length, 2);
+	`;
+	const has = check(t, source, ['1 1 2 254 255','8 8 1 255 0','8 8 8 0 1']);
+	assert.deepEqual(has(OP.FIELD_SET, 'change').map(i => i.field), [1]);
+	assert.deepEqual(has(OP.FIELD_SET, 'copy').map(i => i.field), [1, 1, 1, 1]);
+	assert.equal(has(OP.VALUE_OP, 'copy').filter(i => i.kind === VALUE.SET).length, 0);
+	// .at() may return undefined. A nullable producer must never reach the unchecked store.
+	assert.throws(() => compileSourceArtifact(source.replace('source[i]', 'source.at(i)')),
+		/u8 \| undefined.*not assignable to type 'u8'/);
 });
 
 test('a view replaced between calls is read from its live owner', t => {

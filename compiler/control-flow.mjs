@@ -457,7 +457,7 @@ export class ControlFlowLanguage {
 		const dense = direct?.kind ?? lists?.listLoops.get(node);
 		fn.scopes.push(new Map());
 		const source=fn.expression(direct?.receiver ?? node.expression);
-		let record,start,value,exits,tail,indexing,pair;
+		let record,start,value,exits,tail,indexing,pair,scalarItem;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateAsync = awaiting && protocol.privateAsyncIterator(node);
 		if (range) {
@@ -479,7 +479,10 @@ export class ControlFlowLanguage {
 			if (direct?.key === 'keys') fn.emit(OP.MOVE, value, counter.index);
 			else {
 				fn.emit(OP.SEQ_GET, value, source, counter.index);
-				if (!retained) fn.emit(OP.UNBOX, value, value, counter.rep, node);
+				if (!retained) {
+					fn.emit(OP.UNBOX, value, value, counter.rep, node);
+					scalarItem = true;
+				}
 				if (direct?.key === 'entries') {
 					const key = fn.register(node);
 					fn.emit(OP.MOVE, key, counter.index);
@@ -530,7 +533,13 @@ export class ControlFlowLanguage {
 						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
 					});
 				} else {
-					this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
+					// A dense numeric load already owns a fresh per-trip register.
+					// Only a captured binding needs a distinct lexical cell.
+					if (scalarItem && constant && ts.isIdentifier(declaration.name) &&
+						!this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(declaration.name) ??
+							this.compiler.checker.getSymbolAtLocation(declaration.name))) {
+						fn.bind(declaration.name, { register: value, cell: false, mutable: false });
+					} else this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
 					if (retained && !fn.fixedRegisters && records.taggedItems.has(declaration)) {
 						// The element can change on every trip. Within one trip
 						// its ID is immutable across setters and field writes.

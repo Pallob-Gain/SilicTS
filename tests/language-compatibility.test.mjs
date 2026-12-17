@@ -34,11 +34,18 @@ test('built-in iterable bindings consume elisions, rest and Unicode code points 
 	console.log('iterator',first,third,remaining.join(','));
 	const pairs=new Map<string,int>();pairs.set('alpha',4);pairs.set('beta',6);
 	const [[key,value],...rest]=pairs;console.log('map',key,value,rest[0].join(':'));
+	const empty=new Map<string,int>();const fallback:[string,int]=['empty',7];
+	const [[k,v]=fallback]=empty;console.log('default',k,v);
 	const [head,face,...end]='A😀B🌟';console.log('text',head,face,end.length,end.join(''));
 	const [x,,z,...extra]=[1,2,3,4];console.log('array',x,z,extra.join(','));
 	console.log('done');`;
 	const expected=oracle(source),app=compile(source);
 	assert.equal(app.binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
+	const exhausted=compile(`const empty=new Map<string,int>();const [[key,value]]=empty;console.log(key,value);`);
+	const failure=await execute(runtime,[exhausted.input],{fault:true});
+	assert.match(failure.snapshots.at(-1).failure.message,/null or undefined/);
+	assert.throws(()=>compile(`const maybe=new Map<string,int|undefined>();const [[key,value]]=maybe;const required:int=value;`),
+		/undefined.*is not assignable to type/);
 	assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...expected,...expected]);
 });
 test('strict object patterns reject unchecked operands, unproven rest sources and rest writes',()=>{
@@ -73,9 +80,13 @@ test('enum imports reexports and const enum indexing preserve module identity',a
 	const app=compile(`import {Paint,Code,color} from './api';import * as enums from './enums';console.log(Paint.Red,Paint[4],Code['Ok'],Paint===color(),Paint===enums.Color);console.log('done');`,files);
 	assert.deepEqual((await execute(runtime,[app.input])).logs,['2 Blue 200 true true','done']);
 });
-test('destructuring preserves exact primitive values and rejects implicit number erasure',async()=>{
-	for(const source of [`let value=0;[value]=[u64('9007199254740993')];`,`let value=0;({value}={value:u64('9007199254740993')});`])
-		assert.throws(()=>compile(source),/Destructuring assignment: native numeric kinds are disjoint: u64 cannot become number/);
+test('destructuring preserves exact primitive values and diagnoses implicit narrowing',async()=>{
+	for(const assignment of [`[value]=[u64('9007199254740993')];`,`({value}={value:u64('9007199254740993')});`]) {
+		const narrowed=`let value:i32=0;${assignment}console.log(value);console.log('done');`;
+		assert.throws(()=>compileSource(narrowed,{target:'desktop',warningsAsErrors:true}),
+			/Implicit conversion from 'u64' to 'i32' keeps only the low 32 bits/);
+		assert.deepEqual((await execute(runtime,[compile(narrowed).input])).logs,['1','done']);
+	}
 	const source=`let value:u64=u64(0);[value]=[u64('9007199254740993')];console.log(value);({value}={value:u64('18446744073709551615')});console.log(value);console.log('done');`;
 	assert.deepEqual((await execute(runtime,[compile(source).input])).logs,['9007199254740993','18446744073709551615','done']);
 });

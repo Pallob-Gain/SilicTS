@@ -703,15 +703,28 @@ export function machineRecordSites(compiler, classes) {
 				} else if (site.expression !== target || !(own.has(keyOf(site)) ? field(site) : method(site))) return;
 			}
 		}
+		const helpersByParam = new Map();
 		for (const param of params) {
 			const fn = param.parent, index = fn.parameters.indexOf(param);
+			const literals = new Map();
 			for (const use of uses.get(compiler.resolveSymbol(fn.name)) ?? []) {
 				const call = use.parent;
 				if (!ts.isCallExpression(call) || call.expression !== use || call.arguments.some(ts.isSpreadElement) ||
 					!call.arguments[index]) return;
 				const arg = inner(call.arguments[index]);
-				if (!ts.isIdentifier(arg) || !seen.has(compiler.resolveSymbol(arg))) return;
+				if (ts.isIdentifier(arg) && seen.has(compiler.resolveSymbol(arg))) continue;
+				// A second call may supply the whole record inline. Require a
+				// fresh producer with the exact same scalar fields, and only
+				// admit it when every call inlines a pure expression below.
+				if (!factory || index !== 0 || arg !== call.arguments[0] || !ts.isObjectLiteralExpression(arg) ||
+					compiler.collectionLanguage?.protocol.inlineSources.has(arg)) return;
+				const literal = recordFields(compiler, arg, false);
+				if (!literal || literal.length !== own.size || literal.some(([key, kind]) => own.get(key) !== kind)) return;
+				literals.set(call, literal.map(([key]) => key));
 			}
+			const helper = machineFieldHelper(compiler, param, sites, uses, literals);
+			if (literals.size && (!helper || helper.plan.signature)) return;
+			if (helper) helpersByParam.set(param, { helper, literals });
 		}
 		if (!sites.size && !calls.size && !observesIdentity) return;
 		if (replaced && (calls.size || params.size || observesPrototype || shape.some(([, kind]) => kind === 13))) return;
@@ -740,13 +753,15 @@ export function machineRecordSites(compiler, classes) {
 		}
 		const projected = [], helpers = new Set();
 		const localSites = new Map(sites);
-		for (const param of params) {
-			const helper = machineFieldHelper(compiler, param, sites, uses);
-			if (!helper) continue;
+		for (const [param, { helper, literals }] of helpersByParam) {
 			helpers.add(param);
 			for (const read of helper.plan.reads.keys()) localSites.delete(read);
 			if (helper.plan.signature) signatures.set(helper.plan.decl, helper.plan.signature);
 			for (const call of helper.calls) {
+				if (literals.has(call)) {
+					fieldCalls.set(call, { ...helper.plan, literalKeys: literals.get(call) });
+					continue;
+				}
 				if (!helper.plan.signature) fieldCalls.set(call, helper.plan);
 				projected.push([call, helper.plan]);
 			}
@@ -778,7 +793,19 @@ export function machineRecordSites(compiler, classes) {
 		for (const [access, desc] of sites) fields.set(access, desc);
 	}
 	for (const group of machineRecordGroups(compiler, roots, uses)) prove(group);
-	for (const [group, factory] of machineRecordFactories(compiler, uses)) prove(group, factory);
+	// A factory with side effects can still produce a unique module owner.
+	// Keep the call intact and share only its independently verified result.
+	const moduleFactories = new Set();
+	for (const decl of candidates) {
+		const call = inner(decl.initializer);
+		if (!ts.isCallExpression(call)) continue;
+		const literal = moduleFactoryLiteral(compiler, decl, call, uses, inner);
+		if (!literal) continue;
+		moduleFactories.add(literal);
+		prove([decl], literal);
+	}
+	for (const [group, factory] of machineRecordFactories(compiler, uses))
+		if (!moduleFactories.has(factory)) prove(group, factory);
 	// Escapes invalidate whole-owner assumptions but cannot change how a
 	// plain copy-only constructor initializes the record. Keep its real
 	// prototype and use ordinary property operations for unproved accesses.
@@ -797,8 +824,7 @@ export function machineRecordSites(compiler, classes) {
 	if (retained) {
 		retained.finish({
 			methodSites, fieldMethods, managedFields, scalar: retainedArguments(compiler, uses),
-			// The module keeps the original captured array and every owner.
-			shareOwner() {},
+			shareOwner: modules.share,
 			reserveRoots: nodes => [...nodes].every(node => reserveLayout(compiler, plans.get(node).fields)),
 			markBranded,
 		});
@@ -883,8 +909,11 @@ export function machineRecordSites(compiler, classes) {
 	const { erased, layouts: erasedLayouts } = eraseDataClasses(compiler, classUses,
 		constructors, closed, classes, brands, replaced);
 	for (const [site, layout] of erasedLayouts) layouts.set(site, layout);
-	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, signatures, erased, copiedCaptures,
-		...modules.bindings,
+	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
+	const heap = { signatures, ...modules.bindings };
+	planModuleViews(compiler, heap, uses, heap.moduleViews);
+	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures,
+		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),
 		retainedLoops: retained?.loops, taggedItems: retained?.tagged,
 		temporarySites: temporarySites(compiler, candidates, uses, true) };

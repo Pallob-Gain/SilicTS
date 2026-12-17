@@ -122,8 +122,11 @@ console.log('result', leave());
 `, 5));
 
 
-test('private count generators fuse while argument snapshots and per-item bindings remain distinct', t => check(t, `
-function* forward(end: f32): Generator<i32, void, undefined> {
+// Integer bounds admit direct induction. Keep the fractional variant as a
+// separate control so the fast path cannot truncate or round an f32 bound.
+for (const [kind, bound, pairs] of [['i32', 2, 2], ['f32', 1.25, 5]])
+test('private count generators preserve argument snapshots and per-item bindings for ' + kind, t => check(t, `
+function* forward(end: ${kind}): Generator<i32, void, undefined> {
 	for (let i = 0; i < end; i++) yield i;
 }
 function* back(end: i32): Generator<i32, void, undefined> {
@@ -138,7 +141,7 @@ for (const i of forward(end++)) {
 }
 console.log(callbacks[0](), callbacks[3](), end);
 for (const i of back(2)) console.log(i);
-for (const i of forward(1.25)) console.log(i);
+for (const i of forward(${bound})) console.log(i);
 for (const i of back(9)) console.log('unexpected', i);
 for (const i of forward(5)) { if (i === 2) break; console.log(i); }
 const publicCursor = forward(4);
@@ -148,9 +151,12 @@ function* withEffects(n: i32): Generator<i32, void, undefined> {
 	for (let i = 0; i < n; ++i) { console.log('side effect'); yield i; }
 }
 for (const i of withEffects(1)) console.log(i);
-`, 2));
+`, pairs));
 
-test('private numeric filters skip synchronously, preserve captures and only await emitted items', t => check(t, `
+// Both steps emit the same values. A floating induction variable still
+// needs the cursor protocol for both the synchronous and async consumers.
+for (const [kind, step, pairs, awaits] of [['i32', 1, 0, 11], ['f32', 0.5, 2, 14]])
+test('private numeric filters preserve captures and await emitted items for ' + kind, t => check(t, `
 function* choose(start:i32, stop:i32, stride:i32, mask:i32): Generator<i32,void,undefined> {
 	for (let i=start; i<stop; i+=stride) {
 		const bits = i & mask, shifted = i + 7;
@@ -158,7 +164,7 @@ function* choose(start:i32, stop:i32, stride:i32, mask:i32): Generator<i32,void,
 		if (bits === 0) { yield score + i; }
 	}
 }
-function* down(start:f32, stride:f32): Generator<f32,void,undefined> {
+function* down(start:${kind}, stride:${kind}): Generator<${kind},void,undefined> {
 	for (let i=start; i>=0; i-=stride) {
 		if (i % 3 !== 0) continue;
 		yield i;
@@ -186,7 +192,7 @@ function run() {
 async function consume() {
 	for await (const n of choose(1,16,2,1)) console.log('unexpected',n);
 	console.log('filtered');
-	for await (const n of down(10,0.5)) {
+	for await (const n of down(10,${step})) {
 		console.log('item',n);
 		if (n === 6) break;
 	}
@@ -199,7 +205,7 @@ run();
 const pending = ticks();
 await consume();
 await pending;
-`, 0, 11));
+`, pairs, awaits));
 
 test('private async iterator retains one real await, successful steps and Promise identity', t => check(t, `
 async function consume() {

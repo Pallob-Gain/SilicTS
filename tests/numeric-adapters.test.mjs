@@ -91,6 +91,24 @@ test('array adapters evaluate the callable once, before other arguments, preserv
 	assert.equal(adapters.length, 2);
 });
 
+test('inferred array callbacks keep element widths across aliases, filters and seeded reductions', () => {
+	const { adapters } = compile(`
+		function narrow(x:u8):u8 { return x; }
+		function small(x:f64):boolean { return x<8; }
+		function combine(acc:f64,x:f64):f64 { return acc+x; }
+		const values=[300,2];const alias=values;
+		const bytes=alias.map(narrow);
+		const kept=values.filter(small);
+		const changed=alias.map((x:u8)=>x+1);
+		console.log(bytes[0],bytes[1],kept[0]+1,changed[0]+1,
+			alias.reduce(combine),values.reduce<f64>(combine,0.5));
+	`, ['44 2 3 46 302 302.5']);
+	const wraps = adapters.filter(body => body.some(ins => ins.op === OP.PRIMITIVE && ins.selector === M.WRAP && ins.kind === 1));
+	assert.equal(wraps.length, 2, 'named and inline callbacks wrap i32 directly to u8');
+	assert.ok(adapters.some(body => body.some(ins => ins.op === OP.PRIMITIVE && ins.selector === M.SATURATE && ins.kind === 6)),
+		'the unseeded reduction writes its result back to the inferred i32 accumulator');
+});
+
 test('packed and typed arrays use the receiver width for reads and adapt both directions', () => {
 	const { adapters } = compile(`
 		function double(x:i32):i32{return x*2;}

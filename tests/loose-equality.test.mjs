@@ -46,9 +46,10 @@ for (const fixture of looseEqualityCases) test(`loose equality: ${fixture.name}`
 	assert.deepEqual(logs(run(runtime, [app.input])), oracle(fixture.source));
 });
 test(nativeEqualityCase.name, () => {
+	assert.throws(() => compile('function illegal(a:u8|i8){return a==a;}'), /A union cannot contain multiple machine number types/);
 	assert.deepEqual(logs(run(runtime, [compile(nativeEqualityCase.source).input])), nativeEqualityCase.logs);
 });
-test('loose equality has a version gate and strict-only programs retain their earlier package version', () => {
+test('loose and strict equality require the current package version', () => {
 	const app = compile('function compare(value:int|string){console.log(value=="1",value!="2");}compare(1);');
 	assert.equal(app.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	const downgraded = Buffer.from(app.binary);
@@ -57,7 +58,7 @@ test('loose equality has a version gate and strict-only programs retain their ea
 	const result = spawnSync(runtime, [file], { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'latin1', timeout: 10000 });
 	assert.equal(result.error, undefined);
 	assert.notEqual(result.status, 0);
-	assert.match(result.stderr + result.stdout, /invalid instruction/);
+	assert.match(result.stderr + result.stdout, new RegExp(`invalid package magic: expected UVM${CURRENT_PACKAGE_VERSION}, rebuild from source`));
 	const strict = compile('let left=1;let right=1;console.log(left===right,left!==right);');
 	assert.equal(strict.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	assert.deepEqual(logs(run(runtime, [strict.input])), ['true false']);

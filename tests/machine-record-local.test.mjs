@@ -41,7 +41,8 @@ function instructions(source) {
 		const start = instructionOffset(binary, id), values = [];
 		for (let pc = 0; pc < binary.readUInt32LE(start - 4); pc++) {
 			const position = start + pc * 8;
-			if (binary[position] === op) values.push(binary.readUInt32LE(position + 4));
+			if (op === undefined) values.push(binary[position]);
+			else if (binary[position] === op) values.push(binary.readUInt32LE(position + 4));
 		}
 		return values;
 	};
@@ -54,8 +55,10 @@ test('private scalar records remove containers and retain exact machine tags', (
 			assert.deepEqual(code(name, op), []);
 	}
 	assert.deepEqual(new Set(code('step', OP.UNBOX)), new Set([REP.I32, REP.F32, REP.U64, REP.NUMBER, REP.BOOL]));
-	// An identical program with a mutable alias takes the ordinary checked path.
-	const control = instructions(source.replace('const alias=p', 'let alias=p'));
+	// An unmodified let is stable. A genuine conditional rebind must retain both owners.
+	const stable = instructions(source.replace('const alias=p', 'let alias=p'));
+	assert.deepEqual(stable('step', OP.STRUCT_NEW), []);
+	const control = instructions(source.replace('const alias=p;', 'let alias=p; if (x===0) alias={x:7,y,k,d:1,ok:false};'));
 	for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET]) assert.ok(control('step', op).length);
 });
 
@@ -87,6 +90,7 @@ function mixed(x:i32) {
 	const p = {x, label:'tag'};
 	p.x++;
 	console.log(p.x,p.label);
+	return p;
 }
 async function suspended(x:i32) {
 	const p:Pair={x,y:2};
@@ -94,11 +98,13 @@ async function suspended(x:i32) {
 	await Promise.resolve();
 	console.log(p.x);
 }
-explicit(1);captured(2);console.log(escapedPair(3).y);caught(4);mixed(5);suspended(6);
+explicit(1);captured(2);console.log(escapedPair(3).y);caught(4);console.log(mixed(5).label);suspended(6);
 `);
 	for (const name of ['explicit', 'captured', 'caught', 'mixed', 'suspended'])
 		assert.equal(code(name, OP.STRUCT_NEW).length, 1, name);
-	assert.ok(code('escapedPair', OP.VALUE_OP).length);
+	assert.equal(code('escapedPair', OP.STRUCT_NEW).length, 1);
+	assert.equal(code('escapedPair', OP.FIELD_SET).length, 1);
+	assert.deepEqual(code('escapedPair', OP.VALUE_OP), []);
 });
 
 test('machine record aliases snapshot the lhs and preserve initializer order, narrowing and wide integers', t =>
@@ -143,7 +149,7 @@ function loop(x:i32):i32 {
 		x++;
 		sum+=difference(b);
 		sum+=twice(x);
-		sum+=difference({x,y:9});
+		sum+=difference({x:x++,y:x+6});
 	}
 	return sum;
 }
@@ -165,10 +171,16 @@ test('machine helpers and temporary records share scalar slots without erasing e
 			assert.deepEqual(code(name, op), [], name + ' opcode ' + op);
 	}
 	for (const name of ['label', 'record']) assert.equal(code(name, OP.STRUCT_NEW).length, 1, name);
+	// An accessor can execute arbitrary effects. It cannot share the
+	// direct-literal path, even when a sibling call passes a plain record.
+	const accessor = instructions(machineCalls.replace('{x:x++,y:x+6}',
+		'{x,get y(){console.log(x);return 9;},set y(value:i32){console.log(value);}}'));
+	assert.ok(accessor('loop', OP.CALL).length);
+	assert.deepEqual(accessor('difference', OP.FIELD_GET), []);
 });
 
 test('UVM40 field projection keeps real prototypes, source order and snapshots in both executors', t =>
-	compareTyped(t, machineCalls, ['15 8 38 530', '9 nine true 3 three'], () => {}));
+	compareTyped(t, machineCalls, ['15 8 40 530', '9 nine true 3 three'], () => {}));
 
 test('a call before the class declaration keeps its temporal dead zone check', () => {
 	const code = instructions(`
@@ -176,7 +188,9 @@ test('a call before the class declaration keeps its temporal dead zone check', (
 	console.log(run(4));
 	class Early { constructor(public x:i32,public y:i32){} }
 	`);
-	assert.ok(code('run', OP.STRUCT_NEW).length || code('run', OP.VALUE_OP).length);
+	assert.equal(code('run', OP.CELL_GET).length, 1);
+	const startup = code('startup');
+	assert.ok(startup.includes(OP.INVOKE) && startup.indexOf(OP.CELL_SET) > startup.indexOf(OP.INVOKE));
 });
 
 test('mixed record loans retain fresh field reads across callbacks and caller aliases', () => {
@@ -301,7 +315,11 @@ test('branch joins and repeated helpers share native scalar parameter slots', ()
 test('scalar signatures preserve branches across independent owners', t =>
 	compareTyped(t, joinedRecordCalls, ['61 55'], () => {}));
 
-test('selector arms reading different fields keep the read at its original branch', () => {
+test('pure selector arms consume separate scalar fields only on their original branch', () => {
 	const code = instructions(joinedRecordCalls.replace('p.x+p.y : p.x-p.y', 'p.x : p.y'));
-	assert.equal(code('choose', OP.FIELD_GET).length, 2);
+	assert.deepEqual(code('choose', OP.FIELD_GET), []);
+	assert.deepEqual(code('choose', OP.UNBOX), [REP.I32, REP.I32]);
+	assert.deepEqual(code('choose').filter(op => [OP.JUMP_FALSE, OP.UNBOX, OP.JUMP].includes(op)),
+		[OP.JUMP_FALSE, OP.UNBOX, OP.JUMP, OP.UNBOX]);
+	assert.deepEqual(code('many', OP.CALL).slice(0,2).map(window => window >>> 16), [3, 3]);
 });

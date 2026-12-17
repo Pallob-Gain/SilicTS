@@ -96,7 +96,7 @@ test('fixed UVM40 resumes restore only live scalar inputs after fulfillment and 
 				return 7;
 			}
 		}
-		async function sample(g: Gauge, factor: f64): Promise<f64> {
+		async function sample(g: { readonly amount: f64 }, factor: f64): Promise<f64> {
 			await Promise.resolve();
 			try {
 				return g.amount * factor;
@@ -106,8 +106,10 @@ test('fixed UVM40 resumes restore only live scalar inputs after fulfillment and 
 			}
 		}
 		const gauge = new Gauge();
-		console.log(await sample(gauge, 3));
-		console.log(await sample(gauge, 4));
+		// The indexed receiver keeps the checked property read after await.
+		const gauges = [gauge];
+		console.log(await sample(gauges[0], 3));
+		console.log(await sample(gauges[0], 4));
 		console.log(gauge.count);
 		console.log(await value(false, 2.5, 10.25, 3.5));
 		console.log(await value(true, 2.5, 10.25, 3.5));
@@ -255,8 +257,8 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 		await t.test('number/boolean joins, backedges and long straight-line regions retain all values', async () => {
 			const longRegion = Array.from({ length: 70 }, (_, i) => `value=value+${i % 7 + 1};`).join('\n');
 			const app = await compile(`
-				function linear():f64{let value=0.25;${longRegion}return value;}
-				let value=0.25;let positive=true;
+				function linear():f64{let value:f64=0.25;${longRegion}return value;}
+				let value:f64=0.25;let positive=true;
 				for(let i=0;i<103;i++){
 					const term=i%3===0?i*0.25:-i*0.125;
 					value=positive?value+term:value-term;
@@ -267,7 +269,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 				}
 				console.log(value,positive);
 				console.log(linear(),positive);
-				let round=0;while(round<17){value=value*0.5+round;round++;}
+				let round:f64=0;while(round<17){value=value*0.5+round;round++;}
 				console.log(value,round);
 			`);
 			const result = equivalent(app, ['reset']);
@@ -326,7 +328,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 		await t.test('integer specialization preserves width boundaries and rejects lossy loop shapes', async () => {
 			const app = await compile(`
 				import {scheduler} from '@silicts/system';
-				function eligible():f64{let count=0;for(let i=0;i<1000;i++){count++;if(i%100===0)scheduler.yield();}return count;}
+				function eligible():f64{let count=0;for(let i:u32=0;i<u32(1000);i++){count++;if(i%u32(100)===u32(0))scheduler.yield();}return count;}
 				function unsignedOverflow():f64{let value:f64=4294967294;for(let i=0;i<3;i++)value++;return value;}
 				function signedOverflow():f64{let value:f64=2147483646;for(let i=0;i<3;i++)value++;return value;}
 				function precisionLimit():f64{let value:f64=9007199254740991;for(let i=0;i<3;i++)value++;return value;}
@@ -335,17 +337,18 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 				function signedCounter():f64{let count=0;for(let i:f64=2147483646;i<2147483649;i++)count++;return count;}
 				function empty():f64{let count=0;for(let i=0;i<0;i++)count++;return count;}
 				function reversed():f64{let count=0;for(let i=5;i<3;i++)count++;return count;}
-				function emptyZero():f64{let value:f64=-0;for(let i=0;i<0;i++)value++;return 1/value;}
+				function integerZero():f64{const n:i32=-0;return 1/f64(n);}
+				function emptyZero():f64{let value:f64=-0.0;for(let i=0;i<0;i++)value++;return 1/value;}
 				function exits():f64{let value=0;for(let i=0;i<10;i++){if(i===5)break;if(i===2)continue;value+=i;}return value;}
 				function stride():f64{let value=0;for(let i=2;i<9;i+=2)value+=i;return value;}
 				function branches():f64{let value=0;for(let i=0;i<8;i++){if(i%2===0)value+=i*3;else value-=i;}return value;}
 				function remainderZero():f64{let value:f64=0;for(let i:f64=-4;i>-10;i-=2)value=i%2;return 1/value;}
-				function signedZero():f64{let value:f64=-0;for(let i=0;i<3;i++)value*=1;return 1/value;}
+				function signedZero():f64{let value:f64=-0.0;for(let i=0;i<3;i++)value*=1;return 1/value;}
 				function fractional():f64{let value=0.25;for(let i=0;i<3;i++)value++;return value;}
 				function dynamic(limit:f64):f64{let count=0;for(let i=0;i<limit;i++){if(i===5)break;count++;}return count;}
 				console.log('width',unsignedOverflow(),signedOverflow(),precisionLimit(),multiplyWidth());
 				console.log('counter',unsignedCounter(),signedCounter());
-				console.log('zero',empty(),reversed(),emptyZero());
+				console.log('zero',empty(),reversed(),emptyZero(),integerZero());
 				console.log('control',exits(),stride(),branches());
 				console.log('edge',remainderZero(),signedZero(),fractional());
 				console.log('dynamic',dynamic(3.5),dynamic(-1),dynamic(f64(0)/0),dynamic(4294967296),dynamic(1e100));
@@ -355,7 +358,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 			assert.equal(result.status, 0);
 			assert.deepEqual(result.replies[0].logs, [
 				'width 4294967297 2147483649 9007199254740992 8589934592',
-				'counter 3 3', 'zero 0 0 -Infinity', 'control 8 20 20',
+				'counter 3 3', 'zero 0 0 -Infinity Infinity', 'control 8 20 20',
 				'edge -Infinity -Infinity 3.25', 'dynamic 4 0 0 5 5', 'eligible 1000',
 			]);
 			const ir = await readFile(app.ir, 'utf8');

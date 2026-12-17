@@ -147,6 +147,7 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 // The direct call prefix carries the same rooted reference as a closure.
 export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, outer, chainRead, closed, sealed }) {
 	const moduleFields = new Map(), moduleAliases = new Map(), moduleReceivers = new Map(), literalOwners = [];
+	const views = new Map();
 	const moduleRoot = decl => (decl.parent.flags & ts.NodeFlags.Const) &&
 		ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent);
 	const symbol = decl => compiler.resolveSymbol(decl.name);
@@ -182,7 +183,7 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 			if (!moduleRoot(root)) continue;
 			const { key, pending, aliases, reads } = component(root, group, queue, sites);
 			if (!reads.length) continue;
-			const lifetime = moduleOwner(compiler, root, pending, reads, uses, { inner, outer, chainRead });
+			const lifetime = moduleOwner(compiler, root, pending, reads, uses, { inner, outer, chainRead, importers: !!factory });
 			if (!lifetime) continue;
 			const node = factory ?? inner(root.initializer);
 			if (ts.isNewExpression(node)) {
@@ -194,6 +195,8 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 				pending.every(decl => decl.parent.flags & ts.NodeFlags.Const))
 				literalOwners.push({ node, pending, reads });
 			if ([...aliases].some(id => compiler.asyncLanguage.captured.has(id))) {
+				if (factory && pending.length === 1)
+					stableModuleViews(compiler, root, node, reads, outer, views);
 				share(key, lifetime.direct);
 				for (const alias of pending.slice(1)) moduleAliases.set(alias, compiler.resolveSymbol(inner(alias.initializer)));
 				for (const id of lifetime.copied) {
@@ -207,7 +210,7 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 			}
 		}
 	}
-	return { stableRoot, plan, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners } };
+	return { stableRoot, plan, share, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners, moduleViews: views } };
 }
 
 // Fixed-width arithmetic emits an exact primitive or throws. Follow only
@@ -301,9 +304,14 @@ export function stableModuleViews(compiler, root, literal, sites, outer, views) 
 	for (const field of literal.properties) {
 		const key = field.name.text;
 		if (writes.has(key) || !smallView(compiler, field.initializer ?? field.name)) continue;
-		const slot = { symbol, key };
-		for (const [site, f] of sites)
-			if (f.key === key && ts.isPropertyAccessExpression(site)) views.set(site, slot);
+		let slot;
+		for (const [site, f] of sites) {
+			if (f.key !== key || !ts.isPropertyAccessExpression(site)) continue;
+			// Carry the actual access so emission can consult the final
+			// verified field table after any subsequent alias analysis.
+			slot ??= { symbol, key, site };
+			views.set(site, slot);
+		}
 	}
 }
 

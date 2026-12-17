@@ -335,7 +335,12 @@ class SoundValidator {
 			// checkCall already compared this literal with the instantiated
 			// Set<T> parameter. TS's original contextual Iterable<number>
 			// predates the constructor's machine-width projection.
-			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent)) {
+			// A fully resolved numeric pattern checks each copy in
+			// checkWriteTarget. Its TS context can erase the original widths.
+			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent) &&
+				!this.options.machineReport?.patternLiterals?.has(node) &&
+				// Function.apply checked each argument against its actual slot.
+				!this.options.machineReport?.appliedLists?.has(node)) {
 				const exact = this.options.machineReport && ts.isObjectLiteralExpression(node) &&
 					(contextual.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
 				this.compare(node, exact ?? this.types.type(contextual), node, 'Literal');
@@ -520,12 +525,23 @@ class SoundValidator {
 		const issue = this.types.assignable(value, this.types.type(this.checker.getTypeFromTypeNode(declaration.type)));
 		if (issue) this.error(declaration, SOUND_CODES.assignment, 'For-of declaration: ' + issue);
 	}
-	checkWriteTarget(target, source, context) {
+	checkWriteTarget(target, source, context, fallback) {
 		target = unparen(target);
 		if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
-			const present = (source.kind === 'union' ? source.items : [source]).filter(item => item.kind !== 'undefined');
-			source = this.types.union([...present, this.types.expression(target.right)]);
+			fallback = target.right;
 			target = unparen(target.left);
+		}
+		const store = this.options.machineReport?.patternStores?.get(target);
+		if (store) {
+			// Only the numeric member is converted. Keep all other arms so
+			// invalid writes and nullable inputs still require a proof.
+			const project = part => part.kind !== 'number' && part.kind !== 'native' ? part :
+				store.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: store.to };
+			source = source.kind === 'union' ? this.types.union(source.items.map(project)) : project(source);
+		}
+		if (fallback) {
+			const present = (source.kind === 'union' ? source.items : [source]).filter(item => item.kind !== 'undefined');
+			source = this.types.union([...present, this.types.expression(fallback)]);
 		}
 		const array = ts.isArrayLiteralExpression(target);
 		if (!array && !ts.isObjectLiteralExpression(target)) {
@@ -548,7 +564,7 @@ class SoundValidator {
 				continue;
 			}
 			const value = array ? this.types.element(source, index) : this.types.property(source, key, element)?.value;
-			if (value) this.checkWriteTarget(child, value, context);
+			if (value) this.checkWriteTarget(child, value, context, element.objectAssignmentInitializer);
 		}
 	}
 	writableType(node) {
@@ -808,7 +824,11 @@ class SoundValidator {
 		const rest = this.types.type(this.checker.getTypeOfSymbolAtLocation(signature.parameters[0], call));
 		if (array.kind !== 'array' || array.readonly || rest.kind !== 'array') return;
 		const element = this.types.element(rest);
-		if (element.kind === 'object' && element.type && element === this.types.element(array)) return element;
+		// Compare the instantiated TS element to the declared receiver first.
+		// The effective view can additionally carry exact machine field widths.
+		const receiver = this.types.type(this.checker.getTypeAtLocation(call.expression.expression));
+		if (receiver.kind === 'array' && element.kind === 'object' && element.type &&
+			element === this.types.element(receiver)) return this.types.element(array);
 	}
 	checkCall(node) {
 		if(ts.isCallExpression(node))this.checkDecoratorInitialization(node);

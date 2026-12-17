@@ -114,7 +114,7 @@ function explain(code, from, to, pointer) {
 const quotientLoss = ({ op, a, b, result }) => op === '/' && !isFloat(result.kind)
 	&& !(b.lo === b.hi && b.lo !== 0n && a.factor % b.lo === 0n);
 
-export function numericDiagnostics(file, { pointer = 32, constant, conversions, adapters, softwareDouble,
+export function numericDiagnostics(file, { pointer = 32, constant, conversions, adapters, patternStores, softwareDouble,
 	numericWarnings, warningsAsErrors }, { facts, operations, proofs, origins }) {
 	const setting = warningSettings(numericWarnings, warningsAsErrors);
 	const library = /(^|[\\/])node_modules[\\/]/.test(file.fileName);
@@ -252,6 +252,15 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 			const fix = code === 98106 ? 'Round first or convert explicitly.' : 'Choose a wider type.';
 			warn(node, code, `The value ${c.text ?? c.value} ${effect} '${to}' and becomes ${value}. ${fix}`);
 		} else warn(node, code, explain(code, c && defaultType(c) || from, to, pointer));
+	}
+	// Assignment patterns copy from the source slot. Report the conversion
+	// at that copy without changing the representation of the source.
+	for (const [node, { from, to, source, clamp }] of patternStores ?? []) {
+		if (node.getSourceFile() !== file || clamp || from === to) continue;
+		const fact = facts.get(source), c = source && constant(source);
+		const input = fact?.kind === from ? fact : typeFact(from, pointer);
+		const code = conversionWarning(input, to, { pointer, constant: c });
+		if (code) conversionDiagnostic(source ?? node, code, from, to, c);
 	}
 	for (const [node, adapter] of adapters ?? []) {
 		if (node.getSourceFile() !== file) continue;

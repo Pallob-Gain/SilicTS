@@ -944,7 +944,7 @@ class BootstrapCompiler extends Compiler {
 			const type = this.checker.getReturnTypeOfSignature(this.checker.getSignatureFromDeclaration(declaration));
 			this.assertValueType(type, declaration, true);
 			if (fn.generator) fn.emit(OP.GENERATOR_START);
-			const views = this.typedHeap?.moduleViewPlans?.get(declaration);
+			const views = (this.machineFields ?? this.typedHeap)?.moduleViewPlans?.get(declaration);
 			if (views) for (const slot of views.cache) {
 				const local = fn.localSymbol(slot.symbol);
 				if (local && !local.cell && !local.mutable)
@@ -1963,12 +1963,21 @@ class FunctionCompiler {
 	// An outer activation loads an immutable view once, then passes
 	// ordinary rooted references through the direct-call prefix.
 	viewArgument(slot, node) {
-		return this.viewRegisters?.get(slot) ?? this.compiler.classes.windowOp(this, VALUE.GET,
-			[this.localSymbol(slot.symbol).register, { constant: slot.key }], node);
+		const cached = this.viewRegisters?.get(slot);
+		if (cached !== undefined) return cached;
+		const object = this.localSymbol(slot.symbol).register;
+		const field = this.compiler.machineFields?.fields.get(slot.site);
+		if (!this.fixedRegisters && field?.kind === 13 && field.key === slot.key) {
+			this.compiler.libraryLanguage.use(this, node);
+			const result = this.register(node);
+			this.emit(OP.FIELD_GET, result, object, (field.kind << 16) | this.compiler.constant(field.key, node), node);
+			return result;
+		}
+		return this.compiler.classes.windowOp(this, VALUE.GET, [object, { constant: slot.key }], node);
 	}
 	readTarget(node) {
 		if (this.viewRegisters) {
-			const reg = this.viewRegisters.get(this.compiler.typedHeap.moduleViews.get(node));
+			const reg = this.viewRegisters.get((this.compiler.machineFields ?? this.compiler.typedHeap).moduleViews.get(node));
 			if (reg !== undefined) return reg;
 		}
 		const generated=this.compiler.generatorLanguage?.expression(this,node);if(generated!==undefined)return generated;

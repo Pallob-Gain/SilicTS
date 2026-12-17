@@ -39,7 +39,7 @@ test('synchronous captured inputs can omit graph collection but self-capturing c
 	`);
 	const cycle = describe(`
 		function loop() {
-			let again: () => number = () => 0;
+			let again: () => int = () => 0;
 			again = () => again();
 			return again;
 		}

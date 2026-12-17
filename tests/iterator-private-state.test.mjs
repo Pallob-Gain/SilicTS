@@ -5,6 +5,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { COLLECTION } from '../compiler/collections.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
@@ -65,11 +66,20 @@ await task;
 function* forward(begin: i32, end: i32): Generator<i32, void, undefined> {
 	for (let i = begin; i < end; i++) yield (i - begin) * 2 + end;
 }
-function* backward(begin: f32, end: f32): Generator<f32, void, undefined> {
+function* backward(begin: i32, end: i32): Generator<i32, void, undefined> {
+	for (let i = begin; i >= end; --i) yield i * 3;
+}
+function* fractional(begin: f32, end: f32): Generator<f32, void, undefined> {
 	for (let i = begin; i >= end; --i) yield i * 3;
 }
 function* squares(end: i32): Generator<i32, void, undefined> {
 	for (let i = 0; i < end; ++i) yield i * i;
+}
+function showFractions() {
+	for (const i of fractional(2.5, 0)) {
+		console.log('back', i);
+		if (i < 5) break;
+	}
 }
 function ranges() {
 	let begin = 2, end = 6;
@@ -80,10 +90,7 @@ function ranges() {
 		kept.push(() => i);
 	}
 	console.log('kept', kept[0](), kept[1](), kept[2](), begin, end);
-	for (const i of backward(2.5, 0)) {
-		console.log('back', i);
-		if (i < 5) break;
-	}
+	showFractions();
 	for (const i of squares(3)) console.log('square', i);
 }
 ranges();
@@ -176,22 +183,24 @@ visible();
 
 test('private factory state and projected ranges omit iterator allocation only for closed uses', () => {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
-	const ops = (name, collection = false) => {
+	const ops = (name, selector) => {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const base = instructionOffset(binary, id);
 		return Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => {
 			const p = base + pc * 8;
-			return collection ? binary[p] === OP.VALUE_OP && binary.readUInt16LE(p + 2) : binary[p];
+			if (selector === OP.VALUE_OP) return binary[p] === selector && binary.readUInt16LE(p + 2);
+			if (selector === OP.PRIMITIVE) return binary[p] === selector && binary.readUInt16LE(p + 4);
+			return binary[p];
 		});
 	};
 	const masks = ops('maskSteps');
 	assert.equal(masks.filter(op => op === OP.CLOSURE).length, 1, 'only the queued mutation needs a closure');
 	assert.ok(!masks.includes(OP.INVOKE_METHOD) && !masks.includes(OP.STRUCT_NEW));
-	const snapshots = ops('snapshots', true);
+	const snapshots = ops('snapshots', OP.VALUE_OP);
 	assert.equal(snapshots.filter(n => n === COLLECTION.CURSOR_NEXT).length, 1);
 	assert.equal(snapshots.filter(n => n === COLLECTION.CURSOR_DONE).length, 1);
 	assert.ok(!snapshots.includes(COLLECTION.NEXT));
-	assert.ok(ops('visible', true).includes(COLLECTION.NEXT), 'escaping sibling preserves result identity');
+	assert.ok(ops('visible', OP.VALUE_OP).includes(COLLECTION.NEXT), 'escaping sibling preserves result identity');
 	const collect = ops('collect');
 	assert.equal(collect.filter(op => op === OP.AWAIT).length, 2, 'one await site for the loop and one for the reaction');
 	assert.equal(collect.filter(op => op === OP.CELL).length, 1, 'only seed is shared with the queued reaction');
@@ -199,7 +208,9 @@ test('private factory state and projected ranges omit iterator allocation only f
 	assert.ok(!collect.includes(OP.INVOKE_METHOD) && !collect.includes(OP.STRUCT_NEW));
 	const ranges = ops('ranges');
 	assert.ok(!ranges.includes(OP.GENERATOR_CALL) && !ranges.includes(OP.GENERATOR_RESUME));
-	assert.ok(ranges.includes(OP.MUL) && ranges.includes(OP.POLL));
+	assert.ok(ranges.includes(OP.POLL));
+	assert.equal(ops('ranges', OP.PRIMITIVE).filter(n => n === (MACHINE_OP.MUL << 8 | 6)).length, 2, 'two native i32 products');
+	assert.equal(ops('showFractions').filter(op => op === OP.GENERATOR_CALL).length, 1, 'fractional bounds keep the cursor protocol');
 	assert.ok(!sourceMap.functions.some(fn => ['squares', 'forward', 'backward'].includes(fn.name)));
 	const projected = ops('projected');
 	assert.ok(!projected.includes(OP.GENERATOR_CALL) && !projected.includes(OP.GENERATOR_RESUME));

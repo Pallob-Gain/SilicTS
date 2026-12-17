@@ -1,6 +1,17 @@
 // SilicTS source-library conformance cases. Project license not selected.
 export const libraryCases = [
 	{
+		name: 'call and apply use each declared or defaulted numeric parameter width',
+		source: `function total(this:{base:int},first=3,...rest:int[]):int{
+				let n=this.base+first;for(const value of rest)n+=value;return n;
+			}
+			function widths(a:u8,b:i16){return a+b;}
+			const context={base:10};
+			console.log(total.call(context,4,1,2),total.apply(context,[5,6,7]));
+			console.log(widths.call(null,300,-2),widths.apply(null,[300,-5]));`,
+		logs:['17 28','42 39'],
+	},
+	{
 		name: 'objects and arrays retain identity and evaluate assignment receivers once',
 		source: `const box={value:2};const alias=box;const list=[box];
 			alias.value+=3;list.push({value:9});console.log(box===alias,list[0]===box,list.length,box.value);
@@ -23,12 +34,12 @@ export const libraryCases = [
 	},
 	{
 		name:'binary operations and standard scalar operations follow JavaScript results',
-		source:`let bits=0xff;bits&=0x0f;console.log(bits,(-1>>>0),(0x80000000>>31),(1<<33),~0,3**4);
+		source:`let bits=0xff;bits&=0x0f;console.log(bits,(-1>>>0),((-2147483648)>>31),(u32(0x80000000)>>31),(1<<33),~0,3**4);
 			const text='  AbCd  ';console.log(text.length,text.trim().toLowerCase(),text.slice(2,4),text.indexOf('C'),text.includes('Ab'),text.charCodeAt(2));
 			console.log(Math.abs(-3),Math.floor(2.9),Math.ceil(2.1),Math.round(-1.5),Math.trunc(-1.9),Math.min(3,1,2),Math.imul(0xffffffff,5));
 			console.log(Number('12'),String(42),Boolean(''),parseInt('ff',16),parseFloat('2.5px'));
 			console.log('a,b,c'.split(',').slice(1).join('-'));`,
-		logs:['15 4294967295 -1 2 -1 81','8 abcd Ab 4 true 65','3 2 3 -1 -1 1 -5','12 42 false 255 2.5','b-c'],
+		logs:['15 4294967295 -1 1 2 -1 81','8 abcd Ab 4 true 65','3 2 3 -1 -1 1 -5','12 42 false 255 2.5','b-c'],
 	},
 	{
 		name:'generic helpers and stateful imported modules initialize once',
@@ -78,10 +89,10 @@ export const libraryCases = [
 	},
 	{
 		name:'object copying reads accessors explicitly and dense arrays retain undefined entries',
-		source:`let effects=0;const source={get value(){effects++;return 4;}};const target={set value(value:int){effects+=value;}};
+		source:`let effects=0;const source={get value():int{effects++;return 4;}};const target={set value(value:int){effects+=value;}};
 			console.log(Object.assign(target,{value:source.value})===target,effects);
 			const data={value:source.value};const copy={...data};data.value=11;console.log(copy.value,effects,Object.keys(copy).join(','));
-			const list=[undefined,2,undefined];let visited=0;const mapped=list.map(value=>{visited++;return value;});
+			const list:(int|undefined)[]=[undefined,2,undefined];let visited=0;const mapped=list.map(value=>{visited++;return value;});
 			console.log(list.length,Object.keys(list).join(','),3 in list,0 in list,visited,Object.keys(mapped).join(','));
 			console.log(Array.isArray(copy),Array.isArray(list),Object.hasOwn(list,'3'),Object.hasOwn(list,'0'));
 			const filled=[...list];console.log(Object.keys(filled).join(','),filled[0]===undefined);`,

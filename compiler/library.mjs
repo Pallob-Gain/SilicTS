@@ -272,7 +272,7 @@ export class LibraryLanguage {
 		return args;
 	}
 	inlineFieldCall(fn, node, plan) {
-		const slots = fn.recordSlots?.get(node);
+		const slots = plan.literalKeys ? this.recordValues(fn, node.arguments[0], plan.literalKeys) : fn.recordSlots?.get(node);
 		// Read the receiver once, including a possible TDZ check on a cell.
 		const object = slots ? undefined : fn.expression(plan.receiver ?? node.arguments[0]);
 		// Evaluate every argument once before any field read. In particular,
@@ -642,7 +642,7 @@ export class LibraryLanguage {
 		}
 		const equality = this.equality.binary(fn, node); if (equality !== undefined) return equality;
 		if(kind===k.EqualsToken&&this.assignmentPattern(node.left)) {
-			this.checkAssignmentPattern(node.left,this.compiler.checker.getTypeAtLocation(node.right));
+			if (!this.compiler.machine) this.checkAssignmentPattern(node.left,this.compiler.checker.getTypeAtLocation(node.right));
 			const value=fn.expression(node.right);this.assignPattern(fn,node.left,value);return value;
 		}
 		if(kind===k.InstanceOfKeyword&&this.global(node.right,'AggregateError')){
@@ -916,7 +916,28 @@ export class LibraryLanguage {
 		if(ts.isBinaryExpression(target)&&target.operatorToken.kind===ts.SyntaxKind.EqualsToken){initializer=target.right;target=unwrapValue(target.left);}
 		const nested=this.assignmentPattern(target),reference=nested?undefined:this.compiler.primitiveLanguage.reference(fn,target);
 		let value=read();
-		if(initializer)value=this.defaultValue(fn,value,initializer,input,this.compiler.primitiveLanguage.kind(target));
+		const machine = this.compiler.machine, store = machine?.report.patternStores?.get(target);
+		if (store && !store.clamp) {
+			// Convert the value already read, never the container or the
+			// reference expression. The default has its own conversion.
+			const present = () => {
+				if (store.mixed) return machine.convertMember(fn, target, value, store.from, store.to, 'mixed');
+				const kind = machine.kind(store.from), typed = fn.register(target);
+				fn.emit(OP.UNBOX, typed, value, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
+				return machine.coerce(fn, target, typed, store.from, store.to);
+			};
+			if (initializer) {
+				const result = fn.register(input), missing = fn.register(input);
+				fn.emit(OP.TAG_TEST, missing, value, 1 << REP.UNDEFINED, input);
+				const supplied = fn.emit(OP.JUMP_FALSE, missing, 0, 0, input);
+				fn.emit(OP.MOVE, result, fn.expression(initializer), 0, initializer);
+				const done = fn.emit(OP.JUMP, 0, 0, 0, input);
+				fn.patch(supplied);
+				fn.emit(OP.MOVE, result, present(), 0, input);
+				fn.patch(done);
+				value = result;
+			} else value = present();
+		} else if(initializer)value=this.defaultValue(fn,value,initializer,input,this.compiler.primitiveLanguage.kind(target));
 		if(nested)this.assignPattern(fn,target,value);
 		else reference.set(this.compiler.primitiveLanguage.boundary(fn,target,value));
 	}

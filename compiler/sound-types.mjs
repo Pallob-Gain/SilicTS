@@ -388,7 +388,17 @@ export class SoundTypes {
 					for (const [name, field] of source.fields ?? []) fields.set(name, field);
 				} else if (ts.isPropertyAssignment(property) || ts.isShorthandPropertyAssignment(property)) {
 					const name = ts.isComputedPropertyName(property.name) ? undefined : property.name.text;
-					if (name !== undefined) fields.set(name, { value: this.expression(ts.isPropertyAssignment(property) ? property.initializer : property.name, bindings, seen), readonly: false, optional: false });
+					if (name !== undefined) {
+						const source = ts.isPropertyAssignment(property) ? property.initializer : property.name;
+						let value = this.expression(source, bindings, seen);
+						// A plain inferred field retains the machine width of the initial
+						// store even after TS widens its type through an object alias.
+						if (this.machine && !contextual && value.kind === 'number') {
+							const width = this.machine.bindings.get(property);
+							if (width && width !== 'f64') value = { kind: 'native', name: width };
+						}
+						fields.set(name, { value, readonly: false, optional: false });
+					}
 				}
 			}
 			result = { ...checked, fields, fresh: true }; if (checked.nativeOrigin) result.nativeOrigin = null;
@@ -512,6 +522,13 @@ export class SoundTypes {
 		const pattern = binding.parent, owner = pattern.parent;
 		let source = ts.isBindingElement(owner) ? this.bindingValue(owner, bindings, seen) : owner.initializer ? this.expression(owner.initializer, bindings, seen) : this.type(this.checker.getTypeAtLocation(owner), bindings);
 		if (!source) return;
+		// An exhausted outer iterator yields undefined. Destructuring
+		// that as a nested array throws before the inner bindings exist.
+		// Keep any outer default and the tuple members' own nullability.
+		if (ts.isBindingElement(owner) && ts.isArrayBindingPattern(pattern) && source.kind === 'union') {
+			const present = source.items.filter(item => item.kind !== 'undefined' && item.kind !== 'null');
+			if (present.length) source = this.union(present);
+		}
 		if(binding.dotDotDotToken && ts.isObjectBindingPattern(pattern)){const omitted=new Set(pattern.elements.filter(item=>item!==binding).map(item=>(item.propertyName ?? item.name).text)),fields=new Map();for(const symbol of source.type?.getProperties() ?? []){if(!omitted.has(symbol.name)){const field=this.property(source,symbol.name,binding);if(field)fields.set(symbol.name,field);}}for(const[name,field]of source.fields ?? [])if(!omitted.has(name))fields.set(name,field);return {...this.type(this.checker.getTypeAtLocation(binding.name),bindings),fields,fresh:true,nativeOrigin:null};}
 		let value = ts.isArrayBindingPattern(pattern) ? this.element(source, pattern.elements.indexOf(binding)) : this.property(source, (binding.propertyName ?? binding.name).text, binding)?.value;
 		if (binding.initializer && value) value = this.union([...(value.kind === 'union' ? value.items : [value]).filter(item => item.kind !== 'undefined'), this.expression(binding.initializer, bindings, seen)]);

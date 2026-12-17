@@ -105,12 +105,19 @@ export const looseEqualityCases = [
 
 export const nativeEqualityCase = {
  name: 'fixed-width numeric equality preserves exact integer operands',
- source: equalityHelpers('u8 | i8 | u16 | i32 | i64 | u64 | f32 | f64 | boolean | string | WideBox')+`interface WideBox {valueOf():u64;}
+ // Coercing operands keep exactly one numeric width in each union.
+ // Use explicit f64 to compare wide integers against the rounded binary64 value.
+ source: equalityHelpers('u64 | string | WideBox')+`interface WideBox {valueOf():u64;}
+  function byte(a:u8|boolean,b:boolean){return a==b;}
+  function signedByte(a:i8|boolean,b:boolean){return a==b;}
+  function hex(a:u16|string,b:string){return a==b;}
+  function decimal(a:i32|string,b:string){return a==b;}
+  function fraction(a:f32|string,b:string){return a==b;}
   const wide=u64('9007199254740993'),rounded=u64('9007199254740992');
-  console.log(equal(wide,wide),equal(wide,rounded),equal(wide,9007199254740992),equal(wide,'9007199254740993'),different(wide,rounded));
-  console.log(equal(rounded,'9007199254740993'),equal(i64('-9007199254740993'),-9007199254740992));
-  console.log(equal(u8(1),true),equal(i8(0),false),equal(u16(16),'0x10'),equal(i32(-2),'-2'));
-  console.log(equal(f32(0.5),'0.5'),equal(f64(0.5),f32(0.5)),equal(f32(0.0/0.0),f32(0.0/0.0)),equal(f32(-0.0),f64(0)));
+  console.log(equal(wide,wide),equal(wide,rounded),wide==f64(9007199254740992),equal(wide,'9007199254740993'),different(wide,rounded));
+  console.log(equal(rounded,'9007199254740993'),i64('-9007199254740993')==f64(-9007199254740992));
+  console.log(byte(u8(1),true),signedByte(i8(0),false),hex(u16(16),'0x10'),decimal(i32(-2),'-2'));
+  console.log(fraction(f32(0.5),'0.5'),f64(0.5)==f32(0.5),f32(0.0/0.0)==f32(0.0/0.0),f32(-0.0)==f64(0));
   const value:WideBox={valueOf(){return wide;}};console.log(equal(value,wide),equal(value,rounded));`,
  logs: ['true false false false true','true false','true true true true','true true false true','true false'],
 };

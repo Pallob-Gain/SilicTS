@@ -29,17 +29,18 @@ export function numericAdapter(node, declaration, source, target, ephemeral, too
 	const scalar = t => !t.isUnion() && annotated(t);
 	const inputs = [], identity = [];
 	for (const [index, formal] of expected.parameters.entries()) {
-		const supplied = parameter(formal), from = scalar(supplied);
+		const supplied = parameter(formal), from = tools.slots?.inputs[index] ?? scalar(supplied);
 		identity.push(from || supplied);
 		if (index >= called.parameters.length) continue;
-		const actual = parameter(called.parameters[index]), to = scalar(actual);
+		const actual = parameter(called.parameters[index]);
+		const to = (tools.slots && tools.contexts.get(called.parameters[index].valueDeclaration)) ?? scalar(actual);
 		if (supplied !== actual && !(from && to)) return;
 		inputs.push({ from, to });
 	}
 	const result = called.getReturnType(), required = expected.getReturnType();
 	const from = scalar(result) && (called.declaration.body && !called.declaration.type
 		? returns(called.declaration) : scalar(result));
-	const expectedResult = scalar(required);
+	const expectedResult = tools.slots?.output ?? scalar(required);
 	if (result !== required && !(from && expectedResult)) return;
 	// A synchronous Uint8ClampedArray.map consumes the raw numeric
 	// return in its clamping store. Converting it to u8 first would wrap.

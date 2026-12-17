@@ -294,8 +294,7 @@ function expressionRules(validator, options) {
 			const value = infer(source.arguments[0]);
 			return value && (typeof value === 'string' ? value : constantType(value));
 		}
-		function inferredCall(expr) {
-			const decl = checker.getResolvedSignature(expr)?.declaration;
+		function inferredCall(expr, decl = checker.getResolvedSignature(expr)?.declaration) {
 			if (!decl?.body || decl.type || decl.asteriskToken || decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
 				return;
 			if (!numericResult(checker.getTypeAtLocation(expr), types)) return;
@@ -366,7 +365,15 @@ function expressionRules(validator, options) {
 					?? types.nativeKind(checker.getTypeAtLocation(expr));
 				if (direct) return direct;
 				if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
-					const decl = types.symbol(expr)?.valueDeclaration;
+					const symbol = types.symbol(expr);
+					const getter = symbol?.declarations?.find(ts.isGetAccessorDeclaration);
+					if (getter && ts.isPropertyAccessExpression(expr)) {
+						// A getter contributes its return value, just like a zero-argument
+						// method. Reuse the same recursion guard and numeric join.
+						return getter.type ? (checker.getTypeAtLocation(expr).flags === ts.TypeFlags.Number ? 'f64' : undefined) :
+							inferredCall(expr, getter);
+					}
+					const decl = symbol?.valueDeclaration;
 					if (decl && ts.isParameter(decl) && !decl.type && !decl.initializer)
 						return reactionParameter(decl);
 					if (decl?.initializer && !decl.type && !ts.getJSDocType(decl) && decl.getSourceFile() === expr.getSourceFile()) {
