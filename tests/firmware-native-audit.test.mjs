@@ -1,5 +1,6 @@
 // SilicTS NG10 host-only linked helper audit. Project license not selected.
 import test from 'node:test';
+import { existsSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { firmwareNativeAudit, inspectNativeAudit, nativeAuditSummary, validateNativeAudit } from '../tools/firmware-native-audit.mjs';
 
@@ -44,6 +45,37 @@ const disassembly = [
 	'42000018 <uvm_aot_scalar_adapter_3>:',
 	'42000018:  call0 42001050 <uvm_machine_sin_f32>',
 ].join('\r\n');
+
+test('empty Xtensa property ranges retry on a temporary copy and still require a complete audit', () => {
+	let copy;
+	function check(retry) {
+		const original = 'voice.elf';
+		return inspectNativeAudit(ir, original, (command, args) => {
+			if (command === 'nm') {
+				assert.equal(args.at(-1), original);
+				return symbols;
+			}
+			if (command === 'objcopy') {
+				assert.deepEqual(args.slice(0, 2), ['--remove-section=.xt.prop', original]);
+				copy = args[2];
+				assert.notEqual(copy, original);
+				writeFileSync(copy, 'test', { flag: 'wx' });
+				return '';
+			}
+			assert.equal(command, 'objdump');
+			if (args.at(-1) === original) return '42000000:\t\r\n42000004:\t';
+			assert.equal(args.at(-1), copy);
+			return retry;
+		});
+	}
+	assert.deepEqual(check(disassembly), firmwareNativeAudit(ir, symbols, () => disassembly));
+	assert.ok(!existsSync(copy));
+	assert.throws(() => check(''), /Missing linked application disassembly/);
+	assert.ok(!existsSync(copy));
+	assert.throws(() => check(disassembly.replace('call0 42001050', 'call0 42001010')),
+		/scalar_adapter_3 references uvm_aot_map_get_word/);
+	assert.ok(!existsSync(copy));
+});
 
 test('site report separates emitted PCs, eliminated symbols, direct and unresolved transfers', () => {
 	const report = inspectNativeAudit(ir, 'firmware.elf', (command, args) => {

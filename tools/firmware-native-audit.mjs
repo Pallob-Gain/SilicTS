@@ -3,6 +3,9 @@
 // and direct call edges after inlining. Neither set measures execution frequency.
 import { collectTransfers } from './firmware-xtensa-transfers.mjs';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 export const helperReportFile = 'application.helpers.json';
@@ -191,10 +194,28 @@ export function firmwareNativeAudit(llvm, symbols, dump) {
 // The host invokes the same Xtensa tools during construction and verification.
 export function inspectNativeAudit(llvm, elf, inspect) {
 	const symbols = inspect('nm', ['-C', '-S', '--defined-only', elf]);
-	return firmwareNativeAudit(llvm, symbols, (start, stop) => inspect('objdump', [
+	const audit = file => firmwareNativeAudit(llvm, symbols, (start, stop) => inspect('objdump', [
 		'-d', '--no-show-raw-insn', '--start-address=0x' + start.toString(16),
-		'--stop-address=0x' + stop.toString(16), elf,
+		'--stop-address=0x' + stop.toString(16), file,
 	]));
+	try {
+		return audit(elf);
+	} catch (error) {
+		if (error.message !== 'Missing linked application disassembly') throw error;
+	}
+	// Some mixed ESP-IDF/LLVM links mark application code as literal data
+	// in .xt.prop. GNU objdump then prints addresses with no instructions,
+	// even with -D. Retry the full audit using the original symbol ranges
+	// and a temporary disassembly copy without that non-loadable metadata.
+	const dir = mkdtempSync(join(tmpdir(), 'silicts-xtensa-'));
+	const copy = join(dir, 'audit.elf');
+	try {
+		inspect('objcopy', ['--remove-section=.xt.prop', elf, copy]);
+		return audit(copy);
+	} finally {
+		rmSync(copy, { force: true });
+		rmdirSync(dir);
+	}
 }
 
 export function nativeAuditSummary(report) {
