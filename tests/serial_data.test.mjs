@@ -154,19 +154,24 @@ test('SerialBuffer rejects mutation, general collection methods and persistent s
 		['buffer.byteLength=1;', /read.only/i], ['buffer.push(1);', /push/], ['buffer.slice(0);', /slice/],
 		["buffer.toString('base64');", /base64/], ['buffer.toString(undefined);', /literal|encoding|utf8|hex/],
 		["const encoding='hex';buffer.toString(encoding);", /literal|encoding/],
-		['console.log(buffer["0"]);', /number|numeric/],
+		['console.log(buffer["0"]);', /expression of type '"0"' can't be used to index type 'SerialBuffer'/],
 		['const stored=state(buffer);', /overload|scalar|SerialBuffer/],
 		['saved.value=buffer;', /assignable|scalar/],
 	]) assert.throws(() => compile(`${prelude}import {state} from '@uvm/core';const saved=state(null);serial.onData(buffer=>{${body}});`), expected);
 });
 
 test('invalid buffer indices are fatal serial traps that cannot be caught and reset releases the chunk', () => {
-	for (const index of ['-1', '2', '0.5', '0.0/0.0', '1.0/0.0']) {
+	// Fractional and NaN indices follow the implicit float-to-int conversion.
+	const converted = execute(compile(`${prelude}serial.onData(buffer=>{console.log(buffer[0.5],buffer[1.5],buffer[0.0/0.0]);});`), ['serial 1 0102']);
+	healthy(converted);
+	assert.deepEqual(converted.replies[1].logs, ['1 2 1']);
+	for (const index of ['-1', '2', 'u64(4294967296)', '1.0/0.0', 'int(0.5)', 'int(0.0/0.0)', 'int(1.0/0.0)']) {
 		const result = execute(compile(`${prelude}serial.onData(buffer=>{try{console.log(buffer[${index}]);}catch(error){console.log('caught');}});`), ['serial 1 0102', 'reset']);
 		assert.equal(result.status, 0, result.stderr);
 		assert.equal(result.replies[1].faulted, true);
 		assert.equal(result.replies[1].failure.kind, 'runtime'); assert.equal(result.replies[1].failure.phase, 'serial');
-		assert.match(result.replies[1].failure.message, /index|bounds|buffer/i);
+		assert.match(result.replies[1].failure.message, index.startsWith('int(')
+			? /conversion requires a finite integral value/ : /serial buffer index must be an integer within its length/);
 		assert.deepEqual(result.replies[1].logs, []); assert.deepEqual(result.replies[1].serial, []);
 		assert.equal(result.replies[2].faulted, false); assert.equal(result.replies[2].serial[0].rxPending, 0);
 	}

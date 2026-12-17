@@ -42,7 +42,7 @@ export interface SerialBuffer {
 	readonly __uvmSerialBuffer: unique symbol;
 	readonly length: int;
 	readonly byteLength: int;
-	/** Read a byte; a noninteger or out-of-range index is a runtime error. */
+	/** Float indices convert to int (truncate, saturate, NaN becomes 0). An out-of-range index traps. */
 	readonly [index: int]: u8;
 	/** Decode this chunk as UTF-8 (replacement for invalid bytes), or lowercase hexadecimal. */
 	toString(encoding?: 'utf8' | 'hex'): string;

@@ -184,12 +184,18 @@ test('runtime rejects invalid UART callback references from otherwise checksumme
 });
 
 test('compiled UART handlers obey byte, transmit and instruction limits', () => {
+	// The u8 argument applies implicit integer wrapping and float truncation.
+	// Use an explicit checked conversion when the caller must reject bad bytes.
+	const converted = execute(compile(`${prelude} serial.write(-1); serial.write(256); serial.write(1.5);`));
+	assert.equal(converted.status, 0, converted.stderr);
+	assert.equal(sent(converted.replies[0]), 'ff0001');
 	for (const value of [-1, 256, 1.5]) {
-		const result = execute(compile(`${prelude} serial.write(${value});`));
+		const result = execute(compile(`${prelude} serial.write(u8(${value}));`));
 		assert.equal(result.status, 1);
 		assert.equal(result.replies[0].faulted, true);
 		assert.equal(result.replies[0].failure.kind, 'runtime');
-		assert.match(result.replies[0].failure.message, /byte|255|integer/i);
+		assert.match(result.replies[0].failure.message, Number.isInteger(value) ? /conversion is out of range/ : /conversion requires a finite integral value/);
+		assert.deepEqual(result.replies[0].serialTx, []);
 	}
 	const endless = execute(compile(`${prelude} serial.onReadable(()=>{while(true){}});`), ['serial 1 01', 'reset'], ['--budget', '100']);
 	assert.equal(endless.status, 0, endless.stderr);

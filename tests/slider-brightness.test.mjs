@@ -75,12 +75,20 @@ test('Slider bindings remain controlled and read-only sliders have no change han
 });
 
 test('invalid Slider bindings and brightness calls fault without exposing active controls', () => {
+	// Slider.value takes an int (NaN converts to zero), while setBrightness
+	// accepts f32, so a nonfinite argument must still reach its range check.
+	const converted = execute(compile('<Slider value={0.0/0.0}/>'));
+	assert.equal(converted.status, 0, converted.stderr);
+	assert.equal(converted.replies[0].widgets[1].value, 0);
 	for (const expression of ['-1', '101', '0.0/0.0', '1.0/0.0']) {
-		const bound = execute(compile(`<Slider value={${expression}}/>`));
+		const checked = expression === '0.0/0.0';
+		const bound = execute(compile(`<Slider value={${checked ? 'int(' + expression + ')' : expression}}/>`));
 		assert.equal(bound.replies[0].faulted, true);
+		assert.match(bound.replies[0].failure.message, checked ? /conversion requires a finite integral value/ : /value binding must return a finite number from 0 to 100/);
 		assert.deepEqual(bound.replies[0].widgets, []);
 		const called = execute(compile(`<Slider value={100} onChange={value=>setBrightness(${expression})}/>`), ['change 1 20', 'reset']);
 		assert.equal(called.replies[1].faulted, true);
+		assert.match(called.replies[1].failure.message, /display brightness must be a finite number from 0 to 100/);
 		assert.deepEqual(called.replies[1].widgets, []);
 		assert.equal(called.replies[2].faulted, false);
 		assert.equal(called.replies[2].displayBrightness, 100);
@@ -105,8 +113,7 @@ test('Slider packages cannot be relabeled as UVM17', () => {
 	binary.writeUInt32LE(crc32(binary.subarray(16)), 12);
 	const result = execute(binary);
 	assert.notEqual(result.status, 0);
-	// UVM37 inline style records no longer parse as the UVM17 constant-reference layout.
-	assert.match(result.stderr, /widget|Slider|version|constant/i);
+	assert.ok(result.stderr.includes(`invalid package magic: expected UVM${CURRENT_PACKAGE_VERSION}, rebuild from source`), result.stderr);
 });
 
 test('async Slider callbacks retain separate mutable parameter captures across await', async () => {
