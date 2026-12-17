@@ -107,7 +107,7 @@ fn fixed_aot_retains_lazy_asset_reads_and_runtime_reset_behavior() {
     Package::from_bytes(bytes).unwrap();
     let package = fixed(bytes).unwrap();
     assert!(package.assets.items[0].data.is_empty());
-    assert!(package.assets.package_source.is_some());
+    assert!(package.assets.package_source.is_none());
     assert_eq!(package.read_asset(0).unwrap(), vec![0, 255, 128, 64]);
     assert!(package.assets.items[0].data.is_empty());
     let mut fixed = Runtime::new(package, 100).unwrap();
@@ -710,6 +710,8 @@ fn fixed_image_resolves_shifted_embedded_assets_and_resources() {
         assert!(stripped.len() < bytes.len() + literal_growth(&bytes));
         let package = load_image(stripped, descriptor(&bytes).unwrap()).unwrap();
         assert!(package.assets.fixed_image && package.assets.fixed_aot);
+        assert!(package.assets.package_source.is_none());
+        assert!(checked.assets.package_source.is_some());
         for id in 0..checked.asset_descriptors().len() {
             assert_eq!(
                 package.read_asset(id).unwrap(),
@@ -752,10 +754,32 @@ fn fixed_image_resolves_shifted_embedded_assets_and_resources() {
 #[test]
 fn compact_fixed_assets_remain_lazy_and_immutable() {
     let package = compact(&encode(&tests_v5::images())).unwrap();
+    assert!(package.assets.package_source.is_none());
     assert!(package.assets.items[0].data.is_empty());
+    let mut copy = package.read_asset(0).unwrap();
+    copy[0] ^= 1;
     assert_eq!(package.read_asset(0).unwrap(), vec![0, 255, 128, 64]);
     assert!(package.assets.items[0].data.is_empty());
     assert!(package.assets.static_package_bytes.is_some());
+}
+
+#[test]
+fn fixed_ranges_are_bounded_and_full_packages_keep_asset_checksums() {
+    let bytes = freeze(encode(&tests_v5::images()));
+    let mut package = fixed(bytes).unwrap();
+    let offset = match package.assets.locations[0] {
+        Some(assets::Location::Embedded { offset, checksum: Some(_) }) => offset as usize,
+        _ => panic!("full package should retain the per-image checksum"),
+    };
+    // Simulate mismatched backing after validation. Unlike a stripped,
+    // boot-verified image, the full package still checks each payload.
+    let mut other = bytes.to_vec();
+    other[offset] ^= 1;
+    package.assets.static_package_bytes = Some(freeze(other));
+    assert_eq!(package.read_asset(0).unwrap_err(), "asset checksum mismatch");
+    package.assets.static_package_bytes = Some(&bytes[..offset + 3]);
+    assert_eq!(package.read_asset(0).unwrap_err(), "invalid embedded payload range");
+    assert!(package.assets.embedded_range(u64::MAX, 2, true).is_err());
 }
 
 #[test]

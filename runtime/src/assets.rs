@@ -10,6 +10,21 @@ pub const MAX_ASSET_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_EXTERNAL_ASSET_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ASSETS: usize = 128;
 
+/// Only a package backed by a seekable stream constructs this vtable.
+/// A stack cursor used to decode a linked image cannot retain the dynamic
+/// seek and read implementation in firmware through its own vtable.
+pub(super) trait IndexedSource: PackageRead {
+    fn load_range(&mut self, start: u64, length: usize, name: &str) -> Result<Vec<u8>> {
+        self.seek(SeekFrom::Start(start))
+            .map_err(|error| format!("cannot seek {name}: {error}"))?;
+        let mut bytes = vec![0; length];
+        self.read_exact(&mut bytes)
+            .map_err(|error| format!("cannot read {name}: {error}"))?;
+        Ok(bytes)
+    }
+}
+impl<R: PackageRead> IndexedSource for R {}
+
 /// Platform-owned resolver. The VM only requests validated generated paths;
 /// implementations must confine reads to their intended asset storage.
 pub trait ExternalAssetSource {
@@ -132,7 +147,7 @@ pub(super) struct Assets {
     pub items: Vec<Asset>,
     pub images: Vec<Option<ImageRef>>,
     pub locations: Vec<Option<Location>>,
-    pub package_source: Option<RefCell<Box<dyn PackageRead>>>,
+    pub package_source: Option<RefCell<Box<dyn IndexedSource>>>,
     pub external_source: Option<Box<dyn ExternalAssetSource>>,
 }
 
@@ -319,25 +334,32 @@ impl Assets {
             .collect()
     }
 
+    pub(super) fn embedded_range(&self, start: u64, length: usize, resource: bool) -> Result<Vec<u8>> {
+        if let Some(image) = self.static_package_bytes {
+            let at = usize::try_from(start).map_err(|_| "embedded payload offset overflow")?;
+            let bytes = image.get(at..).and_then(|tail| tail.get(..length))
+                .ok_or("invalid embedded payload range")?;
+            return Ok(bytes.to_vec());
+        }
+        let source = self.package_source.as_ref().ok_or(if resource {
+            "missing package resource source"
+        } else {
+            "missing package asset source"
+        })?;
+        let mut source = source.try_borrow_mut().map_err(|_| if resource {
+            "package resource source is in use"
+        } else {
+            "package asset source is in use"
+        })?;
+        source.as_mut().load_range(start, length, if resource { "raw resource" } else { "asset" })
+    }
+
     pub fn load(&self, id: usize) -> Result<Vec<u8>> {
         let asset = self.items.get(id).ok_or("invalid asset ID")?;
         let length = asset.byte_length();
         match self.locations.get(id).and_then(Option::as_ref) {
             Some(Location::Embedded { offset, checksum }) => {
-                let source = self
-                    .package_source
-                    .as_ref()
-                    .ok_or("missing package asset source")?;
-                let mut source = source
-                    .try_borrow_mut()
-                    .map_err(|_| "package asset source is in use")?;
-                source
-                    .seek(SeekFrom::Start(*offset))
-                    .map_err(|error| format!("cannot seek asset: {error}"))?;
-                let mut bytes = vec![0; length];
-                source
-                    .read_exact(&mut bytes)
-                    .map_err(|error| format!("cannot read asset: {error}"))?;
+                let bytes = self.embedded_range(*offset, length, false)?;
                 if checksum.is_some_and(|checksum| crc32(&bytes) != checksum) {
                     return Err("asset checksum mismatch".into());
                 }

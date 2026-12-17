@@ -745,6 +745,18 @@ impl Reader<'_> {
         Ok(bytes)
     }
 
+    // Body positions exclude the header. Keep the current section limit
+    // even when the whole linked image is addressable, including its assets.
+    fn payload(&mut self, count: usize, image: Option<&'static [u8]>) -> Result<std::borrow::Cow<'static, [u8]>> {
+        let Some(image) = image else {
+            return self.bytes(count).map(std::borrow::Cow::Owned);
+        };
+        let start = self.position;
+        self.skip(count)?;
+        let body = image.get(16..).ok_or(self.boundary_error)?;
+        Ok(std::borrow::Cow::Borrowed(body.get(start..self.position).ok_or(self.boundary_error)?))
+    }
+
     /// Step over an embedded payload of a fixed-execution image, within bounds.
     fn skip(&mut self, count: usize) -> Result<()> {
         let end = self.position.checked_add(count).ok_or("length overflow")?;
@@ -839,7 +851,8 @@ const PACKAGE_MAGIC: [u8; 4] = *b"UVMe";
 const LATEST_PACKAGE_VERSION: usize = typed::numeric_bytecode::VERSION;
 
 fn package_version(header: &mut Reader<'_>) -> Result<usize> {
-    let magic = header.bytes(4)?;
+    let mut magic = [0; 4];
+    header.read_exact(&mut magic)?;
     // Historical hand-assembled unit fixtures exercise individual parser
     // invariants. No alternate format reader is linked into a product.
     #[cfg(test)]
@@ -1319,10 +1332,10 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        let mut source: Box<dyn PackageRead> = Box::new(source);
+        let mut source = source;
         let mut package =
-            Self::from_source::<true>(source.as_mut(), true, registry, async_registry)?;
-        package.assets.package_source = Some(std::cell::RefCell::new(source));
+            Self::from_source::<true>(&mut source, true, registry, async_registry)?;
+        package.assets.package_source = Some(std::cell::RefCell::new(Box::new(source)));
         Ok(package)
     }
 
@@ -1354,12 +1367,11 @@ impl Package {
         {
             return Err("fixed AOT package identity mismatch".into());
         }
-        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
-        let mut package =
-            Self::from_source::<false>(source.as_mut(), true, registry, async_registry)?;
+        let mut package = Self::from_source::<false>(
+            &mut std::io::Cursor::new(bytes), true, registry, async_registry,
+        )?;
         package.assets.static_package_bytes = Some(bytes);
         package.assets.fixed_aot = true;
-        package.assets.package_source = Some(std::cell::RefCell::new(source));
         Ok(package)
     }
 
@@ -1377,11 +1389,10 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<(Self, Vec<u8>)> {
-        let image_source = bytes.clone();
-        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(bytes));
+        let mut source = std::io::Cursor::new(bytes);
         let mut elided = Vec::new();
         let mut package = Self::from_execution_source::<true, true, false, false>(
-            source.as_mut(),
+            &mut source,
             true,
             registry,
             async_registry,
@@ -1390,8 +1401,8 @@ impl Package {
             &[],
             Some(&mut elided),
         )?;
-        package.assets.package_source = Some(std::cell::RefCell::new(source));
-        let image = fixed_image(&image_source, &elided, package.assets.linked_offsets.as_mut())?;
+        let image = fixed_image(source.get_ref(), &elided, package.assets.linked_offsets.as_mut())?;
+        package.assets.package_source = Some(std::cell::RefCell::new(Box::new(source)));
         Ok((package, image))
     }
 
@@ -1463,9 +1474,8 @@ impl Package {
         pool: Option<fixed_constants::LinkedConstants>,
         schemas: &'static [aot::FixedJsonSchema],
     ) -> Result<Self> {
-        let mut source: Box<dyn PackageRead> = Box::new(std::io::Cursor::new(image));
         let mut package = Self::from_execution_source::<false, false, FLASH_POOL, JSON_PLANS>(
-            source.as_mut(),
+            &mut std::io::Cursor::new(image),
             true,
             registry,
             async_registry,
@@ -1478,7 +1488,6 @@ impl Package {
         package.assets.static_package_bytes = Some(image);
         package.assets.fixed_aot = true;
         package.assets.fixed_image = true;
-        package.assets.package_source = Some(std::cell::RefCell::new(source));
         Ok(package)
     }
 
@@ -1513,15 +1522,19 @@ impl Package {
         schemas: &'static [aot::FixedJsonSchema],
         mut elided: Option<&mut Vec<std::ops::Range<usize>>>,
     ) -> Result<Self> {
-        let file_length = source
-            .seek(SeekFrom::End(0))
-            .map_err(|error| error.to_string())?;
+        let image = linked.map(|(_, image)| image);
+        let file_length = if let Some(image) = image {
+            // from_linked_image always supplies a fresh cursor at offset 0.
+            image.len() as u64
+        } else {
+            source.seek(SeekFrom::End(0)).map_err(|error| error.to_string())?
+        };
         if file_length > MAX_PACKAGE_BYTES as u64 {
             return Err("package exceeds 8 MiB".into());
         }
-        source
-            .seek(SeekFrom::Start(0))
-            .map_err(|error| error.to_string())?;
+        if image.is_none() {
+            source.seek(SeekFrom::Start(0)).map_err(|error| error.to_string())?;
+        }
         let mut header = Reader {
             source,
             position: 0,
@@ -1536,7 +1549,9 @@ impl Package {
         } else {
             // Stripped fixed-execution image: its own magic, the source package
             // format version and the image/descriptor version.
-            if header.bytes(4)?.as_slice() != aot::FIXED_IMAGE_MAGIC {
+            let mut magic = [0; 4];
+            header.read_exact(&mut magic)?;
+            if magic != aot::FIXED_IMAGE_MAGIC {
                 return Err("invalid fixed AOT image magic".into());
             }
             let version = header.u16()?;
@@ -1557,13 +1572,12 @@ impl Package {
         if length + 16 != file_length as usize {
             return Err("trailing package bytes".into());
         }
-        if CHECK_CODE && header.pixel_checksum(length)? != checksum {
-            return Err("package checksum mismatch".into());
+        if CHECK_CODE {
+            if header.pixel_checksum(length)? != checksum {
+                return Err("package checksum mismatch".into());
+            }
+            header.source.seek(SeekFrom::Start(16)).map_err(|error| error.to_string())?;
         }
-        header
-            .source
-            .seek(SeekFrom::Start(16))
-            .map_err(|error| error.to_string())?;
         let mut reader = Reader {
             source: header.source,
             position: 0,
@@ -1609,7 +1623,7 @@ impl Package {
                 0 => Value::Null,
                 1 => {
                     let mut encoded = [0; 8];
-                    encoded.copy_from_slice(&reader.bytes(8)?);
+                    reader.read_exact(&mut encoded)?;
                     let value = f64::from_le_bytes(encoded);
                     if !value.is_finite() {
                         return Err("non-finite numeric constant".into());
@@ -1638,7 +1652,7 @@ impl Package {
                 5 if version >= 24 => {
                     let kind = reader.u8()? as u8;
                     let mut bits = [0; 8];
-                    bits.copy_from_slice(&reader.bytes(8)?);
+                    reader.read_exact(&mut bits)?;
                     let primitive = typed::numeric_bytecode::constant(
                         version, kind, u64::from_le_bytes(bits),
                     )?;
@@ -1651,7 +1665,7 @@ impl Package {
                     if length > 512 {
                         return Err("BigInt constant exceeds 4096 bits".into());
                     }
-                    Value::BigInt(bigint::BigInt::from_bytes(sign, &reader.bytes(length)?)?)
+                    Value::BigInt(bigint::BigInt::from_bytes(sign, &reader.payload(length, image)?)?)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
                 7 if version >= 33 && !CHECK_CODE => {
@@ -1703,7 +1717,7 @@ impl Package {
                         if total > 4096 {
                             return Err("record keys exceed 4096 bytes".into());
                         }
-                        let key = String::from_utf8(reader.bytes(len)?.to_vec())
+                        let key = String::from_utf8(reader.bytes(len)?)
                             .map_err(|_| "invalid record key UTF-8")?;
                         fields.push((key, kind));
                     }
@@ -1745,16 +1759,7 @@ impl Package {
                     if !(5..=65536).contains(&length) {
                         return Err("invalid JSON schema length".into());
                     }
-                    let wire = if let Some((_, image)) = linked {
-                        // Reader positions are relative to the 16-byte header.
-                        // skip() enforces both the file and executable limits.
-                        let start = 16 + reader.position;
-                        reader.skip(length)?;
-                        let slice = image.get(start..start + length).ok_or("truncated JSON schema")?;
-                        std::borrow::Cow::Borrowed(slice)
-                    } else {
-                        std::borrow::Cow::Owned(reader.bytes(length)?)
-                    };
+                    let wire = reader.payload(length, image)?;
                     Value::JsonSchema(Rc::new(typed::decode::Schema::from_wire(wire)?))
                 }
                 _ => return Err("unknown constant tag".into()),
@@ -1915,7 +1920,9 @@ impl Package {
                 for _ in 0..count.min(16) {
                     let tag = reader.u8()?;
                     record.push(tag);
-                    record.extend_from_slice(&reader.bytes(widget_records::style_payload(tag)?)?);
+                    let start = record.len();
+                    record.resize(start + widget_records::style_payload(tag)?, 0);
+                    reader.read_exact(&mut record[start..])?;
                 }
                 widget_records::StyleRecord::new(record)?
             } else {
@@ -2420,7 +2427,7 @@ impl Package {
                     return Err("native widget configuration storage limit exceeded".into());
                 }
                 storage += length;
-                let config = reader.bytes(length)?;
+                let config = reader.payload(length, image)?;
                 let widget = widgets
                     .get_mut(id)
                     .ok_or("invalid native widget descriptor target")?;
@@ -2430,7 +2437,7 @@ impl Package {
                 widget.control = Some(if version >= 37 {
                     widgets::parse(widget.kind, &config)?
                 } else {
-                    legacy_config(widget.kind, config)?
+                    legacy_config(widget.kind, config.into_owned())?
                 });
                 if widget
                     .control

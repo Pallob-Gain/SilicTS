@@ -4307,3 +4307,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Fingerprint the selected cross tools, ESP32-S3 platform inputs and board alongside the existing compiler and runtime sources.
 - Re-read the sealed session, original capture and frozen firmware segments when validating an ownership receipt. Keep the original session and image directory for later verification.
 - Six focused host checks passed, including stale evidence and changed image rejection. Promotion still requires fresh sanitizer and live device evidence.
+
+### Static firmware payloads and async owner storage (2026-12-17)
+
+- Read fixed images through checked slices. Retain lazy checksummed streaming for dynamic packages. Fixed startup avoids an image-sized clone, a retained heap cursor and intermediate payload copies.
+- Move due callback ownership into the poller and reuse cleared bounded reaction storage up to 2 KiB. Suspended frames and externally visible Promise behavior remain intact.
+- Passed 51 focused payload, reset and resource tests and six focused timer, suspension and ownership checks. Device timings remain pending.

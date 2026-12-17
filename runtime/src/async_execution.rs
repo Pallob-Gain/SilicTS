@@ -852,13 +852,7 @@ impl Machine<'_> {
                             }
                             Value::Promise(promise)
                         } else { result };
-                        // No register roots may survive into the next job.
-                        // Return only a small, cleared allocation to the poll owner.
-                        let slots = self.take_registers().into_empty();
-                        if slots.capacity() <= 2048 / std::mem::size_of::<Option<Value>>() {
-                            *spare = slots;
-                        }
-                        self.invocation.register_strings = 0;
+                        self.recycle_job_slots(spare);
                         return Ok(result);
                     }
                     if status != TRAP {
@@ -877,43 +871,53 @@ impl Machine<'_> {
         self.invoke_inputs(callable, Value::Undefined, CallbackArgs::Event(args))
     }
 
-    // A timer callback has no application caller to return to. Its result
-    // Promise is ignored by the host. Start it directly on the poll owner,
-    // retaining the logical caller and callback until the first checkpoint.
+    // Only the allocation may cross a job boundary. Nested calls may have
+    // grown it, and a real suspension has already detached its live slots.
+    fn recycle_job_slots(&mut self, spare: &mut Vec<Option<Value>>) {
+        debug_assert_eq!(spare.capacity(), 0);
+        let slots = self.take_registers().into_empty();
+        if slots.capacity() <= 2048 / std::mem::size_of::<Option<Value>>() {
+            *spare = slots;
+        }
+        self.invocation.register_strings = 0;
+    }
+
+    // The host ignores the result, but the Promise still participates in
+    // quotas, adoption and unhandled rejection. Transfer the timer's owner
+    // until the first checkpoint, or return it intact for normal invocation.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     fn enter_timer_root(
-        &mut self, root: &Rc<async_state::Callable>, arguments: &mut Option<Value>,
-    ) -> Result<bool> {
+        &mut self, root: Rc<async_state::Callable>, arguments: &mut Option<Value>,
+        spare: &mut Vec<Option<Value>>,
+    ) -> Result<Option<Rc<async_state::Callable>>> {
         let mut slot = [const { Value::Undefined }; 2];
-        let Some((function, captures)) = root.function(&mut slot) else {
-            return Ok(false);
+        let Some((&function, captures)) = root.function(&mut slot) else {
+            return Ok(Some(root));
         };
-        let target = &self.functions[*function];
+        let target = &self.functions[function];
         if !target.is_async || target.is_generator || target.rest_index.is_some()
             || self.compiled.is_none() || self.budget != 0 || self.turn_jobs == 0
         {
-            return Ok(false);
+            return Ok(Some(root));
         }
-        let receiver = (target.modern_values && target.receives_this).then_some(Value::Undefined);
+        let receiver = target.modern_values && target.receives_this;
         if target.modern_values
-            && captures.len() + arguments.as_slice().len() + usize::from(receiver.is_some()) > MAX_CALL_ARGUMENTS
+            && captures.len() + arguments.as_slice().len() + usize::from(receiver) > MAX_CALL_ARGUMENTS
         {
             return Err("call arguments and captures exceed 32".into());
         }
         let completion = self.native.asynchronous.promise()?;
-        let mut registers = Vec::new();
-        let strings = Self::fill_job_slots(target, captures, receiver.is_some(),
-            arguments.as_mut_slice(), &mut registers);
+        let strings = Self::fill_job_slots(target, captures, receiver, arguments.as_mut_slice(), spare);
         debug_assert!(self.native.asynchronous.timer_root.is_none());
-        self.native.asynchronous.timer_root = Some(root.clone());
+        self.native.asynchronous.timer_root = Some(root);
         self.native.asynchronous.depth += 1;
         self.base_depth = 1;
-        self.function_id = *function;
-        self.set_failure(*function, 0);
-        self.set_registers(registers.into());
+        self.function_id = function;
+        self.set_failure(function, 0);
+        self.set_registers(std::mem::take(spare).into());
         self.invocation.register_strings = strings;
         self.completion = Some(completion);
-        Ok(true)
+        Ok(None)
     }
     // Only a direct owner timer enters with a caller depth. Ordinary calls
     // never inherit turn_jobs. The callback must be gone before the next GC,
@@ -2050,6 +2054,9 @@ fn finally_quota_failure_after_a_successful_job_keeps_the_owner_position() {
 #[test]
 fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume() {
     use crate::tests::{function, instruction};
+    thread_local! {
+        static SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
     let mut f = function(vec![instruction(42, 3, 0, 0), instruction(16, 0, 0, 0)], 4);
     f.is_async = true;
     f.modern_values = true;
@@ -2061,6 +2068,7 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
     unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
         use crate::aot::*;
         let m = &*ctx.cast::<Machine<'_>>();
+        SEEN.with(|address| address.set(m.registers.as_ptr() as usize));
         if m.call_depth() != 2 || m.native.asynchronous.depth != 1
             || m.native.asynchronous.closures[0].strong_count() != 1
             || !matches!(m.registers[1], Some(Value::Undefined))
@@ -2085,6 +2093,10 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
         uvm_aot_return(ctx, 0)
     }
     let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut scratch = EntryScratch::default();
+    let slots = Vec::<Option<Value>>::with_capacity(8);
+    let address = slots.as_ptr() as usize;
+    scratch.save(slots.into(), Vec::new());
     for frame in [false, true] {
         let mut native = NativeState::default();
         let scheduler = &mut native.asynchronous;
@@ -2098,11 +2110,73 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
             scheduler.timer(callback, 1., false).unwrap();
             scheduler.timers[0].deadline = std::time::Instant::now();
         }
-        poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
-            &mut native, Some(&abi)).unwrap();
+        poll_with_scratch(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
+            &mut native, Some(&abi), &mut scratch).unwrap();
+        assert_eq!(SEEN.with(|v| v.get()), address);
+        let slots = &scratch.0.as_ref().unwrap().slots;
+        assert!(slots.is_empty());
+        assert_eq!(slots.as_ptr() as usize, address);
         assert!(native.asynchronous.tasks.is_empty());
         assert!(native.asynchronous.timer_root.is_none());
         assert_eq!(native.asynchronous.allocations, 3);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn timer_owner_transfers_slots_on_real_suspension_and_checks_the_live_promise_limit() {
+    use crate::tests::{function, instruction};
+    let mut timer = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+    timer.is_async = true;
+    timer.captures = 1;
+    timer.arity = 1;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![timer];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        let m = &*ctx.cast::<Machine<'_>>();
+        if !matches!(m.registers[1], Some(Value::Bool(true))) { return TRAP; }
+        uvm_aot_return(ctx, 1)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    for full in [false, true] {
+        let mut native = NativeState::default();
+        let scheduler = &mut native.asynchronous;
+        let pending = scheduler.promise().unwrap();
+        let callback = scheduler.callable(async_state::Callable::Function {
+            function: 0, captures: vec![Value::Promise(pending.clone())],
+        }).unwrap();
+        scheduler.timer(callback, 1., false).unwrap();
+        scheduler.timers[0].deadline = std::time::Instant::now();
+        let _keep = (1..if full { async_state::MAX_ASYNC } else { 1 })
+            .map(|_| scheduler.promise().unwrap()).collect::<Vec<_>>();
+        let before = scheduler.allocations;
+        let mut scratch = EntryScratch::default();
+        scratch.save(Vec::<Option<Value>>::with_capacity(2).into(), Vec::new());
+        let outcome = poll_with_scratch(&package, &mut [], &mut [], 0, &mut Metrics::default(),
+            &mut 0, &mut native, Some(&abi), &mut scratch);
+        assert!(native.asynchronous.timer_root.is_none());
+        assert_eq!(native.asynchronous.depth, 0);
+        if full {
+            assert!(matches!(outcome.unwrap_err().error, ExecutionError::Trap(ref message)
+                if message.contains("live promise limit")));
+            assert_eq!(native.asynchronous.allocations, before);
+            assert!(native.asynchronous.tasks.is_empty());
+        } else {
+            outcome.unwrap();
+            assert_eq!(native.asynchronous.allocations, before + 1);
+            assert_eq!(native.asynchronous.tasks.len(), 1);
+            // The scheduler owns the detached frame until the Promise settles.
+            assert!(scratch.0.is_none());
+            async_state::settle(&pending, Value::Bool(true), false);
+            poll(&package, &mut [], &mut [], 0, &mut Metrics::default(),
+                &mut 0, &mut native, Some(&abi)).unwrap();
+            assert!(native.asynchronous.tasks.is_empty());
+        }
     }
 }
 
@@ -2368,13 +2442,13 @@ pub(super) fn poll_with_scratch(
         };
         machine.publish_invocation();
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-        let mut callback = callback;
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-        if let Some((Value::Callable(root), arguments)) = &mut callback {
-            if machine.enter_timer_root(root, arguments).map_err(|error| fail(error.into(), 0, 0))? {
-                callback = None;
-            }
-        }
+        let callback = match callback {
+            Some((Value::Callable(root), mut args)) => machine
+                .enter_timer_root(root, &mut args, &mut job_slots)
+                .map_err(|error| fail(error.into(), 0, 0))?
+                .map(|root| (Value::Callable(root), args)),
+            other => other,
+        };
         if let Some((callback, mut arguments)) = callback {
             if let Err(error) = machine.invoke_job(callback, arguments.as_mut_slice(), &mut job_slots) {
                 return Err(fail(
@@ -2415,6 +2489,12 @@ pub(super) fn poll_with_scratch(
                     }
                 } else if status != SUSPENDED {
                     return Err(fail(crate::typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
+                }
+                // A ready await may already have released the callback root.
+                // Only the initial timer borrowed job_slots, never a resumed task.
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+                if task_index.is_none() && matches!(status, OK | THROWN) {
+                    machine.recycle_job_slots(&mut job_slots);
                 }
                 #[cfg(feature = "profiling")]
                 if task_index.is_some() && matches!(status, OK | THROWN) {

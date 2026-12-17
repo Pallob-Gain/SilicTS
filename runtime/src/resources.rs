@@ -2,7 +2,7 @@
 use super::{assets::Assets, crc32, crc32_update, json_string, Reader, Result};
 use std::cell::Cell;
 use std::fmt::Write;
-use std::io::{Read, SeekFrom};
+use std::io::Read;
 
 pub(super) const MAX_CHUNK: usize = 4096;
 pub(super) const MAX_FILE: usize = 4 * 1024 * 1024;
@@ -311,21 +311,8 @@ impl Assets {
             return Ok(bytes);
         }
         if let Some(start) = item.offset {
-            let source = self
-                .package_source
-                .as_ref()
-                .ok_or("missing package resource source")?;
-            let mut source = source
-                .try_borrow_mut()
-                .map_err(|_| "package resource source is in use")?;
-            source
-                .seek(SeekFrom::Start(start + offset as u64))
-                .map_err(|e| format!("cannot seek raw resource: {e}"))?;
-            let mut bytes = vec![0; length];
-            source
-                .read_exact(&mut bytes)
-                .map_err(|e| format!("cannot read raw resource: {e}"))?;
-            return Ok(bytes);
+            let at = start.checked_add(offset as u64).ok_or("embedded resource offset overflow")?;
+            return self.embedded_range(at, length, true);
         }
         Ok(item.data[offset..offset + length].to_vec())
     }
