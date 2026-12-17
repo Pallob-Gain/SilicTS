@@ -4,42 +4,55 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import ts from 'typescript';
 
-async function fixture() {
-	const source=await readFile(new URL('../sdk/websocket/index.ts',import.meta.url),'utf8');
-	const common=await readFile(new URL('../sdk/websocket/common.ts',import.meta.url),'utf8');
-	const deadline=await readFile(new URL('../sdk/system/deadline.ts',import.meta.url),'utf8');
-	const prelude=`
-export const writes=[];let closeCalls=0;
-export const native={
-	wsWrite(){return new Promise((resolve,reject)=>writes.push({resolve,reject}));},
-	async wsClose(){closeCalls++;for(const write of writes)write.reject(new Error('cancelled'));},
-	async wsRead(){throw new Error('unexpected read');},
-};
-export function closes(){return closeCalls;}
-const timer={getMicroseconds:()=>performance.now()*1000};
-class HttpError extends Error{}
-`;
-	const clean=(deadline+common+source).replace(/^import .*;\r?\n/gm,'');
-	const javascript=ts.transpileModule(prelude+clean,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
-	return import('data:text/javascript;base64,'+Buffer.from(javascript+'\n// '+Math.random()).toString('base64'));
+import { clock, sdk } from './deadline-sdk.mjs';
+
+function fixture() {
+	const writes = [];
+	let closeCalls = 0;
+	const native = {
+		wsWrite() { return new Promise((resolve, reject) => writes.push({ resolve, reject })); },
+		async wsClose() {
+			closeCalls++;
+			for (const write of writes) write.reject(new Error('cancelled'));
+		},
+		async wsRead() { throw new Error('unexpected read'); },
+	};
+	const { WebSocket } = sdk('websocket/index', {
+		...clock(() => Math.trunc(performance.now() * 1000)),
+		'../net/native': native,
+		'../http/encoding': sdk('http/encoding'),
+		'./common': sdk('websocket/common'),
+	});
+	return { socket: new WebSocket({}), writes, closes: () => closeCalls };
 }
 
-test('WebSocket close deadline cancels an infinite native write and queued control write',{timeout:3000},async()=>{
-	const module=await fixture();const socket=new module.WebSocket({});
-	const sending=socket.send('blocked',0).then(()=>false,()=>true);
-	await Promise.resolve();await Promise.resolve();assert.equal(module.writes.length,1);
-	const ping=socket.ping(Buffer.from('queued'),0).then(()=>false,()=>true);
-	const started=performance.now();await socket.close(1000,'',30).catch(()=>{});
-	assert.ok(performance.now()-started<1000,'close must enforce its deadline while queued');
-	assert.equal(await sending,true);assert.equal(await ping,true);assert.equal(socket.closed,true);assert.equal(module.closes(),1);
+test('WebSocket close deadline cancels an infinite native write and queued control write', { timeout: 3000 }, async () => {
+	const { socket, writes, closes } = fixture();
+	const sending = assert.rejects(socket.send('blocked', 0), { message: 'cancelled' });
+	await Promise.resolve();
+	assert.equal(writes.length, 1);
+	const ping = assert.rejects(socket.ping(Buffer.from('queued'), 0), { message: 'WebSocket is closing' });
+	const started = performance.now();
+	const close = assert.rejects(socket.close(1000, '', 30), { message: 'WebSocket is closing' });
+	await Promise.all([sending, ping, close]);
+	assert.ok(performance.now() - started < 1000, 'close must enforce its deadline while queued');
+	assert.equal(socket.closed, true);
+	assert.equal(closes(), 1);
+	assert.equal(writes.length, 1);
 });
 
-test('WebSocket send deadline cancels an earlier infinite control write',{timeout:3000},async()=>{
-	const module=await fixture();const socket=new module.WebSocket({});
-	const ping=socket.ping(Buffer.from('blocked'),0).then(()=>false,()=>true);
-	await Promise.resolve();await Promise.resolve();assert.equal(module.writes.length,1);
-	const started=performance.now();await assert.rejects(socket.send('queued',30));
-	assert.ok(performance.now()-started<1000);assert.equal(await ping,true);assert.equal(socket.closed,true);assert.equal(module.closes(),1);
+test('WebSocket send deadline cancels an earlier infinite control write', { timeout: 3000 }, async () => {
+	const { socket, writes, closes } = fixture();
+	const ping = assert.rejects(socket.ping(Buffer.from('blocked'), 0), { message: 'cancelled' });
+	await Promise.resolve();
+	assert.equal(writes.length, 1);
+	const started = performance.now();
+	const sending = assert.rejects(socket.send('queued', 30), { message: 'WebSocket is closing' });
+	await Promise.all([ping, sending]);
+	assert.ok(performance.now() - started < 1000);
+	assert.equal(socket.closed, true);
+	assert.equal(closes(), 1);
+	assert.equal(writes.length, 1);
 });
 
 test('HTTP protocol ownership transfer releases a handle arriving after response cancellation',{timeout:3000},async()=>{

@@ -1,35 +1,19 @@
 // SilicTS partial-write deadlines. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import ts from 'typescript';
+import { clock, sdk, source } from './deadline-sdk.mjs';
 import { compileSource } from '../compiler/index.mjs';
 import { execute, runtime } from './thread-fixtures.mjs';
 
-function source(name) {
-	return readFileSync(new URL('../sdk/' + name + '.ts', import.meta.url), 'utf8');
-}
-function sdk(name, imports = {}) {
-	const js = ts.transpileModule(source(name), { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-	const exports = {};
-	// The host transpiler leaves SilicTS scalar constructors as calls. Use
-	// a checked conversion here so an out-of-range delay still fails.
-	const integer = (min, max) => value => {
-		const n = Math.trunc(value);
-		assert.ok(n >= min && n <= max, 'out-of-range integer ' + value);
-		return n;
-	};
-	const int = { tryFrom: value => Number.isInteger(value) && value >= -2147483648 && value <= 2147483647 ? value : undefined };
-	new Function('require', 'exports', 'int', 'i32', 'u16', 'u8', js)(
-		id => imports[id] ?? assert.fail(id), exports, int, integer(-2147483648, 2147483647), integer(0, 65535), integer(0, 255));
-	return exports;
-}
-function clock(getMicroseconds) {
-	const system = { timer: { getMicroseconds } };
-	return { '../system/index': system, '../system/deadline': sdk('system/deadline', { './index': system }) };
-}
+test('network deadlines round any positive remainder up to milliseconds and saturate at i32 max', () => {
+	const { remainingMilliseconds } = clock(() => 100)['../system/deadline'];
+	for (const [us, ms] of [[-1, 0], [0, 0], [1, 1], [999, 1], [1000, 1], [1001, 2], [2147483647001, 2147483647]]) {
+		assert.equal(remainingMilliseconds(100 + us), ms);
+	}
+});
 
 // Run the ordinary SDK adapter against a deterministic short-writing native
 // boundary. Real TCP/verified TLS peers are covered by network-client.test.mjs;
