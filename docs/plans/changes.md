@@ -119,6 +119,21 @@ exercises allocation, live aliases, sparse drops and reuse. Seven focused
 ownership checks passed. The earlier failed board run has no authority
 to enable this transformation.
 
+### Immediate field reads and compact first insertion
+
+For a fully erased class family with exact scalar inputs, the compiler
+can read a field of a fresh copy-only instance without constructing the
+receiver. It evaluates every input once in order, including unread fields.
+The proof still requires class initialization and excludes stores. Twelve
+boundary cases passed, including checked and native execution of both
+constructor arguments.
+
+For fresh numeric tables with key zero, create the compact row off-table
+after checking quota. Keep subsequent dense rows on the compact path when
+a reservation runs out. Physical reservation, allocation retry, charged
+capacity, key identity and widening rules still apply. All 41 collection
+cases passed in the isolated trial. Target results are separate.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

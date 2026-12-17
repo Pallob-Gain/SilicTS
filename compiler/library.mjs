@@ -331,6 +331,20 @@ export class LibraryLanguage {
 		this.use(fn, node);
 		// A mutable binding still needs a snapshot before the RHS runs.
 		const receiver = node.expression;
+		const heap = this.compiler.machineFields;
+		const index = heap?.immediateReads.get(node);
+		if (index !== undefined && !fn.expressionValues?.has(receiver)) {
+			// A copy-only constructor with no observable identity. Evaluate
+			// the inputs once before checking the stored fields in order.
+			const inputs = heap.inputs.get(receiver).map(arg => fn.expression(arg));
+			const fields = heap.constructors.get(receiver);
+			const slots = inputs.map((value, i) => {
+				const slot = fn.register(receiver);
+				copyField(fn, slot, value, fields[i][1], receiver);
+				return slot;
+			});
+			return { get: () => slots[index] };
+		}
 		const local = ts.isIdentifier(receiver) && !fn.expressionValues?.has(receiver) && fn.local(receiver);
 		const object = local && local.mutable === false && !local.cell ? local.register : fn.expression(receiver);
 		const descriptor = (field.kind << 16) | this.compiler.constant(field.key, node);

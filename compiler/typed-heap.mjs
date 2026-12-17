@@ -866,8 +866,9 @@ export function machineRecordSites(compiler, classes) {
 		// disappear. In particular its seed may be a shared module object.
 		if (!replacements && ts.isNewExpression(node)) replaced.add(node);
 	}
-	// Direct reads on a temporary still evaluate the whole constructor.
-	// Keep the prototype unless the class family and its TDZ are closed.
+	// A scalar read of a temporary still evaluates every constructor input.
+	// Drop the receiver only after proving the family and its TDZ closed.
+	const immediateReads = new Map();
 	for (const node of allocations) {
 		const target = outer(node), access = target.parent, key = keyOf(access);
 		if (!key || access.expression !== target || ts.isAssignmentTarget(outer(access))) continue;
@@ -956,9 +957,18 @@ export function machineRecordSites(compiler, classes) {
 	for (const plan of receivers.values()) for (const node of plan.stores.values()) replaced.add(node);
 	const { erased, layouts: erasedLayouts } = eraseDataClasses(compiler, classUses,
 		constructors, closed, classes, brands, replaced);
-	for (const [site, layout] of erasedLayouts) layouts.set(site, layout);
+	for (const [site, layout] of erasedLayouts) {
+		layouts.set(site, layout);
+		const access = site.parent, shape = constructors.get(site);
+		if (!sealed.has(site) || shape.length > 8 || !ts.isPropertyAccessExpression(access) ||
+			access.expression !== site || access.questionDotToken || !ts.isIdentifier(access.name) ||
+			ts.isAssignmentTarget(outer(access)) || !fields.has(access)) continue;
+		const index = shape.findIndex(([key]) => key === access.name.text);
+		if (index >= 0 && shape.every(([, tag], i) => tag !== 13 && scalar(inputs.get(site)[i]) === tag))
+			immediateReads.set(access, index);
+	}
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
-	const heap = { signatures, ...modules.bindings };
+	const heap = { signatures, immediateReads, ...modules.bindings };
 	planModuleViews(compiler, heap, uses, heap.moduleViews);
 	const projections = projectClasses(compiler, { fields, layouts, sealed, erased }, {
 		classUses, uses, scalar, inert, keyOf, chainRead, outer,

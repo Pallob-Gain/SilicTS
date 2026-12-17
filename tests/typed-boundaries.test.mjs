@@ -101,6 +101,10 @@ const source = `
 		return result;
 	}
 	console.log(copyLoop(), order, secondLoop());
+	function beforeMutation() {
+		return new Pair(mark(), mark()).left;
+	}
+	console.log(beforeMutation(), order);
 	function makeOffset() {
 		let initial = 7;
 		const snapshot = initial;
@@ -136,17 +140,15 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	assert.ok(body('numeric').some(ins => ins.op === OP.TAG_TEST && ins.c === 0x7fc2));
 	assert.ok(!body('numeric').some(ins => ins.op === OP.UNBOX));
 	assert.ok(body('label').some(ins => ins.op === OP.UNBOX && ins.c === REP.STRING));
-	// The named, non-escaping pair keeps both fields in scalar locals.
-	// The immediate property expression still uses the sealed record path.
-	assert.ok(!body('copyLoop').some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
-	assert.equal(body('secondLoop').filter(i => i.op === OP.STRUCT_NEW && (i.c >>> 16) === 3).length, 1);
-	assert.equal(body('secondLoop').filter(i => i.op === OP.FIELD_GET).length, 1);
-	for (const loop of ['copyLoop', 'secondLoop']) {
+	// Both the named and immediately read pairs stay in scalar slots.
+	for (const loop of ['copyLoop', 'secondLoop', 'beforeMutation']) {
 		const instructions = body(loop);
+		assert.ok(!instructions.some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)), loop);
 		assert.ok(!instructions.some(i => i.op === OP.INVOKE && (i.c >>> 16) === 2));
 		assert.ok(!instructions.some(i => i.op === OP.VALUE_OP && [VALUE.ARRAY, VALUE.DEFINE].includes(i.b)));
 	}
-	assert.equal(body('copyLoop').filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 0).length, 2);
+	for (const loop of ['copyLoop', 'beforeMutation'])
+		assert.equal(body(loop).filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 0).length, 2);
 	assert.deepEqual(body('accumulate').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]),
 		[[OP.UNBOX, 0, 0, REP.NUMBER], [OP.UNBOX, 1, 1, REP.BOOL]]);
 	// Directly proven parameters need no entry check. In sum, slot zero
@@ -471,7 +473,7 @@ test('signatures, polls, and fatal UNBOX are enforced by checked and native exec
 		const target = body(name).find(i => i.op === OP.CLOSURE).b;
 		assert.ok(ir.includes(`define i32 @uvm_aot_scalar_adapter_${target}(`), name);
 	}
-	const expected = ['42 x 7 missing 12 14', 'true 1 true true false', '17 7 3 7 7 3 1 2 21', '90 6 1', '9 31 false', '8', 'ok fallback'];
+	const expected = ['42 x 7 missing 12 14', 'true 1 true true false', '17 7 3 7 7 3 1 2 21', '90 6 1', '7 8', '9 31 false', '8', 'ok fallback'];
 	assert.deepEqual(frame(runtime, [input]).logs, expected);
 	assert.deepEqual(frame(output, []).logs, expected);
 	const forgedCapture = Buffer.from(binary);

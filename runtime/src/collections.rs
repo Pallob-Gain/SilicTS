@@ -63,6 +63,18 @@ fn index_key(key: &Value, position: usize) -> bool {
     key_index(key) == Some(position)
 }
 
+// A Set uses the undefined tag; numeric payloads keep every bit, even -0
+// and NaN. Reject anything that would truncate or normalize on insertion.
+#[inline]
+fn compact_payload(value: &Value) -> Option<(u8, u32)> {
+    match value {
+        Value::Undefined => Some((0, 0)),
+        Value::Primitive(tag @ (1..=6 | 9), word) if word.0 <= u32::MAX as u64 =>
+            Some((*tag, word.0 as u32)),
+        _ => None,
+    }
+}
+
 // Eligibility, preflight and lookup must agree even for mixed numeric tags.
 // Never truncate a negative, fractional or oversized key into a valid index.
 #[inline]
@@ -339,7 +351,7 @@ impl Table {
         }
     }
     #[inline]
-    fn reserved_dense_row(&self, key: &Value, value: &Value) -> Option<(entries::Words, usize)> {
+    fn dense_row(&self, key: &Value, value: &Value) -> Option<(entries::Words, usize, usize)> {
         let Entries::Compact { rows, keys, values } = &self.entries else { return None };
         let Value::Primitive(kind @ (5 | 6), bits) = key else { return None };
         let len = rows.len();
@@ -348,15 +360,11 @@ impl Table {
         {
             return None;
         }
-        let payload = match value {
-            Value::Undefined if *values == 0 => 0,
-            Value::Primitive(kind, word) if kind == values && word.0 <= u32::MAX as u64 => word.0 as u32,
-            _ => return None,
-        };
-        let old = self.charged_capacity();
+        let (tag, value) = compact_payload(value)?;
+        if *values != tag { return None; }
+        let old = rows.capacity() - usize::from(self.spare);
         let capacity = if len < old { old } else { entry_capacity(len + 1) };
-        if capacity > rows.capacity() { return None; }
-        Some((entries::Words { sequence: self.next_sequence, key: len as u32, value: payload }, capacity))
+        Some((entries::Words { sequence: self.next_sequence, key: len as u32, value }, old, capacity))
     }
 
     // At most one capacity step for a dense insertion. No key payload or
@@ -854,9 +862,8 @@ impl values::Registry {
         // A compiler reservation supplies memory, never quota. Resolve
         // the exact row and its growth once, while the borrow is shared.
         // A storage scan can safely revisit the table during preflight.
-        if let Some((row, capacity)) = current.reserved_dense_row(key, value) {
-            let old = current.charged_capacity();
-            let len = current.entries.len() + 1;
+        if let Some((row, old, capacity)) = current.dense_row(key, value) {
+            let minimum = old.max(row.key as usize + 1);
             let growth = (capacity - old) * std::mem::size_of::<Entry>();
             let other = budget(Some(growth));
             let charged = if (growth == 0 && other.is_none())
@@ -864,15 +871,17 @@ impl values::Registry {
             {
                 capacity
             } else {
-                let minimum = old.max(len);
                 self.check_growth((minimum - old) * std::mem::size_of::<Entry>(), other.unwrap_or(0))?;
                 minimum
             };
             drop(current);
             let mut table = table.borrow_mut();
             let Entries::Compact { rows, .. } = &mut table.entries else { unreachable!() };
+            // A missing or exhausted hint changes only physical growth.
+            // Keep the same compact path and the allocator's exact retry.
+            growth::reserve(rows, charged, minimum, 0)?;
             rows.push(row);
-            table.set_charge(charged);
+            table.spare = rows.capacity().saturating_sub(charged) as u16;
             table.mixed_values = true; // primitive or undefined, never Value::Number
             table.next_sequence += 1;
             return Ok(());
@@ -880,20 +889,25 @@ impl values::Registry {
         // A fresh table has no prior identity, index or key to probe.
         // A first machine integer key of zero and a scalar payload need
         // one logical row, independent of the physical reserve hint.
-        if current.fresh()
-            && matches!(key, Value::Primitive(5 | 6, bits) if bits.0 == 0)
-            && matches!(value, Value::Primitive(1..=6 | 9, _) | Value::Undefined)
-        {
-            let growth = std::mem::size_of::<Entry>();
-            self.check_growth(growth, budget(Some(growth)).unwrap_or(0))?;
-            let hint = reservation();
-            drop(current);
-            let mut table = table.borrow_mut();
-            table.entries.append(1, 1, 0, key, value, hint)?;
-            table.set_charge(1);
-            table.mixed_values = true;
-            table.next_sequence = 1;
-            return Ok(());
+        if current.fresh() {
+            if let (Value::Primitive(keys @ (5 | 6), crate::primitives::Bits(0)), Some((values, payload))) =
+                (key, compact_payload(value))
+            {
+                let growth = std::mem::size_of::<Entry>();
+                self.check_growth(growth, budget(Some(growth)).unwrap_or(0))?;
+                // Layout and both tags are known. Build off-table so neither
+                // generic widening nor a failed reservation mutates the owner.
+                let mut rows = Vec::new();
+                growth::reserve(&mut rows, 1, 1, reservation())?;
+                rows.push(entries::Words { sequence: 0, key: 0, value: payload });
+                drop(current);
+                let mut table = table.borrow_mut();
+                table.spare = (rows.capacity() - 1) as u16;
+                table.entries = Entries::Compact { rows, keys: *keys, values };
+                table.mixed_values = true;
+                table.next_sequence = 1;
+                return Ok(());
+            }
         }
         let growth = current.dense_growth(key, value);
         let hint = if current.fresh() && growth.is_some() { reservation() } else { 0 };
@@ -1889,6 +1903,39 @@ mod tests {
     }
 
     #[test]
+    fn compact_first_row_and_growth_past_hint_preserve_payload_and_quota() {
+        for is_set in [false, true] {
+            let mut registry = values::Registry::default();
+            let owner = registry.new_table(is_set, 0).unwrap();
+            let table = if is_set { set(&owner) } else { map(&owner) }.unwrap();
+            let initial = registry.storage_bytes();
+            let quota = crate::MAX_STRING_STORAGE_BYTES - initial;
+            let row = std::mem::size_of::<Entry>();
+            let key = Value::from(0u32);
+            let value = if is_set { Value::Undefined } else { Value::from(-0.0f32) };
+            assert!(registry.table_set_budgeted(table, &key, &value, |_| Some(quota - row + 1),
+                || panic!("reservation before the quota check")).is_err());
+            assert!(table.borrow().fresh());
+            assert_eq!(table.borrow().entries.capacity(), 0);
+            for i in 0..8u32 {
+                let item = if is_set || i == 0 { value.clone() } else { Value::from(f32::from_bits(0x7fc0_0000 + i)) };
+                // Force a physical retry at row two, then an exact quota
+                // charge for rows three, five, six and seven.
+                registry.table_set_hint(table, &Value::from(i), &item, quota - (i as usize + 1) * row, 1).unwrap();
+                let t = table.borrow();
+                let Entries::Compact { rows, keys: 5, values } = &t.entries else { panic!("expected compact u32 keys") };
+                assert_eq!(*values, if is_set { 0 } else { 9 });
+                assert_eq!(t.next_sequence, u64::from(i) + 1);
+                assert_eq!(t.charged_capacity(), i as usize + 1);
+                let entry = &rows[i as usize];
+                assert_eq!((entry.sequence, entry.key), (u64::from(i), i));
+                assert_eq!(entry.value, if is_set { 0 } else if i == 0 { (-0.0f32).to_bits() } else { 0x7fc0_0000 + i });
+            }
+            assert_eq!(registry.storage_bytes(), initial + 8 * row);
+        }
+    }
+
+    #[test]
     fn preallocated_dense_writes_keep_exact_charge_and_sequence_on_quota_failure() {
         let mut registry = values::Registry::default();
         let m = run(&mut registry, 160, &[]);
@@ -1902,10 +1949,10 @@ mod tests {
         let room = crate::MAX_STRING_STORAGE_BYTES - bytes;
         {
             let t = table.borrow();
-            assert!(t.reserved_dense_row(&key, &good).is_some());
-            assert!(t.reserved_dense_row(&Value::from(3i32), &good).is_none());
-            assert!(t.reserved_dense_row(&key, &Value::Null).is_none());
-            assert!(t.reserved_dense_row(&Value::from(4u32), &good).is_none());
+            assert!(t.dense_row(&key, &good).is_some());
+            assert!(t.dense_row(&Value::from(3i32), &good).is_none());
+            assert!(t.dense_row(&key, &Value::Null).is_none());
+            assert!(t.dense_row(&Value::from(4u32), &good).is_none());
         }
         assert!(registry.table_set(table, &key, &good, room).is_err());
         assert_eq!(table.borrow().next_sequence, 4);
