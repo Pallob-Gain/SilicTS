@@ -1210,14 +1210,16 @@ impl Machine<'_> {
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         // A scalar body contains no dynamic references. Grow the cached
         // owner bound by its exact charge, refreshing queues on each call.
-        let other = if active + bound + charge < MAX_STRING_STORAGE_BYTES * 3 / 4 {
+        let record = if let Some(record) = self.native.values.try_reserve_bounded_struct(
+            layout, active.saturating_add(bound), batch,
+        ) {
             self.retained_storage = self.retained_storage.map(|n| n + charge);
-            0
+            record
         } else {
             self.retained_storage = None;
-            active + self.native.non_value_storage_bytes()
+            let other = active.saturating_add(self.native.non_value_storage_bytes());
+            self.native.values.reserve_native_struct(layout, other, batch)?
         };
-        let record = self.native.values.reserve_native_struct(layout, other, batch)?;
         let address = record.init_address();
         self.assign(dst, Value::Heap(record))?;
         Ok(address)
@@ -2937,7 +2939,7 @@ impl Machine<'_> {
     fn interpret(&mut self) -> i32 {
         let mut pc = self.resume;
         #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
-        let mut pending: Option<(usize, usize, usize, usize)> = None;
+        let mut pending: Option<(usize, usize, usize, usize, usize)> = None;
         loop {
             if self.tick(self.function_id, pc) != OK {
                 return TRAP;
@@ -2945,6 +2947,27 @@ impl Machine<'_> {
             #[cfg(not(target_os = "espidf"))]
             self.release_interpreted(pc);
             let Instruction { opcode, a, b, c } = self.functions[self.function_id].code[pc];
+            // Follow actual interpreter executions independently of the
+            // proposed loans. Observe every retained receiver before its
+            // field read, after any release masks on the way into this PC.
+            #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+            let shadow_read = pending.and_then(|(start, temp, owner, key, shadow)| {
+                if start < pc && pc - start < 10 && a != owner {
+                    if opcode == 73 && b == temp && (1..=12).contains(&((c >> 16) & 255)) {
+                        if a == temp { pending = None; }
+                        let (current, present) = self.shadow_owner(owner)?;
+                        assert_eq!(current, key, "D7 changed owner before read");
+                        assert!(present > 1 && present <= shadow + 1, "D7 invalid retained count");
+                        assert_eq!(self.shadow_owner(temp), Some((key, present)), "D7 missing copy");
+                        return Some((start, temp, owner, key, present));
+                    }
+                    if a != temp && (opcode == 0 || opcode == 3 && b != temp && b != owner) {
+                        return None;
+                    }
+                }
+                pending = None;
+                None
+            });
             let status = match opcode {
                 14 => {
                     pc = c;
@@ -2977,9 +3000,10 @@ impl Machine<'_> {
                     #[cfg(not(target_os = "espidf"))]
                     let c = self.functions[self.function_id].move_operand(pc);
                     #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
-                    let before = if c == 0 && a != b && self.registers[a].is_none()
-                        && self.functions[self.function_id].code.get(pc + 1).is_some_and(|op|
-                            op.opcode == 73 && op.b == a && op.a != b && (1..=12).contains(&((op.c >> 16) & 255)))
+                    let before = if opcode == 3 && c == 0 && a != b && self.registers[a].is_none()
+                        && self.functions[self.function_id].code[pc + 1..].iter().take(9)
+                            .take_while(|op| matches!(op.opcode, 0 | 3 | 73))
+                            .any(|op| op.opcode == 73 && op.b == a && op.a != b && (1..=12).contains(&((op.c >> 16) & 255)))
                     {
                         self.shadow_owner(b)
                     } else { None };
@@ -2989,7 +3013,7 @@ impl Machine<'_> {
                         if let Some((key, shadow)) = before {
                             assert_eq!(self.shadow_owner(a), Some((key, shadow + 1)), "D7 retained copy");
                             assert_eq!(self.shadow_owner(b), Some((key, shadow + 1)), "D7 owner identity");
-                            pending = Some((a, b, key, shadow));
+                            pending = Some((pc, a, b, key, shadow));
                         }
                     }
                     status
@@ -3071,19 +3095,14 @@ impl Machine<'_> {
                 _ => self.trap(typed::panic::BAD_OPCODE),
             };
             #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
-            if opcode == 73 && status == OK {
-                if let Some((temp, owner, key, shadow)) = pending.take() {
-                    // A release mask can kill unrelated aliases on entry to
-                    // this block. Only compare sites with an intact owner.
-                    if let Some((current, count)) = self.shadow_owner(owner) {
-                        assert_eq!(current, key, "D7 changed owner");
-                        let extra = usize::from(a != temp);
-                        assert!(count > extra && count <= shadow + extra, "D7 invalid read count");
-                        if extra != 0 { assert_eq!(self.shadow_owner(temp), Some((key, count))); }
-                        eprintln!("D7 shadow function={} pc={} read={pc} present={} loaned={shadow} after={count}",
-                            self.function_id, pc - 1, shadow + 1);
-                    }
-                }
+            if let Some((start, temp, owner, key, present)) = shadow_read.filter(|_| status == OK) {
+                let (current, count) = self.shadow_owner(owner).expect("D7 lost owner");
+                assert_eq!(current, key, "D7 changed owner");
+                let extra = usize::from(a != temp);
+                assert!(count > extra && count <= present - 1 + extra, "D7 invalid read count");
+                if extra != 0 { assert_eq!(self.shadow_owner(temp), Some((key, count))); }
+                eprintln!("D7 shadow function={} pc={start} read={pc} present={present} loaned={} after={count}",
+                    self.function_id, present - 1);
             }
             if status == THROWN {
                 let function = &self.functions[self.function_id];

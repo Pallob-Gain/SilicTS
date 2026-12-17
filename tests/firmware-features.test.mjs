@@ -200,7 +200,14 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 	assert.equal(choose({ ...records, languageFeatures: ['packed-records'] }), 'retained');
 	assert.equal(choose({ ...records, languageFeatures: ['rooted-fields'] }), 'retained');
 	assert.equal(choose({ ...records, valueOperations: [22] }), 'retained');
-	for (const candidate of [scalar, data, records]) {
+	const storage = {
+		...records, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-storage-v1' },
+		languageFeatures: ['packed-records'], valueOperations: [5, 6, 9, 11, 162, 168],
+	};
+	assert.equal(choose(storage), fixed.cycleCollector);
+	assert.equal(choose({ ...storage, languageFeatures: [] }), 'retained');
+	assert.equal(choose({ ...storage, valueOperations: [22] }), 'retained');
+	for (const candidate of [scalar, data, records, storage]) {
 		assert.equal(choose({ ...candidate, valueOperations: [12, 13, 219, 225, 226, 235] }), fixed.cycleCollector);
 		for (const op of [220, 224, 236]) assert.equal(choose({ ...candidate, valueOperations: [op] }), 'retained');
 	}

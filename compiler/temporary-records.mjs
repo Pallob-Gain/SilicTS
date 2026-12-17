@@ -34,11 +34,11 @@ export function temporarySites(c, roots, uses, startupSuspends) {
 				continue;
 			}
 			if (!ts.isCallExpression(parent) || !ts.isIdentifier(parent.expression) ||
-				parent.arguments.length !== 1 || parent.arguments[0] !== id) break;
+				parent.arguments.length > 4 || !parent.arguments.includes(id)) break;
 			const statement = ts.findAncestor(parent, n => ts.isStatement(n) || ts.isFunctionLike(n) || ts.isClassLike(n));
 			if (statement?.parent === block && (ts.isExpressionStatement(statement) ||
 				ts.isReturnStatement(statement) || ts.isVariableStatement(statement)))
-				sites.set(root, { call: parent, aliases });
+				sites.set(root, { call: parent, position: parent.arguments.indexOf(id), aliases });
 			break;
 		}
 	}
@@ -58,7 +58,7 @@ export function bindTemporary(fn, decl) {
 		fn.async && fn !== c.asyncLanguage.startup || fn.local(decl.name) ||
 		heap.fieldCalls.has(site.call) || c.methodForwarders?.has(site.call)) return false;
 	const consumer = c.graph.functionDeclaration(site.call.expression);
-	const plan = prepare(fn, consumer, site.call, decl.initializer);
+	const plan = prepare(fn, consumer, site.call, decl.initializer, site.position);
 	if (!plan || (fn.temporaryInputs ?? 0) + plan.inputs.length > 16) return false;
 	const callee = c.asyncLanguage.function(fn, consumer, site.call);
 	if (!available(callee)) return false;
@@ -74,12 +74,15 @@ export function inlineTemporary(fn, callee, consumer, call) {
 	const deferred = fn.temporaryCalls?.get(call);
 	if (deferred) return emitTerms(fn, deferred);
 	if (!fn.compiler.machineFields || fn.fixedRegisters || fn.pure ||
-		!fn.loops.length || !available(callee) || call.arguments.length !== 1) return;
-	const plan = prepare(fn, consumer, call, call.arguments[0]);
-	if (plan) return emitTerms(fn, plan.bind(callee));
+		!fn.loops.length || !available(callee) || call.arguments.length > 4) return;
+	for (const [position, arg] of call.arguments.entries()) {
+		if (!ts.isCallExpression(arg) && !ts.isNewExpression(arg) && !ts.isObjectLiteralExpression(arg)) continue;
+		const plan = prepare(fn, consumer, call, arg, position);
+		if (plan) return emitTerms(fn, plan.bind(callee));
+	}
 }
 
-function prepare(fn, consumer, call, arg) {
+function prepare(fn, consumer, call, arg, position) {
 	const c = fn.compiler, heap = c.machineFields;
 	if (!plain(call, consumer) || consumer.body.statements.length > 5) return;
 	const direct = ts.isNewExpression(arg) || ts.isObjectLiteralExpression(arg);
@@ -100,7 +103,7 @@ function prepare(fn, consumer, call, arg) {
 		: heap.inputs.get(init);
 	if (!inputs || inputs.length !== shape.length || !object &&
 		(inputs.length !== init.arguments?.length || inputs.some((v, i) => v !== init.arguments[i]))) return;
-	const parameter = c.resolveSymbol(consumer.parameters[0].name);
+	const parameter = c.resolveSymbol(consumer.parameters[position].name);
 	const body = consumer.body.statements, last = body.at(-1);
 	if (!parameter || !last || !ts.isReturnStatement(last) || !last.expression) return;
 	const result = last.expression, kind = machineFieldKind(c, result);
@@ -118,6 +121,20 @@ function prepare(fn, consumer, call, arg) {
 		(c.checker.isTypeAssignableTo(c.checker.getTypeAtLocation(node), string) ? 13 : 0);
 	const sources = direct ? inputs : arg.arguments;
 	const fields = new Map(), locals = new Map(), terms = [], literals = new Set();
+	// Flatten one private receiver in place. All other parameters must be
+	// scalar or immutable strings with independently matching storage tags.
+	const operands = [...call.arguments];
+	operands.splice(position, 1, ...sources);
+	if (operands.length > 8) return;
+	for (const [i, p] of consumer.parameters.entries()) {
+		if (i === position) continue;
+		const input = call.arguments[i], symbol = c.resolveSymbol(p.name);
+		const type = c.machine.report.bindings.get(p);
+		const tag = tagOf(p.name, false) || (type && (c.machine.kind(type) || 10));
+		if (!symbol || !tag || tag < 0 || tagOf(input) !== tag) return;
+		const index = i < position ? i : i + sources.length - 1;
+		locals.set(symbol, text(input) ?? { tag, index });
+	}
 	function text(node) {
 		if (!ts.isStringLiteralLike(node)) return;
 		literals.add(node);
@@ -127,14 +144,14 @@ function prepare(fn, consumer, call, arg) {
 		const input = inputs[i];
 		if (tagOf(input) !== tag) return;
 		let value;
-		if (direct) value = text(input) ?? { tag, index: i };
+		if (direct) value = text(input) ?? { tag, index: position + i };
 		else if (ts.isIdentifier(input)) {
 			// A factory may reorder or repeat its arguments. Never bypass a
 			// conversion at the second (constructor or property) boundary.
 			const symbol = c.resolveSymbol(input);
 			const index = factory.parameters.findIndex(p => c.resolveSymbol(p.name) === symbol);
 			if (!symbol || index < 0 || tagOf(input, false) !== tag || tagOf(sources[index]) !== tag) return;
-			value = text(sources[index]) ?? { tag, index };
+			value = text(sources[index]) ?? { tag, index: position + index };
 		} else if (ts.isNumericLiteral(input)) {
 			value = { tag, expr: input };
 			terms.push(value);
@@ -220,20 +237,30 @@ function prepare(fn, consumer, call, arg) {
 		}
 		for (const literal of literals) c.checkStringLiteral(literal.text, literal);
 		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
-		const args = sources.map((n, i) => {
+		// A named producer runs at its declaration. For inline producers,
+		// preserve left-to-right evaluation across the flattened call. Even
+		// unused arguments run, and later effects cannot change earlier reads.
+		const deferred = arg !== call.arguments[position];
+		function capture(n, last) {
 			if (literals.has(n)) return;
 			const value = ts.isShorthandPropertyAssignment(n.parent) ? c.libraryLanguage.shorthand(fn, n.parent) : fn.expression(n);
-			if (arg === call.arguments[0] && i === sources.length - 1) return value;
+			if (last) return value;
 			const slot = fn.register(n);
 			fn.emit(OP.MOVE, slot, value, 0, n);
 			return slot;
-		});
-		return { args, terms };
+		}
+		const saved = deferred && sources.map(n => capture(n, false));
+		function argumentsAtCall() {
+			return operands.map((n, i) => saved && i >= position && i < position + saved.length
+				? saved[i - position] : capture(n, i === operands.length - 1));
+		}
+		return { argumentsAtCall, terms };
 	}
 	return { inputs: sources, bind };
 }
 
-function emitTerms(fn, { args, terms }) {
+function emitTerms(fn, { argumentsAtCall, terms }) {
+	const args = argumentsAtCall();
 	// Lower real numeric expressions (including field and return conversions)
 	// at the consumer call. Each statement sees only preceding definitions.
 	const previous = fn.expressionValues, checked = new Map(), values = new Map(previous);

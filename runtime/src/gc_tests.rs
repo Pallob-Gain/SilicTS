@@ -1444,6 +1444,61 @@ fn gc_record_graph_includes_initializers_branches_aliases_and_all_functions() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_record_storage_proof_follows_copies_and_rejects_hidden_back_edges() {
+    use crate::record_layout::{Layout, LayoutRef};
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::{Dyn, Number};
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    let layout = Layout::new(vec![("child".into(), 13), ("x".into(), 6)]).unwrap();
+    p.constants = vec![Value::Null, Value::Number(0.0),
+        Value::RecordLayout(LayoutRef::new(layout)), Value::String("child".into())];
+    let mut f = function(vec![
+        op(55, 0, 5, 0), op(0, 1, 0, 0), op(0, 2, 0, 0), op(0, 3, 1, 0),
+        op(72, 4, 2, (3 << 16) | 1), op(3, 5, 4, 0),
+        op(15, 3, 0, 8), op(3, 5, 4, 0), op(65, 0, 0, 0),
+        op(82, 0, 3, 5), op(16, 0, 0, 0),
+    ], 6);
+    f.register_reps = Some(Box::new([Dyn, Dyn, Dyn, Number, Dyn, Dyn]));
+    p.functions = vec![f.clone()];
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-storage-v1"));
+    for (index, bad) in [
+        (1, op(3, 1, 0, 0)), // prototype is a container
+        (2, op(3, 2, 0, 0)), // record contains the array
+        (7, op(3, 5, 0, 0)), // receiver alias on the fallthrough path
+        (7, op(74, 0, 4, (1 << 24) | (13 << 16) | 3)), // back edge via field
+        (9, op(82, 0, 3, 0)), // array contains itself
+    ] {
+        p.functions[0] = f.clone();
+        p.functions[0].code[index] = bad;
+        assert_eq!(p.collector_proof_kind(), None, "rejected {bad:?}");
+    }
+    p.functions[0] = f.clone();
+    p.functions[0].handlers.push(crate::Handler { start: 5, end: 7, catch_pc: 8, register: 5 });
+    assert_eq!(p.collector_proof_kind(), None);
+    p.functions[0] = f.clone();
+    p.functions[0].arity = 6; // parameters have an independent origin
+    assert_eq!(p.collector_proof_kind(), None);
+    for (alloc, store) in [
+        (op(37, 0, 65535, 0), op(39, 0, 1, 0)),
+        (op(55, 0, 5, 0), op(55, 2, 6, 2 << 16)),
+        (op(55, 0, 160, 0), op(55, 0, 162, 3 << 16)),
+        (op(55, 0, 167, 0), op(55, 2, 168, 2 << 16)),
+    ] {
+        p.functions[0] = f.clone();
+        let body = &mut p.functions[0];
+        body.code[0] = alloc;
+        body.code[8] = op(3, 1, 5, 0);
+        body.code[9] = store;
+        assert_eq!(p.collector_proof_kind(), Some("acyclic-storage-v1"), "{store:?}");
+        p.functions[0].code[8] = op(3, 1, 0, 0);
+        assert_eq!(p.collector_proof_kind(), None);
+    }
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_data_proof_checks_every_stored_owner_across_function_boundaries() {
     use crate::tests::{function, instruction as op};
     use crate::typed::Rep::{Dyn, Number, String as Text};

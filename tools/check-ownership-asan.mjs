@@ -100,7 +100,17 @@ function conditional(x:i32,y:i32):i32 {
 	p={x:y,y:x};
 	return sum+p.x-y;
 }
-console.log(inspect(17,25), mixed(17,25,'clock'), repeat(17,25), conditional(17,25), conditional(-1,25));
+// An inlined two-field record argument snapshots its receiver, then
+// evaluates a scalar argument before issuing both checked field reads.
+interface Pair { x:i32; y:i32; }
+function sumPair(p:Pair, extra:i32):i32 { return p.x+p.y+extra; }
+function grouped(x:i32,y:i32):i32 {
+	let p={x,y};
+	const alias=p;
+	const result=sumPair(p,4);
+	return alias===p ? result : 0;
+}
+console.log(inspect(17,25), mixed(17,25,'clock'), repeat(17,25), conditional(17,25), conditional(-1,25), grouped(17,25));
 `;
 // Insert one extra checked, read-only probe for each actual loan. The
 // scalar helper itself is in Rust. Instrumenting the caller's stack slot
@@ -137,7 +147,7 @@ function frames(run) {
 	assert.equal(result.length, 11);
 	for (const frame of result) {
 		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-		assert.deepEqual(frame.logs, ['42 -8 84 84 25']);
+		assert.deepEqual(frame.logs, ['42 -8 84 84 25 46']);
 	}
 }
 try {
@@ -163,11 +173,20 @@ try {
 		const id = lifetime.functions.find(fn => fn.name === name)?.id;
 		assert.ok(id >= 0 && selected.some(([, fn]) => Number(fn) === id), 'No exercised loan for ' + name);
 	}
+	const grouped = lifetime.functions.find(fn => fn.name === 'grouped');
+	const groupedReads = new Map();
 	for (const [site, fn, read, owner] of selected) {
+		const pc = Number(/ pc=(\d+) /.exec(site)[1]);
 		assert.ok(lifetime.functions[fn].borrowCandidates.some(candidate =>
-			candidate.pc + 1 === Number(read) && candidate.read === Number(read) &&
+			candidate.pc === pc && candidate.read === Number(read) &&
 			candidate.owner === Number(owner)), 'No independent liveness evidence for ' + site);
+		if (Number(fn) === grouped?.id) {
+			if (!groupedReads.has(pc)) groupedReads.set(pc, new Set());
+			groupedReads.get(pc).add(Number(read));
+		}
 	}
+	assert.ok([...groupedReads].some(([pc, reads]) => reads.size >= 2 && Math.min(...reads) > pc + 1),
+		'Missing a verified receiver with scalar setup and multiple distinct field reads');
 	const interpreted = capture(join(release, 'uvm-runtime.exe'), ['check.uvm'], input);
 	frames(interpreted);
 	const expectedCounts = new Map();

@@ -41,12 +41,20 @@ bindings and widget or peripheral callbacks.
 
 A third host proof, `acyclic-records-v1`, also permits assigning one packed
 record to a traced field of another. It tracks allocations and copies within
-each basic block, then builds a graph of possible edges between record layouts
+each basic block. At a join it retains only origins that agree for every
+definition, including back edges and implicit parameter and exception
+writes. The host then builds a graph of possible edges between layouts
 across all retained functions. Constructor inputs include the prototype and
 all field values. The graph must be acyclic. Unknown stored references,
 unresolved branch inputs and edges back to the same layout keep collection
-enabled. Other stores must still satisfy the data proof. The graph is never
-built or stored on the MCU.
+enabled.
+
+The `acyclic-storage-v1` proof also permits storing these records in
+ordinary array slots, Map keys and values, Set entries and cells. The host
+checks all constructor inputs and traced writes, including on cold paths.
+No record in the graph can lead back to a container. A generic property
+assignment cannot use this exception because its receiver may itself be
+a record. These proofs add no graph or traversal to the MCU.
 
 The desktop skips collection for an owner with this proof. Fixed ABI v10
 firmware can report `omitted-acyclic-v1` in `firmware.json`. The builder

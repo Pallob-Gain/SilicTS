@@ -1,6 +1,6 @@
 // SilicTS checked receiver borrows. Project license not selected.
 //
-// The package liveness proof proposes a move and its single read. This
+// The package liveness proof proposes a move and its final read. This
 // independent verifier reasons about physical slots in the emitted AOT IR.
 // Neither proof accepts a source declaration or any wire annotation as a loan.
 use super::{Function, Operation};
@@ -102,23 +102,35 @@ fn interval(f: &Function, pc: usize) -> Option<(usize, usize, bool)> {
 // even when the logical value would die much earlier.
 fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
     if f.is_async || f.is_generator || f.rest_index.is_some() || !f.handlers.is_empty()
-        || read != pc.checked_add(1)?
+        || !f.suspensions.is_empty() || !(1..=9).contains(&read.checked_sub(pc)?)
     {
         return None;
     }
     let Operation::Value { opcode: 3, a: temp, b: owner, c: 0 } = f.blocks.get(pc)?.operation else {
         return None;
     };
-    let Operation::Value { opcode: 73, a, b, c } = f.blocks.get(read)?.operation else {
-        return None;
-    };
     let (first, end, entry) = interval(f, pc)?;
-    if pc == first || read >= end || b != temp || temp == owner || temp < f.arity || temp >= f.registers || owner >= f.registers
-        || a == owner || !(1..=12).contains(&((c >> 16) & 255))
-        || released(f, pc, owner) || released(f, read, owner) || released(f, read, temp)
+    if pc == first || read >= end || temp == owner || temp < f.arity
+        || temp >= f.registers || owner >= f.registers || released(f, pc, owner)
         || !fresh(f, first, pc, owner)
     {
         return None;
+    }
+    // Reconstruct the full read set before changing anything. Allow only
+    // checked scalar loads and verified scalar argument setup. A ref-valued
+    // MOVE, even from another register, could transfer an alias of the root.
+    for block in &f.blocks[pc + 1..=read] {
+        if released(f, block.pc, owner) || released(f, block.pc, temp) { return None; }
+        let last = block.pc == read;
+        let scalar = |r| r != owner && r != temp && r < f.registers && f.storage_free(r);
+        match block.operation {
+            Operation::Value { opcode: 73, a, b, c }
+                if b == temp && (1..=12).contains(&((c >> 16) & 255))
+                    && a != owner && a < f.registers && (last || scalar(a)) => {}
+            Operation::Value { opcode: 0, a, .. } if !last && scalar(a) => {}
+            Operation::Value { opcode: 3, a, b, c: 0 } if !last && scalar(a) && scalar(b) => {}
+            _ => return None,
+        }
     }
     // A previous definition may have a destructor. Only a proven release
     // at this exact entry may clear such a slot before its omitted write.
@@ -126,7 +138,7 @@ fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
         return None;
     }
     let loan = Loan { owner, temp };
-    if a == temp { return Some(loan); }
+    if writes_slot(f.blocks[read].operation, temp) { return Some(loan); }
     for block in &f.blocks[read + 1..end] {
         if released(f, block.pc, temp) && !released(f, block.pc, owner) { return Some(loan); }
         if released(f, block.pc, owner) { return None; }
@@ -147,17 +159,19 @@ pub(super) fn apply(id: usize, f: &mut Function, candidates: &[(usize, usize)]) 
     // Check later aliases first so an omitted later MOVE cannot hide an
     // earlier loan's physical expiry. Bound work on hostile large bodies.
     if f.blocks.len() > 4096 { return 0; }
-    for &(pc, read) in candidates.iter().take(128).rev() {
-        let Some(Loan { owner, .. }) = verify(f, pc, read) else { continue };
-        let Operation::Value { b, c, .. } = &mut f.blocks[read].operation else { unreachable!() };
-        let operand = *c & 0xffffff;
-        *b = owner;
+    for &(pc, last) in candidates.iter().take(128).rev() {
+        let Some(Loan { owner, .. }) = verify(f, pc, last) else { continue };
+        for block in &mut f.blocks[pc + 1..=last] {
+            if let Operation::Value { opcode: 73, b, c: _operand, .. } = &mut block.operation {
+                *b = owner;
+                #[cfg(feature = "ownership-audit")]
+                eprintln!("D7 borrow function={id} pc={pc} read={} owner={owner} operand={}",
+                    block.pc, *_operand & 0xffffff);
+            }
+        }
         // ProvenUnwrap is an existing charged no-op. Preserve the original
         // block, instruction budget, source position and all release rows.
         f.blocks[pc].operation = Operation::ProvenUnwrap;
-        let _ = operand;
-        #[cfg(feature = "ownership-audit")]
-        eprintln!("D7 borrow function={id} pc={pc} read={read} owner={owner} operand={operand}");
         count += 1;
     }
     count
@@ -194,6 +208,68 @@ mod tests {
         assert_eq!(f.blocks[1].operation, Operation::ProvenUnwrap);
         assert_eq!(f.blocks[2].operation, value(73, 2, 0, 6 << 16));
         assert_eq!(f.blocks.iter().map(|b| b.pc).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    fn span() -> Function {
+        let mut f = fixture();
+        f.verified_tags = vec![None, None, Some(11), Some(11)];
+        for (pc, operation) in [
+            (2, value(0, 3, 0, 0)),
+            (4, value(3, 3, 2, 0)),
+            (5, value(73, 2, 1, (6 << 16) | 1)),
+        ] {
+            f.blocks.insert(pc, Block { pc, operation, catch: None });
+        }
+        for (pc, block) in f.blocks.iter_mut().enumerate() { block.pc = pc; }
+        f
+    }
+
+    #[test]
+    fn one_copy_can_feed_several_reads_with_scalar_setup() {
+        let mut f = span();
+        assert_eq!(apply(0, &mut f, &[(1, 5)]), 1);
+        assert_eq!(f.blocks[1].operation, Operation::ProvenUnwrap);
+        assert_eq!(f.blocks[2].operation, value(0, 3, 0, 0));
+        assert_eq!(f.blocks[3].operation, value(73, 2, 0, 6 << 16));
+        assert_eq!(f.blocks[4].operation, value(3, 3, 2, 0));
+        assert_eq!(f.blocks[5].operation, value(73, 2, 0, (6 << 16) | 1));
+        let mut f = span();
+        f.blocks[5].operation = value(73, 1, 1, 6 << 16);
+        f.blocks[6].operation = Operation::Return { register: 1 };
+        assert_eq!(apply(0, &mut f, &[(1, 5)]), 1);
+        assert_eq!(f.blocks[5].operation, value(73, 1, 0, 6 << 16));
+    }
+
+    #[test]
+    fn reject_the_whole_span_on_a_mutated_read_setup_or_release() {
+        for (pc, changed) in [
+            (2, value(0, 0, 0, 0)), (2, value(0, 1, 0, 0)),
+            (3, value(73, 1, 1, 6 << 16)), (3, value(73, 2, 0, 6 << 16)),
+            (3, value(73, 2, 1, 13 << 16)), (3, value(74, 2, 1, 6 << 16)),
+            (4, value(3, 3, 1, 0)), (4, value(3, 3, 0, uvm_runtime::aot::MOVE_OWNED)),
+            (4, Operation::Poll), (4, Operation::Call { target: 0, destination: 2, arguments: 0 }),
+            (5, value(0, 3, 0, 0)), (5, value(73, 0, 1, 6 << 16)),
+            (6, Operation::Jump { target: 4 }),
+        ] {
+            let mut f = span();
+            f.blocks[pc].operation = changed;
+            assert_eq!(apply(0, &mut f, &[(1, 5)]), 0, "{changed:?}");
+            assert_eq!(f.blocks[1].operation, value(3, 1, 0, 0));
+            assert_eq!(f.blocks[pc].operation, changed);
+        }
+        for pc in 2..=5 {
+            for dead in [1, 2] {
+                let mut f = span();
+                f.releases.push(uvm_runtime::aot::SuspendMask { pc, dead, first: 0 });
+                assert!(verify(&f, 1, 5).is_none());
+            }
+        }
+        let mut f = span();
+        assert!(verify(&f, 1, 3).is_none()); // omitted second receiver use
+        f.verified_tags[3] = Some(3); // string setup is never passive
+        assert!(verify(&f, 1, 5).is_none());
+        f.verified_tags[3] = None;
+        assert!(verify(&f, 1, 5).is_none());
     }
 
     #[test]

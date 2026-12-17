@@ -1195,6 +1195,33 @@ impl Registry {
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline]
+    pub(super) fn try_reserve_bounded_struct(
+        &mut self, layout: &super::record_layout::LayoutRef, used: usize, batch: bool,
+    ) -> Option<super::typed::heap::ObjRef> {
+        // The owner supplies the full retained upper bound including this
+        // registry, registers, and current external queues. One comparison
+        // proves both budget and byte-pressure headroom. A sealed scalar
+        // allocation cannot add any other payload or form a cycle.
+        let charge = super::typed::heap::charge(layout);
+        if used.saturating_add(charge) >= MAX_STRING_STORAGE_BYTES * 3 / 4
+            || layout.mixed() || self.exact_growth() || self.json_storage_bound.get().is_some()
+        {
+            return None;
+        }
+        let slots = self.container_slots();
+        if slots >= MAX_CONTAINERS { return None; }
+        debug_assert!(used >= self.scan_storage_bytes());
+        // A subsequent unrelated growth must see all published charges.
+        // Keep the periodic refresh due for that growth even after a long
+        // run of scalar stores whose owner bound already proved room.
+        self.storage_bound.set(self.storage_bound.get().map(|n| n.saturating_add(charge)));
+        self.bound_growths.set(self.bound_growths.get().saturating_add(1));
+        self.note_container_pressure(slots);
+        Some(self.heap.reserve_for(layout, batch))
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn reserve_native_struct(
         &mut self, layout: &super::record_layout::LayoutRef, other: usize, batch: bool,
     ) -> Result<super::typed::heap::ObjRef> {
@@ -5353,6 +5380,57 @@ mod tests {
                 .unwrap(),
             n(2.0)
         );
+    }
+
+    #[test]
+    fn bounded_scalar_publication_tracks_pressure_refresh_and_exact_fallback() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let scalar = LayoutRef::new(Layout::new(vec![("x".into(), 6)]).unwrap());
+        let mixed = LayoutRef::new(Layout::new(vec![("x".into(), 6), ("text".into(), 13)]).unwrap());
+        let charge = crate::typed::heap::charge(&scalar);
+        let mut r = Registry::default();
+        let mut used = r.storage_bound();
+        let mut bodies = Vec::new();
+        r.storage_scans.set(0);
+        for _ in 0..usize::from(BOUND_REFRESH) + 1 {
+            bodies.push(r.try_reserve_bounded_struct(&scalar, used, true).unwrap());
+            used += charge;
+        }
+        assert_eq!(r.storage_scans.get(), 0);
+        assert_eq!(r.storage_bound(), used);
+        assert!(!r.gc_requested.get());
+        assert!(r.try_reserve_bounded_struct(&mixed, used, true).is_none());
+        assert!(r.try_reserve_bounded_struct(&scalar, usize::MAX, true).is_none());
+        let pressure = MAX_STRING_STORAGE_BYTES * 3 / 4;
+        assert!(r.try_reserve_bounded_struct(&scalar, pressure - charge, true).is_none());
+        assert_eq!(r.storage_bound(), used);
+        r.check_growth(0, 0).unwrap();
+        assert_eq!(r.storage_scans.get(), 1);
+        let remaining = MAX_STRING_STORAGE_BYTES - used - charge;
+        assert!(r.reserve_native_struct(&scalar, remaining + 1, true).is_err());
+        assert_eq!(r.storage_bytes(), used);
+        let last = r.reserve_native_struct(&scalar, remaining, true).unwrap();
+        assert!(r.gc_requested.get());
+        drop((bodies, last));
+        assert_eq!(r.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn bounded_scalar_publication_preserves_the_container_limit() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 6)]).unwrap());
+        let mut r = Registry::default();
+        let mut bodies = Vec::new();
+        for _ in 0..MAX_CONTAINERS {
+            bodies.push(r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).unwrap());
+        }
+        assert!(r.gc_requested.get());
+        assert!(r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).is_none());
+        assert!(r.reserve_native_struct(&layout, 0, true).unwrap_err().contains("limit exceeded"));
+        drop(bodies.pop());
+        assert!(r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).is_some());
+        drop(bodies);
+        assert_eq!(r.storage_bytes(), 0);
     }
 
     #[test]

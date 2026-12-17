@@ -110,7 +110,10 @@ impl super::Package {
                 for op in &f.code {
                     if acyclic_data_instruction(self, f, op) { continue; }
                     data = false;
-                    if op.opcode != 74 || (op.c >> 16) & 255 != 13 {
+                    if !matches!(op.opcode, 39 | 82)
+                        && !(op.opcode == 55 && matches!(op.b, 6 | 9 | 11 | 162 | 168))
+                        && !(op.opcode == 74 && (op.c >> 16) & 255 == 13)
+                    {
                         records = false;
                         break;
                     }
@@ -124,16 +127,53 @@ impl super::Package {
     }
 }
 
-// Whole-package type graph for writes between packed records. All other
-// operations obey the data proof. Thus any new cycle must include one of
-// these writes. Account for every constructor input (even the prototype
-// and scalar fallback inputs), and conservatively merge all allocations
-// using the same layout. No compiler-provided escape or type hint is used.
+// Record origins crossing a control-flow join must agree for every writer,
+// including cold arms, back edges and implicit parameter/catch definitions.
+// A bounded number of rounds propagates copies. Unresolved chains are
+// unknown, never optimistic. A local assignment can still refine a slot
+// until the next alternate entry.
+#[cfg(not(target_os = "espidf"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin { Unknown, Leaf, Record(usize) }
+
+#[cfg(not(target_os = "espidf"))]
+fn stable_origins(f: &super::Function) -> Option<Vec<Origin>> {
+    use Origin::*;
+    let mut known = vec![Unknown; f.registers];
+    for _ in 0..4 {
+        let mut defs = vec![None; f.registers];
+        defs.get_mut(..f.arity)?.fill(Some(Unknown));
+        for handler in &f.handlers { *defs.get_mut(handler.register)? = Some(Unknown); }
+        for op in &f.code {
+            let Some(dst) = super::writes(op) else { continue; };
+            let source = match op.opcode {
+                0 => Leaf,
+                3 | 69 => *known.get(op.b)?,
+                72 => Record(op.b),
+                _ => Unknown,
+            };
+            let slot = defs.get_mut(dst)?;
+            if *slot.get_or_insert(source) != source { *slot = Some(Unknown); }
+        }
+        let mut changed = false;
+        for (slot, def) in known.iter_mut().zip(defs) {
+            let next = def.unwrap_or(Unknown);
+            changed |= *slot != next;
+            *slot = next;
+        }
+        if !changed { break; }
+    }
+    Some(known)
+}
+
+// Only a verified array, cell, Map or Set can acquire a non-scalar
+// storage edge here. Every target must be a record whose entire reachable
+// subgraph consists of records and leaves. In particular a record cannot
+// point back to any of these containers, even through its prototype.
 #[cfg(not(target_os = "espidf"))]
 fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
-    #[derive(Clone, Copy)]
-    enum Origin { Unknown, Leaf, Record(usize) }
     use Origin::*;
+    let mut storage = false;
     let constants = package.constants();
     let mut edges = vec![Vec::new(); constants.len()];
     let mut incoming = vec![0usize; constants.len()];
@@ -154,20 +194,23 @@ fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
     for f in &package.functions {
         let slots = f.register_reps.as_deref().filter(|r| r.len() == f.registers)?;
         let mut origins = vec![Unknown; f.registers];
-        // Forget reaching definitions at every possible alternate entry.
-        // Calls cannot change caller registers. A field read, parameter,
-        // capture or returned object never establishes an origin.
         let mut entries = vec![false; f.code.len()];
         for op in &f.code {
             if matches!(op.opcode, 14 | 15) { *entries.get_mut(op.c)? = true; }
         }
         for handler in &f.handlers { *entries.get_mut(handler.catch_pc)? = true; }
+        let stable = if entries.contains(&true) { stable_origins(f)? } else { Vec::new() };
         for (pc, op) in f.code.iter().enumerate() {
-            if entries[pc] { origins.fill(Unknown); }
+            if entries[pc] { origins.copy_from_slice(&stable); }
             let read = |r: usize| match slots.get(r) {
                 Some(rep) if rep.managed() => origins.get(r).copied().unwrap_or(Unknown),
                 Some(_) => Leaf,
                 None => Unknown,
+            };
+            let mut store = |reg| match read(reg) {
+                Record(_) => { storage = true; Some(()) }
+                Leaf => Some(()),
+                Unknown => None,
             };
             let result = match op.opcode {
                 // The package predicate allows only scalar or immutable
@@ -180,6 +223,15 @@ fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
                     if inputs.len() != layout.len() + 1 { return None; }
                     for input in inputs { edge(op.b, read(input))?; }
                     Record(op.b)
+                }
+                39 => { store(op.b)?; Unknown }
+                82 => { store(op.c)?; Unknown }
+                55 if matches!(op.b, 6 | 9 | 11 | 162 | 168) => {
+                    let skip = if op.b == 11 { 3 } else { 1 };
+                    let args = super::arguments(op.c, f.registers)?;
+                    if args.len() < skip { return None; }
+                    for source in args.skip(skip) { store(source)?; }
+                    Unknown
                 }
                 74 if (op.c >> 16) & 255 == 13 => {
                     let source = read(op.a);
@@ -204,7 +256,11 @@ fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
             if incoming[target] == 0 { ready.push(target); }
         }
     }
-    incoming.iter().all(|n| *n == 0).then_some("acyclic-records-v1")
+    incoming.iter().all(|n| *n == 0).then_some(if storage {
+        "acyclic-storage-v1"
+    } else {
+        "acyclic-records-v1"
+    })
 }
 
 // With ordinary containers, new owners may reference only earlier values.

@@ -170,3 +170,46 @@ test('a later factory argument cannot change the earlier value snapshot', t => {
 	assert.deepEqual(emitted(text).names, ['startup']);
 	return compareTyped(t, text, ['608'], () => {});
 });
+
+const weighted = `
+class Reading { constructor(public n:int,public name:string) {} }
+function makeReading(n:int, name:string) { return new Reading(n,name); }
+function score(scale:int,row:Reading,bias:u8, tail:string) {
+	const before=row.name;
+	row.name=tail;
+	row.n=row.n+2;
+	return before.length*100 + row.n*scale + row.name.length+bias;
+}
+let cursor=1;
+for(let i=0;i<2;++i) {
+	console.log(score(cursor,makeReading(++cursor,'ab'),++cursor+255,'xyz'));
+	const row=makeReading(++cursor,'ab');
+	const alias=row;
+	++cursor;
+	console.log(score(cursor,alias,++cursor+255,'xyz'));
+}
+`;
+
+test('a private receiver between scalar arguments stays in slots across calls', t => {
+	const plain = weighted.replace('class Reading { constructor(public n:int,public name:string) {} }',
+		'interface Reading { n:int; name:string; }').replace('return new Reading(n,name);', 'return {n,name};');
+	const direct = weighted.replace(/function makeReading.*\n/, '').replaceAll('makeReading(', 'new Reading(');
+	for (const text of [weighted, plain, direct]) {
+		const { names, code } = emitted(text);
+		assert.deepEqual(names, ['startup']);
+		for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.CALL, OP.SEQ_OP]) assert.ok(!code.includes(op));
+	}
+	// Inline scale is read before the producer. A deferred scale sees the
+	// increment after the declaration. The following argument wraps to u8.
+	return compareTyped(t, weighted, ['209', '238', '264', '323'], () => {});
+});
+
+test('a second owner, mutable alias, default or branching consumer keeps the call', () => {
+	for (const text of [
+		weighted.replace('tail:string', 'tail:Reading').replace('row.name=tail', 'row.name=tail.name')
+			.replaceAll("'xyz'", "makeReading(cursor,'xyz')"),
+		weighted.replace('const alias=row;', 'const alias=row; row.name="mutated";'),
+		weighted.replace('scale:int', 'scale:int=1'),
+		weighted.replace('const before=row.name;', 'if (bias===2) console.log(row.n); const before=row.name;'),
+	]) assert.ok(emitted(text).names.includes('score'));
+});

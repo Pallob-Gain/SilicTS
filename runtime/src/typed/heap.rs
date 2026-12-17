@@ -39,15 +39,48 @@ struct Descriptor {
     layout: LayoutRef,
     totals: Rc<Totals>,
     #[cfg(feature = "reuse-scalar-block")]
-    base: usize,
+    base: u16,
+    #[cfg(feature = "reuse-scalar-block")]
+    slot: u16,
 }
 
-// Sites publishing directly into an array can amortize one allocator call
-// across four bodies. The per-slot descriptors are shared by every page
-// of this layout, so ObjRef is still three machine words. A weak cursor
-// owns no live records and never makes a released identity reachable.
+// For dense stores, amortize a system heap allocation across eight bodies.
+// Keep the four-live-record warmup so short-lived temporaries stay separate.
+// Descriptors are shared across pages. ObjRef stays three machine words and
+// the weak cursor cannot extend a record's lifetime.
 #[cfg(feature = "reuse-scalar-block")]
-const GROUP: usize = 4;
+const GROUP: usize = 8;
+#[cfg(feature = "reuse-scalar-block")]
+const WARM_LIVE: usize = 4;
+
+// A page starts with one native-width alias count per slot. The payload
+// starts on a whole word even on 32-bit targets. Charge the same logical
+// quota per identity as for independently allocated records.
+#[cfg(feature = "reuse-scalar-block")]
+const HEADER_WORDS: usize = GROUP * std::mem::size_of::<usize>() / 8;
+#[cfg(feature = "reuse-scalar-block")]
+const _: () = {
+    assert!(std::mem::size_of::<[usize; GROUP]>() == HEADER_WORDS * 8);
+    assert!(std::mem::align_of::<usize>() <= std::mem::align_of::<u64>());
+    assert!(HEADER_WORDS + GROUP * 64 <= u16::MAX as usize);
+};
+
+#[cfg(feature = "reuse-scalar-block")]
+impl Descriptor {
+    #[inline]
+    fn aliases<'a>(&self, words: &'a [Cell<u64>]) -> &'a Cell<usize> {
+        const PER_WORD: usize = 8 / std::mem::size_of::<usize>();
+        let slot = usize::from(self.slot);
+        debug_assert!(usize::from(self.base) >= HEADER_WORDS && slot < GROUP);
+        let word = &words[slot / PER_WORD];
+        // SAFETY: This aligned header word is exactly PER_WORD usize cells.
+        // Only these disjoint counters access it while the page is live.
+        // Each is initialized before its first read. Each alias owns a page
+        // Rc, so no per-slot count can exceed the Rc's usize count.
+        let counts = unsafe { &*word.as_ptr().cast::<[Cell<usize>; PER_WORD]>() };
+        &counts[slot % PER_WORD]
+    }
+}
 
 // Worst case after a dense array is pruned to one survivor per page.
 // This is a limit on potential waste, never an up-front allocation.
@@ -64,10 +97,11 @@ struct Batch {
 #[cfg(feature = "reuse-scalar-block")]
 impl Batch {
     fn new(d: &Rc<Descriptor>) -> Self {
-        let stride = charge(&d.layout) / 8;
+        let stride = d.layout.byte_len() / 8;
         Self {
             slots: std::array::from_fn(|index| Rc::new(Descriptor {
-                layout: d.layout.clone(), totals: d.totals.clone(), base: index * stride + 1,
+                layout: d.layout.clone(), totals: d.totals.clone(),
+                base: (HEADER_WORDS + index * stride) as u16, slot: index as u16,
             })),
             current: std::rc::Weak::<[Cell<u64>; 0]>::new(),
             next: GROUP,
@@ -82,7 +116,7 @@ impl Batch {
         {
             return None;
         }
-        let words = totals.words(GROUP * size / 8);
+        let words = totals.words(HEADER_WORDS + GROUP * (size / 8 - 1));
         totals.reserved_slack.set(totals.reserved_slack.get() + slack);
         totals.unused.set(totals.unused.get() + GROUP * size);
         Some(words)
@@ -111,8 +145,7 @@ impl Batch {
         if self.next == GROUP {
             self.current = std::rc::Weak::<[Cell<u64>; 0]>::new();
         }
-        // The word preceding the payload counts this slot's aliases.
-        words[descriptor.base - 1].set(1);
+        descriptor.aliases(&words).set(1);
         totals.unused.set(totals.unused.get() - size);
         totals.live.set(totals.live.get() + 1);
         totals.bytes.set(totals.bytes.get() + size);
@@ -187,7 +220,7 @@ impl Heap {
         #[cfg(feature = "reuse-scalar-block")]
         let start_batch = _batch && match self.2.as_mut() {
             Some(batch) if batch.slots[0].layout.same(layout) => {
-                if batch.slots[0].totals.live.get() >= GROUP {
+                if batch.slots[0].totals.live.get() >= WARM_LIVE {
                     if let Some(value) = batch.take(charge(layout)) {
                         return value;
                     }
@@ -210,6 +243,8 @@ impl Heap {
                     layout: layout.clone(), totals,
                     #[cfg(feature = "reuse-scalar-block")]
                     base: 0,
+                    #[cfg(feature = "reuse-scalar-block")]
+                    slot: 0,
                 }));
             }
         }
@@ -217,7 +252,7 @@ impl Heap {
         let totals = &descriptor.totals;
         let count = layout.byte_len() / 8;
         #[cfg(feature = "reuse-scalar-block")]
-        if start_batch && count <= 6 && totals.live.get() >= GROUP {
+        if start_batch && count <= 6 && totals.live.get() >= WARM_LIVE {
             let size = charge(layout);
             if let Some(page) = Batch::page(totals, size) {
                 let batch = self.2.insert(Box::new(Batch::new(descriptor)));
@@ -239,7 +274,7 @@ impl Clone for ObjRef {
         let copy = Self { words: self.words.clone(), descriptor: self.descriptor.clone() };
         #[cfg(feature = "reuse-scalar-block")]
         if self.descriptor.base != 0 {
-            let count = &self.words[self.descriptor.base - 1];
+            let count = self.descriptor.aliases(&self.words);
             count.set(count.get() + 1);
         }
         copy
@@ -250,7 +285,7 @@ impl Drop for ObjRef {
     fn drop(&mut self) {
         #[cfg(feature = "reuse-scalar-block")]
         if self.descriptor.base != 0 {
-            let count = &self.words[self.descriptor.base - 1];
+            let count = self.descriptor.aliases(&self.words);
             count.set(count.get() - 1);
             if count.get() == 0 {
                 let totals = &self.descriptor.totals;
@@ -292,6 +327,12 @@ impl Drop for ObjRef {
 impl ObjRef {
     #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
     pub(crate) fn shadow_refcount(&self) -> (usize, usize) {
+        // Two allocations on the same page can have unrelated lifetimes.
+        // Check the actual record's identity and aliases, not its backing Rc.
+        #[cfg(feature = "reuse-scalar-block")]
+        if self.descriptor.base != 0 {
+            return (self.init_address() as usize, self.descriptor.aliases(&self.words).get());
+        }
         (self.words.as_ptr() as usize, Rc::strong_count(&self.words))
     }
 
@@ -313,7 +354,7 @@ impl ObjRef {
     #[inline]
     fn base(&self) -> usize {
         #[cfg(feature = "reuse-scalar-block")]
-        { self.descriptor.base }
+        { usize::from(self.descriptor.base) }
         #[cfg(not(feature = "reuse-scalar-block"))]
         { 0 }
     }
@@ -484,6 +525,13 @@ mod tests {
         assert!(!a.same(&b));
         let alias = a.clone();
         let owner = a.descriptor.totals.clone();
+        #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+        {
+            assert_eq!(a.shadow_refcount(), alias.shadow_refcount());
+            assert_eq!(a.shadow_refcount(), (a.init_address() as usize, 2));
+            assert_eq!(b.shadow_refcount(), (b.init_address() as usize, 1));
+            assert_ne!(a.shadow_refcount().0, b.shadow_refcount().0);
+        }
         a.access("2", 11, Some(3.5f64.to_bits())).unwrap();
         b.access("0", 11, Some(8.0f64.to_bits())).unwrap();
         drop(a);
@@ -516,11 +564,49 @@ mod tests {
         assert_eq!(standalone.base(), 0);
         assert!(Rc::ptr_eq(&heap.2.as_ref().unwrap().slots[0], &slots));
         drop(standalone);
-        all.retain(|v| v.base() == 1);
+        all.retain(|v| v.base() == HEADER_WORDS);
         assert!(owner.unused.get() <= MAX_SLACK);
         assert_eq!(owner.unused.get(), all.len() * (GROUP - 1) * 32);
         drop(all);
         assert_eq!((owner.reserved_slack.get(), owner.unused.get()), (0, 0));
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn dense_i32_points_use_32_pages_for_256_distinct_identities() {
+        let mut heap = Heap::default();
+        let shape = LayoutRef::new(Layout::checked(vec![
+            ("x".into(), 6), ("y".into(), 6), ("z".into(), 6),
+        ], 17).unwrap());
+        let warm: Vec<_> = (0..WARM_LIVE).map(|_| heap.reserve(&shape)).collect();
+        let mut pages = std::collections::HashSet::new();
+        let mut points = Vec::new();
+        let mut aliases = Vec::new();
+        for i in 0..256 {
+            let point = heap.reserve_for(&shape, true);
+            pages.insert(point.words.as_ptr());
+            assert_eq!(point.words.len(), HEADER_WORDS + 2 * GROUP);
+            assert_eq!(point.init_address() as usize % 8, 0);
+            point.access("x", 6, Some(i)).unwrap();
+            point.access("y", 6, Some(1)).unwrap();
+            point.access("z", 6, Some(2)).unwrap();
+            for _ in 0..i % 5 {
+                aliases.push(point.clone());
+            }
+            points.push(point);
+        }
+        assert_eq!(pages.len(), 32);
+        drop((warm, aliases));
+        assert_eq!(heap.live(), 256);
+        assert_eq!(heap.bytes(), 256 * 24);
+        for (i, p) in points.iter().enumerate() {
+            assert_eq!(p.class_id(), 17);
+            assert_eq!(p.access("x", 6, None).unwrap(),
+                Value::primitive(Primitive::new(6, i as u64).unwrap()));
+            assert!(!p.same(&points[(i + 1) % points.len()]));
+        }
+        drop(points);
+        assert_eq!((heap.live(), heap.bytes()), (0, 0));
     }
 
     #[cfg(feature = "reuse-scalar-block")]
@@ -530,7 +616,7 @@ mod tests {
         let point = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
         let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
         let owner = warm[0].descriptor.totals.clone();
-        let count = GROUP * charge(&point) / 8;
+        let count = HEADER_WORDS + GROUP * point.byte_len() / 8;
         let wide = LayoutRef::new(
             Layout::new((0..count).map(|i| (i.to_string(), 11)).collect()).unwrap(),
         );
@@ -542,7 +628,7 @@ mod tests {
             assert_eq!(*ptr.get_or_insert(address), address);
             assert_eq!(owner.spare.borrow().retained(), 0);
             for (i, slot) in page.iter().enumerate() {
-                assert_eq!(slot.base(), 1 + i * 2);
+                assert_eq!(slot.base(), HEADER_WORDS + i);
                 slot.access("x", 11, Some((i as f64).to_bits())).unwrap();
             }
             let alias = page[1].clone();
@@ -575,13 +661,13 @@ mod tests {
         let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
         let owner = warm[0].descriptor.totals.clone();
         let partial = heap.reserve_for(&point, true);
-        assert_eq!(partial.base(), 1);
+        assert_eq!(partial.base(), HEADER_WORDS);
         drop(partial);
         assert_eq!(owner.spare.borrow().retained(), 0);
         assert!(heap.2.as_ref().unwrap().current.upgrade().is_none());
         assert_eq!((owner.unused.get(), owner.reserved_slack.get()), (0, 0));
         let next = heap.reserve_for(&point, true);
-        assert_eq!(next.base(), 1);
+        assert_eq!(next.base(), HEADER_WORDS);
         drop((next, warm));
         assert_eq!((heap.live(), heap.bytes()), (0, 0));
     }

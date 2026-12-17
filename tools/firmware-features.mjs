@@ -240,7 +240,8 @@ function acyclicDataOperation(op) {
 export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 	const proof = description?.collectorProof, hardware = description?.application;
 	const records = proof?.kind === 'acyclic-records-v1';
-	const data = records || proof?.kind === 'acyclic-data-v1';
+	const storage = proof?.kind === 'acyclic-storage-v1';
+	const data = storage || records || proof?.kind === 'acyclic-data-v1';
 	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
 		(!data && proof?.kind !== 'acyclic-v1') || !Array.isArray(nativeLibraries) || nativeLibraries.length ||
 		!Array.isArray(description.nativeImports) || description.nativeImports.length !== proof.nativeImportCount ||
@@ -250,6 +251,7 @@ export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 				op >= 96 && op <= 115 || op >= 211 && op <= 213 || acyclicNumericValue(op))) ||
 		!Array.isArray(description.languageFeatures) ||
 		records && !description.languageFeatures.includes('rooted-fields') ||
+		storage && !description.languageFeatures.includes('packed-records') ||
 		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'rooted-fields' && feature !== 'wide-records' &&
 			!(data && ['json-decode', 'json-projection', 'json-base64', 'json-record'].includes(feature))) ||
 		!description.languageFeatures.includes('json-decode') &&

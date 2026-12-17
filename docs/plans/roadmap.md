@@ -32,6 +32,17 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 ## Execution order from 2026-12-14: NG1 to NG10
 
+### Integration order on dev_pending
+
+1. Combine NG6 record layout and call specialization with NG10 ownership, lifetime and cycle proofs. Keep D7 gated on the independent verifier, shadow counts, AddressSanitizer and device acceptance.
+2. Apply those proofs to NG7 numeric lanes, ordered tables and cursors.
+3. Combine NG8 native continuations and NG4 scheduler work. Preserve asynchronous job order, cancellation and real suspension.
+4. Combine NG5 strings and NG9 generated JSON readers. Measure raw and typed inputs separately.
+5. Review NG3 linked dependencies and finish NG10 cleanup. Preserve the standard ESP-IDF heap.
+6. Run the integrated host suite once, then verify linked binaries and run paired ES3C28P measurements. Until then use focused checks only. Keep commits local to this branch.
+
+A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
+
 ### UVM40 verification checkpoint on 2026-12-17
 
 [Device results and open gates](uvm40-board-check.md) supersede the implementation-only status below. Production reads UVM40 with AOT ABI 10. NG1 remains the accepted starting point, NG2 retains the ESP-IDF heap and NG3–NG10 still have open measurements or implementation work.

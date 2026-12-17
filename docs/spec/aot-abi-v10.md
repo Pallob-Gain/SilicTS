@@ -101,9 +101,11 @@ D7 receiver borrowing is an opt-in host compiler transformation and adds
 no ABI field or opcode. The checked package supplies liveness candidates.
 The AOT verifier checks the actual receiver definition, physical slot
 writes, incoming transfers, release masks and lifetime independently.
-Only a fresh record feeding one adjacent, checked scalar field load can
-qualify. The original copy becomes a charged no-op and the read uses the
-live owner directly. Reconstruct each basic block from its incoming jump
+A fresh record can feed one or more checked scalar field reads within
+nine instructions of the copy. Intervening instructions must be reads of
+that same receiver or scalar constants and copies in storage-free slots.
+The original copy becomes a charged no-op and each read uses the live
+owner directly. The audit checks every read at its own PC. Reconstruct each basic block from its incoming jump
 targets and terminators. A loan and every receiver alias back to the fresh
 allocation must lie in one block through physical expiry. A consuming
 transfer may establish an alias only on its receiving side and only with

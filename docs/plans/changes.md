@@ -13,6 +13,16 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## Integration on dev_pending
+
+### Native records and ownership
+
+- Flatten a private class or record in any one of up to four consumer parameters. Preserve the order of argument evaluation, observe all effects and limit the generated scalar inputs. Ambiguous aliases keep ordinary construction.
+- Use eight bodies per dense scalar page after warmup and native-width identity counts. Retain the slack limits, allocation charges and system heap. Reuse the owner's headroom proof below collection pressure.
+- Extend the checked receiver-loan candidate to multiple scalar reads and bounded setup. Keep the production switch off pending full audit and board acceptance.
+- Prove common layout origins across joins and allow outgoing storage edges into closed record graphs. Unknown references, rejected operations and possible cycles keep collection enabled.
+- Focused checks cover origin and loan mutations, quota and alias behavior, compiler output and builder feature selection. Integrated measurement follows the remaining stages.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

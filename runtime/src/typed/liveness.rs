@@ -324,12 +324,10 @@ impl<'a> Proof<'a> {
         }
     }
 
-    // Host diagnostic only. A temporary copy whose sole consumer is a
-    // read of its receiver can potentially borrow that receiver. Prove a
-    // single-entry straight-line interval, a distinct still-live root, and
-    // death of the copy after the read. No user code, suspension, cleanup
-    // edge or poll can interpose. A future lowering still has to discharge
-    // any previous destination payload and preserve the virtual byte charge.
+    // Propose a copy and its final read. Check every use up to that
+    // point, allowing multiple checked scalar fields of one receiver.
+    // Other diagnostic-only consumers must remain single reads. Physical
+    // slots and release rows are checked separately after AOT lowering.
     fn borrow_candidates(&self, mut visit: impl FnMut(usize, usize) -> io::Result<()>) -> io::Result<()> {
         let f = self.f;
         let contains = |bits: &Registers, reg: usize| bits[reg / 64] & (1 << (reg % 64)) != 0;
@@ -349,6 +347,7 @@ impl<'a> Proof<'a> {
             }
             // Only cross scalar argument setup. Limit work even for a
             // hostile program containing long stretches of setup code.
+            let mut fields = false;
             for read in pc + 1..(pc + 10).min(f.code.len()) {
                 let use_op = &f.code[read];
                 let scalar_field = use_op.opcode == 73 && (1..=12).contains(&((use_op.c >> 16) & 255));
@@ -359,20 +358,28 @@ impl<'a> Proof<'a> {
                 }
                 match use_op.opcode {
                     0 | 3 if !contains(&self.references, use_op.a)
-                        && (use_op.opcode == 0 || use_op.b != op.a) => continue,
+                        && (use_op.opcode == 0 || !contains(&self.references, use_op.b)) => continue,
                     68 | 73 | 81 | 83 if use_op.b == op.a => {}
                     84 if use_op.c == 0 && use_op.b == op.a => {} // length only
                     54 if matches!(use_op.b, 3..=5 | 58..=80) && use_op.c & 0xffff == op.a => {}
                     _ => break,
                 }
                 let after = &self.before[read + 1];
-                if (scalar_field || !contains(&self.references, use_op.a)) && contains(after, op.b)
-                    && (use_op.a == op.a || !contains(after, op.a))
-                    && instruction_reads(use_op, f.registers).filter(|&r| r == op.a).count() == 1
+                if !contains(after, op.b) || fields && !scalar_field
+                    || instruction_reads(use_op, f.registers).filter(|&r| r == op.a).count() != 1
                 {
-                    visit(pc, read)?;
+                    break;
                 }
-                break;
+                if use_op.a == op.a || !contains(after, op.a) {
+                    if scalar_field || !contains(&self.references, use_op.a) {
+                        visit(pc, read)?;
+                    }
+                    break;
+                }
+                // A live temporary can only continue through a checked
+                // scalar field load with a separate, untraced result.
+                if !scalar_field || contains(&self.references, use_op.a) { break; }
+                fields = true;
             }
         }
         Ok(())
@@ -444,13 +451,13 @@ impl Package {
         let Some(f) = self.functions.get(function) else { return Vec::new() };
         if !matches!(self.identity, crate::aot::Identity::Checked(_, true)) || f.code.is_empty()
             || f.code.len() > 4096 || f.register_reps.is_none() || f.is_async || f.is_generator
-            || !f.handlers.is_empty() || !f.code.windows(2).any(|w| w[0].opcode == 3 && w[1].opcode == 73)
+            || !f.handlers.is_empty() || !f.code.iter().any(|op| op.opcode == 73)
         {
             return Vec::new();
         }
         let mut sites = Vec::new();
         Proof::compute(f).borrow_candidates(|pc, read| {
-            if read == pc + 1 && f.code[read].opcode == 73 { sites.push((pc, read)); }
+            if f.code[read].opcode == 73 { sites.push((pc, read)); }
             Ok(())
         }).expect("collecting borrow sites without IO");
         sites
@@ -513,10 +520,15 @@ impl Package {
             let proof = Proof::compute(function);
             output.write_all(br#"],"borrowCandidates":["#)?;
             let mut separator = "";
-            proof.borrow_candidates(|pc, read| {
+            proof.borrow_candidates(|pc, last| {
                 let op = &function.code[pc];
-                write!(output, r#"{separator}{{"pc":{pc},"read":{read},"owner":{},"copy":{}}}"#, op.b, op.a)?;
-                separator = ",";
+                // The audit checks each read independently against the
+                // interpreter. Never count scalar setup as a consumer.
+                for read in pc + 1..=last {
+                    if read != last && function.code[read].opcode != 73 { continue; }
+                    write!(output, r#"{separator}{{"pc":{pc},"read":{read},"owner":{},"copy":{}}}"#, op.b, op.a)?;
+                    separator = ",";
+                }
                 Ok(())
             })?;
             output.write_all(br#"],"rows":["#)?;
@@ -1002,7 +1014,7 @@ mod tests {
     }
 
     #[test]
-    fn borrow_report_requires_one_reader_and_a_live_owner_in_one_block() {
+    fn borrow_report_requires_one_read_sequence_and_a_live_owner_in_one_block() {
         fn candidates(code: Vec<crate::Instruction>) -> Vec<(usize, usize)> {
             let mut f = fixture(function(code, 4), 1);
             f.register_reps = Some(Box::new([Rep::Dyn, Rep::Dyn, Rep::Bool, Rep::Bool]));
@@ -1021,6 +1033,16 @@ mod tests {
         assert_eq!(candidates(vec![copy(), inspect(), finish()]), [(0, 1)]);
         assert_eq!(candidates(vec![copy(), op(0, 3, 0, 0), inspect(), finish()]), [(0, 2)]);
         assert!(candidates(vec![copy(), inspect(), inspect(), finish()]).is_empty());
+        let field = || op(73, 2, 1, 12 << 16);
+        let setup = || op(0, 3, 0, 0);
+        assert_eq!(candidates(vec![copy(), setup(), field(), field(), finish()]), [(0, 3)]);
+        assert_eq!(candidates(vec![copy(), field(), op(3, 3, 2, 0), field(), finish()]), [(0, 3)]);
+        assert!(candidates(vec![copy(), field(), inspect(), finish()]).is_empty());
+        assert!(candidates(vec![copy(), field(), op(65, 0, 0, 0), field(), finish()]).is_empty());
+        assert!(candidates(vec![copy(), field(), op(3, 3, 1, 0), field(), finish()]).is_empty());
+        assert!(candidates(vec![copy(), field(), op(16, 1, 0, 0)]).is_empty());
+        assert!(candidates(vec![copy(), field(), field(), op(16, 2, 0, 0)]).is_empty());
+        assert!(candidates(vec![copy(), op(15, 0, 0, 4), copy(), field(), field(), finish()]).is_empty());
         assert!(candidates(vec![copy(), inspect(), op(16, 2, 0, 0)]).is_empty());
         assert!(candidates(vec![copy(), op(0, 0, 0, 0), inspect(), finish()]).is_empty());
         assert!(candidates(vec![copy(), op(65, 0, 0, 0), inspect(), finish()]).is_empty());
