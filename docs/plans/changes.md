@@ -4406,3 +4406,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Follow in-place parameter guards and non-transferring numeric copies when proving a dense insertion bound. The hint still reads the immutable argument and all mutation and growth checks remain.
 - An immutable local cursor can supply the built-in no-argument next receiver directly. Separate the projected value from opaque slots through the staged nullable join. The focused test passed on the interpreter, fixed LLVM and budgeted LLVM, including the zero-trip case and final cursor state.
+
+### Reserved numeric table inserts (2026-12-17)
+
+- When a dense integer key names the next row and the compact columns and reservation match, write directly into the existing vector. Check logical growth first, including the exact-capacity retry. All other stores retain the general lookup, mutation, widening and allocation paths.
+- The 37 collection tests passed, including an exhausted-quota attempt followed by a successful single-row retry. No replacement allocator is involved.

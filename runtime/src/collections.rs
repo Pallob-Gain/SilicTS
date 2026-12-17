@@ -338,6 +338,27 @@ impl Table {
             self.order = KeyOrder::Sorted;
         }
     }
+    #[inline]
+    fn reserved_dense_row(&self, key: &Value, value: &Value) -> Option<(entries::Words, usize)> {
+        let Entries::Compact { rows, keys, values } = &self.entries else { return None };
+        let Value::Primitive(kind @ (5 | 6), bits) = key else { return None };
+        let len = rows.len();
+        if self.order != KeyOrder::Dense || !self.slots.is_empty() || self.next_sequence == u64::MAX
+            || keys != kind || bits.0 != len as u64 || len >= MAX_ENTRIES
+        {
+            return None;
+        }
+        let payload = match value {
+            Value::Undefined if *values == 0 => 0,
+            Value::Primitive(kind, word) if kind == values && word.0 <= u32::MAX as u64 => word.0 as u32,
+            _ => return None,
+        };
+        let old = self.charged_capacity();
+        let capacity = if len < old { old } else { entry_capacity(len + 1) };
+        if capacity > rows.capacity() { return None; }
+        Some((entries::Words { sequence: self.next_sequence, key: len as u32, value: payload }, capacity))
+    }
+
     // At most one capacity step for a dense insertion. No key payload or
     // hash slots are needed. The registry still charges actual growth.
     pub(super) fn dense_growth(&self, key: &Value, value: &Value) -> Option<usize> {
@@ -761,7 +782,30 @@ impl values::Registry {
         other: usize,
         hint: usize,
     ) -> Result<()> {
+        // A compiler reservation supplies memory, never quota. A matching
+        // dense row needs no probing, projections, growth or index maintenance.
+        // Keep the quota check outside the mutable borrow: it can scan this table.
         let current = table.borrow();
+        if let Some((row, capacity)) = current.reserved_dense_row(key, value) {
+            let old = current.charged_capacity();
+            let len = current.entries.len() + 1;
+            let growth = (capacity - old) * std::mem::size_of::<Entry>();
+            let charged = if self.check_growth(growth, other).is_ok() {
+                capacity
+            } else {
+                let minimum = old.max(len);
+                self.check_growth((minimum - old) * std::mem::size_of::<Entry>(), other)?;
+                minimum
+            };
+            drop(current);
+            let mut table = table.borrow_mut();
+            let Entries::Compact { rows, .. } = &mut table.entries else { unreachable!() };
+            rows.push(row);
+            table.set_charge(charged);
+            table.mixed_values = true; // primitive or undefined, never Value::Number
+            table.next_sequence += 1;
+            return Ok(());
+        }
         let appending = current.order == KeyOrder::Dense && index_key(key, current.entries.len());
         if let Some(index) = if appending { None } else { current.find(key) } {
             let previous = current.entries.payload(index, false);
@@ -1625,6 +1669,34 @@ mod tests {
         assert_eq!(registry.storage_bytes(), before);
         assert_eq!(table.borrow().entries.capacity(), 1);
         assert_eq!(lookup::<161>(&other, &Value::from(0i32)).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn preallocated_dense_writes_keep_exact_charge_and_sequence_on_quota_failure() {
+        let mut registry = values::Registry::default();
+        let m = run(&mut registry, 160, &[]);
+        let table = map(&m).unwrap();
+        for i in 0..4i32 {
+            registry.table_set_hint(table, &Value::from(i), &Value::from(i), 0, 32).unwrap();
+        }
+        let key = Value::from(4i32);
+        let good = Value::from(-4i32);
+        let bytes = registry.storage_bytes();
+        let room = crate::MAX_STRING_STORAGE_BYTES - bytes;
+        {
+            let t = table.borrow();
+            assert!(t.reserved_dense_row(&key, &good).is_some());
+            assert!(t.reserved_dense_row(&Value::from(3i32), &good).is_none());
+            assert!(t.reserved_dense_row(&key, &Value::Null).is_none());
+            assert!(t.reserved_dense_row(&Value::from(4u32), &good).is_none());
+        }
+        assert!(registry.table_set(table, &key, &good, room).is_err());
+        assert_eq!(table.borrow().next_sequence, 4);
+        assert_eq!(registry.storage_bytes(), bytes);
+        registry.table_set(table, &key, &good, room - std::mem::size_of::<Entry>()).unwrap();
+        assert_eq!(table.borrow().next_sequence, 5);
+        assert_eq!(table.borrow().charged_capacity(), 5);
+        assert_eq!(lookup::<161>(&m, &key).unwrap(), good);
     }
 
     #[test]
