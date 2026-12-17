@@ -223,6 +223,12 @@ without building either parent object. Invalid data in `sequence` still
 throws. Reading the whole child keeps its complete contents. The recoverable
 `decode<T>` API retains its ordinary complete result.
 
+An ordered reader for a single leaf can validate siblings directly from
+the input, including nested data objects and arrays of scalars. It shares
+the input budget across the entire tree. An unsupported shape, key order
+or failed check returns to the general decoder with the original input.
+The compiler limits generated traversal to four object levels and 64 edges.
+
 Concrete schemas support nested data objects, arrays, tuples, string-keyed records, scalar literals, distinguishable unions and discriminated objects. A late discriminator needs lookahead. Recursive application schemas, class constructors and accessors are unsupported. The compiler rejects unresolved generic arguments. The typed decoder accepts at most 65,536 input bytes, 16 levels, 256 schema values and 16 KiB of decoded string data, including declared fields omitted from a projected result. Dynamic `JsonValue` roots use the smaller limits below.
 
 A typed `Record<string, T>` keeps its keys and values in insertion order.

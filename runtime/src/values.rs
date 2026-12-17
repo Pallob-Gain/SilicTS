@@ -25,22 +25,7 @@ pub(super) fn display_text(value: &Value) -> Value {
         Value::Bool(true) => fixed_text!("true"),
         Value::Bool(false) => fixed_text!("false"),
         Value::Number(number) if *number == 0.0 => fixed_text!("0"),
-        Value::Number(number) if (*number as i32) as f64 == *number => {
-            let n = *number as i32;
-            let mut digits = [b'0';11];
-            let mut start = digits.len();
-            let mut magnitude = n.unsigned_abs();
-            while magnitude > 0 {
-                start -= 1;
-                digits[start] += (magnitude % 10) as u8;
-                magnitude /= 10;
-            }
-            if n < 0 {
-                start -= 1;
-                digits[start] = b'-';
-            }
-            Value::String(std::str::from_utf8(&digits[start..]).unwrap().into())
-        }
+        Value::Number(_) | Value::Primitive(..) => Value::String(crate::kernel::strings::numeric_text(value)),
         _ => Value::String(value.display().into()),
     }
 }
@@ -306,8 +291,6 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 32..=33
         | 40
         | 47
-        | 64
-        | 73..=75
         | 96..=100
         | 103..=109
         | 111..=113
@@ -320,13 +303,32 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         | 19
         | 37..=39
         | 41..=44
-        | 65
-        | 66
-        | 78
         | 110
         | 114
         | 130..=131 => count == 2,
-        2 | 10 | 12..=13 | 67..=72 | 76 | 77 => count == 3,
+        2 | 10 | 12..=13 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-length")))]
+        64 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-index")))]
+        65..=66 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-slice")))]
+        67..=68 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-search")))]
+        69..=72 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-trim")))]
+        73 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-lowercase")))]
+        74 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-uppercase")))]
+        75 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-split")))]
+        76 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-replace")))]
+        77 => count == 3,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-repeat")))]
+        78 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-from-char-code")))]
+        79 => count <= 32,
         // Match the fixed dispatcher arm for arm. No extra runtime check
         // is needed when just one selector in a family is omitted.
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-has")))]
@@ -367,7 +369,7 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         48 => count == 2,
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-create")))]
         132 => count == 1,
-        5 | 79 | 101 | 102 => count <= 32,
+        5 | 101 | 102 => count <= 32,
         6 | 9 | 16 => (1..=32).contains(&count),
         11 => (3..=32).contains(&count),
         134 | 138 | 192 => count == 1,
@@ -2290,7 +2292,8 @@ impl Registry {
             }),
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-to-string")))]
             36 => match args[0] {
-                Value::String(_) | Value::Number(_) | Value::Undefined | Value::Null | Value::Bool(_) => display_text(args[0]),
+                Value::String(_) | Value::Number(_) | Value::Primitive(..)
+                | Value::Undefined | Value::Null | Value::Bool(_) => display_text(args[0]),
                 Value::Object(_) => fixed_text!("[object Object]"),
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                 Value::Symbol(_) => Value::String(args[0].display().into()),
@@ -2687,7 +2690,9 @@ fn position(value: &Value, len: usize, default: usize) -> Result<usize> {
     }
 }
 impl Registry {
-    fn string_operation(&mut self, op: usize, args: &[&Value], other: usize) -> Result<Value> {
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-methods")))]
+    fn string_operation(&mut self, op: usize, args: &[&Value], _other: usize) -> Result<Value> {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-from-char-code")))]
         if op == 79 {
             return Ok(Value::String(utf16(
                 &args
@@ -2702,9 +2707,11 @@ impl Registry {
         // Length and indexed reads do not need an allocated UTF-16 copy of the
         // whole string. Keep code-unit indexing (including surrogate values for
         // charCodeAt) and the existing lone-surrogate restriction for charAt.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-length")))]
         if op == 64 {
             return Ok(Value::Number(s.utf16_len() as f64));
         }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-index")))]
         if op == 65 || op == 66 {
             let index = integer(args[1])?;
             let unit = if index < 0.0 || index >= s.len() as f64 {
@@ -2721,8 +2728,9 @@ impl Registry {
                 }
             };
         }
-        let len = s.utf16_len();
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-slice")))]
         if op == 67 || op == 68 {
+            let len = s.utf16_len();
             let (mut start, mut end) = if op == 67 {
                 (relative(args[1], len, 0)?, relative(args[2], len, len)?)
             } else {
@@ -2744,7 +2752,9 @@ impl Registry {
             return Ok(Value::String(s[start..end].into()));
         }
         Ok(match op {
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-search")))]
             69..=72 => {
+                let len = s.utf16_len();
                 let needle = string(args[1])?;
                 let start = position(args[2], len, if op == 72 { len } else { 0 })?;
                 // Valid UTF-8 needles cannot match half of a surrogate pair.
@@ -2779,6 +2789,7 @@ impl Registry {
                     _ => Value::Bool(units == start && s[..byte].ends_with(needle)),
                 }
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-trim")))]
             73 => {
                 let trimmed = s.trim().trim_matches('\u{feff}');
                 if trimmed.len() == s.len() {
@@ -2787,90 +2798,15 @@ impl Registry {
                     Value::String(trimmed.into())
                 }
             }
-            74 | 75 => {
-                let changed = if op == 74 { s.to_lowercase() } else { s.to_uppercase() };
-                if changed.len() > MAX_STRING_BYTES {
-                    return Err("produced string exceeds 65536 bytes".into());
-                }
-                if changed == s.as_str() { args[0].clone() } else { Value::String(changed.into()) }
-            }
-            76 => {
-                let limit = if matches!(args[2], Value::Undefined) {
-                    u32::MAX
-                } else {
-                    uint32(args[2])?
-                } as usize;
-                let mut output = Vec::new();
-                if limit > 0 {
-                    if matches!(args[1], Value::Undefined) {
-                        output.push(Some(args[0].clone()));
-                    } else {
-                        let sep = string(args[1])?;
-                        if sep.is_empty() {
-                            for unit in s.encode_utf16().take(limit) {
-                                output.push(Some(unit_value(unit)?));
-                            }
-                        } else {
-                            for part in s.split(sep).take(limit) {
-                                output.push(Some(if part.len() == s.len() {
-                                    args[0].clone()
-                                } else {
-                                    Value::String(part.into())
-                                }));
-                                if output.len() > MAX_ITEMS {
-                                    return Err("split result exceeds 65536 elements".into());
-                                }
-                            }
-                        }
-                    }
-                }
-                self.new_array(output, other)?
-            }
-            77 => {
-                let search = string(args[1])?;
-                let replacement = string(args[2])?;
-                if let Some(index) = s.find(search) {
-                    let before = &s[..index];
-                    let after = &s[index + search.len()..];
-                    let mut text = String::from(before);
-                    let mut chars = replacement.chars().peekable();
-                    while let Some(ch) = chars.next() {
-                        if ch == '$' {
-                            match chars.peek().copied() {
-                                Some('$') => {
-                                    chars.next();
-                                    text.push('$');
-                                }
-                                Some('&') => {
-                                    chars.next();
-                                    text.push_str(search);
-                                }
-                                Some('`') => {
-                                    chars.next();
-                                    text.push_str(before);
-                                }
-                                Some('\'') => {
-                                    chars.next();
-                                    text.push_str(after);
-                                }
-                                _ => text.push('$'),
-                            }
-                        } else {
-                            text.push(ch);
-                        }
-                        if text.len() > MAX_STRING_BYTES {
-                            return Err("produced string exceeds 65536 bytes".into());
-                        }
-                    }
-                    if text.len() + after.len() > MAX_STRING_BYTES {
-                        return Err("produced string exceeds 65536 bytes".into());
-                    }
-                    text.push_str(after);
-                    Value::String(text.into())
-                } else {
-                    args[0].clone()
-                }
-            }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-lowercase")))]
+            74 => string_lowercase(args[0], s)?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-uppercase")))]
+            75 => string_uppercase(args[0], s)?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-split")))]
+            76 => string_split(self, s, args, _other)?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-replace")))]
+            77 => string_replace(s, args)?,
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-repeat")))]
             78 => {
                 let n = integer(args[1])?;
                 if !n.is_finite()
@@ -2890,6 +2826,112 @@ impl Registry {
         })
     }
 }
+
+// Keep the allocation-heavy transforms identifiable to the fixed-image
+// auditor. Length, indexing, slicing and search still have no extra call.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-lowercase")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn string_lowercase(input: &Value, s: &str) -> Result<Value> {
+    case_result(input, s, s.to_lowercase())
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-uppercase")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn string_uppercase(input: &Value, s: &str) -> Result<Value> {
+    case_result(input, s, s.to_uppercase())
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-split")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn string_split(registry: &mut Registry, s: &str, args: &[&Value], other: usize) -> Result<Value> {
+    let limit = if matches!(args[2], Value::Undefined) {
+        u32::MAX
+    } else {
+        uint32(args[2])?
+    } as usize;
+    let mut output = Vec::new();
+    if limit > 0 {
+        if matches!(args[1], Value::Undefined) {
+            output.push(Some(args[0].clone()));
+        } else {
+            let sep = string(args[1])?;
+            if sep.is_empty() {
+                for unit in s.encode_utf16().take(limit) {
+                    output.push(Some(unit_value(unit)?));
+                }
+            } else {
+                for part in s.split(sep).take(limit) {
+                    output.push(Some(if part.len() == s.len() {
+                        args[0].clone()
+                    } else {
+                        Value::String(part.into())
+                    }));
+                    if output.len() > MAX_ITEMS {
+                        return Err("split result exceeds 65536 elements".into());
+                    }
+                }
+            }
+        }
+    }
+    registry.new_array(output, other)
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-replace")))]
+#[cfg_attr(target_os = "espidf", inline(never))]
+fn string_replace(s: &str, args: &[&Value]) -> Result<Value> {
+    let search = string(args[1])?;
+    let replacement = string(args[2])?;
+    Ok(if let Some(index) = s.find(search) {
+        let before = &s[..index];
+        let after = &s[index + search.len()..];
+        let mut text = String::from(before);
+        let mut chars = replacement.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '$' {
+                match chars.peek().copied() {
+                    Some('$') => {
+                        chars.next();
+                        text.push('$');
+                    }
+                    Some('&') => {
+                        chars.next();
+                        text.push_str(search);
+                    }
+                    Some('`') => {
+                        chars.next();
+                        text.push_str(before);
+                    }
+                    Some('\'') => {
+                        chars.next();
+                        text.push_str(after);
+                    }
+                    _ => text.push('$'),
+                }
+            } else {
+                text.push(ch);
+            }
+            if text.len() > MAX_STRING_BYTES {
+                return Err("produced string exceeds 65536 bytes".into());
+            }
+        }
+        if text.len() + after.len() > MAX_STRING_BYTES {
+            return Err("produced string exceeds 65536 bytes".into());
+        }
+        text.push_str(after);
+        Value::String(text.into())
+    } else {
+        args[0].clone()
+    })
+}
+
+#[inline]
+fn case_result(input: &Value, original: &str, changed: String) -> Result<Value> {
+    if changed.len() > MAX_STRING_BYTES {
+        return Err("produced string exceeds 65536 bytes".into());
+    }
+    Ok(if changed == original { input.clone() } else { Value::String(changed.into()) })
+}
+
 // Selectors 97..=100, 103, 105..=109, 114 and 115 run in their own functions.
 // Fixed firmware omits each group its verified package never selects; these
 // arms stay out of line there so the linked Rust names show what remains.
@@ -3233,14 +3275,16 @@ impl<'a> JsonParser<'a> {
     fn space(&mut self) {
         self.pos = crate::text::json_scan::space(self.bytes, self.pos);
     }
+    #[inline]
     fn take(&mut self, value: u8) -> bool {
-        self.space();
-        if self.bytes.get(self.pos) == Some(&value) {
-            self.pos += 1;
-            true
-        } else {
-            false
+        // Most separators are adjacent to the preceding token. Leave
+        // whitespace scanning and diagnostics on the less common path.
+        if self.bytes.get(self.pos) != Some(&value) {
+            self.space();
+            if self.bytes.get(self.pos) != Some(&value) { return false; }
         }
+        self.pos += 1;
+        true
     }
     fn parse(mut self, registry: &mut Registry, other: usize) -> Result<Value> {
         self.space();
@@ -3355,33 +3399,38 @@ impl<'a> JsonParser<'a> {
     // Nested input, duplicates, reordering, escapes and malformed values keep
     // their original parser and allocation order on any mismatch.
     fn repeated_object(&mut self, registry: &mut Registry, other: usize, depth: usize) -> Option<Result<Value>> {
-        if registry.exact_growth() {
-            return None;
-        }
+        // A child at depth 33 must fail in the ordinary parser, after
+        // the same object reservation and key checks as a cold shape.
+        if depth >= 32 || registry.exact_growth() { return None; }
         let shape = registry.last_json_shape.as_ref()?.upgrade()?;
         let mut cursor = Self { text: self.text, bytes: self.bytes, pos: self.pos };
         let keys = shape.keys();
         let mut slots = Vec::new();
         let mut charge = 0;
         for (index, key) in keys.iter().enumerate() {
-            if index != 0 && !cursor.take(b',') {
-                return None;
+            // The cached shape admits only literal, unescaped key bytes.
+            // Accept compact separators together, or consume exactly the
+            // normal whitespace grammar. The original cursor is untouched
+            // until the entire ordered shape and closing brace match.
+            if index != 0 && cursor.bytes.get(cursor.pos..cursor.pos + 2) == Some(b",\"") {
+                cursor.pos += 2;
+            } else {
+                if index != 0 && !cursor.take(b',') { return None; }
+                if !cursor.take(b'"') { return None; }
             }
-            // last_json_shape admits only keys whose exact bytes can
-            // appear between quotes. A different spelling, including a
-            // JSON escape, restarts at the ordinary parser.
-            if !cursor.take(b'"') { return None; }
             let end = cursor.pos + key.len();
-            if cursor.bytes.get(cursor.pos..end)? != key.as_bytes()
-                || cursor.bytes.get(end) != Some(&b'"') { return None; }
-            cursor.pos = end + 1;
-            if !cursor.take(b':') { return None; }
-            cursor.space();
-            if !matches!(cursor.bytes.get(cursor.pos), Some(b'"' | b'n' | b'f' | b't' | b'-' | b'0'..=b'9')) {
-                return None;
+            if cursor.bytes.get(cursor.pos..end)? != key.as_bytes() { return None; }
+            if cursor.bytes.get(end..end + 2) == Some(b"\":") {
+                cursor.pos = end + 2;
+            } else {
+                if cursor.bytes.get(end) != Some(&b'"') { return None; }
+                cursor.pos = end + 1;
+                if !cursor.take(b':') { return None; }
             }
-            // A scalar cannot reenter user code or allocate a container.
-            let item = cursor.value(registry, other, depth + 1).ok()?;
+            cursor.space();
+            let byte = *cursor.bytes.get(cursor.pos)?;
+            if matches!(byte, b'{' | b'[') { return None; }
+            let item = cursor.scalar(byte).ok()?;
             charge += key.len() + item.string_bytes();
             if index == 0 {
                 slots = registry.json_slots(keys.len());
@@ -3401,10 +3450,6 @@ impl<'a> JsonParser<'a> {
         self.space();
         let byte = *self.bytes.get(self.pos).ok_or("unexpected JSON end")?;
         match byte {
-            b'"' => match crate::Str::json_string(self.text, &mut self.pos, usize::MAX) {
-                Some(value) => Ok(Value::String(value)),
-                None => Ok(Value::String(self.text()?.as_ref().into())),
-            },
             b'{' => {
                 self.pos += 1;
                 if let Some(result) = self.repeated_object(registry, other, depth) {
@@ -3473,6 +3518,19 @@ impl<'a> JsonParser<'a> {
                 }
                 Ok(value)
             }
+            _ => self.scalar(byte),
+        }
+    }
+
+    // Both ordinary values and cached flat rows decode the same token at
+    // the first non-space byte. No recursive parser frame or registry is
+    // needed for a scalar, and speculative reads cannot publish an object.
+    fn scalar(&mut self, byte: u8) -> Result<Value> {
+        match byte {
+            b'"' => match crate::Str::json_string(self.text, &mut self.pos, usize::MAX) {
+                Some(value) => Ok(Value::String(value)),
+                None => Ok(Value::String(self.text()?.as_ref().into())),
+            },
             b't' | b'f' | b'n' => {
                 let (token, value) = if byte == b't' {
                     (&b"true"[..], Value::Bool(true))
@@ -3551,8 +3609,9 @@ impl<'a> JsonParser<'a> {
                         return Err("invalid JSON exponent".into());
                     }
                 }
-                let text = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "invalid JSON number")?;
+                // The source is UTF-8 and the number grammar consumed
+                // only ASCII bytes. Reuse its checked character boundaries.
+                let text = self.text.get(start..self.pos).ok_or("invalid JSON number")?;
                 Ok(Value::Number(
                     text.parse().map_err(|_| "invalid JSON number")?,
                 ))
@@ -3800,6 +3859,17 @@ mod tests {
     }
 
     #[test]
+    fn shared_text_exact_counters_match_builtin_conversion() {
+        let mut registry = Registry::default();
+        for original in [Value::from(u64::MAX), Value::from(i64::MIN), Value::from(i32::MIN),
+            Value::from(0u32), Value::from(-42i32), Value::from(-0.0f32), Value::from(0.1f32)] {
+            let text = display_text(&original);
+            assert_eq!(text, s(&original.display()));
+            assert_eq!(run(&mut registry, 36, &[original]), text);
+        }
+    }
+
+    #[test]
     fn shared_text_builtin_labels_are_static_and_compare_by_content() {
         let mut r = Registry::default();
         for (op, arg, label) in [
@@ -3940,6 +4010,20 @@ mod tests {
         }
         assert_eq!(run(&mut r, 65, &[s("abc"), n(f64::NAN)]), s("a"));
         assert_eq!(run(&mut r, 65, &[s("abc"), n(1.9)]), s("b"));
+    }
+
+    #[test]
+    fn string_transforms_preserve_unicode_expansion_limits_and_substitutions() {
+        let mut r = Registry::default();
+        assert_eq!(run(&mut r, 74, &[s("\u{130}")]), s("i\u{307}"));
+        assert_eq!(run(&mut r, 75, &[s("stra\u{df}e")]), s("STRASSE"));
+        let too_large = s(&"\u{130}".repeat(32_768));
+        assert!(r.operation(74, &[&too_large], 0).unwrap_err().contains("65536"));
+        let parts = run(&mut r, 76, &[s("a:b:c"), s(":"), n(2.0)]);
+        assert_eq!(run(&mut r, 128, &[parts]), s(r#"["a","b"]"#));
+        assert_eq!(run(&mut r, 77, &[s("abc"), s("b"), s("$$$&")]), s("a$bc"));
+        assert!(r.operation(76, &[&s("\u{1f680}"), &s(""), &n(1.0)], 0).is_err());
+        assert_eq!(run(&mut r, 79, &[]), s(""));
     }
 
     #[test]
@@ -4843,6 +4927,51 @@ mod tests {
             let _live = registry.parse_json(valid, 0).unwrap();
             let observed = registry.parse_json(invalid, 0).and_then(|v| registry.operation(128, &[&v], 0));
             assert_eq!(observed, json_observation(invalid, 0, false).0);
+        }
+    }
+
+    #[test]
+    fn repeated_json_scalars_match_cold_rows_and_never_commit_a_partial_match() {
+        let template = r#"{"id":7,"name":"lamp","on":true}"#;
+        let mut reg = Registry::default();
+        let original = reg.parse_json(template, 0).unwrap();
+        let first_cost = reg.storage_bytes();
+        let cases = [
+            r#"{"id":-0,"name":"snow \u2603","on":false}"#,
+            r#"{"id":1.125e-1,"name":"\uD83D\uDE80","on":null}"#,
+            r#"{"id":9,"name":"caf\u00e9","on":true}"#,
+            " { \t\"id\"\r:\n7 , \"name\" : \"\u{1f680}\" ,\t\"on\":true \n} ",
+        ];
+        for input in cases {
+            let (expected, bytes, _) = json_observation(input, 0, false);
+            let count = reg.allocations;
+            let result = reg.parse_json(input, 0).unwrap();
+            assert_ne!(result, original);
+            assert_eq!(reg.allocations, count + 1);
+            assert_eq!(reg.storage_bytes(), first_cost + bytes);
+            assert_eq!(reg.operation(128, &[&result], 0), expected);
+        }
+        for input in [
+            r#"{"id":7,"name":"lamp","on":false,"id":8}"#,
+            r#"{"id":7,"name":"lamp","on":{} }"#,
+            r#"{"id":7,"name":"lamp","on":tru}"#,
+            r#"{"id":7,"name":"lamp","on":1e+}"#,
+            r#"{"id":7,"name":"lamp","on":true}garbage"#,
+            r#"{"id":7,"name":"\uD800","on":true}"#,
+            r#"{"id":7,"name":"lamp","on ":true}"#,
+            r#"{"id":7,"name":"lamp","on" :}"#,
+            r#"{"id":7,"name":"lamp","on":true"#,
+        ] {
+            let mut registry = Registry::default();
+            let _live = registry.parse_json(template, 0).unwrap();
+            let result = registry.parse_json(input, 0).and_then(|v| registry.operation(128, &[&v], 0));
+            assert_eq!(result, json_observation(input, 0, false).0, "{input}");
+        }
+        for depth in [31, 32] {
+            let input = format!("{}{}{}", "[".repeat(depth), template, "]".repeat(depth));
+            let result = reg.parse_json(&input, 0);
+            assert_eq!(result.is_ok(), depth == 31);
+            if let Err(err) = result { assert!(err.contains("nesting")); }
         }
     }
 

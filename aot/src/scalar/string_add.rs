@@ -7,32 +7,46 @@ use std::fmt::Write;
 pub(super) fn emit(
     out: &mut String, function: &Function, pc: usize, xtensa: bool, next: &str,
 ) -> bool {
-    let Operation::Value { opcode: 4, a, b, c } = function.blocks[pc].operation else {
+    let Operation::Value { opcode, a, b, c } = function.blocks[pc].operation else {
         return false;
     };
     let tag = |r: usize| function.verified_tags.get(r).copied().flatten();
-    let inputs = match (tag(b), tag(c)) {
-        (Some(3), Some(3)) => 0,
-        (Some(1), Some(3)) => 1,
-        (Some(3), Some(1)) => 2,
-        _ => return false,
-    };
-    // Only a permanent string register can treat any other tag as empty.
-    // A dynamic slot must first guard its actual previous owner.
-    let mode = match tag(a) {
-        Some(3) => inputs,
-        None => inputs | 4,
+    let (operation, arguments, fallback_op) = match opcode {
+        4 => {
+            let inputs = match (tag(b), tag(c)) {
+                (Some(3), Some(3)) => 0,
+                (Some(1), Some(3)) => 1,
+                (Some(3), Some(1)) => 2,
+                _ => return false,
+            };
+            // Only a permanent string register may treat other tags as empty.
+            // A dynamic slot must first guard its actual previous owner.
+            let mode = match tag(a) {
+                Some(3) => inputs,
+                None => inputs | 4,
+                _ => return false,
+            };
+            let x = slot(out, &format!("join_a_{pc}"), b, xtensa);
+            let y = slot(out, &format!("join_b_{pc}"), c, xtensa);
+            ("add", format!("ptr {x}, ptr {y}, i32 {mode}"), "add")
+        }
+        // TEXT has no collection point. Restrict raw reads to exact integer
+        // inputs and disjoint string outputs proven by the package verifier.
+        17 if tag(a) == Some(3) && c == 0 => {
+            let Some(super::Kind::Primitive(kind @ 1..=8)) = super::verified_kind(function, b)
+                else { return false };
+            let x = slot(out, &format!("join_a_{pc}"), b, xtensa);
+            ("integer", format!("ptr {x}, i32 {kind}"), "text")
+        }
         _ => return false,
     };
     let dst = slot(out, &format!("join_d_{pc}"), a, xtensa);
-    let x = slot(out, &format!("join_a_{pc}"), b, xtensa);
-    let y = slot(out, &format!("join_b_{pc}"), c, xtensa);
     writeln!(out, "  %join_charge_{pc} = getelementptr %uvm_invocation, ptr %position, i32 0, i32 5
-  %joined_{pc} = call i32 @uvm_str_add(ptr %ctx, ptr %join_charge_{pc}, ptr {dst}, ptr {x}, ptr {y}, i32 {mode})
+  %joined_{pc} = call i32 @uvm_str_{operation}(ptr %ctx, ptr %join_charge_{pc}, ptr {dst}, {arguments})
   %join_handled_{pc} = icmp ne i32 %joined_{pc}, -1
   br i1 %join_handled_{pc}, label %join_checked_{pc}, label %join_general_{pc}, !prof !3
 join_general_{pc}:
-  %join_fallback_{pc} = call i32 @uvm_aot_add(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
+  %join_fallback_{pc} = call i32 @uvm_aot_{fallback_op}(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
     let fallback = format!("join_fallback_{pc}");
     fast_status(out, &fallback, &fallback, next);
     writeln!(out, "join_checked_{pc}:").unwrap();
@@ -46,6 +60,35 @@ mod tests {
     use super::super::tests::guard_program;
     use super::Operation::*;
     use uvm_runtime::kernel::layout::{abi10, BIGINT};
+
+    #[test]
+    fn integer_text_requires_verified_integer_and_permanent_string_output() {
+        for (triple, layout) in [
+            ("xtensa-esp-elf", abi10(4, 0)), ("x86_64-pc-windows-msvc", abi10(8, BIGINT)),
+        ] {
+            for (input, dst, kind) in [
+                (Some(6), Some(3), Some(1)), (Some(11), Some(3), Some(6)),
+                (Some(12), Some(3), Some(7)), (Some(13), Some(3), Some(8)),
+                (Some(14), Some(3), None), (Some(1), Some(3), None),
+                (None, Some(3), None), (Some(11), None, None),
+            ] {
+                let mut p = guard_program(vec![
+                    Value { opcode: 17, a: 1, b: 0, c: 0 }, Return { register: 1 },
+                ], 2, 1);
+                p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+                p.functions[0].verified_tags = vec![input, dst];
+                let ir = crate::emit_linked_llvm(&p, triple, true, true, false, layout).unwrap().0;
+                let call = ir.lines().find(|l| l.contains("call i32 @uvm_str_integer("));
+                assert_eq!(call.is_some(), kind.is_some(), "{triple} {input:?} -> {dst:?}");
+                if let Some(kind) = kind {
+                    assert!(call.unwrap().ends_with(&format!("i32 {kind})")));
+                    assert!(ir.contains("icmp ne i32 %joined_0, -1"));
+                    assert!(ir.contains("%join_fallback_0 = call i32 @uvm_aot_text("));
+                }
+                assert!(!crate::emit_fixed_llvm(&p, triple).unwrap().contains("@uvm_str_integer("));
+            }
+        }
+    }
 
     #[test]
     fn only_concrete_string_pairs_or_number_text_pairs_use_native_add() {

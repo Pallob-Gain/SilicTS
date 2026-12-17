@@ -536,7 +536,6 @@ impl Str {
         }
     }
 
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     #[inline]
     fn short(left: &str, right: &str, units: u32, hash: u32) -> Self {
         let len = left.len() + right.len();
@@ -734,6 +733,9 @@ impl Str {
     pub(crate) fn concat(left: &str, right: &str) -> Self {
         let (units, hash) = metrics(left, 0, SEED);
         let (units, hash) = metrics(right, units, hash);
+        if left.len() + right.len() <= 6 {
+            return Self::short(left, right, units, hash);
+        }
         Self::build(left, right, units, hash, false)
     }
 
@@ -921,6 +923,23 @@ mod tests {
         assert_eq!(inline.reserved, 0);
         assert_eq!(inline.hash, metrics("\0🚀!", 0, SEED).1);
         assert_eq!(small.clone(), Str::from("\0🚀!"));
+    }
+
+    #[test]
+    fn short_joins_and_numeric_labels_use_inline_storage() {
+        for (left, right) in [("", ""), ("-", "12345"), ("\0", "\u{1f680}!"), ("12", "34567")] {
+            let joined = Str::concat(left, right);
+            let expected = Str::from(format!("{left}{right}"));
+            assert_eq!(joined.inline().is_some(), expected.len() <= 6);
+            assert_eq!(joined.clone(), expected);
+            assert_eq!(joined.utf16_len(), expected.utf16_len());
+            assert_eq!(joined.fingerprint(), expected.fingerprint());
+        }
+        for value in [crate::Value::from(-12345i32), crate::Value::from(999999u64), crate::Value::Number(-1.)] {
+            let crate::Value::String(text) = crate::values::display_text(&value) else { panic!() };
+            assert!(text.inline().is_some());
+            assert_eq!(text, value.display());
+        }
     }
 
     #[test]

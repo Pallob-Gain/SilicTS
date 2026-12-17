@@ -83,7 +83,22 @@ fixed-no-property-keys = ["fixed-aot"]
 fixed-no-property-assign = ["fixed-aot"]
 fixed-no-property-has-own = ["fixed-aot"]
 fixed-no-pow = ["fixed-aot"]
-fixed-no-string-methods = ["fixed-aot"]
+fixed-no-string-methods = [
+    "fixed-no-string-length", "fixed-no-string-index", "fixed-no-string-slice", "fixed-no-string-search",
+    "fixed-no-string-trim", "fixed-no-string-lowercase", "fixed-no-string-uppercase",
+    "fixed-no-string-split", "fixed-no-string-replace", "fixed-no-string-repeat", "fixed-no-string-from-char-code",
+]
+fixed-no-string-length = ["fixed-aot"]
+fixed-no-string-index = ["fixed-aot"]
+fixed-no-string-slice = ["fixed-aot"]
+fixed-no-string-search = ["fixed-aot"]
+fixed-no-string-trim = ["fixed-aot"]
+fixed-no-string-lowercase = ["fixed-aot"]
+fixed-no-string-uppercase = ["fixed-aot"]
+fixed-no-string-split = ["fixed-aot"]
+fixed-no-string-replace = ["fixed-aot"]
+fixed-no-string-repeat = ["fixed-aot"]
+fixed-no-string-from-char-code = ["fixed-aot"]
 # Math selectors 96..=115; a partial image omits only the unused groups.
 fixed-no-math = ["fixed-no-math-rounding", "fixed-no-math-sqrt", "fixed-no-math-trig", "fixed-no-math-tan", "fixed-no-math-log", "fixed-no-math-exp", "fixed-no-math-parse-int", "fixed-no-math-parse-float"]
 fixed-no-math-rounding = ["fixed-aot"]

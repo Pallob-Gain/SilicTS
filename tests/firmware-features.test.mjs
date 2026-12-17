@@ -775,6 +775,13 @@ test('verified value families are independently removed, preserving implicit ite
 	const divided = {
 		conversions: [[34, 'typeof'], [35, 'to-number'], [36, 'to-string']],
 		'property-reflection': [[3, 'property-has'], [4, 'property-keys'], [17, 'property-assign'], [48, 'property-has-own']],
+		'string-methods': [
+			[64, 'string-length'], [65, 'string-index'], [66, 'string-index'],
+			[67, 'string-slice'], [68, 'string-slice'], [69, 'string-search'], [70, 'string-search'],
+			[71, 'string-search'], [72, 'string-search'], [73, 'string-trim'],
+			[74, 'string-lowercase'], [75, 'string-uppercase'], [76, 'string-split'],
+			[77, 'string-replace'], [78, 'string-repeat'], [79, 'string-from-char-code'],
+		],
 		// Abs, min/max, sign, imul, clz32, isFinite and isNaN keep only `math`.
 		math: Array.from({ length: 20 }, (_, i) => [96 + i, MATH_GROUPS.find(([, ...ops]) => ops.includes(96 + i))?.[0] ?? null]),
 	};
@@ -829,6 +836,25 @@ test('fixed value verification rejects unused symbols but preserves indirect arr
 	}
 	assert.throws(() => verify('has_own', [3]), /Unused fixed value helper/);
 	assert.throws(() => verify('keys', [48]), /Unused fixed value helper/);
+});
+
+test('fixed string methods gate Unicode tables and allocation-heavy helpers independently', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const verify = (valueOperations, names, manifest = fixed) => validateFirmwareFixedValueSymbols(manifest,
+		{ valueOperations, languageFeatures: [] }, names.map(name => '42000111 t uvm_runtime::values::string_' + name + '::h1234').join('\r\n'));
+	const heavy = ['lowercase', 'uppercase', 'split', 'replace'];
+	const light = [64, 65, 67, 70, 73, 78, 79];
+	const flags = firmwareFixedValueFeatures(fixed, light, []);
+	assert.deepEqual(flags.filter(name => name.startsWith('fixed-no-string-')), heavy.map(name => 'fixed-no-string-' + name));
+	assert.doesNotThrow(() => verify(light, []));
+	for (const [i, name] of heavy.entries()) {
+		assert.doesNotThrow(() => verify([74 + i], [name]));
+		assert.throws(() => verify(light, [name]), /Unused fixed value helper/);
+		assert.throws(() => verify([74 + i], []), /Missing string helper/);
+		assert.doesNotThrow(() => verify(light, [name], { ...fixed, mode: 'vm' }));
+		assert.doesNotThrow(() => verify(light, [name], { ...fixed, legacyLowering: true }));
+	}
+	assert.doesNotThrow(() => verify([74, 75, 76, 77], heavy));
 });
 
 test('fixed math groups are separate features checked by their out-of-line Rust names', () => {

@@ -420,6 +420,25 @@ test('font faces follow paired fixtures of the verified description', () => {
 	assert.equal(validateFirmwareFontSelection({ fonts: [] }), undefined);
 });
 
+test('fixed string gates follow the selectors in live helpers and omit unused transformations', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const controls = ['lowercase', 'uppercase', 'split', 'replace'];
+	for (const [expression, expected] of [
+		['input.slice(0, 2)', []],
+		['input.toLowerCase()', ['lowercase']],
+		["input.toUpperCase().split('B')[0]", ['uppercase', 'split']],
+		["input.replace('a', 'A')", ['replace']],
+	]) {
+		const source = "function unused(input: string) { return input.toLowerCase().toUpperCase(); }\n" +
+			'function live(input: string) { return ' + expression + "; }\nconsole.log(live('aBb'));";
+		const description = describePackage(artifact(source).binary);
+		const flags = firmwareFixedValueFeatures(fixed, description.valueOperations, description.languageFeatures);
+		assert.deepEqual(controls.filter(name => !flags.includes('fixed-no-string-' + name)), expected, expression);
+		const linked = expected.map(name => '42000000 t uvm_runtime::values::string_' + name).join('\n');
+		assert.doesNotThrow(() => validateFirmwareFixedValueSymbols(fixed, description, linked), expression);
+	}
+});
+
 // Paired math fixtures: each selector group links its own out-of-line arm.
 test('math groups follow paired fixtures of the verified description', () => {
 	const lowering = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };

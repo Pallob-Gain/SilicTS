@@ -235,7 +235,7 @@ impl Cursor<'_> {
     // any exceptional token for the ordinary decoder, including its item
     // index, quota and exact-width conversion. No error object per number.
     #[inline]
-    fn decimal_run(&mut self, limit: usize, narrow: bool) -> usize {
+    pub(super) fn decimal_run(&mut self, limit: usize, narrow: bool) -> usize {
         let mut scan = *self;
         let mut count = 0;
         let max = if narrow { 38 } else { 308 };

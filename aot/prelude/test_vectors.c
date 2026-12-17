@@ -34,7 +34,7 @@ static uvm_sref record(const uint8_t *bytes, uint32_t len, uint32_t units, uint3
 	assert(uvm_str_capacity(str->header.flags) == capacity);
 	str->len = len;
 	str->units = units;
-	str->hash = pending ? ~hash : hash;
+	str->hash = hash;
 	memcpy(str->bytes, bytes, len);
 	return (uvm_sref){(uintptr_t)str, {0}};
 }
@@ -67,7 +67,7 @@ static void strings(void) {
 		uint32_t half = n / 2;
 		assert(uvm_fnv1a(uvm_fnv1a(SEED, bytes, half), bytes + half, n - half) == hash);
 		full[i] = record(bytes, n, units, hash, 0);
-		pending[i] = record(bytes, n, units, hash, UVM_HASH_PENDING);
+		pending[i] = record(bytes, n, units, ~hash, UVM_HASH_PENDING);
 		compact[i] = n <= 6 ? small(bytes, n, units, hash) : full[i];
 		uvm_retain((uvm_header *)full[i].word);
 		assert(((uvm_header *)full[i].word)->rc == 2);
@@ -139,6 +139,36 @@ static void check_join(const test_slot *slot, const char *expected, uint32_t uni
 	uvm_sview_of(&v, &slot->payload);
 	assert(v.len == strlen(expected) && !memcmp(v.bytes, expected, v.len));
 	assert(v.units == units && v.hash == uvm_fnv1a(SEED, v.bytes, v.len));
+}
+
+static void integer_text(void) {
+	const char *expected[] = {"255", "-128", "65535", "-32768", "4294967295", "-2147483648",
+		"18446744073709551615", "-9223372036854775808"};
+	const uint64_t bits[] = {255u, 128u, 65535u, 32768u, 0xffffffffu, 0x80000000u,
+		~0ull, 1ull << 63};
+	uint8_t src[16] = {6, 0};
+	for (uint32_t i = 0; i < 8; ++i) {
+		test_slot dst = {0};
+		uintptr_t charge = 0;
+		src[1] = (uint8_t)(i + 1);
+		memcpy(src + 4, &bits[i], 8);
+		uint32_t len = (uint32_t)strlen(expected[i]);
+		unsigned before = allocations;
+		reject_growth = 1;
+		assert(uvm_str_integer(&charge, &charge, (uint8_t *)&dst, src, i + 1) == 2);
+		assert(!charge && !dst.tag && allocations == before);
+		reject_growth = 0;
+		if (len > 6) {
+			fail_allocation = 1;
+			assert(uvm_str_integer(&charge, &charge, (uint8_t *)&dst, src, i + 1) == -1);
+			assert(!charge && !dst.tag && allocations == before);
+			fail_allocation = 0;
+		}
+		assert(uvm_str_integer(&charge, &charge, (uint8_t *)&dst, src, i + 1) == 0);
+		assert(charge == len && allocations == before + (len > 6));
+		check_join(&dst, expected[i], len);
+		if (len > 6) drop(&dst.payload);
+	}
 }
 
 static void stores(void) {
@@ -236,6 +266,29 @@ static void additions(void) {
 	assert(((uvm_str *)emoji.payload.word)->header.rc == 2);
 	uvm_sref_release(&other.payload);
 	drop(&emoji.payload);
+	// Long decoded prefixes keep their deferred hash on unique append and
+	// on copy-on-write. Replacing that result clears only the pending bit.
+	const uint8_t *body = (const uint8_t *)"abcdefghijklmnopq";
+	uint32_t prefix = uvm_fnv1a(SEED, body, 16);
+	test_slot lazy = {3, record(body, 17, 17, prefix, UVM_HASH_PENDING)};
+	charge = 25;
+	uintptr_t initial = lazy.payload.word;
+	assert(ADD(lazy, lazy, x, 0) == 0 && charge == 28 && lazy.payload.word == initial);
+	test_slot shared = lazy;
+	uvm_sref_retain(&shared.payload);
+	charge += 20;
+	assert(ADD(lazy, lazy, x, 0) == 0 && charge == 51 && lazy.payload.word != initial);
+	uvm_sview long_view;
+	uvm_sview_of(&long_view, &lazy.payload);
+	assert(long_view.len == 23 && long_view.units == 23 && (long_view.flags & UVM_HASH_PENDING));
+	assert(long_view.hash == prefix && !memcmp(long_view.bytes, "abcdefghijklmnopqabcabc", 23));
+	assert(uvm_fnv1a(prefix, long_view.bytes + 16, 7) == uvm_fnv1a(SEED, long_view.bytes, 23));
+	uvm_sview_of(&long_view, &shared.payload);
+	assert(long_view.len == 20 && long_view.hash == prefix && (long_view.flags & UVM_HASH_PENDING));
+	assert(ADD(lazy, y, x, 0) == 0 && charge == 36);
+	check_join(&lazy, "gammaabc", 8);
+	drop(&lazy.payload);
+	drop(&shared.payload);
 #undef ADD
 }
 
@@ -243,6 +296,7 @@ int main(void) {
 	strings();
 	stores();
 	additions();
+	integer_text();
 	char line[64];
 	while (fgets(line, sizeof(line), stdin)) {
 		uint8_t buf[22];

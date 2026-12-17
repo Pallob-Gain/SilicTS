@@ -4592,7 +4592,7 @@ pub(super) fn emit(
                 }
                 // Only dedicated ABI entries decode this operand. Never pass
                 // the hint to a generic operation or a package selector.
-                if direct_strings && opcode == 4 && string_add::emit(out, function, pc, xtensa, &next) {
+                if direct_strings && matches!(opcode, 4 | 17) && string_add::emit(out, function, pc, xtensa, &next) {
                     continue;
                 }
                 let gc_slot = a | gc_hint;

@@ -585,6 +585,15 @@ export function validateFirmwareFixedSections(manifest, description, symbols) {
 	return expected;
 }
 
+// Each method uses an explicit selector. In particular, reading a length
+// or taking a slice must not retain either of the Unicode case tables.
+const STRING_GROUPS = [
+	['string-length', 64], ['string-index', 65, 66], ['string-slice', 67, 68],
+	['string-search', 69, 70, 71, 72], ['string-trim', 73],
+	['string-lowercase', 74], ['string-uppercase', 75], ['string-split', 76],
+	['string-replace', 77], ['string-repeat', 78], ['string-from-char-code', 79],
+];
+
 // All platform sources/dependencies added to the generated IDF component live
 // here. Native-library recipe sources remain independent and are appended by
 // the builder, including direct display libraries that do not need LVGL.
@@ -611,7 +620,7 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 		['property-has', 3], ['property-keys', 4], ['property-assign', 17], ['property-has-own', 48],
 	]));
 	if (!operations.includes(44)) disabled.push('fixed-no-pow');
-	if (!uses(64, 79)) disabled.push('fixed-no-string-methods');
+	disabled.push(...exclusions(operations, 'fixed-no-string-methods', STRING_GROUPS));
 	const math = firmwareFixedMath(lowering, operations);
 	if (!math.core) disabled.push('fixed-no-math');
 	else disabled.push(...MATH_GROUPS.filter(([name]) => !math.groups.includes(name)).map(([name]) => 'fixed-no-math-' + name));
@@ -646,6 +655,14 @@ export function validateFirmwareFixedValueSymbols(manifest, description, symbols
 	for (const [, name] of symbols.matchAll(definitions)) {
 		if (unused.has(name)) throw new Error('Unused fixed value helper linked into firmware: ' + name);
 		linked.add(name);
+	}
+	// The four allocation-heavy arms stay out of line in fixed firmware.
+	// Check SilicTS-owned entry points, never shared Rust Unicode symbols.
+	for (const [name, op] of STRING_GROUPS) {
+		if (op < 74 || op > 77) continue;
+		const symbol = name.replace('-', '_');
+		if (linked.has(symbol) !== ops.includes(op))
+			throw new Error(ops.includes(op) ? 'Missing string helper in firmware: ' + symbol : 'Unused fixed value helper linked into firmware: ' + symbol);
 	}
 	if (!math.core && linked.has('math')) throw new Error('Unused fixed value helper linked into firmware: math');
 	for (const [name] of MATH_GROUPS) {

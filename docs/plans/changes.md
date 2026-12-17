@@ -41,6 +41,16 @@ adjacent release windows, and sparse resumes can reuse bounded idle slot
 capacity. Focused tests exercise owner lifetime, decline, effect order and
 mask equivalence. Device latency remains to be measured.
 
+### Strings, JSON and fixed firmware
+
+Exact integer conversions use the native prelude when both slots qualify.
+Short joins stay inline. Repeated raw JSON objects can consume scalar fields
+against the previous shape. A typed projection can validate nested siblings
+and homogeneous scalar arrays without keeping them. The fixed builder selects
+11 string operation families independently. Host checks include Unicode case
+expansion, exact counters, duplicate keys, nested budgets and linked-symbol
+mutations. Physical size and performance are separate checks.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

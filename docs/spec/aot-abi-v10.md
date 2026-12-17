@@ -186,6 +186,11 @@ Rust reference to the inner word. Check the tag before reading a kind unless
 the verifier proved definite assignment and representation. The target compiler checks that an empty slot has a readable first byte
 outside tags 1–9. A primitive's representation code is 5 plus its kind.
 
+For OP17 with an exact integer source and a permanent string destination,
+`uvm_str_integer` reads the lane at its verified width, formats the full
+signed or unsigned value and uses the ordinary string publication quota.
+A decline preserves the original operation and its failure position.
+
 | Record | Fields and byte offsets |
 | --- | --- |
 | Invocation | function 0, PC 4, slots 8, base 8+P, reserved 12+P, register string charge 16+P, constants 16+2P |

@@ -175,6 +175,61 @@ impl<'a> FlatReader<'a> {
         Some(registry.new_json_slots(shape, self.slots, self.charge, other).map_err(Into::into))
     }
 
+    // The generated closure borrows this cursor for one required object.
+    // Keep the decoded-text budget and scalar result shared across all
+    // siblings. A miss discards the entire reader before checked decoding.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+    #[inline]
+    pub fn nested<const LEN: usize>(
+        &mut self, nodes: &'static [FixedJsonNode], read: impl FnOnce(&mut Self) -> Option<()>,
+    ) -> Option<()> {
+        let parent = self.fields;
+        let index = self.index;
+        let field = parent.get(index)?;
+        if index > 0 { self.cursor.fixed_member_key::<LEN>(&field.key)?; }
+        let FixedJsonNode::Object { fields, .. } = nodes.get(usize::from(field.child))? else { return None };
+        if !self.cursor.eat(b'{') { return None; }
+        self.cursor.space();
+        self.cursor.flat_key(fields.first()?)?;
+        self.fields = fields;
+        self.index = 0;
+        read(self)?;
+        if self.index != fields.len() || !self.cursor.eat(b'}') { return None; }
+        self.cursor.space();
+        self.fields = parent;
+        self.index = index + 1;
+        Some(())
+    }
+
+    // Static members have already been charged by the generator. Only
+    // variable-length arrays spend this shared value budget at run time.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+    #[inline]
+    pub fn discard_array<const KIND: u8, const LEN: usize>(&mut self, values: &mut usize) -> Option<()> {
+        let field = self.fields.get(self.index)?;
+        if self.index > 0 { self.cursor.fixed_member_key::<LEN>(&field.key)?; }
+        if !self.cursor.eat(b'[') { return None; }
+        self.cursor.space();
+        let limit = (*values).min(MAX_ITEMS);
+        let mut count = if (9..=11).contains(&KIND) {
+            self.cursor.decimal_run(limit, KIND == 9)
+        } else { 0 };
+        while !self.cursor.eat(b']') {
+            if count == limit { return None; }
+            if count != 0 {
+                if !self.cursor.eat(b',') { return None; }
+                self.cursor.space();
+            }
+            self.item::<KIND, false>()?;
+            self.cursor.space();
+            count += 1;
+        }
+        *values -= count;
+        self.cursor.space();
+        self.index += 1;
+        Some(())
+    }
+
     // Every call handles a statically selected token kind. The checked
     // reader remains authoritative on all mismatches and diagnostics.
     #[inline]
@@ -186,9 +241,9 @@ impl<'a> FlatReader<'a> {
     }
 
     #[inline]
-    fn value<const KIND: u8, const LEN: usize, const KEEP: bool>(&mut self) -> Option<()> {
+    fn item<const KIND: u8, const KEEP: bool>(&mut self) -> Option<Value> {
         let cursor = &mut self.cursor;
-        let item = match KIND {
+        Some(match KIND {
             #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
             13 if !KEEP => {
                 if cursor.peek() != Some(b'"') { return None; }
@@ -213,14 +268,19 @@ impl<'a> FlatReader<'a> {
             },
             11 => Value::Number(cursor.short_number()?),
             _ => Value::primitive(cursor.ordered_primitive::<KIND>()?),
-        };
+        })
+    }
+
+    #[inline]
+    fn value<const KIND: u8, const LEN: usize, const KEEP: bool>(&mut self) -> Option<()> {
+        let item = self.item::<KIND, KEEP>()?;
         if KEEP {
             self.charge += LEN;
             if let Some(scalar) = &mut self.scalar { *scalar = item; }
             else { self.slots.push(item); }
         }
         self.index += 1;
-        cursor.space();
+        self.cursor.space();
         Some(())
     }
 }
@@ -326,12 +386,81 @@ impl FixedJsonSchema {
     }
 }
 
+// A verified scalar projection has at most one retained path. Expand
+// each edge of a shared descriptor separately, charging the expanded tree
+// against a single code-size and value budget. No per-value depth counter
+// or temporary registry owner is needed in these ordered readers.
+#[cfg(not(target_os = "espidf"))]
+fn projected_tree(schema: &Schema, obj: &Object) -> Option<String> {
+    fn scalar_kind(node: &Node) -> Option<u8> {
+        match node {
+            Node::Number => Some(11),
+            Node::Bool => Some(12),
+            Node::Text => Some(13),
+            Node::Primitive(kind) => Some(*kind),
+            _ => None,
+        }
+    }
+    fn emit(
+        schema: &Schema, obj: &Object, selected: bool, depth: usize,
+        remaining: &mut usize, code: &mut String,
+    ) -> Option<bool> {
+        use std::fmt::Write;
+        if depth >= MAX_DEPTH.min(4) || obj.fields.is_empty() { return None; }
+        *remaining = remaining.checked_sub(obj.fields.len())?;
+        if selected && !projection::no_object(&obj.fields[0]) { return None; }
+        let mut arrays = false;
+        let indent = "    ".repeat(depth + 2);
+        for field in obj.fields.iter() {
+            if field.optional() || matches!(field.action, Action::Escaped | Action::IndexedEscaped) {
+                return None;
+            }
+            let keep = selected && projection::retain(field);
+            let len = field.key.len();
+            let kind = match &schema.nodes[usize::from(field.child)] {
+                Node::Object(child) => {
+                    if keep && !projection::selected(child) { return None; }
+                    writeln!(code, "{indent}reader.nested::<{len}>(NODES, |reader| {{").unwrap();
+                    arrays |= emit(schema, child, keep, depth + 1, remaining, code)?;
+                    writeln!(code, "{indent}    Some(())\n{indent}}})?;").unwrap();
+                    continue;
+                }
+                Node::Array(id) if !keep && depth + 1 < MAX_DEPTH => {
+                    let kind = scalar_kind(&schema.nodes[usize::from(*id)])?;
+                    writeln!(code, "{indent}reader.discard_array::<{kind}, {len}>(&mut values)?;").unwrap();
+                    arrays = true;
+                    continue;
+                }
+                leaf => scalar_kind(leaf)?,
+            };
+            writeln!(code, "{indent}reader.field::<{kind}, {len}, {keep}>()?;").unwrap();
+        }
+        Some(arrays)
+    }
+    let limit = MAX_DIRECT.min(MAX_VALUES - 1);
+    let mut remaining = limit;
+    let mut code = ".flat(None, |reader| {\n".to_string();
+    let mut body = String::new();
+    if emit(schema, obj, true, 0, &mut remaining, &mut body)? {
+        let values = MAX_VALUES - 1 - (limit - remaining);
+        code.push_str(&format!("        let mut values = {values};\n"));
+    }
+    code.push_str(&body);
+    code.push_str("        Some(())\n    })");
+    Some(code)
+}
+
 #[cfg(not(target_os = "espidf"))]
 fn flat(schema: &Schema, obj: &Object) -> String {
     use std::fmt::Write;
     let fields = obj.fields.as_ref();
     if fields.is_empty() || fields.len() > MAX_DIRECT { return String::new(); }
     let single = schema.projected() && projection::no_object(&fields[0]);
+    if single && projection::scalar_only(schema.nodes.last().unwrap())
+        && fields.iter().any(|f| matches!(schema.nodes[usize::from(f.child)], Node::Object(_) | Node::Array(_)))
+    {
+        return projected_tree(schema, obj).unwrap_or_default();
+    }
     if !single && obj.direct.is_none() { return String::new(); }
     let mut body = String::new();
     let mut kept = Vec::new();
@@ -556,6 +685,159 @@ mod tests {
             assert!(PLAN.decode_ordered(text, root, &mut registry, 0).is_none());
             assert!(fast.decode(text, &mut registry, &mut Default::default(), &mut 0).is_err());
         }
+    }
+
+    #[test]
+    fn nested_projection_keeps_one_leaf_and_checks_reused_discarded_subtrees() {
+        use FixedJsonNode as N;
+        use FixedJsonSchema as S;
+        // Both p and a reference the same descriptor. Only p.x may survive.
+        static WIRE: &[u8] = &[
+            5,0,4,0, 12, 4,1, 3,
+            6,2,0, 1,0,b'x',0,0,0, 1,0,b'y',1,0,0,
+            6,3,0, 1,0,b'p',2,0,0, 1,0,b'a',2,0,0, 1,0,b'z',1,0,0,
+            1,1,
+        ];
+        static NODES: &[N] = &[
+            N::Primitive(1), N::Text,
+            N::Object { fields: &[
+                S::field("x",0,0,6,Action::Primitive),
+                S::field("y",1,0,1,Action::Text),
+            ], direct: None, layout: None },
+            N::Object { fields: &[
+                S::field("p",2,0,6,Action::Plain),
+                S::field("a",2,0,1,Action::Plain),
+                S::field("z",1,0,1,Action::Plain),
+            ], direct: None, layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 5, NODES).flat(None, |reader| {
+            reader.nested::<1>(NODES, |reader| {
+                reader.field::<1, 1, true>()?;
+                reader.field::<13, 1, false>()?;
+                Some(())
+            })?;
+            reader.nested::<1>(NODES, |reader| {
+                reader.field::<1, 1, false>()?;
+                reader.field::<13, 1, false>()?;
+                Some(())
+            })?;
+            reader.field::<13, 1, false>()?;
+            Some(())
+        });
+        let code = S::registration(WIRE, 0).unwrap();
+        assert_eq!(code.matches("reader.nested::<1>(NODES, |reader|").count(), 2);
+        assert_eq!(code.matches("reader.field::<1, 1, true>").count(), 1);
+        assert_eq!(code.matches("reader.field::<1, 1, false>").count(), 1);
+        let mut escaped = WIRE.to_vec();
+        escaped[WIRE.iter().position(|&b| b == b'x').unwrap()] = b'"';
+        assert!(!S::registration(&escaped, 0).unwrap().contains(".flat("));
+        let checked = Schema::parse(WIRE).unwrap();
+        let fast = PLAN.instantiate();
+        assert_eq!(checked.storage, fast.storage);
+        let root = fast.nodes.last().unwrap();
+        let parse = |schema: &Schema, text: &str| {
+            let mut registry = Registry::default();
+            let result = schema.decode(text, &mut registry, &mut Default::default(), &mut 0)
+                .map_err(|e| (e.code, e.path, e.offset));
+            assert_eq!(registry.storage_bytes(), 0);
+            result
+        };
+        let budget = |len| format!(r#"{{"p":{{"x":7,"y":"\u20ac"}},"a":{{"x":0,"y":"{}"}},"z":"!"}}"#, "s".repeat(len));
+        for text in [r#" {"p": { "x":255, "y":"\n" }, "a":{"x":9,"y":"ok"},"z":"end"} "#,
+            &budget(MAX_DECODED - 4)]
+        {
+            let mut registry = Registry::default();
+            let value = PLAN.decode_ordered(text, root, &mut registry, 0).unwrap().unwrap();
+            assert_eq!(Ok(value), parse(&checked, text));
+            assert_eq!(registry.storage_bytes(), 0);
+        }
+        for text in [
+            r#"{"p":{"y":"s","x":1},"a":{"x":2,"y":"t"},"z":""}"#,
+            r#"{"p":{"\u0078":1,"y":"s"},"a":{"x":2,"y":"t"},"z":""}"#,
+            r#"{"p":{"x":1,"y":"s"},"a":{"x":2,"x":3,"y":"t"},"z":""}"#,
+            r#"{"p":{"x":1,"y":"s"},"a":{"x":2},"z":""}"#,
+            r#"{"p":{"x":1,"y":"s"},"a":{"x":256,"y":"t"},"z":""}"#,
+            r#"{"p":{"x":1,"y":"s"},"a":{"x":2,"y":"\uD800"},"z":""}"#,
+            r#"{"p":{"x":1,"y":"s"},"a":null,"z":""}"#,
+            r#"{"p":{"x":1,"y":"s"},"a":{"x":2,"y":"t"},"z":""}!"#,
+            &budget(MAX_DECODED - 3),
+        ] {
+            assert!(PLAN.decode_ordered(text, root, &mut Registry::default(), 0).is_none(), "{text}");
+            assert_eq!(parse(&checked, text), parse(&fast, text), "{text}");
+        }
+    }
+
+    #[test]
+    fn projected_arrays_share_the_remaining_value_budget_and_validate_every_element() {
+        use FixedJsonNode as N;
+        use FixedJsonSchema as S;
+        static WIRE: &[u8] = &[
+            3,0,5,0, 4,1, 4,9, 5,0,0, 5,1,0,
+            6,3,0, 1,0,b'i',0,0,0, 1,0,b'a',2,0,0, 1,0,b'b',3,0,0,
+            1,
+        ];
+        static NODES: &[N] = &[
+            N::Primitive(1), N::Primitive(9), N::Array(0), N::Array(1),
+            N::Object { fields: &[
+                S::field("i",0,0,6,Action::Plain),
+                S::field("a",2,0,1,Action::Plain),
+                S::field("b",3,0,1,Action::Plain),
+            ], direct: None, layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 3, NODES).flat(None, |reader| {
+            let mut values = 252;
+            reader.field::<1, 1, true>()?;
+            reader.discard_array::<1, 1>(&mut values)?;
+            reader.discard_array::<9, 1>(&mut values)?;
+            Some(())
+        });
+        let code = S::registration(WIRE, 0).unwrap();
+        assert!(code.contains("let mut values = 252;"));
+        assert!(code.contains("reader.discard_array::<1, 1>(&mut values)?;"));
+        assert!(code.contains("reader.discard_array::<9, 1>(&mut values)?;"));
+        let checked = Schema::parse(WIRE).unwrap();
+        let fast = PLAN.instantiate();
+        let root = fast.nodes.last().unwrap();
+        let parse = |schema: &Schema, text: &str| {
+            schema.decode(text, &mut Registry::default(), &mut Default::default(), &mut 0)
+                .map_err(|e| (e.code, e.path, e.offset))
+        };
+        let budget = |n| format!(r#"{{"i":8,"a":[{}],"b":[2]}}"#, vec!["0"; n].join(","));
+        for text in [r#"{"i":7,"a":[0, 255],"b":[0.5,2e3, -1, 3.2e38 ]}"#,
+            r#"{"i":7,"a":[],"b":[ ]}"#, &budget(MAX_VALUES - 5)]
+        {
+            let mut registry = Registry::default();
+            let value = PLAN.decode_ordered(text, root, &mut registry, 0).unwrap().unwrap();
+            assert_eq!(Ok(value), parse(&checked, text));
+            assert_eq!(registry.storage_bytes(), 0);
+        }
+        for text in [
+            r#"{"i":7,"a":[256],"b":[]}"#, r#"{"i":7,"a":[1],"b":[2,4e38]}"#,
+            r#"{"i":7,"a":[1],"b":[1,]}"#, r#"{"i":7,"a":[1 2],"b":[false]}"#,
+            r#"{"i":7,"a":[1],"b":[-0.5,null]}"#, &budget(MAX_VALUES - 4),
+        ] {
+            assert!(PLAN.decode_ordered(text, root, &mut Registry::default(), 0).is_none());
+            assert_eq!(parse(&checked, text), parse(&fast, text), "{text}");
+        }
+    }
+
+    #[test]
+    fn nested_validation_limits_expanded_descriptors_and_depth() {
+        fn generated(width: u8, depth: u8) -> bool {
+            let mut wire = vec![2,0,depth + 1,0, 1];
+            for child in 0..depth {
+                wire.extend([6,width,0]);
+                for i in 0..width { wire.extend([1,0,b'a' + i,child,0,0]); }
+            }
+            wire.push(0);
+            let code = FixedJsonSchema::registration(&wire, 0).unwrap();
+            assert!(!code.contains(", true>()?;"));
+            code.contains("reader.nested::<")
+        }
+        assert!(generated(3, 3));
+        assert!(!generated(4, 3));
+        assert!(generated(1, 4));
+        assert!(!generated(1, 5));
     }
 
     #[test]

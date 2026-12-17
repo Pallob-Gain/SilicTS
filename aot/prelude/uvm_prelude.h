@@ -80,6 +80,10 @@ int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uint8_t *left, const uint8_t *right, uint32_t mode);
 
+// TEXT conversion of a proven integer slot to a permanent string slot.
+int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uint8_t *src, uint32_t kind);
+
 // Write ASCII digits and an optional leading minus. No NUL. Return the byte
 // count. The caller supplies at least 10, 11, 20 or 20 bytes respectively.
 uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value);

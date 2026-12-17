@@ -17,6 +17,7 @@ _Static_assert(sizeof(void *) == UVM_POINTER_BYTES, "target pointer width");
 _Static_assert(sizeof(uvm_header) == UVM_HEADER_SIZE, "uvm_header size");
 _Static_assert(sizeof(uvm_str) == UVM_STR_SIZE, "uvm_str size");
 _Static_assert(sizeof(uvm_sref) == UVM_SREF_SIZE, "uvm_sref size");
+_Static_assert(UVM_PRIMITIVE_BITS == 4, "primitive payload offset");
 _Static_assert(OFFSET(uvm_str, len) == UVM_STR_LEN, "uvm_str.len offset");
 _Static_assert(OFFSET(uvm_str, units) == UVM_STR_UNITS, "uvm_str.units offset");
 _Static_assert(OFFSET(uvm_str, hash) == UVM_STR_HASH, "uvm_str.hash offset");
@@ -64,7 +65,9 @@ static inline void record_view(uvm_sview *out, const uvm_str *str) {
 	out->len = str->len;
 	out->units = str->units;
 	out->flags = str->header.flags;
-	out->hash = (out->flags & UVM_HASH_PENDING) ? 0 : str->hash;
+	// Pending records hold a resumable prefix hash. Consumers must check
+	// the flag before using it as a fingerprint of the whole string.
+	out->hash = str->hash;
 }
 
 UVM_INLINE void uvm_sview_of(uvm_sview *out, const uvm_sref *ref) {
@@ -118,7 +121,7 @@ UVM_INLINE uint32_t uvm_str_eq_lit(const uvm_sref *a, const uvm_str *literal) {
 #define UVM_STRING_LIMIT 65536u
 #define FNV_SEED 2166136261u
 
-static inline int decimal_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot) {
+static inline int decimal_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, int prefix) {
 	// Decode exact integral binary64 without any software floating-point
 	// operations on Xtensa. Preserve the general formatter beyond 2^53-1.
 	uint64_t bits;
@@ -134,7 +137,8 @@ static inline int decimal_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot) 
 	}
 	int64_t value = bits >> 63 ? -(int64_t)n : (int64_t)n;
 	uint32_t len = uvm_fmt_i64(buf, value);
-	*v = (uvm_sview){buf, len, len, uvm_fnv1a(FNV_SEED, buf, len), 0};
+	// A numeric suffix hashes directly into the left operand in join_views.
+	*v = (uvm_sview){buf, len, len, prefix ? uvm_fnv1a(FNV_SEED, buf, len) : 0, 0};
 	return 1;
 }
 
@@ -190,14 +194,6 @@ UVM_INLINE int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 	return 0;
 }
 
-static inline int same_join(const uvm_sref *old, const uvm_sview *a, const uvm_sview *b) {
-	uvm_sview current;
-	uvm_sview_of(&current, old);
-	return current.len == a->len + b->len &&
-		(!a->len || !__builtin_memcmp(current.bytes, a->bytes, a->len)) &&
-		(!b->len || !__builtin_memcmp(current.bytes + a->len, b->bytes, b->len));
-}
-
 // Keep the allocation and ownership transitions shared across ADD sites.
 // The two views are immutable until all bytes have been consumed. No reference
 // count or payload changes on a declined operation.
@@ -207,9 +203,13 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 	if (len > UVM_STRING_LIMIT) return UVM_ADD_DECLINE;
 	uvm_sref *target = (uvm_sref *)(dst + sizeof(uintptr_t));
 	int live = dst[0] == 3;
-	if (live && same_join(target, a, b)) return 0;
 	uvm_str *old = live && !(target->word & 1u) ? (uvm_str *)target->word : (uvm_str *)0;
 	uint32_t previous = !live ? 0 : old ? old->len : ((target->word >> 1) & 7u);
+	if (live && previous == len) {
+		const uint8_t *bytes = old ? old->bytes : (const uint8_t *)target + 1;
+		if (!__builtin_memcmp(bytes, a->bytes, a->len) &&
+			!__builtin_memcmp(bytes + a->len, b->bytes, b->len)) return 0;
+	}
 	uintptr_t before = *charge;
 	uintptr_t next = before - previous + len;
 	if (next > before) {
@@ -217,10 +217,11 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 		int64_t room = uvm_aot_strings_grow(ctx, next);
 		if (room < 0) return (int32_t)-room;
 	}
-	// A pending JSON hash only covers its prefix. Resolve it locally without
-	// writing to either input. Inline values always carry a complete hash.
-	uint32_t hash = a->flags & UVM_HASH_PENDING ? uvm_fnv1a(FNV_SEED, a->bytes, a->len) : a->hash;
-	hash = uvm_fnv1a(hash, b->bytes, b->len);
+	// Appending never alters a pending left prefix. Carry it across the
+	// join so hashing the entire suffix can wait until a key is needed.
+	// Inline values always have complete hashes.
+	uint16_t pending = a->flags & UVM_HASH_PENDING;
+	uint32_t hash = pending ? a->hash : uvm_fnv1a(a->hash, b->bytes, b->len);
 	uint32_t units = a->units + b->units;
 	uvm_sref result = {0};
 	if (len <= 6) {
@@ -247,7 +248,7 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 		record->len = len;
 		record->units = units;
 		record->hash = hash;
-		record->header.flags &= (uint16_t)~UVM_HASH_PENDING;
+		record->header.flags = (uint16_t)((record->header.flags & ~UVM_HASH_PENDING) | pending);
 		if (reuse) {
 			*charge = next;
 			return 0;
@@ -269,10 +270,10 @@ UVM_INLINE int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	uvm_sview a, b;
 	uint8_t buf[20];
 	if (mode & 1u) {
-		if (!decimal_view(&a, buf, left)) return UVM_ADD_DECLINE;
+		if (!decimal_view(&a, buf, left, 1)) return UVM_ADD_DECLINE;
 	} else uvm_sview_of(&a, payload(left));
 	if (mode & 2u) {
-		if (!decimal_view(&b, buf, right)) return UVM_ADD_DECLINE;
+		if (!decimal_view(&b, buf, right, 0)) return UVM_ADD_DECLINE;
 	} else uvm_sview_of(&b, payload(right));
 	// An empty contribution only needs another owner. This also keeps
 	// pending hashes lazy and avoids copying large constant payloads.
@@ -281,6 +282,54 @@ UVM_INLINE int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	if (!b.len && !(mode & 1u))
 		return uvm_str_store(ctx, charge, dst, payload(left), a.len, 0);
 	return join_views(ctx, charge, dst, &a, &b, dst == left && dst != right, dst != left && dst != right);
+}
+
+// Reuse the exact quota, inline storage and unique-owner rules of ADD.
+// The empty view points inside the buffer even for zero-byte copies.
+static inline int32_t store_digits(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uint8_t *buf, uint32_t len) {
+	const uvm_sview empty = {buf, 0, 0, FNV_SEED, 0};
+	const uvm_sview digits = {buf, len, len, 0, 0};
+	return join_views(ctx, charge, dst, &empty, &digits, 0, 1);
+}
+
+// One formatter per used width group, shared across the image. Narrow
+// conversions never reference the wide divisions used by decimal64.
+static __attribute__((noinline)) int32_t decimal32(void *ctx, uintptr_t *charge, uint8_t *dst,
+	uint32_t magnitude, uint32_t negative) {
+	uint8_t buf[11];
+	if (negative) buf[0] = '-';
+	uint32_t len = negative + uvm_fmt_u32(buf + negative, magnitude);
+	return store_digits(ctx, charge, dst, buf, len);
+}
+
+static __attribute__((noinline)) int32_t decimal64(void *ctx, uintptr_t *charge, uint8_t *dst,
+	uint64_t magnitude, uint32_t negative) {
+	uint8_t buf[20];
+	if (negative) buf[0] = '-';
+	uint32_t len = negative + uvm_fmt_u64(buf + negative, magnitude);
+	return store_digits(ctx, charge, dst, buf, len);
+}
+
+// kind is a verifier-derived compile-time constant. Narrow slots are
+// masked before formatting. Use unsigned negation even for MIN values.
+UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uint8_t *src, uint32_t kind) {
+	if (kind >= 1u && kind <= 6u) {
+		uint32_t raw;
+		__builtin_memcpy(&raw, src + 4, sizeof(raw));
+		uint32_t width = 8u << ((kind - 1u) >> 1);
+		uint32_t negative = (kind & 1u) ? 0 : (raw >> (width - 1u)) & 1u;
+		uint32_t magnitude = (negative ? 0u - raw : raw) & (~0u >> (32u - width));
+		return decimal32(ctx, charge, dst, magnitude, negative);
+	}
+	if (kind == 7u || kind == 8u) {
+		uint64_t raw;
+		__builtin_memcpy(&raw, src + 4, sizeof(raw));
+		uint32_t negative = kind == 8u && (raw >> 63);
+		return decimal64(ctx, charge, dst, negative ? 0ull - raw : raw, negative);
+	}
+	return UVM_ADD_DECLINE;
 }
 
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond

@@ -100,11 +100,17 @@ test('fixed native strings preserve aliases, UTF-16 units and reset across slot 
 		let numberText = '';
 		for (let i = 0; i < 8; ++i) numberText = 'n=' + (i / 2.0);
 		console.log(numberText);
+		function formatCount(n: i32, wide: u64): string {
+			return 'x=' + n + ';wide=' + wide;
+		}
+		console.log(formatCount(-12345, u64('18446744073709551615')));
 	`;
 	await writeFile(input, compileSource(source, { fileName: join(dir, 'app.ts'), target: 'desktop' }));
 	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const ir = await readFile(emitIr, 'utf8');
 	assert.match(ir, /call i32 @uvm_str_add\(/);
+	assert.match(ir, /call i32 @uvm_str_integer\([^)]+i32 6\)/);
+	assert.match(ir, /call i32 @uvm_str_integer\([^)]+i32 7\)/);
 	assert.match(ir, /call i32 @uvm_str_store\(/);
 	for (const [file, args] of [[app.runtime, [input]], [output, []]]) {
 		const run = spawnSync(file, args, { input: 'reset\nquit\n', encoding: 'latin1', timeout: 15000, windowsHide: true });
@@ -113,7 +119,7 @@ test('fixed native strings preserve aliases, UTF-16 units and reset across slot 
 		const [startup, reset] = decodeOutput(run.stdout);
 		for (const result of [startup, reset]) {
 			assert.equal(result.faulted, false);
-			assert.deepEqual(result.logs, ['abcd😀😀😀 16 true false', 'n=3.5']);
+			assert.deepEqual(result.logs, ['abcd😀😀😀 16 true false', 'n=3.5', 'x=-12345;wide=18446744073709551615']);
 		}
 	}
 });

@@ -75,6 +75,13 @@ fn render<'a>(value: &Value, buf: &'a mut [u8; 24]) -> Cow<'a, str> {
     }
 }
 
+// Explicit conversion and concatenation share the stack formatter. Small
+// labels stay in the slot. Only longer results need a counted allocation.
+pub(crate) fn numeric_text(value: &Value) -> Str {
+    let mut digits = [0; 24];
+    Str::concat("", &render(value, &mut digits))
+}
+
 #[inline]
 fn text<'a>(value: &'a Value, rendered: &'a str) -> &'a str {
     match value {
