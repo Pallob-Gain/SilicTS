@@ -76,20 +76,29 @@ function inspect(x:i32, y:i32):i32 {
 	const b=p.y;
 	return a+b;
 }
+// Observe identity after the field reads. Otherwise the optimizer can
+// replace the entire receiver with scalars and leave no loan to audit.
 function mixed(x:i32, y:i32, name:string):i32 {
 	let p={x,y,name};
+	const alias=p;
 	const a=p.x;
 	const b=p.y;
-	return a-b+p.x-p.x;
+	const sum=a-b+p.x-alias.x;
+	return alias===p ? sum : 0;
 }
 function repeat(x:i32, y:i32):i32 {
 	let p={x,y};
-	return p.x+p.y+p.x+p.y;
+	const alias=p;
+	const sum=p.x+p.y+alias.x+alias.y;
+	return alias===p ? sum : 0;
 }
 function conditional(x:i32,y:i32):i32 {
 	if (x<0) return y;
 	let p={x,y};
-	return p.x+p.y+p.x+p.y;
+	const sum=p.x+p.y+p.x+p.y;
+	// Replace the owner after its last read. The early exit never borrows.
+	p={x:y,y:x};
+	return sum+p.x-y;
 }
 console.log(inspect(17,25), mixed(17,25,'clock'), repeat(17,25), conditional(17,25), conditional(-1,25));
 `;
