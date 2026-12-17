@@ -4416,3 +4416,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - For a private scalar await, an exact pointer match with the only registered completion and no tasks, reactions or adoptions prove that searching the queue and sweeping the registry would change nothing. Keep the original job accounting, two clock ticks, release and cancellation checkpoints.
 - All 17 focused tests passed under profiling, including peer jobs, identity mismatch, saturation and timer-owner cleanup.
+
+### Optional JSON members (2026-12-17)
+
+- Generate readers for ordered scalar schemas with optional members and full or projected results. Missing members consume no slot or comma. Retain full validation for discarded fields and route uncertain order, malformed values and duplicates through the checked reader. Partial object shapes cannot alias a cached full shape.
+- Six linked JSON tests and a generated Rust registration check passed. Required-only plans have no direct reference to the optional decoder.

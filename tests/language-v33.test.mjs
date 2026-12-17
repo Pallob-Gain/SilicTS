@@ -149,6 +149,10 @@ test('fixed typed JSON registrations link field plans for both projection and co
 	const source = `
 		interface Sensor { uniqueKey: int; ok: boolean; }
 		interface Header { id: int; name: string; }
+		interface Reading { label?: string; id: u8; ok?: boolean; }
+		function optional(text:string) { return JSON.parse<Reading>(text); }
+		function projected(text:string) { return JSON.parse<Reading>(text).id; }
+		console.log(JSON.stringify(optional('{"id":7}')), projected('{"label":"air","id":8}'));
 		function decode(text:string) { return JSON.parse<Sensor>(text); }
 		function read(text:string) { return JSON.parse<Header>(text).id; }
 		console.log(JSON.stringify(decode('{"uniqueKey":8,"ok":true}')), read('{"id":4,"name":"Io"}'));
@@ -166,6 +170,9 @@ test('fixed typed JSON registrations link field plans for both projection and co
 	assert.match(registration, /S::field\(S::text\(FIXED_IMAGE/);
 	assert.match(registration, /FixedLayout::new\(FIELDS\)/);
 	assert.doesNotMatch(registration, /uniqueKey/);
+	assert.match(registration, /\.optional\(Some\(3\)/);
+	assert.match(registration, /\.optional\(None/);
+	assert.match(registration, /reader\.field::<13, 5, false, true>\(\)\?;/);
 	checkRegistration(name);
 });
 

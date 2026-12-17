@@ -120,7 +120,15 @@ pub(super) enum Reader {
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     Packed(fn(&mut OrderedReader<'_>) -> Option<()>),
     Flat(Option<&'static [u8]>, fn(&mut FlatReader<'_>) -> Option<()>),
+    // Only an emitted optional schema references its decoder. Link-time
+    // removal can discard the whole sparse path for required-only firmware.
+    Optional(Option<u8>, OptionalFields, OptionalDecode),
 }
+
+type OptionalFields = fn(&mut OptionalReader<'_>) -> Option<()>;
+type OptionalDecode = fn(
+    &str, &Object, &mut Registry, usize, Option<u8>, OptionalFields,
+) -> Option<Decoded<Value>>;
 
 pub struct FlatReader<'a> {
     cursor: Cursor<'a>,
@@ -132,7 +140,41 @@ pub struct FlatReader<'a> {
     slots: Vec<Value>,
 }
 
-impl FlatReader<'_> {
+impl<'a> FlatReader<'a> {
+    #[inline]
+    fn start<const OPTIONAL: bool>(
+        text: &'a str, obj: &'a Object, capacity: Option<usize>, registry: &mut Registry,
+    ) -> Option<Self> {
+        let fields = obj.fields.as_ref();
+        if fields.len() + 1 > MAX_VALUES { return None; }
+        let mut cursor = Cursor { text, pos: 0 };
+        cursor.space();
+        if !cursor.eat(b'{') { return None; }
+        cursor.space();
+        if !OPTIONAL { cursor.flat_key(fields.first()?)?; }
+        Some(Self {
+            cursor, fields, index: 0, bytes: MAX_DECODED, charge: 0,
+            scalar: capacity.is_none().then_some(Value::Undefined),
+            slots: capacity.map_or_else(Vec::new, |n| registry.json_slots(n)),
+        })
+    }
+
+    fn complete(&mut self) -> Option<()> {
+        if self.index != self.fields.len() || !self.cursor.eat(b'}') { return None; }
+        self.cursor.space();
+        (self.cursor.pos == self.cursor.text.len()).then_some(())
+    }
+
+    fn publish(
+        self, ids: &[u8], cache: &crate::object_shapes::SchemaShape,
+        registry: &mut Registry, other: usize,
+    ) -> Option<Decoded<Value>> {
+        if ids.len() != self.slots.len() { return None; }
+        let keys = ids.iter().map(|&i| self.fields[usize::from(i)].key.as_ref());
+        let shape = registry.schema_shape(cache, keys)?;
+        Some(registry.new_json_slots(shape, self.slots, self.charge, other).map_err(Into::into))
+    }
+
     // Every call handles a statically selected token kind. The checked
     // reader remains authoritative on all mismatches and diagnostics.
     #[inline]
@@ -140,6 +182,12 @@ impl FlatReader<'_> {
         let cursor = &mut self.cursor;
         let field = self.fields.get(self.index)?;
         if self.index > 0 { cursor.fixed_member_key::<LEN>(&field.key)?; }
+        self.value::<KIND, LEN, KEEP>()
+    }
+
+    #[inline]
+    fn value<const KIND: u8, const LEN: usize, const KEEP: bool>(&mut self) -> Option<()> {
+        let cursor = &mut self.cursor;
         let item = match KIND {
             #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
             13 if !KEEP => {
@@ -177,7 +225,72 @@ impl FlatReader<'_> {
     }
 }
 
+// Only schemas with optional members need to track which keys were
+// present. A skipped member consumes neither a comma nor a value slot.
+pub struct OptionalReader<'a> {
+    flat: FlatReader<'a>,
+    started: bool,
+    indices: [u8; MAX_DIRECT],
+}
+
+impl OptionalReader<'_> {
+    // Keep the local index array out of required-only decoders.
+    #[inline(never)]
+    fn decode(
+        text: &str, obj: &Object, registry: &mut Registry, other: usize,
+        kept: Option<u8>, read: OptionalFields,
+    ) -> Option<Decoded<Value>> {
+        let plan = obj.direct.as_ref()?;
+        let capacity = kept.map(|n| usize::from(n).min(2 * usize::from(plan.required_count) + 1));
+        let mut reader = OptionalReader {
+            flat: FlatReader::start::<true>(text, obj, capacity, registry)?,
+            started: false, indices: [0; MAX_DIRECT],
+        };
+        read(&mut reader)?;
+        let mut flat = reader.flat;
+        flat.complete()?;
+        if let Some(scalar) = flat.scalar { return Some(Ok(scalar)); }
+        let ids = reader.indices.get(..flat.slots.len())?;
+        // The cached shape is only for complete retained key sets. Different
+        // subsets can have equal slot counts and still require distinct keys.
+        let scratch = Default::default();
+        let cache = if ids.len() == usize::from(kept?) { &plan.shape } else { &scratch };
+        flat.publish(ids, cache, registry, other)
+    }
+
+    #[inline]
+    pub fn field<const KIND: u8, const LEN: usize, const KEEP: bool, const OPTIONAL: bool>(
+        &mut self,
+    ) -> Option<()> {
+        let flat = &mut self.flat;
+        let field = flat.fields.get(flat.index)?;
+        let before = flat.cursor.pos;
+        let matched = if self.started {
+            flat.cursor.fixed_member_key::<LEN>(&field.key)
+        } else {
+            flat.cursor.flat_key(field)
+        };
+        if OPTIONAL && matched.is_none() {
+            flat.cursor.pos = before;
+            flat.index += 1;
+            return Some(());
+        }
+        matched?;
+        self.started = true;
+        if KEEP && flat.scalar.is_none() {
+            *self.indices.get_mut(flat.slots.len())? = flat.index as u8;
+        }
+        // A present key with an invalid value must never count as absent.
+        flat.value::<KIND, LEN, KEEP>()
+    }
+}
+
 impl FixedJsonSchema {
+    pub const fn optional(mut self, kept: Option<u8>, read: fn(&mut OptionalReader<'_>) -> Option<()>) -> Self {
+        self.read = Some(Reader::Optional(kept, read, OptionalReader::decode));
+        self
+    }
+
     pub const fn flat(mut self, indices: Option<&'static [u8]>, read: fn(&mut FlatReader<'_>) -> Option<()>) -> Self {
         self.read = Some(Reader::Flat(indices, read));
         self
@@ -196,31 +309,18 @@ impl FixedJsonSchema {
             }
             Reader::Flat(indices, read) => {
                 let Node::Object(obj) = root else { return None };
-                let fields = obj.fields.as_ref();
-                if fields.len() + 1 > MAX_VALUES { return None; }
-                let mut cursor = Cursor { text, pos: 0 };
-                cursor.space();
-                if !cursor.eat(b'{') { return None; }
-                cursor.space();
-                cursor.flat_key(fields.first()?)?;
-                let mut target = FlatReader {
-                    cursor, fields, index: 0, bytes: MAX_DECODED, charge: 0,
-                    scalar: indices.is_none().then_some(Value::Undefined),
-                    slots: indices.map_or_else(Vec::new, |ids| registry.json_slots(ids.len())),
-                };
+                let mut target = FlatReader::start::<false>(text, obj, indices.map(|ids| ids.len()), registry)?;
                 read(&mut target)?;
-                if target.index != fields.len() || !target.cursor.eat(b'}') { return None; }
-                target.cursor.space();
-                if target.cursor.pos != text.len() { return None; }
+                target.complete()?;
                 if let Some(scalar) = target.scalar { return Some(Ok(scalar)); }
                 let ids = (*indices)?;
                 let plan = obj.direct.as_ref()?;
-                if ids.len() != target.slots.len() || ids.len() != usize::from(plan.shape_len) {
-                    return None;
-                }
-                let keys = ids.iter().map(|&i| fields[usize::from(i)].key.as_ref());
-                let shape = registry.schema_shape(&plan.shape, keys)?;
-                Some(registry.new_json_slots(shape, target.slots, target.charge, other).map_err(Into::into))
+                if ids.len() != usize::from(plan.shape_len) { return None; }
+                target.publish(ids, &plan.shape, registry, other)
+            }
+            Reader::Optional(kept, read, decode) => {
+                let Node::Object(obj) = root else { return None };
+                decode(text, obj, registry, other, *kept, *read)
             }
         }
     }
@@ -235,8 +335,8 @@ fn flat(schema: &Schema, obj: &Object) -> String {
     if !single && obj.direct.is_none() { return String::new(); }
     let mut body = String::new();
     let mut kept = Vec::new();
+    let optional = fields.iter().any(Field::optional);
     for (index, field) in fields.iter().enumerate() {
-        if field.optional() { return String::new(); }
         let kind = match field.action {
             Action::Bool => 12,
             Action::Text => 13,
@@ -249,10 +349,17 @@ fn flat(schema: &Schema, obj: &Object) -> String {
         };
         let keep = !schema.projected() || projection::retain(field);
         if keep { kept.push(index as u8); }
-        writeln!(body, "        reader.field::<{kind}, {}, {keep}>()?;", field.key.len()).unwrap();
+        if optional {
+            writeln!(body, "        reader.field::<{kind}, {}, {keep}, {}>()?;", field.key.len(), field.optional()).unwrap();
+        } else {
+            writeln!(body, "        reader.field::<{kind}, {}, {keep}>()?;", field.key.len()).unwrap();
+        }
     }
-    let order = if single { "None".into() } else { format!("Some(&{kept:?})") };
-    format!(".flat({order}, |reader| {{\n{body}        Some(())\n    }})")
+    let method = if optional { "optional" } else { "flat" };
+    let order = if single { "None".into() }
+        else if optional { format!("Some({})", kept.len()) }
+        else { format!("Some(&{kept:?})") };
+    format!(".{method}({order}, |reader| {{\n{body}        Some(())\n    }})")
 }
 
 #[cfg(not(target_os = "espidf"))]
@@ -299,6 +406,156 @@ mod tests {
         assert_eq!(c.peek(), Some(b'3'));
         let mut wrong = Cursor { text: ", \"é\": 3", pos: 0 };
         assert!(wrong.fixed_member_key::<2>("ï").is_none());
+    }
+
+    #[test]
+    fn optional_members_preserve_shape_order_charges_and_error_priority() {
+        use FixedJsonNode as N;
+        use FixedJsonSchema as S;
+        static WIRE: &[u8] = &[
+            1,0,4,0, 3,4,1,1, 15,3,0,
+            1,0,b'a',0,0,131, 1,0,b'b',1,1,4, 1,0,b'c',2,2,133,
+        ];
+        static NODES: &[N] = &[
+            N::Text, N::Primitive(1), N::Bool,
+            N::Object { fields: &[
+                S::field("a",0,0,128,Action::Text),
+                S::field("b",1,1,0,Action::Primitive),
+                S::field("c",2,2,128,Action::Bool),
+            ], direct: Some((3,0,1,false)), layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 3, NODES).optional(Some(3), |reader| {
+            reader.field::<13, 1, true, true>()?;
+            reader.field::<1, 1, true, false>()?;
+            reader.field::<12, 1, true, true>()?;
+            Some(())
+        });
+        let code = S::registration(WIRE, 0).unwrap();
+        assert!(code.contains(".optional(Some(3)"));
+        assert!(code.contains("reader.field::<13, 1, true, true>()?;"));
+        let checked = Schema::parse(WIRE).unwrap();
+        let fast = PLAN.instantiate();
+        assert_eq!(checked.storage, fast.storage);
+        let root = fast.nodes.last().unwrap();
+
+        // Keep the full shape and equal-length subsets alive together.
+        let mut registry = Registry::default();
+        let mut live = Vec::new();
+        let samples = [r#"{"a":"aa","b":1,"c":true}"#, r#"{"b":2,"c":false}"#,
+            r#"{"a":"x\u20ac","b":3}"#, r#"{"b":255}"#, r#"{"a":"b","b":0,"c":true}"#];
+        for text in samples {
+            let value = PLAN.decode_ordered(text, root, &mut registry, 0).unwrap().unwrap();
+            live.push(value);
+        }
+        for (value, expected) in live.iter().zip(samples) {
+            let mut reference = Registry::default();
+            let parsed = checked.decode(expected, &mut reference, &mut Default::default(), &mut 0).unwrap();
+            assert_eq!(registry.operation(128, &[value], 0), reference.operation(128, &[&parsed], 0));
+        }
+        let parse = |schema: &Schema, text: &str| {
+            let mut registry = Registry::default();
+            schema.decode(text, &mut registry, &mut Default::default(), &mut 0)
+                .map(|value| (registry.operation(128, &[&value], 0).unwrap(), registry.storage_bytes()))
+                .map_err(|e| (e.code, e.path, e.offset))
+        };
+        for text in [r#"{"a":"s","b":1}"#, r#"{"b":2}"#, r#"{"b":3,"c":false}"#] {
+            assert_eq!(parse(&checked, text), parse(&fast, text));
+        }
+        for text in [r#"{}"#, r#"{"a":null,"b":1}"#, r#"{"b":1,"c":null}"#,
+            r#"{"b":1,"b":null}"#, r#"{"a":"one","b":1,"a":2}"#, r#"{"b":1,}"#,
+            r#"{"a":"s" "b":1}"#, r#"{,"b":1}"#, r#"{"b":256}"#, r#"{"c":false,"b":2}"#,
+            r#"{"b":2,"a":"s"}"#, r#"{"\u0062":2}"#, r#"{"b":2}x"#] {
+            assert!(PLAN.decode_ordered(text, root, &mut Registry::default(), 0).is_none(), "{text}");
+            assert_eq!(parse(&checked, text), parse(&fast, text), "{text}");
+        }
+    }
+
+    #[test]
+    fn optional_projected_siblings_validate_even_when_discarded() {
+        use FixedJsonNode as N;
+        use FixedJsonSchema as S;
+        static WIRE: &[u8] = &[
+            3,0,4,0, 3,4,1,1, 6,3,0,
+            1,0,b'a',0,0,1, 1,0,b'b',1,0,0, 1,0,b'c',2,0,1, 2,
+        ];
+        static NODES: &[N] = &[
+            N::Text, N::Primitive(1), N::Bool,
+            N::Object { fields: &[
+                S::field("a",0,0,135,Action::Text),
+                S::field("b",1,0,0,Action::Primitive),
+                S::field("c",2,0,129,Action::Bool),
+            ], direct: Some((1,1,1,false)), layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 3, NODES).optional(None, |reader| {
+            reader.field::<13, 1, false, true>()?;
+            reader.field::<1, 1, true, false>()?;
+            reader.field::<12, 1, false, true>()?;
+            Some(())
+        });
+        let code = S::registration(WIRE, 0).unwrap();
+        assert!(code.contains(".optional(None"));
+        assert!(code.contains("reader.field::<12, 1, false, true>()?;"));
+        let checked = Schema::parse(WIRE).unwrap();
+        let fast = PLAN.instantiate();
+        assert_eq!(checked.storage, fast.storage);
+        let root = fast.nodes.last().unwrap();
+        for text in [r#"{"b":7}"#, r#"{"a":"escaped\\n","b":7}"#, r#"{"b":7,"c":true}"#] {
+            let mut registry = Registry::default();
+            let value = PLAN.decode_ordered(text, root, &mut registry, 0).unwrap().unwrap();
+            assert_eq!(value, checked.decode(text, &mut registry, &mut Default::default(), &mut 0).unwrap());
+        }
+        for text in [r#"{"b":7,"c":1}"#, r#"{"a":"\q","b":7}"#, r#"{"a":null,"b":7}"#,
+            r#"{"b":7,"c":false,"c":1}"#, r#"{"a":"s"}"#] {
+            assert!(PLAN.decode_ordered(text, root, &mut Registry::default(), 0).is_none());
+            let failure = |schema: &Schema| {
+                let e = schema.decode(text, &mut Registry::default(), &mut Default::default(), &mut 0).unwrap_err();
+                (e.code, e.path, e.offset)
+            };
+            assert_eq!(failure(&checked), failure(&fast));
+        }
+    }
+
+    #[test]
+    fn optional_projection_selects_present_keys_and_checks_discarded_required_values() {
+        use FixedJsonNode as N;
+        use FixedJsonSchema as S;
+        static WIRE: &[u8] = &[
+            2,0,4,0, 3,4,1,1, 6,3,0,
+            1,0,b'a',0,0,1, 1,0,b'b',1,0,0, 1,0,b'c',2,0,1, 5,
+        ];
+        static NODES: &[N] = &[
+            N::Text, N::Primitive(1), N::Bool,
+            N::Object { fields: &[
+                S::field("a",0,0,128,Action::Text),
+                S::field("b",1,0,1,Action::Primitive),
+                S::field("c",2,0,128,Action::Bool),
+            ], direct: Some((2,2,1,false)), layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 3, NODES).optional(Some(2), |reader| {
+            reader.field::<13, 1, true, true>()?;
+            reader.field::<1, 1, false, false>()?;
+            reader.field::<12, 1, true, true>()?;
+            Some(())
+        });
+        let code = S::registration(WIRE, 0).unwrap();
+        assert!(code.contains(".optional(Some(2)"));
+        let checked = Schema::parse(WIRE).unwrap();
+        let fast = PLAN.instantiate();
+        assert_eq!(checked.storage, fast.storage);
+        let root = fast.nodes.last().unwrap();
+        let mut registry = Registry::default();
+        let mut live = Vec::new();
+        for text in [r#"{"a":"a","b":7,"c":false}"#, r#"{"b":255,"c":true}"#, r#"{"a":"a","b":3}"#] {
+            let result = PLAN.decode_ordered(text, root, &mut registry, 0).unwrap().unwrap();
+            let mut reference = Registry::default();
+            let expected = checked.decode(text, &mut reference, &mut Default::default(), &mut 0).unwrap();
+            assert_eq!(registry.operation(128, &[&result], 0), reference.operation(128, &[&expected], 0));
+            live.push(result);
+        }
+        for text in [r#"{"a":"s","b":256}"#, r#"{"a":"s","c":false}"#] {
+            assert!(PLAN.decode_ordered(text, root, &mut registry, 0).is_none());
+            assert!(fast.decode(text, &mut registry, &mut Default::default(), &mut 0).is_err());
+        }
     }
 
     #[test]
