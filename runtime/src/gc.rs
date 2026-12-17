@@ -78,12 +78,16 @@ impl super::Package {
         let mut simple = !self.constants().iter().any(|v| matches!(v, Value::JsonSchema(_)));
         let mut data = true;
         let mut records = true;
+        let mut descriptors = false;
         for (id, f) in self.functions.iter().enumerate() {
             // Startup can own an implicit completion. It is never a register,
             // and no await, adoption, or user promise is possible here. A
             // scalar return is retired by Scheduler::prune_promises alone.
             if (f.is_async && Some(id) != self.startup)
-                || f.is_generator || f.receives_this || (Some(id) == self.startup && f.captures != 0)
+                || f.is_generator || (Some(id) == self.startup && f.captures != 0)
+                // A receiver is just another input. Only admit synchronous
+                // noncapturing methods whose receiver is an actual parameter.
+                || (f.receives_this && (Some(id) == self.startup || f.captures != 0 || f.arity == 0))
                 || f.rest_index.is_some() || f.fixed.is_some()
                 || f.code.is_empty() || f.code.len() != f.instruction_count {
                 return None;
@@ -91,7 +95,7 @@ impl super::Package {
             // All proofs cover whole programs. Mixing the rules at
             // individual sites would allow an arbitrary write into an array
             // constructed in a different function.
-            simple = simple && f.captures == 0 && f.code.iter().all(|op| match op.opcode {
+            simple = simple && !f.receives_this && f.captures == 0 && f.code.iter().all(|op| match op.opcode {
                 // Scalar core, logging, direct verified calls, clocks,
                 // primitive operations, checkpoints and typed boundaries.
                 0..=18 | 30..=33 | 35 | 48..=49 | 60 | 65..=70 => true,
@@ -108,10 +112,11 @@ impl super::Package {
             });
             if records {
                 for op in &f.code {
+                    descriptors |= op.opcode == 55 && matches!(op.b, 20 | 24 | 26..=29 | 218);
                     if acyclic_data_instruction(self, f, op) { continue; }
                     data = false;
                     if !matches!(op.opcode, 39 | 82)
-                        && !(op.opcode == 55 && matches!(op.b, 6 | 9 | 11 | 162 | 168))
+                        && !(op.opcode == 55 && matches!(op.b, 2 | 6 | 9 | 11 | 20 | 24 | 162 | 168))
                         && !(op.opcode == 74 && (op.c >> 16) & 255 == 13)
                     {
                         records = false;
@@ -122,8 +127,18 @@ impl super::Package {
             if !simple && !records { return None; }
         }
         if simple { return Some("acyclic-v1"); }
-        if data { return Some("acyclic-data-v1"); }
-        acyclic_record_graph(self)
+        let leaf_kind = if descriptors { "acyclic-descriptors-v1" } else { "acyclic-data-v1" };
+        if data { return Some(leaf_kind); }
+        match acyclic_record_graph(self)? {
+            // Constants, copy chains and closed callbacks can prove that
+            // even a dynamically represented store has no outgoing edges.
+            (false, false) => Some(leaf_kind),
+            // Keep the record and descriptor proofs separate. Descriptors
+            // can be installed on a record, including through an alias.
+            _ if descriptors => None,
+            (true, _) => Some("acyclic-storage-v1"),
+            _ => Some("acyclic-records-v1"),
+        }
     }
 }
 
@@ -149,6 +164,9 @@ fn stable_origins(f: &super::Function) -> Option<Vec<Origin>> {
             let source = match op.opcode {
                 0 => Leaf,
                 3 | 69 => *known.get(op.b)?,
+                // acyclic_data_instruction already checked the target
+                // and capture count. No inputs means no outgoing edges.
+                36 if super::arguments(op.c, f.registers)?.is_empty() => Leaf,
                 72 => Record(op.b),
                 _ => Unknown,
             };
@@ -171,7 +189,7 @@ fn stable_origins(f: &super::Function) -> Option<Vec<Origin>> {
 // subgraph consists of records and leaves. In particular a record cannot
 // point back to any of these containers, even through its prototype.
 #[cfg(not(target_os = "espidf"))]
-fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
+fn acyclic_record_graph(package: &super::Package) -> Option<(bool, bool)> {
     use Origin::*;
     let mut storage = false;
     let constants = package.constants();
@@ -217,6 +235,10 @@ fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
                 // descriptor constants, none with an application edge.
                 0 => { constants.get(op.b)?; Leaf }
                 3 | 69 => read(op.b),
+                // The capture vector is immutable. Constants and closures
+                // with only leaf inputs cannot point back at the receiver.
+                // A CELL is never a leaf, even when its initial value is.
+                36 if super::arguments(op.c, f.registers)?.all(|r| read(r) == Leaf) => Leaf,
                 72 => {
                     let Value::RecordLayout(layout) = constants.get(op.b)? else { return None; };
                     let inputs = super::struct_inputs(op.c, f.registers)?;
@@ -226,6 +248,19 @@ fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
                 }
                 39 => { store(op.b)?; Unknown }
                 82 => { store(op.c)?; Unknown }
+                55 if matches!(op.b, 2 | 20 | 24) => {
+                    // Property setters store only their value. Accessor
+                    // descriptors store both callbacks. Never allow a record
+                    // here. In particular a real class stores a reference
+                    // back to the constructor on its own prototype.
+                    let args = super::arguments(op.c, f.registers)?;
+                    if !matches!((op.b, args.len()), (2, 3) | (20, 4 | 6) | (24, 6)) ||
+                        !args.skip(2).take(if op.b == 20 { 2 } else { 1 }).all(|r| read(r) == Leaf)
+                    {
+                        return None;
+                    }
+                    Unknown
+                }
                 55 if matches!(op.b, 6 | 9 | 11 | 162 | 168) => {
                     let skip = if op.b == 11 { 3 } else { 1 };
                     let args = super::arguments(op.c, f.registers)?;
@@ -256,11 +291,7 @@ fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
             if incoming[target] == 0 { ready.push(target); }
         }
     }
-    incoming.iter().all(|n| *n == 0).then_some(if storage {
-        "acyclic-storage-v1"
-    } else {
-        "acyclic-records-v1"
-    })
+    incoming.iter().all(|n| *n == 0).then_some((storage, count != 0))
 }
 
 // With ordinary containers, new owners may reference only earlier values.
@@ -288,13 +319,22 @@ fn acyclic_data_instruction(
                 && super::arguments(op.c, f.registers)
                     .is_some_and(|args| args.len() == target.captures)
         }),
-        37 | 38 | 40 => true,
+        // Call windows, including an explicit receiver and spread arguments,
+        // introduce no persistent edge. The proof covers every callee.
+        37 | 38 | 40 | 56..=58 => true,
         39 => leaf(op.b),
         54 => acyclic_buffer(op.b),
         55 => acyclic_numeric_value(op.b) || match op.b {
             // set, push/unshift, splice and map/set insertion. Map keys
             // are also owners. The leading receiver is never stored.
-            2 => stores(2),
+            2 => (op.c >> 16) == 3 && stores(2),
+            // CLASS allocates a fresh owner pointing to its initializer,
+            // prototype and base. Its only write to an existing prototype
+            // is a scalar tag. DEFINE is proved separately, never implied.
+            26 => super::arguments(op.c, f.registers)
+                .is_some_and(|args| matches!(args.len(), 3 | 4)),
+            27..=29 | 218 => super::arguments(op.c, f.registers)
+                .is_some_and(|args| args.len() == 1),
             6 | 9 | 162 | 168 => stores(1),
             11 => stores(3),
             // Fresh containers, scalar operations, reads, enumeration,

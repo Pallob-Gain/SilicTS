@@ -56,6 +56,13 @@ No record in the graph can lead back to a container. A generic property
 assignment cannot use this exception because its receiver may itself be
 a record. These proofs add no graph or traversal to the MCU.
 
+The separate `acyclic-descriptors-v1` proof handles property and accessor
+installation when all stored references are proven leaves. A synchronous
+method may read its receiver. A noncapturing callback has no outgoing edge,
+and a copied callback must keep its proof through every possible writer.
+An ordinary class that installs its constructor on its own prototype or a
+closure capturing its own mutable cell retains the collector.
+
 The desktop skips collection for an owner with this proof. Fixed ABI v10
 firmware can report `omitted-acyclic-v1` in `firmware.json`. The builder
 excludes the collector and the verifier checks the ELF for leftover collector

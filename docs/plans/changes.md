@@ -57,6 +57,14 @@ Direct array publication now keeps the proven private i32 subscript native.
 The normal edge consumes the temporary on both replacement and checked
 growth. Release masks keep the old bit at control-flow joins.
 
+### Leaf-only property installation
+
+Added a separate host proof for data properties, accessor descriptors and
+noncapturing methods. The builder rechecks the proof label and linked
+symbols. Thirteen focused Rust checks and four Node checks passed, including
+real compiled positive and negative fixtures. Class prototype backreferences
+still need collection. Production receiver loans remain gated.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

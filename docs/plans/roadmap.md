@@ -43,6 +43,16 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Current integration candidate
+
+The local dev_pending series covers scalar inputs in private calls, multi-read
+receiver loans behind D7, compact array storage, ordered cursors, immediate
+and suspended async frames, generated integer formatting, nested JSON field
+projection, string operation selection and acyclic descriptor proofs.
+The [integration log](changes.md#integration-on-dev_pending) distinguishes
+the focused checks from the upcoming integrated comparison. The targets
+below remain open until a new paired capture confirms them.
+
 ### UVM40 verification checkpoint on 2026-12-17
 
 [Device results and open gates](uvm40-board-check.md) supersede the implementation-only status below. Production reads UVM40 with AOT ABI 10. NG1 remains the accepted starting point, NG2 retains the ESP-IDF heap and NG3–NG10 still have open measurements or implementation work.

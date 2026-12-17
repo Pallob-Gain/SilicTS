@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
-import { firmwareFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, validateFirmwareMachineLibm, firmwareIoSelection, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareOwnerJobs, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareFixedSections, validateFirmwareFixedValueSymbols, validateFirmwareManifestRecords, validateFirmwareNativeLibraryNeeds, validateFirmwareOwnerTurn } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareCycleCollector, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, validateFirmwareMachineLibm, firmwareIoSelection, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareOwnerJobs, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareFixedSections, validateFirmwareFixedValueSymbols, validateFirmwareManifestRecords, validateFirmwareNativeLibraryNeeds, validateFirmwareOwnerTurn } from '../tools/firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader, validateFirmwareWidgets, validateFirmwareWidgetSymbols } from '../tools/firmware-widgets.mjs';
 import { validateFirmwareNetworkSelection } from '../tools/firmware-network-policy.mjs';
 import { firmwareSelectableFontFaces, validateFirmwareFontSelection } from '../tools/firmware-font-policy.mjs';
@@ -418,6 +418,22 @@ test('font faces follow paired fixtures of the verified description', () => {
 		assert.throws(() => validateFirmwareFontSelection({ ...description, fontSelection: undefined }), /rebuild/, label);
 	}
 	assert.equal(validateFirmwareFontSelection({ fonts: [] }), undefined);
+});
+
+test('collector selection distinguishes closed methods from prototypes and callbacks with back edges', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	for (const [source, expected] of [
+		['const x={value:9,read(){return this.value;}}; console.log(x.read());', 'acyclic-descriptors-v1'],
+		['const x={value:()=>2}; console.log(x.value());', 'acyclic-data-v1'],
+		['const handlers=[()=>1,()=>2]; handlers.push(()=>3); console.log(handlers.length);', 'acyclic-data-v1'],
+		['function cell(){let fn:()=>int=()=>1; fn=()=>2; return fn;} const f=cell(); console.log(f());', 'acyclic-data-v1'],
+		['function ring(){let again=()=>1; again=()=>again(); return again;} console.log(typeof ring());', undefined],
+		['class Meter{ constructor(public reading:int){} value(){return this.reading;} } const x=new Meter(4); console.log(x.value(),x instanceof Meter);', undefined],
+	]) {
+		const description = describePackage(artifact(source).binary);
+		assert.equal(description.collectorProof?.kind, expected, source);
+		assert.equal(firmwareCycleCollector(fixed, description, []), expected ? 'omitted-acyclic-v1' : 'retained', source);
+	}
 });
 
 test('fixed string gates follow the selectors in live helpers and omit unused transformations', () => {

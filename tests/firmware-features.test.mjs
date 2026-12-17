@@ -213,6 +213,15 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 	}
 	for (const op of [17, 20, 22, 24, 26, 30, 45, 139, 218])
 		assert.equal(choose({ ...data, valueOperations: [op] }), 'retained');
+	const descriptors = {
+		...data, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-descriptors-v1' },
+		valueOperations: [0, 1, 20, 24, 26, 27, 28, 29, 218],
+	};
+	assert.equal(choose(descriptors), fixed.cycleCollector);
+	assert.equal(choose({ ...descriptors, collectorProof: data.collectorProof }), 'retained');
+	assert.equal(choose({ ...descriptors, valueOperations: [0, 1] }), 'retained');
+	assert.equal(choose({ ...descriptors, valueOperations: [20, 22] }), 'retained');
+	assert.equal(choose({ ...descriptors, valueOperations: [24, 26, 30] }), 'retained');
 	assert.doesNotThrow(() => validateFirmwareCycleCollector(fixed, data, ''));
 	assert.throws(() => validateFirmwareCycleCollector(fixed, data, '42000100 T uvm_runtime::gc::Graph::trace'), /collector symbols/);
 	for (const change of [

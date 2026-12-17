@@ -1582,6 +1582,79 @@ fn gc_closure_proof_requires_immutable_edges_and_sync_targets() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_proves_only_closed_stored_callbacks_and_leaf_descriptors() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::Dyn;
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.constants = vec![Value::Null, Value::String("read".into()), Value::Bool(true)];
+    let mut callback = function(vec![op(16, 0, 0, 0)], 1);
+    callback.arity = 1;
+    callback.receives_this = true;
+    callback.register_reps = Some(Box::new([Dyn]));
+    let mut outer = function(vec![
+        op(0, 0, 0, 0), op(55, 0, 0, 1 << 16), op(0, 1, 1, 0),
+        op(36, 6, 1, 0), op(3, 2, 6, 0), op(0, 3, 2, 0),
+        op(0, 4, 2, 0), op(0, 5, 2, 0), op(55, 7, 24, 6 << 16),
+        op(57, 7, 6, 1 << 16), op(16, 7, 0, 0),
+    ], 8);
+    outer.register_reps = Some(Box::new([Dyn; 8]));
+    p.functions = vec![outer.clone(), callback.clone()];
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-descriptors-v1"));
+    for bad in [op(3, 2, 0, 0), op(37, 2, 6, 0), op(38, 2, 6, 0)] {
+        p.functions[0].code[4] = bad;
+        assert_eq!(p.collector_proof_kind(), None, "{bad:?}");
+    }
+    p.functions[0] = outer.clone();
+    p.functions[0].code[8] = op(55, 7, 20, 4 << 16);
+    p.functions[0].code[5] = op(3, 3, 6, 0);
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-descriptors-v1"));
+    p.functions[0].code[5] = op(3, 3, 0, 0);
+    assert_eq!(p.collector_proof_kind(), None);
+
+    // Removing the last capture from a closure makes an ordinary property
+    // assignment safe. Reintroducing the receiver as a capture is cyclic.
+    p.functions[0] = outer;
+    p.functions[0].code[8] = op(55, 7, 2, 3 << 16);
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+    p.functions[1].receives_this = false;
+    p.functions[1].captures = 1;
+    p.functions[0].code[3] = op(36, 6, 1, 1 << 16);
+    assert_eq!(p.collector_proof_kind(), None);
+    p.functions[0].code[3] = op(36, 6, 1, (1 << 16) | 1);
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+    // A mutable cell can later point back to its own callback.
+    p.functions[0].code[2] = op(37, 1, 0, 0);
+    assert_eq!(p.collector_proof_kind(), None);
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
+fn gc_class_constructor_reference_on_prototype_is_a_real_cycle() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::Dyn;
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.constants = vec![Value::Null, Value::String("constructor".into()), Value::Bool(true)];
+    let mut body = function(vec![
+        op(0, 0, 0, 0), op(55, 1, 0, 1 << 16), op(0, 2, 0, 0),
+        op(55, 3, 26, 3 << 16), op(16, 3, 0, 0),
+    ], 7);
+    body.register_reps = Some(Box::new([Dyn; 7]));
+    p.functions = vec![body];
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-descriptors-v1"));
+    let body = &mut p.functions[0];
+    body.code.pop();
+    body.code.extend([
+        op(0, 2, 1, 0), op(0, 4, 2, 0), op(0, 5, 2, 0), op(0, 6, 2, 0),
+        op(55, 0, 24, (6 << 16) | 1), op(16, 3, 0, 0),
+    ]);
+    body.instruction_count = body.code.len();
+    assert_eq!(p.collector_proof_kind(), None);
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_scalar_proof_startup_completion_retires_without_graph_collection() {
     let mut p = crate::tests_v3::serial_package();
     p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
