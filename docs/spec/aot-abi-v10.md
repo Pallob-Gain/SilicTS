@@ -125,7 +125,8 @@ The `ownership-audit` feature adds host interpreter shadow counts. The
 mutation rejections and probes real field addresses in the selected LLVM
 functions under AddressSanitizer. Both the generated application and its
 Rust runtime use ASan. A second run adds width-matched probes of the
-selected field addresses at their original read PCs. Dependencies and the
+selected field addresses at their original read PCs. A separate ASan harness exercises scalar page allocation, sparse drops
+and last-alias releases with the firmware reuse feature. Dependencies and the
 shadow interpreter remain outside ASan. At each selected read the audit
 compares the real native count and owner identity before and after the
 field access and checks the count against the interpreter's shadow.
@@ -134,8 +135,10 @@ field access and checks the count against the interpreter's shadow.
    isolated trial emitter. It accepts only the exact bytes of the
    ES3C28P ownership benchmark for a fixed firmware trial.
 2. Include `ownership` in the board kit's `controls` list. The kit
-   validates the compiled package, the mixed, repeated and conditional
-   read checksums for 27 rounds, the overall session and Display restore.
+   validates the compiled package, the mixed, repeated, conditional and
+   grouped read checksums for 27 rounds, the overall session and Display restore.
+   Both emitters must select at least two distinct reads after scalar setup
+   from a single verified receiver copy with the same owner.
    It saves local evidence only after a successful live run.
 3. Run `node tools/check-ownership-asan.mjs --enable` after device parity.
    A separate production tool must reproduce the audited LLVM. Production

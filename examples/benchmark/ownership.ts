@@ -1,7 +1,7 @@
 // SilicTS D7 board parity. Project license not selected.
 import { timer } from '@silicts/system';
 
-// Keep these three receivers identical to the isolated ownership audit.
+// Keep these four receivers identical to the isolated ownership audit.
 // Observe identity after the field reads. Otherwise the optimizer can
 // replace the entire receiver with scalars and leave no loan to audit.
 function mixed(x:i32, y:i32, name:string):i32 {
@@ -25,6 +25,20 @@ function conditional(x:i32,y:i32):i32 {
 	// Replace the owner after its last read. The early exit never borrows.
 	p={x:y,y:x};
 	return sum+p.x-y;
+}
+
+// An inlined two-field record argument snapshots its receiver, then
+// evaluates a scalar argument before issuing both checked field reads.
+interface Pair { x:i32; y:i32; }
+function sumPair(p:Pair, extra:i32):i32 { return p.x+p.y+extra; }
+function grouped(x:i32,y:i32):i32 {
+	let p={x,y};
+	const alias=p;
+	const result=sumPair(p,4);
+	// Reuse the dead receiver temporary before the identity check can move
+	// p away. The two checked reads must complete while p is still live.
+	const check=p.x;
+	return alias===p ? result+check-x : 0;
 }
 
 let round: i32 = 0;
@@ -54,6 +68,10 @@ function runRound(): void {
 		sum += conditional((i & 1) === 0 ? x : -x, i * 3 + round * 2 + 1);
 	}
 	report('ownership-conditional', timer.getMicroseconds() - start, sum, 64 * (699 + 8 * round));
+	sum = 0;
+	start = timer.getMicroseconds();
+	for (let i = 0; i < 128; i++) sum += grouped(i + round, i * 3 + round * 2 + 1);
+	report('ownership-grouped', timer.getMicroseconds() - start, sum, 128 * (259 + 3 * round));
 	console.log('ROUNDEND ' + round);
 	if (round < 27) setTimeout(runRound, 60);
 }

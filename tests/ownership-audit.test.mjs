@@ -4,7 +4,24 @@ import test from 'node:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { deviceDigest, selectEmitter, trialReceipt, validateAuditReceipt } from '../tools/ownership-audit.mjs';
+import { deviceDigest, selectEmitter, trialReceipt, validateAuditReceipt, verifyLoanCoverage } from '../tools/ownership-audit.mjs';
+
+test('D7 requires both non-adjacent reads of one receiver and independent lifetime evidence', () => {
+	const functions = ['mixed', 'repeat', 'conditional', 'grouped'].map((name, id) => ({
+		name, id, borrowCandidates: [
+			{ pc: 2, read: 4, owner: 5 }, { pc: 2, read: 6, owner: 5 },
+			{ pc: 3, read: 6, owner: 5 }, { pc: 2, read: 6, owner: 7 }, { pc: 2, read: 3, owner: 5 },
+		],
+	}));
+	const audit = functions.map(f => 'D7 borrow function=' + f.id + ' pc=2 read=4 owner=5 operand=1\n').join('');
+	const second = 'D7 borrow function=3 pc=2 read=6 owner=5 operand=2\n';
+	assert.equal(verifyLoanCoverage(audit + second, { functions }).length, 5);
+	for (const bad of ['', second.replace('pc=2', 'pc=3'), second.replace('owner=5', 'owner=7'),
+		second.replace('read=6', 'read=4'), second.replace('read=6', 'read=3')]) {
+		assert.throws(() => verifyLoanCoverage(audit + bad, { functions }), /multiple distinct/);
+	}
+	assert.throws(() => verifyLoanCoverage(audit + second.replace('read=6', 'read=7'), { functions }), /liveness/);
+});
 
 test('D7 requires current tool, current sources and a matching local receipt', () => {
 	const expected = { policy: 'checked-receiver-loans-v2', proof: 'a'.repeat(64), emitterSha256: 'b'.repeat(64), deviceSha256: 'd'.repeat(64) };

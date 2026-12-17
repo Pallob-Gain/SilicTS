@@ -136,11 +136,13 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	assert.ok(body('numeric').some(ins => ins.op === OP.TAG_TEST && ins.c === 0x7fc2));
 	assert.ok(!body('numeric').some(ins => ins.op === OP.UNBOX));
 	assert.ok(body('label').some(ins => ins.op === OP.UNBOX && ins.c === REP.STRING));
-	// Both named and immediately consumed Pair instances lower to a sealed
-	// constructor with the prototype and two values. Preserve both mark calls.
+	// The named, non-escaping pair keeps both fields in scalar locals.
+	// The immediate property expression still uses the sealed record path.
+	assert.ok(!body('copyLoop').some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
+	assert.equal(body('secondLoop').filter(i => i.op === OP.STRUCT_NEW && (i.c >>> 16) === 3).length, 1);
+	assert.equal(body('secondLoop').filter(i => i.op === OP.FIELD_GET).length, 1);
 	for (const loop of ['copyLoop', 'secondLoop']) {
 		const instructions = body(loop);
-		assert.equal(instructions.filter(i => i.op === OP.STRUCT_NEW && (i.c >>> 16) === 3).length, 1);
 		assert.ok(!instructions.some(i => i.op === OP.INVOKE && (i.c >>> 16) === 2));
 		assert.ok(!instructions.some(i => i.op === OP.VALUE_OP && [VALUE.ARRAY, VALUE.DEFINE].includes(i.b)));
 	}

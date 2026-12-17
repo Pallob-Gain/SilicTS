@@ -11,6 +11,37 @@ const binary = process.platform === 'win32' ? 'uvm-aot.exe' : 'uvm-aot';
 const policy = 'checked-receiver-loans-v2';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
+// Both the ASan host and package-locked trial must select actual receiver
+// loans. Repeated log lines or two independent copies cannot prove that
+// a single owner survives setup and multiple reads.
+export function verifyLoanCoverage(stderr, lifetime) {
+	const selected = Array.from(stderr.matchAll(
+		/D7 borrow (function=(\d+) pc=\d+ read=(\d+)) owner=(\d+) operand=(\d+)/g), m => m.slice(1));
+	for (const name of ['mixed', 'repeat', 'conditional']) {
+		const id = lifetime.functions.find(fn => fn.name === name)?.id;
+		if (!selected.some(([, fn]) => Number(fn) === id)) throw new Error('No exercised loan for ' + name);
+	}
+	const grouped = lifetime.functions.find(fn => fn.name === 'grouped');
+	const receivers = new Map();
+	for (const [site, fn, read, owner] of selected) {
+		const pc = Number(/ pc=(\d+) /.exec(site)[1]);
+		const plan = lifetime.functions[fn];
+		if (plan?.id !== Number(fn) || !plan.borrowCandidates.some(c =>
+			c.pc === pc && c.read === Number(read) && c.owner === Number(owner))) {
+			throw new Error('No independent liveness evidence for ' + site);
+		}
+		if (plan === grouped) {
+			const key = pc + '/' + owner;
+			if (!receivers.has(key)) receivers.set(key, { pc, reads: new Set() });
+			receivers.get(key).reads.add(Number(read));
+		}
+	}
+	if (![...receivers.values()].some(({ pc, reads }) => reads.size >= 2 && Math.min(...reads) > pc + 1)) {
+		throw new Error('Missing a verified receiver with scalar setup and multiple distinct field reads');
+	}
+	return selected;
+}
+
 function sources(path) {
 	return readdirSync(join(root, path), { withFileTypes: true }).flatMap(entry => {
 		const file = path + '/' + entry.name;

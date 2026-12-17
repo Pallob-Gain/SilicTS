@@ -43,15 +43,27 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
-### Current integration candidate
+### Integration measurements
+
+The first two [paired comparisons](native-integration-results.md) reached
+`2e8166089`. Four of 38 operation targets passed. The status below tracks
+the cumulative implementation. The outstanding work and measurements
+in that report take precedence over the earlier estimates.
+
+For D7, require the same multi-read loan after scalar setup in the
+isolated host and the device emitter. Validate a fourth independent
+checksum each round. Exercise the packed-page counters through a separate
+sanitized test harness. A timing failure still blocks promotion.
+
+### Implementation coverage
 
 The local dev_pending series covers scalar inputs in private calls, multi-read
 receiver loans behind D7, compact array storage, ordered cursors, immediate
 and suspended async frames, generated integer formatting, nested JSON field
 projection, string operation selection and acyclic descriptor proofs.
 The [integration log](changes.md#integration-on-dev_pending) distinguishes
-the focused checks from the upcoming integrated comparison. The targets
-below remain open until a new paired capture confirms them.
+the focused checks from the integrated comparison. All unconfirmed
+targets remain open.
 
 ### UVM40 verification checkpoint on 2026-12-17
 

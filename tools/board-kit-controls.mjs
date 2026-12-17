@@ -42,14 +42,16 @@ function dispatch() {
 
 function ownership(round) {
 	// Compute the expected sums independently of the device's closed forms.
-	let mixed = 0, repeat = 0, conditional = 0;
+	let mixed = 0, repeat = 0, conditional = 0, grouped = 0;
 	for (let i = 0; i < 128; i++) {
 		const x = i + round, y = i * 3 + round * 2 + 1;
 		mixed += x - y;
 		repeat += 2 * (x + y);
+		grouped += x + y + 4;
 		conditional += i % 2 ? y : 2 * (x + y);
 	}
-	return { 'ownership-mixed': mixed, 'ownership-repeat': repeat, 'ownership-conditional': conditional };
+	return { 'ownership-mixed': mixed, 'ownership-repeat': repeat, 'ownership-conditional': conditional,
+		'ownership-grouped': grouped };
 }
 
 const checks = { strings, vary, dispatch, ownership };

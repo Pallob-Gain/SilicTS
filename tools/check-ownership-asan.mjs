@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { cargoNativeLinkArgs, findClang } from './aot.mjs';
-import { auditFingerprint, auditReceipt, deviceDigest, trialReceipt } from './ownership-audit.mjs';
+import { auditFingerprint, auditReceipt, deviceDigest, trialReceipt, verifyLoanCoverage } from './ownership-audit.mjs';
 import { decodeOutput } from './protocol.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -39,6 +39,25 @@ exec('cargo', ['build', '--release', '-p', 'uvm-runtime', '-p', 'uvm-aot',
 // Build the final application's Rust runtime with ASan. Dependencies,
 // the control interpreter and the compiler are ordinary host executables.
 const sanitizer = ['-Zsanitizer=address', '-Zexternal-clangrt'];
+// Grouped pages have separate alias counters. Exercise dense allocation and
+// sparse drops directly, even if no borrowed receiver needs a page.
+const linkRuntime = [join(lib, 'clang_rt.asan_dynamic-x86_64.lib'),
+	'/WHOLEARCHIVE:' + join(lib, 'clang_rt.asan_dynamic_runtime_thunk-x86_64.lib')];
+const tests = exec('cargo', ['rustc', '--profile', 'test', '--lib', '-p', 'uvm-runtime',
+	'--features', 'reuse-scalar-block', '--message-format=json', '--', ...sanitizer,
+	...linkRuntime.flatMap(arg => ['-C', 'link-arg=' + arg])]);
+const harness = tests.trim().split(/\r?\n/).map(line => JSON.parse(line)).find(msg =>
+	msg.reason === 'compiler-artifact' && msg.target.name === 'uvm_runtime' && msg.profile.test && msg.executable);
+assert.ok(harness, 'Missing instrumented scalar heap test harness');
+const heapChecks = exec(harness.executable, ['typed::heap::tests::', '--test-threads=1'],
+	{ env: { ...env, PATH: lib + ';' + env.PATH } });
+for (const test of ['grouped_records_release_per_identity_and_bound_fragmentation',
+	'grouped_pages_share_the_exact_size_pool_after_the_last_alias_drops',
+	'grouped_hits_preserve_both_interleaved_layout_descriptors',
+	'sparse_drops_preserve_grouped_slot_addresses_and_values']) {
+	assert.ok(heapChecks.includes('::' + test + ' ... ok'), 'Missing ASan heap coverage for ' + test);
+}
+console.log('Checked scalar page allocation and alias release under AddressSanitizer.');
 const messages = exec('cargo', ['rustc', '--lib', '--release', '-p', 'uvm-runtime',
 	'--features', 'ownership-audit', '--message-format=json', '--', ...sanitizer, '--emit=llvm-ir']);
 const nativeArgs = await cargoNativeLinkArgs(target, { messages });
@@ -167,29 +186,9 @@ try {
 	const emitArgs = ['check.uvm', '--emit-llvm', 'check.ll', '--emit-host',
 		'check.rs', '--target-triple', triple, '--fixed-shape'];
 	const build = capture(join(release, 'uvm-aot.exe'), emitArgs);
-	const selected = Array.from(build.stderr.matchAll(
-		/D7 borrow (function=(\d+) pc=\d+ read=(\d+)) owner=(\d+) operand=(\d+)/g), m => m.slice(1));
-	const loans = selected.map(m => m[0]);
-	assert.ok(loans.length, 'No verified receiver loan. An unexercised audit is a failure.');
 	const lifetime = JSON.parse(capture(join(release, 'uvm-aot.exe'), ['check.uvm', '--describe-lifetimes']).stdout);
-	for (const name of ['mixed', 'repeat', 'conditional']) {
-		const id = lifetime.functions.find(fn => fn.name === name)?.id;
-		assert.ok(id >= 0 && selected.some(([, fn]) => Number(fn) === id), 'No exercised loan for ' + name);
-	}
-	const grouped = lifetime.functions.find(fn => fn.name === 'grouped');
-	const groupedReads = new Map();
-	for (const [site, fn, read, owner] of selected) {
-		const pc = Number(/ pc=(\d+) /.exec(site)[1]);
-		assert.ok(lifetime.functions[fn].borrowCandidates.some(candidate =>
-			candidate.pc === pc && candidate.read === Number(read) &&
-			candidate.owner === Number(owner)), 'No independent liveness evidence for ' + site);
-		if (Number(fn) === grouped?.id) {
-			if (!groupedReads.has(pc)) groupedReads.set(pc, new Set());
-			groupedReads.get(pc).add(Number(read));
-		}
-	}
-	assert.ok([...groupedReads].some(([pc, reads]) => reads.size >= 2 && Math.min(...reads) > pc + 1),
-		'Missing a verified receiver with scalar setup and multiple distinct field reads');
+	const selected = verifyLoanCoverage(build.stderr, lifetime);
+	const loans = selected.map(m => m[0]);
 	const interpreted = capture(join(release, 'uvm-runtime.exe'), ['check.uvm'], input);
 	frames(interpreted);
 	const expectedCounts = new Map();
@@ -252,11 +251,7 @@ try {
 			'--emit-registration', 'probe.rs', '--emit-fixed-image', 'probe.fixed', '--target-triple', 'xtensa-esp-elf'];
 		const board = capture(emitter, [file, ...args]);
 		const plan = JSON.parse(capture(emitter, [file, '--describe-lifetimes']).stdout);
-		for (const name of ['mixed', 'repeat', 'conditional']) {
-			const fn = plan.functions.find(f => f.name === name);
-			assert.ok(fn && board.stderr.includes('D7 borrow function=' + fn.id + ' '),
-				'Missing D7 device coverage for ' + name);
-		}
+		verifyLoanCoverage(board.stderr, plan);
 		// Even with the right proof an unrelated program must be rejected.
 		assert.throws(() => run(emitter, ['check.uvm', ...args], { env: process.env, stdio: 'pipe' }),
 			/only accepts the audited device probe/);

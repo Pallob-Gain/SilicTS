@@ -8,7 +8,21 @@ Continue through the final roadmap stage and its verification unless the user as
 
 Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-gap analysis](native-gap-analysis.md#5-the-final-plan), adopted in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10) together with the external review of the same day. The roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) shows which stage carries each open S2a to S5 item. Judge every stage by the [gate rules](roadmap.md#gate-rules): the overall improvement of each suite decides, small absolute changes within noise are acceptable, and no significant regression in a frequently executed operation may hide behind a suite-wide gain.
 
-## Start here on dev
+## Start here on dev_pending
+
+The [integration measurements](native-integration-results.md) cover
+`2e8166089` against the pinned `1dec344fc` control. Main and extended
+improved. Async, eight-entry Set construction and the remaining timing
+targets need work. Do not promote D7 or IRAM. The board was restored.
+The host run and focused retries are recorded separately. Continue on
+`dev_pending` and keep changes local.
+
+The new ownership check requires a grouped loan on the board as well as
+the desktop. Prepare a fresh trial for each candidate. Earlier device
+captures cannot authorize the stronger check. Preserve the original
+configurations and sessions with their matching source revisions.
+
+## Historical checkpoint on dev
 
 ### Integration and physical checks on 2026-12-17
 

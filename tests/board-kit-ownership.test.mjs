@@ -84,6 +84,8 @@ test('the compiled ownership control has complete results for all 27 rounds and 
 	for (const bad of [capture.replace('CHECK 1 ownership-mixed -', 'CHECK 1 ownership-mixed '),
 		capture.replace('BENCH 2 ownership-repeat 2', 'BENCH 2 ownership-repeat 0'),
 		capture.replace('CHECK 27 ownership-conditional ', 'CHECK 27 ownership-conditional 0'),
+		capture.replace('CHECK 1 ownership-grouped ', 'CHECK 1 ownership-grouped 0'),
+		capture.replace('BENCH 27 ownership-grouped 2', 'BENCH 27 ownership-grouped 0'),
 		capture.replace('ROUNDEND 27', ''), capture + 'console.error: failed']) {
 		assert.throws(() => analyzeControl(bad, 'ownership'), /Inconsistent/);
 	}

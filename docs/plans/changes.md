@@ -104,6 +104,21 @@ test allows a slow debug startup without changing urgent cancellation limits.
   and escaped values retain byte and UTF-16 lengths and short hashes.
   The new path never shares a mutable backing between decode results.
 
+### Integrated measurements and ownership verification
+
+See the [ES3C28P comparison](native-integration-results.md) for the 22
+verified images and 32 captures on each candidate, all timing targets,
+RAM, storage, symbols and the final host retries. The scalar replacement
+fixture checks both constructor effects and direct field access.
+
+The trial now requires the same grouped read after scalar setup as the
+host verifier and independent checksums for four cases in every round.
+A missing read, changed owner, alternate copy, repeated log or missing
+lifetime proof cannot satisfy it. The separate ASan scalar-page harness
+exercises allocation, live aliases, sparse drops and reuse. Seven focused
+ownership checks passed. The earlier failed board run has no authority
+to enable this transformation.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.
