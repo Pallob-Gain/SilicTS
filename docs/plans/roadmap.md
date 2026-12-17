@@ -43,7 +43,13 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
-### Follow-up candidate
+### Follow-up measurement on dev_pending
+
+The [focused ES3C28P comparison](native-integration-results.md#table-and-continuation-measurements-on-d6622d318)
+on `d6622d318` removed the eight-entry Set regression. Four of 38 timing
+requirements passed. The next priorities are initial async handoff,
+Map cursor setup and the unresolved [stage targets](native-integration-results.md#unmet-targets-on-d6622d318).
+Keep the full ownership and memory run below as separate evidence.
 
 The [local changes](changes.md#follow-up-on-dev_pending) address short Set
 construction, i32 inserts, record materialization, mixed ready awaits, text
@@ -51,7 +57,7 @@ and JSON validation, GC scans and collection dependency selection. Keep
 device measurements separate from compiler and host tests. None of these
 source changes alone satisfies a timing requirement.
 
-### Integration measurements
+### Integration measurements on 99e3ece48
 
 The third [paired comparison](native-integration-results.md) reached
 `99e3ece48` against control `1dec344fc`. Four of 38 stage timing requirements

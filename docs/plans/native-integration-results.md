@@ -2,6 +2,99 @@
 
 # Native integration on the ES3C28P
 
+## Table and continuation measurements on d6622d318
+
+The ES3C28P ran the control `1dec344fc` and the local `dev_pending`
+candidate `d6622d318` at 240 MHz. The eight-entry Set regression cleared.
+Map and Set insertion and large JSON inputs took less time than in the
+preceding candidate. **Four of 38 stage requirements passed.** Keep
+receiver borrowing disabled in production and await code in flash.
+
+The board kit verified seven images, ran each pair in A–B–B–A order,
+and confirmed Display at 100% brightness after it finished. The historical
+and repeat control ratios were 1.000325 and 0.999682. The sealed session
+is `out/waves/native-integration-44/verify` with configuration
+`out/n1/ng44.json`. Preserve both locally. The analysis command returned
+status 1 for unmet targets. No thresholds changed.
+
+| Suite | Geometric mean B/A | Control round (ms) | Candidate round (ms) | Met |
+| --- | ---: | ---: | ---: | ---: |
+| main | 0.36996 | 1830.048 | 1781.408 | 4 / 9 |
+| extended | 0.49694 | 96.928 | 76.843 | 0 / 23 |
+| async | 0.99131 | n/a | n/a | 0 / 6 |
+
+The operation ratios use inclusive medians for rounds 2 through 26.
+Whole-round measurements include overhead. Async reports individual
+durations only. The prior candidate ran in a separate session, so the
+differences between candidates do not establish causation.
+
+| Operation | Prior 99e3ece48 (µs) | Control (µs) | Candidate (µs) |
+| --- | ---: | ---: | ---: |
+| set-add-8 | 19.375 | 15.9375 | 14.625 |
+| map-set-8 | 24.75 | 25.875 | 23.625 |
+| set-add-64 | 5.2185 | 7.789 | 4.25 |
+| map-set-64 | 9.039 | 11.867 | 6.992 |
+| set-add-256 | 3.789 | 8.07 | 2.699 |
+| map-set-256 | 7.377 | 11.572 | 5.201 |
+| map-keys-next-8 | 7.625 | 7.375 | 8 |
+| map-keys-next-256 | 1.779 | 2.697 | 1.863 |
+| map-for-of-256 | 0.455 | 2.739 | 0.488 |
+| class-local-read | 0.086 | 0.105 | 0.082 |
+| class-escaping-store | 4.162 | 8.035 | 4.18 |
+| json-parse-1024B | 45.8515 | 49.797 | 43.3985 |
+| json-typed-1024B | 42.43 | 46.1955 | 40.719 |
+| generator-for-of | 0.109 | 0.188 | 0.117 |
+| async-for-await | 33.0625 | 31.2815 | 32.969 |
+| async-first-us | 84 | 88 | 86.5 |
+| async-short-us | 4.6565 | 4.438 | 4.5 |
+| async-steady-us | 2.166 | 2.213 | 2.163 |
+
+No steady-state case crossed the regression threshold. First-use flags
+were Map keys at eight entries (7.5 to 8.125 µs), first await (417.5 to
+437.5 µs) and short await (7.938 to 10.188 µs). The extended iterator
+remained slower than its control. The measured interval in
+`examples/benchmark/extended.ts` includes initial suspension of a nested
+async function. In the emitted LLVM the loop uses the discard-ready
+path at PC 59, with four spills on decline. The new packed release windows
+at other sites do not remove initial handoff cost. Measure that handoff
+separately from repeated turns before changing scheduler admission.
+
+### Candidate size and test coverage
+
+Relative to `99e3ece48`, application binaries changed by −1,552 bytes
+for main, +3,808 for extended, +240 for async and +112 for Display.
+All four used zero external asset bytes. The extended ELF uses
+`map_set_i32` and `set_add_i32` for the timed loops. Lower helper
+totals alone did not imply a smaller linked binary. This focused session
+did not repeat application RAM sampling, D7 device parity, the IRAM
+trial or the full workspace suites.
+
+Host checks passed for 171 runtime tests, 21 AOT tests and 221 Node
+tests including the added live Map cursor case. The isolated ownership
+audit covered five loans, shadow counts, packed-page alias release and
+AddressSanitizer across generated LLVM and Rust. It did not enable D7.
+The earlier shared-build timeout and two call-shape assertions were
+resolved with an isolated build and fixtures distinguishing boxed
+arguments from scalar expressions.
+
+Against the 59 [historical cases](native-gap-analysis.md#22-silicts-against-c-and-c-per-case-measured)
+the unweighted time ratios were 5.548× C, 0.423× integer-counter C++
+and 0.329× double-counter C++. The weighted estimate is about 3.70× C.
+The references were not rebuilt for this run.
+
+### Unmet targets on d6622d318
+
+| Stage | Met | Remaining cases in cycles per operation (measured / limit) |
+| --- | ---: | --- |
+| NG3 | 2 / 4 | map-for-of-256 (117.1 / 25), generator-for-of (28.1 / 16) |
+| NG4 | 0 / 4 | async-for-await (7912.6 / 500), async-first-us (20760 / 1900), async-short-us (1080 / 210), async-steady-us (519.1 / 130) |
+| NG5 | 1 / 2 | string-concat (382.3 / 120) |
+| NG6 | 0 / 2 | class-local-read (19.7 / 10), class-escaping-store (1003.2 / 150) |
+| NG7 | 1 / 15 | array-index-read (23.3 / 9), array-index-write (18.5 / 8.4), array-for-of (34.8 / 12), array-map-inclusive (312.2 / 94), map-set-8 (5670 / 1620), set-add-8 (3510 / 1340), map-set-256 (1248.2 / 450), set-add-256 (647.8 / 350), map-get-256 (94.6 / 50.25), map-has-256 (57 / 40.75), set-has-256 (57.7 / 43.25), map-for-of-256 (117.1 / 25), set-for-of-256 (85.4 / 15), map-keys-next-256 (447.1 / 100) |
+| NG8 | 0 / 5 | generator-for-of (28.1 / 16), async-for-await (7912.6 / 500), async-first-us (20760 / 1900), async-short-us (1080 / 210), async-steady-us (519.1 / 130) |
+| NG9 | 0 / 5 | json-parse-32B (4657.4 / 2800), json-typed-32B (3898.1 / 1300), json-typed-128B (6547.6 / 2800), json-parse-1024B (10415.6 / 8000), json-typed-1024B (9772.6 / 7500) |
+| NG10 | 0 / 1 | class-escaping-store (1003.2 / 150) |
+
 ## Follow-up measurement on 99e3ece48
 
 The 240 MHz ES3C28P ran control `1dec344fc` (A) and candidate

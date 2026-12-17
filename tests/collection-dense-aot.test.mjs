@@ -34,6 +34,25 @@ test('native i32 insertions preserve signed words, return identity and overwrite
 		assert.match(ir, /call i32 @uvm_aot_map_set\(/, 'wide values stay exact');
 	}));
 
+test('a hinted Map with undefined rows keeps keys and live cursor order when a value widens', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function walk() {
+		const m = new Map<i32, i32 | undefined>();
+		for (let i: i32 = 0; i < 4; i++) m.set(i, undefined);
+		const keys = m.keys();
+		console.log(keys.next().value, m.has(1), m.get(1) === undefined);
+		m.delete(1);
+		const alias = m.set(2, -9);
+		alias.set(1, undefined);
+		console.log(m.size, alias === m, m.has(1), m.get(2));
+		console.log(keys.next().value, keys.next().value, keys.next().value, keys.next().done);
+	}
+	walk();
+	`, ['0 true true', '4 true true -9', '2 3 1 true'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 4\)/);
+	}));
+
 test('direct reads pin dense keys for just one stable pass, then recheck after mutations', {
 	timeout: 360000,
 }, t => compareTyped(t, `

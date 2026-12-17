@@ -10,21 +10,21 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-See the [follow-up implementation](changes.md#follow-up-on-dev_pending)
-for subsequent work on each path. Pin new measurements separately.
+Continue on `dev_pending`. Leave `dev` unchanged. The
+[latest focused comparison](native-integration-results.md#table-and-continuation-measurements-on-d6622d318)
+ran `d6622d318` against `1dec344fc`. The earlier `99e3ece48` session
+also covered application memory and isolated device ownership. Display
+was restored after both runs. Four of 38 timing requirements passed.
+Keep the standard ESP-IDF allocator and the sealed measurements.
 
-The [latest full ownership comparison](native-integration-results.md) is
-`99e3ece48` against control `1dec344fc`. Continue locally on `dev_pending`.
-All three suite means improved. Four of 38 timing requirements passed.
-Display was restored to the ES3C28P. The report distinguishes the one
-full host run, serial retries and later focused verification.
-
-1. Isolate the eight-entry Set regression (16.125 to 19.375 µs). Time
-   setup, reservation, first insertion and subsequent entries separately.
-   Preserve the large-table improvements and the standard ESP-IDF heap.
-2. Reduce release and storage costs for varying async producers. Check
-   the extended iterator and short awaits separately from first use.
-   Preserve rejection, suspension, job ordering and bounded work.
+1. Separate nested async first-turn costs from repeated turns. Check
+   the scalar decline edge at the extended iterator and the first and
+   short await flags. Preserve suspension, rejection, queue order and
+   bounded work. Do not skip the caller's return or a visible job.
+2. Isolate Map iterator registration and first projection for eight
+   keys. Preserve the short Set improvement (15.9375 to 14.625 µs)
+   and the large insertion gains. Investigate extended image growth
+   (+3,808 bytes from the preceding candidate).
 3. Continue the [remaining work by stage](native-integration-results.md#evidence-and-remaining-work).
    Keep D7 disabled and await code in flash. Four ownership checksums
    passed on the board, including grouped reads. Performance still blocks

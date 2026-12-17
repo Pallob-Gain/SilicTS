@@ -15,6 +15,11 @@ This file records every change made in the native-performance work so far and ev
 
 ## Follow-up on dev_pending
 
+The [sealed board results](native-integration-results.md#table-and-continuation-measurements-on-d6622d318)
+cover source commit `d6622d318`. The additional LLVM regression checks
+that a live Map cursor survives widening, deletion and reinsertion when
+stored values start as undefined.
+
 * The compiler projects fields from eligible fresh literals and constructors
   while evaluating all siblings in order. Small escaping numeric records
   keep their identities and prototypes in a single mutable allocation.
