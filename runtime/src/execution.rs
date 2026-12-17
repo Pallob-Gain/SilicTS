@@ -596,13 +596,7 @@ impl Machine<'_> {
         if bytes == 0 || copies == 0 { return true; }
         // A sequence may retry only before its first entry. External
         // producers could grow the retained total after that preflight.
-        if chain {
-            if self.native.native_async.pending() { return false; }
-            #[cfg(feature = "threading")]
-            if self.native.threading.worker() || self.native.threads_pending() { return false; }
-            #[cfg(not(target_os = "espidf"))]
-            if self.native.host_provider.is_some() { return false; }
-        }
+        if chain && !self.native.external_storage_stable() { return false; }
         let live = *self.live_strings + self.suspended_strings + self.invocation.register_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         live + bound + bytes * (1 + copies) <= MAX_STRING_STORAGE_BYTES
@@ -1738,7 +1732,7 @@ impl Machine<'_> {
     /// destination. No allocation or release is possible in the window.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn cursor_window(&self, source: usize, count: usize) -> Option<*const u32> {
-        if !self.native.gc_quiet_after(0) { return None; }
+        if !self.native.external_storage_stable() || !self.native.gc_quiet_after(0) { return None; }
         collections::cursor_window(&self.registers, source, count)
     }
 
@@ -1747,7 +1741,7 @@ impl Machine<'_> {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn cursor_words(&mut self, flags: usize, scratch: u64) -> Option<(*const u32, u32)> {
         let flags = self.gc_operand(flags);
-        if flags >> 17 != 0 { return None; }
+        if flags >> 17 != 0 || !self.native.external_storage_stable() { return None; }
         let bytes = scratch.to_le_bytes();
         for &reg in bytes[1..].get(..usize::from(bytes[0]))? {
             if !matches!(self.registers.get(usize::from(reg))?,
@@ -1763,14 +1757,13 @@ impl Machine<'_> {
         &mut self, slots: u32, scratch: u64, values: &mut [f64; 3],
     ) -> Option<*mut f64> {
         let slots = self.gc_operand(slots as usize) as u32;
-        if slots >> 25 != 0 { return None; }
+        if slots >> 25 != 0 || !self.native.external_storage_stable() { return None; }
         let source = slots as u8 as usize;
         let input = (slots >> 8) as u8 as usize;
         let output = (slots >> 16) as u8 as usize;
         let pair = slots >> 24 != 0;
         // A successful projection replaces only an existing numeric slot.
-        // It cannot grow owner storage or deliver external bytes. Keep the
-        // poll above and re-read external usage on the next exact check.
+        // External charges are stable until the borrower returns.
         let Value::Number(acc) = self.registers.get(input)?.as_ref()? else { return None };
         if input != output && !matches!(self.registers.get(output)?, Some(Value::Number(_))) { return None; }
         // The low byte counts up to seven one-byte register IDs. Walk

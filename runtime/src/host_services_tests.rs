@@ -85,6 +85,23 @@ fn scoped_provider_is_owner_local_and_restored_even_after_unwind() {
     assert!(current().is_none());
 }
 #[test]
+fn closed_native_spans_require_stable_external_storage() {
+    let (state, provider) = provider();
+    let mut runtime = mount(provider);
+    assert!(!runtime.native.external_storage_stable());
+    request(&mut runtime);
+    let id = state.borrow().requests[0].0.id;
+    // Pending operations must independently block a loan, even if the
+    // charge is currently zero and the host adapter is no longer visible.
+    let provider = runtime.native.host_provider.take();
+    assert!(!runtime.native.external_storage_stable());
+    runtime.native.host_provider = provider;
+    assert!(runtime.cancel_native_operation(id));
+    let provider = runtime.native.host_provider.take();
+    assert!(runtime.native.external_storage_stable());
+    runtime.native.host_provider = provider;
+}
+#[test]
 fn provider_completion_and_cancellation_use_existing_mount_identities() {
     let (state, provider) = provider();
     let mut runtime = mount(provider);

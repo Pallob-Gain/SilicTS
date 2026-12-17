@@ -3566,6 +3566,18 @@ impl NativeState {
         }
     }
 
+    // A closed native span can omit repeated quota checks only when no
+    // producer can increase the external charge between two instructions.
+    #[inline]
+    fn external_storage_stable(&self) -> bool {
+        if self.native_async.pending() { return false; }
+        #[cfg(feature = "threading")]
+        if self.threading.worker() || self.threads_pending() { return false; }
+        #[cfg(not(target_os = "espidf"))]
+        if self.host_provider.is_some() { return false; }
+        true
+    }
+
     fn external_retained_storage_bytes(&self) -> usize {
         self.native_async.storage_bytes()
             + self.network_storage_bytes()

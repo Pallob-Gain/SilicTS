@@ -301,6 +301,11 @@ SameValueZero equality, including across different integer widths.
   terminal control checks can interrupt the borrowed span. Keep all polls,
   instruction charges and ordinary exhaustion behavior.
 
+For public and private cursor borrows, a pending native operation, an
+external host provider, an active worker or a pending thread prevents
+admission. Those producers could raise external storage between two polls.
+Retain checked per-item iteration in that case.
+
 ## Fixed metadata after the constant prefix
 
 The checked loader records both native import and raw resource section
