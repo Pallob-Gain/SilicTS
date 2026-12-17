@@ -569,6 +569,10 @@ fn load_package(path: &Path, natives: &'static [Binding]) -> Result<Package, Str
 }
 
 #[cfg(test)]
+#[path = "../../../tests/fixtures/compile-package.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -577,51 +581,7 @@ mod tests {
     struct WorkerFixture(std::path::PathBuf);
     impl WorkerFixture {
         fn new(infinite: bool) -> Self {
-            // A complete UVM2 startup fixture, encoded without a compiler or
-            // installed Node dependency. Infinite code has only JUMP 0.
-            let mut payload = Vec::new();
-            let word = |out: &mut Vec<u8>, value: u16| out.extend(value.to_le_bytes());
-            let string = |out: &mut Vec<u8>, value: &str| {
-                out.extend((value.len() as u32).to_le_bytes());
-                out.extend(value.as_bytes());
-            };
-            word(&mut payload, 2);
-            payload.push(0);
-            payload.push(3);
-            string(&mut payload, "startup");
-            word(&mut payload, 0); // states
-            word(&mut payload, 1); // functions
-            word(&mut payload, 1); // name
-            word(&mut payload, 1); // registers
-            payload.extend((if infinite { 1u32 } else { 2u32 }).to_le_bytes());
-            if infinite {
-                payload.extend([14, 0, 0, 0, 0, 0, 0, 0]);
-            } else {
-                payload.extend([0, 0, 0, 0, 0, 0, 0, 0]);
-                payload.extend([16, 0, 0, 0, 0, 0, 0, 0]);
-            }
-            for _ in 0..4 {
-                word(&mut payload, 0);
-            } // widgets, bindings, events, startup
-            string(&mut payload, "desktop");
-            string(&mut payload, "desktop");
-            string(&mut payload, "1");
-            word(&mut payload, 0); // buses
-            word(&mut payload, 0); // GPIO
-            payload.push(0); // no display
-            let mut crc = u32::MAX;
-            for byte in &payload {
-                crc ^= u32::from(*byte);
-                for _ in 0..8 {
-                    crc = (crc >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(crc & 1));
-                }
-            }
-            let mut binary = b"UVM2".to_vec();
-            word(&mut binary, 2);
-            word(&mut binary, 2);
-            binary.extend((payload.len() as u32).to_le_bytes());
-            binary.extend((!crc).to_le_bytes());
-            binary.extend(payload);
+            let binary = fixture::compile(if infinite { "while (true) {}" } else { "export {};" });
             Package::from_bytes(&binary).unwrap();
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
@@ -691,19 +651,20 @@ mod tests {
     }
 
     fn session() -> Session {
-        // Minimal verified UVM3: console.log("boot"); UART1.write("hello").
-        // The fixture is independent of Node, installed packages, and host files.
-        let bytes = [
-            85, 86, 77, 51, 3, 0, 3, 0, 162, 0, 0, 0, 109, 144, 144, 187, 6, 0, 3, 0, 0, 0, 0, 3,
-            2, 0, 0, 0, 123, 125, 3, 7, 0, 0, 0, 115, 116, 97, 114, 116, 117, 112, 3, 4, 0, 0, 0,
-            98, 111, 111, 116, 3, 5, 0, 0, 0, 104, 101, 108, 108, 111, 0, 0, 0, 1, 0, 2, 0, 2, 0,
-            6, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0,
-            22, 0, 0, 0, 0, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 0, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 7, 0, 0, 0, 100, 101, 115, 107, 116, 111, 112, 7, 0, 0, 0, 100, 101, 115,
-            107, 116, 111, 112, 1, 0, 0, 0, 49, 0, 0, 0, 0, 0, 1, 0, 1, 17, 0, 18, 0, 0, 194, 1, 0,
-            8, 0, 1, 255, 255,
-        ];
-        let package = Package::from_bytes(&bytes).unwrap();
+        static BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let bytes = BYTES.get_or_init(|| {
+            fixture::compile(
+                r#"
+                    import { uart } from '@silicts/hardware';
+                    const serial = uart.open({
+                        port: 'UART1', pins: { tx: 17, rx: 18 }, baudRate: 115200,
+                    });
+                    console.log('boot');
+                    serial.write('hello');
+                "#,
+            )
+        });
+        let package = Package::from_bytes(bytes).unwrap();
         let description: Value = serde_json::from_str(&package.description_json()).unwrap();
         let application = description["application"].clone();
         let runtime = Runtime::new(package, uvm_runtime::DEFAULT_BUDGET).unwrap();

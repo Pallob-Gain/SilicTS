@@ -214,10 +214,17 @@ fn binding_refresh_reuses_text_without_losing_updates_or_string_charges() {
 fn binding_refresh_keeps_scalar_text_spelling_and_releases_large_labels() {
     let mut package = screens();
     package.functions[0] = function(vec![instruction(1, 0, 0, 0), instruction(16, 0, 0, 0)], 1);
-    package.widgets[3].text = "x".repeat(4096).into();
+    const LARGE_LABEL: usize = 4096;
+    package.widgets[3].text = "x".repeat(LARGE_LABEL).into();
     let mut runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
     assert_eq!(runtime.widgets[3].text, "0");
-    assert!(matches!(&runtime.widgets[3].text, std::borrow::Cow::Owned(s) if s.capacity() == 1));
+    // A fixed label needs no owned buffer. Scalar formatting may also
+    // allocate a small String with capacity rounded up by the allocator.
+    if let std::borrow::Cow::Owned(s) = &runtime.widgets[3].text {
+        assert!(s.capacity() < LARGE_LABEL);
+    }
+    runtime.clear_command();
+    let other_strings = runtime.live_strings - "0".len();
     for value in [
         Value::Number(-0.0),
         Value::Bool(true),
@@ -233,6 +240,7 @@ fn binding_refresh_keeps_scalar_text_spelling_and_releases_large_labels() {
         runtime.flush(Some(&[1])).unwrap();
         assert_eq!(runtime.widgets[3].text, text);
         assert_eq!(runtime.updates.is_empty(), unchanged);
+        assert_eq!(runtime.live_strings, other_strings + text.len() * if unchanged { 1 } else { 2 });
     }
 }
 

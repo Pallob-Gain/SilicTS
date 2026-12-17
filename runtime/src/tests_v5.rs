@@ -350,27 +350,38 @@ fn asset_count_and_pixel_budget_are_independent_of_executable_budget() {
 }
 
 #[test]
-fn v5_file_size_does_not_relax_legacy_or_executable_prefix_limits() {
-    let mut old = encode(&fixture());
-    old.resize(MAX_EXECUTABLE_BYTES + 1, 0);
-    assert!(Package::from_bytes(&old)
-        .unwrap_err()
-        .contains("UVM1..4 package exceeds 1 MiB"));
-    let mut oversized = encode(&images());
-    oversized.resize(MAX_PACKAGE_BYTES + 1, 0);
-    assert!(Package::from_bytes(&oversized)
-        .unwrap_err()
-        .contains("8 MiB"));
-    let mut package = images();
-    // Constants alone exceed the executable prefix, while the whole v5 file stays under8MiB.
-    package
-        .constants
-        .extend((0..17).map(|_| Value::String("x".repeat(65536).into())));
-    let bytes = encode(&package);
-    assert!(bytes.len() > MAX_EXECUTABLE_BYTES && bytes.len() < MAX_PACKAGE_BYTES);
-    assert!(Package::from_bytes(&bytes)
-        .unwrap_err()
-        .contains("executable prefix exceeds 1 MiB"));
+fn current_package_limits_count_the_header_and_bound_the_executable_prefix() {
+    // The last constant ends exactly at the prefix limit. The following
+    // state table is deliberately missing, so the next read hits EOF.
+    let mut bytes = Vec::from(PACKAGE_MAGIC);
+    let version = (LATEST_PACKAGE_VERSION as u16).to_le_bytes();
+    bytes.extend_from_slice(&version);
+    bytes.extend_from_slice(&version);
+    bytes.resize(16, 0);
+    let count = MAX_EXECUTABLE_BYTES.div_ceil(MAX_STRING_BYTES);
+    bytes.extend_from_slice(&(count as u16).to_le_bytes());
+    for _ in 1..count {
+        bytes.push(3);
+        bytes.extend_from_slice(&(MAX_STRING_BYTES as u32).to_le_bytes());
+        bytes.resize(bytes.len() + MAX_STRING_BYTES, b'x');
+    }
+    bytes.push(3);
+    let last = bytes.len();
+    for (size, expected) in [
+        (MAX_EXECUTABLE_BYTES, "truncated package"),
+        (MAX_EXECUTABLE_BYTES + 1, "executable prefix exceeds 1 MiB"),
+    ] {
+        let len = size - last - 4;
+        assert!(len <= MAX_STRING_BYTES);
+        bytes.truncate(last);
+        bytes.extend_from_slice(&(len as u32).to_le_bytes());
+        bytes.resize(size, b'x');
+        repair_header(&mut bytes);
+        assert!(Package::from_bytes(&bytes).unwrap_err().contains(expected));
+    }
+
+    bytes.resize(MAX_PACKAGE_BYTES + 1, 0);
+    assert!(Package::from_bytes(&bytes).unwrap_err().contains("8 MiB"));
 }
 
 #[test]

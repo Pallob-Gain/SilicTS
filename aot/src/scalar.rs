@@ -1406,7 +1406,10 @@ fn infer_values(
                         // The checked producer guarantees the exact kind on
                         // success. Raw/legacy IR keeps using the managed result.
                         73 if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => field_kind(c),
+                        // A packed read gets its kind from the adjacent exact
+                        // check below, never from its selector alone.
                         54 | 84 if proof == Proof::Function && function.bindings.machine_numbers
+                            && !guarded_index_read(opcode, b)
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
                             machine_read_kind(opcode, b, c).unwrap_or(Kind::Dynamic),
                         35 | 48 | 49 if function.clock_binding(block.operation).is_some() && proof == Proof::Function

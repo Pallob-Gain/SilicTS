@@ -688,6 +688,17 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
 }
 
 #[test]
+fn linked_tables_follow_aligned_literals_in_the_final_image() {
+    let bytes = policy_package_with_resource(true, Some(b"linked resource"));
+    assert!(literal_growth(&bytes) > 0);
+    let (package, image) = Package::from_bytes_with_fixed_image(bytes, &[], &[]).unwrap();
+    let (starts, imports, resources) = package.aot_metadata().unwrap();
+    assert_eq!((imports, resources), (0, 1));
+    // The firmware evaluates this same constructor at link time.
+    let _ = fixed_metadata::FixedMetadata::<0, 1>::new(freeze(image), starts, &[], &[]);
+}
+
+#[test]
 fn fixed_image_resolves_shifted_embedded_assets_and_resources() {
     let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
     for bytes in [

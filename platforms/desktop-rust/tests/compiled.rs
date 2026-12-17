@@ -146,8 +146,11 @@ fn state(session: &Session, name: &str) -> Scalar {
         .clone()
 }
 
-fn number(value: f64) -> Scalar {
-    Scalar::Number(value)
+fn i32_state(value: i32) -> Scalar {
+    Scalar::Primitive {
+        kind: 6,
+        bits: u64::from(value as u32),
+    }
 }
 
 /// A slider/progress or numeric control value.
@@ -312,7 +315,7 @@ fn counter_and_gpio_execute_inside_native_session() {
     let clicked = renderer.hit_test(position.x, position.y).unwrap();
     assert_eq!(clicked, button);
     session.command(&format!("click {clicked}")).unwrap();
-    assert_eq!(state(&session, "count"), number(1.0));
+    assert_eq!(state(&session, "count"), i32_state(1));
     assert!(
         session
             .snapshot
@@ -321,7 +324,7 @@ fn counter_and_gpio_execute_inside_native_session() {
             .any(|widget| widget.text == "Double: 2")
     );
     session.command("reset").unwrap();
-    assert_eq!(state(&session, "count"), number(0.0));
+    assert_eq!(state(&session, "count"), i32_state(0));
     for (width, height) in [(320, 240), (240, 240)] {
         paint(&mut renderer, &session, (width, height));
         let buttons = renderer.visible_buttons();
@@ -441,13 +444,13 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
             ("Find your comfort →", 4),
         ] {
             click(&mut session, &mut renderer, label);
-            assert_eq!(state(&session, "page"), number(f64::from(page)));
+            assert_eq!(state(&session, "page"), i32_state(page));
             assert_smart_hub_page(&mut renderer, &session, size, page);
             match page {
                 1 => {
                     click(&mut session, &mut renderer, "Start charging");
                     click(&mut session, &mut renderer, "Advance 15 min →");
-                    assert_eq!(state(&session, "battery"), number(67.0));
+                    assert_eq!(state(&session, "battery"), i32_state(67));
                 }
                 2 => {
                     click(&mut session, &mut renderer, "Turn lights off");
@@ -459,13 +462,13 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
                 }
                 3 => {
                     click(&mut session, &mut renderer, "This week");
-                    assert_eq!(state(&session, "period"), number(1.0));
+                    assert_eq!(state(&session, "period"), i32_state(1));
                 }
                 4 => {
                     click(&mut session, &mut renderer, "+");
-                    assert_eq!(state(&session, "temperature"), number(230.0));
+                    assert_eq!(state(&session, "temperature"), i32_state(230));
                     click(&mut session, &mut renderer, "−");
-                    assert_eq!(state(&session, "temperature"), number(225.0));
+                    assert_eq!(state(&session, "temperature"), i32_state(225));
                     click(&mut session, &mut renderer, "Switch to comfort mode");
                     assert_eq!(state(&session, "eco"), Scalar::Bool(false));
                 }
@@ -486,7 +489,7 @@ fn smart_hub_pages_render_and_keep_state_assets_and_hidden_input_guards() {
             }
             assert_eq!(session.package_assets(), assets);
         }
-        assert_eq!(state(&session, "battery"), number(67.0));
+        assert_eq!(state(&session, "battery"), i32_state(67));
         session.command("reset").unwrap();
         assert_eq!(session.snapshot.states, initial);
         paint(&mut renderer, &session, size);

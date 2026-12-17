@@ -869,7 +869,11 @@ fn loaded_field_kind(version: usize, kind: usize) -> usize {
 /// source package's CRC32. Body offsets of retained sections shift, and the
 /// fixed loader recomputes every embedded offset from its own parse position.
 #[cfg(not(target_os = "espidf"))]
-fn fixed_image(package: &[u8], elided: &[std::ops::Range<usize>]) -> Result<Vec<u8>> {
+fn fixed_image(
+    package: &[u8],
+    elided: &[std::ops::Range<usize>],
+    linked_offsets: Option<&mut [usize; 2]>,
+) -> Result<Vec<u8>> {
     let body = package.get(16..).ok_or("truncated package")?;
     let mut image = Vec::with_capacity(package.len());
     image.extend_from_slice(&aot::FIXED_IMAGE_MAGIC);
@@ -886,7 +890,16 @@ fn fixed_image(package: &[u8], elided: &[std::ops::Range<usize>]) -> Result<Vec<
         at = range.end;
     }
     image.extend_from_slice(&body[at..]);
+    // The offsets already account for removed ranges. Aligned text headers
+    // grow the constant section before both linked tables by the same amount.
+    let before_alignment = image.len();
     let mut image = text::align_literals(image)?;
+    if let Some(offsets) = linked_offsets {
+        let growth = image.len().checked_sub(before_alignment).ok_or("invalid literal alignment")?;
+        for offset in offsets {
+            *offset = offset.checked_add(growth).ok_or("fixed metadata offset overflow")?;
+        }
+    }
     let length = u32::try_from(image.len() - 16).map_err(|_| "fixed AOT image too large")?;
     image[8..12].copy_from_slice(&length.to_le_bytes());
     Ok(image)
@@ -1378,7 +1391,7 @@ impl Package {
             Some(&mut elided),
         )?;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
-        let image = fixed_image(&image_source, &elided)?;
+        let image = fixed_image(&image_source, &elided, package.assets.linked_offsets.as_mut())?;
         Ok((package, image))
     }
 

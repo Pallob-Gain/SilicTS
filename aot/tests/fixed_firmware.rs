@@ -54,7 +54,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !value
 }
 
-// Independent minimal UVM2 encoder: a valid headless startup with optional GPIO.
+// Independent minimal UVM40 encoder: a valid headless startup with optional GPIO.
 fn package(pin: Option<u16>) -> Vec<u8> {
     fn u16(out: &mut Vec<u8>, value: u16) {
         out.extend_from_slice(&value.to_le_bytes());
@@ -96,9 +96,35 @@ fn package(pin: Option<u16>) -> Vec<u8> {
         payload.extend_from_slice(&[1, 0, 0]);
     }
     payload.push(0); // display
-    let mut output = b"UVM2".to_vec();
-    u16(&mut output, 2);
-    u16(&mut output, 2);
+    // Empty UARTs, handlers, assets, images, extra bindings, progress,
+    // UART callbacks, callables and native imports.
+    payload.extend_from_slice(&[0; 9 * 2]);
+    payload.extend_from_slice(&[1, 0, 0, 0]); // startup is synchronous
+    payload.extend_from_slice(&[0; 4]); // peripherals, interrupts
+    payload.extend_from_slice(&[1, 0, 0, 255]); // startup has no thread entry
+    payload.extend_from_slice(&[0; 2]); // resources
+    payload.extend_from_slice(&[0, 0]); // touch, display orientation
+    payload.extend_from_slice(&[0; 2]); // native widgets
+    payload.push(0); // touch calibration
+    payload.extend_from_slice(&[0; 2]); // drives
+    // This frozen board allows GPIO 7 only. Mutating the requested GPIO
+    // above does not change policy and the package still has a valid CRC.
+    payload.push(1);
+    text(&mut payload, &"a".repeat(64));
+    u16(&mut payload, 1);
+    payload.extend_from_slice(&[7, 3, 0, 1]); // pin, input/output, available
+    payload.extend_from_slice(&[2, 2, 3, 2, 0, 1, 3, 0, 1, 2]); // SPI/I2C/UART
+    payload.push(1);
+    u16(&mut payload, 240);
+    payload.extend_from_slice(&[16, 0]); // flash MiB, no UART console
+    u16(&mut payload, u16::MAX); // no backlight
+    payload.extend_from_slice(&[0, 4, 4, 2, 4, 0]); // ADC pins, capacities, drivers
+    payload.extend_from_slice(&[0; 3]); // fonts, audio
+    payload.extend_from_slice(&[1, 1, 0, 0, 1, 0, 1, 0, 4, 0]); // typed, r0 = null
+    payload.extend_from_slice(&[0, 4, 0, 0]); // startup signature and effects
+    let mut output = b"UVMe".to_vec();
+    u16(&mut output, 40);
+    u16(&mut output, 40);
     u32(&mut output, payload.len() as u32);
     u32(&mut output, crc32(&payload));
     output.extend_from_slice(&payload);
@@ -160,13 +186,13 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
     assert!(!checked.contains(".fast_only()"));
     assert!(checked.contains("Package::from_reader("));
     assert!(!checked.contains("from_fixed_aot_execution"));
-    assert!(checked.contains("const _: () = assert!(uvm_runtime::aot::ABI_VERSION == "));
+    assert!(checked.contains("const _: () = assert!(uvm_runtime::aot::TYPED_ABI_VERSION == "));
     assert!(!checked.contains("FIXED_EXECUTION"));
     let fixed = fs::read_to_string(fixture.directory.join("fixed.rs")).unwrap();
     assert!(fixed
-        .contains("from_fixed_aot_execution_with_registries(bytes, &FIXED_EXECUTION, &[], &[])"));
+        .contains("from_fixed_aot_with_constants(bytes, &FIXED_EXECUTION, &[], &[], &FIXED_CONSTANTS)"));
     assert!(!fixed.contains("Package::from_reader"));
-    assert!(fixed.contains("property_kernels) }.fast_only();"));
+    assert!(fixed.contains("property_kernels) }.with_typed_features(5)?.fast_only();"));
     assert!(fixed.contains("bootloader"));
     // Build-time constants are compared by the compiler, not on the device.
     assert!(fixed.contains(&format!(
@@ -191,8 +217,10 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
     assert!(fixed.contains(&format!("assert!(FIXED_IMAGE.len() == {},", image.len())));
     assert!(fixed.contains("assert!(FIXED_IMAGE[at] == header[at],"));
     assert_eq!(&image[..4], b"SFXI");
-    // The two instructions disappear and the aligned "startup" record adds 16 bytes.
-    assert_eq!(image.len(), bytes.len() - 2 * 8 + 16);
+    // Two instructions, the empty handler count and the typed suffix
+    // disappear. The aligned "startup" string record adds 16 bytes.
+    let omitted = 2 * 8 + 2 + 14;
+    assert_eq!(image.len(), bytes.len() - omitted + 16);
     assert!(fixed.contains("uvm_fixed_image.literal(20)"));
     assert_eq!(&image[40..47], b"startup");
     assert_eq!(&image[12..16], &crc32(&bytes).to_le_bytes());
@@ -453,7 +481,7 @@ fn fixed_text_emitter_keeps_registry_arguments_and_checks_ir() {
     assert!(source.contains("include_bytes!(\"application.fixed\")"));
     // Only a stripped image (magic and consistent body length) is accepted.
     let mut package_header = image.clone();
-    package_header[..4].copy_from_slice(b"UVM2");
+    package_header[..4].copy_from_slice(&bytes[..4]);
     let mut length = image.clone();
     length[8] ^= 1;
     for bad in [&bytes[..], &image[..15], &package_header, &length] {

@@ -692,16 +692,25 @@ fn machine_loops_use_direct_integer_arithmetic_and_preserve_explicit_f64() {
     assert!(disabled.contains("\"integerLoops\": false"));
     assert!(!disabled.contains("\"class\": \"guarded\""));
     assert!(!off.contains("ng1_"));
-    // N1 has already established widths. Changing the optional binary64
-    // versioning pass must not duplicate loops, checkpoints or PC stores.
-    assert_eq!(on, off);
-    assert!(report.contains("\"duplicatedInstructions\": 0"));
+    // Only the binary64 loop can be versioned. The original i32 loops
+    // must stay byte for byte identical, including checkpoints and PCs.
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["summary"]["guarded"], 1);
+    assert_eq!(report["summary"]["static"], 0);
+    let float = report["functions"].as_array().unwrap().iter()
+        .find(|f| f["name"] == "fractionalCount").unwrap();
+    let version = &float["nests"][0];
+    assert_eq!(version["class"], "guarded");
+    assert_eq!(version["duplicated"], report["summary"]["duplicatedInstructions"]);
+    assert!(version["duplicated"].as_u64().unwrap() > 0);
     let body = |name| {
         let id = program.functions.iter().position(|f| f.name == name).unwrap();
         function_body(&on, id)
     };
     for name in ["emptyLoop", "directCall", "bufferIndexRead"] {
         let integer = body(name);
+        let id = program.functions.iter().position(|f| f.name == name).unwrap();
+        assert_eq!(integer, function_body(&off, id), "{name}");
         assert!(integer.contains(" add i32 "), "{name}");
         assert!(integer.contains(" icmp slt i32 "), "{name}");
         assert!(binary64_lines(integer).is_empty(), "{name}");
@@ -709,6 +718,12 @@ fn machine_loops_use_direct_integer_arithmetic_and_preserve_explicit_f64() {
         assert!(integer.contains("call i32 @uvm_aot_checkpoint("), "{name}");
     }
     let floating = body("fractionalCount");
+    // The exact counted version uses an i32 induction variable and an
+    // i64 sum. A failed entry guard still executes the binary64 body.
+    assert!(floating.contains("br i1 %ng1_ok"));
+    assert!(floating.contains(" icmp slt i32 "));
+    assert!(floating.contains(" add nsw i32 "));
+    assert!(floating.contains(" add nsw i64 "));
     assert!(floating.contains(" fcmp olt double "));
     assert!(floating.contains(" fadd double "));
     // LLVM accepts the same IR on the build host.

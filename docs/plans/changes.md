@@ -4261,3 +4261,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Extend monomorphic and inherited record calls, compact tables, list cursors, typed JSON encoding and decoding, and direct byte windows. Keep the platform heap and retry affordable growth when speculative spare rows do not fit.
 - Reject invalid mortal reference counts. Check compiler-proposed receiver loans against independent slot liveness, actual native counts, interpreter shadows and AddressSanitizer. The separate trial emitter accepts only a pinned board probe. Ordinary and dual output keep reference counting.
 - Focused checks covered native calls, JSON error offsets, ordered collections, numeric arithmetic, async ordering, checked panic locations and ownership. The isolated Windows row benchmark measured 9 versus 131 growth reservations for 1024 rows of 16 bytes. This is a host allocation observation only. The combined test run, trial and target timing are separate acceptance checks.
+
+### Integration fixes for the UVM40 image (2026-12-16)
+
+- Adjust both linked metadata offsets on the host after expanding constant strings. A regression case constructs the same metadata as the firmware and exercises a nonempty resource.
+- Keep the adjacent kind check for packed reads during numeric inference. Update the Rust integration fixtures for verified UVM40, exact integer results and guarded numeric loops.
+- Rechecked the Rust failures from the combined run and the 32 fixed-image cases. Device linking, the JavaScript run and the board comparison remain separate checks.
