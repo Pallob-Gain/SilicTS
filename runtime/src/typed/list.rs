@@ -8,14 +8,79 @@ use std::rc::Rc;
 
 // Logical ESP32 layout: RC header, borrow flag, Vec and owner pointer.
 const HEADER: usize = 8 + 4 + 12 + 4;
-// Native payloads must never pass through a float or a tagged value in
-// storage. Only the Number owner exposes the legacy f64 window.
-type Word = Cell<u64>;
-const WIDTH: usize = std::mem::size_of::<Word>();
-const _: () = {
-    assert!(WIDTH == 8);
-    assert!(std::mem::align_of::<Word>() >= std::mem::align_of::<f64>());
-};
+// Quotas are part of the package contract. Physical storage can be
+// narrower, but every alias still refers to one logical eight-byte lane.
+const WIDTH: usize = 8;
+
+// Keep the lane width with the owning Vec. There is no per-item tag,
+// cast to a differently aligned allocation, or conversion through f64.
+// All four types admit every bit pattern, including f32 NaN payloads.
+#[derive(Debug)]
+enum Lanes {
+    Byte(Vec<Cell<u8>>),
+    Half(Vec<Cell<u16>>),
+    Single(Vec<Cell<u32>>),
+    Double(Vec<Cell<u64>>),
+}
+
+// Dispatch once per operation, outside the element loop for bulk work.
+macro_rules! lanes {
+    ($lanes:expr, $v:ident => $body:expr) => {
+        match $lanes {
+            Lanes::Byte($v) => $body,
+            Lanes::Half($v) => $body,
+            Lanes::Single($v) => $body,
+            Lanes::Double($v) => $body,
+        }
+    };
+}
+
+impl Lanes {
+    fn empty(kind: u8) -> Self {
+        match kind {
+            1 | 2 => Self::Byte(Vec::new()),
+            3 | 4 => Self::Half(Vec::new()),
+            5 | 6 | 9 => Self::Single(Vec::new()),
+            7 | 8 | 10 => Self::Double(Vec::new()),
+            _ => unreachable!(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        lanes!(self, v => v.len())
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        lanes!(self, v => v.as_ptr().cast())
+    }
+
+    fn bits(&self, index: usize) -> Option<u64> {
+        lanes!(self, v => v.get(index).map(|n| u64::from(n.get())))
+    }
+
+    #[cfg(feature = "reuse-list-block")]
+    fn capacity(&self) -> usize {
+        lanes!(self, v => v.capacity())
+    }
+
+    #[cfg(feature = "reuse-list-block")]
+    fn words_for(&self, len: usize) -> usize {
+        let width = match self {
+            Self::Byte(_) => 1,
+            Self::Half(_) => 2,
+            Self::Single(_) => 4,
+            Self::Double(_) => 8,
+        };
+        (len * width).div_ceil(WIDTH)
+    }
+}
+
+#[cfg(feature = "reuse-list-block")]
+impl super::reuse::Block for Lanes {
+    fn words(&self) -> usize {
+        self.words_for(self.capacity())
+    }
+}
 
 // Cache empty backing vectors only, never a List or a managed value.
 #[cfg(feature = "reuse-list-block")]
@@ -30,7 +95,7 @@ struct Counter {
     bytes: Cell<usize>,
     live: Cell<usize>,
     #[cfg(feature = "reuse-list-block")]
-    spare: RefCell<super::reuse::Blocks<Vec<Word>>>,
+    spare: RefCell<super::reuse::Blocks<Lanes>>,
     #[cfg(feature = "reuse-list-block")]
     draining: Cell<bool>,
 }
@@ -63,28 +128,35 @@ impl Lists {
     }
 
     pub(crate) fn new_list(&mut self, len: usize) -> Result<Rc<List>> {
-        // The registry checked the complete charge. Only publish a list
-        // after all slots are initialized, even for hand-written packages.
+        self.allocate(10, len)
+    }
+
+    fn allocate(&mut self, kind: u8, len: usize) -> Result<Rc<List>> {
+        let mut data = Lanes::empty(kind);
         #[cfg(feature = "reuse-list-block")]
-        let mut data = self
-            .0
-            .as_ref()
-            .map(|owner| {
-                let mut spare = owner.spare.borrow_mut();
-                // Map results require an exact length. Only a new empty
-                // list with no live siblings may borrow surplus capacity.
-                if len == 0 && owner.live.get() == 0 {
-                    spare.take_any()
+        if let Some(owner) = &self.0 {
+            let mut spare = owner.spare.borrow_mut();
+            // A size match alone never permits changing the allocation's
+            // element type. Only the same Vec variant can be reused.
+            let old = if len == 0 && owner.live.get() == 0 {
+                spare.take_any()
+            } else {
+                spare.take(data.words_for(len))
+            };
+            if let Some(block) = old {
+                if std::mem::discriminant(&block) == std::mem::discriminant(&data)
+                    && (len == 0 || len == block.capacity())
+                {
+                    data = block;
                 } else {
-                    spare.take(len)
-                }.unwrap_or_default()
-            })
-            .unwrap_or_default();
-        #[cfg(not(feature = "reuse-list-block"))]
-        let mut data = Vec::new();
-        data.try_reserve_exact(len)
-            .map_err(|_| "number list allocation failed")?;
-        data.resize_with(len, Cell::default);
+                    spare.put(block);
+                }
+            }
+        }
+        lanes!(&mut data, v => {
+            v.try_reserve_exact(len).map_err(|_| "number list allocation failed")?;
+            v.resize_with(len, Cell::default);
+        });
         let owner = self.0.get_or_insert_with(Default::default).clone();
         owner.live.set(owner.live.get() + 1);
         owner.bytes.set(owner.bytes.get() + cost(len));
@@ -97,7 +169,7 @@ impl Lists {
 
 #[derive(Debug)]
 pub(crate) struct List {
-    data: RefCell<Vec<Word>>,
+    data: RefCell<Lanes>,
     owner: Rc<Counter>,
 }
 
@@ -112,11 +184,11 @@ impl Drop for List {
         #[cfg(feature = "reuse-list-block")]
         if self.owner.draining.get() {
             self.owner.draining.set(live != 0);
-        } else if (1..=MAX_SPARE).contains(&data.capacity()) {
+        } else if (1..=MAX_SPARE).contains(&data.words_for(data.capacity())) {
             // The last Rc is gone. No live alias or active AOT window can
             // still use the backing. new_list initializes every slot again.
-            data.clear();
-            self.owner.spare.borrow_mut().put(std::mem::take(data));
+            lanes!(&mut *data, v => v.clear());
+            self.owner.spare.borrow_mut().put(std::mem::replace(data, Lanes::empty(10)));
         }
     }
 }
@@ -137,9 +209,11 @@ pub(crate) fn copy_numeric_words<T>(
     if slots.len() != words.len() {
         return Err(panic::typed_violation());
     }
-    for (slot, bits) in slots.zip(words.iter()) {
-        store(slot, crate::primitives::Primitive { kind, bits: bits.get() });
-    }
+    lanes!(&*words, v => {
+        for (slot, bits) in slots.zip(v) {
+            store(slot, crate::primitives::Primitive { kind, bits: u64::from(bits.get()) });
+        }
+    });
     Ok(())
 }
 
@@ -153,8 +227,8 @@ impl List {
     pub(crate) fn get(&self, index: usize) -> Option<Value> {
         self.data
             .borrow()
-            .get(index)
-            .map(|n| Value::Number(f64::from_bits(n.get())))
+            .bits(index)
+            .map(|bits| Value::Number(f64::from_bits(bits)))
     }
     pub(crate) fn search(
         &self,
@@ -177,9 +251,11 @@ impl List {
     ) -> Option<usize> {
         let data = self.data.borrow();
         let start = range.start;
-        let mut words = data.get(range)?.iter();
-        let test = |word: &Word| key.matches(word.get());
-        let offset = if reverse { words.rposition(test) } else { words.position(test) };
+        let offset = lanes!(&*data, v => {
+            let mut words = v.get(range)?.iter();
+            if reverse { words.rposition(|n| key.matches(u64::from(n.get()))) }
+            else { words.position(|n| key.matches(u64::from(n.get()))) }
+        });
         offset.map(|i| start + i)
     }
 
@@ -194,13 +270,13 @@ impl List {
     }
     pub(crate) fn truncate(&self, len: usize) {
         let old = self.len();
-        self.data.borrow_mut().truncate(len);
+        lanes!(&mut *self.data.borrow_mut(), v => v.truncate(len));
         self.release(old - len);
     }
     fn pop_bits(&self) -> Option<u64> {
-        let last = self.data.borrow_mut().pop()?;
+        let last = lanes!(&mut *self.data.borrow_mut(), v => u64::from(v.pop()?.get()));
         self.release(1);
-        Some(last.get())
+        Some(last)
     }
 
     pub(crate) fn pop(&self) -> Value {
@@ -229,11 +305,9 @@ impl List {
         if index == self.len() {
             return self.push_bits(bits, registry, other).map(|_| ());
         }
-        self.data
-            .borrow()
-            .get(index)
-            .ok_or_else(panic::typed_violation)?
-            .set(bits);
+        lanes!(&*self.data.borrow(), v => {
+            v.get(index).ok_or_else(panic::typed_violation)?.set(bits as _);
+        });
         Ok(())
     }
     // A register-to-register push avoids an argument slice, dynamic
@@ -252,8 +326,10 @@ impl List {
         }
         // Accounting reads the owner's byte counter, never the borrowed Vec.
         registry.check_growth(WIDTH, other)?;
-        data.try_reserve(1).map_err(|_| "number list allocation failed")?;
-        data.push(Cell::new(bits));
+        lanes!(&mut *data, v => {
+            v.try_reserve(1).map_err(|_| "number list allocation failed")?;
+            v.push(Cell::new(bits as _));
+        });
         self.owner.bytes.set(self.owner.bytes.get() + WIDTH);
         Ok(data.len())
     }
@@ -286,9 +362,10 @@ impl List {
         let bytes = WIDTH * items.len();
         registry.check_growth(bytes, other)?;
         let mut data = self.data.borrow_mut();
-        data.try_reserve(items.len())
-            .map_err(|_| "number list allocation failed")?;
-        data.extend(items.iter().map(|v| Cell::new(encode(v).unwrap())));
+        lanes!(&mut *data, v => {
+            v.try_reserve(items.len()).map_err(|_| "number list allocation failed")?;
+            v.extend(items.iter().map(|item| Cell::new(encode(item).unwrap() as _)));
+        });
         self.owner.bytes.set(self.owner.bytes.get() + bytes);
         Ok(Value::Number(count as f64))
     }
@@ -334,15 +411,15 @@ impl PrimitiveList {
         if bits.0 != 0 {
             return Err(panic::typed_violation());
         }
-        Ok(Self { kind: *kind, words: lists.new_list(len)? })
+        Ok(Self { kind: *kind, words: lists.allocate(*kind, len)? })
     }
 
     // A checked kind pins the interpretation of every word. Do not expose
     // this backing through the writable Number (f64) window.
-    pub(crate) fn read_window(&self, kind: u32) -> Option<(*const u64, u32)> {
+    pub(crate) fn read_window(&self, kind: u32) -> Option<(*const u8, u32)> {
         if u32::from(self.kind) != kind { return None; }
         let data = self.words.data.borrow();
-        Some((data.as_ptr().cast::<u64>(), data.len() as u32))
+        Some((data.as_ptr(), data.len() as u32))
     }
 
     #[inline]
@@ -385,7 +462,7 @@ impl PrimitiveList {
     }
 
     pub(crate) fn get(&self, index: usize) -> Option<Value> {
-        self.words.data.borrow().get(index).map(|n| self.decode(n.get()))
+        self.words.data.borrow().bits(index).map(|n| self.decode(n))
     }
 
     pub(crate) fn pop(&self) -> Value {
@@ -606,8 +683,26 @@ mod tests {
                 assert_eq!(data.read_window(u32::from(kind) ^ 1), None);
                 let (ptr, length) = data.read_window(u32::from(kind)).unwrap();
                 assert_eq!(length, 2);
-                // The alias stays alive and unchanged through both reads.
-                unsafe { assert_eq!((*ptr, *ptr.add(1)), (raw, 0)); }
+                // Simulate the generated two-element read and a write via
+                // the same live window. No borrow or resize crosses it.
+                macro_rules! probe {
+                    ($lane:ty) => {{
+                        let base = ptr.cast::<Cell<$lane>>();
+                        assert!(base.is_aligned());
+                        // SAFETY: the checked kind determines the vector,
+                        // both indices are in range and its owner is live.
+                        unsafe {
+                            assert_eq!((u64::from((*base).get()), (*base.add(1)).get()), (raw, 0));
+                            (*base.add(1)).set(raw as $lane);
+                        }
+                    }};
+                }
+                match kind {
+                    1 | 2 => probe!(u8), 3 | 4 => probe!(u16),
+                    5 | 6 | 9 => probe!(u32), 7 | 8 => probe!(u64), _ => unreachable!(),
+                }
+                check(data.get(1).unwrap());
+                check(data.get(0).unwrap());
             } else { panic!("expected primitive list"); }
             let push = PendingPush::prepare(&alias, &item).unwrap();
             assert_eq!(push.commit(&registry, 0).unwrap(), 3);

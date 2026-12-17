@@ -57,7 +57,7 @@ console.log(transform(), fromList(), empty());
 		}
 		const adjusted = views.find(f => !snapshots.includes(f));
 		assert.match(adjusted, /%byte_inside_\d+ = icmp ult i32 %byte_index_\d+, %byte_limit_\d+/);
-		const list = functions.find(f => f.includes('call ptr @uvm_aot_machine_list_window(') && !f.includes('%map_valid_'));
+		const list = functions.find(f => f.includes('call ptr @uvm_aot_lane_list_window(') && !f.includes('%map_valid_'));
 		assert.match(list, /%byte_inside_\d+ = icmp ne i32 %byte_limit_\d+, 0/);
 		assert.match(snapshots[0], /%primitive_\d+ = icmp slt i32/);
 		assert.match(snapshots[1], /%primitive_\d+ = icmp ult i32/);

@@ -277,6 +277,8 @@ export function machineListSites(compiler) {
 	const { checker, machine, primitiveLanguage } = compiler;
 	const lists = new Map(), listLoops = new Map(), listPushes = new Set(), listPops = new Map(), reads = new Map();
 	const listMaps = new Map(), listReductions = new Map(), mapKinds = new Map(), cursorLoops = new Map();
+	const listPredicates = new Map();
+	const methods = new Set(['map', 'reduce', 'filter', 'some', 'every', 'find', 'findIndex']);
 	const roots = [], literalCallbacks = [], uses = new Map();
 	function visit(node) {
 		node = compiledNode(compiler, node);
@@ -286,7 +288,7 @@ export function machineListSites(compiler) {
 			if (ts.isArrayLiteralExpression(init) || ts.isCallExpression(init)) roots.push(node);
 		}
 		if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-			!chainRead(node.expression) && ['map', 'reduce'].includes(node.expression.name.text) &&
+			!chainRead(node.expression) && methods.has(node.expression.name.text) &&
 			ts.isArrayLiteralExpression(inner(node.expression.expression))) literalCallbacks.push(node);
 		if (ts.isIdentifier(node)) {
 			const symbol = compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
@@ -317,28 +319,32 @@ export function machineListSites(compiler) {
 		if (result >= 0) return result;
 	}
 	function callback(call, kind) {
-		const reduce = call.expression.name.text === 'reduce';
+		const name = call.expression.name.text, reduce = name === 'reduce', map = name === 'map';
 		const result = reduce ? machine.report.kinds.get(call) : undefined;
-		const target = reduce ? result && machine.kind(result) : listKind(call);
+		const target = reduce ? result && machine.kind(result) : map ? listKind(call) : kind;
 		if (target === undefined) return false;
 		// For an inferred map, TypeScript may erase a branded arithmetic
 		// result into number[]. Use the actual emitted callback conversion.
-		const plan = { kind, target, output, infer: !reduce && !call.typeArguments && target === 0 };
+		const plan = { kind, target, output, infer: map && !call.typeArguments && target === 0 };
 		if (!numberCallback(compiler, call, undefined, plan)) return false;
-		if (!reduce) mapKinds.set(call, plan.target);
+		if (map || name === 'filter') mapKinds.set(call, plan.target);
 		return true;
 	}
 	function selectCallback(call, kind) {
-		if (call.expression.name.text === 'reduce') {
-			listReductions.set(call, kind);
-			return;
-		}
-		listMaps.set(call, kind);
-		const access = outer(call).parent, target = mapKinds.get(call);
-		if (ts.isPropertyAccessExpression(access) && access.name.text === 'reduce' && !chainRead(access) &&
-			ts.isCallExpression(access.parent) && access.parent.expression === access && callback(access.parent, target)) {
+		// Only a directly consumed intermediate can use compact storage
+		// here. An escaping result keeps its normal Array representation.
+		for (;;) {
+			const name = call.expression.name.text;
+			const selected = name === 'reduce' ? listReductions : name === 'map' ? listMaps : listPredicates;
+			selected.set(call, kind);
+			const target = mapKinds.get(call);
+			if (target === undefined) return;
+			const access = outer(call).parent;
+			if (!ts.isPropertyAccessExpression(access) || !methods.has(access.name.text) || chainRead(access) ||
+				!ts.isCallExpression(access.parent) || access.parent.expression !== access || !callback(access.parent, target)) return;
 			lists.set(call, target);
-			listReductions.set(access.parent, target);
+			call = access.parent;
+			kind = target;
 		}
 	}
 	function prove(root) {
@@ -348,7 +354,7 @@ export function machineListSites(compiler) {
 		if (kind === undefined) return;
 		if (ts.isArrayLiteralExpression(literal)) {
 			if (literal.elements.some(item => output(item) !== kind)) return;
-		} else if (!listMaps.has(literal) || mapKinds.get(literal) !== kind) return;
+		} else if ((!listMaps.has(literal) && !listPredicates.has(literal)) || mapKinds.get(literal) !== kind) return;
 		const aliases = [root], seen = new Set(), loops = [], pushes = [], pops = [], indices = [], callbacks = [], cursors = [];
 		for (const declaration of aliases) {
 			if (!(declaration.parent.flags & ts.NodeFlags.Const) || listKind(declaration.name, declaration.type ? undefined : kind) !== kind ||
@@ -382,7 +388,7 @@ export function machineListSites(compiler) {
 					!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return;
 				const key = keyOf(access), prop = outer(access), parent = prop.parent;
 				if (asserted(parent) || ts.isDeleteExpression(parent)) return;
-				if (key === 'map' || key === 'reduce') {
+				if (methods.has(key)) {
 					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) ||
 						parent.expression !== access || !callback(parent, kind)) return;
 					callbacks.push(parent);
@@ -444,7 +450,7 @@ export function machineListSites(compiler) {
 		selectCallback(call, kind);
 	}
 	for (const root of roots) prove(root);
-	return { lists, listLoops, reads, listPushes, listPops, listMaps, listReductions, cursorLoops };
+	return { lists, listLoops, reads, listPushes, listPops, listMaps, listReductions, listPredicates, cursorLoops };
 }
 
 function copiedScalarCaptures(compiler, uses, scalar) {

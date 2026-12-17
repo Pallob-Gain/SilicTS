@@ -213,6 +213,11 @@ SameValueZero equality, including across different integer widths.
   of the flags identify its primitive kind (1–6 or 9). The low 16 bits
   identify the expected result and optional flag. Pass the low word of
   the payload without converting it to floating point.
+* `uvm_aot_lane_list_window` lends a byte pointer into a single-kind
+  list. Derive the stride from the verified lane width in bytes. Use
+  alignment at most four and at most the stride. Reacquire after possible
+  reallocation or release. The new symbol prevents older fixed-stride
+  code from linking to a packed list.
 * Selector 213 implements `list.pop() ?? literal` on closed numeric lists.
   The fallback operand determines the verified numeric lane. The receiver
   must match it even when empty. A mismatched request traps before the
@@ -239,8 +244,8 @@ SameValueZero equality, including across different integer widths.
   An unmatched layout or live scratch owner returns null and count zero.
   Success borrows the first projected word, with a 16-byte row stride
   for kinds 1–6 and 9, or 24 bytes for kinds 0, 7 and 8. Map pairs read
-  the adjacent value of the same kind. Only a private fresh iterator in
-  a closed reduction qualifies. It advances to the end while retaining
+  the adjacent value of the same kind. Only a fresh iterator proven private in
+  a closed reduction qualifies, including a locally bound keys or values cursor. It advances to the end while retaining
   the source until the ordinary exhaustion operation. No mutation,
   callback, release or suspension may intervene. Each iteration still
   visits the original poll and charges the original executed instructions.

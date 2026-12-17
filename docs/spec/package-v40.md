@@ -133,7 +133,7 @@ Earlier load selectors 7, 26, 32, 36 and 38–46 remain dynamic. Their runtime o
 
 ## Dense lists
 
-A closed list of `f64` uses `VALUE_OP 212`. Selector 219 constructs a list of one of the other nine kinds from a positive-zero exemplar of that kind and an optional preallocated length. The compiler supplies an `i32` count. The runtime checks the exemplar, length, allocation quota and element kind on writes. Each backing slot holds eight bytes, including the full bits of a 64-bit integer. An alias retains the same backing and element kind. Binary64-only AOT windows cannot borrow these other lists.
+A closed list of `f64` uses `VALUE_OP 212`. Selector 219 constructs a list of one of the other nine kinds from a positive-zero exemplar of that kind and an optional preallocated length. The compiler supplies an `i32` count. The runtime checks the exemplar, length, allocation quota and element kind on writes. A slot stores the element's native 1, 2, 4 or 8 bytes. Managed quotas still charge 28 bytes per list plus eight per element. An alias retains the same backing and element kind. Binary64-only AOT windows cannot borrow these other lists.
 
 The compiler recognizes eligible local array literals, indexed reads and writes, push, for-of, selected callbacks, searches and synchronous copies into a view. Escaped arrays keep general storage.
 
@@ -213,7 +213,7 @@ rejects negative indices. A miss runs the checked operation again.
 A failed acquisition leaves the loop checked.
 
 Typed views load little-endian bytes at the element width. Primitive
-lists load a full 64-bit word before narrowing or reinterpreting it.
+lists use the same lane widths, preserving float bits and signedness.
 The optimizer rejects unsafe owner changes, alias writes, releases, calls,
 suspension and alternative entries. Instruction accounting and scheduler
 checkpoints remain active. These optimizations add no package fields.

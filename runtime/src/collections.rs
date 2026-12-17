@@ -670,20 +670,34 @@ pub(super) fn scalar_cursor<const OP: usize>(source: &Value) -> Option<Value> {
     Some(result)
 }
 
-// A public keys() cursor may be aliased or its map mutated between steps.
-// Resolve the current row before advancing and retain no pointer into it.
-// As with scalar_cursor, the caller has checked the zero-growth quota.
+// Resolve the live row for each public next() call. A mutation can
+// remove it, change its bits or widen the table through another alias.
+// Never borrow across steps or advance on a failed lane check. The caller
+// has checked the combined zero-growth quota, as for scalar_cursor.
 #[inline]
-pub(super) fn compact_cursor_key(source: &Value, lane: u8) -> Option<u32> {
+pub(super) fn cursor_word(source: &Value, lane: u8) -> Option<u64> {
     let Value::Iterator(cursor) = source else { return None };
     let mut state = cursor.borrow_mut();
-    let (Some(Value::Map(table)), 1) = (&state.source, state.mode) else { return None };
+    let (table, key) = match (&state.source, state.mode) {
+        (Some(Value::Map(t)), mode @ (1 | 2)) => (t, mode == 1),
+        (Some(Value::Set(t)), 0..=2) => (t, true),
+        _ => return None, // entries() needs both columns
+    };
     let table = table.borrow();
-    let Entries::Compact { rows, keys, .. } = &table.entries else { return None };
-    if *keys != lane { return None; }
     let i = table.position(&state);
-    let row = rows.get(i)?;
-    let (bits, sequence) = (row.key, row.sequence + 1);
+    let (bits, sequence) = match &table.entries {
+        Entries::Compact { rows, keys, values } => {
+            if (if key { *keys } else { *values }) != lane { return None; }
+            let row = rows.get(i)?;
+            (u64::from(if key { row.key } else { row.value }), row.sequence + 1)
+        }
+        Entries::Wide { rows, keys, values } => {
+            if (if key { *keys } else { *values }) != lane { return None; }
+            let row = rows.get(i)?;
+            (if key { row.key } else { row.value }, row.sequence + 1)
+        }
+        Entries::General(_) => return None,
+    };
     drop(table);
     state.index = i + 1;
     state.next_sequence = sequence;
@@ -772,9 +786,31 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
     Some(result)
 }
 
+// Repeated short-lived cursors normally release the last registration.
+// Search only the last two slots: the previous iterator may still be live
+// in the destination register until assignment. Removing a dead Weak
+// neither revives its Rc nor reuses an application-visible identity.
+#[inline]
+fn remove_dead_registration<T>(entries: &mut Vec<std::rc::Weak<T>>) -> bool {
+    let n = entries.len();
+    if n != 0 && entries[n - 1].strong_count() == 0 {
+        entries.pop();
+    } else if n >= 2 && entries[n - 2].strong_count() == 0 {
+        entries.swap_remove(n - 2);
+    } else {
+        return false;
+    }
+    true
+}
+
 impl values::Registry {
     pub(super) fn new_table(&mut self, is_set: bool, other: usize) -> Result<Value> {
-        self.room(std::mem::size_of::<Table>(), other)?;
+        let charge = std::mem::size_of::<Table>();
+        if remove_dead_registration(&mut self.tables) {
+            self.room_without_new_slot(charge, other)?;
+        } else {
+            self.room(charge, other)?;
+        }
         let table = Rc::new(RefCell::new(Table::default()));
         self.tables.push(Rc::downgrade(&table));
         self.allocations = self.allocations.saturating_add(1);
@@ -802,19 +838,34 @@ impl values::Registry {
         other: usize,
         hint: usize,
     ) -> Result<()> {
-        // A compiler reservation supplies memory, never quota. A matching
-        // dense row needs no probing, projections, growth or index maintenance.
-        // Keep the quota check outside the mutable borrow: it can scan this table.
+        self.table_set_budgeted(table, key, value, |_| Some(other), || hint)
+    }
+
+    // The fixed caller can prove headroom using the current owner and
+    // external queues. None means that proof succeeded. Interpreter and
+    // near-limit writes always provide the exact non-registry charge.
+    #[inline]
+    pub(super) fn table_set_budgeted(
+        &self, table: &Rc<RefCell<Table>>, key: &Value, value: &Value,
+        budget: impl FnOnce(Option<usize>) -> Option<usize>,
+        reservation: impl FnOnce() -> usize,
+    ) -> Result<()> {
         let current = table.borrow();
+        // A compiler reservation supplies memory, never quota. Resolve
+        // the exact row and its growth once, while the borrow is shared.
+        // A storage scan can safely revisit the table during preflight.
         if let Some((row, capacity)) = current.reserved_dense_row(key, value) {
             let old = current.charged_capacity();
             let len = current.entries.len() + 1;
             let growth = (capacity - old) * std::mem::size_of::<Entry>();
-            let charged = if self.check_growth(growth, other).is_ok() {
+            let other = budget(Some(growth));
+            let charged = if (growth == 0 && other.is_none())
+                || self.check_growth(growth, other.unwrap_or(0)).is_ok()
+            {
                 capacity
             } else {
                 let minimum = old.max(len);
-                self.check_growth((minimum - old) * std::mem::size_of::<Entry>(), other)?;
+                self.check_growth((minimum - old) * std::mem::size_of::<Entry>(), other.unwrap_or(0))?;
                 minimum
             };
             drop(current);
@@ -826,6 +877,34 @@ impl values::Registry {
             table.next_sequence += 1;
             return Ok(());
         }
+        // A fresh table has no prior identity, index or key to probe.
+        // A first machine integer key of zero and a scalar payload need
+        // one logical row, independent of the physical reserve hint.
+        if current.fresh()
+            && matches!(key, Value::Primitive(5 | 6, bits) if bits.0 == 0)
+            && matches!(value, Value::Primitive(1..=6 | 9, _) | Value::Undefined)
+        {
+            let growth = std::mem::size_of::<Entry>();
+            self.check_growth(growth, budget(Some(growth)).unwrap_or(0))?;
+            let hint = reservation();
+            drop(current);
+            let mut table = table.borrow_mut();
+            table.entries.append(1, 1, 0, key, value, hint)?;
+            table.set_charge(1);
+            table.mixed_values = true;
+            table.next_sequence = 1;
+            return Ok(());
+        }
+        let growth = current.dense_growth(key, value);
+        let hint = if current.fresh() && growth.is_some() { reservation() } else { 0 };
+        let other = budget(growth).unwrap_or(0);
+        self.table_set_general(table, current, key, value, other, hint)
+    }
+
+    fn table_set_general(
+        &self, table: &Rc<RefCell<Table>>, current: std::cell::Ref<'_, Table>,
+        key: &Value, value: &Value, other: usize, hint: usize,
+    ) -> Result<()> {
         let appending = current.order == KeyOrder::Dense && index_key(key, current.entries.len());
         if let Some(index) = if appending { None } else { current.find(key) } {
             let previous = current.entries.payload(index, false);
@@ -904,13 +983,19 @@ impl values::Registry {
         Ok(())
     }
     pub(super) fn new_iterator(&mut self, value: &Value, mode: &Value, other: usize) -> Result<Value> {
-        let Value::Number(mode) = mode else {
-            return Err("iterator mode must be an integer from 0 through 4".into());
+        // Only five binary64 encodings are valid, plus negative zero.
+        // Avoid software double arithmetic and float-to-int on the MCU.
+        let mode = match mode {
+            Value::Number(mode) => match mode.to_bits() {
+                0 | 0x8000_0000_0000_0000 => 0,
+                0x3ff0_0000_0000_0000 => 1,
+                0x4000_0000_0000_0000 => 2,
+                0x4008_0000_0000_0000 => 3,
+                0x4010_0000_0000_0000 => 4,
+                _ => return Err("iterator mode must be an integer from 0 through 4".into()),
+            },
+            _ => return Err("iterator mode must be an integer from 0 through 4".into()),
         };
-        if !mode.is_finite() || mode.fract() != 0.0 || !(0.0..=4.0).contains(mode) {
-            return Err("iterator mode must be an integer from 0 through 4".into());
-        }
-        let mode = *mode as u8;
         if matches!(value, Value::Iterator(_)) && matches!(mode, 0 | 2) {
             return Ok(value.clone());
         }
@@ -928,10 +1013,12 @@ impl values::Registry {
                 _ => return Err("value is not a supported built-in iterable".into()),
             }
         }
-        self.room(
-            std::mem::size_of::<Iterator>() + value.string_bytes(),
-            other,
-        )?;
+        let charge = std::mem::size_of::<Iterator>() + value.string_bytes();
+        if remove_dead_registration(&mut self.iterators) {
+            self.room_without_new_slot(charge, other)?;
+        } else {
+            self.room(charge, other)?;
+        }
         let result = Rc::new(RefCell::new(Iterator {
             source: Some(value.clone()),
             mode,
@@ -1457,6 +1544,50 @@ mod tests {
     }
 
     #[test]
+    fn public_word_cursor_checks_live_columns_and_set_modes_before_advancing() {
+        let mut registry = values::Registry::default();
+        let map = run(&mut registry, 160, &[]);
+        let put = |registry: &mut values::Registry, key: i32, value: u64| {
+            run(registry, 162, &[map.clone(), Value::from(key), Value::from(value)]);
+        };
+        put(&mut registry, -1, u64::MAX);
+        put(&mut registry, 2, 3);
+        let keys = run(&mut registry, 173, &[map.clone(), number(1.)]);
+        let values = run(&mut registry, 173, &[map.clone(), number(2.)]);
+        assert_eq!(cursor_word(&keys, 7), None);
+        assert_eq!(cursor_word(&keys, 6), Some(u64::from(u32::MAX)));
+        assert_eq!(cursor_word(&values, 8), None); // signedness matters
+        assert_eq!(cursor_word(&values, 7), Some(u64::MAX));
+        put(&mut registry, 2, (1u64 << 53) + 1);
+        assert_eq!(cursor_word(&values.clone(), 7), Some((1u64 << 53) + 1));
+        // A miss does not finish an iterator. The regular step decides
+        // exhaustion, and a later insertion must stay visible until then.
+        assert_eq!(cursor_word(&values, 7), None);
+        put(&mut registry, 3, 44);
+        assert_eq!(cursor_word(&values, 7), Some(44));
+        run(&mut registry, 162, &[map.clone(), Value::from(4i32), text("wide")]);
+        assert_eq!(cursor_word(&values, 7), None);
+        assert_eq!(next(&mut registry, &values), (text("wide"), false));
+        for mode in [0., 3.] {
+            let entries = run(&mut registry, 173, &[map.clone(), number(mode)]);
+            assert_eq!(cursor_word(&entries, 6), None);
+            assert_eq!(scalar_cursor::<216>(&entries), Some(Value::from(-1i32)));
+        }
+
+        let set = run(&mut registry, 167, &[]);
+        run(&mut registry, 168, &[set.clone(), Value::from(i64::MIN)]);
+        for mode in [0., 1., 2.] {
+            let it = run(&mut registry, 173, &[set.clone(), number(mode)]);
+            assert_eq!(cursor_word(&it, 7), None);
+            assert_eq!(cursor_word(&it, 8), Some(i64::MIN as u64));
+            assert_eq!(next(&mut registry, &it), (Value::Undefined, true));
+        }
+        let entries = run(&mut registry, 173, &[set, number(3.)]);
+        assert_eq!(cursor_word(&entries, 8), None);
+        assert_eq!(scalar_cursor::<216>(&entries), Some(Value::from(i64::MIN)));
+    }
+
+    #[test]
     fn private_word_cursor_checks_mode_width_and_owner_before_advancing() {
         let mut registry = values::Registry::default();
         let map = run(&mut registry, 160, &[]);
@@ -1665,6 +1796,44 @@ mod tests {
     }
 
     #[test]
+    fn fresh_cursor_registration_reuses_only_dead_slots_and_checks_exact_quota() {
+        let mut reg = values::Registry::default();
+        let owner = reg.new_table(false, 0).unwrap();
+        let other = reg.new_table(true, 0).unwrap();
+        let abandoned = Rc::downgrade(map(&owner).unwrap());
+        drop(owner);
+        let live = reg.new_table(false, 0).unwrap();
+        assert_eq!(reg.tables.len(), 2);
+        assert!(abandoned.upgrade().is_none());
+        let a = reg.new_iterator(&live, &number(-0.0), 0).unwrap();
+        let b = reg.new_iterator(&other, &number(1.0), 0).unwrap();
+        let alias = b.clone();
+        let abandoned = Rc::downgrade(iterator(&a).unwrap());
+        drop((a, b));
+        let c = reg.new_iterator(&live, &number(2.0), 0).unwrap();
+        assert_eq!(reg.iterators.len(), 2);
+        assert!(abandoned.upgrade().is_none());
+        assert!(!Rc::ptr_eq(iterator(&alias).unwrap(), iterator(&c).unwrap()));
+        assert_eq!(iterator(&alias).unwrap().borrow().mode, 1);
+        drop(c);
+        let room = crate::MAX_STRING_STORAGE_BYTES - reg.storage_bytes() - std::mem::size_of::<Iterator>();
+        assert!(reg.new_iterator(&live, &number(3.0), room + 1).is_err());
+        let c = reg.new_iterator(&live, &number(3.0), room).unwrap();
+        assert_eq!(iterator(&c).unwrap().borrow().mode, 3);
+        let mut old = c;
+        for _ in 0..128 {
+            old = reg.new_iterator(&live, &number(4.0), 0).unwrap();
+            assert_eq!(iterator(&old).unwrap().borrow().mode, 4);
+            assert!(reg.iterators.len() <= 3);
+        }
+        for mode in [number(f64::NAN), number(f64::NEG_INFINITY), number(2.5), number(5.0),
+            number(f64::from_bits(1.0f64.to_bits() + 1)), Value::from(1i32)] {
+            assert!(reg.new_iterator(&live, &mode, 0).is_err());
+        }
+        assert_eq!(iterator(&old).unwrap().borrow().mode, 4);
+    }
+
+    #[test]
     fn compact_reservations_charge_only_normal_growth_and_preserve_mutations() {
         let mut registry = values::Registry::default();
         let m = run(&mut registry, 160, &[]);
@@ -1689,6 +1858,34 @@ mod tests {
         assert_eq!(registry.storage_bytes(), before);
         assert_eq!(table.borrow().entries.capacity(), 1);
         assert_eq!(lookup::<161>(&other, &Value::from(0i32)).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn compact_first_and_later_inserts_bound_once_and_only_reserve_on_first_write() {
+        let mut reg = values::Registry::default();
+        for is_set in [false, true] {
+            for count in [8, 64, 256] {
+                let owner = reg.new_table(is_set, 0).unwrap();
+                let table = if is_set { set(&owner) } else { map(&owner) }.unwrap();
+                let initial = reg.storage_bytes();
+                let mut used = initial;
+                let mut checks = 0;
+                let mut reserves = 0;
+                for i in 0..count {
+                    let key = Value::from(i as i32);
+                    let value = if is_set { Value::Undefined } else { Value::from(i as i32 + 1) };
+                    reg.table_set_budgeted(table, &key, &value, |growth| {
+                        checks += 1;
+                        used += growth.unwrap();
+                        None
+                    }, || { reserves += 1; count }).unwrap();
+                    assert_eq!(used, initial + entry_capacity(i + 1) * std::mem::size_of::<Entry>());
+                    assert_eq!(used, reg.storage_bytes());
+                    assert_eq!(table.borrow().entries.capacity(), count);
+                }
+                assert_eq!((checks, reserves), (count, 1));
+            }
+        }
     }
 
     #[test]

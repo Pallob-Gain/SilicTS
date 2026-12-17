@@ -23,6 +23,15 @@ This file records every change made in the native-performance work so far and ev
 - Prove common layout origins across joins and allow outgoing storage edges into closed record graphs. Unknown references, rejected operations and possible cycles keep collection enabled.
 - Focused checks cover origin and loan mutations, quota and alias behavior, compiler output and builder feature selection. Integrated measurement follows the remaining stages.
 
+### Dense lists and collections
+
+UVM40 lists use one native-width cell per item with stable logical quotas.
+AOT windows use a separate symbol for the new stride. Extended predicates,
+same-lane reductions and private cursor reductions preserve callback order.
+Map and Set retain insertion order across compact growth and widening.
+Focused tests cover float bits, live aliases, growth, predicates and cursor
+projection. Board timing is pending.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

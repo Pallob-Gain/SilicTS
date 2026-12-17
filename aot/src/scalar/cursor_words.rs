@@ -1,17 +1,22 @@
 // SilicTS closed machine-number table reductions. Project license not selected.
-use super::{verified_kind, Analysis, BTreeMap, Function, Kind, NativeUses, Operation};
+use super::{constant_kind, scalar_literal, verified_kind, Analysis, BTreeMap, Function, Kind, NativeUses, Operation, Program};
 use std::fmt::Write;
+
+enum Step {
+    Literal(String),
+    Binary(&'static str, usize, usize),
+}
 
 pub(super) struct Window {
     flags: u32,
     scratch: u64,
     acc: usize,
-    arithmetic: Vec<(&'static str, usize, usize)>,
+    arithmetic: Vec<Step>,
     cost: usize,
 }
 
 pub(super) fn plan(
-    f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
+    program: &Program, f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
 ) -> BTreeMap<usize, Window> {
     let mut steps = BTreeMap::new();
     if !enabled || !f.bindings.machine_numbers || f.is_async || f.is_generator || analysis.suspends
@@ -24,7 +29,7 @@ pub(super) fn plan(
             live = NativeUses::all(f);
             if live.is_none() { return steps; }
         }
-        if let Some(window) = prove(f, analysis, sites, live.as_ref().unwrap(), block.pc) {
+        if let Some(window) = prove(program, f, analysis, sites, live.as_ref().unwrap(), block.pc) {
             steps.insert(block.pc, window);
             if steps.len() == 4 { break; }
         }
@@ -36,7 +41,7 @@ pub(super) fn plan(
 // projection, exhaustion branch, pure reduction and the sole backedge. No
 // call, intervening mutation, alias of the cursor, release or suspension can
 // observe the private cursor between acquisition and ordinary exhaustion.
-fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses, pc: usize) -> Option<Window> {
+fn prove(program: &Program, f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses, pc: usize) -> Option<Window> {
     use Operation::{Branch, Jump, Poll, Value as V};
     let op = |i: usize| f.blocks.get(i).map(|block| block.operation);
     let V { opcode: 55, a: cursor, b: 173, c: args } = op(pc - 2)? else { return None };
@@ -99,6 +104,21 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
             Some(2)
         };
         let result = match opcode {
+            // A literal is an immediate operand only in its exact lane.
+            // Keep its original instruction charge, and never move an
+            // unbox, a conversion, or a managed constant into the window.
+            0 if a.pure[at] => {
+                let constant = program.constants.get(b)?;
+                let kind = match constant_kind(Some(constant)) {
+                    Kind::Number => 0,
+                    Kind::Primitive(k @ 1..=9) => k,
+                    _ => return None,
+                };
+                if *lane.get_or_insert(kind) != kind
+                    || verified_kind(f, dest) != Some(super::machine_plan::kind(kind)) { return None; }
+                arithmetic.push(Step::Literal(scalar_literal(constant)));
+                arithmetic.len() + 2
+            }
             3 if c == 0 => read(b)?,
             // A checked projection is redundant only when the acquired
             // window has the exact numeric lane requested by UNBOX.
@@ -120,7 +140,7 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
                     (false, 7) => "and", (false, 8) => "or", (false, 9) => "xor",
                     _ => return None,
                 };
-                arithmetic.push((instr, read(b)?, read(right)?));
+                arithmetic.push(Step::Binary(instr, read(b)?, read(right)?));
                 arithmetic.len() + 2
             }
             _ => return None,
@@ -137,7 +157,8 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], live: &NativeUses,
     }
     let kind = lane?;
     let expected = super::machine_plan::kind(kind);
-    if arithmetic.is_empty() || a.kinds[acc] != expected || verified_kind(f, acc) != Some(expected)
+    if !matches!(arithmetic.last(), Some(Step::Binary(..)))
+        || a.kinds[acc] != expected || verified_kind(f, acc) != Some(expected)
         || !matches!(op(exit - 2)?, V { a, .. } if a == acc) || !a.pure[exit - 2]
         || values.get(&acc) != Some(&Some(arithmetic.len() + 2))
     { return None; }
@@ -193,14 +214,20 @@ cw_step_{pc}:
   %cw_{pc}_1 = load {ty}, ptr %cw_second_{pc}, align 4, !noalias !2").unwrap();
         }
         writeln!(out, "  %cw_{pc}_2 = load {ty}, ptr %r{acc}").unwrap();
-        for (i, &(op, l, r)) in self.arithmetic.iter().enumerate() {
+        let operand = |slot: usize| match slot.checked_sub(3).and_then(|i| self.arithmetic.get(i)) {
+            Some(Step::Literal(text)) => text.clone(),
+            _ => format!("%cw_{pc}_{slot}"),
+        };
+        for (i, step) in self.arithmetic.iter().enumerate() {
+            let Step::Binary(op, left, right) = *step else { continue };
+            let (l, r) = (operand(left), operand(right));
             if lane == 9 && matches!(op, "fadd" | "fsub") {
                 // Match machine::emit_with_proof on Xtensa. No implicit FMA.
-                writeln!(out, "  %cw_l_{pc}_{i} = call float @llvm.arithmetic.fence.f32(float %cw_{pc}_{l})
-  %cw_r_{pc}_{i} = call float @llvm.arithmetic.fence.f32(float %cw_{pc}_{r})
+                writeln!(out, "  %cw_l_{pc}_{i} = call float @llvm.arithmetic.fence.f32(float {l})
+  %cw_r_{pc}_{i} = call float @llvm.arithmetic.fence.f32(float {r})
   %cw_{pc}_{} = {op} float %cw_l_{pc}_{i}, %cw_r_{pc}_{i}", i + 3).unwrap();
             } else {
-                writeln!(out, "  %cw_{pc}_{} = {op} {ty} %cw_{pc}_{l}, %cw_{pc}_{r}", i + 3).unwrap();
+                writeln!(out, "  %cw_{pc}_{} = {op} {ty} {l}, {r}", i + 3).unwrap();
             }
         }
         writeln!(out, "  store {ty} %cw_{pc}_{}, ptr %r{acc}

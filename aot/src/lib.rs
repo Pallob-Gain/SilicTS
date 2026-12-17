@@ -59,7 +59,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "packed_window", "numeric_window", "packed_windows", "packed_mix", "number_window",
             "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
-            "machine_length_scalar", "machine_list_window", "machine_view_window",
+            "machine_length_scalar", "lane_list_window", "machine_view_window",
             "primitive_scalar", "alloc_scalar", "scalar_field_slot", "try_scalar_field",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
             "cursor_numbers", "cursor_words", "class_id", "dataview_get", "view_read", "sequence_read",
@@ -1051,7 +1051,7 @@ fn emit_llvm_reporting(
         scalar::machine::declarations(&mut out);
         out.push_str("declare i32 @uvm_aot_machine_length_scalar(ptr, i32, i32, i32, i32, ptr)\n");
         if program.primitive_lists() {
-            out.push_str("declare ptr @uvm_aot_machine_list_window(ptr, i32, i32, ptr)\n");
+            out.push_str("declare ptr @uvm_aot_lane_list_window(ptr, i32, i32, ptr)\n");
         }
         out.push_str("declare ptr @uvm_aot_machine_view_window(ptr, i32, i32, ptr)\n");
     }
@@ -1913,7 +1913,7 @@ fn emit_registration_impl(
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_machine_length_scalar;\n");
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_machine_view_window;\n");
             if program.primitive_lists() {
-                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u64 = uvm_runtime::aot::uvm_aot_machine_list_window;\n");
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_lane_list_window;\n");
             }
         }
         let mut features = uvm_runtime::aot::FEATURE_TYPED | uvm_runtime::aot::FEATURE_STRINGS;

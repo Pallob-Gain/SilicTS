@@ -261,8 +261,8 @@ fn default_machine_package_registers_fixed_firmware_and_rejects_legacy_lowering(
     let result = fixture.run(&args);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(read("app.rs").contains("TYPED_ABI_VERSION == 10"));
-    assert!(!read("app.rs").contains("uvm_aot_machine_list_window"));
-    assert!(!read("app.ll").contains("uvm_aot_machine_list_window"));
+    assert!(!read("app.rs").contains("uvm_aot_lane_list_window"));
+    assert!(!read("app.ll").contains("uvm_aot_lane_list_window"));
     assert!(read("app.rs").contains("static FIXED_CONSTANTS:"));
     assert!(read("app.rs").contains("Package::from_fixed_aot_with_constants("));
     assert!(read("app.rs").contains("CompiledProgram::new_with_fixed_kernels("));

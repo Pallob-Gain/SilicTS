@@ -40,17 +40,18 @@ Labels may wrap any supported statement, including blocks and chained labels on 
 
 Custom `Symbol.iterator` and `Symbol.asyncIterator` protocols and synchronous `function*`, `yield` and `yield*` are supported. In UVM38, a synchronous `for...of` over a proven plain generator can consume the value and completion flag separately, avoiding an iterator result object on each step. Yielding `undefined` remains distinct from finishing. Explicit protocol calls, delegation and uncertain origins retain the ordinary iterator path. Abrupt exits still perform iterator cleanup. See [iterators and generators](iterators-and-generators.md).
 
-## Dense number lists in UVM38
+## Dense numeric lists in UVM40
 
-Use an ordinary `number[]` for a growable list of binary64 numbers. When the
-compiler proves every use of a dense literal and its aliases, it can store
-eight bytes per element with a logical header charge of 28 bytes per list.
+Use `i32[]` for growable signed integers or `f64[]` for binary64 values.
+When the compiler proves every use of a dense literal and its aliases,
+the backing uses one, two, four or eight bytes per item according to its type.
+The quota still charges 28 bytes per list and eight per item.
 This applies to a typed empty literal too. The list keeps reference identity
 and obeys the managed memory and 65,536 element limits. Its elements cannot
 form reference cycles.
 
 ```ts
-const samples: number[] = [1, 2, 3];
+const samples: i32[] = [1, 2, 3];
 const alias = samples;
 alias.push(4);
 const total = samples.map((x, i) => x * 2 + i)
@@ -75,11 +76,11 @@ own representations.
 
 The [callback analysis](../compiler/number-map.mjs) accepts short expression
 arrows over ordinary numeric parameters and literals using `+`, `-`, `*`,
-`/` and `%`. The index is optional. A capture, another call, a write, a
-callback that inspects the source array, or a missing numeric seed for
-`reduce` keeps normal callback handling. The seed is evaluated once before
-reading length. Reduction proceeds left to right, returning that seed
-unchanged for an empty list.
+`/` and `%`. Compatible `filter`, `some`, `every`, `find` and `findIndex` predicates
+also qualify. Captures and effects can keep normal callback handling.
+Seeded reduction evaluates the seed once before reading length and returns
+it unchanged on an empty list. A same-kind seedless reduction starts from
+the first element and still fails on an empty list.
 
 `map` always produces a separate result. The compiler can inline its callback
 even if the result escapes and needs ordinary array storage. A compact result
@@ -87,7 +88,7 @@ requires its own proof. An immediate `map(...).reduce(...)` can qualify for
 both optimizations and still allocates the mapped list.
 
 See the [list tests](../tests/number-lists.test.mjs), [native comparisons](../tests/number-lists-aot.test.mjs)
-and [package operations](spec/package-v38.md#dense-number-lists) for details.
+and [package operations](spec/package-v40.md) for details.
 
 ## Packed and typed array loops
 

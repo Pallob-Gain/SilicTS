@@ -1433,7 +1433,7 @@ pub unsafe extern "C" fn uvm_aot_number_window(
 
 /// Return read-only little-endian element storage, or null and zero.
 /// # Safety
-/// The same ownership and output rules as `uvm_aot_machine_list_window`
+/// The same ownership and output rules as `uvm_aot_lane_list_window`
 /// apply. The length counts elements. The base may be byte-aligned.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_machine_view_window(
@@ -1448,14 +1448,14 @@ pub unsafe extern "C" fn uvm_aot_machine_view_window(
 /// Return a primitive list window, or null and zero on a mismatch.
 /// # Safety
 /// The context must be live and length must point to an aligned output.
-/// Only access in-bounds Cell<u64> words while the owner remains pinned.
-/// A writer must store the exact verified lane, zero-extended to u64.
+/// Access only in-bounds cells of the verified lane width while the
+/// owner remains pinned. f32 lanes use native-order u32 bit patterns.
 /// No alias writes, resizing, re-entry or suspension are allowed.
 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
 #[no_mangle]
-pub unsafe extern "C" fn uvm_aot_machine_list_window(
+pub unsafe extern "C" fn uvm_aot_lane_list_window(
     ctx: *mut Context, receiver: u32, kind: u32, length: *mut u32,
-) -> *const u64 {
+) -> *const u8 {
     let (words, count) = machine(ctx).machine_list_window(receiver as usize, kind)
         .unwrap_or((std::ptr::null(), 0));
     length.write(count);

@@ -4036,7 +4036,7 @@ pub(super) fn emit(
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
-    let reduction_windows = cursor_words::plan(function, analysis, &sites, single && !mixed_reads);
+    let reduction_windows = cursor_words::plan(program, function, analysis, &sites, single && !mixed_reads);
     for (&pc, window) in &reduction_windows {
         window.entry(out, pc);
     }
@@ -6190,7 +6190,7 @@ mod tests {
         write.pin(&mut code);
         assert!(code.contains("icmp ult i32 %byte_index_9, %byte_limit_9"));
         assert!(code.contains("ptr %list_addr_9, align 4"));
-        assert!(code.contains("call ptr @uvm_aot_machine_list_window(ptr %ctx, i32 3, i32 6,"));
+        assert!(code.contains("call ptr @uvm_aot_lane_list_window(ptr %ctx, i32 3, i32 6,"));
         for (pc, changed) in [
             (11, op(3, 4, 0, 0)), // replace owner between passes
             (11, op(3, 3, 0, 0)), // replace pinned receiver
@@ -6232,7 +6232,7 @@ mod tests {
         let mut code = String::new();
         read(&p).unwrap().emit(&mut code);
         assert!(code.contains("icmp ne i32 %byte_limit_9, 0"));
-        assert!(code.contains("load i64, ptr %list_addr_9, align 4"));
+        assert!(code.contains("load i32, ptr %list_addr_9, align 4"));
         for (pc, changed) in [
             (3, op(0, 3, 7, 0)), // nonzero starting index
             (11, op(60, 3, 3, 6 | 1 << 8 | 5 << 16)), // nonunit stride
@@ -6275,9 +6275,9 @@ mod tests {
         let mut code = String::new();
         load.emit(&mut code);
         load.pin(&mut code);
-        assert!(code.contains("load i64, ptr %list_addr_5, align 4"));
-        assert!(code.contains("bitcast i32 %list_bits_5 to float"));
-        assert!(code.contains("call ptr @uvm_aot_machine_list_window(ptr %ctx, i32 0, i32 9,"));
+        assert!(code.contains("load float, ptr %list_addr_5, align 4"));
+        assert!(code.contains("getelementptr float, ptr %byte_ptr_5"));
+        assert!(code.contains("call ptr @uvm_aot_lane_list_window(ptr %ctx, i32 0, i32 9,"));
         p.functions[0].bindings.primitive_lists = false;
         assert!(seq::Loops::analyze(&p, &p.functions[0], &a).read(5).is_none());
     }

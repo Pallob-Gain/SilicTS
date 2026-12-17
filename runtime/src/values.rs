@@ -1016,12 +1016,11 @@ impl Registry {
         }
     }
 
-    // Numeric lists use a live counter and recycled JSON rows reuse a
-    // vacated registry slot. Neither grows a weak vector. Its unpruned
-    // length is an upper bound, so prune only when a dead slot might
-    // change a GC request or quota decision. Always account for bytes.
-    #[cfg(any(not(target_os = "espidf"), feature = "number-lists", feature = "reuse-json-block"))]
-    fn room_without_new_slot(&mut self, additional: usize, other: usize) -> Result<()> {
+    // A live counter or an existing registry vacancy does not grow a weak
+    // vector. Its unpruned length is an upper bound, so prune only when a
+    // dead slot might change a GC request or quota decision. Always charge
+    // payload bytes, even if we can reuse the registration slot.
+    pub(super) fn room_without_new_slot(&mut self, additional: usize, other: usize) -> Result<()> {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
         let threshold = super::gc::CONTAINER_PRESSURE - 1;
         #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]

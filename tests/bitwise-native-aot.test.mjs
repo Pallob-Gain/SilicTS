@@ -120,10 +120,10 @@ test('dense map and reduce preserve unsigned elements and signed accumulators', 
 	`, ['2147483651 4294967295 1 8 -50396920'], ir => {
 		// Both callbacks must retain a dense read, even with a signed accumulator.
 		assert.equal(ir.match(/load double, ptr %list_addr_/g)?.length, 1);
-		assert.match(ir, /zext i32 %list_input_\d+ to i64/);
-		assert.match(ir, /store i64 %list_store_\d+_bits, ptr %list_addr_/);
-		assert.equal(ir.match(/load i64, ptr %list_addr_/g)?.length, 1);
-		assert.match(ir, /trunc i64 %list_word_\d+ to i32/);
+		assert.doesNotMatch(ir, /zext i32 %list_input_\d+ to i64/);
+		assert.match(ir, /store i32 %list_input_\d+, ptr %list_addr_/);
+		assert.equal(ir.match(/load i32, ptr %list_addr_/g)?.length, 1);
+		assert.match(ir, /getelementptr i32, ptr %byte_ptr_/);
 		assert.match(ir, /xor i32 %left_\d+,/);
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_(?:invoke|primitive_op)\(/);
 		assertMachineBits(ir);

@@ -764,25 +764,43 @@ export class LibraryLanguage {
 			this.bindPattern(fn,parameter.name,value,false,parameter);
 		}
 	}
+	listPush(fn, object, value, node) {
+		if (!this.machineLists?.lists.has(node) && !this.machineLists?.listPushes.has(node) &&
+			!this.compiler.typedHeap?.listPushes?.has(node)) return this.op(fn, VALUE.PUSH, [object, value], node);
+		this.use(fn, node);
+		const result = fn.register(node);
+		fn.emit(OP.SEQ_OP, result, object, 0x10000 + value + 1, node);
+		return result;
+	}
 	arrayCallback(fn, name, object, args, node) {
 		if (name === 'reduce' && (this.machineLists?.listReductions.has(node) || this.compiler.typedHeap?.listReductions.has(node))) {
 			this.use(fn, node);
 			// Snapshot after evaluating the initial value. Never overwrite its
 			// source register, even when it names a mutable local.
-			const seed = fn.expression(args[1]), result = fn.register(node), length = fn.register(node);
-			fn.emit(OP.MOVE, result, seed);
+			const seed = args[1] && fn.expression(args[1]), result = fn.register(node), length = fn.register(node);
+			if (seed !== undefined) fn.emit(OP.MOVE, result, seed);
 			fn.emit(OP.SEQ_OP, length, object, 0);
 			return emitNumberCallback(fn, object, node, length, result, this.machineLists?.listReductions.get(node));
 		}
-		if (name === 'map' && (this.machineLists?.listMaps.has(node) || this.compiler.typedHeap?.listMaps.has(node))) {
+		const predicate = this.machineLists?.listPredicates.get(node);
+		if (predicate !== undefined && name !== 'filter') {
+			this.use(fn, node);
+			const length = fn.register(node);
+			fn.emit(OP.SEQ_OP, length, object, 0);
+			const initial = name === 'find' ? undefined : name === 'findIndex' ? { primitive: 6, bits: '4294967295' } : name === 'every';
+			return emitNumberCallback(fn, object, node, length, fn.loadConstant(initial, node), predicate);
+		}
+		if (predicate !== undefined || name === 'map' && (this.machineLists?.listMaps.has(node) || this.compiler.typedHeap?.listMaps.has(node))) {
 			const length = fn.register(node);
 			fn.emit(OP.SEQ_OP, length, object, 0);
 			const kind = this.machineLists?.lists.get(node);
 			const compact = kind !== undefined || this.compiler.typedHeap?.lists.has(node);
-			const result = kind ? this.op(fn, VALUE.PRIMITIVE_LIST, [fn.loadConstant({ primitive: kind, bits: '0' }, node), length], node, true) :
-				compact ? this.op(fn, VALUE.NUMBER_LIST, [length], node, true) : this.op(fn, VALUE.ARRAY, [], node);
-			if (!compact) this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
-			return emitNumberCallback(fn, object, node, length, result, this.machineLists?.listMaps.get(node));
+			// A filter starts empty and appends only matching elements.
+			const size = compact && name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : length;
+			const result = kind ? this.op(fn, VALUE.PRIMITIVE_LIST, [fn.loadConstant({ primitive: kind, bits: '0' }, node), size], node, true) :
+				compact ? this.op(fn, VALUE.NUMBER_LIST, [size], node, true) : this.op(fn, VALUE.ARRAY, [], node);
+			if (!compact && name === 'map') this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
+			return emitNumberCallback(fn, object, node, length, result, predicate ?? this.machineLists?.listMaps.get(node));
 		}
 		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
 		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
@@ -1199,12 +1217,8 @@ export class LibraryLanguage {
 			if(['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name))return this.arrayCallback(fn,name,object,args,node);
 			const operations={pop:[VALUE.POP,0,0],shift:[VALUE.SHIFT,0,0],slice:[VALUE.SLICE,0,2,[0]],indexOf:[VALUE.INDEX_OF,1,2,[undefined,0]],includes:[VALUE.INCLUDES,1,2,[undefined,0]],join:[VALUE.JOIN,0,1,[',']],reverse:[VALUE.REVERSE,0,0]};
 			if(operations[name]) {const [op,min,max,defaults]=operations[name];return this.op(fn,op,[object,...values(min,max,defaults)],node);}
-			if (name === 'push' && (this.machineLists?.listPushes.has(node) || this.compiler.typedHeap?.listPushes?.has(node))) {
-				this.use(fn, node);
-				const value = fn.expression(args[0]), result = fn.register(node);
-				fn.emit(OP.SEQ_OP, result, object, 0x10000 + value + 1, node);
-				return result;
-			}
+			if (name === 'push' && args.length === 1 && !ts.isSpreadElement(args[0]))
+				return this.listPush(fn, object, fn.expression(args[0]), node);
 			if(['push','unshift','concat'].includes(name)) return this.op(fn,{push:VALUE.PUSH,unshift:VALUE.UNSHIFT,concat:VALUE.CONCAT}[name],[object,...args.map(arg=>fn.expression(arg))],node);
 			if(name==='splice') {if(!args.length) return this.op(fn,VALUE.ARRAY,[],node); return this.op(fn,VALUE.SPLICE,[object,...values(1,Math.max(2,args.length))],node);}
 			fn.fail(node,`Array.${name} is not implemented`);

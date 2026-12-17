@@ -148,6 +148,30 @@ test('fresh word reductions use current ordered rows and preserve wraparound', {
 		assert.match(ir, /%cw_\d+_0 = load i32/);
 	}));
 
+test('weighted numeric reductions retain exact literals, wraparound and f32 rounding', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function weighted() {
+		const ints = new Set<i32>();
+		ints.add(2147483647);
+		ints.add(2);
+		let sum: i32 = 0;
+		for (const x of ints) sum += x * 3;
+		const gains = new Set<f32>();
+		gains.add(0.5);
+		gains.add(1.5);
+		let n: f32 = 0;
+		for (const x of gains) n += x * 1.5;
+		console.log(sum, n);
+	}
+	weighted();
+	`, ['-2147483645 3'], ir => {
+		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
+		assert.match(ir, / = mul i32 %cw_\d+_0, 3/);
+		assert.match(ir, / = fmul float %cw_\d+_0, bitcast \(i32 1069547520 to float\)/);
+		assert.match(ir, /@llvm\.arithmetic\.fence\.f32\(float %cw_\d+_\d+\)/);
+	}));
+
 test('private table parameters use native rows only across closed, unmodified call chains', {
 	timeout: 360000,
 }, t => compareTyped(t, `

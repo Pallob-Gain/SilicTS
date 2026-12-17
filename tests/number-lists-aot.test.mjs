@@ -105,9 +105,9 @@ console.log('wrap', view.getInt8(0), view.getInt8(7), retainedOffset());
 test('dense lists preserve aliasing, iteration growth and last-element reads across reset', { timeout: 300000 }, async t => {
 	await compareTyped(t, fixture, ['28 164', '8 0 3 21', '24', '28', '21 4 11 9', '13 0', '-31617 0 98691 -1.5',
 		'writes 2055 8 0', 'offset view 0 515 515 7', 'float 1.25 1.25', 'wrap -1 -1 14'], ir => {
-		assert.match(ir, /call ptr @uvm_aot_machine_list_window\(/);
-		assert.match(ir, /load i64, ptr %list_addr_/);
-		assert.match(ir, /trunc i64 %list_word_\d+ to i32/);
+		assert.match(ir, /call ptr @uvm_aot_lane_list_window\(/);
+		assert.match(ir, /load i32, ptr %list_addr_/);
+		assert.match(ir, /getelementptr i32, ptr %byte_ptr_/);
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 3);
 		// Offset reads keep the machine width through the byte-order swap.
 		assert.match(ir, /%offset_bits_\d+ = load i16, ptr %offset_addr_\d+, align 1/);

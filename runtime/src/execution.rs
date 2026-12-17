@@ -1045,7 +1045,7 @@ impl Machine<'_> {
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-    pub(super) fn machine_list_window(&self, receiver: usize, kind: u32) -> Option<(*const u64, u32)> {
+    pub(super) fn machine_list_window(&self, receiver: usize, kind: u32) -> Option<(*const u8, u32)> {
         let Value::PrimitiveList(list) = register(&self.registers, receiver).ok()? else { return None };
         list.read_window(kind)
     }
@@ -1632,7 +1632,7 @@ impl Machine<'_> {
         let a = if matches!(OPCODE, 54 | 55) { self.gc_operand(a) } else { a };
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
         if OPCODE == 55 && b == 214 && c >> 16 == 1 {
-            if let Some(bits) = self.repeat_cursor_key(a, c & 0xffff, tag) {
+            if let Some(bits) = self.repeat_cursor_word(a, c & 0xffff, tag) {
                 *out = bits;
                 return OK;
             }
@@ -1685,19 +1685,29 @@ impl Machine<'_> {
     // precedes cursor movement, including a miss on a newly widened table.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     #[inline]
-    fn repeat_cursor_key(&mut self, dst: usize, source: usize, tag: u32) -> Option<u64> {
+    fn repeat_cursor_word(&mut self, dst: usize, source: usize, tag: u32) -> Option<u64> {
         #[cfg(not(target_os = "espidf"))]
         if self.compiled.is_none() && self.functions[self.function_id].register_reps.is_some() {
             return None; // Keep the checked interpreter's assignment validation.
         }
-        let [Some(owner), Some(Value::Primitive(kind, bits))] =
+        let [Some(owner), Some(slot)] =
             self.registers.get_disjoint_mut([source, dst]).ok()? else { return None };
-        if tag & !aot::SCALAR_OPTIONAL != u32::from(*kind) { return None; }
+        let wanted = tag & !aot::SCALAR_OPTIONAL;
+        let lane = match slot {
+            Value::Primitive(kind @ 1..=9, _) if wanted == u32::from(*kind) => *kind,
+            Value::Number(_) if wanted == 11 => 10, // ABI Number vs table f64
+            _ => return None,
+        };
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
-        bits.0 = u64::from(collections::compact_cursor_key(owner, *kind)?);
-        Some(bits.0)
+        let word = collections::cursor_word(owner, lane)?;
+        match slot {
+            Value::Primitive(_, bits) => bits.0 = word,
+            Value::Number(n) => *n = f64::from_bits(word),
+            _ => unreachable!(),
+        }
+        Some(word)
     }
 
     /// Check old scratch owners before borrowing rows for native arithmetic.
@@ -2129,17 +2139,17 @@ impl Machine<'_> {
         let cached = &mut self.retained_storage;
         let mut budget = |growth: Option<usize>| {
             if let Some(bytes) = growth {
-                let total = active + native.retained_storage_bound(cached);
+                let total = active.saturating_add(native.retained_storage_bound(cached));
                 if total.saturating_add(bytes) < MAX_STRING_STORAGE_BYTES * 3 / 4 {
                     *cached = cached.map(|n| n + bytes);
-                    return 0;
+                    return None;
                 }
             }
             *cached = None;
-            active + native.non_value_storage_bytes()
+            Some(active.saturating_add(native.non_value_storage_bytes()))
         };
         let value = if matches!(OP, 160 | 167) {
-            let other = budget(Some(std::mem::size_of::<collections::Table>()));
+            let other = budget(Some(std::mem::size_of::<collections::Table>())).unwrap_or(0);
             native.values.new_table(OP == 167, other)?
         } else {
             let receiver = register(&self.registers, source)?;
@@ -2151,7 +2161,7 @@ impl Machine<'_> {
                 return self.value_operation(destination, OP, (count << 16) | source);
             }
             if OP == 173 {
-                let other = budget(Some(std::mem::size_of::<collections::Iterator>() + receiver.string_bytes()));
+                let other = budget(Some(std::mem::size_of::<collections::Iterator>() + receiver.string_bytes())).unwrap_or(0);
                 native.values.new_iterator(receiver, key, other)?
             } else {
                 let item = if OP == 162 { register(&self.registers, source + 2)? } else { &Value::Undefined };
@@ -2160,19 +2170,13 @@ impl Machine<'_> {
                     (162, _) => return Err("Map operation requires a Map receiver".into()),
                     _ => return Err("Set operation requires a Set receiver".into()),
                 };
-                let current = table.borrow();
-                let growth = current.dense_growth(key, item);
-                let reserve = if hint == 0 || !current.fresh() || growth.is_none() {
-                    0
-                } else if hint & 0x10000 != 0 {
+                native.values.table_set_budgeted(table, key, item, budget, || {
+                    if hint & 0x10000 == 0 { return hint; }
                     match self.registers.get(hint & 0xffff).and_then(Option::as_ref) {
                         Some(Value::Primitive(5 | 6, bits)) if bits.0 <= i32::MAX as u64 => bits.0 as usize,
                         _ => 0,
                     }
-                } else { hint };
-                drop(current);
-                let other = budget(growth);
-                native.values.table_set_hint(table, key, item, other, reserve)?;
+                })?;
                 receiver.clone()
             }
         };
@@ -4306,11 +4310,11 @@ mod accounting_tests {
             m.assign(1, Value::from(1i32)).unwrap();
             m.value_operation(6, 164, 2 << 16).unwrap();
             insert(m, 1);
-            assert_eq!(m.repeat_cursor_key(4, 5, 5), None);
+            assert_eq!(m.repeat_cursor_word(4, 5, 5), None);
             *m.live_strings = MAX_STRING_STORAGE_BYTES;
-            assert_eq!(m.repeat_cursor_key(4, 5, tag), None);
+            assert_eq!(m.repeat_cursor_word(4, 5, tag), None);
             *m.live_strings = 0;
-            assert_eq!(m.repeat_cursor_key(4, 5, tag), Some(2));
+            assert_eq!(m.repeat_cursor_word(4, 5, tag), Some(2));
             assert_eq!(m.registers[4], Some(Value::from(2i32)));
             assert_eq!(step(m, 3, &mut bits), OK);
             assert_eq!(bits, 3);
@@ -4318,12 +4322,42 @@ mod accounting_tests {
             assert_eq!(bits, 1);
             m.value_operation(6, 165, 1 << 16).unwrap();
             insert(m, 7);
-            assert_eq!(m.repeat_cursor_key(4, 3, tag), Some(7));
+            assert_eq!(m.repeat_cursor_word(4, 3, tag), Some(7));
             assert_eq!(step(m, 5, &mut bits), aot::SCALAR_NULLISH);
             assert_eq!(m.registers[4], Some(Value::Undefined));
             insert(m, 8);
             assert_eq!(step(m, 3, &mut bits), aot::SCALAR_NULLISH);
             assert_eq!(bits, 1);
+        });
+    }
+
+    #[test]
+    fn public_word_cursor_updates_exact_value_bits_and_rechecks_quota() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            for (previous, next, tag, bits) in [
+                (Value::from(0i32), Value::from(-1i32), 6, u64::from(u32::MAX)),
+                (Value::from(0u64), Value::from(u64::MAX), 7, u64::MAX),
+                (Value::from(0i64), Value::from(i64::MIN), 8, i64::MIN as u64),
+                (Value::Number(0.), Value::Number(-0.), 11, (-0f64).to_bits()),
+            ] {
+                m.build_collection::<160>(0, 0).unwrap();
+                m.assign(1, Value::from(1i32)).unwrap();
+                m.assign(2, next).unwrap();
+                m.build_collection::<162>(6, 0).unwrap();
+                m.assign(1, Value::Number(2.)).unwrap(); // values()
+                m.build_collection::<173>(3, 0).unwrap();
+                m.assign(4, previous).unwrap();
+                let wanted = tag | aot::SCALAR_OPTIONAL;
+                assert_eq!(m.repeat_cursor_word(4, 3, 5), None);
+                *m.live_strings = MAX_STRING_STORAGE_BYTES;
+                assert_eq!(m.repeat_cursor_word(4, 3, wanted), None);
+                *m.live_strings = 0;
+                assert_eq!(m.repeat_cursor_word(4, 3, wanted), Some(bits));
+                assert_eq!(aot::scalar_bits(m.registers[4].as_ref().unwrap(), tag), Some(bits));
+                assert_eq!(m.repeat_cursor_word(4, 3, wanted), None);
+                assert_eq!(m.collection_value::<214>(3, 0).unwrap(), Value::Undefined);
+            }
         });
     }
 

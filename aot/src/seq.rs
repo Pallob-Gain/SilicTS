@@ -3151,20 +3151,13 @@ byte_load_{pc}:
                 Self::emit_machine_store(out, pc, destination, tag, group.output_kind),
             Mode::TransformStore(tag, _, _) => Self::emit_view_store(out, pc, destination, 10 + usize::from(tag), Kind::Primitive(tag)),
             Mode::MachineList(tag) => {
-                // PrimitiveList uses one native u64 per element, including
-                // the unmodified low 32 bits for f32. Truncate the word,
-                // never reinterpret its address as a smaller integer.
-                writeln!(out, "  %list_addr_{pc} = getelementptr i64, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  %list_word_{pc} = load i64, ptr %list_addr_{pc}, align 4, !noalias !2").unwrap();
+                // Pinning verified both the tag and the native element
+                // width. No per-element widening through a u64 slot.
                 let ty = Kind::Primitive(tag).llvm();
-                match ty {
-                    "i64" => writeln!(out, "  store i64 %list_word_{pc}, ptr %r{destination}"),
-                    "float" => writeln!(out, "  %list_bits_{pc} = trunc i64 %list_word_{pc} to i32
-  %list_value_{pc} = bitcast i32 %list_bits_{pc} to float
-  store float %list_value_{pc}, ptr %r{destination}"),
-                    _ => writeln!(out, "  %list_value_{pc} = trunc i64 %list_word_{pc} to {ty}
-  store {ty} %list_value_{pc}, ptr %r{destination}"),
-                }.unwrap();
+                let align = match ty { "i8" => 1, "i16" => 2, _ => 4 };
+                writeln!(out, "  %list_addr_{pc} = getelementptr {ty}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %list_value_{pc} = load {ty}, ptr %list_addr_{pc}, align {align}, !noalias !2
+  store {ty} %list_value_{pc}, ptr %r{destination}").unwrap();
             }
             Mode::MachineOffset(tag, _) => {
                 // Byte offsets are relative to the current view, with no
@@ -3213,10 +3206,10 @@ byte_load_{pc}:
             .unwrap(),
             Mode::ListStore(tag, _) => {
                 let ty = crate::primitive::llvm(tag);
-                writeln!(out, "  %list_addr_{pc} = getelementptr i64, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
-  %list_input_{pc} = load {ty}, ptr %r{destination}").unwrap();
-                let bits = crate::primitive::to_bits(out, tag, &format!("%list_input_{pc}"), &format!("list_store_{pc}"));
-                writeln!(out, "  store i64 {bits}, ptr %list_addr_{pc}, align 4, !noalias !2").unwrap();
+                let align = match ty { "i8" => 1, "i16" => 2, _ => 4 };
+                writeln!(out, "  %list_addr_{pc} = getelementptr {ty}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %list_input_{pc} = load {ty}, ptr %r{destination}
+  store {ty} %list_input_{pc}, ptr %list_addr_{pc}, align {align}, !noalias !2").unwrap();
             }
             Mode::Store(kind) => {
                 writeln!(out, "  %list_addr_{pc} = getelementptr double, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}").unwrap();
@@ -3309,7 +3302,7 @@ byte_checked_{pc}:",
             }
             Mode::MachineView(tag, _) => ("machine_view", format!("i32 {tag}, ")),
             Mode::MachineList(10) | Mode::ListStore(10, _) => ("number", String::new()),
-            Mode::MachineList(tag) | Mode::ListStore(tag, _) => ("machine_list", format!("i32 {tag}, ")),
+            Mode::MachineList(tag) | Mode::ListStore(tag, _) => ("lane_list", format!("i32 {tag}, ")),
             Mode::Byte | Mode::MachineOffset(..) => ("byte", String::new()),
             Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
             Mode::Numeric(view) | Mode::ViewStore(view, _) => ("numeric", format!("i32 {view}, ")),
@@ -3365,7 +3358,7 @@ byte_checked_{pc}:",
             // Reacquire both pointers only after a successful checked
             // store. A declined or mismatched window disables both sites.
             let (read_window, read_kind) = match self.mode {
-                Mode::ListStore(_, tag @ 1..=9) => ("machine_list", format!("i32 {tag}, ")),
+                Mode::ListStore(_, tag @ 1..=9) => ("lane_list", format!("i32 {tag}, ")),
                 _ => ("number", String::new()),
             };
             writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_{read_window}_window(ptr %ctx, i32 {source}, {read_kind}ptr %byte_len_{read})

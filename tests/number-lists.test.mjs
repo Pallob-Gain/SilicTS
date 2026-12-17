@@ -83,7 +83,7 @@ test('reduce snapshots after a seed effect and keeps checked dispatch for callba
 			g?.reduce((x, y) => x + y, 3),
 			h.reduce((x, y) => x + i32(y), i32(1)));
 	`, ['11 6 6 6 3', '3 1,2', 'hello!! 6 4']);
-	assert.equal(code.filter(list).length, 1); // Only a.reduce() has a pure, isolated callback with a typed seed.
+	assert.equal(code.filter(list).length, 2); // The seeded sum and seedless product have closed callbacks.
 	assert.ok(code.some(i => i.op === OP.INVOKE));
 });
 
@@ -97,4 +97,53 @@ test('single numeric pushes use direct operands and preserve alias and evaluatio
 	assert.equal(code.filter(i => i.op === OP.SEQ_OP && i.c >>> 16 === 1).length, 2);
 	assert.equal(code.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_POP_OR).length, 3);
 	assert.ok(!code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.PUSH));
+});
+
+test('dense predicates, chained lists and seedless folds keep scalar callback lanes', async t => {
+	const code = await check(t, `
+		function predicates() {
+			const values: i32[] = [7,1,3,5];
+			const picked = values.filter((x,i,a) => x > i + a[i] - x);
+			console.log(picked.length, picked[0], picked[1]);
+			const result = values.filter(x=>x>=3).map(x=>x+2).filter(x=>x<9).reduce((sum,x,i)=>sum*10+x+i,0);
+			console.log(result);
+			console.log(values.some(x=>x>5), values.every((x,i)=>x>i), values.find(x=>x<5), values.findIndex(x=>x===3));
+			console.log(values.find(x=>x>7),values.findIndex(x=>x>7));
+			console.log(values.reduce((sum,x,i)=>sum*10+x+i));
+		}
+		predicates();
+	`, ['3 7 3', '58', 'true false 1 2', 'undefined -1', '7258']);
+	assert.equal(code.filter(list).length, 5);
+	assert.equal(code.filter(i => i.op === OP.SEQ_SET).length, 1);
+	assert.equal(code.filter(i => i.op === OP.CALL).length, 1); // startup calls predicates once
+	assert.ok(!code.some(i => [OP.CLOSURE, OP.INVOKE, OP.INVOKE_METHOD].includes(i.op)));
+});
+
+test('numeric predicates preserve empty, escaped, mutating and one-element behavior', async t => {
+	const code = await check(t, `
+		function empty() {
+			const a:i32[]=[];
+			console.log(a.some(x=>x>0), a.every(x=>x>0), a.find(x=>x>0), a.findIndex(x=>x>0));
+			try { console.log(a.reduce((s,x)=>s+x)); } catch (e) { console.log(e.message); }
+			const b: f64[] = [-0.0];
+			console.log(1 / b.reduce((s,x)=>s+x));
+		}
+		function outside() {
+			const a:u8[] = [1,255,3];
+			return a.filter(x=>x>1);
+		}
+		function effects() {
+			const a:i32[]=[1,2,3];
+			const result=a.filter((x,i,list)=>{
+				if(i===0) list[2]=5;
+				return x>=2;
+			});
+			console.log(result.join(','), a[2]);
+		}
+		empty();
+		console.log(outside().join(','));
+		effects();
+	`, ['false true undefined -1', 'Reduce of empty array with no initial value', '-Infinity', '255,3', '2,5 5']);
+	assert.ok(code.some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY));
 });

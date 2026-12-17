@@ -1,4 +1,4 @@
-// SilicTS dense numeric Array.map and Array.reduce specialization. Project license not selected.
+// SilicTS dense numeric array callbacks. Project license not selected.
 import ts from 'typescript';
 import { isNumberAnnotation, numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
@@ -17,13 +17,16 @@ const plans = new WeakMap();
 // The callback can see its current element and the snapshotted length,
 // but cannot change the source, expose a partial result or invoke user code.
 export function numberCallback(compiler, call, numberProducer, machine) {
-	const { checker } = compiler, reduce = call.expression.name.text === 'reduce';
-	if (call.questionDotToken || call.arguments.length !== (reduce ? 2 : 1)) return false;
+	const { checker } = compiler, name = call.expression.name.text;
+	const reduce = name === 'reduce', predicate = !reduce && name !== 'map';
+	const unseeded = machine && reduce && call.arguments.length === 1;
+	if (call.questionDotToken || call.arguments.length !== (reduce && !unseeded ? 2 : 1)) return false;
 	if (!machine && call.typeArguments && !(reduce && call.typeArguments.length === 1 &&
 		isNumberAnnotation(compiler, call.typeArguments[0]))) return false;
-	// An explicit scalar seed keeps the empty-input path identical. An
-	// overload or annotation alone cannot prove its runtime representation.
-	if (reduce && (machine ? machine.output(call.arguments[1]) !== machine.target :
+	// Without a seed, element zero is the original accumulator and must
+	// already be in its exact lane. With a seed, prove its emitted conversion.
+	if (unseeded && machine.kind !== machine.target) return false;
+	if (reduce && !unseeded && (machine ? machine.output(call.arguments[1]) !== machine.target :
 		!numberProducer(call.arguments[1]) || !numericRepresentation(checker.getTypeAtLocation(call)).exact)) return false;
 	const arrow = call.arguments[0];
 	if (!ts.isArrowFunction(arrow) || arrow.modifiers?.length || arrow.typeParameters ||
@@ -32,7 +35,11 @@ export function numberCallback(compiler, call, numberProducer, machine) {
 	const body = ts.isBlock(arrow.body) ? (arrow.body.statements.length === 1 &&
 		ts.isReturnStatement(arrow.body.statements[0]) && arrow.body.statements[0].expression) : arrow.body;
 	if (!body) return false;
-	if (machine) {
+	if (predicate) {
+		// The branch consumes the actual boolean, never a truthy reference.
+		if (!machine || !ts.isBinaryExpression(body) || !comparison.has(body.operatorToken.kind) ||
+			!(checker.getTypeAtLocation(body).flags & ts.TypeFlags.BooleanLike)) return false;
+	} else if (machine) {
 		const emitted = machine.output(body);
 		if (emitted === undefined || !machine.infer && emitted !== machine.target) return false;
 		machine.target = emitted;
@@ -90,7 +97,7 @@ export function numberCallback(compiler, call, numberProducer, machine) {
 		if (ts.isPrefixUnaryExpression(node)) return (node.operator === K.MinusToken || node.operator === K.PlusToken || node.operator === K.TildeToken) && simple(node.operand);
 		return ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && simple(node.left) && simple(node.right);
 	}
-	if (!simple(body)) return false;
+	if (predicate ? !simple(body.left) || !simple(body.right) : !simple(body)) return false;
 	if (machine) {
 		// A cached read replaces only the raw element or length. Keep the
 		// use site's normal numeric conversion and reject a mismatched lane.
@@ -124,9 +131,18 @@ export function listCounter(fn, node, kind) {
 
 // The caller snapshotted length and initialized a fresh output or accumulator.
 export function emitNumberCallback(fn, array, node, length, result, kind) {
-	const arrow = node.arguments[0], reduce = node.expression.name.text === 'reduce';
+	const arrow = node.arguments[0], name = node.expression.name.text, reduce = name === 'reduce';
 	const counter = listCounter(fn, node, kind), index = counter.index;
-	const start = fn.instructions.length, more = fn.register(node), item = fn.register(node);
+	const more = fn.register(node), item = fn.register(node);
+	let empty, found, failed;
+	if (reduce && node.arguments.length === 1) {
+		counter.test(more, length);
+		empty = fn.emit(OP.JUMP_FALSE, more);
+		fn.emit(OP.SEQ_GET, result, array, index, node);
+		fn.emit(OP.UNBOX, result, result, counter.rep, node);
+		counter.advance();
+	}
+	const start = fn.instructions.length;
 	counter.test(more, length);
 	const end = fn.emit(OP.JUMP_FALSE, more);
 	fn.emit(OP.SEQ_GET, item, array, index);
@@ -144,10 +160,31 @@ export function emitNumberCallback(fn, array, node, length, result, kind) {
 		}
 		const next = fn.expression(body);
 		if (reduce) fn.emit(OP.MOVE, result, next);
-		else fn.emit(OP.SEQ_SET, result, index, next);
+		else if (name === 'map') fn.emit(OP.SEQ_SET, result, index, next);
+		else if (name === 'every') failed = fn.emit(OP.JUMP_FALSE, next);
+		else {
+			const skip = fn.emit(OP.JUMP_FALSE, next);
+			if (name === 'filter') fn.compiler.libraryLanguage.listPush(fn, result, item, node);
+			else {
+				fn.emit(OP.MOVE, result, name === 'some' ? next : name === 'findIndex' ? index : item);
+				found = fn.emit(OP.JUMP);
+			}
+			fn.patch(skip);
+		}
 	} finally { fn.expressionValues = previous; fn.scopes.pop(); }
 	counter.advance();
 	fn.emit(OP.JUMP, 0, 0, start);
+	if (empty !== undefined) {
+		fn.patch(empty);
+		const error = fn.register(node);
+		fn.emit(OP.NEW_ERROR, error, fn.loadConstant('Reduce of empty array with no initial value', node), 0, node);
+		fn.emit(OP.THROW, error, 0, 0, node);
+	}
+	if (failed !== undefined) {
+		fn.patch(failed);
+		fn.emit(OP.CONST, result, fn.compiler.constant(false), 0, node);
+	}
+	if (found !== undefined) fn.patch(found);
 	fn.patch(end);
 	return result;
 }

@@ -358,7 +358,7 @@ for (const [level, fixed] of [['-O0',false], ['-O2',false], ['-O2',true]]) {
 		const shape = readFileSync(ir, 'utf8');
 		for (const name of ['sumView','signedView','wordView','sumList','floatList']) {
 			const body = fast(name, shape);
-			assert.ok(body.includes(name.endsWith('List') ? '@uvm_aot_machine_list_window(' : '@uvm_aot_machine_view_window('), name);
+			assert.ok(body.includes(name.endsWith('List') ? '@uvm_aot_lane_list_window(' : '@uvm_aot_machine_view_window('), name);
 			const load = /byte_load_(\d+):([\s\S]*?)byte_checked_\1:/.exec(body)?.[2];
 			assert.match(load, / = load i(?:8|16|64), ptr/, name);
 			assert.doesNotMatch(load, /\bcall\b/, name);
