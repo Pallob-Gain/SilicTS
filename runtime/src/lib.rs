@@ -544,15 +544,22 @@ impl Function {
             if row.pc as usize != pc {
                 break;
             }
+            // Suspension masks are dense (all slots except live-ins). On
+            // Xtensa, trailing_zeros expands to a software bit count per
+            // dead slot. Walk forward in drop order with one shift instead.
             let mut bits = row.dead;
+            let mut slot = row.first as usize;
             while bits != 0 {
-                let slot = row.first as usize + bits.trailing_zeros() as usize;
-                if FORWARD && Some(slot) == source {
-                    forwarded = slots[slot].take();
-                } else {
-                    slots[slot] = None;
+                if bits & 1 != 0 {
+                    let entry = &mut slots[slot];
+                    if FORWARD && Some(slot) == source {
+                        forwarded = entry.take();
+                    } else if entry.is_some() {
+                        *entry = None;
+                    }
                 }
-                bits &= bits - 1;
+                slot += 1;
+                bits >>= 1;
             }
         }
         if FORWARD { forwarded.or_else(|| slots[source?].clone()) } else { None }

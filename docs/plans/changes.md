@@ -4445,3 +4445,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Mark an immediate private await eligible for scalar cleanup only where all incoming paths are free of managed roots. Propagate invalidation across loops, joins and earlier awaits. Leave calls that can create roots, handlers, opaque inputs and real suspensions on their checked paths.
 - Fifteen focused Rust tests passed. The fixed Xtensa IR selected the scalar mode for both targeted iterator fixtures and sustained iteration. The first and short timer cases still require mixed-frame cleanup. No device speed claim for this proof yet.
+
+### Dense suspension release masks (2026-12-17)
+
+- The 1ff19cc4e async control profile spent about 8,430 cycles per sampled release. In the linked Xtensa image each set bit walked through a software population count. Shift the mask at each successive position, skip empty slots and preserve forwarding and low-to-high release order. Normal sparse last-use masks are unchanged.
+- All 25 selected suspension, forwarding and await tests passed with profiling enabled. Instrumented phase costs are diagnostic only. Board timing on the new loop is still needed.
