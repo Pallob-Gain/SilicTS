@@ -2797,6 +2797,19 @@ pub unsafe extern "C" fn uvm_aot_dense_window(
     base
 }
 
+/// Borrow a counted prefix of a live cursor after one successful i32 step.
+/// # Safety
+/// `ctx` must be active. On success consume exactly `count` signed words
+/// at 16-byte intervals before any managed operation, release, suspension
+/// or other cursor use. Only terminal control checks may interrupt the loop.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_cursor_window(
+    ctx: *mut Context, source: u32, count: u32,
+) -> *const u32 {
+    machine(ctx).cursor_window(source as usize, count as usize).unwrap_or(std::ptr::null())
+}
+
 /// Borrow a compact table for a closed numeric reduction.
 /// # Safety
 /// `ctx` must be active and `count` disjoint writable storage. On success

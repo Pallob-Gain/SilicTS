@@ -54,6 +54,13 @@ Reuse of an existing allocation requires a unique owner, sufficient capacity
 and either disjoint input slots or a left-hand append with a separate suffix.
 All other joins construct a fresh owner before retiring the old one.
 
+A fixed synchronous loop may reuse the result of a verified string pair
+after the first successful join. Track both input slots and the distinct
+output. Invalidate on any possible write, transfer, release or catch binding.
+A repeated join with these owners would take the identical-byte path
+before the quota check. Keep the original charge, PC and poll. Never infer
+that the result and either input are the same owner.
+
 A frame charge increase must succeed before a write. A positive status traps
 at the original PC without retrying. A declined join leaves the old slot and
 charge unchanged. Integral binary64 inputs below 2^53 in magnitude format
@@ -284,6 +291,16 @@ SameValueZero equality, including across different integer widths.
   callback, release or suspension may intervene. Each iteration still
   visits the original poll and charges the original executed instructions.
 
+* `uvm_aot_cursor_window(ctx, source, count)` returns a pointer to the
+  first of exactly `count` signed 32-bit projections at a 16-byte stride
+  or null without advancing. The first checked `next().value` has already
+  executed. The remaining count comes from a closed, zero-based signed loop
+  with one projection per trip. The runtime checks frame-local cursor
+  ownership, the compact column kind, extent and GC state before advancing.
+  It retains the source and insertion sequence for later appends. Only
+  terminal control checks can interrupt the borrowed span. Keep all polls,
+  instruction charges and ordinary exhaustion behavior.
+
 ## Fixed metadata after the constant prefix
 
 The checked loader records both native import and raw resource section
@@ -360,6 +377,15 @@ restored register base after every transfer and before any native access.
 The per-turn microtask FIFO stores only the kinds of consecutive ready
 jobs. The owner queues retain the actual roots. A pending adoption or an
 unordered or saturated clock boundary requires stable key selection.
+
+Publishing an await adds every saved direct byte and any separate wrapper
+to the retained owner bound. A suspended callee may return that bound to
+its caller. Within a checkpoint it can also pass to the immediately dequeued
+resumption. Drop it on any intervening job. Refresh on collection and quota
+pressure, and read external queue charges separately. A turn owner waiting
+on the only queued child's private ready task may retain its dense frame
+up to 32 slots. The child can suspend again, so this is a size bound, not
+a guarantee of immediate settlement.
 
 Ready-await mode 5 uses the same scheduler checks as discard mode 2.
 It can omit a cleanup scan only when dataflow excludes roots from the

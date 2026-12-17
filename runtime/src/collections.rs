@@ -741,6 +741,49 @@ pub(super) fn cursor_word(source: &Value, lane: u8) -> Option<u64> {
     Some(bits)
 }
 
+/// Lend exactly the next `count` words in a compiler-proven, closed i32
+/// loop. Allow aliases in this frame, but a terminal control trap must
+/// never expose an advanced cursor to a different owner. On a miss leave
+/// every cursor field untouched, including its exhaustion state.
+pub(super) fn cursor_window(
+    registers: &[Option<Value>], source: usize, count: usize,
+) -> Option<*const u32> {
+    let Value::Iterator(cursor) = registers.get(source)?.as_ref()? else { return None };
+    if count == 0 { return None; }
+    let owners = Rc::strong_count(cursor);
+    if owners > 1 {
+        let mut local = 0;
+        for slot in registers {
+            if matches!(slot, Some(Value::Iterator(alias)) if Rc::ptr_eq(alias, cursor)) {
+                local += 1;
+                if local == owners { break; }
+            }
+        }
+        if local != owners { return None; }
+    }
+    let mut state = cursor.borrow_mut();
+    let (table, key) = match (&state.source, state.mode) {
+        (Some(Value::Map(t)), mode @ (1 | 2)) => (t, mode == 1),
+        (Some(Value::Set(t)), 0..=2) => (t, true),
+        _ => return None,
+    };
+    let table = table.borrow();
+    let first = table.position(&state);
+    let end = first.checked_add(count)?;
+    let Entries::Compact { rows, keys, values } = &table.entries else { return None };
+    if (if key { *keys } else { *values }) != 6 { return None; }
+    // The next row after a deletion can have a nonconsecutive sequence.
+    // Keep the source attached even when the window ends at today's tail.
+    let sequence = rows.get(end - 1)?.sequence.checked_add(1)?;
+    let offset = if key { std::mem::offset_of!(entries::Words, key) }
+        else { std::mem::offset_of!(entries::Words, value) };
+    let ptr = rows.as_ptr().wrapping_add(first).cast::<u8>().wrapping_add(offset);
+    drop(table);
+    state.index = end;
+    state.next_sequence = sequence;
+    Some(ptr.cast())
+}
+
 // Only a fresh, unaliased iterator can hand its remaining rows to the
 // native loop. A successful borrow keeps the owner alive and positions
 // the iterator immediately before the final ordinary exhaustion step.
@@ -1688,6 +1731,37 @@ mod tests {
         let entries = run(&mut registry, 173, &[set, number(3.)]);
         assert_eq!(cursor_word(&entries, 8), None);
         assert_eq!(scalar_cursor::<216>(&entries), Some(Value::from(i64::MIN)));
+    }
+
+    #[test]
+    fn public_cursor_window_checks_owners_extent_and_live_position_before_advancing() {
+        let mut registry = values::Registry::default();
+        let map = run(&mut registry, 160, &[]);
+        for k in [-2i32, 3, 4, 5, 6] {
+            run(&mut registry, 162, &[map.clone(), Value::from(k), Value::from(-k)]);
+        }
+        let cursor = run(&mut registry, 173, &[map.clone(), number(1.)]);
+        let frame = [Some(cursor.clone()), Some(cursor.clone())];
+        assert_eq!(cursor_word(&cursor, 6), Some(u64::from((-2i32) as u32)));
+        assert!(cursor_window(&frame, 1, 2).is_none()); // alias outside the frame
+        drop(cursor);
+        run(&mut registry, 164, &[map.clone(), Value::from(-2i32)]);
+        run(&mut registry, 164, &[map.clone(), Value::from(4i32)]);
+        assert!(cursor_window(&frame, 0, 0).is_none());
+        assert!(cursor_window(&frame, 0, 4).is_none());
+        let ptr = cursor_window(&frame, 1, 2).unwrap();
+        // SAFETY: both compact rows stay live and unchanged for these reads.
+        unsafe {
+            assert_eq!(*ptr, 3);
+            assert_eq!(*ptr.add(4), 5);
+        }
+        let alias = frame[0].as_ref().unwrap();
+        assert_eq!(cursor_word(alias, 6), Some(6));
+        run(&mut registry, 162, &[map.clone(), Value::from(7i32), Value::from(-7i32)]);
+        assert!(cursor_window(&frame, 0, 1).is_some());
+        run(&mut registry, 162, &[map, Value::from(8i32), Value::from(-8i32)]);
+        assert_eq!(cursor_word(alias, 6), Some(8));
+        assert_eq!(next(&mut registry, alias), (Value::Undefined, true));
     }
 
     #[test]

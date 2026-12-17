@@ -992,11 +992,11 @@ impl Machine<'_> {
             // Cell reads charge copies on assignment. The write path
             // invalidates both bounds before testing a larger payload.
             && !matches!(OPCODE, 38 | 39)
-            // A queued suspension invalidates explicitly. An in-place scalar
-            // resumption can only release roots from the current frame.
+            // A queued suspension adds the saved frame and wrapper charges.
+            // An in-place scalar resumption can only release old roots.
             && OPCODE != 42
             // call_inputs transfers the bound through the callee's guards.
-            // Async suspension, adoption, rejection, charged settlements,
+            // Adoption, rejection, charged settlements,
             // rest packing and resolvers all invalidate it explicitly.
             && !matches!(OPCODE, 40 | 41 | 56..=58)
             // Buffer/value handlers classify argument-dependent aliases and
@@ -1734,6 +1734,14 @@ impl Machine<'_> {
         Some(word)
     }
 
+    /// The first normal next() checked the quota and established a scalar
+    /// destination. No allocation or release is possible in the window.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn cursor_window(&self, source: usize, count: usize) -> Option<*const u32> {
+        if !self.native.gc_quiet_after(0) { return None; }
+        collections::cursor_window(&self.registers, source, count)
+    }
+
     /// Check old scratch owners before borrowing rows for native arithmetic.
     /// A refusal does not advance the iterator.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
@@ -2152,28 +2160,57 @@ impl Machine<'_> {
         }
     }
 
-    // The argument window and opcode have already been verified. Bound
-    // the largest possible allocation and keep the result on this frame
-    // for subsequent writes and iterator steps. External producers are
-    // sampled afresh. Near pressure the registry gets the exact remainder.
+    // External producers are sampled afresh. Near pressure the registry
+    // gets the exact remainder instead of the invocation's upper bound.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    fn collection_budget(
+        native: &NativeState, active: usize, cached: &mut Option<usize>, growth: Option<usize>,
+    ) -> Option<usize> {
+        if let Some(bytes) = growth {
+            let total = active.saturating_add(native.retained_storage_bound(cached));
+            if total.saturating_add(bytes) < MAX_STRING_STORAGE_BYTES * 3 / 4 {
+                *cached = cached.map(|n| n + bytes);
+                return None;
+            }
+        }
+        *cached = None;
+        Some(active.saturating_add(native.non_value_storage_bytes()))
+    }
+
+    // Keep a single native body for Map.set and Set.add, including their
+    // dense growth, promotion and quota retries. Do not specialize this
+    // large block by selector or argument origin. The receiver is already
+    // checked by the caller. Return the updated bound even on failure.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline(never)]
+    fn insert_table(
+        &self, table: &Rc<std::cell::RefCell<collections::Table>>, key: &Value, item: &Value, hint: usize,
+    ) -> (Result<()>, Option<usize>) {
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let mut cached = self.retained_storage;
+        let result = self.native.values.table_set_budgeted(table, key, item,
+            |growth| Self::collection_budget(self.native, active, &mut cached, growth),
+            || {
+                if hint & 0x10000 == 0 { return hint; }
+                match self.registers.get(hint & 0xffff).and_then(Option::as_ref) {
+                    Some(Value::Primitive(5 | 6, bits)) if bits.0 <= i32::MAX as u64 => bits.0 as usize,
+                    _ => 0,
+                }
+            });
+        (result, cached)
+    }
+
+    // The verified opcode selects the receiver and arguments at compile time.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline(always)]
     fn build_collection_hint<const OP: usize>(
         &mut self, destination: usize, source: usize, hint: usize, direct: Option<(&Value, &Value)>,
     ) -> Result<()> {
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let native = &mut *self.native;
         let cached = &mut self.retained_storage;
-        let mut budget = |growth: Option<usize>| {
-            if let Some(bytes) = growth {
-                let total = active.saturating_add(native.retained_storage_bound(cached));
-                if total.saturating_add(bytes) < MAX_STRING_STORAGE_BYTES * 3 / 4 {
-                    *cached = cached.map(|n| n + bytes);
-                    return None;
-                }
-            }
-            *cached = None;
-            Some(active.saturating_add(native.non_value_storage_bytes()))
-        };
+        let mut budget = |growth| Self::collection_budget(native, active, cached, growth);
         let value = if matches!(OP, 160 | 167) {
             let other = budget(Some(std::mem::size_of::<collections::Table>())).unwrap_or(0);
             native.values.new_table(OP == 167, other)?
@@ -2207,13 +2244,9 @@ impl Machine<'_> {
                     (162, _) => return Err("Map operation requires a Map receiver".into()),
                     _ => return Err("Set operation requires a Set receiver".into()),
                 };
-                native.values.table_set_budgeted(table, key, item, budget, || {
-                    if hint & 0x10000 == 0 { return hint; }
-                    match self.registers.get(hint & 0xffff).and_then(Option::as_ref) {
-                        Some(Value::Primitive(5 | 6, bits)) if bits.0 <= i32::MAX as u64 => bits.0 as usize,
-                        _ => 0,
-                    }
-                })?;
+                let (result, updated) = self.insert_table(table, key, item, hint);
+                self.retained_storage = updated;
+                result?;
                 // Repeated mutation returns the same receiver. Only elide
                 // the assignment when the slot already owns that identity.
                 if let Some(Some(prior)) = self.registers.get(destination) {
@@ -4311,6 +4344,35 @@ mod accounting_tests {
         drop(trial);
         assert!(empty.new_struct(layout, &Value::Null, &fields, available + 1).is_err());
         empty.new_struct(layout, &Value::Null, &fields, available).unwrap();
+    }
+
+    #[test]
+    fn fixed_word_insertions_preserve_cached_charges_and_quota_failures() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            m.build_collection::<160>(0, 0).unwrap();
+            m.build_collection::<167>(3, 0).unwrap();
+            m.assign(6, Value::from(8i32)).unwrap();
+            for i in 0..8 {
+                assert_eq!(m.collection_insert_i32::<162>(1, 0, i, i + 1, 0x10006), OK);
+                assert_eq!(m.collection_insert_i32::<168>(4, 3, i, 0, 0x10006), OK);
+                assert!(m.retained_storage.unwrap() >= m.native.retained_storage_bytes());
+            }
+            assert_eq!(m.registers[1], m.registers[0]);
+            assert_eq!(m.registers[4], m.registers[3]);
+            let key = Value::from(8i32);
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            for op in [162, 168] {
+                let result = if op == 162 {
+                    m.build_collection_hint::<162>(2, 0, 0, Some((&key, &key)))
+                } else {
+                    m.build_collection_hint::<168>(2, 3, 0, Some((&key, &Value::Undefined)))
+                };
+                assert!(result.unwrap_err().contains("storage"));
+                assert_eq!(m.retained_storage, None);
+                assert!(m.registers[2].is_none());
+            }
+        });
     }
 
     #[test]

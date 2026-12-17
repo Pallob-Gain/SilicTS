@@ -6,6 +6,7 @@ use std::fmt::Write;
 // the current PC and the instruction charge. Read only verifier-proven inputs.
 pub(super) fn emit(
     out: &mut String, function: &Function, pc: usize, xtensa: bool, next: &str,
+    staged: &super::refs::Staged,
 ) -> bool {
     let Operation::Value { opcode, a, b, c } = function.blocks[pc].operation else {
         return false;
@@ -26,6 +27,7 @@ pub(super) fn emit(
                 None => inputs | 4,
                 _ => return false,
             };
+            staged.skip_repeat(out, pc, next, false);
             let x = slot(out, &format!("join_a_{pc}"), b, xtensa);
             let y = slot(out, &format!("join_b_{pc}"), c, xtensa);
             ("add", format!("ptr {x}, ptr {y}, i32 {mode}"), "add")

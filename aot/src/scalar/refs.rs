@@ -319,9 +319,9 @@ fn available_copies(
     redundant
 }
 
-/// A valid bit means the same pair of slots still owns the same value,
-/// not that the referenced object is immutable. Mutation through an alias
-/// is visible through both owners. No pointer survives a call or a poll.
+/// Track unchanged owners, never cached addresses. A copy still sees
+/// mutations through aliases. A string sum also needs both immutable inputs
+/// and its own result to survive, and does not alias either input by proof.
 #[derive(Default)]
 pub(super) struct Staged {
     redundant: BTreeSet<usize>,
@@ -331,7 +331,12 @@ pub(super) struct Staged {
 }
 
 impl Staged {
+    #[cfg(test)]
     pub(super) fn plan(p: &Program, f: &Function, analysis: &Analysis) -> Self {
+        Self::plan_native(p, f, analysis, false)
+    }
+
+    pub(super) fn plan_native(p: &Program, f: &Function, analysis: &Analysis, direct_strings: bool) -> Self {
         use crate::values::successors;
         use Operation::{Branch, Jump, Value};
 
@@ -413,8 +418,20 @@ impl Staged {
             let pc = block.pc;
             end = end.max(until[pc]);
             if pc >= end || staged.redundant.contains(&pc) { continue; }
-            let Some((slot, owner)) = candidate(p, f, analysis, pc) else { continue };
-            let roots = || Some(slot).into_iter().chain(owner);
+            // Only the linked, typed string ADD can prove that repeating
+            // the join would find identical bytes and perform no charge.
+            // Keep it out of available_copies, which proves owner identity.
+            let tracked = match block.operation {
+                Value { opcode: 4, a, b, c } if direct_strings && !analysis.pure[pc]
+                    && a >= f.arity && a != b && a != c && block.catch.is_none()
+                    && [a, b, c].iter().all(|&r| f.verified_tags.get(r) == Some(&Some(3))) =>
+                    [Some(a), Some(b), Some(c)],
+                _ => {
+                    let Some((slot, owner)) = candidate(p, f, analysis, pc) else { continue };
+                    [Some(slot), owner, None]
+                }
+            };
+            let roots = || tracked.into_iter().flatten();
             if roots().any(|r| incoming[r].contains(&pc)) {
                 continue;
             }
@@ -489,7 +506,7 @@ impl Staged {
         // A pinned operand uses the window's validity bit instead. The cold
         // copy below still invalidates any dependent staged copies.
         if !pinned && self.slots.contains(&pc) {
-            // MOVE and CONST can only finish or trap. On failure this local
+            // Copies and proven string joins finish or trap. On failure this
             // flag dies with the current frame and cannot be observed.
             writeln!(out, "  %already_{pc} = load i1, ptr %staged_{pc}\n  br i1 %already_{pc}, label %{next}, label %stage_{pc}\nstage_{pc}:\n  store i1 true, ptr %staged_{pc}").unwrap();
         }

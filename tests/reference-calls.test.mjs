@@ -35,6 +35,36 @@ test('native reference windows keep identity through aliases, retries and unwind
 	});
 });
 
+test('native string joins reuse only unchanged inputs and output across loop edges', async t => {
+	await compareTyped(t, `
+		function stable(left: string, right: string, count: int) {
+			let result = '';
+			for (let i = 0; i < count; i++) result = left + right;
+			return result;
+		}
+		function changed(left: string, right: string) {
+			let result = '';
+			for (let j = 0; j < 2; j++) {
+				for (let i = 0; i < 4; i++) {
+					if (i === 2) left = 'more';
+					result = left + right;
+					if (i === 1) result = 'overwritten';
+					console.log(result);
+				}
+				right = '🎵';
+			}
+			for (let i = 0; i < 2; i++) result = result + right;
+			return result;
+		}
+		console.log(stable('prefix-', 'suffix', 0).length, stable('prefix-', 'suffix', 5));
+		console.log(changed('first', ' here'));
+	`, ['0 prefix-suffix', 'first here', 'overwritten', 'more here', 'more here',
+		'more🎵', 'overwritten', 'more🎵', 'more🎵', 'more🎵🎵🎵'], ir => {
+		const joins = [...ir.matchAll(/%joined_(\d+) = call i32 @uvm_str_add\(/g)];
+		assert.ok(joins.some(([, pc]) => ir.includes('%already_' + pc + ' = load i1, ptr %staged_' + pc)));
+	});
+});
+
 test('native typed JSON stages invariant inputs without caching results or changed strings', async t => {
 	await compareTyped(t, `
 		interface Sample { count: int }

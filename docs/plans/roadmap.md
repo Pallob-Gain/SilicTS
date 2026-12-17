@@ -43,6 +43,13 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Native handoff and loop reuse
+
+The [next candidate](changes.md#native-handoff-and-loop-reuse-on-dev_pending)
+targets suspended owner accounting, public counted i32 cursors, native
+insertion code size and invariant string joins. Evaluate each against the
+same device control. Keep the earlier reports pinned to their own revisions.
+
 ### Follow-up measurement on dev_pending
 
 The [focused ES3C28P comparison](native-integration-results.md#table-and-continuation-measurements-on-d6622d318)

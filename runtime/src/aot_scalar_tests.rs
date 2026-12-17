@@ -1754,7 +1754,7 @@ fn async_await_counter_updates_and_direct_calls_preserve_safe_owner_headroom() {
 }
 
 #[test]
-fn async_await_suspension_and_rejection_do_not_export_the_child_bound() {
+fn async_await_exports_the_saved_frame_bound_only_on_suspension() {
     for suspend in [false, true] {
         let code = if suspend {
             vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)]
@@ -1766,12 +1766,60 @@ fn async_await_suspension_and_rejection_do_not_export_the_child_bound() {
         target.is_async = true;
         target.modern_values = true;
         with_function_machine(&[target], vec![None; 2], 0, None, |m| {
-            m.retained_storage = Some(0);
+            m.retained_storage = Some(1024);
             let promise = m.call_values(0, vec![Value::String("live".into())], true).unwrap();
             assert!(matches!(promise, Value::Promise(_)));
-            assert!(m.retained_storage.is_none());
+            if suspend {
+                let bytes = m.native.owner_retained_storage_bytes();
+                assert_eq!(m.retained_storage, Some(1024 + bytes));
+            } else {
+                assert!(m.retained_storage.is_none());
+            }
             assert_eq!(m.native.asynchronous.tasks.len(), usize::from(suspend));
             assert!(m.native.owner_retained_storage_bytes() >= 4);
+        });
+    }
+}
+
+#[test]
+fn async_await_saved_and_wrapped_roots_are_both_charged_before_resuming() {
+    for headroom in [7, 8, 48] {
+        let mut target = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+        target.is_async = true;
+        target.modern_values = true;
+        let slots = vec![Some(Value::String("live".into())), Some(Value::String("".into()))];
+        with_function_machine(&[target], slots, 0, None, |m| {
+            m.completion = Some(m.native.asynchronous.promise().unwrap());
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - headroom;
+            m.retained_storage = Some(20);
+            let status = m.perform::<42>(1, 0, 0);
+            assert_eq!(status, if headroom < 8 { TRAP } else { SUSPENDED });
+            assert_eq!(m.native.owner_retained_storage_bytes(), 8);
+            assert_eq!(m.retained_storage, Some(if headroom < 28 { 8 } else { 28 }));
+        });
+    }
+}
+
+#[test]
+fn async_await_only_keeps_a_small_parent_dense_for_its_own_ready_child() {
+    for (len, own, dense) in [(32, true, true), (33, true, false), (32, false, false)] {
+        let mut target = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], len);
+        target.arity = 1;
+        target.is_async = true;
+        target.modern_values = true;
+        with_function_machine(&[target], vec![None; len], 0, None, |m| {
+            m.completion = Some(m.native.asynchronous.promise().unwrap());
+            m.turn_jobs = 3;
+            let child = m.call_values(0, vec![Value::Bool(true)], true).unwrap();
+            let input = if own { child } else { Value::Promise(m.native.asynchronous.promise().unwrap()) };
+            m.assign(0, input).unwrap();
+            assert_eq!(m.perform::<42>(1, 0, 0), SUSPENDED);
+            let tasks = &m.native.asynchronous.tasks;
+            assert_eq!(tasks.len(), 2);
+            assert!(tasks[0].waiting.is_none());
+            assert_ne!(tasks[0].ready_order, 0);
+            assert_eq!(tasks[1].ready_order, 0);
+            assert_eq!(matches!(tasks[1].registers, async_state::SavedRegisters::Dense(..)), dense);
         });
     }
 }

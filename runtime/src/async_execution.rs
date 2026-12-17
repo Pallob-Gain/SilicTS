@@ -570,7 +570,7 @@ impl Machine<'_> {
         }
         // An admitted scalar kernel above cannot charge its completion.
         // Otherwise move the bound only after its (possibly declining)
-        // quota check. The caller remains invalidated on a real suspension.
+        // quota check. A suspension returns the bound after publishing its task.
         let retained_storage = self.retained_storage.take();
         // Keep the caller roots in the hidden prefix. Async callees can
         // finish here or detach their suffix on a real suspension. A failed
@@ -654,7 +654,7 @@ impl Machine<'_> {
         if let Some(registers) = loan {
             self.set_registers(registers);
         }
-        if inherit_bound && !asynchronous {
+        if inherit_bound && (!asynchronous || status == SUSPENDED) {
             // Dropping the child frame can only release roots, leaving an upper
             // bound valid. A callee allocation/GC may instead return None; carry
             // that invalidation back even when it throws or traps.
@@ -669,7 +669,7 @@ impl Machine<'_> {
             if status == OK {
                 // Preserve only uncharged direct fulfillments. Registered
                 // objects already belong to the child owner bound. Adoption,
-                // rejection, charged results and suspension force a refresh.
+                // rejection and charged results require a fresh bound.
                 if inherit_bound && !matches!(value, Value::Promise(_)) && value.string_bytes() == 0 {
                     self.retained_storage = retained_storage;
                 }
@@ -1242,7 +1242,9 @@ impl Machine<'_> {
                 Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_DISCARD
                     | aot::AWAIT_READY_REPEAT | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS)
                     => return aot::SCALAR_DECLINED,
-                Ok(false) => self.retained_storage = None,
+                // A declined ready path has published no new owner. The
+                // queue path below accounts for the new roots when saved.
+                Ok(false) => {}
                 Err(error) => return self.trap(error),
             }
         }
@@ -1256,16 +1258,16 @@ impl Machine<'_> {
             // Mutable operations validate the combined active/suspended/retained quota.
             if matches!(OPCODE, 36 | 37 | 40..=45 | 56..=59) {
                 let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-                let invocation = matches!(OPCODE, 40 | 41 | 56..=58);
-                let mut retained = if invocation {
-                    // Direct and indirect calls return the callee's valid
-                    // upper bound or its invalidation.
+                let transferred = matches!(OPCODE, 40..=42 | 56..=58);
+                let mut retained = if transferred {
+                    // Calls return the callee's bound or its invalidation.
+                    // A suspension has already transferred its direct bytes.
                     self.native
                         .retained_storage_bound(&mut self.retained_storage)
                 } else {
                     // An executor can refill the cache before settling a
                     // rejection. Only reuse a bound taken after constructing
-                    // the Promise. A queued suspension must remain dirty.
+                    // the Promise.
                     let mut fresh = None;
                     let retained = self.native.retained_storage_bound(&mut fresh);
                     if matches!(OPCODE, 43..=45) {
@@ -1277,7 +1279,7 @@ impl Machine<'_> {
                         retained
                     }
                 };
-                if invocation && active + retained > MAX_STRING_STORAGE_BYTES {
+                if transferred && active + retained > MAX_STRING_STORAGE_BYTES {
                     retained = self
                         .native
                         .refresh_retained_storage_bound(&mut self.retained_storage);
@@ -1427,7 +1429,11 @@ impl Machine<'_> {
                 let in_slot = (scalar(input) || await_reference(input)
                     || matches!(input, Value::String(_) | Value::Buffer(_)))
                     && self.registers[a].as_ref().is_none_or(scalar);
-                let bound = self.native.asynchronous.await_bound((!in_slot).then_some(input));
+                let wrapper = (!in_slot).then_some(input);
+                let bound = self.native.asynchronous.await_bound(wrapper);
+                // The wrapper is a separate owner only for a raw operand.
+                // Existing promises have no direct charge of their own.
+                let wrapper_bytes = wrapper.map_or(0, Value::string_bytes);
                 let (waiting, registered_order, ready_order) =
                     if in_slot {
                         let order = self.native.asynchronous.register_private_wait()?;
@@ -1452,9 +1458,26 @@ impl Machine<'_> {
                     }
                     registers[a] = Some(value);
                 }
+                // A small parent about to resume behind its sole private-ready
+                // child can keep its allocation. Never extend this to chains,
+                // unrelated promises or large frames. Queue order is unchanged.
+                let tasks = &self.native.asynchronous.tasks;
+                let reuse_parent = ready_order == 0 && self.turn_jobs != 0
+                    && registers.len() <= 32 && tasks.len() == 1
+                    && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
+                    && waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion));
+                let registers = async_state::SavedRegisters::suspend(
+                    registers, ready_order == 0 && !reuse_parent, upper,
+                );
+                // No application code runs between inspecting the input and
+                // enqueueing. Count every surviving copy, including aliases.
+                // Dropped roots can only make the bound conservative.
+                if let Some(owner) = &mut self.retained_storage {
+                    *owner = owner.saturating_add(wrapper_bytes).saturating_add(registers.direct_bytes());
+                }
                 self.native.asynchronous.enqueue_await(async_state::Task {
                     function: self.function_id,
-                    registers: async_state::SavedRegisters::suspend(registers, ready_order == 0, upper),
+                    registers,
                     pc: self.failure_pc() + 1,
                     await_pc: self.failure_pc(),
                     destination: a,
@@ -2595,6 +2618,7 @@ pub(super) fn poll_with_scratch(
     const TURN_LIMIT: u16 = 1024;
     let mut remaining = TURN_LIMIT;
     let mut jobs = async_state::Microtasks::default();
+    let mut suspended_owner = None;
     // Observe only adjacent resumed jobs in this turn. Record the identity
     // without retaining the promise, changing use counts or dereferencing it.
     #[cfg(feature = "profiling")]
@@ -2607,6 +2631,9 @@ pub(super) fn poll_with_scratch(
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
         let job = jobs.take(&native.asynchronous);
+        // A dequeue only sheds roots. Drop the proof on any intervening
+        // job, including an adoption, uncaught rejection or timer.
+        let prior_owner = suspended_owner.take();
         #[cfg(feature = "profiling")]
         let picked = AwaitStamp::start();
         #[cfg(feature = "profiling")]
@@ -2742,7 +2769,7 @@ pub(super) fn poll_with_scratch(
             native,
             function_id: function,
             registers: registers.into(),
-            retained_storage: None,
+            retained_storage: if task_index.is_some() { prior_owner } else { None },
             suspended: Vec::new(),
             suspended_strings: 0,
             dependencies: Vec::new(), // owner turns are never reactive reads
@@ -2805,7 +2832,9 @@ pub(super) fn poll_with_scratch(
                     } else {
                         return Err(fail(crate::typed::panic::MISSING_ASYNC_THROW.into(), function, pc));
                     }
-                } else if status != SUSPENDED {
+                } else if status == SUSPENDED {
+                    suspended_owner = machine.retained_storage;
+                } else {
                     return Err(fail(crate::typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
                 }
                 // A suspension owns its detached frame. On completion, clear

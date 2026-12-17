@@ -17,6 +17,7 @@ mod indexes;
 mod lookup;
 mod cursor;
 mod cursor_words;
+mod cursor_window;
 mod polls;
 mod spills;
 mod stack_pair;
@@ -4003,7 +4004,7 @@ pub(super) fn emit(
     };
     byte_loops.entry(out);
     let staged = if single {
-        refs::Staged::plan(program, function, analysis)
+        refs::Staged::plan_native(program, function, analysis, direct_strings)
     } else {
         refs::Staged::default()
     };
@@ -4086,6 +4087,8 @@ pub(super) fn emit(
     let insertions = lookup::insertions(function, analysis, single && !mixed_reads && verified_fixed);
     let dense_lookups = lookup::Dense::plan(program, function, analysis, &number_keys);
     dense_lookups.entry(out);
+    let public_windows = cursor_window::Windows::plan(program, function, analysis, single && !mixed_reads && verified_fixed);
+    public_windows.entry(out);
     let polls = if single {
         polls::Polls::plan(function, analysis, mixed_reads, &byte_loops, &dense_lookups)
     } else {
@@ -4335,6 +4338,7 @@ pub(super) fn emit(
         layout.group(start, group_begin, out.len());
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
         dense_lookups.reset(out, start);
+        public_windows.reset(out, start);
         staged.invalidate(out, start, end);
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
@@ -4633,7 +4637,7 @@ pub(super) fn emit(
                 }
                 // Only dedicated ABI entries decode this operand. Never pass
                 // the hint to a generic operation or a package selector.
-                if direct_strings && matches!(opcode, 4 | 17) && string_add::emit(out, function, pc, xtensa, &next) {
+                if direct_strings && matches!(opcode, 4 | 17) && string_add::emit(out, function, pc, xtensa, &next, &staged) {
                     continue;
                 }
                 let gc_slot = a | gc_hint;
@@ -4828,6 +4832,8 @@ class_ready_{pc}:
                         read.emit(out, pc, a, tag, gc_hint, &format!("producer_{pc}"));
                     } else if let Some(&key) = number_keys.get(&pc) {
                         lookup::emit(out, pc, gc_slot, b, key, analysis.kinds[key], tag, &dense_lookups);
+                    } else if public_windows.emit(out, pc, gc_slot, c, tag) {
+                        // The original producer status and optional branch follow.
                     } else if let Some(name) = direct_read {
                         writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}_scalar(ptr %ctx, i32 {gc_slot}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     } else {

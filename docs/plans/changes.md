@@ -13,6 +13,21 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## Native handoff and loop reuse on dev_pending
+
+- NG4 and NG8 carry charged owner bounds through suspension and keep a
+  small parent dense behind its own private-ready child. Waiter registration,
+  full suspension masks, job order and resource limits remain in force.
+- NG7 keeps the first checked public cursor step and borrows compact i32
+  Map or Set rows only for a closed counted loop. Aliases outside the frame,
+  partial extents and early exits retain checked iteration. Shared insertion
+  code keeps receiver checks and the standard ESP-IDF allocator.
+- NG5 reuses verified string joins in synchronous loops until either
+  input or the result changes. Self-appends still run every time.
+- Focused checks passed for 170 async and storage tests, 18 AOT unit tests,
+  23 async and collection integration checks, and four string and quota
+  checks. See [ABI v10](../spec/aot-abi-v10.md) for the contracts.
+
 ## Follow-up on dev_pending
 
 The [sealed board results](native-integration-results.md#table-and-continuation-measurements-on-d6622d318)

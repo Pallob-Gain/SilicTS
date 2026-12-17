@@ -264,6 +264,48 @@ test('private table parameters use native rows only across closed, unmodified ca
 		assert.match(ir, /%cw_\d+_1 = load i32/);
 	}));
 
+test('counted i32 cursor reads preserve partial tails, aliases, deletion and exhaustion', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function sum(count: int) {
+		const map = new Map<int, int>();
+		map.set(-4, 1);
+		map.set(5, 2);
+		map.set(17, 3);
+		map.set(1, 4);
+		const keys = map.keys();
+		const alias = keys;
+		map.delete(5);
+		let total: int = 0;
+		for (let i = 0; i < count; i++) total += keys.next().value ?? 9;
+		map.set(7, 5);
+		console.log(total, alias.next().value, keys.next().done);
+	}
+	sum(-1);
+	sum(0);
+	sum(1);
+	sum(2);
+	sum(3);
+	sum(5);
+	function partial(count: int) {
+		const map = new Map<int, int>();
+		map.set(1, 10);
+		map.set(2, 20);
+		map.set(3, 30);
+		const values = map.values();
+		let total: int = 0;
+		for (let i = 0; i < count; i++) {
+			total += values.next().value ?? 9;
+			if (total >= 10) break;
+		}
+		console.log(total, values.next().value);
+	}
+	partial(3);
+	`, ['0 -4 false', '0 -4 false', '-4 17 false', '13 1 false', '14 7 true', '32 undefined true', '10 20'], ir => {
+		assert.equal(ir.match(/call ptr @uvm_aot_cursor_window\(/g)?.length, 1);
+		assert.match(ir, /load i32, ptr %cursor_data_\d+, align 4/);
+	}));
+
 test('public cursor coalescing keeps the integer sum native and advances exactly once', {
 	timeout: 360000,
 }, t => compareTyped(t, `
