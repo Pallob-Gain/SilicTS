@@ -56,15 +56,24 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
         return None;
     }
     let (mut reg, constant) = origin(right, branch - 1)?;
+    // A checked parameter may follow a captured environment. An in-place
+    // UNBOX is a guard, not a conversion: on success the argument slot has
+    // exactly its entry value. Fused entry guards have become ProvenUnwrap.
+    let argument_guard = |op| op == Operation::ProvenUnwrap || matches!(op,
+        V { opcode: 70, a, b, c: 1 | 2 | 6..=14 } if a == b && a < f.arity);
     // Parameter bindings start with a copy to a local register. Trace
     // that copy only if it dominates the loop and neither slot can be
     // reassigned. The helper still reads the original argument slot.
     if constant.is_none() && reg >= f.arity {
         let mut defs = code.iter().filter(|b| writes(b.operation).contains(&Some(reg)));
         let def = defs.next()?;
-        let V { opcode: 3, b, c: 0, .. } = def.operation else { return None };
+        // MOVE_LAST_LEAF can transfer managed leaves but always copies
+        // machine integers. The reserve helper also checks that the source
+        // still contains an i32/u32. Never rely on a consumed MOVE_OWNED.
+        let V { opcode: 3, b, c: 0 | uvm_runtime::aot::MOVE_LAST_LEAF, .. } = def.operation else { return None };
         if b >= f.arity || defs.next().is_some() || def.pc >= head - 2 ||
-            !code[..def.pc].iter().all(|prefix| matches!(prefix.operation, V { opcode: 3, c: 0, .. }))
+            !code[..def.pc].iter().all(|prefix| argument_guard(prefix.operation)
+                || matches!(prefix.operation, V { opcode: 3, c: 0 | uvm_runtime::aot::MOVE_LAST_LEAF, .. }))
         { return None; }
         reg = b;
     }
@@ -79,7 +88,8 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     };
     for block in code {
         let at = block.pc;
-        if constant.is_none() && writes(block.operation).contains(&Some(reg)) { return None; }
+        if constant.is_none() && writes(block.operation).contains(&Some(reg))
+            && !argument_guard(block.operation) { return None; }
         if !(head..=end).contains(&at) {
             if let Jump { target } | Branch { when_false: target, .. } = block.operation {
                 if (head - 1..=end).contains(&target) { return None; }

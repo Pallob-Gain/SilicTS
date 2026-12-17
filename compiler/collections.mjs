@@ -402,6 +402,14 @@ export class CollectionLanguage {
 		for(const use of uses)reads.set(use,step[use.name.text]);
 		return step.done;
 	}
+	// A no-argument built-in next() only reads the receiver binding. Its
+	// single-slot window can use an immutable local for both projections,
+	// preserving one live cursor even across aliases and later mutations.
+	cursorReceiver(fn,receiver){
+		const local=this.compact&&!fn.fixedRegisters&&!fn.expressionValues&&ts.isIdentifier(receiver)&&fn.local(receiver);
+		return local&&local.mutable===false&&!local.cell&&local.register!==undefined?
+			local.register:fn.expression(receiver);
+	}
 	property(fn,node){
 		const projected=fn.cursorReads?.get(node);
 		if(projected!==undefined)return projected;
@@ -414,7 +422,7 @@ export class CollectionLanguage {
 			&& !step.questionDotToken && !step.arguments.length && ts.isPropertyAccessExpression(step.expression)
 			&& !step.expression.questionDotToken && step.expression.name.text==='next'
 			&& this.kind(this.compiler.checker.getTypeAtLocation(step.expression.expression))==='iterator'){
-			const iterator=fn.expression(step.expression.expression);
+			const iterator=this.cursorReceiver(fn,step.expression.expression);
 			const value=this.advanceValue(fn,iterator,step);
 			return node.name.text==='value'?value:this.op(fn,COLLECTION.CURSOR_DONE,[iterator],node);
 		}
@@ -430,12 +438,8 @@ export class CollectionLanguage {
 		if((!kind&&!iteration)||kind==='protocol')return;
 		if((node.questionDotToken||expression.questionDotToken)&&!fn.expressionValues?.has(unwrapValue(receiver)))fn.fail(node,'Optional collection method calls must use the supported optional-chain path');
 		const args=[...node.arguments];if(args.some(ts.isSpreadElement))fn.fail(node,'Spread collection method arguments are unsupported');
-		// For a plain immutable local the private step can borrow the
-		// cursor directly. No argument evaluation can replace its binding.
-		const local=kind==='iterator'&&name==='next'&&!args.length&&this.compact&&
-			!fn.fixedRegisters&&!fn.expressionValues&&ts.isIdentifier(receiver)&&fn.local(receiver);
-		const object=local&&local.mutable===false&&!local.cell&&local.register!==undefined?
-			local.register:fn.expression(receiver);
+		const object=kind==='iterator'&&name==='next'&&!args.length?
+			this.cursorReceiver(fn,receiver):fn.expression(receiver);
 		if(iteration){if(args.length)fn.fail(node,`${name} takes no arguments`);return this.iterator(fn,object,{keys:1,values:2,entries:3}[name],node);}
 		if(kind==='iterator'){
 			if(name!=='next'||args.length>1)fn.fail(node,'Built-in iterators support next(value?) only; custom iterator protocols are unsupported');

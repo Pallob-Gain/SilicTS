@@ -389,9 +389,14 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 			grouped = true;
 			continue;
 		}
-		const optional = selector === 161 || selector >= 226 && selector <= 235;
+		const optional = selector === 161 || selector === 214 || selector >= 226 && selector <= 235;
+		// A cursor projection can stage the literal into the join register
+		// before jumping over the present arm. Keep that arm's result kind
+		// separate from opaque slots too. The AOT still proves both edges
+		// and checks the exact tag at the original UNBOX instruction.
+		const staged = selector === 214 && code[pc + 5]?.[0] === OP.JUMP;
 		const check = optional && next[0] === OP.TAG_TEST && next[2] === value && next[3] === 48
-			? code[pc + 5] : selector === 163 || selector === 169 ? next : undefined;
+			? code[pc + (staged ? 6 : 5)] : selector === 163 || selector === 169 ? next : undefined;
 		if (check?.[0] === OP.UNBOX && check[2] === value &&
 			(check[3] === REP.NUMBER || check[3] === REP.BOOL || info.machineReps && check[3] >= REP.U8)) {
 			shared[value] = 2 + check[3];

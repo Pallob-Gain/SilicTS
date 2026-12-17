@@ -46,6 +46,39 @@ test('direct reads pin dense keys for just one stable pass, then recheck after m
 		assert.match(ir, /call i32 @uvm_aot_set_add\([^\n]+i32 65536\)/);
 	}));
 
+// The mutable capture puts the checked size in argument slot 1. A native
+// entry check can replace the initial UNBOX without changing its value.
+test('guarded captured bounds retain capacity hints and immutable next projections use the local cursor', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	let seen = 0;
+	function fill(size: i32) {
+		const m = new Map<i32, i32>();
+		const s = new Set<i32>();
+		for (let i = 0; i < size; i++) m.set(i, i + 1);
+		for (let i = 0; i < size; i++) s.add(i);
+		const keys = m.keys();
+		let total: i32 = 0;
+		for (let i = 0; i < size; i++) total += keys.next().value ?? 0;
+		if (!keys.next().done) throw new Error('iterator not exhausted');
+		seen = total + s.size;
+	}
+	fill(8); console.log(seen);
+	fill(0); console.log(seen);
+	`, ['36', '0'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 65537\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add\([^\n]+i32 65537\)/);
+		const step = /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 214, i32 (\d+), i32 262,/.exec(ir);
+		assert.ok(step, 'nullable i32 projection must stay fused');
+		const owner = Number(step[1]) & 0xffff;
+		const loop = ir.slice(ir.lastIndexOf('call i32 @uvm_aot_checkpoint(', step.index), step.index);
+		assert.ok(loop.length > 0, 'projection still has a loop checkpoint');
+		assert.doesNotMatch(loop, /call i32 @uvm_aot_move\(/);
+		assert.ok(ir.includes('call i32 @uvm_aot_cursor_done(ptr %ctx, i32 ') &&
+			new RegExp('@uvm_aot_cursor_done\\(ptr %ctx, i32 \\d+, i32 ' + owner + ',').test(ir));
+		assert.match(ir.slice(step.index), /@uvm_aot_unbox\([^\n]+ cold/);
+	}));
+
 test('only unconditional dense insertion loops receive physical reservation hints', {
 	timeout: 360000,
 }, t => compareTyped(t, `
