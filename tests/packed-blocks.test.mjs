@@ -31,40 +31,40 @@ const pure = `
 const named = `
 	function single() {
 		const input = new Uint8Array([255,1,2,3,255]);
-		const add = (v:number, i:number, source:Uint8Array) => {
+		const add = (v:u8, i:int, source:Uint8Array):u8 => {
 			const alias = source, at = i, items = alias, index = at;
 			const sum = v + items[index];
 			return sum + items.length;
 		};
 		const result = input.subarray(1,4).map(add);
-		const selected = (value:number) => value > 5;
-		const combine = (sum:number, value:number) => sum + value;
+		const selected = (value:u8) => value > 5;
+		const combine = (sum:int, value:u8):int => sum + value;
 		console.log(result.join(','), result.filter(selected).reduce(combine, 10));
 	}
 	single();`;
 const escaping = `
 	function retain() {
 		const values = new Uint8Array([1, 2]);
-		const double = (n:number) => n * 2;
+		const double = (n:u8):u8 => n * 2;
 		const box = {double};
 		console.log(values.map(double).join(','),box.double(3));
 	}
 	retain();`;
 const coercion = `
-	function throughHook(input:Uint8Array, hook:number | {valueOf():number}) {
-		const mapper = (v:number, i:number, source:Uint8Array) => hook == 1 ? source[i] : v;
+	function throughHook(input:Uint8Array, hook:int | {valueOf():int}) {
+		const mapper = (v:u8, i:int, source:Uint8Array) => hook == 1 ? source[i] : v;
 		const named = input.map(mapper);
 		const literal = input.map((v,i,source) => hook != 0 ? source[i] : v);
 		console.log(named[0], literal[0], input[0]);
 	}
 	const bytes = new Uint8Array([7]);
 	const overlap = bytes.subarray(0,1);
-	throughHook(bytes, { valueOf():number { overlap[0] += 1; return 1; } });`;
+	throughHook(bytes, { valueOf():int { overlap[0] += 1; return 1; } });`;
 const mutable = `
 	function change() {
 		const input = new Uint8Array([1,2,3,4]);
 		const overlap = input.subarray(1, 4);
-		const update = (v:number,i:number) => {
+		const update = (v:u8,i:int) => {
 			const next = v + 2;
 			overlap[i] = next;
 			return v;
@@ -74,7 +74,7 @@ const mutable = `
 	}
 	change();`;
 test('packed map/filter/reduce inline short pure blocks and retain interfering writes', () => {
-	const names = source => compileSourceArtifact(source, { fileName: 'views.ts', packageVersion: 38 })
+	const names = source => compileSourceArtifact(source, { fileName: 'views.ts' })
 		.sourceMap.functions.map(f => f.name);
 	assert.deepEqual(names(pure), ['startup', 'combine']);
 	assert.deepEqual(names(named), ['startup', 'single']);

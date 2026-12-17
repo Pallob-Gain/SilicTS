@@ -28,46 +28,55 @@ function filterTest() {
 function reduceTest() {
  const x=new PackedArray<i32>([1,2,3]);
  console.log('reduce',x.reduce((a,b)=>a+b),x.reduce((a,b)=>a+b,i32(10)));
- console.log('initial',new Float64Array(0).reduce((a,b)=>a+b,7));
+ console.log('initial',new Float64Array(0).reduce((a,b)=>a+b,f64(7)));
  try {new Float64Array(0).reduce((a,b)=>a+b);} catch(e) {if(e instanceof Error)console.log('error',e.name);}
 }
 function mutationTest() {
  const x=new Uint8Array([1,2,3]);let calls=0;
  const y=x.map((v,i,a)=>{calls++;if(i===0)a[1]=9;return v+256;});
  console.log('mutation',y.join(','),x.join(','),calls);
- const context={factor:3};const z=x.map(function(this:{factor:number},v:number){return v*this.factor;},context);
+ const context:{factor:int}={factor:3};const z=x.map(function(this:{factor:int},v:u8):u8{return v*this.factor;},context);
  console.log('receiver',z.join(','));
+}
+function adapterTest(){
+ const input=new Uint16Array([257,258]);
+ // Preserve the narrow argument even when a local arrow could be inlined.
+ const lower=(v:u8):int=>v+1;
+ const doubles=new PackedArray<f64>([1.25,2.5]);
+ const fractional=new Float64Array([1.25,2.5]);
+ console.log('adapted',input.map(lower).join(','));
+ console.log('accumulator',doubles.reduce((a,b)=>a+b,0.25),fractional.reduce((a,b)=>a+b,0.25),input.reduce((a,b)=>a+b,10));
 }
 function boundaryTest(){
  const x=new Uint16Array([1,2]);
- // TypedArray.map has a number boundary. Narrow before writing to the
+ // A u8 callback return must narrow before writing to the
  // wider destination, where accidentally storing 256 or 257 is observable.
- const inline=x.map((v):number=>(v+255)&255);
- const outlined=x.map((v):number=>{return Number(u8(v)+255);});
+ const inline=x.map(v=>u8.wrap(v+255));
+ const outlined=x.map((v):u8=>{return v+255;});
  const bytes=new PackedArray<u8>([1,2]);
  const inline8=bytes.map((v):u8=>v+255);
- const outlined8=bytes.map((v):u8=>{return v+255;});
+ const outlined8=bytes.map(function(v):u8{return v+255;});
  if(inline8.join(',')!==inline.join(',') || outlined8.join(',')!==outlined.join(',') ||
      inline8.byteLength!==2 || outlined8.byteLength!==2 || inline.byteLength!==4 || outlined.byteLength!==4)
      throw new Error('wrong callback result or element width');
  console.log('boundaries',inline.join(','),outlined.join(','));
  console.log('all',x.filter(v=>true).join(','));
 }
-mapTest();filterTest();reduceTest();mutationTest();boundaryTest();console.log('done');`;
-const logs=['map 3,6,9,12 1,2,3,4 16','float 2.5,5','filter 9007199254740993,18446744073709551615 16 16','empty 0','reduce 6 16','initial 7','error TypeError','mutation 1,9,3 1,9,3 3','receiver 3,27,9','boundaries 0,1 0,1','all 1,2','done'];
+mapTest();filterTest();reduceTest();mutationTest();adapterTest();boundaryTest();console.log('done');`;
+const logs=['map 3,6,9,12 1,2,3,4 16','float 2.5,5','filter 9007199254740993,18446744073709551615 16 16','empty 0','reduce 6 16','initial 7','error TypeError','mutation 1,9,3 1,9,3 3','receiver 3,27,9','adapted 2,3','accumulator 4 4 525','boundaries 0,1 0,1','all 1,2','done'];
 test('packed callbacks preserve exact widths, live reads, receivers and reductions', async()=>{
- const app=compile(source);assert.equal(app.bytes.readUInt16LE(4),34);
+ const app=compile(source);assert.equal(app.bytes.readUInt16LE(4),39);
  assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...logs,...logs]);
 });
-test('packed callbacks reject implicit number to native byte returns', ()=>{
- for(const callback of ['(v):u8=>v+255','(v):u8=>{return v+255;}'])
-  assert.throws(()=>compile(`const x=new Uint16Array([1,2]);x.map(${callback});`),/number cannot become u8/);
+test('packed callbacks reject removed number annotations', ()=>{
+ for(const callback of ['(v):number=>v+255','(v):number=>{return v+255;}'])
+  assert.throws(()=>compile(`const x=new Uint16Array([1,2]);x.map(${callback});`),/number/);
 });
 let clang, missing;try{clang=findClang();}catch(error){missing=error.message;}
 test('packed callbacks agree in interpreter and LLVM O0/O2', { timeout: 600000, skip: missing && process.env.UVM_REQUIRE_LLVM!=='1' ? missing : false }, async()=>{
  assert.ok(clang,missing);const app=compile(source);const interpreted=await execute(runtime,[app.input]);
  for(const opt of ['0','2']) {
-  const built=await buildAot({input:app.input,output:join(directory,`native-${opt}${process.platform==='win32'?'.exe':'.native'}`),clang,opt},{quiet:true});
+  const built=await buildAot({input:app.input,output:join(directory,`native-${opt}${process.platform==='win32'?'.exe':'.native'}`),clang,opt},{quiet:true,build:opt==='0' && process.env.UVM_TEST_AOT_NO_BUILD!=='1'});
   const result=await execute(built.output,[]);assert.deepEqual(result.logs,logs);
   assert.equal(result.snapshots.at(-1).metrics.instructions,interpreted.snapshots.at(-1).metrics.instructions);
  }

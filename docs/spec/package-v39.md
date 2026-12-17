@@ -87,6 +87,11 @@ Opcode 54 keeps the existing argument-window encoding in `c`. The low 16 bits ar
 
 The receiver is dynamic. For indexed loads the runtime must match its element kind against the selector before using the result. This includes the `u8` element of a Buffer or clamped byte view. For byte-offset loads the selector specifies the requested decoding width and interpretation. These selectors return the corresponding scalar, with storage kind 10 returning Number. Use the complete mathematical index value for bounds checks. A `u64` index larger than the view must fail without truncation. Validate byte-offset reads against the view's length and offset before accessing memory.
 
+Selector 30 takes an `i32` relative index and returns the view's element
+or `undefined`. Its optional result stays dynamic. Built-in iterator keys
+and Buffer byte counts, offsets and comparison results use `i32`. DataView
+setters do not return a byte offset.
+
 Earlier load selectors 7, 26, 32, 36 and 38–46 remain dynamic. Their runtime operands or width hints alone cannot authorize a typed load. Selector 56 stays reserved.
 
 ## Dense lists

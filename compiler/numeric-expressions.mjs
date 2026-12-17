@@ -101,6 +101,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (builtins?.isType(typeAt(base), 'Float64Array')) return 'f64';
 		}
 		const decl = symbolOf(node)?.valueDeclaration;
+		if (decl && ts.isParameter(decl) && contexts.has(decl)) return contexts.get(decl);
 		if (decl?.type && !ts.isFunctionLike(decl)) return declared(decl) ?? annotated(typeAt(node));
 		if (ts.isCallExpression(node)) {
 			const signature = checker.getResolvedSignature(node);
@@ -162,7 +163,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
 			ts.isForOfStatement(decl.parent.parent)) {
 			const iterable = decl.parent.parent.expression;
-			return arrayElement(iterable) ?? annotated(typeAt(decl.name));
+			return projectedMember(iterable, 'cursor') ?? arrayElement(iterable) ?? annotated(typeAt(decl.name));
 		}
 		if (decl.initializer) {
 			const kind = expression(decl.initializer);
@@ -381,13 +382,25 @@ export function machineExpressions(validator, declarations, options) {
 		const accumulator = args[0] && (ts.isFunctionExpression(args[0]) || ts.isArrowFunction(args[0]))
 			? args[0].parameters[0] : undefined;
 		if (name === 'reduce' && decl && builtins?.isOwnedSource(decl.getSourceFile()) && bindings.has(accumulator)) {
+			// Keep the inferred storage of a literal-seeded reducer's
+			// accumulator when checking its callback signature.
+			callbacks.add(args[0]);
 			const kind = bindings.get(accumulator);
 			contexts.set(args[0], kind);
 			convert(args[1], kind);
 			return kind;
 		}
 		const resolved = resolveNumericSignature(node, signature, signatureTools);
-		if (resolved.awaited || resolved.state) projected.set(node, resolved);
+		const owned = decl && builtins?.isOwnedSource(decl.getSourceFile());
+		// IteratorResult<T, undefined> is a union. Its synthetic value
+		// property has no single declaration, so carry the source width
+		// through native cursors and their immutable aliases.
+		if (owned && (name === 'keys' || name === 'values') && builtins.isType(typeAt(node), 'ArrayIterator'))
+			resolved.cursor = name === 'keys' ? 'i32' : arrayElement(prop.expression);
+		if (owned && name === 'next' && builtins.isType(typeAt(prop.expression), 'ArrayIterator'))
+			resolved.value = projectedMember(prop.expression, 'cursor');
+		if (resolved.state) resolved.value = resolved.state;
+		if (resolved.awaited || resolved.value || resolved.cursor) projected.set(node, resolved);
 		if (inline && name === 'map' && !node.typeArguments && numeric(indexType(typeAt(node)))) {
 			const element = returns(arrayCallback);
 			if (element) arrayKinds.set(node, element);
@@ -405,7 +418,6 @@ export function machineExpressions(validator, declarations, options) {
 			}
 		}
 		const params = signature.getParameters();
-		const owned = decl && builtins?.isOwnedSource(decl.getSourceFile());
 		const search = owned && ['indexOf', 'lastIndexOf', 'includes'].includes(name);
 		for (const [i, arg] of args.entries()) {
 			const j = Math.min(i, params.length - 1), p = params[j];
@@ -491,7 +503,10 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
 			if (ts.isPropertyAccessExpression(node) && node.name.text === 'value') {
-				const kind = projectedMember(node.expression, 'state');
+				// Mutable aliases and parameters cannot borrow a previous
+				// projection. Their narrowed brand is still direct evidence.
+				const kind = projectedMember(node.expression, 'value') ??
+					types.nativeKind(checker.getNonNullableType(typeAt(node)));
 				if (kind) return kind;
 			}
 			const decl = symbolOf(node)?.valueDeclaration;

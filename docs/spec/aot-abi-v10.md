@@ -158,3 +158,14 @@ release, immortal records and profile identities. The layout test uses a debug
 `uvm-aot` binary. Run `node --test tests/abi-v10-layout.test.mjs tests/abi-v10-prelude.test.mjs`
 for target consistency, stale headers, leaked symbols, embedded NUL, Unicode,
 hash collisions, integer extrema and optimized inlining.
+
+## Ordered numeric view transforms
+
+A read channel of `uvm_aot_packed_windows` or `uvm_aot_packed_mix` may set
+bit `0x40` with a machine element kind (1 through 10) in the low bits. The
+runtime verifies that exact type on the live view before exposing its span.
+The flag is read-only. A destination must specify the actual packed or
+typed view kind because ordinary and clamped byte writes differ. The first
+iteration performs checked operations. Later iterations preserve source
+order even when subviews overlap. The shortest span limits the direct path.
+Rebuild the paired emitter and runtime together.

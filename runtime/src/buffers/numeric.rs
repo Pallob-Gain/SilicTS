@@ -57,6 +57,38 @@ pub(crate) fn numeric_load(version: usize, operation: usize, args: &[&Value]) ->
     }))
 }
 
+// Optional reads are relative to this view, including for subarrays. Avoid
+// converting the index or the result through a binary64 intermediate.
+pub(super) fn at(receiver: &Value, index: &Value) -> Result<Value> {
+    let target = view(receiver)?;
+    let Value::Primitive(6, bits) = index else {
+        return Err("typed view at() requires i32".into());
+    };
+    let index = bits.0 as i32;
+    let position = if index < 0 {
+        target.length.checked_sub(index.unsigned_abs() as usize)
+    } else {
+        Some(index as usize)
+    };
+    match position {
+        Some(i) if i < target.length => read_element(target, i),
+        _ => Ok(Value::Undefined),
+    }
+}
+
+pub(crate) fn numeric_element(receiver: &Value, index: usize) -> Result<Value> {
+    match receiver {
+        Value::ByteView(target) if index < target.length => read_element(target, index),
+        Value::Buffer(bytes) if index < bytes.len() => Ok(Value::from(bytes[index])),
+        _ => Err("buffer element is out of bounds".into()),
+    }
+}
+
+fn read_element(target: &View, position: usize) -> Result<Value> {
+    let kind = element_kind(target.kind).ok_or("DataView has no indexed elements")?;
+    read(target, kind, position * target.width(), true)
+}
+
 pub(super) fn element_kind(view_kind: usize) -> Option<usize> {
     Some(match view_kind {
         0 => 2,          // Int8Array

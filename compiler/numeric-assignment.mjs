@@ -544,7 +544,14 @@ function indexReductions(validator, options, groups, files, keyOf, aliases, proj
 		const receiver = storageProjection(validator, call.expression.expression);
 		const element = receiver.nativeOrigin === 'PackedArray' ? receiver.args[0] :
 			receiver.nativeOrigin || ['tuple', 'array'].includes(receiver.kind) ? types.element(receiver) : undefined;
-		if (element?.kind !== 'native') return;
+		// f64 has the checker's number shape. Accept it only with a
+		// verified Float64Array or PackedArray storage declaration.
+		if (element?.kind !== 'native') {
+			if (element?.kind !== 'number' || !['Float64Array', 'PackedArray'].includes(receiver.nativeOrigin)) return;
+			const current = callback.parameters[1];
+			if (current && ts.isIdentifier(current.name) && !current.type && !current.initializer &&
+				!current.dotDotDotToken && !ts.getJSDocType(current)) options.contexts?.set(current, 'f64');
+		}
 		const initial = options.constant(seed);
 		if (!initial) return;
 		const writes = [];

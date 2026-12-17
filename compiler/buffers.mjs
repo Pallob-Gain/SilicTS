@@ -32,7 +32,7 @@ export class BufferLanguage {
 	}
 	kind(type) { return this.types.get(type.getSymbol()); }
 	packedElement(type) {
-		return this.compiler.machine && type?.flags === ts.TypeFlags.Number
+		return type?.flags === ts.TypeFlags.Number
 			? 10 : this.compiler.primitiveLanguage.typeKind(type);
 	}
 	packedKind(type, node) {
@@ -49,9 +49,8 @@ export class BufferLanguage {
 			return this.compiler.libraryLanguage.array(item) || (kind !== undefined && kind !== 9) ||
 				(allowLength && (numericRepresentation(item).like || this.compiler.primitiveLanguage.typeKind(item)));
 		});
-		if (!supported) this.compiler.fail(node, this.compiler.machine
-			? 'Typed array sources require concrete numeric storage. Structural ArrayLike objects are unsupported.'
-			: 'PackedArray sources require an ordinary array, typed array, packed array, or ArrayBuffer; structural ArrayLike objects are unsupported');
+		if (!supported) this.compiler.fail(node,
+			'Typed array sources require concrete numeric storage. Structural ArrayLike objects are unsupported.');
 	}
 	isType(type) { return this.kind(type) !== undefined; }
 	isBinary(type) { return (type.isUnion() ? type.types : [type]).every(item => this.isType(item) || this.compiler.isSerialBufferType(item)); }
@@ -98,13 +97,10 @@ export class BufferLanguage {
 		const base = fn.register(node), index = fn.register(node), value = fn.register(node), ignored = fn.register(node);
 		fn.emit(OP.MOVE, base, result);
 		for (let i = 0; i < elements.length; i++) {
-			const element = this.compiler.packageVersion >= 38 ? elements[i] : unwrap(elements[i]);
+			const element = elements[i];
 			fn.assertType(element, 'number');
-			fn.emit(OP.CONST, index, this.compiler.constant(this.compiler.machine ? { primitive: 6, bits: String(i) } : i, node));
-			const folded = primitiveKind && !this.compiler.machine ? this.compiler.primitiveLanguage.constantValue(element, primitiveKind) : undefined;
-			if (folded !== undefined) fn.emit(OP.CONST, value, this.compiler.constant(folded, element));
-			else if (!this.compiler.machine && !primitiveKind && ts.isNumericLiteral(element)) fn.emit(OP.CONST, value, this.compiler.constant(Number(element.text), element));
-			else fn.emit(OP.MOVE, value, fn.expression(element, primitiveKind));
+			fn.emit(OP.CONST, index, this.compiler.constant({ primitive: 6, bits: String(i) }, node));
+			fn.emit(OP.MOVE, value, fn.expression(element, primitiveKind));
 			fn.emit(OP.BUFFER_OP, ignored, 8, (3 << 16) | base);
 		}
 		return result;
@@ -136,12 +132,11 @@ export class BufferLanguage {
 			if (kind === 9 || args.length !== 1) fn.fail(node, 'Typed array literals require one constructor argument');
 			return this.literal(fn, unwrap(args[0]), kind);
 		}
-		if (this.compiler.machine && kind < 9 && args[0]) this.packedSource(args[0], true);
-		if(!this.compiler.machine&&args[0]&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
+		if (kind < 9 && args[0]) this.packedSource(args[0], true);
 		return this.op(fn, 2, [this.constant(fn, kind, node), args[0] ? fn.expression(args[0]) : this.constant(fn, 0, node), this.value(fn, args[1]), this.value(fn, args[2])], node);
 	}
 	byteWidth(fn, width, node) {
-		return this.constant(fn, this.compiler.machine ? { primitive: 6, bits: String(width) } : width, node);
+		return this.constant(fn, { primitive: 6, bits: String(width) }, node);
 	}
 	property(fn, node) {
 		if (!ts.isPropertyAccessExpression(node)) return undefined;
@@ -170,36 +165,17 @@ export class BufferLanguage {
 		if (kind === 9 || kind === 11 || node.questionDotToken || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
 		if (kind === 12) this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node);
 		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
-		// A fixed unsigned index is already scalar. Keep an immutable packed
-		// receiver in its original slot until the argument window is formed,
-		// so the native loop can prove it is invariant. Mutable bindings still
-		// need a snapshot before the index or right-hand side runs.
-		const local = kind === 12 && this.compiler.packageVersion === 38 &&
-			ts.isIdentifier(node.expression) && ts.isIdentifier(node.argumentExpression) &&
-			this.compiler.primitiveLanguage.kind(node.argumentExpression) === 5 && fn.local(node.expression);
-		const direct = local && !local.cell && !local.mutable && local.register !== undefined;
-		const ref = [direct ? local.register : fn.expression(node.expression), fn.expression(node.argumentExpression)];
+		// Snapshot the receiver before evaluating an index with side effects.
+		const ref = [fn.expression(node.expression), fn.expression(node.argumentExpression)];
 		ref.viewKind = kind;
 		return ref;
 	}
-	// Keep the existing contiguous argument window and AOT scalar reload.
-	// Only read-only inline callbacks share the regular indexed access path.
 	indexRead(fn, ref, node) {
-		if (this.compiler.machine) return this.compiler.machine.viewRead(fn, node, ref[0], ref[1]);
-		const typed = this.compiler.packageVersion === 38;
-		// Preserve the common byte and exact packed selectors. For other
-		// numeric views keep the width hint through register allocation.
-		const hint = ref.viewKind === 0 || (ref.viewKind >= 3 && ref.viewKind <= 8);
-		const value = this.op(fn, typed ? (hint ? 38 + ref.viewKind : 36) : 7, ref, node);
-		if (typed) {
-			const access = unwrap(node);
-			fn.checkScalarRead(access, value, this.compiler.checker.getTypeAtLocation(access.expression), true);
-		}
-		return value;
+		return this.compiler.machine.viewRead(fn, node, ref[0], ref[1]);
 	}
 	indexWrite(fn, ref, value, node) {
 		const op = ref.viewKind <= 8 ? 47 + ref.viewKind : ref.viewKind === 10 ? 57 : 37;
-		return this.op(fn, this.compiler.packageVersion >= 38 ? op : 8, [...ref, value], node);
+		return this.op(fn, op, [...ref, value], node);
 	}
 	index(fn, node) { const ref = this.reference(fn, node); return ref ? this.indexRead(fn, ref, node) : undefined; }
 	update(fn, node) {
@@ -229,7 +205,7 @@ export class BufferLanguage {
 			fn.emit(compounds.get(kind), value, old, right);
 		}
 		const written = this.indexWrite(fn, ref, value, node);
-		return this.compiler.machine && ref.viewKind === 2 ? written : value;
+		return ref.viewKind === 2 ? written : value;
 	}
 	call(fn, node) {
 		const expression = unwrap(node.expression);
@@ -243,8 +219,7 @@ export class BufferLanguage {
 				if (name === 'of') { this.args(fn, node, 0, 65535); return this.literal(fn, node, staticKind, node.arguments); }
 				const args = this.args(fn, node, 1, 1);
 				if (ts.isArrayLiteralExpression(unwrap(args[0]))) return this.literal(fn, unwrap(args[0]), staticKind);
-				if (this.compiler.machine) this.packedSource(args[0]);
-				if(!this.compiler.machine&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(args[0])))fn.fail(node,'Dynamic ordinary array sources for typed arrays are unsupported; use an array literal or a typed array');
+				this.packedSource(args[0]);
 				return this.op(fn, 2, [this.constant(fn, staticKind, node), fn.expression(args[0]), this.constant(fn, null, node), this.constant(fn, null, node)], node);
 			}
 			if (staticKind !== 10) fn.fail(node, `Unsupported ${names[staticKind]}.${name} operation`);
@@ -266,7 +241,7 @@ export class BufferLanguage {
 		this.use(fn, node);
 		if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
 		const object = fn.expression(expression.expression);
-		if (this.compiler.machine && (kind < 9 || kind === 12) &&
+		if ((kind < 9 || kind === 12) &&
 			(name === 'includes' || name === 'indexOf' || name === 'lastIndexOf')) {
 			const args = this.args(fn, node, 1, 2);
 			// Keep the original needle kind and distinguish omitted fromIndex.
@@ -281,10 +256,10 @@ export class BufferLanguage {
 				const args = this.args(fn, node, kind === 9 ? (write ? 2 : 1) : (write ? 1 : 0), kind === 9 ? (write ? 3 : 2) : (write ? 2 : 1));
 				const valueIndex = kind === 10 ? 0 : 1;
 				const registers = args.map((argument, index) => fn.expression(argument, write && index === valueIndex ? primitiveKind : 0));
-				const offset = registers[kind === 10 && write ? 1 : 0] ?? this.constant(fn, this.compiler.machine ? { primitive: 6, bits: '0' } : 0, node);
+				const offset = registers[kind === 10 && write ? 1 : 0] ?? this.constant(fn, { primitive: 6, bits: '0' }, node);
 				const endian = kind === 10 ? this.constant(fn, exact[3] === 'LE', node) : registers[write ? 2 : 1] ?? this.constant(fn, false, node);
-				if (this.compiler.machine && !write) return this.compiler.machine.viewRead(fn, node, object, offset, endian);
-				return this.op(fn, write ? 33 : 32, [object, this.constant(fn, primitiveKind, node), offset, ...(write ? [registers[valueIndex]] : []), endian], node);
+				if (!write) return this.compiler.machine.viewRead(fn, node, object, offset, endian);
+				return this.op(fn, 33, [object, this.constant(fn, primitiveKind, node), offset, registers[valueIndex], endian], node);
 			}
 			const match = kind === 9 ? /^(get|set)(Int8|Uint8|Int16|Uint16|Int32|Uint32|Float32|Float64)$/.exec(name) : /^(read|write)(UInt8|Uint8|Int8|UInt16|Uint16|Int16|UInt32|Uint32|Int32|Float|Double)(LE|BE)?$/.exec(name);
 			if (match) {
@@ -292,11 +267,11 @@ export class BufferLanguage {
 				if (kind === 10 && ((width > 1 && !match[3]) || (width === 1 && match[3]))) fn.fail(node, 'Numeric Buffer methods require the appropriate LE/BE suffix');
 				const args = this.args(fn, node, kind === 9 ? (write ? 2 : 1) : (write ? 1 : 0), kind === 9 ? (write ? 3 : 2) : (write ? 2 : 1));
 				const registers = args.map(arg => fn.expression(arg));
-				const offset = registers[kind === 10 && write ? 1 : 0] ?? this.constant(fn, this.compiler.machine ? { primitive: 6, bits: '0' } : 0, node);
+				const offset = registers[kind === 10 && write ? 1 : 0] ?? this.constant(fn, { primitive: 6, bits: '0' }, node);
 				const value = write ? registers[kind === 10 ? 0 : 1] : undefined;
 				const endian = kind === 10 ? this.constant(fn, match[3] === 'LE', node) : (registers[write ? 2 : 1] ?? this.constant(fn, false, node));
-				if (this.compiler.machine && !write) return this.compiler.machine.viewRead(fn, node, object, offset, endian);
-				return this.op(fn, write ? 27 : 26, [object, this.constant(fn, numeric, node), offset, ...(write ? [value] : []), endian], node);
+				if (!write) return this.compiler.machine.viewRead(fn, node, object, offset, endian);
+				return this.op(fn, 27, [object, this.constant(fn, numeric, node), offset, value, endian], node);
 			}
 		}
 		if (kind === 11) {
@@ -318,7 +293,7 @@ export class BufferLanguage {
 		if (name === 'set') {
 			const args = this.args(fn, node, 1, 2), primitiveKind = this.packedKind(this.compiler.checker.getTypeAtLocation(expression.expression), node);
 			if (primitiveKind) this.packedSource(args[0]);
-			if (this.compiler.machine && (kind < 9 || kind === 12)) {
+			if ((kind < 9 || kind === 12)) {
 				if (!primitiveKind) this.packedSource(args[0]);
 				const source = unwrap(args[0]);
 				const input = ts.isArrayLiteralExpression(source)
@@ -336,16 +311,9 @@ export class BufferLanguage {
 			return this.op(fn, 22, [object, values[0], offset, length, encoding], node);
 		}
 		if (name === 'at') {
-			const args = this.args(fn, node, 0, 1), library = this.compiler.libraryLanguage;
-			const raw = args.length ? fn.expression(args[0]) : this.constant(fn, 0, node);
-			const index = library.op(fn, 35, [raw], node, false);
-			const result = this.op(fn, 30, [object, index], node), absent = fn.register(node);
-			// Older selector 30 uses null for absence; the source API returns undefined.
-			fn.emit(OP.EQ, absent, result, this.constant(fn, null, node));
-			const present = fn.emit(OP.JUMP_FALSE, absent);
-			fn.emit(OP.CONST, result, this.compiler.constant(undefined, node));
-			fn.patch(present);
-			return result;
+			const [arg] = this.args(fn, node, 0, 1);
+			const index = arg ? fn.expression(arg, 6) : this.constant(fn, { primitive: 6, bits: '0' }, node);
+			return this.op(fn, 30, [object, index], node);
 		}
 		const operations = { slice: [9, 0, 2], subarray: [10, 0, 2], copyWithin: [13, 2, 3], reverse: [14, 0, 0], ...(kind === 10 ? { copy: [23, 1, 4], equals: [24, 1, 1], compare: [25, 1, 1] } : {}) };
 		const operation = operations[name];

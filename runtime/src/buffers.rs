@@ -5,7 +5,7 @@ use std::cell::{Ref, RefCell};
 use std::rc::{Rc, Weak};
 
 mod numeric;
-pub(super) use numeric::numeric_load;
+pub(super) use numeric::{numeric_element, numeric_load};
 mod numeric_copy;
 pub(super) use numeric_copy::numeric_store;
 
@@ -406,19 +406,7 @@ impl Registry {
             5 => Ok(Value::Number(view(args[0])?.offset as f64)),
             6 => Ok(Value::ArrayBuffer(view(args[0])?.backing.clone())),
             7 | 36 | 38..=46 => read_index(args[0], args[1], op != 7),
-            30 => {
-                let source = view(args[0])?;
-                indexed(source)?;
-                let mut n = number(1)?;
-                n = if n.is_nan() { 0.0 } else { n.trunc() };
-                if n < 0.0 {
-                    n += source.length as f64;
-                }
-                if !n.is_finite() || n.fract() != 0.0 || n < 0.0 || n >= source.length as f64 {
-                    return Ok(Value::Null);
-                }
-                get(source, n as usize)
-            }
+            30 => numeric::at(args[0], args[1]),
             8 | 37 | 47..=55 | 57 => {
                 let target = view(args[0])?;
                 let index = indexed_position(args[1], target.length, op != 8)?;
@@ -729,7 +717,7 @@ impl Registry {
                 target.backing.bytes.borrow_mut()
                     [target.offset + offset..target.offset + offset + count]
                     .copy_from_slice(&data[..count]);
-                Ok(Value::Number(count as f64))
+                Ok(Value::from(count as i32))
             }
             23 => {
                 let source = buffer(args[0])?;
@@ -758,7 +746,7 @@ impl Registry {
                             );
                     }
                 }
-                Ok(Value::Number(count as f64))
+                Ok(Value::from(count as i32))
             }
             24 | 25 => {
                 byte_array(args[0])?;
@@ -768,11 +756,7 @@ impl Registry {
                 if op == 24 {
                     Ok(Value::Bool(a.as_ref() == b.as_ref()))
                 } else {
-                    Ok(Value::Number(match a.as_ref().cmp(b.as_ref()) {
-                        std::cmp::Ordering::Less => -1.0,
-                        std::cmp::Ordering::Equal => 0.0,
-                        std::cmp::Ordering::Greater => 1.0,
-                    }))
+                    Ok(Value::from(a.as_ref().cmp(b.as_ref()) as i32))
                 }
             }
             26 => read_numeric(args[0], args[1], args[2], args[3]),
@@ -804,7 +788,7 @@ impl Registry {
                     little,
                 );
                 Ok(if target.kind == 10 {
-                    Value::Number((offset + width) as f64)
+                    Value::from((offset + width) as i32)
                 } else {
                     Value::Null
                 })
@@ -887,7 +871,7 @@ impl Registry {
                         little,
                     );
                     Ok(if target.kind == 10 {
-                        Value::Number((offset + width) as f64)
+                        Value::from((offset + width) as i32)
                     } else {
                         Value::Undefined
                     })
@@ -1113,13 +1097,15 @@ fn packed_spans<const N: usize>(
     let mut addresses = [std::ptr::null_mut(); N];
     let mut lengths = [0; N];
     for (i, v) in views.iter().enumerate() {
-        use crate::aot::{TRANSFORM_BYTE, TRANSFORM_NUMERIC};
+        use crate::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
         let matches = match kinds as u8 {
             // These share byte loads, but their writes differ. A broad
             // hint can never authorize a store or DataView indexing.
             TRANSFORM_BYTE => i + 1 < N && matches!(v.kind, 1 | 2 | 10),
             tag if tag & TRANSFORM_NUMERIC != 0 =>
                 matches!(v.kind, 0..=8 | 10) && v.kind == usize::from(tag & !TRANSFORM_NUMERIC),
+            tag if tag & TRANSFORM_MACHINE != 0 =>
+                i + 1 < N && numeric::element_kind(v.kind) == Some(usize::from(tag & !TRANSFORM_MACHINE)),
             tag => primitive_kind(v.kind) == Some(tag),
         };
         if v.length == 0 || !matches { return None; }
@@ -1675,7 +1661,7 @@ mod tests {
 
     #[test]
     fn transform_windows_validate_numeric_kinds_and_only_share_byte_reads() {
-        use crate::aot::{TRANSFORM_BYTE, TRANSFORM_NUMERIC};
+        use crate::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
         let mut registry = Registry::default();
         let bytes = invoke(&mut registry, 0, &[n(32)]);
         let src = array(&mut registry, 2, bytes.clone(), 2, 10);
@@ -1696,6 +1682,14 @@ mod tests {
         assert!(packed_windows(&src, &dst, byte | (numeric(3) << 8)).is_none());
         assert!(packed_windows(&src, &dst, byte | (3 << 8)).is_none());
         assert!(packed_windows(&packed, &dst, numeric(6) | (numeric(4) << 8)).is_none());
+        let machine = |tag: u8| u32::from(TRANSFORM_MACHINE | tag);
+        let output = numeric(4) << 8;
+        assert!(packed_windows(&src, &dst, machine(1) | output).is_some());
+        assert!(packed_windows(&packed, &dst, machine(5) | output).is_some());
+        assert!(packed_windows(&packed, &dst, machine(6) | output).is_none());
+        assert!(packed_windows(&src, &dst, machine(1) | (machine(3) << 8)).is_none());
+        assert!(packed_windows(&src, &dst, machine(0x21) | output).is_none());
+        assert!(packed_windows(&src, &dst, machine(TRANSFORM_NUMERIC | 1) | output).is_none());
     }
 
     #[test]
@@ -1775,12 +1769,12 @@ mod tests {
         }
         // The exempt operations really need no budget: a zero budget works.
         let wrote = invoke(&mut registry, 27, &[buffer.clone(), n(3), n(2), n(513), Value::Bool(true)]);
-        assert!(matches!(wrote, Value::Number(value) if value == 4.0));
+        assert_eq!(wrote, Value::from(4i32));
         let read = invoke(&mut registry, 26, &[buffer.clone(), n(3), n(2), Value::Bool(true)]);
         assert!(matches!(read, Value::Number(value) if value == 513.0));
         let other = invoke(&mut registry, 17, &[n(8), Value::Null, Value::Null]);
         assert!(matches!(invoke(&mut registry, 24, &[buffer.clone(), other.clone()]), Value::Bool(false)));
-        assert!(matches!(invoke(&mut registry, 25, &[buffer.clone(), other]), Value::Number(value) if value == 1.0));
+        assert_eq!(invoke(&mut registry, 25, &[buffer.clone(), other]), Value::from(1i32));
     }
 
     #[test]
@@ -1856,7 +1850,7 @@ mod tests {
         assert_eq!(registry.operation(37, &[&target, &wide, &n(8)], 0).unwrap_err(), expected);
         assert!(registry.operation(7, &[&target, &wide], 0).unwrap_err().contains("precision loss"));
         assert_eq!(invoke(&mut registry, 7, &[target.clone(), invalid.clone()]), Value::Null);
-        assert_eq!(invoke(&mut registry, 30, &[target.clone(), invalid.clone()]), Value::Null);
+        assert_eq!(invoke(&mut registry, 30, &[target.clone(), Value::from(2i32)]), Value::Undefined);
         invoke(&mut registry, 8, &[target.clone(), invalid, n(99)]);
         assert_eq!(invoke(&mut registry, 36, &[target, index]), n(17));
     }

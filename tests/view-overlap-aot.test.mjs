@@ -91,11 +91,11 @@ test('typed transforms share exact bounds and preserve byte aliasing and clamped
 		assert.match(ir, /%view_raw_\d+ = load i16,/);
 		assert.match(ir, /%view_raw_\d+ = load float,/);
 		assert.match(ir, /store double %write_in_/);
-		assert.match(ir, /%whole_\d+ = fcmp oeq/);
+		assert.match(ir, /%halfway_\d+ = fcmp oeq float/);
 	}));
 
 test('a second mapper use keeps captures live and expansion stays bounded', () => {
-	const names = source => compileSourceArtifact(source, { fileName: 'pair.ts', packageVersion: 38 })
+	const names = source => compileSourceArtifact(source, { fileName: 'pair.ts' })
 		.sourceMap.functions.map(f => f.name).filter(name => name.startsWith('callback_'));
 	assert.deepEqual(names(fixture), []);
 	const thirdUse = fixture.replace('const right = second.map(scale);',

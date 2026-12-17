@@ -13,29 +13,33 @@ const samples = new PackedArray<f32>([0.25, 0.5, 0.75]);
 
 All twelve native numeric types are supported. `usize`/`isize` use the package
 target's size, including in the simulator. Current targets use little-endian
-element storage. Index reads return the exact primitive type. Integer stores and
-cross-kind copies perform checked conversions; arithmetic wraps at its declared
-width. The existing JavaScript typed arrays keep their established conversion
-rules.
+element storage. The payload of a `PackedArray<u16>(100)` uses 200 consecutive
+bytes. A view and its backing also have a fixed management cost. A packed
+element carries no per-element type tag. The compiler knows its stride from
+the element type.
 
-Indexed reads and writes with `u8`, `i8`, `u16`, `i16`, `u32`, or `i32` indices
-use integer bounds checks directly, avoiding a double-precision conversion on
-the MCU. `usize`/`isize` use this path when the selected target lowers them to
-32 bits. Negative and out-of-range behavior is unchanged. `number`, `f32`,
-`f64`, `u64`, and `i64` indices retain the existing checked Number boundary,
-including rejection of wide integers that cannot be represented exactly.
+UVM39 keeps all integer index bits until the bounds check. A negative or
+out-of-range bracket access traps. Use `.at(-1)` for the last element and
+`.at(i)` when a missing element should give `undefined`. Reads, including
+iterator values, preserve the element type. Keys and byte counts are `int`.
+
+Implicit integer stores wrap to the destination width. Floating inputs to
+integer storage truncate toward zero and clamp to the range, with NaN
+becoming zero. An explicit conversion such as `u8(x)` checks the range.
+`Uint8ClampedArray` uses its own nearest-even rounding. See the
+[numeric conversion guide](numeric-types.md).
 
 Construct from a length, supported numeric array/view, or an `ArrayBuffer` with
 an aligned byte offset and optional element count. `subarray` aliases its backing;
 `slice` copies. Properties include `length`, `byteLength`, `byteOffset`, `buffer`,
 and `BYTES_PER_ELEMENT`. Supported operations are indexing, `at`, `set`, `fill`,
-`copyWithin`, `reverse`, `join`, `toString`, and built-in iteration. Callback
-methods on packed arrays are separate from ordinary `Array.map` support.
+`copyWithin`, `reverse`, `join`, `toString`, `includes`, `indexOf`,
+`lastIndexOf`, built-in iteration and the callback methods below.
 
-Buffers retain existing allocation bounds: one backing at most 1 MiB and combined
-managed payload at most 4 MiB. A board may run out of physical memory earlier.
-Aliases charge their backing once. Thread transfer copies bytes and element kind;
-it does not share a mutable backing between execution owners.
+One backing can hold up to 1 MiB, with up to 4 MiB of combined managed
+payload. A board may run out of physical memory earlier. Aliases charge the
+backing once. Sending a packed array across a thread boundary copies its
+bytes and preserves the element kind. The receiver owns its mutable copy.
 
 ## Exact 64-bit fields
 
@@ -52,14 +56,14 @@ const restored: u64 = view.getU64(0, true);
 ```
 
 Buffer supplies `readUInt64LE/BE`, `readInt64LE/BE`, and matching `write` methods.
-DataView supplies `getU64`, `getI64`, `setU64`, `setI64`; its optional endian flag
-defaults to false (big endian). These are SilicTS primitive APIs, not JavaScript
-BigInt methods. Bounds and conversion failures retain the runtime's fatal-error
-policy. Values never round through `number`.
+DataView supplies `getU64`, `getI64`, `setU64` and `setI64`. Its optional
+endian flag defaults to false (big endian). These APIs preserve the full
+64 bits. Buffer writes return the next byte offset as an `int`. DataView
+setters return `void`.
 
 See [the example](../examples/packed-memory/main.ts),
 [conformance tests](../tests/packed-memory.test.mjs), and
-[package v25](spec/package-v25.md). Exact C/C++ calls use
+[package v39](spec/package-v39.md). Exact C/C++ calls use
 [native-library ABI2](spec/native-library-abi-v2.md).
 
 
@@ -67,8 +71,8 @@ See [the example](../examples/packed-memory/main.ts),
 
 Typed arrays and `PackedArray<T>` support `map`, `filter`, and `reduce`.
 `map` and `filter` return independent storage with the source element kind.
-`PackedArray` stores remain checked and preserve exact 64-bit values; ordinary
-JavaScript typed arrays retain their normal conversion and rounding rules.
+A mapped result uses the destination's numeric conversions. Explicit
+64-bit operations preserve all integer bits.
 
 ```ts
 const input = new PackedArray<f32>([1, 2, 3]);
@@ -77,8 +81,9 @@ const selected = doubled.filter(value => value > 2);
 const sum = selected.reduce((total, value) => total + value, f32(0));
 ```
 
-The compiler emits bounded ordinary loops. Small expression-only numeric arrows
-can be lowered directly into the loop. Other callbacks use the normal function
+The compiler emits bounded ordinary loops. Small numeric arrows, including
+short blocks with read-only local variables and eligible named mappers,
+can run directly inside the loop. Other callbacks use the normal function
 call path, including native specialization when its guards succeed. Captured
 mutations, receiver binding, exceptions and explicit instruction budgets retain
 the same execution semantics. The length is captured once; each source element

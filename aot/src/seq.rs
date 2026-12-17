@@ -6,7 +6,7 @@ use super::{Analysis, Kind};
 use crate::ir::{Function, Operation, Program};
 use crate::values::{reads, writes};
 use std::fmt::Write;
-use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_NUMERIC};
+use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
 
 fn target(operation: Operation) -> Option<usize> {
     match operation {
@@ -1140,10 +1140,32 @@ struct Transform {
     second: Option<Channel>,
     store: usize,
     output_kind: Kind,
+    machine: bool,
     shared_index: bool,
 }
 
 impl Transform {
+    // A machine store already carries the post-conversion scalar except for
+    // Uint8ClampedArray. Require an exact match before emitting a raw store.
+    // The runtime still validates the actual destination view at acquisition.
+    fn machine_output(code: usize, kind: Kind) -> Option<u8> {
+        let tag = match kind {
+            Kind::Primitive(tag @ 1..=9) => tag,
+            Kind::Number => 10,
+            _ => return None,
+        };
+        match code {
+            37 => Some(tag),
+            49 => Some(TRANSFORM_NUMERIC | 2),
+            47..=55 | 57 => {
+                let view = code - 47;
+                let expected = [2, 1, 1, 4, 3, 6, 5, 9, 10, 0, 1][view];
+                (expected == tag).then_some(TRANSFORM_NUMERIC | view as u8)
+            }
+            _ => None,
+        }
+    }
+
     fn sites(self) -> impl Iterator<Item = usize> {
         [Some(self.first.pc), self.second.map(|s| s.pc), Some(self.store)].into_iter().flatten()
     }
@@ -1776,10 +1798,16 @@ impl Read {
         let output = put & 0xffff;
         let value = output + 2;
         let output_kind = a.kinds[value];
-        let written = match (code, output_kind) {
-            (37, Kind::Primitive(tag)) => tag,
-            (47..=55 | 57, Kind::Number | Kind::UInt32) => TRANSFORM_NUMERIC | (code - 47) as u8,
-            _ => return None,
+        let machine = f.bindings.machine_numbers;
+        let written = if machine {
+            if cfg!(target_endian = "big") { return None; }
+            Transform::machine_output(code, output_kind)?
+        } else {
+            match (code, output_kind) {
+                (37, Kind::Primitive(tag)) => tag,
+                (47..=55 | 57, Kind::Number | Kind::UInt32) => TRANSFORM_NUMERIC | (code - 47) as u8,
+                _ => return None,
+            }
         };
         if a.dirty_at[store].iter().any(|&r| r != output + 1 && r != value) { return None; }
 
@@ -1788,7 +1816,19 @@ impl Read {
         for effect in &effects[..effects.len() - 1] {
             let pc = effect.pc;
             match effect.operation {
-                V { opcode: 54, a: item, b: code @ (36 | 38..=46), c: get } => {
+                V { opcode: 54, a: item, b: code @ 58..=67, c: get } if machine => {
+                    // UVM39 encodes the checked result in the load itself.
+                    // The following instruction can already stage the next read.
+                    let input = get & 0xffff;
+                    if channels.len() >= 2 || pc < earliest || pc + 4 > store
+                        || super::machine_read_kind(54, code, get) != Some(a.kinds[item])
+                        || a.dirty_at[pc].iter().any(|&r| r != input + 1)
+                    { return None; }
+                    let tag = TRANSFORM_MACHINE | (code - 57) as u8;
+                    channels.push(Channel { pc, receiver: input, destination: item, tag });
+                    earliest = pc + 3;
+                }
+                V { opcode: 54, a: item, b: code @ (36 | 38..=46), c: get } if !machine => {
                     if channels.len() >= 2 || pc < earliest || pc + 5 > store || get >> 16 != 2 { return None; }
                     let input = get & 0xffff;
                     let &(checked, tag) = a.read_checks.get(&(pc + 1))?;
@@ -1855,6 +1895,7 @@ impl Read {
             { return None; }
         }
         let rebound = binds_result(f, end, ignored, result);
+        let mut used = [false; 2];
         for block in &f.blocks {
             let pc = block.pc;
             if let Some(to) = target(block.operation) {
@@ -1869,6 +1910,9 @@ impl Read {
             }
             let mut invalid = false;
             reads(block.operation, |r| {
+                for (i, ch) in channels[..channels.len() - 1].iter().enumerate() {
+                    used[i] |= r == ch.destination;
+                }
                 invalid |= r == ignored && pc >= start && (!rebound || pc <= end)
                     || owners.iter().any(|&(s, alias, _, copy)| r == s && alias.is_some() && pc != copy)
                     || channels.iter().any(|c| (r == c.receiver || r == c.receiver + 1) && pc != c.pc
@@ -1877,6 +1921,7 @@ impl Read {
             });
             if invalid { return None; }
         }
+        if machine && (!used[0] || second.is_some() && !used[1]) { return None; }
 
         // A branch-free transform can share a single bounds predicate when
         // every index is a bit-preserving copy of the same loop-head value.
@@ -1896,7 +1941,7 @@ impl Read {
         };
         let shared_index = origin(&first).is_some_and(|index|
             channels[1..].iter().all(|channel| origin(channel) == Some(index)));
-        let group = Transform { first, second, store, output_kind, shared_index };
+        let group = Transform { first, second, store, output_kind, machine, shared_index };
 
         // Preserve the smaller independent leases for a proven fresh output.
         // A borrowed window, including a differently sized subview of the
@@ -1912,7 +1957,7 @@ impl Read {
             matches!(op(length), V { opcode: 55, b: 35, .. } | V { opcode: 0, .. }).then_some(())
         };
 
-        let independent = first.tag < TRANSFORM_NUMERIC && written < TRANSFORM_NUMERIC
+        let independent = !machine && first.tag < TRANSFORM_NUMERIC && written < TRANSFORM_NUMERIC
             && group.second.is_none() && aliases.is_empty() && source < f.arity
             && result >= f.arity && fresh().is_some() && matches!(op(first.pc - 2), V { opcode: 3, .. })
             && matches!(op(store - 3), V { opcode: 3, .. })
@@ -2415,6 +2460,52 @@ impl Read {
         })
     }
 
+    fn emit_machine_store(out: &mut String, pc: usize, src: usize, tag: u8, kind: Kind) {
+        let ty = kind.llvm();
+        writeln!(out, "  %write_in_{pc} = load {ty}, ptr %r{src}").unwrap();
+        let (width, value) = if tag != (TRANSFORM_NUMERIC | 2) || kind == Kind::Primitive(1) {
+            (ty, format!("%write_in_{pc}"))
+        } else if matches!(kind, Kind::Number | Kind::Primitive(9)) {
+            // Bound the conversion first, including NaN -> 0. Integers in
+            // [0, 255] and their half-way points are exact even in f32.
+            // Match round_ties_even without f64 promotion or an out-of-range
+            // fptoui, which would produce poison even for a finite input.
+            writeln!(out, "  %positive_{pc} = fcmp ogt {ty} %write_in_{pc}, 0.000000e+00
+  %low_{pc} = select i1 %positive_{pc}, {ty} %write_in_{pc}, {ty} 0.000000e+00
+  %below_{pc} = fcmp olt {ty} %low_{pc}, 2.550000e+02
+  %bounded_{pc} = select i1 %below_{pc}, {ty} %low_{pc}, {ty} 2.550000e+02
+  %whole_{pc} = fptoui {ty} %bounded_{pc} to i32
+  %base_{pc} = uitofp i32 %whole_{pc} to {ty}
+  %middle_{pc} = fadd {ty} %base_{pc}, 5.000000e-01
+  %above_{pc} = fcmp ogt {ty} %bounded_{pc}, %middle_{pc}
+  %halfway_{pc} = fcmp oeq {ty} %bounded_{pc}, %middle_{pc}
+  %odd_{pc} = trunc i32 %whole_{pc} to i1
+  %tie_up_{pc} = and i1 %halfway_{pc}, %odd_{pc}
+  %increment_{pc} = or i1 %above_{pc}, %tie_up_{pc}
+  %step_{pc} = zext i1 %increment_{pc} to i32
+  %rounded_{pc} = add i32 %whole_{pc}, %step_{pc}
+  %byte_out_{pc} = trunc i32 %rounded_{pc} to i8").unwrap();
+            ("i8", format!("%byte_out_{pc}"))
+        } else {
+            let Kind::Primitive(k) = kind else { unreachable!() };
+            let positive = if crate::primitive::signed(k) {
+                writeln!(out, "  %negative_{pc} = icmp slt {ty} %write_in_{pc}, 0
+  %low_{pc} = select i1 %negative_{pc}, {ty} 0, {ty} %write_in_{pc}").unwrap();
+                format!("%low_{pc}")
+            } else { format!("%write_in_{pc}") };
+            if ty == "i8" {
+                ("i8", positive)
+            } else {
+                writeln!(out, "  %above_{pc} = icmp ugt {ty} {positive}, 255
+  %bounded_{pc} = select i1 %above_{pc}, {ty} 255, {ty} {positive}
+  %byte_out_{pc} = trunc {ty} %bounded_{pc} to i8").unwrap();
+                ("i8", format!("%byte_out_{pc}"))
+            }
+        };
+        writeln!(out, "  %write_ptr_{pc} = getelementptr {width}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  store {width} {value}, ptr %write_ptr_{pc}, align 1, !noalias !2").unwrap();
+    }
+
     fn emit_view_store(out: &mut String, pc: usize, src: usize, view: usize, kind: Kind) {
         let ty = kind.llvm();
         writeln!(out, "  %write_in_{pc} = load {ty}, ptr %r{src}").unwrap();
@@ -2537,7 +2628,7 @@ byte_load_{pc}:
             Mode::TransformRead(TRANSFORM_BYTE, ..) => Mode::Byte,
             Mode::TransformRead(tag, ..) if tag & TRANSFORM_NUMERIC != 0 =>
                 Mode::Numeric(usize::from(tag & !TRANSFORM_NUMERIC)),
-            Mode::TransformStore(tag, _, group) if tag & TRANSFORM_NUMERIC != 0 =>
+            Mode::TransformStore(tag, _, group) if !group.machine && tag & TRANSFORM_NUMERIC != 0 =>
                 Mode::ViewStore(usize::from(tag & !TRANSFORM_NUMERIC), group.output_kind),
             other => other,
         };
@@ -2572,6 +2663,14 @@ byte_load_{pc}:
   store double %view_num_{pc}, ptr %r{destination}").unwrap();
                 }
             }
+            Mode::TransformRead(tag, _, group) if group.machine => {
+                let ty = crate::primitive::llvm(tag & !TRANSFORM_MACHINE);
+                writeln!(out, "  %view_ptr_{pc} = getelementptr {ty}, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %view_raw_{pc} = load {ty}, ptr %view_ptr_{pc}, align 1, !noalias !2
+  store {ty} %view_raw_{pc}, ptr %r{destination}").unwrap();
+            }
+            Mode::TransformStore(tag, _, group) if group.machine =>
+                Self::emit_machine_store(out, pc, destination, tag, group.output_kind),
             Mode::TransformStore(tag, _, _) => Self::emit_view_store(out, pc, destination, 10 + usize::from(tag), Kind::Primitive(tag)),
             Mode::MachineList(tag) => {
                 // PrimitiveList uses one native u64 per element, including

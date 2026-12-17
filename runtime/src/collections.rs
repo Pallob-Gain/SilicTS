@@ -849,10 +849,10 @@ impl values::Registry {
                     let value = array.items[index].as_ref().unwrap_or(&Value::Undefined);
                     self.check_growth(if mode == 1 { 0 } else { value.string_bytes() }, other)?;
                     let value = if mode == 1 {
-                        Value::Number(index as f64)
+                        Value::from(index as i32)
                     } else if mode == 3 {
                         self.new_array(
-                            vec![Some(Value::Number(index as f64)), Some(value.clone())],
+                            vec![Some(Value::from(index as i32)), Some(value.clone())],
                             other,
                         )?
                     } else {
@@ -868,12 +868,12 @@ impl values::Registry {
             Value::Frozen(frozen) => {
                 if index < frozen.len().unwrap_or(0) {
                     let value = if mode == 1 {
-                        Value::Number(index as f64)
+                        Value::from(index as i32)
                     } else {
                         let item = frozen.item(index);
                         self.check_growth(item.string_bytes(), other)?;
                         if mode == 3 {
-                            self.new_array(vec![Some(Value::Number(index as f64)), Some(item)], other)?
+                            self.new_array(vec![Some(Value::from(index as i32)), Some(item)], other)?
                         } else {
                             item
                         }
@@ -899,13 +899,17 @@ impl values::Registry {
             }
             Value::ByteView(_) | Value::Buffer(_) => {
                 if index < buffers::element_length(source)? {
-                    let value = buffers::element(source, index)?;
+                    // Keys never read the backing. Values and entries must use
+                    // the same numeric representation as an indexed load.
                     let value = if mode == 1 {
-                        Value::Number(index as f64)
-                    } else if mode == 3 {
-                        self.new_array(vec![Some(Value::Number(index as f64)), Some(value)], other)?
+                        Value::from(index as i32)
                     } else {
-                        value
+                        let item = buffers::numeric_element(source, index)?;
+                        if mode == 3 {
+                            self.new_array(vec![Some(Value::from(index as i32)), Some(item)], other)?
+                        } else {
+                            item
+                        }
                     };
                     (Some(value), index + 1, state.next_sequence)
                 } else {
@@ -1858,15 +1862,18 @@ mod tests {
         buffers
             .operation(8, &[&view, &number(0.0), &number(7.0)], 0)
             .unwrap();
-        assert_eq!(next(&mut registry, &iterator), (number(7.0), false));
+        assert!(matches!(next(&mut registry, &iterator),
+            (Value::Primitive(1, bits), false) if bits.0 == 7));
         buffers
             .operation(8, &[&view, &number(1.0), &number(9.0)], 0)
             .unwrap();
-        assert_eq!(next(&mut registry, &iterator), (number(9.0), false));
+        assert!(matches!(next(&mut registry, &iterator),
+            (Value::Primitive(1, bits), false) if bits.0 == 9));
         assert_eq!(next(&mut registry, &iterator), (Value::Undefined, true));
         let bytes = Value::Buffer(Rc::from([2u8, 4]));
         let iterator = run(&mut registry, 173, &[bytes, number(1.0)]);
-        assert_eq!(next(&mut registry, &iterator), (number(0.0), false));
+        assert!(matches!(next(&mut registry, &iterator),
+            (Value::Primitive(6, bits), false) if bits.0 == 0));
         let backing = buffers.operation(0, &[&number(2.0)], 0).unwrap();
         let view = buffers
             .operation(2, &[&number(9.0), &backing, &Value::Null, &Value::Null], 0)
@@ -1877,6 +1884,32 @@ mod tests {
         assert!(registry
             .operation(173, &[&Value::Null, &number(0.0)], 0)
             .is_err());
+    }
+    #[test]
+    fn array_and_view_entries_preserve_machine_index_and_element_tags() {
+        let mut registry = values::Registry::default();
+        let mut buffers = buffers::Registry::default();
+        let array = run(&mut registry, 5, &[text("first")]);
+        let mut entry_value = |source: Value| {
+            let iter = run(&mut registry, 173, &[source, number(3.0)]);
+            let entry = registry.cursor::<214>(&iter, 0).unwrap();
+            let key = run(&mut registry, 1, &[entry.clone(), number(0.0)]);
+            assert!(matches!(key, Value::Primitive(6, bits) if bits.0 == 0));
+            run(&mut registry, 1, &[entry, number(1.0)])
+        };
+        assert_eq!(entry_value(array), text("first"));
+        let bytes = Value::Buffer(Rc::from([7u8]));
+        assert!(matches!(entry_value(bytes), Value::Primitive(1, bits) if bits.0 == 7));
+        let mut packed = |kind, item| {
+            let view = buffers
+                .operation(31, &[&number(kind), &number(1.0), &Value::Null, &Value::Null], 0)
+                .unwrap();
+            buffers::numeric_store(8, &[&view, &Value::from(0i32), &item]).unwrap();
+            entry_value(view)
+        };
+        let wide = (1u64 << 53) + 1;
+        assert!(matches!(packed(7.0, Value::from(wide)), Value::Primitive(7, bits) if bits.0 == wide));
+        assert!(matches!(packed(10.0, number(-0.0)), Value::Number(n) if n.to_bits() == (-0.0f64).to_bits()));
     }
     #[test]
     fn for_in_orders_keys_skips_deletions_and_masks_inherited_non_enumerable_shadows() {

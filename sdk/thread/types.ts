@@ -8,13 +8,20 @@ export type SharedScalar<N extends NativeNumeric = f32> = undefined | null | boo
  * objects. Arrays and objects are frozen once into one immutable block that receivers share.
  */
 export type SharedValue<N extends NativeNumeric = f32> = SharedScalar<N> | readonly SharedValue<N>[] | { readonly [key: string]: SharedValue<N> };
+// A concrete union lets the checker prove the identity branch of SharedData
+// and Frozen before resolving their recursive object cases. Each arm keeps
+// one invariant element kind, including the two target-sized aliases.
+type SharedPacked =
+	| PackedArray<u8> | PackedArray<u16> | PackedArray<u32> | PackedArray<u64>
+	| PackedArray<i8> | PackedArray<i16> | PackedArray<i32> | PackedArray<i64>
+	| PackedArray<usize> | PackedArray<isize> | PackedArray<f32> | PackedArray<f64>;
 /**
  * The plain-data form of T, which T is assignable to when it is shared data, including interfaces,
  * tuples and received Frozen values. Functions, Map/Set, class instances with methods and
  * capabilities map to never, so passing them fails to type-check. The runtime also rejects class
  * instances, accessors and cycles. The sender keeps its own value: sending freezes a snapshot.
  */
-export type SharedData<T> = T extends NativeNumeric ? T
+export type SharedData<T> = T extends NativeNumeric | SharedPacked ? T
 	: T extends SharedScalar<infer N> ? T
 	: T extends (...args: never[]) => infer R ? never
 	: T extends object ? { readonly [K in keyof T]: SharedData<T[K]> }
@@ -25,7 +32,7 @@ export type SharedData<T> = T extends NativeNumeric ? T
  * new value (spread or copy the parts you keep) and send or write that. Sending a received value
  * again shares its block. Byte and Date leaves are returned as fresh copies on each read.
  */
-export type Frozen<T> = T extends NativeNumeric ? T
+export type Frozen<T> = T extends NativeNumeric | SharedPacked ? T
 	: T extends SharedScalar<infer N> ? T
 	: T extends (...args: never[]) => infer R ? never
 	: T extends object ? { readonly [K in keyof T]: Frozen<T[K]> }

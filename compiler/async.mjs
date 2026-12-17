@@ -249,7 +249,7 @@ export class AsyncLanguage {
 					return true;
 				}
 			}
-			const packed = this.compiler.packageVersion === 38 && namedPackedCallback(this.compiler, declaration);
+			const packed = namedPackedCallback(this.compiler, declaration);
 			if (!packed) return false;
 			for (const entry of packed) this.packedCallbacks.set(entry.argument, entry);
 			return true;

@@ -194,8 +194,8 @@ type NativeNumeric = u8 | i8 | u16 | i16 | u32 | i32 | u64 | i64 | f32 | f64 | u
 
 /**
  * Contiguous native-width numeric storage. The concrete type argument is reified
- * by the compiler. Integer stores are checked; arithmetic retains its wrapping
- * primitive semantics. Multi-byte elements use the package target's byte order.
+ * by the compiler. Integer stores wrap, floating inputs to integer storage
+ * truncate and clamp. Multi-byte elements use the package target's byte order.
  */
 interface PackedArray<T extends NativeNumeric> extends ArrayBufferView<ArrayBuffer> {
 	readonly length: int;
@@ -205,7 +205,7 @@ interface PackedArray<T extends NativeNumeric> extends ArrayBufferView<ArrayBuff
 	includes(value: T, fromIndex?: int): boolean;
 	indexOf(value: T, fromIndex?: int): int;
 	lastIndexOf(value: T, fromIndex?: int): int;
-	/** Preserves the native element width; stores use the usual checked conversion. */
+	/** Preserves the element width and applies the destination storage conversion. */
 	map(callback: (this: void, value: T, index: int, array: PackedArray<T>) => T): PackedArray<T>;
 	map<This>(callback: (this: This, value: T, index: int, array: PackedArray<T>) => T, thisArg: This): PackedArray<T>;
 	filter(callback: (this: void, value: T, index: int, array: PackedArray<T>) => boolean): PackedArray<T>;

@@ -1477,6 +1477,10 @@ pub unsafe extern "C" fn uvm_aot_packed_window(
 /// their exact packed representation. Set this bit for a numeric view
 /// and store the view kind in the low bits, including clamped writes.
 pub const TRANSFORM_NUMERIC: u8 = 0x80;
+/// UVM39 reads identify the exact machine element, regardless of whether
+/// it comes from a PackedArray or a typed array. Never authorize a write
+/// from this flag, since ordinary and clamped u8 reads are indistinguishable.
+pub const TRANSFORM_MACHINE: u8 = 0x40;
 /// A read-only byte channel accepts Uint8, Uint8Clamped and Buffer.
 pub const TRANSFORM_BYTE: u8 = 0xff;
 

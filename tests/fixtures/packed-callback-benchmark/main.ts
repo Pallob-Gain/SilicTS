@@ -8,7 +8,7 @@ function mapped():f32 {
 }
 function looped():f32 {
  const length=u32(input.length);
- const output=new PackedArray<f32>(Number(length));
+ const output=new PackedArray<f32>(length);
  for(let i:u32=u32(0);i<length;i++)output[i]=input[i]*f32(2);
  return output[127];
 }
@@ -16,9 +16,9 @@ function reduced():f32{return input.reduce((total,value)=>total+value,f32(0));}
 function summed():f32{const length=u32(input.length);let sum=f32(0);for(let i:u32=u32(0);i<length;i++)sum=sum+input[i];return sum;}
 // Time only the work. A yield can wait for the next scheduler tick,
 // which would quantize the whole batch at millisecond boundaries.
-function round(index:number) {
+function round(index:int) {
 	let a=f32(0), b=f32(0), c=f32(0), d=f32(0);
-	let mapUs=0, loopUs=0, reduceUs=0, sumUs=0;
+	let mapUs:i64=0, loopUs:i64=0, reduceUs:i64=0, sumUs:i64=0;
 	for (let i=0; i<20; i++) {
 		const t0=timer.getMicroseconds();
 		a=a+mapped();

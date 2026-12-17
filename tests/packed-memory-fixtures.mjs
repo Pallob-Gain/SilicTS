@@ -33,7 +33,30 @@ function floats() {
 	const double=new PackedArray<f64>([16777217,1.5]);double[0]+=1;
 	console.log('floats',single.join(','),double.join(','),single.byteLength,double.byteLength);
 }
-exact();edits();iterate();signed();floats();console.log('done');
+function converted() {
+	const values=new PackedArray<u8>([256,-1,1.5,-1.2,299.5]);
+	let x=300;x+=0;values[0]=x;
+	const view=new DataView(new ArrayBuffer(8));view.setU64(0,-1);
+	console.log('converted',values.join(','),view.getU64(0));
+}
+function optional() {
+	const v=new Uint16Array([10,20,30,40]).subarray(1,3);
+	const i:i16=-2;
+	console.log('at',v.at(i)!+1,v.at(-1)!+1,v.at(-3)===undefined,v.at(2)===undefined,v.at(-2147483648)===undefined);
+	const doubles=new PackedArray<f64>([16777217,2.5]);
+	let sum:f64=0;
+	for(const x of doubles)sum+=x;
+	console.log('double',doubles.at(-2)!+1,sum);
+	const wide=new PackedArray<u64>([9007199254740993]);
+	const pair=wide.entries().next().value!;
+	const it=wide.values();
+	console.log('cursors',wide.keys().next().value!+1,it.next().value!+1);
+	let total:u64=0;
+	for(const x of wide.values())total+=x;
+	console.log('values',total);
+	console.log('wide at',wide.at(-1)!+1,pair[0]+1,pair[1]+1);
+}
+exact();edits();iterate();signed();floats();converted();optional();console.log('done');
 `;
 export const packedStorageLogs = [
 	'wide 9007199254740993 9007199254740994 0 24 8',
@@ -47,6 +70,12 @@ export const packedStorageLogs = [
 	'entry 9007199254740993',
 	'signed -9223372036854775808 -9223372036854775808 2 8 true',
 	'floats 16777216,1.5 16777218,1.5 8 16',
+	'converted 44,255,1,0,255 18446744073709551615',
+	'at 21 31 true true true',
+	'double 16777218 16777219.5',
+	'cursors 1 9007199254740994',
+	'values 9007199254740993',
+	'wide at 9007199254740994 1 9007199254740994',
 	'done',
 ];
 
@@ -66,7 +95,12 @@ function dataViews() {
 	const alias=new PackedArray<u64>(bytes.buffer,0,1);alias[0]++;
 	console.log('memory',view.getU64(0,true),bytes.readUInt64LE());
 }
-buffers();dataViews();console.log('done');
+function results() {
+	const bytes=Buffer.alloc(16);
+	console.log('results',bytes.writeUInt64LE(9007199254740993)+1,bytes.writeUInt8(1,0)+2,
+		bytes.compare(bytes)+1,bytes.copy(bytes)+3,bytes.write('abc')+2);
+}
+buffers();dataViews();results();console.log('done');
 `;
 export const exactAccessLogs = [
 	'ends 8 16',
@@ -75,6 +109,7 @@ export const exactAccessLogs = [
 	'stored 81985529216486895',
 	'data efcdab8967452301fffffffffffffffe 81985529216486895 -2',
 	'memory 81985529216486896 81985529216486896',
+	'results 9 3 1 19 5',
 	'done',
 ];
 

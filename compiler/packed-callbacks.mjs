@@ -12,12 +12,11 @@ const isElementView = kind => kind < 9 || kind === 10 || kind === 12;
 function inlineBody(compiler, literal, reduce, channel = false) {
 	if (!ts.isArrowFunction(literal) || literal.modifiers?.length ||
 		!literal.parameters.every(p => ts.isIdentifier(p.name) && !p.initializer && !p.dotDotDotToken)) return;
-	const typed = compiler.packageVersion === 38;
 	let body = literal.body;
 	const locals = [];
 	if (ts.isBlock(body)) {
 		const last = body.statements.at(-1);
-		if (!typed || !last || !ts.isReturnStatement(last) || !last.expression) return;
+		if (!last || !ts.isReturnStatement(last) || !last.expression) return;
 		for (const statement of body.statements.slice(0, -1)) {
 			if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) return;
 			for (const decl of statement.declarationList.declarations) {
@@ -50,10 +49,9 @@ function inlineBody(compiler, literal, reduce, channel = false) {
 			const op = node.operatorToken.kind;
 			return op !== K.CommaToken && !(op >= K.FirstAssignment && op <= K.LastAssignment) && simple(node.left) && simple(node.right);
 		}
-		if (!typed || node.questionDotToken) return false;
-		if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.arguments.length === 1) {
-			const symbol = compiler.checker.getSymbolAtLocation(node.expression);
-			return numeric.trusted(symbol) && numeric.nameKind(symbol.name) && simple(node.arguments[0]);
+		if (node.questionDotToken) return false;
+		if (ts.isCallExpression(node) && node.arguments.length === 1) {
+			return compiler.machine.report.casts.has(node) && simple(node.arguments[0]);
 		}
 		if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) &&
 			same(node.expression, reduce ? 3 : 2)) {
@@ -116,6 +114,9 @@ export function namedPackedCallback(compiler, declaration) {
 		return ts.forEachChild(node, escapes);
 	}
 	if (escapes(block) || !argumentsUsed.length) return;
+	// An adapter changes the call boundary. Keep the original closure
+	// whenever any use needs one, even if a different use is inlinable.
+	if (argumentsUsed.some(arg => compiler.numericAdapters?.nodes.has(arg))) return;
 	if (argumentsUsed.length === 2) {
 		// Bound duplicated code. Inlining reads lexical captures at each
 		// actual use, so values written between the two calls remain live.
@@ -136,7 +137,7 @@ export function namedPackedCallback(compiler, declaration) {
 
 export function packedCallback(language, fn, name, object, node, expression, viewKind) {
 	const compiler = language.compiler, lib = compiler.libraryLanguage;
-	const machine = compiler.machine, reduce = name === 'reduce', typed = compiler.packageVersion >= 38;
+	const reduce = name === 'reduce';
 	const args = language.args(fn, node, 1, 2, reduce);
 	const named = compiler.asyncLanguage.packedCallbacks.get(args[0]);
 	const literal = named?.arrow ?? args[0];
@@ -146,32 +147,24 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 	const extra = args[1] ? fn.expression(args[1]) : fn.loadConstant(undefined, node);
 	if (!inline) language.op(fn, 35, [callback], node);
 	const length = language.op(fn, 3, [object], node);
-	const counter = machine && listCounter(fn, node, 6);
-	const zero = !machine ? fn.loadConstant(0, node)
-		: name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : undefined;
-	const one = !machine ? fn.loadConstant(1, node) : undefined;
-	const index = counter ? counter.index : fn.register(node);
-	if (!counter) fn.emit(OP.MOVE, index, zero);
+	const counter = listCounter(fn, node, 6), index = counter.index;
+	const zero = name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : undefined;
 	const result = reduce ? fn.register(node) : language.op(fn, 34, [object, length], node);
-	const filtered = machine && name === 'filter' && listCounter(fn, node, 6);
-	const used = name === 'filter' ? (filtered ? filtered.index : fn.register(node)) : undefined;
-	if (used !== undefined && !filtered) fn.emit(OP.MOVE, used, zero);
-	const needsFirst = reduce && (!typed || args.length === 1);
-	const seen = needsFirst ? fn.loadConstant(args.length > 1, node) : undefined;
+	const filtered = name === 'filter' ? listCounter(fn, node, 6) : undefined;
+	const used = filtered?.index;
+	const needsFirst = reduce && args.length === 1;
+	const seen = needsFirst ? fn.loadConstant(false, node) : undefined;
 	if (reduce) fn.emit(OP.MOVE, result, extra);
 	const start = fn.instructions.length, condition = fn.register(node);
-	if (counter) counter.test(condition, length);
-	else fn.emit(OP.LT, condition, index, length);
+	counter.test(condition, length);
 	const end = fn.emit(OP.JUMP_FALSE, condition);
 	const ref = (array, offset) => Object.assign([array, offset], { viewKind });
-	const direct = machine || typed && inline;
 	// UVM39 selects storage from the actual receiver, never the callback's
 	// potentially different parameter type. PackedArray carries its own kind.
-	const storage = machine && (viewKind === 12
+	const storage = viewKind === 12
 		? language.packedKind(compiler.checker.getTypeAtLocation(expression.expression), node)
-		: [2, 1, 1, 4, 3, 6, 5, 9, 10, undefined, 1][viewKind]);
-	const value = machine ? language.op(fn, 57 + storage, [object, index], node)
-		: direct ? language.indexRead(fn, ref(object, index), expression) : language.op(fn, 7, [object, index], node);
+		: [2, 1, 1, 4, 3, 6, 5, 9, 10, undefined, 1][viewKind];
+	const value = language.op(fn, 57 + storage, [object, index], node);
 	let first, advance;
 	if (needsFirst) first = fn.emit(OP.JUMP_FALSE, seen);
 	const parameters = reduce ? [result, value, index, object] : [value, index, object];
@@ -182,9 +175,7 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 		try {
 			const slots = [];
 			for (let i = 0; i < literal.parameters.length; i++) {
-				const value = compiler.primitiveLanguage.boundary(fn, literal.parameters[i].name, parameters[i] ?? fn.loadConstant(undefined, node));
-				const register = typed ? value : fn.register(node);
-				if (!typed) fn.emit(OP.MOVE, register, value);
+				const register = compiler.primitiveLanguage.boundary(fn, literal.parameters[i].name, parameters[i] ?? fn.loadConstant(undefined, node));
 				slots.push(register);
 				fn.bind(literal.parameters[i].name, { register });
 			}
@@ -201,8 +192,7 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 			returned = compiler.primitiveLanguage.convert(fn, fn.expression(inline.body, boundary.primitiveReturnKind), boundary.primitiveReturnKind, literal);
 		} finally { fn.expressionValues = previous; fn.scopes.pop(); }
 	} else returned = fn.callValues(reduce ? OP.INVOKE : OP.INVOKE_METHOD, callback, reduce ? parameters : [extra, ...parameters], node);
-	const store = (at, item) => direct ? language.indexWrite(fn, ref(result, at), item, node) :
-		language.op(fn, 8, [result, at, item], node);
+	const store = (at, item) => language.indexWrite(fn, ref(result, at), item, node);
 	if (reduce) {
 		fn.emit(OP.MOVE, result, returned);
 		if (needsFirst) {
@@ -213,12 +203,10 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 	else {
 		const skip = fn.emit(OP.JUMP_FALSE, lib.truthy(fn, returned, node));
 		store(used, value);
-		if (filtered) filtered.advance();
-		else fn.emit(OP.ADD, used, used, one);
+		filtered.advance();
 		fn.patch(skip);
 	}
-	if (counter) counter.advance();
-	else fn.emit(OP.ADD, index, index, one);
+	counter.advance();
 	fn.emit(OP.JUMP, 0, 0, start); fn.patch(end);
 	if (needsFirst) {
 		const missing = fn.emit(OP.JUMP_FALSE, seen), done = fn.emit(OP.JUMP); fn.patch(missing);
