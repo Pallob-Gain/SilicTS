@@ -1155,8 +1155,24 @@ impl Machine<'_> {
     fn sequence_set(&mut self, a: usize, b: usize, c: usize) -> Result<()> {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         let c = if c & aot::ARRAY_MOVE_SOURCE as usize != 0 {
-            let source = c & !(aot::ARRAY_MOVE_SOURCE as usize);
-            if self.store_fresh_record(a, b, source) { return Ok(()); }
+            let source = c & !((aot::ARRAY_MOVE_SOURCE | aot::ARRAY_INDEX_I32) as usize);
+            if c & aot::ARRAY_INDEX_I32 as usize != 0 {
+                if self.store_fresh_record(a, b, source) { return Ok(()); }
+                // Growth and invalid indices keep the checked sequence operation
+                // and the original signed spelling in diagnostics.
+                self.retained_storage = None;
+                let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+                let other = active + self.native.non_value_storage_bytes();
+                self.native.values.sequence_set(register(&self.registers, a)?,
+                    &Value::Primitive(6, primitives::Bits(b as u32 as u64)),
+                    register(&self.registers, source)?, other)?;
+                self.registers[source] = None;
+                return Ok(());
+            }
+            if let Some(index) = self.registers.get(b).and_then(Option::as_ref)
+                .and_then(values::numeric_array_index) {
+                if self.store_fresh_record(a, index, source) { return Ok(()); }
+            }
             source
         } else { c };
         let target = register(&self.registers, a)?;
@@ -1179,9 +1195,7 @@ impl Machine<'_> {
     // everything before consuming it. Growth, holes outside the array,
     // wrong receivers and pressure use the original checked sequence path.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    fn store_fresh_record(&mut self, a: usize, b: usize, source: usize) -> bool {
-        let Some(index) = self.registers.get(b).and_then(Option::as_ref)
-            .and_then(values::numeric_array_index) else { return false };
+    fn store_fresh_record(&mut self, a: usize, index: usize, source: usize) -> bool {
         let Ok([Some(Value::Array(array)), value]) = self.registers.get_disjoint_mut([a, source]) else {
             return false;
         };

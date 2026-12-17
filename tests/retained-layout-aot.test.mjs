@@ -28,5 +28,20 @@ test('array-published scalar instances keep distinct identity across replacement
 		// emitted even when the linked runtime opts out of grouped allocation.
 		const allocs = [...ir.matchAll(/call ptr @uvm_aot_alloc_scalar\(ptr %ctx, i32 (\d+),/g)];
 		assert.equal(allocs.filter(([, dst]) => (Number(dst) & (1 << 16)) !== 0).length, 2);
+		const stores = [...ir.matchAll(/%value_(\d+) = call i32 @uvm_aot_seq_set\(ptr %ctx, i32 \d+, i32 %store_index_\1, i32 (\d+)\)/g)];
+		assert.equal(stores.length, 2);
+		for (const [, pc, flags] of stores) {
+			assert.equal(Number(flags) >>> 16, 3);
+			assert.ok(!ir.includes('%flushed_status_' + pc + '_'));
+		}
+		// The conditional replacement joins an edge that did not consume
+		// the temporary. Only the unconditional append can erase the release.
+		const releases = ([, pc, flags]) => {
+			const block = ir.split('\npc_' + (Number(pc) + 1) + ':\n')[1].split('; silicts-pc')[0];
+			const slot = Number(flags) & 0xffff;
+			return [...block.matchAll(/call void @uvm_aot_release\(ptr %ctx, i32 (\d+), i32 (\d+)\)/g)]
+				.some(([, first, dead]) => slot >= first && slot - first < 32 && (Number(dead) >>> (slot - first) & 1));
+		};
+		assert.deepEqual(stores.map(releases), [false, true]);
 	});
 });

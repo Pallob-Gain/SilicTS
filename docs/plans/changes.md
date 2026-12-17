@@ -51,6 +51,12 @@ and homogeneous scalar arrays without keeping them. The fixed builder selects
 expansion, exact counters, duplicate keys, nested budgets and linked-symbol
 mutations. Physical size and performance are separate checks.
 
+### Record publication
+
+Direct array publication now keeps the proven private i32 subscript native.
+The normal edge consumes the temporary on both replacement and checked
+growth. Release masks keep the old bit at control-flow joins.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

@@ -19,6 +19,9 @@ pub(super) struct Constructors {
     sites: BTreeMap<usize, Vec<Store>>,
     markers: BTreeSet<usize>,
     array_sites: BTreeSet<usize>,
+    // SEQ_SET -> (private i32 subscript, consumed scalar owner).
+    indexed_stores: BTreeMap<usize, (usize, usize)>,
+    retired: BTreeMap<usize, usize>,
 }
 
 impl Constructors {
@@ -123,6 +126,23 @@ impl Constructors {
                     if join.get(pc + 1) == Some(&false) && matches!(f.blocks.get(pc + 1).map(|b| b.operation),
                         Some(V { opcode: 82, c, .. }) if c == dst) {
                         result.array_sites.insert(pc);
+                        if let V { a: array, b: index, .. } = f.blocks[pc + 1].operation {
+                            // The check and store stay at SEQ_SET.
+                            if array != dst && index != dst && array != index
+                                && private(index)
+                                && analysis.kinds[index] == Kind::Primitive(6)
+                                && super::verified_kind(f, index) == Some(Kind::Primitive(6))
+                                && last[index].is_some_and(|at| at >= start && analysis.pure[at]
+                                    && analysis.omitted[at].is_none())
+                                && result.store_source(f, pc + 1, dst) != dst
+                            {
+                                result.indexed_stores.insert(pc + 1, (index, dst));
+                                // At a join another path can still own the slot.
+                                if join.get(pc + 2) == Some(&false) {
+                                    result.retired.insert(pc + 2, dst);
+                                }
+                            }
+                        }
                     }
                     result.sites.insert(pc, stores);
                 }
@@ -148,6 +168,24 @@ impl Constructors {
         }) {
             r | uvm_runtime::aot::ARRAY_MOVE_SOURCE as usize
         } else { r }
+    }
+
+    pub(super) fn indexed_store(&self, pc: usize) -> Option<(usize, usize)> {
+        self.indexed_stores.get(&pc).copied()
+    }
+
+    pub(super) fn releases(&self, out: &mut String, f: &Function, pc: usize) {
+        let Some(&owner) = self.retired.get(&pc) else {
+            return crate::emit_releases(out, f, pc);
+        };
+        for row in f.releases_at(pc) {
+            let moved = owner.checked_sub(row.first as usize)
+                .and_then(|bit| 1u32.checked_shl(bit as u32)).unwrap_or(0);
+            let dead = row.dead & !moved;
+            if dead != 0 {
+                writeln!(out, "  call void @uvm_aot_release(ptr %ctx, i32 {}, i32 {dead})", row.first).unwrap();
+            }
+        }
     }
 
     pub(super) fn temporary(&self, pc: usize, register: usize) -> bool {

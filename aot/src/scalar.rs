@@ -4310,7 +4310,7 @@ pub(super) fn emit(
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
         }
-        crate::emit_releases(out, function, start);
+        constructors.releases(out, function, start);
         stack_pairs.emit(out, start, &analysis.kinds);
         if analysis.pure[start] {
             // A Boolean input may be staged in the first native group.
@@ -4492,6 +4492,7 @@ pub(super) fn emit(
         };
         let direct_input = match function.blocks[pc].operation {
             Operation::Value { opcode: 74, a, .. } if direct_store.is_some() => Some(a),
+            Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
             _ => number_keys.get(&pc).copied(),
         };
         let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
@@ -4578,6 +4579,14 @@ pub(super) fn emit(
                     continue;
                 }
                 if matches!(opcode, 0 | 72) && constructors.emit(out, pc, a, b, &next) {
+                    continue;
+                }
+                if let Some((index, source)) = constructors.indexed_store(pc) {
+                    let flags = uvm_runtime::aot::ARRAY_MOVE_SOURCE | uvm_runtime::aot::ARRAY_INDEX_I32;
+                    let packed = source as u32 | flags;
+                    writeln!(out, "  %store_index_{pc} = load i32, ptr %r{index}\n  %value_{pc} = call i32 @uvm_aot_seq_set(ptr %ctx, i32 {a}, i32 %store_index_{pc}, i32 {packed})").unwrap();
+                    let status = format!("value_{pc}");
+                    fast_status(out, &status, &status, &next);
                     continue;
                 }
                 let pinned = byte_loops.reuse_operands(out, pc);

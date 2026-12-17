@@ -218,6 +218,11 @@ SameValueZero equality, including across different integer widths.
   of the flags identify its primitive kind (1–6 or 9). The low 16 bits
   identify the expected result and optional flag. Pass the low word of
   the payload without converting it to floating point.
+* For a fresh scalar record consumed by `SEQ_SET`, operand C bit 16
+  allows moving its owner. With bit 17 also set, B contains the bits
+  of a private i32 subscript. A checked append then retires the source
+  on success too. A trap retains it. Only a single-predecessor successor
+  may omit the corresponding release bit. Other callers pass a slot index.
 * `uvm_aot_lane_list_window` lends a byte pointer into a single-kind
   list. Derive the stride from the verified lane width in bytes. Use
   alignment at most four and at most the stride. Reacquire after possible

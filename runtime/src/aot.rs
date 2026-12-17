@@ -2814,6 +2814,9 @@ operation!(uvm_aot_struct_new, 72);
 pub const ARRAY_CONSTRUCTION: u32 = 1 << 16;
 /// A fixed SEQ_SET whose freshly constructed source dies at the next PC.
 pub const ARRAY_MOVE_SOURCE: u32 = 1 << 16;
+/// Fixed SEQ_SET passes a native i32 index. Consume the fresh source on
+/// every successful store, including checked growth. Never clear it on error.
+pub const ARRAY_INDEX_I32: u32 = 1 << 17;
 
 /// Allocate the backing words for a compiler-proven sealed scalar record.
 /// Null signifies a trap at STRUCT_NEW. The owner frame retains the record.
