@@ -1,6 +1,7 @@
 // SilicTS host-side native helper audit. Project license not selected.
 // The IR identifies sites. The ELF independently identifies retained functions
 // and direct call edges after inlining. Neither set measures execution frequency.
+import { collectTransfers } from './firmware-xtensa-transfers.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -33,7 +34,7 @@ function classify(name) {
 	if (/^(?:add|sub|mul|div|mod|neg|not|eq|lt|le|math_\w+|primitive_\w+)$/.test(op))
 		return ['managed', 'NG3', 'Arithmetic or comparison outside the native scalar path'];
 	if (/^(?:value_op|value_scalar)$/.test(op))
-		return ['managed', 'NG10', 'Generic value dispatch. Inspect the selector at this PC'];
+		return ['managed', 'NG10', 'Generic value dispatch. Review the operation selector for this PC'];
 	return ['managed', 'NG6', 'Value, frame or object operation. Inspect the signature and lifetime proof'];
 }
 
@@ -73,9 +74,18 @@ function collectIr(llvm) {
 			pc = null;
 		if (!raw.includes('@')) continue;
 		const code = raw.replace(/"[^"]*"|;.*/g, '');
-		for (const [, name] of code.matchAll(/@(uvm_\w+)\b/g)) {
+		for (const match of code.matchAll(/@(uvm_\w+)\b/g)) {
+			const name = match[1];
 			if (body.scalar && /^uvm_aot_fn_/.test(name)) throw new Error('Scalar body calls a frame entry ' + name);
-			if (helper(name)) reference(body, name).pcs.push(pc);
+			if (!helper(name)) continue;
+			const site = reference(body, name);
+			site.pcs.push(pc);
+			if (name === 'uvm_aot_value_op' || name === 'uvm_aot_value_scalar') {
+				// Operand two is the destination. Operand three selects the operation.
+				const args = code.slice(match.index + match[0].length);
+				const selector = /^\(ptr %ctx, i32 \d+, i32 (\d+),/.exec(args);
+				(site.selectors ??= []).push(selector ? Number(selector[1]) : null);
+			}
 		}
 	}
 	return { bodies, helpers, linked(owner, name, offset) {
@@ -94,8 +104,8 @@ function unionBytes(ranges) {
 }
 
 // Bounded objdump requests avoid reading the entire IDF image or overflowing
-// the host tool's output buffer. Only follow direct Xtensa calls and tail
-// jumps. callx and jx do not identify their target at the instruction.
+// the host tool's output buffer. Resolve indirect windowed calls only
+// when every incoming path proves the same target.
 function inspectCalls(owners, targets, dump, linked) {
 	const ranges = [...owners.values()].sort((a, b) => a.start - b.start);
 	for (let i = 0; i < ranges.length;) {
@@ -104,27 +114,32 @@ function inspectCalls(owners, targets, dump, linked) {
 		let stop = ranges[i].stop;
 		while (next < ranges.length && ranges[next].stop <= start + 128 * 1024)
 			stop = Math.max(stop, ranges[next++].stop);
-		const found = new Set();
+		const lines = new Map();
 		let index = i;
 		for (const line of dump(start, stop).split(/\r?\n/)) {
-			const ins = /^\s*([\da-f]+):\s+([\w.]+)(?:\s+(?:0x)?([\da-f]+)\b)?/i.exec(line);
+			const ins = /^\s*([\da-f]+):/i.exec(line);
 			if (!ins) continue;
 			const at = parseInt(ins[1], 16);
 			while (index < next && at >= ranges[index].stop) index++;
 			if (index === next || at < ranges[index].start) continue;
-			const range = ranges[index];
-			found.add(range);
-			if (!/^(?:callx?(?:0|4|8|12)|jx?)$/.test(ins[2])) continue;
-			const dest = parseInt(ins[3], 16);
-			if (ins[2] === 'j' && dest >= range.start && dest < range.stop) continue;
-			const targetsAt = ins[2].includes('x') ? undefined : targets.get(dest);
-			for (const body of range.bodies) {
-				if (!targetsAt || targetsAt.size !== 1) { body.unresolvedTransfers++; continue; }
-				const [name] = targetsAt;
-				linked(body, name, at - range.start);
+			if (!lines.has(index)) lines.set(index, []);
+			lines.get(index).push(line);
+		}
+		for (let j = i; j < next; j++) {
+			const range = ranges[j];
+			for (const { at, dest } of collectTransfers(lines.get(j) ?? [], range.start, range.stop)) {
+				const targetsAt = targets.get(dest);
+				for (const body of range.bodies) {
+					if (!targetsAt || targetsAt.size !== 1) {
+						body.unresolvedTransfers++;
+						(body.unresolvedOffsets ??= []).push(at - range.start);
+						continue;
+					}
+					const [name] = targetsAt;
+					linked(body, name, at - range.start);
+				}
 			}
 		}
-		if (found.size !== next - i) throw new Error('Missing linked application disassembly');
 		i = next;
 	}
 }

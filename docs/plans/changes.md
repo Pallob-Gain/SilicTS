@@ -4313,3 +4313,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Read fixed images through checked slices. Retain lazy checksummed streaming for dynamic packages. Fixed startup avoids an image-sized clone, a retained heap cursor and intermediate payload copies.
 - Move due callback ownership into the poller and reuse cleared bounded reaction storage up to 2 KiB. Suspended frames and externally visible Promise behavior remain intact.
 - Passed 51 focused payload, reset and resource tests and six focused timer, suspension and ownership checks. Device timings remain pending.
+
+### Linked helper attribution (2026-12-17)
+
+- Use literal addresses and agreement across Xtensa predecessor blocks to identify register calls. Keep conflicting paths, opaque jumps and alias ambiguity visible. Report operation selectors alongside IR PCs.
+- All five targeted audit tests passed. Replaying the 15 earlier candidate ELF listings reduced unresolved transfers from 10,184 to 4,963. No scalar body had an unresolved transfer in this replay. This improves observability only. The numbers do not measure speed or certify the final device images.

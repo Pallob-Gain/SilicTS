@@ -134,8 +134,9 @@ field access and checks the count against the interpreter's shadow.
    use requires an explicit matching proof for typed, fixed LLVM emission.
 
 `SILICTS_D7=1` selects that emitter for fixed-shape builds. Verification
-checks the source and toolchain fingerprint, the emitter, the device
-record and the local receipt again. Ordinary builds leave borrowing off.
+rechecks the sources, host and ESP toolchains, emitter, sealed firmware,
+device record, serial capture and local receipt. Ordinary builds leave
+borrowing off.
 A changed input requires fresh evidence. No sanitizer or shadow-count
 instrumentation is linked into production firmware.
 
@@ -267,13 +268,19 @@ Fixed typed firmware writes `application.helpers.json` alongside the ELF.
 The `nativeAudit` object in `firmware.json` records counts and the report
 hash. `verify-firmware` rebuilds the report from the LLVM module and ELF.
 For each generated body, `pcs` lists emitted helper references. Null marks
-internal code with no source PC. `linkedOffsets` lists resolved direct
-transfers relative to the linked body. Inlining can change both lists.
-The host rejects direct managed helper references from scalar kernels
-and adapters. Retained helper and Rust runtime sizes count distinct
-symbol ranges per category. Indirect and ambiguous branch targets remain
-unresolved. Stage and reason labels identify work to review. They cannot
-establish call frequency or whether a guard can be removed.
+internal code with no source PC. For generic value operations, each entry in
+`selectors` matches the PC at the same index. A null selector is unknown.
+
+`linkedOffsets` lists resolved transfers relative to the linked body.
+The Xtensa analysis follows literal loads and register copies through
+branches and backedges. It attributes an indirect call only when the
+incoming paths agree on a unique symbol after register clobbers. Ambiguous
+aliases, uncertain jumps and unknown targets appear in `unresolvedOffsets`.
+Inlining can change which calls survive. The host rejects identified
+managed helper references from scalar kernels and adapters. Retained
+helper and Rust runtime sizes count distinct symbol ranges per category.
+Stage and reason labels identify work to review. They cannot establish
+call frequency or whether a guard can be removed.
 
 ## Focused checks
 

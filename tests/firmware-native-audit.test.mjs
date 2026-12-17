@@ -58,6 +58,7 @@ test('site report separates emitted PCs, eliminated symbols, direct and unresolv
 	assert.deepEqual(calls.uvm_aot_map_get_word, { pcs: [7], linkedOffsets: [3] });
 	assert.deepEqual(calls.uvm_aot_try_get_primitive.pcs, [11]);
 	assert.deepEqual(calls.uvm_aot_value_op.pcs, [null]);
+	assert.deepEqual(calls.uvm_aot_value_op.selectors, [null]);
 	assert.equal(report.helpers.uvm_aot_map_get_word.stage, 'NG7');
 	assert.equal(report.helpers.uvm_aot_try_get_primitive.kind, 'guarded');
 	assert.equal(report.helpers.uvm_aot_try_get_primitive.linkedBytes, null);
@@ -73,6 +74,37 @@ test('site report separates emitted PCs, eliminated symbols, direct and unresolv
 	assert.throws(() => validateNativeAudit(summary, report, saved.replace('NG7', 'NG6')), /differs/);
 });
 
+test('generic dispatch reports the selector at each PC, including unknowns', () => {
+	const instrumented = ir.replace('  ; silicts-internal', [
+		'  call i32 @uvm_aot_value_op(ptr %ctx, i32 31, i32 0, i32 4)',
+		'  ; silicts-pc 17',
+		'  call i32 @uvm_aot_value_scalar(ptr %ctx, i32 4, i32 218, i32 5, i32 11, ptr %bits)',
+		'  call i32 @uvm_aot_value_op(ptr %ctx, i32 3, i32 219, i32 6)',
+		'  ; silicts-internal',
+	].join('\n'));
+	const { calls } = firmwareNativeAudit(instrumented, symbols, () => disassembly).bodies.uvm_aot_fn_1;
+	assert.deepEqual(calls.uvm_aot_value_op.pcs, [11, 17, null]);
+	assert.deepEqual(calls.uvm_aot_value_op.selectors, [0, 219, null]);
+	assert.deepEqual(calls.uvm_aot_value_scalar.selectors, [218]);
+});
+
+test('Xtensa loop backedges can invalidate a first-pass call target', () => {
+	const loop = step => firmwareNativeAudit(ir, symbols, () => [
+		'42000000: entry a1, 48',
+		'42000003: l32r a3, 42000100 (42001010 <uvm_aot_map_get_word>)',
+		'42000006: callx8 a3',
+		'42000009: ' + step,
+		'4200000c: bnez a2, 42000006',
+		'4200000f: retw.n',
+		'42000018: retw.n',
+	].join('\n')).bodies.uvm_aot_fn_1;
+	assert.deepEqual(loop('mov.n a10, a2').calls.uvm_aot_map_get_word.linkedOffsets, [6]);
+	const uncertain = loop('l32r a3, 42000104 (42001050 <uvm_machine_sin_f32>)');
+	assert.deepEqual(uncertain.unresolvedOffsets, [6]);
+	assert.deepEqual(uncertain.calls.uvm_aot_map_get_word.linkedOffsets, []);
+	assert.deepEqual(loop('loopnez a2, 4200000f').unresolvedOffsets, [6]);
+});
+
 test('scalar bodies cannot hide managed operations in IR or linked direct calls', () => {
 	const emit = (llvm, dump) => firmwareNativeAudit(llvm, symbols, () => dump);
 	assert.throws(() => emit(ir.replace('uvm_machine_sin_f32', 'uvm_aot_value_op'), disassembly),
@@ -84,4 +116,29 @@ test('scalar bodies cannot hide managed operations in IR or linked direct calls'
 	assert.equal(folded.totals.helperBytes, 56);
 	assert.equal(folded.totals.linkedGapSites, 0);
 	assert.equal(folded.totals.unresolvedTransfers, 2);
+});
+
+test('Xtensa callx attribution follows loaded literals, moves and unanimous predecessors only', () => {
+	const sample = (body, branch = '42001010') =>
+		firmwareNativeAudit(ir, symbols, () => [
+			'42000000: entry a1, 48',
+			'42000003: l32r a3, 42000100 <nearby+0xb> (42001010 <uvm_aot_map_get_word>)',
+			'42000006: bnez a2, 4200000c',
+			'42000009: l32r a3, 42000104 <nearby> (' + branch + ' <ignored>)',
+			'4200000c: mov.n a8, a3',
+			'4200000e: callx8 a8',
+			'42000011: ' + body,
+			'42000014: callx8 a3',
+			'42000018: retw.n',
+		].join('\n')).bodies.uvm_aot_fn_1;
+	const stable = sample('mov.n a10, a2');
+	assert.deepEqual(stable.calls.uvm_aot_map_get_word.linkedOffsets, [14, 20]);
+	assert.equal(stable.unresolvedTransfers, 0);
+	assert.deepEqual(sample('movi.n a3, 1').unresolvedOffsets, [20]);
+	assert.deepEqual(sample('mov.n a3, a8').unresolvedOffsets, [20]);
+	assert.deepEqual(sample('mov.n a10, a2', '42001050').unresolvedOffsets, [14, 20]);
+	assert.deepEqual(sample('jx a10').unresolvedOffsets, [14, 17, 20]);
+	assert.throws(() => firmwareNativeAudit(ir, symbols, () => disassembly.replace('call0 42001050',
+		'l32r a8, 420000c0 (42001010 <uvm_aot_map_get_word>)\n4200001b: callx8 a8 ')),
+		/scalar_adapter_3 references uvm_aot_map_get_word/);
 });
