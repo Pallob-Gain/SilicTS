@@ -28,14 +28,15 @@ pub(super) fn sref(out: &mut String, prefix: &str, slot: &str, xtensa: bool) -> 
 #[derive(Clone, Copy)]
 pub(super) enum Read {
     Equal { left: usize, right: usize, guard: Option<usize> },
-    Length { input: usize, poll: bool },
+    Length { input: usize, poll: bool, machine: bool },
 }
 
 // Inputs are checked for definite assignment and recomputed concrete
 // representations by the package verifier. A dynamic argument may be e.g.
-// an array, so SEQ_OP cannot use this rule solely on its Number result.
+// an array, so SEQ_OP cannot use this rule solely on its numeric result.
 pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
     let tag = |r: usize| function.verified_tags.get(r).copied().flatten();
+    let machine = function.bindings.machine_numbers;
     match op {
         Operation::Value { opcode: 9, b, c, .. } => {
             let guard = match (tag(b), tag(c)) {
@@ -48,9 +49,9 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
         }
         Operation::Value { opcode: 55, b: 64, c, .. }
             if c >> 16 == 1 && tag(c & 0xffff) == Some(3) =>
-            Some(Read::Length { input: c & 0xffff, poll: true }),
+            Some(Read::Length { input: c & 0xffff, poll: true, machine }),
         Operation::Value { opcode: 84, b, c: 0, .. } if tag(b) == Some(3) =>
-            Some(Read::Length { input: b, poll: false }),
+            Some(Read::Length { input: b, poll: false, machine }),
         _ => None,
     }
 }
@@ -112,7 +113,7 @@ eq_other_{pc}:
                     return;
                 }
             }
-            Self::Length { input, poll } => {
+            Self::Length { input, poll, machine } => {
                 if poll && gc_hint == 0 {
                     out.push_str("  call void @uvm_aot_collect_if_due(ptr %ctx)\n");
                 }
@@ -136,8 +137,17 @@ str_record_{pc}:
   br label %str_count_{pc}
 str_count_{pc}:
   %str_units_{pc} = phi i32 [ %str_small_{pc}, %str_inline_{pc} ], [ %str_long_{pc}, %str_record_{pc} ]").unwrap();
-                if kind == Kind::UInt32 {
+                if kind == Kind::Primitive(6) || kind == Kind::UInt32 {
                     writeln!(out, "  store i32 %str_units_{pc}, ptr %r{dst}").unwrap();
+                } else if machine {
+                    // A mixed destination can still own a managed value.
+                    // Preserve the i32 tag even when no local slot is safe.
+                    debug_assert!(!kind.native());
+                    let status = format!("str_result_{pc}");
+                    writeln!(out, "  %str_bits_{pc} = zext i32 %str_units_{pc} to i64
+  %{status} = call i32 @uvm_aot_set_primitive(ptr %ctx, i32 {dst}, i32 6, i64 %str_bits_{pc})").unwrap();
+                    fast_status(out, &status, &status, next);
+                    return;
                 } else {
                     writeln!(out, "  %str_len_{pc} = uitofp i32 %str_units_{pc} to double").unwrap();
                     if kind != Kind::Number {
@@ -210,6 +220,31 @@ mod tests {
         assert!(raw.contains("call i32 @uvm_aot_eq("));
         assert!(!raw.contains("@uvm_str_eq("));
         assert!(!raw.contains("%uvm_invocation"));
+    }
+
+    #[test]
+    fn machine_string_lengths_stay_i32_in_native_and_mixed_destinations() {
+        use Operation::*;
+        let mut p = fixture(vec![
+            Value { opcode: 55, a: 1, b: 64, c: 1 << 16 },
+            Value { opcode: 84, a: 2, b: 0, c: 0 },
+            Value { opcode: 60, a: 3, b: 1, c: 6 | 13 << 8 | 2 << 16 },
+            Value { opcode: 3, a: 4, b: 0, c: 0 },
+            Value { opcode: 84, a: 4, b: 0, c: 0 },
+            Return { register: 3 },
+        ], &[Some(3), Some(11), Some(11), Some(2), None], 1);
+        p.functions[0].bindings.machine_numbers = true;
+        for (width, features) in [(4, 0), (8, BIGINT)] {
+            for fast_only in [false, true] {
+                let ir = linked(&p, width, features, fast_only);
+                assert!(ir.contains("store i32 %str_units_0, ptr %r1"));
+                assert!(ir.contains("store i32 %str_units_1, ptr %r2"));
+                assert!(ir.contains("icmp slt i32"));
+                assert!(ir.contains("call i32 @uvm_aot_set_primitive(ptr %ctx, i32 4, i32 6, i64 %str_bits_4)"));
+                assert!(!ir.contains("uitofp i32 %str_units_"));
+                assert!(!ir.contains("call i32 @uvm_aot_primitive_op("));
+            }
+        }
     }
 
     #[test]

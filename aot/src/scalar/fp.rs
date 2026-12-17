@@ -118,13 +118,20 @@ pub(super) struct Fences {
 
 impl Fences {
     fn for_operation(kind: u8, op: u8, left: Source, right: Source) -> Self {
+        let mut fences = Self::runtime(kind, op);
+        fences.left |= left.identity();
+        fences.right |= right.identity();
+        fences
+    }
+
+    pub(super) fn runtime(kind: u8, op: u8) -> Self {
         // Xtensa can contract fmul + fadd/fsub even without fast math.
         // Fence the operands, including products only discovered by LLVM.
         // An exact f32 reciprocal can also change a NaN payload on Xtensa.
         let split = kind == 9 && matches!(op, 1 | 2);
         Self {
-            left: split || left.identity(),
-            right: split || right.identity() || (kind == 9 && op == 4),
+            left: split,
+            right: split || (kind == 9 && op == 4),
         }
     }
 

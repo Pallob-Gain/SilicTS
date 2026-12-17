@@ -19,9 +19,9 @@ class Point {
 interface Size { width: f64; height: f64 }
 function pixels(size: Size) { return size.width * size.height; }
 function area(n: f64) {
-	let sum = 0;
+	let sum: f64 = 0;
 	for (let i = 0; i < n; i++) {
-		const size = { width: i, height: 2 };
+		const size: Size = { width: i, height: 2 };
 		size.height++;
 		sum += pixels(size);
 	}
@@ -33,10 +33,10 @@ const ticks = new Ticks(u8(255));
 ticks.count++;
 console.log('private', ticks.read(), ticks instanceof Ticks, timer.getMicroseconds() >= start);
 const point = new Point(7, 12);
-const record = { width: 3, name: 'mixed' };
+const record = { width: f64(3), name: 'mixed' };
 function sum(n: f64) {
 	const p = point;
-	let total = 0;
+	let total: f64 = 0;
 	for (let i = 0; i < n; i++) total += p.x;
 	return total;
 }
@@ -45,13 +45,15 @@ function write(n: f64) {
 	for (let i = 0; i < n; i++) p.y = i;
 	return p.y;
 }
-function mixed(n: f64) {
+// Pass the record explicitly to exercise a stable cached field read even
+// when a closed module literal could otherwise be folded to a constant.
+function mixed(n: f64, record: { width: f64; name: string }) {
 	const r = record;
-	let total = 0;
+	let total: f64 = 0;
 	for (let i = 0; i < n; i++) total += r.width;
 	return total;
 }
-console.log('loop', sum(0), sum(3), write(0), write(6), write(0), point.y, mixed(9));
+console.log('loop', sum(0), sum(3), write(0), write(6), write(0), point.y, mixed(9, record));
 point.x = 8;
 console.log('again', sum(3), write(3), record.name);
 const packed = { wide: u64(1), tiny: u8(255), fraction: f32(0.5), enabled: true };
@@ -70,13 +72,13 @@ function writeBytes(n: f64) {
 }
 function twoFields(n: f64) {
 	const target = point;
-	let total = 0;
+	let total: f64 = 0;
 	for (let i = 0; i < n; i++) total += target.x + target.y;
 	return total;
 }
 writeBytes(249);
 console.log('neighbors', narrow.a, narrow.ok, narrow.b, narrow.c, twoFields(3));
-const counter = { value: 3, tiny: u8(254) };
+const counter: {value: f64; tiny: u8} = { value: 3, tiny: u8(254) };
 function addToCounter(n: f64) {
 	const p = counter;
 	for (let i = 0; i < n; i++) {
@@ -91,7 +93,7 @@ const alias = observed;
 function change() { alias.value++; }
 function withEffect(n: f64) {
 	const p = observed;
-	let total = 0;
+	let total: f64 = 0;
 	for (let i = 0; i < n; i++) { total += p.value; change(); }
 	return total;
 }
@@ -154,7 +156,7 @@ test('nested inherited reads and scalar calls share only stable fields', async t
 		function scale(value: f64) { return value * 2; }
 		function sample(rounds: f64, size: f64) {
 			const device = sensor;
-			let total = 0;
+			let total: f64 = 0;
 			for (let i = 0; i < rounds; i++) {
 				for (let j = 0; j < size; j++) total += scale(device.gain);
 			}
@@ -177,7 +179,7 @@ test('an outer receiver assignment invalidates a nested read even with a pure sc
 		function scale(value: f64) { return value * 2; }
 		function changing(rounds: f64) {
 			let device = sensor;
-			let total = 0;
+			let total: f64 = 0;
 			for (let i = 0; i < rounds; i++) {
 				for (let j = 0; j < 2; j++) total += scale(device.gain);
 				device = other;
@@ -195,7 +197,7 @@ test('conditional writes and repeated reads share a single native address for a 
 		interface Counter { value: f64 }
 		function adjust(c: Counter, n: f64, start: f64) {
 			const p = c;
-			let total = 0;
+			let total: f64 = 0;
 			for (let i = 0; i < n; i++) {
 				total += p.value;
 				if ((i & 1) === start) p.value += 2;
@@ -204,7 +206,7 @@ test('conditional writes and repeated reads share a single native address for a 
 			}
 			return total;
 		}
-		const c = { value: 1 };
+		const c: Counter = { value: 1 };
 		console.log(adjust(c, 0, 0), c.value);
 		console.log(adjust(c, 4, 0), c.value);
 		console.log(adjust(c, 4, 1), c.value);

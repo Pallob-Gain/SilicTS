@@ -13,10 +13,13 @@ test('native fills preserve packed widths, exact bits, subview offsets and empty
 		function fill_${type}(dst: PackedArray<${type}>, x: ${type}) {
 			for (let i=0; i<dst.length; i++) dst[i]=x;
 		}
-		const a_${type} = new PackedArray<${type}>(4);
-		fill_${type}(a_${type}.subarray(1,3), ${type}(${type.endsWith('64') && type !== 'f64' ? "'"+value+"'" : value}));
-		fill_${type}(a_${type}.subarray(0,0), ${type}(1));
-		console.log(a_${type}[0],a_${type}[1],a_${type}[2],a_${type}[3]);
+		function exercise_${type}() {
+			const a = new PackedArray<${type}>(4);
+			fill_${type}(a.subarray(1,3), ${type}(${type.endsWith('64') && type !== 'f64' ? "'"+value+"'" : value}));
+			fill_${type}(a.subarray(0,0), ${type}(1));
+			console.log(a[0],a[1],a[2],a[3]);
+		}
+		exercise_${type}();
 	`).join('\n');
 	await compareTyped(t, code, cases.map(([,v]) => '0 '+v+' '+v+' 0'), ir => {
 		assert.deepEqual([...ir.matchAll(/store (\w+) %write_in_\d+, ptr %write_ptr_\d+, align 1/g)].map(m => m[1]),
@@ -30,7 +33,7 @@ test('counted JavaScript views keep Number conversion, slow-path clamping and si
 	const source = views.map(v => `
 		function run_${v}(dst: ${v}) {
 			for (let i=0; i<dst.length; i++) dst[i]=i;
-			let sum=0;
+			let sum${v === 'Float32Array' ? ':f32' : v === 'Float64Array' ? ':f64' : ''}=0;
 			for (let i=0; i<dst.length; i++) sum+=dst[i];
 			return sum;
 		}
@@ -57,6 +60,19 @@ test('counted JavaScript views keep Number conversion, slow-path clamping and si
 		assert.match(ir, /store float .*ptr %write_ptr_\d+, align 1/);
 		assert.match(ir, /load i16, ptr .*align 1/);
 	});
+});
+
+test('a signed store index leaving a pinned view traps at the checked setter', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+		function fill(dst: Int16Array, x: i16) {
+			for (let i=0; i<dst.length; i-=2147483647) dst[i]=x;
+		}
+		fill(new Int16Array(2), i16(7));
+	`, [], (ir, failure) => {
+		assert.equal(failure.function, 'fill');
+		assert.match(ir, new RegExp('icmp ult i32 %byte_index_' + failure.pc + ', %byte_limit_' + failure.pc));
+		assert.match(ir, /store i16 .*ptr %write_ptr_\d+, align 1/);
+	}, 'panic: index -2147483647.0 outside sequence of length 2');
 });
 
 test('sealed scalar class initialization stores fields directly and retains previous aliases', { timeout: 300000 }, async t => {

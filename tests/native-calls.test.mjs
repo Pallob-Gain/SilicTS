@@ -30,14 +30,16 @@ const dynamicSource = `function append(value:string|int):string|int{if(typeof va
 function narrow(value:u8):u8{return value+u8(1);}
 const mixed:(string|int)[]=['x',2];console.log('dynamic',mixed.map(append).join(','));
 const valid:u8[]=[u8(254)];console.log('typed',valid.map(narrow).join(','));
-const wrapped:u8[]=[u8(255)];console.log('wrapped',wrapped.map(narrow).join(','));`;
+const wrapped:u8[]=[u8(255)];console.log('wrapped',wrapped.map(narrow).join(','));
+function identity(value:u8):u8{return value;}
+console.log('adapted',[300].map(identity).join(','));`;
 const mapSource = `
 			const source=[1,2,3];
 			let count=0;
 			const mapped=source.map((value,index,array)=>{count++;array.push(10);if(index===0&&array.length>2)array[2]=9;return value+index;});
 			console.log('dense',mapped.length,1 in mapped,mapped.join(','),count,source.length);
-			function withReceiver(this:{offset:int}, value:int){return this.offset+value;}
-			console.log('receiver',[1,2].map(withReceiver,{offset:10}).join(','));
+			function withReceiver(this:{offset:int}, value:int):int{return this.offset+value;}
+			console.log('receiver',[int(1),int(2)].map(withReceiver,{offset:int(10)}).join(','));
 			try{[1,2,3].map(value=>{if(value===2)throw new Error('stop');console.log('visit',value);return value;});}
 			catch(error){console.log('caught',error.message);}finally{console.log('finally');}
 			console.log('done');`;
@@ -106,17 +108,23 @@ test('native scalar calls preserve direct, dynamic and Array.map semantics', {
 		assert.equal(snapshot.faulted, false);
 		assert.deepEqual(snapshot.logs, ['numbers 400 1', 'map 2,3,4']);
 		const ir = readFileSync(app.ir, 'utf8');
-		assert.ok([...ir.matchAll(/define internal double @uvm_aot_scalar_kernel_\d+\(double %arg0, double %arg1\)/g)].length >= 1, 'add is a scalar kernel');
-		assert.match(ir, /define internal double @uvm_aot_scalar_kernel_\d+\(double %arg0, double %arg1, double %arg2\)/, 'sum3 is a scalar kernel');
-		assert.match(ir, /define internal i1 @uvm_aot_scalar_kernel_\d+\(double %arg0, double %arg1\)/, 'same is a scalar kernel');
-		const inlined = new Set([...ir.matchAll(/%kernel_result_\d+ = call (?:double|i1) @uvm_aot_scalar_kernel_(\d+)\(/g)].map(match => match[1]));
-		assert.ok(inlined.size >= 3, `numeric loops inline add, sum3 and same (${[...inlined]})`);
+		assert.ok([...ir.matchAll(/define internal i32 @uvm_aot_scalar_kernel_\d+\(i32 %arg0, i32 %arg1\)/g)].length >= 1, 'add is a scalar kernel');
+		assert.match(ir, /define internal i32 @uvm_aot_scalar_kernel_\d+\(i32 %arg0, i32 %arg1, i32 %arg2\)/, 'sum3 is a scalar kernel');
+		assert.match(ir, /define internal i1 @uvm_aot_scalar_kernel_\d+\(i32 %arg0, i32 %arg1\)/, 'same is a scalar kernel');
+		// The front end already inlines add(total, i) in run. The map
+		// callback still needs the two-argument kernel checked above.
+		const bodies = ir.match(/^define internal i32 @uvm_aot_fn_\d+_fast\([^]*?^}/gm) ?? [];
+		const run = bodies.find(body => /%kernel_result_\d+ = call i32 @uvm_aot_scalar_kernel_\d+\(i32 [^,\n]+, i32 [^,\n]+, i32 /.test(body));
+		assert.ok(run, 'run calls the three-argument sum3 kernel');
+		assert.match(run, /%primitive_\d+ = add i32 %left_\d+, %right_\d+[^]*?%kernel_result_\d+ = call/, 'native addition before sum3');
+		assert.doesNotMatch(run, /call i32 @uvm_aot_(?:call|invoke|primitive)/);
+		assert.ok(bodies.some(body => /%kernel_result_\d+ = call i1 @uvm_aot_scalar_kernel_\d+\(/.test(body)), 'count calls the same kernel');
 	});
 	await t.test('typed callbacks preserve explicit union dispatch and fixed-width wrapping', async () => {
 		const app = await compile(dynamicSource);
 		const snapshot = equal(app);
 		assert.equal(snapshot.faulted, false);
-		assert.deepEqual(snapshot.logs, ['dynamic x1,3', 'typed 255', 'wrapped 0']);
+		assert.deepEqual(snapshot.logs, ['dynamic x1,3', 'typed 255', 'wrapped 0', 'adapted 44']);
 	});
 	await t.test('map preserves dense length snapshot, mutation, captures, thisArg and exceptions', async () => {
 		const app = await compile(mapSource);
@@ -183,7 +191,7 @@ test('native-call fixtures retain their interpreter semantics under the sound so
 	const fixtures = [
 		{ source: scalar, logs: ['direct 210 9007199254740995 0', 'number map 2,4,6 true,true,true', 'typed map 1,2,0', 'wide map 9007199254740993,9007199254740994', 'done'] },
 		{ source: additionSource, logs: ['numbers 400 1', 'map 2,3,4'] },
-		{ source: dynamicSource, logs: ['dynamic x1,3', 'typed 255', 'wrapped 0'] },
+		{ source: dynamicSource, logs: ['dynamic x1,3', 'typed 255', 'wrapped 0', 'adapted 44'] },
 		{ source: mapSource, logs: ['dense 3 true 1,3,11 3 6', 'receiver 11,12', 'visit 1', 'caught stop', 'finally', 'done'] },
 		{ source: budgetSource, logs: ['6', '9'] },
 		{ source: stackSource, fault: /32 frames/ },
@@ -199,13 +207,16 @@ test('native-call fixtures retain their interpreter semantics under the sound so
 		else assert.deepEqual(snapshot.logs, fixture.logs);
 	}
 });
-test('native-call source rejects implicit numeric conversions, top types and sparse arrays', () => {
+test('native calls diagnose narrowing adapters and reject mismatched stored callbacks, top types and sparse arrays', () => {
+	const adapted = 'function narrow(value:u8):u8{return value;}console.log([300].map(narrow));';
+	assert.throws(() => compileSource(adapted, {target:'desktop', warningsAsErrors:true}), /Implicit conversion .* to 'u8'/);
+	const stored = 'function narrow(value:u8):u8{return value;}const f:(value:i32)=>u8=narrow;console.log(f(300));';
+	assert.throws(() => compileSource(stored, {target:'desktop'}), /identical numeric signatures/);
 	for (const source of [
-		'function narrow(value:u8):u8{return value;}console.log([300].map(narrow));',
 		'const values:any[]=[300];console.log(values);',
 		'const values:unknown[]=[300];console.log(values);',
 		'const values=[1,2,3];delete values[1];console.log(values);',
-	]) assert.throws(()=>compileSource(source,{target:'desktop'}),/u8|any|unknown|parameters\/return are incompatible|[Hh]ole|delete|[Ss]parse/);
+	]) assert.throws(()=>compileSource(source,{target:'desktop'}),/any|unknown|[Hh]ole|delete|[Ss]parse/);
 });
 
 test('strict numeric kernels reject string callers instead of relying on runtime guards', () => {

@@ -13,18 +13,17 @@ const loads = n => Array(n).fill(load);
 const polls = fn => fn.instructions.flatMap(([op], pc) => op === OP.POLL ? [pc] : []);
 function program(...functions) {
 	return {
-		packageVersion: 40, handlers: [], sourceMap: new SourceMapCollector(),
+		packageVersion: 40, machine: true, handlers: [], sourceMap: new SourceMapCollector(),
 		functions: functions.map((instructions, id) => ({ id, instructions })),
 		fail(_, message) { throw new Error(message); },
 	};
 }
 
-test('POLL respects the exact 256-operation bound, disconnected code and legacy packages', () => {
+test('POLL respects the exact 256-operation bound and disconnected code', () => {
 	const compiler = program([...loads(255), done], [...loads(512), done], [done, ...loads(256), done]);
-	compiler.packageVersion = 37;
-	insertPolls(compiler);
-	assert.deepEqual(compiler.functions.map(polls), [[], [], []]);
-	compiler.packageVersion = 40;
+	const unmatched = { ...compiler, packageVersion: 37, machine: false };
+	insertPolls(unmatched);
+	assert.deepEqual(unmatched.functions.map(polls), [[], [], []]);
 	insertPolls(compiler);
 	assert.deepEqual(compiler.functions.map(polls), [[], [256, 513], [257]]);
 	insertPolls(compiler);

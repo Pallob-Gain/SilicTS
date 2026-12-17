@@ -1,7 +1,7 @@
 // SilicTS UVM40 native scalar operations. Project license not selected.
 // Inputs are independently verified machine register codes (0 = binary64).
 // This layer never loads a tagged value or falls back to the UVM38 ABI.
-use super::{conversion, primitive, Kind};
+use super::{arithmetic, conversion, primitive, Kind};
 use std::fmt::Write;
 
 const BOOL: u8 = 12;
@@ -403,21 +403,27 @@ fn real_math(ir: &mut Ir, op: u8, k: u8, x: &str, y: &str) -> String {
 
 #[cfg(test)]
 fn emit(out: &mut String, c: usize, left: u8, right: Option<u8>, pc: usize, nonzero: bool) -> Option<String> {
-    emit_with_proof(out, c, left, right, pc, nonzero, primitive::Proof::None)
+    let (kind, op, _) = primitive::decode(c);
+    let plan = arithmetic::Plan {
+        integer: primitive::Proof::None,
+        fences: super::fp::Fences::runtime(kind, op),
+    };
+    emit_with_proof(out, c, left, right, pc, nonzero, plan)
 }
 
 /// Operands are the already-loaded %left_PC and %right_PC. A rejected
 /// instruction writes no IR. The caller owns the store and the checkpoint.
-pub(crate) fn emit_with_proof(
+pub(super) fn emit_with_proof(
     out: &mut String,
     c: usize,
     left: u8,
     right: Option<u8>,
     pc: usize,
     nonzero: bool,
-    proof: primitive::Proof,
+    plan: arithmetic::Plan,
 ) -> Option<String> {
     pure(c, left, right, nonzero)?;
+    let proof = plan.integer;
     let (k, op, _) = primitive::decode(c);
     let mut ir = Ir { out, pc, seq: 0 };
     let mut x = format!("%left_{pc}");
@@ -426,10 +432,11 @@ pub(crate) fn emit_with_proof(
     Some(match op {
         0 | 17 => conversion::emit(ir.out, scalar(left), scalar(k), pc),
         1..=15 => {
-            // Prevent Xtensa's backend from contracting an incoming product.
-            if k == 9 && matches!(op, 1 | 2) {
-                x = ir.unary("arithmetic.fence", k, &x);
-                y = ir.unary("arithmetic.fence", k, &y);
+            let code = if k == 0 { 10 } else { k };
+            // Preserve identity operations on NaNs as well as separate f32
+            // rounding. The planner also fences exact f32 reciprocals.
+            if float(k) && matches!(op, 1..=5) {
+                plan.fences.apply(ir.out, code, pc, &mut x, &mut y);
             }
             if matches!(op, 10 | 11) {
                 y = ir.resize(&y, right.unwrap(), k);
@@ -437,7 +444,6 @@ pub(crate) fn emit_with_proof(
             if op == 11 && !primitive::signed(k) && proof != primitive::Proof::ShiftInRange {
                 ir.value(format!("call {t} @llvm.fshr.{t}({t} 0, {t} {x}, {t} {y})"))
             } else {
-                let code = if k == 0 { 10 } else { k };
                 primitive::emit(ir.out, code, op, &x, &y, pc, proof)
             }
         }
@@ -520,13 +526,14 @@ mod tests {
             for (left, right) in [(8u8, 9u8), (9, 8)] {
                 let mut out = String::new();
                 let c = usize::from(left) | (op << 8);
+                let plan = |integer| arithmetic::Plan { integer, fences: Default::default() };
                 let proof = primitive::Proof::ExactFloat { integer: 8, float: 9 };
-                emit_with_proof(&mut out, c, left, Some(right), 1, false, proof).unwrap();
+                emit_with_proof(&mut out, c, left, Some(right), 1, false, plan(proof)).unwrap();
                 assert!(out.contains("trunc i64") && out.contains("sitofp i32"));
                 assert!(out.contains("fcmp o") && !out.contains(".sat."));
                 out.clear();
                 let wrong = primitive::Proof::ExactFloat { integer: 8, float: 0 };
-                emit_with_proof(&mut out, c, left, Some(right), 1, false, wrong).unwrap();
+                emit_with_proof(&mut out, c, left, Some(right), 1, false, plan(wrong)).unwrap();
                 assert!(out.contains(".sat.") && !out.contains("sitofp"));
             }
         }

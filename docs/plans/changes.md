@@ -4289,3 +4289,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Observe aliases in the mixed and repeated field probes. Replace the conditional receiver after the last read, keeping its negative path free of allocations and loans.
 - The isolated mutation tests, interpreter shadow counts and AddressSanitizer on the Rust and generated LLVM loads passed for three verified loans across eleven starts per executable. The pinned device probe is prepared. Firmware elision stays opt-in and requires a separate successful board comparison and display restore.
+
+### UVM40 kernel and scalar boundary checks (2026-12-17)
+
+- Preserve the verified primitive input representation for native calls and keep typed, counted stores on the direct path. The out-of-range edge still reports the failing instruction.
+- Honor the floating-point plan for machine opcodes, including Xtensa f32 rounding fences and exact binary64 power-of-two scaling. Emit i32 string lengths for both local and managed destinations.
+- Checked scalar and string lowering, direct stores across ten packed and ten typed-array lanes, negative index traps, the library example, native calls and kernel parity at LLVM O0/O2. Device validation remains separate.

@@ -1222,6 +1222,7 @@ enum Mode {
     TransformStore(u8, Option<usize>, Transform),
     Numeric(usize),
     ViewStore(usize, Kind),
+    MachineStore(u8, Kind), // verified output tag and post-conversion source kind
     Number,
     Store(Kind),
 }
@@ -1699,7 +1700,7 @@ fixed_move_{pc}:",
                 || r.alias == Some(pc)
                 || matches!(r.mode, Mode::MachineView(_, Some(p)) | Mode::MachineOffset(_, Some(p)) if p == pc)
                 || matches!(r.mode, Mode::MachineList(_)) && !r.bounded && r.length == Some(pc)
-                || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..) | Mode::MachineView(..) | Mode::MachineOffset(..))
+                || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..) | Mode::MachineStore(..) | Mode::MachineView(..) | Mode::MachineOffset(..))
                     && (r.length == Some(pc) || r.length == Some(pc + 1))
         }) {
             writeln!(
@@ -1712,7 +1713,7 @@ byte_move_{pc}:",
                 read.likely_hit()
             )
             .unwrap();
-            return matches!(read.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_));
+            return matches!(read.mode, Mode::MachineStore(..) | Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_));
         }
         false
     }
@@ -2743,32 +2744,51 @@ impl Read {
         use Operation::Value as V;
         let op = |i: usize| f.blocks.get(i).map(|b| b.operation);
         let V { opcode: 54, a: ignored, b: code @ (37 | 47..=55 | 57), c } = op(pc)? else { return None };
-        if c >> 16 != 3 || pc < start + 8 { return None; }
+        let first = start + usize::from(matches!(op(start)?, Operation::Poll));
+        if c >> 16 != 3 || pc < first + 8 || pc >= end
+            || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
+        { return None; }
         let base = c & 0xffff;
         let index = base + 1;
         let value = base + 2;
         let kind = a.kinds[value];
-        let view = match (code, kind) {
-            (37, Kind::Primitive(tag)) => 10 + usize::from(tag),
-            (47..=55 | 57, Kind::Number | Kind::UInt32) => code - 47,
-            _ => return None,
+        let machine = f.bindings.machine_numbers;
+        let (index_kind, mode) = if machine {
+            // As in packed transforms, the compiler already converted the
+            // value. A checked setter must still validate and pin the view.
+            if cfg!(target_endian = "big") { return None; }
+            let tag = Transform::machine_output(code, kind)?;
+            (Kind::Primitive(6), Mode::MachineStore(tag, kind))
+        } else {
+            let view = match (code, kind) {
+                (37, Kind::Primitive(tag)) => 10 + usize::from(tag),
+                (47..=55 | 57, Kind::Number | Kind::UInt32) => code - 47,
+                _ => return None,
+            };
+            (Kind::UInt32, Mode::ViewStore(view, kind))
         };
         let V { opcode: 3, a: temp, b: src, c: 0 } = op(pc - 3)? else { return None };
-        let V { opcode: 3, a: pos, b: from, .. } = op(pc - 2)? else { return None };
+        let V { opcode: 3, a: pos, b: from, c: 0 } = op(pc - 2)? else { return None };
         if temp != base || pos != index || !matches!(op(pc - 1)?, V { a: dest, .. } if dest == value)
             || !a.pure[pc - 1] || !a.pure[pc - 2]
-            || a.kinds[index] != Kind::UInt32
+            || a.kinds[index] != index_kind
             || a.dirty_at[pc].iter().any(|&r| r != index && r != value)
         { return None; }
-        let first = start + usize::from(matches!(op(start)?, Operation::Poll));
-        let V { opcode: 3, a: lhs, b: counter, .. } = op(first)? else { return None };
+        let V { opcode: 3, a: lhs, b: counter, c: 0 } = op(first)? else { return None };
         let V { opcode: 3, a: length_copy, b: owner, c: 0 } = op(first+1)? else { return None };
         let V { opcode: 54, a: length, b: 3, c: args } = op(first+2)? else { return None };
-        let V { opcode: 10, a: flag, b: left, c: right } = op(first+3)? else { return None };
+        let (flag, left, right) = match op(first+3)? {
+            V { opcode: 60, a, b, c } if machine => {
+                let (6, 13, rhs) = crate::primitive::decode(c) else { return None };
+                (a, b, rhs)
+            }
+            V { opcode: 10, a, b, c } if !machine => (a, b, c),
+            _ => return None,
+        };
         let Operation::Branch { register, when_false } = op(first+4)? else { return None };
-        if args != (1 << 16) | length_copy || a.kinds[length] != Kind::UInt32
+        if args != (1 << 16) | length_copy || a.kinds[length] != index_kind
             || lhs != left || right != length || flag != register || when_false <= end
-            || a.kinds[counter] != Kind::UInt32 || a.kinds[lhs] != Kind::UInt32
+            || a.kinds[counter] != index_kind || a.kinds[lhs] != index_kind
             || !matches!(op(end)?, Operation::Jump { target } if target == start)
             || !a.dirty_at[first+1].is_empty() || !a.dirty_at[first+2].is_empty()
             || !a.dirty_at[pc-3].is_empty()
@@ -2777,7 +2797,7 @@ impl Read {
             None
         } else {
             let V { opcode: 3, a: dst, b: source, c: 0 } = op(first+5)? else { return None };
-            let V { opcode: 3, a: initial, b: idx, .. } = op(first+6)? else { return None };
+            let V { opcode: 3, a: initial, b: idx, c: 0 } = op(first+6)? else { return None };
             if pc < first+10 || dst != src || source != owner || initial != from || idx != counter
                 || !a.dirty_at[first+5].is_empty()
             { return None; }
@@ -2792,7 +2812,12 @@ impl Read {
         for block in &f.blocks {
             let at = block.pc;
             let inside = (start..=end).contains(&at);
-            if target(block.operation).is_some_and(|to| start < to && to <= end)
+            // A second entry or a jump back after the owner was replaced
+            // would make the saved pointer and length stale.
+            if target(block.operation).is_some_and(|to| {
+                start < to && to <= end || at > end && to <= end
+                    || inside && at != first+4 && at != end
+            })
                 || inside && !a.pure[at] && at != first+1 && at != first+2 && at != pc-3
                     && at != pc && Some(at) != alias
             { return None; }
@@ -2813,7 +2838,9 @@ impl Read {
         Some(Self {
             pc, pair: None, alias, length: Some(first+2),
             copy: Some(pc-3), receiver: base, destination: value, index, index_type: "i32",
-            bounded: true, mode: Mode::ViewStore(view, kind),
+            // A signed counter may start below zero or wrap. Keep the
+            // unsigned bound on machine stores even after a successful pin.
+            bounded: !machine, mode,
         })
     }
 
@@ -2931,7 +2958,7 @@ clamp_{pc}:").unwrap();
     }
 
     pub(super) fn writes_view(self) -> bool {
-        matches!(self.mode, Mode::ViewStore(..) | Mode::TransformStore(..))
+        matches!(self.mode, Mode::ViewStore(..) | Mode::MachineStore(..) | Mode::TransformStore(..))
     }
 
     pub(super) fn store(self) -> bool {
@@ -2999,6 +3026,7 @@ byte_load_{pc}:
             )
             .unwrap(),
             Mode::ViewStore(view, kind) => Self::emit_view_store(out, pc, destination, view, kind),
+            Mode::MachineStore(tag, kind) => Self::emit_machine_store(out, pc, destination, tag, kind),
             Mode::Numeric(view) => {
                 let (ty, convert) = match view {
                     0 => ("i8", "sitofp"),
@@ -3192,12 +3220,20 @@ byte_checked_{pc}:",
             Mode::Byte | Mode::MachineOffset(..) => ("byte", String::new()),
             Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
             Mode::Numeric(view) | Mode::ViewStore(view, _) => ("numeric", format!("i32 {view}, ")),
+            Mode::MachineStore(tag, _) => {
+                let view = if tag & TRANSFORM_NUMERIC != 0 {
+                    usize::from(tag & !TRANSFORM_NUMERIC)
+                } else {
+                    10 + usize::from(tag)
+                };
+                ("numeric", format!("i32 {view}, "))
+            }
             Mode::Store(_) | Mode::Number => ("number", String::new()),
         };
         // Even a signed or wider view can reuse its receiver and length.
         // A declined window has length zero and all reads stay checked.
         writeln!(out, "byte_pin_{pc}:").unwrap();
-        if self.pair.is_none() && matches!(self.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_) | Mode::ListStore(..)) {
+        if self.pair.is_none() && matches!(self.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_) | Mode::ListStore(..) | Mode::MachineStore(..)) {
             // A declined acquisition leaves *all* operations checked. Re-pin
             // after each slow read, never carry its previous bound forward.
             writeln!(out, "  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})

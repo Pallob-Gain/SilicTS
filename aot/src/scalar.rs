@@ -165,7 +165,10 @@ fn entry_checks(function: &Function) -> Option<Vec<(usize, usize)>> {
     let mut checks = Vec::new();
     for block in &function.blocks {
         let Operation::Value { opcode: 70, a, b, c } = block.operation else { break };
-        if a != b || a >= function.arity || !matches!(c, 1 | 2)
+        // UVM40 encodes machine integers and f32 as reps 6..=14. Both
+        // consumers still require exact rep_kind equality before fusion.
+        let scalar = matches!(c, 1 | 2) || function.bindings.machine_numbers && matches!(c, 6..=14);
+        if a != b || a >= function.arity || !scalar
             || checks.last().is_some_and(|&(prev, _)| prev >= a)
         {
             return None;
@@ -1105,6 +1108,17 @@ fn requirements(
                         if verified_kind(function, a) == Some(field_kind(c)) => {
                         require(a, field_kind(c), &mut need);
                     }
+                    Operation::Value { opcode: 54, b: 37 | 47..=55 | 57, c, .. }
+                        if function.bindings.machine_numbers && c >> 16 == 3 =>
+                    {
+                        // A fill parameter may have no arithmetic users. Pass
+                        // its verified demand back through the staging MOVEs.
+                        // A view selector alone never proves its source type.
+                        let slot = (c & 0xffff) + 2;
+                        if let Some(kind @ (Kind::Primitive(1..=9) | Kind::Number)) = verified_kind(function, slot) {
+                            require(slot, kind, &mut need);
+                        }
+                    }
                     Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
                     Operation::Value { opcode: 13 | 93, b, .. } => require(b, Kind::Number, &mut need),
                     Operation::Value { opcode: 55, b: 35 | 96 | 104 | 112 | 113, c, .. }
@@ -1396,7 +1410,11 @@ fn infer_values(
                             && strings::read(function, block.operation).is_some() => {
                             // Only an always-scalar destination can defer the
                             // store. A mixed owner still requires managed assignment.
-                            let kind = if opcode == 9 { Kind::Bool } else { Kind::Number };
+                            let kind = match opcode {
+                                9 => Kind::Bool,
+                                _ if function.bindings.machine_numbers => Kind::Primitive(6),
+                                _ => Kind::Number,
+                            };
                             if verified_kind(function, a) == Some(kind) { kind } else { Kind::Dynamic }
                         }
                         3 => kinds[b],
@@ -3144,7 +3162,7 @@ fn emit_scalar(
         let left_type = kinds[b].llvm();
         writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
         if opcode == 60 && program.machine_numbers() {
-            machine_plan::emit(out, c, kinds, b, pc, plan.integer)
+            machine_plan::emit(out, c, kinds, b, pc, plan)
         } else if opcode == 55 && selector != 35 {
             fp::emit_unary(out, selector, kinds[b], pc)
         } else if opcode == 55 || (opcode == 60 && primitive::decode(c).1 == 0) {
@@ -5860,6 +5878,52 @@ mod tests {
     }
 
     #[test]
+    fn machine_store_requires_private_slots_and_checks_signed_indices() {
+        let mut p = guard_program(vec![
+            Operation::Poll, op(3, 3, 2, 0), op(3, 4, 0, 0), op(54, 5, 3, 1 << 16 | 4),
+            op(60, 6, 3, 6 | 13 << 8 | 5 << 16), Operation::Branch { register: 6, when_false: 11 },
+            op(3, 7, 0, 0), op(3, 8, 2, 0), op(3, 9, 1, 0), op(54, 10, 50, 3 << 16 | 7),
+            Operation::Jump { target: 0 }, Operation::Return { register: 2 },
+        ], 11, 3);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![None; 11];
+        for slot in [1, 9] { f.verified_tags[slot] = Some(9); } // i16
+        for slot in [2, 3, 5, 8] { f.verified_tags[slot] = Some(11); } // i32
+        f.verified_tags[6] = Some(2);
+        let mut a = Analysis::with_kernels(&p, &p.functions[0], &[]).unwrap();
+        assert_eq!(a.kinds[1], Kind::Primitive(4));
+        let store = |p: &Program, a: &Analysis| seq::Loops::analyze(p, &p.functions[0], a).read(9);
+        // Fixed-shape code refines the spill sites before analyzing loops.
+        // Without that proof the length receiver still has a pending writeback.
+        assert!(store(&p, &a).is_none());
+        a.keep_native_locals(&p.functions[0]);
+        let mut code = String::new();
+        let write = store(&p, &a).unwrap();
+        write.emit(&mut code);
+        write.pin(&mut code);
+        assert!(code.contains("icmp ult i32 %byte_index_9, %byte_limit_9"));
+        assert!(code.contains("store i16 %write_in_9, ptr %write_ptr_9, align 1"));
+        assert!(code.contains("call ptr @uvm_aot_numeric_window(ptr %ctx, i32 7, i32 3,"));
+        assert!(code.contains("store i1 %byte_acquired_9, ptr %byte_seen_9"));
+        for (pc, changed) in [
+            (6, op(3, 7, 1, 0)), // different receiver
+            (7, op(3, 8, 2, 1)), // destructive move
+            (9, op(54, 10, 51, 3 << 16 | 7)), // signedness mismatch
+            (11, Operation::Jump { target: 0 }), // re-enter after leaving
+            (11, Operation::Return { register: 10 }), // observed store result
+            (11, Operation::Return { register: 8 }), // observed staged index
+        ] {
+            let mut q = p.clone();
+            q.functions[0].blocks[pc].operation = changed;
+            assert!(store(&q, &a).is_none(), "{changed:?}");
+        }
+        a.dirty_at[9].push(1);
+        assert!(store(&p, &a).is_none());
+    }
+
+    #[test]
     fn machine_windows_require_stable_roots_and_private_operands() {
         let mut p = guard_program(vec![
             Operation::Poll, op(3, 1, 0, 0), op(3, 2, 1, 0),
@@ -8262,6 +8326,32 @@ mod tests {
         program.functions[0].blocks[3].operation = op(42, 3, 1, 0);
         let ir = fixed(&program);
         assert!(ir.contains("label %restore_1_loaded, label %guard_fallback"));
+    }
+
+    #[test]
+    fn machine_entry_unboxes_require_the_exact_kernel_and_caller_width() {
+        for kind in 1..=9 {
+            let tag = kind + 5;
+            let mut p = guard_program(vec![
+                op(70, 0, 0, tag), op(3, 1, 0, 0),
+                op(60, 2, 1, kind | 1 << 8 | 1 << 16), Operation::Return { register: 2 },
+            ], 3, 1);
+            p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+            p.functions[0].bindings.machine_numbers = true;
+            assert!(entry_checks(&p.functions[0]).is_none()); // Unverified IR.
+            p.functions[0].verified_tags = vec![None; 3];
+            let kernel = prove_kernel(&p, 0, &[]).expect("checked machine argument");
+            assert_eq!(kernel.parameter_tags(), [kind as u32]);
+            assert_eq!(kernel.instructions, 4);
+            assert!(Analysis::fused_entry(&p, &p.functions[0], &[]).is_some());
+            let other = if kind == 5 { 6 } else { 5 };
+            assert_eq!(kernel.call_kind(1 << 16, &[Kind::Primitive(other)]), Kind::Dynamic);
+            for bad in [usize::from(other) + 5, 3, 15] {
+                p.functions[0].blocks[0].operation = op(70, 0, 0, bad);
+                assert!(prove_kernel(&p, 0, &[]).is_none());
+                assert!(Analysis::fused_entry(&p, &p.functions[0], &[]).is_none());
+            }
+        }
     }
 
     #[test]

@@ -49,18 +49,19 @@ pub(super) fn emit(
     else {
         return false;
     };
-    let Operation::Value {
-        opcode: code @ (6 | 7),
-        a,
-        b,
-        c,
-    } = op
-    else {
-        return false;
+    let (a, b, c, divide) = match op {
+        Operation::Value { opcode: code @ (6 | 7), a, b, c } => (a, b, c, code == 7),
+        Operation::Value { opcode: 60, a, b, c } => {
+            // Machine binary64 uses kind zero and packs the RHS into c.
+            // f32 stays on the hardware path.
+            let (0, selector @ (3 | 4), rhs) = crate::primitive::decode(c) else { return false };
+            (a, b, rhs, selector == 4)
+        }
+        _ => return false,
     };
     let variable = if literal == c {
         b
-    } else if code == 6 && literal == b {
+    } else if !divide && literal == b {
         c
     } else {
         return false;
@@ -71,7 +72,7 @@ pub(super) fn emit(
     let Some(&Constant::Number(factor)) = constants.get(index) else {
         return false;
     };
-    let Some(delta) = shift(factor, code == 7) else {
+    let Some(delta) = shift(factor, divide) else {
         return false;
     };
     let bias = 1 + (-delta).max(0);
@@ -80,7 +81,7 @@ pub(super) fn emit(
     let literal_bits = factor.to_bits();
     // A plain FP operation in this block can be speculated onto the hot
     // path, forcing an unconditional soft-float call even for normal inputs.
-    let instruction = if code == 7 { "div" } else { "mul" };
+    let instruction = if divide { "div" } else { "mul" };
     writeln!(out, "  ; silicts-pc {pc}
   %scale_input_{pc} = load double, ptr %r{variable}
   %scale_bits_{pc} = bitcast double %scale_input_{pc} to i64
