@@ -44,6 +44,9 @@ impl Windows {
         debug_assert_eq!(tag, 6 | uvm_runtime::aot::SCALAR_OPTIONAL);
         // The first projection still owns quota checks, old-slot drops, PC,
         // wrong-tag and absent handling. A miss leaves all later steps checked.
+        // Opening a window scans for frame aliases and checks the whole
+        // range. On short loops even a successful probe costs more than the
+        // saved reads. Keep those on the existing single-word path.
         writeln!(out, "  %cursor_data_{pc} = load ptr, ptr %cursor_pos_{pc}
   %cursor_slow_{pc} = icmp eq ptr %cursor_data_{pc}, null
   br i1 %cursor_slow_{pc}, label %cursor_check_{pc}, label %cursor_direct_{pc}
@@ -53,7 +56,7 @@ cursor_check_{pc}:
   %cursor_i_{pc} = load i32, ptr %r{counter}
   %cursor_limit_{pc} = load i32, ptr %r{bound}
   %cursor_first_{pc} = icmp eq i32 %cursor_i_{pc}, 0
-  %cursor_more_{pc} = icmp sgt i32 %cursor_limit_{pc}, 1
+  %cursor_more_{pc} = icmp sge i32 %cursor_limit_{pc}, 24
   %cursor_begin_{pc} = and i1 %cursor_first_{pc}, %cursor_more_{pc}
   %cursor_probe_{pc} = and i1 %cursor_ready_{pc}, %cursor_begin_{pc}
   br i1 %cursor_probe_{pc}, label %cursor_open_{pc}, label %cursor_join_{pc}

@@ -13,6 +13,40 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## Follow-up to the 225600929 device run
+
+These runtime changes came **after** the pinned board measurements.
+
+- NG4 and NG8 can reuse the first repeat in a private child when the
+  suspended parent owns both registered completions and is blocked on
+  that child. The real first suspension still queues. A peer, an adoption,
+  a reaction or a saturated clock prevents reuse. The tests cover an
+  intervening deadline, a pending child, settlement and a dead promise.
+  The compiler reuses the verified owner mask on new discard sites,
+  keeping the real operand and full cleanup on the spill edge. The
+  Xtensa IR for the async suite targets slot 2 at PC 27 and slot 77
+  at PC 69 on immediate admission.
+  Profiling builds now reacquire the scheduler after cleaning the
+  register mask, fixing a mutable borrow error.
+- NG7 keeps loops shorter than 24 trips on the checked per-item path.
+  Larger loops count the live source slot once before checking other aliases.
+  A copied cursor can stop the scan at its earlier owner. An alias
+  outside the frame still prevents borrowing, in either slot order.
+- NG3 and NG10 reject the quiet GC path immediately on a counter
+  overflow. This preserves the saturating comparison and pressure
+  checks. Tests compare both formulas across the 32- and 64-bit limits.
+- With the extended Xtensa release settings, the scalar allocation
+  symbol went from 815 to 783 bytes and kept its 128-byte stack frame.
+  Three other assignment variants produced larger symbols and were
+  discarded. The scheduler poll symbol grew by 318 bytes in the
+  isolated build and the cursor helper by eight bytes. These are
+  object-file deltas before adding discard masks and the short-loop
+  threshold. A new pin is required for hardware timings.
+- The runtime passed 165 focused tests with profiling and scalar
+  block reuse. Two AOT unit checks and nine host integration checks
+  passed, including timer cancellation, rejection, startup, the turn
+  limit, and cursor lengths 23, 24, 32 and 33.
+
 ## Native handoff and loop reuse on dev_pending
 
 - NG4 and NG8 carry charged owner bounds through suspension and keep a
@@ -30,7 +64,10 @@ This file records every change made in the native-performance work so far and ev
 - `87a14b45b` guards borrowed cursor spans against changes in external
   memory while a native operation, provider or worker is active. All 23
   focused cursor and provider tests passed. The earlier partial build
-  was retired before flashing. Device performance remains unmeasured.
+  was retired before flashing. The [paired board check](native-integration-results.md#public-cursors-and-nested-awaits-on-225600929)
+  used `225600929`, which also contains the host ELF audit fix.
+  Five of 38 requirements passed. The short Map and async results
+  motivated the follow-up above.
 
 ## Follow-up on dev_pending
 

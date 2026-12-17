@@ -10,36 +10,22 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-Continue on `dev_pending`. Local `dev` and the published `dev_pending`
-were synchronized at `b3711f728`. Further changes are local to
-`dev_pending`. The [new candidate](changes.md#native-handoff-and-loop-reuse-on-dev_pending)
-adds charged async handoff, public i32 cursor windows, shared insertion
-code and string join reuse in `b5325c556`. Include the concurrent storage
-guard in `87a14b45b` for all new tests. The partial build for
-`native-integration-45` was superseded before upload. It is not a
-benchmark. Start a fresh board-kit freeze against `1dec344fc` when the
-ES3C28P is free after the Voice Assistant demo.
+Local `dev` and the published `dev_pending` were synchronized at
+`b3711f728`. Further work is local to `dev_pending`. The [sealed
+ES3C28P comparison](native-integration-results.md#public-cursors-and-nested-awaits-on-225600929)
+covers `225600929` against `1dec344fc`. Both NG5 timing goals passed.
+The board kit restored Display. Session 45 was retired before upload.
 
-The
-[latest focused comparison](native-integration-results.md#table-and-continuation-measurements-on-d6622d318)
-ran `d6622d318` against `1dec344fc`. The earlier `99e3ece48` session
-also covered application memory and isolated device ownership. Display
-was restored after both runs. Four of 38 timing requirements passed.
-Keep the standard ESP-IDF allocator and the sealed measurements.
-
-1. Measure nested async first-turn costs separately from repeated turns. Check
-   the scalar decline edge at the extended iterator and the first and
-   short await flags. Preserve suspension, rejection, queue order and
-   bounded work. Do not skip the caller's return or a visible job.
-2. Compare new public cursor windows and insertion size. Isolate the first projection for eight
-   keys. Preserve the short Set improvement (15.9375 to 14.625 µs)
-   and the large insertion gains. Compare linked extended images, including
-   new cursor code. Check invariant joins and changing string inputs.
-3. Continue the [remaining work by stage](native-integration-results.md#evidence-and-remaining-work).
-   Keep D7 disabled and await code in flash. Four ownership checksums
-   passed on the board, including grouped reads. Performance still blocks
-   promotion. Keep the sealed sessions with their original revisions.
-   Prepare a new host and board trial after changing the candidate.
+1. Measure the [follow-up](changes.md#follow-up-to-the-225600929-device-run)
+   against the same control. Check eight keys and short awaits alongside
+   large cursors, extended async iteration and sustained throughput.
+   Preserve real suspension, pressure, reaction order and quota checks.
+2. Continue the [open stage work](native-integration-results.md#evidence-and-remaining-work)
+   and [remaining cycle goals](native-integration-results.md#outstanding-cycle-targets-on-225600929).
+   Keep the standard ESP-IDF heap and await code in flash. Four ownership
+   checksums passed in the earlier board session, but performance still
+   blocks D7 promotion. Keep it disabled in production. Preserve each
+   sealed session and build new pins for later comparisons.
 
 ## Historical checkpoint on dev
 

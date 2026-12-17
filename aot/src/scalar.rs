@@ -1886,6 +1886,17 @@ struct AwaitRelease {
     window: Option<(usize, usize)>,
 }
 
+impl AwaitRelease {
+    // A discard probe never reads its scalar operand. Use that word for
+    // the cleanup mask and keep the original operand on the spill edge.
+    fn discard_operands(self, dst: usize, operand: usize) -> (usize, usize) {
+        match self.window {
+            Some((packed, mask)) => (dst | (packed & !255), mask),
+            None => (dst, operand),
+        }
+    }
+}
+
 fn await_releases(f: &Function) -> Vec<AwaitRelease> {
     if !f.is_async || f.is_generator || f.rest_index.is_some()
         || f.verified_tags.len() != f.registers || !f.handlers.is_empty()
@@ -4549,7 +4560,10 @@ pub(super) fn emit(
             } else if discard && await_releases.get(pc).is_some_and(|p| p.keep_roots) {
                 uvm_runtime::aot::AWAIT_READY_KEEP_ROOTS
             } else { await_mode };
-            writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
+            let (dst, input) = if await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
+                await_releases.get(pc).copied().unwrap_or_default().discard_operands(a, b)
+            } else { (a, b) };
+            writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {dst}, i32 {input}, i32 {})", await_mode).unwrap();
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
             let forward = native_await || !discard && analysis.kinds[a].native() && needs_copy(pc, a);
             let next = if forward {
@@ -7632,8 +7646,11 @@ mod tests {
         let plan = await_releases(&f);
         assert_eq!(plan[0].window,
             Some((5 | (5 << 8) | (1 << 31) | (1 << 16), AWAIT_READY_WINDOW | (1 << 30) | 1)));
+        assert_eq!(plan[0].discard_operands(2, 5),
+            (2 | (5 << 8) | (1 << 31) | (1 << 16), AWAIT_READY_WINDOW | (1 << 30) | 1));
         f.verified_tags[52] = None;
         assert_eq!(await_releases(&f)[0].window, None);
+        assert_eq!(await_releases(&f)[0].discard_operands(2, 5), (2, 5));
         f.suspensions[1].dead = 0;
         assert_eq!(await_releases(&f)[0].window, Some((5 | (5 << 8), AWAIT_READY_WINDOW | (1 << 30))));
         f.blocks[0].catch = Some(CatchTarget { block: 1, register: 2 });

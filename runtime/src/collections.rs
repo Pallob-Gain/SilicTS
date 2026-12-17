@@ -752,9 +752,15 @@ pub(super) fn cursor_window(
     if count == 0 { return None; }
     let owners = Rc::strong_count(cursor);
     if owners > 1 {
-        let mut local = 0;
+        // The source register already accounts for one strong reference.
+        // A temporary copied into a later local can stop at the first owner.
+        // Compare slot addresses as well as Rc targets to avoid counting
+        // the known source twice when an external alias exists.
+        let mut local = 1;
         for slot in registers {
-            if matches!(slot, Some(Value::Iterator(alias)) if Rc::ptr_eq(alias, cursor)) {
+            if matches!(slot, Some(Value::Iterator(alias))
+                if Rc::ptr_eq(alias, cursor) && !std::ptr::eq(alias, cursor))
+            {
                 local += 1;
                 if local == owners { break; }
             }
@@ -1744,6 +1750,8 @@ mod tests {
         let frame = [Some(cursor.clone()), Some(cursor.clone())];
         assert_eq!(cursor_word(&cursor, 6), Some(u64::from((-2i32) as u32)));
         assert!(cursor_window(&frame, 1, 2).is_none()); // alias outside the frame
+        assert!(cursor_window(&frame, 0, 2).is_none()); // source first, same external owner
+        assert!(cursor_window(&frame[..1], 0, 2).is_none());
         drop(cursor);
         run(&mut registry, 164, &[map.clone(), Value::from(-2i32)]);
         run(&mut registry, 164, &[map.clone(), Value::from(4i32)]);

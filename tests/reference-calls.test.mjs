@@ -56,12 +56,29 @@ test('native string joins reuse only unchanged inputs and output across loop edg
 			for (let i = 0; i < 2; i++) result = result + right;
 			return result;
 		}
+		function preserveAlias(left: string, right: string) {
+			let first = '';
+			let joined = '';
+			for (let i = 0; i < 6; i++) {
+				if (i === 2) right = ' winter';
+				if (i === 4) left = 'second-long';
+				joined = left + right;
+				if (i === 0) first = joined;
+				if (i === 3) console.log(first, joined);
+			}
+			console.log(first, joined);
+		}
+		// An empty suffix may share a non-inline payload with the left operand.
+		preserveAlias('first-long', '');
 		console.log(stable('prefix-', 'suffix', 0).length, stable('prefix-', 'suffix', 5));
 		console.log(changed('first', ' here'));
-	`, ['0 prefix-suffix', 'first here', 'overwritten', 'more here', 'more here',
+	`, ['first-long first-long winter', 'first-long second-long winter',
+		'0 prefix-suffix', 'first here', 'overwritten', 'more here', 'more here',
 		'more🎵', 'overwritten', 'more🎵', 'more🎵', 'more🎵🎵🎵'], ir => {
-		const joins = [...ir.matchAll(/%joined_(\d+) = call i32 @uvm_str_add\(/g)];
-		assert.ok(joins.some(([, pc]) => ir.includes('%already_' + pc + ' = load i1, ptr %staged_' + pc)));
+		const bodies = [...ir.matchAll(/define i32 @uvm_aot_fn_\d+\([^]*?\n\}/g)];
+		assert.ok(bodies.some(([body]) =>
+			[...body.matchAll(/%joined_(\d+) = call i32 @uvm_str_add\(/g)].some(([, pc]) =>
+				body.includes('br i1 %already_' + pc + ', label %pc_' + (+pc + 1) + ', label %stage_' + pc))));
 	});
 });
 

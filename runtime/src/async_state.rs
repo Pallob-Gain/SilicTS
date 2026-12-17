@@ -702,7 +702,7 @@ pub(super) struct Scheduler {
     // The last checkpoint consumed in place with no other runnable job.
     // A settlement, adoption step or enqueued waiter advances the clock.
     idle_through: u64,
-    // True only after a pure scalar loop step pruned no registry entries.
+    // A sweep released nothing, or every registered owner is provably live.
     discard_stable: bool,
     pub depth: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
@@ -1032,6 +1032,30 @@ impl Scheduler {
         #[cfg(feature = "profiling")]
         self.await_profile.finish(Phase::Consume, start);
         true
+    }
+
+    // A private child can resume with only its parent blocked on it.
+    // Both completions are rooted by that task, and settling the child
+    // advances this clock before the parent can run. This proves both
+    // that the queue is idle and that a sweep would release nothing.
+    pub(super) fn note_private_resume(&mut self, child: &Rc<RefCell<Promise>>) {
+        let [outer, inner] = self.promises.as_slice() else { return };
+        if self.tasks.len() != 1 || !Rc::ptr_eq(inner, child) { return; }
+        let parent = &self.tasks[0];
+        if parent.ready_order != 0 || !Rc::ptr_eq(outer, &parent.completion)
+            || !parent.waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, child))
+            || self.has_reactions() || self.may_adopt()
+        {
+            return;
+        }
+        let now = self.clock.get();
+        if now == 0 || now == u64::MAX || !matches!(&child.borrow().state,
+            PromiseState::Pending { clock: Some(clock), .. } if Rc::ptr_eq(clock, &self.clock))
+        {
+            return;
+        }
+        self.idle_through = now;
+        self.discard_stable = true;
     }
 
     /// Do not scan or prune on a speculative repeat. Counting all tasks
@@ -2658,6 +2682,67 @@ mod tests {
         s.clock.set(u64::MAX - 1);
         assert!(s.consume_lone_await(&owner));
         assert_eq!(s.clock.get(), u64::MAX);
+        assert!(!s.repeat_ready());
+    }
+
+    #[test]
+    fn private_resume_proves_only_an_idle_parent_child_pair() {
+        fn pair() -> (Scheduler, Rc<RefCell<Promise>>) {
+            let mut s = Scheduler::default();
+            let completion = s.promise().unwrap();
+            let child = s.promise().unwrap();
+            s.register_private_wait().unwrap();
+            let (registered_order, ready_order) = s.register_wait(&child);
+            s.tasks.push_back(Task {
+                function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+                destination: 0, registered_order, ready_order, waiting: Some(child.clone()), completion,
+            });
+            (s, child)
+        }
+
+        let (mut s, child) = pair();
+        let before = (s.allocations, s.clock.get());
+        s.note_private_resume(&child);
+        assert!(s.repeat_ready());
+        assert_eq!((s.allocations, s.clock.get()), before);
+        s.consume_stable_repeat();
+        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        settle(&child, Value::Bool(true), false);
+        assert!(!s.repeat_ready());
+        assert!(s.has_ready_microtask());
+        s.note_private_resume(&child);
+        assert!(!s.repeat_ready());
+
+        let (mut s, child) = pair();
+        let outer = s.tasks[0].completion.clone();
+        s.tasks[0].waiting = Some(outer.clone());
+        s.note_private_resume(&child);
+        assert!(!s.repeat_ready());
+        s.tasks[0].waiting = Some(child.clone());
+        s.tasks[0].ready_order = 1;
+        s.note_private_resume(&child);
+        assert!(!s.repeat_ready());
+        s.tasks[0].ready_order = 0;
+        s.reaction(child.clone(), ReactionAction::Finally {
+            callback: Value::Undefined, completion: outer,
+        }).unwrap();
+        s.note_private_resume(&child);
+        assert!(!s.repeat_ready());
+        s.reactions.clear();
+        s.clock.adopting.set(1);
+        s.note_private_resume(&child);
+        assert!(!s.repeat_ready());
+        s.clock.adopting.set(0);
+        drop(s.promise().unwrap());
+        s.note_private_resume(&child);
+        assert!(!s.repeat_ready());
+        assert!(s.consume_repeated_discard().unwrap());
+        assert_eq!(s.promises.len(), 2);
+        assert!(!s.repeat_ready()); // The real sweep removed a dead owner.
+
+        let (mut s, child) = pair();
+        s.clock.set(u64::MAX);
+        s.note_private_resume(&child);
         assert!(!s.repeat_ready());
     }
 

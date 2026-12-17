@@ -1173,10 +1173,19 @@ impl Machine<'_> {
         });
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        if mode & aot::AWAIT_READY_WINDOW != 0 {
-            let first = (packed >> 8) & 255;
-            self.release_await_window(first, (mode as u32) << 1);
-            self.release_await_window(first + 31, packed as u32 & 0xffff0000);
+        // Decode a discard window only after admission. The discarded
+        // operand may exist solely in native code. A decline instead
+        // spills the original operand and uses the full suspension mask.
+        let (destination, window, mask) =
+            if mode == aot::AWAIT_READY_DISCARD && packed & aot::AWAIT_READY_WINDOW != 0 {
+                (destination & 255, destination, packed)
+            } else {
+                (destination, packed, mode)
+            };
+        if mask & aot::AWAIT_READY_WINDOW != 0 {
+            let first = (window >> 8) & 255;
+            self.release_await_window(first, (mask as u32) << 1);
+            self.release_await_window(first + 31, window as u32 & 0xffff0000);
         } else {
             self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
         }
@@ -1186,7 +1195,7 @@ impl Machine<'_> {
             self.invocation.register_strings = self.registers.iter().flatten().map(Value::string_bytes).sum();
         }
         #[cfg(feature = "profiling")]
-        scheduler.await_profile.finish(AwaitPhase::Release, start);
+        self.native.asynchronous.await_profile.finish(AwaitPhase::Release, start);
         // A different immediate await supersedes the last continuation just
         // as a queued suspension would. Never reuse the previous site's proof.
         self.resume = pc + 1;
@@ -1978,6 +1987,58 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
 
 #[cfg(test)]
 #[test]
+fn discard_window_only_clears_owners_after_admission() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 2, 0, 0), instruction(42, 2, 0, 0), instruction(16, 1, 0, 0),
+    ], 50);
+    f.arity = 50;
+    f.is_async = true;
+    f.modern_values = true;
+    f.suspension_masks = vec![
+        aot::SuspendMask { pc: 1, first: 0, dead: 1 << 3 | 1 << 4 },
+        aot::SuspendMask { pc: 1, first: 32, dead: 1 << 1 | 1 << 2 | 1 << 17 },
+    ].into_boxed_slice();
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let packed = 2 | (3 << 8) | (1 << 31) | (1 << 16);
+        let mask = AWAIT_READY_WINDOW as u32 | (1 << 30) | 1;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK
+                || uvm_aot_await(ctx, packed, mask, AWAIT_READY_DISCARD as u32) != SCALAR_DECLINED
+            { return TRAP; }
+            let m = &*ctx.cast::<Machine<'_>>();
+            if m.invocation.register_strings != 16 { return TRAP; }
+            return uvm_aot_await(ctx, 2, 0, 0);
+        }
+        if uvm_aot_tick(ctx, 0, 1) != OK
+            || uvm_aot_await(ctx, packed, mask, AWAIT_READY_DISCARD as u32) != OK
+        { return TRAP; }
+        let m = &*ctx.cast::<Machine<'_>>();
+        if m.invocation.register_strings != 4 || m.registers[4].is_none()
+            || [3, 33, 34, 49].iter().any(|&i| m.registers[i].is_some())
+            || !matches!(m.registers[2], Some(Value::Undefined))
+        { return TRAP; }
+        uvm_aot_return(ctx, 1)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    let mut inputs = vec![Value::Bool(true); 50];
+    inputs[1] = Value::String("live".into());
+    for i in [3, 33, 34, 49] { inputs[i] = Value::String("old".into()); }
+    execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
+        &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+    let completion = native.asynchronous.tasks[0].completion.clone();
+    poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+    assert!(matches!(async_state::settlement(&completion),
+        async_state::Settlement::Fulfilled(Value::String(value)) if value.as_str() == "live"));
+}
+
+#[cfg(test)]
+#[test]
 fn immediate_await_clears_possible_owners_and_real_suspension_uses_the_full_mask() {
     use crate::tests::{function, instruction};
     let mut f = function(vec![
@@ -2517,6 +2578,68 @@ fn timer_owner_transfers_slots_on_real_suspension_and_checks_the_live_promise_li
 
 #[cfg(test)]
 #[test]
+fn private_child_gets_the_first_repeat_only_after_real_suspension() {
+    use crate::tests::{function, instruction};
+    let mut timer = function(vec![
+        instruction(41, 0, 1, 0), instruction(42, 1, 0, 0), instruction(16, 1, 0, 0),
+    ], 2);
+    timer.is_async = true;
+    let mut child = function(vec![instruction(42, 1, 0, 0), instruction(16, 0, 0, 0)], 2);
+    child.is_async = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![timer, child];
+    unsafe extern "C" fn run_child(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_set_bool(ctx, 0, 1) != OK || uvm_aot_tick(ctx, 1, 0) != OK
+                || uvm_aot_await(ctx, 1, 0, AWAIT_READY_DISCARD as u32) != SCALAR_DECLINED
+            {
+                return TRAP;
+            }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
+        let m = &mut *ctx.cast::<Machine<'_>>();
+        let jobs = m.turn_jobs;
+        let before = m.native.asynchronous.allocations;
+        m.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
+        if m.await_repeat_fast(1, 0, AWAIT_READY_DISCARD) { return TRAP; }
+        m.native.async_due = None;
+        if !m.await_repeat_fast(1, 0, AWAIT_READY_DISCARD)
+            || m.native.asynchronous.allocations != before + 1 || m.turn_jobs + 1 != jobs
+        {
+            return TRAP;
+        }
+        uvm_aot_return(ctx, 0)
+    }
+    unsafe extern "C" fn run_timer(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_async_call(ctx, 0, 1, 0) != OK || uvm_aot_tick(ctx, 0, 1) != OK {
+                return TRAP;
+            }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        let m = &*ctx.cast::<Machine<'_>>();
+        if !matches!(m.registers[1], Some(Value::Bool(true))) { return TRAP; }
+        uvm_aot_return(ctx, 1)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![run_timer, run_child]) };
+    let mut native = NativeState::default();
+    let scheduler = &mut native.asynchronous;
+    let callback = scheduler.callable(async_state::Callable::Function {
+        function: 0, captures: Vec::new(),
+    }).unwrap();
+    scheduler.timer(callback, 1., false).unwrap();
+    scheduler.timers[0].deadline = std::time::Instant::now();
+    poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
+        &mut native, Some(&abi)).unwrap();
+    assert!(native.asynchronous.tasks.is_empty());
+    assert_eq!(native.asynchronous.allocations, 5);
+}
+
+#[cfg(test)]
+#[test]
 fn timer_owner_queues_after_an_earlier_child_and_reports_its_own_rejection() {
     use crate::tests::{function, instruction};
     let mut timer = function(vec![
@@ -2699,6 +2822,9 @@ pub(super) fn poll_with_scratch(
         let recycle_slots;
         let (function, registers, strings, pc, completion, callback) = if let Some(index) = task_index {
             let mut task = native.asynchronous.tasks.remove(index).unwrap();
+            if prior_owner.is_some() && task.waiting.is_none() && compiled.is_some() && budget == 0 {
+                native.asynchronous.note_private_resume(&task.completion);
+            }
             #[cfg(feature = "profiling")]
             if let Some((completed, since)) = previous {
                 if task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed) {

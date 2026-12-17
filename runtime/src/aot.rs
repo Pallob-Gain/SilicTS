@@ -2542,6 +2542,8 @@ pub const AWAIT_READY_ONLY: usize = 1;
 /// The verified operand is scalar, its result dead, and every path from
 /// this continuation back to its await is pure scalar work. Spill the
 /// operand as well as the other native locals if the owner declines.
+/// With AWAIT_READY_WINDOW in b, a[7:0] is the destination and (a, b)
+/// hold the immediate cleanup window otherwise supplied in (b, c).
 pub const AWAIT_READY_DISCARD: usize = 2;
 /// Same clean backedge proof, but the operand is published and its result
 /// remains live. A repeat still writes the destination in the managed frame.

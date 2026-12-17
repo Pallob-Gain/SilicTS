@@ -973,7 +973,12 @@ impl NativeState {
         if self.gc.acyclic {
             return true;
         }
-        self.gc_allocations().saturating_add(additional) < self.gc.quiet_until
+        // Overflow saturates to u64::MAX, which is never inside a quiet
+        // window. Decline immediately instead of materializing that sum.
+        self.values.allocations.checked_add(self.asynchronous.allocations)
+            .and_then(|n| n.checked_add(self.generator_gc_stats().1))
+            .and_then(|n| n.checked_add(additional))
+            .is_some_and(|n| n < self.gc.quiet_until)
             && !self.gc_requested()
     }
     #[inline(always)]
@@ -1200,6 +1205,28 @@ fn repeat_await_window_stops_before_gc_boundary_and_on_pressure() {
     assert_eq!(native.gc_scalar_await_window(0), u16::MAX);
     native.asynchronous.allocations = u64::MAX;
     assert_eq!(native.gc_scalar_await_window(0), 0);
+}
+
+#[cfg(all(test, not(target_os = "espidf")))]
+#[test]
+fn quiet_check_matches_saturating_allocation_counts() {
+    let mut native = NativeState::default();
+    let limits = [0, 1, u64::from(u32::MAX), 1 << 32, u64::MAX - 1, u64::MAX];
+    for (values, promises, generators) in [
+        (0, 0, 0), (1, 2, 3), (u64::from(u32::MAX), 1, 2),
+        (u64::MAX, 1, 0), (u64::MAX - 1, 1, 1), (0, 1, u64::MAX - 2),
+    ] {
+        native.values.allocations = values;
+        native.asynchronous.allocations = promises;
+        native.generators.allocations = generators;
+        for limit in limits {
+            native.gc.quiet_until = limit;
+            for additional in limits {
+                let expected = native.gc_allocations().saturating_add(additional) < limit;
+                assert_eq!(native.gc_quiet_after(additional), expected);
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(target_os = "espidf")))]

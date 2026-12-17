@@ -299,7 +299,9 @@ SameValueZero equality, including across different integer widths.
   ownership, the compact column kind, extent and GC state before advancing.
   It retains the source and insertion sequence for later appends. Only
   terminal control checks can interrupt the borrowed span. Keep all polls,
-  instruction charges and ordinary exhaustion behavior.
+  instruction charges and ordinary exhaustion behavior. The emitter
+  currently opens a window only for trips of at least 24 items to
+  amortize setup. Shorter trips use the checked per-item path.
 
 For public and private cursor borrows, a pending native operation, an
 external host provider, an active worker or a pending thread prevents
@@ -392,6 +394,15 @@ on the only queued child's private ready task may retain its dense frame
 up to 32 slots. The child can suspend again, so this is a size bound, not
 a guarantee of immediate settlement.
 
+After a private ready task leaves the queue, the scheduler can establish
+an idle checkpoint if its only peer is the blocked parent waiting on
+this exact child. The two registered promises must be those completions,
+and the child must be pending on the same unsaturated scheduler clock.
+The parent task roots both promises, so a sweep would release nothing.
+Reactions, adoptions and further registrations prevent reuse. The next
+verified repeat still checks the turn, GC pressure, memory, cancellation
+and platform deadlines before consuming a job.
+
 Ready-await mode 5 uses the same scheduler checks as discard mode 2.
 It can omit a cleanup scan only when dataflow excludes roots from the
 drop set and the overwritten destination, and register strings are clear.
@@ -408,6 +419,14 @@ with a conservative union of all possible owner slots on incoming paths.
 Only the ready continuation may omit dead scalars. A real suspension
 uses the original operand and the full physical mask. This permission
 does not bypass admission, result assignment, storage, GC or turn checks.
+For a mode 2 probe the result is dead and the scalar operand can still
+be in a native register. If bit 31 of `b` is set, the same cleanup
+window occupies `(a, b)` instead of `(b, c)`. Bits 7–0 of `a` identify
+the destination. Decode this form only on admission at a new site.
+A repeat uses the existing clean backedge proof. On decline the
+generated code spills the original operand and calls mode 0 with the
+original register indices. Rebuild the emitter and runtime together.
+
 The package itself retains zero in the third operand of opcode 42.
 The package retains aligned logical masks.
 

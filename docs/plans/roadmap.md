@@ -45,10 +45,13 @@ A source change or passing unit test alone does not close a board performance ta
 
 ### Native handoff and loop reuse
 
-The [next candidate](changes.md#native-handoff-and-loop-reuse-on-dev_pending)
-targets suspended owner accounting, public counted i32 cursors, native
-insertion code size and invariant string joins. Evaluate each against the
-same device control. Keep the earlier reports pinned to their own revisions.
+The [paired ES3C28P check](native-integration-results.md#public-cursors-and-nested-awaits-on-225600929)
+on `225600929` met both NG5 timing goals. Five of 38 requirements
+passed. Recheck the eight-key cursor and short async loop on the
+[follow-up](changes.md#follow-up-to-the-225600929-device-run), keeping
+the large cases as controls. Preserve all earlier reports and limits.
+The GC change needs the same coverage as other common runtime changes
+before promotion.
 
 ### Follow-up measurement on dev_pending
 

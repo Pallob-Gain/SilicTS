@@ -2,6 +2,90 @@
 
 # Native integration on the ES3C28P
 
+## Public cursors and nested awaits on 225600929
+
+The ES3C28P ran at 240 MHz with the standard ESP-IDF heap, await code
+in flash and production receiver borrowing disabled. The board kit
+verified all seven images and compared the control `1dec344fc` (A)
+and `225600929` (B) in A–B–B–A order. The historical and repeat
+control ratios were 1.000009 and 0.999998. The kit restored Display
+and confirmed its controls in the console snapshot. No physical taps
+were measured. Preserve `out/n1/ng46.json` and the sealed session
+`out/waves/native-integration-46/verify` together.
+
+**5 of 38 timing requirements passed.** Lower ratios mean less time
+per operation. The board report uses inclusive medians from rounds 2
+through 26. Whole rounds include setup and other work.
+
+| Suite | Geometric mean B/A | Control round (ms) | Candidate round (ms) | Met |
+| --- | ---: | ---: | ---: | ---: |
+| main | 0.33334 | 1830.045 | 1803.108 | 5 / 9 |
+| extended | 0.45931 | 96.748 | 75.817 | 0 / 23 |
+| async | 1.01219 | n/a | n/a | 0 / 6 |
+
+The previous candidate ran in a separate session. Its column helps
+locate changes but cannot isolate the effect of a single commit.
+
+| Operation | Previous d6622d318 (µs) | Control (µs) | Candidate (µs) |
+| --- | ---: | ---: | ---: |
+| string-concat | 1.593 | 2.155 | 0.109 |
+| map-set-8 | 23.625 | 26.3125 | 23.75 |
+| set-add-8 | 14.625 | 16.0625 | 13.0625 |
+| map-keys-next-8 | 8 | 7.3125 | 10.0625 |
+| map-keys-next-64 | 2.4455 | 3.117 | 1.328 |
+| map-set-256 | 5.201 | 11.57 | 5.141 |
+| set-add-256 | 2.699 | 8.0665 | 2.551 |
+| map-for-of-256 | 0.488 | 2.741 | 0.462 |
+| set-for-of-256 | 0.356 | 2.406 | 0.338 |
+| map-keys-next-256 | 1.863 | 2.701 | 0.428 |
+| class-local-read | 0.082 | 0.105 | 0.086 |
+| class-escaping-store | 4.18 | 8.035 | 4.152 |
+| json-parse-1024B | 43.3985 | 48.8515 | 44.25 |
+| json-typed-1024B | 40.719 | 46.1955 | 40.5545 |
+| generator-for-of | 0.117 | 0.188 | 0.125 |
+| async-for-await | 32.969 | 31.469 | 29.2505 |
+| async-first-us | 86.5 | 88 | 85 |
+| async-short-us | 4.5 | 4.438 | 4.969 |
+| async-steady-us | 2.163 | 2.213 | 2.122 |
+
+The string join met its timing target at 26.2 cycles per operation.
+The longer public cursor loops improved. Opening the window for eight
+keys cost more than it saved. The report flagged `map-keys-next-8` for
+a steady regression. Short async also rose by 0.531 µs per item, enough
+to put the async suite 1.22% above control despite faster first and
+sustained timings. Analysis exited with status 1.
+
+First-use flags were map-keys-next-8 (7.4375 to 10 µs),
+async-first-us (415 to 435 µs),
+async-short-us (7.938 to 10.219 µs).
+Keep these separate from the repeated results.
+
+### Linked size and coverage on 225600929
+
+Relative to `d6622d318` the application images changed by +16 bytes
+for main, −1,536 for extended, +528 for async and +32 for Display.
+None carried external assets. In the extended build Rust runtime code
+shrank by 2,787 bytes, helper code grew by 1,132 bytes and generated
+code grew by 103 bytes. The host checks included 14 tests of
+compiled cursors, reductions, suspended
+continuations and invariant string joins, including a retained alias
+after an empty suffix. The earlier unfinished build numbered 45 was
+never uploaded. This comparison did not rerun application RAM sampling,
+the ownership trial, IRAM placement or the full workspace tests.
+
+### Outstanding cycle targets on 225600929
+
+| Stage | Met | Remaining cases in cycles per operation (measured / limit) |
+| --- | ---: | --- |
+| NG3 | 2 / 4 | map-for-of-256 (110.9 / 25), generator-for-of (30 / 16) |
+| NG4 | 0 / 4 | async-for-await (7020.1 / 500), async-first-us (20400 / 1900), async-short-us (1192.6 / 210), async-steady-us (509.3 / 130) |
+| NG5 | 2 / 2 | All passed |
+| NG6 | 0 / 2 | class-local-read (20.6 / 10), class-escaping-store (996.5 / 150) |
+| NG7 | 1 / 15 | array-index-read (23.3 / 9), array-index-write (18.5 / 8.4), array-for-of (34.8 / 12), array-map-inclusive (328.1 / 94), map-set-8 (5700 / 1620), set-add-8 (3135 / 1340), map-set-256 (1233.8 / 450), set-add-256 (612.2 / 350), map-get-256 (90 / 50.25), map-has-256 (55.1 / 40.75), set-has-256 (56.6 / 43.25), map-for-of-256 (110.9 / 25), set-for-of-256 (81.1 / 15), map-keys-next-256 (102.7 / 100) |
+| NG8 | 0 / 5 | generator-for-of (30 / 16), async-for-await (7020.1 / 500), async-first-us (20400 / 1900), async-short-us (1192.6 / 210), async-steady-us (509.3 / 130) |
+| NG9 | 0 / 5 | json-parse-32B (4653.7 / 2800), json-typed-32B (3903.8 / 1300), json-typed-128B (6502.6 / 2800), json-parse-1024B (10620 / 8000), json-typed-1024B (9733.1 / 7500) |
+| NG10 | 0 / 1 | class-escaping-store (996.5 / 150) |
+
 ## Table and continuation measurements on d6622d318
 
 The ES3C28P ran the control `1dec344fc` and the local `dev_pending`

@@ -287,6 +287,19 @@ test('counted i32 cursor reads preserve partial tails, aliases, deletion and exh
 	sum(2);
 	sum(3);
 	sum(5);
+	function longer(count: int) {
+		const table = new Map<int, int>();
+		for (let i = 0; i < 32; i++) table.set(i, i);
+		const iter = table.keys();
+		const alias = iter;
+		let total: int = 0;
+		for (let i = 0; i < count; i++) total += iter.next().value ?? 9;
+		console.log(total, alias.next().value, iter.next().done);
+	}
+	longer(23);
+	longer(24);
+	longer(32);
+	longer(33);
 	function partial(count: int) {
 		const map = new Map<int, int>();
 		map.set(1, 10);
@@ -301,8 +314,10 @@ test('counted i32 cursor reads preserve partial tails, aliases, deletion and exh
 		console.log(total, values.next().value);
 	}
 	partial(3);
-	`, ['0 -4 false', '0 -4 false', '-4 17 false', '13 1 false', '14 7 true', '32 undefined true', '10 20'], ir => {
-		assert.equal(ir.match(/call ptr @uvm_aot_cursor_window\(/g)?.length, 1);
+	`, ['0 -4 false', '0 -4 false', '-4 17 false', '13 1 false', '14 7 true', '32 undefined true',
+		'253 23 false', '276 24 false', '496 undefined true', '505 undefined true', '10 20'], ir => {
+		assert.equal(ir.match(/call ptr @uvm_aot_cursor_window\(/g)?.length, 2);
+		assert.match(ir, /icmp sge i32 %cursor_limit_\d+, 24/);
 		assert.match(ir, /load i32, ptr %cursor_data_\d+, align 4/);
 	}));
 
