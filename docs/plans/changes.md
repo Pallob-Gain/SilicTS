@@ -149,6 +149,20 @@ After Promise construction, replace any intermediate bound the executor
 cached before it rejected. Focused checks on the integrated runtime passed
 87 cases across async behavior, heap aliases and collections.
 
+### Final paired comparison on dev_pending
+
+- `a81bd5209` projects an immediately read field from a proven fresh
+  class while evaluating all constructor arguments in source order.
+  Compact numeric Map and Set rows can initialize directly.
+- `99e3ece48` passes captures directly for private async calls whose uses
+  are all proven. Promise rejection now restores storage accounting.
+- The [third hardware comparison](native-integration-results.md) verified
+  22 images and completed 32 captures. All four ownership cases passed
+  their checksums. The performance rules still block D7. Eight-entry Set
+  insertion, short awaits and the extended async iterator took longer
+  than the control. The report separates the full host run from later
+  repairs, targeted tests and the final board results.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

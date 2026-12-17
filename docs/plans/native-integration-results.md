@@ -2,7 +2,148 @@
 
 # Native integration on the ES3C28P
 
-## What the comparison proves
+## Follow-up measurement on 99e3ece48
+
+The 240 MHz ES3C28P ran control `1dec344fc` (A) and candidate
+`99e3ece48` (B) in A–B–B–A order. All three suites took less time per
+operation on average. The async improvement was under 1%. Only **four
+of 38 stage timing requirements passed**. The same operation can appear
+in multiple stages. Eight-entry Set insertion regressed by 20.2%.
+The performance check failed and receiver borrowing remains disabled
+in production. We kept the standard ESP-IDF heap and await code in flash.
+
+The first column of numbers is the geometric mean of ratios of inclusive
+operation medians from rounds 2 through 26. Whole rounds took 2.65% less
+time in main and 18.6% less in extended. Async has no round timer.
+See the [per-operation results](#latest-inclusive-per-operation-medians-on-99e3ece48)
+and the [remaining implementation work](#evidence-and-remaining-work).
+
+| Suite | Operation time ratio | Control round (ms) | Candidate round (ms) | Matched timing targets |
+| --- | ---: | ---: | ---: | ---: |
+| main | 0.36971 | 1830.051 | 1781.631 | 4 / 9 |
+| extended | 0.51647 | 96.891 | 78.875 | 0 / 23 |
+| async | 0.99151 | n/a | n/a | 0 / 6 |
+
+We used a fresh build of the same control, identical thresholds and a new
+set of 22 verified images. The two control checks measured ratios of
+1.000001 and 1.000232. The new configuration is `out/n1/ng43.json` and the
+session is `out/waves/native-integration-43/verify`. Earlier measurements
+below still refer to their original paired sessions. Comparing the two
+candidate columns alone cannot isolate the effect of any single change.
+
+### Effect of the corrections
+
+| Operation | Earlier B (µs) | Latest A (µs) | Latest B (µs) |
+|---|---:|---:|---:|
+| map-set-8 | 28.125 | 26.25 | 24.75 |
+| set-add-8 | 19.625 | 16.125 | 19.375 |
+| set-add-64 | 5.5705 | 7.8125 | 5.2185 |
+| set-add-256 | 3.875 | 8.072 | 3.789 |
+| map-keys-next-8 | 7.625 | 7.25 | 7.625 |
+| class-escaping-store | 4.201 | 8.035 | 4.162 |
+| json-parse-1024B | 45.9535 | 49.336 | 45.8515 |
+| json-typed-1024B | 42.25 | 46.1955 | 42.43 |
+| async-for-await | 32.688 | 31.4065 | 33.0625 |
+| async-first-us | 88.5 | 88.5 | 84 |
+| async-short-us | 4.688 | 4.438 | 4.6565 |
+| async-steady-us | 2.157 | 2.213 | 2.166 |
+
+The earlier B here is `2e8166089`. Subsequent changes projected immediate
+class reads while preserving constructor effects, built compact numeric
+rows directly and removed a closure for private async calls with proven
+uses. They also corrected storage accounting after promise rejection.
+
+Eight-entry Set insertion was the only steady regression flagged. The
+first measured round also flagged first and short awaits. Separate small
+table setup and allocation costs from insertion before changing growth.
+The larger Set cases improved. The measurements do not isolate the cause
+of the remaining small-table regression.
+
+In the varying async control all 13,286 repeated ready operations still
+used the general path. This producer may suspend. Measuring the selection
+step alone accounts for 3.13% of active handoff cycles. Target storage
+and release costs without skipping visible scheduler turns. The separate
+IRAM/flash ratio was 0.8368. Keep flash as the default until the application
+memory reserves and timing requirements are verified.
+
+### Historical reference ratios
+
+| Suite | Matched | B/4908aadab | B/C | B/C++ int | B/C++ double |
+|---|---:|---:|---:|---:|---:|
+| main | 22/22 | 0.141x | 2.500x | 0.133x | 0.091x |
+| extended | 34/34 | 0.470x | 8.247x | 0.848x | 0.703x |
+| async | 3/3 | 0.895x | 33.460x | 1.203x | 1.173x |
+| all | 59/59 | 0.310x | 5.674x | 0.432x | 0.337x |
+
+The [published reference times](native-gap-analysis.md#22-silicts-against-c-and-c-per-case-measured)
+are rounded historical values. We did not rerun those binaries.
+Three newer buffer operations have no historical match. Applying the
+[workload weights](native-gap-analysis.md#31-projected-outcome-under-real-application-weighting-est)
+yields 3.704× C against the 2.5× goal. The unweighted ratio of 5.674×
+also exceeds its 3× goal. Of the 59 matched cases, 21 took at most twice
+the C time. Sixteen took longer than the integer-counter C++ version and
+15 took longer than the double-counter version.
+
+### Remaining timing targets
+
+| Stage | Met | Missed targets in cycles per operation (measured / limit) |
+| --- | ---: | ---: |
+| NG3 | 2 / 4 | map-for-of-256 (109.2 / 25), generator-for-of (26.2 / 16) |
+| NG4 | 0 / 4 | async-for-await (7935 / 500), async-first-us (20160 / 1900), async-short-us (1117.6 / 210), async-steady-us (519.8 / 130) |
+| NG5 | 1 / 2 | string-concat (382.3 / 120) |
+| NG6 | 0 / 2 | class-local-read (20.6 / 10), class-escaping-store (998.9 / 150) |
+| NG7 | 1 / 15 | array-index-read (23.3 / 9), array-index-write (18.5 / 8.4), array-for-of (34.8 / 12), array-map-inclusive (307.9 / 94), map-set-8 (5940 / 1620), set-add-8 (4650 / 1340), map-set-256 (1770.5 / 450), set-add-256 (909.4 / 350), map-get-256 (90.5 / 50.25), map-has-256 (58.9 / 40.75), set-has-256 (60 / 43.25), map-for-of-256 (109.2 / 25), set-for-of-256 (85.6 / 15), map-keys-next-256 (427 / 100) |
+| NG8 | 0 / 5 | generator-for-of (26.2 / 16), async-for-await (7935 / 500), async-first-us (20160 / 1900), async-short-us (1117.6 / 210), async-steady-us (519.8 / 130) |
+| NG9 | 0 / 5 | json-parse-32B (4691.3 / 2800), json-typed-32B (3958.1 / 1300), json-typed-128B (6545.6 / 2800), json-parse-1024B (11004.4 / 8000), json-typed-1024B (10183.2 / 7500) |
+| NG10 | 0 / 1 | class-escaping-store (998.9 / 150) |
+
+### Follow-up resource use
+
+All amounts are bytes. PSRAM minima describe only the captured samples.
+
+| Workload | Samples A / B | Min free internal A / B | Min free stack A / B | Min sampled free PSRAM A / B | Final free internal A / B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| timers | 15 / 15 | 285607 / 286163 | 54832 / 52888 | 8386192 / 8386192 | 286307 / 286947 |
+| widgets | 40 / 40 | 81283 / 108187 | 54160 / 53720 | 8089740 / 8089740 | 98907 / 109423 |
+| smart-hub | 40 / 40 | 48871 / 48871 | 51920 / 51480 | 7815240 / 7859612 | 64747 / 64747 |
+
+Compared with the preceding candidate the main, extended, async and
+timers application binaries grew by 656, 1,808, 112 and 112 bytes.
+Widgets and Smart Hub remained the same size. Assets and static internal
+RAM stayed unchanged between the two candidates. Against control A the main,
+extended and async binaries grew by 26,912, 36,144 and 17,744 bytes.
+Minimum free internal RAM for Widgets increased by 26,904 bytes. The
+corresponding Smart Hub value was unchanged.
+All six builds still retained the cycle collector.
+
+| Suite | IR sites | Linked sites | Unresolved transfers | Generated bytes | Helper bytes | Direct runtime bytes | Broader runtime and helper union |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Main | 1515 | 601 | 1002 | 51540 | 38337 | 221055 | 283290 |
+| Extended | 553 | 267 | 339 | 26065 | 36710 | 226211 | 290352 |
+| Async | 156 | 84 | 90 | 5607 | 17568 | 111185 | 143918 |
+
+### Verification after the fixes
+
+- Scalar replacement and initialization order passed 12 typed boundary
+  tests and four additional targeted checks.
+- The runtime passed 87 focused collection, lifetime, async and heap
+  cases with profiling and scalar reuse enabled. The 32 async iterator
+  tests passed, including the direct-call fixture checked against Node,
+  the interpreter, fixed native code and budgeted LLVM.
+- Seven focused tests covered ownership evidence and promotion refusal.
+  The ASan harness passed the separate eleven scalar heap cases and
+  the instrumented five-read loan audit with eleven starts per executable.
+  The trial emitter selected two distinct reads following scalar setup
+  from the same receiver. All four device checksums passed for 27 rounds,
+  including the new grouped case. The hardware tool withheld promotion
+  because the timing checks failed. No D7 receipt was issued.
+- All 22 images passed verification. We collected all 32 captures and
+  restored Display on COM46. Its console snapshot showed 100% brightness.
+  We did not test physical touch in this session.
+- There was one full integration run for this work. Follow-up changes
+  used the focused tests above and a new hardware session.
+
+## Earlier comparison on 2e8166089
 
 We ran the same three benchmark suites on a 240 MHz ES3C28P. A is the pinned
 integer-loop control `1dec344fc`. B is `2e8166089` on `dev_pending` with
@@ -89,7 +230,7 @@ are estimates of workload mix. They are independent of measured wall time.
 Sixteen matched cases exceeded the historical C++ timings for both counter
 types. They include array mapping, table setup and traversal, escaping
 class stores, the extended async iterator and the first async entry.
-Their ratios appear below. The average does not establish parity in
+Their ratios appear in the [earlier table](#earlier-inclusive-per-operation-medians-on-2e8166089). The average does not establish parity in
 each operation. The two small Map-key cases include observable iterators.
 
 ## Timing targets
@@ -227,15 +368,83 @@ the previous probe and adds separate ASan tests for dense page aliases.
 The [change log](changes.md#integration-on-dev_pending) describes each
 implementation. The [roadmap](roadmap.md#integration-order-on-dev_pending)
 keeps the remaining work. Reproduce the results from the corresponding
-checkout and original local evidence. The two sessions used different
+checkout and original local evidence. The three sessions used different
 sealed images and must stay separate.
 
 | Revision | Configuration | Local session |
 |---|---|---|
 | `98b0f63b4` | `out/n1/wave41-98b0f63b4.json` | `out/waves/native-integration-41/compare` |
 | `2e8166089` | `out/n1/wave41.json` | `out/waves/native-integration-42/final` |
+| `99e3ece48` | `out/n1/ng43.json` | `out/waves/native-integration-43/verify` |
 
-## Inclusive per-operation medians
+## Latest inclusive per-operation medians on 99e3ece48
+
+| Case | Control (µs) | Candidate (µs) | Cycles | B / C | B / C++ int | B / C++ double |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| empty-loop | 0.074 | 0.044 | 10.56 | 0.806 | 0.119 | 0.071 |
+| direct-call | 0.071 | 0.049 | 11.76 | 0.972 | 0.079 | 0.056 |
+| closure-call | 0.079 | 0.044 | 10.56 | 0.806 | 0.119 | 0.072 |
+| method-call | 0.071 | 0.049 | 11.76 | 0.972 | 0.079 | 0.056 |
+| class-field-read | 0.672 | 0.044 | 10.56 | 0.873 | 0.178 | 0.071 |
+| class-field-write | 0.27 | 0.071 | 17.04 | 1.408 | 0.187 | 0.116 |
+| object-field-read | 0.065 | 0.036 | 8.64 | 0.714 | 0.148 | 0.058 |
+| array-index-read | 0.31 | 0.097 | 23.28 | 7.76 | 0.402 | 0.154 |
+| array-index-write | 0.114 | 0.077 | 18.48 | 8.8 | 0.2 | 0.119 |
+| array-push-pop | 1.111 | 0.125 | 30 | 1.657 | 0.283 | 0.181 |
+| array-for-of | 0.398 | 0.145 | 34.8 | 11.6 | 0.601 | 0.587 |
+| string-equals | 1.308 | 0.164 | 39.36 | 2.175 | 0.252 | 0.186 |
+| string-switch-6 | 0.1255 | 0.192 | 46.08 | 1.836 | 0.16 | 0.137 |
+| string-concat | 2.155 | 1.593 | 382.32 | 31.597 | 0.796 | 0.708 |
+| map-get | 0.642 | 0.049 | 11.76 | 0.73 | 0.053 | 0.038 |
+| buffer-index-read | 0.222 | 0.102 | 24.48 | 8.16 | 0.269 | 0.135 |
+| buffer-readInt16LE | 0.094 | 0.114 | 27.36 | 1.812 | 0.201 | 0.12 |
+| class-allocation | 0.076 | 0.042 | 10.08 | 0.833 | 0.006 | 0.006 |
+| json-parse | 1.001 | 0.812 | 194.88 | 14.876 | 0.012 | 0.012 |
+| json-typed | 0.083 | 0.058 | 13.92 | 1.063 | 0.001 | 0.001 |
+| array-map-inclusive | 1.781 | 1.283 | 307.92 | 32.757 | 1.73 | 1.73 |
+| clock-read | 2.34 | 1.216 | 291.84 | 1.364 | 0.856 | 0.726 |
+| byte-scan | 5.8215 | 3.597 | 863.28 | n/a | n/a | n/a |
+| stepped-int16-sum | 8.1975 | 0.14 | 33.6 | n/a | n/a | n/a |
+| pcm-level | 716.3125 | 115.852 | 27804.48 | n/a | n/a | n/a |
+| map-set-8 | 26.25 | 24.75 | 5940 | 14.703 | 4.116 | 3.362 |
+| set-add-8 | 16.125 | 19.375 | 4650 | 17.351 | 3.079 | 2.74 |
+| map-get-8 | 1.37 | 0.7315 | 175.56 | 8.522 | 0.566 | 0.429 |
+| map-has-8 | 1.1075 | 0.389 | 93.36 | 5.557 | 0.316 | 0.242 |
+| set-has-8 | 1.1255 | 0.385 | 92.4 | 5.28 | 0.343 | 0.247 |
+| map-for-of-8 | 5.078 | 2.659 | 638.16 | 85.088 | 5.549 | 5.065 |
+| set-for-of-8 | 4.661 | 2.523 | 605.52 | 147.688 | 10.476 | 8.589 |
+| map-keys-next-8 | 7.25 | 7.625 | 1830 | 142.969 | 28.416 | 11.509 |
+| map-set-64 | 11.875 | 9.039 | 2169.36 | 8.035 | 1.333 | 1.282 |
+| set-add-64 | 7.8125 | 5.2185 | 1252.44 | 6.17 | 0.777 | 0.727 |
+| map-get-64 | 1.067 | 0.415 | 99.6 | 4.955 | 0.345 | 0.264 |
+| map-has-64 | 0.973 | 0.259 | 62.16 | 3.656 | 0.226 | 0.174 |
+| set-has-64 | 0.9955 | 0.2625 | 63 | 3.5 | 0.253 | 0.182 |
+| map-for-of-64 | 2.996 | 0.662 | 158.88 | 25.626 | 1.335 | 1.324 |
+| set-for-of-64 | 2.616 | 0.5635 | 135.24 | 43.626 | 2.328 | 2.228 |
+| map-keys-next-64 | 3.1405 | 2.313 | 555.12 | 45.878 | 8.728 | 3.558 |
+| map-set-256 | 11.572 | 7.377 | 1770.48 | 11.882 | 1.216 | 1.176 |
+| set-add-256 | 8.072 | 3.789 | 909.36 | 7.839 | 0.642 | 0.602 |
+| map-get-256 | 1.036 | 0.377 | 90.48 | 4.501 | 0.259 | 0.209 |
+| map-has-256 | 0.9595 | 0.2455 | 58.92 | 3.615 | 0.171 | 0.138 |
+| set-has-256 | 0.979 | 0.25 | 60 | 3.468 | 0.185 | 0.143 |
+| map-for-of-256 | 2.742 | 0.455 | 109.2 | 17.902 | 0.91 | 0.91 |
+| set-for-of-256 | 2.407 | 0.3565 | 85.56 | 28.52 | 1.473 | 1.436 |
+| map-keys-next-256 | 2.699 | 1.779 | 426.96 | 35.58 | 6.756 | 2.737 |
+| class-local-read | 0.105 | 0.086 | 20.64 | 2.58 | 0.107 | 0.124 |
+| class-escaping-store | 8.035 | 4.162 | 998.88 | 1.238 | 1.062 | 0.995 |
+| json-parse-32B | 21.6955 | 19.547 | 4691.28 | 1.676 | 0.307 | 0.307 |
+| json-typed-32B | 18.453 | 16.492 | 3958.08 | 1.534 | 0.256 | 0.256 |
+| json-parse-128B | 33.336 | 29.961 | 7190.64 | 1.898 | 0.418 | 0.418 |
+| json-typed-128B | 30.25 | 27.2735 | 6545.64 | 1.952 | 0.34 | 0.34 |
+| json-parse-1024B | 49.336 | 45.8515 | 11004.36 | 0.867 | 0.284 | 0.284 |
+| json-typed-1024B | 46.1955 | 42.43 | 10183.2 | 1.018 | 0.238 | 0.238 |
+| generator-for-of | 0.188 | 0.109 | 26.16 | 3.27 | 0.277 | 0.176 |
+| async-for-await | 31.4065 | 33.0625 | 7935 | 92.053 | 3.795 | 3.777 |
+| async-first-us | 88.5 | 84 | 20160 | 292.174 | 10.769 | 10.622 |
+| async-short-us | 4.438 | 4.6565 | 1117.56 | 16.057 | 0.557 | 0.542 |
+| async-steady-us | 2.213 | 2.166 | 519.84 | 7.985 | 0.29 | 0.281 |
+
+## Earlier inclusive per-operation medians on 2e8166089
 
 | Case | Control (µs) | Candidate (µs) | Cycles | B / C | B / C++ int | B / C++ double |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

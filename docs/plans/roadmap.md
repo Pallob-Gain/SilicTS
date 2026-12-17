@@ -45,10 +45,12 @@ A source change or passing unit test alone does not close a board performance ta
 
 ### Integration measurements
 
-The first two [paired comparisons](native-integration-results.md) reached
-`2e8166089`. Four of 38 operation targets passed. The status below tracks
-the cumulative implementation. The outstanding work and measurements
-in that report take precedence over the earlier estimates.
+The third [paired comparison](native-integration-results.md) reached
+`99e3ece48` against control `1dec344fc`. Four of 38 stage timing requirements
+passed. The workload-weighted estimate is 3.704× historical C time
+against a target of 2.5×. Small Set construction regressed and async
+remains near the control. The status below tracks cumulative implementation.
+Use the measured results and remaining work in the report for planning.
 
 For D7, require the same multi-read loan after scalar setup in the
 isolated host and the device emitter. Validate a fourth independent

@@ -10,17 +10,23 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-The [integration measurements](native-integration-results.md) cover
-`2e8166089` against the pinned `1dec344fc` control. Main and extended
-improved. Async, eight-entry Set construction and the remaining timing
-targets need work. Do not promote D7 or IRAM. The board was restored.
-The host run and focused retries are recorded separately. Continue on
-`dev_pending` and keep changes local.
+The [latest measured candidate](native-integration-results.md) is
+`99e3ece48` against control `1dec344fc`. Continue locally on `dev_pending`.
+All three suite means improved. Four of 38 timing requirements passed.
+Display was restored to the ES3C28P. The report distinguishes the one
+full host run, serial retries and later focused verification.
 
-The new ownership check requires a grouped loan on the board as well as
-the desktop. Prepare a fresh trial for each candidate. Earlier device
-captures cannot authorize the stronger check. Preserve the original
-configurations and sessions with their matching source revisions.
+1. Isolate the eight-entry Set regression (16.125 to 19.375 µs). Time
+   setup, reservation, first insertion and subsequent entries separately.
+   Preserve the large-table improvements and the standard ESP-IDF heap.
+2. Reduce release and storage costs for varying async producers. Check
+   the extended iterator and short awaits separately from first use.
+   Preserve rejection, suspension, job ordering and bounded work.
+3. Continue the [remaining work by stage](native-integration-results.md#evidence-and-remaining-work).
+   Keep D7 disabled and await code in flash. Four ownership checksums
+   passed on the board, including grouped reads. Performance still blocks
+   promotion. Keep the sealed sessions with their original revisions.
+   Prepare a new host and board trial after changing the candidate.
 
 ## Historical checkpoint on dev
 
