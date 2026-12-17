@@ -27,6 +27,10 @@ This file records every change made in the native-performance work so far and ev
 - Focused checks passed for 170 async and storage tests, 18 AOT unit tests,
   23 async and collection integration checks, and four string and quota
   checks. See [ABI v10](../spec/aot-abi-v10.md) for the contracts.
+- `87a14b45b` guards borrowed cursor spans against changes in external
+  memory while a native operation, provider or worker is active. All 23
+  focused cursor and provider tests passed. The earlier partial build
+  was retired before flashing. Device performance remains unmeasured.
 
 ## Follow-up on dev_pending
 

@@ -10,21 +10,31 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-Continue on `dev_pending`. Leave `dev` unchanged. The
+Continue on `dev_pending`. Local `dev` and the published `dev_pending`
+were synchronized at `b3711f728`. Further changes are local to
+`dev_pending`. The [new candidate](changes.md#native-handoff-and-loop-reuse-on-dev_pending)
+adds charged async handoff, public i32 cursor windows, shared insertion
+code and string join reuse in `b5325c556`. Include the concurrent storage
+guard in `87a14b45b` for all new tests. The partial build for
+`native-integration-45` was superseded before upload. It is not a
+benchmark. Start a fresh board-kit freeze against `1dec344fc` when the
+ES3C28P is free after the Voice Assistant demo.
+
+The
 [latest focused comparison](native-integration-results.md#table-and-continuation-measurements-on-d6622d318)
 ran `d6622d318` against `1dec344fc`. The earlier `99e3ece48` session
 also covered application memory and isolated device ownership. Display
 was restored after both runs. Four of 38 timing requirements passed.
 Keep the standard ESP-IDF allocator and the sealed measurements.
 
-1. Separate nested async first-turn costs from repeated turns. Check
+1. Measure nested async first-turn costs separately from repeated turns. Check
    the scalar decline edge at the extended iterator and the first and
    short await flags. Preserve suspension, rejection, queue order and
    bounded work. Do not skip the caller's return or a visible job.
-2. Isolate Map iterator registration and first projection for eight
+2. Compare new public cursor windows and insertion size. Isolate the first projection for eight
    keys. Preserve the short Set improvement (15.9375 to 14.625 µs)
-   and the large insertion gains. Investigate extended image growth
-   (+3,808 bytes from the preceding candidate).
+   and the large insertion gains. Compare linked extended images, including
+   new cursor code. Check invariant joins and changing string inputs.
 3. Continue the [remaining work by stage](native-integration-results.md#evidence-and-remaining-work).
    Keep D7 disabled and await code in flash. Four ownership checksums
    passed on the board, including grouped reads. Performance still blocks
