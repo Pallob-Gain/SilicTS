@@ -22,7 +22,13 @@ register use and unproven inputs retain checked operations.
 
 ## Fixed strings and invocation
 
-The SFXI v5 image aligns each string record on a four-byte boundary after
+SFXI v6 omits the board capability table, driver hashes and validation limits.
+The host checks this policy in the full UVM40 package before deriving the
+fixed image. The device keeps the selected buses, pins, touch connection,
+orientation, display, storage and audio settings. Rebuild the fixed image
+and its registration together. The public package format is unchanged.
+
+The SFXI v6 image aligns each string record on a four-byte boundary after
 its tag. One read-only allocation owns both the header and UTF-8 bytes. Const
 evaluation validates the length, UTF-8, UTF-16 count, hash and immortal header
 before placing its address in a typed constant slot. The checked package loader
@@ -144,7 +150,9 @@ instrumentation is linked into production firmware.
 
 A string has the common header, then three 32-bit words at 8, 12 and 16 for
 byte length, UTF-16 units and FNV-1a 32 of the UTF-8 bytes. Bytes begin at 20.
-Flag bit 0 means the hash is pending. Bit 1 is reserved. Bits 2 through 15
+Flag bit 0 means the hash is pending. That word is opaque until the runtime
+computes the complete hash. Long JSON strings may enter this state without
+hashing any bytes during decoding. Bit 1 is reserved. Bits 2 through 15
 store the **entire allocation** in units of eight bytes so that shortening
 the text never changes the layout used to free it. The runtime uses the
 system heap. Flash records require four-byte alignment, heap records eight.

@@ -258,6 +258,7 @@ impl Machine<'_> {
         if next_pc >= self.functions[self.function_id].instruction_count {
             return self.trap(crate::typed::panic::BAD_CONTINUATION);
         }
+        self.scalar_await_window = 0;
         self.resume = next_pc;
         OK
     }
@@ -619,6 +620,7 @@ impl Machine<'_> {
             invocation: aot::Invocation::new(function, 0, strings),
             resume: 0,
             turn_jobs: 0,
+            scalar_await_window: 0,
             base_depth: self.base_depth + self.suspended.len() + 1,
             compiled: self.compiled,
             completion,
@@ -936,15 +938,31 @@ impl Machine<'_> {
     #[inline(always)]
     pub(super) fn await_repeat_fast(&mut self, destination: usize, operand: usize, mode: usize) -> bool {
         let next = self.failure_pc() + 1;
+        let same_site = self.resume == next;
         if !matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_KEEP_ROOTS | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_REPEAT)
-            || self.compiled.is_none() || self.budget != 0 || self.turn_jobs == 0
-            || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty()
-            || (self.resume != next && (mode != aot::AWAIT_READY_SCALAR_FRAME || self.resume == 0))
-            || !self.native.asynchronous.repeat_ready()
-            || !self.native.gc_quiet_after(1)
+            || self.turn_jobs == 0
+            || (!same_site && (mode != aot::AWAIT_READY_SCALAR_FRAME || self.resume == 0))
         {
             return false;
         }
+        // ready_awaits proves every path back to the same continuation
+        // without another await is pure, with no calls or releases. A
+        // different site can have arbitrary incoming work. Never carry a
+        // window through it, a managed destination or a general resume.
+        let scalar_repeat = same_site && mode != aot::AWAIT_READY_REPEAT;
+        let remaining = if scalar_repeat { self.scalar_await_window } else { 0 };
+        if remaining == 0 && (self.compiled.is_none() || self.budget != 0
+            || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
+            || !self.native.asynchronous.repeat_ready()
+        {
+            return false;
+        }
+        let window = if scalar_repeat {
+            self.native.gc_scalar_await_window(remaining).min(self.turn_jobs)
+        } else {
+            u16::from(self.native.gc_quiet_after(1))
+        };
+        if window == 0 { return false; }
         let Some(owner) = self.retained_storage else { return false };
         // The discarded operand may exist only in a native register. For a
         // live result, read before writing even when both slots coincide.
@@ -981,6 +999,7 @@ impl Machine<'_> {
         {
             return false;
         }
+        self.scalar_await_window = window - 1;
         self.native.asynchronous.consume_stable_repeat();
         #[cfg(feature = "profiling")]
         self.native.asynchronous.await_profile.record(AwaitOutcome::RepeatFast);
@@ -1004,6 +1023,7 @@ impl Machine<'_> {
     // return to their callers first, even for an already fulfilled input.
     // The next job can reuse the current native frame iff nothing precedes it.
     fn resume_ready_await(&mut self, destination: usize, operand: usize, mode: usize) -> Result<bool> {
+        self.scalar_await_window = 0;
         if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
             || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
         {
@@ -1941,6 +1961,69 @@ fn mixed_await_requires_first_spill_and_keeps_the_live_owner_across_sites() {
 
 #[cfg(test)]
 #[test]
+fn repeat_await_window_preserves_turn_limits_control_and_gc() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 0, 0, 0)], 2);
+    f.arity = 1;
+    f.is_async = true;
+    f.modern_values = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        let mode = AWAIT_READY_DISCARD;
+        for _ in 0..3 {
+            if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 1, 0, mode as u32) != OK {
+                return TRAP;
+            }
+        }
+        if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+        let m = &mut *ctx.cast::<Machine<'_>>();
+        let jobs = m.turn_jobs;
+        let before = m.native.asynchronous.allocations;
+        if m.scalar_await_window == 0 { return TRAP; }
+        // Refusals must leave this same job, position and input available.
+        m.turn_jobs = 0;
+        if m.await_repeat_fast(1, 0, mode) { return TRAP; }
+        m.turn_jobs = jobs;
+        let control = std::mem::take(&mut m.native.system.control);
+        m.native.system.control.cancel();
+        if m.await_repeat_fast(1, 0, mode) { return TRAP; }
+        m.native.system.control.expire();
+        if m.await_repeat_fast(1, 0, mode) { return TRAP; }
+        m.native.system.control = control;
+        m.native.asynchronous.gc_requested.set(true);
+        if m.await_repeat_fast(1, 0, mode) { return TRAP; }
+        m.native.asynchronous.gc_requested.set(false);
+        m.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
+        if m.await_repeat_fast(1, 0, mode) || m.native.asynchronous.allocations != before
+            || m.turn_jobs != jobs || m.failure_pc() != 0 { return TRAP; }
+        // The real bridge checks the due platform and leaves no cached window.
+        if uvm_aot_await(ctx, 1, 0, mode as u32) != OK { return TRAP; }
+        let m = &*ctx.cast::<Machine<'_>>();
+        if m.scalar_await_window != 0 || m.native.asynchronous.allocations != before + 1
+            || m.turn_jobs != jobs - 1 || m.failure_pc() != 1 { return TRAP; }
+        uvm_aot_return(ctx, 0)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    execute_arguments(
+        &package.functions, 0, &[Value::Bool(true)], &[], &[], &mut [], &mut [],
+        0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
+    ).unwrap();
+    let before = native.asynchronous.allocations;
+    poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+    assert_eq!(native.asynchronous.allocations - before, 4);
+    assert!(native.asynchronous.tasks.is_empty());
+}
+
+#[cfg(test)]
+#[test]
 fn discard_await_transfers_between_sites_and_releases_old_payloads() {
     use crate::tests::{function, instruction};
     let mut f = function(vec![
@@ -1963,10 +2046,16 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
             }
             return uvm_aot_await(ctx, 1, 0, 0);
         }
-        for _ in 0..4 {
+        let mut previous = 0;
+        for step in 0..4 {
             if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 1, 0, mode) != OK {
                 return TRAP;
             }
+            let frame = &*ctx.cast::<Machine<'_>>();
+            if step >= 2 && (previous == 0 || frame.scalar_await_window + 1 != previous) {
+                return TRAP;
+            }
+            previous = frame.scalar_await_window;
         }
         // A different ready site must release its old managed destination
         // and all dead roots before the next iteration, even without a spill.
@@ -1975,6 +2064,7 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
         }
         let frame = &*ctx.cast::<Machine<'_>>();
         if frame.invocation.register_strings != 0 || frame.registers[3].is_some()
+            || frame.scalar_await_window != 0
             || !matches!(frame.registers[2], Some(Value::Undefined)) || frame.resume != 2
         {
             return TRAP;
@@ -2450,6 +2540,7 @@ pub(super) fn poll_with_scratch(
                 invocation: aot::Invocation::new(0, 0, 0),
                 resume: 0,
                 turn_jobs: 0,
+                scalar_await_window: 0,
                 base_depth: 0,
                 compiled,
                 completion: None,
@@ -2553,6 +2644,7 @@ pub(super) fn poll_with_scratch(
             invocation: aot::Invocation::new(function, pc, strings),
             resume: pc,
             turn_jobs: remaining,
+            scalar_await_window: 0,
             base_depth: 0,
             compiled,
             completion,

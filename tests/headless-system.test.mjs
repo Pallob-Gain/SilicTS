@@ -23,15 +23,17 @@ function compile(source) {
 	writeFileSync(input, compileSource(source, { fileName: join(directory, 'main.tsx') }));
 	return input;
 }
-function run(input, commands) {
-	const result = spawnSync(runtime, [input], { cwd: root, input: commands, encoding: 'latin1', timeout: 10000, windowsHide: true });
+function run(input, commands, timeout = 10000) {
+	const result = spawnSync(runtime, [input], { cwd: root, input: commands, encoding: 'latin1', timeout, windowsHide: true });
 	assert.equal(result.error, undefined, result.error?.message);
 	return { ...result, snapshots: decodeOutput(result.stdout) };
 }
 
 test('ordinary prebuffered reset and quit preserve startup and protocol order', () => {
 	const input = compile(`let sum:i64=0;for(let i=0;i<1000000;i++){sum+=i;}console.log(sum);`);
-	const result = run(input, 'reset\nsnapshot\nquit\n');
+	// This checks FIFO ordering across two *complete* million-step startup
+	// loops under the debug interpreter. The urgent cases keep their deadline.
+	const result = run(input, 'reset\nsnapshot\nquit\n', 60000);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.snapshots.length, 3);
 	assert.ok(result.snapshots.every(snapshot => snapshot.faulted === false));

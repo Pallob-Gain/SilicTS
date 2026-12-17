@@ -30,7 +30,7 @@ impl Machine<'_> {
 			budget:self.budget,metrics:self.metrics,live_strings:self.live_strings,native:self.native,function_id:function,registers:registers.into(),
 			retained_storage:None,suspended:Vec::new(),suspended_strings:self.suspended_strings+self.invocation.register_strings,
 			dependencies:std::mem::take(&mut self.dependencies),returned:None,error:None,invocation: aot::Invocation::new(function,resume, strings),resume,
-			turn_jobs:0,base_depth:self.base_depth+self.suspended.len()+1,compiled:self.compiled,completion:None,generator:Some(owner.clone()),
+			turn_jobs:0,scalar_await_window:0,base_depth:self.base_depth+self.suspended.len()+1,compiled:self.compiled,completion:None,generator:Some(owner.clone()),
 		};
 		child.publish_invocation();
 		let status=child.run_current();let result=child.returned.take().unwrap_or(Value::Undefined);let error=child.error.take();

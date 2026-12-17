@@ -64,11 +64,18 @@ test('cursor arithmetic preserves projection order, mutation, nullish defaults a
 	console.log(text());
 	`, ['-4', '54 true', '35 30', '68', '78 2 true', 'onetwo'], ir => {
 		assert.match(ir, /call ptr @uvm_aot_cursor_numbers\(/);
-		// The ordinary fallback starts with the saved sum MOVE. A successful
-		// numeric projection skips the MOVE and the cursor window copy.
-		assert.match(ir, /ordinary_step_(\d+):[^:]*%value_\1 = call i32 @uvm_aot_move\(/);
+		// On a miss project the key or advance the value cursor at the
+		// original PC. A hit updates the accumulator and skips both calls.
+		assert.match(ir, /ordinary_step_(\d+):[^:]*%value_\1 = call i32 @uvm_aot_cursor_key\(/);
+		assert.match(ir, /ordinary_step_(\d+):[^:]*%value_\1 = call i32 @uvm_aot_cursor_next\(/);
+		const hits = [...ir.matchAll(/^numeric_step_(\d+):\n([^:]+)\nordinary_step_\1:/gm)];
+		assert.ok(hits.length > 0);
+		for (const [, pc, step] of hits) {
+			assert.ok(step.includes('ptr %acc_' + pc + ','));
+			assert.match(step, /br label %pc_\d+$/);
+			assert.doesNotMatch(step, /@uvm_aot_(?:move|cursor_)/);
+		}
 		assert.match(ir, /fsub double %item_\d+_0, %item_\d+_1/);
 		assert.match(ir, /fmul double %item_\d+_0, %item_\d+_1/);
 		assert.match(ir, /fadd double %item_\d+_2, %item_\d+_0/);
-		assert.match(ir, /call i32 @uvm_aot_cursor_next\(/);
 	}));

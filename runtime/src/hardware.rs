@@ -90,10 +90,18 @@ pub enum TouchConnection {
 
 #[derive(Clone, Debug)]
 pub struct Touch {
+    // Set only for an instruction-free image derived from a checked board.
+    pub(crate) fixed_connection: bool,
     pub driver: String,
     pub connection: TouchConnection,
     /// Raw-controller calibration, before display rotation. Absent in UVM1..19.
     pub orientation: Option<TouchOrientation>,
+}
+
+impl Touch {
+    pub fn new(driver: String, connection: TouchConnection) -> Self {
+        Self { driver, connection, orientation: None, fixed_connection: false }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,7 +139,7 @@ pub struct Hardware {
     pub drives: Vec<DriveConfig>,
     pub audio: Option<crate::audio::Config>,
     /// UVM26 frozen board/driver metadata, parsed only during package loading.
-    pub board_policy: Option<crate::board_policy::BoardPolicy>,
+    pub board_policy: Option<Box<crate::board_policy::BoardPolicy>>,
 }
 
 fn optional_pin(value: usize) -> Option<usize> {
@@ -249,6 +257,7 @@ impl Hardware {
         if version < 16 && hardware.uses_onboard_display() {
             add_string_storage(strings, "ft6336g".len())?;
             hardware.touch = Some(Touch {
+                fixed_connection: false,
                 driver: "ft6336g".into(),
                 connection: TouchConnection::LegacyOnboard,
                 orientation: None,
@@ -282,11 +291,7 @@ impl Hardware {
                     },
                     _ => return Err("unknown touch connection".into()),
                 };
-                Some(Touch {
-                    driver,
-                    connection,
-                    orientation: None,
-                })
+                Some(Touch::new(driver, connection))
             }
             _ => return Err("touch presence must be 0 or 1".into()),
         };
@@ -372,7 +377,7 @@ impl Hardware {
         };
         match &touch.connection {
             TouchConnection::Virtual
-                if touch.driver == "virtual"
+                if touch.fixed_connection || touch.driver == "virtual"
                     || self.board_policy.as_ref().is_some_and(|policy| {
                         policy.driver(1).is_some_and(|driver| {
                             driver.transport == 0 && driver.id == touch.driver
@@ -386,7 +391,7 @@ impl Hardware {
                 address,
                 reset,
                 interrupt,
-            } if touch.driver == "ft6336g" || self.board_policy.is_some() => {
+            } if touch.fixed_connection || touch.driver == "ft6336g" || self.board_policy.is_some() => {
                 let bus = self
                     .buses
                     .get(*bus)
@@ -862,11 +867,7 @@ mod tests {
             drives: Vec::new(),
             audio: None,
             board_policy: None,
-            touch: Some(Touch {
-                driver: "ft6336g".into(),
-                connection: TouchConnection::LegacyOnboard,
-                orientation: None,
-            }),
+            touch: Some(Touch::new("ft6336g".into(), TouchConnection::LegacyOnboard)),
             touch_explicit: false,
             target: "hosyond-esp32s3-2.8cap".into(),
             chip: "esp32s3".into(),
@@ -1199,11 +1200,7 @@ mod tests {
         );
         let mut no_display = hosyond();
         no_display.display = None;
-        no_display.touch = Some(Touch {
-            driver: "virtual".into(),
-            connection: TouchConnection::Virtual,
-            orientation: None,
-        });
+        no_display.touch = Some(Touch::new("virtual".into(), TouchConnection::Virtual));
         assert!(no_display
             .validate(0, 0)
             .unwrap_err()

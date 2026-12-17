@@ -74,6 +74,36 @@ live. The original result, grouped-read requirement, reference-count checks
 and verifier rules remain intact. The isolated audit checked five field
 reads across eleven starts per executable.
 
+### Integrated corrections and native code checks
+
+The UVM40 fixed Math path now assigns the declared result representation
+for both integer selectors. A proven u32 input to `Math.clz32` lowers to
+LLVM `ctlz` with a defined result of 32 on zero. The host suite exposed
+an old mismatch when the direct integer formatter read a floating slot.
+The isolated execution and ABI checks cover in-place writes to both operands.
+Three test launchers now accept absolute Cargo target paths. Cursor tests
+check the actual success and fallback branches. The ordinary buffered-reset
+test allows a slow debug startup without changing urgent cancellation limits.
+
+- NG3 removes the board policy from SFXI v6. The checked builder keeps it
+  and still validates all wiring. Fixed startup only reads the selected
+  connections, including externally defined touch controllers. Unused policy
+  storage is now one pointer. The symbol audit rejects a linked policy reader.
+- NG7 combines a signed loop exit and cached bounds test for a proven i32
+  index. Cache the lower of the two bounds after successful access. On a
+  miss, preserve the signed comparison, original access and re-pin after
+  possible growth. Negative indices, empty inputs and declined windows
+  retain the original failure behavior. The first ordered cursor projection
+  can populate an empty scalar slot directly after the same lane and quota
+  checks as subsequent projections.
+- NG4/8 reuse GC allocation headroom on a proven scalar continuation at
+  the same await site. Every iteration still consumes its own scheduler job
+  and checks cancellation, capacity, pending work, storage and pressure.
+  A managed write or a different continuation invalidates the window.
+- NG5/9 defer the complete hash of a long JSON string until key use. Plain
+  and escaped values retain byte and UTF-16 lengths and short hashes.
+  The new path never shares a mutable backing between decode results.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

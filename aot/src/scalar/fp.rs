@@ -4,9 +4,10 @@ use std::fmt::Write;
 
 // Unary operations with the same bit-level meaning at both precisions.
 // Wide integers have a checked Number boundary and must stay on that path.
-pub(super) fn unary_result(selector: usize, input: Kind) -> Kind {
+pub(super) fn unary_result(selector: usize, input: Kind, machine_numbers: bool) -> Kind {
     match input {
         Kind::Bottom => Kind::Bottom,
+        Kind::Primitive(5) if selector == 111 && machine_numbers => Kind::Primitive(6),
         Kind::Number | Kind::Primitive(9 | 10) => match selector {
             96 | 104 => Kind::Number,
             112 | 113 => Kind::Bool,
@@ -20,6 +21,13 @@ pub(super) fn unary_result(selector: usize, input: Kind) -> Kind {
 // ±0, infinities and NaNs distinguishable without software float comparisons.
 // UVM38 exposes a Number result, so widen a single only at that boundary.
 pub(super) fn emit_unary(out: &mut String, selector: usize, input: Kind, pc: usize) -> String {
+    if selector == 111 {
+        // Coercion to u32 happened before the call. Zero has 32
+        // leading zeros, so the intrinsic must define its zero case.
+        debug_assert!(input == Kind::Primitive(5));
+        writeln!(out, "  %math_result_{pc} = call i32 @llvm.ctlz.i32(i32 %left_{pc}, i1 false)").unwrap();
+        return format!("%math_result_{pc}");
+    }
     let (bits, magnitude, infinity, one) = match input {
         Kind::Primitive(9) => (32, i32::MAX as u64, f32::INFINITY.to_bits() as u64, 1f32.to_bits() as u64),
         Kind::Primitive(10) | Kind::Number => (64, i64::MAX as u64, f64::INFINITY.to_bits(), 1f64.to_bits()),

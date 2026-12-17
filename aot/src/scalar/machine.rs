@@ -71,6 +71,7 @@ const LIB: [(u8, &str); 6] = [
 
 /// The common scalar prelude already declares the arithmetic fences.
 pub(crate) fn declarations(out: &mut String) {
+    out.push_str("declare i32 @llvm.ctlz.i32(i32, i1 immarg)\n");
     for bits in [8, 16, 32, 64] {
         let t = format!("i{bits}");
         for op in ["smin", "smax", "umin", "umax"] {

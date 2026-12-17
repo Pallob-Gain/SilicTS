@@ -1418,7 +1418,7 @@ impl Package {
     /// stripped fixed-execution image that fixed AOT firmware embeds.
     ///
     /// The image omits per-function instructions, exception records (carried by
-    /// `aot::FixedExecution`) and typed register and signature proofs. Its `aot::FIXED_IMAGE_MAGIC`
+    /// `aot::FixedExecution`), build-only board policy and typed proofs. Its `aot::FIXED_IMAGE_MAGIC`
     /// header is rejected by every package loader. Only the trusted firmware
     /// builder calls this. The returned
     /// package is the checked, indexed package used to generate native code.
@@ -2541,14 +2541,20 @@ impl Package {
         } else if native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.name.starts_with("silicts.fs."))) {
             return Err("filesystem imports require UVM21 storage metadata".into());
         }
-        if version >= 26 {
+        // SFXI stores the verified connections themselves. Only the full
+        // package carries capabilities, driver hashes and selection limits.
+        if CHECK_CODE && version >= 26 {
+            let start = reader.position;
             let description = hardware
                 .as_mut()
                 .ok_or("board policy requires hardware metadata")?;
-            description.board_policy = Some(board_policy::BoardPolicy::read(
+            description.board_policy = Some(Box::new(board_policy::BoardPolicy::read(
                 &mut reader,
                 &mut decoded_strings,
-            )?);
+            )?));
+            if let Some(ranges) = elided.as_mut() {
+                ranges.push(start..reader.position);
+            }
             if version < 28
                 && description.board_policy.as_ref().is_some_and(|p| {
                     p.version == 2 || p.drivers.iter().any(|driver| driver.kind == 2)
@@ -2558,6 +2564,10 @@ impl Package {
             }
             if CHECK_HARDWARE && version < 28 {
                 description.validate(widgets.len(), functions.len())?;
+            }
+        } else if version >= 26 {
+            if let Some(touch) = hardware.as_mut().and_then(|h| h.touch.as_mut()) {
+                touch.fixed_connection = true;
             }
         }
         if version >= 27 {

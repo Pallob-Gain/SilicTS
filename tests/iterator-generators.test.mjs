@@ -8,7 +8,7 @@ import {compileSource} from '../compiler/index.mjs';
 import {cases} from './iterator-generators-fixtures.mjs';
 import { replyLines } from '../tools/protocol.mjs';
 const root=resolve(import.meta.dirname,'..'),output=join(root,'out','iterator-generators');mkdirSync(output,{recursive:true});
-const runtime=join(root,process.env.CARGO_TARGET_DIR??'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
+const runtime=resolve(root,process.env.CARGO_TARGET_DIR??'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 for(const [index,fixture] of cases.entries())test(fixture.name,async()=>{
  const marker='ITERATION_DONE',source=fixture.source+`\nconsole.log('${marker}');`;
  const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;

@@ -6,7 +6,7 @@ import { aotLoweringMetadata, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 /** Magic of the stripped fixed AOT image. No package loader accepts it. */
 export const FIXED_IMAGE_MAGIC = 'SFXI';
 /** One version covers the stripped image header and the fixed execution descriptor. */
-export const FIXED_EXECUTION_VERSION = 5;
+export const FIXED_EXECUTION_VERSION = 6;
 /** ESP-IDF options that would let the bootloader start an image without its SHA-256 check. */
 export const SKIPPED_IMAGE_VALIDATION = ['BOOTLOADER_SKIP_VALIDATE_ALWAYS', 'BOOTLOADER_SKIP_VALIDATE_ON_POWER_ON', 'BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP'];
 
@@ -115,6 +115,7 @@ export function validateFirmwareHardwareValidatorSymbols(symbols, plan) {
 		if (!match) continue;
 		const name = match[1];
 		if (/uvm_runtime::(?:hardware::Hardware|board_policy::(?:BoardPolicy|DriverPolicy))>?::validate(?:_policy|_geometry)?(?:$|::|\.)/.test(name) ||
+			/uvm_runtime::board_policy::BoardPolicy>?::read(?:$|::|\.)/.test(name) ||
 			/uvm_runtime::(?:peripherals|storage_config)::validate(?:$|::|\.)/.test(name)) validators.push(name);
 	}
 	if (plan.hardware === 'build-time' && validators.length)

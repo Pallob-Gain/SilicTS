@@ -14,7 +14,7 @@ import { decodeReplies } from './host-replies.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const target = 'waveshare-esp32-s3-touch-lcd-1.28';
-const runtime = path.join(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+const runtime = path.resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 fs.mkdirSync(path.join(root, 'out'), { recursive: true });
 const directory = fs.mkdtempSync(path.join(root, 'out/waveshare-test-'));
 let sequence = 0;

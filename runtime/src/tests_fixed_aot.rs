@@ -277,7 +277,14 @@ fn compact_fixed_image_omits_code_and_exception_records() {
         let checked = Package::from_bytes(&bytes).unwrap();
         let stripped = image(&bytes);
         let package = load_image(stripped, descriptor(&bytes).unwrap()).unwrap();
-        // Parity is against the original verified package, minus the bytecode.
+        // Keep all operational wiring. The capability table and source
+        // fingerprint of the board are only available to the checked loader.
+        let mut checked = checked;
+        let policy_bytes = if checked.hardware.as_mut().and_then(|h| h.board_policy.take()).is_some() {
+            assert!(package.hardware().unwrap().board_policy.is_none());
+            assert!(!stripped.windows(64).any(|bytes| bytes == [b'a'; 64]));
+            98 // Exact encoding of the one-pin fixture above.
+        } else { 0 };
         assert_eq!(package.description_json(), checked.description_json());
         assert_eq!(
             format!("{:?}", package.aot_ir()),
@@ -302,7 +309,7 @@ fn compact_fixed_image_omits_code_and_exception_records() {
         let handlers: usize = checked.functions.iter().map(|f| f.handlers.len()).sum();
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
         let exceptions = if version >= 4 { 2 + 16 * handlers } else { 0 };
-        assert_eq!(stripped.len(), bytes.len() + literal_growth(&bytes) - 8 * instructions - exceptions);
+        assert_eq!(stripped.len(), bytes.len() + literal_growth(&bytes) - 8 * instructions - exceptions - policy_bytes);
         for (function, checked_function) in package.functions.iter().zip(&checked.functions) {
             assert!(function.code.is_empty());
             assert!(function.handlers.is_empty());

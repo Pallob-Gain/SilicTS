@@ -76,6 +76,9 @@ pub(super) struct Machine<'a> {
     resume: usize,
     // Only an owner-resumed async frame may consume the next microtask in place.
     turn_jobs: u16,
+    // Number of further scalar repeats covered by the existing GC window.
+    // This is private to the running owner and never enters a saved task.
+    scalar_await_window: u16,
     base_depth: usize,
     compiled: Option<&'a CompiledProgram>,
     completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
@@ -805,6 +808,7 @@ impl Machine<'_> {
         self.function_id = callee;
         self.returned = None;
         self.resume = 0;
+        self.scalar_await_window = 0;
         #[cfg(feature = "profiling")]
         {
             let depth = self.call_depth() as usize;
@@ -1520,7 +1524,9 @@ impl Machine<'_> {
             }
             values::math_value(OP, args)
         };
-        match compute().and_then(|value| self.assign(dst, value)) {
+        // These fixed entries bypass value_operation. Publish the same
+        // verified result kind before a native consumer reads the slot.
+        match compute().and_then(|value| self.assign_builtin(dst, OP, value)) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
         }
@@ -1694,8 +1700,9 @@ impl Machine<'_> {
         collections::dense_window(self.registers.get(source)?.as_ref()?, selector)
     }
 
-    // A repeated projection may overwrite the bits of the same primitive
-    // without dropping an owner or changing register_strings. Every refusal
+    // The first projection can initialize an empty slot and subsequent
+    // projections update its bits. Neither operation drops an owner or
+    // changes register_strings. Every refusal
     // precedes cursor movement, including a miss on a newly widened table.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     #[inline]
@@ -1704,12 +1711,13 @@ impl Machine<'_> {
         if self.compiled.is_none() && self.functions[self.function_id].register_reps.is_some() {
             return None; // Keep the checked interpreter's assignment validation.
         }
-        let [Some(owner), Some(slot)] =
+        let [Some(owner), slot] =
             self.registers.get_disjoint_mut([source, dst]).ok()? else { return None };
         let wanted = tag & !aot::SCALAR_OPTIONAL;
-        let lane = match slot {
-            Value::Primitive(kind @ 1..=9, _) if wanted == u32::from(*kind) => *kind,
-            Value::Number(_) if wanted == 11 => 10, // ABI Number vs table f64
+        let lane = match (slot.as_ref(), wanted) {
+            (Some(Value::Primitive(kind @ 1..=9, _)), k) if k == u32::from(*kind) => *kind,
+            (None, k @ 1..=9) => k as u8,
+            (None | Some(Value::Number(_)), 11) => 10, // ABI Number vs table f64
             _ => return None,
         };
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
@@ -1717,8 +1725,10 @@ impl Machine<'_> {
         if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
         let word = collections::cursor_word(owner, lane)?;
         match slot {
-            Value::Primitive(_, bits) => bits.0 = word,
-            Value::Number(n) => *n = f64::from_bits(word),
+            Some(Value::Primitive(_, bits)) => bits.0 = word,
+            Some(Value::Number(n)) => *n = f64::from_bits(word),
+            None if lane == 10 => *slot = Some(Value::Number(f64::from_bits(word))),
+            None => *slot = Some(Value::Primitive(lane, primitives::Bits(word))),
             _ => unreachable!(),
         }
         Some(word)
@@ -3175,6 +3185,7 @@ pub(super) fn invoke_thread(
         invocation: aot::Invocation::new(0, 0, 0),
         resume: 0,
         turn_jobs: 0,
+        scalar_await_window: 0,
         base_depth: 0,
         compiled,
         completion: None,
@@ -3389,6 +3400,7 @@ pub(super) fn execute_bound(
         invocation: aot::Invocation::new(entry, 0, 0),
         resume: 0,
         turn_jobs: 0,
+        scalar_await_window: 0,
         base_depth: 0,
         compiled,
         completion: None,
@@ -3582,6 +3594,7 @@ mod accounting_tests {
             invocation: aot::Invocation::new(0, 0, 0),
             resume: 0,
             turn_jobs: 0,
+            scalar_await_window: 0,
             base_depth: 0,
             compiled: None,
             completion: None,
@@ -4319,8 +4332,10 @@ mod accounting_tests {
             let mut bits = 0;
             let step = |m: &mut Machine<'_>, source: usize, bits: &mut u64|
                 m.produce_scalar::<55>(4, 214, (1 << 16) | source, tag, bits);
-            assert_eq!(step(m, 3, &mut bits), OK);
-            assert_eq!(bits, 1);
+            assert!(m.registers[4].is_none());
+            assert_eq!(m.repeat_cursor_word(4, 3, 5), None); // wrong kind, still fresh
+            assert_eq!(m.repeat_cursor_word(4, 3, tag), Some(1));
+            assert_eq!(m.registers[4], Some(Value::from(1i32)));
             m.assign(1, Value::from(1i32)).unwrap();
             m.value_operation(6, 164, 2 << 16).unwrap();
             insert(m, 1);
@@ -4605,6 +4620,23 @@ mod accounting_tests {
         object.borrow_mut().properties.dictionary()[0].accessor = true;
         trap(&mut native, 73, operand);
         trap(&mut native, 74, operand);
+    }
+
+    #[test]
+    fn fixed_math_publishes_machine_integer_results_before_in_place_reuse() {
+        let mut f = function(vec![instruction(16, 0, 0, 0)], 4);
+        f.machine_numbers = true;
+        with_function(&mut NativeState::default(), &[], &[], &[f], |m| {
+            for x in [0u32, 1, 9, 0x8000_0000, u32::MAX] {
+                m.assign(0, Value::from(x)).unwrap();
+                assert_eq!(m.fixed_math::<111>(0, 0, 0), OK);
+                assert_eq!(m.registers[0], Some(Value::from(x.leading_zeros() as i32)));
+                m.assign(0, Value::from(x as i32)).unwrap();
+                m.assign(1, Value::from(-2i32)).unwrap();
+                assert_eq!(m.fixed_math::<110>(1, 0, 1), OK);
+                assert_eq!(m.registers[1], Some(Value::from((x as i32).wrapping_mul(-2))));
+            }
+        });
     }
 
     #[test]

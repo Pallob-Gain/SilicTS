@@ -273,7 +273,8 @@ pub struct Function {
 /// Version 3 also moves packed record descriptors to linked static tables.
 /// Version 4 links the immutable matcher programs and omits their wire payloads.
 /// Version 5 aligns and embeds complete immortal UTF-8 records.
-pub const FIXED_EXECUTION_VERSION: u32 = 5;
+/// Version 6 omits host-validated board capability and driver metadata.
+pub const FIXED_EXECUTION_VERSION: u32 = 6;
 
 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
 pub use super::regexp::{FixedRegExp, Instruction as FixedRegExpOp};

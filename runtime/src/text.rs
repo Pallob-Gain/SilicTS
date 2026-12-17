@@ -272,7 +272,9 @@ const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
     }
     (units, hash)
 }
-const JSON_PREFIX: usize = 16;
+// Hash short labels eagerly. Longer JSON strings may never become keys,
+// so do not run a dependent FNV chain on their decode path.
+const JSON_EAGER_HASH: usize = 16;
 #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
 #[path = "json_scan.rs"]
 pub(crate) mod json_scan;
@@ -280,7 +282,7 @@ pub(crate) mod json_scan;
 mod json_text {
     use super::json_scan::string_flags;
     use super::{hash_byte, Builder, Str};
-    pub(super) const PREFIX: usize = super::JSON_PREFIX;
+    use super::JSON_EAGER_HASH;
 
     // Xtensa decomposes an unaligned u32 into four byte loads and shifts.
     // Peel up to three bytes once. Stop before a whole word that might
@@ -340,12 +342,12 @@ mod json_text {
             len += 1;
             if len > limit { return None; }
         }
-        if len < PREFIX || i == len || len > crate::MAX_STRING_BYTES { return None; }
+        if len < JSON_EAGER_HASH || i == len || len > crate::MAX_STRING_BYTES { return None; }
         let mut data = Builder::new(len);
         let body = data.data();
         let mut hash = super::SEED;
         let mut bytes = input[..i].iter().copied();
-        for (index, slot) in body.iter_mut().enumerate() {
+        for slot in body.iter_mut() {
             let byte = match bytes.next()? {
                 b'\\' => match bytes.next()? {
                     b'b' => 8,
@@ -357,12 +359,12 @@ mod json_text {
                 },
                 byte => byte,
             };
-            if index < PREFIX { hash = hash_byte(hash, byte); }
+            if len <= JSON_EAGER_HASH { hash = hash_byte(hash, byte); }
             slot.write(byte);
         }
         // SAFETY: both passes agree on the exact length, and only ASCII
         // can be written. The complete payload is initialized.
-        Some((unsafe { data.finish(len as u32, hash, len > PREFIX) }, i + 1))
+        Some((unsafe { data.finish(len as u32, hash, len > JSON_EAGER_HASH) }, i + 1))
     }
 
     // A validated Unicode escape stream has an exact UTF-8 byte count.
@@ -382,7 +384,7 @@ mod json_text {
             units += ch.len_utf16();
             for &byte in ch.encode_utf8(&mut buffer).as_bytes() {
                 body.get_mut(used)?.write(byte);
-                if used < PREFIX {
+                if len <= JSON_EAGER_HASH {
                     hash = hash_byte(hash, byte);
                 }
                 used += 1;
@@ -392,7 +394,7 @@ mod json_text {
             return None;
         }
         // SAFETY: all bytes came from char::encode_utf8 and used == len.
-        Some(unsafe { data.finish(units as u32, hash, len > PREFIX) })
+        Some(unsafe { data.finish(units as u32, hash, len > JSON_EAGER_HASH) })
     }
 }
 
@@ -553,7 +555,6 @@ impl Str {
     pub(crate) fn json_string(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
         if text.as_bytes().get(*pos) != Some(&b'"') { return None; }
         let start = *pos + 1;
-        let mut hash = SEED;
         let rest = &text.as_bytes()[start..];
         let length = rest.len().min(limit.saturating_add(1));
         let mut bytes = &rest[..length];
@@ -578,17 +579,13 @@ impl Str {
                 let counts = (first >> 7) + (astral >> 7);
                 counts.wrapping_mul(0x0101_0101) >> 24
             };
-            // Hash short labels during the scan. Payloads longer than the
-            // prefix resume hashing there only when actually used as keys.
-            if length - bytes.len() < json_text::PREFIX {
-                hash = hash_byte(hash_byte(hash, chunk[0]), chunk[1]);
-                hash = hash_byte(hash_byte(hash, chunk[2]), chunk[3]);
-                if length - bytes.len() + 4 == json_text::PREFIX && bytes.len() >= 20 {
-                    let skipped = json_text::plain_run(&bytes[4..]);
-                    units += skipped as u32;
-                    bytes = &bytes[4 + skipped..];
-                    continue;
-                }
+            // An initial valid word avoids calling plain_run for tiny
+            // labels. Then use aligned groups even for unaligned payloads.
+            if bytes.len() == length && length >= 20 {
+                let skipped = json_text::plain_run(&bytes[4..]);
+                units += skipped as u32;
+                bytes = &bytes[4 + skipped..];
+                continue;
             }
             bytes = &bytes[4..];
         }
@@ -601,18 +598,19 @@ impl Str {
                     if len > crate::MAX_STRING_BYTES { return None; }
                     *pos = end + 1;
                     let body = &text[start..end];
+                    let pending = len > JSON_EAGER_HASH;
+                    let hash = if pending { SEED } else {
+                        body.as_bytes().iter().copied().fold(SEED, hash_byte)
+                    };
                     return Some(if len <= 6 {
                         Self::short(body, "", units, hash)
                     } else {
-                        Self::build(body, "", units, hash, len > JSON_PREFIX)
+                        Self::build(body, "", units, hash, pending)
                     });
                 }
                 0..=31 | b'\\' => return None,
                 _ => {
                     units += ((b & 0xc0) != 0x80) as u32 + (b >= 0xf0) as u32;
-                    if consumed < json_text::PREFIX {
-                        hash = hash_byte(hash, b);
-                    }
                 }
             }
         }
@@ -622,8 +620,8 @@ impl Str {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     pub(crate) fn json_escaped_ascii(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
         let input = text.as_bytes().get(*pos..)?;
-        // Two quotes and at least one escape in addition to the prefix.
-        if input.len() < json_text::PREFIX + 3 || input[0] != b'"' { return None; }
+        // Two quotes and at least one escape in addition to the output.
+        if input.len() < JSON_EAGER_HASH + 3 || input[0] != b'"' { return None; }
         let (body, consumed) = json_text::escaped_ascii(&input[1..], limit)?;
         *pos += consumed + 1;
         Some(body)
@@ -680,8 +678,8 @@ impl Str {
         true
     }
 
-    // Keep a long JSON prefix lazy. Its first 16 bytes are unchanged
-    // and resolving the hash later will include the appended suffix.
+    // A pending JSON hash stays lazy after concatenation. Its first
+    // actual use hashes the complete payload including the suffix.
     fn extended_metrics(&self, suffix: &str) -> (u32, u32, bool) {
         let units = self.utf16_len() as u32;
         if let Some(hash) = self.ready_hash() {
@@ -689,8 +687,7 @@ impl Str {
             (units, hash, false)
         } else {
             let units = metrics(suffix, units, SEED).0;
-            // SAFETY: only a complete, live JSON record has a pending hash.
-            (units, unsafe { (*self.ptr()).hash }, true)
+            (units, SEED, true)
         }
     }
 
@@ -801,8 +798,7 @@ impl Str {
         unsafe {
             let ptr = self.ptr();
             debug_assert_eq!((*ptr).header.rc & IMMORTAL, 0);
-            let suffix = &self.as_bytes()[JSON_PREFIX..];
-            let hash = suffix.iter().copied().fold((*ptr).hash, hash_byte);
+            let hash = self.as_bytes().iter().copied().fold(SEED, hash_byte);
             (*ptr).hash = hash;
             (*ptr).header.flags &= !HASH_PENDING;
             hash
@@ -977,13 +973,13 @@ mod tests {
     }
 
     #[test]
-    fn escaped_ascii_starts_at_the_cached_hash_prefix() {
+    fn json_escaped_ascii_starts_at_the_eager_hash_limit() {
         for len in [15, 16, 17, 32] {
             let prefix = "a".repeat(len - 1);
             let input = format!(r#""{prefix}\/""#);
             let mut pos = 0;
             let text = Str::json_escaped_ascii(&input, &mut pos, len);
-            if len < json_text::PREFIX {
+            if len < JSON_EAGER_HASH {
                 assert!(text.is_none());
                 assert_eq!(pos, 0);
             } else {
@@ -1105,7 +1101,7 @@ mod tests {
 
     #[test]
     fn deferred_json_hash_matches_every_prefix_boundary_and_real_zero() {
-        for len in (json_text::PREFIX - 6..json_text::PREFIX + 8).chain(58..72) {
+        for len in (JSON_EAGER_HASH - 6..JSON_EAGER_HASH + 8).chain(58..72) {
             for end in ["", "ab", "é", "中", "🎵", "🎵hello"] {
                 let body = "a".repeat(len) + end;
                 let input = format!("\"{body}\"");
@@ -1128,6 +1124,32 @@ mod tests {
         assert_eq!(zero.fingerprint(), 0);
         assert_eq!(zero.clone().fingerprint(), 0);
         assert_eq!(zero.utf16_len(), 69);
+    }
+
+    #[test]
+    fn json_long_text_defers_all_hash_work_until_first_key_use() {
+        for n in [16, 17, 18, 33, 100, 996] {
+            let body = "a".repeat(n - 1) + "/";
+            let expected = Str::from(body.as_str());
+            let plain = format!("\"{body}\"");
+            let escaped = format!("\"{}\\/\"", "a".repeat(n - 1));
+            for text in [
+                Str::json_string(&plain, &mut 0, n).unwrap(),
+                Str::json_escaped_ascii(&escaped, &mut 0, n).unwrap(),
+                Str::json_decoded(n, body.chars()).unwrap(),
+            ] {
+                assert_eq!(text, expected);
+                assert_eq!(text.ready_hash().is_none(), n > JSON_EAGER_HASH);
+                if n > JSON_EAGER_HASH {
+                    // SAFETY: a long non-inline JSON string owns a live header.
+                    assert_eq!(unsafe { (*text.ptr()).hash }, SEED);
+                }
+                let joined = text.append("!");
+                assert_eq!(joined.fingerprint(), expected.append("!").fingerprint());
+                assert_eq!(text.fingerprint(), expected.fingerprint());
+                assert_eq!(text.ready_hash(), Some(expected.fingerprint()));
+            }
+        }
     }
 
     #[test]

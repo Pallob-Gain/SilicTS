@@ -983,7 +983,7 @@ mod tests {
             interrupts: vec![],
             drives: vec![],
             audio: None,
-            board_policy: Some(policy()),
+            board_policy: Some(Box::new(policy())),
         }
     }
     fn screen() -> Hardware {
@@ -1027,6 +1027,7 @@ mod tests {
             }),
         });
         hardware.touch = Some(Touch {
+            fixed_connection: false,
             driver: "external-maker/new-touch".into(),
             connection: TouchConnection::I2c {
                 bus: 1,
@@ -1088,12 +1089,19 @@ mod tests {
             pull: 0,
         });
         hardware.validate(0, 0).unwrap();
-        let screen = screen();
+        let mut screen = screen();
         screen.validate(1, 0).unwrap();
-        assert_eq!(
-            screen.resolved_touch().unwrap().unwrap().driver,
-            "external-maker/new-touch"
-        );
+        let resolved = screen.resolved_touch().unwrap().unwrap();
+        assert_eq!(resolved.driver, "external-maker/new-touch");
+        screen.board_policy = None;
+        assert!(screen.resolved_touch().is_err());
+        screen.touch.as_mut().unwrap().fixed_connection = true;
+        let linked = screen.resolved_touch().unwrap().unwrap();
+        assert_eq!(linked.driver, resolved.driver);
+        assert_eq!(linked.address, resolved.address);
+        assert_eq!(linked.orientation, resolved.orientation);
+        screen.buses.clear();
+        assert!(screen.resolved_touch().is_err());
     }
     #[test]
     fn generic_policy_rejects_reserved_pins_capability_escalation_and_conflicts() {

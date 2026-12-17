@@ -34,6 +34,11 @@ console.log(mapped.length, mapped[0], mapped[1], mapped[7]);
 console.log(iterate());
 fill();
 console.log(read());
+// Grow through the cached limit, then verify the new backing via the alias.
+other.length = 0;
+items.push(0, 1);
+fill();
+console.log(other.length, read(), items[7]);
 other.length = 0;
 items.push(0, 1);
 items[items.length] = 9;
@@ -103,9 +108,10 @@ console.log('wrap', view.getInt8(0), view.getInt8(7), retainedOffset());
 `;
 
 test('dense lists preserve aliasing, iteration growth and last-element reads across reset', { timeout: 300000 }, async t => {
-	await compareTyped(t, fixture, ['28 164', '8 0 3 21', '24', '28', '21 4 11 9', '13 0', '-31617 0 98691 -1.5',
+	await compareTyped(t, fixture, ['28 164', '8 0 3 21', '24', '28', '8 28 7', '21 4 11 9', '13 0', '-31617 0 98691 -1.5',
 		'writes 2055 8 0', 'offset view 0 515 515 7', 'float 1.25 1.25', 'wrap -1 -1 14'], ir => {
 		assert.match(ir, /call ptr @uvm_aot_lane_list_window\(/);
+		assert.match(ir, /%walk_in_\d+ = icmp ult i32 %walk_i_\d+, %walk_stop_\d+/);
 		assert.match(ir, /load i32, ptr %list_addr_/);
 		assert.match(ir, /getelementptr i32, ptr %byte_ptr_/);
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 3);

@@ -970,9 +970,32 @@ impl NativeState {
             return true;
         }
         self.gc_allocations().saturating_add(additional) < self.gc.quiet_until
-            && !self.values.gc_requested.get()
-            && !self.asynchronous.gc_requested.get()
-            && !self.buffers.gc_requested
+            && !self.gc_requested()
+    }
+    #[inline(always)]
+    fn gc_requested(&self) -> bool {
+        self.values.gc_requested.get() || self.asynchronous.gc_requested.get() || self.buffers.gc_requested
+    }
+
+    // Inclusive count of private waits before the next mandatory collection
+    // check. On a proven scalar backedge each wait adds exactly one logical
+    // allocation and nothing can advance any other allocation counter. The
+    // pressure flags remain live even while reusing this bound.
+    #[inline(always)]
+    pub(super) fn gc_scalar_await_window(&self, remaining: u16) -> u16 {
+        #[cfg(not(target_os = "espidf"))]
+        if self.gc.acyclic {
+            return 1;
+        }
+        if self.gc_requested() {
+            return 0;
+        }
+        if remaining != 0 {
+            debug_assert!(self.gc_quiet_after(u64::from(remaining)));
+            return remaining;
+        }
+        self.gc.quiet_until.saturating_sub(self.gc_allocations()).saturating_sub(1)
+            .min(u64::from(u16::MAX)) as u16
     }
     #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
@@ -1095,6 +1118,10 @@ impl NativeState {
         true
     }
     #[inline(always)]
+    pub(super) fn gc_scalar_await_window(&self, _remaining: u16) -> u16 {
+        1
+    }
+    #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
         false
     }
@@ -1137,6 +1164,38 @@ impl Runtime {
             peak_scratch_bytes: self.native.gc.peak_scratch,
         }
     }
+}
+
+#[cfg(all(test, not(target_os = "espidf")))]
+#[test]
+fn repeat_await_window_stops_before_gc_boundary_and_on_pressure() {
+    let mut native = NativeState::default();
+    native.asynchronous.allocations = 1;
+    native.gc.quiet_until = 6;
+    let mut remaining = native.gc_scalar_await_window(0);
+    assert_eq!(remaining, 4);
+    while remaining > 0 {
+        assert_eq!(native.gc_scalar_await_window(0), remaining);
+        assert_eq!(native.gc_scalar_await_window(remaining), remaining);
+        assert!(native.gc_quiet_after(u64::from(remaining)));
+        assert!(!native.gc_quiet_after(u64::from(remaining) + 1));
+        native.values.gc_requested.set(true);
+        assert_eq!(native.gc_scalar_await_window(remaining), 0);
+        native.values.gc_requested.set(false);
+        native.asynchronous.gc_requested.set(true);
+        assert_eq!(native.gc_scalar_await_window(remaining), 0);
+        native.asynchronous.gc_requested.set(false);
+        native.buffers.gc_requested = true;
+        assert_eq!(native.gc_scalar_await_window(remaining), 0);
+        native.buffers.gc_requested = false;
+        native.asynchronous.allocations += 1;
+        remaining -= 1;
+    }
+    assert_eq!(native.gc_scalar_await_window(0), 0);
+    native.gc.quiet_until = u64::MAX;
+    assert_eq!(native.gc_scalar_await_window(0), u16::MAX);
+    native.asynchronous.allocations = u64::MAX;
+    assert_eq!(native.gc_scalar_await_window(0), 0);
 }
 
 #[cfg(all(test, not(target_os = "espidf")))]

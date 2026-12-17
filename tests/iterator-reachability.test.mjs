@@ -9,7 +9,7 @@ import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 const root=resolve(import.meta.dirname,'..'),output=join(root,'out','iterator-reachability');
 mkdirSync(output,{recursive:true});
-const runtime=join(root,process.env.CARGO_TARGET_DIR??'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
+const runtime=resolve(root,process.env.CARGO_TARGET_DIR??'target','debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
 
 test('unused generator and Symbol declarations leave ordinary array loops byte-identical',()=>{
  const fileName=join(output,'unused.ts'),source='for(const value of [1,2])console.log(value);';

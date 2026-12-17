@@ -219,7 +219,9 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
     assert_eq!(&image[..4], b"SFXI");
     // Two instructions, the empty handler count and the typed suffix
     // disappear. The aligned "startup" string record adds 16 bytes.
-    let omitted = 2 * 8 + 2 + 14;
+    let policy = 98; // schema 1, board digest, one pin and controller limits
+    assert!(!image.windows(64).any(|bytes| bytes == [b'a'; 64]));
+    let omitted = 2 * 8 + 2 + 14 + policy;
     assert_eq!(image.len(), bytes.len() - omitted + 16);
     assert!(fixed.contains("uvm_fixed_image.literal(20)"));
     assert_eq!(&image[40..47], b"startup");

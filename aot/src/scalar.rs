@@ -1133,7 +1133,7 @@ fn requirements(
                     }
                     Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
                     Operation::Value { opcode: 13 | 93, b, .. } => require(b, Kind::Number, &mut need),
-                    Operation::Value { opcode: 55, b: 35 | 96 | 104 | 112 | 113, c, .. }
+                    Operation::Value { opcode: 55, b: 35 | 96 | 104 | 111 | 112 | 113, c, .. }
                         if c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
                     {
                         let input = c & 0xffff;
@@ -1458,9 +1458,9 @@ fn infer_values(
                         // Number. The managed operation still checks its input.
                         54 if b == 26 && c >> 16 == 4 && proof == Proof::Function
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => Kind::Number,
-                        55 if matches!(b, 96 | 104 | 112 | 113) && c >> 16 == 1
+                        55 if matches!(b, 96 | 104 | 111 | 112 | 113) && c >> 16 == 1
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
-                            fp::unary_result(b, kinds[c & 0xffff]),
+                            fp::unary_result(b, kinds[c & 0xffff], program.machine_numbers()),
                         // A direct Number conversion needs a native input.
                         // Revoke the result as soon as any input becomes dynamic.
                         55 if b == 35 && c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
@@ -1611,9 +1611,9 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
         Operation::Value {
             opcode: 12, a, b, ..
         } => kinds[a] == Kind::Bool && kinds[b] == Kind::Bool,
-        Operation::Value { opcode: 55, a, b: selector @ (96 | 104 | 112 | 113), c } => {
+        Operation::Value { opcode: 55, a, b: selector @ (96 | 104 | 111 | 112 | 113), c } => {
             program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
-                && kinds[a].native() && kinds[a] == fp::unary_result(selector, kinds[c & 0xffff])
+                && kinds[a].native() && kinds[a] == fp::unary_result(selector, kinds[c & 0xffff], program.machine_numbers())
         }
         Operation::Value { opcode: 55, a, b: 35, c } => {
             program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
@@ -4464,6 +4464,7 @@ pub(super) fn emit(
             }
             match function.blocks[end - 1].operation {
                 Operation::Jump { target } => writeln!(out, "  br label %pc_{target}").unwrap(),
+                Operation::Branch { .. } if byte_loops.fused_exit(out, function, analysis, group, &sites, &staged) => (),
                 Operation::Branch { register, when_false } => writeln!(out, "  %branch_{start} = load i1, ptr %r{register}\n  br i1 %branch_{start}, label %pc_{end}, label %pc_{when_false}").unwrap(),
                 _ => writeln!(out, "  br label %pc_{end}").unwrap(),
             }

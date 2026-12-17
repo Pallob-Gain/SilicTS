@@ -123,6 +123,7 @@ test('fixed AOT links omit arbitrary hardware validators while retaining operati
 	const validators = [
 		'<uvm_runtime::hardware::Hardware>::validate',
 		'<uvm_runtime::board_policy::BoardPolicy>::validate_policy',
+		'<uvm_runtime::board_policy::BoardPolicy>::read',
 		'<uvm_runtime::board_policy::BoardPolicy>::validate::{closure#0}',
 		'<uvm_runtime::board_policy::DriverPolicy>::validate_geometry',
 		'uvm_runtime::peripherals::validate',

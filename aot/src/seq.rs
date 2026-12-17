@@ -3,6 +3,9 @@
 //! Subsequent reads only need an unsigned bounds check and a native load.
 //! The first read and all out-of-range reads keep the original helper and PC.
 use super::{Analysis, Kind};
+
+#[path = "seq/fused_exit.rs"]
+mod fused_exit;
 use crate::ir::{Function, Operation, Program};
 use crate::values::{reads, writes};
 use std::fmt::Write;
@@ -186,7 +189,7 @@ impl ViewMap {
         // view. Each side retains its own cold path, including conversions.
         let access = |pc, receiver, destination, mode, copy| Read {
             pc, pair: None, alias: None, length: None, copy: Some(copy), receiver, destination,
-            index: receiver + 1, index_type: "i32", bounded: true, mode,
+            index: receiver + 1, index_type: "i32", bounded: true, mode, fused: None,
         };
         Some([access(read, input, item, mode, read - 2),
             access(store, output, value, Mode::ViewStore(view, kind), store - 3)])
@@ -1146,6 +1149,7 @@ impl Fixed {
 #[derive(Clone, Copy)]
 pub(super) struct Read {
     pc: usize,
+    fused: Option<fused_exit::Exit>,
     // PC and receiver of the other side of a checked dense map.
     pair: Option<(usize, usize)>,
     // Dedicated receiver staging copy in a view access.
@@ -1293,7 +1297,7 @@ impl Loops {
                     _ => effects.as_slice(),
                 };
                 if let Some(read) = Read::machine_read(program, function, analysis, start, end, payload) {
-                    result.indexed.push(read);
+                    result.indexed.push(read.with_exit(program, function, analysis));
                     continue;
                 }
                 if let [alias, copy, store] = payload {
@@ -1312,7 +1316,7 @@ impl Loops {
                     continue;
                 }
                 if let Some(store) = Read::machine_store(function, analysis, start, end, &effects) {
-                    result.indexed.push(store);
+                    result.indexed.push(store.with_exit(program, function, analysis));
                     continue;
                 }
             }
@@ -1580,7 +1584,7 @@ impl Loops {
             }
             if valid {
                 result.indexed.push(Read {
-                    pc,
+                    pc, fused: None,
                     pair: None,
                     alias: alias.map(|b| b.pc),
                     length,
@@ -1608,7 +1612,10 @@ impl Loops {
             )
             .unwrap();
         }
-        for Read { pc, mode, .. } in &self.indexed {
+        for Read { pc, mode, fused, .. } in &self.indexed {
+            if fused.is_some() {
+                writeln!(out, "  %list_stop_{pc} = alloca i32\n  store i32 0, ptr %list_stop_{pc}").unwrap();
+            }
             if let Mode::TransformStore(_, _, group) = mode {
                 writeln!(out, "  %paired_{pc} = alloca {}", group.ty()).unwrap();
             }
@@ -1970,7 +1977,7 @@ impl Read {
                 && f.blocks[start..end - 1].iter().all(|b| !writes(b.operation).contains(&Some(i)))
         })();
         used.then_some(Self {
-            pc, pair: None, mode, receiver, destination, index, index_type: "i32", bounded,
+            pc, pair: None, mode, receiver, destination, index, index_type: "i32", bounded, fused: None,
             alias: aliases.map(|(first, _)| first.pc), length: length.map(|l| l.pc),
             copy: copy.map(|copy| copy.pc).or_else(|| aliases.map(|(_, body)| body.pc)),
         })
@@ -2187,7 +2194,7 @@ impl Read {
                 (false, true) => Mode::TransformStore(tag, alias, group),
             };
             Read { pc, pair: None, alias: None, length: None, copy: Some(copy), receiver, destination,
-                index: receiver + 1, index_type: "i32", bounded: false, mode }
+                index: receiver + 1, index_type: "i32", bounded: false, mode, fused: None }
         }).collect())
     }
 
@@ -2306,7 +2313,7 @@ impl Read {
         { return None; }
         Some(Self {
             pc, pair: None, mode: Mode::ListStore(tag, 0), receiver, destination: value,
-            index, index_type: "i32", bounded: false, length: None,
+            index, index_type: "i32", bounded: false, length: None, fused: None,
             alias: copies.get(1).copied(), copy: copies.first().copied(),
         })
     }
@@ -2382,7 +2389,7 @@ impl Read {
         let bounded = length_pc.is_some() || machine_snapshot(f, start, end, source, limit, true).is_some();
         let access = |pc, receiver, destination, mode, pair| Self {
             pc, receiver, destination, mode, pair, index, index_type: "i32",
-            alias: None, length: length_pc, copy: None, bounded,
+            alias: None, length: length_pc, copy: None, bounded, fused: None,
         };
         let mut value = None;
         let mut result = None;
@@ -2480,7 +2487,7 @@ impl Read {
         }
         Some(Self {
             pc, pair: None, alias: None, length: None, copy: None, receiver,
-            destination: item, index, index_type: "i32", bounded: true, mode: Mode::Number,
+            destination: item, index, index_type: "i32", bounded: true, mode: Mode::Number, fused: None,
         })
     }
 
@@ -2617,7 +2624,7 @@ impl Read {
         }
         let access = |pc, receiver, destination, mode, pair| Self {
             pc,
-            pair: Some(pair), alias: None,
+            pair: Some(pair), alias: None, fused: None,
             // The same unsigned index passed the snapshot comparison. No
             // owner, length or index can change before the matching store.
             bounded: true,
@@ -2817,7 +2824,7 @@ impl Read {
         Some(Self {
             pc,
             pair: None, alias: None,
-            bounded: length.is_some(),
+            bounded: length.is_some(), fused: None,
             length,
             copy,
             receiver,
@@ -2933,7 +2940,7 @@ impl Read {
             copy: Some(pc-3), receiver: base, destination: value, index, index_type: "i32",
             // A signed counter may start below zero or wrap. Keep the
             // unsigned bound on machine stores even after a successful pin.
-            bounded: !machine, mode,
+            bounded: !machine, mode, fused: None,
         })
     }
 
@@ -3066,7 +3073,9 @@ clamp_{pc}:").unwrap();
             index_type,
             ..
         } = self;
-        if index_type == "i32" {
+        if self.fused.is_some() {
+            writeln!(out, "  %probe_index_{pc} = load i32, ptr %r{index}").unwrap();
+        } else if index_type == "i32" {
             writeln!(out, "  %byte_index_{pc} = load i32, ptr %r{index}").unwrap();
         } else {
             writeln!(out, "  %byte_small_{pc} = load {index_type}, ptr %r{index}\n  %byte_index_{pc} = zext {index_type} %byte_small_{pc} to i32").unwrap();
@@ -3081,7 +3090,9 @@ clamp_{pc}:").unwrap();
         };
         if gate == pc {
             writeln!(out, "  %byte_limit_{pc} = load i32, ptr %byte_len_{pc}").unwrap();
-            if self.bounded {
+            if self.fused.is_some() {
+                writeln!(out, "  %byte_inside_{pc} = icmp ult i32 %probe_index_{pc}, %byte_limit_{pc}").unwrap();
+            } else if self.bounded {
                 writeln!(out, "  %byte_inside_{pc} = icmp ne i32 %byte_limit_{pc}, 0").unwrap();
             } else {
                 writeln!(out, "  %byte_inside_{pc} = icmp ult i32 %byte_index_{pc}, %byte_limit_{pc}").unwrap();
@@ -3095,6 +3106,10 @@ byte_load_{pc}:
   %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}", self.likely_hit()
         )
         .unwrap();
+        if self.fused.is_some() {
+            // Also reached directly from the hot edge of the enclosing test.
+            writeln!(out, "  %byte_index_{pc} = load i32, ptr %r{index}").unwrap();
+        }
         // Cell<f64> is naturally aligned. Some 32-bit ABIs require only
         // four-byte alignment, even though the slot width is eight bytes.
         // Acquisition checked the actual view tags as one group. Reuse
@@ -3324,6 +3339,9 @@ byte_checked_{pc}:",
             // after each slow read, never carry its previous bound forward.
             writeln!(out, "  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
   store ptr %byte_window_{pc}, ptr %byte_base_{pc}").unwrap();
+            if let Some(exit) = self.fused {
+                exit.pin(out, pc);
+            }
             if let Mode::MachineOffset(tag, _) = self.mode {
                 let tail = match tag {
                     1 | 2 => 0,
