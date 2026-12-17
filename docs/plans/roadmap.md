@@ -47,10 +47,11 @@ A source change or passing unit test alone does not close a board performance ta
 
 The [paired ES3C28P check](native-integration-results.md#public-cursors-and-nested-awaits-on-225600929)
 met both NG5 timing goals. The [follow-up](native-integration-results.md#focused-follow-up-on-3ecdda04d)
-met the 256-key goal and cleared the short await regression. Recheck
-the [first projection change](changes.md#first-projection-of-a-counted-cursor)
-against the eight-key and large cursor cases. The common GC changes
-still need full coverage before promotion.
+met the 256-key goal and cleared the short await regression.
+The [fused cursor check](native-integration-results.md#first-cursor-projection-on-3ad9b0f91)
+cleared the eight-key regression. Keep the measured 256-key case
+as a control while reducing small-table setup and mutation costs.
+The common GC changes still need full coverage before promotion.
 
 ### Follow-up measurement on dev_pending
 

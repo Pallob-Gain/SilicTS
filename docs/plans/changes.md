@@ -24,8 +24,9 @@ loops and single reads keep their original behavior.
 
 The profiling and scalar-block runtime build passed 52 focused tests.
 Three host LLVM tests passed, including the eight-key case, aliasing,
-deletion, partial consumption and exhaustion. These edits postdate
-the measured binary.
+deletion, partial consumption and exhaustion. The [ES3C28P check](native-integration-results.md#first-cursor-projection-on-3ad9b0f91)
+measured 6.125 µs per key for eight keys and 0.297 µs for 256.
+The extended image grew by 400 bytes relative to session 47.
 
 ## Follow-up to the 225600929 device run
 

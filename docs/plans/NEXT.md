@@ -11,16 +11,17 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 ## Start here on dev_pending
 
 Local `dev` and the published `dev_pending` were synchronized at
-`b3711f728`. Further work is local to `dev_pending`. The [sealed
-ES3C28P comparison](native-integration-results.md#public-cursors-and-nested-awaits-on-225600929)
-covers `225600929` against `1dec344fc`. Both NG5 timing goals passed.
-The board kit restored Display. Session 45 was retired before upload.
+`b3711f728`. Further work is local to `dev_pending`. The [latest board run](native-integration-results.md#first-cursor-projection-on-3ad9b0f91)
+on `3ad9b0f91` cleared the eight-key regression and met the 256-key
+goal. Display was restored. The extended suite still missed 22 of
+23 absolute timing goals. The last standalone async results are in
+[session 47](native-integration-results.md#focused-follow-up-on-3ecdda04d).
 
-1. Check the [first cursor projection](changes.md#first-projection-of-a-counted-cursor)
-   against the same control. [Session 47](native-integration-results.md#focused-follow-up-on-3ecdda04d)
-   cleared the short await regression and met the 256-key target.
-   Eight keys still regressed. Scope the gate list to the suites
-   measured before sealing any new session.
+1. Separate small-table setup from insertion and look for repeated
+   checks in the fixed i32 insertion path. Preserve widening, key
+   order, exhaustion and mutation semantics. Compare with the same
+   control and retain short and long cursor coverage. Select gates
+   for the measured suites before sealing a new session.
 2. Continue the [open stage work](native-integration-results.md#evidence-and-remaining-work)
    and [remaining cycle goals](native-integration-results.md#outstanding-cycle-targets-on-225600929).
    Keep the standard ESP-IDF heap and await code in flash. Four ownership

@@ -2,6 +2,39 @@
 
 # Native integration on the ES3C28P
 
+## First cursor projection on 3ad9b0f91
+
+The ES3C28P ran the extended suite at 240 MHz on COM46. Session
+`out/waves/native-integration-48/verify` compared `3ad9b0f91` against
+`1dec344fc` in A–B–B–A order. Before sealing, `out/n1/ng48.json`
+selected only extended and all 23 existing extended gates. Limits
+were unchanged. Both control drift checks passed (0.999533 and
+1.000285), with a 1024-byte JSON parse flag in both control checks.
+Display was restored and verified. The configuration, commit pins,
+binary identities and capture hashes matched during a second analysis.
+
+| Keys | Control (µs/key) | Candidate (µs/key) | Candidate p10–p90 | Cycles/key |
+| ---: | ---: | ---: | ---: | ---: |
+| 8 | 7.250 | 6.125 | 6.000–6.250 | 1470 |
+| 64 | 3.109 | 0.844 | 0.813–0.906 | 202.56 |
+| 256 | 2.703 | 0.297 | 0.293–0.318 | 71.28 |
+
+The eight-key regression cleared. First use also improved from 7.50
+to 5.75 µs/key. The extended suite had no candidate regression flags
+on first use or in rounds 2–26. Its geometric mean ratio was 0.431817
+and its round time went from 96.9215 to 76.106 ms. These are comparisons
+against the control. Session 47 used a different candidate and recorded
+75.314 ms for its round.
+
+**One of 23 absolute timing goals passed.** The 256-key case beat
+the 100-cycle limit. Analysis returned status 1 for the remaining
+22 requirements. Small Map insertion still used 5640 cycles against
+1620, and async iteration used 6652.56 against 500. The full breakdown
+is in the session's `report.md`. No main, standalone async or RAM
+measurements were repeated. The extended firmware grew 400 bytes from
+session 47 to 704,064 bytes. Display remained 1,667,856 bytes. Neither
+image required external assets.
+
 ## Focused follow-up on 3ecdda04d
 
 Session `out/waves/native-integration-47/verify` compared `3ecdda04d`
