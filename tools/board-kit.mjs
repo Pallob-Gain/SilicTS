@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 // SilicTS offline comparisons and controlled board sessions. Project license not selected.
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, compareSuite,
 	parseCapture, renderReport } from './board-kit-analysis.mjs';
@@ -190,18 +190,46 @@ export function analyze(config, dir) {
 	return report;
 }
 
+function ownershipRecord(dir, image) {
+	const job = controlJob('ownership');
+	const { bytes, record } = verifiedRun(dir, job.id, image.spec);
+	const session = raw(existing(dir, 'session.json'));
+	const seal = JSON.parse(session);
+	const audit = image.ownershipAudit;
+	requireKit(image.spec.name === job.name && image.spec.source === ownershipSource && image.spec.target === 'ES3C28P' &&
+		audit?.trial === true && audit.packageSha256 === image.package && /^[0-9a-f]{64}$/.test(image.binary) &&
+		record.binary === image.binary && seal.restored === true && isDeepStrictEqual(seal.images[job.name], image),
+		'Ownership trial does not match the live capture or sealed image');
+	return { bytes, sessionSha256: sha256(session) };
+}
+
 // Only a live session supplies both the frozen image record and the original
 // serial bytes. Offline re-analysis must never publish promotion evidence.
 export function ownershipParity(config, dir, image, capture) {
 	const report = analyze(config, dir);
 	requireKit(report.passed && report.controls.ownership, 'Missing successful ownership control session');
-	const job = controlJob('ownership');
-	const { bytes, record } = verifiedRun(dir, job.id, image.spec);
+	const { bytes, sessionSha256 } = ownershipRecord(dir, image);
+	requireKit(bytes.equals(capture), 'Ownership trial does not match the live capture');
 	const audit = image.ownershipAudit;
-	requireKit(image.spec.name === job.name && image.spec.source === ownershipSource && audit?.trial === true &&
-		record.binary === image.binary && bytes.equals(capture), 'Ownership trial does not match the live capture');
-	return { proof: audit.proof, emitterSha256: audit.emitterSha256, packageSha256: image.package,
-		capture: bytes.toString('utf8'), restored: true };
+	return { proof: audit.proof, emitterSha256: audit.emitterSha256, packageSha256: image.package, binarySha256: image.binary,
+		freeze: key(config.freeze), session: key(basename(dir)), sessionSha256,
+		capture: bytes.toString('utf8'), captureSha256: sha256(bytes), restored: true };
+}
+
+// Re-open the frozen flash segments and the sealed run. Evidence may select
+// board-kit keys only, never a file path or an executable.
+export async function verifyOwnershipParity(evidence, waves = existing(root, 'out/waves')) {
+	const base = existing(waves, key(evidence.freeze));
+	const dir = existing(base, key(evidence.session));
+	const device = existing(base, join(controlJob('ownership').name, 'device'));
+	const image = await checkImage(device, readJson(existing(device, 'image.json')).spec);
+	const { bytes, sessionSha256 } = ownershipRecord(dir, image);
+	requireKit(sessionSha256 === evidence.sessionSha256 && image.binary === evidence.binarySha256 &&
+		image.package === evidence.packageSha256 && image.ownershipAudit.proof === evidence.proof &&
+		image.ownershipAudit.emitterSha256 === evidence.emitterSha256 &&
+		sha256(bytes) === evidence.captureSha256 && bytes.toString('utf8') === evidence.capture,
+		'Stale or mismatched ownership session, firmware or capture');
+	analyzeControl(bytes, 'ownership');
 }
 
 function commonLock(port) {

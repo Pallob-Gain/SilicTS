@@ -1,6 +1,6 @@
 // Offline board-kit ownership parity tests. Project license not selected.
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,7 +8,8 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { compileFile } from '../compiler/index.mjs';
 import { analyze, ownershipParity, plan } from '../tools/board-kit.mjs';
-import { imageEnvironment, ownershipSource, root, sha256, validateManifest } from '../tools/board-kit-images.mjs';
+import { deviceDigest, trialReceipt } from '../tools/ownership-audit.mjs';
+import { imageEnvironment, imageRecord, ownershipSource, root, sha256, validateManifest } from '../tools/board-kit-images.mjs';
 import { analyzeControl, controlJob } from '../tools/board-kit-controls.mjs';
 
 const trial = { trial: true, proof: sha256('test proof'), emitterSha256: sha256('test emitter'),
@@ -88,10 +89,44 @@ test('the compiled ownership control has complete results for all 27 rounds and 
 	}
 });
 
-test('parity requires the live capture and an unmodified, successful, restored session', t => {
-	const dir = mkdtempSync(join(tmpdir(), 'silicts-ownership-'));
-	t.after(() => rmSync(dir, { recursive: true, force: true }));
-	const c = config();
+// The files exercise the same flash-segment, frozen-image and trial receipt
+// readers as promotion. No executable or device is needed for these bytes.
+async function frozenImage(device, spec, folder) {
+	mkdirSync(device, { recursive: true });
+	mkdirSync(join(folder, 'release'), { recursive: true });
+	writeFileSync(join(folder, 'release', process.platform === 'win32' ? 'uvm-aot.exe' : 'uvm-aot'), 'test emitter');
+	writeFileSync(join(folder, 'probe.uvm'), 'package');
+	const receipt = trialReceipt(trial.proof, folder);
+	writeFileSync(join(folder, 'checked.json'), JSON.stringify(receipt));
+	const flashFiles = [{ file: 'boot.bin', offset: '0x0' }, { file: 'partitions.bin', offset: '0x8000' },
+		{ file: 'firmware.bin', offset: '0x10000' }];
+	const merged = Buffer.alloc(0x10000 + spec.name.length);
+	for (const { file, offset } of flashFiles) {
+		const bytes = Buffer.from(file === 'firmware.bin' ? spec.name : file);
+		writeFileSync(join(device, file), bytes);
+		bytes.copy(merged, Number(offset));
+	}
+	writeFileSync(join(device, 'firmware-merged.bin'), merged);
+	writeFileSync(join(device, 'application.uvm'), 'package');
+	writeFileSync(join(device, 'application.uvm.map.json'), JSON.stringify({
+		packageSha256: receipt.packageSha256, files: [{ path: spec.source }],
+	}));
+	writeFileSync(join(device, 'firmware.json'), JSON.stringify({
+		format: 'uvm-firmware-v1', target: spec.target, mode: 'aot', nativeDispatch: 'fast-only',
+		console: { transport: 'usb' }, profiling: false, testMode: false, buildOptions: {
+			cpuFrequencyMHz: 240, performance: { profile: 'speed', instructionCacheKiB: 32 } },
+		packageSha256: receipt.packageSha256, ownershipAudit: receipt, flashFiles,
+	}));
+	const image = await imageRecord(device, spec);
+	writeFileSync(join(device, 'image.json'), JSON.stringify(image));
+	return image;
+}
+
+test('parity requires the live capture and an unmodified, successful, restored session', async t => {
+	const waves = mkdtempSync(join(tmpdir(), 'silicts-ownership-'));
+	t.after(() => rmSync(waves, { recursive: true, force: true }));
+	const c = config(), dir = join(waves, c.freeze, 'live'), folder = join(waves, 'trial');
+	mkdirSync(dir, { recursive: true });
 	c.workloads = [{ name: 'widgets', source: 'examples/widgets/main.ts', durationSec: 3, profileIntervalMs: 1000 }];
 	const { batches: [batch], images, probes: [job], workloads: [work] } = plan(c);
 	const seal = { config: sha256(JSON.stringify(c)), images: {}, restored: false,
@@ -111,7 +146,9 @@ test('parity requires the live capture and an unmodified, successful, restored s
 	const snapshots = Buffer.from('console.info: Physical memory bytes: internal_free=80 largest=50 minimum=69 psram_free=640 main_stack_min_free=36\r\n' +
 		'console.info: Physical memory bytes: internal_free=88 largest=48 minimum=61 psram_free=688 main_stack_min_free=31\r\n');
 	for (const [i, name] of work.images.entries()) record(work.name + '-' + i, name, snapshots);
-	const image = Object.assign(record(job.id, job.name, bytes), { package: sha256('package'), ownershipAudit: trial });
+	const device = join(waves, c.freeze, job.name, 'device');
+	record(job.id, job.name, bytes);
+	const image = seal.images[job.name] = await frozenImage(device, images.get(job.name), folder);
 	save('session', seal);
 	assert.throws(() => ownershipParity(c, dir, image, bytes), /Unconfirmed/);
 	seal.restored = true;
@@ -121,8 +158,30 @@ test('parity requires the live capture and an unmodified, successful, restored s
 	writeFileSync(join(dir, 'widgets-1.bin'), 'tampered');
 	assert.throws(() => ownershipParity(c, dir, image, bytes), /Capture changed/);
 	writeFileSync(join(dir, 'widgets-1.bin'), snapshots);
-	assert.deepEqual(ownershipParity(c, dir, image, bytes), { proof: trial.proof, emitterSha256: trial.emitterSha256,
-		packageSha256: image.package, capture: bytes.toString('utf8'), restored: true });
+	const evidence = ownershipParity(c, dir, image, bytes);
+	assert.deepEqual(evidence, { proof: trial.proof, emitterSha256: trial.emitterSha256,
+		packageSha256: image.package, binarySha256: image.binary, freeze: c.freeze, session: 'live',
+		sessionSha256: sha256(JSON.stringify(seal)), capture: bytes.toString('utf8'), captureSha256: sha256(bytes), restored: true });
+	const publish = value => writeFileSync(join(folder, 'parity.json'), JSON.stringify(value));
+	const digest = () => deviceDigest(folder, trial.proof, waves);
+	publish(evidence);
+	assert.equal(await digest(), sha256(JSON.stringify(evidence)));
+	for (const mutation of [{ sessionSha256: sha256('another') }, { binarySha256: sha256('another') },
+		{ captureSha256: sha256('another') }, { capture: evidence.capture + '\n' }]) {
+		publish({ ...evidence, ...mutation });
+		await assert.rejects(digest(), /mismatched ownership/);
+	}
+	publish(evidence);
+	save('session', { ...seal, config: sha256('another') });
+	await assert.rejects(digest(), /mismatched ownership/);
+	save('session', seal);
+	const firmware = join(device, 'firmware.bin');
+	writeFileSync(firmware, 'changed');
+	await assert.rejects(digest(), /differs from the verified merged image/);
+	writeFileSync(firmware, job.name);
+	assert.equal(await digest(), sha256(JSON.stringify(evidence)));
+	assert.throws(() => ownershipParity(c, dir, { ...image, ownershipAudit: { ...image.ownershipAudit,
+		proof: sha256('stale') } }, bytes), /sealed image/);
 	assert.throws(() => ownershipParity(c, dir, image, Buffer.from('changed')), /live capture/);
 	assert.throws(() => ownershipParity(c, dir, { ...image, binary: 'other' }, bytes), /live capture/);
 	const gate = { ...c, gates: [{ case: 'sample', cycles: 1 }] };
@@ -131,4 +190,5 @@ test('parity requires the live capture and an unmodified, successful, restored s
 	save('session', seal);
 	writeFileSync(join(dir, job.id + '.bin'), 'tampered');
 	assert.throws(() => ownershipParity(c, dir, image, bytes), /Capture changed/);
+	await assert.rejects(digest(), /Capture changed/);
 });

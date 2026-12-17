@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -20,18 +20,48 @@ function sources(path) {
 	});
 }
 
+// Limit the platform root to stable build inputs. Never fingerprint a Cargo
+// target, a generated sdkconfig or a temporary IDF project in that tree.
+function firmwareSources() {
+	const platform = 'platforms/esp32s3';
+	return [
+		...sources(platform + '/main'), ...sources(platform + '/src'),
+		...readdirSync(join(root, platform)).filter(name =>
+			/^(?:Cargo\.(?:toml|lock)|build\.rs|sdkconfig(?:\.[\w-]+)*\.defaults|partitions[\w-]*\.csv)$/.test(name))
+			.map(name => platform + '/' + name),
+		...readdirSync(join(root, 'tools')).filter(name => /^(?:firmware|aot|board-kit)(?:-[\w-]+)?\.mjs$/.test(name))
+			.map(name => 'tools/' + name),
+		'hardware/boards/ES3C28P.json', 'tools/setup-esp.mjs', 'tools/upload-firmware.mjs', 'tools/board_capture.py',
+	];
+}
+
 export async function auditFingerprint() {
 	const { findClang } = await import('./aot.mjs');
 	const clang = findClang();
 	const run = (program, ...args) => execFileSync(program, args, {
 		cwd: root, encoding: 'utf8', windowsHide: true, timeout: 30000
 	}).trim();
+	// Select the exact cross tools used by firmware.mjs, including explicit
+	// UVM_ESP_* overrides. Only opt-in board audits resolve these tools.
+	const { ensureEspTools } = await import('./setup-esp.mjs');
+	const esp = await ensureEspTools({ setup: false });
+	const cross = ['rustc', 'cargo', 'clang'].map(name => [name, execFileSync(esp[name],
+		[name === 'rustc' ? '-vV' : '--version'], {
+			cwd: root, env: esp.env, encoding: 'utf8', windowsHide: true, timeout: 30000
+		}).trim()]);
+	// Espressif ships a chip-specific GCC launcher and a common compiler.
+	// Fingerprint both without depending on launcher execution or Git ownership
+	// of the cached IDF checkout.
+	cross.push(['gcc', sha(readFileSync(esp.gcc))]);
+	for (const tool of ['gcc', 'ld']) {
+		const file = join(dirname(esp.gcc), 'xtensa-esp-elf-' + tool + (process.platform === 'win32' ? '.exe' : ''));
+		if (existsSync(file)) cross.push(['xtensa-' + tool, sha(readFileSync(file))]);
+	}
+	for (const file of ['tools/cmake/version.cmake', 'tools/idf.py']) cross.push([file, sha(readFileSync(join(esp.idf, file)))]);
 	const inputs = [
 		'Cargo.toml', 'Cargo.lock', 'aot/Cargo.toml', 'runtime/Cargo.toml', 'package-lock.json',
-		'tools/aot.mjs', 'tools/check-ownership-asan.mjs', 'tools/ownership-audit.mjs',
-		'tools/firmware.mjs', 'tools/verify-firmware.mjs', 'tools/protocol.mjs',
-		'tools/board-kit.mjs', 'tools/board-kit-images.mjs', 'tools/board-kit-controls.mjs',
-		'tools/board-kit-analysis.mjs', 'examples/benchmark/ownership.ts',
+		'tools/check-ownership-asan.mjs', 'tools/ownership-audit.mjs', 'tools/verify-firmware.mjs', 'tools/protocol.mjs',
+		'examples/benchmark/ownership.ts', ...firmwareSources(),
 		...['compiler', 'aot/src', 'aot/prelude', 'runtime/src'].flatMap(sources),
 	].sort().map(name => [name, sha(readFileSync(join(root, name)))]);
 	const runtime = join(run(clang, '-print-resource-dir'), 'lib', 'windows');
@@ -40,7 +70,7 @@ export async function auditFingerprint() {
 	const tools = [process.version, run('cargo', '-Vv'), run(process.env.RUSTC || 'rustc', '-vV'),
 		run('rustup', 'run', 'nightly', 'rustc', '-vV'), run(clang, '--version'),
 		run(clang, '-print-resource-dir'), process.env.RUSTFLAGS ?? '', process.env.CARGO_ENCODED_RUSTFLAGS ?? ''];
-	return sha(JSON.stringify({ policy, inputs, tools }));
+	return sha(JSON.stringify({ policy, inputs, tools, cross }));
 }
 
 export function auditReceipt(proof, emitter) {
@@ -64,17 +94,19 @@ export function trialReceipt(proof, folder) {
 		packageSha256: sha(readFileSync(join(folder, 'probe.uvm'))) };
 }
 
-export async function deviceDigest(folder, proof) {
+export async function deviceDigest(folder, proof, waves) {
 	const expected = trialReceipt(proof, folder);
 	const receipt = JSON.parse(readFileSync(join(folder, 'checked.json'), 'utf8'));
 	validateAuditReceipt(expected, receipt, receipt);
 	const bytes = readFileSync(join(folder, 'parity.json'));
 	const evidence = JSON.parse(bytes);
 	if (evidence?.restored !== true || evidence.proof !== proof || evidence.emitterSha256 !== expected.emitterSha256 ||
-		evidence.packageSha256 !== expected.packageSha256 || typeof evidence.capture !== 'string')
+		evidence.packageSha256 !== expected.packageSha256 || typeof evidence.capture !== 'string' ||
+		![evidence.binarySha256, evidence.sessionSha256, evidence.captureSha256].every(hash =>
+			typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash)))
 		throw new Error('D7 requires matching board evidence and a verified restore');
-	const { analyzeControl } = await import('./board-kit-controls.mjs');
-	analyzeControl(Buffer.from(evidence.capture, 'utf8'), 'ownership');
+	const { verifyOwnershipParity } = await import('./board-kit.mjs');
+	await verifyOwnershipParity(evidence, waves);
 	return sha(bytes);
 }
 

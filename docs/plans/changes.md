@@ -4301,3 +4301,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Preserve numeric widths through inferred object and array aliases, numeric dictionaries, indirect calls with literal argument lists, callbacks and getter returns. Check destructuring copies independently from their sources, including default evaluation and precision warnings.
 - Keep private immutable module views and record temporaries on their proven field paths. Reuse the loaded scalar for uncaptured constant dense loop bindings. Keep checks for captured or uncertain values and for reads before initialization.
 - Checked the affected interpreter and native regressions, including the signed zero and single rounding cases. The combined assignment, destructuring, library and loop batch passed 62 tests. Fixed-image generation passed for the 12 benchmark and interface sources. No hardware timing claims for this checkpoint.
+
+### NG10 device evidence (2026-12-17)
+
+- Fingerprint the selected cross tools, ESP32-S3 platform inputs and board alongside the existing compiler and runtime sources.
+- Re-read the sealed session, original capture and frozen firmware segments when validating an ownership receipt. Keep the original session and image directory for later verification.
+- Six focused host checks passed, including stale evidence and changed image rejection. Promotion still requires fresh sanitizer and live device evidence.

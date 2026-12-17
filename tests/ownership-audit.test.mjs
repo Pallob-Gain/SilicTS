@@ -1,8 +1,10 @@
 // D7 local evidence binds both generation and replay to the same inputs.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { selectEmitter, validateAuditReceipt } from '../tools/ownership-audit.mjs';
+import { deviceDigest, selectEmitter, trialReceipt, validateAuditReceipt } from '../tools/ownership-audit.mjs';
 
 test('D7 requires current tool, current sources and a matching local receipt', () => {
 	const expected = { policy: 'checked-receiver-loans-v2', proof: 'a'.repeat(64), emitterSha256: 'b'.repeat(64), deviceSha256: 'd'.repeat(64) };
@@ -13,6 +15,30 @@ test('D7 requires current tool, current sources and a matching local receipt', (
 		assert.throws(() => validateAuditReceipt(expected, mutated, expected), /stale/);
 		assert.throws(() => validateAuditReceipt(expected, expected, mutated), /stale/);
 	}
+});
+
+test('D7 refuses old, incomplete or redirected parity evidence before reading a board session', async t => {
+	const folder = mkdtempSync(join(tmpdir(), 'silicts-audit-'));
+	t.after(() => rmSync(folder, { recursive: true, force: true }));
+	mkdirSync(join(folder, 'release'));
+	writeFileSync(join(folder, 'release', process.platform === 'win32' ? 'uvm-aot.exe' : 'uvm-aot'), 'emitter');
+	writeFileSync(join(folder, 'probe.uvm'), 'package');
+	const proof = 'a'.repeat(64), receipt = trialReceipt(proof, folder);
+	writeFileSync(join(folder, 'checked.json'), JSON.stringify(receipt));
+	const legacy = { proof, emitterSha256: receipt.emitterSha256, packageSha256: receipt.packageSha256,
+		capture: 'recorded capture', restored: true };
+	const evidence = { ...legacy, binarySha256: 'b'.repeat(64), captureSha256: 'c'.repeat(64),
+		sessionSha256: 'd'.repeat(64), freeze: 'release', session: 'live' };
+	const check = item => {
+		writeFileSync(join(folder, 'parity.json'), JSON.stringify(item));
+		return deviceDigest(folder, proof, folder);
+	};
+	for (const item of [legacy, { ...evidence, proof: '0'.repeat(64) }, { ...evidence, restored: false },
+		{ ...evidence, binarySha256: undefined }, { ...evidence, binarySha256: 'b'.repeat(63) },
+		{ ...evidence, captureSha256: null }, { ...evidence, sessionSha256: 'D'.repeat(64) }])
+		await assert.rejects(check(item), /matching board evidence/);
+	for (const item of [{ ...evidence, freeze: '../outside' }, { ...evidence, session: '../outside' }])
+		await assert.rejects(check(item), /Invalid board image key/);
 });
 
 test('D7 replay ignores caller opt-in and never follows a path in the manifest', async () => {
