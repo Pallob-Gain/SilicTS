@@ -586,29 +586,11 @@ fn typed_checked_interpreter_detects_post_verification_corruption() {
 }
 
 #[test]
-fn fixed_image_versions_follow_the_compiler_magic_table() {
-    // A fixed image may record any version the loader's magic table accepts, and
-    // that table must match every magic the compiler emits, so a new package
-    // format cannot produce an image the device would reject at boot.
-    let compiler = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler/bytecode.mjs"),
-    )
-    .unwrap();
-    for (index, magic) in PACKAGE_MAGICS.iter().enumerate() {
-        let version = index + 1;
-        let magic = std::str::from_utf8(magic).unwrap();
-        if version < 10 {
-            assert_eq!(magic, format!("UVM{version}"));
-        } else {
-            assert!(
-                compiler.contains(&format!("version === {version} ? '{magic}'")),
-                "{magic}"
-            );
-        }
-        assert!(magic.starts_with("UVM"));
-    }
-    assert_eq!(LATEST_PACKAGE_VERSION, PACKAGE_MAGICS.len());
-    assert!(!compiler.contains(&format!("version === {} ?", LATEST_PACKAGE_VERSION + 1)));
+fn fixed_image_source_version_matches_the_current_compiler() {
+    let compiler = include_str!("../../compiler/opcodes.mjs");
+    let magic = std::str::from_utf8(&PACKAGE_MAGIC).unwrap();
+    assert!(compiler.contains(&format!("CURRENT_PACKAGE_MAGIC = '{magic}'")));
+    assert!(compiler.contains(&format!("CURRENT_PACKAGE_VERSION = {LATEST_PACKAGE_VERSION};")));
     assert!(!aot::FIXED_IMAGE_MAGIC.starts_with(b"UVM"));
 }
 

@@ -5,8 +5,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodePackage, OP } from '../compiler/bytecode.mjs';
-import { guiFixture } from './package-fixtures.mjs';
+import { OP } from '../compiler/bytecode.mjs';
+import { patchInstruction } from './package-sections.mjs';
+import { encodeFixture, guiFixture } from './package-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -17,7 +18,7 @@ after(() => { if (directory) { assert.equal(dirname(resolve(directory)), output)
 
 function fixture() {
 	return {
-		minimumVersion: 11, constants: ['startup', 'helper', null, '', '{}', 'binding', 4], states: [],
+		constants: ['startup', 'helper', null, '', '{}', 'binding', 4], states: [],
 		functions: [
 			{ name: 0, registers: 3, instructions: [[OP.CONST, 0, 6, 0], [OP.BUFFER_OP, 1, 0, 1 << 16], [OP.CONST, 2, 2, 0], [OP.RETURN, 2, 0, 0]] },
 			{ name: 1, registers: 3, instructions: [[OP.CONST, 0, 2, 0], [OP.RETURN, 0, 0, 0]] },
@@ -36,38 +37,35 @@ function inspect(binary) {
 	return result;
 }
 function rejects(program, pattern = /invalid|buffer|argument|register|opcode|binding/i) {
-	const result = inspect(encodePackage(program));
+	const result = inspect(Buffer.isBuffer(program) ? program : encodeFixture(program));
 	assert.notEqual(result.status, 0, result.stdout);
 	assert.match(result.stderr, pattern);
 }
 
-test('UVMB buffer operations require version 11 and preserve UVM10 metadata compatibility', () => {
-	const good = encodePackage(fixture());
-	assert.equal(good.toString('ascii', 0, 4), 'UVMB');
-	assert.equal(good.readUInt16LE(4), 11);
+test('UVM39 buffer operations require current package and ABI metadata', () => {
+	const good = encodeFixture(fixture());
+	assert.equal(good.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(good.readUInt16LE(4), 39);
 	assert.equal(inspect(good).status, 0);
-	const old = Buffer.from(good); old.write('UVMA', 0); old.writeUInt16LE(10, 4); old.writeUInt16LE(10, 6);
+	const old = Buffer.from(good); old.write('UVMc', 0); old.writeUInt16LE(38, 4); old.writeUInt16LE(38, 6);
 	const rejected = inspect(old);
 	assert.notEqual(rejected.status, 0);
-	assert.match(rejected.stderr, /instruction|opcode|version|buffer/i);
-	const legacy = fixture(); legacy.minimumVersion = 10; legacy.functions[0].instructions.splice(1, 1);
-	assert.equal(inspect(encodePackage(legacy)).status, 0);
+	assert.match(rejected.stderr, /version|magic|UVM39/i);
 });
 
-test('UVMB validates every buffer suboperation argument count and register window', () => {
-	const arities = [1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, null, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2, 2];
+test('UVM39 validates every buffer suboperation argument count and register window', () => {
+	const binary = encodeFixture(fixture());
+	const arities = [1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, null, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2, 2, 4, 4, 5, 2, 1, 2, 3,
+		...Array(9).fill(2), ...Array(9).fill(3), null, 3, ...Array(10).fill(2), ...Array(10).fill(3), 2, 2, 2];
 	for (let operation = 0; operation < arities.length; operation++) {
-		const program = fixture();
 		const count = arities[operation] === null ? 0 : arities[operation] - 1;
-		program.functions[0].instructions[1] = [OP.BUFFER_OP, 1, operation, count << 16];
-		rejects(program);
+		rejects(patchInstruction(binary, 0, 1, [OP.BUFFER_OP, 1, operation, count << 16]));
 	}
-	for (const [operation, window] of [[31, 1 << 16], [65535, 1 << 16], [0, (1 << 16) | 3], [18, 33 << 16], [0, 2 << 16]]) {
-		const program = fixture(); program.functions[0].instructions[1] = [OP.BUFFER_OP, 1, operation, window]; rejects(program);
-	}
+	for (const [operation, window] of [[31, 1 << 16], [65535, 1 << 16], [0, (1 << 16) | 3], [18, 33 << 16], [0, 2 << 16]])
+		rejects(patchInstruction(binary, 0, 1, [OP.BUFFER_OP, 1, operation, window]));
 });
 
-test('UVMB requires initialized arguments including every variadic concatenation input', () => {
+test('UVM39 requires initialized arguments including every variadic concatenation input', () => {
 	let program = fixture();
 	program.functions[0].instructions[1] = [OP.BUFFER_OP, 1, 0, (1 << 16) | 2];
 	rejects(program, /uninitialized register/i);
@@ -76,7 +74,7 @@ test('UVMB requires initialized arguments including every variadic concatenation
 	rejects(program, /uninitialized register/i);
 });
 
-test('UVMB rejects buffer operations directly and transitively in reactive bindings', () => {
+test('UVM39 rejects buffer operations directly and transitively in reactive bindings', () => {
 	for (const indirect of [false, true]) {
 		const program = fixture();
 		program.application.display = { driver: 'virtual', width: 64, height: 64, connection: null };

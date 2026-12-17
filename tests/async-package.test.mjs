@@ -5,8 +5,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodePackage, crc32, OP } from '../compiler/bytecode.mjs';
-import { guiFixture } from './package-fixtures.mjs';
+import { crc32, OP } from '../compiler/bytecode.mjs';
+import { encodeFixture, guiFixture } from './package-fixtures.mjs';
+import { packageSections } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -18,7 +19,7 @@ after(() => { if (directory) { assert.equal(dirname(resolve(directory)), output)
 function fixture() {
 	const instructions = [[OP.CONST, 0, 2, 0], [OP.RETURN, 0, 0, 0]];
 	return {
-		minimumVersion: 10, constants: ['startup', 'worker', null, '', '{}', 'binding'], states: [],
+		constants: ['startup', 'worker', null, '', '{}', 'binding'], states: [],
 		functions: [0, 1].map(name => ({ name, registers: 3, instructions: instructions.map(code => [...code]), async: false, captureCount: 0 })),
 		widgets: [], bindings: [], events: [], startup: 0,
 		application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], uarts: [], display: null },
@@ -33,26 +34,27 @@ function inspect(binary) {
 	return result;
 }
 function rejects(program, message = /invalid|uninitialized|binding|capture|async/i) {
-	const result = inspect(encodePackage(program));
+	const result = inspect(encodeFixture(program));
 	assert.notEqual(result.status, 0, result.stdout);
 	assert.match(result.stderr, message);
 	assert.doesNotMatch(result.stderr, /panicked at|stack backtrace/);
 }
 
-test('UVMA metadata rejects invalid counts, flags and capture ownership before execution', () => {
-	const good = encodePackage(fixture());
+test('UVM39 metadata rejects invalid counts, flags and capture ownership before execution', () => {
+	const good = encodeFixture(fixture());
 	assert.equal(inspect(good).status, 0);
+	const { captures } = packageSections(good);
 	for (const mutate of [
-		binary => binary.writeUInt16LE(3, binary.length - 6),
-		binary => binary.writeUInt8(2, binary.length - 1),
-		binary => binary.writeUInt8(1, binary.length - 2),
+		binary => binary.writeUInt16LE(3, captures),
+		binary => binary.writeUInt8(4, captures + 5),
+		binary => binary.writeUInt8(1, captures + 4),
 	]) {
 		const binary = Buffer.from(good); mutate(binary); binary.writeUInt32LE(crc32(binary.subarray(16)), 12);
 		const result = inspect(binary); assert.notEqual(result.status, 0); assert.match(result.stderr, /invalid.*(?:metadata|flags|capture)/i);
 	}
 });
 
-test('UVMA call kinds and capture windows must match the declared target', () => {
+test('UVM39 call kinds and capture windows must match the declared target', () => {
 	for (const mutate of [
 		program => { program.functions[0].instructions.unshift([OP.CLOSURE, 0, 99, 0]); },
 		program => { program.callables[0].arity = 1; program.functions[1].captureCount = 1; program.functions[0].instructions.unshift([OP.CLOSURE, 0, 1, 0]); },
@@ -62,7 +64,7 @@ test('UVMA call kinds and capture windows must match the declared target', () =>
 	]) { const program = fixture(); mutate(program); rejects(program); }
 });
 
-test('UVMA await and captures retain definite initialization across rejection edges', () => {
+test('UVM39 await and captures retain definite initialization across rejection edges', () => {
 	let program = fixture();
 	program.functions[0].instructions.splice(1, 0, [OP.AWAIT, 0, 0, 0]);
 	rejects(program);
@@ -75,7 +77,7 @@ test('UVMA await and captures retain definite initialization across rejection ed
 	rejects(program, /uninitialized register/);
 });
 
-test('UVMA bindings cannot hide callback creation behind an ordinary helper', () => {
+test('UVM39 bindings cannot hide callback creation behind an ordinary helper', () => {
 	const program = fixture();
 	program.application.display = { driver: 'virtual', width: 64, height: 64, connection: null };
 	program.widgets = [{ kind: 0, parent: 65535, text: 3, style: 4 }, { kind: 1, parent: 0, text: 3, style: 4 }];

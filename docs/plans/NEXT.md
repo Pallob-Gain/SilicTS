@@ -12,7 +12,7 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ### UVM39 default on local dev
 
-The user approved moving the public switch forward. Use the checked-in SDK, normal Cargo features and normal build commands. Regenerate old packages and native artifacts from source. The public compiler, simulator CLI, AOT builder and firmware modes now require UVM39. Old readers are retained for low-level fixtures and diagnosis.
+The user approved moving the public switch forward. Use the checked-in SDK, normal Cargo features and normal build commands. Regenerate old packages and native artifacts from source. The public compiler, simulator CLI, AOT builder and firmware modes now require UVM39. The low-level encoder and production loaders reject prior formats. Historical parser inputs stay isolated in Rust unit tests.
 
 The private-preview guidance below is historical. See the [UVM39 contract](../spec/package-v39.md), [numeric guide](../numeric-types.md) and [change log](changes.md) for the current state. Keep the remaining N1 checks, fixture migration, numeric reference comparisons, editor and hardware measurements on the roadmap. A successful firmware boot is a functional check only. Preserve the paired wave 2 performance session and final NG10 test gate.
 

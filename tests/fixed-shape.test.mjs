@@ -4,11 +4,21 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { encodePackage } from '../compiler/bytecode.mjs';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
 import { buildFirmware } from '../tools/firmware.mjs';
 import { aotLoweringArgs, aotLoweringMetadata, requireCurrentPackage } from '../tools/aot-lowering.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
+
+test('the package encoder and compiler reject implicit legacy and mismatched program versions', () => {
+	for (const packageVersion of [1, 26, 34, 37, 38, 40]) {
+		assert.throws(() => encodePackage({ packageVersion }), /Expected a UVM39 program/);
+		assert.throws(() => compileSource('console.log(1)', { packageVersion }), /Package version must be 39/);
+	}
+	assert.throws(() => encodePackage({ minimumVersion: 38 }), /Expected a UVM39 program/);
+	assert.throws(() => encodePackage({ packageVersion: 39, minimumVersion: 40 }), /Expected a UVM39 program/);
+});
 
 test('AOT and firmware reject stale package headers before building', async t => {
 	await mkdir(resolve('out'), { recursive: true });
@@ -54,10 +64,10 @@ test('legacy lowering is an explicit host switch independent of fixed dispatch',
 });
 
 test('AOT manifest matches emitted ABI, verified package version and legacy selection', () => {
-	for (const [version, legacy, abi] of [[37, false, 8], [37, true, 8], [39, false, 10]]) {
-		const llvm = `; AOT ABI ${abi}, program fingerprint 0000000000000000.\n`;
-		assert.deepEqual(aotLoweringMetadata(llvm, version, legacy), { aotAbiVersion: abi, legacyLowering: legacy });
-		assert.throws(() => aotLoweringMetadata(llvm.replace(String(abi), '7'), version, legacy), /Expected AOT ABI/);
+	assert.deepEqual(aotLoweringMetadata('; AOT ABI 10,', 39), { aotAbiVersion: 10, legacyLowering: false });
+	for (const version of [37, 38, 40]) {
+		assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', version, true), /Expected a UVM39 package/);
+		assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', version), /Expected a UVM39 package/);
 	}
 	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 39), /Expected AOT ABI 10/);
 	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 39), /Expected AOT ABI 10/);

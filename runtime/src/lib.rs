@@ -408,11 +408,7 @@ impl Value {
                 output.push('>');
                 output
             }
-            Self::Number(value) if value.is_nan() => "NaN".into(),
-            Self::Number(value) if *value == f64::INFINITY => "Infinity".into(),
-            Self::Number(value) if *value == f64::NEG_INFINITY => "-Infinity".into(),
-            Self::Number(value) if *value == 0.0 => "0".into(),
-            Self::Number(value) => value.to_string(),
+            Self::Number(value) => primitives::format_f64(*value),
         }
     }
 
@@ -476,7 +472,7 @@ struct Function {
     receives_this: bool,
     rest_index: Option<usize>,
     modern_values: bool,
-    #[cfg(not(target_os = "espidf"))]
+    #[cfg(test)]
     machine_numbers: bool,
     name: std::borrow::Cow<'static, str>,
     registers: usize,
@@ -497,14 +493,14 @@ struct Function {
     handler_at: Vec<Option<usize>>,
 }
 
-// The numeric contract is package-wide. Firmware accepts only UVM39,
-// so it needs neither a per-function flag nor an indexed load to test it.
+// All runnable packages use machine numbers. Only unit fixtures model
+// earlier register semantics, so production hot paths need no mode load.
 #[inline(always)]
-fn machine_numbers(functions: &[Function]) -> bool {
-    #[cfg(target_os = "espidf")]
-    { let _ = functions; true }
-    #[cfg(not(target_os = "espidf"))]
-    { functions.first().is_some_and(|function| function.machine_numbers) }
+fn machine_numbers(_functions: &[Function]) -> bool {
+    #[cfg(not(test))]
+    { true }
+    #[cfg(test)]
+    { _functions.first().is_some_and(|function| function.machine_numbers) }
 }
 
 impl Function {
@@ -809,31 +805,24 @@ fn crc32(bytes: &[u8]) -> u32 {
     !value
 }
 
-/// `.uvm` magics in format order: version N uses `PACKAGE_MAGICS[N - 1]`.
-const PACKAGE_MAGICS: [[u8; 4]; typed::numeric_bytecode::VERSION] = [
-    *b"UVM1", *b"UVM2", *b"UVM3", *b"UVM4", *b"UVM5", *b"UVM6", *b"UVM7", *b"UVM8", *b"UVM9",
-    *b"UVMA", *b"UVMB", *b"UVMC", *b"UVMD", *b"UVME", *b"UVMF", *b"UVMG", *b"UVMH", *b"UVMI",
-    *b"UVMJ", *b"UVMK", *b"UVML", *b"UVMM", *b"UVMN", *b"UVMO", *b"UVMP", *b"UVMQ", *b"UVMR",
-    *b"UVMS", *b"UVMT", *b"UVMU", *b"UVMV", *b"UVMW", *b"UVMX", *b"UVMY", *b"UVMZ", *b"UVMa",
-    *b"UVMb", *b"UVMc", *b"UVMd",
-];
+const PACKAGE_MAGIC: [u8; 4] = *b"UVMd";
+const LATEST_PACKAGE_VERSION: usize = typed::numeric_bytecode::VERSION;
 
-/// Newest `.uvm` format; fixed-execution images record their source version.
-/// Derived from the magic table, so a new format cannot leave fixed images behind.
-const LATEST_PACKAGE_VERSION: usize = PACKAGE_MAGICS.len();
-
-/// Magic and both version fields of a complete `.uvm` package header.
 fn package_version(header: &mut Reader<'_>) -> Result<usize> {
     let magic = header.bytes(4)?;
-    let version = PACKAGE_MAGICS
-        .iter()
-        .position(|candidate| candidate[..] == magic[..])
-        .ok_or("invalid package magic")?
-        + 1;
-    if header.u16()? != version || header.u16()? != version {
-        return Err("unsupported package version or native ABI".into());
+    // Historical hand-assembled unit fixtures exercise individual parser
+    // invariants. No alternate format reader is linked into a product.
+    #[cfg(test)]
+    if magic.as_slice() != PACKAGE_MAGIC {
+        return tests::fixture_version(&magic, header);
     }
-    Ok(version)
+    if magic.as_slice() != PACKAGE_MAGIC {
+        return Err("invalid package magic: expected UVM39, rebuild from source".into());
+    }
+    if header.u16()? != LATEST_PACKAGE_VERSION || header.u16()? != LATEST_PACKAGE_VERSION {
+        return Err("unsupported package version or native ABI: expected UVM39".into());
+    }
+    Ok(LATEST_PACKAGE_VERSION)
 }
 
 // UVM39 permits storage code 10 for f64 fields, but the only runtime
@@ -1499,20 +1488,13 @@ impl Package {
                 return Err("invalid fixed AOT image magic".into());
             }
             let version = header.u16()?;
-            if !(1..=LATEST_PACKAGE_VERSION).contains(&version)
+            if (version != LATEST_PACKAGE_VERSION && !(cfg!(test) && (1..LATEST_PACKAGE_VERSION).contains(&version)))
                 || header.u16()? != aot::FIXED_EXECUTION_VERSION as usize
             {
                 return Err("unsupported fixed AOT image version".into());
             }
             version
         };
-        #[cfg(target_os = "espidf")]
-        if version != typed::numeric_bytecode::VERSION {
-            return Err("firmware requires a UVM39 package".into());
-        }
-        if version < 5 && file_length > MAX_EXECUTABLE_BYTES as u64 {
-            return Err("UVM1..4 package exceeds 1 MiB".into());
-        }
         let length = header.u32()?;
         // A fixed image records its source package's CRC32 here for build
         // tooling; the device never checks it.
@@ -1826,7 +1808,7 @@ impl Package {
                 receives_this: false,
                 rest_index: None,
                 modern_values: version >= 13,
-                #[cfg(not(target_os = "espidf"))]
+                #[cfg(test)]
                 machine_numbers: version == typed::numeric_bytecode::VERSION,
                 name,
                 registers,

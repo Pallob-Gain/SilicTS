@@ -6,7 +6,6 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from "node:
 import { resolve, join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileFile, compileSource } from "../compiler/index.mjs";
-import { fixture } from "./package-fixtures.mjs";
 import { compileApp } from "./bootstrap.mjs";
 import { instructionOffset, packageSections, patchInstruction, withChecksum } from "./package-sections.mjs";
 import { decodeOutput } from '../tools/protocol.mjs';
@@ -107,13 +106,14 @@ export function App() { const count = state(0); return <View><Button onClick={()
 // Function index of the Button handler: the events table names it.
 function handlerFunction(bytes) { const { events } = packageSections(bytes); return bytes.readUInt16LE(events + 4); }
 
-test("loader rejects corrupt, truncated, oversized, incompatible and pre-UVM37 GUI packages", () => {
+test("loader rejects corrupt, truncated, oversized, incompatible and obsolete GUI packages", () => {
 	const valid = compileApp(handlerApp);
 	assert.equal(run(valid).status, 0);
-	// Pre-UVM37 GUI packages described widget styles as JSON text; no host reads them now.
-	const legacy = run(fixture());
+	const stale = Buffer.from(valid);
+	stale.write("UVMc"); stale.writeUInt16LE(38, 4); stale.writeUInt16LE(38, 6);
+	const legacy = run(stale);
 	assert.notEqual(legacy.status, 0);
-	assert.match(legacy.stderr, /before UVM37 are no longer supported/);
+	assert.match(legacy.stderr, /version|magic|UVM39/i);
 	const badVersion = Buffer.from(valid); badVersion.writeUInt16LE(99, 4);
 	const badAbi = Buffer.from(valid); badAbi.writeUInt16LE(99, 6);
 	const corrupt = Buffer.from(valid); corrupt[corrupt.length - 1] ^= 1;

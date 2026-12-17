@@ -6,7 +6,8 @@ import { mkdir, mkdtemp, writeFile, readFile, rm, rename, readdir, stat } from '
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource, compileFileArtifact, compileSourceArtifact } from '../compiler/index.mjs';
-import { encodePackage, OP } from '../compiler/bytecode.mjs';
+import { OP } from '../compiler/bytecode.mjs';
+import { encodeFixture } from './package-fixtures.mjs';
 import { findClang, parseAot, buildAot } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
@@ -45,7 +46,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 	assert.ok(clang, missing);
 	await mkdir(output, { recursive: true });
 	const directory = await mkdtemp(join(output, 'aot-test-'));
-	let sequence = 0, runtime, build = true;
+	let sequence = 0, runtime, build = process.env.UVM_TEST_AOT_NO_BUILD !== '1';
 	async function compile(binary, opt = '2', assets = []) {
 		const id = sequence++;
 		const input = join(directory, `app-${id}.uvm`);
@@ -78,7 +79,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					<Button onClick={()=>count.value++}>Tap</Button></View>;}`, {
 				fileName: join(directory, 'touch.tsx'), target: 'hosyond-esp32s3-2.8cap',
 			});
-			assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
+			assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
 			const app = await compile(binary);
 			const description = equal(app, [], ['--inspect']).replies[0];
 			assert.deepEqual(description.application.touch.orientation, { mirrorX: true, mirrorY: false, swapXY: true });
@@ -140,16 +141,14 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			}
 		});
 
-		await t.test('UVM3 serial callbacks retain native execution compatibility', async () => {
-			// Current bootstrap compilation emits UVM26. Build a genuine UVM3
-			// fixture so this test continues exercising the legacy loader/AOT path.
-			const serial = encodePackage({
-				minimumVersion: 3, constants: ['startup', 'receive', null], states: [],
+		await t.test('UVM39 serial callbacks preserve bytes across a native loop', async () => {
+			const serial = encodeFixture({
+				constants: ['startup', 'receive', null], states: [],
 				functions: [
 					{ name: 0, registers: 1, instructions: [[OP.CONST, 0, 2, 0], [OP.RETURN, 0, 0, 0]] },
 					{ name: 1, registers: 3, instructions: [
-						[OP.SERIAL_READ, 0, 0, 0], [OP.CONST, 1, 2, 0], [OP.EQ, 2, 0, 1],
-						[OP.JUMP_FALSE, 2, 0, 5], [OP.RETURN, 1, 0, 0],
+						[OP.POLL, 0, 0, 0], [OP.SERIAL_READ, 0, 0, 0], [OP.CONST, 1, 2, 0], [OP.EQ, 2, 0, 1],
+						[OP.JUMP_FALSE, 2, 0, 6], [OP.RETURN, 1, 0, 0],
 						[OP.SERIAL_WRITE, 0, 0, 0], [OP.JUMP, 0, 0, 0],
 					] },
 				],
@@ -157,7 +156,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], display: null,
 					uarts: [{ port: 1, pins: { tx: 17, rx: 18 }, baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, onReadable: 1 }] },
 			});
-			assert.equal(serial.toString('ascii', 0, 4), 'UVM3');
+			assert.equal(serial.toString('ascii', 0, 4), 'UVMd');
 			const result = equal(await compile(serial), ['serial 1 00017fff', 'reset']);
 			assert.equal(result.status, 0);
 			assert.equal(result.replies[1].serialTx.map(record => record.data).join(''), '00017fff');

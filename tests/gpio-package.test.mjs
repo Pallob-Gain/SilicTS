@@ -6,8 +6,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodePackage, crc32, OP } from '../compiler/bytecode.mjs';
-import { guiFixture } from './package-fixtures.mjs';
+import { crc32, OP } from '../compiler/bytecode.mjs';
+import { encodeFixture, guiFixture } from './package-fixtures.mjs';
+import { packageSections } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -21,7 +22,7 @@ const peripheral = (kind, pin, fields = {}) => ({ kind, pin, channel: 0, frequen
 	initialDuty: 0, filterNs: 0, attenuation: 0, ...fields });
 function fixture() {
 	return {
-		minimumVersion: 12, constants: ['startup', 'edge', null, '', '{}', 'binding', 'helper', 0], states: [],
+		constants: ['startup', 'edge', null, '', '{}', 'binding', 'helper', 0], states: [],
 		functions: [
 			{ name: 0, registers: 1, instructions: [[OP.CONST, 0, 2, 0], [OP.RETURN, 0, 0, 0]] },
 			{ name: 1, registers: 1, instructions: [[OP.NATIVE_CALL, 0, 0, 0], [OP.RETURN, 0, 0, 0]] },
@@ -44,7 +45,7 @@ function inspect(binary) {
 	return result;
 }
 function rejects(binary, pattern = /invalid|unsupported|reserved|unavailable|duplicate|multiple|callback|binding|version|limit|trailing/i) {
-	const result = inspect(Buffer.isBuffer(binary) ? binary : encodePackage(binary));
+	const result = inspect(Buffer.isBuffer(binary) ? binary : encodeFixture(binary));
 	assert.notEqual(result.status, 0, result.stdout);
 	assert.match(result.stderr, pattern);
 }
@@ -54,29 +55,29 @@ function checked(binary) {
 	return binary;
 }
 
-test('UVMC requires version 12 and rejects peripheral native imports in older package formats', () => {
-	const good = encodePackage(fixture());
-	assert.equal(good.toString('ascii', 0, 4), 'UVMC');
+test('UVM39 requires matching peripheral package and native ABI versions', () => {
+	const good = encodeFixture(fixture());
+	assert.equal(good.toString('ascii', 0, 4), 'UVMd');
 	assert.equal(inspect(good).status, 0);
 	const mismatch = Buffer.from(good); mismatch.writeUInt16LE(11, 4);
 	rejects(mismatch, /version|ABI/i);
-	const downgraded = Buffer.from(good); downgraded.write('UVMB'); downgraded.writeUInt16LE(11, 4); downgraded.writeUInt16LE(11, 6);
-	rejects(downgraded, /UVM12|trailing/i);
+	const downgraded = Buffer.from(good); downgraded.write('UVMc'); downgraded.writeUInt16LE(38, 4); downgraded.writeUInt16LE(38, 6);
+	rejects(downgraded, /version|magic|UVM39/i);
 	for (const name of ['uvm.peripheral.handle', 'uvm.adc.read', 'uvm.pwm.setDuty', 'uvm.pwm.readDuty',
 		'uvm.pcnt.read', 'uvm.pcnt.clear', 'uvm.rmt.transmit', 'uvm.gpio.eventLevel', 'uvm.gpio.setMode', 'uvm.gpio.getMode']) {
-		const program = fixture(); program.minimumVersion = 9; program.nativeImports[0].name = name;
-		rejects(program, /require UVM12/i);
+		const program = fixture(); program.nativeImports[0] = { name, version: 65535 };
+		rejects(program, /native import/i);
 	}
 });
 
-test('UVMC verifies peripheral kinds, channels, field ranges and physical pin ownership', () => {
+test('UVM39 verifies peripheral kinds, channels, field ranges and physical pin ownership', () => {
 	const ledc = peripheral('ledc', 4, { frequency: 1000, resolution: 10 });
 	const pcnt = peripheral('pcnt', 15, { resolution: 1, filterNs: 1000 });
 	const motor = peripheral('mcpwm', 8, { frequency: 20000 });
 	const rmt = peripheral('rmt', 16, { frequency: 1000000 });
 	for (const record of [ledc, pcnt, motor, rmt]) {
 		const program = fixture(); program.application.peripherals = [record];
-		assert.equal(inspect(encodePackage(program)).status, 0);
+		assert.equal(inspect(encodeFixture(program)).status, 0);
 	}
 	for (const record of [
 		peripheral('adc', 1, { resolution: 12, channel: 1 }),
@@ -95,32 +96,33 @@ test('UVMC verifies peripheral kinds, channels, field ranges and physical pin ow
 		[ledc, { ...ledc, pin: 5 }],
 		[ledc, { ...rmt, pin: 4 }],
 	]) { const program = fixture(); program.application.peripherals = resources; rejects(program, /duplicate|multiple/i); }
-	const unknown = encodePackage(fixture()); unknown[unknown.length - 31] = 255;
-	rejects(checked(unknown), /kind|configuration/i);
+	const unknown = encodeFixture(fixture()); unknown[packageSections(unknown).peripherals + 2] = 255;
+	rejects(checked(unknown), /unknown peripheral resource/i);
 });
 
-test('UVMC bounds peripheral/callback tables and rejects malformed or truncated entries', () => {
-	const good = encodePackage(fixture());
-	const tooMany = Buffer.from(good); tooMany.writeUInt16LE(33, good.length - 33);
+test('UVM39 bounds peripheral/callback tables and rejects malformed or truncated entries', () => {
+	const good = encodeFixture(fixture());
+	const tooMany = Buffer.from(good); tooMany.writeUInt16LE(33, packageSections(good).peripherals);
 	rejects(checked(tooMany), /peripheral|limit|many/i);
-	const irqCount = Buffer.from(good); irqCount.writeUInt16LE(65, good.length - 9);
+	const irqCount = Buffer.from(good); irqCount.writeUInt16LE(65, packageSections(good).gpioCallbacks);
 	rejects(checked(irqCount), /GPIO|limit|many/i);
 	rejects(checked(Buffer.from(good.subarray(0, good.length - 1))), /truncated|end|bounds|EOF/i);
 	const trailing = checked(Buffer.concat([good, Buffer.from([0])]));
 	rejects(trailing, /trailing/i);
 });
 
-test('UVMC rejects invalid GPIO callback targets, output pins, duplicates and edge/debounce metadata', () => {
-	const good = encodePackage(fixture());
+test('UVM39 rejects invalid GPIO callback targets, output pins, duplicates and edge/debounce metadata', () => {
+	const good = encodeFixture(fixture());
+	const start = packageSections(good).gpioCallbacks + 2;
 	for (const [offset, value, size] of [[0, 2, 2], [0, 1, 2], [2, 65535, 2], [2, 0, 2], [4, 0, 1], [4, 4, 1], [5, 60001, 2]]) {
 		const bad = Buffer.from(good);
-		if (size === 1) bad.writeUInt8(value, bad.length - 7 + offset);
-		else bad.writeUInt16LE(value, bad.length - 7 + offset);
+		if (size === 1) bad.writeUInt8(value, start + offset);
+		else bad.writeUInt16LE(value, start + offset);
 		rejects(checked(bad), /GPIO|callback|function/i);
 	}
-	const duplicate = Buffer.concat([good, good.subarray(good.length - 7)]);
-	duplicate.writeUInt16LE(2, good.length - 9);
-	rejects(checked(duplicate), /duplicate|callback/i);
+	const duplicate = Buffer.concat([good.subarray(0, start + 7), good.subarray(start)]);
+	duplicate.writeUInt16LE(2, packageSections(good).gpioCallbacks);
+	rejects(checked(duplicate), /duplicate|callback|cannot be shared/i);
 	for (const change of [
 		p => { p.functions[1].async = true; },
 		p => { p.functions[1].captureCount = 1; },
@@ -129,7 +131,7 @@ test('UVMC rejects invalid GPIO callback targets, output pins, duplicates and ed
 	]) { const program = fixture(); change(program); rejects(program, /GPIO|callback|async|capture|shared/i); }
 });
 
-test('UVMC native effects remain forbidden directly and transitively in reactive bindings', () => {
+test('UVM39 native effects remain forbidden directly and transitively in reactive bindings', () => {
 	for (const indirect of [false, true]) {
 		const program = fixture();
 		program.application.target = 'desktop'; program.application.chip = 'desktop';
@@ -145,7 +147,7 @@ test('UVMC native effects remain forbidden directly and transitively in reactive
 	}
 });
 
-test('UVMC validates peripheral native import versions and argument windows', () => {
+test('UVM39 validates peripheral native import versions and argument windows', () => {
 	let program = fixture(); program.nativeImports[0].version = 2; rejects(program, /native import/i);
 	program = fixture(); program.nativeImports[0].name = 'uvm.peripheral.unknown'; rejects(program, /native import/i);
 	program = fixture(); program.nativeImports[0].name = 'uvm.peripheral.handle'; rejects(program, /instruction|argument/i);

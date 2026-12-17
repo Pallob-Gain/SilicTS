@@ -146,19 +146,10 @@ impl Primitive {
                 bits.to_string()
             };
         }
-        let value = self.float();
-        if value.is_nan() {
-            "NaN".into()
-        } else if value == f64::INFINITY {
-            "Infinity".into()
-        } else if value == f64::NEG_INFINITY {
-            "-Infinity".into()
-        } else if value == 0.0 {
-            "0".into()
-        } else if self.kind == 9 {
-            (value as f32).to_string()
+        if self.kind == 9 {
+            format_f32(f32::from_bits(self.bits as u32))
         } else {
-            value.to_string()
+            format_f64(f64::from_bits(self.bits))
         }
     }
     pub fn same_value(self, other: Self) -> bool {
@@ -167,6 +158,42 @@ impl Primitive {
                 || (self.kind >= 9 && self.float().is_nan() && other.float().is_nan()))
     }
 }
+
+// Compare positive IEEE bit patterns so the MCU does not need software
+// double comparisons. Keep both decimal cutoffs in the original precision.
+macro_rules! float_format {
+    ($name:ident, $ty:ty) => {
+        pub(super) fn $name(value: $ty) -> String {
+            let magnitude = value.abs().to_bits();
+            if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
+                return value.to_string();
+            }
+            if magnitude == 0 {
+                return "0".into();
+            }
+            if magnitude >= <$ty>::INFINITY.to_bits() {
+                return if magnitude > <$ty>::INFINITY.to_bits() {
+                    "NaN"
+                } else if value.is_sign_negative() {
+                    "-Infinity"
+                } else {
+                    "Infinity"
+                }.into();
+            }
+            // Rust supplies the shortest significand and omits a positive
+            // exponent sign. Allow room for the sign without a second allocation.
+            use std::fmt::Write;
+            let mut text = String::with_capacity(24);
+            write!(text, "{value:e}").unwrap();
+            if magnitude >= (1e21 as $ty).to_bits() {
+                text.insert(text.find('e').unwrap() + 1, '+');
+            }
+            text
+        }
+    };
+}
+float_format!(format_f32, f32);
+float_format!(format_f64, f64);
 
 fn numeric(value: &Value) -> Option<Numeric> {
     match value {
@@ -451,6 +478,21 @@ mod tests {
     }
     fn op(kind: u8, op: usize, a: &Value, b: &Value) -> Value {
         operation(kind, op, a, Some(b)).unwrap()
+    }
+    #[test]
+    fn machine_text_uses_each_precision_and_signed_exponents() {
+        for (value, text) in [
+            (0.1, "0.1"), (1e-6, "0.000001"), (1e-7, "1e-7"),
+            (-1e21, "-1e+21"), (1e20, "100000000000000000000"),
+            (-0.0, "0"), (f64::NEG_INFINITY, "-Infinity"), (f64::NAN, "NaN"),
+        ] {
+            assert_eq!(Value::Number(value).display(), text);
+            assert_eq!(format_f32(value as f32), text);
+        }
+        assert_eq!(format_f32(f32::from_bits(1)), "1e-45");
+        assert_eq!(format_f64(f64::from_bits(1)), "5e-324");
+        assert_eq!(format_f32(f32::MAX), "3.4028235e+38");
+        assert_eq!(format_f64(f64::MAX), "1.7976931348623157e+308");
     }
     #[test]
     fn exact_wide_values_and_checked_conversions() {

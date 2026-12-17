@@ -28,9 +28,11 @@ export function aotLoweringArgs({ legacyLowering = false }, mode = 'aot') {
 // The firmware builder needs the ABI before it selects emission options.
 // Confirm that prediction against the emitted module before linking.
 export function expectedAotLowering(packageVersion, legacyLowering = false) {
-	if (packageVersion === CURRENT_PACKAGE_VERSION && legacyLowering)
+	if (packageVersion !== CURRENT_PACKAGE_VERSION)
+		throw new Error(`Expected a UVM${CURRENT_PACKAGE_VERSION} package. Rebuild from source with the current compiler.`);
+	if (legacyLowering)
 		throw new Error('UVM' + packageVersion + ' machine numbers require typed AOT without --legacy-lowering');
-	return { aotAbiVersion: packageVersion === CURRENT_PACKAGE_VERSION ? TYPED_AOT_ABI_VERSION : 8, legacyLowering };
+	return { aotAbiVersion: TYPED_AOT_ABI_VERSION, legacyLowering: false };
 }
 
 export function aotLoweringMetadata(llvm, packageVersion, legacyLowering = false) {
@@ -49,6 +51,6 @@ export async function readAotLowering(path, binary, options) {
 	const handle = await open(path, 'r');
 	try {
 		const { buffer, bytesRead } = await handle.read(Buffer.alloc(256), 0, 256, 0);
-		return aotLoweringMetadata(buffer.toString('utf8', 0, bytesRead), binary.readUInt16LE(4), options.legacyLowering);
+		return aotLoweringMetadata(buffer.toString('utf8', 0, bytesRead), requireCurrentPackage(binary), options.legacyLowering);
 	} finally { await handle.close(); }
 }
