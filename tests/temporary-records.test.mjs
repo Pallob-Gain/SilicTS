@@ -68,7 +68,20 @@ test('scalar erasure preserves evaluation, overwritten values and UTF-16 on both
 		function readName(i:int) { console.log('name', i); return 'a'; }
 		for (let i = 0; i < 2; ++i) console.log(take(new Part(next(i), readName(i))));
 	`;
-	return compareTyped(t, dynamic + effects, ['608', 'next 0', 'name 0', '1', 'next 1', 'name 1', '3'], () => {});
+	// The old field must remain the original byte while the new field
+	// wraps before it is widened by the enclosing arithmetic.
+	const narrow = `
+		class Narrow { constructor(public code:u8, public label:string) {} }
+		function consumeNarrow(row:Narrow) {
+			const previous = row.code;
+			row.code = row.code + 2;
+			return previous * 100 + row.code * 10 + row.label.length;
+		}
+		for (let i = 254; i < 256; ++i) console.log(consumeNarrow(new Narrow(u8(i), 'a')));
+	`;
+	assert.deepEqual(emitted(narrow).names, ['startup']);
+	return compareTyped(t, dynamic + effects + narrow,
+		['608', 'next 0', 'name 0', '1', 'next 1', 'name 1', '3', '25401', '25511'], () => {});
 });
 
 const staged = `
@@ -81,7 +94,7 @@ function take(item:Tick) {
 	alias.code=alias.code+2;
 	return old.length*100 + item.code*10 + alias.label.length;
 }
-function nameFor(i:int) {
+function nameFor(i:int): string {
 	console.log('input',i);
 	return i%2===0 ? '😀' : 'x';
 }

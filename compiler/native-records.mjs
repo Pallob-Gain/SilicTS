@@ -87,7 +87,8 @@ export function* machineRecordFactories(compiler, uses) {
 // and return conversion) rather than rebuilding an untyped arithmetic tree.
 function fieldBody(c, fn, sites, param) {
 	if (fn.typeParameters || fn.asteriskToken || fn.body?.statements.length !== 1 ||
-		fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.PublicKeyword) || fn.parameters.length > 4) return;
+		fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.PublicKeyword &&
+			m.kind !== ts.SyntaxKind.OverrideKeyword) || fn.parameters.length > 4) return;
 	const stmt = fn.body.statements[0];
 	if (!ts.isReturnStatement(stmt) || !stmt.expression) return;
 	const result = stmt.expression, kind = machineFieldKind(c, result);
@@ -285,8 +286,14 @@ export function machineRecordGroups(c, roots, uses) {
 	}
 	for (const [literal, [decl]] of roots) {
 		if (!ts.isObjectLiteralExpression(literal)) continue;
-		for (const ref of uses.get(c.resolveSymbol(decl.name)) ?? []) {
+		const aliases = new Set([decl]);
+		for (const alias of aliases) for (const ref of uses.get(c.resolveSymbol(alias.name)) ?? []) {
 			const call = ref.parent;
+			if (ts.isVariableDeclaration(call) && call.initializer === ref && ts.isIdentifier(call.name) &&
+				ts.isVariableDeclarationList(call.parent) && call.parent.flags & ts.NodeFlags.Const) {
+				aliases.add(call);
+				continue;
+			}
 			if (!ts.isCallExpression(call) || call.arguments[0] !== ref || !ts.isIdentifier(call.expression)) continue;
 			const fn = c.graph.functionDeclaration(call.expression);
 			if (!fn || !c.graph.functions.has(fn) || fn.modifiers?.length || !fn.parameters.length) continue;

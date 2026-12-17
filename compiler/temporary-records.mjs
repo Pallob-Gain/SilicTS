@@ -80,21 +80,30 @@ export function inlineTemporary(fn, callee, consumer, call) {
 }
 
 function prepare(fn, consumer, call, arg) {
-	const c = fn.compiler;
-	if (!plain(call, consumer) || consumer.body.statements.length !== 1) return;
-	const direct = ts.isObjectLiteralExpression(arg);
+	const c = fn.compiler, heap = c.machineFields;
+	if (!plain(call, consumer) || consumer.body.statements.length > 5) return;
+	const direct = ts.isNewExpression(arg) || ts.isObjectLiteralExpression(arg);
 	const factory = !direct && ts.isCallExpression(arg) && ts.isIdentifier(arg.expression)
 		? c.graph.functionDeclaration(arg.expression) : undefined;
 	if (!direct && (!plain(arg, factory) || factory.body.statements.length !== 1 ||
 		!ts.isReturnStatement(factory.body.statements[0]) || arg.arguments.length > 4)) return;
 	const init = direct ? arg : factory.body.statements[0].expression;
-	if (!init || !ts.isObjectLiteralExpression(init) || init.properties.length > 8) return;
-	const shape = recordFields(c, init, false, true);
-	if (!shape) return;
+	if (!init) return;
+	const object = ts.isObjectLiteralExpression(init);
+	if (!object && (!ts.isNewExpression(init) || !ts.isIdentifier(init.expression) ||
+		!heap.erased.has(c.resolveSymbol(init.expression)?.valueDeclaration))) return;
+	// Only the class erasure proof can remove prototype and initialization
+	// checks. Demand a one-to-one copy in argument order as well.
+	const shape = object ? recordFields(c, init, true, true) : heap.layouts.get(init)?.recordLayout;
+	if (!shape || shape.length > 8) return;
+	const inputs = object ? init.properties.map(p => ts.isShorthandPropertyAssignment(p) ? p.name : p.initializer)
+		: heap.inputs.get(init);
+	if (!inputs || inputs.length !== shape.length || !object &&
+		(inputs.length !== init.arguments?.length || inputs.some((v, i) => v !== init.arguments[i]))) return;
 	const parameter = c.resolveSymbol(consumer.parameters[0].name);
-	const [statement] = consumer.body.statements;
-	if (!parameter || !ts.isReturnStatement(statement) || !statement.expression) return;
-	const result = statement.expression, kind = machineFieldKind(c, result);
+	const body = consumer.body.statements, last = body.at(-1);
+	if (!parameter || !last || !ts.isReturnStatement(last) || !last.expression) return;
+	const result = last.expression, kind = machineFieldKind(c, result);
 	if (!kind || kind !== machineFieldKind(c, call, false)) return;
 	function plain(site, decl) {
 		return decl && ts.isFunctionDeclaration(decl) && decl.body && ts.isSourceFile(decl.parent) &&
@@ -104,71 +113,153 @@ function prepare(fn, consumer, call, arg) {
 			!site.arguments.some(ts.isSpreadElement) && decl.parameters.every(p =>
 				ts.isIdentifier(p.name) && p.name.text !== 'this' && !p.dotDotDotToken && !p.initializer && !p.questionToken);
 	}
-	// Keep the factory argument order, even for duplicate, reordered or
-	// unused parameters. A width change requires ordinary argument binding.
-	const sources = direct ? init.properties.map(p => ts.isShorthandPropertyAssignment(p) ? p.name : p.initializer)
-		: arg.arguments;
-	const fields = new Map();
-	for (const [i, [key, tag]] of shape.entries()) {
-		const p = init.properties[i], value = ts.isShorthandPropertyAssignment(p) ? p.name : p.initializer;
-		let index = i;
-		if (factory) {
-			if (!ts.isIdentifier(value) || machineFieldKind(c, value, false) !== tag) return;
-			const symbol = c.resolveSymbol(value);
-			index = factory.parameters.findIndex(p => c.resolveSymbol(p.name) === symbol);
-			if (!symbol || index < 0 || machineFieldKind(c, sources[index]) !== tag) return;
-		}
-		fields.set(key, { index, tag });
+	const string = c.checker.getStringType();
+	const tagOf = (node, stored = true) => machineFieldKind(c, node, stored) ||
+		(c.checker.isTypeAssignableTo(c.checker.getTypeAtLocation(node), string) ? 13 : 0);
+	const sources = direct ? inputs : arg.arguments;
+	const fields = new Map(), locals = new Map(), terms = [], literals = new Set();
+	function text(node) {
+		if (!ts.isStringLiteralLike(node)) return;
+		literals.add(node);
+		return { tag: 13, length: node.text.length };
 	}
-	// Analyze only. Do not emit or spend the caller's register budget until
-	// every read and arithmetic operation has an exact UVM40 machine plan.
-	const reads = new Map();
-	let operations = 0;
+	for (const [i, [key, tag]] of shape.entries()) {
+		const input = inputs[i];
+		if (tagOf(input) !== tag) return;
+		let value;
+		if (direct) value = text(input) ?? { tag, index: i };
+		else if (ts.isIdentifier(input)) {
+			// A factory may reorder or repeat its arguments. Never bypass a
+			// conversion at the second (constructor or property) boundary.
+			const symbol = c.resolveSymbol(input);
+			const index = factory.parameters.findIndex(p => c.resolveSymbol(p.name) === symbol);
+			if (!symbol || index < 0 || tagOf(input, false) !== tag || tagOf(sources[index]) !== tag) return;
+			value = text(sources[index]) ?? { tag, index };
+		} else if (ts.isNumericLiteral(input)) {
+			value = { tag, expr: input };
+			terms.push(value);
+		} else if (!(value = text(input))) return;
+		fields.set(key, value);
+	}
+	const receivers = new Set([parameter]);
+	const extended = !object || body.length > 1 || shape.some(([, tag]) => tag === 13);
+	function field(expr) {
+		if (!ts.isPropertyAccessExpression(expr) || ts.isOptionalChain(expr) || !ts.isIdentifier(expr.name) ||
+			!ts.isIdentifier(expr.expression) || !receivers.has(c.resolveSymbol(expr.expression))) return;
+		const key = expr.name.text, value = fields.get(key);
+		if (!value || tagOf(expr, false) !== value.tag) return;
+		const site = heap.fields.get(expr);
+		if (extended && (site?.key !== key || site.kind !== value.tag)) return;
+		return key;
+	}
+	function reference(expr) {
+		if (ts.isIdentifier(expr)) return locals.get(c.resolveSymbol(expr));
+		return fields.get(field(expr));
+	}
+	// Record definitions, not names. A local captured before a write points
+	// to the original slot and every overwritten calculation is still emitted.
+	let operations = 0, readCount = 0, reads;
 	function valid(expr) {
 		if (ts.isParenthesizedExpression(expr)) return valid(expr.expression);
 		if (ts.isNumericLiteral(expr)) return !!machineFieldKind(c, expr);
-		if (ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression) &&
-			!ts.isOptionalChain(expr) && c.resolveSymbol(expr.expression) === parameter) {
-			const field = fields.get(expr.name.text);
-			if (!field || machineFieldKind(c, expr, false) !== field.tag) return false;
-			reads.set(expr, field);
+		if (ts.isBinaryExpression(expr)) return numeric.has(expr.operatorToken.kind) &&
+			++operations <= 8 && c.machine.report.operations.has(expr) && valid(expr.left) && valid(expr.right);
+		const value = reference(expr);
+		if (value && value.tag === machineFieldKind(c, expr, false)) {
+			reads.set(expr, value);
 			return true;
 		}
-		return ts.isBinaryExpression(expr) && numeric.has(expr.operatorToken.kind) && ++operations <= 8 &&
-			c.machine.report.operations.has(expr) && valid(expr.left) && valid(expr.right);
+		if (!ts.isPropertyAccessExpression(expr) || ts.isOptionalChain(expr) ||
+			expr.name.text !== 'length' || machineFieldKind(c, expr, false) !== 6) return false;
+		const source = reference(expr.expression);
+		if (source?.tag !== 13) return false;
+		reads.set(expr, { source });
+		return true;
 	}
-	if (!valid(result) || !reads.size) return;
+	function evaluate(expr) {
+		const tag = tagOf(expr);
+		if (tag === 13) {
+			const value = text(expr) ?? reference(expr);
+			return value?.tag === 13 ? value : undefined;
+		}
+		reads = new Map();
+		if (!tag || !valid(expr)) return;
+		readCount += reads.size;
+		const value = { tag, expr, reads };
+		terms.push(value);
+		return value;
+	}
+	for (const statement of body.slice(0, -1)) {
+		if (ts.isVariableStatement(statement) && statement.declarationList.flags & ts.NodeFlags.Const &&
+			statement.declarationList.declarations.length === 1) {
+			const [d] = statement.declarationList.declarations;
+			if (!ts.isIdentifier(d.name) || d.type || !d.initializer) return;
+			const symbol = c.resolveSymbol(d.name);
+			if (!symbol) return;
+			if (ts.isIdentifier(d.initializer) && receivers.has(c.resolveSymbol(d.initializer))) {
+				receivers.add(symbol);
+				continue;
+			}
+			const value = evaluate(d.initializer);
+			if (!value) return;
+			locals.set(symbol, value);
+		} else if (ts.isExpressionStatement(statement) && ts.isBinaryExpression(statement.expression) &&
+			statement.expression.operatorToken.kind === K.EqualsToken) {
+			const key = field(statement.expression.left);
+			if (!key) return;
+			const value = evaluate(statement.expression.right);
+			if (!value || value.tag !== fields.get(key).tag) return;
+			fields.set(key, value);
+		} else return;
+	}
+	if (!evaluate(result) || !readCount) return;
 	function bind(callee) {
 		if (factory) {
 			c.libraryLanguage.checkArguments(arg);
 			for (const value of sources) c.assertRuntimeValue(value);
 		}
+		for (const literal of literals) c.checkStringLiteral(literal.text, literal);
 		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
-		const args = sources.map(n => {
+		const args = sources.map((n, i) => {
+			if (literals.has(n)) return;
 			const value = ts.isShorthandPropertyAssignment(n.parent) ? c.libraryLanguage.shorthand(fn, n.parent) : fn.expression(n);
-			if (arg === call.arguments[0]) return value;
+			if (arg === call.arguments[0] && i === sources.length - 1) return value;
 			const slot = fn.register(n);
 			fn.emit(OP.MOVE, slot, value, 0, n);
 			return slot;
 		});
-		return { args, reads, result };
+		return { args, terms };
 	}
 	return { inputs: sources, bind };
 }
 
-function emitTerms(fn, { args, reads, result }) {
-	// Lower the consumer's real expression so mixed widths, f32 rounding
-	// and the declared return conversion survive inlining.
+function emitTerms(fn, { args, terms }) {
+	// Lower real numeric expressions (including field and return conversions)
+	// at the consumer call. Each statement sees only preceding definitions.
 	const previous = fn.expressionValues, checked = new Map(), values = new Map(previous);
-	for (const [expr, { index, tag }] of reads) {
-		if (!checked.has(index)) {
-			const slot = fn.register(expr);
-			copyField(fn, slot, args[index], tag, expr);
-			checked.set(index, slot);
-		}
-		values.set(expr, checked.get(index));
-	}
 	fn.expressionValues = values;
-	try { return fn.expression(result); }
-	finally { fn.expressionValues = previous; }
+	try {
+		for (const value of terms) {
+			for (const [expr, read] of value.reads ?? []) {
+				if (read.source) {
+					const { length, index } = read.source;
+					if (length !== undefined) values.set(expr, fn.compiler.machine.configuration(fn, expr, length));
+					else {
+						const slot = fn.register(expr);
+						fn.emit(OP.SEQ_OP, slot, args[index], 0, expr);
+						values.set(expr, slot);
+					}
+				} else if (read.index !== undefined) {
+					if (!checked.has(read.index)) {
+						const slot = fn.register(expr);
+						copyField(fn, slot, args[read.index], read.tag, expr);
+						checked.set(read.index, slot);
+					}
+					values.set(expr, checked.get(read.index));
+				} else values.set(expr, read.slot);
+			}
+			value.slot = fn.expression(value.expr);
+		}
+		return terms.at(-1).slot;
+	} finally { fn.expressionValues = previous; }
 }

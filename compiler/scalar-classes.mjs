@@ -14,7 +14,7 @@ const plain = param => ts.isIdentifier(param.name) && !param.initializer && !par
 
 // Only a single, unconditional copy can disappear. Read the original class,
 // including unreferenced members, before deciding that definition has no effects.
-function descriptor(node, checker, kindOf) {
+function descriptor(node, checker, kindOf, exactCopy) {
 	if (!ts.isClassDeclaration(node) || !node.name || node.heritageClauses?.length ||
 		node.typeParameters?.length || node.modifiers?.length) return;
 	const own = new Map(), members = new Map();
@@ -34,8 +34,8 @@ function descriptor(node, checker, kindOf) {
 			if (!(ts.isIdentifier(member.name) || ts.isPrivateIdentifier(member.name)) ||
 				member.initializer || members.has(name)) return;
 			const type = checker.getTypeAtLocation(member.name);
-			const kind = kindOf(type);
-			if (!kind) return;
+			const kind = kindOf(type, member.name);
+			if (!kind && !exactCopy) return;
 			hidden ||= ts.isPrivateIdentifier(member.name);
 			own.set(name, { kind, type });
 			continue;
@@ -76,7 +76,24 @@ function descriptor(node, checker, kindOf) {
 		const expr = stmt.expression;
 		if (!ts.isBinaryExpression(expr) || expr.operatorToken.kind !== K.EqualsToken ||
 			selfField(expr.left) !== key || !ts.isIdentifier(expr.right) || expr.right.text !== param.name.text) return;
-		layout.push([key, field.kind]);
+		if (exactCopy) {
+			const kind = kindOf(field.type, expr.left);
+			if (!kind || !exactCopy(param.name, kind) || !exactCopy(expr.right, kind)) return;
+			field.kind = kind;
+		}
+		// Only public identifiers are allowed above, so a decimal ordinal
+		// cannot alias a public key. Never publish a lexical private name.
+		field.key = key.startsWith('#') ? String(i) : key;
+		layout.push([field.key, field.kind]);
+	}
+	if (exactCopy) for (const { key, set, get } of members.values()) {
+		const { kind } = own.get(key);
+		if (!exactCopy(get.body.statements[0].expression, kind)) return;
+		if (set) {
+			const assignment = set.parent.body.statements[0].expression;
+			if (!exactCopy(set.name, kind) || !exactCopy(assignment.right, kind) ||
+				kindOf(own.get(key).type, assignment.left) !== kind) return;
+		}
 	}
 	return { layout, members, own };
 }
@@ -90,7 +107,8 @@ export function projectClasses(compiler, heap, facts) {
 	function prove(node, { layout, members, own }) {
 		const refs = classUses.get(node), pending = [], seen = new Set(), allocations = [];
 		const fields = [], checks = new Set();
-		if (!refs?.length || compiler.resolveSymbol(node.name)?.declarations?.length !== 1) return;
+		if (heap.erased.has(node) || !refs?.length ||
+			compiler.resolveSymbol(node.name)?.declarations?.length !== 1) return;
 		for (const id of refs) {
 			const use = id.parent;
 			if (id.getSourceFile() !== node.getSourceFile()) return;
@@ -130,11 +148,11 @@ export function projectClasses(compiler, heap, facts) {
 					ts.isTypeAssertionExpression(parent) || ts.isNonNullExpression(parent)) return;
 				if (slot?.method) {
 					if (!ts.isCallExpression(parent) || parent.expression !== access || parent.arguments.length ||
-						parent.typeArguments || parent.questionDotToken || kindOf(checker.getTypeAtLocation(parent)) !== field.kind) return;
-				} else if (kindOf(checker.getTypeAtLocation(access)) !== field.kind ||
+						parent.typeArguments || parent.questionDotToken || kindOf(checker.getTypeAtLocation(parent), parent) !== field.kind) return;
+				} else if (kindOf(checker.getTypeAtLocation(access), access) !== field.kind ||
 					ts.isCallExpression(parent) && parent.expression === prop ||
 					ts.isAssignmentTarget(prop) && ((slot && !slot.set) || !stableWrite(prop, field.kind))) return;
-				fields.push([access, { key, kind: field.kind }, slot?.method]);
+				fields.push([access, { key: field.key, kind: field.kind }, slot?.method]);
 			}
 		}
 		if (refs.some(id => ts.isBinaryExpression(id.parent) && !checks.has(id.parent))) return;
@@ -153,7 +171,7 @@ export function projectClasses(compiler, heap, facts) {
 	}
 	if (compiler.prune !== false) for (const file of compiler.graph.files) {
 		for (const node of file.statements) {
-			const model = descriptor(node, checker, kindOf);
+			const model = descriptor(node, checker, kindOf, facts.exactCopy);
 			if (model) prove(node, model);
 			else if (!inert(node)) break;
 		}

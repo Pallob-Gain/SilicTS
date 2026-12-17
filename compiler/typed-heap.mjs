@@ -210,10 +210,18 @@ function projection(compiler, call, argument, own) {
 		const key = keyOf(node), kind = own.get(key);
 		if (!kind || node.questionDotToken || !ts.isIdentifier(node.expression) ||
 			compiler.resolveSymbol(node.expression) !== parameter) return;
+		if (compiler.machine)
+			return machineFieldKind(compiler, node, false) === kind ? { key, kind } : undefined;
 		const type = checker.getTypeAtLocation(node);
 		if ((kind === NUMBER && numericRepresentation(type).exact) ||
 			(kind === BOOL && type === checker.getBooleanType())) return { key, kind };
 	};
+	if (compiler.machine) {
+		const field = read(expression);
+		if (!field || machineFieldKind(compiler, statement.expression) !== field.kind ||
+			machineFieldKind(compiler, call, false) !== field.kind) return;
+		return { decl, result: statement.expression, reads: new Map([[expression, field]]), args: new Map() };
+	}
 	if (!ts.isBinaryExpression(expression)) {
 		const field = read(expression);
 		return field && { decl, left: field };
@@ -689,7 +697,9 @@ export function machineRecordSites(compiler, classes) {
 					// The whole-owner promotion check will retain the allocation.
 					observesIdentity = true;
 				} else if (ts.isBinaryExpression(site) && site.left === target && site.operatorToken.kind === K.InstanceOfKeyword) {
-					observesPrototype = true;
+					// A folded test observes the receiver expression but never
+					// reads its prototype. A nonconstant guard still needs its tag.
+					observesPrototype ||= compiler.classGuards?.get(site)?.value === undefined;
 					continue;
 				} else if (ts.isCallExpression(site) && ts.isIdentifier(site.expression) &&
 					site.arguments.includes(target) && !chainRead(site)) {
@@ -736,20 +746,15 @@ export function machineRecordSites(compiler, classes) {
 			inputs.set(site, plan.inputs);
 		}
 		if (replaced) {
-			// Keep a real record when an alias observes the previous instance.
-			// bindCarried also requires class erasure at every omitted new site.
-			if (replacements.length) {
-				for (const decl of group) layouts.set(inner(decl.initializer), layout);
-				for (const site of replacements) layouts.set(site, layout);
-				for (const [access, desc] of sites) fields.set(access, desc);
-				return;
-			}
+			// A previous identity may remain observable through an alias.
+			// The fresh literal writes above all proved exactly this shape.
+			for (const site of replacements) layouts.set(site, layout);
 			for (const site of plans.keys()) { closed.add(site); sealed.add(site); }
-			for (const [access, desc] of sites) fields.set(access, desc);
 			if (own.size <= 8) for (const root of group)
 				carriedClasses(compiler, root, queue, [...sites], localRecords, uses, { inner, outer });
 			for (const root of group) modules.stableRoot(root, group, queue, sites, localRecords);
-			return;
+			// Keep checking independent roots of the same class. Promotion
+			// accounts for all aliases and rejects any rebinding of that root.
 		}
 		const projected = [], helpers = new Set();
 		const localSites = new Map(sites);
@@ -774,13 +779,25 @@ export function machineRecordSites(compiler, classes) {
 		}
 		if (factory) layouts.set(factory, layout);
 		else if (!plans.size) for (const decl of group) layouts.set(inner(decl.initializer), layout);
+		if (!calls.size && !params.size && !observesPrototype && !factory &&
+			shape.every(([, kind]) => kind !== 13)) {
+			// Every alias is accounted for. Equality and capture still
+			// require a real owner, but neither exposes its property table.
+			for (const decl of group) {
+				const site = inner(decl.initializer);
+				if (plans.has(site)) closed.add(site);
+				sealed.add(site);
+			}
+			for (const site of replacements) sealed.add(site);
+		}
 		if (calls.size === methodPlans.size) {
-			// The class allocation can disappear only when constructorPlans
-			// proved an ordered copy, and a hoisted call cannot observe its TDZ.
+			// A derived data constructor also has an ordered copy plan.
+			// If preceding statements can call a hoisted function before the
+			// declaration, require a full, initialized private caller chain.
 			const type = plans.size && compiler.resolveSymbol(literal.expression)?.valueDeclaration;
-			if (!plans.size || type && dataClass(type, true) &&
-				group.every(decl => decl.getSourceFile() === type.getSourceFile()) &&
-				type.parent.statements.every(stmt => stmt.pos >= type.pos || inert(stmt))) {
+			if (!plans.size || type && group.every(decl => decl.getSourceFile() === type.getSourceFile()) &&
+				(dataClass(type, true) && type.parent.statements.every(stmt => stmt.pos >= type.pos || inert(stmt)) ||
+					group.every(decl => compiler.classInitialized?.(inner(decl.initializer), type)))) {
 				for (const [owner, local] of promoteMachineGroup(compiler, group, shape,
 					queue.filter(decl => !helpers.has(decl)), localSites, uses, projected, factory)) {
 					if (!factory) layouts.set(local.node, layout);
@@ -788,7 +805,7 @@ export function machineRecordSites(compiler, classes) {
 				}
 			}
 		}
-		if (!calls.size && !params.size && !observesPrototype)
+		if (!replaced && !calls.size && !params.size && !observesPrototype)
 			modules.plan(group, queue, sites, shape, factory, startupSuspends);
 		for (const [access, desc] of sites) fields.set(access, desc);
 	}
@@ -894,6 +911,31 @@ export function machineRecordSites(compiler, classes) {
 	});
 	for (const [site, plan] of projected.fieldMethods) fieldMethods.set(site, plan);
 	for (const [fn, signature] of projected.signatures) if (!signatures.has(fn)) signatures.set(fn, signature);
+	// A helper that also receives an opaque object must retain its general
+	// calling convention. A fresh literal consumed exactly once can still
+	// use its own checked field at this site. Never publish a new signature
+	// or make any assumption about the helper's remaining callers.
+	const projectedCounts = new Map();
+	for (const { decl } of fieldCalls.values()) projectedCounts.set(decl, (projectedCounts.get(decl) ?? 0) + 1);
+	for (const [literal, [root]] of roots) {
+		if (!ts.isObjectLiteralExpression(literal) || layouts.has(literal) || localRecords.has(root) ||
+			!(root.parent.flags & ts.NodeFlags.Const) || exported(root.parent.parent) ||
+			compiler.collectionLanguage?.protocol.inlineSources.has(literal)) continue;
+		const symbol = compiler.resolveSymbol(root.name), refs = uses.get(symbol);
+		if (symbol?.declarations?.length !== 1 || refs?.length !== 1) continue;
+		const [arg] = refs, call = arg.parent;
+		if (!ts.isCallExpression(call) || fieldCalls.has(call) || compiler.methodForwarders?.has(call)) continue;
+		const shape = recordFields(compiler, literal, false);
+		const plan = shape && projection(compiler, call, arg, new Map(shape));
+		if (!plan || signatures.has(plan.decl) || compiler.asyncLanguage.namedValues.has(plan.decl)) continue;
+		const count = projectedCounts.get(plan.decl) ?? 0;
+		if (count >= 2) continue;
+		const layout = reserveLayout(compiler, shape);
+		if (!layout) continue;
+		projectedCounts.set(plan.decl, count + 1);
+		layouts.set(literal, layout);
+		fieldCalls.set(call, plan);
+	}
 	// A local receiver can disappear only when the whole method family uses
 	// verified machine operands and promoteRecord will bind it in this frame.
 	const eligible = candidates.filter(root => {
@@ -912,11 +954,17 @@ export function machineRecordSites(compiler, classes) {
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, ...modules.bindings };
 	planModuleViews(compiler, heap, uses, heap.moduleViews);
-	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures,
+	const projections = projectClasses(compiler, { fields, layouts, sealed, erased }, {
+		classUses, uses, scalar, inert, keyOf, chainRead, outer,
+		kindOf: (_type, access) => machineFieldKind(compiler, access, false),
+		exactCopy: (node, kind) => scalar(node) === kind && machineFieldKind(compiler, node, false) === kind,
+		stableWrite: (target, kind) => checkField(inner(target), keyOf(inner(target)), kind),
+	});
+	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),
 		retainedLoops: retained?.loops, taggedItems: retained?.tagged,
-		temporarySites: temporarySites(compiler, candidates, uses, true) };
+		temporarySites: temporarySites(compiler, candidates, uses, startupSuspends) };
 }
 
 // A layout is only an allocation hint. FIELD_GET/SET additionally require a

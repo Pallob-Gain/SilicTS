@@ -1122,7 +1122,7 @@ export class ClassLanguage {
 		if (node.operatorToken.kind !== ts.SyntaxKind.InstanceOfKeyword || this.compiler.isErrorConstructor(node.right) || this.lib.global(node.right,'AggregateError')) return;
 		const scalar = fn.scalarMethods?.get(node);
 		if (scalar) return emitReceiver(fn, node, scalar);
-		if (this.compiler.typedHeap?.projections.instances.has(node)) {
+		if ((this.compiler.machineFields ?? this.compiler.typedHeap)?.projections.instances.has(node)) {
 			// Preserve cell reads and temporal-dead-zone checks on the left.
 			fn.expression(node.left);
 			return fn.loadConstant(true, node);
@@ -1411,7 +1411,7 @@ export class ClassLanguage {
 			this.lib.checkArguments(node);
 			return this.lib.inlineFieldCall(fn, node, projection);
 		}
-		if (this.compiler.typedHeap?.projections.methods.has(node.expression))
+		if ((this.compiler.machineFields ?? this.compiler.typedHeap)?.projections.methods.has(node.expression))
 			return this.lib.fieldReference(fn, node.expression).get();
 		const choice = this.compiler.methodChoices?.get(node.expression);
 		const targets = this.choiceTargets(choice, 'method');

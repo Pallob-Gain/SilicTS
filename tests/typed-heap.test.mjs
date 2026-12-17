@@ -98,6 +98,9 @@ test('derived scalar layouts retain the ordered base prefix, default fields, pro
 		class Leaf extends Pair {}
 		function run(){
 			const item=new Leaf(1,2);
+			// Keep a real owner here. The preferences case below tests promotion.
+			const alias=item;
+			console.log(alias===item);
 			item.y++;
 			return item.x+item.y+(item.done?2:0);
 		}
@@ -113,7 +116,7 @@ test('derived scalar layouts retain the ordered base prefix, default fields, pro
 	const preferences = result.body('preferences');
 	assert.ok(preferences.some(machine(MACHINE_OP.ADD, 6)));
 	assert.ok(!preferences.some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.INVOKE].includes(i.op)));
-	await checkOutput(t, result.binary, ['6 5 true true x,y,done']);
+	await checkOutput(t, result.binary, ['true', '6 5 true true x,y,done']);
 });
 
 test('copy planning keeps reordered super calls, decorated classes, optional inputs and initializer effects general', async t => {
@@ -140,8 +143,8 @@ test('copy planning keeps reordered super calls, decorated classes, optional inp
 	await checkOutput(t, result.binary, ['2 1 1 7 12 1']);
 });
 
-test('copy-only constructors preserve argument order and prototype, and custom initialization stays general', () => {
-	const { body, id } = compile(`
+test('copy-only constructors preserve argument order and prototype, and custom initialization stays general', async t => {
+	const { body, id, binary } = compile(`
 		class Pair { a:f64; b:f64; constructor(a:f64,b:f64){this.a=a;this.b=b;} }
 		class Other { n:f64; constructor(n:f64){this.n=n+1;} }
 		function first(){console.log('first');return 1;}
@@ -157,24 +160,39 @@ test('copy-only constructors preserve argument order and prototype, and custom i
 	assert.deepEqual(calls.map(i => i.b), [id('first'), id('second')]);
 	assert.ok(calls[1].pc < news[0].pc);
 	assert.ok(!code.some(i => i.op === OP.VALUE_OP && [VALUE.IS_PROTOTYPE, VALUE.CLASS_TAG].includes(i.b)));
-	assert.deepEqual(fields(code), []);
+	assert.equal(news[0].prototypeRep, REP.UNDEFINED);
+	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
+	assert.ok(code.some(i => i.op === OP.CALL && i.b === id('__get_property')));
+	await checkOutput(t, binary, ['first', 'second', 'true 1 2 3']);
 });
 
-test('fixed-width construction bypasses a conversion only for a proven producer', () => {
-	const { body } = compile(`
+test('fixed-width construction bypasses a conversion only for a proven producer', async t => {
+	const { body, binary, id } = compile(`
 		class Count { n:u8; constructor(n:u8){ this.n=n; } }
 		const one=new Count(u8(1));
 		function more(){return u8(2);}
 		const two=new Count(more());
-		console.log(one.n,two.n);
+		function wide():i32{return 257;}
+		const wrapped=new Count(wide());
+		console.log(one.n,two.n,wrapped.n);
 	`);
 	const code = body('startup');
-	assert.equal(code.filter(i => i.op === OP.STRUCT_NEW).length, 1);
-	assert.equal(code.filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 2).length, 1);
-	assert.deepEqual(fields(code).map(i => i.rep), [REP.U8]);
+	const records = code.filter(i => i.op === OP.STRUCT_NEW);
+	assert.equal(records.length, 3);
+	assert.ok(!code.some(i => i.op === OP.INVOKE));
+	// The verifier now proves more() returns a u8. Only the wider
+	// producer still needs to wrap at the class boundary.
+	assert.ok(code.some(i => i.op === OP.CALL && i.b === id('more') && i.pc < records[1].pc));
+	const wide = code.find(i => i.op === OP.CALL && i.b === id('wide'));
+	const conversions = code.filter(i => i.op === OP.PRIMITIVE);
+	assert.equal(conversions.length, 1);
+	assert.ok(machine(MACHINE_OP.WRAP, 1)(conversions[0]));
+	assert.ok(wide.pc < conversions[0].pc && conversions[0].pc < records[2].pc);
+	assert.deepEqual(fields(code).map(i => i.rep), [REP.U8, REP.U8, REP.U8]);
+	await checkOutput(t, binary, ['1 2 1']);
 });
 
-test('accessors, structural parameters, escapes, dynamic writes and alias replacement keep general access', () => {
+test('accessors, structural parameters and dynamic writes stay general while checked replacement snapshots the receiver', async t => {
 	const generic = compile(`
 		interface Shape { readonly x:f64; }
 		function read(p:Shape){return p.x;}
@@ -183,7 +201,7 @@ test('accessors, structural parameters, escapes, dynamic writes and alias replac
 	`);
 	assert.equal(generic.flags, 0x101);
 	assert.deepEqual(fields(generic.all), []);
-	const { all } = compile(`
+	const { all, binary, body, id } = compile(`
 		function change(p:{x:f64}) { p.x++; }
 		const first={x:f64(1)}, second={x:f64(2)};
 		const alias=first; change(alias);
@@ -194,7 +212,13 @@ test('accessors, structural parameters, escapes, dynamic writes and alias replac
 		target.x=replace();
 		console.log(first.x, second.x, dynamic.x, target.x, old.x);
 	`);
-	assert.deepEqual(fields(all), []);
+	assert.deepEqual(fields(body('change')), []);
+	assert.deepEqual(fields(all).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_SET, 10], [OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
+	assert.equal(body('startup').filter(i => i.op === OP.CALL && i.b === id('__get_property')).length, 4);
+	assert.ok(body('startup').some(i => i.op === OP.CALL && i.b === id('__set_property')));
+	await checkOutput(t, generic.binary, ['once', 'once', '3 3']);
+	// replace() rebinds target before the original object's store commits.
+	await checkOutput(t, binary, ['2 3 4 9 3']);
 });
 
 test('STRUCT_NEW takes a prototype and up to 64 fields, with larger records retaining ordinary storage', async t => {
@@ -264,7 +288,13 @@ test('objects needing generic access retain a property table, including aliases 
 		}
 		run();
 	`);
-	assert.deepEqual(prototypes(result), Array(5).fill(REP.NULL));
+	// A configuration-only constant folds. The remaining layout hints
+	// are ordinary property tables (VALUE 208) populated by SET.
+	assert.deepEqual(prototypes(result), []);
+	assert.deepEqual(fields(result.all), []);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 4);
+	assert.equal([...result.body('startup'), ...result.body('run')].filter(i => i.op === OP.VALUE_OP && i.b === VALUE.SET).length, 4);
+	assert.ok(result.body('run').some(i => i.op === OP.CALL && i.b === result.id('__set_property')));
 	await checkOutput(t, result.binary, ['1 2', '3 5 6 6']);
 });
 
@@ -273,9 +303,10 @@ test('optional chains consume every receiver step but leave independent argument
 		const left={x:1}, right={y:2}, arg={n:3}, folded={n:4};
 		const alias=arg;
 		const read=(value:f64) => value;
-		console.log(left.x?.toString(), right['y'].toString?.(), read?.(alias.n), read?.(folded.n));
+		console.log(left.x?.toString(), right['y'].toString?.(), read?.(alias.n), read?.(folded.n), alias===arg);
 	`);
-	assert.deepEqual(prototypes(result), [REP.NULL, REP.NULL, REP.UNDEFINED]);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 2);
+	assert.deepEqual(prototypes(result), [REP.UNDEFINED]);
 	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
 	// Numeric instance methods are a lowering-only probe. Exercise the two
 	// receiver forms at runtime with supported string methods as well.
@@ -865,10 +896,10 @@ test('interface calls dispatch to one, two and five concrete implementations', a
 
 test('destructuring defaults cannot prove compact list or sealed record writes', async t => {
 	const { all, binary } = compile(`
-		const first = [7], second = [1], point = { x: 2 };
+		const first: i32[] = [7], second: i32[] = [1], point = { x: 2 };
 		({ n: first[0] = 1 } = { n: 5 });
 		[second[0] = 2] = [6];
-		for ({ n: point.x = 3 } of [{ n: 9 }]) {}
+		for ({ n: point.x = 3 } of [{ n: i32(9) }]) {}
 		console.log(first.pop(), second.pop(), point.x);`);
 	assert.ok(!all.some(i => i.op === OP.VALUE_OP && i.b === 212));
 	assert.equal(fields(all).length, 0);
@@ -1022,6 +1053,20 @@ test('closed private fields and transparent accessors lower together without a p
 	await checkOutput(t, result.binary, ['5 5 true true', '5 9 9']);
 });
 
+test('private copy projection cannot erase a constructor width conversion', async t => {
+	const result = compile(`
+		class Packet {
+			#raw: u8;
+			constructor(value: i32) { this.#raw = value; }
+			get code() { return this.#raw; }
+		}
+		const packet = new Packet(257);
+		console.log(packet.code);
+	`);
+	assert.ok(result.names.some(name => name.includes('Packet_constructor')));
+	await checkOutput(t, result.binary, ['1']);
+});
+
 test('a computed property preserves an observable getter and its private brand', async t => {
 	const result = compile(`
 		class Meter {
@@ -1094,7 +1139,16 @@ test('method projections never move a read across an opaque argument or an obser
 		class Meter {x=6;get value(){reads++;return this.x;} scaled(){return this.value*5;}}
 		const meter=new Meter();
 		console.log(item.plus(next()),meter.scaled(),reads);`);
-	assert.ok(directNames(result).includes('Counter_plus'));
+	// The method can be projected only if next() runs before the read.
+	const startup = result.body('startup');
+	const next = startup.find(i => i.op === OP.CLOSURE && i.b === result.id('next'));
+	assert.ok(next);
+	const invoke = startup.find(i => i.pc > next.pc && i.op === OP.INVOKE && i.b === next.a);
+	assert.ok(invoke);
+	const reads = startup.filter(i => i.op === OP.FIELD_GET);
+	assert.equal(reads.length, 1);
+	assert.ok(reads[0].pc > invoke.pc);
+	assert.ok(!directNames(result).includes('Counter_plus'));
 	assert.ok(directNames(result).includes('Meter_scaled'));
 	await checkOutput(t,result.binary,['15 30 1']);
 });
@@ -1180,6 +1234,7 @@ test('read projections keep observable getters, opaque arguments and the per-fun
 		const first:Item={x:1}, second:Item={x:2}, third:Item={x:3};
 		console.log(xOf(first), xOf(second), xOf(third), xOf(getter), opaque(getter));
 	`);
+	assert.equal(result.body('startup').filter(i => i.op === OP.FIELD_GET).length, 2);
 	assert.equal(result.body('startup').filter(i => i.op === OP.CALL && i.b === result.id('xOf')).length, 2);
 	assert.ok(result.body('opaque').some(i => i.op === OP.CALL && i.b === result.id('xOf')));
 	await checkOutput(t, result.binary, ['getter', 'getter', '1 2 3 10 10']);
@@ -1440,7 +1495,7 @@ test('retained class values preserve identity and shared writes through array al
 });
 
 test('retained class layout proof rejects array and element escapes, unverified producers and mixed classes', async t => {
-	const result = compile(`
+	const source = `
 		class A { constructor(public x:f64) {} }
 		class B { constructor(public x:f64) {} }
 		class C { constructor(public x:f64) {} }
@@ -1454,10 +1509,20 @@ test('retained class layout proof rejects array and element escapes, unverified 
 			c.push(new D(5));
 			console.log(JSON.stringify(a),JSON.stringify(b[0]),c[1].x,d[0].x);
 		}
-		work();`);
-	for (const name of ['A','B','C','D']) assert.ok(result.names.includes(name + '_constructor'),name);
-	assert.deepEqual(fields(result.body('work')), []);
+		work();`;
+	const result = compile(source);
+	// C and D expose the same verified own field. Escapes and make()
+	// still need ordinary constructors and the d[0] read stays checked.
+	for (const name of ['A','B','D']) assert.ok(result.names.includes(name + '_constructor'),name);
+	assert.ok(!result.names.includes('C_constructor'));
+	assert.deepEqual(fields(result.body('work')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10]]);
+	assert.ok(result.body('work').some(i => i.op === OP.CALL && i.b === result.id('__get_property')));
 	await checkOutput(t, result.binary, ['[{"x":1}] {"x":2} 5 4']);
+	const mixed = compile(source.replace('class D { constructor(public x:f64) {} }',
+		'class D { constructor(public y:f64) {} get x():f64 { console.log("read"); return this.y; } set x(v:f64){this.y=v;} }'));
+	for (const name of ['A','B','C','D']) assert.ok(mixed.names.includes(name + '_constructor'),name);
+	assert.deepEqual(fields(mixed.body('work')), []);
+	await checkOutput(t, mixed.binary, ['read', 'read', '[{"x":1}] {"x":2} 5 4']);
 });
 
 test('retained class values keep aliases live across reentrant writes and opaque field producers', async t => {

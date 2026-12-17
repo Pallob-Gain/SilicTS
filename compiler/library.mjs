@@ -463,7 +463,7 @@ export class LibraryLanguage {
 			const mixed = this.compiler.machine && !fn.fixedRegisters && node.properties.length <= 8;
 			const layout = proven ?? recordLayout(this.compiler, node, whole || mixed);
 			if (layout && (whole || mixed && layout.recordLayout.some(([, kind]) => kind === 13))) {
-				const sealed = this.compiler.typedHeap?.sealed.has(node) && !layout.recordLayout.some(([, kind]) => kind === 13);
+				const sealed = whole && this.compiler.machineFields.sealed.has(node) && !layout.recordLayout.some(([, kind]) => kind === 13);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
 				const values = node.properties.map(field => ts.isShorthandPropertyAssignment(field)
 					? this.shorthand(fn, field) : fn.expression(field.initializer));
