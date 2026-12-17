@@ -138,7 +138,8 @@ impl Registry {
             registry.set(
                 &array,
                 "index".into(),
-                Value::Number(found.start as f64),
+                // UTF-16 offsets fit in i32 under the managed string limit.
+                Value::from(found.start as i32),
                 other,
             )?;
             registry.set(&array, "input".into(), original, other)?;
@@ -273,7 +274,7 @@ mod tests {
         let result = registry
             .regexp_operation(194, &[&value, &source], 0, || Ok(()))
             .unwrap();
-        assert_eq!(get(&result, "index").unwrap(), Value::Number(0.0));
+        assert_eq!(get(&result, "index").unwrap(), Value::from(0i32));
         let retained = get(&result, "input").unwrap();
         assert_eq!(retained, Value::String("abc".into()));
         assert_eq!(

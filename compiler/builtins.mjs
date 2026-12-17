@@ -134,6 +134,20 @@ export function createBuiltinRegistry(program, { sdk = sdkDirectory, standardLib
 		if (kind === 'json-base64') intrinsics.set(symbol, { kind: 'native-type', representation: 'Buffer', jsonBase64: true });
 		else mark(symbol, kind);
 	}
+	// Only these verified classes implement the worker result transfer. A local
+	// Thread or a method with the same name must keep its declared contract.
+	const threadFile = path.join(sdk, 'thread/index.ts'), thread = program.getSourceFile(threadFile);
+	if (thread) {
+		if (thread.text !== fs.readFileSync(threadFile, 'utf8')) throw new Error('Trusted SDK source contents were replaced: ' + threadFile);
+		for (const [owner, name, kind] of [['Thread', 'spawn', 'thread-spawn'], ['ThreadResult', 'join', 'thread-join']]) {
+			const cls = thread.statements.find(node => ts.isClassDeclaration(node) && node.name?.text === owner);
+			const method = cls?.members.find(node => ts.isMethodDeclaration(node) && node.name.text === name);
+			const symbol = method && checker.getSymbolAtLocation(method.name);
+			if (!symbol || symbol.declarations?.length !== 1 || symbol.valueDeclaration !== method)
+				throw new Error('Application declarations cannot augment trusted thread contracts');
+			intrinsics.set(symbol, { kind, declaration: method });
+		}
+	}
 	// SSR request snapshots preserve successful value types. Attach the compile-time
 	// data restriction to verified declaration identities, including public wrappers.
 	for (const [relative, name, memberName, argument] of [

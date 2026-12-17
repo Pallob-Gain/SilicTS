@@ -4,14 +4,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
-import { validateSoundTypes, SOUND_CODES } from '../compiler/sound.mjs';
+import { validateSoundTypes, SOUND_CODES, previewMachineTypes } from '../compiler/sound.mjs';
 import { createBuiltinRegistry } from '../compiler/builtins.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding } from '../compiler/exception-types.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const library = fs.existsSync(path.join(root, 'sdk/lib/silicts.d.ts')) ? path.join(root, 'sdk/lib/silicts.d.ts') : path.join(root, 'out/s1a/silicts.d.ts');
 const primitives = path.join(root, 'sdk/primitives.d.ts');
-function check(source, extra = '') {
+function check(source, extra = '', machine = false) {
 	const fileName = path.join(root, 'out/s1a/sound-probe.ts');
 	const options = { noLib: true, strict: true, exactOptionalPropertyTypes: true, noEmit: true,
 		target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, skipLibCheck: false };
@@ -22,9 +22,14 @@ function check(source, extra = '') {
 		ts.createSourceFile(file, source + extra, languageVersion, true) : get(file, languageVersion, onError, shouldCreateNewSourceFile);
 	installExceptionTypeProjection(host);
 	const program = ts.createProgram([fileName, library, primitives], options, host);
-	const registry = createBuiltinRegistry(program, { standardLibrary: library });
+	const registry = createBuiltinRegistry(program, { standardLibrary: library, numerics: machine ? 'machine' : undefined });
 	const file = program.getSourceFile(fileName);
-	const diagnostics = validateSoundTypes(program, { sourceFiles: [file], primitiveFile: primitives, trustedIntrinsics: registry.intrinsics });
+	const flags = { numerics: 'machine', primitiveFile: primitives, sourceFiles: [file], builtins: registry, pointer: 32, softwareDouble: true };
+	const machineReport = machine ? previewMachineTypes(program, flags) : undefined;
+	const diagnostics = machine ? [
+		...machineReport.diagnostics.filter(item => item.category === ts.DiagnosticCategory.Error),
+		...validateSoundTypes(program, { ...flags, machineReport, trustedIntrinsics: registry.intrinsics }),
+	] : validateSoundTypes(program, { sourceFiles: [file], primitiveFile: primitives, trustedIntrinsics: registry.intrinsics });
 	return { program, file, diagnostics, messages: diagnostics.map(item => ts.flattenDiagnosticMessageText(item.messageText, '\n')) };
 }
 function rejects(source, code, expected) {
@@ -37,8 +42,8 @@ function rejects(source, code, expected) {
 		assert.ok(diagnostic.length > 0);
 	}
 }
-function accepts(source) {
-	const result = check(source);
+function accepts(source, machine = false) {
+	const result = check(source, '', machine);
 	const tsErrors = ts.getPreEmitDiagnostics(result.program);
 	assert.deepEqual(tsErrors.map(item => ts.flattenDiagnosticMessageText(item.messageText, '\n')), []);
 	assert.deepEqual(result.messages, []);
@@ -281,15 +286,15 @@ for(const [name,source] of [
  ['genuine native values',"const bytes=new ArrayBuffer(4);const data=new Uint8Array(bytes);const stamp:Date=new Date();"],
 ])test('review soundness accepts '+name,()=>accepts(source));
 
-test('review accepts native readonly ArrayLike inputs',()=>accepts('const x=new Uint8Array([1,2]);x.set([3,4]);'));
+test('review accepts native readonly ArrayLike inputs',()=>accepts('const x=new Uint8Array([1,2]);x.set([3,4]);', true));
 test('review rejects native kind through ArrayLike',()=>rejects('const a=[u8(1)];const x=new Uint8Array(a);',C.assignment));
 test('review accepts async contextual return',()=>accepts("declare function call():Promise<string>;function use(f:()=>Promise<string>):void{}use(async()=>{try{return await call()}catch(_){throw new Error('bad')}});"));
 test('review accepts correlated async overload',()=>accepts("function f():Promise<number>;function f(s:'text'):Promise<string>;async function f(s?:'text'):Promise<number|string>{return s===undefined?1:'ok';}"));
 test('review rejects wrong correlated overload',()=>rejects("function f():Promise<number>;function f(s:'text'):Promise<string>;async function f(s?:'text'):Promise<number|string>{return s===undefined?'bad':1;}",C.overload));
 test('review accepts self owned closure capture',()=>accepts('class Sample {payload:number[];read:()=>number;constructor(){const payload=[1];this.payload=payload;this.read=()=>this.payload[0];}}'));
-test('review accepts explicit typed function receiver',()=>accepts('function method(this:{n:number},delta:number):number{return this.n+delta;}const n:number=method.call({n:1},2);'));
+test('review accepts explicit typed function receiver',()=>accepts('function method(this:{n:int},delta:int):int{return this.n+delta;}const n:int=method.call({n:1},2);', true));
 
-test('review accepts bounded private snapshot provenance',()=>accepts('interface P{n:number}function defaults():P{return {n:1}}class C{private value=defaults();private saved:P[]=[];save(){this.saved.push({...this.value});}restore(){const x=this.saved.pop();if(x)this.value=x;}}'));
+test('review accepts bounded private snapshot provenance',()=>accepts('interface P{n:int}function defaults():P{return {n:1}}class C{private value=defaults();private saved:P[]=[];save(){this.saved.push({...this.value});}restore(){const x=this.saved.pop();if(x)this.value=x;}}', true));
 test('review rejects unknown private snapshot writer',()=>rejects('interface P{n:number}class C{private value:P={n:1};set(value:P){this.value=value;}save(){return {...this.value};}}',C.unsupported));
 test('review rejects unknown snapshot array insertion',()=>rejects('interface P{n:number}class C{private value:P={n:1};private saved:P[]=[];insert(value:P){this.saved.push(value);}save(){this.saved.push({...this.value});}restore(){const x=this.saved.pop();if(x)this.value=x;}}',C.unsupported));
 test('review accepts readonly method alias',()=>accepts('class C{n=1;read(){return this.n}}interface View{readonly read:C["read"]}const view:View=new C();const n:number=view.read();'));
@@ -419,7 +424,7 @@ test('concrete generic indexed constraints retain heterogeneous native kinds',()
 });
 
 test('rest generic arguments retain native arithmetic at every position',()=>{
-	accepts('function log<A extends readonly A[number][]>(...values:A):void{}const start:u64=u64(2);log("elapsed",u64(5)-start);const packed=new PackedArray<u64>([u64(1),u64(2)]);log("total",packed[0]+packed[1]);log("exact",start+u64(2));');
+	accepts('function log<A extends readonly A[int][]>(...values:A):void{}const start:u64=u64(2);log("elapsed",u64(5)-start);const packed=new PackedArray<u64>([u64(1),u64(2)]);log("total",packed[0]+packed[1]);log("exact",start+u64(2));', true);
 	rejects('function fixed(...values:[number,u8]):void{}fixed(u8(1),u8(2));',C.assignment);
 });
 

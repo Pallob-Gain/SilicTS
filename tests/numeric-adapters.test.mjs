@@ -47,6 +47,25 @@ function compile(source, logs, options = {}) {
 	return { adapters, warnings };
 }
 
+test('reassigned callback fields preserve the original inferred word and numeric forwarding stays bounded', () => {
+	compile(`
+		const record = { read: () => 1 };
+		class Box { read = () => 2; }
+		const box = new Box();
+		record.read = () => 3;
+		box.read = () => 4;
+		function identity<T extends NativeNumeric>(x:T){ return x; }
+		function forward<T extends NativeNumeric>(x:T){ return identity(x); }
+		console.log(record.read() + box.read(), forward(u8(42)));
+	`, ['7 42']);
+	assert.throws(() => compile('const r={read:()=>1};r.read=():u8=>u8(3);'), /disjoint|identical numeric/);
+	assert.throws(() => compile(`
+		function byte<T extends i8 | u8>(x:T){return x;}
+		function wider<T extends NativeNumeric>(x:T){return byte(x);}
+		console.log(wider(1));
+	`), /Generic constraint/);
+});
+
 test('module callback conversion reuses one value across separate functions and parenthesized references', () => {
 	const source = `
 		let count:i32=0;

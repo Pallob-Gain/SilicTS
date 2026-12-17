@@ -342,7 +342,10 @@ class SoundValidator {
 				// The SDK's generic A is inferred from the caller. Compare a fresh
 				// Function.apply list with each actual callee slot in checkCall.
 				!this.options.machineReport?.appliedLists?.has(node)) {
-				const exact = this.options.machineReport && ts.isObjectLiteralExpression(node) &&
+				const owner = ts.isReturnStatement(node.parent) ? functionOwner(node.parent) : node.parent;
+				const worker = ts.isObjectLiteralExpression(node) && this.types.inferredWorker(owner);
+				const exact = worker && worker.target.type === contextual ? worker.value :
+					this.options.machineReport && ts.isObjectLiteralExpression(node) &&
 					(contextual.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
 				this.compare(node, exact ?? this.types.type(contextual), node, 'Literal');
 			}
@@ -677,6 +680,8 @@ class SoundValidator {
 	isArray(node) { return ['array', 'tuple'].includes(this.types.expression(node).kind); }
 	expectedReturn(owner) {
 		if (!owner) return;
+		const worker = this.types.inferredWorker(owner);
+		if (worker) return worker.value;
 		const source = !owner.type && this.options.machineReport?.adapters?.get(owner)?.output.from;
 		if (source) return source === 'f64' ? { kind: 'number' } : { kind: 'native', name: source };
 		// A contextual () => void discards the computed result. In
@@ -688,6 +693,8 @@ class SoundValidator {
 			// Uncontextualized arrows have no declared return boundary.
 			// The numeric pass assigns their inferred machine result.
 			if (!target) return;
+			const inferred = this.options.machineReport.inferredCallbackResults?.get(owner);
+			if (inferred) return inferred === 'f64' ? { kind: 'number' } : { kind: 'native', name: inferred };
 			const signatures = this.checker.getNonNullableType(target).getCallSignatures();
 			if (signatures.length === 1) {
 				const result = this.checker.getReturnTypeOfSignature(signatures[0]);
@@ -712,7 +719,14 @@ class SoundValidator {
 				: this.checker.getIndexTypeOfType(rest, ts.IndexKind.Number) : type;
 			// Promise reaction operands include null and undefined. Obtain the
 			// actual callback signature before instantiating its result.
-			const signature = callback && this.checker.getNonNullableType(callback).getCallSignatures()[0];
+			const nonNull = callback && this.checker.getNonNullableType(callback);
+			let signature = nonNull?.getCallSignatures()[0];
+			if (!signature && nonNull?.isUnion()) {
+				// A replacement can be a string or a function. The whole union
+				// isn't callable, but the arrow has one declared return contract.
+				const choices = nonNull.types.flatMap(type => type.getCallSignatures());
+				if (choices.length === 1) signature = choices[0];
+			}
 			if (signature) { let returned=this.checker.getReturnTypeOfSignature(signature);if(hasModifier(owner,ts.SyntaxKind.AsyncKeyword))returned=this.checker.getPromisedTypeOfPromise(returned) ?? returned;return this.types.type(returned,bindings); }
 		}
 		const signature = this.checker.getSignatureFromDeclaration(owner);

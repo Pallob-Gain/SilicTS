@@ -575,7 +575,7 @@ function put(call: Call, bytes: int): void {
 	call.size += bytes;
 }
 
-interface Usage { seconds?: int | null }
+interface Usage { seconds?: f64 | null }
 interface SessionError { message?: string | null; code?: string | int | null }
 interface Delegation { id?: string | null; target?: string | null }
 

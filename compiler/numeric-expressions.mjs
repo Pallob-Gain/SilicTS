@@ -31,6 +31,7 @@ export function machineExpressions(validator, declarations, options) {
 	const patternStores = new Map(), patternLiterals = new Set(), patternTargets = new Set();
 	const callbacks = new Set(), callbackReceivers = new Map(), scalarIntrinsics = new WeakSet(), inferredSets = new Map();
 	const appliedLists = new Set(), indirectArguments = new Map();
+	const inferredCallbackResults = new WeakMap();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	const typeAt = node => checker.getTypeAtLocation(node);
 	const symbolOf = node => types.symbol(node);
@@ -197,8 +198,15 @@ export function machineExpressions(validator, declarations, options) {
 	// width for destructuring aliases and literal keys just as for obj.x.
 	// A widened, inferred property has no declaration type to authorize it.
 	function declaredMember(base, key, node) {
+		if (ts.isObjectBindingPattern(base) && ts.isVariableDeclaration(base.parent) && base.parent.initializer) {
+			const field = projectedMember(base.parent.initializer, 'workerFields')?.get(key);
+			if (field) return field;
+		}
 		const member = checker.getPropertyOfType(checker.getNonNullableType(typeAt(base)), key);
 		const decl = member?.valueDeclaration;
+		// Literal indexing resolves the same accessor as dot syntax. Its
+		// inferred result (including f64) survives TypeScript's widening.
+		if (decl && ts.isGetAccessorDeclaration(decl)) return binding(decl);
 		if (!decl?.type || ts.isFunctionLike(decl) || !checker.isTypeAssignableTo(typeAt(node), checker.getNumberType())) return;
 		return declared(decl);
 	}
@@ -215,6 +223,10 @@ export function machineExpressions(validator, declarations, options) {
 	// has already converted that initializer to p's original field width.
 	function assignedMember(base, key, node) {
 		const receiver = unwrap(base);
+		if (typeAt(node) === checker.getNumberType()) {
+			const field = projectedMember(receiver, 'workerFields')?.get(key);
+			if (field) return field;
+		}
 		if (ts.isBinaryExpression(receiver) && receiver.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
 			const target = checker.getNonNullableType(typeAt(receiver.left));
 			return declaredMember(receiver.left, key, node) ?? inferredMember(checker.getPropertyOfType(target, key));
@@ -572,14 +584,18 @@ export function machineExpressions(validator, declarations, options) {
 		const seen = new Set();
 		for (;;) {
 			node = unwrap(node);
+			if (member === 'workerFields' && ts.isAwaitExpression(node))
+				return projectedMember(node.expression, 'settledFields');
 			if (ts.isCallExpression(node)) {
+				if (member === 'workerFields') return;
 				if (!projected.has(node)) expression(node);
 				return projected.get(node)?.[member];
 			}
 			if (!ts.isIdentifier(node)) return;
 			const decl = symbolOf(node)?.valueDeclaration;
-			if (!decl || seen.has(decl) || !ts.isVariableDeclaration(decl) || decl.type || !decl.initializer ||
-				!(decl.parent.flags & ts.NodeFlags.Const)) return;
+			if (!decl || seen.has(decl) || !ts.isVariableDeclaration(decl) || decl.type || !decl.initializer) return;
+			if (!(decl.parent.flags & ts.NodeFlags.Const) &&
+				(!['worker', 'workerFields', 'settledFields'].includes(member) || validator.assignments.get(symbolOf(node))?.length)) return;
 			seen.add(decl);
 			node = decl.initializer;
 		}
@@ -920,6 +936,34 @@ export function machineExpressions(validator, declarations, options) {
 			resolved.entry = ['i32', arrayElement(prop.expression)];
 		if (owned && name === 'next' && builtins.isType(typeAt(prop.expression), 'ArrayIterator'))
 			resolved.value = projectedMember(prop.expression, 'cursor');
+		// Thread.spawn transfers the worker's exact result without changing
+		// numeric widths. Only follow the canonical methods and immutable aliases.
+		if (prop && name === 'spawn' && types.intrinsic(callee, 'thread-spawn') && !node.typeArguments &&
+			args[0] && !args[0].type && (ts.isArrowFunction(args[0]) || ts.isFunctionExpression(args[0])) &&
+			!args[0].asteriskToken && !checker.getContextualType(node)) {
+			const worker = args[0], payload = checker.getTypeArguments(typeAt(node))[0];
+			if (payload === checker.getNumberType()) resolved.worker = { width: returns(worker) };
+			else if (payload?.symbol?.flags & ts.SymbolFlags.ObjectLiteral) {
+				const arms = numericReturns(worker.body);
+				if (arms.length === 1 && ts.isObjectLiteralExpression(arms[0]) &&
+					arms[0].properties.every(item => (ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item)) &&
+						!ts.isComputedPropertyName(item.name))) {
+					const fields = new Map();
+					for (const member of arms[0].properties) {
+						if (checker.getTypeOfPropertyOfType(payload, member.name.text) !== checker.getNumberType()) continue;
+						const kind = ts.isShorthandPropertyAssignment(member)
+							? binding(checker.getShorthandAssignmentValueSymbol(member)?.valueDeclaration) : expression(member.initializer);
+						if (kind) fields.set(member.name.text, kind);
+					}
+					if (fields.size) resolved.worker = { fields };
+				}
+			}
+		}
+		if (prop && name === 'join' && types.intrinsic(callee, 'thread-join')) {
+			const worker = projectedMember(prop.expression, 'worker');
+			if (worker?.width) resolved.awaited = worker.width;
+			if (worker?.fields) resolved.settledFields = worker.fields;
+		}
 		if (promiseMethod) {
 			// A second handler can introduce a different fulfillment type.
 			// Never project only one arm through such a merge.
@@ -930,7 +974,7 @@ export function machineExpressions(validator, declarations, options) {
 				resolved.awaited = projectedMember(prop.expression, 'awaited');
 		}
 		if (resolved.state) resolved.value = resolved.state;
-		if (resolved.awaited || resolved.value || resolved.cursor || resolved.entry) projected.set(node, resolved);
+		if (resolved.awaited || resolved.value || resolved.cursor || resolved.entry || resolved.worker || resolved.settledFields) projected.set(node, resolved);
 		if (inline && name === 'map' && !node.typeArguments && numeric(indexType(typeAt(node)))) {
 			const element = returns(arrayCallback);
 			if (element) arrayKinds.set(node, element);
@@ -1184,7 +1228,15 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
 			const callback = target.getCallSignatures()[0];
 			if (!callback) return;
-			const result = slots?.output ?? annotated(callback.getReturnType());
+			// An inferred callback field can have a widened number signature
+			// in TypeScript even though its actual return slot is a machine
+			// integer. Preserve the defining implementation's width on writes.
+			const decl = callback.declaration;
+			const inferred = !slots?.output && !clampedMap && !node.type && decl?.body && !decl.type && !decl.asteriskToken &&
+				!ts.getModifiers(decl)?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword)
+				? returns(decl) : undefined;
+			if (inferred && !contexts.has(node)) inferredCallbackResults.set(node, inferred);
+			const result = slots?.output ?? inferred ?? annotated(callback.getReturnType());
 			const explicitResult = node.type && checker.getTypeFromTypeNode(node.type);
 			let differs = explicitResult && ((slots?.output && annotated(explicitResult) !== result) ||
 				mismatch(explicitResult, callback.getReturnType(), node));
@@ -1368,5 +1420,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { appliedLists, indirectArguments, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, diagnostics: validator.diagnostics };
+	return { inferredCallbackResults, appliedLists, indirectArguments, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, diagnostics: validator.diagnostics };
 }

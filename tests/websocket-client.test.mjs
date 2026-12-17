@@ -115,9 +115,14 @@ function startServer(events, sockets) {
 	return server;
 }
 
-test('WebSocket client handshakes over TLS, masks every frame natively and handles fragments, pings and closes', { timeout: 120000, skip }, async () => {
+test('WebSocket client handshakes over TLS, masks every frame natively and handles fragments, pings and closes', { timeout: 120000, skip }, async t => {
 	const events = [], sockets = new Set();
 	const server = startServer(events, sockets);
+	// Release the listener even if compilation or native setup fails before startup.
+	t.after(async () => {
+		for (const socket of sockets) socket.destroy();
+		await new Promise(resolve => server.close(resolve));
+	});
 	server.listen(0, '127.0.0.1'); await once(server, 'listening');
 	const port = server.address().port;
 	const ids = JSON.parse(readFileSync(join(root, 'sdk/websocket/native/binding.json'), 'utf8')).exports.map(symbol => symbol.id);
@@ -126,7 +131,7 @@ test('WebSocket client handshakes over TLS, masks every frame natively and handl
 	const folder = mkdtempSync(join(root, 'out', 'websocket-client-'));
 	const file = join(folder, 'test.uvm');
 	writeFileSync(file, compileSource(`import {connect} from '@silicts/websocket/client';
-		const options={host:'127.0.0.1',port:${port},ca:${JSON.stringify(ca)},serverName:'localhost'};
+		const options={host:'127.0.0.1',port:int(${port}),ca:${JSON.stringify(ca)},serverName:'localhost'};
 		const ws=await connect({...options,path:'/echo?x=1',protocols:['a','b'],headers:{Authorization:'Bearer t'},maxMessageBytes:131072});
 		console.log('PROTOCOL',ws.protocol);
 		const first=await ws.receive(5000);console.log('FIRST',first!==null&&first.type==='text'?first.data:'-');
@@ -165,7 +170,5 @@ test('WebSocket client handshakes over TLS, masks every frame natively and handl
 		assert.ok(!events.some(event => event.error !== undefined), JSON.stringify(events));
 	} finally {
 		await app.stop();
-		for (const socket of sockets) socket.destroy();
-		await new Promise(resolve => server.close(resolve));
 	}
 });

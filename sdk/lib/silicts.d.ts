@@ -298,7 +298,7 @@ interface String {
 	repeat(count: int): string;
 	split(separator?: string, limit?: int): string[];
 	/** Capturing groups can insert undefined entries into regex split results. */
-	split(separator: RegExp, limit?: int | string): (string | undefined)[];
+	split(separator: RegExp, limit?: NativeNumeric | string): (string | undefined)[];
 	replace(search: string, replacement: string): string;
 	replace(search: RegExp, replacement: string | ((match: string, ...capturesAndOffset: (string | int | undefined | Record<string, string | undefined>)[]) => string | NativeNumeric | boolean | null | undefined)): string;
 	match(pattern?: RegExp | string): RegExpMatchArray | null;
@@ -408,7 +408,8 @@ interface RegExpMatchArray extends Array<string | undefined> {
 	groups?: Record<string, string | undefined>;
 }
 interface RegExp {
-	lastIndex: int;
+	/** The exact cursor is retained until an operation needs a UTF-16 offset. */
+	lastIndex: f64;
 	readonly source: string;
 	readonly flags: string;
 	readonly global: boolean;

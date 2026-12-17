@@ -11,7 +11,8 @@ export const regexpStringCases = [
 	{ name: 'search preserves exact cursor and respects sticky', source: `
 		const re=/a/g;const cursor=7;re.lastIndex=cursor;console.log('ba'.search(re),re.lastIndex===cursor,'zz'.search(re),re.lastIndex===cursor);
 		const sticky=/a/y;sticky.lastIndex=1;console.log('ba'.search(sticky),sticky.lastIndex,'a'.search(sticky),sticky.lastIndex);
-		const negative=/x/g;negative.lastIndex=-0;console.log('x'.search(negative),1/negative.lastIndex);
+		// Spell the floating zero explicitly. Integer -0 has no sign bit.
+		const negative=/x/g;negative.lastIndex=-0.0;console.log('x'.search(negative),1/negative.lastIndex);
 		console.log('😀a'.search(/a/),'abc'.search(''),'abc'.search('b.'));` },
 	{ name: 'replacement substitutions and cursor behavior', source: `
 		const re=/(a)(b)?/g;re.lastIndex=20;

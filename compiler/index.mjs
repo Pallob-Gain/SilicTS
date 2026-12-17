@@ -1142,12 +1142,40 @@ class BootstrapCompiler extends Compiler {
 		const value = kind % 2 === 0 ? BigInt.asIntN(width, BigInt(constant.bits)) : BigInt(constant.bits);
 		return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER);
 	}
+	// Layout arithmetic may depend on board queries which the numeric pass
+	// cannot fold until resources have been resolved. Reuse the style
+	// evaluator only when every evaluated step is also exact in the VM.
+	staticWordExpression(node) {
+		const { kinds, conversions } = this.machine.report;
+		const reject = () => { throw new Error('Not an exact static word'); };
+		const read = expression => {
+			const operand = unwrapValue(expression, true);
+			let value;
+			if (isStaticScalarExpression(operand)) {
+				value = evaluateStaticScalar(operand, read, reject);
+			} else if (ts.isNumericLiteral(operand) || this.configurationMethod(operand)) {
+				value = this.staticValue(operand, true);
+			} else if (ts.isIdentifier(operand)) {
+				const symbol = this.resolveSymbol(operand);
+				if (!this.staticValues.has(symbol) || this.startupLocals.has(symbol)) return reject();
+				value = this.staticValues.get(symbol);
+			}
+			if (typeof value === 'boolean') return value;
+			if (!kinds.get(operand) || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) return reject();
+			for (const type of [kinds.get(operand), conversions.get(operand)?.to, conversions.get(expression)?.to]) {
+				if (type !== undefined && type !== 'i32' && !(type === 'u16' && value >= 0 && value <= 65535)) return reject();
+			}
+			return value;
+		};
+		try { return Number.isInteger(read(node)); } catch { return false; }
+	}
 	staticBinding(declaration, init) {
 		const kinds = this.machine?.report.kinds;
 		// SDK configuration queries read immutable, validated metadata.
 		// Retain startup evaluation for narrowing (which can throw) and
 		// for ordinary calls, even if they happen to have the same name.
 		if (kinds && this.configurationMethod(init) && kinds.get(init) === kinds.get(declaration.name)) return true;
+		if (kinds?.get(declaration.name) === 'i32' && isStaticScalarExpression(init) && this.staticWordExpression(init)) return true;
 		return !kinds?.has(declaration.name) &&
 			(!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) &&
 			!this.primitiveLanguage.kind(init);

@@ -47,26 +47,14 @@ impl Registry {
         if op == 201 {
             self.check_growth(program.scratch_bytes(&input, false), other)?;
             let found = program.find(&input, 0, program.flags & STICKY != 0, false, checkpoint)?;
-            return Ok(Value::Number(
-                found.map_or(-1.0, |found| found.start as f64),
-            ));
+            return Ok(Value::from(found.map_or(-1, |found| found.start as i32)));
         }
         if op == 200 || op == 203 {
             let ranges = if op == 200 {
                 instance.borrow_mut().last_index = Value::Number(0.0);
                 regexp_strings::global_matches(&program, &input, available, &mut checkpoint)?
             } else {
-                // ToUint32 includes string/Boolean/null conversions, but never BigInt.
-                let limit = if matches!(args[2], Value::Undefined) {
-                    u32::MAX
-                } else {
-                    let number = scalar_number(args[2])?;
-                    if !number.is_finite() || number == 0.0 {
-                        0
-                    } else {
-                        number.trunc().rem_euclid(4294967296.0) as u32
-                    }
-                };
+                let limit = split_limit(args[2])?;
                 regexp_strings::split(&program, &input, limit as usize, available, &mut checkpoint)?
             };
             if op == 200 && ranges.ranges.is_empty() {
@@ -216,7 +204,7 @@ impl Registry {
                         None => Value::Undefined,
                     }
                 } else if index == plan.captures + 1 {
-                    Value::Number(offset as f64)
+                    Value::from(offset as i32)
                 } else {
                     Value::String(plan.input.as_str().into())
                 };
@@ -254,6 +242,17 @@ impl Registry {
         ))
     }
 }
+// ToUint32 takes the low word. Sign-extend narrow signed lanes first and
+// avoid binary64 rounding for integer limits beyond its exact range.
+fn split_limit(value: &Value) -> Result<u32> {
+    match value {
+        Value::Undefined => Ok(u32::MAX),
+        Value::Primitive(2, bits) => Ok(bits.0 as i8 as u32),
+        Value::Primitive(4, bits) => Ok(bits.0 as i16 as u32),
+        Value::Primitive(1 | 3 | 5..=8, bits) => Ok(bits.0 as u32),
+        _ => uint32(value),
+    }
+}
 fn regexp_start(value: &Value) -> Result<usize> {
     let number = scalar_number(value)?;
     Ok(if !number.is_nan() && number > 0.0 {
@@ -288,6 +287,32 @@ mod tests {
         registry
             .regexp_operation(192, &[&program], 0, || Ok(()))
             .unwrap()
+    }
+    #[test]
+    fn regexp_split_limits_preserve_integer_low_words_and_signs() {
+        use crate::primitives::Bits;
+        assert_eq!(split_limit(&Value::Primitive(2, Bits(0xff))).unwrap(), u32::MAX);
+        assert_eq!(split_limit(&Value::Primitive(4, Bits(0xfffe))).unwrap(), u32::MAX - 1);
+        assert_eq!(split_limit(&Value::from((1u64 << 53) + 1)).unwrap(), 1);
+        assert_eq!(split_limit(&Value::from(-(1i64 << 54) + 3)).unwrap(), 3);
+        assert_eq!(split_limit(&Value::Number(f64::INFINITY)).unwrap(), 0);
+        assert_eq!(split_limit(&Value::from(2.5f32)).unwrap(), 2);
+    }
+    #[test]
+    fn search_returns_a_word_and_preserves_the_exact_cursor() {
+        let mut registry = Registry::default();
+        let expression = expression(&mut registry);
+        for cursor in [-0.0, 1.75, f64::INFINITY, f64::NAN] {
+            registry.regexp_operation(196, &[&expression, &Value::Number(cursor)], 0, || Ok(())).unwrap();
+            let index = registry.regexp_string_operation(
+                201, &[&expression, &Value::String("ab".into())], 0, || Ok(()),
+            ).unwrap();
+            assert_eq!(index, Value::from(0i32));
+            let Value::Number(after) = registry.regexp_operation(
+                195, &[&expression, &Value::String("lastIndex".into())], 0, || Ok(()),
+            ).unwrap() else { panic!("search changed the cursor representation") };
+            assert_eq!(after.to_bits(), cursor.to_bits());
+        }
     }
     #[test]
     fn replacement_plans_charge_owned_capacity_once_and_release_with_last_alias() {
@@ -348,6 +373,7 @@ mod tests {
         let result = registry
             .regexp_string_operation(205, &[&plan, &Value::Number(3.0)], 0, || Ok(()))
             .unwrap();
+        assert_eq!(get(&result, "1").unwrap(), Value::from(0i32));
         assert_eq!(get(&result, "2").unwrap(), Value::String("abc".into()));
     }
 }

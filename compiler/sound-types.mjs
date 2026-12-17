@@ -21,6 +21,7 @@ export class SoundTypes {
 		this.literalLanguage = new PrimitiveLanguage({ checker, profile: options.profile, target: options.target ?? 'esp32s3', sdk: true, minimumVersion: 0, fail: (_node, message) => { throw new Error(message); } });
 		this.primitiveFile = normalPath(options.primitiveFile ?? fileURLToPath(new URL('../sdk/primitives.d.ts', import.meta.url)));
 		this.trustedIntrinsics = options.trustedIntrinsics ?? new Map();
+		this.workerContracts = new WeakMap();
 		this.typeCache = new Map(); this.boundTypeCache = new WeakMap(); this.typeDepth = 0; this.expressionCache = new Map(); this.inProgress = new Set();
 	}
 	symbol(node) {
@@ -319,6 +320,58 @@ export class SoundTypes {
 		visit(declaration.body);
 		return result.length ? this.union(result) : { kind: 'undefined' };
 	}
+	// Project only widened numeric fields onto an existing exact checker
+	// shape. Preserve all other fields, modifiers and intersection members.
+	workerFields(target, actual) {
+		if (target.kind !== 'object' || !actual.fields || !actual.fresh) return;
+		const fields = new Map();
+		for (const [name, field] of actual.fields) {
+			if (field.value.kind !== 'native') continue;
+			const slot = this.property(target, name);
+			if (slot?.value.type === this.checker.getNumberType() && !slot.getter && !slot.write && !slot.optional)
+				fields.set(name, { ...slot, value: field.value });
+		}
+		if (!fields.size) return;
+		const parts = target.parts?.map(part => this.workerFields(part, actual) ?? part);
+		return { ...target, fields, parts };
+	}
+	// Thread.spawn infers T from the entry body. TS widens inferred integer
+	// results in T & ThreadReturn<T> to number, even inside Promise<T>.
+	// Only recover a proven width at this canonical, unannotated boundary.
+	inferredWorker(owner) {
+		if (!this.machine || !owner || owner.type || !owner.body || owner.asteriskToken ||
+			!(ts.isArrowFunction(owner) || ts.isFunctionExpression(owner))) return;
+		if (this.workerContracts.has(owner)) return this.workerContracts.get(owner);
+		this.workerContracts.set(owner, undefined);
+		const call = owner.parent;
+		if (!ts.isCallExpression(call) || call.arguments[0] !== owner || call.typeArguments?.length ||
+			this.checker.getContextualType(call)) return;
+		const transfer = this.machine.projected?.get(call)?.worker;
+		if (!transfer || !this.intrinsic(call.expression, 'thread-spawn')) return;
+		const signature = this.checker.getContextualType(owner)?.getCallSignatures()[0];
+		if (!signature) return;
+		const target = this.type(this.checker.getReturnTypeOfSignature(signature));
+		const declared = this.type(this.checker.getReturnTypeOfSignature(this.checker.getSignatureFromDeclaration(owner)));
+		if (!target.parts?.includes(declared)) return;
+		const actual = this.returns(owner);
+		let value, result;
+		if (this.isAsync(owner) && this.isPromise(declared) && declared.args[0]?.type === this.checker.getNumberType() &&
+			actual?.kind === 'native' && actual.name === transfer.width) {
+			// A genuine Promise of a machine scalar also satisfies the
+			// ThreadReturn promise-like constraint without a conversion.
+			value = actual;
+			result = { ...declared, args: [value] };
+		} else if (!this.isAsync(owner) && actual?.kind === 'object' && actual.fresh && actual.fields && transfer.fields &&
+			[...actual.fields].every(([name, field]) => field.value.kind !== 'native' ||
+				this.property(declared, name)?.value.type !== this.checker.getNumberType() || transfer.fields.get(name) === field.value.name)) {
+			value = result = this.workerFields(target, actual);
+		}
+		if (result) {
+			const proof = { target, value, result, actual };
+			this.workerContracts.set(owner, proof);
+			return proof;
+		}
+	}
 	// A literal union has a machine representation and a separate membership
 	// check. Keep the exact source member when that is what the target asks
 	// for. TypeScript rounds large integers, so its value cannot prove those.
@@ -410,6 +463,10 @@ export class SoundTypes {
 		} else if (ts.isPropertyAccessExpression(node)) {
 			const property = this.property(this.expression(node.expression, bindings, seen), node.name.text, node)?.value;
 			result = property && this.containsNative(property) ? property : checked;
+			// Preserve an exact contextual member (e.g. Thread.Priority.low)
+			// alongside its storage width, as for an identifier above.
+			if (this.machine && result.kind === 'native' && this.contextualLiteral(checked, contextual))
+				result = { ...result, numericMember: checked.literal };
 		} else if (ts.isElementAccessExpression(node)) {
 			const object = this.expression(node.expression, bindings, seen);
 			if (['array', 'tuple'].includes(object.kind)) result = this.element(object, ts.isNumericLiteral(node.argumentExpression) ? Number(node.argumentExpression.text) : undefined);
@@ -471,6 +528,16 @@ export class SoundTypes {
 				} else {
 					const returned = this.returns(declaration, inferred, seen);
 					if (returned) result = this.isAsync(declaration) && this.isPromise(checked) ? { ...checked, args: [this.promiseValue(returned)] } : returned;
+				}
+			}
+			if (intrinsic?.kind === 'thread-spawn') {
+				const worker = this.inferredWorker(node.arguments[0]);
+				if (worker) result = { ...checked, args: [worker.value], worker };
+			} else if (intrinsic?.kind === 'thread-join' && ts.isPropertyAccessExpression(node.expression) && this.isPromise(checked)) {
+				const { worker } = this.expression(node.expression.expression, bindings, seen);
+				if (worker) {
+					const frozen = worker.value.kind === 'native' ? worker.value : this.workerFields(checked.args[0], worker.actual);
+					if (frozen) result = { ...checked, args: [frozen] };
 				}
 			}
 		}
@@ -643,9 +710,9 @@ export class SoundTypes {
 		return target.kind === 'unresolved' ? this.readonlyTupleContract(target, checked()) : target;
 	}
 
-	// SharedData<T> and Frozen<T> can map a fixed scalar tuple, or an array
-	// of these tuples, to its readonly view. Require the original checker
-	// type and identity of every scalar descriptor in that view. Coercions,
+	// SharedData<T> and Frozen<T> can map a fixed scalar tuple, an array
+	// of these tuples or an array of scalars to a readonly view. Require the
+	// original checker type and identity of every scalar in that view. Coercions,
 	// variadic tuples, unions and widened fields keep the original checks.
 	readonlyTupleContract(target, resolved) {
 		if (!this.machine || target.kind !== 'unresolved' || !(target.type?.flags & ts.TypeFlags.Conditional) ||
@@ -656,6 +723,7 @@ export class SoundTypes {
 		if (array && (resolved.kind !== 'array' || !resolved.readonly)) return target;
 		const tuple = array ? input.items[0] : input;
 		const view = array ? resolved.items[0] : resolved;
+		if (array && tuple?.kind === 'native' && tuple === view) return resolved;
 		if (tuple?.kind !== 'tuple' || tuple.rest || !tuple.items.length ||
 			view?.kind !== 'tuple' || view.rest || !view.readonly || view.items.length !== tuple.items.length) return target;
 		return tuple.items.every((item, i) =>
@@ -715,6 +783,12 @@ export class SoundTypes {
 			return;
 		}
 		if (target.kind === 'union') {
+			// T constrained to a numeric union can select a different arm for each
+			// instantiation. Prove every possible source arm against the full
+			// target before falling back to parameter identity (T | undefined).
+			if (source.kind === 'parameter' && source.constraint?.kind === 'union' &&
+				source.constraint.items.every(item => item.kind === 'native' || item.kind === 'number') &&
+				!this.assignable(source.constraint, target, new Set(state), path, fresh)) return;
 			if(source.kind==='boolean'&&source.literal===undefined)return this.assignable({kind:'boolean',literal:'true'},target,new Set(state),path,fresh) ?? this.assignable({kind:'boolean',literal:'false'},target,new Set(state),path,fresh);
 			const issues = target.items.map(part => this.assignable(source, part, new Set(state), path, fresh));
 			if (issues.some(issue => issue === undefined)) return;
@@ -947,6 +1021,8 @@ export class SoundTypes {
 		let returnSource = this.type(this.checker.getReturnTypeOfSignature(source), sourceBindings);
 		if (!source.declaration?.type && source.declaration?.body && !source.declaration.asteriskToken) { const inferred = this.returns(source.declaration, sourceBindings); if (inferred) returnSource = this.isAsync(source.declaration) && this.isPromise(returnSource) ? {...returnSource, args:[this.promiseValue(inferred)]} : inferred; }
 		let returnTarget = this.type(this.checker.getReturnTypeOfSignature(target), targetBindings);
+		const worker = this.inferredWorker(source.declaration);
+		if (worker && worker.target.type === returnTarget.type) returnTarget = worker.result;
 		// TS widens an unannotated method's integer arithmetic to number.
 		// Compare the actual inferred machine width on both sides, including
 		// an inherited declaration checked against itself. Explicit f64 and

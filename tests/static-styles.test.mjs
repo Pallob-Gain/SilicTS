@@ -108,6 +108,13 @@ test('ordinary runtime nonfinite arithmetic and short-circuit effects retain the
 	assert.deepEqual(execute(binary).logs, ['Infinity NaN abcd 7 false 0 false NaN 8']);
 });
 
+test('layout reads do not fold a rounded division or overflowing integer intermediate as binary64', () => {
+	for (const expression of ['display.getWidth()/3*3', '(display.getWidth()+2147483647)/2']) {
+		assert.throws(() => compile(`const measured=${expression};
+			export function App(){return <View><Text>{measured}</Text></View>;}`), /cannot capture startup local variables/);
+	}
+});
+
 test('display-derived constants initialize cells captured before their declaration', () => {
 	const binary = compile(`const read=()=>width;
 		const width=display.getWidth()-40;

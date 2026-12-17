@@ -265,6 +265,15 @@ test('reset and disposal stop unjoined busy workers before replacing their mount
 	assert.deepEqual(result.logs, ['done', 'done']);
 });
 
+test('joined worker fields preserve their numeric widths through frozen aliases', async () => {
+	const result = await run(`
+		const r=Thread.spawn(()=>{let n=6;return {n};});
+		const v=await r.join();const {n}=v;
+		const worker=Thread.spawn(async()=>6);const copy=worker;
+		console.log(v.n*7,v['n']+7,n*5,(await copy.join())+2);console.log('done');`);
+	assert.deepEqual(result.logs,['42 13 30 8','done']);
+});
+
 test('nested workers use the child owner for asynchronous joins', async () => {
 	const result = await run(`
 		const parent=Thread.spawn(async()=>{

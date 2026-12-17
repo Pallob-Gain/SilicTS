@@ -4358,3 +4358,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Cover implicit byte wrapping, floating index conversion, checked failures, wide out-of-range indices and NaN at both the integer Slider and floating brightness boundary. Document the SerialBuffer index contract and require the current package magic diagnostic.
 - All five previously failing checks passed with the simulator stub. No device or protocol change.
+
+### Machine widths at component boundaries (2026-12-17)
+
+- Preserve verified callback and worker return widths, including frozen records. Retain exact arithmetic for static layouts derived from board metadata. Keep mutable and narrowing cases checked.
+- Return i32 RegExp indices and callback offsets, retain binary64 cursors and use integer low words for split limits. Validate SNTP waits before narrowing and read fractional audio usage. Release the local WebSocket test listener on setup errors.
+- Focused follow-ups covered the RegExp interpreter and LLVM paths, worker and callback contracts, static styles, voice events with offline data, SNTP and a local TLS WebSocket exchange. These are host checks.

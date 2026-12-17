@@ -4,7 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
 import { createBuiltinRegistry } from '../compiler/builtins.mjs';
-import { SOUND_CODES, validateSoundTypes } from '../compiler/sound.mjs';
+import { SOUND_CODES, validateSoundTypes, previewMachineTypes } from '../compiler/sound.mjs';
 
 const library = path.resolve(import.meta.dirname, '../sdk/lib/silicts.d.ts');
 const fixture = path.resolve(import.meta.dirname, 'method-probe.ts');
@@ -16,8 +16,14 @@ function check(source) {
 		? ts.createSourceFile(file, source, options.target, true) : get(file, ...args);
 	const program = ts.createProgram([library, path.resolve(import.meta.dirname, '../sdk/primitives.d.ts'), fixture], options, host);
 	const file = program.getSourceFile(fixture);
-	const registry = createBuiltinRegistry(program, { standardLibrary: library });
-	const diagnostics = validateSoundTypes(program, { sourceFiles: [file], trustedIntrinsics: registry.intrinsics });
+	const registry = createBuiltinRegistry(program, { standardLibrary: library, numerics: 'machine' });
+	const primitives = path.resolve(import.meta.dirname, '../sdk/primitives.d.ts');
+	const flags = { numerics: 'machine', primitiveFile: primitives, sourceFiles: [file], builtins: registry, pointer: 32, softwareDouble: true };
+	const machineReport = previewMachineTypes(program, flags);
+	const diagnostics = [
+		...machineReport.diagnostics.filter(item => item.category === ts.DiagnosticCategory.Error),
+		...validateSoundTypes(program, { ...flags, machineReport, trustedIntrinsics: registry.intrinsics }),
+	];
 	return { program, file, diagnostics };
 }
 

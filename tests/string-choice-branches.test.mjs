@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { compileSourceArtifact } from '../compiler/index.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { OP } from '../compiler/bytecode.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
@@ -28,10 +29,10 @@ function check(source, expected) {
 		unlinkSync(file);
 		rmdirSync(dir);
 	}
-	function ops(name) {
+	function ops(name, project = offset => binary[offset]) {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const first = instructionOffset(binary, id);
-		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => binary[first + pc * 8]);
+		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => project(first + pc * 8));
 	}
 	return { binary, ops };
 }
@@ -67,7 +68,12 @@ test('inline string choices branch at their leaves, including default fallthroug
 	['3 8 12 10 20 1 0 9']);
 	assert.equal(binary.includes('sw_'), false, 'no case text, join fragments or selector table');
 	for (const name of ['pick', 'unmatched']) {
-		assert.ok(!ops(name).some(op => op === OP.EQ || op === OP.PRIMITIVE || op === OP.VALUE_OP));
+		assert.ok(!ops(name).some(op => op === OP.EQ || op === OP.VALUE_OP));
+		// The i32 counter updates and mark(i-1) are machine arithmetic.
+		// Require exactly those operations and no numeric selector comparisons.
+		const selectors = ops(name, at => binary[at] === OP.PRIMITIVE ? binary[at + 5] : undefined);
+		assert.deepEqual(selectors.filter(op => op !== undefined), name === 'pick'
+			? [MACHINE_OP.SUB, ...Array(4).fill(MACHINE_OP.ADD)] : [MACHINE_OP.ADD, MACHINE_OP.ADD]);
 	}
 	assert.ok(ops('route').filter(op => op === OP.JUMP_FALSE).length <= 2, 'exhaustive ordinals need no miss comparison');
 });

@@ -30,9 +30,15 @@ function reply(request, milliseconds, { mode = 4, stratum = 2, originate = reque
 function send(socket, bytes, peer) {
 	return new Promise((resolve, reject) => socket.send(bytes, peer.port, peer.address, error => error ? reject(error) : resolve()));
 }
-test('SNTP skips unrelated replies, returns the server time and sets the TLS clock', { timeout: 30000 }, async () => {
+async function mockServer(t) {
 	const server = createSocket('udp4');
 	server.bind(0, '127.0.0.1'); await once(server, 'listening');
+	// The port is needed during compilation, which can throw before host startup.
+	t.after(() => new Promise(resolve => server.close(resolve)));
+	return server;
+}
+test('SNTP skips unrelated replies, returns the server time and sets the TLS clock', { timeout: 30000 }, async t => {
+	const server = await mockServer(t);
 	const port = server.address().port;
 	const time = 1767225600250; // 2026-01-01T00:00:00.250Z
 	server.on('message', async (request, peer) => {
@@ -47,29 +53,33 @@ test('SNTP skips unrelated replies, returns the server time and sets the TLS clo
 	const app = startHost(runtime, [compile(`import {query,sync,clockIsSet} from '@silicts/sntp';
 		console.log('SET',typeof clockIsSet());
 		console.log('QUERY',await query('127.0.0.1',{port:${port}}));
-		console.log('SYNC',await sync('127.0.0.1',{port:${port},attempts:1,timeoutMs:5000}));
+		console.log('SYNC',await sync('127.0.0.1',{port:${port},attempts:1,timeoutMs:u16(5000)}));
 		console.log('DONE');`)], root);
 	try {
 		await app.waitLog(log => log === 'DONE');
 		assert.deepEqual(app.logs, ['SET boolean', `QUERY ${time}`, `SYNC ${time}`, 'DONE']);
-	} finally { await app.stop(); server.close(); }
+	} finally { await app.stop(); }
 });
-test('SNTP retries each attempt, then fails recoverably without a reply', { timeout: 30000 }, async () => {
-	const server = createSocket('udp4');
-	server.bind(0, '127.0.0.1'); await once(server, 'listening');
+test('SNTP retries each attempt, then fails recoverably without a reply', { timeout: 30000 }, async t => {
+	const server = await mockServer(t);
 	const port = server.address().port;
 	let requests = 0;
 	server.on('message', () => { requests++; });
-	const app = startHost(runtime, [compile(`import {query} from '@silicts/sntp';
+	const badTimeouts = ['0', '1.5', 'f64(1.0000000001)', 'u64(4294967297)', '60001', 'NaN', 'Infinity'];
+	const invalid = ['{port:0}', `{port:${port},attempts:9}`, ...badTimeouts.map(value => `{port:${port},timeoutMs:${value}}`)];
+	const app = startHost(runtime, [compile(`import {query,sync} from '@silicts/sntp';
 		try{await query('127.0.0.1',{port:${port},attempts:2,timeoutMs:100});console.log('UNEXPECTED');}
 		catch(error){console.log('FAILED',error instanceof Error ? error.message : '');}
-		for(const options of [{port:0},{attempts:9},{timeoutMs:0},{timeoutMs:1.5}]){
-			try{await query('127.0.0.1',options);console.log('UNEXPECTED');}catch(error){console.log('INVALID',error instanceof Error);}
-		}
+		${invalid.map(options => `try{await query('127.0.0.1',${options});console.log('UNEXPECTED');}
+			catch(error){console.log('INVALID',error instanceof Error ? error.message : '');}`).join('\n')}
+		try{await sync('127.0.0.1',{port:${port},timeoutMs:f64(1.0000000001)});console.log('UNEXPECTED');}
+		catch(error){console.log('INVALID SYNC',error instanceof Error ? error.message : '');}
 		console.log('DONE');`)], root);
 	try {
 		await app.waitLog(log => log === 'DONE');
-		assert.deepEqual(app.logs, ['FAILED No SNTP time from 127.0.0.1', 'INVALID true', 'INVALID true', 'INVALID true', 'INVALID true', 'DONE']);
+		assert.deepEqual(app.logs, ['FAILED No SNTP time from 127.0.0.1', 'INVALID Invalid SNTP port', 'INVALID SNTP attempts must be 1..8',
+			...badTimeouts.map(() => 'INVALID SNTP timeout must be 1..60000 milliseconds'),
+			'INVALID SYNC SNTP timeout must be 1..60000 milliseconds', 'DONE']);
 		assert.equal(requests, 2);
-	} finally { await app.stop(); server.close(); }
+	} finally { await app.stop(); }
 });

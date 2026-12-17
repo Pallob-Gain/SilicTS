@@ -12,13 +12,13 @@ import { tlsSetTime } from '../net/native';
 import { timer } from '../system/index';
 import { remainingMilliseconds } from '../system/deadline';
 
-export interface QueryOptions {
+export interface QueryOptions<T extends NativeNumeric = int> {
 	/** Server UDP port, 1..65535; default 123. */
 	port?: int;
 	/** Requests sent before giving up, 1..8; default 3. */
 	attempts?: int;
-	/** Wait for each reply, 1..60000 milliseconds; default 2000. */
-	timeoutMs?: int;
+	/** Wait for each reply, 1..60000 whole milliseconds; default 2000. */
+	timeoutMs?: T;
 }
 
 /** Seconds from the NTP epoch (1900) to the Unix epoch (1970). */
@@ -45,10 +45,13 @@ function bounded(value: int, minimum: int, maximum: int, message: string): int {
  * transmit time, which a genuine reply echoes as its originate time, so a late
  * reply to an earlier request is never taken for the answer.
  */
-export async function query(server: string, options: QueryOptions = {}): Promise<i64> {
+export async function query<T extends NativeNumeric = int>(server: string, options: QueryOptions<T> = {}): Promise<i64> {
 	const port = u16(bounded(options.port ?? 123, 1, 65535, 'Invalid SNTP port'));
 	const attempts = bounded(options.attempts ?? 3, 1, 8, 'SNTP attempts must be 1..8');
-	const timeoutMs = bounded(options.timeoutMs ?? 2000, 1, 60000, 'SNTP timeout must be 1..60000 milliseconds');
+	// Validate at the caller's width so fractional or oversized waits cannot narrow to a valid timeout.
+	const wait = options.timeoutMs;
+	const timeoutMs = wait === undefined ? 2000 : int.tryFrom(wait);
+	if (timeoutMs === undefined || timeoutMs < 1 || timeoutMs > 60000) throw new Error('SNTP timeout must be 1..60000 milliseconds');
 	const { address } = await lookup(server, { timeoutMs: 5000 });
 	const socket = await bind({ port: 0 });
 	try {
@@ -83,8 +86,8 @@ export async function query(server: string, options: QueryOptions = {}): Promise
 }
 
 /** Query `server` and set the TLS verification clock (the calendar clock on boards); returns Unix milliseconds. */
-export async function sync(server: string, options: QueryOptions = {}): Promise<i64> {
-	const time = await query(server, options);
+export async function sync<T extends NativeNumeric = int>(server: string, options: QueryOptions<T> = {}): Promise<i64> {
+	const time = await query<T>(server, options);
 	await tlsSetTime(time);
 	return time;
 }
