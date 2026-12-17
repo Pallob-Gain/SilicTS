@@ -1628,6 +1628,13 @@ impl Machine<'_> {
         #[cfg(feature = "profiling")]
         let sample = if OPCODE == 54 { self.native.profiler.buffer_reads.begin(3) } else { None };
         let a = if matches!(OPCODE, 54 | 55) { self.gc_operand(a) } else { a };
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        if OPCODE == 55 && b == 214 && c >> 16 == 1 {
+            if let Some(bits) = self.repeat_cursor_key(a, c & 0xffff, tag) {
+                *out = bits;
+                return OK;
+            }
+        }
         #[cfg(feature = "profiling")]
         let checked = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
         let mut compute = || -> Result<Value> {
@@ -1669,6 +1676,26 @@ impl Machine<'_> {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn dense_window(&self, source: usize, selector: usize) -> Option<(*const u8, u32, u32)> {
         collections::dense_window(self.registers.get(source)?.as_ref()?, selector)
+    }
+
+    // A repeated projection may overwrite the bits of the same primitive
+    // without dropping an owner or changing register_strings. Every refusal
+    // precedes cursor movement, including a miss on a newly widened table.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    fn repeat_cursor_key(&mut self, dst: usize, source: usize, tag: u32) -> Option<u64> {
+        #[cfg(not(target_os = "espidf"))]
+        if self.compiled.is_none() && self.functions[self.function_id].register_reps.is_some() {
+            return None; // Keep the checked interpreter's assignment validation.
+        }
+        let [Some(owner), Some(Value::Primitive(kind, bits))] =
+            self.registers.get_disjoint_mut([source, dst]).ok()? else { return None };
+        if tag & !aot::SCALAR_OPTIONAL != u32::from(*kind) { return None; }
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
+        bits.0 = u64::from(collections::compact_cursor_key(owner, *kind)?);
+        Some(bits.0)
     }
 
     /// Check old scratch owners before borrowing rows for native arithmetic.
@@ -4234,6 +4261,50 @@ mod accounting_tests {
             m.assign(1, Value::Number(9.)).unwrap();
             m.build_collection::<168>(3, 0).unwrap();
             assert!(m.retained_storage.is_none());
+        });
+    }
+
+    #[test]
+    fn public_word_cursor_reuses_slot_across_aliases_deletion_clear_and_exhaustion() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let insert = |m: &mut Machine<'_>, key: i32| {
+                m.assign(1, Value::from(key)).unwrap();
+                m.assign(2, Value::from(99i32)).unwrap();
+                m.build_collection::<162>(6, 0).unwrap();
+            };
+            m.build_collection::<160>(0, 0).unwrap();
+            for key in [1, 2, 3] { insert(m, key); }
+            m.assign(1, Value::Number(1.)).unwrap();
+            m.build_collection::<173>(3, 0).unwrap();
+            m.assign(5, m.registers[3].clone().unwrap()).unwrap();
+            let tag = 6 | aot::SCALAR_OPTIONAL;
+            let mut bits = 0;
+            let step = |m: &mut Machine<'_>, source: usize, bits: &mut u64|
+                m.produce_scalar::<55>(4, 214, (1 << 16) | source, tag, bits);
+            assert_eq!(step(m, 3, &mut bits), OK);
+            assert_eq!(bits, 1);
+            m.assign(1, Value::from(1i32)).unwrap();
+            m.value_operation(6, 164, 2 << 16).unwrap();
+            insert(m, 1);
+            assert_eq!(m.repeat_cursor_key(4, 5, 5), None);
+            *m.live_strings = MAX_STRING_STORAGE_BYTES;
+            assert_eq!(m.repeat_cursor_key(4, 5, tag), None);
+            *m.live_strings = 0;
+            assert_eq!(m.repeat_cursor_key(4, 5, tag), Some(2));
+            assert_eq!(m.registers[4], Some(Value::from(2i32)));
+            assert_eq!(step(m, 3, &mut bits), OK);
+            assert_eq!(bits, 3);
+            assert_eq!(step(m, 5, &mut bits), OK);
+            assert_eq!(bits, 1);
+            m.value_operation(6, 165, 1 << 16).unwrap();
+            insert(m, 7);
+            assert_eq!(m.repeat_cursor_key(4, 3, tag), Some(7));
+            assert_eq!(step(m, 5, &mut bits), aot::SCALAR_NULLISH);
+            assert_eq!(m.registers[4], Some(Value::Undefined));
+            insert(m, 8);
+            assert_eq!(step(m, 3, &mut bits), aot::SCALAR_NULLISH);
+            assert_eq!(bits, 1);
         });
     }
 

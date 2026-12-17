@@ -670,6 +670,26 @@ pub(super) fn scalar_cursor<const OP: usize>(source: &Value) -> Option<Value> {
     Some(result)
 }
 
+// A public keys() cursor may be aliased or its map mutated between steps.
+// Resolve the current row before advancing and retain no pointer into it.
+// As with scalar_cursor, the caller has checked the zero-growth quota.
+#[inline]
+pub(super) fn compact_cursor_key(source: &Value, lane: u8) -> Option<u32> {
+    let Value::Iterator(cursor) = source else { return None };
+    let mut state = cursor.borrow_mut();
+    let (Some(Value::Map(table)), 1) = (&state.source, state.mode) else { return None };
+    let table = table.borrow();
+    let Entries::Compact { rows, keys, .. } = &table.entries else { return None };
+    if *keys != lane { return None; }
+    let i = table.position(&state);
+    let row = rows.get(i)?;
+    let (bits, sequence) = (row.key, row.sequence + 1);
+    drop(table);
+    state.index = i + 1;
+    state.next_sequence = sequence;
+    Some(bits)
+}
+
 // Only a fresh, unaliased iterator can hand its remaining rows to the
 // native loop. A successful borrow keeps the owner alive and positions
 // the iterator immediately before the final ordinary exhaustion step.

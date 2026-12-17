@@ -4430,3 +4430,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 ### Clean checkout pruning (2026-12-17)
 
 - Supply the public Wi-Fi Server template for the UDP example in the typeflow comparison. The clean-checkout test now compiles every example in the pruning matrix without local credentials.
+
+### Public key cursors (2026-12-17)
+
+- After the GC and storage checks a compact Map iterator can refill its prior primitive result slot. Resolve the current sequence for each step. A changed representation, wrong lane, exhausted source or insufficient headroom declines before advancing.
+- Both targeted public cursor tests passed with aliasing, delete and reinsert, clear, quota pressure, widening and exhaustion. The device comparison pinned at 1ff19cc4e predates this change.
