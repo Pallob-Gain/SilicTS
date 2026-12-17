@@ -2056,8 +2056,10 @@ impl Read {
             let Channel { pc, receiver, destination, .. } = *channel;
             let copy = copy_pc(channel);
             let V { opcode: 3 | 38, a: dst, b: source, c: 0 } = op(copy) else { return None };
-            if dst != receiver || ignored == source || !a.dirty_at[copy].is_empty()
-                || !matches!(a.kinds[receiver + 1], Kind::Primitive(5) | Kind::UInt32)
+            if dst != receiver || (ignored == source && !(machine && pc == store)) || !a.dirty_at[copy].is_empty()
+                // The unsigned extent comparison also rejects negative i32 indices.
+                || !(matches!(a.kinds[receiver + 1], Kind::Primitive(5) | Kind::UInt32)
+                    || machine && a.kinds[receiver + 1] == Kind::Primitive(6))
             { return None; }
             let mut owner = (source, None, source, copy);
             for block in &aliases {
@@ -2076,13 +2078,21 @@ impl Read {
         }
         if owners.iter().filter(|owner| owner.1.is_some()).count() != aliases.len() { return None; }
         let source = owners[0].0;
-        let result = owners.last()?.0;
+        let &(result, staged, output_root, output_copy) = owners.last()?;
+        // Register allocation can reuse the dead result of the checked store
+        // for a staging move from the stable output on each iteration. Prove
+        // both moves and isolation below before allowing this slot to change.
+        let recycled = ignored == result;
+        if recycled && (owners.iter().any(|owner| owner.2 == ignored)
+            || !matches!(op(staged?), V { opcode: 3, .. })
+            || !matches!(op(output_copy), V { opcode: 3, .. }))
+        { return None; }
         for (index, &(r, pc)) in slots.iter().enumerate() {
             if r < f.arity || r == ignored || owners.iter().any(|&(s, _, _, _)| r == s)
                 || slots[..index].iter().any(|&(s, _)| r == s) || !writes(op(pc)).contains(&Some(r))
             { return None; }
         }
-        let rebound = binds_result(f, end, ignored, result);
+        let rebound = binds_result(f, end, ignored, if recycled { output_root } else { result });
         let mut used = [false; 2];
         for block in &f.blocks {
             let pc = block.pc;
@@ -2093,7 +2103,8 @@ impl Read {
             }
             for r in writes(block.operation).into_iter().flatten() {
                 if owners.iter().any(|&(s, alias, root, _)| r == root && (start..=end).contains(&pc)
-                    || r == s && alias.is_some() && alias != Some(pc))
+                    || r == s && alias.is_some() && alias != Some(pc)
+                        && !(recycled && r == ignored && (pc < start || pc == store || pc == end + 1 && rebound)))
                     || slots.iter().any(|&(s, def)| r == s && pc != def) { return None; }
             }
             let mut invalid = false;
@@ -2101,8 +2112,13 @@ impl Read {
                 for (i, ch) in channels[..channels.len() - 1].iter().enumerate() {
                     used[i] |= r == ch.destination;
                 }
+                // The only in-loop observer of the staged output must be
+                // the copy into the store's private argument window. A
+                // post-loop read requires a dominating rebind at the exit.
                 invalid |= r == ignored && pc >= start && (!rebound || pc <= end)
-                    || owners.iter().any(|&(s, alias, _, copy)| r == s && alias.is_some() && pc != copy)
+                        && !(recycled && pc == output_copy)
+                    || owners.iter().any(|&(s, alias, _, copy)| r == s && alias.is_some() && pc != copy
+                        && !(recycled && r == ignored && (pc < start || pc > end && rebound)))
                     || channels.iter().any(|c| (r == c.receiver || r == c.receiver + 1) && pc != c.pc
                         || r == c.destination && if c.pc == store { pc != store }
                             else { !(c.pc + 1..store).contains(&pc) || !a.pure[pc] });

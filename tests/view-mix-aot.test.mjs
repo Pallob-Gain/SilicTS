@@ -67,7 +67,7 @@ function combine(left: Float32Array, right: Uint16Array) {
 	return left.map((value, i) => value + right[i]);
 }
 function bytes(left: Buffer, right: Uint8Array) {
-	const sum = (value: u8, i: i32) => value + right[i];
+	const sum = (value: u8, i: i32): u8 => value + right[i];
 	return left.map(sum);
 }
 function clamp(left: Uint8ClampedArray, right: Float32Array) {
@@ -90,7 +90,9 @@ test('ordinary view maps share the channel bound and preserve overlapping Buffer
 		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 3);
 		assert.match(ir, /%view_raw_\d+ = load i16,/);
 		assert.match(ir, /%view_raw_\d+ = load float,/);
-		assert.match(ir, /%whole_\d+ = fcmp oeq double/);
+		assert.match(ir, /%whole_\d+ = fptoui float %bounded_\d+ to i32/);
+		assert.match(ir, /%halfway_\d+ = fcmp oeq float %bounded_\d+, %middle_\d+/);
+		assert.match(ir, /%tie_up_\d+ = and i1 %halfway_\d+, %odd_\d+/);
 	}));
 
 test('a shorter captured numeric view keeps the original missing-index failure', t =>
@@ -102,7 +104,7 @@ test('a shorter captured numeric view keeps the original missing-index failure',
 	`, [], ir => {
 		assert.match(ir, /call void @uvm_aot_packed_mix\(/);
 		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 1);
-	}, 'panic: index 2.0 outside sequence of length 2'));
+	}, 'panic: index 2 outside sequence of length 2'));
 
 test('a short captured packed channel fails on its first missing index', t =>
 	compareTyped(t, zip + `
@@ -112,4 +114,4 @@ test('a short captured packed channel fails on its first missing index', t =>
 	`, [], ir => {
 		assert.match(ir, /call void @uvm_aot_packed_mix\(/);
 		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 1);
-	}, 'panic: index 4.0 outside sequence of length 4'));
+	}, 'panic: index 4 outside sequence of length 4'));

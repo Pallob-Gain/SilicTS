@@ -4374,3 +4374,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Let an immutable entry check establish an exact kernel input tag inside the local proof. Recognize staged nullable reads without moving a trap or repeating a getter. Only follow a constructor prototype marker through uninterrupted copies of literal undefined in the same basic block.
 - Reran register, retained-layout, inheritance, signature and typed-read cases including verifier mutations, budgets and trap positions. Reviewed the scalar proof and constructor controls on the host.
+
+### Array transform windows (2026-12-17)
+
+- Recognize the i32 map counter through an unsigned extent guard. Follow a recycled store-result slot only through both isolated staging moves and a stable output root. Require a dominating rebind for later reads.
+- Check data windows for six eligible maps and explicit transforms, minimum shared extents, the first missing index and exact store PC, overlapping writes, float ties and four distinct reducer lanes. Host IR and interpreter probes preceded the release parity checks.

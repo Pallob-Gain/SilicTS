@@ -68,11 +68,16 @@ test('fixed typed map pins independent source and result, preserving conversion 
 		'guarded 3,4,5 0,3,4',
 		'mutation 2,8,4 1,7,3',
 	], ir => {
-		assert.equal((ir.match(/call ptr @uvm_aot_packed_window\(/g) ?? []).length, 3);
+		// Six pure maps acquire the input and output together. A caught,
+		// branching or mutating loop must still take the checked path.
+		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 6);
+		assert.equal((ir.match(/%view_raw_\d+ = load \w+, ptr %view_ptr_\d+, align 1/g) ?? []).length, 6);
 		assert.equal((ir.match(/%write_ptr_\d+ = getelementptr/g) ?? []).length, 6);
 		assert.match(ir, /store float %write_in_/);
 		assert.match(ir, /store i64 %write_in_/);
-		assert.match(ir, /%whole_\d+ = fcmp oeq double/);
+		assert.match(ir, /%whole_(\d+) = fptoui float %bounded_\1 to i32/);
+		assert.match(ir, /%tie_up_(\d+) = and i1 %halfway_\1, %odd_\1/);
+		assert.match(ir, /store i8 %byte_out_\d+, ptr %write_ptr_/);
 	}));
 
 test('manual u32 transforms borrow immutable views and preserve aliasing and checked bounds', t =>
@@ -106,8 +111,9 @@ test('manual u32 transforms borrow immutable views and preserve aliasing and che
 		console.log(shortOutput().join(','));
 	`, ['2,4,6,8 10','2,4,8,16 15','3,6'], ir => {
 		assert.match(ir, /load float, ptr %packed_addr_/);
-		assert.match(ir, /store float %write_in_/);
-		assert.match(ir, /%byte_inside_\d+ = icmp ult i32/);
+		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 3);
+		assert.equal((ir.match(/store float %write_in_/g) ?? []).length, 3);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 3);
 	}));
 
 test('a packed transform checks output bounds independently after its first store', t =>
@@ -119,7 +125,18 @@ test('a packed transform checks output bounds independently after its first stor
 			return out;
 		}
 		console.log(shortOutput().join(','));
-	`, [], ir => {
+	`, [], (ir, failure) => {
 		assert.match(ir, /store float %write_in_/);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 2);
+		// The identical indices can share a comparison only if the pinned
+		// extent is min(input.length, output.length). A miss still reaches
+		// both checked instructions, and reports the store's actual PC.
+		const bounds = /%output_shorter_(\d+) = icmp ult i32 %len_\1, %len_(\d+)\s+%mix_limit_\1 = select i1 %output_shorter_\1, i32 %len_\1, i32 %len_\2\s+store i32 %mix_limit_\1, ptr %byte_len_\2/.exec(ir);
+		assert.ok(bounds, 'both channels constrain the transform extent');
+		const [, store, read] = bounds;
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 1);
+		for (const pc of [read, store]) {
+			assert.ok(ir.includes('br i1 %byte_inside_' + read + ', label %byte_load_' + pc + ', label %byte_checked_' + pc));
+		}
+		assert.equal(failure.function, 'shortOutput');
+		assert.equal(failure.pc, Number(store));
 	}, 'panic: index 2.0 outside sequence of length 2'));

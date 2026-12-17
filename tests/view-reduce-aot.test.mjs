@@ -2,7 +2,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
-import { splitIntegerVersions } from '../tools/aot-integer-loops.mjs';
 
 const fixture = `
 function sum(input: PackedArray<f32>) {
@@ -49,17 +48,18 @@ test('fixed seeded reductions keep exact accumulators, offsets, order and fallba
 		'fallback 6 6 12 1,8,3',
 		'TypeError',
 	], full => {
-		// weighted's counted loop has a guarded integer version (AOT ABI v9,
-		// "Integer loop versions"): its preheader queries the byte window once
-		// to prove the view kind, and its integer copy keeps the loop's own
-		// window read. The binary64 lowering keeps the shape checked below.
-		const { binary64: ir, preheaders, copies } = splitIntegerVersions(full);
-		assert.equal((preheaders.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 1);
-		assert.equal((copies.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 1);
-		assert.equal((ir.match(/call ptr @uvm_aot_packed_window\(/g) ?? []).length, 2);
-		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 1);
-		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 1);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ne i32 %byte_limit_/g) ?? []).length, 4);
-		assert.match(ir, /load float, ptr %packed_addr_/);
-		assert.match(ir, /load i64, ptr %packed_addr_/);
+		// UVM40 fixes the accumulator and indexing widths at compile time.
+		// Each eligible reducer acquires one window and guards its own load.
+		const loops = full.split(/define i32 @uvm_aot_fn_\d+\(ptr %ctx\)/)
+			.map(part => part.split('\n}')[0]).filter(body => body.includes('call ptr @uvm_aot_machine_view_window('));
+		assert.equal(loops.length, 4);
+		for (const [kind, llvm] of [[9, 'float'], [7, 'i64'], [1, 'i8'], [10, 'double']]) {
+			const loop = loops.find(body => new RegExp('@uvm_aot_machine_view_window\\(ptr %ctx, i32 \\d+, i32 ' + kind + ',').test(body));
+			assert.ok(loop, llvm);
+			assert.equal(loop.match(/call ptr @uvm_aot_machine_view_window\(/g).length, 1);
+			assert.match(loop, /%byte_inside_\d+ = icmp ult i32 %byte_index_\d+, %byte_limit_/);
+			assert.ok(loop.includes('load ' + llvm + ', ptr %packed_addr_'));
+			if (kind === 1) assert.match(loop, / = mul i32 /);
+			if (kind === 7) assert.match(loop, / = add i64 /);
+		}
 	}));
