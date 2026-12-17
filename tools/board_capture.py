@@ -118,7 +118,9 @@ class Session:
         self.script = [script_item(item) for item in script]
         self.waiting_for_profile = bool(self.period and self.duration and not self.script)
         self.start = None if self.script or self.waiting_for_profile else 0
-        self.snapshot_at = 0.5
+        # USB can enumerate while the ROM is still printing boot messages.
+        # Arm the reset guard only when requesting a fresh snapshot.
+        self.snapshot_at = min(2.0, self.timeout / 2)
         self.profile_at = 1.0 if self.waiting_for_profile else 0
         self.profile_pending = False
         self.ending = False
@@ -154,6 +156,8 @@ class Session:
                 row = self.rows.setdefault(int(number), set())
                 require(name not in row, 'duplicate benchmark sample')
                 row.add(name)
+        if self.confirm and b'USB console ready' in line:
+            self.snapshot_at = now
         if self.waiting_for_profile and b'USB console ready' in line:
             self.profile_at = now
         if self.profile_pending and b'Physical memory bytes:' in line:

@@ -4395,3 +4395,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Reuse high-bit detection across plain JSON strings and UTF-8 groups. Preserve delimiter/control detection and validate adjacent byte pairs and Unicode decoding against the reference.
 - Require the SNTP timeout to preserve the input type through checked narrowing, with int as the default. The focused SDK migration test passes.
+
+### ES3C28P diagnostics and restoration (2026-12-17)
+
+- The first device run reached profiling, where a workload with no Buffer reads omitted four mandatory rows. Always emit the complete counter schema in profiling builds. Keep missing or contradictory rows invalid.
+- Wait for the USB console banner or a bounded fallback before requesting a fresh Display snapshot. Boot text had triggered the reset guard after a premature request. The Display image was confirmed separately on COM46. Preserve CRC, reset and label checks.
+- The nine capture tests, two profile analyzer tests and 51 Rust Buffer/profile checks passed.

@@ -300,7 +300,7 @@ fn buffer_scalar_respects_checked_indices_and_modern_missing_values() {
             #[cfg(feature = "profiling")]
             assert_eq!(machine.native.profiler.buffer_reads.rows()
                 .map(|(name, n, samples, _)| (name, n, samples)).collect::<Vec<_>>(),
-                [("register", 1, 1), ("general", 4, 1)]);
+                [("index", 0, 0), ("data-view", 0, 0), ("register", 1, 1), ("general", 4, 1)]);
         });
     }
 }

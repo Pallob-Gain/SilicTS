@@ -141,6 +141,20 @@ class BoardCaptureTests(unittest.TestCase):
         self.assertEqual(raw, snapshot)
         self.assertEqual(port.sent, [b'snapshot\n'])
 
+    def test_restore_waits_for_the_console_before_arming_the_reset_guard(self):
+        job = {'timeoutSec': 45, 'confirm': ['Tap here', 'Reset count', 'Brightness']}
+        banner = b'SilicTS ESP32-S3 firmware: USB console ready (snapshot)\n'
+        port = Port([b''] * 13 + [b'cpu_start: Pro cpu start user code\n', banner])
+        port.responses[b'snapshot\n'] = [frame(b'Tap here Reset count Brightness')]
+        _, events = capture(port, job)
+        sends = [event['ms'] for event in events if event['event'] == 'send']
+        self.assertEqual(len(sends), 1)
+        self.assertGreaterEqual(sends[0], 750)
+        port = Port([banner])
+        port.responses[b'snapshot\n'] = [banner]
+        with self.assertRaisesRegex(kit.CaptureError, 'reset'):
+            capture(port, job)
+
     def test_initial_periodic_profile_survives_boot_and_one_lost_request(self):
         job = {'timeoutSec': 92, 'durationSec': 32, 'profileIntervalMs': 5000}
         ready = b'SilicTS ESP32-S3 firmware: USB console ready (profile)\n'

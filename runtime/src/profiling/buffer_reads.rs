@@ -55,11 +55,12 @@ impl BufferReads {
         }
     }
 
+    // The board protocol has a fixed row per path, including unused paths.
+    // This distinguishes a valid zero count from a lost serial line.
     pub(crate) fn rows(&self) -> impl Iterator<Item = (&'static str, u64, u64, [u64; 3])> + '_ {
         PATHS
             .into_iter()
             .zip(&self.0)
-            .filter(|(_, counter)| counter.calls != 0)
             .map(|(path, c)| (path, c.calls, c.samples, c.elapsed))
     }
 }
@@ -92,8 +93,11 @@ mod tests {
             .rows()
             .map(|(key, calls, n, _)| (key, calls, n))
             .collect::<Vec<_>>();
-        assert_eq!(counts, [("data-view", 129, 3), ("register", 1, 0)]);
+        assert_eq!(counts, [("index", 0, 0), ("data-view", 129, 3), ("register", 1, 0), ("general", 0, 0)]);
         profile.reset();
-        assert_eq!(profile.buffer_reads.rows().count(), 0);
+        assert_eq!(
+            profile.buffer_reads.rows().collect::<Vec<_>>(),
+            super::PATHS.map(|path| (path, 0, 0, [0; 3])),
+        );
     }
 }
