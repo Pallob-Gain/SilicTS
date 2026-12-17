@@ -411,8 +411,12 @@ test('--no-prune keeps every class and member', () => {
 
 // The example's private config.ts is replaced by its committed template.
 const example = (name, entry = 'main.tsx') => {
-	const directory = join(root, 'examples', name), template = join(directory, 'config.example.ts');
-	return { file: join(directory, entry), files: fs.existsSync(template) ? { './config.ts': fs.readFileSync(template, 'utf8') } : {} };
+	const directory = join(root, 'examples', name);
+	// UDP shares its settings with wifi-server. Always resolve the import
+	// against the checked-in template, including on a clean checkout.
+	const settings = name === 'udp' ? '../wifi-server/config' : './config';
+	const template = join(directory, settings + '.example.ts');
+	return { file: join(directory, entry), files: fs.existsSync(template) ? { [settings + '.ts']: fs.readFileSync(template, 'utf8') } : {} };
 };
 
 test('voice assistant keeps members reachable through unproved keys and drops the unreachable TLS Server', () => {

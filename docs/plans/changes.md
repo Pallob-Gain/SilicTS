@@ -4426,3 +4426,7 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Fixed continuations can omit writeback of the original sample after copying a verified clock result into another scalar. Preserve managed consumers, errors, pre-call state, live copies, re-entry and the dual-budget path.
 - Four focused Rust IR tests passed. Re-emitting the frozen package inputs for Xtensa kept all 6 async and 30 extended clock calls while reducing static primitive writebacks from 41 to 35 and 70 to 61. The main image retained its 53 clock calls and 107 writebacks. These counts describe generated IR, not device timings.
+
+### Clean checkout pruning (2026-12-17)
+
+- Supply the public Wi-Fi Server template for the UDP example in the typeflow comparison. The clean-checkout test now compiles every example in the pruning matrix without local credentials.
