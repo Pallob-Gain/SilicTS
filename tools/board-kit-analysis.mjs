@@ -232,6 +232,16 @@ export function renderReport(report) {
 				lines.push('| ' + name + ' | ' + key + ' | ' + fmt(row.median) + ' |');
 		}
 	}
+	if (Object.keys(report.workloadMemory ?? {}).length) {
+		lines.push('', '## Workload memory', '', 'Free bytes, control → candidate. PSRAM minima use periodic samples. These profiles do not measure touch latency.',
+			'', '| Workload | Internal minimum | Main stack minimum | Sampled PSRAM minimum | Final internal |',
+			'|---|---:|---:|---:|---:|');
+		for (const [name, { control, candidate }] of Object.entries(report.workloadMemory)) {
+			const cells = ['minInternalFree', 'minStackFree', 'minSampledPsramFree', 'finalInternalFree']
+				.map(key => pair(control[key], candidate[key]));
+			lines.push('| ' + name + ' | ' + cells.join(' | ') + ' |');
+		}
+	}
 	if (Object.keys(report.diagnostics ?? {}).length) {
 		lines.push('', '## Diagnostic builds', '', 'These captures are excluded from the speed comparisons.');
 		for (const [name, p] of Object.entries(report.diagnostics)) {

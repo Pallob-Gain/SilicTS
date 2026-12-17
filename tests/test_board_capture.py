@@ -141,6 +141,33 @@ class BoardCaptureTests(unittest.TestCase):
         self.assertEqual(raw, snapshot)
         self.assertEqual(port.sent, [b'snapshot\n'])
 
+    def test_initial_periodic_profile_survives_boot_and_one_lost_request(self):
+        job = {'timeoutSec': 92, 'durationSec': 32, 'profileIntervalMs': 5000}
+        ready = b'SilicTS ESP32-S3 firmware: USB console ready (profile)\n'
+        reply = b'console.info: Physical memory bytes: internal_free=5000\n'
+
+        class BootingPort(Port):
+            def write(self, payload):
+                # The port can accept a write before the application receives it.
+                result = super().write(payload)
+                self.responses[b'profile\n'] = [reply]
+                return result
+
+        port = BootingPort([ready[:20], ready[20:]])
+        raw, events = capture(port, job)
+        sends = [event['ms'] for event in events if event['event'] == 'send']
+        self.assertGreaterEqual(sends[0], 100)
+        self.assertGreaterEqual(sends[-1] - sends[1], 32000)
+        self.assertEqual(raw.count(reply), 8)  # Initial, six intervals and final.
+        self.assertEqual(port.sent, [b'profile\n'] * 9)
+
+        # Opening after the boot banner must work too, but silence cannot pass.
+        late = Port()
+        late.responses[b'profile\n'] = [reply]
+        self.assertEqual(capture(late, job)[0].count(reply), 8)
+        with self.assertRaisesRegex(kit.CaptureError, 'timed out'):
+            capture(Port([ready]), job)
+
     def test_script_and_periodic_profile(self):
         job = {'timeoutSec': 3, 'durationSec': .8, 'profileIntervalMs': 400,
                'script': [{'at': 'ready', 'send': 'click 7', 'repeat': 2, 'intervalMs': 150}]}

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 import { compileFile } from '../compiler/index.mjs';
-import { ownershipParity, plan } from '../tools/board-kit.mjs';
+import { analyze, ownershipParity, plan } from '../tools/board-kit.mjs';
 import { imageEnvironment, ownershipSource, root, sha256, validateManifest } from '../tools/board-kit-images.mjs';
 import { analyzeControl, controlJob } from '../tools/board-kit-controls.mjs';
 
@@ -40,7 +40,16 @@ test('ownership trial isolates the compiler, control images, Display restore and
 		{ ...trial, emitterSha256: 'bad' }, { ...trial, packageSha256: sha256('other package') }]) {
 		assert.throws(() => validateManifest({ ...m, ownershipAudit }, spec), /ownership trial/);
 	}
-	assert.throws(() => validateManifest(m, images.get('extended-control')), /Unexpected ownership/);
+	const production = { policy: 'checked-receiver-loans-v2', proof: trial.proof,
+		emitterSha256: trial.emitterSha256, deviceSha256: sha256('device') };
+	for (const image of images.values()) {
+		if (image === spec) continue;
+		const regular = { ...m, testMode: !!image.testMode, ownershipAudit: undefined };
+		validateManifest(regular, image);
+		for (const ownershipAudit of [trial, production, null]) {
+			assert.throws(() => validateManifest({ ...regular, ownershipAudit }, image), /Unexpected ownership/);
+		}
+	}
 	assert.throws(() => plan({ ...c, board: { port: 'COM8', profile: 'uvm-esp32s3-reference' } }), /ES3C28P/);
 	assert.throws(() => plan({ ...c, suites: [{ ...c.suites[0], source: ownershipSource }] }), /standalone/);
 });
@@ -83,7 +92,8 @@ test('parity requires the live capture and an unmodified, successful, restored s
 	const dir = mkdtempSync(join(tmpdir(), 'silicts-ownership-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const c = config();
-	const { batches: [batch], images, probes: [job] } = plan(c);
+	c.workloads = [{ name: 'widgets', source: 'examples/widgets/main.ts', durationSec: 3, profileIntervalMs: 1000 }];
+	const { batches: [batch], images, probes: [job], workloads: [work] } = plan(c);
 	const seal = { config: sha256(JSON.stringify(c)), images: {}, restored: false,
 		drift: { historical: { passed: true }, repeat: { passed: true } } };
 	const save = (id, value) => writeFileSync(join(dir, id + '.json'), JSON.stringify(value));
@@ -98,11 +108,19 @@ test('parity requires the live capture and an unmodified, successful, restored s
 			'BENCH ' + (r + 1) + ' sample ' + (i === 0 || i === 3 ? 2 : 1) + '\nBENCH ' + (r + 1) + ' round-ms 3\n').join('')));
 	}
 	const bytes = fixture();
+	const snapshots = Buffer.from('console.info: Physical memory bytes: internal_free=80 largest=50 minimum=69 psram_free=640 main_stack_min_free=36\r\n' +
+		'console.info: Physical memory bytes: internal_free=88 largest=48 minimum=61 psram_free=688 main_stack_min_free=31\r\n');
+	for (const [i, name] of work.images.entries()) record(work.name + '-' + i, name, snapshots);
 	const image = Object.assign(record(job.id, job.name, bytes), { package: sha256('package'), ownershipAudit: trial });
 	save('session', seal);
 	assert.throws(() => ownershipParity(c, dir, image, bytes), /Unconfirmed/);
 	seal.restored = true;
 	save('session', seal);
+	assert.deepEqual(analyze(c, dir).workloadMemory.widgets.candidate,
+		{ samples: 2, minInternalFree: 61, minStackFree: 31, minSampledPsramFree: 640, finalInternalFree: 88 });
+	writeFileSync(join(dir, 'widgets-1.bin'), 'tampered');
+	assert.throws(() => ownershipParity(c, dir, image, bytes), /Capture changed/);
+	writeFileSync(join(dir, 'widgets-1.bin'), snapshots);
 	assert.deepEqual(ownershipParity(c, dir, image, bytes), { proof: trial.proof, emitterSha256: trial.emitterSha256,
 		packageSha256: image.package, capture: bytes.toString('utf8'), restored: true });
 	assert.throws(() => ownershipParity(c, dir, image, Buffer.from('changed')), /live capture/);

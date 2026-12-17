@@ -32,6 +32,27 @@ function counter(text) {
 	return value;
 }
 
+function physicalMemory(line) {
+	const match = /^Physical memory bytes: internal_free=(\d+) largest=(\d+) minimum=(\d+) psram_free=(\d+) main_stack_min_free=(\d+)\r?$/m.exec(line);
+	check(match);
+	const [free, largest, minimum, psramFree, stackFree] = match.slice(1).map(counter);
+	check(minimum <= free && largest <= free);
+	return { free, largest, minimum, psramFree, stackFree };
+}
+
+// Heap minimum and stack watermark are measured by the device. PSRAM
+// has no watermark in this protocol, so report only observed samples.
+export function workloadMemory(bytes) {
+	const text = Buffer.from(bytes).toString('utf8');
+	check(!/console\.error|uncaught|profile counters reset/i.test(text));
+	const rows = text.split(/\r?\n/).filter(line => line.includes('Physical memory bytes:'))
+		.map(line => physicalMemory(line.slice(line.indexOf('Physical memory bytes:'))));
+	check(rows.length >= 2);
+	const min = key => rows.reduce((n, row) => Math.min(n, row[key]), Infinity);
+	return { samples: rows.length, minInternalFree: min('minimum'), minStackFree: min('stackFree'),
+		minSampledPsramFree: min('psramFree'), finalInternalFree: rows.at(-1).free };
+}
+
 export function analyzeProfile(bytes, entry) {
 	const job = diagnosticJob(entry);
 	const text = Buffer.from(bytes).toString('utf8');
@@ -44,12 +65,7 @@ export function analyzeProfile(bytes, entry) {
 	// Validate the complete rounds, without using their times for speed comparisons.
 	parseCapture(bytes, { name: entry, final: after.trim(), cases: entry === 'async-controls' ? ['async-alternating-us', lastCase[entry]] : [lastCase[entry]] });
 	const result = { outcomes: {}, phases: {}, buffers: {} };
-	const physical = /^Physical memory bytes: internal_free=(\d+) largest=(\d+) minimum=(\d+) psram_free=(\d+) main_stack_min_free=(\d+)\r?$/m;
-	const match = physical.exec(text.slice(memory));
-	check(match);
-	const [free, largest, minimum, psramFree, stackFree] = match.slice(1).map(counter);
-	check(minimum <= free);
-	result.memory = { free, largest, minimum, psramFree, stackFree };
+	result.memory = physicalMemory(text.slice(memory));
 	const lines = text.split(/\r?\n/).filter(line => line.includes('Await ') || line.includes('Buffer path='));
 	let row = 0;
 	for (const path of paths) {

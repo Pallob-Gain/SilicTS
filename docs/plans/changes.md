@@ -4267,3 +4267,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Adjust both linked metadata offsets on the host after expanding constant strings. A regression case constructs the same metadata as the firmware and exercises a nonempty resource.
 - Keep the adjacent kind check for packed reads during numeric inference. Update the Rust integration fixtures for verified UVM40, exact integer results and guarded numeric loops.
 - Rechecked the Rust failures from the combined run and the 32 fixed-image cases. Device linking, the JavaScript run and the board comparison remain separate checks.
+
+### Board audit and workload capture checks (2026-12-16)
+
+- Reject a mismatched ownership receipt or workload capture before using it as board evidence. Retain the first periodic profile report and record minimum sampled internal RAM, PSRAM and stack headroom alongside the timings.
+- The focused host and Python capture checks passed. The ES3C28P benchmark linked and passed image verification at 51e0e0710. A full paired device session is still required on the final revision.

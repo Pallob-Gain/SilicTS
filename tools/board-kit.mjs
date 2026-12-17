@@ -10,7 +10,7 @@ import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, comp
 import { allowed, buildImage, checkImage, createFolder, existing, key, output, ownershipSource, readJson, requireKit,
 	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
 import { analyzeControl, controlJob } from './board-kit-controls.mjs';
-import { analyzeProfile, diagnosticJob } from './board-kit-profile.mjs';
+import { analyzeProfile, diagnosticJob, workloadMemory } from './board-kit-profile.mjs';
 import { uploadFirmware } from './upload-firmware.mjs';
 import { withHostLock } from './host-lock.mjs';
 import { decodeOutput } from './protocol.mjs';
@@ -137,7 +137,7 @@ function verifiedRun(dir, id, spec) {
 }
 
 export function analyze(config, dir) {
-	const { images, batches, probes } = plan(config);
+	const { images, batches, probes, workloads } = plan(config);
 	const data = Object.create(null), records = new Map();
 	const seal = readJson(existing(dir, 'session.json'));
 	requireKit(seal.drift?.historical?.passed === true && seal.drift?.repeat?.passed === true, 'Missing control checks');
@@ -163,6 +163,16 @@ export function analyze(config, dir) {
 	}
 	report.drift = seal.drift;
 	report.diagnostics = {};
+	report.workloadMemory = Object.create(null);
+	for (const work of workloads) {
+		const pair = selectedImages(work, work.capture).map(({ name, id }) => {
+			const { bytes, record } = verifiedRun(dir, id, images.get(name));
+			requireKit(seal.images[name].binary === record.binary, 'Workload capture belongs to another image');
+			return work.capture.profileIntervalMs ? workloadMemory(bytes) : undefined;
+		});
+		if (work.capture.profileIntervalMs)
+			report.workloadMemory[work.name] = { control: pair[0], candidate: pair[1] };
+	}
 	report.controls = {};
 	for (const { name, id, entry, standalone } of probes) {
 		const { bytes, record } = verifiedRun(dir, id, images.get(name));

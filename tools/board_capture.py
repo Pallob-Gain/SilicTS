@@ -116,9 +116,10 @@ class Session:
         script = job.get('script', [])
         require(isinstance(script, list) and (not self.confirm or not (script or self.period)))
         self.script = [script_item(item) for item in script]
-        self.start = None if self.script else 0
+        self.waiting_for_profile = bool(self.period and self.duration and not self.script)
+        self.start = None if self.script or self.waiting_for_profile else 0
         self.snapshot_at = 0.5
-        self.profile_at = 0
+        self.profile_at = 1.0 if self.waiting_for_profile else 0
         self.profile_pending = False
         self.ending = False
         self.complete = False
@@ -153,8 +154,15 @@ class Session:
                 row = self.rows.setdefault(int(number), set())
                 require(name not in row, 'duplicate benchmark sample')
                 row.add(name)
-        if b'Physical memory bytes:' in line:
+        if self.waiting_for_profile and b'USB console ready' in line:
+            self.profile_at = now
+        if self.profile_pending and b'Physical memory bytes:' in line:
             self.profile_pending = False
+            if self.waiting_for_profile:
+                self.waiting_for_profile = False
+                self.start = now
+                self.profile_at = now + self.period
+                self.active = True
         for item in self.script:
             if item['next'] is None and item['at'] in line:
                 self.active = True
@@ -210,6 +218,12 @@ class Session:
             send('snapshot')
             self.snapshot_at = now + 1
             self.active = True
+        # USB can accept writes before startup. Probe after the banner or
+        # one second if already booted. Only the initial read is retryable.
+        if self.waiting_for_profile and now >= self.profile_at:
+            send('profile')
+            self.profile_pending = True
+            self.profile_at = now + max(1.0, self.period)
         if self.start is None:
             return
         for item in self.script:

@@ -88,7 +88,7 @@ export function validateManifest(m, spec) {
 			audit.packageSha256 === m.packageSha256 &&
 			/^[0-9a-f]{64}$/.test(audit.proof) && /^[0-9a-f]{64}$/.test(audit.emitterSha256),
 			'Missing audited ownership trial');
-	} else requireKit(!m.ownershipAudit?.trial, 'Unexpected ownership trial');
+	} else requireKit(m.ownershipAudit === undefined, 'Unexpected ownership audit outside the dedicated trial');
 }
 
 export async function imageRecord(folder, spec) {
