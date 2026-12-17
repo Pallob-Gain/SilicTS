@@ -6,9 +6,9 @@ export interface Touch { readonly __touch: unique symbol }
 export interface TouchI2cConnection {
 	bus: I2cBus;
 	/** Omitted address uses the selected driver's default (FT6336G: 0x38). */
-	address?: number;
-	reset?: number;
-	interrupt?: number;
+	address?: u8;
+	reset?: u8;
+	interrupt?: u8;
 }
 /** Physical sensor calibration, independent of LCD mounting corrections. */
 export interface TouchOrientation {

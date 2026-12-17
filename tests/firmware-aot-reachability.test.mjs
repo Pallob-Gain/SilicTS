@@ -54,7 +54,7 @@ test('a dead direct-only cycle cannot justify retaining either body or its class
 	// The global list of incoming edges is complete, but neither caller
 	// is reachable from a real registration entry.
 	assert.equal(validateFirmwareNativeDispatch('fast-only', 'aot', {
-		llvm, registration, symbols, packageVersion: 38, aotAbiVersion: 10, legacyLowering: false,
+		llvm, registration, symbols, packageVersion: 39, aotAbiVersion: 10, legacyLowering: false,
 		directCallsOnly: [1, 2],
 	}), 'fast-only');
 	assert.throws(() => validateLinkedAotReachability(llvm, registration, symbols), /unreachable.*uvm_aot_fn_1/);

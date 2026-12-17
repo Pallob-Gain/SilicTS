@@ -76,11 +76,10 @@ function throwSourceDiagnostics(diagnostics) {
 	}).join('\n'));
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion, numerics, sdkDirectory: directory,
+export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
 	projectRoot, numericWarnings, warningsAsErrors } = {}) {
-	const machine = packageVersion === MACHINE_PACKAGE_VERSION && numerics === 'machine' && directory !== undefined;
-	if (!machine && packageVersion !== undefined && packageVersion !== 37 && packageVersion !== 38)
-		throw new Error('packageVersion must be 37 or 38');
+	if (packageVersion !== MACHINE_PACKAGE_VERSION)
+		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
 	fileName = path.resolve(fileName);
 	const libraries = compilerLibraries(fileName);
@@ -88,18 +87,21 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	if (catalog.generated) {
 		for (const binding of libraries.natives) binding.source = catalog.source(binding.source);
 	}
+	// Resolve widget types lazily. Their Canvas import must not pull in the
+	// Canvas implementation for programs without a GUI.
+	const widgets = path.join(sdkDirectory, 'widgets/index.d.ts');
 	const sourceModules = { ...catalog.sourceModules, ...libraries.modules };
 	let virtualFiles = new Map(Object.entries(files).map(([name, text]) => [path.resolve(path.dirname(fileName), name), text]));
 	virtualFiles.set(fileName, source);
 	rejectTrustedOverrides(virtualFiles, sdkDirectory);
-	const nativeProjections = machine ? new Map() : undefined;
-	if (machine) virtualFiles = machineLibraryFiles(libraries.project, virtualFiles, nativeProjections);
+	const nativeProjections = new Map();
+	virtualFiles = machineLibraryFiles(libraries.project, virtualFiles, nativeProjections);
 	const options = { strict: true, noImplicitOverride: true, noImplicitReturns: true, exactOptionalPropertyTypes: true,
 		noEmit: true, allowJs: true, checkJs: true, maxNodeModuleJsDepth: 32, target: ts.ScriptTarget.ES2022,
 		module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
 		moduleDetection: ts.ModuleDetectionKind.Force,
 		jsx: ts.JsxEmit.Preserve, types: [], noLib: true, skipLibCheck: false,
-		paths: Object.fromEntries(Object.entries(sourceModules).map(([name, file]) => [name, [file]])) };
+		paths: Object.fromEntries(Object.entries({ ...sourceModules, '@silicts/widgets': widgets, '@uvm/widgets': widgets }).map(([name, file]) => [name, [file]])) };
 	const host = ts.createCompilerHost(options);
 	const originalGetSourceFile = host.getSourceFile.bind(host);
 	const originalReadFile = host.readFile.bind(host);
@@ -126,17 +128,16 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 				name.toLowerCase().endsWith('.tsx') ? ts.ScriptKind.TSX : /\.jsx$/i.test(name) ? ts.ScriptKind.JSX : /\.(m?js)$/i.test(name) ? ts.ScriptKind.JS : ts.ScriptKind.TS)
 			: originalGetSourceFile(name, languageVersion, onError, shouldCreateNewSourceFile);
 	installExceptionTypeProjection(host);
-	if (numerics === 'machine') installMachineDeclarations(host, sdkDirectory);
+	installMachineDeclarations(host, sdkDirectory);
 	// The machine SDK imports implementation files from native declaration
 	// modules. Root the globals and resolve each dependency through its import.
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>
-		!machine || path.dirname(path.resolve(file)) === sdkDirectory ||
+		path.dirname(path.resolve(file)) === sdkDirectory ||
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
 	const diagnostics = ts.getPreEmitDiagnostics(program);
-	// Keep semantic errors from TypeScript. In the isolated N1 preview
-	// include the corresponding machine diagnostics in the same report.
-	if (diagnostics.length && (!catalog.generated || program.getSyntacticDiagnostics().length))
+	// Include machine diagnostics alongside TypeScript semantic errors.
+	if (diagnostics.length && program.getSyntacticDiagnostics().length)
 		throwSourceDiagnostics(diagnostics);
 	const sourceFile = program.getSourceFile(fileName);
 	const legacy = !isHtmlSource(source) && fileName.toLowerCase().endsWith('.tsx') && sourceFile.statements.some(statement =>
@@ -151,49 +152,36 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		...compiler.sdk.methods.keys(), ...compiler.sdk.callbacks.keys(), ...compiler.sdk.nativeMethods.keys()];
 	compiler.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics, nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
 	const pointer = compiler.profile.chip === 'desktop' ? hostWordBits() : 32;
-	const report = catalog.generated && machineReport(program, catalog, compiler.builtins, fileName, {
+	const report = machineReport(program, catalog, compiler.builtins, fileName, {
 		projectRoot, pointer,
 		softwareDouble: compiler.profile.chip !== 'desktop',
 		...(numericWarnings !== undefined ? { numericWarnings } : {}),
 		...(warningsAsErrors !== undefined ? { warningsAsErrors } : {}),
 	});
 	const numeric = report?.diagnostics ?? [];
+	if (!report?.kinds) {
+		if (numeric.length) throwSourceDiagnostics([...diagnostics, ...numeric]);
+		throw new Error('UVM39 requires the SilicTS numeric declarations');
+	}
 	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
-		numerics, machineReport: machine ? report : undefined,
-		machineConsole: machine ? node => compiler.consoleKind(node) : undefined,
+		numerics, machineReport: report,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
 	for (const diagnostic of numeric)
 		if (diagnostic.category === ts.DiagnosticCategory.Error) soundDiagnostics.push(diagnostic);
 	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
-	if (machine) {
-		if (!report?.kinds) throw new Error('UVM39 preview requires the generated machine SDK');
-		compiler.machine = new NumericEmission(report, pointer);
-		if (report.adapters.size) compiler.numericAdapters = new NumericAdapters(compiler, report.adapters);
-		compiler.minimumVersion = MACHINE_PACKAGE_VERSION;
-	}
+	compiler.machine = new NumericEmission(report, pointer);
+	if (report.adapters.size) compiler.numericAdapters = new NumericAdapters(compiler, report.adapters);
+	compiler.minimumVersion = MACHINE_PACKAGE_VERSION;
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
-	// The CLI always requests the current format. Low-level callers may
-	// leave it open, so select UVM38 before register and poll analysis when
-	// the program imports the decoder or requests a concrete JSON schema.
-	const needsSchema = () => {
-		if (program.getSourceFile(path.join(sdkDirectory, 'json/index.ts'))) return true;
-		function visit(node) {
-			if (ts.isCallExpression(node) && node.typeArguments?.length &&
-				ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'parse' &&
-				compiler.builtins.isGlobal(node.expression.expression, 'JSON')) return true;
-			return ts.forEachChild(node, visit);
-		}
-		return program.getSourceFiles().some(file => !file.isDeclarationFile && visit(file));
-	};
-	compiler.packageVersion = packageVersion ?? (needsSchema() ? 38 : undefined);
+	compiler.packageVersion = packageVersion;
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
 	}
 	const binary = compiler.compile();
-	const warnings = compiler.packageVersion === 38 ? referenceCycleWarnings(compiler, sdkDirectory) : [];
+	const warnings = referenceCycleWarnings(compiler, sdkDirectory);
 	for (const d of numeric) {
 		const pos = d.file.getLineAndCharacterOfPosition(d.start);
 		warnings.push({ code: d.code, file: d.file.fileName, line: pos.line + 1, column: pos.character + 1,
@@ -556,7 +544,7 @@ class Compiler {
 			if (!attribute.initializer || !ts.isJsxExpression(attribute.initializer) || !attribute.initializer.expression)
 				this.fail(attribute, 'Widget attributes require an expression in braces');
 			const binding = ['value', 'enabled', 'visible'].includes(name);
-			const value = unwrapValue(attribute.initializer.expression, binding && this.packageVersion === 38);
+			const value = unwrapValue(attribute.initializer.expression, binding);
 			if (name === 'style') {
 				const style = this.style(value, kind, id);
 				if (kind >= 3) leafStyle = style;
@@ -818,8 +806,8 @@ class BootstrapCompiler extends Compiler {
 		this.classes = new ClassLanguage(this);
 		this.generatorLanguage = new GeneratorLanguage(this);
 		this.classes.prepare?.();
-		if (this.packageVersion === 38) {
-			for (const symbol of this.typedHeap.copiedCaptures) this.asyncLanguage.captured.delete(symbol);
+		{
+			for (const symbol of this.typedHeap?.copiedCaptures ?? []) this.asyncLanguage.captured.delete(symbol);
 			const { values, objects, reads } = moduleLiterals(this);
 			this.moduleLiterals = values;
 			this.moduleObjects = objects;
@@ -1216,7 +1204,7 @@ class BootstrapCompiler extends Compiler {
 		return true;
 	}
 	staticShape(node, seen = new Set()) {
-		node = unwrapValue(node, this.packageVersion === 38);
+		node = unwrapValue(node, true);
 		// Let startup evaluate assertions that might panic, even for unused constants.
 		if (ts.isNonNullExpression(node)) return false;
 		if(this.enumLanguage?.constantValue(node,true))return true;
@@ -1250,7 +1238,7 @@ class BootstrapCompiler extends Compiler {
 			[ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.kind);
 	}
 	staticValue(node, probe = false) {
-		node = unwrapValue(node, this.packageVersion === 38);
+		node = unwrapValue(node, true);
 		if (ts.isNonNullExpression(node)) {
 			const value = this.staticValue(node.expression, probe);
 			if (value === null || value === undefined) this.fail(node, 'A non-null assertion in static configuration cannot unwrap null or undefined');
@@ -1408,7 +1396,7 @@ class BootstrapCompiler extends Compiler {
 			if (materialize.native) return fn.callValues(OP.NATIVE_CALL, this.nativeImport(materialize.native, node), [fn.loadConstant(handle.index, node)], node);
 			const result = fn.register(node); fn.emit(OP[materialize.opcode], result, handle.index); return result;
 		}
-		return fn.loadConstant(this.staticRead(node), node);
+		return this.machine.configuration(fn, node, this.staticRead(node));
 	}
 	// The ABI controls the value actually returned by a native library.
 	// Check it independently of the declaration before trusting its kind.
@@ -1455,6 +1443,13 @@ class BootstrapCompiler extends Compiler {
 				fn.emit(opcode, fn.expression(arguments_[1]), handle.index); return fn.loadConstant(null, node);
 			}
 			const result = fn.register(node); fn.emit(opcode, result, handle.index); return result;
+		}
+		// Only the registered SDK clock can select the monotonic instruction.
+		// Read the i64 timestamp directly without a native ABI Number round trip.
+		if (binding.effect === 'clock' && binding.id === 'uvm.clock.microseconds' && binding.version === 1 && !arguments_.length) {
+			const result = fn.register(node);
+			fn.emit(OP.MONOTONIC_US, result);
+			return result;
 		}
 		const index = this.nativeImport(binding, node);
 		if (projected) return fn.callValues(OP.NATIVE_CALL, index, projected, node);
@@ -1556,7 +1551,7 @@ class BootstrapCompiler extends Compiler {
 		this.callbackContracts.validate(node);
 		const expression = unwrap(node.expression);
 		const query = this.configurationMethod(node);
-		if (query) return fn.loadConstant(this.configurationValue(query, node), node);
+		if (query) return this.machine.configuration(fn, node, this.configurationValue(query, node));
         // Exact SDK member declarations may project a managed wrapper's private
         // capability straight into a native call, avoiding dispatch/boxing frames.
         const projected = ts.isPropertyAccessExpression(expression) && this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name));
@@ -1805,7 +1800,7 @@ class FunctionCompiler {
 		// can instead be extended with just the remaining copies. Never
 		// overwrite an input or interleave copies with expression evaluation.
 		let base = values.length ? this.registers : 0, ready = 0;
-		if (values.length && this.compiler.packageVersion === 38 && !this.fixedRegisters) {
+		if (values.length && !this.fixedRegisters) {
 			const start = values[0];
 			while (ready < values.length && values[ready] === start + ready) ready++;
 			if (ready === values.length || start + ready === this.registers) base = start;
@@ -2104,6 +2099,15 @@ class FunctionCompiler {
 		if (ts.isBinaryExpression(node)) return this.binary(node);
 		this.fail(node, `Unsupported expression: ${ts.SyntaxKind[node.kind]}`);
 	}
+	// String concatenation accepts every numeric width. Format the original
+	// scalar directly, after evaluating both expressions, so u64 never passes
+	// through binary64 and side effects retain their source order.
+	concatOperand(node, value) {
+		if (!this.compiler.machine?.report.kinds.has(node)) return value;
+		const text = this.register(node);
+		this.emit(OP.TEXT, text, value);
+		return text;
+	}
 	binary(node) {
 		const collectionValue=this.compiler.collectionLanguage?.binary(this,node);
 		if(collectionValue!==undefined)return collectionValue;
@@ -2149,7 +2153,12 @@ class FunctionCompiler {
 		else if ([ts.SyntaxKind.LessThanEqualsToken, ts.SyntaxKind.GreaterThanEqualsToken].includes(kind)) opcode = OP.LE;
 		if (opcode === undefined) this.fail(node, `Unsupported binary operator ${node.operatorToken.getText()}`);
 		if (opcode !== OP.ADD && opcode !== OP.EQ) { this.assertType(node.left, 'number'); this.assertType(node.right, 'number'); }
-		const left = this.expression(node.left), right = this.expression(node.right), result = this.register(node);
+		let left = this.expression(node.left), right = this.expression(node.right);
+		if (opcode === OP.ADD && (this.compiler.checker.getTypeAtLocation(node).flags & ts.TypeFlags.StringLike)) {
+			left = this.concatOperand(node.left, left);
+			right = this.concatOperand(node.right, right);
+		}
+		const result = this.register(node);
 		this.emit(opcode, result, reverse ? right : left, reverse ? left : right);
 		if (compound.has(kind)) this.writeTarget(unwrap(node.left), result);
 		if (kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) { const inverted = this.register(node); this.emit(OP.NOT, inverted, result); return inverted; }

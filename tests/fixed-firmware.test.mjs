@@ -217,6 +217,7 @@ test('firmware verification separates generated helper calls from linked functio
 		'  ; call void @uvm_aot_comment()',
 		'  %value_1 = call i32 @uvm_aot_value_op(ptr %ctx)',
 		'  %value_2 = call i32 @uvm_aot_value_op(ptr %ctx)',
+		'  %sample = call float @uvm_machine_sin_f32(float %x)',
 		'  %fast = call fastcc double @uvm_aot_scalar_kernel_42()',
 		'  %callee = call i32 @uvm_aot_fn_2(ptr %ctx)',
 		'  tail call void @uvm_aot_account(ptr %ctx)',
@@ -225,12 +226,13 @@ test('firmware verification separates generated helper calls from linked functio
 	const symbols = [
 		'42010000 T uvm_aot_value_op', '42010004 T uvm_aot_fn_2',
 		'42010008 t uvm_aot_scalar_adapter_42', '42010010 W uvm_aot_invoke',
-		'42010014 D uvm_aot_data',
+		'42010014 D uvm_aot_data', '42010018 T uvm_machine_sin_f32',
 	].join('\r\n');
 	assert.deepEqual(firmwareAotHelpers(llvm, symbols), {
 		uvm_aot_account: { irCallSites: 1, linked: false },
 		uvm_aot_invoke: { irCallSites: 0, linked: true },
 		uvm_aot_value_op: { irCallSites: 2, linked: true },
+		uvm_machine_sin_f32: { irCallSites: 1, linked: true },
 	});
 });
 
@@ -246,7 +248,7 @@ entry:
 }
 `;
 	const validate = changes => validateFirmwareNativeDispatch('fast-only', 'aot', {
-		registration, llvm, symbols: '', packageVersion: 38, aotAbiVersion: 10, legacyLowering: false, ...changes,
+		registration, llvm, symbols: '', packageVersion: 39, aotAbiVersion: 10, legacyLowering: false, ...changes,
 	});
 	assert.equal(validate({}), 'fast-only');
 	const borrowed = registration.replace('new_with_kernels(', 'new_with_fixed_kernels(');
@@ -288,9 +290,9 @@ entry:
 	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: undefined, legacyLowering: undefined }), /metadata/);
 	for (const mask of [1, 3])
 		assert.throws(() => validate({ registration: registration.replace('typed_features(5)', 'typed_features(' + mask + ')') }), /typed features/);
-	assert.throws(() => validate({ legacyLowering: true }), /Expected AOT ABI 8/);
+	assert.throws(() => validate({ legacyLowering: true }), /machine numbers require typed AOT/);
 	assert.throws(() => validate({ legacyLowering: undefined }), /metadata/);
-	const legacy = { registration: registration.replace('.with_typed_features(5)?', ''),
+	const legacy = { packageVersion: 37, registration: registration.replace('.with_typed_features(5)?', ''),
 		llvm: llvm.replace('ABI 10', 'ABI 8').replace('; AOT feature STRINGS\n', ''), aotAbiVersion: 8, legacyLowering: true };
 	assert.equal(validate(legacy), 'fast-only');
 	assert.throws(() => validate({ ...legacy, registration }), /typed features/);

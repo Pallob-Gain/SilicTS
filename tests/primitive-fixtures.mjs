@@ -24,7 +24,7 @@ function floatingOperations():void {
 let single:f32=16777216; single+=f32(1);
 let double:f64=16777216; double+=f64(1);
 console.log('precision',single,double);
-console.log('float special',Number.isNaN(Number(f32(0)/f32(0))),Number(f32(1)/f32(-0))===-Infinity);
+console.log('float special',Number.isNaN(f32(0)/f32(0)),f32(1)/f32(-0.0)===-Infinity);
 const size:usize=usize(12); const difference:isize=isize(-3);
 console.log('sizes',size,difference);
 console.log('ordinary',16777216+1);
@@ -38,7 +38,8 @@ export const arithmeticLogs = [
 	'wide 9007199254740995 -9007199254740995',
 	'division -3 -1',
 	'min division -9223372036854775808 0',
-	'bits 15 1 -1 255',
+	// Narrow integer operands promote to int before shifting or complement.
+	'bits 15 256 -1 -1',
 	'wide bits 9223372036854775808 1',
 	'compare true true',
 	'precision 16777216 16777217',

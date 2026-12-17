@@ -50,7 +50,7 @@ fn await_reference(value: &Value) -> bool {
         Value::Heap(_) => true,
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(_) => true,
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::PrimitiveList(_) => true,
         _ => false,
     }
@@ -1389,8 +1389,7 @@ impl Machine<'_> {
                 self.native.asynchronous.timers.retain(|timer| timer.id as f64 != _id);
                 return Ok(None);
             }
-            #[cfg(not(target_os = "espidf"))]
-            48 | 49 if self.functions[self.function_id].machine_numbers => {
+            48 | 49 if crate::machine_numbers(self.functions) => {
                 let sample = if OPCODE == 48 {
                     self.native.wall_time_ms_i64()?
                 } else {
@@ -1429,8 +1428,7 @@ impl Machine<'_> {
             59 => self.promise_operation(b, c)?,
             _ => return Err("invalid async operation".into()),
         };
-        #[cfg(not(target_os = "espidf"))]
-        let value = if self.functions[self.function_id].machine_numbers && matches!(OPCODE, 46 | 51) {
+        let value = if crate::machine_numbers(self.functions) && matches!(OPCODE, 46 | 51) {
             crate::primitives::machine::result(OPCODE, b, c, value)?
         } else { value };
         Ok(Some(value))

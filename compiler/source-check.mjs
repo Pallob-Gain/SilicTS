@@ -11,7 +11,7 @@ import { hostWordBits } from './native-signatures.mjs';
 import { readNumericConfig } from './numeric-config.mjs';
 import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
 /** Type-check only; no lowering, package generation, runtime execution or board access. */
-export function checkProject(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics, sdkDirectory,
+export function checkProject(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics = 'machine', sdkDirectory,
 	entryFile, target, pointer, softwareDouble, ...policy } = {}) {
 	const catalog = selectSdk(numerics, sdkDirectory), sdk = catalog.root;
 	rejectTrustedOverrides(virtualFiles, sdk);
@@ -31,7 +31,7 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 			[key, paths.map(entry => catalog.source(path.resolve(base, entry)))]));
 		parsed.fileNames = parsed.fileNames.map(catalog.source);
 	}
-	if (catalog.generated && !sdkOnly) {
+	if (!sdkOnly) {
 		const project = installedLibraries(projectDirectory(entryFile ?? file));
 		virtualFiles = machineLibraryFiles(project, virtualFiles);
 	}
@@ -46,41 +46,36 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 		return ts.createSourceFile(name, source, version, true);
 	};
 	installExceptionTypeProjection(host);
-	if (numerics === 'machine') installMachineDeclarations(host, sdk);
+	installMachineDeclarations(host, sdk);
 	const roots = sdkOnly ? parsed.fileNames.filter(name => inSdkDirectory(sdk, name)) : parsed.fileNames;
-	// A project may list only its entry in files. In the generated SDK
-	// the primitive declarations are compiler inputs even with no imports.
-	const standard = [path.join(sdk, 'lib/silicts.d.ts')];
-	if (catalog.generated) standard.push(path.join(sdk, 'primitives.d.ts'));
+	// Projects that list only their entry still need the compiler-owned globals.
+	const standard = [path.join(sdk, 'lib/silicts.d.ts'), path.join(sdk, 'primitives.d.ts')];
 	const program = ts.createProgram([...roots, ...standard], options, host);
 	const ordinary = ts.getPreEmitDiagnostics(program);
-	if (ordinary.length && (!catalog.generated || program.getSyntacticDiagnostics().length)) return ordinary;
+	if (ordinary.length && program.getSyntacticDiagnostics().length) return ordinary;
 	const checker = program.getTypeChecker();
 	const registry = new BindingRegistry(program, checker, catalog);
 	const nativeSymbols = [...registry.natives.keys(), ...registry.resources.keys(),
 	...registry.methods.keys(), ...registry.callbacks.keys(), ...registry.nativeMethods.keys()];
 	const builtins = createBuiltinRegistry(program, { sdk, numerics, nativeSymbols, nativeTypes: registry.nativeTypes });
 	const sound = { numerics, primitiveFile: path.join(sdk, 'primitives.d.ts'), trustedIntrinsics: builtins.intrinsics };
-	// Only the generated N1 declarations have the compiler-owned int alias.
-	// Keep all existing errors until lowering and verification also use the
-	// new representation. In particular, this preview cannot authorize code.
-	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, sound);
-	if (!catalog.generated || !builtins.type('int') || sdkOnly) return diagnostics;
-	const entry = entryFile ?? roots.find(name => !inSdkDirectory(sdk, name) && !program.getSourceFile(name)?.isDeclarationFile);
-	if (!entry) return diagnostics;
-	return diagnostics.concat(machineDiagnostics(program, catalog, builtins, entry, {
-		target, pointer, softwareDouble, projectRoot: path.dirname(file), ...policy }));
+	const entry = entryFile ?? roots.find(name => !inSdkDirectory(sdk, name) && !program.getSourceFile(name)?.isDeclarationFile) ?? file;
+	const report = machineReport(program, catalog, builtins, entry, {
+		target, pointer, softwareDouble, projectRoot: path.dirname(file), ...policy });
+	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, {
+		...sound, machineReport: report?.kinds ? report : undefined,
+	});
+	return diagnostics.concat(report?.diagnostics ?? []);
 }
 
-// Both development entry points use the same configuration and target.
-// Public applications retain the current source and package rules.
 export function machineDiagnostics(...args) {
 	return machineReport(...args)?.diagnostics ?? [];
 }
 export function machineReport(program, catalog, builtins, entry, {
-	projectRoot = path.dirname(entry), target, pointer, softwareDouble, ...policy
+	projectRoot = path.dirname(ts.findConfigFile(path.dirname(entry), ts.sys.fileExists) ?? entry),
+	target, pointer, softwareDouble, ...policy
 } = {}) {
-	if (!catalog.generated || catalog.numerics !== 'machine' || !builtins.type('int')) return;
+	if (catalog.numerics !== 'machine' || !builtins.type('int')) return;
 	const settings = readNumericConfig(entry, projectRoot, policy);
 	if (settings.diagnostics.length) return { diagnostics: settings.diagnostics };
 	const desktop = (target ?? settings.target) === 'desktop';

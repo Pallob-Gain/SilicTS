@@ -200,7 +200,7 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
 }
 
 #[test]
-fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
+fn default_machine_package_registers_fixed_firmware_and_rejects_legacy_lowering() {
     let fixture = Fixture::new(&package(None));
     let mut command = Command::new("node");
     command.current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
@@ -208,7 +208,7 @@ fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
             import fs from 'node:fs';
             import {compileSource} from './compiler/index.mjs';
             fs.writeFileSync(process.argv[1], compileSource('console.log(2 + 3);',
-                {target: 'uvm-esp32s3-reference', packageVersion: 38}));
+                {target: 'uvm-esp32s3-reference'}));
         "#])
         .arg(&fixture.input);
     #[cfg(windows)]
@@ -221,11 +221,10 @@ fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
     let bytes = fs::read(&fixture.input).unwrap();
     let package = Package::from_bytes(&bytes).unwrap();
     let typed = Program::from_package(&package).unwrap();
-    let legacy = Program::from_legacy_package(&package).unwrap();
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 39);
+    assert!(package.aot_machine_numbers());
     assert_eq!(typed.abi_version, 10);
-    assert_eq!(legacy.abi_version, 8);
-    assert_ne!(typed.fingerprint, legacy.fingerprint);
-    assert_eq!(legacy.fingerprint, package.aot_ir().fingerprint);
+    assert!(Program::from_legacy_package(&package).is_err());
     let dual = uvm_aot::emit_registration(&typed, &fixture.input, None).unwrap();
     assert!(dual.contains(".with_typed_features(5)?;"));
     assert!(!dual.contains(".fast_only()"));
@@ -234,6 +233,8 @@ fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
     let result = fixture.run(&args);
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert!(read("app.rs").contains("TYPED_ABI_VERSION == 10"));
+    assert!(!read("app.rs").contains("uvm_aot_machine_list_window"));
+    assert!(!read("app.ll").contains("uvm_aot_machine_list_window"));
     assert!(read("app.rs").contains("static FIXED_CONSTANTS:"));
     assert!(read("app.rs").contains("Package::from_fixed_aot_with_constants("));
     assert!(read("app.rs").contains("CompiledProgram::new_with_fixed_kernels("));
@@ -247,14 +248,11 @@ fn typed_aot_registration_and_legacy_lowering_share_the_verified_input() {
         assert!(!fixed.contains(forbidden), "{forbidden}");
     }
     let image = fs::read(fixture.directory.join("app.fixed")).unwrap();
+    assert_eq!(u16::from_le_bytes([image[4], image[5]]), 39);
+    let mut wrong = image.clone();
+    wrong[4..6].copy_from_slice(&38_u16.to_le_bytes());
+    assert!(emit_fixed_registration_with_registries(&typed, &fixture.input, &wrong, None, None).is_err());
     let mut rollback = args.to_vec();
-    rollback.push("--legacy-lowering");
-    let result = fixture.run(&rollback);
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    assert!(read("app.rs").contains("aot::ABI_VERSION == 8"));
-    assert!(!read("app.rs").contains("with_typed_features"));
-    assert!(read("app.ll").contains("AOT ABI 8,"));
-    assert_eq!(fs::read(fixture.directory.join("app.fixed")).unwrap(), image);
     rollback.push("--legacy-lowering");
     assert!(!fixture.run(&rollback).status.success());
 }

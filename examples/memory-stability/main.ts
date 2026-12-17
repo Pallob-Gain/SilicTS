@@ -4,18 +4,18 @@ import { scheduler, timer } from '@silicts/system';
 
 class Sample {
 	payload: Uint8Array;
-	read: () => number;
+	read: () => u8;
 
-	constructor(value: number) {
+	constructor(value: int) {
 		const payload = new Uint8Array(64);
-		payload[0] = value % 251;
+		payload[0] = u8(value % 251);
 		this.payload = payload;
 		// Sample -> callback -> captured receiver -> Sample is a reference cycle.
 		this.read = () => this.payload[0];
 	}
 }
 
-function createAndRelease(value: number): number {
+function createAndRelease(value: int): int {
 	const sample = new Sample(value);
 	const result = sample.read();
 	if (result !== value % 251) throw new Error('Transient cycle data changed');

@@ -1,5 +1,5 @@
 // SilicTS closed JSON data contracts. Project license not selected.
-export type JsonValue = null | boolean | number | string | JsonValue[] | JsonObject;
+export type JsonValue = null | boolean | f64 | string | JsonValue[] | JsonObject;
 /** JSON object reads include undefined because a requested key may be absent. */
 export interface JsonObject { [key: string]: JsonValue | undefined }
 export interface ParseResult {
@@ -15,4 +15,4 @@ export interface DecodeOptions {
 export type DecodeErrorCode = 'syntax' | 'missing' | 'kind' | 'range' | 'variant' | 'duplicate' | 'limit';
 export type DecodeResult<T> =
 	| { ok: true; value: T }
-	| { ok: false; code: DecodeErrorCode; path: string; offset: number };
+	| { ok: false; code: DecodeErrorCode; path: string; offset: int };

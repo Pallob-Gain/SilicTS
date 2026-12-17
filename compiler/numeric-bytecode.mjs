@@ -1,8 +1,8 @@
 // SilicTS machine numeric bytecode rules. Project license not selected.
-// Internal UVM39 derivation only. The public package writer still emits UVM38.
+// UVM39 machine instruction result rules.
 import { OP, REP, writes } from './opcodes.mjs';
 
-export const MACHINE_PACKAGE_VERSION = 39;
+export { CURRENT_PACKAGE_VERSION as MACHINE_PACKAGE_VERSION } from './opcodes.mjs';
 
 // Selector numbers 0..15 retain their UVM24 meaning. Kind 0 is the
 // binary64 scalar tag. Kind 10 exists only in element and field layouts.
@@ -141,6 +141,6 @@ export function checkMachineOperands(code, reps, id) {
 			case OP.FIELD_GET: case OP.FIELD_SET: valid = reg(b) && reg(a) && validField(op, a, b, c, reps); break;
 			default: continue;
 		}
-		if (!valid) throw new Error('UVM39 numeric operand mismatch in function ' + id + ' at ' + pc);
+		if (!valid) throw new Error(`UVM39 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`);
 	}
 }

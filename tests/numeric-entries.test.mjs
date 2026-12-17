@@ -8,7 +8,7 @@ import { compileFileArtifact } from '../compiler/index.mjs';
 import { checkProject } from '../compiler/source-check.mjs';
 import { previewSdk } from '../tools/numeric-codemod.mjs';
 
-test('machine SDK policy is shared by project checks and artifact diagnostics only in preview', t => {
+test('project checks and default builds share the machine SDK and project warning policy', t => {
 	const root = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-n1-entries-'));
 	t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 	const sdkDirectory = path.join(root, 'preview-sdk');
@@ -29,7 +29,7 @@ test('machine SDK policy is shared by project checks and artifact diagnostics on
 	const build = () => compileFileArtifact(entry, opts);
 	fs.writeFileSync(entry, 'const old:number=1;');
 	assert.throws(build, /instead of number/);
-	assert.ok(compileFileArtifact(entry, { target: 'desktop' }).binary.length);
+	assert.throws(() => compileFileArtifact(entry, { target: 'desktop' }), /instead of number/);
 	fs.writeFileSync(entry, 'const invalid:boolean="x"; const old:number=1;');
 	assert.ok(checkProject(project, opts).some(d => d.code === 98017));
 	assert.throws(build, error => /not assignable/.test(error.message) && /instead of number/.test(error.message));
@@ -38,10 +38,10 @@ test('machine SDK policy is shared by project checks and artifact diagnostics on
 	const expected = checkProject(project, opts).filter(d => d.code === 98114);
 	assert.equal(expected.length, 1, 'expected one integer quotient warning');
 	assert.throws(build, error => error.message.includes(expected[0].messageText));
+	assert.throws(() => compileFileArtifact(entry), error => error.message.includes(expected[0].messageText));
 	fs.writeFileSync(path.join(root, 'silicts.json'), '{"target":"desktop"}');
-	// Only the diagnostic is under test. UVM38 still has its original
-	// division semantics until the lowering and verifier change together.
 	const artifact = build();
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMd');
 	assert.deepEqual(artifact.warnings.map(d => d.code), expected.map(d => d.code));
 	assert.equal(artifact.warnings[0].file.replaceAll('\\', '/'), entry.replaceAll('\\', '/'));
 	assert.equal(artifact.warnings[0].line, 1);
@@ -52,5 +52,5 @@ test('machine SDK policy is shared by project checks and artifact diagnostics on
 	fs.writeFileSync(path.join(root, 'silicts.json'), '{"numericWarnings":{"misspelled":"off"}}');
 	assert.throws(build, /Unknown numeric warning category misspelled/);
 	assert.ok(checkProject(project, opts).some(d => d.code === 98027));
-	assert.deepEqual(compileFileArtifact(entry, { target: 'desktop' }).warnings, []);
+	assert.throws(() => compileFileArtifact(entry, { target: 'desktop' }), /Unknown numeric warning category misspelled/);
 });

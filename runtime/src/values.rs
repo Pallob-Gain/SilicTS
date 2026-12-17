@@ -57,7 +57,6 @@ mod regular_expressions;
 mod regexp_strings;
 #[path = "values_sequence.rs"]
 pub(crate) mod sequence;
-#[cfg(not(target_os = "espidf"))]
 pub(crate) use sequence::machine_search;
 #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
 #[path = "values_snapshot.rs"]
@@ -278,7 +277,7 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         || matches!(op, 209 | 210) && !cfg!(any(not(target_os = "espidf"), feature = "json-decode"))
         || op == 128 && !cfg!(any(not(target_os = "espidf"), feature = "json-stringify"))
         || op == 129 && !cfg!(any(not(target_os = "espidf"), feature = "json-parse"))
-        || matches!(op, 212 | 213) && !cfg!(any(not(target_os = "espidf"), feature = "number-lists"))
+        || matches!(op, 212 | 213 | 219) && !cfg!(any(not(target_os = "espidf"), feature = "number-lists"))
         || op == 211 && !cfg!(any(not(target_os = "espidf"), feature = "string-switch"))
         || op == 208 && !cfg!(any(not(target_os = "espidf"), feature = "packed-records"))
         || (220..=224).contains(&op)
@@ -290,9 +289,8 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         200 | 201 | 204..=206 | 209..=211 | 213 => count == 2,
         202 | 203 => count == 3,
         212 => count <= 1,
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         219 => matches!(count, 1 | 2),
-        #[cfg(not(target_os = "espidf"))]
         225 => matches!(count, 2 | 3),
         207 => count == 1,
         208 | 220..=224 => count == 1,
@@ -1684,9 +1682,8 @@ impl Registry {
                 self.room(super::typed::list::cost(len), other)?;
                 Value::List(self.lists.new_list(len)?)
             }
-            #[cfg(not(target_os = "espidf"))]
             225 => machine_search(op, args)?,
-            #[cfg(not(target_os = "espidf"))]
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             219 => {
                 let len = match args.get(1) {
                     None => 0,
@@ -1739,7 +1736,7 @@ impl Registry {
                 )?
             }
             5 => self.new_array(args.iter().map(|v| Some((*v).clone())).collect(), other)?,
-            #[cfg(not(target_os = "espidf"))]
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             6 | 7 if matches!(args[0], Value::PrimitiveList(_)) => {
                 let Value::PrimitiveList(list) = args[0] else { unreachable!() };
                 if op == 7 { list.pop() } else { list.push(&args[1..], self, other)? }

@@ -27,7 +27,7 @@ export function machineExpressions(validator, declarations, options) {
 	const { pointer = 32, builtins } = options;
 	const constant = createNumericConstantResolver(checker, { builtins });
 	const kinds = new Map(), conversions = new Map(), casts = new Map(), operations = new Map(), adapters = new Map();
-	const callbacks = new Set();
+	const callbacks = new Set(), scalarIntrinsics = new WeakSet();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	const typeAt = node => checker.getTypeAtLocation(node);
 	const symbolOf = node => types.symbol(node);
@@ -343,11 +343,13 @@ export function machineExpressions(validator, declarations, options) {
 		// index type must not convert a wide expression to binary64.
 		if ((name === 'log' || name === 'error') && builtins?.value('console') &&
 			symbolOf(unwrap(prop.expression)) === builtins.value('console')) {
+			scalarIntrinsics.add(node);
 			for (const arg of args) expression(arg);
 			return;
 		}
 		if (prop && builtins && symbolOf(unwrap(prop.expression)) === builtins.value('Math') &&
 			builtins.value('Math') && mathOps.has(name) && args.length) {
+			scalarIntrinsics.add(node);
 			const param = args.find(parameterValue);
 			if (param) return genericError(param);
 			if (name === 'min' || name === 'max') return joined([...args], destination === 'f64' ? destination : undefined, name);
@@ -496,6 +498,13 @@ export function machineExpressions(validator, declarations, options) {
 			if (decl && (!ts.isFunctionLike(decl) || ts.isGetAccessorDeclaration(decl))) {
 				const kind = binding(decl) ?? (decl.type && annotated(typeAt(node)));
 				if (kind) return kind;
+				// A narrow of an actual union (such as JsonValue) can reveal
+				// its f64 member. Do not mistake TS widening of an inferred
+				// arithmetic expression for a declared binary64 slot.
+				if (typeAt(node).flags === ts.TypeFlags.Number && decl.initializer) {
+					const original = typeAt(decl.initializer);
+					if (original.isUnion() && annotated(original) === 'f64') return 'f64';
+				}
 			}
 		}
 		if (ts.isAwaitExpression(node)) return projectedMember(node.expression, 'awaited') ?? annotated(typeAt(node));
@@ -696,9 +705,10 @@ export function machineExpressions(validator, declarations, options) {
 				if (node.initializer) convert(node.initializer, target, { inferred: !node.type });
 			} else if (node.initializer && node.type) matchStorage(node.initializer, checker.getTypeFromTypeNode(node.type));
 		}
-		if (ts.isPropertyAssignment(node)) {
-			const contextual = checker.getContextualType(node.initializer);
-			convert(node.initializer, annotated(contextual));
+		if (ts.isPropertyAssignment(node) || ts.isJsxExpression(node) && ts.isJsxAttribute(node.parent) && node.expression) {
+			const value = ts.isJsxExpression(node) ? node.expression : node.initializer;
+			const contextual = checker.getContextualType(value);
+			convert(value, annotated(contextual));
 		}
 		if (ts.isArrayLiteralExpression(node)) arrayElement(node);
 		if (ts.isFunctionLike(node) && node.body && !ts.isBlock(node.body)) {
@@ -748,5 +758,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { bindings, kinds, conversions, casts, operations, adapters, callbacks, facts, constant, diagnostics: validator.diagnostics };
+	return { bindings, kinds, conversions, casts, operations, adapters, callbacks, scalarIntrinsics, facts, constant, diagnostics: validator.diagnostics };
 }

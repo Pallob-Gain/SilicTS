@@ -11,14 +11,14 @@ export function ChargingCompact(props: Props) {
 		<Navigation page={props.page} title="EV charging" />
 		<View style={{ width: contentWidth, height: bodyHeight, padding: 8, borderRadius: 8, gap: 6, justifyContent: 'center', backgroundColor: '#49305e' }}>
 			<View style={{ width: contentWidth - 16, height: portrait ? 64 : 48, flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-				<Progress value={props.battery.value} variant="ring" style={{ width: portrait ? 64 : 48, height: portrait ? 64 : 48, color: '#f0d5ff', backgroundColor: '#8c62ad' }} />
+				<Progress value={f32(props.battery.value)} variant="ring" style={{ width: portrait ? 64 : 48, height: portrait ? 64 : 48, color: '#f0d5ff', backgroundColor: '#8c62ad' }} />
 				<View style={{ width: contentWidth - 24 - (portrait ? 64 : 48), gap: 4 }}>
 					<Text style={{ fontSize: 14, fontWeight: 'bold' }}>{props.charging.value ? 'Charging' : props.battery.value === 100 ? 'Fully charged' : 'Ready to charge'}</Text>
 					<Text style={{ fontSize: 12, color: '#ddc4ed' }}>{props.battery.value * 4} km range</Text>
 				</View>
 			</View>
 			<View style={{ width: contentWidth - 16, height: 18, flexDirection: 'row', gap: 6 }}>
-				<Text style={{ width: halfWidth - 8, fontSize: 12 }}>{props.deliveredWh.value / 1000} kWh</Text>
+				<Text style={{ width: halfWidth - 8, fontSize: 12 }}>{f32(props.deliveredWh.value) / 1000} kWh</Text>
 				<Text style={{ width: halfWidth - 8, fontSize: 12 }}>{props.sessionMinutes.value} min</Text>
 			</View>
 			<View style={{ width: contentWidth - 16, height: 36, flexDirection: 'row', gap: 6 }}>

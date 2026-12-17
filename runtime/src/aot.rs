@@ -898,10 +898,9 @@ impl Package {
                 .any(|op| op.opcode == 55 && (134..=138).contains(&op.b))
     }
 
-    /// Private draft format. Never infer it from instruction contents or user metadata.
-    #[cfg(not(target_os = "espidf"))]
+    /// Derived from the package version, never inferred from the instructions.
     pub fn aot_machine_numbers(&self) -> bool {
-        self.functions.first().is_some_and(|function| function.machine_numbers)
+        crate::machine_numbers(&self.functions)
     }
 
     /// Only the checked loader can supply the ABI v10 identity to the emitter.
@@ -1187,7 +1186,6 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
     }
     let mut hash = Identity(0xcbf29ce484222325, features & FEATURE_HEAP != 0);
     // Identical instruction bytes can have different result representations.
-    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
     if package.aot_machine_numbers() {
         hash.bytes(b"UVMd");
     }
@@ -1397,7 +1395,6 @@ pub unsafe extern "C" fn uvm_aot_number_window(
 /// # Safety
 /// The same ownership and output rules as `uvm_aot_machine_list_window`
 /// apply. The length counts elements. The base may be byte-aligned.
-#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_machine_view_window(
     ctx: *mut Context, receiver: u32, kind: u32, length: *mut u32,
@@ -1413,7 +1410,7 @@ pub unsafe extern "C" fn uvm_aot_machine_view_window(
 /// The context must be live and length must point to an aligned output.
 /// Only read in-bounds words while the owner remains pinned. No alias
 /// writes, resizing, re-entry or suspension are allowed during that time.
-#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_machine_list_window(
     ctx: *mut Context, receiver: u32, kind: u32, length: *mut u32,
@@ -2286,7 +2283,6 @@ macro_rules! scalar_operation {
 
 scalar_operation!(uvm_aot_seq_get_scalar, 81);
 scalar_operation!(uvm_aot_seq_at_scalar, 83);
-#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
 scalar_operation!(uvm_aot_machine_length_scalar, 84);
 scalar_operation!(uvm_aot_buffer_get_scalar, 54);
 scalar_operation!(uvm_aot_value_scalar, 55);

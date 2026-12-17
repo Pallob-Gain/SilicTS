@@ -141,6 +141,15 @@ fn derive_registers(
         }
     }
     proof.propagate(&function.code);
+    // A statically absent value has no successful UNWRAP result. Keep
+    // the trap and require checked uses instead of proving a numeric tag.
+    if version == numeric::VERSION && proof.facts.iter().any(|r| matches!(r, Some(Rep::Null | Rep::Undefined))) {
+        for op in &function.code {
+            if op.opcode == 67 && matches!(proof.facts[op.a], Some(Rep::Null | Rep::Undefined)) {
+                proof.merge(op.a, Rep::Dyn);
+            }
+        }
+    }
     for slot in 0..function.registers {
         if proof.facts[slot].is_none() {
             proof.merge(slot, Rep::Dyn);

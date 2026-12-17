@@ -11,7 +11,7 @@ export interface WavInfo {
 	dataBytes: usize;
 }
 
-function hasTag(header: Buffer, offset: number, a: number, b: number, c: number, d: number): boolean {
+function hasTag(header: Buffer, offset: int, a: int, b: int, c: int, d: int): boolean {
 	return header[offset] === a && header[offset + 1] === b
 		&& header[offset + 2] === c && header[offset + 3] === d;
 }
@@ -20,7 +20,7 @@ function invalidWav(reason: string): WavInfo {
 	return { ok: false, reason, sampleRate: 0, dataOffset: 0, dataBytes: 0 };
 }
 
-function fmtProblem(header: Buffer, offset: number, size: number): string {
+function fmtProblem(header: Buffer, offset: int, size: u32): string {
 	if (size < 16 || offset + 24 > header.length) return 'truncated fmt chunk';
 	const rate = header.readUInt32LE(offset + 12);
 	if (header.readUInt16LE(offset + 8) !== 1 || header.readUInt16LE(offset + 22) !== 16) return 'requires uncompressed 16-bit PCM';
@@ -55,7 +55,10 @@ export function parseWav(header: Buffer): WavInfo {
 			if (size % 2 !== 0) return invalidWav('incomplete PCM sample');
 			return { ok: true, reason: '', sampleRate, dataOffset: usize(offset + 8), dataBytes: usize(size) };
 		}
-		offset += 8 + size + (size % 2);
+		// The untrusted chunk size can span the full u32 range. Prove the next
+		// chunk starts in this header before narrowing it to a signed index.
+		if (size >= u32(header.length - offset - 8)) break;
+		offset += 8 + int(size) + int(size % 2);
 	}
 	return invalidWav('no data chunk in the first 512 bytes');
 }
@@ -76,7 +79,7 @@ export function spectrumBands(chunk: Buffer, levels: Float32Array): void {
 		chunk = aligned;
 	}
 	const samples: i32 = i32(chunk.length) / 2;
-	const pcm = new Int16Array(chunk.buffer, chunk.byteOffset, Number(samples));
+	const pcm = new Int16Array(chunk.buffer, chunk.byteOffset, samples);
 	const bands: i32 = i32(levels.length);
 	const slice: i32 = samples / bands;
 	const step: i32 = slice >= 4 ? slice / 4 : 1;
@@ -86,12 +89,12 @@ export function spectrumBands(chunk: Buffer, levels: Float32Array): void {
 		const start: i32 = band * slice;
 		const end: i32 = start + slice;
 		for (let index: i32 = start; index < end && count < 4; index += step) {
-			const sample: i32 = i32(pcm[Number(index)]);
+			const sample: i32 = i32(pcm[index]);
 			sum += sample < 0 ? -sample : sample;
 			count++;
 		}
 		// Constant divisors stay on the native integer path, including short chunks.
 		const level: i32 = count === 4 ? sum / 640 : count === 3 ? sum / 480 : count === 2 ? sum / 320 : sum / 160;
-		levels[Number(band)] = Number(level > 100 ? 100 : level);
+		levels[band] = f32(level > 100 ? 100 : level);
 	}
 }

@@ -38,7 +38,7 @@ function fixture(source, imports = {}) {
 }
 
 test('emitted f32 literals round once but preserve an explicit f64 intermediate', () => {
-	const pack = args => compileSource('console.log(' + args + ');', { fileName: 'numbers.ts', packageVersion: 38 });
+	const pack = args => compileSource('console.log(' + args + ');', { fileName: 'numbers.ts' });
 	// The first five inputs lie just beyond a midpoint. Going through
 	// Number first rounds each of them to that midpoint and loses one bit.
 	const actual = pack([

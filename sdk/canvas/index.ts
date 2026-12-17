@@ -6,17 +6,17 @@ import type { NativeCanvasHandle, CanvasElement, CanvasRef, CanvasRenderingConte
 export type { CanvasElement, CanvasRef, CanvasRenderingContext2D, CanvasFillRule, CanvasLineCap, CanvasLineJoin } from './types';
 
 interface PaintState {
-	fillStyle: string; strokeStyle: string; globalAlpha: number; lineWidth: number;
-	lineCap: CanvasLineCap; lineJoin: CanvasLineJoin; miterLimit: number;
+	fillStyle: string; strokeStyle: string; globalAlpha: f32; lineWidth: f32;
+	lineCap: CanvasLineCap; lineJoin: CanvasLineJoin; miterLimit: f32;
 }
 function defaults(): PaintState {
 	return { fillStyle: '#000000', strokeStyle: '#000000', globalAlpha: 1, lineWidth: 1,
 		lineCap: 'butt', lineJoin: 'miter', miterLimit: 10 };
 }
 // Bounded color cache avoids reparsing recurring palette strings per frame.
-let palette: Map<string, {rgb: number; alpha: number}> | undefined;
-function color(value: string): {rgb: number; alpha: number} {
-	const colors = palette ?? (palette = new Map<string, {rgb: number; alpha: number}>());
+let palette: Map<string, {rgb: u32; alpha: f32}> | undefined;
+function color(value: string): {rgb: u32; alpha: f32} {
+	const colors = palette ?? (palette = new Map<string, {rgb: u32; alpha: f32}>());
 	const cached = colors.get(value);
 	if (cached !== undefined) return cached;
 	const parsed = parseColor(value);
@@ -24,7 +24,7 @@ function color(value: string): {rgb: number; alpha: number} {
 	colors.set(value, parsed);
 	return parsed;
 }
-function parseColor(value: string): { rgb: number; alpha: number } {
+function parseColor(value: string): { rgb: u32; alpha: f32 } {
 	let text = value.trim().toLowerCase();
 	if (text === 'transparent') return { rgb: 0, alpha: 0 };
 	const named = text === 'black' ? '#000000' : text === 'white' ? '#ffffff'
@@ -36,7 +36,7 @@ function parseColor(value: string): { rgb: number; alpha: number } {
 	if (text.startsWith('#')) return hexColor(text.slice(1));
 	return rgbColor(text);
 }
-function hexColor(hex: string): {rgb: number; alpha: number} {
+function hexColor(hex: string): {rgb: u32; alpha: f32} {
 	if (hex.length === 3 || hex.length === 4) {
 		let expanded = '';
 		for (let index = 0; index < hex.length; index++) expanded += hex[index] + hex[index];
@@ -47,26 +47,26 @@ function hexColor(hex: string): {rgb: number; alpha: number} {
 		const code = hex.charCodeAt(index);
 		if (!((code >= 48 && code <= 57) || (code >= 97 && code <= 102))) throw new Error('Invalid Canvas hexadecimal color');
 	}
-	return { rgb: parseInt(hex.slice(0, 6), 16), alpha: hex.length === 8 ? parseInt(hex.slice(6), 16) / 255 : 1 };
+	return { rgb: u32(parseInt(hex.slice(0, 6), 16)), alpha: f32(hex.length === 8 ? parseInt(hex.slice(6), 16) / 255 : 1) };
 }
-function channel(value: string, maximum: number): number {
+function channel(value: string, maximum: f32): f32 {
 	const number = Number(value);
 	if (!value.trim() || !Number.isFinite(number) || number < 0 || number > maximum) throw new Error('Invalid Canvas color channel');
-	return number;
+	return f32(number);
 }
-function rgbColor(text: string): {rgb: number; alpha: number} {
+function rgbColor(text: string): {rgb: u32; alpha: f32} {
 	const rgba = text.startsWith('rgba('), rgb = text.startsWith('rgb(');
 	if ((rgba || rgb) && text.endsWith(')')) {
 		const parts = text.slice(rgba ? 5 : 4, -1).split(',');
 		if (parts.length !== (rgba ? 4 : 3)) throw new Error('Invalid Canvas rgb/rgba color');
 		const r = channel(parts[0], 255), g = channel(parts[1], 255), b = channel(parts[2], 255);
-		const alpha = rgba ? channel(parts[3], 1) : 1;
-		return { rgb: Math.round(r) * 65536 + Math.round(g) * 256 + Math.round(b), alpha };
+		const alpha: f32 = rgba ? channel(parts[3], 1) : 1;
+		return { rgb: u32(Math.round(r) * 65536 + Math.round(g) * 256 + Math.round(b)), alpha };
 	}
 	throw new Error('Unsupported Canvas color; use a hex color or rgb()/rgba()');
 }
 
-function ruleFlag(rule: CanvasFillRule): number {
+function ruleFlag(rule: CanvasFillRule): u8 {
 	// The default rule needs one comparison.
 	if (rule === 'nonzero') return 0;
 	if (rule === 'evenodd') return 1;
@@ -89,7 +89,7 @@ function factory() {
 		private values = defaults();
 		private saved: PaintState[] = [];
 		constructor(private readonly handle: NativeCanvasHandle, readonly canvas: CanvasElement) {}
-		private emit(op: number, a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0, h = 0, rgb = 0, flags = 0): void {
+		private emit(op: u8, a: f32 = 0, b: f32 = 0, c: f32 = 0, d: f32 = 0, e: f32 = 0, f: f32 = 0, g: f32 = 0, h: f32 = 0, rgb: u32 = 0, flags: u8 = 0): void {
 			native.command(this.handle, op, a, b, c, d, e, f, g, h, rgb, flags);
 		}
 		// Assigning the colour this context last sent again sends nothing. A
@@ -107,10 +107,10 @@ function factory() {
 			const parsed = color(value); native.command(this.handle, 20, parsed.alpha, 0, 0, 0, 0, 0, 0, 0, parsed.rgb, 0); this.values.strokeStyle = value;
 			strokeSent = value; strokeOwner = this;
 		}
-		get globalAlpha(): number { return this.values.globalAlpha; }
-		set globalAlpha(value: number) { this.emit(21, value); this.values.globalAlpha = value; }
-		get lineWidth(): number { return this.values.lineWidth; }
-		set lineWidth(value: number) { this.emit(22, value); this.values.lineWidth = value; }
+		get globalAlpha(): f32 { return this.values.globalAlpha; }
+		set globalAlpha(value: f32) { this.emit(21, value); this.values.globalAlpha = value; }
+		get lineWidth(): f32 { return this.values.lineWidth; }
+		set lineWidth(value: f32) { this.emit(22, value); this.values.lineWidth = value; }
 		get lineCap(): CanvasLineCap { return this.values.lineCap; }
 		set lineCap(value: CanvasLineCap) {
 			if (value !== 'butt' && value !== 'round' && value !== 'square') throw new Error('Invalid Canvas lineCap');
@@ -121,38 +121,42 @@ function factory() {
 			if (value !== 'miter' && value !== 'round' && value !== 'bevel') throw new Error('Invalid Canvas lineJoin');
 			this.emit(24, 0, 0, 0, 0, 0, 0, 0, 0, 0, value === 'miter' ? 0 : value === 'round' ? 1 : 2); this.values.lineJoin = value;
 		}
-		get miterLimit(): number { return this.values.miterLimit; }
-		set miterLimit(value: number) { this.emit(25, value); this.values.miterLimit = value; }
+		get miterLimit(): f32 { return this.values.miterLimit; }
+		set miterLimit(value: f32) { this.emit(25, value); this.values.miterLimit = value; }
 		beginPath(): void { this.emit(0); }
 		closePath(): void { this.emit(1); }
-		moveTo(x: number, y: number): void { this.emit(2, x, y); }
-		lineTo(x: number, y: number): void { this.emit(3, x, y); }
-		quadraticCurveTo(cpx: number, cpy: number, x: number, y: number): void { this.emit(4, cpx, cpy, x, y); }
-		bezierCurveTo(cp1x: number, cp1y: number, cp2x: number, cp2y: number, x: number, y: number): void { this.emit(5, cp1x, cp1y, cp2x, cp2y, x, y); }
-		rect(x: number, y: number, width: number, height: number): void { this.emit(8, x, y, width, height); }
+		moveTo(x: f32, y: f32): void { this.emit(2, x, y); }
+		lineTo(x: f32, y: f32): void { this.emit(3, x, y); }
+		quadraticCurveTo(cpx: f32, cpy: f32, x: f32, y: f32): void { this.emit(4, cpx, cpy, x, y); }
+		bezierCurveTo(cp1x: f32, cp1y: f32, cp2x: f32, cp2y: f32, x: f32, y: f32): void { this.emit(5, cp1x, cp1y, cp2x, cp2y, x, y); }
+		rect(x: f32, y: f32, width: f32, height: f32): void { this.emit(8, x, y, width, height); }
 		stroke(): void { this.emit(10); }
 		strokeLines(segments: Float32Array): void {
 			native.strokeLines(this.handle, Buffer.from(segments.buffer, segments.byteOffset, segments.byteLength));
 		}
-		fillRect(x: number, y: number, width: number, height: number): void { this.emit(11, x, y, width, height); }
-		strokeRect(x: number, y: number, width: number, height: number): void { this.emit(12, x, y, width, height); }
-		clearRect(x: number, y: number, width: number, height: number): void { this.emit(13, x, y, width, height); }
-		setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void { this.emit(16, a, b, c, d, e, f); }
-		transform(a: number, b: number, c: number, d: number, e: number, f: number): void { this.emit(17, a, b, c, d, e, f); }
+		fillRect(x: f32, y: f32, width: f32, height: f32): void { this.emit(11, x, y, width, height); }
+		strokeRect(x: f32, y: f32, width: f32, height: f32): void { this.emit(12, x, y, width, height); }
+		clearRect(x: f32, y: f32, width: f32, height: f32): void { this.emit(13, x, y, width, height); }
+		setTransform(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32): void { this.emit(16, a, b, c, d, e, f); }
+		transform(a: f32, b: f32, c: f32, d: f32, e: f32, f: f32): void { this.emit(17, a, b, c, d, e, f); }
 		resetTransform(): void { this.emit(18); }
-		translate(x: number, y: number): void { this.emit(28, x, y); }
-		rotate(angle: number): void { this.emit(29, angle); }
-		scale(x: number, y: number): void { this.emit(30, x, y); }
+		translate(x: f32, y: f32): void { this.emit(28, x, y); }
+		rotate(angle: f32): void { this.emit(29, angle); }
+		scale(x: f32, y: f32): void { this.emit(30, x, y); }
 
-		arc(x: number, y: number, radius: number, startAngle: number, endAngle: number, counterclockwise = false): void {
+		arc(x: f32, y: f32, radius: f32, startAngle: f32, endAngle: f32, counterclockwise = false): void {
 			this.emit(6, x, y, radius, startAngle, endAngle, 0, 0, 0, 0, counterclockwise ? 1 : 0);
 		}
-		ellipse(x: number, y: number, radiusX: number, radiusY: number, rotation: number, startAngle: number, endAngle: number, counterclockwise = false): void {
+		ellipse(x: f32, y: f32, radiusX: f32, radiusY: f32, rotation: f32, startAngle: f32, endAngle: f32, counterclockwise = false): void {
 			this.emit(7, x, y, radiusX, radiusY, rotation, startAngle, endAngle, 0, 0, counterclockwise ? 1 : 0);
 		}
 		fill(rule: CanvasFillRule = 'nonzero'): void { this.emit(9, 0, 0, 0, 0, 0, 0, 0, 0, 0, ruleFlag(rule)); }
 		clip(rule: CanvasFillRule = 'nonzero'): void { this.emit(26, 0, 0, 0, 0, 0, 0, 0, 0, 0, ruleFlag(rule)); }
-		save(): void { this.emit(14); this.saved.push({ ...this.values }); }
+		save(): void {
+			this.emit(14);
+			const saved: PaintState = { ...this.values };
+			this.saved.push(saved);
+		}
 		restore(): void {
 			this.emit(15); const saved = this.saved.pop();
 			if (saved) { this.values = saved; fillSent = saved.fillStyle; strokeSent = saved.strokeStyle; fillOwner = strokeOwner = this; }
@@ -162,7 +166,7 @@ function factory() {
 			fillSent = strokeSent = '#000000'; fillOwner = strokeOwner = this;
 		}
 		isContextLost(): boolean { return !native.mounted(this.handle); }
-		roundRect(x: number, y: number, width: number, height: number, radius: number = 0): void {
+		roundRect(x: f32, y: f32, width: f32, height: f32, radius: f32 = 0): void {
 			if (!Number.isFinite(radius) || radius < 0) throw new Error('Canvas radius must be nonnegative');
 			const reverse = (width < 0) !== (height < 0);
 			if (width < 0) { x += width; width = -width; }
@@ -173,7 +177,7 @@ function factory() {
 			this.roundSecondHalf(x, y, width, height, r, reverse);
 			this.closePath();
 		}
-		private roundFirstHalf(x: number, y: number, width: number, height: number, r: number, reverse: boolean): void {
+		private roundFirstHalf(x: f32, y: f32, width: f32, height: f32, r: f32, reverse: boolean): void {
 			if (reverse) {
 				this.arc(x + r, y + r, r, -Math.PI / 2, -Math.PI, true);
 				this.lineTo(x, y + height - r);
@@ -186,7 +190,7 @@ function factory() {
 				this.arc(x + width - r, y + height - r, r, 0, Math.PI / 2);
 			}
 		}
-		private roundSecondHalf(x: number, y: number, width: number, height: number, r: number, reverse: boolean): void {
+		private roundSecondHalf(x: f32, y: f32, width: f32, height: f32, r: f32, reverse: boolean): void {
 			if (reverse) {
 				this.arc(x + width - r, y + height - r, r, Math.PI / 2, 0, true);
 				this.lineTo(x + width, y + r);
@@ -202,7 +206,7 @@ function factory() {
 	}
 	class Element implements CanvasElement {
 		private context: Context | null = null;
-		constructor(private readonly handle: NativeCanvasHandle, readonly width: number, readonly height: number) {}
+		constructor(private readonly handle: NativeCanvasHandle, readonly width: u16, readonly height: u16) {}
 		getContext(kind: string): Context | null {
 			if (kind !== '2d' || !native.mounted(this.handle)) return null;
 			const context = this.context ?? (this.context = new Context(this.handle, this));
@@ -214,7 +218,7 @@ function factory() {
 		private element: Element | null = null;
 		get current() { const element = this.element; return element !== null && element.__mounted() ? element : null; }
 		// Invoked by generic ref attachment lowering at render publication.
-		__attach(widget: number, width: number, height: number): void {
+		__attach(widget: u32, width: u16, height: u16): void {
 			if (this.element !== null) throw new Error('Canvas ref is already attached');
 			this.element = new Element(native.acquire(widget), width, height);
 		}

@@ -2,19 +2,20 @@
 import type { Buffer } from '@silicts/buffer';
 
 /** Leaf values a shared payload may contain. Each read of a byte or Date leaf returns its own copy. */
-export type SharedScalar = undefined | null | boolean | number | string | Date | Buffer | Uint8Array | PackedArray<NativeNumeric>;
+export type SharedScalar<N extends NativeNumeric = f32> = undefined | null | boolean | N | string | Date | Buffer | Uint8Array | PackedArray<N>;
 /**
  * Plain data sent across the thread boundary: scalars, bytes and Dates, nested in arrays and plain
  * objects. Arrays and objects are frozen once into one immutable block that receivers share.
  */
-export type SharedValue = SharedScalar | readonly SharedValue[] | { readonly [key: string]: SharedValue };
+export type SharedValue<N extends NativeNumeric = f32> = SharedScalar<N> | readonly SharedValue<N>[] | { readonly [key: string]: SharedValue<N> };
 /**
  * The plain-data form of T, which T is assignable to when it is shared data, including interfaces,
  * tuples and received Frozen values. Functions, Map/Set, class instances with methods and
  * capabilities map to never, so passing them fails to type-check. The runtime also rejects class
  * instances, accessors and cycles. The sender keeps its own value: sending freezes a snapshot.
  */
-export type SharedData<T> = T extends SharedScalar ? T
+export type SharedData<T> = T extends NativeNumeric ? T
+	: T extends SharedScalar<infer N> ? T
 	: T extends (...args: never[]) => infer R ? never
 	: T extends object ? { readonly [K in keyof T]: SharedData<T[K]> }
 	: never;
@@ -24,7 +25,8 @@ export type SharedData<T> = T extends SharedScalar ? T
  * new value (spread or copy the parts you keep) and send or write that. Sending a received value
  * again shares its block. Byte and Date leaves are returned as fresh copies on each read.
  */
-export type Frozen<T> = T extends SharedScalar ? T
+export type Frozen<T> = T extends NativeNumeric ? T
+	: T extends SharedScalar<infer N> ? T
 	: T extends (...args: never[]) => infer R ? never
 	: T extends object ? { readonly [K in keyof T]: Frozen<T[K]> }
 	: T;
@@ -37,7 +39,7 @@ export interface ThreadOptions {
 	core?: ThreadCore;
 	priority?: ThreadPriority;
 }
-export interface QueueOptions { capacity: number }
+export interface QueueOptions { capacity: int }
 
 /** Trusted runtime identity. It is never a native pointer or application number. */
 export interface NativeThreadHandle<T = void> {

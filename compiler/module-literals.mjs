@@ -1,4 +1,4 @@
-// SilicTS UVM38 module constants. Project license not selected.
+// SilicTS module constants. Project license not selected.
 import ts from 'typescript';
 
 const K = ts.SyntaxKind;
@@ -190,7 +190,23 @@ function closedReads(compiler, candidates) {
 // the first possible call, class evaluation, assertion or other effect: it
 // might invoke a hoisted function before a later binding is initialized.
 // Keep exact bits separate from static resource configuration (JS numbers).
+// The machine expression pass already emits these unannotated const reads
+// as immediate values, even inside a closure. Eliminate the redundant cell
+// only when that same resolver proves the declaration is a pure constant.
+// Never re-evaluate a cast, configuration query, mutable property or call.
+function machineLiterals(compiler) {
+	const values = new Map(), { machine } = compiler;
+	for (const [symbol, decl] of compiler.graph.constants) {
+		if (!ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
+			!decl.initializer || !machine.report.kinds.has(decl.name) || !machine.report.constant(decl)) continue;
+		const value = machine.stateLiteral(decl.initializer);
+		if (value !== undefined && (typeof value !== 'number' || Number.isFinite(value))) values.set(symbol, value);
+	}
+	return { values, objects: new Set(), reads: new Map() };
+}
+
 export function moduleLiterals(compiler) {
+	if (compiler.machine) return machineLiterals(compiler);
 	const values = new Map(), candidates = new Map(), primitive = compiler.primitiveLanguage;
 	function collect(decl) {
 		if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;

@@ -18,7 +18,7 @@ pub enum Type {
     Boolean,
     String,
     Buffer,
-    /// Exact scalar kinds 1..10; external-library ABI 2 only.
+    /// Exact scalar kinds 1..10 for ABI 2 or a built-in typed result.
     Primitive(u8),
     /// Owned async capabilities only; excluded from external C ABI v1.
     Handle,
@@ -632,7 +632,6 @@ pub(super) fn read_resource(
 
 // A machine-number caller already converted each argument to the declared
 // kind. ABI1 still transports doubles, never a second implicit integer cast.
-#[cfg(all(any(test, feature = "machine-preview"), not(target_os = "espidf")))]
 pub(super) fn machine_external(
     binding: &'static Binding,
     values: &[&Value],

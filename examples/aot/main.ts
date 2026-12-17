@@ -6,7 +6,7 @@ const led = gpio.output({ pin: 7, initial: false });
 toggle(led);
 console.log('Checksum:', checksum(1000), 'GPIO7:', led.read());
 
-function operation(): number {
+function operation(): int {
 	try {
 		throw new Error('Demonstrating native exception handling');
 	} finally {

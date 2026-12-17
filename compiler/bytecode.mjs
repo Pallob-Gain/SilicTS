@@ -2,6 +2,7 @@
 import { encodeRegExpProgram } from './regexp.mjs';
 import { writeRegisterTypes } from './types.mjs';
 
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from './opcodes.mjs';
 export { OP } from './opcodes.mjs';
 
 export function crc32(bytes) {
@@ -400,7 +401,7 @@ export function encodePackage(program) {
 	const limit = version >= 5 ? 8 : 1;
 	if (payload.length + 16 > limit * 1048576) throw new Error(`Application package exceeds ${limit} MiB`);
 	const header = Buffer.alloc(16);
-	header.write(version === 39 ? 'UVMd' : version === 38 ? 'UVMc' : version === 37 ? 'UVMb' : version === 36 ? 'UVMa' : version === 35 ? 'UVMZ' : version === 34 ? 'UVMY' : version === 33 ? 'UVMX' : version === 32 ? 'UVMW' : version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
+	header.write(version === CURRENT_PACKAGE_VERSION ? CURRENT_PACKAGE_MAGIC : version === 38 ? 'UVMc' : version === 37 ? 'UVMb' : version === 36 ? 'UVMa' : version === 35 ? 'UVMZ' : version === 34 ? 'UVMY' : version === 33 ? 'UVMX' : version === 32 ? 'UVMW' : version === 31 ? 'UVMV' : version === 30 ? 'UVMU' : version === 29 ? 'UVMT' : version === 28 ? 'UVMS' : version === 27 ? 'UVMR' : version === 26 ? 'UVMQ' : version === 25 ? 'UVMP' : version === 24 ? 'UVMO' : version === 23 ? 'UVMN' : version === 22 ? 'UVMM' : version === 21 ? 'UVML' : version === 20 ? 'UVMK' : version === 19 ? 'UVMJ' : version === 18 ? 'UVMI' : version === 17 ? 'UVMH' : version === 16 ? 'UVMG' : version === 15 ? 'UVMF' : version === 14 ? 'UVME' : version === 13 ? 'UVMD' : version === 12 ? 'UVMC' : version === 11 ? 'UVMB' : version === 10 ? 'UVMA' : `UVM${version}`); header.writeUInt16LE(version, 4); header.writeUInt16LE(version, 6);
 	header.writeUInt32LE(payload.length, 8); header.writeUInt32LE(crc32(payload), 12);
 	return Buffer.concat([header, payload]);
 }

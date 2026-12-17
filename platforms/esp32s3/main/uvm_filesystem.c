@@ -208,8 +208,11 @@ static void file_io(fs_job_t *j,bool writing) {
 static void inspect(fs_job_t *j,bool listing) {
     char name[258];int drive;if(!path(j,text(j,0),name,&drive))return;
     if(!listing){struct stat s;if(stat(name,&s)!=0){fail_errno(j,"stat failed");return;}
+        int64_t seconds=(int64_t)s.st_mtime;
+        if(seconds>INT64_MAX/1000||seconds<INT64_MIN/1000){fail(j,"EOVERFLOW","timestamp exceeds i64");return;}
         uvm_data_writer w=uvm_data_begin();uvm_data_object(&w,4);
-        uvm_data_field_number(&w,"size",S_ISDIR(s.st_mode)?0:(double)s.st_size);uvm_data_field_number(&w,"mtimeMs",(double)s.st_mtime*1000);
+        uvm_data_field_i64(&w,"size",S_ISDIR(s.st_mode)?0:(int64_t)s.st_size);
+        uvm_data_field_i64(&w,"mtimeMs",seconds*1000);
         uvm_data_field_bool(&w,"isFile",S_ISREG(s.st_mode));uvm_data_field_bool(&w,"isDirectory",S_ISDIR(s.st_mode));
         if(w.failed)fail(j,"ENOMEM","metadata allocation failed");else result(j,6,w.bytes,w.length);free(w.bytes);return;}
     DIR *dir=opendir(name);if(!dir){fail_errno(j,"readdir failed");return;}

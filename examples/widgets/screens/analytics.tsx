@@ -4,7 +4,7 @@ import { ScrollView, Chart, Gauge } from '@silicts/widgets';
 import { width, pageHeight, contentWidth, half, inside, wide, padding, gap, blue, ink, muted, border } from '../layout';
 
 export function Analytics() {
-	const sample = state(40);
+	const sample = state<f32>(40);
 	return (
 		<ScrollView style={{ width: width, height: pageHeight, padding: padding, gap: gap, color: ink }}>
 			<View style={{ width: contentWidth, flexDirection: wide ? 'row' : 'column', gap: gap }}>

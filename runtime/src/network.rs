@@ -2,7 +2,7 @@
 //! Built-in asynchronous imports share one contract between desktop sockets and
 //! the ESP-IDF backend. Tokens are opaque, mount-bound native values, not numbers.
 
-use crate::native::Type::{Buffer, Data, Handle, Number, String as Text, Void};
+use crate::native::Type::{Buffer, Data, Handle, Number, Primitive, String as Text, Void};
 use crate::native_async::Binding;
 
 pub const TCP_LISTENER: u8 = 1;
@@ -43,7 +43,7 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.tcp.accept", 1, [Handle, Number], Handle),
     binding!("silicts.tcp.connect", 1, [Text, Number, Number], Handle),
     binding!("silicts.tcp.read", 1, [Handle, Number, Number], Buffer),
-    binding!("silicts.tcp.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.tcp.write", 1, [Handle, Buffer, Number], Primitive(6)),
     binding!("silicts.tcp.close", 1, [Handle], Void),
     binding!("silicts.tcp.info", 2, [Handle], Data),
     binding!("silicts.http.listen", 1, [Text, Number], Handle),
@@ -52,7 +52,7 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.http.body", 1, [Handle, Number, Number], Buffer),
     // Headers are CRLF-terminated "name: value" lines.
     binding!("silicts.http.respondStart", 2, [Handle, Number, Text], Void),
-    binding!("silicts.http.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.http.write", 1, [Handle, Buffer, Number], Primitive(6)),
     binding!("silicts.http.finish", 1, [Handle], Void),
     binding!("silicts.http.close", 1, [Handle], Void),
     binding!("silicts.udp.bind", 1, [Text, Number], Handle),
@@ -61,7 +61,7 @@ pub static BINDINGS: &[Binding] = &[
         "silicts.udp.send",
         1,
         [Handle, Text, Number, Buffer, Number],
-        Number
+        Primitive(6)
     ),
     binding!("silicts.udp.info", 2, [Handle], Data),
     binding!("silicts.udp.close", 1, [Handle], Void),
@@ -77,13 +77,13 @@ pub static BINDINGS: &[Binding] = &[
     ),
     binding!("silicts.tls.accept", 1, [Handle, Number], Handle),
     binding!("silicts.tls.read", 1, [Handle, Number, Number], Buffer),
-    binding!("silicts.tls.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.tls.write", 1, [Handle, Buffer, Number], Primitive(6)),
     binding!("silicts.tls.close", 1, [Handle], Void),
     binding!("silicts.tls.info", 2, [Handle], Data),
     binding!("silicts.tls.httpListen", 2, [Text, Number, Text, Text], Handle),
     binding!("silicts.ws.upgrade", 1, [Handle, Text], Handle),
     binding!("silicts.ws.read", 1, [Handle, Number, Number], Buffer),
-    binding!("silicts.ws.write", 1, [Handle, Buffer, Number], Number),
+    binding!("silicts.ws.write", 1, [Handle, Buffer, Number], Primitive(6)),
     binding!("silicts.ws.close", 1, [Handle], Void),
 ];
 

@@ -1,10 +1,10 @@
-# UVM39 numeric instruction contract (draft)
+# UVM39 numeric instruction contract
 
-UVM39 is the internal format for the [N1 numeric rules](../plans/design/numeric/spec.md). Public builds still target [UVM38](package-v38.md). The switch requires agreement between the compiler, independent verifier, interpreter, AOT code, native interfaces and migrated SDK. Keep the compiler preview and the generated SDK separate from production builds until then.
+UVM39 is the default package format for [SilicTS numeric types](../numeric-types.md). Both the desktop simulator and native firmware build use the same package. Rebuild older packages from source. See [UVM38](package-v38.md) for the inherited record formats.
 
 ## Version selection
 
-The preview header uses magic `UVMd` and little-endian version 39 in both version fields. Retain the UVM38 instruction width, register table, signatures, feature bits, bounds, definite-assignment rules, checkpoints and exception handling. The package version selects the proof rules. Never apply a UVM39 result rule to an existing UVM38 instruction.
+The package header uses magic `UVMd` and little-endian version 39 in both version fields. Retain the UVM38 instruction width, register table, signatures, feature bits, bounds, definite-assignment rules, checkpoints and exception handling. The package version selects the proof rules. Never apply a UVM39 result rule to an existing UVM38 instruction.
 
 A compiler or verifier derives each register type independently across all writes, including exceptional entries. Direct call parameters and results use the same four rounds as UVM38. Check operand compatibility against the final facts. Serialized assertions and source annotations cannot establish a representation. A successful instruction produces the contracted result. A failed check traps at that instruction before assigning its destination.
 
@@ -178,15 +178,8 @@ checkpoints remain active. These optimizations add no package fields.
 
 ## Implementation boundary
 
-[Compiler numeric rules](../../compiler/numeric-bytecode.mjs) participate in [program representation derivation](../../compiler/types.mjs) only for internal version 39 inputs. [Numeric bytecode tests](../../tests/numeric-bytecode.test.mjs) cover the result rules and conflicting operand types. The [independent Rust verifier](../../runtime/src/typed/numeric_bytecode.rs) checks these rules separately. The [host arithmetic harness](../../runtime/src/numeric_math.rs) and [typed view reads](../../runtime/src/buffers/numeric.rs) exercise draft operations. The [expression emitter](../../compiler/numeric-emission.mjs) lowers floating selectors 26–37 at the checked width and folds literal arguments to 26–30 using the numeric rules. The host preview uses the pinned Rust libm crate for the transcendental functions. MCU cost and parity still require verification. Nullable equality evaluates both sides once in source order. Only two present values reach the numeric selector. If either is absent, strict equality compares tags and loose equality accepts any pair of nullish values. Unions with other nonnumeric members use the general equality path. The [emission tests](../../tests/numeric-emission.test.mjs) cover these cases.
+The [compiler](../../compiler/types.mjs) and [Rust verifier](../../runtime/src/typed/verify.rs) derive the register table independently. Both check the final operand facts after signature propagation. An `UNWRAP` on a register proven always null or undefined has no successful result. Both proofs conservatively mark that register dynamic and propagate again. This retains the assertion trap at its original location and leaves consumers checked. The [bytecode tests](../../tests/numeric-bytecode.test.mjs) also cover contradictory unguarded operands.
 
-The [host probe](../../tests/numeric-machine-preview.mjs) builds the opt-in Rust tools under `target/n1-preview`. Generate the preview SDK and run it from the project root.
+The [expression emitter](../../compiler/numeric-emission.mjs) selects floating operations at the checked width. Nullable equality evaluates both operands once in source order. If either operand is absent, strict equality compares tags and loose equality accepts any pair of nullish values.
 
-```sh
-node tools/numeric-codemod.mjs --sdk
-node tests/numeric-machine-preview.mjs
-```
-
-It needs the host C++ and Rust tools, the pinned Clang and cached Cargo dependencies. It compares interpreter and LLVM output at O0 and O2 and fixed-shape host output at O2, including instruction counts, with a compiled C++ library. It also checks each target's pointer-sized signatures and rejects incompatible registry entries. It does not produce firmware.
-
-Public builds still use UVM38. The draft requires `numerics: 'machine'`, the separate SDK and explicit package version 39. Only the host `machine-preview` feature accepts the draft. Keep firmware, the shipped SDK and the default package version unchanged until the remaining [migration gates](../plans/design/numeric/migration.md) pass.
+Run `node tests/numeric-machine-preview.mjs` from the project root with the host C++ and Rust tools, pinned Clang and cached Cargo dependencies. Despite its historical filename, the probe uses the default SDK and runtime. It compares the interpreter, LLVM O0 and O2, and fixed-shape O2 with C++ bindings, including instruction counts. It also checks pointer-sized signatures for both target widths. This host check does not establish MCU timing.

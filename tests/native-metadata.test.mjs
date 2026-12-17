@@ -33,7 +33,7 @@ function slice(source, start, end) {
 	return source.slice(from, to);
 }
 
-test('HTTP request metadata is written as a bounded typed descriptor without JSON', {
+test('HTTP and exact network/storage metadata use bounded typed descriptors without JSON', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 }, () => {
 	assert.ok(clang, missing);
@@ -65,7 +65,7 @@ static void result_owned(job_t*j,int kind,uint8_t*bytes,size_t n){j->result_kind
 static void fail(job_t*j,const char*message){(void)message;j->result_kind=5;}
 static const char *http_method_str(int method){assert(method==1);return "GET";}
 ` + helpers + writer + String.raw`
-int main(int argc,char**argv){assert(argc==2);
+int main(int argc,char**argv){assert(argc==3);
  static char block[]="/a\"b\0x-test\0\b\f\n\r\t\1\\\"\xc3\xa9";
  assert(request_metadata_size("GET",block,1)==${escaped});
  assert(request_metadata_size("GET",block,0)==strlen("{\"method\":\"GET\",\"path\":\"/a\\\"b\",\"headers\":{}}"));
@@ -75,17 +75,25 @@ int main(int argc,char**argv){assert(argc==2);
  uvm_data_writer w=uvm_data_begin();uint8_t bytes[16384]={0};uvm_data_raw(&w,bytes,sizeof(bytes));assert(w.failed&&w.length==4&&w.capacity<=16384);
  job_t failed={0};data_result(&failed,&w);assert(failed.result_kind==5&&!failed.output);
  w=uvm_data_begin();uvm_data_number(&w,0.0/0.0);assert(w.failed);free(w.bytes);
+ w=uvm_data_begin();uvm_data_object(&w,2);
+ uvm_data_field_u16(&w,"port",UINT16_MAX);uvm_data_field_i64(&w,"size",INT64_MAX);assert(!w.failed);
+ file=fopen(argv[2],"wb");assert(file);assert(fwrite(w.bytes,1,w.length,file)==w.length);fclose(file);free(w.bytes);
  return 0;}
 `);
 		const binary = join(dir, 'writer' + (process.platform === 'win32' ? '.exe' : ''));
 		run(clang, ['-std=c11', '-O2', '-I', includes, join(dir, 'test.c'), '-o', binary]);
 		const data = join(dir, 'metadata.bin');
-		run(binary, [data]);
+		const exact = join(dir, 'exact.bin');
+		run(binary, [data, exact]);
 		writeFileSync(join(dir, 'reader.rs'), String.raw`
 use uvm_runtime::native_async::OwnedData;
 fn main(){let bytes=std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
  let value=OwnedData::decode_native(&bytes).unwrap();assert_eq!(value,OwnedData::Object(vec![("method".into(),OwnedData::String("GET".into())),("path".into(),OwnedData::String("/a\"b".into())),("headers".into(),OwnedData::Object(vec![("x-test".into(),OwnedData::String("\u{8}\u{c}\n\r\t\u{1}\\\"\u{e9}".into()))]))]));
  for n in 0..bytes.len(){assert!(OwnedData::decode_native(&bytes[..n]).is_err());}
+ let exact=std::fs::read(std::env::args().nth(2).unwrap()).unwrap();
+ assert_eq!(OwnedData::decode_native(&exact).unwrap(),OwnedData::Object(vec![
+  ("port".into(),OwnedData::U16(u16::MAX)),("size".into(),OwnedData::I64(i64::MAX))
+ ]));
 }
 `);
 		// The normal workspace build supplies this library, as for other SDK fixtures.
@@ -102,7 +110,7 @@ fn main(){let bytes=std::fs::read(std::env::args().nth(1).unwrap()).unwrap();
 			'-L', 'dependency=' + join(target, 'deps'),
 			...paths.flatMap(path => ['-L', path]), '-o', reader,
 		]);
-		run(reader, [data]);
+		run(reader, [data, exact]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

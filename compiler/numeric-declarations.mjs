@@ -1,11 +1,12 @@
 // SilicTS numeric migration. Project license not selected.
-// Applied to the generated SDK copy only until the package and runtime switch.
+// The migration tool also accepts already-migrated declarations.
 const kinds = ['u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'f32', 'f64', 'usize', 'isize'];
 
 // Keep the literal payload so a generic instantiation that loses its alias
 // still carries a recoverable kind. Separate optional keys allow ordinary
 // TypeScript assignment. The SilicTS checker owns writable-container safety.
 export function machinePrimitiveDeclarations(original) {
+	if (original.includes('__silictsNumericKind_u8') && original.includes('type int = i32;')) return original;
 	const start = original.indexOf('// Optional brands');
 	const end = original.indexOf('/** The concrete native element kinds');
 	if (start < 0 || end <= start || kinds.some(kind => !original.includes('type ' + kind + ' = number &')))

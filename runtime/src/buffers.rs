@@ -4,13 +4,9 @@ use std::borrow::Cow;
 use std::cell::{Ref, RefCell};
 use std::rc::{Rc, Weak};
 
-#[cfg(not(target_os = "espidf"))]
 mod numeric;
-#[cfg(not(target_os = "espidf"))]
 pub(super) use numeric::numeric_load;
-#[cfg(not(target_os = "espidf"))]
 mod numeric_copy;
-#[cfg(not(target_os = "espidf"))]
 pub(super) use numeric_copy::numeric_store;
 
 pub const MAX_BUFFER_BYTES: usize = 1024 * 1024;
@@ -1091,7 +1087,6 @@ pub(super) fn packed_window(target: &Value, kind: u32) -> Option<(*const u8, u32
     read_span(view)
 }
 
-#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
 pub(super) fn machine_view_window(target: &Value, kind: u32) -> Option<(*const u8, u32)> {
     let Value::ByteView(view) = target else { return None };
     if (cfg!(target_endian = "big") && kind > 2) || numeric::element_kind(view.kind)? != kind as usize { return None; }
@@ -1650,7 +1645,7 @@ mod tests {
         assert!(packed_window(&ordinary, 5).is_none());
         let empty = invoke(&mut registry, 31, &[n(5), backing, n(4), n(0)]);
         assert!(packed_window(&empty, 5).is_none());
-        #[cfg(all(feature = "machine-preview", not(target_os = "espidf"), target_endian = "little"))]
+        #[cfg(target_endian = "little")]
         {
             for owner in [&ordinary, &view] {
                 assert_eq!(machine_view_window(owner, 5), Some((ptr, length)));

@@ -10,7 +10,7 @@ import { info as resourceInfo, read as readResource } from '../resources/index';
 import { decimal, fields, headerName, HttpError } from './encoding';
 import type { Fields } from './encoding';
 export { HttpError } from './encoding';
-export interface ListenOptions { host?: string; port: number }
+export interface ListenOptions { host?: string; port: int }
 type Metadata = HttpRequestInfo;
 export class Request {
 	readonly method: string;
@@ -92,9 +92,9 @@ export class Response {
 			return handle;
 		} finally { this.writing = false; }
 	}
-	status(code: number): this {
+	status(code: int): this {
 		if (this.started) throw new Error('HTTP headers have already been sent');
-		if (!Number.isFinite(code) || code % 1 !== 0 || code < 200 || code > 599) throw new Error('HTTP status must be 200..599');
+		if (!Number.isFinite(code) || code < 200 || code > 599) throw new Error('HTTP status must be 200..599');
 		this.code = code;
 		return this;
 	}
@@ -205,7 +205,7 @@ export class Response {
 		if (text === undefined) throw new Error('HTTP JSON response requires a serializable value');
 		await this.write(text); await this.end();
 	}
-	async redirect(location: string, code = 303): Promise<void> {
+	async redirect(location: string, code: int = 303): Promise<void> {
 		if (!location.startsWith('/') || location.startsWith('//')) throw new Error('Redirect requires a local absolute path');
 		this.status(code).setHeader('location', location);
 		await this.end();
@@ -274,6 +274,6 @@ export class Server {
 	}
 }
 export async function listen(options: ListenOptions): Promise<Server> {
-	if (!Number.isFinite(options.port) || options.port % 1 !== 0 || options.port < 0 || options.port > 65535) throw new Error('Invalid HTTP port');
+	if (!Number.isFinite(options.port) || options.port < 0 || options.port > 65535) throw new Error('Invalid HTTP port');
 	return new Server(await native.httpListen(options.host ?? '0.0.0.0', options.port));
 }

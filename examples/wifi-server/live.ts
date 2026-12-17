@@ -7,7 +7,7 @@ import { tryParse } from '@silicts/json';
 import { upgrade } from '@silicts/websocket';
 import type { WebSocket } from '@silicts/websocket';
 
-interface LedCommand { type: string; id: number; led: boolean }
+interface LedCommand { type: string; id: i64; led: boolean }
 function ledCommand(text: string): LedCommand | null {
 	const parsed = tryParse(text);
 	const value = parsed.value;
@@ -16,7 +16,7 @@ function ledCommand(text: string): LedCommand | null {
 	const type = value.type, led = value.led, id = value.id;
 	if (type !== 'led' || typeof led !== 'boolean' || typeof id !== 'number'
 		|| !Number.isFinite(id) || id % 1 !== 0 || id < 1 || id > 9007199254740991) return null;
-	return { type, led, id };
+	return { type, led, id: i64(id) };
 }
 
 class StatusChannel {
@@ -24,8 +24,8 @@ class StatusChannel {
 	private alarm = 0;
 	private pending: Promise<void> = Promise.resolve();
 	constructor(private socket: WebSocket, private led: GpioOutput,
-		private network: InterfaceInfo, private requests: () => number) {}
-	private async write(previous: Promise<void>, type: string, id: number): Promise<void> {
+		private network: InterfaceInfo, private requests: () => int) {}
+	private async write(previous: Promise<void>, type: string, id: i64): Promise<void> {
 		await previous;
 		if (this.stopped || this.socket.closed) return;
 		await this.socket.send(JSON.stringify({ type, id, led: this.led.read(), uptimeUs: timer.getMicroseconds(),
@@ -33,7 +33,7 @@ class StatusChannel {
 	}
 	// One reader and one self-scheduled push can queue at most two writes.
 	// Always await a command acknowledgement; never replay a lost command.
-	send(type = 'status', id = 0): Promise<void> {
+	send(type = 'status', id: i64 = 0): Promise<void> {
 		const next = this.write(this.pending, type, id);
 		this.pending = next.catch(() => {});
 		return next;
@@ -71,7 +71,7 @@ class StatusChannel {
 	}
 }
 
-export function statusChannel(app: App, led: GpioOutput, network: InterfaceInfo, requests: () => number): void {
+export function statusChannel(app: App, led: GpioOutput, network: InterfaceInfo, requests: () => int): void {
 	app.get('/ws', async (request, response) => {
 		// Browser access is limited to the origin serving this dashboard.
 		const origin = request.headers.origin ?? '';

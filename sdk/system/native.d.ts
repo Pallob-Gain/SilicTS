@@ -5,4 +5,4 @@ export function yieldExecution(): void;
 export function start(options: WatchdogOptions): Watchdog;
 export function feed(watchdog: Watchdog): void;
 export function stop(watchdog: Watchdog): void;
-export function getMicroseconds(): number;
+export function getMicroseconds(): i64;

@@ -30,7 +30,8 @@ export class App {
 	route(method: string, path: string, handler: Handler): this {
 		if (this.routes.length >= 64) throw new Error('At most 64 routes are supported');
 		if (!path.startsWith('/') || path.length > 512 || path.includes('?')) throw new Error('Invalid route path');
-		this.routes.push({ method: method.toUpperCase(), path, handler }); return this;
+		const route: Route = { method: method.toUpperCase(), path, handler };
+		this.routes.push(route); return this;
 	}
 	get(path: string, handler: Handler): this { return this.route('GET', path, handler); }
 	post(path: string, handler: Handler): this { return this.route('POST', path, handler); }
@@ -47,7 +48,7 @@ export class App {
 		}
 		await response.status(foundPath ? 405 : 404).text(foundPath ? 'Method Not Allowed' : 'Not Found');
 	}
-	private async run(index: number, request: Request, response: Response): Promise<void> {
+	private async run(index: int, request: Request, response: Response): Promise<void> {
 		if (index >= this.middleware.length) { await this.dispatch(request, response); return; }
 		let called = false;
 		await this.middleware[index](request, response, async () => {

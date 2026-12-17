@@ -98,9 +98,11 @@ the general path. Cancellation checkpoints remain bounded at 256 completed
 instructions. Explicit instruction budgets select strict execution.
 
 UVM34 introduced immutable record metadata and a construction selector. Current
-[UVM38](spec/package-v38.md) packages use [AOT ABI v9](spec/aot-abi-v9.md) by
-default for fixed builds. The desktop simulator interprets the same package.
-The AOT option `--legacy-lowering` selects ABI v8 for comparison.
+[UVM39](spec/package-v39.md) packages use [AOT ABI v10](spec/aot-abi-v10.md)
+for native code. The desktop simulator interprets the same package.
+The compiler derives [machine field layouts](../compiler/typed-heap.mjs)
+from the numeric kinds of the fields. Some earlier binary64-specific
+optimizations documented below only apply to the historical format.
 
 ## Ownership boundaries
 

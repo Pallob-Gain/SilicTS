@@ -163,11 +163,11 @@ impl Assets {
             return OwnedData::Null;
         };
         let mut fields = vec![
-            ("id".into(), OwnedData::Number(id as f64)),
+            ("id".into(), OwnedData::I32(id as i32)),
             ("route".into(), OwnedData::String(item.route.clone())),
             ("mime".into(), OwnedData::String(item.mime.clone())),
-            ("byteLength".into(), OwnedData::Number(item.length as f64)),
-            ("checksum".into(), OwnedData::Number(item.checksum as f64)),
+            ("byteLength".into(), OwnedData::I32(item.length as i32)),
+            ("checksum".into(), OwnedData::U32(item.checksum)),
             (
                 "storage".into(),
                 OwnedData::String(

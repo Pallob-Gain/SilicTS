@@ -3,23 +3,23 @@ import * as native from '../net/native';
 import { timer } from '../system/index';
 import { remainingMilliseconds } from '../system/deadline';
 import type { NativeHandle, AddressInfo } from '../net/types';
-export interface ListenOptions { host?: string; port: number }
-export interface ConnectOptions { host: string; port: number; timeoutMs?: number }
-function endpoint(host: string, port: number, listening: boolean): void {
+export interface ListenOptions { host?: string; port: int }
+export interface ConnectOptions { host: string; port: int; timeoutMs?: int }
+function endpoint(host: string, port: int, listening: boolean): void {
 	if (typeof host !== 'string' || host.length < 1 || host.length > 253 || host.includes('\0')) throw new Error('Invalid TCP host');
-	if (!Number.isFinite(port) || port % 1 !== 0 || port < (listening ? 0 : 1) || port > 65535) throw new Error('Invalid TCP port');
+	if (!Number.isFinite(port) || port < (listening ? 0 : 1) || port > 65535) throw new Error('Invalid TCP port');
 }
 export class Socket {
 	private closed = false;
 	constructor(private handle: NativeHandle) {}
-	async read(maxBytes = 4096, timeoutMs = 30000): Promise<Buffer> {
+	async read(maxBytes: int = 4096, timeoutMs: int = 30000): Promise<Buffer> {
 		if (this.closed) throw new Error('Socket is closed');
-		if (!Number.isFinite(maxBytes) || maxBytes % 1 !== 0 || maxBytes < 1 || maxBytes > 4096) throw new Error('TCP read size must be 1..4096 bytes');
+		if (!Number.isFinite(maxBytes) || maxBytes < 1 || maxBytes > 4096) throw new Error('TCP read size must be 1..4096 bytes');
 		return Buffer.from(await native.tcpRead(this.handle, maxBytes, timeoutMs));
 	}
-	async write(data: string | Buffer, timeoutMs = 30000): Promise<void> {
+	async write(data: string | Buffer, timeoutMs: int = 30000): Promise<void> {
 		if (this.closed) throw new Error('Socket is closed');
-		if (!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0 || timeoutMs < 0 || timeoutMs > 60000) throw new Error('TCP write timeout must be 0..60000 ms');
+		if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 60000) throw new Error('TCP write timeout must be 0..60000 ms');
 		const deadline = timeoutMs === 0 ? 0 : timer.getMicroseconds() + timeoutMs * 1000;
 		const bytes = typeof data === 'string' ? Buffer.from(data) : data;
 		let offset = 0;
@@ -40,7 +40,7 @@ export class Socket {
 export class Server {
 	private closed = false;
 	constructor(private handle: NativeHandle) {}
-	async accept(timeoutMs = 0): Promise<Socket> {
+	async accept(timeoutMs: int = 0): Promise<Socket> {
 		if (this.closed) throw new Error('TCP server is closed');
 		return new Socket(await native.tcpAccept(this.handle, timeoutMs));
 	}

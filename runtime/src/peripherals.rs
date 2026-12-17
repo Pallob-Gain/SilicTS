@@ -665,7 +665,7 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
                 }
                 native.peripherals.status[id].raw = raw;
             }
-            Ok(Value::Number(native.peripherals.status[id].raw.into()))
+            Ok(Value::from(native.peripherals.status[id].raw))
         }
         Operation::PwmSet => {
             let duty = args[1].number()?;
@@ -678,7 +678,7 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
             native.peripherals.status[id].duty = duty;
             Ok(Value::Null)
         }
-        Operation::PwmRead => Ok(Value::Number(native.peripherals.status[id].duty)),
+        Operation::PwmRead => Ok(Value::from(native.peripherals.status[id].duty as f32)),
         Operation::PcntRead => {
             if let Some(platform) = &native.platform {
                 let count = platform.borrow_mut().pcnt_read(id as u16)?;
@@ -695,7 +695,7 @@ pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -
             if native.peripherals.status[id].overflow {
                 return Err("encoder reached the signed PCNT limit; clear before reuse".into());
             }
-            Ok(Value::Number(native.peripherals.status[id].count.into()))
+            Ok(Value::from(native.peripherals.status[id].count))
         }
         Operation::PcntClear => {
             if let Some(platform) = &native.platform {
@@ -1714,6 +1714,26 @@ mod tests {
             vec![(0, 1, true), (0, 1, true)]
         );
     }
+    #[test]
+    fn machine_peripheral_results_use_declared_register_kinds() {
+        let mut native = NativeState::default();
+        native.peripherals = State::configure(&hardware());
+        let adc = handle(&mut native, 0);
+        let pwm = handle(&mut native, 1);
+        let pcnt = handle(&mut native, 2);
+        native.peripherals.status[0].raw = 4095;
+        native.peripherals.status[1].duty = 0.25;
+        native.peripherals.status[2].count = -40;
+        for (op, handle, kind, expected) in [
+            (Operation::AdcRead, adc, 3, 4095),
+            (Operation::PwmRead, pwm, 9, u64::from(0.25f32.to_bits())),
+            (Operation::PcntRead, pcnt, 6, u64::from((-40i32) as u32)),
+        ] {
+            let result = invoke(op, &[&handle], &mut native).unwrap();
+            assert!(matches!(result, Value::Primitive(k, bits) if k == kind && bits.0 == expected));
+        }
+    }
+
     #[test]
     fn opaque_handles_reject_wrong_kind_and_old_mount_and_duty_bounds() {
         let mut native = NativeState::default();

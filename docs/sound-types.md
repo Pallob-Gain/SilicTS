@@ -20,8 +20,8 @@ The later typed-native execution path and its performance gains are not yet comp
 | --- | --- | --- |
 | Source types | Reject unsafe assignments, assertions, native-kind mixing and invalid narrowing | Extend proofs where useful |
 | Standard library | Use the supported SilicTS declarations with `noLib`; expose concrete payloads, closed unions and optional results | Additional APIs as their implementation is supported |
-| Bytecode and execution | Keep the existing package and execution machinery | CLI builds use UVM38 with register verification and checked interpretation. Typed call boundaries remain open. |
-| Bounds and absence | Reject statically visible holes and unsafe source assumptions | UVM38 checks direct indices, required keys and non-null assertions. General tagged unions remain open. |
+| Bytecode and execution | Keep the existing package and execution machinery | CLI builds use UVM39 with register verification and checked interpretation. Typed call boundaries remain open. |
+| Bounds and absence | Reject statically visible holes and unsafe source assumptions | UVM39 checks direct indices, required keys and non-null assertions. General tagged unions remain open. |
 | Native performance | Establish prerequisites; no measured MCU speedup is implied | Direct typed native operations, specialized calls and direct eligible storage access |
 | Interfaces and JSON | Describe ordinary program values; parsing is an explicit boundary | Typed heap layouts and schema-aware JSON decoding |
 
@@ -56,41 +56,22 @@ monomorphization belongs to the later typed-native stages.
 
 ## Keep numeric kinds explicit
 
-`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`,
-`f32`, `f64`, `usize` and `isize` are distinct from ordinary `number`.
-This distinction also applies inside fields, arrays, generic arguments, callbacks
-and return values. Matching native arithmetic keeps its kind.
+Use [global machine types](numeric-types.md) in application and SDK code.
+TypeScript rejects `number`, `any` and `unknown` annotations. The compiler
+infers a type where it can, and asks for an annotation when the writes
+to a binding leave its representation ambiguous.
 
 ```ts
-let samples: u32 = 0;
-samples += 1;                   // representable literal in this native context
-const total: u64 = u64(samples);
-const labelValue: number = Number(total);
+let level: u8 = 255;
+level++;                      // wraps to 0
+const widened = level + 1;    // int
+const ratio: f32 = 3.0 / 2;   // 1.5
 ```
 
-A type assertion is not a conversion:
-
-```ts
-const sample = u16(100);
-const wrong: number = sample;  // rejected: native u16 is not ordinary number
-const converted = Number(sample);
-```
-
-Use the numeric conversion functions for representation changes. Integer
-arithmetic wraps within its width; integer conversions check their input rather
-than silently wrapping it. `Number` can lose precision for wide integers.
-Ordinary `number` retains binary64 behavior; S1a does not silently turn it into
-`f32` or `i32`. See [numeric types](numeric-types.md).
-
-A `typeof value === 'number'` guard can encounter native numeric kinds too.
-When crossing from a union of numeric kinds to an ordinary numeric API, make that conversion
-explicit:
-
-```ts
-function readNumber(value: number | u32): number {
-  return Number(value);
-}
-```
+Scalar assignment and argument conversion follow the numeric rules. Mutable
+storage and callback signatures keep their declared element and parameter types.
+Use a checked conversion at an external boundary. Warning settings have no
+effect on code generation.
 
 ## Narrow once at a boundary
 
@@ -142,7 +123,7 @@ snapshot after the suspension.
 ## Mutable storage must keep its element and field types
 
 Mutable fields, array elements and index signatures are invariant. A writable
-`u8[]` cannot become a writable `number[]`, and a writable container of one
+`u8[]` cannot become a writable `int[]`, and a writable container of one
 class cannot become a container that accepts arbitrary base-class values.
 
 Readonly views can widen where their read operations are safe, but they cannot
@@ -211,11 +192,11 @@ for a handler that the application changes while running.
 
 ```ts
 class Base {
-  run(n: number) { return n + 1; }
-  onResult: (value: number) => void = () => {};
+  run(n: int) { return n + 1; }
+  onResult: (value: int) => void = () => {};
 }
 class Child extends Base {
-  override run(n: number) { return n * 2; }
+  override run(n: int) { return n * 2; }
 }
 
 const operation: Base = new Child();
@@ -229,7 +210,7 @@ method syntax and interface method signatures. A writable alias cannot
 introduce an optional property that could overwrite a hidden method. Declare
 the optional field on the original type or create a fresh record.
 
-The UVM38 compiler can use the construction site above to select
+The UVM39 compiler can use the construction site above to select
 `Child.run`. A parameter typed as `Base` may hold any valid subclass, so a
 call through that parameter retains dispatch. Methods using `super` and
 decorators retain their class environment.
@@ -246,7 +227,7 @@ through a universal value type.
 
 Sparse literals, deleting array elements and length-only allocation without
 filling are rejected. Array-length changes need a proven shrinking form.
-With [UVM38](spec/package-v38.md), a direct `list[i]` outside the array traps.
+With [UVM39](spec/package-v39.md), a direct `list[i]` outside the array traps.
 Use `list.at(i)` for an optional result. A write at exactly `list.length`
 appends one element. A write beyond it traps. Fixed-size views cannot append.
 A failing `x!` or missing required index key stops execution and bypasses

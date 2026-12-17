@@ -20,7 +20,7 @@ export function App() {
 			</View>
 			<Text style={{ fontSize: 12 }}>Brightness: {brightness.value}%</Text>
 			<Slider value={brightness.value} style={{ width: 164, height: 20, color: '#36baf2', backgroundColor: '#284050' }}
-				onChange={value => { setBrightness(value); brightness.value = value; }} />
+				onChange={value => { setBrightness(f32(value)); brightness.value = value; }} />
 			<Text style={{ fontSize: 10, textAlign: 'center' }}>240 x 240 / RGB565</Text>
 		</View>
 	);

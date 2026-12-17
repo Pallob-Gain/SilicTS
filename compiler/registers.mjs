@@ -4,7 +4,7 @@
 // after a function is complete and renames those registers, as a native
 // compiler assigns machine registers after optimization: liveness gives each
 // value an interval, and values whose intervals do not overlap share a
-// register. UVM38 also requires matching representations for every shared
+// register. Typed packages require matching representations for every shared
 // slot. Instructions are never added, removed or reordered, so program
 // counters, handler ranges and source maps are unchanged.
 //
@@ -342,8 +342,8 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
-	const reps = typedVersion(compiler.packageVersion)
-		? registerRepresentations(fn, compiler.constants, arity, handlers, undefined, undefined, compiler.packageVersion) : undefined;
+	const reps = info.machineReps?.[fn.id] ?? (typedVersion(compiler.packageVersion)
+		? registerRepresentations(fn, compiler.constants, arity, handlers, undefined, undefined, compiler.packageVersion) : undefined);
 	const handlerAt = handlerTable(handlers, code.length);
 	const { first, last } = intervals(code, registers, handlerAt);
 	const required = requiredRegisters(code, registers, info.kernel);
@@ -409,6 +409,19 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 		if (check?.[0] === OP.UNBOX && check[2] === value && (check[3] === REP.NUMBER || check[3] === REP.BOOL)) {
 			shared[value] = 2 + check[3];
 			grouped = true;
+		}
+	}
+	// The AOT derives ranges and scalar producer chains per slot. Keep each
+	// proven machine scalar private, including results of direct calls. Under
+	// register pressure retry with same-representation sharing, preserving the
+	// exact call proofs as well as the 256-slot limit.
+	if (splitReads && info.machineReps) {
+		for (let register = 0; register < registers; register++) {
+			const rep = reps[register];
+			if (shared[register] && (rep >= REP.U8 || rep === REP.NUMBER || rep === REP.BOOL)) {
+				shared[register] = 0;
+				grouped = true;
+			}
 		}
 	}
 	for (const handler of handlers) shared[handler.catchRegister] = 0;
@@ -749,6 +762,11 @@ function splitLookupSum(fn, compiler, info, baseline) {
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = compiler.packageVersion === 38;
 	const info = enabled || typed ? information(compiler) : undefined;
+	// Keep proven call results distinct before any function is renumbered.
+	// The local pass alone sees calls as Dyn and can erase an otherwise
+	// exact scalar signature by sharing its slot with a later managed read.
+	if (enabled && compiler.packageVersion === MACHINE_PACKAGE_VERSION)
+		info.machineReps = programTypes(compiler).registers;
 	const boxSites = new Map();
 	for (const fn of compiler.functions) {
 		if (typed && enabled) simplifyLeaf(fn, compiler, info);
@@ -802,7 +820,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			for (const [fn, sites] of boxSites) markBoxes(fn, sites, registers[fn.id]);
 		}
 	}
-	// The machine preview shares the poll contract, but not the UVM38
+	// Machine code shares the poll contract, but not the UVM38
 	// Number-only entry and leaf optimizations.
 	if (typedVersion(compiler.packageVersion)) insertPolls(compiler);
 }

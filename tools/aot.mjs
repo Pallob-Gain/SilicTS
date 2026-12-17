@@ -4,7 +4,7 @@ import { constants as fsConstants } from 'node:fs';
 import { mkdir, mkdtemp, open, lstat, realpath, readFile, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
 import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
-import { aotLoweringArgs, expectedAotLowering, readAotLowering, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
+import { aotLoweringArgs, expectedAotLowering, readAotLowering, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -202,6 +202,8 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (options.loopReport && [input, output, `${output}.aot.json`, ...(options.emitIr ? [resolve(options.emitIr)] : [])].some(path => path.toLowerCase() === resolve(options.loopReport).toLowerCase())) throw new Error('Loop report output must differ from package, executable, manifest and IR');
 	const opt = options.opt ?? '2';
 	if (!['0', '1', '2', '3', 's', 'z'].includes(opt)) throw new Error('Invalid AOT optimization level');
+	const binary = await boundedRead(input, 8 * 1024 * 1024);
+	const typed = expectedAotLowering(requireCurrentPackage(binary), options.legacyLowering).aotAbiVersion === TYPED_AOT_ABI_VERSION;
 	const clang = findClang(options.clang);
 	const llvm = inspectClang(clang);
 	if (llvm.major !== LLVM_MAJOR) throw new Error(`AOT requires LLVM ${LLVM_MAJOR}; found ${llvm.version}`);
@@ -215,7 +217,6 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	const runtime = join(target, 'release', `uvm-runtime${executableSuffix}`);
 	const library = join(target, 'release', 'libuvm_runtime.rlib');
 	const cargoNativePaths = await cargoNativeLinkArgs(target,{messages:cargoMessages,quiet});
-	const binary = await boundedRead(input, 8 * 1024 * 1024);
 	const sourceMap = await readSourceMap(input, binary);
 	await mkdir(dirname(output), { recursive: true });
 	await regularDestination(output);
@@ -241,7 +242,6 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 			usedImports: (description.nativeImports ?? []).map(binding => binding.name),
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
-		const typed = expectedAotLowering(binary.readUInt16LE(4), options.legacyLowering).aotAbiVersion === TYPED_AOT_ABI_VERSION;
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
 			...(typed ? ['--emit-layout', join(scratch, layoutHeader)] : []),
 			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs,

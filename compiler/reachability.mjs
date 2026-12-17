@@ -21,7 +21,7 @@ const functionOperand = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL, OP.C
 // was queued. Call sites and the arity table are not proof of a live body.
 // All VM, GUI and device entry points must participate before renumbering.
 export function pruneLoweredProgram(program) {
-	if (!program.prune || program.packageVersion !== 38) return;
+	if (!program.prune) return;
 	const roots = [program.bindings, program.events, program.propertyBindings, program.dataCallbacks].flat();
 	const callbacks = [
 		...roots.map(entry => [entry, 'fn']),

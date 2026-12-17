@@ -6,7 +6,7 @@ import { constants as fsConstants } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
 import { dirname, resolve, basename, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { TYPED_AOT_ABI_VERSION } from "./aot-lowering.mjs";
+import { requireCurrentPackage, TYPED_AOT_ABI_VERSION } from "./aot-lowering.mjs";
 import { parseAot, buildAot } from "./aot.mjs";
 import { validateSourceMap } from "./aot-debug.mjs";
 import { FrameReader } from "./protocol.mjs";
@@ -18,11 +18,11 @@ function help() {
 	console.log(`SilicTS embedded application tools
 
   node tools/silicts.mjs targets
-  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version ${CURRENT_PACKAGE_VERSION}] [-o OUTPUT.uvm]
-  node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape] [--legacy-lowering]
+  node tools/silicts.mjs build SOURCE.ts [--target PROFILE] [--assets embedded|external] [--public-dir DIR] [--no-prune] [--package-version ${CURRENT_PACKAGE_VERSION}] [--warning CATEGORY=warn|error|off] [--warnings-as-errors] [-o OUTPUT.uvm]
+  node tools/silicts.mjs aot PACKAGE.uvm [-o OUTPUT.exe] [--clang PATH] [--opt 0|1|2|3|s|z] [--emit-ir OUTPUT.ll] [--fixed-shape]
                          [--integer-loops on|off] [--loop-report OUTPUT.json]
   node tools/silicts.mjs firmware PACKAGE.uvm [--target PROFILE] [-o DIRECTORY] [--mode aot|vm] [--console uart|usb|none] [--setup]
-                         [--opt 0|1|2|3|s|z] [--profile] [--test-mode] [--legacy-lowering] [--integer-loops on|off]
+                         [--opt 0|1|2|3|s|z] [--profile] [--test-mode] [--integer-loops on|off]
                          [--performance-profile baseline|speed] [--icache 16k|32k] [--panic-sites device|host]
                          [--core-debug-level none|error|warn|info|debug|verbose]
                          [--cpu-frequency highest|80|160|240] [--usb-dfu-on-boot enable|disable]
@@ -43,11 +43,13 @@ function help() {
 build compiles a main.ts entry and imported TSX to typed UVM${CURRENT_PACKAGE_VERSION}. The target defaults to desktop.
 Unused classes and members are removed when whole-program type flow proves them unreachable.
 --package-version can pin the current format. Rebuild older packages from source.
+--warning overrides one numeric warning category. Repeat it for other categories.
+--warnings-as-errors rejects builds with enabled numeric warnings.
 --typed-debug checks retained owner counts after disposal in --headless mode.
 --unchecked-types skips interpreter register checks for profiling. Package verification always runs.
 --no-prune retains classes, members and module values for diagnosing a suspected pruning fault.
 aot compiles verified bytecode through LLVM 20 to a host executable with the same headless protocol.
-AOT uses ABI v${TYPED_AOT_ABI_VERSION}. For comparisons, --legacy-lowering uses ABI v8 on the same verified package.
+AOT uses ABI v${TYPED_AOT_ABI_VERSION}.
 AOT and firmware builds version proven integer loop nests in fast bodies; --integer-loops off (or UVM_AOT_INTEGER_LOOPS=0)
 keeps their binary64 loops for A/B comparison, and --loop-report (with --fixed-shape) writes the per-function coverage report.
 Native executables accept --inspect, --typed-debug, --budget N, and --benchmark N [--command "click ID"].
@@ -115,6 +117,20 @@ function parse(argv) {
 	const options = { command, clicks: [], serial: [] };
 	for (let i = 0; i < rest.length; i++) {
 		const arg = rest[i];
+		if (arg === "--warning" || arg === "--warnings-as-errors") {
+			if (command !== "build") throw new Error(`${arg} is only supported by build`);
+			if (arg === "--warnings-as-errors") {
+				if (options.warningsAsErrors) throw new Error("Duplicate option: --warnings-as-errors");
+				options.warningsAsErrors = true;
+			} else {
+				const match = /^([a-z0-9-]+)=(warn|error|off)$/.exec(rest[++i] ?? "");
+				if (!match) throw new Error("Expected --warning CATEGORY=warn|error|off");
+				options.numericWarnings ??= Object.create(null);
+				if (Object.hasOwn(options.numericWarnings, match[1])) throw new Error("Duplicate warning category: " + match[1]);
+				options.numericWarnings[match[1]] = match[2];
+			}
+			continue;
+		}
 		if (["-o", "--output", "--budget", "--runtime", "--simulator", "--click", "--hardware", "--display", "--target", "--serial", "--asset-cache-mib", "--assets", "--public-dir", "--package-version", "--audio", "--audio-input", "--audio-output"].includes(arg)) {
 			const value = rest[++i];
 			if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
@@ -258,6 +274,22 @@ async function runHeadless(executable, args, clicks) {
 	});
 }
 
+// Check the version even with a custom simulator or a prebuilt older runtime.
+// The runtime inspects the full package, including its checksum and register claims.
+async function checkRunPackage(file) {
+	const descriptor = await open(file, "r");
+	try {
+		const header = Buffer.alloc(16);
+		let offset = 0;
+		while (offset < header.length) {
+			const { bytesRead } = await descriptor.read(header, offset, header.length - offset, offset);
+			if (!bytesRead) break;
+			offset += bytesRead;
+		}
+		requireCurrentPackage(header.subarray(0, offset));
+	} finally { await descriptor.close(); }
+}
+
 function runtimeExecutable(options) {
 	if (options.runtime || process.env.UVM_RUNTIME) return options.runtime ?? resolve(process.env.UVM_RUNTIME);
 	checkedProcess("cargo", ["build", "--quiet", "-p", "uvm-runtime"], { stdio: ["ignore", "inherit", "inherit"] });
@@ -387,12 +419,21 @@ async function main() {
 		const { resolveTarget } = await import("../hardware/catalog.mjs");
 		if (options.target) resolveTarget(options.target);
 		const { compileFileArtifact } = await import("../compiler/index.mjs");
-		const artifact = compileFileArtifact(options.input, { target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune, packageVersion: CURRENT_PACKAGE_VERSION });
+		const { numericCategories } = await import("../compiler/numeric-warnings.mjs");
+		const artifact = compileFileArtifact(options.input, {
+			target: options.target, assets: options.assets, publicDir: options.publicDir, prune: !options.noPrune,
+			numericWarnings: options.numericWarnings, warningsAsErrors: options.warningsAsErrors,
+		});
 		const output = options.output ?? resolve("out", `${basename(options.input, extname(options.input))}.uvm`);
 		if (output.toLowerCase() === options.input.toLowerCase()) throw new Error("Output must differ from source");
+		const totals = new Map();
 		for (const warning of artifact.warnings) {
+			const category = numericCategories[warning.code];
+			if (category) totals.set(category, (totals.get(category) ?? 0) + 1);
 			console.warn(`${warning.file}:${warning.line}:${warning.column}: warning ${warning.code}: ${warning.message}`);
 		}
+		if (totals.size) console.warn("Numeric warnings by category  " +
+			[...totals].sort().map(([name, count]) => name + "=" + count).join(", "));
 		await publishArtifact(output, artifact);
 		console.log(`Compiled ${options.input}\n${output} (${artifact.binary.length} bytes)`);
 		if (artifact.assets.length) console.log(`${artifact.assets.length} external asset(s), ${artifact.assets.reduce((sum, asset) => sum + asset.data.length, 0)} bytes in ${join(dirname(output), "assets")}`);
@@ -404,6 +445,7 @@ async function main() {
 	}
 	const packageInfo = await stat(options.input); // Check without allocating an unbounded file buffer.
 	if (!packageInfo.isFile() || packageInfo.size > 8 * 1024 * 1024) throw new Error("Package must be a regular file no larger than 8 MiB (1 MiB for UVM1–4)");
+	if (options.command === "run") await checkRunPackage(options.input);
 	const executable = runtimeExecutable(options);
 	// Native library signatures (SDK and the current project's bind/add) let the
 	// host verify a package's imports without loading any native code.

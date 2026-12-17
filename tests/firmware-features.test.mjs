@@ -734,6 +734,10 @@ test('compact arrays and typed pop keep native number list storage', () => {
 	assert.deepEqual(firmwareComponents(app, {valueOperations: [5, 6, 7]}).cargoFeatures, []);
 	assert.deepEqual(firmwareComponents(app, {valueOperations: [6, 7, 212]}).cargoFeatures, ['number-lists']);
 	assert.deepEqual(firmwareComponents(app, {valueOperations: [213]}).cargoFeatures, ['number-lists']);
+	assert.deepEqual(firmwareComponents(app, {valueOperations: [219]}).cargoFeatures, ['number-lists']);
+	assert.deepEqual(firmwareComponents(app, {valueOperations: [224]}).cargoFeatures, ['iterator-protocols']);
+	assert.deepEqual(firmwareComponents(app, {valueOperations: [225]}).cargoFeatures, []);
+	assert.ok(firmwareFixedValueFeatures({ aotAbiVersion: 10, legacyLowering: false }, [225], []).includes('fixed-no-collections'));
 });
 
 test('verified value families are independently removed, preserving implicit iterator calls', () => {

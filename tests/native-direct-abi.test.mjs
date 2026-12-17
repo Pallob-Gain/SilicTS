@@ -54,7 +54,7 @@ left[0] = 1; left[1] = 2; right[1] = 4;
 console.log(total(), accumulate(left, right), total(), twice(5));
 right[0] = 7;
 console.log(accumulate(right, right), total());`;
-	writeFileSync(input, compileSource(source, { fileName: file('main.ts'), target: 'desktop', packageVersion: 38 }));
+	writeFileSync(input, compileSource(source, { fileName: file('main.ts'), target: 'desktop' }));
 	const exe = process.platform === 'win32' ? '.exe' : '';
 	const app = await buildAot({ input, emitIr, output: file('run' + exe), clang, projectRoot: directory, fixedShape: true },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
@@ -71,11 +71,11 @@ console.log(accumulate(right, right), total());`;
 		assert.deepEqual(snapshot.logs, ['0 9 9 10', '31 31']);
 	}
 
-	// Reuse the exact same package and import IDs without verified typed IR.
+	// Machine numbers require the typed ABI, including for a mixed ABI1/ABI2 library.
 	const { registryTsv } = await nativeRegistryForProject(directory, { directory: file('raw') });
 	const emitter = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'release', 'uvm-aot' + exe);
 	const raw = spawnSync(emitter, [input, '--native-registry', registryTsv, '--legacy-lowering',
 		'--emit-llvm', file('raw.ll')], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-	assert.equal(raw.status, 0, raw.stderr);
-	assert.doesNotMatch(readFileSync(file('raw.ll'), 'utf8'), /@uvm_aot_abi2_/);
+	assert.equal(raw.status, 1, raw.stderr);
+	assert.match(raw.stderr, /machine numbers require typed AOT/);
 });

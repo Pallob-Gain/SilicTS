@@ -20,10 +20,10 @@ function ClimateWide(props: Props) {
 					<Text style={{ fontSize: 12, color: '#b5d0bf' }}>LIVING ROOM · TARGET TEMPERATURE</Text>
 					<View style={{ flexDirection: 'row', alignItems: 'center', gap: 22 }}>
 						<Button onClick={() => { if (props.temperature.value > 180) props.temperature.value -= 5; }} style={{ width: 48, height: 48, fontSize: 25, borderRadius: 24, backgroundColor: '#4e715b' }}>−</Button>
-						<Text style={{ width: 190, height: 90, fontSize: 64, textAlign: 'center' }}>{props.temperature.value / 10}°</Text>
+						<Text style={{ width: 190, height: 90, fontSize: 64, textAlign: 'center' }}>{f32(props.temperature.value) / 10}°</Text>
 						<Button onClick={() => { if (props.temperature.value < 280) props.temperature.value += 5; }} style={{ width: 48, height: 48, fontSize: 25, borderRadius: 24, backgroundColor: '#4e715b' }}>+</Button>
 					</View>
-					<Progress value={props.temperature.value - 180} style={{ width: 342, height: 10, color: '#bbde9b', backgroundColor: '#526b58' }} />
+					<Progress value={f32(props.temperature.value - 180)} style={{ width: 342, height: 10, color: '#bbde9b', backgroundColor: '#526b58' }} />
 					<Text style={{ fontSize: 12, color: '#b5d0bf' }}>18°                         COMFORT RANGE                         28°</Text>
 					<Text style={{ fontSize: 15 }}>{props.eco.value ? 'Gentle warmth. Thoughtful energy use.' : 'Your comfort comes first.'}</Text>
 					<Text style={{ fontSize: 11, color: '#b5d0bf' }}>Adjusts in 0.5° steps</Text>

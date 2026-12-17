@@ -183,7 +183,7 @@ enum Value {
     Heap(typed::heap::ObjRef),
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     List(Rc<typed::list::List>),
-    #[cfg(not(target_os = "espidf"))]
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     PrimitiveList(typed::list::PrimitiveList),
     #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
     Symbol(u8),
@@ -245,7 +245,7 @@ impl PartialEq for Value {
             (Self::Array(a), Self::Array(b)) => Rc::ptr_eq(a, b),
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             (Self::List(a), Self::List(b)) => Rc::ptr_eq(a, b),
-            #[cfg(not(target_os = "espidf"))]
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             (Self::PrimitiveList(a), Self::PrimitiveList(b)) => a.same(b),
             (Self::Map(a), Self::Map(b)) => Rc::ptr_eq(a, b),
             (Self::Set(a), Self::Set(b)) => Rc::ptr_eq(a, b),
@@ -372,7 +372,7 @@ impl Value {
             Self::Array(array) => format!("[Array length={}]", array.borrow().items.len()),
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             Self::List(list) => format!("[Array length={}]", list.len()),
-            #[cfg(not(target_os = "espidf"))]
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             Self::PrimitiveList(list) => format!("[Array length={}]", list.len()),
             Self::Map(_) => "[object Map]".into(),
             Self::Set(_) => "[object Set]".into(),
@@ -495,6 +495,16 @@ struct Function {
     fixed: Option<&'static aot::FixedFunction>,
     handlers: Vec<Handler>,
     handler_at: Vec<Option<usize>>,
+}
+
+// The numeric contract is package-wide. Firmware accepts only UVM39,
+// so it needs neither a per-function flag nor an indexed load to test it.
+#[inline(always)]
+fn machine_numbers(functions: &[Function]) -> bool {
+    #[cfg(target_os = "espidf")]
+    { let _ = functions; true }
+    #[cfg(not(target_os = "espidf"))]
+    { functions.first().is_some_and(|function| function.machine_numbers) }
 }
 
 impl Function {
@@ -800,12 +810,12 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// `.uvm` magics in format order: version N uses `PACKAGE_MAGICS[N - 1]`.
-const PACKAGE_MAGICS: [[u8; 4]; 38] = [
+const PACKAGE_MAGICS: [[u8; 4]; typed::numeric_bytecode::VERSION] = [
     *b"UVM1", *b"UVM2", *b"UVM3", *b"UVM4", *b"UVM5", *b"UVM6", *b"UVM7", *b"UVM8", *b"UVM9",
     *b"UVMA", *b"UVMB", *b"UVMC", *b"UVMD", *b"UVME", *b"UVMF", *b"UVMG", *b"UVMH", *b"UVMI",
     *b"UVMJ", *b"UVMK", *b"UVML", *b"UVMM", *b"UVMN", *b"UVMO", *b"UVMP", *b"UVMQ", *b"UVMR",
     *b"UVMS", *b"UVMT", *b"UVMU", *b"UVMV", *b"UVMW", *b"UVMX", *b"UVMY", *b"UVMZ", *b"UVMa",
-    *b"UVMb", *b"UVMc",
+    *b"UVMb", *b"UVMc", *b"UVMd",
 ];
 
 /// Newest `.uvm` format; fixed-execution images record their source version.
@@ -815,14 +825,6 @@ const LATEST_PACKAGE_VERSION: usize = PACKAGE_MAGICS.len();
 /// Magic and both version fields of a complete `.uvm` package header.
 fn package_version(header: &mut Reader<'_>) -> Result<usize> {
     let magic = header.bytes(4)?;
-    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
-    if magic.as_slice() == b"UVMd" {
-        let version = typed::numeric_bytecode::VERSION;
-        if header.u16()? != version || header.u16()? != version {
-            return Err("unsupported machine package version or native ABI".into());
-        }
-        return Ok(version);
-    }
     let version = PACKAGE_MAGICS
         .iter()
         .position(|candidate| candidate[..] == magic[..])
@@ -837,13 +839,12 @@ fn package_version(header: &mut Reader<'_>) -> Result<usize> {
 // UVM39 permits storage code 10 for f64 fields, but the only runtime
 // representation of these values is Number (scalar ABI tag 11). Compare
 // the entire wire kind so reserved high bits still fail validation.
-#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
 fn loaded_field_kind(version: usize, kind: usize) -> usize {
     if version == typed::numeric_bytecode::VERSION && kind == 10 { 11 } else { kind }
 }
 
 /// Copy a checked package without its `elided` body ranges (instruction bytes,
-/// record layout and RegExp bodies, exception records and the UVM38 register and signature
+/// record layout and RegExp bodies, exception records and the typed register and signature
 /// tables) behind a fixed-image header:
 /// magic, source package version, `FIXED_EXECUTION_VERSION`, body length and the
 /// source package's CRC32. Body offsets of retained sections shift, and the
@@ -1326,7 +1327,7 @@ impl Package {
     /// stripped fixed-execution image that fixed AOT firmware embeds.
     ///
     /// The image omits per-function instructions, exception records (carried by
-    /// `aot::FixedExecution`) and UVM38 register and signature proofs. Its `aot::FIXED_IMAGE_MAGIC`
+    /// `aot::FixedExecution`) and typed register and signature proofs. Its `aot::FIXED_IMAGE_MAGIC`
     /// header is rejected by every package loader. Only the trusted firmware
     /// builder calls this. The returned
     /// package is the checked, indexed package used to generate native code.
@@ -1350,10 +1351,6 @@ impl Package {
             Some(&mut elided),
         )?;
         package.assets.package_source = Some(std::cell::RefCell::new(source));
-        #[cfg(feature = "machine-preview")]
-        if package.aot_machine_numbers() {
-            return Err("UVM39 machine preview is host only".into());
-        }
         let image = fixed_image(&image_source, &elided)?;
         Ok((package, image))
     }
@@ -1509,6 +1506,10 @@ impl Package {
             }
             version
         };
+        #[cfg(target_os = "espidf")]
+        if version != typed::numeric_bytecode::VERSION {
+            return Err("firmware requires a UVM39 package".into());
+        }
         if version < 5 && file_length > MAX_EXECUTABLE_BYTES as u64 {
             return Err("UVM1..4 package exceeds 1 MiB".into());
         }
@@ -1659,7 +1660,6 @@ impl Package {
                     let mut total = 0usize;
                     for _ in 0..count {
                         let kind = reader.u8()?;
-                        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
                         let kind = loaded_field_kind(version, kind.into()) as u8;
                         if kind == 13 && version < 38 {
                             return Err("mixed record layouts require UVM38".into());
@@ -1806,7 +1806,6 @@ impl Package {
                     let a = reader.u8()? as usize;
                     let b = reader.u16()?;
                     let c = reader.u32()?;
-                    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
                     let c = if matches!(opcode, 73 | 74) {
                         (loaded_field_kind(version, c >> 16) << 16) | (c & 0xffff)
                     } else { c };
@@ -2608,7 +2607,7 @@ impl Package {
             identity: if CHECK_CODE {
                 aot::Identity::Checked(aot::fingerprint, matches!(version, 38 | typed::numeric_bytecode::VERSION) && cfg!(not(target_os = "espidf")))
             } else {
-                aot::Identity::Fixed(fixed.unwrap().fingerprint, version == 38)
+                aot::Identity::Fixed(fixed.unwrap().fingerprint, matches!(version, 38 | typed::numeric_bytecode::VERSION))
             },
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
@@ -4550,7 +4549,17 @@ impl Runtime {
             }
             ancestor = self.widgets[id].parent;
         }
-        self.widget_event(widget, function, "change", &[Value::Number(value)]);
+        // Native sliders report whole percentages. Validate the console path
+        // too before exposing the SDK's int to either callback representation.
+        let value = if machine_numbers(&self.package.functions) {
+            if value.fract() != 0.0 {
+                return Err("Slider value must be an integer from 0 to 100".into());
+            }
+            Value::from(value as i32)
+        } else {
+            Value::Number(value)
+        };
+        self.widget_event(widget, function, "change", &[value]);
         Ok(())
     }
 
@@ -4613,6 +4622,14 @@ impl Runtime {
             .ok_or("missing native widget configuration")?
             .value(item.kind, &value)?;
         let function = self.package.events[widget].ok_or("widget has no input handler")?;
+        // Control::value already checked the Dropdown/TabView selection
+        // against the widget's small, integral option range.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-events")))]
+        let value = if matches!(item.kind, 9 | 14) && machine_numbers(&self.package.functions) {
+            Value::from(value.number()? as i32)
+        } else {
+            value
+        };
         self.widget_event(widget, function, "input", &[value]);
         Ok(())
     }

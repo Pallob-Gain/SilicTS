@@ -7,7 +7,7 @@ try {
 	// A brief quiet 440 Hz tone. PCM is generated once and sent in DMA chunks.
 	const tone = Buffer.alloc(2048);
 	for (let sample = 0; sample < 1024; sample++) {
-		tone.writeInt16LE(Math.round(Math.sin(2 * Math.PI * 440 * sample / 16000) * 2000), sample * 2);
+		tone.writeInt16LE(i16(Math.round(Math.sin(2 * Math.PI * 440 * f32(sample) / 16000) * 2000)), sample * 2);
 	}
 	for (let block = 0; block < 4; block++) {
 		let offset = 0;

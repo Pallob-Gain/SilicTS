@@ -1,4 +1,4 @@
-// SilicTS UVM38 non-null checks and register operands. Project license not selected.
+// SilicTS UVM39 non-null checks and register operands. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
@@ -7,7 +7,7 @@ import { allocateFunction } from '../compiler/registers.mjs';
 import { REP, registerRepresentations } from '../compiler/types.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-function compile(source, packageVersion = 38) {
+function compile(source, packageVersion = 39) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion });
 	return name => {
 		const fn = sourceMap.functions.find(f => f.name === name);
@@ -23,10 +23,10 @@ function compile(source, packageVersion = 38) {
 
 const checks = code => code.filter(i => i.op === OP.UNWRAP);
 
-test('UVM38 checks one evaluated register in place with the assertion location, UVM37 erases it', () => {
-	const input = `function next(): number | null { return null; }
+test('UVM39 checks one evaluated register in place with the assertion location', () => {
+	const input = `function next(): int | null { return null; }
 function read() {
-	return (next()! as number);
+	return (next()! as int);
 }
 console.log(read());`;
 	const body = compile(input)('read');
@@ -39,15 +39,15 @@ console.log(read());`;
 	assert.equal(body.find(i => i.op === OP.RETURN).a, guard.a);
 	assert.equal(guard.source.line, 3);
 	assert.equal(guard.source.column, 10);
-	assert.equal(checks(compile(input, 37)('read')).length, 0);
+	assert.throws(() => compile(input, 38), /Package version/);
 });
 
 test('discarding values, folding startup constants and lowering primitive operations preserve checks', () => {
 	const program = compile(`
 		const missing = null!;
-		const folded: number = null! + 1;
+		const folded = null! === null;
 		function bump(n?: u8) { n!++; }
-		function read(x?: number) {
+		function read(x?: int) {
 			x!;
 			const bytes = new Uint8Array([x!]);
 			return bytes;
@@ -63,7 +63,7 @@ test('discarding values, folding startup constants and lowering primitive operat
 
 test('optional-chain short circuits skip internal assertions, outer assertions check the joined value', () => {
 	const program = compile(`
-		function inside(x?: { list?: number[] }) { return x?.list!.join(','); }
+		function inside(x?: { list?: int[] }) { return x?.list!.join(','); }
 		function outside(x?: { name?: string }) { return (x?.name)!; }
 		function optional(x?: { name?: string }) { return x?.name; }
 		inside(); outside(); optional();
@@ -79,10 +79,10 @@ test('optional-chain short circuits skip internal assertions, outer assertions c
 test('asserted callbacks check before arguments and methods preserve their receiver', () => {
 	const program = compile(`
 		function argument() { return 1; }
-		function callback(fn?: (n: number) => number) { return fn!(argument()); }
-		function method(obj?: { run?: () => number }) { return obj!.run!(); }
-		function conditional(obj?: { run?: () => number }) { return obj?.run!?.(); }
-		function update(obj?: { count?: number }) { return obj!.count!++; }
+		function callback(fn?: (n: int) => int) { return fn!(argument()); }
+		function method(obj?: { run?: () => int }) { return obj!.run!(); }
+		function conditional(obj?: { run?: () => int }) { return obj?.run!?.(); }
+		function update(obj?: { count?: int }) { return obj!.count!++; }
 		callback(); method(); conditional(); update();
 	`);
 	const callback = program('callback');
@@ -100,17 +100,17 @@ test('asserted callbacks check before arguments and methods preserve their recei
 test('a non-null assertion cannot bypass source typing or convert another union member', () => {
 	assert.throws(() => compile('function f(x?: unknown) { return x!; } f();'), /unknown is not supported/);
 	assert.throws(() => compile('function f(x?: any) { return x!; } f();'), /any is not supported/);
-	assert.throws(() => compile('function f(x?: string | number) { return x! as number; } f();'), /Unsafe type assertion/);
+	assert.throws(() => compile('function f(x?: string | int) { return x! as int; } f();'), /Unsafe type assertion/);
 });
 
-test('UVM38 register allocation remaps check, sequence and truncation operands independently of immediate kinds', () => {
+test('UVM39 register allocation remaps check, sequence and truncation operands independently of immediate kinds', () => {
 	const fn = { id: 0, registers: 32, instructions: [
 		[OP.CONST, 14, 0, 0], [OP.CONST, 17, 1, 0], [OP.UNWRAP, 14, 0, 0],
 		[OP.SEQ_GET, 18, 14, 17], [OP.SEQ_SET, 14, 17, 18], [OP.SEQ_AT, 22, 14, 17],
 		[OP.SEQ_OP, 23, 14, 0], [OP.SEQ_OP, 24, 14, 18], [OP.PANIC, 3, 0, 0],
 	] };
 	const constants = [null, 0];
-	const allocated = allocateFunction(fn, { packageVersion: 38, constants, functions: [fn] });
+	const allocated = allocateFunction(fn, { packageVersion: 39, constants, functions: [fn] });
 	assert.ok(allocated.registers < 14);
 	const [seq, index, guard, read, write, at, length, truncate, panic] = allocated.instructions;
 	assert.deepEqual(guard, [OP.UNWRAP, seq[1], 0, 0]);

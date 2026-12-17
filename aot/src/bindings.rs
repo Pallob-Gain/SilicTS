@@ -15,6 +15,8 @@ pub(crate) struct Entry {
 pub(crate) struct Bindings {
     pub clock: Option<usize>,
     pub machine_numbers: bool,
+    /// The fixed runtime omits the primitive-list window without a constructor.
+    pub primitive_lists: bool,
     /// Set per function only after checking all package entry points.
     pub direct_only: bool,
     /// None for raw, legacy and otherwise unverified program views.
@@ -23,11 +25,16 @@ pub(crate) struct Bindings {
 }
 
 impl Bindings {
-    pub fn verified(package: &Package) -> Self {
+    pub fn verified(package: &Package, program: &Program) -> Self {
         let exact = package.aot_exact_imports()
             .map(|(id, binding)| (id, Entry { name: format!("abi2_{id}"), binding }))
             .collect();
-        Self { machine_numbers: package.aot_machine_numbers(), clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None }
+        // A read alone can target an ordinary array. Only VALUE_OP 219
+        // creates a PrimitiveList, matching firmware feature selection.
+        let primitive_lists = program.functions.iter().flat_map(|f| &f.blocks).any(|block|
+            matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
+        Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
+            clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None }
     }
 
     pub fn direct(&self, id: usize, window: usize) -> Option<&str> {

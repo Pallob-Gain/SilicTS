@@ -29,7 +29,7 @@ interface SpectrumMotion {
 function directions(sine: boolean): PackedArray<f32> {
 	const values = new PackedArray<f32>(40);
 	for (let bar: i32 = 0; bar < 40; bar++) {
-		const angle: number = (4.5 + 9 * Number(bar)) * 0.017453292519943295;
+		const angle: f32 = (4.5 + 9 * f32(bar)) * 0.017453292519943295;
 		values[bar] = sine ? f32(Math.sin(angle)) : f32(-Math.cos(angle));
 	}
 	return values;
@@ -41,7 +41,7 @@ function createTaper(): PackedArray<f32> {
 	for (let band: i32 = 0; band < 4; band++) {
 		const width: i32 = band === 0 ? 20 : band === 1 ? 8 : band === 2 ? 4 : 2;
 		for (let step: i32 = 0; step < width; step++) {
-			const angle: number = Number(step * 360 / width + 180) * 0.017453292519943295;
+			const angle: f32 = (f32(step) * 360 / width + 180) * 0.017453292519943295;
 			taper[start + step] = f32((180 + 180 * Math.cos(angle)) / 512);
 		}
 		start += width;
@@ -103,7 +103,7 @@ function submit(): void {
 	if (!ensureContext()) return;
 	const context = data.context;
 	if (context === null) return;
-	context.clearRect(0, 0, artSize, artSize);
+	context.clearRect(0, 0, f32(artSize), f32(artSize));
 	packBuckets();
 	const counts = motion.counts;
 	let cursor: i32 = 0;
@@ -111,7 +111,7 @@ function submit(): void {
 		const floats: i32 = i32(counts[bucket]) * 4;
 		if (floats > 0) {
 			context.strokeStyle = bucketColor(bucket);
-			context.strokeLines(new Float32Array(data.work.buffer, Number(cursor * 4), Number(floats)));
+			context.strokeLines(new Float32Array(data.work.buffer, cursor * 4, floats));
 			cursor += floats;
 		}
 	}

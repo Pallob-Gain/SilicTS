@@ -421,10 +421,10 @@ cargo test --workspace
 ## Implemented language boundary
 
 SilicTS checks a [strict TypeScript subset](docs/sound-types.md) before
-generating code. An explicit `number` uses binary64. If inference finds both
-integer and fractional alternatives for an untyped numeric binding, annotate
-it. Use [fixed-width numeric types](docs/numeric-types.md) such as `u8`, `i32`
-and `f32` when width, wraparound or rounding matters.
+generating code. Use [global numeric types](docs/numeric-types.md) such as
+`int`, `u8`, `u64`, `f32` and `f64`. Floating expressions normally use `f32`.
+Choose `f64` for binary64 precision. TypeScript and TSX no longer accept
+`number` annotations. Give an ambiguous binding an explicit type.
 
 - **Language and libraries.** See [modules](docs/modules-guide.md),
   [source libraries](docs/libraries-guide.md), [classes and inheritance](docs/classes-guide.md),
@@ -439,8 +439,8 @@ and `f32` when width, wraparound or rounding matters.
   [`@silicts/thread`](docs/thread-guide.md) for separate workers. The builder
   calculates their stack sizes. See [execution and watchdogs](docs/system-guide.md)
   and [memory limits](docs/memory-stability.md).
-- **Build format.** `silicts build` produces a typed [UVM38 package](docs/spec/package-v38.md).
-  The host verifies the package and generates [ABI v9 native code](docs/spec/aot-abi-v9.md)
+- **Build format.** `silicts build` produces a typed [UVM39 package](docs/spec/package-v39.md).
+  The host verifies the package and generates [ABI v10 native code](docs/spec/aot-abi-v10.md)
   for the default firmware build. The type proof table stays on the host.
   Rebuild older packages from source.
 

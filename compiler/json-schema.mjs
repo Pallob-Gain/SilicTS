@@ -72,7 +72,6 @@ function plainObject(compiler, type, seen = new Set()) {
 }
 
 export function jsonSchema(compiler, call, resultForm) {
-	if (compiler.packageVersion !== 38) compiler.fail(call, 'Typed JSON decoding requires UVM38');
 	if (call.typeArguments?.length !== 1 || call.arguments.length < 1 || call.arguments.length > (resultForm ? 2 : 1) ||
 		call.questionDotToken || call.arguments.some(ts.isSpreadElement))
 		compiler.fail(call, 'Typed JSON decoding requires one explicit concrete type and a non-spread input');
@@ -196,7 +195,7 @@ export function projectJsonSchema(compiler, call, { schema, nodes }) {
 // Request.json has no explicit input argument. Its only parameter slot
 // transports the schema across the asynchronous body read.
 export function requestSchema(compiler, call, declaration) {
-	if (compiler.packageVersion !== 38 || call.arguments.length > 1 || call.arguments.some(ts.isSpreadElement))
+	if (call.arguments.length > 1 || call.arguments.some(ts.isSpreadElement))
 		compiler.fail(call, 'Request.json requires UVM38 and at most one literal options object');
 	return buildJsonSchema(compiler, call.typeArguments?.[0] ?? declaration.typeParameters[0].default, call.arguments[0]).schema;
 }
@@ -352,7 +351,7 @@ function constantJsonText(compiler, node) {
 }
 
 export function literalJsonRecord(compiler, call, nodes) {
-	if (compiler.packageVersion !== 38 || call.arguments.length !== 1 ||
+	if (call.arguments.length !== 1 ||
 		call.questionDotToken || call.expression.questionDotToken) return;
 	const text = constantJsonText(compiler, call.arguments[0]);
 	if (text === undefined) return;

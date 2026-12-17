@@ -31,7 +31,7 @@ const previousCount = state(-1);
 
 function sampleAndUpdate(): void {
 	const raw = potentiometer.read();
-	const duty = raw / 4095;
+	const duty = f32(raw) / 4095;
 	output.setDuty(duty);
 	backlight.setDuty(duty);
 	// Limit this demonstration to 25% motor duty; 0 means disabled.

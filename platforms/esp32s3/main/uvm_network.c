@@ -645,8 +645,8 @@ __attribute__((unused)) static void socket_info(job_t *j,resource_t *r,bool peer
     bool has_remote=peer && getpeername(r->fd,(struct sockaddr *)&remote,&remote_size)==0;
     char ip[INET_ADDRSTRLEN];uvm_data_writer w=uvm_data_begin();
     uvm_data_object(&w,(uint16_t)((has_local?2:0)+(has_remote?2:0)));
-    if(has_local){inet_ntop(AF_INET,&local.sin_addr,ip,sizeof(ip));uvm_data_field_string(&w,"address",ip);uvm_data_field_number(&w,"port",ntohs(local.sin_port));}
-    if(has_remote){inet_ntop(AF_INET,&remote.sin_addr,ip,sizeof(ip));uvm_data_field_string(&w,"remoteAddress",ip);uvm_data_field_number(&w,"remotePort",ntohs(remote.sin_port));}
+    if(has_local){inet_ntop(AF_INET,&local.sin_addr,ip,sizeof(ip));uvm_data_field_string(&w,"address",ip);uvm_data_field_u16(&w,"port",ntohs(local.sin_port));}
+    if(has_remote){inet_ntop(AF_INET,&remote.sin_addr,ip,sizeof(ip));uvm_data_field_string(&w,"remoteAddress",ip);uvm_data_field_u16(&w,"remotePort",ntohs(remote.sin_port));}
     data_result(j,&w);
 }
 #if defined(UVM_WITH_TCP) || defined(UVM_WITH_TLS_SERVER)
@@ -763,7 +763,7 @@ static void http_operation(job_t *j,int op) {
     }
     if(r->owner.busy)return;
     if(op==UVM_NET_HTTP_INFO){
-        if(r->kind==HTTP_SERVER){uvm_data_writer w=uvm_data_begin();uvm_data_object(&w,2);uvm_data_field_string(&w,"address","0.0.0.0");uvm_data_field_number(&w,"port",r->fd);data_result(j,&w);}else request_metadata(j,r);return;
+        if(r->kind==HTTP_SERVER){uvm_data_writer w=uvm_data_begin();uvm_data_object(&w,2);uvm_data_field_string(&w,"address","0.0.0.0");uvm_data_field_u16(&w,"port",r->fd);data_result(j,&w);}else request_metadata(j,r);return;
     }
     if(op==UVM_NET_HTTP_RESPOND_START) {
         if(r->response_started){fail(j,"HTTP response already started");return;}

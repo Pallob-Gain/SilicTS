@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, truncateSync, rmSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileSource } from "../compiler/index.mjs";
@@ -93,7 +93,37 @@ test("GUI mode is explicit and cannot be combined with headless execution or ins
 	}
 });
 
-test("UVM38 profiling skips repeat checks only after verifying the package", t => {
+test("run checks the package header before starting the headless or graphical runtime", t => {
+	const output = join(root, "out"); mkdirSync(output, { recursive: true });
+	const dir = mkdtempSync(join(output, "run-version-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const file = join(dir, "app.uvm");
+	const reject = (mode, reason) => {
+		const result = spawnSync(process.execPath,
+			["tools/silicts.mjs", "run", file, mode, "--runtime", join(dir, "must-not-run")],
+			{ cwd: root, encoding: "utf8", timeout: 5000, windowsHide: true });
+		assert.equal(result.status, 1, result.stderr);
+		assert.match(result.stderr, reason);
+	};
+	const bytes = Buffer.alloc(16);
+	bytes.write("UVMc");
+	bytes.writeUInt16LE(38, 4);
+	bytes.writeUInt16LE(38, 6);
+	writeFileSync(file, bytes);
+	for (const mode of ["--headless", "--gui"]) reject(mode, /UVM39.*Rebuild/);
+	bytes.write("UVMd");
+	bytes.writeUInt16LE(39, 4);
+	writeFileSync(file, bytes);
+	reject("--headless", /unsupported package version or native ABI/);
+	writeFileSync(file, bytes.subarray(0, 5));
+	reject("--gui", /truncated package/);
+	writeFileSync(file, "BAD!");
+	reject("--headless", /invalid package magic/);
+	truncateSync(file, 8 * 1024 * 1024 + 1);
+	reject("--gui", /8 MiB/);
+});
+
+test("UVM39 profiling skips repeat checks only after verifying the package", t => {
 	const output = join(root, "out"); mkdirSync(output, { recursive: true });
 	const dir = mkdtempSync(join(output, "typed-cli-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -103,12 +133,25 @@ test("UVM38 profiling skips repeat checks only after verifying the package", t =
 	const cli = (...args) => spawnSync(process.execPath, ["tools/silicts.mjs", ...args], {
 		cwd: root, encoding: "utf8", timeout: 30000, windowsHide: true,
 	});
+	writeFileSync(source, "const n: u8 = 300; console.log(n);");
+	const warned = cli("build", source, "-o", file);
+	assert.equal(warned.status, 0, warned.stderr);
+	assert.match(warned.stderr, /warning 98102/);
+	assert.match(warned.stderr, /constant=1/);
+	const strict = cli("build", source, "--warnings-as-errors", "-o", file);
+	assert.equal(strict.status, 1);
+	assert.match(strict.stderr, /does not fit/);
+	const silent = cli("build", source, "--warnings-as-errors", "--warning", "constant=off", "-o", file);
+	assert.equal(silent.status, 0, silent.stderr);
+	assert.doesNotMatch(silent.stderr, /98102/);
 	writeFileSync(source, "console.log(40 + 2);");
 	for (const [args, reason] of [
-		[["build", source, "--package-version", "39"], /Package version/],
-		[["build", source, "--package-version", "37"], /Package version must be 38/],
-		[["build", source, "--package-version", "38", "--package-version", "38"], /Duplicate option/],
-		[["run", file, "--package-version", "38"], /only supported by build/],
+		[["build", source, "--warning", "missing=off", "-o", file], /Unknown numeric warning category/],
+		[["run", file, "--warning", "default=off"], /only supported by build/],
+		[["build", source, "--package-version", "38"], /Package version/],
+		[["build", source, "--package-version", "37"], /Package version must be 39/],
+		[["build", source, "--package-version", "39", "--package-version", "39"], /Duplicate option/],
+		[["run", file, "--package-version", "39"], /only supported by build/],
 		[["run", file, "--typed-debug"], /requires --headless/],
 		[["build", source, "--typed-debug"], /only supported by run/],
 		[["run", file, "--typed-debug", "--typed-debug"], /Duplicate option/],
@@ -122,9 +165,9 @@ test("UVM38 profiling skips repeat checks only after verifying the package", t =
 	const build = cli("build", source, "-o", file);
 	assert.equal(build.status, 0, build.stderr);
 	const application = readFileSync(file);
-	assert.equal(application.toString("ascii", 0, 4), "UVMc");
-	assert.equal(application.readUInt16LE(4), 38);
-	const pinned = cli("build", source, "--package-version", "38", "-o", file);
+	assert.equal(application.toString("ascii", 0, 4), "UVMd");
+	assert.equal(application.readUInt16LE(4), 39);
+	const pinned = cli("build", source, "--package-version", "39", "-o", file);
 	assert.equal(pinned.status, 0, pinned.stderr);
 	assert.deepEqual(readFileSync(file), application);
 	const run = (...flags) => cli("run", file, "--headless", "--runtime", runtime, ...flags);

@@ -99,7 +99,7 @@ pub struct Function {
     pub name: String,
     pub registers: usize,
     pub arity: usize,
-    /// Exact UVM38 register facts from the immutable host verifier only.
+    /// Exact UVM39 register facts from the immutable host verifier only.
     /// Empty for raw inspection IR. Never emitted into the firmware image.
     pub(crate) verified_tags: Vec<Option<u8>>,
     pub(crate) suspensions: Vec<aot::SuspendMask>,
@@ -179,7 +179,7 @@ impl Function {
     /// Raw IR has neither verified tags nor the loader-resolved SDK import.
     /// Never classify an external registry entry by its name or return type.
     pub(crate) fn clock_binding(&self, op: Operation) -> Option<u32> {
-        if self.verified_tags.is_empty() || self.bindings.machine_numbers {
+        if self.verified_tags.is_empty() {
             return None;
         }
         match op {
@@ -335,6 +335,10 @@ impl Program {
         self.functions.first().is_some_and(|f| f.bindings.machine_numbers)
     }
 
+    pub(crate) fn primitive_lists(&self) -> bool {
+        self.functions.first().is_some_and(|f| f.bindings.primitive_lists)
+    }
+
     pub fn from_package(package: &Package) -> Result<Self, String> {
         let mut program = Self::lower_checked(package.aot_ir(), package.aot_machine_numbers())?;
         let Some(fingerprint) = package.aot_typed_fingerprint() else {
@@ -342,7 +346,7 @@ impl Program {
         };
         program.abi_version = aot::TYPED_ABI_VERSION;
         program.fingerprint = fingerprint;
-        let bindings = crate::bindings::Bindings::verified(package);
+        let bindings = crate::bindings::Bindings::verified(package, &program);
         let direct_only = package.aot_direct_only();
         let depths = package.aot_depth_bounds();
         let positions = field_positions(&program.constants);
@@ -350,7 +354,7 @@ impl Program {
         // Never trust source assertions, speculative scalar kinds or edited IR.
         for (id, function) in program.functions.iter_mut().enumerate() {
             if !package.aot_has_verified_tags(id) {
-                return Err("missing UVM38 register proof".into());
+                return Err("missing UVM39 register proof".into());
             }
             function.verified_tags = (0..function.registers)
                 .map(|reg| package.aot_register_tag(id, reg))

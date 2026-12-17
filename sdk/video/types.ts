@@ -3,8 +3,8 @@ export interface NativeVideoHandle { readonly __nativeVideo: unique symbol }
 /** Internal owner-bound stream-framing resource. */
 export interface NativeJpegFramerHandle { readonly __nativeJpegFramer: unique symbol }
 export interface VideoElement {
- readonly width: number;
- readonly height: number;
+ readonly width: u16;
+ readonly height: u16;
  /** Decode one complete baseline JPEG, then present on the owner UI thread. */
  presentJpeg(jpeg: Buffer): Promise<void>;
 }

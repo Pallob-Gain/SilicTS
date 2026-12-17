@@ -47,10 +47,12 @@ const GATHER_WAIT_MICROS = 1500000;
  * this long and everything queued has played.
  */
 const HANGOVER_MICROS = 700000;
-/** Playing time of one byte of 16-bit mono audio. */
-const BYTE_MICROS = 1000000 / (RATE * 2);
+/** Playing time in microseconds for a byte offset in 16-bit mono audio. */
+function audioMicros(bytes: int): i64 {
+	return i64(bytes) * 1000000 / (RATE * 2);
+}
 /** HANGOVER_MICROS of output audio. */
-const QUIET_BYTES = HANGOVER_MICROS / BYTE_MICROS;
+const QUIET_BYTES = int(i64(HANGOVER_MICROS) * (RATE * 2) / 1000000);
 /**
  * Output loudness, as level() measures it, from which a 32 ms chunk counts as
  * speech. GPT-Live's quiet output stays far below; spoken words reach thousands.
@@ -88,13 +90,13 @@ interface Voice {
 	networkError: string;
 	/** The conversation line under the face and whose words it holds: NOBODY, USER or ROBOT. */
 	line: string;
-	speaker: number;
+	speaker: int;
 	/** True while a reply plays; the line then follows the robot's words. */
 	speaking: boolean;
 	/** A short reason to show when the call ends; empty for the server's own. */
 	reason: string;
 	/** Monotonic microseconds when the current call reaches its time limit. */
-	deadline: number;
+	deadline: i64;
 	envelope: Buffer;
 }
 
@@ -131,7 +133,7 @@ export function tap(): void {
 	raise(voice.tap);
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: int): Promise<void> {
 	return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
@@ -164,7 +166,7 @@ export async function startVoice(show: Show): Promise<void> {
 	voice.show = show;
 	if (settings.wifi.ssid !== '') voice.joining = associate();
 	try {
-		const audio = await open({ sampleRate: RATE, volume: settings.volume });
+		const audio = await open({ sampleRate: RATE, volume: int(settings.volume) });
 		voice.audio = audio;
 		if (settings.gainDb > 0) await audio.setOutputGain(settings.gainDb);
 	} catch (error) {
@@ -250,7 +252,7 @@ async function call(): Promise<void> {
 		if (voice.tapped) throw new Error('Cancelled');
 		show('Calling...');
 		session = await dial(settings.server.ca !== '' ? settings.server.ca : openaiRoots, listener);
-		voice.deadline = timer.getMicroseconds() + settings.maxCallMs * 1000;
+		voice.deadline = timer.getMicroseconds() + i64(settings.maxCallMs) * 1000;
 		await talk(session, device());
 	} catch (error) {
 		voice.reason = shorten(errorText(error));
@@ -278,11 +280,11 @@ async function talk(session: Call, audio: AudioDevice): Promise<void> {
 	silence(session, true);
 	await settle(audio, session);
 	let active = timer.getMicroseconds();
-	let loudAt = 0;
+	let loudAt: i64 = 0;
 	let spoke = false;
-	let lastRead = 0;
+	let lastRead: i64 = 0;
 	let late = 0;
-	let loudest = 0;
+	let loudest: f32 = 0;
 	let heard = 0;
 	listen();
 	while (going(session)) {
@@ -339,7 +341,7 @@ async function talk(session: Call, audio: AudioDevice): Promise<void> {
 	silence(session, false);
 	await flushed(session);
 	// Above 40 counts as sound; a silent or unplugged microphone stays near 0.
-	console.log('Microphone:', heard, 'blocks heard (' + Math.round(heard * BLOCK_MS / 100) / 10 + ' s), loudest level', Math.round(loudest),
+	console.log('Microphone:', heard, 'blocks heard (' + Math.round(f32(heard) * BLOCK_MS / 100) / 10 + ' s), loudest level', Math.round(loudest),
 		late > 0 ? '; fell behind ' + late + ' times and lost sound' : '');
 }
 
@@ -367,15 +369,20 @@ async function reply(session: Call, audio: AudioDevice): Promise<void> {
 	envelope.fill(0);
 	pose.envelope = envelope;
 	pose.blocks = 0;
+	await playReply(session, audio);
+}
+
+async function playReply(session: Call, audio: AudioDevice): Promise<void> {
 	let written = 0;
-	let queuedUntil: number = 0;
+	let baseline: i64 = 0;
+	let queuedUntil: i64 = 0;
 	let starts = 0;
 	// Bytes of quiet output written since the last speech.
 	let quiet = 0;
 	let spoken = 0;
 	let gather = JITTER_BYTES;
 	// When playback last ran dry, or 0 while it plays.
-	let dryAt = 0;
+	let dryAt: i64 = 0;
 	const began = timer.getMicroseconds();
 	while (going(session)) {
 		if (quiet >= QUIET_BYTES) {
@@ -416,8 +423,8 @@ async function reply(session: Call, audio: AudioDevice): Promise<void> {
 		const now = timer.getMicroseconds();
 		if (now >= queuedUntil) {
 			// The codec ran dry or has not started: this byte plays now.
-			const started = now - written * BYTE_MICROS;
-			pose.started = started > 0 ? started : 1;
+			baseline = now - audioMicros(written);
+			pose.started = baseline > 0 ? baseline : 1;
 			queuedUntil = now;
 			starts++;
 			if (starts > 1 && gather < MAX_GATHER_BYTES) gather *= 2;
@@ -426,29 +433,34 @@ async function reply(session: Call, audio: AudioDevice): Promise<void> {
 		if (accepted < 2 || accepted % 2 !== 0 || accepted > size) throw new Error('Invalid PCM write progress');
 		consume(session, accepted);
 		written += accepted;
-		queuedUntil += accepted * BYTE_MICROS;
+		queuedUntil = baseline + audioMicros(written);
 		if (audio.simulated) {
 			const ahead = queuedUntil - timer.getMicroseconds() - QUEUE_MICROS;
-			if (ahead > 0) await sleep(Math.ceil(ahead / 1000));
+			if (ahead > 0) await sleep(int((ahead + 999) / 1000));
 		}
 	}
 	if (going(session)) await audio.drain(3000);
 	pose.started = 0;
 	voice.speaking = false;
+	reportPlayback(written, spoken, began, starts);
+}
+
+function reportPlayback(written: int, spoken: int, began: i64, starts: int): void {
 	// Underruns are the starts after the first: the network fell behind playback.
-	console.log('Reply:', Math.round(written * BYTE_MICROS / 1000), 'ms of audio (' + Math.round(spoken * BYTE_MICROS / 1000),
-		'ms with speech) in', Math.round((timer.getMicroseconds() - began) / 1000), 'ms,', starts > 0 ? starts - 1 : 0, 'underruns');
+	const spokenMs: i64 = (audioMicros(spoken) + 500) / 1000;
+	console.log('Reply:', (audioMicros(written) + 500) / 1000, 'ms of audio (' + spokenMs,
+		'ms with speech) in', (timer.getMicroseconds() - began + 500) / 1000, 'ms,', starts > 0 ? starts - 1 : 0, 'underruns');
 }
 
 /**
  * Record the mouth opening for each 32 ms chunk of `piece`, which starts
  * `offset` bytes into the reply, and return the loudest chunk's level.
  */
-function follow(piece: Buffer, offset: number): number {
+function follow(piece: Buffer, offset: int): f32 {
 	const envelope = voice.envelope;
 	const end = offset + piece.length;
-	let loudest = 0;
-	let chunk = Math.floor(offset / CHUNK_BYTES);
+	let loudest: f32 = 0;
+	let chunk = offset / CHUNK_BYTES;
 	while (chunk * CHUNK_BYTES < end) {
 		const first = chunk * CHUNK_BYTES > offset ? chunk * CHUNK_BYTES : offset;
 		const last = (chunk + 1) * CHUNK_BYTES < end ? (chunk + 1) * CHUNK_BYTES : end;
@@ -457,7 +469,7 @@ function follow(piece: Buffer, offset: number): number {
 		// Past the envelope's end the mouth rests, but loudness still counts.
 		if (chunk < ENVELOPE_CHUNKS) {
 			const opening = mouth(loudness);
-			if (opening > envelope[chunk]) envelope[chunk] = opening;
+			if (opening > envelope[chunk]) envelope[chunk] = u8(opening);
 		}
 		chunk++;
 	}

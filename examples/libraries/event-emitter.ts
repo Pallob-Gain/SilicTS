@@ -3,7 +3,7 @@ export type Listener<T> = (value: T) => void;
 export interface Emitter<T> {
 	on(listener: Listener<T>): () => void;
 	emit(value: T): void;
-	listenerCount(): number;
+	listenerCount(): int;
 }
 
 // Removal takes effect immediately; listeners added during dispatch wait for
@@ -26,6 +26,6 @@ export function createEmitter<T>(maxListeners = 16): Emitter<T> {
 			if (listeners.includes(entry)) entry.callback(value);
 		}
 	};
-	const listenerCount = (): number => listeners.length;
+	const listenerCount = (): int => listeners.length;
 	return { on, emit, listenerCount };
 }

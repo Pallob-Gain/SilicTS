@@ -96,11 +96,21 @@ impl Kind {
     }
 }
 
-// The UVM38 verifier uses different IDs from the raw scalar adapter ABI.
+// The register verifier uses different IDs from the raw scalar adapter ABI.
 // None means there is no proof (including raw IR and dynamic entries).
 fn verified_kind(function: &Function, register: usize) -> Option<Kind> {
     let tag = function.verified_tags.get(register).copied().flatten()?;
     Some(rep_kind(usize::from(tag)))
+}
+
+// UVM39's dedicated clock opcodes return an exact i64. The SDK's
+// zero-argument native import retains its documented binary64 result.
+fn clock_kind(function: &Function, opcode: u8) -> Kind {
+    if function.bindings.machine_numbers && matches!(opcode, 48 | 49) {
+        Kind::Primitive(8)
+    } else {
+        Kind::Number
+    }
 }
 
 // UVM39 encodes f64 as zero, which is not a legal primitive width.
@@ -126,7 +136,7 @@ fn machine_read_kind(opcode: u8, b: usize, c: usize) -> Option<Kind> {
 }
 
 // FIELD_GET encodes its checked result in the scalar ABI's kind space,
-// which differs from the UVM38 register representation IDs.
+// which differs from the verified register representation IDs.
 fn field_kind(operand: usize) -> Kind {
     match (operand >> 16) & 255 {
         1..=10 => Kind::Primitive((operand >> 16) as u8),
@@ -1368,7 +1378,7 @@ fn infer_values(
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
                             machine_read_kind(opcode, b, c).unwrap_or(Kind::Dynamic),
                         35 | 48 | 49 if function.clock_binding(block.operation).is_some() && proof == Proof::Function
-                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => Kind::Number,
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION => clock_kind(function, opcode),
                         // Every successful numeric Buffer/DataView read is a
                         // Number. The managed operation still checks its input.
                         54 if b == 26 && c >> 16 == 4 && proof == Proof::Function
@@ -1653,9 +1663,9 @@ type OptionalReads = BTreeMap<usize, OptionalRead>;
 pub(crate) struct Analysis {
     native_strings: bool,
     kinds: Vec<Kind>,
-    /// (parameter register, UVM38 tag) for each entry PC checked by its load.
+    /// (parameter register, verified tag) for each entry PC checked by its load.
     entry_checks: Vec<(usize, usize)>,
-    /// UNBOX PC -> (result register, UVM38 tag) proven by the preceding load.
+    /// UNBOX PC -> (result register, verified tag) proven by the preceding load.
     read_checks: BTreeMap<usize, (usize, usize)>,
     optional_reads: OptionalReads,
     checked_defaults: OptionalReads,
@@ -1709,7 +1719,7 @@ fn comparison_ids(function: &Function, analysis: &Analysis) -> Vec<bool> {
 // immediate continuation takes the original native bits instead.
 const NATIVE_AWAIT: usize = usize::MAX;
 
-// UVM38 conservatively erases the destination of AWAIT. For a straight
+// The verifier conservatively erases the destination of AWAIT. For a straight
 // chain the normal result of a bare scalar is its input, including across
 // a real suspension. Reconstruct that fact only for closed scalar producers:
 // no calls, property reads, handler edges, generator input or guarded reads.
@@ -2627,8 +2637,8 @@ impl Analysis {
         // successful sample defines a new scalar local on the normal edge.
         let mut deferred = property_reads.clone();
         for block in &function.blocks {
-            if let Operation::Value { a, .. } = block.operation {
-                deferred[block.pc] |= kinds[a] == Kind::Number
+            if let Operation::Value { opcode, a, .. } = block.operation {
+                deferred[block.pc] |= kinds[a] == clock_kind(function, opcode)
                     && function.clock_binding(block.operation).is_some();
                 deferred[block.pc] |= native_strings && kinds[a].native()
                     && strings::read(function, block.operation).is_some();
@@ -2636,7 +2646,7 @@ impl Analysis {
         }
         let mut dirty_at = dirty_flow(function, &pure, &deferred, &ready_awaits);
         prune_dead_scalar_temporaries(function, &kinds, &pure, &deferred, &mut dirty_at);
-        // UVM38 verification computes the union of the success and exceptional
+        // The verifier computes the union of the success and exceptional
         // live-ins. Omit stores that the scheduler would immediately discard.
         // The await/yield operand is read *before* the release, even if it is
         // dead in both continuations. Raw IR without masks retains all stores.
@@ -4370,14 +4380,23 @@ pub(super) fn emit(
                     let ready = format!("clock_ready_{pc}");
                     writeln!(out, "  %{status} = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 {flags}, ptr %produced_bits)").unwrap();
                     fast_status(out, &status, &status, &ready);
-                    writeln!(out, "{ready}:\n  %time_{pc} = load i64, ptr %produced_bits, align 8\n  %sample_{pc} = sitofp i64 %time_{pc} to double").unwrap();
-                    if analysis.kinds[a] == Kind::Number {
-                        writeln!(out, "  store double %sample_{pc}, ptr %r{a}\n  store i1 true, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    writeln!(out, "{ready}:\n  %time_{pc} = load i64, ptr %produced_bits, align 8").unwrap();
+                    let kind = clock_kind(function, opcode);
+                    let sample = if kind == Kind::Number {
+                        writeln!(out, "  %sample_{pc} = sitofp i64 %time_{pc} to double").unwrap();
+                        format!("double %sample_{pc}")
+                    } else {
+                        format!("i64 %time_{pc}")
+                    };
+                    if analysis.kinds[a] == kind {
+                        writeln!(out, "  store {sample}, ptr %r{a}\n  store i1 true, ptr %dirty_{a}\n  br label %{next}").unwrap();
                     } else {
                         // A reused slot can own a managed value. Commit the
                         // replacement immediately with ordinary accounting.
                         let commit = format!("clock_commit_{pc}");
-                        writeln!(out, "  %{commit} = call i32 @uvm_aot_set_number(ptr %ctx, i32 {a}, double %sample_{pc})").unwrap();
+                        let setter = if kind == Kind::Number { "set_number" } else { "set_primitive" };
+                        let tag = if kind == Kind::Number { "" } else { "i32 8, " };
+                        writeln!(out, "  %{commit} = call i32 @uvm_aot_{setter}(ptr %ctx, i32 {a}, {tag}{sample})").unwrap();
                         fast_status(out, &commit, &commit, &next);
                     }
                     continue;
@@ -5775,6 +5794,7 @@ mod tests {
         p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
         let f = &mut p.functions[0];
         f.bindings.machine_numbers = true;
+        f.bindings.primitive_lists = true;
         f.verified_tags = vec![None; 7];
         let mut a = Analysis::plain(f);
         for pc in [2, 3, 4, 7] { a.pure[pc] = true; }
@@ -5793,6 +5813,8 @@ mod tests {
         assert!(code.contains("load i64, ptr %list_addr_5, align 4"));
         assert!(code.contains("bitcast i32 %list_bits_5 to float"));
         assert!(code.contains("call ptr @uvm_aot_machine_list_window(ptr %ctx, i32 0, i32 9,"));
+        p.functions[0].bindings.primitive_lists = false;
+        assert!(seq::Loops::analyze(&p, &p.functions[0], &a).read(5).is_none());
     }
 
     #[test]
@@ -5937,6 +5959,27 @@ mod tests {
         assert!(ir.contains("%clock_3 = call i32 @uvm_aot_clock_i64(ptr %ctx, i32 2,"));
         p.functions[0].blocks[0].operation = op(49, uvm_runtime::aot::GC_FRESH, 0, 0);
         assert!(crate::emit_fixed_llvm(&p, "xtensa-esp-elf").is_err());
+    }
+
+    #[test]
+    fn machine_clocks_keep_i64_in_registers_and_the_verified_import_abi() {
+        let mut program = guard_program(vec![
+            op(48, 0, 0, 0), op(49, 1, 0, 0),
+            op(60, 2, 1, 8 | 2 << 8), op(35, 3, 7, 0),
+            Operation::Return { register: 2 },
+        ], 4, 0);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.bindings.machine_numbers = true;
+        f.bindings.clock = Some(7);
+        f.verified_tags = vec![Some(13), Some(13), Some(13), Some(1)];
+        let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert_eq!(ir.matches("call i32 @uvm_aot_clock_i64(").count(), 3);
+        assert!(ir.contains("store i64 %time_0, ptr %r0"));
+        assert!(ir.contains("store i64 %time_1, ptr %r1"));
+        assert!(ir.contains("sub i64 %left_2, %right_2"));
+        assert_eq!(ir.matches("sitofp i64 %time_").count(), 1);
+        assert!(ir.contains("sitofp i64 %time_3 to double"));
     }
 
     #[test]

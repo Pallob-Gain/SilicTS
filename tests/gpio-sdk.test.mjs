@@ -15,7 +15,7 @@ const compile = (source, files = {}) => compileSource(source, { target, fileName
 
 test('peripheral resources and GPIO edges compile while unused SDK imports add no bindings', () => {
 	assert.deepEqual(compile(`${imports}console.log('legacy');`), compile(`console.log('legacy');`));
-	assert.equal(compile(`${imports}const button=gpio.input({pin:6,pull:'up'});console.log(button.read());`).readUInt16LE(4), 26);
+	assert.equal(compile(`${imports}const button=gpio.input({pin:6,pull:'up'});console.log(button.read());`).readUInt16LE(4), 39);
 	for (const source of [
 		`const button=gpio.input({pin:6,pull:'up',edge:'both',debounceMs:30});button.onChange(level=>console.log(level));`,
 		`const analog=adc.open({pin:1});console.log(analog.read());`,
@@ -25,8 +25,8 @@ test('peripheral resources and GPIO edges compile while unused SDK imports add n
 		`const tx=rmt.open({pin:16});tx.transmit(new Uint32Array([rmt.symbol(true,500,false,500)]));`,
 	]) {
 		const binary = compile(imports + source);
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
-		assert.equal(binary.readUInt16LE(4), 26);
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+		assert.equal(binary.readUInt16LE(4), 39);
 	}
 });
 
@@ -83,7 +83,7 @@ test('GPIO edge registration requires an input, one typed callback, and entry-le
 	for (const [source, error] of [
 		[`const button=gpio.output({pin:7});button.onChange(level=>console.log(level));`, /input resource/],
 		[`const button=gpio.input({pin:6});button.onChange(()=>{});`, /parameter/],
-		[`const button=gpio.input({pin:6});button.onChange((level:number)=>{});`, /assignable|boolean/],
+		[`const button=gpio.input({pin:6});button.onChange((level:int)=>{});`, /assignable|boolean/],
 		[`const button=gpio.input({pin:6});button.onChange(async level=>{await Promise.resolve();});`, /synchronous callback/],
 		[`const button=gpio.input({pin:6});button.onChange(level=>{});button.onChange(level=>{});`, /Only one/],
 		[`const button=gpio.input({pin:6});function subscribe(){button.onChange(level=>{});}subscribe();`, /entry top level/],
@@ -100,8 +100,8 @@ test('attachInterrupt declares an explicit trigger with optional level argument 
 		`const button=gpio.input({pin:6});button.removeInterrupt();`,
 	]) {
 		const binary = compile(imports + source);
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
-		assert.equal(binary.readUInt16LE(4), 26);
+		assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+		assert.equal(binary.readUInt16LE(4), 39);
 	}
 });
 
@@ -110,7 +110,7 @@ test('attachInterrupt validates trigger, callback and exclusive top-level pin ow
 		[`const pin=gpio.output({pin:7});pin.attachInterrupt(level=>{},'both');`, /input resource/],
 		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{});`, /arguments|trigger/],
 		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{},'high');`, /assignable|trigger/],
-		[`const pin=gpio.input({pin:6});pin.attachInterrupt((level:number)=>{},'rising');`, /assignable|boolean/],
+		[`const pin=gpio.input({pin:6});pin.attachInterrupt((level:int)=>{},'rising');`, /assignable|boolean/],
 		[`const pin=gpio.input({pin:6});pin.attachInterrupt(async level=>{await Promise.resolve();},'both');`, /synchronous callback/],
 		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{},'rising');pin.attachInterrupt(level=>{},'falling');`, /Only one/],
 		[`const pin=gpio.input({pin:6});pin.attachInterrupt(level=>{},'both');pin.onChange(level=>{});`, /Only one/],
@@ -120,7 +120,7 @@ test('attachInterrupt validates trigger, callback and exclusive top-level pin ow
 	]) assert.throws(() => compile(imports + source), error);
 	assert.throws(() => compile(`${imports}import {View,Text,render} from '@silicts/ui';
 		import {createDisplay} from '@silicts/display';const pin=gpio.input({pin:6});
-		function detach():number{gpio.removeInterrupt(pin);return 1;}
+		function detach():int{gpio.removeInterrupt(pin);return 1;}
 		function Screen(){return <View><Text>{detach()}</Text></View>;}
 		const display=createDisplay({driver:'st7789',width:320,height:240});render(Screen,{display});`),
 		/Reactive|reactive|pure|hardware/);
@@ -133,12 +133,12 @@ test('GPIO mode methods and executable helpers retain opaque handles', () => {
 				const pin=gpio.input({pin:6});
 				function configure(value:GpioPin,mode:GpioMode):void{setMode(value,mode);console.log(getMode(value));}
 				pin.setMode('${mode}');console.log(pin.getMode());configure(pin,'${mode}');`);
-			assert.equal(binary.readUInt16LE(4), 26);
+			assert.equal(binary.readUInt16LE(4), 39);
 		}
 	}
 	assert.equal(compile(`import {gpio,setMode,getMode} from '@silicts/hardware';
-		const pin=gpio.output({pin:7});pin.write(true);`).readUInt16LE(4), 26);
-	assert.equal(compile(`${imports}const pin=gpio.input({pin:6});pin.setMode('output');pin.write(true);`).readUInt16LE(4), 26);
+		const pin=gpio.output({pin:7});pin.write(true);`).readUInt16LE(4), 39);
+	assert.equal(compile(`${imports}const pin=gpio.input({pin:6});pin.setMode('output');pin.write(true);`).readUInt16LE(4), 39);
 });
 
 test('GPIO mode changes preserve static ownership and reject invalid shapes and hidden reactive effects', () => {
@@ -152,7 +152,7 @@ test('GPIO mode changes preserve static ownership and reject invalid shapes and 
 	for (const action of [`gpio.setMode(pin,'output');return 1;`, `return gpio.getMode(pin)==='input'?1:0;`]) {
 		assert.throws(() => compile(`${imports}import {View,Text,render} from '@silicts/ui';
 			import {createDisplay} from '@silicts/display';const pin=gpio.input({pin:6});
-			function access():number{${action}}function wrapper():number{return access();}
+			function access():int{${action}}function wrapper():int{return access();}
 			function Screen(){return <View><Text>{wrapper()}</Text></View>;}
 			const display=createDisplay({driver:'st7789',width:320,height:240});render(Screen,{display});`),
 			/Reactive|reactive|pure|hardware/);
@@ -165,7 +165,7 @@ test('peripheral handles cannot enter state or hide hardware reads in reactive h
 		const a=adc.open({pin:1});function sample(){return a.read();}
 		function Screen(){return <View><Text>{sample()}</Text></View>;}
 		const display=createDisplay({driver:'st7789',width:320,height:240});render(Screen,{display});`), /Reactive|reactive|pure|hardware/);
-	assert.throws(() => compile(`interface Adc {read():number;}function fake(value:Adc){return value.read();}
+	assert.throws(() => compile(`interface Adc {read():u16;}function fake(value:Adc){return value.read();}
 		${imports}const a=adc.open({pin:1});console.log(fake(a));`), /Runtime function values|Unsupported|executable|native|scalar/);
 });
 
@@ -173,10 +173,10 @@ test('RMT symbol packing is executable SDK source rather than compiler API dispa
 	const source = `${imports}console.log(rmt.symbol(true,500,false,500));`;
 	const helper = join(root, 'sdk/hardware/peripherals/rmt.ts');
 	const text = readFileSync(helper, 'utf8');
-	const altered = text.replace('return duration0 +', 'return 1 + duration0 +');
+	const altered = text.replace('u32(duration0 +', 'u32(1 + duration0 +');
 	assert.notEqual(altered, text);
 	const binary = compile(source);
-	assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.readUInt16LE(4), 39);
 	assert.throws(() => compile(source, { [helper]: altered }), /cannot replace trusted SDK sources/);
 	// The same TS helper in application space must produce the same code,
 	// and changing only its arithmetic must change the compiled package.

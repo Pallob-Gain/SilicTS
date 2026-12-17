@@ -1,5 +1,4 @@
 // SilicTS N1 interpreter arithmetic. Project license not selected.
-// Selected only by the private UVM39 host path until the paired native switch.
 use super::{
     bounds, compare, convert, numeric, operation, signed, Numeric, Primitive, Result, Value,
 };
@@ -30,6 +29,7 @@ fn low_bits(x: f64) -> u64 {
 fn integer_conversion(kind: u8, op: usize, value: &Value) -> Result<Value> {
     let (min, max) = bounds(kind);
     let (n, exact) = match value {
+        #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
         Value::BigInt(integer) => (integer.machine_integer(op == 16), true),
         _ => match numeric(value).ok_or("integer conversion requires a numeric value")? {
             Numeric::Integer(n) => (n, true),
@@ -66,6 +66,7 @@ fn matches_kind(kind: u8, value: &Value) -> bool {
 }
 
 fn checked(kind: u8, value: &Value) -> Result<Value> {
+    #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
     if let Value::BigInt(n) = value {
         return match kind {
             0 => Ok(Value::Number(n.to_number())),
@@ -124,7 +125,6 @@ fn extrema(left: &Value, right: &Value, minimum: bool) -> Value {
 
 // Native code calls these scalar math entry points directly. There are no
 // tagged values, operand windows or per-call precision decisions at this ABI.
-#[cfg(feature = "machine-preview")]
 macro_rules! export_real {
     ($ty:ty, $power:ident, $pow:ident, $($name:ident => $implementation:ident),+) => {
         $(
@@ -138,11 +138,9 @@ macro_rules! export_real {
     };
 }
 
-#[cfg(feature = "machine-preview")]
 export_real!(f32, uvm_machine_pow_f32, powf, uvm_machine_sin_f32 => sinf,
     uvm_machine_cos_f32 => cosf, uvm_machine_tan_f32 => tanf,
     uvm_machine_exp_f32 => expf, uvm_machine_log_f32 => logf);
-#[cfg(feature = "machine-preview")]
 export_real!(f64, uvm_machine_pow_f64, pow, uvm_machine_sin_f64 => sin,
     uvm_machine_cos_f64 => cos, uvm_machine_tan_f64 => tan,
     uvm_machine_exp_f64 => exp, uvm_machine_log_f64 => log);
@@ -293,8 +291,7 @@ pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> R
     })
 }
 
-// Adopt the selected width before assigning a host built-in result. Until
-// the public switch only the private UVM39 execution harness selects this.
+// Adopt the verified result width before assigning a built-in result.
 pub(crate) fn result(opcode: u8, b: usize, c: usize, value: Value) -> Result<Value> {
     use crate::typed::{numeric_bytecode, Rep};
     let op = crate::Instruction { opcode, a: 0, b, c };

@@ -1007,7 +1007,9 @@ fn emit_llvm_reporting(
     if program.machine_numbers() {
         scalar::machine::declarations(&mut out);
         out.push_str("declare i32 @uvm_aot_machine_length_scalar(ptr, i32, i32, i32, i32, ptr)\n");
-        out.push_str("declare ptr @uvm_aot_machine_list_window(ptr, i32, i32, ptr)\n");
+        if program.primitive_lists() {
+            out.push_str("declare ptr @uvm_aot_machine_list_window(ptr, i32, i32, ptr)\n");
+        }
         out.push_str("declare ptr @uvm_aot_machine_view_window(ptr, i32, i32, ptr)\n");
     }
     let operations = (0..=64).filter_map(operation_name).chain(typed_operations(program));
@@ -1427,9 +1429,9 @@ pub fn emit_fixed_registration_with_registries(
         return Err("fixed registration requires a stripped fixed-execution image".into());
     }
     if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-        && u16::from_le_bytes([image[4], image[5]]) != 38
+        && (!program.machine_numbers() || u16::from_le_bytes([image[4], image[5]]) != 39)
     {
-        return Err("typed AOT registration requires a UVM38 source image".into());
+        return Err("typed AOT registration requires a UVM39 source image".into());
     }
     emit_registration_impl(
         program,
@@ -1850,6 +1852,13 @@ fn emit_registration_impl(
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut u32) -> *mut f64 = uvm_runtime::aot::uvm_aot_number_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32) -> i32 = uvm_runtime::aot::uvm_aot_list_pair_room2;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_value_scalar;\n");
+        if program.machine_numbers() {
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_machine_length_scalar;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_machine_view_window;\n");
+            if program.primitive_lists() {
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u64 = uvm_runtime::aot::uvm_aot_machine_list_window;\n");
+            }
+        }
         let mut features = uvm_runtime::aot::FEATURE_TYPED | uvm_runtime::aot::FEATURE_STRINGS;
         if typed_heap(program) {
             features |= uvm_runtime::aot::FEATURE_HEAP;

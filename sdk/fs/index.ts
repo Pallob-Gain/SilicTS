@@ -37,8 +37,8 @@ function fileConstructor(): (handle: NativeFileHandle) => FileHandle {
 			this.busy = true;
 		}
 		/** Read up to 4096 bytes. Omitted position advances the current file offset. */
-		async read(maximum = 4096, position?: number): Promise<Buffer> {
-			if (!Number.isFinite(maximum) || maximum % 1 !== 0 || maximum < 1 || maximum > 4096) throw new FsError('EINVAL', 'File reads must request 1..4096 bytes');
+		async read(maximum: int = 4096, position?: int): Promise<Buffer> {
+			if (!Number.isFinite(maximum) || maximum < 1 || maximum > 4096) throw new FsError('EINVAL', 'File reads must request 1..4096 bytes');
 			const offset = filePosition(position);
 			this.begin();
 			try { return Buffer.from(await native.fsRead(this.handle, maximum, offset)); }
@@ -46,7 +46,7 @@ function fileConstructor(): (handle: NativeFileHandle) => FileHandle {
 			finally { this.busy = false; }
 		}
 		/** Write one owned chunk of at most 4096 bytes; returns the actual byte count. */
-		async write(data: string | Buffer, position?: number): Promise<number> {
+		async write(data: string | Buffer, position?: int): Promise<int> {
 			const offset = filePosition(position), bytes = ownedBytes(data, 4096);
 			this.begin();
 			try { return await native.fsWrite(this.handle, bytes, offset); }
@@ -77,8 +77,8 @@ export async function open(path: string, flags: OpenFlags = 'r'): Promise<FileHa
 }
 
 export class Stats {
-	readonly size: number;
-	readonly mtimeMs: number;
+	readonly size: i64;
+	readonly mtimeMs: i64;
 	private file: boolean;
 	private directory: boolean;
 	constructor(data: StatData) {

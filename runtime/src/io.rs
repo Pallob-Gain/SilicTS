@@ -301,7 +301,7 @@ pub(super) fn invoke(
             .ok_or("UART resource unavailable")?
             .rx
             .pop_front()
-            .map_or(Value::Null, |byte| Value::Number(f64::from(byte)))),
+            .map_or(Value::Null, Value::from)),
         Operation::UartWrite => {
             let byte;
             let borrowed;

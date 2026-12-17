@@ -34,7 +34,7 @@ import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
-import { aotLoweringArgs, expectedAotLowering, readAotLowering, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
+import { aotLoweringArgs, expectedAotLowering, readAotLowering, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
 import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
@@ -233,6 +233,8 @@ export async function buildFirmware(options) {
 	const directory=resolve(options.output??join(dirname(input),`${basename(input,'.uvm')}-firmware`));
 	if(directory===dirname(input))throw new Error('Firmware output must be a dedicated build directory');
 	const binary=await readFirmwarePackage(input);
+	const packageVersion=requireCurrentPackage(binary);
+	const expectedLowering=mode==='aot'?expectedAotLowering(packageVersion,options.legacyLowering):undefined;
 	const sourceMap=await readSourceMap(input,binary);
 	await prepareFirmwareDirectory(directory);
 	const buildLock=join(directory,'.build.lock');
@@ -340,7 +342,6 @@ export async function buildFirmware(options) {
 	if(!fastOnly)await unlink(loopsFile).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	// Pick one counter policy for LLVM and Cargo. readAotLowering verifies
 	// the emitter selected this exact ABI before any firmware is linked.
-	const expectedLowering=mode==='aot'?expectedAotLowering(binary.readUInt16LE(4),options.legacyLowering):undefined;
 	const ownerTurn=firmwareOwnerTurn(expectedLowering,description,native.libraries,consoleInput);
 	let lowering,loopReport,prelude;
 	const typed=expectedLowering?.aotAbiVersion===TYPED_AOT_ABI_VERSION;

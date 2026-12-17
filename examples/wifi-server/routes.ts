@@ -8,6 +8,11 @@ import { timer } from '@silicts/system';
 import { App } from './app.jsx';
 import { statusChannel } from './live';
 
+export interface DashboardProps {
+	name: string; board: string; address: string; mode: string; simulated: boolean;
+	led: boolean; pin: int; uptime: i64; requests: int;
+}
+
 function controlRoutes(app: WebApp, led: GpioOutput): void {
 	app.post('/api/led', async (request, response) => {
 		if ((request.headers['content-type'] ?? '').split(';')[0].trim().toLowerCase() !== 'application/json') {
@@ -36,9 +41,9 @@ function controlRoutes(app: WebApp, led: GpioOutput): void {
 	app.get('/dashboard.js', async (request, response) => { await response.file('/dashboard.js'); });
 }
 
-export function createDashboard(led: GpioOutput, network: InterfaceInfo, board: string, pin: number): WebApp {
+export function createDashboard(led: GpioOutput, network: InterfaceInfo, board: string, pin: int): WebApp {
 	const app = createApp();
-	let requests = 0;
+	let requests: int = 0;
 	app.use(async (request, response, next) => {
 		requests++;
 		response.setHeader('x-content-type-options', 'nosniff');
@@ -46,15 +51,15 @@ export function createDashboard(led: GpioOutput, network: InterfaceInfo, board: 
 		await next();
 	});
 	app.get('/', async (request, response) => {
-		await response.render(App, {
+		await response.render<DashboardProps>(App, {
 			name: 'SilicTS device', board, address: network.address,
 			mode: network.simulated ? 'Desktop Wi-Fi simulation' : network.mode === 'ap' ? 'Wi-Fi access point' : 'Wi-Fi station',
 			simulated: network.simulated, led: led.read(), pin,
-			uptime: Math.floor(timer.getMicroseconds() / 1000000), requests,
+			uptime: timer.getMicroseconds() / 1000000, requests,
 		});
 	});
 	app.get('/api/status', async (request, response) => {
-		await response.json({ led: led.read(), uptimeUs: timer.getMicroseconds(), requests, address: network.address, simulated: network.simulated });
+		await response.json({ led: led.read(), uptimeUs: f64(timer.getMicroseconds()), requests: f64(requests), address: network.address, simulated: network.simulated });
 	});
 	controlRoutes(app, led);
 	statusChannel(app, led, network, () => requests);

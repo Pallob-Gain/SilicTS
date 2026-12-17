@@ -85,7 +85,7 @@ validates one bounded, owned package snapshot with the normal loader before
 emitting native code. From that same snapshot, rather than reopening the source
 after validation, it derives the stripped fixed image `application.fixed`: the
 package without bytecode, exception records, packed field descriptors or the
-UVM38 verification tables. Native
+UVM39 verification tables. Native
 code and static Rust tables replace them. The firmware links only this
 image; `application.uvm` stays in the output directory for tools and is not
 flashed. See the [image layout](spec/aot-abi-v5.md#fixed-execution-descriptor-version-4).
@@ -115,7 +115,7 @@ calls are unchanged. `tools/verify-firmware.mjs` re-derives the image from
 checks the registration's image assertion.
 
 The fixed registration now borrows its native call tables from flash.
-For UVM38 images containing only primitive, string and well-known symbol
+For UVM39 images containing only primitive, string and well-known symbol
 constants, Rust builds the entire value table at compile time. The device
 skips that constant prefix in one seek. Descriptors that require an owner
 still use bounded decoding. The generated value table costs flash in
@@ -152,10 +152,10 @@ references `uvm_aot_fast_enabled`, that no exported function calls
 `uvm_aot_tick`, and that the registration declares fast-only code. See
 [AOT ABI v8](spec/aot-abi-v8.md#unlimited-budget-execution-stored-positions-and-deferred-charges).
 
-The simulator, safe public package loaders, ordinary host registration and
-`--mode vm` firmware retain full on-load validation, including older packages.
-Older packages can also be built as fixed AOT firmware after passing the full
-host checks. Rebuild firmware when changing its package, board or native drivers;
+The simulator and VM firmware validate packages on load. The public tools
+require [UVM39](spec/package-v39.md) for simulation and both firmware modes.
+Recompile older packages from source before running or flashing them.
+Rebuild firmware when changing its package, board or native drivers;
 the fixed loader is not an API for loading a new package at runtime. See the
 [validation contract](spec/package-v26.md#fixed-aot-firmware-validation-boundary).
 
@@ -228,7 +228,7 @@ node tools/silicts.mjs firmware out/widgets.uvm -o out/widgets-test --test-mode
 
 ### Firmware performance profiles
 
-See the [ES3C28P comparison](plans/es3c28p-typed-checks.md) for measured CPU, internal heap and flash costs. The speed profile and the [experimental UVM38 compiler option](spec/package-v38.md) can be selected independently.
+See the [ES3C28P comparison](plans/es3c28p-typed-checks.md) for measured CPU, internal heap and flash costs. The speed profile uses the same UVM39 package as the default build.
 
 Use `--performance-profile speed` to build the ESP32-S3 with a larger instruction
 cache and faster code generation for the Rust firmware and ESP-IDF heap.

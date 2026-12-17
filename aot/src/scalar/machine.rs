@@ -1,4 +1,4 @@
-// SilicTS private UVM39 native scalar operations. Project license not selected.
+// SilicTS UVM39 native scalar operations. Project license not selected.
 // Inputs are independently verified machine register codes (0 = binary64).
 // This layer never loads a tagged value or falls back to the UVM38 ABI.
 use super::{conversion, primitive, Kind};

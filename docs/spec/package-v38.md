@@ -1,8 +1,6 @@
 # UVM38 register representations and checked operations
 
-Run `node tools/silicts.mjs build examples/buffer/main.ts -o out/buffer.uvm`. The CLI produces UVM38 for both GUI and headless applications. The optional `--package-version 38` pins that format. Rebuild earlier packages from source.
-
-When calling the low-level compiler functions directly, pass `{ packageVersion: 38 }` for identical output. Without that option these functions still select a format by feature for internal fixtures. Earlier package formats have no compatibility guarantee.
+The current format is [UVM39](package-v39.md). This page documents the earlier wire format and the parts inherited by UVM39. Public tools require rebuilding older applications from source.
 
 This part of [S1b](../plans/roadmap.md#63-s1b-uvm38-skeleton-panic-and-option-opcodes-verifier-checked-mode) verifies what each register can hold after a successful write and adds explicit checks for non-null assertions, indexing and array resizing. Register representations can prove an unwrap safe or certain to fail. They cannot prove that every operand is valid for every use.
 

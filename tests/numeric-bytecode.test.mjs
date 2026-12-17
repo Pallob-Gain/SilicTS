@@ -20,8 +20,18 @@ function primitive(kind, op, left = scalar(kind), right) {
 	return derive([[OP.CONST, 1, 0, 0], [OP.CONST, 2, 1, 0], [OP.PRIMITIVE, 3, 1, word]], [left, right])[3];
 }
 
+test('an always-absent asserted input traps at UNWRAP and never proves a numeric type', () => {
+	const load = [OP.CONST, 1, 0, 0], guard = [OP.UNWRAP, 1, 0, 0];
+	const use = [OP.PRIMITIVE, 2, 1, packed(6, M.NEG)];
+	for (const input of [null, undefined]) {
+		assert.throws(() => derive([load, use], [input]), bad);
+		assert.equal(derive([load, guard, use], [input])[1], REP.DYN);
+	}
+	assert.equal(derive([load, guard, use], [scalar(6)])[1], REP.I32);
+});
+
 test('machine proof is package-selected and preserves UVM38 scalar and Number storage', () => {
-	assert.equal(CURRENT_PACKAGE_VERSION, 38);
+	assert.equal(CURRENT_PACKAGE_VERSION, 39);
 	assert.equal(MACHINE_PACKAGE_VERSION, 39);
 	const old = [[OP.CONST, 1, 0, 0], [OP.UNBOX, 2, 0, 15], [OP.PRIMITIVE, 3, 1, packed(10, M.NEG)]];
 	assert.deepEqual([...derive(old, [scalar(10)], 38)], [REP.DYN, REP.F64, REP.F64, REP.F64, REP.DYN]);

@@ -18,6 +18,12 @@ const MAX_FIELDS: usize = 64;
 pub enum OwnedData {
     Null,
     Number(f64),
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+    I32(i32),
+    I64(i64),
     Boolean(bool),
     String(String),
     Array(Vec<OwnedData>),
@@ -31,6 +37,12 @@ impl OwnedData {
             match data {
                 OwnedData::Null => out.push_str("null"),
                 OwnedData::Boolean(value) => out.push_str(if *value { "true" } else { "false" }),
+                OwnedData::U8(value) => out.push_str(&value.to_string()),
+                OwnedData::U16(value) => out.push_str(&value.to_string()),
+                OwnedData::U32(value) => out.push_str(&value.to_string()),
+                OwnedData::U64(value) => out.push_str(&value.to_string()),
+                OwnedData::I32(value) => out.push_str(&value.to_string()),
+                OwnedData::I64(value) => out.push_str(&value.to_string()),
                 OwnedData::Number(value) => out.push_str(&value.to_string()),
                 OwnedData::String(value) => crate::json_string(out, value),
                 OwnedData::Array(values) => {
@@ -94,7 +106,8 @@ impl OwnedData {
         }
         let base = std::mem::size_of::<Self>();
         let bytes = match self {
-            Self::Null | Self::Boolean(_) => base,
+            Self::Null | Self::Boolean(_) | Self::U8(_) | Self::U16(_) | Self::U32(_)
+            | Self::U64(_) | Self::I32(_) | Self::I64(_) => base,
             Self::Number(n) if n.is_finite() => base,
             Self::Number(_) => return None,
             Self::String(s) => base.checked_add(s.len())?,
@@ -147,6 +160,12 @@ impl OwnedData {
         Ok(match self {
             Self::Null => Value::Null,
             Self::Boolean(value) => Value::Bool(value),
+            Self::U8(value) => Value::from(value),
+            Self::U16(value) => Value::from(value),
+            Self::U32(value) => Value::from(value),
+            Self::U64(value) => Value::from(value),
+            Self::I32(value) => Value::from(value),
+            Self::I64(value) => Value::from(value),
             Self::Number(value) => Value::Number(value),
             Self::String(value) => Value::String(value.into()),
             Self::Array(values) => {
@@ -244,6 +263,9 @@ impl<'a> Reader<'a> {
                 }
                 OwnedData::Number(n)
             }
+            // Exact native metadata tags shared with uvm_native_data.h.
+            7 => OwnedData::U16(u16::from_ne_bytes(self.take(2)?.try_into().unwrap())),
+            8 => OwnedData::I64(i64::from_ne_bytes(self.take(8)?.try_into().unwrap())),
             4 => OwnedData::String(self.text(false)?),
             5 => {
                 let count = self.count()?;
@@ -346,6 +368,44 @@ mod tests {
             OwnedData::Null
         );
     }
+    #[test]
+    fn machine_metadata_preserves_exact_device_and_decoder_widths() {
+        let mut registry = crate::values::Registry::default();
+        // uvm_native_data.h writes native-endian data on the same MCU.
+        for (tag, bytes, kind, expected) in [
+            (7, u16::MAX.to_ne_bytes().to_vec(), 3, u64::from(u16::MAX)),
+            (8, i64::MIN.to_ne_bytes().to_vec(), 8, i64::MIN as u64),
+            (8, i64::MAX.to_ne_bytes().to_vec(), 8, i64::MAX as u64),
+        ] {
+            let mut wire = b"UMD\x01".to_vec();
+            wire.push(tag);
+            wire.extend(bytes);
+            let item = OwnedData::decode_native(&wire).unwrap();
+            let value = item.into_managed(&mut registry, 0).unwrap();
+            assert!(matches!(value, Value::Primitive(k, bits) if k == kind && bits.0 == expected));
+            wire.pop();
+            assert!(OwnedData::decode_native(&wire).is_err());
+        }
+        let status = crate::audio::DecoderInfo {
+            state: "playing", sample_rate: 44100, channels: 2,
+            encoded_bytes: (1 << 53) + 1, decoded_frames: u64::MAX,
+            played_frames: 42, buffered_bytes: 1234, underruns: 0, stack_free: 1024,
+            levels: [99; 8], error: String::new(),
+        }.metadata().into_managed(&mut registry, 0).unwrap();
+        for (field, kind, expected) in [
+            ("sampleRate", 5, 44100),
+            ("channels", 1, 2),
+            ("encodedBytes", 7, (1 << 53) + 1),
+            ("decodedFrames", 7, u64::MAX),
+        ] {
+            let value = registry.operation(1, &[&status, &Value::String(field.into())], 0).unwrap();
+            assert!(matches!(value, Value::Primitive(k, bits) if k == kind && bits.0 == expected));
+        }
+        let levels = registry.operation(1, &[&status, &Value::String("levels".into())], 0).unwrap();
+        let level = registry.operation(1, &[&levels, &Value::from(0i32)], 0).unwrap();
+        assert!(matches!(level, Value::Primitive(1, bits) if bits.0 == 99));
+    }
+
     #[test]
     fn typed_decoder_status_matches_json_values_and_benchmarks_construction() {
         fn status() -> crate::audio::DecoderInfo {

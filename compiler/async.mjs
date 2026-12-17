@@ -301,7 +301,7 @@ export class AsyncLanguage {
 	// it also accounts for the temporary Promise slot and its scheduler
 	// order, even when no allocation is needed. Never elide AWAIT itself.
 	immediateScalarResolve(node) {
-		if (this.compiler.packageVersion !== 38 || !ts.isAwaitExpression(node.parent)
+		if (!ts.isAwaitExpression(node.parent)
 			|| node.parent.expression !== node) return false;
 		if (!node.arguments.length) return true;
 		const type = this.compiler.checker.getTypeAtLocation(node.arguments[0]);

@@ -6,7 +6,7 @@ let construct: (() => VideoRef) | undefined;
 function factory(): () => VideoRef {
  class Element implements VideoElement {
   private busy = false;
-  constructor(private readonly handle: NativeVideoHandle, readonly width: number, readonly height: number) {}
+  constructor(private readonly handle: NativeVideoHandle, readonly width: u16, readonly height: u16) {}
   __mounted(): boolean { return native.mounted(this.handle); }
   async presentJpeg(jpeg: Buffer): Promise<void> {
    if (this.busy) throw new Error('A video frame is already in flight');
@@ -19,7 +19,7 @@ function factory(): () => VideoRef {
  class Ref implements VideoRef {
   private element: Element | null = null;
   get current(): VideoElement | null { const element = this.element; return element !== null && element.__mounted() ? element : null; }
-  __attach(widget: number, width: number, height: number): void {
+  __attach(widget: u32, width: u16, height: u16): void {
    if (this.element !== null) throw new Error('Video ref is already attached');
    this.element = new Element(native.acquire(widget), width, height);
   }

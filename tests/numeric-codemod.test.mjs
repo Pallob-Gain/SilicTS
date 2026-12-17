@@ -22,10 +22,10 @@ const sources = new Map([...files].map(([file, text]) => [file, ts.createSourceF
 
 test('7a covers the reviewed SDK inventory deterministically and preserves runtime names', () => {
 	assert.deepEqual(previewSdk(), { files, report });
-	let sites = 0;
+	assert.deepEqual(report, []);
 	for (const [file, src] of sources) {
 		const original = fs.readFileSync(path.join(sdk, file), 'utf8');
-		sites += original.match(/\bnumber\b/g)?.length ?? 0;
+		assert.equal(files.get(file), original, file);
 		function check(node) {
 			if (node.kind === ts.SyntaxKind.NumberKeyword) {
 				assert.equal(file, 'primitives.d.ts');
@@ -37,7 +37,6 @@ test('7a covers the reviewed SDK inventory deterministically and preserves runti
 		}
 		check(src);
 	}
-	assert.equal(sites, 1516);
 	assert.match(files.get('ssr/index.ts'), /typeof value !== 'number'/);
 	assert.match(files.get('canvas/index.ts'), /const number = Number\(value\)/);
 	assert.match(files.get('hardware/definitions.d.ts'), /\{ number: u8;/);
@@ -60,7 +59,7 @@ test('machine expressions preserve validation and widen before scaling or extrac
 	assert.match(files.get('audio/index.ts'), /bytes % 2 !== 0/);
 	assert.match(files.get('thread/index.ts'), /priority !== 0 && priority !== 1 && priority !== 2/);
 	assert.match(files.get('hardware/peripherals/rmt.ts'), /duration0 < 1 \|\| duration0 > 32767/);
-	assert.match(fs.readFileSync(path.join(sdk, 'audio/index.ts'), 'utf8'), /bytes % 1 !== 0/);
+	assert.match(fs.readFileSync(path.join(sdk, 'audio/index.ts'), 'utf8'), /bytes % 2 !== 0/);
 });
 
 // Resolve only generated files in memory. Do not scan or type-check applications.

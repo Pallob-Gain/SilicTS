@@ -1,4 +1,4 @@
-// SilicTS machine-numeric preview configuration (§11.4). Project license not selected.
+// SilicTS machine numeric configuration (§11.4). Project license not selected.
 // One entry graph, one effective policy. CLI/editor callers share this reader.
 import fs from 'node:fs';
 import path from 'node:path';

@@ -40,31 +40,31 @@ export interface Recorder {
 	/** True while an utterance is being recorded. */
 	recording: boolean;
 	/** Slow estimate of the background level, and the speech threshold derived from it. */
-	noise: number;
-	threshold: number;
+	noise: f32;
+	threshold: f32;
 	/** Chunks measured while learning the background level. */
-	primed: number;
+	primed: int;
 	/** Consecutive loud chunks while waiting, consecutive quiet chunks while recording. */
-	loud: number;
-	quiet: number;
+	loud: int;
+	quiet: int;
 	/** Loud chunks and all chunks in the current recording. */
-	voiced: number;
-	chunks: number;
+	voiced: int;
+	chunks: int;
 	/** Level of the latest chunk, the loudest chunk of the recording and the running DC offset. */
-	level: number;
-	peak: number;
-	offset: number;
+	level: f32;
+	peak: f32;
+	offset: f32;
 	/** Pre-roll ring: PRE_ROLL chunk slots, the bytes held by each and their levels. */
 	ring: Buffer;
 	ringSizes: Int32Array;
 	ringLevels: Float32Array;
-	ringNext: number;
-	ringCount: number;
+	ringNext: int;
+	ringCount: int;
 	/** Linear recording, bytes recorded, end of the last loud chunk and bytes kept. */
 	take: Buffer;
-	bytes: number;
-	loudEnd: number;
-	keep: number;
+	bytes: int;
+	loudEnd: int;
+	keep: int;
 	/** Level of each recorded chunk, for the reply's lip sync. */
 	levels: Float32Array;
 }
@@ -85,7 +85,7 @@ export function createRecorder(): Recorder {
  * for a more sensitive ear.
  */
 export const THRESHOLD_FLOOR = 60;
-function thresholdFor(noise: number): number {
+function thresholdFor(noise: f32): f32 {
 	const value = noise * 3 + 40;
 	return value < THRESHOLD_FLOOR ? THRESHOLD_FLOOR : value > 6000 ? 6000 : value;
 }
@@ -97,8 +97,8 @@ function thresholdFor(noise: number): number {
  * microseconds. Removing the mean ignores any DC offset of the input. Updates
  * `recorder.level` and the recorder's running DC estimate.
  */
-export function measure(recorder: Recorder, chunk: Buffer): number {
-	const samples = Math.floor(chunk.length / 2);
+export function measure(recorder: Recorder, chunk: Buffer): f32 {
+	const samples = chunk.length / 2;
 	if (samples < 1) {
 		recorder.level = 0;
 		return 0;
@@ -106,21 +106,21 @@ export function measure(recorder: Recorder, chunk: Buffer): number {
 	// Typed views need an even byte offset; device reads and whole-chunk slices have one.
 	const aligned = chunk.byteOffset % 2 === 0 ? chunk : Buffer.from(chunk);
 	const view = new Int16Array(aligned.buffer, aligned.byteOffset, samples);
-	const step = samples > 32 ? Math.floor(samples / 32) | 1 : 1;
+	const step = samples > 32 ? (samples / 32) | 1 : 1;
 	let sum = 0;
 	let count = 0;
 	for (let index = 0; index < samples; index += step) {
 		sum += view[index];
 		count++;
 	}
-	const mean = sum / count;
-	let deviation = 0;
+	const mean = f32(sum) / f32(count);
+	let deviation: f32 = 0;
 	for (let index = 0; index < samples; index += step) {
 		const value = view[index] - mean;
 		deviation += value < 0 ? -value : value;
 	}
 	recorder.offset += (mean - recorder.offset) * 0.05;
-	recorder.level = deviation / count;
+	recorder.level = deviation / f32(count);
 	return recorder.level;
 }
 
@@ -129,16 +129,16 @@ export function measure(recorder: Recorder, chunk: Buffer): number {
  * accepted utterance (its bytes are `take.subarray(0, keep)`), DISCARDED for one
  * that was too short and NONE otherwise.
  */
-export function listen(recorder: Recorder, chunk: Buffer): number {
+export function listen(recorder: Recorder, chunk: Buffer): int {
 	const level = measure(recorder, chunk);
 	return recorder.recording ? record(recorder, chunk, level) : wait(recorder, chunk, level);
 }
 
-function wait(recorder: Recorder, chunk: Buffer, level: number): number {
+function wait(recorder: Recorder, chunk: Buffer, level: f32): int {
 	remember(recorder, chunk, level);
 	if (recorder.primed < PRIME_CHUNKS) {
 		recorder.primed++;
-		recorder.noise += (level - recorder.noise) / recorder.primed;
+		recorder.noise += (level - recorder.noise) / f32(recorder.primed);
 		recorder.threshold = thresholdFor(recorder.noise);
 		return NONE;
 	}
@@ -156,7 +156,7 @@ function wait(recorder: Recorder, chunk: Buffer, level: number): number {
 }
 
 /** Keep the latest chunks in the pre-roll ring while waiting for speech. */
-function remember(recorder: Recorder, chunk: Buffer, level: number): void {
+function remember(recorder: Recorder, chunk: Buffer, level: f32): void {
 	const slot = recorder.ringNext;
 	const size = chunk.length < CHUNK_BYTES ? chunk.length : CHUNK_BYTES;
 	chunk.copy(recorder.ring, slot * CHUNK_BYTES, 0, size);
@@ -167,7 +167,7 @@ function remember(recorder: Recorder, chunk: Buffer, level: number): void {
 }
 
 /** Start a recording with the pre-roll, oldest chunk first; it already holds the loud start. */
-function begin(recorder: Recorder, level: number): void {
+function begin(recorder: Recorder, level: f32): void {
 	recorder.recording = true;
 	recorder.bytes = 0;
 	recorder.chunks = 0;
@@ -186,7 +186,7 @@ function begin(recorder: Recorder, level: number): void {
 	recorder.peak = level;
 }
 
-function record(recorder: Recorder, chunk: Buffer, level: number): number {
+function record(recorder: Recorder, chunk: Buffer, level: f32): int {
 	if (recorder.bytes < recorder.take.length) recorder.bytes += chunk.copy(recorder.take, recorder.bytes);
 	if (recorder.chunks < MAX_CHUNKS) recorder.levels[recorder.chunks] = level;
 	recorder.chunks++;
@@ -214,13 +214,13 @@ export function rearm(recorder: Recorder): void {
 }
 
 /** Loudness of the latest chunk relative to the speech threshold, 0..1, for the listening face. */
-export function voiceLevel(recorder: Recorder): number {
+export function voiceLevel(recorder: Recorder): f32 {
 	const value = (recorder.level - recorder.threshold * 0.6) / (recorder.threshold * 3);
 	return value < 0 ? 0 : value > 1 ? 1 : value;
 }
 
 /** Gain that would bring the loudest chunk of an utterance to a comfortable level; it scales the lip sync, so a quiet take still moves the mouth. */
-export function gainFor(peak: number): number {
+export function gainFor(peak: f32): f32 {
 	if (peak <= 0) return 1;
 	const value = 4500 / peak;
 	return value < 0.7 ? 0.7 : value > 6 ? 6 : value;
@@ -231,46 +231,46 @@ export function gainFor(peak: number): number {
  * brings the loudest chunk toward the level `gainFor` aims for, so a quiet
  * take plays about as loud as a near one.
  */
-export function boostFor(peak: number): number {
+export function boostFor(peak: f32): int {
 	if (peak <= 0) return 0;
 	const value = Math.round(20 * Math.log(4500 / peak) / Math.LN10);
 	return value < 0 ? 0 : value > MAX_BOOST_DB ? MAX_BOOST_DB : value;
 }
 
 /** Mouth opening for one reply chunk, 0..255: closed below 250 after the gain, wide open from 3250. */
-export function mouthFor(level: number, gain: number): number {
+export function mouthFor(level: f32, gain: f32): int {
 	const value = Math.round((level * gain - 250) * 255 / 3000);
 	return value < 0 ? 0 : value > 255 ? 255 : value;
 }
 
 /** Three quick rising chirps: the robot's giggle when its face is tapped. */
-export function giggleSound(sampleRate: number): Buffer {
-	const total = Math.floor(sampleRate * 0.42);
+export function giggleSound(sampleRate: int): Buffer {
+	const total = sampleRate * 42 / 100;
 	const output = Buffer.alloc(total * 2);
 	const view = new Int16Array(output.buffer, output.byteOffset, total);
-	let phase: number = 0;
+	let phase: f32 = 0;
 	for (let index = 0; index < total; index++) {
-		const time = index / sampleRate;
+		const time = f32(index) / f32(sampleRate);
 		const note = Math.floor(time / 0.14);
 		const local = time - note * 0.14;
 		if (local > 0.1) continue;
-		phase += 2 * Math.PI * (900 + note * 220 + local * 6000) / sampleRate;
-		view[index] = Math.round(5000 * Math.sin(Math.PI * local / 0.1) * Math.sin(phase));
+		phase += 2 * Math.PI * (900 + note * 220 + local * 6000) / f32(sampleRate);
+		view[index] = i16(Math.round(5000 * Math.sin(Math.PI * local / 0.1) * Math.sin(phase)));
 	}
 	return output;
 }
 
 /** A short two-syllable synthetic voice for the silent simulator, a whole number of chunks long. */
-export function syntheticSpeech(sampleRate: number): Buffer {
-	const samples = Math.floor(sampleRate * 0.9 / CHUNK_SAMPLES) * CHUNK_SAMPLES;
+export function syntheticSpeech(sampleRate: int): Buffer {
+	const samples = sampleRate * 9 / (10 * CHUNK_SAMPLES) * CHUNK_SAMPLES;
 	const output = Buffer.alloc(samples * 2);
 	const view = new Int16Array(output.buffer, output.byteOffset, samples);
 	for (let index = 0; index < samples; index++) {
-		const time = index / sampleRate;
-		const position: number = time < 0.4 ? time / 0.4 : time >= 0.5 && time < 0.9 ? (time - 0.5) / 0.4 : -1;
+		const time = f32(index) / f32(sampleRate);
+		const position: f32 = time < 0.4 ? time / 0.4 : time >= 0.5 && time < 0.9 ? (time - 0.5) / 0.4 : -1;
 		if (position < 0) continue;
 		const phase = 2 * Math.PI * (170 * time + 40 * position * position);
-		view[index] = Math.round(7000 * Math.sin(Math.PI * position) * (Math.sin(phase) + 0.4 * Math.sin(2 * phase)));
+		view[index] = i16(Math.round(7000 * Math.sin(Math.PI * position) * (Math.sin(phase) + 0.4 * Math.sin(2 * phase))));
 	}
 	return output;
 }

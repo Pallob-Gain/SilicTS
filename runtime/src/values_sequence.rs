@@ -7,7 +7,6 @@ use crate::typed::panic;
 
 // Search keeps the needle in its original numeric domain. Prepare one
 // exact key for a homogeneous view/list, then compare storage bits in-loop.
-#[cfg(not(target_os = "espidf"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SearchKey {
     Bits(u64),
@@ -17,7 +16,6 @@ pub(crate) enum SearchKey {
     NaN64,
 }
 
-#[cfg(not(target_os = "espidf"))]
 impl SearchKey {
     #[inline]
     pub(crate) fn matches(self, bits: u64) -> bool {
@@ -31,7 +29,6 @@ impl SearchKey {
     }
 }
 
-#[cfg(not(target_os = "espidf"))]
 pub(crate) fn search_key(kind: u8, needle: &Value, includes: bool) -> Option<SearchKey> {
     use crate::primitives;
     let kind = if kind == 0 { 10 } else { kind };
@@ -70,7 +67,6 @@ pub(crate) fn search_key(kind: u8, needle: &Value, includes: bool) -> Option<Sea
 
 // Half-open range. lastIndexOf scans it in reverse and treats explicit
 // undefined as zero, whereas omitting the index starts at the last item.
-#[cfg(not(target_os = "espidf"))]
 pub(crate) fn search_range(
     len: usize,
     from: Option<&Value>,
@@ -96,9 +92,8 @@ pub(crate) fn search_range(
     Ok(if reverse { 0..len.min(position + 1) } else { position.min(len)..len })
 }
 
-// The private machine package shares the two forward selectors with
+// UVM39 shares the two forward selectors with
 // UVM38. Keep the latter's Number return and behavior in the legacy path.
-#[cfg(not(target_os = "espidf"))]
 pub(crate) fn machine_search(op: usize, args: &[&Value]) -> Result<Value> {
     let reverse = op == 225;
     let includes = op == 13;
@@ -114,7 +109,9 @@ pub(crate) fn machine_search(op: usize, args: &[&Value]) -> Result<Value> {
         Some(value) => value == needle || (nan && crate::primitives::is_nan(value)),
     };
     let found = match target {
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => list.search(range, reverse, needle, includes),
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::PrimitiveList(list) => list.search(range, reverse, needle, includes),
         Value::Array(array) => {
             let array = array.borrow();
@@ -147,7 +144,7 @@ pub(crate) fn len(target: &Value) -> Result<usize> {
         Value::Array(array) => Ok(array.borrow().items.len()),
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => Ok(list.len()),
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::PrimitiveList(list) => Ok(list.len()),
         Value::String(text) => Ok(text.utf16_len()),
         #[cfg(feature = "threading")]
@@ -221,7 +218,7 @@ pub(crate) fn read(target: &Value, index: &Value, optional: bool) -> Result<Valu
     let item = match target {
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => position.and_then(|i| list.get(i)),
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::PrimitiveList(list) => position.and_then(|i| list.get(i)),
         Value::Array(array) => position.and_then(|i| {
             array
@@ -264,7 +261,7 @@ pub(crate) fn truncate(target: &Value, requested: &Value) -> Result<Value> {
         list.truncate(size);
         return Ok(Value::Number(size as f64));
     }
-    #[cfg(not(target_os = "espidf"))]
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     if let Value::PrimitiveList(list) = target {
         let n = requested.number()?;
         let size = n as usize;
@@ -305,7 +302,7 @@ impl Registry {
                 .ok_or_else(|| bounds_error(index, list.len()))?;
             return list.store(i, value, self, other);
         }
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         if let Value::PrimitiveList(list) = target {
             let i = position(target, index, false)?
                 .filter(|&i| i <= list.len())

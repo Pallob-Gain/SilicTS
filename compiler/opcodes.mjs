@@ -1,6 +1,7 @@
 // SilicTS bytecode opcode IDs and shared register writes. Project license not selected.
 // Application builds and benchmarks must exercise the same typed format.
-export const CURRENT_PACKAGE_VERSION = 38;
+export const CURRENT_PACKAGE_VERSION = 39;
+export const CURRENT_PACKAGE_MAGIC = 'UVMd';
 export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE: 3,
 	ADD: 4, SUB: 5, MUL: 6, DIV: 7, MOD: 8, EQ: 9, LT: 10, LE: 11,
 	NOT: 12, NEG: 13, JUMP: 14, JUMP_FALSE: 15, RETURN: 16, TEXT: 17,

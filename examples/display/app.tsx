@@ -32,7 +32,7 @@ export function App() {
 			<Text style={{ fontSize: 14 }}>Brightness: {brightness.value}%</Text>
 			<Slider value={brightness.value} style={{ width: 296, height: 24, color: '#36baf2', backgroundColor: '#284050' }}
 				onChange={value => {
-					setBrightness(value);
+					setBrightness(f32(value));
 					brightness.value = value;
 					console.log(`Brightness set to: ${value}%`);
 				}} />

@@ -6,16 +6,16 @@ export function registered(value: typeof Meter, context: ClassDecoratorContext<t
 	return value;
 }
 
-export function traced(method: (this: Meter, delta: number) => number, context: ClassMethodDecoratorContext<Meter, (this: Meter, delta: number) => number>) {
-	return function (this: Meter, delta: number): number {
+export function traced(method: (this: Meter, delta: int) => int, context: ClassMethodDecoratorContext<Meter, (this: Meter, delta: int) => int>) {
+	return function (this: Meter, delta: int): int {
 		console.log('Calling:', String(context.name), delta);
 		return method.call(this, delta);
 	};
 }
 
-export function nonNegative(target: ClassAccessorDecoratorTarget<Meter, number>, context: ClassAccessorDecoratorContext<Meter, number>) {
+export function nonNegative(target: ClassAccessorDecoratorTarget<Meter, int>, context: ClassAccessorDecoratorContext<Meter, int>) {
 	return {
-		init(value: number) { return Math.max(0, value); },
-		set(this: Meter, value: number) { target.set.call(this, Math.max(0, value)); },
+		init(value: int) { return Math.max(0, value); },
+		set(this: Meter, value: int) { target.set.call(this, Math.max(0, value)); },
 	};
 }

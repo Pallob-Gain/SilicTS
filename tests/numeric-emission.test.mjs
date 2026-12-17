@@ -91,7 +91,8 @@ test('usual conversions and final stores use the checker decisions exactly once'
 	assert.deepEqual(run('e').ops, [[M.CONVERT, 0], [M.ADD, 0]]);
 	assert.equal(run('e').rep, REP.NUMBER);
 	assert.deepEqual(run('n').ops, [[M.WRAP, 6], [M.NOT, 6]]);
-	assert.throws(() => run('a', CURRENT_PACKAGE_VERSION), /UVM39/);
+	assert.deepEqual(run('a', CURRENT_PACKAGE_VERSION).ops, run('a').ops);
+	assert.throws(() => run('a', 38), /UVM39/);
 });
 
 test('checked literals, implicit constants, f32 rounding and tryFrom preserve their own semantics', () => {

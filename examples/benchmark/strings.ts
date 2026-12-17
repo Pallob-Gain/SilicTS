@@ -4,12 +4,12 @@ import { timer } from '@silicts/system';
 
 let round = 0;
 
-function report(name: string, elapsed: number, check: number): void {
-	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(elapsed * 1000 / 768) / 1000);
+function report(name: string, elapsed: i64, check: int): void {
+	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(f64(elapsed) * 1000 / 768) / f64(1000));
 	console.log('CHECK ' + round + ' ' + name + ' ' + check);
 }
 
-function compare(name: string, left: string[], right: string[], expected: number): void {
+function compare(name: string, left: string[], right: string[], expected: int): void {
 	const size = left.length;
 	let index = round % size;
 	let hits = 0;
@@ -51,7 +51,7 @@ function builder(): void {
 	const sample = round & 63;
 	let text = '';
 	for (let i = 0; i < initial; i++) text += 'ab';
-	let sum = 0;
+	let sum: int = 0;
 	const start = timer.getMicroseconds();
 	for (let i = 0; i < 768; i++) {
 		text += 'ab';
@@ -66,7 +66,7 @@ function builder(): void {
 	report('string-builder', elapsed, sum + text.length);
 }
 
-function labelCheck(total: number, label: string): number {
+function labelCheck(total: int, label: string): int {
 	let check = total * 100;
 	for (let i = 0; i < label.length; i++) check += label.charCodeAt(i);
 	return check;
@@ -76,7 +76,7 @@ function labels(): void {
 	const first = round * 37 % 1000;
 	const end = first + 768;
 	let label = '';
-	let total = 0;
+	let total: int = 0;
 	let start = timer.getMicroseconds();
 	for (let i = first; i < end; i++) {
 		label = 'v=' + (i % 1000);

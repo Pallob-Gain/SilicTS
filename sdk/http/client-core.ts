@@ -6,24 +6,24 @@ import { decimal as parseDecimal, headerName } from './encoding';
 export interface Headers { [name: string]: string | undefined }
 export interface RequestOptions {
 	host: string;
-	port?: number;
+	port?: int;
 	path?: string;
 	method?: 'GET' | 'HEAD' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'OPTIONS';
 	headers?: Headers;
 	body?: string | Buffer;
 	/** Total connection, request and response deadline, 1..60000 ms. */
-	timeoutMs?: number;
+	timeoutMs?: int;
 }
 export interface Transport {
-	read(maxBytes?: number, timeoutMs?: number): Promise<Buffer>;
-	write(data: string | Buffer, timeoutMs?: number): Promise<void>;
+	read(maxBytes?: int, timeoutMs?: int): Promise<Buffer>;
+	write(data: string | Buffer, timeoutMs?: int): Promise<void>;
 	close(): Promise<void>;
 }
 export interface PreparedRequest {
-	host: string; port: number; method: string; head: string; body: Buffer; deadline: number;
+	host: string; port: int; method: string; head: string; body: Buffer; deadline: i64;
 }
 
-export function remaining(deadline: number): number {
+export function remaining(deadline: i64): int {
 	const value = remainingMilliseconds(deadline);
 	if (value <= 0) throw new Error('HTTP request deadline exceeded');
 	return Math.min(value, 60000);
@@ -75,13 +75,13 @@ function requestHeaders(headers: Headers): string {
 	if (names['accept-encoding'] === undefined) head += 'accept-encoding: identity\r\n';
 	return head;
 }
-function validateRequest(method: string, port: number, timeout: number): void {
-	if (!Number.isFinite(port) || port % 1 !== 0 || port < 1 || port > 65535) throw new Error('Invalid HTTP port');
-	if (!Number.isFinite(timeout) || timeout % 1 !== 0 || timeout < 1 || timeout > 60000) throw new Error('HTTP timeout must be 1..60000 ms');
+function validateRequest(method: string, port: int, timeout: int): void {
+	if (!Number.isFinite(port) || port < 1 || port > 65535) throw new Error('Invalid HTTP port');
+	if (!Number.isFinite(timeout) || timeout < 1 || timeout > 60000) throw new Error('HTTP timeout must be 1..60000 ms');
 	if (method !== 'GET' && method !== 'HEAD' && method !== 'POST' && method !== 'PUT' && method !== 'PATCH' && method !== 'DELETE' && method !== 'OPTIONS') throw new Error('Unsupported HTTP method');
 }
-function requestHead(host: string, port: number, defaultPort: number, method: string, path: string,
-	headers: Headers, bodyLength: number, hasBody: boolean): string {
+function requestHead(host: string, port: int, defaultPort: int, method: string, path: string,
+	headers: Headers, bodyLength: int, hasBody: boolean): string {
 	let head = method + ' ' + path + ' HTTP/1.1\r\nHost: ' + host + (port === defaultPort ? '' : ':' + port) + '\r\nConnection: close\r\n';
 	head += requestHeaders(headers);
 	if (hasBody) head += 'Content-Length: ' + bodyLength + '\r\n';
@@ -89,7 +89,7 @@ function requestHead(host: string, port: number, defaultPort: number, method: st
 	if (head.length > 4096) throw new Error('HTTP request headers exceed 4 KiB');
 	return head;
 }
-export function prepare(options: RequestOptions, defaultPort: number): PreparedRequest {
+export function prepare(options: RequestOptions, defaultPort: int): PreparedRequest {
 	// Accessors may have effects: snapshot each option once, then validate and
 	// serialize only those values so the checked and transmitted bytes agree.
 	const host = options.host, port = options.port ?? defaultPort, path = options.path ?? '/', method = options.method ?? 'GET';
@@ -104,8 +104,8 @@ export function prepare(options: RequestOptions, defaultPort: number): PreparedR
 class Reader {
 	private bytes = Buffer.alloc(0);
 	private offset = 0;
-	constructor(private socket: Transport, private deadline: number) {}
-	setDeadline(deadline: number): void { this.deadline = deadline; }
+	constructor(private socket: Transport, private deadline: i64) {}
+	setDeadline(deadline: i64): void { this.deadline = deadline; }
 	private async fill(): Promise<boolean> {
 		remaining(this.deadline);
 		if (this.offset < this.bytes.length) return true;
@@ -114,7 +114,7 @@ class Reader {
 		this.offset = 0;
 		return this.bytes.length !== 0;
 	}
-	async line(limit: number): Promise<string> {
+	async line(limit: int): Promise<string> {
 		let line = '';
 		while (true) {
 			if (!await this.fill()) throw new Error('Truncated HTTP line');
@@ -129,7 +129,7 @@ class Reader {
 			if (line.length >= limit) throw new Error('HTTP line or headers exceed their limit');
 		}
 	}
-	async take(maxBytes: number): Promise<Buffer> {
+	async take(maxBytes: int): Promise<Buffer> {
 		if (!await this.fill()) return Buffer.alloc(0);
 		const end = Math.min(this.bytes.length, this.offset + maxBytes), result = this.bytes.subarray(this.offset, end);
 		this.offset = end;
@@ -150,27 +150,27 @@ function parseHeader(line: string, headers: Headers, trailer: boolean): void {
 	if (trailer && (managed(name) || name === 'content-encoding' || name === 'content-type' || name === 'authorization')) throw new Error('Forbidden HTTP trailer');
 	headers[name] = value;
 }
-function decimal(value: string): number {
+function decimal(value: string): int {
 	if (value.length > 10) throw new Error('Invalid HTTP Content-Length');
 	const length = parseDecimal(value);
 	if (length === -1) throw new Error('Invalid HTTP Content-Length');
 	if (length === -2) throw new Error('HTTP body length exceeds 2 GiB');
 	return length;
 }
-function tokenCode(code: number): boolean {
+function tokenCode(code: u16): boolean {
 	return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || "!#$%&'*+-.^_`|~".includes(String.fromCharCode(code));
 }
-function whitespace(line: string, index: number): number {
+function whitespace(line: string, index: int): int {
 	while (line[index] === ' ' || line[index] === '\t') index++;
 	return index;
 }
-function extensionToken(line: string, index: number): number {
+function extensionToken(line: string, index: int): int {
 	const start = index;
 	while (index < line.length && tokenCode(line.charCodeAt(index))) index++;
 	if (index === start) throw new Error('Invalid HTTP chunk extension token');
 	return index;
 }
-function extensionQuote(line: string, index: number): number {
+function extensionQuote(line: string, index: int): int {
 	while (index < line.length) {
 		let code = line.charCodeAt(index++);
 		if (code === 34) return index;
@@ -179,7 +179,7 @@ function extensionQuote(line: string, index: number): number {
 	}
 	throw new Error('Unterminated HTTP chunk extension');
 }
-function extensions(line: string, index: number): void {
+function extensions(line: string, index: int): void {
 	while (index < line.length) {
 		index = whitespace(line, index);
 		if (line[index++] !== ';') throw new Error('Invalid HTTP chunk extension');
@@ -191,7 +191,7 @@ function extensions(line: string, index: number): void {
 		}
 	}
 }
-function chunkLength(line: string): number {
+function chunkLength(line: string): int {
 	let length = 0, index = 0;
 	for (; index < line.length; index++) {
 		const code = line.charCodeAt(index);
@@ -215,12 +215,12 @@ export class ClientStreamResponse {
 	private chunkLeft = 0;
 	private chunkEnd = false;
 	private total = 0;
-	constructor(readonly status: number, readonly statusText: string, readonly headers: Headers,
-		private socket: Transport, private reader: Reader, private deadline: number,
-		private mode: string, private left: number) {}
+	constructor(readonly status: int, readonly statusText: string, readonly headers: Headers,
+		private socket: Transport, private reader: Reader, private deadline: i64,
+		private mode: string, private left: int) {}
 	/** Each read returns at most 4096 bytes; an empty result is normal body EOF. */
-	async read(maxBytes = 4096): Promise<Buffer> {
-		if (!Number.isFinite(maxBytes) || maxBytes % 1 !== 0 || maxBytes < 1 || maxBytes > 4096) throw new Error('HTTP read size must be 1..4096');
+	async read(maxBytes: int = 4096): Promise<Buffer> {
+		if (!Number.isFinite(maxBytes) || maxBytes < 1 || maxBytes > 4096) throw new Error('HTTP read size must be 1..4096');
 		if (this.busy) throw new Error('Await the previous HTTP response read');
 		this.busy = true;
 		try { return await this.readBody(maxBytes); }
@@ -229,9 +229,9 @@ export class ClientStreamResponse {
 	}
 	/** Live media: a fresh deadline for this body read only (including chunk framing).
 	 * Ordinary read/text retain the original total request deadline. */
-	async readStream(maxBytes = 4096, timeoutMs = 10000): Promise<Buffer> {
-		if (!Number.isFinite(maxBytes) || maxBytes % 1 !== 0 || maxBytes < 1 || maxBytes > 4096) throw new Error('HTTP read size must be 1..4096');
-		if (!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0 || timeoutMs < 1 || timeoutMs > 60000) throw new Error('HTTP streaming timeout must be 1..60000 ms');
+	async readStream(maxBytes: int = 4096, timeoutMs: int = 10000): Promise<Buffer> {
+		if (!Number.isFinite(maxBytes) || maxBytes < 1 || maxBytes > 4096) throw new Error('HTTP read size must be 1..4096');
+		if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) throw new Error('HTTP streaming timeout must be 1..60000 ms');
 		if (this.busy) throw new Error('Await the previous HTTP response read');
 		this.busy = true;
 		const original = this.deadline;
@@ -264,13 +264,13 @@ export class ClientStreamResponse {
 		}
 		return true;
 	}
-	private consume(length: number): void {
+	private consume(length: int): void {
 		if (length > 2147483647 - this.total) throw new Error('HTTP response body exceeds 2 GiB');
 		this.total += length;
 		if (this.mode === 'length') this.left -= length;
 		if (this.mode === 'chunked') { this.chunkLeft -= length; if (this.chunkLeft === 0) this.chunkEnd = true; }
 	}
-	protected async readBody(maxBytes: number): Promise<Buffer> {
+	protected async readBody(maxBytes: int): Promise<Buffer> {
 		if (this.done) return Buffer.alloc(0);
 		if (this.closed) throw new Error('HTTP response is closed');
 		remaining(this.deadline);
@@ -294,7 +294,7 @@ export class ClientStreamResponse {
 	}
 }
 
-interface ResponseHead { status: number; statusText: string; old: boolean; headers: Headers }
+interface ResponseHead { status: u16; statusText: string; old: boolean; headers: Headers }
 async function readHead(reader: Reader): Promise<ResponseHead> {
 	const statusLine = await reader.line(4096);
 	if ((!statusLine.startsWith('HTTP/1.1 ') && !statusLine.startsWith('HTTP/1.0 ')) || statusLine.length < 12 || (statusLine.length > 12 && statusLine[12] !== ' ')) throw new Error('Invalid HTTP status line');
@@ -309,13 +309,13 @@ async function readHead(reader: Reader): Promise<ResponseHead> {
 		if (++count > 32) throw new Error('Too many HTTP response headers');
 		parseHeader(line, headers, false);
 	}
-	return { status, statusText, old: statusLine.startsWith('HTTP/1.0 '), headers };
+	return { status: u16(status), statusText, old: statusLine.startsWith('HTTP/1.0 '), headers };
 }
-function framing(head: ResponseHead, method: string): { mode: string; length: number } {
+function framing(head: ResponseHead, method: string): { mode: string; length: int } {
 	const status = head.status, headers = head.headers;
 	const contentLength = headers['content-length'], transfer = headers['transfer-encoding'];
 	if (contentLength !== undefined && transfer !== undefined) throw new Error('Ambiguous HTTP response framing');
-	const length = contentLength === undefined ? 0 : decimal(contentLength);
+	const length: int = contentLength === undefined ? 0 : decimal(contentLength);
 	if (transfer !== undefined && transfer.toLowerCase() !== 'chunked') throw new Error('Unsupported HTTP transfer encoding');
 	if (transfer !== undefined && head.old) throw new Error('HTTP/1.0 cannot use Transfer-Encoding');
 	if (status === 101) throw new Error('HTTP protocol upgrades are not supported by the client');
@@ -328,7 +328,7 @@ function framing(head: ResponseHead, method: string): { mode: string; length: nu
 	const mode = method === 'HEAD' || status === 204 || status === 304 ? 'none' : transfer !== undefined ? 'chunked' : contentLength !== undefined ? 'length' : 'eof';
 	return { mode, length };
 }
-interface OpenResponse { socket: Transport; head: ResponseHead; body: {mode: string; length: number}; reader: Reader }
+interface OpenResponse { socket: Transport; head: ResponseHead; body: {mode: string; length: int}; reader: Reader }
 async function response(socket: Transport, request: PreparedRequest): Promise<OpenResponse> {
 	const reader = new Reader(socket, request.deadline);
 	for (let interim = 0; interim <= 4; interim++) {
@@ -341,7 +341,7 @@ async function response(socket: Transport, request: PreparedRequest): Promise<Op
 }
 
 /** Shared HTTP framing; transport adapters keep plaintext and TLS dependencies separate. */
-export async function openResponse(request: PreparedRequest, connect: (host: string, port: number, timeoutMs: number) => Promise<Transport>): Promise<OpenResponse> {
+export async function openResponse(request: PreparedRequest, connect: (host: string, port: int, timeoutMs: int) => Promise<Transport>): Promise<OpenResponse> {
 	let socket: Transport | null = null;
 	try {
 		socket = await connect(request.host, request.port, remaining(request.deadline));
@@ -351,7 +351,7 @@ export async function openResponse(request: PreparedRequest, connect: (host: str
 	} catch (error) { if (socket !== null) { try { await socket.close(); } catch (_) {} } throw error; }
 }
 
-export async function executeStream(request: PreparedRequest, connect: (host: string, port: number, timeoutMs: number) => Promise<Transport>): Promise<ClientStreamResponse> {
+export async function executeStream(request: PreparedRequest, connect: (host: string, port: int, timeoutMs: int) => Promise<Transport>): Promise<ClientStreamResponse> {
 	const opened = await openResponse(request, connect);
 	return new ClientStreamResponse(opened.head.status, opened.head.statusText, opened.head.headers, opened.socket, opened.reader, request.deadline, opened.body.mode, opened.body.length);
 }

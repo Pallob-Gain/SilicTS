@@ -1,6 +1,6 @@
 // SilicTS bounded PCM pipeline helpers. Project license not selected.
-export interface PcmWriter { write(pcm: Buffer, timeoutMs?: number): Promise<number> }
-export interface PcmReader { read(bytes: number, timeoutMs: number): Promise<Buffer> }
+export interface PcmWriter { write(pcm: Buffer, timeoutMs?: int): Promise<int> }
+export interface PcmReader { read(bytes: int, timeoutMs: int): Promise<Buffer> }
 
 /** Partial native writes retain the original bytes until every byte is accepted. */
 export async function writeAll(device: PcmWriter, pcm: Buffer): Promise<void> {
@@ -23,7 +23,7 @@ export async function finishPrefetch(writing: Promise<void>, reading: Promise<Bu
 }
 
 /** TCP packets are not PCM chunks: fill one bounded block before queuing DMA. */
-export async function readStationChunk(socket: PcmReader, clock: () => number): Promise<Buffer> {
+export async function readStationChunk(socket: PcmReader, clock: () => i64): Promise<Buffer> {
 	const deadline = clock() + 10000000;
 	const first = await socket.read(4096, 10000);
 	if (first.length > 4096) throw new Error('PCM relay exceeded its read limit');
@@ -32,7 +32,7 @@ export async function readStationChunk(socket: PcmReader, clock: () => number): 
 	first.copy(block);
 	let bytes = first.length;
 	while (bytes < block.length) {
-		const remainingMs = Math.ceil((deadline - clock()) / 1000);
+		const remainingMs = int((deadline - clock() + 999) / 1000);
 		if (remainingMs <= 0) throw new Error('PCM relay chunk deadline exceeded');
 		const part = await socket.read(block.length - bytes, remainingMs);
 		if (part.length === 0) break;

@@ -59,8 +59,8 @@ const SILENT_BLOCKS = 4;
 
 const APPEND_HEAD = '{"type":"session.input_audio.append","audio":"';
 /** Room for `blocks` blocks' base64 between APPEND_HEAD and the closing `"}`. */
-function appendBytes(blocks: number): number {
-	return APPEND_HEAD.length + Math.ceil(BLOCK_BYTES * blocks / 3) * 4 + 2;
+function appendBytes(blocks: int): int {
+	return APPEND_HEAD.length + ((BLOCK_BYTES * blocks + 2) / 3) * 4 + 2;
 }
 
 export function errorText(error: Error): string {
@@ -77,7 +77,7 @@ export function createSignal(): Signal {
 }
 
 /** Wait until `signal` is raised or `ms` pass, whichever comes first. */
-export function pause(signal: Signal, ms: number): Promise<void> {
+export function pause(signal: Signal, ms: int): Promise<void> {
 	return new Promise<void>(resolve => {
 		const id = setTimeout(() => {
 			signal.wake = null;
@@ -112,7 +112,7 @@ export interface Call {
 	/** Why a send ended the connection, when one did. */
 	sendError: string;
 	/** Largest server message seen. */
-	largest: number;
+	largest: int;
 	listener: Listener;
 	/** session.started arrived, and why the session ended once it did. */
 	started: boolean;
@@ -120,34 +120,34 @@ export interface Call {
 	reason: string;
 	/** Reply audio: `size` bytes from `head`, wrapping at the end of `ring`. */
 	ring: Buffer;
-	head: number;
-	size: number;
+	head: int;
+	size: int;
 	/** Raised when audio arrives, when ring space frees up and when the session starts or ends. */
 	audio: Signal;
 	space: Signal;
 	changed: Signal;
 	/** Monotonic microseconds of the last reply audio, user words and robot words. */
-	lastAudio: number;
-	lastHeard: number;
+	lastAudio: i64;
+	lastHeard: i64;
 	/** Decoding scratch and an unfinished base64 group. */
 	scratch: Buffer;
 	carry: string;
 	/** Append event bodies for microphone blocks, which of them wait to be sent, and all sends queued. */
 	frames: Buffer[];
 	busy: boolean[];
-	inFlight: number;
+	inFlight: int;
 	/** A complete append event of SILENT_BLOCKS silent blocks, sent while the robot does not listen. */
 	silence: Buffer;
 	silent: boolean;
 	pumping: boolean;
 	/** Input blocks dropped because the network fell behind, and blocks sent. */
-	dropped: number;
-	sent: number;
+	dropped: int;
+	sent: int;
 	/** Session time billed so far, in seconds. */
-	seconds: number;
+	seconds: f64;
 }
 
-function createFrame(blocks: number): Buffer {
+function createFrame(blocks: int): Buffer {
 	const frame = Buffer.alloc(appendBytes(blocks));
 	frame.write(APPEND_HEAD, 0, APPEND_HEAD.length, 'latin1');
 	return frame;
@@ -217,7 +217,7 @@ interface StartResponses {
 }
 interface StartSession {
 	model: string;
-	audio: { format: { type: string; rate: number }; output: { voice: string } };
+	audio: { format: { type: string; rate: int }; output: { voice: string } };
 	instructions?: string;
 	delegation?: { type: string; responses?: StartResponses };
 	input?: { type: string; role: string; content: { type: string; text: string }[] }[];
@@ -226,8 +226,10 @@ interface StartSession {
 /** The session.start event, built from the settings. */
 function startEvent(): string {
 	const openai = settings.openai;
-	const audio = { format: { type: 'audio/pcm', rate: 16000 }, output: { voice: openai.voice } };
-	const session: StartSession = { model: openai.model, audio };
+	const session: StartSession = {
+		model: openai.model,
+		audio: { format: { type: 'audio/pcm', rate: 16000 }, output: { voice: openai.voice } },
+	};
 	if (openai.instructions !== '') session.instructions = openai.instructions;
 	if (openai.backendModel === '') {
 		session.delegation = { type: 'client' };
@@ -353,7 +355,7 @@ async function pump(call: Call): Promise<void> {
 		next += BLOCK_MICROS * SILENT_BLOCKS;
 		const wait = next - timer.getMicroseconds();
 		if (wait > 0) {
-			await sleep(Math.ceil(wait / 1000));
+			await sleep(int((wait + 999) / 1000));
 		} else {
 			next = timer.getMicroseconds();
 		}
@@ -367,7 +369,7 @@ export async function flushed(call: Call): Promise<void> {
 	if (ws !== null) await ws.flush();
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: int): Promise<void> {
 	return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
@@ -403,12 +405,12 @@ export async function hangUp(call: Call): Promise<void> {
 }
 
 /** Reply audio bytes waiting to play. */
-export function buffered(call: Call): number {
+export function buffered(call: Call): int {
 	return call.size;
 }
 
 /** The next contiguous run of waiting reply audio, at most `limit` bytes and even. */
-export function nextAudio(call: Call, limit: number): Buffer {
+export function nextAudio(call: Call, limit: int): Buffer {
 	const run = call.head + call.size <= RING_BYTES ? call.size : RING_BYTES - call.head;
 	let take = run < limit ? run : limit;
 	take -= take % 2;
@@ -416,7 +418,7 @@ export function nextAudio(call: Call, limit: number): Buffer {
 }
 
 /** Mark `bytes` of reply audio as played. */
-export function consume(call: Call, bytes: number): void {
+export function consume(call: Call, bytes: int): void {
 	call.head = (call.head + bytes) % RING_BYTES;
 	call.size -= bytes;
 	raise(call.space);
@@ -434,7 +436,7 @@ export function discard(call: Call): void {
  * Index of ASCII `needle` in `message[from, end)`, or -1. Fields sought sit
  * near the start of their message, so the first window is small.
  */
-function find(message: Buffer, from: number, end: number, needle: string): number {
+function find(message: Buffer, from: int, end: int, needle: string): int {
 	let first = from;
 	let window = FIRST_WINDOW;
 	while (first < end) {
@@ -449,7 +451,7 @@ function find(message: Buffer, from: number, end: number, needle: string): numbe
 }
 
 /** Index of the first character of the first string field `name` at or after `from`, or -1. */
-function stringValue(message: Buffer, length: number, name: string, from: number): number {
+function stringValue(message: Buffer, length: int, name: string, from: int): int {
 	const key = '"' + name + '"';
 	let at = find(message, from, length, key);
 	while (at >= 0) {
@@ -470,7 +472,7 @@ function stringValue(message: Buffer, length: number, name: string, from: number
  * objects carry types of their own ("audio/pcm", "message"), none of which
  * starts with "session." or is "error".
  */
-function eventType(message: Buffer, length: number): string {
+function eventType(message: Buffer, length: int): string {
 	let from = 0;
 	while (from < length) {
 		const at = stringValue(message, length, 'type', from);
@@ -485,7 +487,7 @@ function eventType(message: Buffer, length: number): string {
 }
 
 /** The value of string field `name`, read without escapes, or ''. */
-function shortValue(message: Buffer, length: number, name: string): string {
+function shortValue(message: Buffer, length: int, name: string): string {
 	const at = stringValue(message, length, name, 0);
 	if (at < 0) return '';
 	const value = message.toString('latin1', at, at + 64 < length ? at + 64 : length);
@@ -494,7 +496,7 @@ function shortValue(message: Buffer, length: number, name: string): string {
 }
 
 /** True when the quote at `quote` follows an odd number of backslashes, which escape it. */
-function escaped(message: Buffer, start: number, quote: number): boolean {
+function escaped(message: Buffer, start: int, quote: int): boolean {
 	let slashes = 0;
 	while (quote - slashes - 1 >= start && message[quote - slashes - 1] === 0x5c) slashes++;
 	return slashes % 2 === 1;
@@ -505,7 +507,7 @@ function escaped(message: Buffer, start: number, quote: number): boolean {
  * escapes are decoded here; text with \u escapes, which may pair surrogates,
  * returns null. Bounded transcripts already went through the typed decoder.
  */
-function textValue(message: Buffer, length: number, name: string): string | null {
+function textValue(message: Buffer, length: int, name: string): string | null {
 	const at = stringValue(message, length, name, 0);
 	if (at < 0) return null;
 	let end = find(message, at, length, '"');
@@ -530,7 +532,7 @@ function textValue(message: Buffer, length: number, name: string): string | null
 }
 
 /** The number in field `name` at or after `from`, or -1 when there is none. */
-function numberValue(message: Buffer, length: number, name: string, from: number): number {
+function numberValue(message: Buffer, length: int, name: string, from: int): f64 {
 	const key = '"' + name + '"';
 	const at = find(message, from, length, key);
 	if (at < 0) return -1;
@@ -547,7 +549,7 @@ function numberValue(message: Buffer, length: number, name: string, from: number
  * other event, a delta longer than one slice or a ring without room for it
  * goes to `handle`.
  */
-function quickAudio(call: Call, message: Buffer, length: number): boolean {
+function quickAudio(call: Call, message: Buffer, length: int): boolean {
 	if (call.ended) return false;
 	const head = message.toString('latin1', 0, length < HEAD_BYTES ? length : HEAD_BYTES);
 	const key = head.indexOf(DELTA_KEY);
@@ -565,7 +567,7 @@ function quickAudio(call: Call, message: Buffer, length: number): boolean {
 }
 
 /** Copy the first `bytes` of decoded scratch into the ring, which has room for them. */
-function put(call: Call, bytes: number): void {
+function put(call: Call, bytes: int): void {
 	const tail = (call.head + call.size) % RING_BYTES;
 	const first = RING_BYTES - tail < bytes ? RING_BYTES - tail : bytes;
 	call.scratch.copy(call.ring, tail, 0, first);
@@ -573,8 +575,8 @@ function put(call: Call, bytes: number): void {
 	call.size += bytes;
 }
 
-interface Usage { seconds?: number | null }
-interface SessionError { message?: string | null; code?: string | number | null }
+interface Usage { seconds?: int | null }
+interface SessionError { message?: string | null; code?: string | int | null }
 interface Delegation { id?: string | null; target?: string | null }
 
 type ServerEvent =
@@ -588,7 +590,7 @@ type ServerEvent =
 	| { type: 'error'; error?: SessionError | null };
 
 /** Decode the event envelope once. Unrecognized variants do not change the call. */
-async function handle(call: Call, message: Buffer, length: number): Promise<void> {
+async function handle(call: Call, message: Buffer, length: int): Promise<void> {
 	if (length > limits.maxLength) return handleLarge(call, message, length);
 	const parsed = decode<ServerEvent>(message.toString('utf8', 0, length));
 	if (!parsed.ok) {
@@ -616,7 +618,7 @@ async function handle(call: Call, message: Buffer, length: number): Promise<void
 }
 
 /** Keep large frames out of a single string and respect the playback ring's capacity. */
-async function handleLarge(call: Call, message: Buffer, length: number): Promise<void> {
+async function handleLarge(call: Call, message: Buffer, length: int): Promise<void> {
 	const type = eventType(message, length);
 	if (type === 'session.output_audio.delta') {
 		await audioDelta(call, message, length);
@@ -651,7 +653,7 @@ function serverError(call: Call, text: string): void {
 }
 
 /** Billed session seconds from the event's usage object. */
-function usage(call: Call, message: Buffer, length: number): void {
+function usage(call: Call, message: Buffer, length: int): void {
 	const at = find(message, 0, length, '"usage"');
 	if (at < 0) return;
 	const seconds = numberValue(message, length, 'seconds', at);
@@ -667,7 +669,8 @@ function ended(call: Call, reason: string): void {
 
 function errorMessage(error: SessionError | null | undefined): string {
 	if (error?.message) return error.message;
-	if (typeof error?.code === 'string') return error.code;
+	const code = error?.code;
+	if (typeof code === 'string') return String(code);
 	return 'Server error';
 }
 
@@ -693,7 +696,7 @@ async function delegated(call: Call, delegation: Delegation | null | undefined):
 }
 
 /** Decode one session.output_audio.delta into the ring, waiting for room while it is full. */
-async function audioDelta(call: Call, message: Buffer, length: number): Promise<void> {
+async function audioDelta(call: Call, message: Buffer, length: int): Promise<void> {
 	const start = stringValue(message, length, 'delta', 0);
 	if (start < 0) return;
 	const end = find(message, start, length, '"');
@@ -719,7 +722,7 @@ async function audioDelta(call: Call, message: Buffer, length: number): Promise<
 }
 
 /** Copy `bytes` of decoded scratch into the ring, waiting while it is full. */
-async function store(call: Call, bytes: number): Promise<void> {
+async function store(call: Call, bytes: int): Promise<void> {
 	let from = 0;
 	while (from < bytes && !call.ended) {
 		const free = RING_BYTES - call.size;

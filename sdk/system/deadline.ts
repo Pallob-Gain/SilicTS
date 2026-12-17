@@ -2,10 +2,10 @@
 import { timer } from './index';
 
 // A positive remainder must never become a zero (unlimited) socket timeout.
-export function remainingMilliseconds(deadline: number): number {
+export function remainingMilliseconds(deadline: i64): int {
 	const now = timer.getMicroseconds();
 	if (deadline <= now) return 0;
 	const us = deadline - now;
 	if (us >= 2147483647000) return 2147483647;
-	return Math.ceil(us / 1000);
+	return i32(1 + (us - 1) / 1000);
 }

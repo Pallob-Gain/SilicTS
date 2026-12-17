@@ -50,9 +50,9 @@ test('compiled C++ ABI2 preserves exact values, f32 bits, reset and checked argu
 	assert.doesNotMatch(wrapper,/static_cast<double>/);
 	const entry=path.join(directory,'main.ts');
 	const input=path.join(directory,'main.uvm');
-	fs.writeFileSync(input,compileSource(fs.readFileSync(entry,'utf8'),{fileName:entry,target:'desktop',packageVersion:38}));
+	fs.writeFileSync(input,compileSource(fs.readFileSync(entry,'utf8'),{fileName:entry,target:'desktop'}));
 	const emitIr=path.join(directory,'native.ll');
-	const built=await buildAot({input,emitIr,output:path.join(directory,process.platform==='win32'?'native.exe':'native'),clang,projectRoot:directory},{quiet:true});
+	const built=await buildAot({input,emitIr,output:path.join(directory,process.platform==='win32'?'native.exe':'native'),clang,projectRoot:directory},{quiet:true,build:process.env.UVM_TEST_AOT_NO_BUILD!=='1'});
 	const ir=fs.readFileSync(emitIr,'utf8');
 	assert.match(ir,/call i32 @uvm_aot_abi2_\d+\(/);
 	assert.doesNotMatch(ir,/call i32 @uvm_aot_native_call\(/);
@@ -61,7 +61,7 @@ test('compiled C++ ABI2 preserves exact values, f32 bits, reset and checked argu
 	const snapshots=decodeOutput(result.stdout);
 	const expected=['exact native sum 9007199254740995','native wrap 0','native signed -9223372036854775808','native f32 16777216','native negative zero bits 2147483648','native narrow 255 -32768','done'];
 	for(const snapshot of snapshots){assert.equal(snapshot.faulted,false,JSON.stringify(snapshot));assert.deepEqual(snapshot.logs,expected);}
-	assert.throws(()=>compileSource(`import {echo8} from '@silicts-libs/native-numbers'; echo8(256);`,{fileName:path.join(directory,'bad.ts'),target:'desktop'}),/range|u8/);
+	assert.throws(()=>compileSource(`import {echo8} from '@silicts-libs/native-numbers'; echo8(256);`,{fileName:path.join(directory,'bad.ts'),target:'desktop',warningsAsErrors:true}),/256 does not fit 'u8' and becomes 0/);
 	const firmware=await bindLibrary(directory,{header:'library.h',sources:['library.cpp'],name:'native-numbers',clang,targets:['esp32s3']});
 	const prepared=await prepareNativeBuild(directory,{target:'esp32s3',directory:path.join(directory,'firmware'),usedImports:firmware.exports.map(x=>x.id)});
 	assert.equal(prepared.sources.length,2);

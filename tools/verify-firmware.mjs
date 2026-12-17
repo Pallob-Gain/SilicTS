@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // uVM linked-firmware artifact verification. Project license not selected.
 // Inspects files only; this tool never connects to or flashes hardware.
-import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
+import { requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { verifyPrelude, layoutHeader } from './aot-layout.mjs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,6 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
-import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout, validateFirmwareFlashSelection } from './firmware-layout.mjs';
 import { assertFirmwareOutputPath, validateFirmwareHardware } from './firmware-validation.mjs';
 import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
@@ -207,6 +206,7 @@ export async function verifyFirmware(directory,tools) {
 	}
 	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
+	const packageVersion=requireCurrentPackage(packageBytes);
 	// Fixed AOT firmware links a stripped image instead of the package. The device
 	// parses it without checksums, so it must be exactly the image derived from
 	// the verified package, inside an application the bootloader hashes on boot.
@@ -226,8 +226,7 @@ export async function verifyFirmware(directory,tools) {
 	let description,features,guiWidgets,driverSnapshots,fontValidation,audioDecoders,videoDecoder,derivedImage;
 	// Firmware from a current-version package is always checked against its
 	// verified description and must carry every current selection record.
-	const packageVersion=packageBytes.readUInt16LE(4),currentPackage=packageVersion===CURRENT_PACKAGE_VERSION;
-	if(currentPackage||packageBytes.subarray(0,4).equals(Buffer.from('UVMR'))||packageValidation!==undefined||manifest.fontValidation!==undefined||manifest.fonts!==undefined||manifest.features!==undefined||manifest.externalAssetBytes||manifest.storage!==undefined||Object.hasOwn(manifest,'guiWidgets')) {
+	{
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
 		const scratch=fixedImage?await mkdtemp(join(tmpdir(),'silicts-fixed-')):undefined;
@@ -299,14 +298,13 @@ export async function verifyFirmware(directory,tools) {
 	// Builds before fast-only fixed firmware keep their dual-dispatch native code.
 	const {nativeDispatch,aotAbiVersion,legacyLowering}=manifest;
 	let aotHelpers,aotReachability;
-	if(nativeDispatch!==undefined||aotAbiVersion!==undefined||legacyLowering!==undefined||
-		(manifest.mode==='aot'&&packageBytes.readUInt16LE(4)===38)) {
+	if(manifest.mode==='aot'||nativeDispatch!==undefined||aotAbiVersion!==undefined||legacyLowering!==undefined) {
 		check(manifest.mode==='aot'&&nativeDispatch==='fast-only','Invalid firmware AOT dispatch metadata');
 		const llvm=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8');
 		const registration=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8');
 		aotHelpers=firmwareAotHelpers(llvm,symbols);
 		validateFirmwareNativeDispatch(nativeDispatch,manifest.mode,{
-			symbols,packageVersion:packageBytes.readUInt16LE(4),aotAbiVersion,legacyLowering,llvm,
+			symbols,packageVersion,aotAbiVersion,legacyLowering,llvm,
 			directCallsOnly:description?.directCallsOnly,registration,
 		});
 		if(aotAbiVersion===TYPED_AOT_ABI_VERSION) {

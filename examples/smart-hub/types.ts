@@ -3,15 +3,15 @@ import type { State } from '@silicts/ui';
 
 /** State is owned by App and shared by retained screens through explicit props. */
 export interface HubState {
-	page: State<number>;
+	page: State<int>;
 	charging: State<boolean>;
-	battery: State<number>;
-	sessionMinutes: State<number>;
-	deliveredWh: State<number>;
+	battery: State<int>;
+	sessionMinutes: State<int>;
+	deliveredWh: State<int>;
 	lights: State<boolean>;
 	locked: State<boolean>;
 	music: State<boolean>;
-	temperature: State<number>;
+	temperature: State<int>;
 	eco: State<boolean>;
-	period: State<number>;
+	period: State<int>;
 }

@@ -241,7 +241,6 @@ impl BigInt {
     }
     // Every target range fits in i128. For wrapping, only the low word is
     // needed, even when the original magnitude exceeds the machine width.
-    #[cfg(not(target_os = "espidf"))]
     pub(super) fn machine_integer(&self, wrap: bool) -> i128 {
         if let Self::Small(n) = self { return i128::from(*n); }
         let n = self.integer();
@@ -252,7 +251,6 @@ impl BigInt {
         n.to_i128().unwrap_or_else(|| if self.negative() { i128::MIN } else { i128::MAX })
     }
 
-    #[cfg(not(target_os = "espidf"))]
     pub(super) fn machine_single(&self) -> f32 {
         if let Self::Small(n) = self { return *n as f32; }
         // Every magnitude past u128::MAX rounds to infinity in binary32.

@@ -1,5 +1,5 @@
 // SilicTS bounded filesystem contracts. Project license not selected.
-use crate::native::Type::{Buffer, Data, Handle, Number, String as Text, Void};
+use crate::native::Type::{Buffer, Data, Handle, Number, Primitive, String as Text, Void};
 use crate::native_async::Binding;
 
 pub const FILE_HANDLE: u8 = 17;
@@ -22,7 +22,7 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.fs.format", [Text], Void),
     binding!("silicts.fs.open", [Text, Text], Handle),
     binding!("silicts.fs.read", [Handle, Number, Number], Buffer),
-    binding!("silicts.fs.write", [Handle, Buffer, Number], Number),
+    binding!("silicts.fs.write", [Handle, Buffer, Number], Primitive(6)),
     binding!("silicts.fs.sync", [Handle], Void),
     binding!("silicts.fs.close", [Handle], Void),
     // Metadata is typed native data; the JSON-text version 1 is gone.

@@ -5,9 +5,9 @@ export interface NativeFileHandle { readonly [filesystemHandleBrand]: true }
 export type OpenFlags = 'r' | 'r+' | 'w' | 'w+' | 'a' | 'a+' | 'wx' | 'wx+' | 'ax' | 'ax+';
 export interface MkdirOptions { recursive?: boolean }
 export interface FileHandle {
-	read(maximum?: number, position?: number): Promise<Buffer>;
-	write(data: string | Buffer, position?: number): Promise<number>;
+	read(maximum?: int, position?: int): Promise<Buffer>;
+	write(data: string | Buffer, position?: int): Promise<int>;
 	sync(): Promise<void>;
 	close(): Promise<void>;
 }
-export interface StatData { size: number; mtimeMs: number; isFile: boolean; isDirectory: boolean }
+export interface StatData { size: i64; mtimeMs: i64; isFile: boolean; isDirectory: boolean }

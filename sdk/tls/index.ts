@@ -4,22 +4,22 @@ import { timer } from '../system/index';
 import { remainingMilliseconds } from '../system/deadline';
 import type { NativeHandle, AddressInfo } from '../net/types';
 export interface ServerOptions { certificate: string; privateKey: string }
-export interface ListenOptions extends ServerOptions { host?: string; port: number }
-export interface ConnectOptions { host: string; port: number; ca: string; serverName?: string; timeoutMs?: number }
+export interface ListenOptions extends ServerOptions { host?: string; port: int }
+export interface ConnectOptions { host: string; port: int; ca: string; serverName?: string; timeoutMs?: int }
 /** Set a trusted Unix time for certificate validation (2020..2100). Does not disable validation. */
-export async function setTime(epochMilliseconds: number): Promise<void> {
+export async function setTime(epochMilliseconds: i64): Promise<void> {
 	await native.tlsSetTime(epochMilliseconds);
 }
 export class Socket {
 	private closed = false;
 	constructor(private handle: NativeHandle) {}
-	async read(maxBytes = 4096, timeoutMs = 30000): Promise<Buffer> {
+	async read(maxBytes: int = 4096, timeoutMs: int = 30000): Promise<Buffer> {
 		if (this.closed) throw new Error('TLS socket is closed');
 		return Buffer.from(await native.tlsRead(this.handle, maxBytes, timeoutMs));
 	}
-	async write(data: string | Buffer, timeoutMs = 30000): Promise<void> {
+	async write(data: string | Buffer, timeoutMs: int = 30000): Promise<void> {
 		if (this.closed) throw new Error('TLS socket is closed');
-		if (!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0 || timeoutMs < 0 || timeoutMs > 60000) throw new Error('TLS write timeout must be 0..60000 ms');
+		if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 60000) throw new Error('TLS write timeout must be 0..60000 ms');
 		const deadline = timeoutMs === 0 ? 0 : timer.getMicroseconds() + timeoutMs * 1000;
 		const bytes = typeof data === 'string' ? Buffer.from(data) : data;
 		let offset = 0;
@@ -38,7 +38,7 @@ export class Socket {
 export class Server {
 	private closed = false;
 	constructor(private handle: NativeHandle) {}
-	async accept(timeoutMs = 30000): Promise<Socket> {
+	async accept(timeoutMs: int = 30000): Promise<Socket> {
 		if (this.closed) throw new Error('TLS server is closed');
 		return new Socket(await native.tlsAccept(this.handle, timeoutMs));
 	}

@@ -13,9 +13,8 @@ export function inSdkDirectory(root, file) {
 
 // Only TypeScript sources come from the generated copy. Never execute a
 // replacement binding catalog. Rebase nested descriptors with their owners.
-export function selectSdk(numerics, directory) {
-	if (numerics !== undefined && numerics !== 'machine') throw new Error('Unsupported internal numeric mode');
-	if (directory !== undefined && numerics !== 'machine') throw new Error('A generated SDK requires machine numerics');
+export function selectSdk(numerics = 'machine', directory) {
+	if (numerics !== 'machine') throw new Error('Unsupported numeric mode');
 	const root = path.resolve(directory ?? sdkDirectory);
 	const generated = root !== path.resolve(sdkDirectory);
 	const source = file => inSdkDirectory(sdkDirectory, file) ? path.join(root, path.relative(sdkDirectory, file)) : file;

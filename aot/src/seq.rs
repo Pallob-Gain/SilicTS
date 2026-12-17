@@ -1700,7 +1700,7 @@ impl Read {
                     || !a.buffer_reads[pc] || !matches!(f.blocks[pc + 1].operation, Operation::ProvenUnwrap)
                 { return None; }
                 let tag = match a.kinds[dst] {
-                    Kind::Primitive(tag @ 1..=9) => tag,
+                    Kind::Primitive(tag @ 1..=9) if f.bindings.primitive_lists => tag,
                     Kind::Number => 10,
                     _ => return None,
                 };

@@ -5,7 +5,7 @@
  */
 declare const console: {
 	/** Emit one log record. Format placeholders are literal text. */
-	readonly log: <A extends readonly A[number][]>(...values: A) => void;
+	readonly log: <A extends readonly A[int][]>(...values: A) => void;
 	/** Emit an error-level record without throwing or stopping the application. */
-	readonly error: <A extends readonly A[number][]>(...values: A) => void;
+	readonly error: <A extends readonly A[int][]>(...values: A) => void;
 };

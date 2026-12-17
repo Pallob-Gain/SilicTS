@@ -47,7 +47,7 @@ export function OverviewCompact(props: Props) {
 			<View style={{ width: halfWidth, height: overviewCardHeight, padding: 4, gap: 3, borderRadius: 4, justifyContent: 'center', backgroundColor: '#3b2e43' }}>
 				<View style={{ width: halfWidth - 8, height: 16, flexDirection: 'row', gap: 4, alignItems: 'center' }}>
 					<Image source={climateIcon} style={{ width: 16, height: 16 }} />
-					<Text style={{ width: halfWidth - 28, fontSize: 11 }}>{props.temperature.value / 10}° · {props.eco.value ? 'Eco' : 'Comfort'}</Text>
+					<Text style={{ width: halfWidth - 28, fontSize: 11 }}>{f32(props.temperature.value) / 10}° · {props.eco.value ? 'Eco' : 'Comfort'}</Text>
 				</View>
 				<Button onClick={() => props.page.value = 4} style={{ width: halfWidth - 8, height: 36, padding: 4, fontSize: 11, borderRadius: 4, backgroundColor: '#604568' }}>{portrait ? 'Find your\ncomfort →' : 'Find your comfort →'}</Button>
 			</View>

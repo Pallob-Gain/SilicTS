@@ -108,10 +108,23 @@ impl OwnedValue {
     }
     fn into_managed(
         self,
+        result: Type,
         mount: usize,
         registry: &mut crate::values::Registry,
         other: usize,
     ) -> crate::Result<Value> {
+        // Built-in write/send adapters transport a numeric byte count.
+        // Validate its declared width before publishing the typed Promise.
+        if let (Type::Primitive(6), Self::Number(n)) = (result, &self) {
+            let count = *n as i32;
+            if count >= 0 && f64::from(count) == *n {
+                return Ok(Value::from(count));
+            }
+            return Err("async native byte count is not a nonnegative int".into());
+        }
+        if self.kind() != result {
+            return Err("async native result violates its declared type".into());
+        }
         Ok(match self {
             Self::Null => Value::Undefined,
             Self::Number(v) => Value::Number(v),
@@ -727,22 +740,15 @@ impl Runtime {
                 return true;
             }
             match outcome {
-                Outcome::Resolved(value) if value.kind() == pending.result => {
+                Outcome::Resolved(value) => {
                     let other = self.live_strings + self.native.non_value_storage_bytes();
-                    match value.into_managed(id.mount, &mut self.native.values, other) {
+                    match value.into_managed(pending.result, id.mount, &mut self.native.values, other) {
                         Ok(value) => async_state::settle(&pending.promise, value, false),
                         Err(message) => {
                             self.platform_failure(message, "native async");
                             return true;
                         }
                     }
-                }
-                Outcome::Resolved(_) => {
-                    self.platform_failure(
-                        "async native result violates its declared type".into(),
-                        "native async",
-                    );
-                    return true;
                 }
                 Outcome::Rejected(message) => {
                     async_state::settle(&pending.promise, rejection(message), true)
@@ -763,6 +769,24 @@ mod tests {
     use crate::platform::{HardwareDescription, PlatformHardware};
     use crate::tests::{encode, function, instruction};
     use crate::{aot, native, Package};
+
+    #[test]
+    fn machine_write_replies_settle_as_checked_int_without_changing_generic_numbers() {
+        let mut registry = crate::values::Registry::default();
+        let writes = crate::network::BINDINGS.iter()
+            .chain(crate::audio::BINDINGS)
+            .chain(crate::filesystem::BINDINGS)
+            .filter(|b| b.name.ends_with(".write") || b.name == "silicts.udp.send");
+        for binding in writes {
+            let count = OwnedValue::Number(4096.).into_managed(binding.result, 1, &mut registry, 0).unwrap();
+            assert!(matches!(count, Value::Primitive(6, bits) if bits.0 == 4096), "{}", binding.name);
+        }
+        for n in [-1.0, 1.5, f64::NAN, f64::INFINITY, f64::from(i32::MAX) + 1.] {
+            assert!(OwnedValue::Number(n).into_managed(Type::Primitive(6), 1, &mut registry, 0).is_err());
+        }
+        let number = OwnedValue::Number(1.25).into_managed(Type::Number, 1, &mut registry, 0).unwrap();
+        assert!(matches!(number, Value::Number(1.25)));
+    }
 
     static BINDINGS: [Binding; 1] = [Binding {
         name: "test.async.double",

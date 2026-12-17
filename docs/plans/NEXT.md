@@ -10,6 +10,13 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev
 
+### UVM39 default on local dev
+
+The user approved moving the public switch forward. Use the checked-in SDK, normal Cargo features and normal build commands. Regenerate old packages and native artifacts from source. The public compiler, simulator CLI, AOT builder and firmware modes now require UVM39. Old readers are retained for low-level fixtures and diagnosis.
+
+The private-preview guidance below is historical. See the [UVM39 contract](../spec/package-v39.md), [numeric guide](../numeric-types.md) and [change log](changes.md) for the current state. Keep the remaining N1 checks, fixture migration, numeric reference comparisons, editor and hardware measurements on the roadmap. A successful firmware boot is a functional check only. Preserve the paired wave 2 performance session and final NG10 test gate.
+
+
 Work in the checkout on the original Windows machine. The commits listed below are **local**:
 `dev` is ahead of `origin/dev` (`4908aadab`), and the branches `ng1-integer-loops`, `ng2-allocator` and
 `wave1-integration` exist only there. Nothing may be pushed without the user's explicit approval, so on
@@ -31,7 +38,7 @@ The S2d removals are committed (`a9794e9fe`).
 Keep private configs, machine logs and raw reports out of commits. Follow
 [the contributor rules](../../AGENTS.md) and [the safety and build notes](README.md#rules-for-whoever-continues).
 
-## Handoff on 2026-12-15 (read this first)
+## Handoff on 2026-12-15 (historical)
 
 **NG1 is on local `dev`. Keep ESP-IDF's default system heap.** The user retired the NG2 pool on 2026-12-15. This replaces the earlier D2 allocator decision, the pooled integration instructions below and any instruction to recheck or merge that branch. See [the current decision and measurements](design/ng2-system-heap.md).
 
@@ -40,7 +47,7 @@ Keep private configs, machine logs and raw reports out of commits. Follow
 3. Local `dev` includes N1 steps 0–3, 7a and the source work of 4–5. The generated SDK passes TypeScript and the independent preview checker with zero diagnostics on 32- and 64-bit targets. The migration gate now rejects warnings, including any new ones in SDK implementation code. The combined compiler still enforces the original UVM38 checks. Keep the generated SDK separate from the tracked one until the UVM39 verifier and executors agree.
 4. Use [the revised merge order](design/numeric/waves.md#83-merge-order-for-wave-2) with the accepted NG1 system-heap base. Check the remaining E1 to E3 obligations and N1 host gates. Neither the retired pool nor the independent table experiment blocks wave 2. T1 and its dependent link cache remain deferred. Preserve firmware verification, local-only commits and private-file restrictions. Run the full suites in wave 6.
 
-### Local progress on 2026-12-16
+### Local progress before the UVM39 switch
 
 Use local `dev` and the [wave 2 order](design/numeric/waves.md#83-merge-order-for-wave-2). Public builds emit UVM38. The paired compiler and runtime use [AOT ABI 10](../spec/aot-abi-v10.md) and fixed image v5. Rebuild older native artifacts.
 

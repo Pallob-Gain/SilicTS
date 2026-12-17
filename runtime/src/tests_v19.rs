@@ -558,3 +558,40 @@ fn chart_purity_tracks_aliases_control_flow_and_transitive_calls() {
     }];
     assert!(verify_binding_calls(&functions, &bindings).is_err());
 }
+
+#[test]
+fn machine_numeric_widget_events_deliver_declared_integer_kind() {
+    let mut slider = Runtime::new(
+        Package::from_bytes(&super::tests_v18::bytes(&super::tests_v18::slider_package())).unwrap(),
+        DEFAULT_BUDGET,
+    ).unwrap();
+    // The independent fixture encoders predate UVM39. Model the current
+    // compiler's int state and callback contract on the mounted controls.
+    let machine_int = |runtime: &mut Runtime| {
+        for function in &mut runtime.package.functions { function.machine_numbers = true; }
+        runtime.states[0] = Value::Primitive(6, primitives::Bits(0));
+    };
+    machine_int(&mut slider);
+    assert!(slider.change(2, 42.5).is_err());
+    slider.change(2, 42.0).unwrap();
+    assert!(!slider.faulted, "{:?}", slider.snapshot_json());
+    assert!(matches!(slider.states[0], Value::Primitive(6, bits) if bits.0 == 42));
+    assert_eq!(slider.native.display_brightness, Some(42.0));
+
+    let mut tabs = package(14, Value::Number(0.0));
+    tabs.widgets.extend([widget(15, Some(1)), widget(15, Some(1))]);
+    tabs.events.extend([None, None]);
+    let mut dropdown = mount(&package(9, Value::Number(0.0)), &[(1, OPTIONS)]);
+    let mut tabs = mount(&tabs, &[
+        (1, "{}"),
+        (2, r#"{"title":"First"}"#),
+        (3, r#"{"title":"Second"}"#),
+    ]);
+    for app in [&mut tabs, &mut dropdown] {
+        machine_int(app);
+        assert!(app.input(1, "0.5").is_err());
+        app.input(1, "1").unwrap();
+        assert!(!app.faulted, "{:?}", app.snapshot_json());
+        assert!(matches!(app.states[0], Value::Primitive(6, bits) if bits.0 == 1));
+    }
+}

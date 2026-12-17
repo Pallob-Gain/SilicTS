@@ -25,7 +25,7 @@ pub(super) fn copy_owner(value: &Value, old: Option<&Value>) -> Option<Value> {
         Value::ArrayBuffer(root) => retain!(ArrayBuffer, root),
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(root) => retain!(List, root),
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::PrimitiveList(root) => {
             if matches!(old, Some(Value::PrimitiveList(prior)) if prior.same(root)) {
                 None

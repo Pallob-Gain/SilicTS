@@ -5,8 +5,8 @@ async function run(): Promise<void> {
 	await fs.mount('flash');
 	try {
 		await fs.mkdir('/flash/silicts-example', { recursive: true });
-		let boots = 0;
-		try { boots = Number(await fs.readFile('/flash/silicts-example/boots.txt', 'utf8')); }
+		let boots: int = 0;
+		try { boots = int(String(await fs.readFile('/flash/silicts-example/boots.txt', 'utf8'))); }
 		catch (error) {
 			if (!(error instanceof fs.FsError) || error.code !== 'ENOENT') throw error;
 		}

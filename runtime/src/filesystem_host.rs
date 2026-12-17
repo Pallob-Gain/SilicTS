@@ -837,13 +837,13 @@ impl Disk {
                 Ok(OwnedValue::Data(OwnedData::Object(vec![
                         (
                             "size".into(),
-                            OwnedData::Number(if metadata.is_file() {
-                                metadata.len() as f64
+                            OwnedData::I64(if metadata.is_file() {
+                                i64::try_from(metadata.len()).map_err(|_| "file size exceeds i64")?
                             } else {
-                                0.0
+                                0
                             }),
                         ),
-                        ("mtimeMs".into(), OwnedData::Number(modified as f64)),
+                        ("mtimeMs".into(), OwnedData::I64(i64::try_from(modified).map_err(|_| "file timestamp exceeds i64")?)),
                         ("isFile".into(), OwnedData::Boolean(metadata.is_file())),
                         ("isDirectory".into(), OwnedData::Boolean(metadata.is_dir())),
                     ])))

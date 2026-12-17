@@ -42,7 +42,7 @@ try {
 		'5 42', '208',
 	];
 	for (const [source, expected] of [[borrowedSource, borrowedLogs], [mixed, mixedLogs]]) {
-		writeFileSync(join(tmp, 'check.uvm'), compileSource(source, { fileName: 'check.ts', packageVersion: 38 }));
+		writeFileSync(join(tmp, 'check.uvm'), compileSource(source, { fileName: 'check.ts' }));
 		run(join(release, 'uvm-aot.exe'), ['check.uvm', '--emit-llvm', 'check.ll', '--emit-host', 'check.rs',
 			'--target-triple', triple, '--fixed-shape']);
 

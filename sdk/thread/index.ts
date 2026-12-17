@@ -3,13 +3,13 @@ import * as native from './native';
 import type { Frozen, NativeThreadHandle, QueueOptions, SharedData, ThreadOptions, ThreadReturn } from './types';
 export type { Frozen, QueueOptions, SharedData, SharedScalar, SharedValue, ThreadCore, ThreadOptions, ThreadPriority, ThreadReturn } from './types';
 
-function timeout(value: number): number {
-	if (!Number.isFinite(value) || value % 1 !== 0 || value < -1 || value > 2147483647)
+function timeout(value: int): int {
+	if (!Number.isFinite(value) || value < -1)
 		throw new Error('Thread timeout must be -1 (wait indefinitely) or 0..2147483647 milliseconds');
 	return value;
 }
 // Literal assertions at a call site are not a runtime check.
-function validateScheduling(core: number, priority: number): void {
+function validateScheduling(core: int, priority: int): void {
 	if (core !== -1 && core !== 0 && core !== 1) throw new Error('Thread core must be auto, 0 or 1');
 	if (priority !== 0 && priority !== 1 && priority !== 2) throw new Error('Invalid thread priority');
 }
@@ -36,8 +36,8 @@ export class Thread {
 		return new ThreadResult<Awaited<T>>(native.spawn<T>(callback, core, priority));
 	}
 	/** Block only this real thread; its own async jobs also wait until this returns. */
-	static sleep(milliseconds: number): void {
-		if (!Number.isFinite(milliseconds) || milliseconds % 1 !== 0 || milliseconds < 0 || milliseconds > 2147483647)
+	static sleep(milliseconds: int): void {
+		if (!Number.isFinite(milliseconds) || milliseconds < 0)
 			throw new Error('Thread sleep must be an integer in 0..2147483647 milliseconds');
 		native.sleep(milliseconds);
 	}
@@ -77,10 +77,10 @@ type Synchronous<T> = T extends PromiseLike<infer R> ? never : T;
 export class Mutex {
 	private handle: NativeThreadHandle;
 	constructor() { this.handle = native.mutexCreate(); }
-	lock(timeoutMs = -1): void { completed(native.mutexLock(this.handle, timeout(timeoutMs))); }
+	lock(timeoutMs: int = -1): void { completed(native.mutexLock(this.handle, timeout(timeoutMs))); }
 	unlock(): void { native.mutexUnlock(this.handle); }
 	/** Keep the callback synchronous; the lock is released on ordinary throws/returns. */
-	withLock<T>(callback: () => T & Synchronous<T>, timeoutMs = -1): T {
+	withLock<T>(callback: () => T & Synchronous<T>, timeoutMs: int = -1): T {
 		this.lock(timeoutMs);
 		try { return callback(); } finally { this.unlock(); }
 	}
@@ -94,7 +94,7 @@ export class Notify {
 	private handle: NativeThreadHandle;
 	constructor() { this.handle = native.notifyCreate(); }
 	notify(): void { native.notify(this.handle); }
-	wait(timeoutMs = -1): void { completed(native.notifyWait(this.handle, timeout(timeoutMs))); }
+	wait(timeoutMs: int = -1): void { completed(native.notifyWait(this.handle, timeout(timeoutMs))); }
 	/** Resolves at the next notification, consuming it, while this thread keeps running. */
 	next(): Promise<void> { return native.notifyNext(this.handle); }
 }
@@ -108,7 +108,7 @@ export class Signal<T> {
 	constructor() { this.handle = native.signalCreate<T>(); }
 	signal(value: SharedData<T>): void { native.signal(this.handle, value); }
 	/** The received value is frozen: read-only and shared without copying. */
-	wait(timeoutMs = -1): Frozen<T> {
+	wait(timeoutMs: int = -1): Frozen<T> {
 		const result = native.signalWait(this.handle, timeout(timeoutMs));
 		completed(result[0]); return result[1];
 	}
@@ -123,14 +123,14 @@ export class Signal<T> {
 export class SignalQueue<T> {
 	private handle: NativeThreadHandle<T>;
 	constructor(options: QueueOptions) {
-		if (!Number.isFinite(options.capacity) || options.capacity % 1 !== 0 || options.capacity < 1 || options.capacity > 256)
+		if (!Number.isFinite(options.capacity) || options.capacity < 1 || options.capacity > 256)
 			throw new Error('SignalQueue capacity must be an integer in 1..256');
 		this.handle = native.queueCreate<T>(options.capacity);
 	}
 	static create<T>(options: QueueOptions): SignalQueue<T> { return new SignalQueue<T>(options); }
-	push(value: SharedData<T>, timeoutMs = -1): void { completed(native.queuePush(this.handle, value, timeout(timeoutMs))); }
+	push(value: SharedData<T>, timeoutMs: int = -1): void { completed(native.queuePush(this.handle, value, timeout(timeoutMs))); }
 	/** The received value is frozen: read-only and shared without copying. */
-	pop(timeoutMs = -1): Frozen<T> {
+	pop(timeoutMs: int = -1): Frozen<T> {
 		const result = native.queuePop(this.handle, timeout(timeoutMs));
 		completed(result[0]); return result[1];
 	}

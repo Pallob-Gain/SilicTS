@@ -2,12 +2,12 @@
 
 export class HttpError {
 	readonly name = 'HttpError';
-	constructor(public status: number, public message: string) {}
+	constructor(public status: int, public message: string) {}
 }
 export interface Fields { [name: string]: string | undefined }
 // Only decimal digits are allowed in HTTP framing. Return -1 for invalid
 // syntax and -2 for overflow so callers retain their own protocol errors.
-export function decimal(value: string): number {
+export function decimal(value: string): int {
 	if (value.length === 0) return -1;
 	let length = 0;
 	for (let index = 0; index < value.length; index++) {
@@ -20,7 +20,7 @@ export function decimal(value: string): number {
 	}
 	return length;
 }
-function hex(code: number): number {
+function hex(code: u16): int {
 	if (code >= 48 && code <= 57) return code - 48;
 	if (code >= 65 && code <= 70) return code - 55;
 	if (code >= 97 && code <= 102) return code - 87;
@@ -37,7 +37,7 @@ export function decode(value: string, form = false): string {
 			const a = hex(input[++index]);
 			const b = hex(input[++index]);
 			if (a < 0 || b < 0) throw new HttpError(400, 'Invalid URL escape');
-			bytes[length++] = a * 16 + b;
+			bytes[length++] = u8(a * 16 + b);
 		} else bytes[length++] = form && code === 43 ? 32 : code;
 	}
 	const decoded = bytes.subarray(0, length);

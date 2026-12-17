@@ -16,7 +16,7 @@ export function HomeCompact(props: Props) {
 			<View style={{ width: halfWidth, height: compactCardHeight, padding: 4, gap: 4, borderRadius: 4, justifyContent: 'center', backgroundColor: '#28594b' }}>
 				<View style={{ width: halfWidth - 8, height: 18, flexDirection: 'row', alignItems: 'center', gap: 4 }}>
 					<Image source={climateIcon} style={{ width: 18, height: 18 }} />
-					<Text style={{ width: halfWidth - 30, fontSize: 11 }}>{props.temperature.value / 10}° · {props.eco.value ? 'Eco' : 'Comfort'}</Text>
+					<Text style={{ width: halfWidth - 30, fontSize: 11 }}>{f32(props.temperature.value) / 10}° · {props.eco.value ? 'Eco' : 'Comfort'}</Text>
 				</View>
 				<Button onClick={() => props.page.value = 4} style={{ width: halfWidth - 8, height: 36, padding: 4, borderRadius: 4, fontSize: 11, backgroundColor: '#3e8169' }}>Adjust climate →</Button>
 			</View>

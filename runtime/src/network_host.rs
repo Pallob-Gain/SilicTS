@@ -1420,14 +1420,14 @@ fn address(host: &str, port: u16) -> Result<SocketAddr, String> {
 fn address_data(addr: SocketAddr, peer: Option<SocketAddr>) -> OwnedData {
     let mut fields = vec![
         ("address".into(), OwnedData::String(addr.ip().to_string())),
-        ("port".into(), OwnedData::Number(addr.port() as f64)),
+        ("port".into(), OwnedData::U16(addr.port())),
     ];
     if let Some(peer) = peer {
         fields.push((
             "remoteAddress".into(),
             OwnedData::String(peer.ip().to_string()),
         ));
-        fields.push(("remotePort".into(), OwnedData::Number(peer.port() as f64)));
+        fields.push(("remotePort".into(), OwnedData::U16(peer.port())));
     }
     OwnedData::Object(fields)
 }

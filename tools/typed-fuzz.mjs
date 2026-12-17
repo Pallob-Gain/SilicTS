@@ -1,4 +1,4 @@
-// SilicTS seeded UVM38 differential checks. Project license not selected.
+// SilicTS seeded UVM39 differential checks. Project license not selected.
 // Run with node --test tools/typed-fuzz.mjs. Set SILICTS_FUZZ_SEED to replay.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -28,7 +28,7 @@ function fixture(initial) {
 		cases.push(`
 function sample${id}() {
 	const points: Point[] = [];
-	const values = new Map<number, number>();
+	const values = new Map<int, int>();
 	let sum = ${start};
 	for (let i = 0; i < ${limit}; i += ${stride}) {
 		const point = new Point(i, i + ${pick(7)});
@@ -53,19 +53,19 @@ sample${id}();`);
 	const count = 5 + pick(11), pause = 1 + pick(count - 1);
 	return `
 class Point {
-	x: number;
-	y: number;
-	constructor(x: number, y: number) { this.x = x; this.y = y; }
+	x: int;
+	y: int;
+	constructor(x: int, y: int) { this.x = x; this.y = y; }
 }
-function abs(n: number) { return n < 0 ? -n : n; }
-function choose(n: number, k: number) { return n < k ? abs(n - k) : abs(n + k); }
+function abs(n: int) { return n < 0 ? -n : n; }
+function choose(n: int, k: int) { return n < k ? abs(n - k) : abs(n + k); }
 ${cases.join('\n')}
 
 async function drain() {
 	let cursor = 0;
 	const source = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<int, undefined>> {
 				if (cursor === ${count}) return { done: true, value: undefined };
 				return { done: false, value: cursor++ };
 			} };

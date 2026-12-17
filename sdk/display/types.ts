@@ -5,25 +5,25 @@ import type { Touch } from '../touch/types';
 export interface Display {
 	readonly __display: unique symbol;
 	/** Compiled logical width after applying board defaults and explicit options. */
-	getWidth(): number;
+	getWidth(): u16;
 	/** Compiled logical height after applying board defaults and explicit options. */
-	getHeight(): number;
+	getHeight(): u16;
 	/** Compiled clockwise rotation; independent of simulator window/preview sizing. */
 	getRotation(): 0 | 90 | 180 | 270;
 }
 export interface SpiConnection {
 	bus: SpiBus;
-	cs?: number;
-	dc: number;
-	reset?: number;
-	frequencyHz?: number;
+	cs?: u8;
+	dc: u8;
+	reset?: u8;
+	frequencyHz?: u32;
 	mode?: 0 | 1 | 2 | 3;
 }
-export interface I2cConnection { bus: I2cBus; address: number; reset?: number }
+export interface I2cConnection { bus: I2cBus; address: u8; reset?: u8 }
 export type DisplayOptions = {
 	/** Final logical viewport dimensions; omitted values use the onboard display defaults. */
-	width?: number;
-	height?: number;
+	width?: u16;
+	height?: u16;
 	/** Clockwise degrees from calibrated upright; omitted values use the board default. */
 	rotation?: 0 | 90 | 180 | 270;
 	/** Native panel X-axis correction before rotation; overrides the board default, including false. */

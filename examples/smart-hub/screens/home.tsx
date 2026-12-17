@@ -21,7 +21,7 @@ function HomeWide(props: Props) {
 				<View style={{ width: 181, height: 280, padding: 16, borderRadius: 16, gap: 13, backgroundColor: '#28594b' }}>
 					<Image source={climateIcon} style={{ width: 36, height: 36 }} />
 					<Text style={{ fontSize: 16, fontWeight: 'bold' }}>Living room</Text>
-					<Text style={{ fontSize: 38 }}>{props.temperature.value / 10}°</Text>
+					<Text style={{ fontSize: 38 }}>{f32(props.temperature.value) / 10}°</Text>
 					<Text style={{ fontSize: 12, color: '#acd8c7' }}>{props.eco.value ? 'Eco heating is active' : 'Comfort mode is active'}</Text>
 					<Text style={{ fontSize: 12, color: '#acd8c7' }}>16° outdoors</Text>
 					<Button onClick={() => props.page.value = 4} style={{ width: 149, height: 34, fontSize: 12, borderRadius: 9, backgroundColor: '#3e8169' }}>Adjust climate →</Button>

@@ -9,12 +9,12 @@ import * as fs from '@silicts/fs/promises';
 export type {EncodedAudio, DecoderInfo};
 export interface EncodedReader { read(): Promise<Buffer>; close(): Promise<void> }
 export async function openDecoder(format: string, volume: u8): Promise<EncodedAudio> {
-	return format === 'aac' ? await openAac({volume: Number(volume)}) : await openMp3({volume: Number(volume)});
+	return format === 'aac' ? await openAac({volume: int(volume)}) : await openMp3({volume: int(volume)});
 }
 export async function radioReader(host: string, port: u16, path: string): Promise<EncodedReader> {
 	const headers: Headers = Object.create(null);
 	headers['icy-metadata'] = '0';
-	const response = await requestStream({host, port: Number(port), path, headers, timeoutMs:10000});
+	const response = await requestStream({host, port: int(port), path, headers, timeoutMs:10000});
 	if (response.status !== 200 || response.headers['icy-metaint'] !== undefined) {
 		await response.close(); throw new Error('Radio requires HTTP 200 without ICY metadata');
 	}
@@ -58,8 +58,8 @@ export async function fileReader(path: string): Promise<EncodedReader> {
 /** At most two bounded SDK chunks: current bytes plus one lookahead read.
  * Native decoding owns its independent 64 KiB encoded ring. */
 interface EncodedSink {
-	write(bytes: Buffer, timeoutMs?: number): Promise<number>;
-	finish(timeoutMs?: number): Promise<void>;
+	write(bytes: Buffer, timeoutMs?: int): Promise<int>;
+	finish(timeoutMs?: int): Promise<void>;
 }
 export interface FeedControl { paused: boolean; stopped: boolean; pauseEpoch: u32 }
 function sleep(): Promise<void> { return new Promise<void>(resolve => setTimeout(resolve, 50)); }
@@ -87,7 +87,7 @@ async function writeChunk(decoder: EncodedSink, bytes: Buffer, control: FeedCont
 			if ((control.paused || control.pauseEpoch !== epoch) && error instanceof Error && error.message.includes('ETIMEDOUT')) continue;
 			throw error;
 		}
-		if (!Number.isFinite(count) || count % 1 !== 0 || count <= 0 || count > bytes.length - offset) throw new Error('Invalid encoded write progress');
+		if (count <= 0 || count > bytes.length - offset) throw new Error('Invalid encoded write progress');
 		offset += count;
 	}
 	return true;

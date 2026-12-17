@@ -9,7 +9,7 @@ import { compileSource, compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
-import { patchInstruction } from './package-sections.mjs';
+import { instructionOffset, patchInstruction } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -72,7 +72,7 @@ test('swapping phase wires reverses position and incomplete loopback does not fa
 
 test('encoder waveform calls reject invalid bounds and concurrent reuse without leaking resources', () => {
 	for (const action of [
-		'generator.generate(0,1);', 'generator.generate(1024,1);', 'generator.generate(1.5,1);',
+		'generator.generate(0,1);', 'generator.generate(1024,1);', 'generator.generate(0.5,1);',
 		'generator.generate(1001,1);', 'generator.start(1);generator.start(-1);',
 		'generator.start(1);generator.generate(1,1);',
 	]) {
@@ -81,19 +81,32 @@ test('encoder waveform calls reject invalid bounds and concurrent reuse without 
 		assert.equal(result.replies[0].faulted, true, action);
 		assert.deepEqual(result.replies[0].peripherals, [], action);
 	}
-	for (const expression of ['0', '(0/0)']) {
+	// The public int argument truncates before the call. The peripheral's
+	// own fractional and NaN checks are covered by its Rust boundary tests.
+	const truncated = execute(compile(setup + 'generator.generate(1.5,1);'));
+	assert.equal(truncated.status, 0, truncated.stderr);
+	assert.equal(truncated.replies[0].peripherals.find(p => p.kind === 'encoder-generator').durationUs, 1000);
+	for (const [expression, kind] of [['0', 'int'], ['Math.sqrt(-1)', 'f64']]) {
 		assert.throws(() => compile(setup + `generator.start(${expression} as 1);`), /Unsafe type assertion/);
-		// Also test the native boundary independently of source checks. Make
-		// direction return its raw argument (r0) so NaN is computed at runtime.
+		// Return the raw argument without making typed registers unreachable.
+		// A wrong representation must be rejected before hardware is opened.
 		const file = join(directory, `${sequence++}.uvm`);
 		const { binary, sourceMap } = compileSourceArtifact(setup + `
-			function direction(raw:number):1{return 1;}
+			function direction(raw:${kind}):1{return 1;}
 			generator.start(direction(${expression}));`,
 			{ fileName: file + '.ts', target: 'uvm-esp32s3-reference' });
 		const id = sourceMap.functions.find(fn => fn.name === 'direction').id;
-		writeFileSync(file, patchInstruction(binary, id, 0, [OP.RETURN, 0]));
+		const offset = instructionOffset(binary, id);
+		const pc = binary.readUInt32LE(offset - 4) - 1;
+		assert.equal(binary[offset + pc * 8], OP.RETURN);
+		writeFileSync(file, patchInstruction(binary, id, pc, [OP.RETURN, 0]));
 		const result = execute(file);
 		assert.notEqual(result.status, 0, expression);
+		if (kind === 'f64') {
+			assert.match(result.stderr, /UVM39 register representation mismatch/);
+			assert.equal(result.replies.length, 0);
+			continue;
+		}
 		assert.equal(result.replies[0].faulted, true);
 		assert.match(result.replies[0].failure.message, /encoder direction must be 1 or -1/);
 		assert.deepEqual(result.replies[0].peripherals, []);

@@ -1,7 +1,7 @@
 // uVM system capabilities. Project license not yet selected.
 export interface WatchdogOptions {
 	/** Whole milliseconds from 1 through 1073741823. */
-	timeoutMs: number;
+	timeoutMs: int;
 }
 
 /** Opaque identity for one running application watchdog. */

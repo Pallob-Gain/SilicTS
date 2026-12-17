@@ -11,7 +11,7 @@ export interface Writer {
 }
 export type Template = (writer: Writer) => Promise<void>;
 export type Component<P> = (props: P) => Template;
-export type Child = Template | string | number | boolean | null | undefined;
+export type Child<N extends NativeNumeric = f32> = Template | string | N | boolean | null | undefined;
 
 /** Copy bounded request data before the first write; never retain live props. */
 function snapshot<P>(props: P): P {
@@ -78,7 +78,7 @@ async function stream(template: Template, writer: Writer): Promise<void> {
 }
 
 /** Lazy lists: at most 128 items, one item template alive at a time. */
-export function each<T>(items: readonly T[], component: (item: T, index: number) => Child): Template {
+export function each<T, N extends NativeNumeric = f32>(items: readonly T[], component: (item: T, index: int) => Child<N>): Template {
 	if (items.length > 128) throw new Error('SSR list exceeds 128 items');
 	return async (writer: Writer): Promise<void> => {
 		for (let index = 0; index < items.length; index++) {
@@ -155,7 +155,7 @@ async function escapedLong(writer: Writer, value: string, attribute: boolean): P
 }
 
 /** Compiler implementation detail. Function children are lazy HTML templates. */
-export function child(writer: Writer, value: Child): Promise<void> | void {
+export function child<N extends NativeNumeric>(writer: Writer, value: Child<N>): Promise<void> | void {
 	if (value === null || value === undefined || typeof value === 'boolean') return;
 	if (typeof value === 'function') return value(writer);
 	if (typeof value !== 'string' && typeof value !== 'number') throw new Error('SSR children must be text, numbers, or templates');
@@ -183,7 +183,7 @@ function url(value: string): void {
 }
 
 /** Compiler implementation detail; attribute names come only from checked JSX. */
-export function attribute(writer: Writer, name: string, value: string | number | boolean | null | undefined, boolean: boolean, isUrl: boolean): Promise<void> | void {
+export function attribute<N extends NativeNumeric>(writer: Writer, name: string, value: string | N | boolean | null | undefined, boolean: boolean, isUrl: boolean): Promise<void> | void {
 	if (value === null || value === undefined) return;
 	if (boolean) {
 		if (typeof value !== 'boolean') throw new Error('SSR Boolean attribute requires a Boolean');

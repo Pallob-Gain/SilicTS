@@ -7,8 +7,8 @@ import type { JsonValue } from '../json/index';
 /** Bounded text/JSON collectors, selected by the full client entrypoint. */
 export class ClientResponse extends ClientStreamResponse {
 	/** Collect at most 16 KiB of UTF-8 body data; streaming callers should use read. */
-	async text(maxBytes = 16384): Promise<string> {
-		if (!Number.isFinite(maxBytes) || maxBytes % 1 !== 0 || maxBytes < 0 || maxBytes > 16384) throw new Error('HTTP text limit must be 0..16384 bytes');
+	async text(maxBytes: int = 16384): Promise<string> {
+		if (!Number.isFinite(maxBytes) || maxBytes < 0 || maxBytes > 16384) throw new Error('HTTP text limit must be 0..16384 bytes');
 		if (this.busy) throw new Error('Await the previous HTTP response read');
 		this.busy = true;
 		try {
@@ -32,7 +32,7 @@ export class ClientResponse extends ClientStreamResponse {
 	}
 }
 
-export async function execute(request: PreparedRequest, connect: (host: string, port: number, timeoutMs: number) => Promise<Transport>): Promise<ClientResponse> {
+export async function execute(request: PreparedRequest, connect: (host: string, port: int, timeoutMs: int) => Promise<Transport>): Promise<ClientResponse> {
 	const opened = await openResponse(request, connect);
 	return new ClientResponse(opened.head.status, opened.head.statusText, opened.head.headers, opened.socket, opened.reader, request.deadline, opened.body.mode, opened.body.length);
 }

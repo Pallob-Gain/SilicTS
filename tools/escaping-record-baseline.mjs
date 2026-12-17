@@ -30,7 +30,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 	const scratch = await mkdtemp(join(root, 'out', 'escaping-record-'));
 	try {
 		const source = await readFile(join(fixture, 'main.ts'), 'utf8');
-		await writeFile(join(scratch, 'test.uvm'), compileSource(source, { fileName: 'fixture.ts', packageVersion: 38 }));
+		await writeFile(join(scratch, 'test.uvm'), compileSource(source, { fileName: 'fixture.ts' }));
 		// Match buildAot({fixedShape:true}). Omitting the layout measures
 		// the portable lowering instead of the native string operations.
 		const version = execFileSync('rustc', ['-vV'], { encoding: 'utf8', windowsHide: true });

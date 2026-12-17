@@ -2,7 +2,7 @@
 // SilicTS request-time HTML dashboard. Project license not selected.
 import { Metric } from './components/metric.jsx';
 
-/** @param {{name:string,board:string,address:string,mode:string,simulated:boolean,led:boolean,pin:number,uptime:number,requests:number}} props */
+/** @param {import('./routes').DashboardProps} props */
 export function App(props) {
 	return <html lang="en">
 		<head>
@@ -30,7 +30,7 @@ export function App(props) {
 					<Metric id="address-value" label="NETWORK" value={props.address} unit={props.mode} />
 				</section>
 				<section class="control">
-					<div><p class="eyebrow">DIGITAL OUTPUT / GPIO {props.pin}</p><h2>Status LED</h2><p>{props.simulated ? 'The virtual output follows the same GPIO API.' : 'Connect an LED with a resistor using the reference wiring.'}</p></div>
+					<div><p class="eyebrow">DIGITAL OUTPUT / GPIO {String(props.pin)}</p><h2>Status LED</h2><p>{props.simulated ? 'The virtual output follows the same GPIO API.' : 'Connect an LED with a resistor using the reference wiring.'}</p></div>
 					<div class="switch-area"><div id="led-lamp" class={props.led ? 'lamp on' : 'lamp'} aria-label={props.led ? 'LED is on' : 'LED is off'}></div><strong id="led-value">{props.led ? 'On' : 'Off'}</strong>
 						<form id="led-form" action="/led" method="post"><input type="hidden" name="action" value="toggle" /><button id="led-button" type="submit" aria-pressed={props.led ? 'true' : 'false'}>{props.led ? 'Turn off' : 'Turn on'}</button></form>
 					</div>

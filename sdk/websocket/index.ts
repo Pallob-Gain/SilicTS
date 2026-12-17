@@ -14,11 +14,11 @@ export interface UpgradeOptions {
 	/** Exact browser Origin allowlist. When supplied, a missing Origin is rejected. */
 	origins?: readonly string[];
 	/** Maximum complete message size, 1..16384 bytes; default 4096. */
-	maxMessageBytes?: number;
+	maxMessageBytes?: int;
 }
 export type { Message } from './common';
-interface Frame { final: boolean; opcode: number; payload: Buffer }
-interface Fragments { bytes: Buffer; size: number; kind: number }
+interface Frame { final: boolean; opcode: u8; payload: Buffer }
+interface Fragments { bytes: Buffer; size: int; kind: u8 }
 function validHeader(header: Buffer): boolean {
 	const opcode = header[0] & 15;
 	return (header[0] & 112) === 0 && (header[1] & 128) !== 0 &&
@@ -27,10 +27,10 @@ function validHeader(header: Buffer): boolean {
 function unmask(payload: Buffer, mask: Buffer): void {
 	for (let index = 0; index < payload.length; index++) payload[index] = payload[index] ^ mask[index % 4];
 }
-function validateUpgrade(request: Request, options: UpgradeOptions): number {
+function validateUpgrade(request: Request, options: UpgradeOptions): int {
 	if (request.method !== 'GET') throw new HttpError(400, 'WebSocket upgrade requires GET');
 	const maximum = options.maxMessageBytes ?? 4096;
-	if (!Number.isFinite(maximum) || maximum % 1 !== 0 || maximum < 1 || maximum > 16384) throw new Error('WebSocket message bound must be 1..16384 bytes');
+	if (!Number.isFinite(maximum) || maximum < 1 || maximum > 16384) throw new Error('WebSocket message bound must be 1..16384 bytes');
 	if (options.origins !== undefined) {
 		if (options.origins.length > 16) throw new Error('WebSocket origin allowlist exceeds 16 entries');
 		const origin = request.headers.origin ?? '';
@@ -59,23 +59,23 @@ export class WebSocket {
 	private writeTail: Promise<void> = Promise.resolve();
 	private input = Buffer.alloc(0);
 	private inputAt = 0;
-	private peerCode: number = 1006;
+	private peerCode: u16 = 1006;
 	private peerReason = '';
-	constructor(private handle: NativeHandle, readonly protocol = '', readonly maxMessageBytes = 4096) {
-		if (!Number.isFinite(this.maxMessageBytes) || this.maxMessageBytes % 1 !== 0 || this.maxMessageBytes < 1 || this.maxMessageBytes > 16384)
+	constructor(private handle: NativeHandle, readonly protocol = '', readonly maxMessageBytes: int = 4096) {
+		if (!Number.isFinite(this.maxMessageBytes) || this.maxMessageBytes < 1 || this.maxMessageBytes > 16384)
 			throw new Error('WebSocket message bound must be 1..16384 bytes');
 	}
 	get closed(): boolean { return this.terminated; }
 	/** 1006 indicates transport loss; 1005 indicates a peer close without a code. */
-	get closeCode(): number { return this.peerCode; }
+	get closeCode(): u16 { return this.peerCode; }
 	get closeReason(): string { return this.peerReason; }
-	private remaining(deadline: number): number {
+	private remaining(deadline: i64): int {
 		if (deadline === 0) return 0;
 		const remaining = remainingMilliseconds(deadline);
 		if (remaining <= 0) throw new Error('WebSocket receive timed out');
 		return Math.min(60000, remaining);
 	}
-	private async exact(count: number, deadline: number): Promise<Buffer | null> {
+	private async exact(count: int, deadline: i64): Promise<Buffer | null> {
 		const result = Buffer.alloc(count);
 		let offset = 0;
 		while (offset < count) {
@@ -93,7 +93,7 @@ export class WebSocket {
 		}
 		return result;
 	}
-	private async frame(opcode: number, payload: Buffer, final: boolean, timeoutMs: number): Promise<void> {
+	private async frame(opcode: u8, payload: Buffer, final: boolean, timeoutMs: int): Promise<void> {
 		if (this.pendingWrites >= 8) throw new Error('WebSocket write queue is full');
 		const deadline = timeoutMs === 0 ? 0 : timer.getMicroseconds() + timeoutMs * 1000;
 		// Closing the native transport wakes an earlier blocked writer too.
@@ -110,7 +110,7 @@ export class WebSocket {
 			const bytes = Buffer.alloc(header + size);
 			bytes[0] = (final ? 128 : 0) | opcode;
 			bytes[1] = size < 126 ? size : 126;
-			if (header === 4) bytes.writeUInt16BE(size, 2);
+			if (header === 4) bytes.writeUInt16BE(u16(size), 2);
 			payload.copy(bytes, header);
 			let offset = 0;
 			while (offset < bytes.length) {
@@ -121,7 +121,7 @@ export class WebSocket {
 		} finally { if (alarm !== 0) clearTimeout(alarm); this.pendingWrites--; release(); }
 	}
 	/** Send one bounded message within timeoutMs, including queued writes and fragments. Keep a Buffer unchanged until completion. */
-	async send(data: string | Buffer, timeoutMs = 30000): Promise<void> {
+	async send(data: string | Buffer, timeoutMs: int = 30000): Promise<void> {
 		timeout(timeoutMs);
 		if (this.terminated || this.closing) throw new Error('WebSocket is closed');
 		if (this.sending) throw new Error('Await the previous WebSocket send');
@@ -140,13 +140,13 @@ export class WebSocket {
 		} catch (error) { await this.terminate(); throw error; }
 		finally { this.sending = false; }
 	}
-	async ping(data = Buffer.alloc(0), timeoutMs = 30000): Promise<void> {
+	async ping(data = Buffer.alloc(0), timeoutMs: int = 30000): Promise<void> {
 		timeout(timeoutMs);
 		if (data.length > 125) throw new Error('WebSocket ping exceeds 125 bytes');
 		try { await this.frame(9, data, true, timeoutMs); }
 		catch (error) { await this.terminate(); throw error; }
 	}
-	private async fail(message: string, code: number = 1002): Promise<Error> {
+	private async fail(message: string, code: u16 = 1002): Promise<Error> {
 		try {
 			if (!this.closing && !this.terminated) {
 				this.closing = true;
@@ -156,7 +156,7 @@ export class WebSocket {
 		} catch (_) {} finally { await this.terminate(); }
 		return new Error(message);
 	}
-	private async length(code: number, deadline: number): Promise<number> {
+	private async length(code: int, deadline: i64): Promise<int> {
 		if (code < 126) return code;
 		const extended = await this.exact(code === 126 ? 2 : 8, deadline);
 		if (extended === null) throw new Error('Truncated WebSocket length');
@@ -169,7 +169,7 @@ export class WebSocket {
 		if (length < 126) throw await this.fail('Noncanonical WebSocket length');
 		return length;
 	}
-	private async incoming(deadline: number, available: number): Promise<Frame | null> {
+	private async incoming(deadline: i64, available: int): Promise<Frame | null> {
 		const header = await this.exact(2, deadline);
 		if (header === null) return null;
 		const final = (header[0] & 128) !== 0, opcode = header[0] & 15;
@@ -183,9 +183,9 @@ export class WebSocket {
 		const payload = await this.exact(length, deadline);
 		if (mask === null || payload === null) throw new Error('Truncated WebSocket payload');
 		unmask(payload, mask);
-		return { final, opcode, payload };
+		return { final, opcode: u8(opcode), payload };
 	}
-	private async control(frame: Frame, deadline: number): Promise<void> {
+	private async control(frame: Frame, deadline: i64): Promise<void> {
 		const payload = frame.payload, length = payload.length;
 		if (frame.opcode === 9) { await this.frame(10, payload, true, this.remaining(deadline)); return; }
 		if (frame.opcode === 10) return;
@@ -210,7 +210,7 @@ export class WebSocket {
 		try { return { type: 'text', data: utf8(data) }; }
 		catch (_) { throw await this.fail('Invalid WebSocket text UTF-8', 1007); }
 	}
-	private async message(deadline: number): Promise<Message | null> {
+	private async message(deadline: i64): Promise<Message | null> {
 		const state: Fragments = { bytes: Buffer.alloc(this.maxMessageBytes), size: 0, kind: 0 };
 		let frames = 0;
 		while (!this.terminated) {
@@ -224,7 +224,7 @@ export class WebSocket {
 		return null;
 	}
 	/** Control frames are handled internally; returns null after close/EOF. */
-	async receive(timeoutMs = 30000): Promise<Message | null> {
+	async receive(timeoutMs: int = 30000): Promise<Message | null> {
 		timeout(timeoutMs);
 		if (this.terminated) return null;
 		if (this.receiving) throw new Error('Await the previous WebSocket receive');
@@ -235,7 +235,7 @@ export class WebSocket {
 		finally { this.receiving = false; }
 	}
 	/** Send a close frame and wait up to timeoutMs for the peer, then release transport. */
-	async close(code = 1000, reason = '', timeoutMs = 1000): Promise<void> {
+	async close(code: int = 1000, reason = '', timeoutMs: int = 1000): Promise<void> {
 		timeout(timeoutMs);
 		const payload = closePayload(code, reason);
 		if (this.terminated || this.closing) return;

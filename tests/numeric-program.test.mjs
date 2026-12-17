@@ -46,6 +46,47 @@ function selects(code, op, kind) {
 	return code.some(ins => ins.op === OP.PRIMITIVE && ins.selector === op && ins.kind === kind);
 }
 
+test('literal membership survives machine storage and imported constants at SDK boundaries', () => {
+	const source = `
+		import { rate } from './rate';
+		type Rate = 8000 | 16000 | 48000;
+		interface Options { sampleRate?: Rate }
+		function open(options: Options = {}) { console.log(options.sampleRate); }
+		const explicit: 16000 = 16000;
+		const local = 8000;
+		const selected: Rate = local;
+		// A const-generic argument still has to satisfy its native constraint.
+		function size<const N extends int | usize>(length: N): N { return length; }
+		console.log(size(local));
+		open({ sampleRate: explicit });
+		open({ sampleRate: rate });
+		open({ sampleRate: selected });
+	`;
+	const build = literal => compileSourceArtifact(source, { files: { 'rate.ts': 'export const rate = ' + literal + ';' } });
+	assert.doesNotThrow(() => build('16000'));
+	assert.throws(() => build('12000'), /not assignable/);
+	assert.throws(() => build('int(16000)'), /not assignable/);
+	assert.throws(() => compile('const value: int = 16000; const rate = value as 16000; console.log(rate);'), /Unsafe type assertion/);
+	// The editor's binary64 type would incorrectly make these integers equal.
+	assert.throws(() => compile('const value: 9007199254740993 = 9007199254740992; console.log(value);'), /cannot become/);
+});
+
+test('unannotated numeric default parameters use inferred storage at call sites', () => {
+	const body = compile(`
+		function scaled(value: int, factor = 2): int { return value * factor; }
+		function gain(factor = 0.5): f32 { return f32(factor); }
+		class Channel {
+			private total = 0;
+			add(step = 1): int { this.total += step; return this.total; }
+		}
+		const channel = new Channel();
+		console.log(scaled(3, 7), gain(2), channel.add(), channel.add(2), channel.add(undefined));
+	`);
+	assert.deepEqual(body('scaled').parameters, [REP.I32, REP.I32]);
+	assert.deepEqual(body('gain').parameters, [REP.F32]);
+	assert.throws(() => compile('function add(step = 1) { console.log(step); } add(1.25);'), /floating argument needs an explicit type/);
+});
+
 test('only closed numeric helpers with literal defaults supply the constant at the call site', () => {
 	const fn = 'function bias(x:i32,y:i32=3):i32 { return x+y; }';
 	const bind = source => compile(source)('bias').code.some(i => i.op === OP.JUMP_FALSE);
@@ -55,12 +96,14 @@ test('only closed numeric helpers with literal defaults supply the constant at t
 	assert.equal(bind(fn.replace('=3','=x+1')+'console.log(bias(2));'), true);
 });
 
-test('machine artifact requires explicit opt-in and a generated SDK', () => {
-	for (const options of [{packageVersion:39}, {packageVersion:39, sdkDirectory}, {packageVersion:39, numerics:'machine'}])
-		assert.throws(() => compileSourceArtifact('const x = 3;', options), /packageVersion/);
-	assert.throws(() => compile('const x:number = 2;'), /instead of number/);
-	const { binary } = compileSourceArtifact('const x:number = 2;', { packageVersion: 38 });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMc');
+test('UVM39 and the checked-in machine SDK are the only public build path', () => {
+	const source = 'const x:int = 3; console.log(x);';
+	const { binary } = compileSourceArtifact(source);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.readUInt16LE(4), 39);
+	assert.deepEqual(compileSourceArtifact(source, { packageVersion: 39, numerics: 'machine', sdkDirectory }).binary, binary);
+	assert.throws(() => compileSourceArtifact('const x:number = 2;'), /instead of number/);
+	for (const packageVersion of [37, 38]) assert.throws(() => compileSourceArtifact(source, { packageVersion }), /Package version must be 39/);
 });
 
 test('source types drive package contracts, integer loops, narrowing and checkpoint placement', () => {

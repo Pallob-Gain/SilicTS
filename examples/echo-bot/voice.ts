@@ -45,8 +45,8 @@ interface Voice {
 	giggle: Buffer | null;
 	/** Silent-simulator phrase, its read position and the blocks until it plays. */
 	demo: Buffer | null;
-	demoCursor: number;
-	demoWait: number;
+	demoCursor: int;
+	demoWait: int;
 }
 
 // Module objects come from factories: startup keeps only their references.
@@ -60,7 +60,7 @@ export function pet(): void {
 	voice.pet = true;
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: int): Promise<void> {
 	return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
@@ -83,7 +83,7 @@ async function playAll(audio: AudioDevice, pcm: Buffer): Promise<void> {
 		if (accepted < 2 || accepted % 2 !== 0 || accepted > end - offset) throw new Error('Invalid PCM write progress');
 		offset += accepted;
 	}
-	if (audio.simulated) await sleep(Math.round(pcm.length / 2 * 1000 / audio.sampleRate));
+	if (audio.simulated) await sleep(int((i64(pcm.length) * 500 + audio.sampleRate / 2) / audio.sampleRate));
 }
 
 /**
@@ -143,7 +143,7 @@ async function listenAgain(ear: Ear, show: Show): Promise<void> {
 
 /** Collect a sound's PCM pieces after its header. */
 async function receive(ear: Ear, header: Buffer): Promise<Buffer> {
-	const sound = Buffer.alloc(header.readUInt32LE(4));
+	const sound = Buffer.alloc(int(header.readUInt32LE(4)));
 	let got = 0;
 	while (got < sound.length) got += (await awaitNews(ear, STALL_MICROS)).copy(sound, got);
 	return sound;
@@ -161,7 +161,7 @@ async function reply(ear: Ear, header: Buffer, show: Show): Promise<void> {
 	const began = timer.getMicroseconds();
 	const take = await receive(ear, header);
 	const audio = device();
-	const rest = Math.ceil((THINK_MICROS - (timer.getMicroseconds() - began)) / 1000);
+	const rest = int((THINK_MICROS - (timer.getMicroseconds() - began) + 999) / 1000);
 	if (rest > 0) await sleep(rest);
 	pose.envelope = header.subarray(SOUND_HEADER);
 	pose.blocks = header.readUInt16LE(2);
@@ -221,7 +221,7 @@ async function converse(ear: Ear, show: Show): Promise<void> {
 				pose.mood = HEARING;
 				show('Listening...');
 			} else if (kind === SPEECH_LEVEL) {
-				pose.level = news[1] / 4;
+				pose.level = f32(news[1]) / 4;
 			} else if (kind === SPEECH_DROPPED) {
 				ready(show);
 				quietSince = timer.getMicroseconds();
@@ -240,7 +240,7 @@ export async function startVoice(show: Show): Promise<void> {
 	// The ear's stack must be allocated before the codec takes internal RAM.
 	const ear = startEar();
 	try {
-		voice.audio = await open({ sampleRate: LISTEN_RATE, volume: VOLUME });
+		voice.audio = await open({ sampleRate: LISTEN_RATE, volume: int(VOLUME) });
 	} catch (error) {
 		pose.mood = SLEEPY;
 		show('No audio device');

@@ -16,8 +16,8 @@ export type { Message } from './common';
 
 /** A connected byte stream, such as a `@silicts/tls` or `@silicts/tcp` socket. */
 export interface Stream {
-	read(maxBytes?: number, timeoutMs?: number): Promise<Buffer>;
-	write(data: string | Buffer, timeoutMs?: number): Promise<void>;
+	read(maxBytes?: int, timeoutMs?: int): Promise<Buffer>;
+	write(data: string | Buffer, timeoutMs?: int): Promise<void>;
 	close(): Promise<void>;
 }
 export interface Headers { [name: string]: string | undefined }
@@ -29,14 +29,14 @@ export interface ClientOptions {
 	/** Extra request headers (at most 32), such as Authorization. Upgrade headers are managed. */
 	headers?: Headers;
 	/** Largest message received, 1..1048576 bytes; default 65536. Larger ones fail with 1009. */
-	maxMessageBytes?: number;
+	maxMessageBytes?: int;
 	/** Handshake deadline, 1..60000 milliseconds; default 10000. */
-	timeoutMs?: number;
+	timeoutMs?: int;
 }
 export interface ConnectOptions extends ClientOptions {
 	host: string;
 	/** Default 443. */
-	port?: number;
+	port?: int;
 	/** PEM roots that the server's certificate chain must lead to. */
 	ca: string;
 	/** Name the certificate must carry, also sent as Host; default `host`. */
@@ -55,29 +55,29 @@ export interface ClientWebSocket {
 	readonly protocol: string;
 	readonly closed: boolean;
 	/** 1006 indicates transport loss; 1005 indicates a peer close without a code. */
-	readonly closeCode: number;
+	readonly closeCode: u16;
 	readonly closeReason: string;
 	/**
 	 * Send one message within timeoutMs, after the writes queued before it: a
 	 * string as text, a Buffer as binary, at most 1 MiB. Keep a Buffer unchanged
 	 * until the promise settles.
 	 */
-	send(data: string | Buffer, timeoutMs?: number): Promise<void>;
+	send(data: string | Buffer, timeoutMs?: int): Promise<void>;
 	/** Send UTF-8 bytes already in a Buffer as one text message, like `send`. The bytes are not checked. */
-	sendText(bytes: Buffer, timeoutMs?: number): Promise<void>;
-	ping(data?: Buffer, timeoutMs?: number): Promise<void>;
+	sendText(bytes: Buffer, timeoutMs?: int): Promise<void>;
+	ping(data?: Buffer, timeoutMs?: int): Promise<void>;
 	/** Resolves once every write queued so far has gone out or failed. */
 	flush(): Promise<void>;
 	/** Next message as an owned string or Buffer; null after close/EOF. A timeout throws and leaves the connection open. */
-	receive(timeoutMs?: number): Promise<Message | null>;
+	receive(timeoutMs?: int): Promise<Message | null>;
 	/**
 	 * Next message without copying: `data` is borrowed from the connection and
 	 * valid until the next receive. Text bytes are not checked as UTF-8. Returns
 	 * null after close/EOF. A timeout throws and leaves the connection open.
 	 */
-	receiveBytes(timeoutMs?: number): Promise<RawMessage | null>;
+	receiveBytes(timeoutMs?: int): Promise<RawMessage | null>;
 	/** Send a close frame and wait up to timeoutMs for the peer's, then release the stream. */
-	close(code?: number, reason?: string, timeoutMs?: number): Promise<void>;
+	close(code?: int, reason?: string, timeoutMs?: int): Promise<void>;
 	/** Immediately close the stream; reset/disposal also performs this cleanup. */
 	terminate(): Promise<void>;
 }
@@ -99,44 +99,44 @@ const FRAME_ERRORS = ['', 'The server used a WebSocket extension that was not of
 interface Connection extends ClientWebSocket {
 	protocol: string;
 	closed: boolean;
-	closeCode: number;
+	closeCode: u16;
 	closeReason: string;
 	stream: Stream;
-	maxMessageBytes: number;
+	maxMessageBytes: int;
 	/** No new message may be queued: close() or a failure started closing. */
 	closing: boolean;
 	/** The close frame went out; frames queued behind it are dropped. */
 	closeSent: boolean;
 	receiving: boolean;
-	pendingWrites: number;
+	pendingWrites: int;
 	writeTail: Promise<void>;
 	/** The last read chunk and the next byte of it to parse. */
 	input: Buffer;
-	inputAt: number;
+	inputAt: int;
 	/** The header of the next frame, gathered across reads (at most 10 bytes). */
 	head: Buffer;
-	headLength: number;
+	headLength: int;
 	/** The frame being read: payload bytes still expected, opcode and FIN bit. Data payloads are dropped while closing. */
 	inFrame: boolean;
-	left: number;
-	opcode: number;
+	left: i64;
+	opcode: u8;
 	final: boolean;
 	/** The message being assembled: its bytes, length and opcode (0 when none). */
 	message: Buffer;
-	length: number;
-	kind: number;
+	length: int;
+	kind: u8;
 	control: Buffer;
-	controlLength: number;
+	controlLength: int;
 	/** Why `parse` stopped with -1, and the close code to send. */
 	failure: string;
-	failureCode: number;
+	failureCode: u16;
 }
 
-function bounded(value: number, minimum: number, maximum: number, message: string): number {
-	if (!Number.isFinite(value) || value % 1 !== 0 || value < minimum || value > maximum) throw new Error(message);
+function bounded(value: int, minimum: int, maximum: int, message: string): int {
+	if (!Number.isFinite(value) || value < minimum || value > maximum) throw new Error(message);
 	return value;
 }
-function remaining(deadline: number): number {
+function remaining(deadline: i64): int {
 	const value = remainingMilliseconds(deadline);
 	if (value <= 0) throw new Error('WebSocket handshake timed out');
 	return Math.min(value, 60000);
@@ -144,7 +144,7 @@ function remaining(deadline: number): number {
 
 /** Open a verified TLS connection and upgrade it (wss). The caller owns the returned connection. */
 export async function connect(options: ConnectOptions): Promise<ClientWebSocket> {
-	const host = options.host, port = options.port ?? 443, ca = options.ca, serverName = options.serverName ?? host;
+	const host = options.host, port: int = options.port ?? 443, ca = options.ca, serverName = options.serverName ?? host;
 	bounded(port, 1, 65535, 'Invalid WebSocket port');
 	const handshakeMs = bounded(options.timeoutMs ?? 10000, 1, 60000, 'WebSocket handshake timeout must be 1..60000 milliseconds');
 	const socket = await connectTls({ host, port, ca, serverName, timeoutMs: Math.min(handshakeMs, 5000) });
@@ -189,26 +189,31 @@ export async function open(stream: Stream, host: string, options: ClientOptions 
 		if (!result.startsWith('+')) throw new Error(result.substring(1));
 		const cut = result.indexOf('\n'), end = parseInt(result.substring(1, cut), 10);
 		if (!Number.isFinite(end) || end < 4 || end > length) throw new Error('Invalid WebSocket handshake reply offset');
-		const c: Connection = {
-			protocol: result.substring(cut + 1), closed: false, closeCode: 1006, closeReason: '',
-			stream, maxMessageBytes: maximum, closing: false, closeSent: false, receiving: false, pendingWrites: 0,
-			writeTail: Promise.resolve(), input: Buffer.from(reply.subarray(end, length)), inputAt: 0, head: Buffer.alloc(10), headLength: 0,
-			inFrame: false, left: 0, opcode: 0, final: false, message: Buffer.alloc(0), length: 0, kind: 0, control: Buffer.alloc(125),
-			controlLength: 0, failure: '', failureCode: 1002,
-			send: (data: string | Buffer, timeoutMs = 30000) => sendMessage(c, typeof data === 'string' ? TEXT : BINARY, typeof data === 'string' ? Buffer.from(data) : data, timeoutMs),
-			sendText: (bytes: Buffer, timeoutMs = 30000) => sendMessage(c, TEXT, bytes, timeoutMs),
-			ping: (data = Buffer.alloc(0), timeoutMs = 30000) => ping(c, data, timeoutMs),
-			flush: () => c.writeTail,
-			receive: (timeoutMs = 30000) => receive(c, timeoutMs),
-			receiveBytes: (timeoutMs = 30000) => take(c, timeoutMs),
-			close: (code = 1000, reason = '', timeoutMs = 1000) => close(c, code, reason, timeoutMs),
-			terminate: () => terminate(c),
-		};
-		return c;
+		return connected(stream, result.substring(cut + 1), maximum, Buffer.from(reply.subarray(int(end), length)));
 	} catch (error) {
 		try { await stream.close(); } catch (_) {}
 		throw error;
 	}
+}
+
+// Allocate the connection after the upgrade, outside the suspended handshake frame.
+function connected(stream: Stream, protocol: string, maximum: int, input: Buffer): ClientWebSocket {
+	const c: Connection = {
+		protocol, closed: false, closeCode: 1006, closeReason: '',
+		stream, maxMessageBytes: maximum, closing: false, closeSent: false, receiving: false, pendingWrites: 0,
+		writeTail: Promise.resolve(), input, inputAt: 0, head: Buffer.alloc(10), headLength: 0,
+		inFrame: false, left: 0, opcode: 0, final: false, message: Buffer.alloc(0), length: 0, kind: 0, control: Buffer.alloc(125),
+		controlLength: 0, failure: '', failureCode: 1002,
+		send: (data: string | Buffer, timeoutMs: int = 30000) => sendMessage(c, typeof data === 'string' ? TEXT : BINARY, typeof data === 'string' ? Buffer.from(data) : data, timeoutMs),
+		sendText: (bytes: Buffer, timeoutMs: int = 30000) => sendMessage(c, TEXT, bytes, timeoutMs),
+		ping: (data = Buffer.alloc(0), timeoutMs: int = 30000) => ping(c, data, timeoutMs),
+		flush: () => c.writeTail,
+		receive: (timeoutMs: int = 30000) => receive(c, timeoutMs),
+		receiveBytes: (timeoutMs: int = 30000) => take(c, timeoutMs),
+		close: (code: int = 1000, reason = '', timeoutMs: int = 1000) => close(c, code, reason, timeoutMs),
+		terminate: () => terminate(c),
+	};
+	return c;
 }
 
 /**
@@ -219,7 +224,7 @@ export async function open(stream: Stream, host: string, options: ClientOptions 
  * deadline passes before its first byte is written fails alone; one cut short
  * leaves the stream unusable and terminates it.
  */
-async function write(c: Connection, opcode: number, payload: Buffer, timeoutMs: number): Promise<void> {
+async function write(c: Connection, opcode: u8, payload: Buffer, timeoutMs: int): Promise<void> {
 	if (opcode !== PONG && opcode !== CLOSE && c.pendingWrites >= 8) throw new Error('WebSocket write queue is full');
 	const deadline = timeoutMs === 0 ? 0 : timer.getMicroseconds() + timeoutMs * 1000;
 	const previous = c.writeTail;
@@ -248,20 +253,20 @@ async function write(c: Connection, opcode: number, payload: Buffer, timeoutMs: 
 		} while (offset < payload.length);
 	} finally { c.pendingWrites--; release(); }
 }
-async function sendMessage(c: Connection, opcode: number, bytes: Buffer, timeoutMs: number): Promise<void> {
+async function sendMessage(c: Connection, opcode: u8, bytes: Buffer, timeoutMs: int): Promise<void> {
 	timeout(timeoutMs);
 	if (c.closed || c.closing) throw new Error('WebSocket is closed');
 	// All inputs are now Buffers. Their backing allocation already enforces the 1 MiB limit.
 	await write(c, opcode, bytes, timeoutMs);
 }
-async function ping(c: Connection, data: Buffer, timeoutMs: number): Promise<void> {
+async function ping(c: Connection, data: Buffer, timeoutMs: int): Promise<void> {
 	timeout(timeoutMs);
 	if (c.closed || c.closing) throw new Error('WebSocket is closed');
 	if (data.length > 125) throw new Error('WebSocket ping exceeds 125 bytes');
 	await write(c, PING, data, timeoutMs);
 }
 /** Send a close frame with `code`, then try to close politely before terminating. */
-async function fail(c: Connection, message: string, code: number): Promise<Error> {
+async function fail(c: Connection, message: string, code: u16): Promise<Error> {
 	try {
 		if (!c.closing && !c.closed) {
 			c.closing = true;
@@ -273,7 +278,7 @@ async function fail(c: Connection, message: string, code: number): Promise<Error
 }
 
 /** Record why the stream must fail; returns -1 for `parse`. */
-function problem(c: Connection, message: string, code: number): number {
+function problem(c: Connection, message: string, code: u16): int {
 	c.failure = message; c.failureCode = code;
 	return -1;
 }
@@ -282,10 +287,10 @@ function problem(c: Connection, message: string, code: number): number {
  * already checked) into `info`; -1 on a fragmentation error or an oversized
  * message.
  */
-function begin(c: Connection, info: number, flags: number): number {
-	// Only the low nine bits are flags. A bitwise shift of the full header
-	// would truncate the high payload bits on the current UVM38 target.
-	const opcode = (flags >> 4) & 15, size = (info - flags) / 512;
+function begin(c: Connection, info: i64, flags: int): int {
+	// Only the low nine bits are flags. Keep the length in i64 until the
+	// configured message bound has been checked.
+	const opcode = u8((flags >> 4) & 15), size = (info - flags) / 512;
 	if (opcode >= CLOSE) {
 		c.controlLength = 0;
 	} else if (opcode === CONTINUATION) {
@@ -311,7 +316,7 @@ function begin(c: Connection, info: number, flags: number): number {
  * Consume buffered input until a frame completes (1), the input runs out (0)
  * or the server breaks the protocol (-1).
  */
-function parse(c: Connection): number {
+function parse(c: Connection): int {
 	const input = c.input, size = input.length;
 	while (c.inputAt < size) {
 		const at = c.inputAt;
@@ -319,15 +324,15 @@ function parse(c: Connection): number {
 			// Gather up to 10 header bytes (a header may span reads) and decode them natively.
 			const old = c.headLength, have = old + input.copy(c.head, old, at, size);
 			// Native frameHeader packs a 32-bit length and 9 flag bits exactly in f64.
-			const info = Number(frameHeader(c.head, u32(have)));
+			const info = i64(frameHeader(c.head, u32(have)));
 			if (info === 0) { c.headLength = have; c.inputAt = size; return 0; }
-			if (info < 0) return problem(c, FRAME_ERRORS[-info], info === -5 ? 1009 : 1002);
-			const flags = info & 511;
+			if (info < 0) return problem(c, FRAME_ERRORS[int(-info)], info === -5 ? 1009 : 1002);
+			const flags = int(info & 511);
 			c.headLength = 0; c.inputAt = at + (flags & 15) - old;
 			if (begin(c, info, flags) < 0) return -1;
 		} else {
 			const available = size - at;
-			const take = c.left < available ? c.left : available;
+			const take = c.left < available ? int(c.left) : available;
 			if (c.opcode >= CLOSE) c.controlLength += input.copy(c.control, c.controlLength, at, at + take);
 			else if (!c.closing) c.length += input.copy(c.message, c.length, at, at + take);
 			c.inputAt = at + take;
@@ -338,7 +343,7 @@ function parse(c: Connection): number {
 	return 0;
 }
 /** Read the next chunk; false at EOF. A read timeout throws and keeps the partial frame. */
-async function fill(c: Connection, deadline: number): Promise<boolean> {
+async function fill(c: Connection, deadline: i64): Promise<boolean> {
 	const left = deadline === 0 ? 0 : remainingMilliseconds(deadline);
 	if (deadline !== 0 && left <= 0) throw new Error('WebSocket receive timed out');
 	let chunk = c.input;
@@ -374,7 +379,7 @@ async function answer(c: Connection): Promise<void> {
 	await terminate(c);
 }
 /** Next complete data message, or null after close/EOF; throws on a timeout without closing. */
-async function next(c: Connection, deadline: number): Promise<RawMessage | null> {
+async function next(c: Connection, deadline: i64): Promise<RawMessage | null> {
 	while (!c.closed) {
 		if (c.inputAt === c.input.length && !await fill(c, deadline)) { await terminate(c); return null; }
 		const parsed = parse(c);
@@ -388,7 +393,7 @@ async function next(c: Connection, deadline: number): Promise<RawMessage | null>
 	}
 	return null;
 }
-async function take(c: Connection, timeoutMs: number): Promise<RawMessage | null> {
+async function take(c: Connection, timeoutMs: int): Promise<RawMessage | null> {
 	timeout(timeoutMs);
 	if (c.closed) return null;
 	if (c.receiving) throw new Error('Await the previous WebSocket receive');
@@ -401,14 +406,14 @@ async function take(c: Connection, timeoutMs: number): Promise<RawMessage | null
 	}
 	finally { c.receiving = false; }
 }
-async function receive(c: Connection, timeoutMs: number): Promise<Message | null> {
+async function receive(c: Connection, timeoutMs: int): Promise<Message | null> {
 	const raw = await take(c, timeoutMs);
 	if (raw === null) return null;
 	if (!raw.text) return { type: 'binary', data: Buffer.from(raw.data) };
 	try { return { type: 'text', data: utf8(raw.data) }; }
 	catch (_) { throw await fail(c, 'Invalid WebSocket text UTF-8', 1007); }
 }
-async function close(c: Connection, code: number, reason: string, timeoutMs: number): Promise<void> {
+async function close(c: Connection, code: int, reason: string, timeoutMs: int): Promise<void> {
 	timeout(timeoutMs);
 	const payload = closePayload(code, reason);
 	if (c.closed || c.closing) return;

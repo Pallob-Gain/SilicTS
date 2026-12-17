@@ -32,6 +32,11 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 ## Execution order from 2026-12-14: NG1 to NG10
 
+### UVM39 default decision
+
+The user approved activating UVM39 before the original wave 3 switch. Rebuild older packages from source. This supersedes the opt-in preview and separate SDK requirements below. The cutover is independent of performance acceptance. Complete the remaining numeric reference matrix, editor integration, migration of old source fixtures and independent verifier checks as applicable. Keep the combined wave 2 hardware comparison, the later numeric board comparisons and the full NG10 suite as separate gates.
+
+
 On 2026-12-14 the remaining native work was reordered into the stages NG1 to NG10 of the
 [native-gap analysis](native-gap-analysis.md#5-the-final-plan). The reason is the
 board-measured gap to C and C++. Over 59 benchmark cases on the ES3C28P, fixed SilicTS
@@ -53,7 +58,7 @@ Efforts, board gates and expected effects (est.) for each stage are in
 | NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 requires measurements before changing the position rule. | Host changes through 3.10A are on local dev. Speed images verified. Board gates and the optional measured position change remain open. See the [revised scope](design/numeric/waves.md#33-ng3). | Size-audit M1.1 for scalars, M1.3 and M1.4 |
 | NG4 | Async ready paths and per-await bookkeeping | NG4.0–4.2, 4.6 and the offline 4.7a comparison are on local dev. The 4.3 and 4.4 decisions, 4.7b and 4.8 still require physical evidence. Production code stays in flash. | S4 suspension and microtask-order checks; ready awaits |
 | NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | The [slot encoding](design/numeric/slot-encoding.md) and [ABI 10](../spec/aot-abi-v10.md) are active on local dev. NG5-A through D have host and offline link coverage. Board performance and memory checks remain open. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
-| N1 | Machine numeric types instead of `number` (decision D8). UVM39, a new AOT ABI version if an entry changes, `docs/numeric-types.md`, and the AGENTS.md changes listed in the [migration plan](design/numeric/migration.md). | Steps 0–3, 7a and source inference are on local dev. Both isolated SDK targets pass with no diagnostics. Private version-selected verification, execution and lowering are in progress. Complete native parity and the combined migration before the wave 3 public switch. | Packed loop and overflow candidates on typed values; bounds hoisting across stable windows |
+| N1 | Machine numeric types instead of `number` (decision D8). UVM39, a new AOT ABI version if an entry changes, `docs/numeric-types.md`, and the AGENTS.md changes listed in the [migration plan](design/numeric/migration.md). | UVM39, ABI v10 and the migrated SDK are the default on dev. See the [switch decision](#uvm39-default-decision) for remaining gates. | Packed loop and overflow candidates on typed values; bounds hoisting across stable windows |
 | NG6 | Native records: classes, object literals, interfaces, errors, closures and cells; stack allocation of nonescaping records. A UVM40 typed section: a new package specification, `CURRENT_PACKAGE_VERSION` and the AGENTS.md sentences that pin UVM38. | Not started; wave 4. Decision D6 taken. | S2a, S3a and S3b, including the escaping mixed-record fixture as its parity gate; S5 stack allocation |
 | NG7 | Lists in the width of their declared element type first, then typed Map and Set | Not started; wave 4 | S2c |
 | NG8 | Async functions and generators as native state machines | Not started; wave 5 | S4 |

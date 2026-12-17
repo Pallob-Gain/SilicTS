@@ -6,17 +6,17 @@ import type { JsonValue } from '@silicts/json';
 
 let round = 0;
 
-function report(name: string, elapsed: number, operations: number): void {
-	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(elapsed * 1000 / operations) / 1000);
+function report(name: string, elapsed: i64, operations: int): void {
+	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(f64(elapsed) * 1000 / operations) / f64(1000));
 }
 
-function collections(size: number): void {
-	const map = new Map<number, number>();
-	const set = new Set<number>();
+function collections(size: int): void {
+	const map = new Map<int, int>();
+	const set = new Set<int>();
 	const passes = 512 / size;
 	const expected = size * (size - 1) / 2;
 	const suffix = '-' + size;
-	let total = 0;
+	let total: int = 0;
 
 	// Include table growth and initial index construction.
 	let start = timer.getMicroseconds();
@@ -58,12 +58,16 @@ function collections(size: number): void {
 	if (total !== size * passes) throw new Error('Set presence');
 	report('set-has' + suffix, elapsed, size * 2 * passes);
 
-	total = 0;
-	start = timer.getMicroseconds();
+	iterate(map, set, size, passes, expected, suffix);
+}
+
+function iterate(map: Map<int, int>, set: Set<int>, size: int, passes: int, expected: int, suffix: string): void {
+	let total: int = 0;
+	let start = timer.getMicroseconds();
 	for (let p = 0; p < passes; p++) {
 		for (const [key, value] of map) total += key + value;
 	}
-	elapsed = timer.getMicroseconds() - start;
+	let elapsed = timer.getMicroseconds() - start;
 	if (total !== passes * size * size) throw new Error('Map entries');
 	report('map-for-of' + suffix, elapsed, size * passes);
 
@@ -87,10 +91,10 @@ function collections(size: number): void {
 }
 
 class LocalPoint {
-	x: number;
-	y: number;
-	z: number;
-	constructor(x: number, y: number, z: number) {
+	x: int;
+	y: int;
+	z: int;
+	constructor(x: int, y: int, z: int) {
 		this.x = x;
 		this.y = y;
 		this.z = z;
@@ -100,10 +104,10 @@ class LocalPoint {
 // Distinct allocation sites prevent retained instances from interfering
 // with the local constructor's escape analysis.
 class RetainedPoint {
-	x: number;
-	y: number;
-	z: number;
-	constructor(x: number, y: number, z: number) {
+	x: int;
+	y: int;
+	z: int;
+	constructor(x: int, y: int, z: int) {
 		this.x = x;
 		this.y = y;
 		this.z = z;
@@ -113,7 +117,7 @@ class RetainedPoint {
 function points(): void {
 	const count = 256;
 	const expected = count * (count - 1) / 2 + 3 * count;
-	let total = 0;
+	let total: int = 0;
 	let start = timer.getMicroseconds();
 	for (let i = 0; i < count; i++) {
 		const point = new LocalPoint(i, 1, 2);
@@ -139,14 +143,14 @@ function points(): void {
 }
 
 interface Device {
-	id: number;
+	id: int;
 	name: string;
 	on: boolean;
 }
 
 // Vary string length with the same schema to isolate payload costs.
 // ASCII input lengths equal the UTF-8 byte counts printed in the labels.
-function parseDevice(length: number): void {
+function parseDevice(length: int): void {
 	let value = '';
 	for (let i = 0; i < length; i++) value += 'a';
 	const json = '{"id":7,"name":"' + value + '","on":true}';
@@ -167,12 +171,12 @@ function parseDevice(length: number): void {
 	report('json-typed' + suffix, elapsed, count);
 }
 
-function* sequence(limit: number): Generator<number, void, undefined> {
+function* sequence(limit: int): Generator<int, void, undefined> {
 	for (let i = 0; i < limit; i++) yield i;
 }
 
 async function iterators(): Promise<void> {
-	let sum = 0;
+	let sum: int = 0;
 	const start = timer.getMicroseconds();
 	for (const value of sequence(128)) sum += value;
 	const elapsed = timer.getMicroseconds() - start;
@@ -183,7 +187,7 @@ async function iterators(): Promise<void> {
 	const stream = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<int, undefined>> {
 					if (index === 16) return { done: true, value: undefined };
 					return { done: false, value: index++ };
 				}

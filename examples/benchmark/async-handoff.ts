@@ -5,7 +5,7 @@
 import { timer } from '@silicts/system';
 
 let round = 0;
-async function step(n: number): Promise<number> {
+async function step(n: int): Promise<int> {
 	await new Promise<void>(resolve => setTimeout(resolve, 1));
 	return n + 1;
 }
@@ -17,7 +17,7 @@ async function run(): Promise<void> {
 	for (let i = 0; i < 16; i++) value = await step(value);
 	const elapsed = timer.getMicroseconds() - start;
 	if (value !== 16) throw new Error('continuation handoff');
-	console.log('BENCH ' + round + ' async-handoff-us ' + Math.round(elapsed * 1000 / 16) / 1000);
+	console.log('BENCH ' + round + ' async-handoff-us ' + Math.round(f64(elapsed) * 1000 / 16) / f64(1000));
 	setTimeout(run, 60);
 }
 

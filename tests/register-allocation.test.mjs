@@ -38,9 +38,9 @@ function compile(source, { allocate = true, ...options } = {}) {
 }
 
 const mixed = `
-function label(n: number): string { return 'n' + n; }
+function label(n: int): string { return 'n' + n; }
 function joinAll(a: string, b: string, c: string, d: string, e: string): string { return a + b + c + d + e; }
-function* steps(limit: number): Generator<string, string, void> {
+function* steps(limit: int): Generator<string, string, void> {
 	let text = 'g';
 	for (let i = 0; i < limit; i++) { const part = label(i); text += part; yield text; }
 	return text + '!';
@@ -118,9 +118,11 @@ test('allocated and virtual registers execute identically across catch, loops, a
 
 test('a function with more than 256 virtual registers compiles after allocation', async () => {
 	// Dynamic temporaries die at the end of each statement and share registers.
-	// Native numeric values keep their own (see compiler/registers.mjs).
-	const lines = Array.from({ length: 100 }, (_, i) => `\ttotal += label('${i}') + ':' + label('x' + total.length);`);
+	// Each UVM39 length is an i32 with its own scalar slot. Keep that
+	// operation in one helper so the stress case measures string temporaries.
+	const lines = Array.from({ length: 100 }, (_, i) => `\ttotal += label('${i}') + ':' + label(withLength(total));`);
 	const source = `function label(n: string): string { return 'n' + n; }
+function withLength(s: string): string { return 'x' + s.length; }
 function build(): string {
 	let total = '';
 ${lines.join('\n')}
@@ -139,8 +141,8 @@ console.log('done');`;
 });
 
 // The AOT's scalar analyses summarize each register over a whole function, so
-// only always-dynamic values share registers. The emitted native code must not
-// change: the same native register types, runtime calls and IR size per function.
+// scalar slots and operations must retain the same shape. Physical register
+// reuse may eliminate redundant copies and change release placement.
 function shape(file) {
 	const functions = new Map();
 	let current;
@@ -158,37 +160,37 @@ function shape(file) {
 }
 
 const numeric = `
-interface Point { x: number; y: number; }
-function scale(value: number, factor: number): number { return value * factor + 1; }
-function walk(points: Point[]): number {
+interface Point { x: int; y: int; }
+function scale(value: int, factor: int): int { return value * factor + 1; }
+function walk(points: Point[]): int {
 	let sum = 0;
 	for (let i = 0; i < points.length; i++) { const p = points[i]; sum += scale(p.x, 2) + p.y; }
 	return sum;
 }
 const bytes = new Uint8Array(8);
-for (let i = 0; i < bytes.length; i++) bytes[i] = i * 3;
+for (let i = 0; i < bytes.length; i++) bytes[i] = u8(i * 3);
 let total = 0;
 for (let i = 0; i < bytes.length; i++) total += bytes[i] % 5;
 const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }];
-function scaledByte(value: u8): number { return Number(u32(value)) * 2; }
+function scaledByte(value: u8): int { return int(value) * 2; }
 console.log(walk(points), total, label(total), scaledByte(u8(27)));
-function label(n: number): string { return 'n' + n; }
+function label(n: int): string { return 'n' + n; }
 console.log('done');
 `;
 
 // Per-value guards: default-parameter prologues, never-number operands and
 // class setup temporaries reused for the receiver (aot/src/values.rs).
 const guards = `
-interface Handle { readonly id: number }
+interface Handle { readonly id: int }
 class Channel {
 	private closed = false;
 	private total = 0;
 	constructor(private handle: Handle) {}
-	add(step = 1): number { this.total += step; return this.total; }
+	add(step: int = 1): int { this.total += step; return this.total; }
 	describe(): string { return 'channel ' + this.handle.id + (this.closed ? ' closed' : ' open') + ' ' + this.total; }
 }
-function scaled(value: number, factor = 2): number { return value * factor; }
-function same(value = 0): boolean { return value === 1; }
+function scaled(value: int, factor: int = 2): int { return value * factor; }
+function same(value: int = 0): boolean { return value === 1; }
 function flag(on = false, label = 'x'): string { return (on ? 'on' : 'off') + label; }
 function missing(value: string | null): boolean { return value === null; }
 const channel = new Channel({ id: 7 });
@@ -196,7 +198,7 @@ console.log(channel.add(), channel.add(5), channel.describe(), scaled(3), scaled
 console.log('done');
 `;
 
-test('register allocation leaves the native code shape unchanged', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
+test('register allocation preserves native code shape and may eliminate moves', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
 	const cases = [['mixed', { source: mixed }], ['numeric', { source: numeric }], ['guards', { source: guards }],
 		['echo-bot', { entry: join(root, 'examples', 'echo-bot', 'main.tsx'), target: 'ES3C28P' }]];
 	for (const [name, options] of cases) {
@@ -209,7 +211,22 @@ test('register allocation leaves the native code shape unchanged', { skip: exist
 		});
 		assert.ok(shapes[0].registers < shapes[1].registers, `${name}: ${shapes[0].registers} allocated, ${shapes[1].registers} virtual`);
 		assert.deepEqual([...shapes[0].functions.keys()], [...shapes[1].functions.keys()], name);
-		for (const [fn, allocated] of shapes[0].functions)
-			assert.deepEqual(allocated, shapes[1].functions.get(fn), `${name} ${fn}`);
+		const count = (code, call) => code.calls.filter(name => name === call).length;
+		const operations = code => code.calls.filter(call => !['uvm_aot_move', 'uvm_aot_const', 'uvm_aot_release'].includes(call));
+		// Reusing a managed slot may require dropping its old owner sooner.
+		// Never trade away a scalar operation or increase total helper calls.
+		let extraCalls = 0;
+		for (const [fn, allocated] of shapes[0].functions) {
+			const virtual = shapes[1].functions.get(fn);
+			const label = name + ' ' + fn;
+			assert.deepEqual(allocated.allocas, virtual.allocas, label);
+			assert.deepEqual(operations(allocated), operations(virtual), label);
+			for (const call of ['uvm_aot_move', 'uvm_aot_const'])
+				assert.ok(count(allocated, call) <= count(virtual, call), label + ' ' + call);
+			const releases = count(allocated, 'uvm_aot_release') - count(virtual, 'uvm_aot_release');
+			extraCalls += allocated.calls.length - virtual.calls.length;
+			assert.ok(allocated.lines <= virtual.lines + releases, label);
+		}
+		assert.ok(extraCalls <= 0, name + ' added runtime calls');
 	}
 });

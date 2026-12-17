@@ -55,7 +55,7 @@ function OverviewWide(props: Props) {
 				<View style={{ width: 181, height: 172, padding: 14, gap: 7, borderRadius: 14, backgroundColor: '#3b2e43' }}>
 					<Image source={climateIcon} style={{ width: 32, height: 32 }} />
 					<Text style={{ fontSize: 18, fontWeight: 'bold' }}>Climate</Text>
-					<Text style={{ fontSize: 12, color: '#c8b6d0' }}>{props.temperature.value / 10}° inside · {props.eco.value ? 'Eco mode' : 'Comfort mode'}</Text>
+					<Text style={{ fontSize: 12, color: '#c8b6d0' }}>{f32(props.temperature.value) / 10}° inside · {props.eco.value ? 'Eco mode' : 'Comfort mode'}</Text>
 					<Button onClick={() => props.page.value = 4} style={{ width: 153, height: 33, fontSize: 12, padding: 5, borderRadius: 9, backgroundColor: '#604568', color: '#fff5eb' }}>Find your comfort →</Button>
 				</View>
 			</View>

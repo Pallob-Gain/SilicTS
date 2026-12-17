@@ -30,7 +30,7 @@ function checksum(binary) { binary.writeUInt32LE(binary.length - 16, 8); binary.
 
 test('linked filesystem gets board drives independently of GUI and networking', () => {
 	const binary = compile("import {mount} from '@silicts/fs'; await mount('flash');");
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMd'); assert.equal(binary.readUInt16LE(4), 39);
 	const description = inspect(binary), drives = description.application.drives;
 	assert.equal(description.application.display, null);
 	assert.deepEqual(drives, validateHardwareConfig({ target: hosyond, hardwareRequirements: ['drives'] }).drives);

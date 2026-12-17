@@ -28,7 +28,7 @@ function ChargingWide(props: Props) {
 				</View>
 				<View style={{ width: 306, height: 296, padding: 16, borderRadius: 16, gap: 10, alignItems: 'center', backgroundColor: '#68438b' }}>
 					<Text style={{ fontSize: 14, fontWeight: 'bold' }}>{props.charging.value ? 'Charging your next adventure' : props.battery.value === 100 ? 'Ready for the road' : 'Ready when you are'}</Text>
-					<Progress value={props.battery.value} variant="ring" style={{ width: 138, height: 138, color: '#f0d5ff', backgroundColor: '#8c62ad' }} />
+					<Progress value={f32(props.battery.value)} variant="ring" style={{ width: 138, height: 138, color: '#f0d5ff', backgroundColor: '#8c62ad' }} />
 					<Button onClick={() => {
 						if (props.battery.value < 100) props.charging.value = !props.charging.value;
 						console.log(props.charging.value ? 'Charging started' : 'Charging paused or complete');
@@ -37,7 +37,7 @@ function ChargingWide(props: Props) {
 				</View>
 				<View style={{ width: 206, height: 296, padding: 16, borderRadius: 16, gap: 10, backgroundColor: '#34262c' }}>
 					<Text style={{ fontSize: 11, color: '#d4b6c6' }}>THIS SESSION</Text>
-					<Text style={{ fontSize: 28 }}>{props.deliveredWh.value / 1000} kWh</Text>
+					<Text style={{ fontSize: 28 }}>{f32(props.deliveredWh.value) / 1000} kWh</Text>
 					<Text style={{ fontSize: 12, color: '#baa99d' }}>Energy delivered</Text>
 					<Text style={{ fontSize: 25 }}>{props.sessionMinutes.value} min</Text>
 					<Text style={{ fontSize: 12, color: '#baa99d' }}>Simulated charging time</Text>

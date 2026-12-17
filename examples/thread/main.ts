@@ -3,12 +3,12 @@ import { Mutex, Notify, Shared, Signal, SignalQueue, Thread } from '@silicts/thr
 import { scheduler } from '@silicts/system';
 
 async function channels(): Promise<void> {
-	const counter = new Shared<number>(0);
+	const counter = new Shared<int>(0);
 	const mutex = new Mutex();
-	const protectedValue = new Shared<number>(0);
+	const protectedValue = new Shared<int>(0);
 	const started = new Notify();
-	const latest = new Signal<number>();
-	const queue = SignalQueue.create<number>({ capacity: 8 });
+	const latest = new Signal<int>();
+	const queue = SignalQueue.create<int>({ capacity: 8 });
 
 	// Each worker owns ordinary locals. Only these explicit handles share storage.
 	const producer = Thread.spawn(() => {

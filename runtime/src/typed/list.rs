@@ -123,7 +123,6 @@ impl Drop for List {
 
 // Copy a proven homogeneous list under one borrow. Only raw words leave the
 // list, so a packed destination never constructs or dispatches on Value per item.
-#[cfg(not(target_os = "espidf"))]
 pub(crate) fn copy_numeric_words<T>(
     source: &Value,
     slots: impl ExactSizeIterator<Item = T>,
@@ -157,7 +156,6 @@ impl List {
             .get(index)
             .map(|n| Value::Number(f64::from_bits(n.get())))
     }
-    #[cfg(not(target_os = "espidf"))]
     pub(crate) fn search(
         &self,
         range: std::ops::Range<usize>,
@@ -171,7 +169,6 @@ impl List {
 
     // Hold one backing borrow during the scan. No reboxing per element,
     // and no primitive payload is ever accessed via the f64 AOT window.
-    #[cfg(not(target_os = "espidf"))]
     fn find_word(
         &self,
         range: std::ops::Range<usize>,
@@ -306,7 +303,6 @@ impl<'a> PendingPush<'a> {
     pub(crate) fn prepare(receiver: &'a Value, value: &Value) -> Result<Self> {
         match (receiver, value) {
             (Value::List(list), Value::Number(n)) => Ok(Self(list, n.to_bits())),
-            #[cfg(not(target_os = "espidf"))]
             (Value::PrimitiveList(list), item) => {
                 let bits = list.encode(item).ok_or_else(panic::typed_violation)?;
                 Ok(Self(&list.words, bits))
@@ -324,14 +320,12 @@ impl<'a> PendingPush<'a> {
 // Keep the storage kind in the owning slot, outside the shared backing.
 // The two owner types have disjoint APIs. In particular a primitive list
 // cannot be borrowed by a Number-only AOT window, even for forged input.
-#[cfg(not(target_os = "espidf"))]
 #[derive(Clone, Debug)]
 pub(crate) struct PrimitiveList {
     kind: u8,
     words: Rc<List>,
 }
 
-#[cfg(not(target_os = "espidf"))]
 impl PrimitiveList {
     pub(crate) fn new(lists: &mut Lists, exemplar: &Value, len: usize) -> Result<Self> {
         let Value::Primitive(kind @ 1..=9, bits) = exemplar else {
@@ -345,7 +339,6 @@ impl PrimitiveList {
 
     // A checked kind pins the interpretation of every word. Do not expose
     // this backing through the writable Number (f64) window.
-    #[cfg(feature = "machine-preview")]
     pub(crate) fn read_window(&self, kind: u32) -> Option<(*const u64, u32)> {
         if u32::from(self.kind) != kind { return None; }
         let data = self.words.data.borrow();
@@ -588,7 +581,6 @@ mod tests {
             let item = p(kind, raw);
             registry.sequence_set(&list, &at, &item, 0).unwrap();
             check(sequence::read(&alias, &at, false).unwrap());
-            #[cfg(feature = "machine-preview")]
             if let Value::PrimitiveList(data) = &alias {
                 assert_eq!(data.read_window(u32::from(kind) + 256), None);
                 assert_eq!(data.read_window(u32::from(kind) ^ 1), None);

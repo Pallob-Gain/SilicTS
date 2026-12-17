@@ -3,10 +3,10 @@ import { timer } from '@silicts/system';
 
 // Separate helpers keep the direct-call case independent of callable creation.
 function directStep(value: u32): u32 { return value * u32(3) + u32(1); }
-function mapNumber(value: number): number { return value * 3 + 1; }
+function mapNumber(value: int): int { return value * 3 + 1; }
 function mapWord(value: u32): u32 { return value * u32(3) + u32(1); }
 
-function directBenchmark(sample: number): void {
+function directBenchmark(sample: int): void {
 	let checksum: u32 = 0;
 	const started = timer.getMicroseconds();
 	for (let index: u32 = 0; index < u32(200000); index++) checksum += directStep(index);
@@ -14,7 +14,7 @@ function directBenchmark(sample: number): void {
 	console.log('direct-u32', sample, directUs, checksum);
 }
 
-function inlineBenchmark(sample: number): void {
+function inlineBenchmark(sample: int): void {
 	let checksum: u32 = 0;
 	const started = timer.getMicroseconds();
 	for (let index: u32 = 0; index < u32(200000); index++) checksum += index * u32(3) + u32(1);
@@ -22,7 +22,7 @@ function inlineBenchmark(sample: number): void {
 	console.log('inline-u32', sample, inlineUs, checksum);
 }
 
-function numberMapBenchmark(sample: number, numbers: number[]): void {
+function numberMapBenchmark(sample: int, numbers: int[]): void {
 	let numberCheck = 0;
 	const started = timer.getMicroseconds();
 	for (let repeat = 0; repeat < 2; repeat++) {
@@ -33,11 +33,11 @@ function numberMapBenchmark(sample: number, numbers: number[]): void {
 	console.log('map-number', sample, numberMapUs, numberCheck);
 }
 
-function numberLoopBenchmark(sample: number, numbers: number[]): void {
+function numberLoopBenchmark(sample: int, numbers: int[]): void {
 	let manualCheck = 0;
 	const started = timer.getMicroseconds();
 	for (let repeat = 0; repeat < 2; repeat++) {
-		const result: number[] = [];
+		const result: int[] = [];
 		for (let index = 0; index < numbers.length; index++) result[index] = numbers[index] * 3 + 1;
 		manualCheck += result[255];
 	}
@@ -45,7 +45,7 @@ function numberLoopBenchmark(sample: number, numbers: number[]): void {
 	console.log('loop-number', sample, numberLoopUs, manualCheck);
 }
 
-function wordMapBenchmark(sample: number, words: u32[]): void {
+function wordMapBenchmark(sample: int, words: u32[]): void {
 	let wordCheck: u32 = 0;
 	const started = timer.getMicroseconds();
 	for (let repeat = 0; repeat < 2; repeat++) {
@@ -56,7 +56,7 @@ function wordMapBenchmark(sample: number, words: u32[]): void {
 	console.log('map-u32', sample, wordMapUs, wordCheck);
 }
 
-const numbers: number[] = [];
+const numbers: int[] = [];
 const words: u32[] = [];
 for (let index = 0; index < 256; index++) {
 	numbers.push(index);

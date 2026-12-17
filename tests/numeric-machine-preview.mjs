@@ -1,8 +1,8 @@
-// SilicTS opt-in N1 parity probe. Project license not selected.
-// Run after node tools/numeric-codemod.mjs --sdk. Never replace public host binaries.
+// SilicTS UVM39 native parity probe. Project license not selected.
+// Exercise the public toolchain with an isolated Cargo target.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { bindLibrary, prepareNativeBuild } from '../tools/libraries.mjs';
 import { buildHostNatives } from '../tools/native-host.mjs';
@@ -14,7 +14,6 @@ import { buildPrelude, layoutHeader } from '../tools/aot-layout.mjs';
 const root = resolve(import.meta.dirname, '..');
 const preview = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'n1-preview');
 const target = join(preview, 'debug');
-const sdkDirectory = join(root, 'out/n1/sdk');
 const suffix = process.platform === 'win32' ? '.exe' : '';
 const runtime = join(target, 'uvm-runtime' + suffix), emitter = join(target, 'uvm-aot' + suffix);
 const rustc = process.env.RUSTC ?? 'rustc';
@@ -32,10 +31,9 @@ function run(exe, args) {
 	}
 	return result.stdout.trim();
 }
-const messages = run('cargo', ['build','--target-dir',preview,'--locked','--offline','--message-format=json','--features','machine-preview','-p','uvm-runtime','-p','uvm-aot']);
+const messages = run('cargo', ['build','--target-dir',preview,'--locked','--offline','--message-format=json','-p','uvm-runtime','-p','uvm-aot']);
 const native = cargoNativeLinkPaths(messages).flatMap(p => ['-L',p]);
 const triple = /^host: (\S+)/m.exec(run(rustc, ['-vV']))[1];
-assert.ok(existsSync(sdkDirectory), 'Generate the isolated preview SDK first.');
 mkdirSync(join(root, 'out/n1'), { recursive: true });
 const work = mkdtempSync(join(root, 'out/n1/host-'));
 console.log(work);
@@ -285,7 +283,7 @@ base.add(2); derived.value-=2;
 console.log(derived.read(),derived.k,derived instanceof Base);
 `;
 const app = join(work, 'app.uvm'), host = join(work, 'host.rs'), ir = join(work, 'app.ll');
-const options = { fileName: join(work,'main.ts'), numerics: 'machine', sdkDirectory, packageVersion: 39, target: 'desktop' };
+const options = { fileName: join(work,'main.ts'), target: 'desktop' };
 // Resolve the same aliases against each target. This only compiles a package.
 const boardCall = provider => compileSource(`
 	import { exactSize, exactOffset } from '@silicts-libs/${provider}';
@@ -324,7 +322,7 @@ for (const [signature, message] of [['f32\tf64',/native argument/], ['f64\tf32',
 const generate = (...flags) => run(emitter,[app,'--native-registry',linked.registryTsv,'--native-module',linked.registryRust,
 	'--emit-llvm',ir,'--emit-host',host,'--emit-layout',join(work,layoutHeader),'--target-triple',triple,...flags]);
 generate();
-assert.throws(() => run(emitter,[app,'--native-registry',linked.registryTsv,'--native-module',linked.registryRust,'--emit-llvm',join(work,'blocked.ll'),'--emit-registration',join(work,'blocked.rs'),'--fixed-firmware']),/host only/);
+run(emitter,[app,'--native-registry',linked.registryTsv,'--native-module',linked.registryRust,'--emit-llvm',join(work,'fixed.ll'),'--emit-registration',join(work,'fixed.rs'),'--fixed-firmware']);
 const llvm = readFileSync(ir,'utf8');
 const idOf = name => sourceMap.functions.find(fn => fn.name === name).id;
 const fast = (name, fixed) => {

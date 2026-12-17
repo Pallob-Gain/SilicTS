@@ -57,7 +57,7 @@ export class LibraryLanguage {
 	op(fn, operation, values, node, mutable = operation < 32) {
 		this.use(fn, node, mutable);
 		if (values.length > 32) fn.fail(node, 'Library operations support at most 32 arguments');
-		if (this.compiler.packageVersion === 38 && operation === VALUE.NULLISH) {
+		if (operation === VALUE.NULLISH) {
 			const result = fn.register(node);
 			fn.emit(OP.TAG_TEST, result, values[0], (1 << REP.NULL) | (1 << REP.UNDEFINED), node);
 			return result;
@@ -153,7 +153,7 @@ export class LibraryLanguage {
 	// Keep optional properties, known fields, and index signatures permitting
 	// undefined on their usual path. Use the declaration, not a flow narrowing.
 	requiredIndex(node, type) {
-		if (this.compiler.packageVersion !== 38 || node.questionDotToken) return false;
+		if (node.questionDotToken) return false;
 		const checker = this.compiler.checker;
 		const arg = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 		const name = arg ? (ts.isStringLiteralLike(arg) || ts.isNumericLiteral(arg) ? arg.text : undefined) : node.name.text;
@@ -337,7 +337,7 @@ export class LibraryLanguage {
 		this.use(fn,node);
 		const steps=[];let base=node;
 		while(ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base)||ts.isCallExpression(base)||
-			(this.compiler.packageVersion === 38 && ts.isNonNullExpression(base) &&
+			(ts.isNonNullExpression(base) &&
 				(ts.isOptionalChain(base) || (steps.length && ts.isCallExpression(steps[0]))))){
 			if((ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base))&&this.compiler.isNativeHandleType(this.compiler.checker.getNonNullableType(this.compiler.checker.getTypeAtLocation(base.expression))))fn.fail(base,'Optional calls on opaque SDK hardware handles are unsupported');
 			steps.unshift(base);base=base.expression;
@@ -672,7 +672,7 @@ export class LibraryLanguage {
 		if (!assignment) return;
 		const ref = this.compiler.classes?.reference?.(fn, node.left) ?? this.reference(fn, node.left);
 		if (!ref && !compounds.has(kind) && ![k.QuestionQuestionEqualsToken,k.AmpersandAmpersandEqualsToken,k.BarBarEqualsToken].includes(kind)) return;
-		const target = this.compiler.packageVersion === 38 ? unwrapValue(node.left) : node.left;
+		const target = unwrapValue(node.left);
 		const get = () => fn.checkPresent(node.left, ref ? ref.get() : fn.readTarget(target));
 		const set = ref ? ref.set : value => fn.writeTarget(target, value);
 		if ([k.QuestionQuestionEqualsToken,k.AmpersandAmpersandEqualsToken,k.BarBarEqualsToken].includes(kind)) {
@@ -684,7 +684,11 @@ export class LibraryLanguage {
 		const old = kind === k.EqualsToken ? undefined : get(), right = fn.expression(node.right);
 		let result = right;
 		if (compounds.has(kind)) result = this.op(fn, compounds.get(kind), [old, right], node, false);
-		else if (arithmetic.has(kind)) { result = fn.register(node); fn.emit(arithmetic.get(kind), result, old, right); }
+		else if (arithmetic.has(kind)) {
+			const concat = kind === k.PlusEqualsToken && (this.compiler.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.StringLike);
+			result = fn.register(node);
+			fn.emit(arithmetic.get(kind), result, old, concat ? fn.concatOperand(node.right, right) : right);
+		}
 		set(result); return result;
 	}
 	update(fn, node) {
@@ -1079,7 +1083,7 @@ export class LibraryLanguage {
 			return this.typedJson(fn, node, true);
 		if(this.compiler.graph.isNamespaceMember(expression))return;
 		if(ts.isPropertyAccessExpression(expression)&&this.compiler.graph.resolve(this.compiler.checker.getSymbolAtLocation(expression.expression))?.declarations?.some(ts.isSourceFile))return;
-		if (this.compiler.packageVersion === 38 && ts.isNonNullExpression(unwrapValue(node.expression, true))) {
+		if (ts.isNonNullExpression(unwrapValue(node.expression, true))) {
 			// Read and check the callee before evaluating arguments, retaining
 			// the original receiver for a method call, including computed keys.
 			const ref = this.reference(fn, expression);

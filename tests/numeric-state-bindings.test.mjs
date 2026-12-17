@@ -1,4 +1,4 @@
-// SilicTS private UVM39 numeric state and JSX contracts. Project license not yet selected.
+// SilicTS UVM39 numeric state and JSX contracts. Project license not yet selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { decodeOutput } from '../tools/protocol.mjs';

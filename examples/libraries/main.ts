@@ -4,7 +4,7 @@ import { createEmitter } from './event-emitter';
 import { crc16, decodeFrame, encodeFrame } from './protocol';
 import type { Frame } from './protocol';
 
-const check: number[] = [];
+const check: int[] = [];
 const text = '123456789';
 for (let index = 0; index < text.length; index++) check.push(text.charCodeAt(index));
 console.log('CRC-16/CCITT-FALSE:', crc16(check));

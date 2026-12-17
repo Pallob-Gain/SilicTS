@@ -12,7 +12,7 @@ its own collector and asynchronous scheduler.
 
 ## Proving that a collector can be omitted
 
-For verified UVM38 packages the host inspects the full instruction stream,
+For verified UVM39 packages the host inspects the full instruction stream,
 including cold functions and resolved native imports. An eligible program
 can hold scalars, sealed numeric records, dense number lists and binary
 views. A view owns its byte backing and no references to other application

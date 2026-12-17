@@ -6,8 +6,8 @@ let byte: u8 = 255;
 let half: u16 = 65535;
 let word: u32 = 4294967295;
 let wide: u64 = u64('18446744073709551615');
-byte++;
-half++;
+byte = u8.wrap(byte + 1);
+half = u16.wrap(half + 1);
 word++;
 wide++;
 console.log('Unsigned wrap:', byte, half, word, wide);
@@ -16,8 +16,8 @@ let signedByte: i8 = 127;
 let signedHalf: i16 = 32767;
 let signedWord: i32 = 2147483647;
 let signedWide: i64 = i64('9223372036854775807');
-signedByte++;
-signedHalf++;
+signedByte = i8.wrap(signedByte + 1);
+signedHalf = i16.wrap(signedHalf + 1);
 signedWord++;
 signedWide++;
 console.log('Signed wrap:', signedByte, signedHalf, signedWord, signedWide);
@@ -44,7 +44,7 @@ function accumulate(iterations: u32, step: f32): f32 {
 }
 
 // A runtime input keeps this calculation observable when inspecting native code.
-const step = f32((timer.getMicroseconds() % 2 + 1) / 16);
+const step = f32(timer.getMicroseconds() % 2 + 1) / 16;
 const started = timer.getMicroseconds();
 const result = accumulate(u32(100000), step);
 console.log('f32 accumulation:', result, 'elapsed us:', timer.getMicroseconds() - started);

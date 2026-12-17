@@ -314,6 +314,7 @@ function migrate(file, text, report) {
 }
 
 export function previewSdk() {
+	const migrated = fs.readFileSync(path.join(source, 'primitives.d.ts'), 'utf8').includes('type int = i32;');
 	const files = new Map(), report = [];
 	function walk(relative) {
 		const directory = path.join(source, relative);
@@ -322,7 +323,7 @@ export function previewSdk() {
 			if (entry.isDirectory()) walk(file);
 			else if (entry.isFile() && /\.tsx?$/.test(file)) {
 				const text = fs.readFileSync(path.join(source, file), 'utf8');
-				files.set(file, migrate(file, text, report));
+				files.set(file, migrated ? text : migrate(file, text, report));
 			}
 		}
 	}

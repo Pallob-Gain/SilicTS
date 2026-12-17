@@ -2,12 +2,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
-import { aotLoweringArgs, aotLoweringMetadata } from '../tools/aot-lowering.mjs';
+import { buildFirmware } from '../tools/firmware.mjs';
+import { aotLoweringArgs, aotLoweringMetadata, requireCurrentPackage } from '../tools/aot-lowering.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
+
+test('AOT and firmware reject stale package headers before building', async t => {
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'version-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const input = join(dir, 'app.uvm'), output = join(dir, 'device');
+	const current = compileSource('console.log(1);');
+	assert.equal(requireCurrentPackage(current), 39);
+	for (const field of [0, 4, 6]) {
+		const corrupt = Buffer.from(current);
+		corrupt[field] ^= 1;
+		assert.throws(() => requireCurrentPackage(corrupt), /UVM39/);
+	}
+	assert.throws(() => requireCurrentPackage(current.subarray(0, 7)), /UVM39/);
+	const old = Buffer.from(current);
+	old.write('UVMc', 0);
+	old.writeUInt16LE(38, 4);
+	old.writeUInt16LE(38, 6);
+	await writeFile(input, old);
+	await assert.rejects(buildAot({ input, clang: join(dir, 'missing') }, { build: false }), /UVM39.*Rebuild/);
+	for (const mode of ['vm', 'aot'])
+		await assert.rejects(buildFirmware({ input, mode, output }), /UVM39.*Rebuild/);
+	await assert.rejects(access(output), { code: 'ENOENT' });
+});
 
 test('fixed-shape is an explicit host option', () => {
 	assert.equal(parseAot(['app.uvm']).fixedShape, undefined);
@@ -29,14 +54,14 @@ test('legacy lowering is an explicit host switch independent of fixed dispatch',
 });
 
 test('AOT manifest matches emitted ABI, verified package version and legacy selection', () => {
-	for (const [version, legacy, abi] of [[37, false, 8], [37, true, 8], [38, false, 10], [38, true, 8]]) {
+	for (const [version, legacy, abi] of [[37, false, 8], [37, true, 8], [39, false, 10]]) {
 		const llvm = `; AOT ABI ${abi}, program fingerprint 0000000000000000.\n`;
 		assert.deepEqual(aotLoweringMetadata(llvm, version, legacy), { aotAbiVersion: abi, legacyLowering: legacy });
 		assert.throws(() => aotLoweringMetadata(llvm.replace(String(abi), '7'), version, legacy), /Expected AOT ABI/);
 	}
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 38), /Expected AOT ABI 10/);
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 38), /Expected AOT ABI 10/);
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', 38, true), /Expected AOT ABI 8/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 39), /Expected AOT ABI 10/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 39), /Expected AOT ABI 10/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', 39, true), /machine numbers require typed AOT/);
 });
 
 test('fixed native strings preserve aliases, UTF-16 units and reset across slot reuse', { timeout: 240000 }, async t => {
@@ -63,11 +88,11 @@ test('fixed native strings preserve aliases, UTF-16 units and reset across slot 
 		}
 		console.log(keep, result.length, result === prefix, result === keep);
 		let numberText = '';
-		for (let i = 0; i < 8; ++i) numberText = 'n=' + (i / 2);
+		for (let i = 0; i < 8; ++i) numberText = 'n=' + (i / 2.0);
 		console.log(numberText);
 	`;
-	await writeFile(input, compileSource(source, { fileName: join(dir, 'app.ts'), target: 'desktop', packageVersion: 38 }));
-	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true });
+	await writeFile(input, compileSource(source, { fileName: join(dir, 'app.ts'), target: 'desktop' }));
+	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const ir = await readFile(emitIr, 'utf8');
 	assert.match(ir, /call i32 @uvm_str_add\(/);
 	assert.match(ir, /call i32 @uvm_str_store\(/);
@@ -111,8 +136,8 @@ test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { t
 		render(App, { display });
 		console.log('ready');
 	`;
-	await writeFile(input, compileSource(source, { fileName: join(directory, 'app.tsx'), target: 'desktop', packageVersion: 38 }));
-	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true });
+	await writeFile(input, compileSource(source, { fileName: join(directory, 'app.tsx'), target: 'desktop' }));
+	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	assert.equal(app.manifest.nativeDispatch, 'fast-only');
 	assert.equal(app.manifest.aotAbiVersion, 10);
 	assert.equal(app.manifest.legacyLowering, false);

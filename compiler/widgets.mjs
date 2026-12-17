@@ -70,7 +70,7 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 			if (!value && name === 'enabled') { compiler.constantPropertyBinding(attribute, id, 2, true); continue; }
 			if (!value) compiler.fail(attribute, `${name} requires an expression`);
 			const binding = name === 'enabled' ? { id: 2, type: 'boolean' } : definition.binding;
-			compiler.propertyBinding(compiler.packageVersion === 38 ? input : value, id, binding.id, binding.type);
+			compiler.propertyBinding(input, id, binding.id, binding.type);
 			if (binding.type === 'chart') chartData = value;
 		} else if (name === 'onChange' && definition.event) {
 			if (!value) compiler.fail(attribute, 'onChange requires an arrow callback');

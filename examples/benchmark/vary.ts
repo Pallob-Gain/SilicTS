@@ -5,18 +5,18 @@ import { timer } from '@silicts/system';
 
 let round = 0;
 
-function report(name: string, elapsed: number, operations: number, check: number): void {
-	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(elapsed * 1000 / operations) / 1000);
+function report(name: string, elapsed: i64, operations: int, check: int): void {
+	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(f64(elapsed) * 1000 / operations) / f64(1000));
 	console.log('CHECK ' + round + ' ' + name + ' ' + check);
 }
 
-function stackTest(depth: number): void {
-	const stack: number[] = [];
+function stackTest(depth: int): void {
+	const stack: int[] = [];
 	for (let i = 0; i < depth; i++) stack.push(-1 - i);
 	stack.push(0);
 	stack.pop();
 
-	let sum = 0;
+	let sum: int = 0;
 	const start = timer.getMicroseconds();
 	for (let i = 0; i < 1024; i++) {
 		stack.push((i * 7) ^ round);
@@ -30,7 +30,7 @@ function stackTest(depth: number): void {
 	report('array-push-pop-vary', elapsed, 1024, sum + depth);
 }
 
-function stringTest(phase: number): void {
+function stringTest(phase: int): void {
 	// Construct each message at runtime so equal strings need content comparison.
 	const prefix = ['sta', 'sta', 'con', 'lo', 'stat', 'conf', 'c', 'i'];
 	const suffix = ['tus', 'tut', 'fig', 'g', 'us', 'ig', 'onfig', 'd'];
@@ -48,7 +48,7 @@ function stringTest(phase: number): void {
 	report('string-equals-vary', elapsed, 1024, hits);
 }
 
-function clockTest(budget: number): void {
+function clockTest(budget: int): void {
 	let n = 0;
 	const start = timer.getMicroseconds();
 	while (timer.getMicroseconds() - start < budget) n++;
@@ -58,11 +58,11 @@ function clockTest(budget: number): void {
 	report('clock-read-vary', elapsed, n + 1, budget);
 }
 
-function mapTest(size: number): void {
-	const map = new Map<number, number>();
+function mapTest(size: int): void {
+	const map = new Map<int, int>();
 	for (let i = 0; i < size; i++) map.set(i, i + round);
 	const passes = 512 / size;
-	let sum = 0;
+	let sum: int = 0;
 	const start = timer.getMicroseconds();
 	for (let p = 0; p < passes; p++) {
 		for (const [key, value] of map) sum += key + value;
@@ -72,13 +72,13 @@ function mapTest(size: number): void {
 	report('map-for-of-vary', elapsed, 512, sum);
 }
 
-function* sequence(limit: number): Generator<number, void, undefined> {
+function* sequence(limit: int): Generator<int, void, undefined> {
 	for (let i = 0; i < limit; i++) yield i;
 }
 
-function generatorTest(limit: number): void {
+function generatorTest(limit: int): void {
 	const passes = 512 / limit;
-	let sum = 0;
+	let sum: int = 0;
 	const start = timer.getMicroseconds();
 	for (let p = 0; p < passes; p++) {
 		for (const value of sequence(limit)) sum += value;

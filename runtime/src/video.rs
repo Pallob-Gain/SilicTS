@@ -201,11 +201,11 @@ mod surface {
                     return Err("Invalid bounded JPEG marker search".into());
                 }
                 let offset = start as usize;
-                Ok(Value::Number(
+                Ok(Value::from(
                     bytes.as_ref()[offset..]
                         .iter()
                         .position(|byte| *byte == 255)
-                        .map_or(-1.0, |found| (offset + found) as f64),
+                        .map_or(-1, |found| (offset + found) as i32),
                 ))
             }
             Operation::Acquire => {

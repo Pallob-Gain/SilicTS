@@ -10,7 +10,18 @@ import { INTEGER_LOOP_MARKERS, formatLoopReport, integerLoopArgs, integerLoopsEn
 	stripLlvmDebug, validateFirmwareIntegerLoops, validateIntegerLoopIr } from '../tools/aot-integer-loops.mjs';
 import { firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount } from '../tools/firmware-features.mjs';
 import { verifyIntegerLoops } from '../tools/verify-firmware.mjs';
-import { valueFixture } from './integer-loop-fixtures.mjs';
+import { buildPrelude, layoutHeader } from '../tools/aot-layout.mjs';
+
+// UVM39 lowers the loop directly at i32 width. Its counter never needs
+// a second copy or a runtime test for binary64 integrality.
+const valueFixture = `
+function sum(count: i32): i32 {
+    let total = 0;
+    for (let index = 0; index < count; index++) total += index;
+    return total;
+}
+console.log(sum(100));
+`;
 
 const header = `; uVM LLVM AOT output. Project license not yet selected.
 ; AOT ABI 10, program fingerprint 0123456789abcdef.
@@ -263,11 +274,8 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	await writeFile(bindings, '');
 	const run = (...args) => spawnSync(emitter, [input, '--emit-llvm', llvm, ...args], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	const flag = '--no-instruction-count';
-	await writeFile(input, compileSource('console.log(42);', { fileName: join(dir, 'old.ts'), packageVersion: 37 }));
-	const untyped = run('--fixed-shape', flag);
-	assert.equal(untyped.status, 1);
-	assert.match(untyped.stderr, /requires typed ABI v10/);
-	await writeFile(input, compileSource(valueFixture, { fileName: join(dir, 'values.ts'), packageVersion: 38 }));
+	assert.throws(() => compileSource('console.log(42);', { packageVersion: 38 }), /Package version must be 39/);
+	await writeFile(input, compileSource(valueFixture, { fileName: join(dir, 'values.ts') }));
 	for (const args of [[], ['--fixed-shape', '--legacy-lowering'], ['--fixed-shape', '--emit-host', join(dir, 'host.rs')], ['--fixed-shape', flag]]) {
 		const rejected = run(flag, ...args);
 		assert.equal(rejected.status, 1);
@@ -280,7 +288,7 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	const manifest = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false, consoleInput: false };
 	const turn = firmwareManifestOwnerTurn(manifest);
 	const report = join(dir, 'application.loops.json');
-	const built = run('--emit-registration', registration, '--fixed-firmware', ...firmwareInstructionCountArgs(turn),
+	const built = run('--emit-registration', registration, '--fixed-firmware', '--emit-layout', join(dir, layoutHeader), ...firmwareInstructionCountArgs(turn),
 		...integerLoopArgs({ report, fixed: true }), '--target-triple', 'xtensa-esp-elf', '--native-registry', registry, '--native-module', bindings);
 	assert.equal(built.status, 0, built.stderr);
 	const ir = await readFile(llvm, 'utf8');
@@ -288,13 +296,15 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	assert.match(ir, /ptr %left\b/);
 	assert.doesNotMatch(ir, /@uvm_aot_account\b|ptr %pending\b/);
 	manifest.integerLoops = integerLoopSummary(readLoopReport(await readFile(report, 'utf8'), { llvm: ir, enabled: true }));
-	assert.ok((await verifyIntegerLoops(dir, manifest)).versionedFunctions > 0);
+	manifest.nativeLayout = (await buildPrelude(dir, () => {})).nativeLayout;
+	assert.equal((await verifyIntegerLoops(dir, manifest)).versionedFunctions, 0);
+	assert.match(ir, /%primitive_\d+ = add i32 /);
 	await assert.rejects(verifyIntegerLoops(dir, { ...manifest, consoleInput: true }), /application\.ll differs/);
 });
 
 // verify-firmware re-emits the verified package with the recorded options and
-// requires the linked IR and report to equal it byte for byte. The tampers
-// below pass the textual checks alone (EFF-2..4); a missing record fails (EFF-1).
+// requires the linked IR and report to equal it byte for byte. Modified IR
+// and reports can still have a valid header and unchanged summary.
 test('firmware verification re-emits the package and rejects tampered IR, reports and missing records', async t => {
 	const emitter = firmwareEmitter(t);
 	if (!emitter) return;
@@ -302,55 +312,46 @@ test('firmware verification re-emits the package and rejects tampered IR, report
 	const dir = await mkdtemp(resolve('out', 'integer-loops-verify-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const packaged = join(dir, 'application.uvm');
-	await writeFile(packaged, compileSource(valueFixture, { fileName: join(dir, 'values.ts'), packageVersion: 38 }));
+	await writeFile(packaged, compileSource(valueFixture, { fileName: join(dir, 'values.ts') }));
 	await mkdir(join(dir, 'native'));
 	await writeFile(join(dir, 'native/native-registry.tsv'), '');
 	await writeFile(join(dir, 'native/native-registry.rs'), '');
 	const result = spawnSync(emitter, [packaged, '--emit-llvm', join(dir, 'application.ll'), '--emit-registration', join(dir, 'application.rs'),
-		'--fixed-firmware', '--emit-fixed-image', join(dir, 'application.fixed'), ...integerLoopArgs({ report: join(dir, 'application.loops.json'), fixed: true }),
+		'--fixed-firmware', '--emit-layout', join(dir, layoutHeader), '--emit-fixed-image', join(dir, 'application.fixed'), ...integerLoopArgs({ report: join(dir, 'application.loops.json'), fixed: true }),
 		'--target-triple', 'xtensa-esp-elf', '--native-registry', join(dir, 'native/native-registry.tsv'), '--native-module', join(dir, 'native/native-registry.rs')],
 	{ encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	assert.equal(result.status, 0, result.stderr);
 	const llvm = await readFile(join(dir, 'application.ll'), 'utf8'), text = await readFile(join(dir, 'application.loops.json'), 'utf8');
 	validateFirmwareInstructionCount({ instructionCount: true }, llvm, await readFile(join(dir, 'application.rs'), 'utf8'));
 	const parsed = readLoopReport(text, { llvm, enabled: true });
-	const manifest = { integerLoops: integerLoopSummary(parsed) };
-	assert.ok(manifest.integerLoops.guarded > 0);
+	const manifest = { integerLoops: integerLoopSummary(parsed), nativeLayout: (await buildPrelude(dir, () => {})).nativeLayout };
+	assert.equal(manifest.integerLoops.duplicatedInstructions, 0);
 	const verified = await verifyIntegerLoops(dir, manifest);
-	assert.ok(verified.versionedFunctions > 0);
+	assert.equal(verified.versionedFunctions, 0);
 
 	// EFF-1: the record is mandatory, and markers without one are rejected.
 	await assert.rejects(verifyIntegerLoops(dir, {}), /requires an integerLoops record/);
-	assert.ok(INTEGER_LOOP_MARKERS.test(llvm));
-	assert.throws(() => validateFirmwareIntegerLoops(undefined, { llvm }), /without an integerLoops record/);
-	assert.equal(validateFirmwareIntegerLoops(undefined, { llvm: llvm.replace(/ng1_|%ng1_s/g, 'x') }), undefined);
+	assert.ok(!INTEGER_LOOP_MARKERS.test(llvm));
+	const marked = guarded().replaceAll('%sum_12_int', '%ng1_s5_1');
+	assert.throws(() => validateFirmwareIntegerLoops(undefined, { llvm: marked }), /without an integerLoops record/);
+	assert.equal(validateFirmwareIntegerLoops(undefined, { llvm }), undefined);
 
-	// EFF-2/3: a guard forced true still passes the textual checks.
-	const forced = llvm.replace(/br i1 %ng1_ok\d+_\d+, label %ng1_init_/, 'br i1 true, label %ng1_init_');
+	// EFF-2/3: substituting subtraction keeps valid IR but changes semantics.
+	const forced = llvm.replace(/(%primitive_\d+ = )add i32 /, '$1sub i32 ');
 	assert.notEqual(forced, llvm);
-	const control = await verifyControl(emitter, dir);
-	assert.doesNotThrow(() => validateIntegerLoopIr({ llvm: forced, control, report: parsed }));
+	assert.doesNotThrow(() => readLoopReport(text, { llvm: forced, enabled: true }));
 	await writeFile(join(dir, 'application.ll'), forced);
 	await assert.rejects(verifyIntegerLoops(dir, manifest), /application\.ll differs/);
 	await writeFile(join(dir, 'application.ll'), llvm);
 
-	// EFF-4: an edited guard field keeps the summary and the report's own checks.
+	// EFF-4: editing a function name preserves the summary and report format.
 	const edited = JSON.parse(text);
-	const nest = edited.functions.flatMap(fn => fn.nests).find(item => item.class === 'guarded' && item.guard.length);
-	nest.guard = nest.guard.slice(1);
+	edited.functions.find(fn => fn.name === 'sum').name = 'other';
 	const tampered = JSON.stringify(edited, null, '\t') + '\n';
 	assert.deepEqual(integerLoopSummary(readLoopReport(tampered, { llvm, enabled: true })), manifest.integerLoops);
 	await writeFile(join(dir, 'application.loops.json'), tampered);
 	await assert.rejects(verifyIntegerLoops(dir, manifest), /application\.loops\.json differs/);
 });
-
-async function verifyControl(emitter, dir) {
-	const control = join(dir, 'control.ll');
-	const result = spawnSync(emitter, [join(dir, 'application.uvm'), '--emit-llvm', control, '--emit-registration', join(dir, 'control.rs'), '--fixed-firmware', '--no-integer-loops',
-		'--target-triple', 'xtensa-esp-elf', '--native-registry', join(dir, 'native/native-registry.tsv'), '--native-module', join(dir, 'native/native-registry.rs')], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
-	assert.equal(result.status, 0, result.stderr);
-	return readFile(control, 'utf8');
-}
 
 test('an integer shadow may replace only its matching binary64 indexed read', () => {
 	for (const helper of ['view_read', 'dataview_get', 'sequence_read']) {

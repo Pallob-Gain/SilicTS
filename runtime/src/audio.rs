@@ -1,5 +1,5 @@
 // SilicTS bounded PCM audio contracts. Project license not selected.
-use crate::native::Type::{Boolean, Buffer, Data, Handle, Number, Void};
+use crate::native::Type::{Boolean, Buffer, Data, Handle, Number, Primitive, Void};
 use crate::native_async::Binding;
 use crate::{add_string_storage, Reader, Result};
 
@@ -20,7 +20,7 @@ pub static BINDINGS: &[Binding] = &[
     binding!(
         "silicts.audio.encoded.write",
         [Handle, Buffer, Number],
-        Number
+        Primitive(6)
     ),
     binding!("silicts.audio.encoded.finish", [Handle, Number], Void),
     // Typed decoder status; the JSON-text version 1 is gone.
@@ -33,7 +33,7 @@ pub static BINDINGS: &[Binding] = &[
     binding!("silicts.audio.encoded.pause", [Handle, Boolean], Void),
     binding!("silicts.audio.open", [Number, Number, Number], Handle),
     binding!("silicts.audio.read", [Handle, Number, Number], Buffer),
-    binding!("silicts.audio.write", [Handle, Buffer, Number], Number),
+    binding!("silicts.audio.write", [Handle, Buffer, Number], Primitive(6)),
     binding!("silicts.audio.volume", [Handle, Number], Void),
     binding!("silicts.audio.gain", [Handle, Number], Void),
     binding!("silicts.audio.close", [Handle], Void),
@@ -59,28 +59,29 @@ pub struct DecoderInfo {
 impl DecoderInfo {
     pub fn metadata(self) -> crate::native_async::OwnedData {
         use crate::native_async::OwnedData as D;
+        // Both adapters restrict channels to 0..=2 and levels to 0..=100.
         D::Object(vec![
             ("state".into(), D::String(self.state.into())),
-            ("sampleRate".into(), D::Number(self.sample_rate as f64)),
-            ("channels".into(), D::Number(self.channels as f64)),
-            ("encodedBytes".into(), D::Number(self.encoded_bytes as f64)),
+            ("sampleRate".into(), D::U32(self.sample_rate)),
+            ("channels".into(), D::U8(self.channels as u8)),
+            ("encodedBytes".into(), D::U64(self.encoded_bytes)),
             (
                 "decodedFrames".into(),
-                D::Number(self.decoded_frames as f64),
+                D::U64(self.decoded_frames),
             ),
-            ("playedFrames".into(), D::Number(self.played_frames as f64)),
+            ("playedFrames".into(), D::U64(self.played_frames)),
             (
                 "bufferedBytes".into(),
-                D::Number(self.buffered_bytes as f64),
+                D::U32(self.buffered_bytes),
             ),
-            ("underruns".into(), D::Number(self.underruns as f64)),
-            ("stackFree".into(), D::Number(self.stack_free as f64)),
+            ("underruns".into(), D::U32(self.underruns)),
+            ("stackFree".into(), D::U32(self.stack_free)),
             (
                 "levels".into(),
                 D::Array(
                     self.levels
                         .into_iter()
-                        .map(|n| D::Number(n as f64))
+                        .map(|n| D::U8(n as u8))
                         .collect(),
                 ),
             ),

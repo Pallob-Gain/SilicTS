@@ -46,11 +46,11 @@ export interface Ear {
 	/** Ear to owner: news and sounds, each sound followed by its PCM pieces. */
 	news: SignalQueue<Buffer>;
 	/** Messages the ear has put on `news`, so the owner pops only what is there. */
-	posted: Shared<number>;
+	posted: Shared<int>;
 	/** Owner side: `posted` when last read, messages taken, and blocks dropped while the ear was behind. */
-	known: number;
-	taken: number;
-	dropped: number;
+	known: int;
+	taken: int;
+	dropped: int;
 	/** True when no thread could be started for the ear. */
 	failed: boolean;
 }
@@ -63,7 +63,7 @@ export interface Ear {
 export function startEar(): Ear {
 	const heard = SignalQueue.create<Buffer>({ capacity: HEARD_SLOTS });
 	const news = SignalQueue.create<Buffer>({ capacity: NEWS_SLOTS });
-	const posted = new Shared<number>(0);
+	const posted = new Shared<int>(0);
 	const ear: Ear = { heard, news, posted, known: 0, taken: 0, dropped: 0, failed: false };
 	supervise(ear);
 	return ear;
@@ -92,17 +92,17 @@ async function supervise(ear: Ear): Promise<void> {
 /** The ear's own state; it never leaves the worker. */
 interface Hearing {
 	news: SignalQueue<Buffer>;
-	posted: Shared<number>;
-	count: number;
+	posted: Shared<int>;
+	count: int;
 	recorder: Recorder;
 	/** False from handing over a take until the owner asks it to listen again. */
 	listening: boolean;
 	/** Loudness last reported, in quarters; -1 before the first report of a take. */
-	level: number;
+	level: int;
 }
 
 /** Worker entry. */
-function serve(heard: SignalQueue<Buffer>, news: SignalQueue<Buffer>, posted: Shared<number>): void {
+function serve(heard: SignalQueue<Buffer>, news: SignalQueue<Buffer>, posted: Shared<int>): void {
 	const hearing: Hearing = { news, posted, count: 0, recorder: createRecorder(), listening: false, level: -1 };
 	try {
 		const giggle = giggleSound(LISTEN_RATE);
@@ -130,10 +130,10 @@ function post(hearing: Hearing, message: Buffer): void {
 	hearing.posted.write(hearing.count);
 }
 
-function notice(hearing: Hearing, kind: number, value: number): void {
+function notice(hearing: Hearing, kind: int, value: int): void {
 	const message = Buffer.alloc(2);
-	message[0] = kind;
-	message[1] = value;
+	message[0] = u8(kind);
+	message[1] = u8(value);
 	post(hearing, message);
 }
 
@@ -153,7 +153,7 @@ function analyze(hearing: Hearing, block: Buffer): void {
 		}
 	}
 	if (!recorder.recording) return;
-	const level = Math.round(voiceLevel(recorder) * 4);
+	const level = int(Math.round(voiceLevel(recorder) * 4));
 	if (level !== hearing.level) {
 		hearing.level = level;
 		notice(hearing, SPEECH_LEVEL, level);
@@ -164,25 +164,25 @@ function analyze(hearing: Hearing, block: Buffer): void {
 function handOver(hearing: Hearing): void {
 	const recorder = hearing.recorder;
 	const bytes = recorder.keep - recorder.keep % 2;
-	postHeader(hearing, TAKE, bytes, recorder.levels, Math.ceil(bytes / CHUNK_BYTES), gainFor(recorder.peak), boostFor(recorder.peak));
+	postHeader(hearing, TAKE, bytes, recorder.levels, (bytes + CHUNK_BYTES - 1) / CHUNK_BYTES, gainFor(recorder.peak), boostFor(recorder.peak));
 	postPieces(hearing, recorder.take, bytes);
 	hearing.listening = false;
 	rearm(recorder);
 }
 
-function postHeader(hearing: Hearing, kind: number, bytes: number, levels: Float32Array | null, chunks: number, gain: number, boost: number): void {
+function postHeader(hearing: Hearing, kind: int, bytes: int, levels: Float32Array | null, chunks: int, gain: f32, boost: int): void {
 	const header = Buffer.alloc(SOUND_HEADER + chunks);
-	header[0] = kind;
-	header[1] = boost;
-	header.writeUInt16LE(chunks, 2);
-	header.writeUInt32LE(bytes, 4);
+	header[0] = u8(kind);
+	header[1] = u8(boost);
+	header.writeUInt16LE(u16(chunks), 2);
+	header.writeUInt32LE(u32(bytes), 4);
 	if (levels !== null) {
-		for (let chunk = 0; chunk < chunks; chunk++) header[SOUND_HEADER + chunk] = mouthFor(levels[chunk], gain);
+		for (let chunk = 0; chunk < chunks; chunk++) header[SOUND_HEADER + chunk] = u8(mouthFor(levels[chunk], gain));
 	}
 	post(hearing, header);
 }
 
-function postPieces(hearing: Hearing, pcm: Buffer, bytes: number): void {
+function postPieces(hearing: Hearing, pcm: Buffer, bytes: int): void {
 	for (let sent = 0; sent < bytes; sent += BLOCK_BYTES) {
 		post(hearing, pcm.subarray(sent, sent + BLOCK_BYTES < bytes ? sent + BLOCK_BYTES : bytes));
 	}
@@ -212,12 +212,12 @@ export function nextNews(ear: Ear): Buffer | null {
 	return ear.news.pop(0);
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: int): Promise<void> {
 	return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
 /** Owner side: wait for the next message, such as a sound's next piece. Polling keeps the face and touch running. */
-export async function awaitNews(ear: Ear, stallMicros: number): Promise<Buffer> {
+export async function awaitNews(ear: Ear, stallMicros: int): Promise<Buffer> {
 	const began = timer.getMicroseconds();
 	while (true) {
 		const news = nextNews(ear);

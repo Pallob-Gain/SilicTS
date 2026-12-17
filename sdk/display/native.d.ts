@@ -5,4 +5,4 @@ import type { Display, DisplayOptions } from './types';
 export function createDisplay(options?: DisplayOptions): Display;
 
 /** Set the mounted display's backlight percentage (0..100); unsupported hardware fails explicitly. */
-export function setBrightness(percent: number): void;
+export function setBrightness(percent: f32): void;

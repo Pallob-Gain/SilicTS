@@ -4,20 +4,20 @@ import { nonNegative, registered, traced } from './decorators';
 
 @registered
 export class Meter {
-	#reading = 0;
-	@nonNegative accessor offset = 0;
-	get reading(): number { return this.#reading + this.offset; }
-	set reading(value: number) { this.#reading = value - this.offset; }
+	#reading: int = 0;
+	@nonNegative accessor offset: int = 0;
+	get reading(): int { return this.#reading + this.offset; }
+	set reading(value: int) { this.#reading = value - this.offset; }
 
 	@traced
-	add(delta: number): number {
+	add(delta: int): int {
 		this.#reading += delta;
 		return this.reading;
 	}
-	reader(): () => number { return () => this.reading; }
+	reader(): () => int { return () => this.reading; }
 }
 
 export class ScaledMeter extends Meter {
-	constructor(public scale: number = 2) { super(); }
-	override add(delta: number): number { return super.add(delta * this.scale); }
+	constructor(public scale: int = 2) { super(); }
+	override add(delta: int): int { return super.add(delta * this.scale); }
 }

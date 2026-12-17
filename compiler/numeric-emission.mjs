@@ -1,6 +1,4 @@
-// SilicTS internal UVM39 scalar lowering. Project license not selected.
-// Keep this path separate from the public UVM38 emitter until execution,
-// native bindings and the migrated SDK agree on the machine representation.
+// SilicTS UVM39 scalar lowering. Project license not selected.
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 import { closedCalls } from './closed-calls.mjs';
@@ -84,6 +82,14 @@ export class NumericEmission {
 	}
 	kind(type) { return scalars.indexOf(machineType(type, this.pointer)); }
 
+	// Board configuration has already been validated. Use the same
+	// representation as the SDK getter, including when read in a module.
+	configuration(fn, node, value) {
+		const type = this.report.kinds.get(node);
+		if (typeof value !== 'number' || !type) return fn.loadConstant(value, node);
+		return load(fn, node, this.kind(type), isFloat(type) ? value : BigInt(value));
+	}
+
 	// A scalar state has no startup expression. Apply the same checked
 	// conversion as an ordinary source literal when encoding its initial slot.
 	stateLiteral(node) {
@@ -149,6 +155,10 @@ export class NumericEmission {
 	}
 
 	explicit(fn, node, arg, to, mode) {
+		// A valid decimal string has the same once-rounded f32 value as
+		// its literal spelling. Leave invalid inputs to the runtime error path.
+		if (to === 'f32' && ts.isStringLiteral(arg) && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(arg.text.trim()))
+			return fn.loadConstant(fn.compiler.primitiveLanguage.constantValue(arg, 9), node);
 		const constant = this.report.constant(arg);
 		if (constant) {
 			if (isFloat(to)) return load(fn, node, this.kind(to), convertConstant(constant, to, this.pointer).value);
@@ -465,6 +475,9 @@ export class NumericEmission {
 				}
 			}
 		}
+		// A comparison has a boolean result, but its operands still have
+		// machine kinds. Never erase its parentheses before dispatching it.
+		if (ts.isParenthesizedExpression(node)) return fn.expression(node.expression);
 		if (!kind) return;
 		if (ts.isBinaryExpression(node)) {
 			const op = ts.tokenToString(node.operatorToken.kind);
@@ -479,7 +492,6 @@ export class NumericEmission {
 					return this.extremum(fn, node, kind, callee.name.text === 'min' ? M.MIN : M.MAX);
 			}
 		}
-		if (ts.isParenthesizedExpression(node)) return fn.expression(node.expression);
 		if (ts.isConditionalExpression(node)) {
 			const result = fn.register(node);
 			const branch = fn.emit(OP.JUMP_FALSE, fn.condition(node.condition));

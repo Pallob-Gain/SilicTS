@@ -21,7 +21,7 @@ function textBuffers(): void {
 function sharedViews(): void {
 	const storage = new ArrayBuffer(8);
 	const bytes = new Uint8Array(storage);
-	for (let i = 0; i < bytes.length; i++) bytes[i] = i + 1;
+	for (let i = 0; i < bytes.length; i++) bytes[i] = u8(i + 1);
 	const view = bytes.subarray(2, 6);
 	const copy = bytes.slice(2, 6);
 	view[0] = 99;
@@ -36,10 +36,10 @@ function sharedViews(): void {
 }
 
 function smallIntegerArrays(): void {
-	const signed8 = new Int8Array([-1, 127, 128]);
+	const signed8 = new Int8Array([-1, 127, i8.wrap(128)]);
 	const clamped = new Uint8ClampedArray([-5, 2.5, 3.5, 300]);
-	const signed16 = new Int16Array([-1234, 32768]);
-	const unsigned16 = new Uint16Array([65535, 65536]);
+	const signed16 = new Int16Array([-1234, i16.wrap(32768)]);
+	const unsigned16 = new Uint16Array([65535, u16.wrap(65536)]);
 	console.log('Int8:', signed8[0], signed8[1], signed8[2]);
 	console.log('Clamped:', clamped[0], clamped[1], clamped[2], clamped[3]);
 	console.log('Int16:', signed16[0], signed16[1]);
@@ -48,7 +48,7 @@ function smallIntegerArrays(): void {
 
 function wideNumericArrays(): void {
 	const signed32 = new Int32Array([-2147483648, 2147483647]);
-	const unsigned32 = new Uint32Array([4294967295, 4294967296]);
+	const unsigned32 = new Uint32Array([4294967295, u32.wrap(4294967296)]);
 	const float32 = new Float32Array([1.25, 2.5]);
 	const float64 = new Float64Array([3.141592653589793]);
 	console.log('Int32:', signed32[0], signed32[1]);

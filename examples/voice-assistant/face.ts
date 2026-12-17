@@ -25,18 +25,18 @@ export const SLEEPY = 5;
 
 export interface Pose {
 	/** One of the moods above, set by the voice loop. */
-	mood: number;
+	mood: int;
 	/** Loudness heard while recording, 0..1 in quarters. */
-	level: number;
+	level: f32;
 	/** Mouth opening, 0..255, for each 32 ms chunk of the reply, filled as the reply streams in. */
 	envelope: Buffer | null;
 	/** Valid entries of `envelope`. */
-	blocks: number;
+	blocks: int;
 	/**
 	 * Monotonic microseconds when the reply's first byte played, or would have
 	 * if it had never paused; zero while not speaking.
 	 */
-	started: number;
+	started: i64;
 }
 
 // Module objects come from factories: startup keeps only their references.
@@ -48,25 +48,25 @@ export const pose = createPose();
 interface Motion {
 	context: CanvasRenderingContext2D | null;
 	/** The mood the face was last arranged for; -1 before the first frame. */
-	mood: number;
-	tick: number;
-	seed: number;
-	lookX: number;
-	lookY: number;
-	targetX: number;
-	targetY: number;
-	nextLook: number;
+	mood: int;
+	tick: int;
+	seed: i64;
+	lookX: f32;
+	lookY: f32;
+	targetX: f32;
+	targetY: f32;
+	nextLook: int;
 	/** Remaining blink frames: 3 half-closed, 2 closed, 1 half-closed. */
-	blink: number;
-	nextBlink: number;
+	blink: int;
+	nextBlink: int;
 	/** Mouth opening while talking, 0..1. */
-	mouth: number;
+	mouth: f32;
 	/** Reply being lip-synced and its last chunk already seen. */
-	reply: number;
-	seen: number;
+	reply: i64;
+	seen: int;
 	/** Keys of the eyes and the mouth on screen; -1 forces a redraw. */
-	eyes: number;
-	lips: number;
+	eyes: f32;
+	lips: f32;
 	/** True while the fill colour is the cyan of the eyes and mouth. */
 	cyan: boolean;
 }
@@ -132,7 +132,7 @@ function tick(): void {
 }
 
 /** A new mood looks in its own direction at once; only idle glances ease. */
-function arrange(mood: number): void {
+function arrange(mood: int): void {
 	motion.mood = mood;
 	motion.targetX = mood === THINKING ? 13 : 0;
 	motion.targetY = mood === HEARING ? -4 : mood === THINKING ? -9 : mood === SLEEPY ? 6 : 0;
@@ -143,14 +143,14 @@ function arrange(mood: number): void {
 }
 
 /** Park-Miller random numbers in 0..1 pick when and where to glance and blink. */
-function random(): number {
+function random(): f32 {
 	motion.seed = (motion.seed * 16807) % 2147483647;
-	return motion.seed / 2147483647;
+	return f32(motion.seed >> 7) / 16777216;
 }
 
 /** Look somewhere for 1.4 to 4.3 seconds, often back to the middle. */
 function glance(): void {
-	motion.nextLook = motion.tick + 18 + Math.floor(random() * 36);
+	motion.nextLook = motion.tick + 18 + int.trunc(random() * 36);
 	const centre = random() < 0.4;
 	motion.targetX = centre ? 0 : Math.round((random() * 2 - 1) * 14);
 	motion.targetY = centre ? 0 : Math.round((random() * 2 - 1) * 7);
@@ -160,7 +160,7 @@ function glance(): void {
 function blink(): void {
 	if (motion.blink === 0) {
 		motion.blink = 3;
-		motion.nextBlink = motion.tick + 30 + Math.floor(random() * 45);
+		motion.nextBlink = motion.tick + 30 + int.trunc(random() * 45);
 	} else {
 		motion.blink--;
 		if (motion.blink === 0 && random() < 0.2) motion.nextBlink = motion.tick + 3;
@@ -176,14 +176,14 @@ function follow(): void {
 }
 
 /** Mouth opening for the reply, 0..1: the loudest chunk played since the last frame. */
-function lipLevel(): number {
+function lipLevel(): f32 {
 	const envelope = pose.envelope;
 	if (pose.started === 0 || envelope === null) return 0;
 	if (motion.reply !== pose.started) {
 		motion.reply = pose.started;
 		motion.seen = -1;
 	}
-	const chunk = Math.floor((timer.getMicroseconds() - pose.started) / CHUNK_MICROS);
+	const chunk = int((timer.getMicroseconds() - pose.started) / CHUNK_MICROS);
 	if (chunk < 0 || chunk >= pose.blocks || chunk >= envelope.length) return 0;
 	// At most the last eight chunks; the current one when no new chunk started.
 	const first = chunk - motion.seen > 8 ? chunk - 8 : motion.seen < chunk ? motion.seen + 1 : chunk;
@@ -192,22 +192,22 @@ function lipLevel(): number {
 		if (envelope[index] > loudest) loudest = envelope[index];
 	}
 	motion.seen = chunk;
-	return loudest / 255;
+	return f32(loudest) / 255;
 }
 
 /** Redraw the bands whose look changed; the mouth follows the eyes' turn a little. */
-function render(context: CanvasRenderingContext2D, mood: number): void {
+function render(context: CanvasRenderingContext2D, mood: int): void {
 	const x = Math.round(motion.lookX);
 	const y = Math.round(motion.lookY);
-	const open: number = motion.blink === 2 ? 0.12 : motion.blink > 0 ? 0.55 : 1;
-	const eyes = ((mood * 64 + x + 32) * 64 + y + 32) * 10 + open * 8;
+	const open: f32 = motion.blink === 2 ? 0.12 : motion.blink > 0 ? 0.55 : 1;
+	const eyes = ((f32(mood) * 64 + x + 32) * 64 + y + 32) * 10 + open * 8;
 	if (eyes !== motion.eyes) {
 		motion.eyes = eyes;
 		drawEyes(context, mood, centerX + x, eyeY + y, open);
 	}
 	const amount = mood === HEARING ? pose.level : mood === SPEAKING ? Math.round(motion.mouth * 4) / 4 : 0;
 	const mouthX = Math.round(x * 0.4);
-	const lips = ((mood * 16 + mouthX + 8) * 5 + amount * 4);
+	const lips = ((f32(mood) * 16 + mouthX + 8) * 5 + amount * 4);
 	if (lips !== motion.lips) {
 		motion.lips = lips;
 		drawMouth(context, mood, centerX + mouthX, amount);
@@ -218,7 +218,7 @@ function render(context: CanvasRenderingContext2D, mood: number): void {
  * Both eyes centred on (x, y). Open eyes are soft rounded squares; a blink
  * squashes them. Happy and sleepy eyes are closed curves.
  */
-function drawEyes(context: CanvasRenderingContext2D, mood: number, x: number, y: number, open: number): void {
+function drawEyes(context: CanvasRenderingContext2D, mood: int, x: f32, y: f32, open: f32): void {
 	context.clearRect(0, 0, faceWidth, BAND);
 	if (mood === HAPPY || mood === SPEAKING) cheeks(context, x);
 	if (!motion.cyan) {
@@ -241,7 +241,7 @@ function drawEyes(context: CanvasRenderingContext2D, mood: number, x: number, y:
 }
 
 /** Pink cheeks under the eyes; the next cyan shape switches the colour back. */
-function cheeks(context: CanvasRenderingContext2D, x: number): void {
+function cheeks(context: CanvasRenderingContext2D, x: f32): void {
 	context.fillStyle = blush;
 	motion.cyan = false;
 	context.beginPath();
@@ -251,7 +251,7 @@ function cheeks(context: CanvasRenderingContext2D, x: number): void {
 }
 
 /** Happy arches or sleepy curves: crescents whose curves share both ends. */
-function closedEyes(context: CanvasRenderingContext2D, happy: boolean, x: number, y: number): void {
+function closedEyes(context: CanvasRenderingContext2D, happy: boolean, x: f32, y: f32): void {
 	const radius = happy ? 22 : 19;
 	const base = happy ? y + 12 : y;
 	const outer = happy ? base - 39.6 : base + 19;
@@ -265,7 +265,7 @@ function closedEyes(context: CanvasRenderingContext2D, happy: boolean, x: number
 }
 
 /** A glint near the top of each open eye: one stroke in the standing shine style. */
-function eyeShine(context: CanvasRenderingContext2D, x: number, y: number): void {
+function eyeShine(context: CanvasRenderingContext2D, x: f32, y: f32): void {
 	context.beginPath();
 	context.moveTo(x - eyeGap - 10, y + 3);
 	context.lineTo(x - eyeGap - 9, y - 3);
@@ -278,7 +278,7 @@ function eyeShine(context: CanvasRenderingContext2D, x: number, y: number): void
  * A rounded oval from four quadratic curves whose control points are the
  * corners of its bounding box: the eyes, cheeks, tongue and mouths.
  */
-function roundel(context: CanvasRenderingContext2D, x: number, y: number, rx: number, ry: number): void {
+function roundel(context: CanvasRenderingContext2D, x: f32, y: f32, rx: f32, ry: f32): void {
 	context.moveTo(x + rx, y);
 	context.quadraticCurveTo(x + rx, y + ry, x, y + ry);
 	context.quadraticCurveTo(x - rx, y + ry, x - rx, y);
@@ -287,7 +287,7 @@ function roundel(context: CanvasRenderingContext2D, x: number, y: number, rx: nu
 }
 
 /** The mouth centred on x; `amount` is the listening loudness or the talking opening, 0..1. */
-function drawMouth(context: CanvasRenderingContext2D, mood: number, x: number, amount: number): void {
+function drawMouth(context: CanvasRenderingContext2D, mood: int, x: f32, amount: f32): void {
 	context.clearRect(0, BAND, faceWidth, faceHeight - BAND);
 	if (mood === HAPPY) {
 		grin(context, x);
@@ -313,14 +313,14 @@ function drawMouth(context: CanvasRenderingContext2D, mood: number, x: number, a
 }
 
 /** A small smile: a crescent five pixels thick in the middle. */
-function smile(context: CanvasRenderingContext2D, x: number): void {
+function smile(context: CanvasRenderingContext2D, x: f32): void {
 	context.moveTo(x - 15, mouthY - 6);
 	context.quadraticCurveTo(x, mouthY + 12, x + 15, mouthY - 6);
 	context.quadraticCurveTo(x, mouthY + 2, x - 15, mouthY - 6);
 }
 
 /** A wide D-shaped laugh whose opening shows the pink tongue drawn first. */
-function grin(context: CanvasRenderingContext2D, x: number): void {
+function grin(context: CanvasRenderingContext2D, x: f32): void {
 	tongue(context, x);
 	context.fillStyle = cyan;
 	motion.cyan = true;
@@ -334,14 +334,14 @@ function grin(context: CanvasRenderingContext2D, x: number): void {
 	context.fill('evenodd');
 }
 
-function tongue(context: CanvasRenderingContext2D, x: number): void {
+function tongue(context: CanvasRenderingContext2D, x: f32): void {
 	context.fillStyle = blush;
 	context.beginPath();
 	roundel(context, x, mouthY + 2, 6.5, 3.5);
 	context.fill();
 }
 
-function grinOpening(context: CanvasRenderingContext2D, x: number, top: number): void {
+function grinOpening(context: CanvasRenderingContext2D, x: f32, top: f32): void {
 	context.moveTo(x - 12.5, top + 2);
 	context.lineTo(x + 12.5, top + 2);
 	context.quadraticCurveTo(x + 12.5, top + 14.5, x, top + 14.5);

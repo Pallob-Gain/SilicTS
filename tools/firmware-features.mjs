@@ -231,7 +231,7 @@ function acyclicDataOperation(op) {
 
 // Host proof covers every retained instruction, including cold branches,
 // implicit rest arrays, callback tables and the actual resolved import variants.
-// Its absence is never evidence. The typed ABI is verified against the packaged UVM38
+// Its absence is never evidence. The typed ABI is verified against the packaged UVM39
 // before this policy is consulted, and VM builds have no lowering metadata.
 export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 	const proof = description?.collectorProof, hardware = description?.application;
@@ -296,7 +296,7 @@ export function firmwareIoSelection(lowering, description, nativeLibraries) {
 	};
 }
 
-// A checked UVM38 description covers every code body, even callbacks
+// A checked UVM39 description covers every code body, even callbacks
 // retained only through a native registration. Await and adoption jobs
 // still run when timer and explicit reaction producers are absent.
 export function firmwareOwnerJobs(lowering, description) {
@@ -344,7 +344,7 @@ export function validateFirmwareEntryScratch(manifest, description, symbols) {
 
 // Every owner turn polls native completions and flushes reactive bindings,
 // and every external callback (widget event, GPIO interrupt, serial data)
-// enters through one event path. The checked UVM38 description counts what
+// enters through one event path. The checked UVM39 description counts what
 // can use each (ownerTurn: async and thread imports, bindings, callbacks).
 // Native libraries may register asynchronous bindings, so any library keeps
 // the completion bridge. Missing counts, VM builds and legacy lowering keep
@@ -460,7 +460,7 @@ function exclusions(operations, aggregate, groups) {
 	return absent.length === groups.length ? [aggregate] : absent.map(([name]) => 'fixed-no-' + name);
 }
 
-// readAotLowering verifies the typed ABI against the exact fixed UVM38 package. Its
+// readAotLowering verifies the typed ABI against the exact fixed UVM39 package. Its
 // description covers every function, including callbacks and cold branches.
 // Only explicit VALUE_OPs use these descriptor, class and private-slot paths.
 // Missing metadata, VM builds and legacy lowering retain the full dispatcher.
@@ -570,7 +570,7 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 	const math = firmwareFixedMath(lowering, operations);
 	if (!math.core) disabled.push('fixed-no-math');
 	else disabled.push(...MATH_GROUPS.filter(([name]) => !math.groups.includes(name)).map(([name]) => 'fixed-no-math-' + name));
-	if (!uses(160, 179) && !uses(214, 217) && !uses(220, 229) && !languageFeatures.includes('iterator-protocols'))
+	if (!uses(160, 179) && !uses(214, 217) && !uses(220, 224) && !languageFeatures.includes('iterator-protocols'))
 		disabled.push('fixed-no-collections');
 	return disabled;
 }
@@ -715,8 +715,9 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	if (valueOperations.includes(128)) cargoFeatures.push('json-stringify');
 	if (valueOperations.includes(129)) cargoFeatures.push('json-parse');
 	if (valueOperations.includes(211)) cargoFeatures.push('string-switch');
-	if (valueOperations.includes(212) || valueOperations.includes(213)) cargoFeatures.push('number-lists');
-	if (languageFeatures.includes('iterator-protocols') || valueOperations.some(operation => operation >= 220 && operation <= 229)) cargoFeatures.push('iterator-protocols');
+	if (valueOperations.includes(212) || valueOperations.includes(213) || valueOperations.includes(219)) cargoFeatures.push('number-lists');
+	// Selector 225 is lastIndexOf, independent of the iterator protocol.
+	if (languageFeatures.includes('iterator-protocols') || valueOperations.some(operation => operation >= 220 && operation <= 224)) cargoFeatures.push('iterator-protocols');
 	if (languageFeatures.includes('generators')) cargoFeatures.push('generators');
 	const looseCoercion = valueOperations.includes(131) || valueOperations.includes(133);
 	if (valueOperations.includes(130) || looseCoercion) cargoFeatures.push('loose-equality');

@@ -7,6 +7,6 @@ export async function info(): Promise<InterfaceInfo> { return await netInfo(); }
 export async function lookup(host: string, options: LookupOptions = {}): Promise<LookupResult> {
 	if (typeof host !== 'string' || host.length === 0 || host.length > 253 || host.includes('\0')) throw new Error('Invalid network hostname');
 	const timeoutMs = options.timeoutMs ?? 5000;
-	if (!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0 || timeoutMs < 1 || timeoutMs > 60000) throw new Error('DNS timeout must be 1..60000 milliseconds');
+	if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) throw new Error('DNS timeout must be 1..60000 milliseconds');
 	return { address: await netLookup(host, timeoutMs), family: 4 };
 }

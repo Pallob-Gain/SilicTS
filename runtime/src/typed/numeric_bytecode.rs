@@ -1,8 +1,6 @@
 // SilicTS N1 numeric bytecode verification. Project license not selected.
-// Private until lowering and both execution paths implement the same contract.
 // These are host-derived representation facts, never range or receiver proofs.
 use super::Rep;
-#[cfg(not(target_os = "espidf"))]
 use crate::Instruction;
 use crate::{primitives, Result};
 
@@ -58,7 +56,6 @@ pub(crate) fn valid_buffer(version: usize, selector: usize, argc: usize) -> bool
     }
 }
 
-#[cfg(not(target_os = "espidf"))]
 fn machine(kind: usize) -> Rep {
     match kind {
         0 | 10 => Rep::Number,
@@ -70,7 +67,6 @@ fn machine(kind: usize) -> Rep {
 // The receiver of a typed read is still opaque. Execution must check it
 // before writing this result. In particular the older specialized hints
 // (38..46) cannot establish a result kind.
-#[cfg(not(target_os = "espidf"))]
 pub(crate) fn result(op: Instruction) -> Option<Rep> {
     const I32: Rep = Rep::Primitive(6);
     Some(match op.opcode {

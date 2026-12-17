@@ -162,11 +162,11 @@ export function validateFirmwareRuntimeExecution(policy, mode, symbols) {
 export function firmwareAotHelpers(llvm, symbols) {
 	const helper = name => !/^uvm_aot_(?:fn_\d+(?:_\w+)?|scalar_(?:adapter|kernel)_\d+)$/.test(name);
 	const counts = new Map();
-	for (const [, name] of llvm.matchAll(/^[ \t]*(?:%[\w.]+[ \t]*=[ \t]*)?(?:(?:tail|musttail|notail)[ \t]+)?call[ \t]+[^@;\r\n]*@(uvm_aot_\w+)\(/gm)) {
+	for (const [, name] of llvm.matchAll(/^[ \t]*(?:%[\w.]+[ \t]*=[ \t]*)?(?:(?:tail|musttail|notail)[ \t]+)?call[ \t]+[^@;\r\n]*@(uvm_(?:aot|machine)_\w+)\(/gm)) {
 		if (helper(name)) counts.set(name, (counts.get(name) ?? 0) + 1);
 	}
 	const linked = new Set();
-	for (const [, name] of symbols.matchAll(/^[ \t]*[0-9a-fA-F]+[ \t]+[TtWw][ \t]+(uvm_aot_\w+)[ \t]*\r?$/gm)) {
+	for (const [, name] of symbols.matchAll(/^[ \t]*[0-9a-fA-F]+[ \t]+[TtWw][ \t]+(uvm_(?:aot|machine)_\w+)[ \t]*\r?$/gm)) {
 		if (helper(name)) linked.add(name);
 	}
 	const names = [...new Set([...counts.keys(), ...linked])].sort();

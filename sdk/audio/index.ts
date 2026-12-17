@@ -2,55 +2,55 @@
 import * as native from './native';
 import type { AudioOptions, AudioDevice, NativeAudioHandle } from './types';
 export type { AudioOptions, AudioDevice } from './types';
-function volume(percent: number): void {
-	if ((!Number.isFinite(percent) || percent % 1 !== 0) || percent < 0 || percent > 100) throw new Error('Audio volume must be within 0..100');
+function volume(percent: int): void {
+	if ((!Number.isFinite(percent)) || percent < 0 || percent > 100) throw new Error('Audio volume must be within 0..100');
 }
-function gain(decibels: number): void {
-	if ((!Number.isFinite(decibels) || decibels % 1 !== 0) || decibels < 0 || decibels > 24) throw new Error('Audio output gain must be within 0..24 dB');
+function gain(decibels: int): void {
+	if ((!Number.isFinite(decibels)) || decibels < 0 || decibels > 24) throw new Error('Audio output gain must be within 0..24 dB');
 }
-function timeout(timeoutMs: number): void {
-	if ((!Number.isFinite(timeoutMs) || timeoutMs % 1 !== 0) || timeoutMs < 1 || timeoutMs > 60000) throw new Error('Audio timeout must be within 1..60000 ms');
+function timeout(timeoutMs: int): void {
+	if ((!Number.isFinite(timeoutMs)) || timeoutMs < 1 || timeoutMs > 60000) throw new Error('Audio timeout must be within 1..60000 ms');
 }
-function chunk(bytes: number, timeoutMs: number): void {
-	if ((!Number.isFinite(bytes) || bytes % 1 !== 0) || bytes < 2 || bytes > 4096 || bytes % 2 !== 0) throw new Error('PCM chunks require an even byte count within 2..4096');
+function chunk(bytes: int, timeoutMs: int): void {
+	if ((!Number.isFinite(bytes)) || bytes < 2 || bytes > 4096 || bytes % 2 !== 0) throw new Error('PCM chunks require an even byte count within 2..4096');
 	timeout(timeoutMs);
 }
 // Materialize methods only for reachable open() calls, avoiding eager linkage.
-let construct: ((handle: NativeAudioHandle, rate: number, simulated: boolean) => AudioDevice) | undefined;
-function constructor(): (handle: NativeAudioHandle, rate: number, simulated: boolean) => AudioDevice {
+let construct: ((handle: NativeAudioHandle, rate: u32, simulated: boolean) => AudioDevice) | undefined;
+function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolean) => AudioDevice {
 	class Device implements AudioDevice {
-		readonly channels = 1;
+		readonly channels: u8 = 1;
 		private closed = false;
 		private closing = false;
 		private busy = false;
-		constructor(private handle: NativeAudioHandle, readonly sampleRate: number, readonly simulated: boolean) {}
+		constructor(private handle: NativeAudioHandle, readonly sampleRate: u32, readonly simulated: boolean) {}
 		private begin(): void {
 			if (this.closed || this.closing) throw new Error('Audio device is closed or closing');
 			if (this.busy) throw new Error('Await the previous audio operation');
 			this.busy = true;
 		}
-		async read(bytes = 2048, timeoutMs = 1000): Promise<Buffer> {
+		async read(bytes: int = 2048, timeoutMs: int = 1000): Promise<Buffer> {
 			chunk(bytes, timeoutMs); this.begin();
 			try { return Buffer.from(await native.audioRead(this.handle, bytes, timeoutMs)); }
 			finally { this.busy = false; }
 		}
-		async write(pcm: Buffer, timeoutMs = 1000): Promise<number> {
+		async write(pcm: Buffer, timeoutMs: int = 1000): Promise<int> {
 			chunk(pcm.length, timeoutMs); this.begin();
 			// Native submission snapshots the bytes before the worker starts.
 			try { return await native.audioWrite(this.handle, pcm, timeoutMs); }
 			finally { this.busy = false; }
 		}
-		async drain(timeoutMs = 1000): Promise<void> {
+		async drain(timeoutMs: int = 1000): Promise<void> {
 			timeout(timeoutMs); this.begin();
 			try { await native.audioDrain(this.handle, timeoutMs); }
 			finally { this.busy = false; }
 		}
-		async setVolume(percent: number): Promise<void> {
+		async setVolume(percent: int): Promise<void> {
 			volume(percent); this.begin();
 			try { await native.audioVolume(this.handle, percent); }
 			finally { this.busy = false; }
 		}
-		async setOutputGain(decibels: number): Promise<void> {
+		async setOutputGain(decibels: int): Promise<void> {
 			gain(decibels); this.begin();
 			try { await native.audioGain(this.handle, decibels); }
 			finally { this.busy = false; }
@@ -63,10 +63,10 @@ function constructor(): (handle: NativeAudioHandle, rate: number, simulated: boo
 			finally { this.closing = false; }
 		}
 	}
-	return (handle: NativeAudioHandle, rate: number, simulated: boolean) => new Device(handle, rate, simulated);
+	return (handle: NativeAudioHandle, rate: u32, simulated: boolean) => new Device(handle, rate, simulated);
 }
 // Validate the actual argument even when a caller asserts a literal type.
-function checkedChannels(value: number): number {
+function checkedChannels(value: int): u8 {
 	if (value !== 1) throw new Error('Audio requires mono signed 16-bit little-endian PCM');
 	return value;
 }

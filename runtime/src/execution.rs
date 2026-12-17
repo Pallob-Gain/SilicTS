@@ -344,7 +344,7 @@ impl Machine<'_> {
                 Some(Value::Array(root)) => drop(root),
                 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                 Some(Value::List(root)) => drop(root),
-                #[cfg(not(target_os = "espidf"))]
+                #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                 Some(Value::PrimitiveList(root)) => drop(root),
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
                 Some(Value::Heap(root)) => drop(root),
@@ -1037,7 +1037,7 @@ impl Machine<'_> {
         Some(list.window())
     }
 
-    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     pub(super) fn machine_list_window(&self, receiver: usize, kind: u32) -> Option<(*const u64, u32)> {
         let Value::PrimitiveList(list) = register(&self.registers, receiver).ok()? else { return None };
         list.read_window(kind)
@@ -1058,10 +1058,7 @@ impl Machine<'_> {
         let Some(args) = self.registers.get(first..first.saturating_add(N)) else {
             return self.trap(typed::panic::BAD_ARGUMENTS);
         };
-        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
-        let machine = self.functions[self.function_id].machine_numbers;
-        #[cfg(any(not(feature = "machine-preview"), target_os = "espidf"))]
-        let machine = false;
+        let machine = crate::machine_numbers(self.functions);
         let result = if machine {
             native::exact::direct::<N, BUFFERS, true>(entry, args, &mut self.native.external_states)
         } else {
@@ -1116,7 +1113,6 @@ impl Machine<'_> {
         buffers::byte_window(register(&self.registers, receiver).ok()?)
     }
 
-    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
     pub(super) fn machine_view_window(&self, receiver: usize, kind: u32) -> Option<(*const u8, u32)> {
         buffers::machine_view_window(register(&self.registers, receiver).ok()?, kind)
     }
@@ -1361,13 +1357,12 @@ impl Machine<'_> {
     // and direct result delivery. Binary operations read the right slot first.
     #[inline]
     fn primitive_result(
-        #[cfg(not(target_os = "espidf"))] function: &Function,
+        machine: bool,
         registers: &[Option<Value>],
         b: usize,
         c: usize,
     ) -> Result<Value> {
-        #[cfg(not(target_os = "espidf"))]
-        if function.machine_numbers {
+        if machine {
             let op = (c >> 8) & 255;
             let right = if typed::numeric_bytecode::unary(op) { None }
                 else { Some(register(registers, c >> 16)?) };
@@ -1481,16 +1476,14 @@ impl Machine<'_> {
                 let receiver = register(slots, base)?;
                 // The fixed AOT entry bypasses buffer_operation. Keep its length
                 // representation identical to the interpreter for this package.
-                #[cfg(not(target_os = "espidf"))]
-                if self.functions[self.function_id].machine_numbers {
+                if crate::machine_numbers(self.functions) {
                     return buffers::numeric_load(typed::numeric_bytecode::VERSION, 3, &[receiver]);
                 }
                 let length = buffers::element_length(receiver)?;
                 let bound = u32::try_from(length).map_err(|_| typed::panic::typed_violation())?;
                 Ok(Value::Number(f64::from(bound)))
             }
-            #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
-            (54, 4 | 5 | 19 | 58..=77) if self.functions[self.function_id].machine_numbers => {
+            (54, 4 | 5 | 19 | 58..=77) if crate::machine_numbers(self.functions) => {
                 let version = typed::numeric_bytecode::VERSION;
                 let receiver = register(slots, base)?;
                 match c >> 16 {
@@ -1589,14 +1582,9 @@ impl Machine<'_> {
             }
             let slots = &self.registers;
             match OPCODE {
-                60 => Self::primitive_result(
-                    #[cfg(not(target_os = "espidf"))]
-                    &self.functions[self.function_id],
-                    slots, b, c,
-                ),
+                60 => Self::primitive_result(crate::machine_numbers(self.functions), slots, b, c),
                 54 | 55 => self.fixed_read_value::<OPCODE>(b, c),
-                #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
-                84 if c == 0 && self.functions[self.function_id].machine_numbers =>
+                84 if c == 0 && crate::machine_numbers(self.functions) =>
                     self.sequence_count(values::sequence::len(register(slots, b)?)?),
                 81 | 83 => values::sequence::read(register(slots, b)?, register(slots, c)?, OPCODE == 83),
                 _ => Err(typed::panic::BAD_SCALAR_OPERATION.into()),
@@ -1696,8 +1684,7 @@ impl Machine<'_> {
             *slot = register(&self.registers, id)?;
         }
         let args = &slots[..count];
-        #[cfg(not(target_os = "espidf"))]
-        if self.functions[self.function_id].machine_numbers {
+        if crate::machine_numbers(self.functions) {
             let value = match operation {
                 3..=5 | 19 | 58..=80 => Some(buffers::numeric_load(typed::numeric_bytecode::VERSION, operation, args)?),
                 8 | 37 | 47..=55 | 57 => Some(buffers::numeric_store(operation, args)?),
@@ -1730,14 +1717,11 @@ impl Machine<'_> {
                 })
             };
             let other = buffers::Other::bounded(bound, &exact);
-            #[cfg(not(target_os = "espidf"))]
-            let value = if self.functions[self.function_id].machine_numbers && matches!(operation, 2 | 11 | 12 | 31) {
+            let value = if crate::machine_numbers(self.functions) && matches!(operation, 2 | 11 | 12 | 31) {
                 registry.numeric_copy(operation, args, other)
             } else {
                 registry.operation_with(operation, args, other)
             };
-            #[cfg(target_os = "espidf")]
-            let value = registry.operation_with(operation, args, other);
             self.native.buffers = registry;
             value?
         } else {
@@ -1941,8 +1925,7 @@ impl Machine<'_> {
     // result. Native i32 lengths never make a round trip through f64.
     #[inline]
     fn sequence_count(&self, n: usize) -> Result<Value> {
-        #[cfg(not(target_os = "espidf"))]
-        if self.functions[self.function_id].machine_numbers {
+        if crate::machine_numbers(self.functions) {
             let count = i32::try_from(n).map_err(|_| typed::panic::typed_violation())?;
             return Ok(Value::Primitive(6, primitives::Bits(count as u64)));
         }
@@ -2177,18 +2160,15 @@ impl Machine<'_> {
         }
         // A UVM39 map takes its preallocated length directly from SEQ_OP
         // (i32). Keep the existing Number-list constructor strict in UVM38.
-        #[cfg(not(target_os = "espidf"))]
         let length;
-        #[cfg(not(target_os = "espidf"))]
-        if operation == 212 && count == 1 && self.functions[self.function_id].machine_numbers {
+        if operation == 212 && count == 1 && crate::machine_numbers(self.functions) {
             if let Value::Primitive(6, bits) = slots[0] {
                 length = Value::Number(bits.0 as u32 as i32 as f64);
                 slots[0] = &length;
             }
         }
         let args = &slots[..count];
-        #[cfg(not(target_os = "espidf"))]
-        if self.functions[self.function_id].machine_numbers && matches!(operation, 12 | 13 | 225) {
+        if crate::machine_numbers(self.functions) && matches!(operation, 12 | 13 | 225) {
             let value = values::machine_search(operation, args)?;
             return self.assign(destination, value);
         }
@@ -2281,10 +2261,7 @@ impl Machine<'_> {
 
     #[inline]
     fn assign_builtin(&mut self, destination: usize, operation: usize, value: Value) -> Result<()> {
-        #[cfg(target_os = "espidf")]
-        let _ = operation;
-        #[cfg(not(target_os = "espidf"))]
-        let value = if self.functions[self.function_id].machine_numbers {
+        let value = if crate::machine_numbers(self.functions) {
             primitives::machine::result(55, operation, 0, value)?
         } else { value };
         self.assign(destination, value)
@@ -2379,7 +2356,7 @@ impl Machine<'_> {
                         Value::Heap(_) => return self.transfer_value(a, b),
                         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                         Value::List(_) => return self.transfer_value(a, b),
-                        #[cfg(not(target_os = "espidf"))]
+                        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
                         Value::PrimitiveList(_) => return self.transfer_value(a, b),
                         #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
                         Value::BigInt(_) => return self.transfer_value(a, b),
@@ -2537,7 +2514,11 @@ impl Machine<'_> {
                     .ok_or("UART resource is unavailable")?
                     .rx
                     .pop_front()
-                    .map_or(Value::Null, |byte| Value::Number(f64::from(byte))),
+                    .map_or(Value::Null, |byte| if crate::machine_numbers(self.functions) {
+                        Value::from(byte)
+                    } else {
+                        Value::Number(f64::from(byte))
+                    }),
             ),
             22 => {
                 let byte;
@@ -2548,6 +2529,10 @@ impl Machine<'_> {
                     value @ (Value::ArrayBuffer(_) | Value::ByteView(_)) => {
                         borrowed = buffers::bytes(value)?;
                         borrowed.as_ref()
+                    }
+                    Value::Primitive(1, bits) => {
+                        byte = [bits.0 as u8];
+                        &byte
                     }
                     Value::Number(value)
                         if value.is_finite()
@@ -2611,6 +2596,7 @@ impl Machine<'_> {
                     return Err("buffer operation requires a serial buffer".into());
                 };
                 Some(match OPCODE {
+                    30 if crate::machine_numbers(self.functions) => Value::from(buffer.len() as i32),
                     30 => Value::Number(buffer.len() as f64),
                     31 => {
                         let index = register(&registers, c)?.number()?;
@@ -2623,7 +2609,9 @@ impl Machine<'_> {
                                 "serial buffer index must be an integer within its length".into()
                             );
                         }
-                        Value::Number(f64::from(buffer[index as usize]))
+                        let byte = buffer[index as usize];
+                        if crate::machine_numbers(self.functions) { Value::from(byte) }
+                        else { Value::Number(f64::from(byte)) }
                     }
                     _ if c == 0 => Value::String(String::from_utf8_lossy(buffer).as_ref().into()),
                     _ => {
@@ -2697,18 +2685,13 @@ impl Machine<'_> {
                 } else {
                     let arguments = &slots[..count];
                     Some(match import {
-                        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
-                        native::Import::External(binding) if function.machine_numbers =>
+                        native::Import::External(binding) if crate::machine_numbers(self.functions) =>
                             native::machine_external(binding, arguments, &mut native.external_states)?,
                         _ => native::invoke(import, arguments, native, self.assets)?,
                     })
                 }
             }
-            60 => Some(Self::primitive_result(
-                #[cfg(not(target_os = "espidf"))]
-                function,
-                registers, b, c,
-            )?),
+            60 => Some(Self::primitive_result(crate::machine_numbers(self.functions), registers, b, c)?),
             66 => return Err(typed::panic::error(a as u8)),
             67 => {
                 // Check in place. Never clone a string, allocate, or move a root on success.
@@ -2778,8 +2761,7 @@ impl Machine<'_> {
             _ => return Err(typed::panic::BAD_OPCODE.into()),
         };
         if let Some(value) = result {
-            #[cfg(not(target_os = "espidf"))]
-            let value = if function.machine_numbers && matches!(OPCODE, 30 | 31 | 84) {
+            let value = if crate::machine_numbers(self.functions) && OPCODE == 84 {
                 primitives::machine::result(OPCODE, b, c, value)?
             } else { value };
             self.assign(a, value)?;
@@ -3385,14 +3367,14 @@ mod accounting_tests {
     #[test]
     fn machine_numeric_window_delivers_exact_tags_and_keeps_legacy_results_separate() {
         let mut native = NativeState::default();
-        for preview in [false, true] {
+        for machine in [false, true] {
             let mut f = function(vec![instruction(16, 0, 0, 0)], 16);
-            f.machine_numbers = preview;
+            f.machine_numbers = machine;
             with_function(&mut native, &[], &[], &[f], |m| {
                 m.assign(0, Value::String("a😀".into())).unwrap();
                 m.operation::<84>(1, 0, 0).unwrap();
                 m.value_operation(2, 64, 1 << 16).unwrap();
-                let len = if preview {
+                let len = if machine {
                     Value::primitive(primitives::Primitive::new(6, 3).unwrap())
                 } else {
                     Value::Number(3.0)
@@ -3400,7 +3382,7 @@ mod accounting_tests {
                 assert_eq!(m.registers[1], Some(len.clone()));
                 assert_eq!(m.registers[2], Some(len));
                 m.assign(3, Value::Number(-1.5)).unwrap();
-                if preview {
+                if machine {
                     m.operation::<60>(4, 3, 1 | (16 << 8)).unwrap();
                     assert_eq!(m.registers[4], Some(Value::primitive(primitives::Primitive::new(1, 255).unwrap())));
                     m.operation::<60>(5, 3, 1 | (19 << 8)).unwrap();

@@ -12,7 +12,18 @@ function load(name, imports, extra = '') {
 		compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 	}).outputText;
 	const exports = {};
-	new Function('require', 'exports', js)(id => imports[id] ?? assert.fail(id), exports);
+	// TypeScript erases the machine types. These two SDK helpers operate
+	// within JS safe integers. Model the positive integer quotient at the
+	// i32 deadline boundary and check the widened SNTP operands.
+	function exact(value) {
+		assert.ok(Number.isSafeInteger(value));
+		return value;
+	}
+	function deadlineMs(value) {
+		assert.ok(value >= 0 && value <= 0x7fffffff);
+		return Math.trunc(value);
+	}
+	new Function('require', 'exports', 'i32', 'i64', js)(id => imports[id] ?? assert.fail(id), exports, deadlineMs, exact);
 	return exports;
 }
 

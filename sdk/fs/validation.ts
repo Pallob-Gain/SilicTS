@@ -52,12 +52,12 @@ export function pathName(path: string): void {
 	driveName(parts[1]);
 	for (let index = 1; index < parts.length; index++) componentName(parts[index]);
 }
-export function filePosition(position: number | undefined): number {
+export function filePosition(position: int | undefined): int {
 	if (position === undefined) return -1;
-	if (!Number.isFinite(position) || position % 1 !== 0 || position < 0 || position > 16777216) throw new FsError('EINVAL', 'File position must be an integer in 0..16777216');
+	if (!Number.isFinite(position) || position < 0 || position > 16777216) throw new FsError('EINVAL', 'File position must be an integer in 0..16777216');
 	return position;
 }
-export function ownedBytes(input: string | Buffer, maximum: number): Buffer {
+export function ownedBytes(input: string | Buffer, maximum: int): Buffer {
 	if (typeof input !== 'string' && !Buffer.isBuffer(input)) throw new FsError('EINVAL', 'File data must be a string or Buffer');
 	const size = typeof input === 'string' ? Buffer.byteLength(input) : input.length;
 	if (size > maximum) throw new FsError('EFBIG', 'File data exceeds its bounded operation limit');

@@ -13,15 +13,15 @@ const inputs = [
 ];
 let round = 0;
 
-function report(name: string, elapsed: number, sum: number): void {
+function report(name: string, elapsed: i64, sum: int): void {
 	if (sum !== 31968) throw new Error('Unexpected dispatch result');
-	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(elapsed * 1000 / 768) / 1000);
+	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(f64(elapsed) * 1000 / 768) / f64(1000));
 	console.log('CHECK ' + round + ' ' + name + ' ' + sum);
 }
 
 function byComparison(messages: Message[]): void {
 	let index = round % 16;
-	let sum = 0;
+	let sum: int = 0;
 	const start = timer.getMicroseconds();
 	for (let i = 0; i < 768; i++) {
 		const type = messages[index].type;
@@ -42,7 +42,7 @@ function byComparison(messages: Message[]): void {
 
 function bySwitch(messages: Message[]): void {
 	let index = round % 16;
-	let sum = 0;
+	let sum: int = 0;
 	const start = timer.getMicroseconds();
 	for (let i = 0; i < 768; i++) {
 		const type = messages[index].type;

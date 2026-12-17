@@ -14,11 +14,11 @@ import { remainingMilliseconds } from '../system/deadline';
 
 export interface QueryOptions {
 	/** Server UDP port, 1..65535; default 123. */
-	port?: number;
+	port?: int;
 	/** Requests sent before giving up, 1..8; default 3. */
-	attempts?: number;
+	attempts?: int;
 	/** Wait for each reply, 1..60000 milliseconds; default 2000. */
-	timeoutMs?: number;
+	timeoutMs?: int;
 }
 
 /** Seconds from the NTP epoch (1900) to the Unix epoch (1970). */
@@ -34,8 +34,8 @@ export function clockIsSet(): boolean {
 	return now >= EARLIEST_TIME && now < LATEST_TIME;
 }
 
-function bounded(value: number, minimum: number, maximum: number, message: string): number {
-	if (!Number.isFinite(value) || value % 1 !== 0 || value < minimum || value > maximum) throw new Error(message);
+function bounded(value: int, minimum: int, maximum: int, message: string): int {
+	if (!Number.isFinite(value) || value < minimum || value > maximum) throw new Error(message);
 	return value;
 }
 
@@ -45,8 +45,8 @@ function bounded(value: number, minimum: number, maximum: number, message: strin
  * transmit time, which a genuine reply echoes as its originate time, so a late
  * reply to an earlier request is never taken for the answer.
  */
-export async function query(server: string, options: QueryOptions = {}): Promise<number> {
-	const port = bounded(options.port ?? 123, 1, 65535, 'Invalid SNTP port');
+export async function query(server: string, options: QueryOptions = {}): Promise<i64> {
+	const port = u16(bounded(options.port ?? 123, 1, 65535, 'Invalid SNTP port'));
 	const attempts = bounded(options.attempts ?? 3, 1, 8, 'SNTP attempts must be 1..8');
 	const timeoutMs = bounded(options.timeoutMs ?? 2000, 1, 60000, 'SNTP timeout must be 1..60000 milliseconds');
 	const { address } = await lookup(server, { timeoutMs: 5000 });
@@ -83,14 +83,14 @@ export async function query(server: string, options: QueryOptions = {}): Promise
 }
 
 /** Query `server` and set the TLS verification clock (the calendar clock on boards); returns Unix milliseconds. */
-export async function sync(server: string, options: QueryOptions = {}): Promise<number> {
+export async function sync(server: string, options: QueryOptions = {}): Promise<i64> {
 	const time = await query(server, options);
 	await tlsSetTime(time);
 	return time;
 }
 
 /** Unix milliseconds from a server reply to `request`, or 0 when it is not one. */
-function answer(packet: Datagram, request: Buffer, address: string, port: number): number {
+function answer(packet: Datagram, request: Buffer, address: string, port: u16): i64 {
 	const data = packet.data;
 	if (packet.address !== address || packet.port !== port || packet.truncated || data.length < 48) return 0;
 	// Server mode; stratum 0 is a refusal ("kiss of death") and 16 means unsynchronized.
@@ -99,11 +99,11 @@ function answer(packet: Datagram, request: Buffer, address: string, port: number
 		if (data[24 + index] !== request[40 + index]) return 0;
 	}
 	// NTP seconds wrap in February 2036; a small count belongs to the next era.
-	const raw = data.readUInt32BE(40);
+	const raw = i64(data.readUInt32BE(40));
 	const seconds = raw < UNIX_EPOCH ? raw + 4294967296 : raw;
 	// A fractional second is in units of 2^-32. Widen before multiplying
 	// and divide an exact multiple so both numeric models truncate equally.
-	const scaled = data.readUInt32BE(44) * 1000;
+	const scaled = i64(data.readUInt32BE(44)) * 1000;
 	const milliseconds = (scaled - scaled % 4294967296) / 4294967296;
 	const time = (seconds - UNIX_EPOCH) * 1000 + milliseconds;
 	return time >= EARLIEST_TIME && time < LATEST_TIME ? time : 0;

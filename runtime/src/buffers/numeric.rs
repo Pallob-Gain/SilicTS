@@ -1,4 +1,4 @@
-// SilicTS UVM39 host preview of scalar binary reads. Project license not selected.
+// SilicTS UVM39 scalar binary reads. Project license not selected.
 use super::{
     element_length, encoded_length, encoding, numeric_bounds, numeric_target, view, View, WIDTHS,
 };
@@ -471,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn length_offset_and_byte_length_report_i32_only_in_the_preview() {
+    fn length_offset_and_byte_length_report_i32_in_uvm39() {
         let mut registry = Registry::default();
         let backing = registry.allocate(16, Other::exact(0)).unwrap();
         let array = registry.view(backing, 4, 2, 3).unwrap();

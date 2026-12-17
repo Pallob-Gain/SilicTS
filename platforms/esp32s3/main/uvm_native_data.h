@@ -94,6 +94,17 @@ static inline void uvm_data_field_number(uvm_data_writer *w, const char *k, doub
     uvm_data_text(w, k);
     uvm_data_number(w, v);
 }
+/* Native-only scalar tags consumed by runtime/src/native_data.rs. */
+static inline void uvm_data_field_u16(uvm_data_writer *w, const char *k, uint16_t v) {
+    uvm_data_text(w, k);
+    uvm_data_u8(w, 7);
+    uvm_data_u16(w, v);
+}
+static inline void uvm_data_field_i64(uvm_data_writer *w, const char *k, int64_t v) {
+    uvm_data_text(w, k);
+    uvm_data_u8(w, 8);
+    uvm_data_raw(w, &v, sizeof(v));
+}
 static inline void uvm_data_field_bool(uvm_data_writer *w, const char *k, bool v) {
     uvm_data_text(w, k);
     uvm_data_bool(w, v);

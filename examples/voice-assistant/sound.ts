@@ -19,27 +19,27 @@ const LEVEL_SAMPLES = 16;
  * `pcm[start, start + bytes)`, 0..32767. An odd stride cannot lock onto the
  * period of a low tone, and removing the mean ignores any DC offset.
  */
-export function level(pcm: Buffer, start: number, bytes: number): number {
-	const samples = Math.floor(bytes / 2);
+export function level(pcm: Buffer, start: int, bytes: int): f32 {
+	const samples = bytes / 2;
 	if (samples < 1) return 0;
-	const step = samples > LEVEL_SAMPLES ? Math.floor(samples / LEVEL_SAMPLES) | 1 : 1;
+	const step = samples > LEVEL_SAMPLES ? (samples / LEVEL_SAMPLES) | 1 : 1;
 	let sum = 0;
 	let count = 0;
 	for (let index = 0; index < samples; index += step) {
 		sum += pcm.readInt16LE(start + index * 2);
 		count++;
 	}
-	const mean = sum / count;
-	let deviation = 0;
+	const mean = f32(sum) / f32(count);
+	let deviation: f32 = 0;
 	for (let index = 0; index < samples; index += step) {
 		const value = pcm.readInt16LE(start + index * 2) - mean;
 		deviation += value < 0 ? -value : value;
 	}
-	return deviation / count;
+	return deviation / f32(count);
 }
 
 /** Mouth opening for one reply chunk, 0..255: closed below 250, wide open from 3250. */
-export function mouth(value: number): number {
+export function mouth(value: f32): int {
 	const opening = Math.round((value - 250) * 255 / 3000);
 	return opening < 0 ? 0 : opening > 255 ? 255 : opening;
 }
@@ -48,7 +48,7 @@ export function mouth(value: number): number {
  * Listening loudness for the face, 0..1 in quarters. The board's microphone
  * measures a quiet room at about 3..14 and a near voice at a few hundred.
  */
-export function hearing(value: number): number {
+export function hearing(value: f32): f32 {
 	const amount = (value - 40) / 400;
 	return amount <= 0 ? 0 : amount >= 1 ? 1 : Math.round(amount * 4) / 4;
 }

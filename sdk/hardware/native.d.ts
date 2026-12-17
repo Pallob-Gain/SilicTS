@@ -2,13 +2,13 @@
 import type { GpioInput, GpioOutput, GpioMode } from './types';
 
 export interface GpioInputOptions {
-	pin: number;
+	pin: u8;
 	pull?: 'none' | 'up' | 'down';
 	/** @deprecated Trigger for legacy onChange only; use attachInterrupt(handler, trigger). */
 	edge?: 'rising' | 'falling' | 'both';
-	debounceMs?: number;
+	debounceMs?: int;
 }
-export interface GpioOutputOptions { pin: number; initial?: boolean }
+export interface GpioOutputOptions { pin: u8; initial?: boolean }
 
 /** Static resource declarations: options must be known during compilation. */
 export function input(options: GpioInputOptions): GpioInput;

@@ -5,7 +5,8 @@ import { commonType, constantType } from './numeric-rules.mjs';
 
 function constraintPosition(node) {
 	while (ts.isParenthesizedTypeNode(node.parent) || ts.isUnionTypeNode(node.parent)) node = node.parent;
-	return ts.isTypeParameterDeclaration(node.parent) && node.parent.constraint === node;
+	return ts.isTypeParameterDeclaration(node.parent) && node.parent.constraint === node ||
+		ts.isConditionalTypeNode(node.parent) && node.parent.extendsType === node;
 }
 
 // A constraint describes alternatives for one instantiation. It is not

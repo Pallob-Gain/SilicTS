@@ -378,6 +378,22 @@ fn typed_package() -> Vec<u8> {
 #[test]
 #[cfg(not(target_os = "espidf"))]
 fn typed_aot_registration_binds_features_proofs_and_source_version() {
+    check_typed_registration(typed_package(), false);
+}
+
+#[test]
+#[cfg(not(target_os = "espidf"))]
+fn machine_registration_handles_checked_fixed_and_linked_packages() {
+    let mut bytes = typed_package();
+    let prior = Package::from_bytes(&bytes).unwrap().aot_typed_fingerprint();
+    bytes[..8].copy_from_slice(b"UVMd\x27\0\x27\0");
+    repair(&mut bytes);
+    assert_ne!(Package::from_bytes(&bytes).unwrap().aot_typed_fingerprint(), prior);
+    check_typed_registration(bytes, true);
+}
+
+#[cfg(not(target_os = "espidf"))]
+fn check_typed_registration(bytes: Vec<u8>, machine: bool) {
     unsafe extern "C" fn startup(ctx: *mut aot::Context) -> i32 {
         if aot::uvm_aot_tick(ctx, 0, 0) != aot::OK
             || aot::uvm_aot_const(ctx, 0, 7, 0) != aot::OK
@@ -387,8 +403,8 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
         }
         aot::uvm_aot_return(ctx, 0)
     }
-    let bytes = typed_package();
     let mut checked = Package::from_bytes(&bytes).unwrap();
+    assert_eq!(checked.aot_machine_numbers(), machine);
     let legacy = checked.aot_ir().fingerprint;
     let typed = checked.aot_typed_fingerprint().unwrap();
     assert_ne!(legacy, typed);
@@ -416,6 +432,7 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
         functions: descriptor(&bytes).unwrap().functions,
     }));
     let stripped = load_image(image(&bytes), metadata).unwrap();
+    assert_eq!(stripped.aot_machine_numbers(), machine);
     assert!(stripped.aot_typed_fingerprint().is_none());
     tagged.validate(&stripped).unwrap();
 
@@ -426,6 +443,7 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
     let flashed = unsafe {
         Package::from_fixed_aot_with_constants(wire, metadata, &[], &[], pool)
     }.unwrap();
+    assert_eq!(flashed.aot_machine_numbers(), machine);
     assert_eq!(flashed.constants.capacity(), 0);
     assert!(std::ptr::eq(flashed.constants(), pool.linked().values));
     assert_eq!(flashed.constants(), checked.constants());
@@ -1235,7 +1253,7 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
 }
 
 #[test]
-#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
+#[cfg(not(target_os = "espidf"))]
 fn machine_f64_field_storage_normalizes_only_in_uvm39() {
     let package = |machine: bool, get_kind: u16, set_kind: u16| {
         let mut bytes = typed_package();

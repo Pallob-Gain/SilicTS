@@ -60,7 +60,6 @@ fn index_key(key: &Value, position: usize) -> bool {
 fn key_index(key: &Value) -> Option<usize> {
     match key {
         Value::Number(n) => dense_index(n.to_bits()),
-        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
         Value::Primitive(kind, bits) => match kind {
             9 => {
                 let n = f32::from_bits(bits.0 as u32);
@@ -115,7 +114,6 @@ fn bucket(word: u32, mask: usize) -> usize {
 // integer is exactly representable as f64 its hash MUST match number_hash.
 // The low 11 normalized bits can only be nonzero on nonrepresentable wide
 // integers. Mix those too, so adjacent u64 keys do not form one probe chain.
-#[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
 #[inline]
 fn integer_hash(kind: u8, bits: u64) -> u32 {
     if bits == 0 { return 0; }
@@ -142,7 +140,6 @@ fn slot(key: &Value, mask: usize) -> usize {
     let word = match key {
         Value::String(s) => s.fingerprint(),
         Value::Number(value) => number_hash(value.to_bits()),
-        #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
         Value::Primitive(k @ 1..=8, bits) => integer_hash(*k, bits.0),
         Value::Primitive(k, bits) => number_hash(bits.unpack(*k).float().to_bits()),
         Value::Object(o) => Rc::as_ptr(o) as usize as u32,
@@ -156,7 +153,7 @@ fn slot(key: &Value, mask: usize) -> usize {
         Value::Heap(o) => o.init_address() as usize as u32,
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => Rc::as_ptr(list) as usize as u32,
-        #[cfg(not(target_os = "espidf"))]
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::PrimitiveList(list) => list.identity() as u32,
         #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
         Value::RegExp(r) => Rc::as_ptr(r) as usize as u32,
@@ -207,19 +204,10 @@ impl Table {
             return self.find_number(*number);
         }
         if self.order != KeyOrder::Other {
-            #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
             return self.find_index(key_index(key)?);
-            // Only primitives can also equal a number here. Every possible
-            // stored key (0..=65535) is exactly representable in binary64.
-            #[cfg(not(all(feature = "machine-preview", not(target_os = "espidf"))))]
-            return match key {
-                Value::Primitive(k, bits) => self.find_number(bits.unpack(*k).float()),
-                _ => None,
-            };
         }
         self.probe(|mask| slot(key, mask), |stored| same_value_zero(stored, key))
     }
-    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
     #[inline]
     fn find_index(&self, index: usize) -> Option<usize> {
         if self.order == KeyOrder::Dense {
@@ -233,21 +221,7 @@ impl Table {
         let bits = key.to_bits();
         if self.order != KeyOrder::Other {
             let index = dense_index(bits)?;
-            #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
             return self.find_index(index);
-            #[cfg(not(all(feature = "machine-preview", not(target_os = "espidf"))))]
-            {
-                if self.order == KeyOrder::Dense {
-                    return (index < self.entries.len()).then_some(index);
-                }
-                // Canonical nonnegative integers in this range sort by high
-                // word. A hole must never turn a lookup into a full scan.
-                let high = ((bits & MAGNITUDE) >> 32) as u32;
-                return self.entries.binary_search_by_key(&high, |entry| match &entry.key {
-                    Value::Number(n) => (n.to_bits() >> 32) as u32,
-                    _ => unreachable!(),
-                }).ok();
-            }
         }
         self.probe(
             |mask| bucket(number_hash(bits), mask),
@@ -1466,7 +1440,6 @@ mod tests {
         assert_eq!(registry.storage_bytes(), charge);
     }
 
-    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
     #[test]
     fn machine_numeric_tables_stay_dense_until_an_out_of_order_insertion() {
         let primitive = |kind, bits| Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
@@ -1513,7 +1486,6 @@ mod tests {
         assert_eq!(table.borrow().find(&primitive(5, 6)), Some(5));
     }
 
-    #[cfg(all(feature = "machine-preview", not(target_os = "espidf")))]
     #[test]
     fn machine_integer_hashes_agree_across_widths_and_exact_float_keys() {
         for kind in 1..=8 {

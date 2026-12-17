@@ -137,7 +137,8 @@ export class SoundTypes {
 	union(items) {
 		const flattened = items.flatMap(item => item.kind === 'union' ? item.items : [item]);
 		const unique = flattened.filter((item, index) => !flattened.slice(0, index).some(previous => previous === item ||
-			(previous.kind === item.kind && ['native', 'number', 'string', 'undefined', 'null'].includes(item.kind) && previous.name === item.name && previous.literal === item.literal)));
+			(previous.kind === item.kind && ['native', 'number', 'string', 'undefined', 'null'].includes(item.kind) && previous.name === item.name && previous.literal === item.literal
+				&& previous.numericMember === item.numericMember)));
 		return unique.length === 1 ? unique[0] : { kind: 'union', items: unique };
 	}
 	receiverDeclaration(declaration) {
@@ -250,13 +251,26 @@ export class SoundTypes {
 		visit(declaration.body);
 		return result.length ? this.union(result) : { kind: 'undefined' };
 	}
+	// A literal union has a machine representation and a separate membership
+	// check. Keep the exact source member when that is what the target asks
+	// for. TypeScript rounds large integers, so its value cannot prove those.
+	contextualLiteral(source, context) {
+		if (source.kind !== 'number' || !Number.isFinite(source.literal) ||
+			Number.isInteger(source.literal) && !Number.isSafeInteger(source.literal)) return false;
+		const matches = part => part?.isNumberLiteral() && part.value === source.literal;
+		return context?.isUnion() ? context.types.some(matches) : matches(context);
+	}
 	expression(node, bindings = new Map(), seen = new Set()) {
 		const boundary = this.machine?.conversions?.get(node);
 		if (boundary && !boundary.mode && !boundary.writeBack) {
 			const source = this.type(this.checker.getTypeAtLocation(node), bindings);
-			const stored = part => part.kind === 'number' || part.kind === 'native'
-				? boundary.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: boundary.to }
-				: part;
+			const stored = part => {
+				if (part.kind !== 'number' && part.kind !== 'native') return part;
+				const value = boundary.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: boundary.to };
+				if (part.literal !== undefined && this.contextualLiteral(part, this.checker.getContextualType(node)))
+					value.numericMember = part.literal;
+				return value;
+			};
 			if (source.kind === 'number' || source.kind === 'native') return stored(source);
 			if (source.kind === 'union') return this.union(source.items.map(stored));
 		}
@@ -279,6 +293,8 @@ export class SoundTypes {
 			} else if (declaration && !declaration.type && declaration.initializer && !seen.has(declaration)) {
 				const inferred = this.expression(declaration.initializer, bindings, new Set([...seen, declaration]));
 				result = this.containsNative(inferred) ? this.narrowEffective(this.alias(inferred), checked) : checked;
+				if (this.machine && result.kind === 'native' && this.contextualLiteral(checked, contextual))
+					result = { ...result, numericMember: checked.literal };
 			}
 		} else if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) {
 			// Assertions never establish a representation. The validator separately checks the cast.
@@ -338,6 +354,10 @@ export class SoundTypes {
 				const input = this.expression(node.arguments[0], bindings, seen);
 				result = { ...checked, args: [this.isPromise(input) ? input.args[0] : input] };
 			}
+			// The fixed-length SDK state tuple is expanded by TypeScript. Its
+			// length argument is not a representation of the element type.
+			else if (intrinsic?.kind === 'declaration' && declaration?.name?.text === 'stateTuple' &&
+				checked.kind === 'tuple' && node.arguments.length === 2) result = checked;
 			else if (intrinsic?.kind === 'numeric-conversion') result = { ...checked, kind: 'native', name: intrinsic.name };
 			else if (declaration && !seen.has(declaration)) {
 				const inferred = this.callBindings(node, bindings, seen);
@@ -563,6 +583,7 @@ export class SoundTypes {
 			return issues[0];
 		}
 		if (source.kind === 'unknown') return path + 'unknown is forbidden; provide a concrete type or an explicit union';
+		if (target.kind === 'number' && target.literal !== undefined && source.numericMember === target.literal) return;
 		if (source.kind === 'native' || target.kind === 'native') {
 			if (source.kind === target.kind && source.name === target.name) return;
 			return path + 'native numeric kinds are disjoint: ' + this.label(source) + ' cannot become ' + this.label(target) + '; use an explicit numeric conversion';
@@ -719,6 +740,19 @@ export class SoundTypes {
 		}
 		return;
 	}
+	// TypeScript widens numeric defaults to number. Use the same inferred
+	// storage for direct callers and function-value compatibility checks.
+	parameterType(type, parameter) {
+		if (this.machine && parameter && !parameter.type &&
+			(parameter.initializer || this.machine.callbacks?.has(parameter.parent))) {
+			const kind = this.machine.bindings.get(parameter);
+			if (kind && kind !== 'f64') {
+				const stored = part => part.kind === 'number' ? { kind: 'native', name: kind } : part;
+				type = type.kind === 'union' ? this.union(type.items.map(stored)) : stored(type);
+			}
+		}
+		return parameter?.initializer ? this.union([type, { kind: 'undefined' }]) : type;
+	}
 	signature(source, target, sourceObject, targetObject, state) {
 		const sourceBindings = new Map(sourceObject.substitutions), targetBindings = new Map(targetObject.substitutions);
 		const sourceGenerics = source.typeParameters ?? [], targetGenerics = target.typeParameters ?? [];
@@ -748,13 +782,7 @@ export class SoundTypes {
 		for (let index = 0; index < Math.min(sourceParameters.length, targetParameters.length); index++) {
 			const a = sourceParameters[index], b = targetParameters[index];
 			let sourceType = this.type(this.checker.getTypeOfSymbolAtLocation(a, a.valueDeclaration ?? a.declarations[0]), sourceBindings);
-			const parameter = a.valueDeclaration;
-			if (sourceType.kind === 'number' && parameter && !parameter.type &&
-				this.machine?.callbacks?.has(parameter.parent)) {
-				const kind = this.machine.bindings.get(parameter);
-				if (kind && kind !== 'f64') sourceType = { kind: 'native', name: kind };
-			}
-			if (a.valueDeclaration?.initializer) sourceType = this.union([sourceType, {kind:'undefined'}]);
+			sourceType = this.parameterType(sourceType, a.valueDeclaration);
 			const targetType = this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings);
 			const issue = this.assignable(targetType, sourceType, new Set(state), 'contravariant parameter: ');
 			if (issue) return issue;

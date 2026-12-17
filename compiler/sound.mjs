@@ -783,9 +783,9 @@ class SoundValidator {
 			}
 		}
 		if (!signature) return;
-		// The trusted console's variadic tuple preserves each argument.
-		// Its A[int] constraint is an editor projection, not a conversion.
-		const conversion = this.options.machineConsole?.(node) || ['number-conversion', 'numeric-conversion'].includes(intrinsic?.kind) ||
+		// Exact SDK Math and console calls have already checked each scalar.
+		// Their editor-only tuple constraints cannot express machine promotion.
+		const conversion = this.options.machineReport?.scalarIntrinsics?.has(node) || ['number-conversion', 'numeric-conversion'].includes(intrinsic?.kind) ||
 			this.types.isPrimitiveSymbol(this.types.symbol(node.expression)) && this.types.nativeKind(this.checker.getReturnTypeOfSignature(signature));
 		if (!conversion) {
 			const bindings = this.types.callBindings(node);
@@ -801,7 +801,7 @@ class SoundValidator {
 				let target = original && [...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.types.type(this.checker.getTypeAtLocation(original), bindings) : this.types.type(this.checker.getTypeOfSymbolAtLocation(parameter, node));
 				if (declaration?.dotDotDotToken) target = target.kind==='tuple'?target.items[index-(signature.parameters.length-1)] ?? {kind:'never'}:this.types.element(target);
 				// Parameter-body types exclude undefined after a default runs; callers may still supply it.
-				else if (declaration?.initializer) target = this.types.union([target, {kind:'undefined'}]);
+				else target = this.types.parameterType(target, declaration);
 				if (ts.isSpreadElement(argument)) {
 					const source = this.types.expression(argument.expression);
 					if (source.kind === 'tuple') source.items.forEach((item, offset) => {
@@ -812,7 +812,7 @@ class SoundValidator {
 						const original=signature.declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name)&&item.name.text==='this'))[Math.min(position,last)];
 						let expected=original && [...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.types.type(this.checker.getTypeAtLocation(original),bindings) : this.types.type(this.checker.getTypeOfSymbolAtLocation(destination,node));
 						if(parameterDeclaration?.dotDotDotToken)expected=expected.kind==='tuple'?expected.items[position-last] ?? {kind:'never'}:this.types.element(expected);
-						else if(parameterDeclaration?.initializer)expected=this.types.union([expected,{kind:'undefined'}]);
+						else expected=this.types.parameterType(expected,parameterDeclaration);
 						const stored = parameterDeclaration?.dotDotDotToken ? this.types.spreadItem(argument, item) : item;
 						const issue=this.types.assignable(stored,expected);if(issue)this.error(argument,SOUND_CODES.assignment,'Spread argument: '+issue);
 					});

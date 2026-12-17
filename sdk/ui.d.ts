@@ -3,7 +3,7 @@
 declare namespace JSX {
 	interface Element { readonly __uvmElement: unique symbol }
 	/** Only display elements and renderable scalar text belong in a UI child tree. */
-	type Child = Element | string | number | NativeNumeric | bigint | symbol | boolean | null | undefined | readonly Child[];
+	type Child = Element | string | NativeNumeric | bigint | symbol | boolean | null | undefined | readonly Child[];
 	interface ElementChildrenAttribute { children: Child }
 }
 
@@ -15,15 +15,15 @@ declare module '@uvm/ui' {
 	}): void;
 	export type Child = JSX.Child;
 	export interface State<T> { value: T }
-	export function state(value: number): State<number>;
+
 	export function state(value: string): State<string>;
 	export function state(value: boolean): State<boolean>;
 	export function state(value: null): State<null>;
 	/** Use an explicit native type, for example state<u32>(0), to retain its width. */
-	export function state<T extends number | NativeNumeric>(value: T): State<T>;
+	export function state<T extends NativeNumeric>(value: T): State<__silictsNumericValue<T>>;
 	/** Scalar literal values accepted by fixed state groups. */
-	export type StateScalar = string | number | boolean | null;
-	type StateValueOf<T> = T extends string ? string : T extends number ? number : T extends boolean ? boolean : T extends null ? null : never;
+	export type StateScalar = string | NativeNumeric | boolean | null;
+	type StateValueOf<T> = T extends string ? string : T extends NativeNumeric ? __silictsNumericValue<T> : T extends boolean ? boolean : T extends null ? null : never;
 	/**
 	 * Fixed-size array of independent scalar states, declared at startup or in a component. The
 	 * length is the literal array length (1..64), or a constant `new Array(length).fill(initial)`.
@@ -32,14 +32,14 @@ declare module '@uvm/ui' {
 	 */
 	export function stateTuple<const T extends readonly StateScalar[]>(values: T): { -readonly [K in keyof T]: State<StateValueOf<T[K]>> };
 	/** Stop at the compiler's limit so invalid lengths reach its range diagnostic. */
-	type StateRepeat<T, N extends number, R extends T[] = []> = number extends N ? T[] :
+	type StateRepeat<T, N extends int, R extends T[] = []> = int extends N ? T[] :
 		R['length'] extends N ? R : R['length'] extends 64 ? never : StateRepeat<T, N, [...R, T]>;
 	/**
 	 * Fixed-size array of `length` independent scalar states that all start at `initial`.
 	 * `length` must be a compile-time integer constant from 1 to 64, such as a module-level
 	 * `const`, so the result is a tuple of that length.
 	 */
-	export function stateTuple<const N extends number | usize, const T extends StateScalar>(length: N, initial: T): StateRepeat<State<StateValueOf<T>>, N>;
+	export function stateTuple<const N extends int | usize, const T extends StateScalar>(length: N, initial: T): StateRepeat<State<StateValueOf<T>>, N>;
 	/**
 	 * Fixed-shape object of independent scalar states (1..64 literal fields). Each field is one
 	 * ordinary state; the object itself exists only at compile time.
@@ -54,7 +54,7 @@ declare module '@uvm/ui' {
 	 * 0xRRGGBBAA number. Reactive colors must be string literals (also through
 	 * `?:`) or numbers; packages store resolved RGBA bytes either way.
 	 */
-	export type ColorValue = string | number;
+	export type ColorValue = string | u32;
 	/**
 	 * Any property except fontFamily may be reactive, for example
 	 * `{ color: on.value ? 'red' : 'white' }`: its binding re-runs when the states it
@@ -62,24 +62,24 @@ declare module '@uvm/ui' {
 	 * literals or strings (an unknown string is a fatal binding error).
 	 */
 	export interface Style {
-		flex?: number;
+		flex?: f32;
 		flexDirection?: 'row' | 'column';
 		alignItems?: 'flex-start' | 'center' | 'flex-end' | 'stretch';
 		justifyContent?: 'flex-start' | 'center' | 'flex-end';
 		backgroundColor?: ColorValue;
 		color?: ColorValue;
 		/** Font size in logical display pixels, 0..256 (0 renders as 1), independent of desktop DPI. */
-		fontSize?: number;
+		fontSize?: f32;
 		/** Static imported face/family, inherited by descendant text and controls. */
 		fontFamily?: FontFamily;
-		padding?: number;
-		gap?: number;
-		width?: number;
-		height?: number;
+		padding?: f32;
+		gap?: f32;
+		width?: f32;
+		height?: f32;
 		/** Integer corner radius, 0..128; View and Button only. */
-		borderRadius?: number;
+		borderRadius?: u8;
 		/** Integer border thickness, 0..16; View and Button only. */
-		borderWidth?: number;
+		borderWidth?: u8;
 		borderColor?: ColorValue;
 		/** View, Text and Button; inherited by descendants of a View. */
 		fontWeight?: 'normal' | 'bold';
@@ -93,25 +93,25 @@ declare module '@uvm/ui' {
 	export interface ImageSource { readonly __uvmImageSource: unique symbol }
 	export interface ImageStyle {
 		/** Integer logical pixels, 1..1024. Omit one axis to preserve source aspect ratio. */
-		width?: number;
-		height?: number;
+		width?: f32;
+		height?: f32;
 		backgroundColor?: ColorValue;
 	}
 	/** Compile a static PNG import into the package; pixels use nearest-neighbor scaling. */
 	export function Image(props: { source: ImageSource; fit?: 'contain' | 'cover' | 'stretch'; style?: ImageStyle }): JSX.Element;
 	export interface ProgressStyle {
 		/** Integer logical pixels, 1..1024. Defaults: bar 160x12, ring 96x96, slider 160x24. */
-		width?: number;
-		height?: number;
+		width?: f32;
+		height?: f32;
 		/** Filled portion. */
 		color?: ColorValue;
 		/** Unfilled track. */
 		backgroundColor?: ColorValue;
 	}
 	/** A finite value from 0 through 100. Invalid values cause an application panic. */
-	export function Progress(props: { value: number; variant?: 'bar' | 'ring'; style?: ProgressStyle }): JSX.Element;
+	export function Progress(props: { value: f32; variant?: 'bar' | 'ring'; style?: ProgressStyle }): JSX.Element;
 	/** Horizontal controlled slider, 0..100. Tap/drag emits integer percentages; assign to state in onChange. */
-	export function Slider(props: { value: number; enabled?: boolean; onChange?: (value: number) => void; style?: ProgressStyle }): JSX.Element;
+	export function Slider(props: { value: int; enabled?: boolean; onChange?: (value: int) => void; style?: ProgressStyle }): JSX.Element;
 }
 
 declare module '*.png' {

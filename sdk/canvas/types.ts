@@ -6,8 +6,8 @@ export type CanvasLineCap = 'butt' | 'round' | 'square';
 export type CanvasLineJoin = 'miter' | 'round' | 'bevel';
 export interface CanvasRef<T extends CanvasElement = CanvasElement> { readonly current: T | null }
 export interface CanvasElement {
-	readonly width: number;
-	readonly height: number;
+	readonly width: u16;
+	readonly height: u16;
 	getContext(kind: string): CanvasRenderingContext2D | null;
 }
 // The real Context class private members prevent structural copies from becoming native contexts.
@@ -17,11 +17,11 @@ export interface CanvasRenderingContext2D extends CanvasContextImplementation {
 	readonly canvas: CanvasElement;
 	fillStyle: string;
 	strokeStyle: string;
-	globalAlpha: number;
-	lineWidth: number;
+	globalAlpha: f32;
+	lineWidth: f32;
 	lineCap: CanvasLineCap;
 	lineJoin: CanvasLineJoin;
-	miterLimit: number;
+	miterLimit: f32;
 	readonly beginPath: CanvasContextImplementation['beginPath'];
 	readonly closePath: CanvasContextImplementation['closePath'];
 	readonly moveTo: CanvasContextImplementation['moveTo'];

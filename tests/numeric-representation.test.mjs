@@ -11,7 +11,7 @@ import { inSdkDirectory } from '../compiler/sdk-selection.mjs';
 import { checkProject, formatSourceDiagnostic } from '../compiler/source-check.mjs';
 import { SDK_MODULES } from '../sdk/catalog.mjs';
 
-const ordinary = { packageVersion: 38 };
+const ordinary = {};
 const machine = { ...ordinary, numerics: 'machine' };
 
 test('SDK selection rejects sources outside the SDK including other Windows drives', () => {
@@ -31,41 +31,38 @@ test('the classifier distinguishes a writable number from a literal and native b
 	]) assert.deepEqual(numericRepresentation({ flags }), { exact, like });
 });
 
-test('the f64 alias is per compilation and retains the production UVM38 distinction', () => {
-	const first = 'let x: number = 5; console.log(x * 3);';
-	const second = first.replace('number', 'f64');
-	const expected = compileSource(first, ordinary);
-	const fixed = compileSource(second, ordinary);
-	assert.notDeepEqual(fixed, expected);
-	assert.deepEqual(compileSource(second, machine), expected);
-	assert.deepEqual(compileSource(second, ordinary), fixed);
-	assert.deepEqual(compileSource('console.log(f64(7));', machine), compileSource('console.log(Number(7));', ordinary));
+test('the checked-in SDK uses f64 for binary64 and rejects number annotations', () => {
+	const source = 'let x: f64 = 5; console.log(x * 3);';
+	assert.deepEqual(compileSource(source, machine), compileSource(source, ordinary));
+	assert.throws(() => compileSource(source.replace('f64', 'number')), /instead of number/);
 });
 
-test('binary64 annotations preserve specialized UVM38 paths through closures, lists, classes and JSON', () => {
+test('binary64 annotations preserve UVM39 paths through closures, lists, classes and JSON', () => {
 	const source = `
-		interface Point { x: number; y: number }
+		interface Point { x: f64; y: f64 }
 		class Scale {
-			constructor(readonly factor: number) {}
-			scale(x: number): number { return this.factor * x; }
+			constructor(readonly factor: f64) {}
+			scale(x: f64): f64 { return this.factor * x; }
 		}
-		function run(x: number, y: number = 2): number {
+		function run(x: f64, y: f64 = 2): f64 {
 			const scale = new Scale(y);
-			const twice = (a: number): number => a * 2;
+			const twice = (a: f64): f64 => a * 2;
 			const p: Point = JSON.parse<Point>('{"x":1,"y":2}');
-			const values: number[] = [x, p.x, p.y];
-			const next = values.map((v: number): number => v + 1);
-			const total = next.reduce<number>((sum, v): number => sum + v, 0);
+			const values: f64[] = [x, p.x, p.y];
+			const next = values.map((v: f64): f64 => v + 1);
+			const total = next.reduce<f64>((sum, v): f64 => sum + v, 0);
 			return scale.scale(twice(total));
 		}
 		console.log(run(5));`;
-	assert.deepEqual(compileSource(source.replaceAll('number', 'f64'), machine), compileSource(source, ordinary));
+	const binary = compileSource(source, ordinary);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.deepEqual(binary, compileSource(source, machine));
 });
 
 test('machine mode does not rewrite local f64 spellings or other native widths', () => {
 	const source = "type f64 = string; function f64(s: string): f64 { return s + '!'; } console.log(f64('ok'));";
 	assert.deepEqual(compileSource(source, machine), compileSource(source, ordinary));
-	assert.throws(() => compileSource('function left(x:f32): f64 {return x;} console.log(left(f32(3)));', machine), /native|ordinary number|explicit/i);
+	assert.doesNotThrow(() => compileSource('function left(x:f32): f64 {return x;} console.log(left(f32(3)));', machine));
 	assert.throws(() => compileSource('let x: any = 2; console.log(x);', machine), /any is not supported/);
 });
 
@@ -84,7 +81,7 @@ test('both compiler entry points select the generated SDK and reject declaration
 	const primitives = path.join(sdkDirectory, 'primitives.d.ts');
 	fs.appendFileSync(primitives, '\ntype GeneratedDouble = f64;\n');
 	const entry = path.join(project, 'main.ts'), config = path.join(project, 'tsconfig.json');
-	const source = "import { timer } from '@silicts/system'; const x: GeneratedDouble = timer.getMicroseconds(); console.log(x);";
+	const source = "import { timer } from '@silicts/system'; const x: GeneratedDouble = f64(timer.getMicroseconds()); console.log(x);";
 	fs.writeFileSync(entry, source);
 	fs.writeFileSync(config, JSON.stringify({
 		compilerOptions: { target: 'ES2022', module: 'ESNext', moduleResolution: 'Bundler',
@@ -92,7 +89,7 @@ test('both compiler entry points select the generated SDK and reject declaration
 		files: [entry, ...ts.sys.readDirectory(original, ['.d.ts'])],
 	}));
 	assert.deepEqual(checkProject(config, options).map(formatSourceDiagnostic), []);
-	assert.deepEqual(compileFileArtifact(entry, options).binary, compileSource(source.replace('GeneratedDouble', 'number'), ordinary));
+	assert.deepEqual(compileFileArtifact(entry, options).binary, compileSource(source.replace('GeneratedDouble', 'f64'), ordinary));
 	assert.throws(() => compileFileArtifact(entry, ordinary), /GeneratedDouble/);
 	assert.throws(() => checkProject(config, { ...options, virtualFiles: new Map([[primitives, 'type f64 = string;']]) }), /trusted SDK/);
 	assert.throws(() => compileFileArtifact(entry, { ...options, files: { [primitives]: 'type f64 = string;' } }), /trusted SDK/);

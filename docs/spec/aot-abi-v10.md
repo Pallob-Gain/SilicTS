@@ -2,11 +2,11 @@
 
 ## Current boundary
 
-The host and firmware builders use ABI 10 for verified UVM38. The
+The host and firmware builders use ABI 10 for verified UVM39. The
 [application calling convention](aot-abi-v9.md) is unchanged. The typed feature
 word requires TYPED (1) and STRINGS (4), plus HEAP (2) for typed heap operations.
 The runtime accepts exactly 5 or 7 and checks them against the verified program.
-Rebuild typed v9 artifacts. The raw, unlinked IR API does not require the C prelude.
+Rebuild artifacts from earlier package formats, including UVM38 with ABI v10. The raw, unlinked IR API does not require the C prelude.
 
 Compilation checks numeric payloads, empty slots, slot stride and invocation
 offsets against the actual runtime. Direct string operations require a verified
@@ -14,13 +14,11 @@ representation or a successful tag test. The buffer and view rows remain reserve
 
 ## Proven scalar Math
 
-For UVM38, the compiler can lower `Math.abs`, `Math.sign`, `Number.isFinite` and
-`Number.isNaN` directly when it proves the floating input and the destination
-register kinds. LLVM operates on the 32-bit or 64-bit representation of the
-operand. Sign preserves both signed zeros and NaNs. Classification distinguishes
-infinities from NaNs without a floating comparison. Numeric results still use
-the UVM38 Number contract, so a single-precision result widens at that boundary.
-Mixed register use and unproven inputs retain the checked call.
+[UVM39](package-v39.md) selects numeric operations at the proven width.
+For example, an eligible `Math.abs` call on `f32` can return a single-precision
+value directly. An explicit `f64` context can select the binary64 path.
+Preserve the required handling of signed zero, infinities and NaNs. Mixed
+register use and unproven inputs retain checked operations.
 
 ## Fixed strings and invocation
 

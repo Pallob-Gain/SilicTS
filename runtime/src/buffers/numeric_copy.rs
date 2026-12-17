@@ -115,7 +115,9 @@ fn source_length(value: &Value) -> Result<usize> {
             .map_err(|_| "array is in use")?
             .items
             .len()),
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::List(list) => Ok(list.len()),
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         Value::PrimitiveList(list) => Ok(list.len()),
         _ => element_length(value),
     }
@@ -165,14 +167,12 @@ impl Registry {
     ) -> Result<Value> {
         match (op, args) {
             (2 | 31, [kind, source, _, _])
-                if matches!(
-                    source,
-                    Value::Buffer(_)
-                        | Value::ByteView(_)
-                        | Value::Array(_)
-                        | Value::List(_)
-                        | Value::PrimitiveList(_)
-                ) =>
+                if match source {
+                    Value::Buffer(_) | Value::ByteView(_) | Value::Array(_) => true,
+                    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+                    Value::List(_) | Value::PrimitiveList(_) => true,
+                    _ => false,
+                } =>
             {
                 let kind = constructor_kind(op, kind)?;
                 if kind == 9 {
@@ -297,6 +297,7 @@ impl Registry {
                     put(slot, scalar(item)?);
                 }
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             Value::List(_) | Value::PrimitiveList(_) => {
                 crate::typed::list::copy_numeric_words(source, output.chunks_exact_mut(width), put)?;
             }

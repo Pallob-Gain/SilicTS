@@ -12,10 +12,10 @@ export declare const settings: {
 		backendModel: string;
 		webSearch: boolean;
 	};
-	server: { host: string; port: number; path: string; ca: string; serverName: string };
+	server: { host: string; port: int; path: string; ca: string; serverName: string };
 	ntpServer: string;
-	hangUpAfterMs: number;
-	maxCallMs: number;
-	volume: number;
-	gainDb: number;
+	hangUpAfterMs: int;
+	maxCallMs: int;
+	volume: int;
+	gainDb: int;
 };

@@ -95,6 +95,13 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 		}
 	}
 	propagate();
+	// A function may only be called with a missing optional argument.
+	// Its assertion traps before the numeric use, so there is no concrete
+	// value to propagate through the assertion. Keep the runtime check.
+	if (version === MACHINE_PACKAGE_VERSION && (reps.includes(REP.NULL) || reps.includes(REP.UNDEFINED))) {
+		for (const [op, slot] of fn.instructions)
+			if (op === OP.UNWRAP && (reps[slot] === REP.NULL || reps[slot] === REP.UNDEFINED)) merge(slot, REP.DYN);
+	}
 	// Unseeded cycles, unused slots and unreachable inputs cannot prove a type.
 	for (let i = 0; i < count; ++i) if (reps[i] === UNSEEN) merge(i, REP.DYN);
 	propagate();

@@ -2,7 +2,6 @@
 use super::{Result, Value};
 use std::cmp::Ordering;
 
-#[cfg(not(target_os = "espidf"))]
 #[path = "numeric_math.rs"]
 pub(super) mod machine;
 
@@ -23,6 +22,27 @@ impl Value {
     #[inline]
     pub(super) const fn primitive(value: Primitive) -> Self {
         Self::Primitive(value.kind, Bits(value.bits))
+    }
+}
+
+// SDK boundaries publish exact register bits directly. A signed source is
+// masked to its own width before extension into the scalar slot.
+macro_rules! integer_values {
+    ($($ty:ty => $kind:literal),+) => {$(
+        impl From<$ty> for Value {
+            #[inline]
+            fn from(n: $ty) -> Self {
+                Self::primitive(Primitive::wrapped($kind, n as u64))
+            }
+        }
+    )+};
+}
+integer_values!(u8 => 1, u16 => 3, u32 => 5, i32 => 6, u64 => 7, i64 => 8);
+
+impl From<f32> for Value {
+    #[inline]
+    fn from(n: f32) -> Self {
+        Self::Primitive(9, Bits(u64::from(n.to_bits())))
     }
 }
 
@@ -196,7 +216,6 @@ fn bounds(kind: u8) -> (i128, i128) {
 }
 // An unrepresentable search needle is a normal miss. Check it without
 // constructing a conversion error or allocating a diagnostic string.
-#[cfg(not(target_os = "espidf"))]
 pub(super) fn search_integer_bits(kind: u8, needle: &Value) -> Option<u64> {
     if !(1..=8).contains(&kind) {
         return None;
