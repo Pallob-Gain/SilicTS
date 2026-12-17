@@ -1,0 +1,7 @@
+{
+	"name": "@silicts/typescript-plugin",
+	"version": "0.1.0",
+	"private": true,
+	"main": "index.cjs",
+	"description": "Project diagnostics and machine numeric types for the TypeScript language service"
+}

@@ -1,0 +1,21 @@
+{
+	"name": "silicts-typescript",
+	"publisher": "silicts",
+	"version": "0.1.0",
+	"displayName": "SilicTS TypeScript",
+	"private": true,
+	"engines": {
+		"vscode": "^1.90.0"
+	},
+	"dependencies": {
+		"@silicts/typescript-plugin": "file:../typescript-plugin"
+	},
+	"contributes": {
+		"typescriptServerPlugins": [
+			{
+				"name": "@silicts/typescript-plugin",
+				"enableForWorkspaceTypeScriptVersions": true
+			}
+		]
+	}
+}

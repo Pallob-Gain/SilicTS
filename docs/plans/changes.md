@@ -4242,3 +4242,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Fixed exact .at and iterator results, Buffer write offsets and comparisons, and the identity proof for native arrays in thread payloads. Retained checked bounds, alias order, exact u64 data and separate copies across threads. Removed the obsolete callback lowering and recovered short named and block mapper expansion under the current numeric rules.
 - Enabled paired and mixed view windows on verified machine reads. Runtime acquisition checks the read kind and the destination representation separately, including byte clamping. Documented the read channel bit in ABI 10 and the optional segmented collection after NG10.
 - The focused Rust run passed 66 checks. Before the transform change the interpreter and O0/O2 runs passed packed storage and callback parity, but three overlap checks exposed missing native windows and a panic text expectation. Restored ordered paired windows and corrected that expectation. The first overlapping case now passes. A concurrent rerun of the expanded native storage suite hit the 180-second build limit. Keep the full packed and overlap parity rerun in the final integration batch. No device performance claim.
+
+### Editor feedback for machine types (2026-12-16)
+
+- Reuse the source checker for the selected entry and imports in the local TypeScript plugin. Include VS Code configuration, an extension manifest and regression coverage.
+- Host tools only. Verification of the combined changes is deferred until after implementation.

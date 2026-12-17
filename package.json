@@ -204,6 +204,9 @@
 		"build:round-display": "npm run build:round-display:package && npm run silicts:firmware -- out/round-display.uvm -o out/round-display-device --console usb",
 		"upload:round-display": "npm run upload:binary -- --directory out/round-display-device --port COM46"
 	},
+	"devDependencies": {
+		"@silicts/typescript-plugin": "file:tools/typescript-plugin"
+	},
 	"dependencies": {
 		"pngjs": "7.0.0",
 		"typescript": "5.9.3"

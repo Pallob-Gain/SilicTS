@@ -1,6 +1,7 @@
 {
 	"compilerOptions": {
 		"strict": true,
+		"plugins": [{ "name": "@silicts/typescript-plugin" }],
 		"noImplicitOverride": true,
 		"noImplicitReturns": true,
 		"exactOptionalPropertyTypes": true,

@@ -12,7 +12,7 @@ import { readNumericConfig } from './numeric-config.mjs';
 import { validateSoundTypes, previewMachineTypes } from './sound.mjs';
 /** Type-check only; no lowering, package generation, runtime execution or board access. */
 export function checkProject(configFile, { sdkOnly = false, virtualFiles = new Map(), numerics = 'machine', sdkDirectory,
-	entryFile, target, pointer, softwareDouble, ...policy } = {}) {
+	entryFile, target, pointer, softwareDouble, onReport, ...policy } = {}) {
 	const catalog = selectSdk(numerics, sdkDirectory), sdk = catalog.root;
 	rejectTrustedOverrides(virtualFiles, sdk);
 	const file = path.resolve(configFile);
@@ -47,7 +47,10 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	};
 	installExceptionTypeProjection(host);
 	installMachineDeclarations(host, sdk);
-	const roots = sdkOnly ? parsed.fileNames.filter(name => inSdkDirectory(sdk, name)) : parsed.fileNames;
+	// A named entry is checked with its transitive imports and ambient
+	// declarations only. Other project entries can select different targets.
+	const roots = sdkOnly ? parsed.fileNames.filter(name => inSdkDirectory(sdk, name)) :
+		entryFile ? [path.resolve(entryFile), ...parsed.fileNames.filter(name => ts.isDeclarationFileName(name))] : parsed.fileNames;
 	// Projects that list only their entry still need the compiler-owned globals.
 	const standard = [path.join(sdk, 'lib/silicts.d.ts'), path.join(sdk, 'primitives.d.ts')];
 	const program = ts.createProgram([...roots, ...standard], options, host);
@@ -65,6 +68,7 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, {
 		...sound, machineReport: report?.kinds ? report : undefined,
 	});
+	onReport?.(program, report);
 	return diagnostics.concat(report?.diagnostics ?? []);
 }
 
