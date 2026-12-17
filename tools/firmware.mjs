@@ -23,7 +23,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
 import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -368,6 +368,8 @@ export async function buildFirmware(options) {
 	}
 	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering,description.valueOperations));
 	cargoFeatures.push(...firmwareFixedValueFeatures(lowering,description.valueOperations,description.languageFeatures));
+	const machineLibm=fastOnly?firmwareMachineLibm(lowering,description.machineLibm):undefined;
+	if(machineLibm)cargoFeatures.push(...machineLibm.omitted);
 	const cycleCollector=firmwareCycleCollector(lowering,description,native.libraries);
 	if(cycleCollector==='omitted-acyclic-v1')cargoFeatures.push('fixed-no-cycle-collector');
 	// Readers of package sections the verified image proves absent accept only
@@ -487,6 +489,7 @@ export async function buildFirmware(options) {
 	manifest.entryScratch=entryScratch;
 	manifest.ownerTurn=ownerTurn;
 	manifest.fixedSections=fixedSections;
+	if(machineLibm)manifest.machineLibm=machineLibm;
 	// Each linked library's platform needs (IPv6, LVGL grid and blend formats);
 	// networkSelection and guiWidgets name the libraries that kept each one.
 	manifest.nativeLibraryNeeds=native.platformNeeds;

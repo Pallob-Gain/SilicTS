@@ -500,6 +500,42 @@ export function firmwareFixedMath(lowering, operations) {
 	};
 }
 
+// UVM40 PRIMITIVE encodes selectors in bits 8..15 of c and the operand
+// width in the low byte. The host verifier reports bit (selector - 31)
+// for each surviving instruction, independently of the VALUE_OP table.
+// Trigonometric functions share argument reduction. Keep intrinsic sqrt
+// (bit 3), rounding and sign outside this policy.
+const machineLibmGroups = { trig: 0x07, exp: 0x10, log: 0x20, pow: 0x40 };
+export function firmwareMachineLibm(lowering, proof) {
+	const valid = mask => Number.isInteger(mask) && mask >= 0 && mask <= 0x77 && (mask & 8) === 0;
+	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
+		proof?.version !== 1 || !valid(proof.f32) || !valid(proof.f64)) return undefined;
+	const omitted = [];
+	for (const width of ['f32', 'f64']) {
+		for (const [group, mask] of Object.entries(machineLibmGroups)) {
+			if (!(proof[width] & mask)) omitted.push('fixed-no-machine-' + group + '-' + width);
+		}
+	}
+	return { version: 1, f32: proof.f32, f64: proof.f64, omitted };
+}
+
+export function validateFirmwareMachineLibm(manifest, description, symbols) {
+	const fixed = manifest.mode === 'aot' && manifest.nativeDispatch === 'fast-only';
+	const expected = fixed ? firmwareMachineLibm(manifest, description?.machineLibm) : undefined;
+	if (JSON.stringify(manifest.machineLibm) !== JSON.stringify(expected))
+		throw new Error('Machine libm selection disagrees with the verified package');
+	if (!expected) return;
+	if (typeof symbols !== 'string') throw new Error('Machine libm validation requires linked symbols');
+	// Only SilicTS owns these named ABI entries. System/native libraries may
+	// need libm independently. Selected entries may be inlined or GC'd.
+	const definitions = /^\s*[\da-fA-F]+\s+[TtWw]\s+(uvm_machine_(sin|cos|tan|exp|log|pow)_(f32|f64))\s*$/gm;
+	for (const [, symbol, op, width] of symbols.matchAll(definitions)) {
+		const group = ['sin', 'cos', 'tan'].includes(op) ? 'trig' : op;
+		if (expected.omitted.includes('fixed-no-machine-' + group + '-' + width))
+			throw new Error('Excluded machine math helper linked into firmware: ' + symbol);
+	}
+}
+
 // Package sections a fixed image can prove absent, each with the full reader
 // it omits (runtime/src/fixed_sections.rs) and the test of the verified
 // host description's `fixedSections` counts.

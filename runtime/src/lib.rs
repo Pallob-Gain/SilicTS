@@ -976,6 +976,7 @@ impl Package {
                 let _ = write!(output, ",\"ownerTurn\":{{\"version\":1,\"bindings\":{},\"events\":{events},\"asyncImports\":{asynchronous}}}",
                     self.bindings.len());
                 self.fixed_sections_json(&mut output);
+                self.machine_libm_json(&mut output);
             }
             let direct = self.aot_direct_only();
             if direct.contains(&true) {
@@ -1171,6 +1172,37 @@ impl Package {
         }
         output.push('}');
         output
+    }
+
+    // Every surviving instruction matters, including cold branches, callbacks
+    // and the body duplicated by a native fast path. No proof is available for
+    // a fixed image that has already discarded its verified instructions.
+    #[cfg(not(target_os = "espidf"))]
+    fn machine_libm_json(&self, output: &mut String) {
+        if !machine_numbers(&self.functions) {
+            return;
+        }
+        let (mut single, mut double) = (0u8, 0u8);
+        for function in &self.functions {
+            if function.fixed.is_some() || function.code.len() != function.instruction_count {
+                return;
+            }
+            for op in function.code.iter().filter(|op| op.opcode == 60) {
+                let selector = (op.c >> 8) & 255;
+                if !matches!(selector, 31..=33 | 35..=37) {
+                    continue;
+                }
+                // Bit zero is sin. Bit three is reserved for sqrt, which
+                // uses a separate intrinsic. The high word is the RHS slot.
+                let bit = 1u8 << (selector - 31);
+                match op.c & 255 {
+                    9 => single |= bit,
+                    0 => double |= bit,
+                    _ => return,
+                }
+            }
+        }
+        let _ = write!(output, ",\"machineLibm\":{{\"version\":1,\"f32\":{single},\"f64\":{double}}}");
     }
 
     /// Counts of the sections a fixed image can omit (runtime/src/fixed_sections.rs).

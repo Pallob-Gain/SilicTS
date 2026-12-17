@@ -4385,3 +4385,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - An ES3C28P comparison of d49b3403e with 1dec344fc found that array writes rose from 27.36 to 2976.24 cycles. Nested index reads, for-of and two Buffer cases also fell back to checked operations on every access. The initial run stopped in profiling, so these paired captures diagnose regressions only.
 - Recognize canonical two-level loops, prove owner stability over the merged region and retain the checked acquisition and cold edge. Permit constant i32 Buffer offsets and dead staging slots. Reject hidden owner replacement, re-entry, stale lengths and escaped slots.
 - Rust proof fixtures passed. Re-emitting the captured main package showed native windows in all five affected functions.
+
+### Machine math footprint (2026-12-17)
+
+- The earlier fixed VALUE_OP selector did not cover UVM40 primitive calls. Record f32 and f64 operator masks in the host description and use them to omit unused trigonometric, logarithm, exponential and power routines on fixed ESP-IDF images. Missing evidence keeps all groups.
+- Check the exact selection and excluded SilicTS entry points when verifying the link. Preserve independently used native-library symbols. Tested cold callees, mixed widths, invalid evidence, selected-width arithmetic and special values.

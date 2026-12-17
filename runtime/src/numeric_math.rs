@@ -125,41 +125,33 @@ fn extrema(left: &Value, right: &Value, minimum: bool) -> Value {
 
 // Native code calls these scalar math entry points directly. There are no
 // tagged values, operand windows or per-call precision decisions at this ABI.
+// Use one selector table per width for both direct ABI exports and the
+// checked boxed/scalar fallback. Omission requires a verified fixed image.
 macro_rules! export_real {
-    ($ty:ty, $power:ident, $pow:ident, $($name:ident => $implementation:ident),+) => {
+    ($ty:ty, $compute:ident, $power:ident => $pow:ident, $pow_gate:literal;
+        $($selector:literal => $name:ident, $implementation:ident, $gate:literal);+ $(;)?) => {
         $(
+            #[cfg(not(all(target_os = "espidf", feature = $gate)))]
             #[no_mangle]
             pub extern "C" fn $name(x: $ty) -> $ty { libm::$implementation(x) }
         )+
+        #[cfg(not(all(target_os = "espidf", feature = $pow_gate)))]
         #[no_mangle]
         pub extern "C" fn $power(x: $ty, y: $ty) -> $ty {
             if !y.is_finite() && x.abs() == 1.0 { <$ty>::NAN } else { libm::$pow(x, y) }
         }
-    };
-}
 
-export_real!(f32, uvm_machine_pow_f32, powf, uvm_machine_sin_f32 => sinf,
-    uvm_machine_cos_f32 => cosf, uvm_machine_tan_f32 => tanf,
-    uvm_machine_exp_f32 => expf, uvm_machine_log_f32 => logf);
-export_real!(f64, uvm_machine_pow_f64, pow, uvm_machine_sin_f64 => sin,
-    uvm_machine_cos_f64 => cos, uvm_machine_tan_f64 => tan,
-    uvm_machine_exp_f64 => exp, uvm_machine_log_f64 => log);
-
-// Use each operation at the original width. Even a temporary x + 0.5
-// rounds the representable predecessor of 0.5 up to the wrong integer.
-fn float_math(op: usize, value: &Value, rhs: Option<&Value>) -> Result<Value> {
-    macro_rules! compute {
-        ($x:expr, $sin:ident, $cos:ident, $tan:ident, $exp:ident, $log:ident) => {{
-            let x = $x;
-            match op {
-                // The identity on zero below applies only to rounding and sign.
-                31 => libm::$sin(x),
-                32 => libm::$cos(x),
-                33 => libm::$tan(x),
+        // Keep operations at their original width. Even a temporary x + 0.5
+        // rounds the representable predecessor of 0.5 up to the wrong integer.
+        #[inline]
+        fn $compute(op: usize, x: $ty) -> Result<$ty> {
+            Ok(match op {
+                $(
+                    #[cfg(not(all(target_os = "espidf", feature = $gate)))]
+                    $selector => libm::$implementation(x),
+                )+
                 34 => x.sqrt(),
-                35 => libm::$exp(x),
-                36 => libm::$log(x),
-                _ if x.is_nan() || x == 0.0 => x,
+                26..=30 if x.is_nan() || x == 0.0 => x,
                 26 => x.floor(),
                 27 => x.ceil(),
                 28 => x.trunc(),
@@ -176,33 +168,42 @@ fn float_math(op: usize, value: &Value, rhs: Option<&Value>) -> Result<Value> {
                     }
                 }
                 30 => x.signum(),
-                _ => unreachable!(),
-            }
-        }};
-    }
-    // Unlike C pow, JS returns NaN for 1 ** NaN and (±1) ** (±Infinity).
-    macro_rules! power {
-        ($x:expr, $y:expr, $pow:ident, $float:ty) => {{
-            let (x, y) = ($x, $y);
-            if !y.is_finite() && x.abs() == 1.0 {
-                <$float>::NAN
-            } else {
-                libm::$pow(x, y)
-            }
-        }};
-    }
+                _ => return Err("invalid UVM40 primitive operation".into()),
+            })
+        }
+    };
+}
+
+export_real!(f32, unary_f32, uvm_machine_pow_f32 => powf, "fixed-no-machine-pow-f32";
+    31 => uvm_machine_sin_f32, sinf, "fixed-no-machine-trig-f32";
+    32 => uvm_machine_cos_f32, cosf, "fixed-no-machine-trig-f32";
+    33 => uvm_machine_tan_f32, tanf, "fixed-no-machine-trig-f32";
+    35 => uvm_machine_exp_f32, expf, "fixed-no-machine-exp-f32";
+    36 => uvm_machine_log_f32, logf, "fixed-no-machine-log-f32";
+);
+export_real!(f64, unary_f64, uvm_machine_pow_f64 => pow, "fixed-no-machine-pow-f64";
+    31 => uvm_machine_sin_f64, sin, "fixed-no-machine-trig-f64";
+    32 => uvm_machine_cos_f64, cos, "fixed-no-machine-trig-f64";
+    33 => uvm_machine_tan_f64, tan, "fixed-no-machine-trig-f64";
+    35 => uvm_machine_exp_f64, exp, "fixed-no-machine-exp-f64";
+    36 => uvm_machine_log_f64, log, "fixed-no-machine-log-f64";
+);
+
+fn float_math(op: usize, value: &Value, rhs: Option<&Value>) -> Result<Value> {
     let single = |x: f32| Value::primitive(Primitive::wrapped(9, u64::from(x.to_bits())));
     Ok(match (value, rhs) {
-        (Value::Number(x), None) => Value::Number(compute!(*x, sin, cos, tan, exp, log)),
+        (Value::Number(x), None) => Value::Number(unary_f64(op, *x)?),
         (Value::Primitive(9, bits), None) => {
             let x = f32::from_bits(bits.unpack(9).bits as u32);
-            single(compute!(x, sinf, cosf, tanf, expf, logf))
+            single(unary_f32(op, x)?)
         }
-        (Value::Number(x), Some(Value::Number(y))) => Value::Number(power!(*x, *y, pow, f64)),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-machine-pow-f64")))]
+        (Value::Number(x), Some(Value::Number(y))) => Value::Number(uvm_machine_pow_f64(*x, *y)),
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-machine-pow-f32")))]
         (Value::Primitive(9, a), Some(Value::Primitive(9, b))) => {
             let x = f32::from_bits(a.unpack(9).bits as u32);
             let y = f32::from_bits(b.unpack(9).bits as u32);
-            single(power!(x, y, powf, f32))
+            single(uvm_machine_pow_f32(x, y))
         }
         _ => return Err("primitive numeric kind mismatch".into()),
     })

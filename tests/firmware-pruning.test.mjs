@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
-import { firmwareFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareFixedValueFeatures, firmwareIoSelection, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareOwnerJobs, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareFixedSections, validateFirmwareFixedValueSymbols, validateFirmwareManifestRecords, validateFirmwareNativeLibraryNeeds, validateFirmwareOwnerTurn } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, validateFirmwareMachineLibm, firmwareIoSelection, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareOwnerJobs, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareFixedSections, validateFirmwareFixedValueSymbols, validateFirmwareManifestRecords, validateFirmwareNativeLibraryNeeds, validateFirmwareOwnerTurn } from '../tools/firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader, validateFirmwareWidgets, validateFirmwareWidgetSymbols } from '../tools/firmware-widgets.mjs';
 import { validateFirmwareNetworkSelection } from '../tools/firmware-network-policy.mjs';
 import { firmwareSelectableFontFaces, validateFirmwareFontSelection } from '../tools/firmware-font-policy.mjs';
@@ -454,6 +454,49 @@ test('math groups follow paired fixtures of the verified description', () => {
 		const manifest = { ...lowering };
 		assert.doesNotThrow(() => validateFirmwareFixedValueSymbols(manifest, description, linked), label);
 		assert.throws(() => validateFirmwareFixedValueSymbols(manifest, none, linked), /Unused fixed value helper/, label);
+	}
+});
+
+test('machine libm groups follow verified primitive selectors at each width, including cold callees', () => {
+	const lowering = { mode: 'aot', nativeDispatch: 'fast-only', aotAbiVersion: 10, legacyLowering: false };
+	const groups = ['trig', 'exp', 'log', 'pow'];
+	const flags = ['f32', 'f64'].flatMap(width => groups.map(group => 'fixed-no-machine-' + group + '-' + width));
+	const describe = source => describePackage(artifact(source).binary);
+	const plain = describe("const n=Number('2.5'); console.log(Math.round(n), Math.ceil(f32(n)), Math.sqrt(n));");
+	assert.deepEqual(plain.machineLibm, { version: 1, f32: 0, f64: 0 });
+	assert.deepEqual(firmwareMachineLibm(lowering, plain.machineLibm).omitted, flags);
+	const mixed = describe(`
+		function cold(x:f32,y:f64) {
+			if (x > 0) console.log(Math.sin(x), Math.cos(x), Math.tan(x), Math.log(x));
+			if (y < 0) console.log(Math.exp(y), Math.pow(y,y));
+		}
+		const n = Number('2.5');
+		cold(f32(n),f64(n));
+	`);
+	// The second operand of pow occupies c's high word and is not a selector.
+	assert.deepEqual(mixed.machineLibm, { version: 1, f32: 0x27, f64: 0x50 });
+	const plan = firmwareMachineLibm(lowering, mixed.machineLibm);
+	assert.deepEqual(plan.omitted, [flags[1], flags[3], flags[4], flags[6]]);
+	const manifest = { ...lowering, machineLibm: plan };
+	const symbols = '42000000 T uvm_machine_cos_f32\n42000100 T uvm_machine_pow_f64\n42000200 T sin\n';
+	assert.doesNotThrow(() => validateFirmwareMachineLibm(manifest, mixed, symbols));
+	assert.throws(() => validateFirmwareMachineLibm(manifest, mixed, symbols + '42000300 t uvm_machine_tan_f64'), /Excluded machine/);
+	assert.throws(() => validateFirmwareMachineLibm(manifest, plain, symbols), /selection disagrees/);
+	assert.throws(() => validateFirmwareMachineLibm({ ...manifest, machineLibm: { ...plan, omitted: [] } }, mixed, symbols), /selection disagrees/);
+	assert.throws(() => validateFirmwareMachineLibm(lowering, mixed, symbols), /selection disagrees/);
+	assert.doesNotThrow(() => validateFirmwareMachineLibm({ mode: 'vm' }, mixed, symbols));
+	assert.equal(firmwareMachineLibm(undefined, mixed.machineLibm), undefined);
+	assert.equal(firmwareMachineLibm({ ...lowering, legacyLowering: true }, mixed.machineLibm), undefined);
+	for (const proof of [undefined, {}, { version: 2, f32: 0, f64: 0 }, { version: 1, f32: 0 },
+		{ version: 1, f32: 0, f64: 8 }, { version: 1, f32: 0x100000000, f64: 0 }])
+		assert.equal(firmwareMachineLibm(lowering, proof), undefined);
+	for (const [index, group] of ['trig', 'trig', 'trig', null, 'exp', 'log', 'pow'].entries()) {
+		if (!group) continue;
+		for (const width of ['f32', 'f64']) {
+			const proof = { version: 1, f32: 0, f64: 0, [width]: 1 << index };
+			assert.deepEqual(firmwareMachineLibm(lowering, proof).omitted,
+				flags.filter(flag => flag !== 'fixed-no-machine-' + group + '-' + width));
+		}
 	}
 });
 

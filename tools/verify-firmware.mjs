@@ -20,7 +20,7 @@ import { validateFirmwareHeapCommands, validateFirmwareBuildConfig, validateFirm
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareNetworkSelection } from './firmware-network-policy.mjs';
-import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareOwnerTurn, firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols, validateFirmwareFixedSections, validateFirmwareNativeLibraryNeeds, validateFirmwareManifestRecords } from './firmware-features.mjs';
+import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareOwnerTurn, firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols, validateFirmwareMachineLibm, validateFirmwareFixedSections, validateFirmwareNativeLibraryNeeds, validateFirmwareManifestRecords } from './firmware-features.mjs';
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
@@ -337,6 +337,7 @@ export async function verifyFirmware(directory,tools) {
 		validateFirmwareOwnerTurn(manifest,description,symbols,firmwareDisassembler(nm,objdump,join(directory,'firmware.elf'),tools.env));
 	}
 	if(description)validateFirmwareFixedValueSymbols(manifest,description,symbols);
+	validateFirmwareMachineLibm(manifest,description,symbols);
 	// Absent-section readers replace the full parsers the verified image omits.
 	const fixedSections=manifest.fixedSections!==undefined?validateFirmwareFixedSections(manifest,description,symbols):undefined;
 	const hardwareValidators=packageValidation?validateFirmwareHardwareValidatorSymbols(symbols,packageValidation):undefined;
