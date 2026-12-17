@@ -4379,3 +4379,9 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Recognize the i32 map counter through an unsigned extent guard. Follow a recycled store-result slot only through both isolated staging moves and a stable output root. Require a dominating rebind for later reads.
 - Check data windows for six eligible maps and explicit transforms, minimum shared extents, the first missing index and exact store PC, overlapping writes, float ties and four distinct reducer lanes. Host IR and interpreter probes preceded the release parity checks.
+
+### Sequence windows in nested loops (2026-12-17)
+
+- An ES3C28P comparison of d49b3403e with 1dec344fc found that array writes rose from 27.36 to 2976.24 cycles. Nested index reads, for-of and two Buffer cases also fell back to checked operations on every access. The initial run stopped in profiling, so these paired captures diagnose regressions only.
+- Recognize canonical two-level loops, prove owner stability over the merged region and retain the checked acquisition and cold edge. Permit constant i32 Buffer offsets and dead staging slots. Reject hidden owner replacement, re-entry, stale lengths and escaped slots.
+- Rust proof fixtures passed. Re-emitting the captured main package showed native windows in all five affected functions.

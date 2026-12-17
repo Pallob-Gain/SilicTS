@@ -6022,6 +6022,43 @@ mod tests {
     }
 
     #[test]
+    fn machine_windows_validate_the_outer_loop_before_reusing_a_nested_read() {
+        let mut p = guard_program(vec![
+            Operation::Poll, Operation::Branch { register: 1, when_false: 12 },
+            op(3, 6, 7, 0), Operation::Poll, Operation::Branch { register: 2, when_false: 10 },
+            op(3, 3, 0, 0), op(3, 4, 6, 0), op(54, 5, 58, 2 << 16 | 3),
+            op(3, 8, 5, 0), Operation::Jump { target: 3 },
+            op(3, 9, 7, 0), Operation::Jump { target: 0 }, Operation::Return { register: 8 },
+        ], 10, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![None; 10];
+        let mut a = Analysis::plain(f);
+        for pc in [1, 2, 4, 6, 8, 10] { a.pure[pc] = true; }
+        for slot in [4, 6, 7, 9] { a.kinds[slot] = Kind::Primitive(6); }
+        a.kinds[5] = Kind::Primitive(1);
+        a.dirty_at[7].push(4);
+        let read = |p: &Program| seq::Loops::analyze(p, &p.functions[0], &a).read(7);
+        let mut code = String::new();
+        read(&p).unwrap().emit(&mut code);
+        assert!(code.contains("icmp ult i32 %byte_index_7, %byte_limit_7"));
+        for (pc, changed) in [
+            (2, op(3, 0, 7, 0)), // owner changed between passes
+            (9, Operation::Jump { target: 5 }), // bypass inner header
+            (10, op(3, 3, 7, 0)), // pinned slot overwritten after the inner loop
+            (10, Operation::Jump { target: 7 }), // side entry
+            (12, Operation::Jump { target: 3 }), // re-enter after leaving
+        ] {
+            let mut q = p.clone();
+            q.functions[0].blocks[pc].operation = changed;
+            assert!(read(&q).is_none(), "{changed:?}");
+        }
+        p.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 10, first: 0, dead: 1 << 3 });
+        assert!(read(&p).is_none());
+    }
+
+    #[test]
     #[cfg(target_endian = "little")]
     fn machine_byte_offsets_keep_full_bounds_dynamic_order_and_trap_edges() {
         // The trip count is independent of the byte view. A successful
@@ -6066,12 +6103,106 @@ mod tests {
             q.functions[0].blocks[pc].operation = changed;
             assert!(read(&q, &a).is_none(), "{changed:?}");
         }
+        let mut fixed = p.clone();
+        let offset = fixed.constants.len();
+        fixed.constants.push(Constant::Primitive { kind: 6, bits: 3 });
+        fixed.functions[0].blocks[4].operation = op(0, 4, offset, 0);
+        let mut fast = String::new();
+        read(&fixed, &a).unwrap().emit(&mut fast);
+        assert!(fast.contains("icmp ult i32 %byte_index_6, %byte_limit_6"));
+        fixed.constants[offset] = Constant::Number(3.0);
+        assert!(read(&fixed, &a).is_none());
         for (slot, kind) in [(4, Kind::Primitive(5)), (5, Kind::Dynamic)] {
             let original = a.kinds[slot];
             a.kinds[slot] = kind;
             assert!(read(&p, &a).is_none());
             a.kinds[slot] = original;
         }
+    }
+
+    #[test]
+    fn machine_nested_list_store_requires_private_staging_and_a_stable_owner() {
+        // Slot 3 is used before and after the loop, with independent definitions.
+        let mut p = guard_program(vec![
+            op(3, 3, 0, 0), op(3, 4, 3, 0),
+            Operation::Poll, Operation::Branch { register: 1, when_false: 13 },
+            Operation::Poll, Operation::Branch { register: 2, when_false: 11 },
+            op(3, 3, 4, 0), op(3, 5, 7, 0), op(3, 6, 8, 0), op(82, 3, 5, 6),
+            Operation::Jump { target: 4 }, op(3, 7, 8, 0), Operation::Jump { target: 2 },
+            op(3, 3, 4, 0), Operation::Return { register: 3 },
+        ], 9, 3);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.bindings.primitive_lists = true;
+        f.verified_tags = vec![None; 9];
+        let mut a = Analysis::plain(f);
+        for pc in [3, 5, 7, 8, 11] { a.pure[pc] = true; }
+        for r in [5, 6, 7, 8] { a.kinds[r] = Kind::Primitive(6); }
+        a.dirty_at[9].extend([5, 6]);
+        let store = |p: &Program| seq::Loops::analyze(p, &p.functions[0], &a).read(9);
+        let mut code = String::new();
+        let write = store(&p).unwrap();
+        write.emit(&mut code);
+        write.pin(&mut code);
+        assert!(code.contains("icmp ult i32 %byte_index_9, %byte_limit_9"));
+        assert!(code.contains("ptr %list_addr_9, align 4"));
+        assert!(code.contains("call ptr @uvm_aot_machine_list_window(ptr %ctx, i32 3, i32 6,"));
+        for (pc, changed) in [
+            (11, op(3, 4, 0, 0)), // replace owner between passes
+            (11, op(3, 3, 0, 0)), // replace pinned receiver
+            (11, Operation::Jump { target: 9 }), // skip operand preparation
+            (13, op(3, 0, 4, 0)), // loop's staging slot remains live at return
+            (14, Operation::Return { register: 6 }), // stale stored word escapes
+        ] {
+            let mut q = p.clone();
+            q.functions[0].blocks[pc].operation = changed;
+            assert!(store(&q).is_none(), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn machine_nested_list_walk_requires_an_invariant_window_and_fresh_counter() {
+        let mut p = guard_program(vec![
+            Operation::Poll, Operation::Branch { register: 1, when_false: 16 },
+            op(3, 2, 0, 0), op(0, 3, 6, 0), op(0, 4, 7, 0),
+            Operation::Poll, op(84, 5, 2, 0), op(60, 6, 3, 6 | 13 << 8 | 5 << 16),
+            Operation::Branch { register: 6, when_false: 14 },
+            op(81, 7, 2, 3), Operation::ProvenUnwrap, op(60, 3, 3, 6 | 1 << 8 | 4 << 16),
+            op(3, 8, 7, 0), Operation::Jump { target: 5 },
+            op(3, 8, 4, 0), Operation::Jump { target: 0 }, Operation::Return { register: 1 },
+        ], 9, 2);
+        p.constants.extend([0, 1].map(|bits| Constant::Primitive { kind: 6, bits }));
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.bindings.primitive_lists = true;
+        f.verified_tags = vec![None; 9];
+        let mut a = Analysis::plain(f);
+        for pc in [1, 3, 4, 7, 8, 11, 12, 14] { a.pure[pc] = true; }
+        for r in [3, 4, 5, 7, 8] { a.kinds[r] = Kind::Primitive(6); }
+        a.kinds[6] = Kind::Bool;
+        a.buffer_reads[9] = true;
+        a.read_checks.insert(10, (7, 11));
+        a.dirty_at[9].push(3);
+        let read = |p: &Program| seq::Loops::analyze(p, &p.functions[0], &a).read(9);
+        let mut code = String::new();
+        read(&p).unwrap().emit(&mut code);
+        assert!(code.contains("icmp ne i32 %byte_limit_9, 0"));
+        assert!(code.contains("load i64, ptr %list_addr_9, align 4"));
+        for (pc, changed) in [
+            (3, op(0, 3, 7, 0)), // nonzero starting index
+            (11, op(60, 3, 3, 6 | 1 << 8 | 5 << 16)), // nonunit stride
+            (14, op(3, 0, 8, 0)), // replace owner before restaging
+            (14, op(3, 5, 8, 0)), // clobber cached length
+            (14, Operation::Jump { target: 5 }), // skip counter reset
+        ] {
+            let mut q = p.clone();
+            q.functions[0].blocks[pc].operation = changed;
+            assert!(read(&q).is_none(), "{changed:?}");
+        }
+        p.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 14, first: 0, dead: 1 });
+        assert!(read(&p).is_none());
     }
 
     #[test]

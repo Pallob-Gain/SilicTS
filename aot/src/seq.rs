@@ -1810,18 +1810,24 @@ impl Read {
             (V { opcode: 81, .. }, [length, _]) => (None, None, Some(*length), None),
             _ => return None,
         };
-        let test = f.blocks[start..pc].iter()
+        // Keep the alias, write and release proofs over the entire merged
+        // region. A pure enclosing loop can reuse a pin across passes, but
+        // only the inner loop stages the access and checks its index.
+        let (head, tail) = Self::machine_loop(f, start, end, pc)?;
+        let nested = head != start;
+        if nested && length.is_some() { return None; }
+        let test = f.blocks[head..pc].iter()
             .find(|b| matches!(b.operation, Operation::Branch { .. }))?.pc;
         // One entry, one exit and no way to revisit a pin after leaving the
         // region. Release masks are separate from ordinary register writes.
-        if pc >= end || length.is_some_and(|l| l.pc >= test)
-            || !matches!(f.blocks[end].operation, Operation::Jump { target } if target == start)
-            || !matches!(f.blocks[test].operation, Operation::Branch { when_false, .. } if when_false == end + 1)
+        if pc >= tail || length.is_some_and(|l| l.pc >= test)
+            || !matches!(f.blocks[tail].operation, Operation::Jump { target } if target == head)
+            || !matches!(f.blocks[test].operation, Operation::Branch { when_false, .. } if when_false == tail + 1)
             || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
             || f.blocks.iter().any(|b| {
                 target(b.operation).is_some_and(|t| {
-                    (start..=end).contains(&t) && (t != start || b.pc >= start && b.pc != end)
-                        || (start..end).contains(&b.pc) && b.pc != test
+                    (head..=tail).contains(&t) && (t != head || b.pc >= head && b.pc != tail)
+                        || (head..tail).contains(&b.pc) && b.pc != test
                 })
             })
         { return None; }
@@ -1896,8 +1902,14 @@ impl Read {
         if !matches!(a.kinds[index], Kind::Primitive(5 | 6))
             || len.is_some_and(|r| a.kinds[r] != Kind::Primitive(6) || r < f.arity)
             || [index, destination].iter().any(|&r| r < f.arity)
-            || index == destination || !matches!(f.blocks[index_pc].operation,
-                V { opcode: 3, a, .. } if a == index)
+            || index == destination || !match f.blocks[index_pc].operation {
+                V { opcode: 3, a, .. } => a == index,
+                // Constant byte offsets still use the checked acquisition,
+                // the view-relative width guard and the original trap PC.
+                V { opcode: 0, a, b, c: 0 } => endian.is_some() && a == index
+                    && matches!(p.constants.get(b), Some(uvm_runtime::aot::Constant::Primitive { kind: 6, .. })),
+                _ => false,
+            }
             || !a.pure[index_pc] || a.dirty_at[pc].iter().any(|&r| r != index && Some(r) != endian)
         { return None; }
         let mut used = false;
@@ -1918,7 +1930,7 @@ impl Read {
                 if (r == index || Some(r) == endian) && at != pc { valid = false; }
                 if r == destination {
                     used = true;
-                    valid &= a.pure[at] && (pc + 1..end).contains(&at);
+                    valid &= a.pure[at] && (pc + 1..tail).contains(&at);
                 }
             });
             if !valid { return None; }
@@ -1926,7 +1938,7 @@ impl Read {
         // For a canonical unit-stride element walk the first checked
         // access establishes nonnegativity. A later signed i++ cannot
         // overflow while i < length. Never use a byte length here.
-        let bounded = !matches!(mode, Mode::MachineOffset(..)) && (|| {
+        let bounded = !nested && !matches!(mode, Mode::MachineOffset(..)) && (|| {
             let op = |i: usize| f.blocks[i].operation;
             let Kind::Primitive(lane @ (5 | 6)) = a.kinds[index] else { return false };
             if test < start + 4 || pc + 4 >= end { return false; }
@@ -2179,6 +2191,40 @@ impl Read {
         }).collect())
     }
 
+    // The loop finder coalesces overlapping backedges. Recognize a single
+    // canonical inner loop under a counted outer loop, with no side entry,
+    // early exit or re-entry after either pin could have gone stale. Callers
+    // still prove owner, spills and effects across the entire outer region.
+    // Leave single-loop control proofs to the existing callers.
+    fn machine_loop(f: &Function, start: usize, end: usize, access: usize) -> Option<(usize, usize)> {
+        use Operation::{Branch, Jump, Poll};
+        if !(start..end).contains(&access) { return None; }
+        let Some((head, tail)) = f.blocks[access + 1..end].iter().find_map(|b| match b.operation {
+            Jump { target } if start < target && target < access => Some((target, b.pc)),
+            _ => None,
+        }) else { return Some((start, end)); };
+        if f.blocks[start].operation != Poll || f.blocks[head].operation != Poll
+            || f.blocks[end].operation != (Jump { target: start })
+        { return None; }
+        let mut outer_exit = false;
+        let mut inner_exit = false;
+        for block in &f.blocks {
+            let pc = block.pc;
+            let Some(to) = target(block.operation) else { continue; };
+            if pc == tail || pc == end { continue; }
+            if pc < start || pc > end {
+                if (start..=end).contains(&to) || pc > end && to <= end { return None; }
+            } else if matches!(block.operation, Branch { .. }) {
+                if pc < head && to == end + 1 && !outer_exit {
+                    outer_exit = true;
+                } else if (head..access).contains(&pc) && to == tail + 1 && !inner_exit {
+                    inner_exit = true;
+                } else { return None; }
+            } else { return None; }
+        }
+        (outer_exit && inner_exit).then_some((head, tail))
+    }
+
     // One indexed replacement per iteration. No skipped helper may change
     // backing storage. An append misses the length check, follows the normal
     // quota/trap path, then refreshes the pointer after a possible relocation.
@@ -2189,6 +2235,7 @@ impl Read {
         let (store, preceding) = effects.split_last()?;
         let V { opcode: 82, a: receiver, b: index, c: value } = store.operation else { return None };
         let pc = store.pc;
+        let (head, tail) = Self::machine_loop(f, start, end, pc)?;
         let tag = match a.kinds[value] {
             Kind::Primitive(k @ 1..=9) if f.bindings.primitive_lists => k,
             Kind::Number => 10,
@@ -2215,14 +2262,19 @@ impl Read {
             }
         }
         let owner = owner.unwrap_or(receiver);
+        // The receiver can be a reused staging slot. Other uses outside
+        // the window are unrelated if no definition from it escapes.
+        let private = !copies.is_empty()
+            && !crate::values::NativeUses::all(f)?.needs(end + 1, receiver);
         let mut definitions = [None; 2];
         let mut branch = None;
         for block in &f.blocks {
             let n = block.pc;
-            if n != end {
+            // For nested loops machine_loop proved all outer edges.
+            if n != tail && (head == start || (head..tail).contains(&n)) {
                 if let Some(loc) = target(block.operation) {
-                    if (start..end).contains(&n) {
-                        if !matches!(block.operation, Branch { .. }) || loc != end + 1 || n >= pc
+                    if (head..tail).contains(&n) {
+                        if !matches!(block.operation, Branch { .. }) || loc != tail + 1 || n >= pc
                             || branch.replace(n).is_some() { return None; }
                     } else if (start..=end).contains(&loc) || n > end && loc <= end {
                         return None;
@@ -2234,21 +2286,24 @@ impl Read {
                     return None;
                 }
                 if r == index || r == value {
-                    if !(start..pc).contains(&n) || !a.pure[n] ||
+                    if !(head..pc).contains(&n) || !a.pure[n] ||
                         definitions[usize::from(r == value)].replace(n).is_some() { return None; }
                 }
             }
             let mut valid = true;
             if n != pc {
                 reads(block.operation, |r| {
-                    if r == index || r == value || r == receiver && !copies.is_empty() &&
-                        !matches!(block.operation, V { opcode: 84, c: 0, .. }) { valid = false; }
+                    if r == index || r == value || r == receiver && !copies.is_empty()
+                        && (!private || (start..=end).contains(&n))
+                        && !matches!(block.operation, V { opcode: 84, c: 0, .. }) { valid = false; }
                 });
             }
             if !valid { return None; }
         }
         let branch = branch?;
-        if definitions.iter().any(|d| d.is_none_or(|n| n <= branch)) { return None; }
+        if definitions.iter().any(|d| d.is_none_or(|n| n <= branch))
+            || head != start && copies.iter().any(|&n| n < head)
+        { return None; }
         Some(Self {
             pc, pair: None, mode: Mode::ListStore(tag, 0), receiver, destination: value,
             index, index_type: "i32", bounded: false, length: None,
@@ -2265,7 +2320,14 @@ impl Read {
         effects: &[&crate::ir::Block], available: usize,
     ) -> Option<Vec<Self>> {
         use Operation::{Branch, Jump, Poll, ProvenUnwrap, Value as V};
-        if start < 2 || end - start > 48 { return None; }
+        if end - start > 48 { return None; }
+        // for-of can stage its owner once per pass before the hidden
+        // counter and step. Execute that copy normally on every pass.
+        let (stage, effects) = match effects {
+            [copy, rest @ ..] if matches!(copy.operation, V { opcode: 3, c: 0, .. }) =>
+                (Some(copy.pc), rest),
+            _ => (None, effects),
+        };
         let (length_pc, read, store) = match effects {
             [read] => (None, read.pc, None),
             [len, read] if matches!(len.operation, V { opcode: 84, c: 0, .. }) =>
@@ -2275,6 +2337,17 @@ impl Read {
         };
         let op = |i: usize| f.blocks.get(i).map(|b| b.operation);
         let V { opcode: 81, a: item, b: source, c: index } = op(read)? else { return None };
+        let (outer, exit) = (start, end);
+        let (start, end) = Self::machine_loop(f, outer, exit, read)?;
+        if start < 2 || outer != start && (length_pc.is_none() || store.is_some()) { return None; }
+        let owner = match stage {
+            Some(pc) => match op(pc)? {
+                V { opcode: 3, a: slot, b, c: 0 }
+                    if slot == source && slot != b && slot >= f.arity && pc + 3 == start => Some(b),
+                _ => return None,
+            },
+            None => None,
+        };
         let V { opcode: 0, a: counter, b: zero, .. } = op(start - 2)? else { return None };
         let V { opcode: 0, a: step, b: one, .. } = op(start - 1)? else { return None };
         let check = start + 1 + usize::from(length_pc.is_some());
@@ -2298,7 +2371,7 @@ impl Read {
             || a.kinds[index] != Kind::Primitive(6) || a.kinds[limit] != Kind::Primitive(6)
             || a.dirty_at[read].iter().any(|&r| r != index)
             || index < f.arity || item < f.arity
-            || f.releases.iter().any(|row| (start - 2..=end).contains(&(row.pc as usize)))
+            || f.releases.iter().any(|row| (outer.min(start - 2)..=exit).contains(&(row.pc as usize)))
         { return None; }
         let tag = |r: usize| match a.kinds[r] {
             Kind::Primitive(k @ 1..=9) if f.bindings.primitive_lists => Some(k),
@@ -2329,10 +2402,14 @@ impl Read {
         }
         for block in &f.blocks {
             let pc = block.pc;
-            if pc != end && target(block.operation).is_some_and(|t|
+            if outer == start && pc != end && target(block.operation).is_some_and(|t|
                 (start - 1..=end).contains(&t) || pc > end && t <= end) { return None; }
             for r in writes(block.operation).into_iter().flatten() {
-                if (start - 2..=end).contains(&pc) && (r == source || result == Some(r)
+                // The cached length and pinned backing survive outer
+                // iterations. Only the same stable owner may be reloaded.
+                if (outer..=exit).contains(&pc) && (Some(r) == owner
+                    || r == source && Some(pc) != stage || r == limit && Some(pc) != length_pc)
+                    || (start - 2..=end).contains(&pc) && (r == source || result == Some(r)
                     || r == step && pc != start - 1 || r == limit && length_pc != Some(pc))
                     || r == item && pc != read || value == Some(r) && store != Some(pc + 1)
                     || r == index && pc != start - 2 && pc != at { return None; }
