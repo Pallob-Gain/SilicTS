@@ -3747,7 +3747,12 @@ fn continuation_spills(
             return None;
         }
         if let Some(catch) = block.catch { local[catch.register] = false; }
-        if !analysis.pure[pc] {
+        // A verified clock sample is effectful, but its successful result is
+        // written straight to the typed local. Keep the clock call, its error
+        // edge and pre-call state. Only the result may avoid a later writeback.
+        let local_clock = matches!(block.operation, Operation::Value { opcode, a, .. }
+            if f.clock_binding(block.operation).is_some() && analysis.kinds[a] == clock_kind(f, opcode));
+        if !analysis.pure[pc] && !local_clock {
             for reg in writes(block.operation).into_iter().flatten() { local[reg] = false; }
         }
         // A scalar kernel can still need its physical arguments at the
@@ -7780,6 +7785,30 @@ mod tests {
         assert!(fixed.contains("getelementptr i64, ptr %input_bits, i32 %restore_2_slot"));
         assert!(fixed.contains("%input_bits = alloca i64, i32 2, align 8"));
         assert!(!fixed.contains("call i32 @uvm_aot_try_get_"));
+    }
+
+    #[test]
+    fn async_clock_temporary_stays_local_but_its_live_copy_survives_resume() {
+        // A clock read feeds a private scalar copy. Only the copy lives
+        // across suspension. A managed observer of the original still
+        // needs the exact pre-call writeback.
+        let mut p = guard_program(vec![
+            op(49, 1, 0, 0), op(3, 2, 1, 0), effect(0),
+            op(42, 3, 0, 0), op(13, 4, 2, 0), Operation::Return { register: 4 },
+        ], 5, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![None, Some(1), Some(1), None, Some(1)];
+        f.suspensions = vec![uvm_runtime::aot::SuspendMask { pc: 3, first: 0, dead: 0b11011 }];
+        let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert_eq!(ir.matches("call i32 @uvm_aot_clock_i64(").count(), 1);
+        assert!(ir.contains("fail_clock_0:"));
+        assert!(!ir.contains("%flushed_status_2_1 = "));
+        assert!(ir.contains("call i32 @uvm_aot_set_number(ptr %ctx, i32 2,"));
+        p.functions[0].blocks[2].operation = effect(1);
+        let observed = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert!(observed.contains("%flushed_status_2_1 = "));
     }
 
     #[test]
