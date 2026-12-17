@@ -108,7 +108,10 @@ function grouped(x:i32,y:i32):i32 {
 	let p={x,y};
 	const alias=p;
 	const result=sumPair(p,4);
-	return alias===p ? result : 0;
+	// Reuse the dead receiver temporary before the identity check can move
+	// p away. The two checked reads must complete while p is still live.
+	const check=p.x;
+	return alias===p ? result+check-x : 0;
 }
 console.log(inspect(17,25), mixed(17,25,'clock'), repeat(17,25), conditional(17,25), conditional(-1,25), grouped(17,25));
 `;

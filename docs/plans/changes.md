@@ -65,6 +65,15 @@ symbols. Thirteen focused Rust checks and four Node checks passed, including
 real compiled positive and negative fixtures. Class prototype backreferences
 still need collection. Production receiver loans remain gated.
 
+### Receiver loan audit
+
+The new two-read fixture initially kept its temporary alive until a later
+owner transfer. The independent verifier correctly declined the loan. An
+additional scalar read makes the temporary expire while the owner remains
+live. The original result, grouped-read requirement, reference-count checks
+and verifier rules remain intact. The isolated audit checked five field
+reads across eleven starts per executable.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.
