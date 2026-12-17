@@ -115,6 +115,48 @@ test('fresh word reductions use current ordered rows and preserve wraparound', {
 		assert.match(ir, /%cw_\d+_0 = load i32/);
 	}));
 
+test('private table parameters use native rows only across closed, unmodified call chains', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function reduceRows(m: Map<int, int>, s: Set<int>, passes: int) {
+		const map = m;
+		let total: int = 0;
+		for (let i = 0; i < passes; i++) {
+			for (const [key, value] of map) total += key + value;
+			for (const n of s) total += n;
+		}
+		return total;
+	}
+	function forward(map: Map<int, int>, set: Set<int>) {
+		return reduceRows(map, set, 2);
+	}
+	function* numbers(): Generator<int> { yield 10; }
+	function other(values: Set<int> | Generator<int>) {
+		let total: int = 0;
+		for (const n of values) total += n;
+		return total;
+	}
+	function changed(values: Set<int> | Generator<int>) {
+		values = numbers();
+		let total: int = 0;
+		for (const n of values) total += n;
+		return total;
+	}
+	const table = new Map<int, int>();
+	const values = new Set<int>();
+	table.set(3, 7);
+	values.add(1);
+	console.log(forward(table, values), other(numbers()), other(values), changed(values));
+	table.delete(3);
+	table.set(4, 5);
+	values.add(2);
+	console.log(reduceRows(table, values, 1));
+	`, ['22 10 1 10', '12'], ir => {
+		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
+		assert.match(ir, /%cw_\d+_0 = load i32/);
+		assert.match(ir, /%cw_\d+_1 = load i32/);
+	}));
+
 test('wide cursor sums retain full precision and large literal trip counts survive lowering', {
 	timeout: 360000,
 }, t => compareTyped(t, `

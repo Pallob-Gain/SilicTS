@@ -4333,3 +4333,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Preserve the caller's numeric width through TCP and TLS write validation, including the HTTP and WebSocket transport contracts. A fractional duration or wide value must never become an unbounded zero timeout by conversion.
 - All five focused cases passed using local mock writes and compiled SDK adapters. TCP, TLS, HTTP, HTTPS and WebSocket callers compiled. No remote connections were needed.
+
+### Table reductions across direct calls (2026-12-17)
+
+- Resolve immutable parameters and aliases to matching built-in constructors at every direct call. Reassignment, ambiguous sources, recursion without evidence and open functions retain ordinary iterator behavior.
+- The extended benchmark now emits both ordered native row loops. Its fixed module's iterate body has 103 helper references in IR, down from 495. These are static counts. The focused interpreter and LLVM comparison also passed mixed generator and reassignment cases.

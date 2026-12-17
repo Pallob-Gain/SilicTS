@@ -1,5 +1,6 @@
 // SilicTS bounded Map, Set, and built-in iteration. Project license not selected.
 import ts from 'typescript';
+import { closedCalls } from './closed-calls.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
@@ -66,6 +67,47 @@ export class CollectionLanguage {
 		else body(direct?step.value:this.value(fn,step.result,node));
 		fn.emit(OP.JUMP,0,0,start);fn.patch(exit);
 	}
+	// A structural Map/Set annotation is insufficient. Trace an unmodified
+	// parameter to real constructors at every private call site, preserving
+	// ordinary protocol lookup for open, mixed or cyclic argument flows.
+	tableOrigin(target, origin, depth = 0) {
+		if (!target || depth > 8) return;
+		if (ts.isNewExpression(target)) {
+			if (this.lib.global(target.expression, 'Map')) return 'map';
+			if (this.lib.global(target.expression, 'Set')) return 'set';
+			return;
+		}
+		if (!ts.isIdentifier(target)) return;
+		const { compiler } = this;
+		const parameter = compiler.resolveSymbol(target)?.valueDeclaration;
+		if (!parameter || !ts.isParameter(parameter) || !ts.isFunctionDeclaration(parameter.parent)) return;
+		if (!this.tableInputs) {
+			const written = new Set();
+			const calls = closedCalls(compiler.graph, id => compiler.resolveSymbol(id), (id, decl) => {
+				if (!ts.isParameter(decl)) return;
+				while (ts.isParenthesizedExpression(id.parent) || ts.isAsExpression(id.parent) ||
+					ts.isTypeAssertionExpression(id.parent) || ts.isNonNullExpression(id.parent) ||
+					ts.isSatisfiesExpression(id.parent)) id = id.parent;
+				if (ts.isAssignmentTarget(id)) written.add(decl);
+			});
+			this.tableInputs = { written, calls, known: new Map() };
+		}
+		const { written, calls, known } = this.tableInputs;
+		const fn = parameter.parent, sites = calls.get(fn);
+		if (written.has(parameter) || !sites?.length) return;
+		if (known.has(parameter)) return known.get(parameter);
+		known.set(parameter, undefined);
+		const index = fn.parameters.indexOf(parameter);
+		let kind;
+		for (const site of sites) {
+			if (compiler.graph.functionDeclaration(site.expression) !== fn) return;
+			const input = this.tableOrigin(origin(site.arguments[index]), origin, depth + 1);
+			if (!input || kind && kind !== input) return;
+			kind = input;
+		}
+		known.set(parameter, kind);
+		return kind;
+	}
 	// Native Map, Set and their built-in cursors have no mutable Symbol
 	// properties. An unrelated generator must not force protocol lookup here.
 	tableLoop(node,origin){
@@ -77,10 +119,9 @@ export class CollectionLanguage {
 			if(!['keys','values','entries'].includes(method))return;
 			target=origin(target.expression.expression);
 		}
-		if(!target||!ts.isNewExpression(target))return;
-		const map=this.lib.global(target.expression,'Map');
-		if(!map&&!this.lib.global(target.expression,'Set'))return;
-		return {entries:method==='entries'||(!method&&map)};
+		const kind=this.tableOrigin(target,origin);
+		if(!kind)return;
+		return {entries:method==='entries'||(!method&&kind==='map')};
 	}
 	// Generic methods can receive values with a different runtime tag
 	// (e.g. a native u8 assigned through an ambient number signature).
