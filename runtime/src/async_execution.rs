@@ -577,7 +577,11 @@ impl Machine<'_> {
         // contiguous reserve consumes no inputs, so a separate allocation
         // still works on a fragmented heap. Avoid reserving large known
         // suspension frames twice. Empty masks are only a placement hint.
-        let separate = asynchronous && target.registers > 16 && match target.fixed {
+        // A resumed owner can repeatedly invoke a producer that only
+        // sometimes suspends. Let the caller reuse one small suffix in
+        // that case, without raising the cap recursively for child calls.
+        let shared_limit = if self.turn_jobs != 0 && self.resume != 0 && self.base_depth == 0 { 32 } else { 16 };
+        let separate = asynchronous && target.registers > shared_limit && match target.fixed {
             Some(fixed) => !fixed.suspensions.is_empty(),
             #[cfg(not(target_os = "espidf"))]
             None => !target.suspension_masks.is_empty(),
@@ -1026,10 +1030,23 @@ impl Machine<'_> {
         true
     }
 
+    // Visit only the possible dead owners, in the same ascending drop
+    // order as the full mask. Xtensa has a native count-leading-zeros.
+    #[inline]
+    fn release_await_window(&mut self, first: usize, mut bits: u32) {
+        while bits != 0 {
+            let offset = bits.leading_zeros();
+            let entry = &mut self.registers[first + offset as usize];
+            if entry.is_some() { *entry = None; }
+            bits ^= (1u32 << 31) >> offset;
+        }
+    }
+
     // Only the poll owner can take this path. Initial application calls must
     // return to their callers first, even for an already fulfilled input.
     // The next job can reuse the current native frame iff nothing precedes it.
-    fn resume_ready_await(&mut self, destination: usize, operand: usize, mode: usize) -> Result<bool> {
+    fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
+        let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
         self.scalar_await_window = 0;
         if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
             || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
@@ -1156,7 +1173,13 @@ impl Machine<'_> {
         });
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
+        if mode & aot::AWAIT_READY_WINDOW != 0 {
+            let first = (packed >> 8) & 255;
+            self.release_await_window(first, (mode as u32) << 1);
+            self.release_await_window(first + 31, packed as u32 & 0xffff0000);
+        } else {
+            self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
+        }
         self.registers[destination] = Some(value);
         if self.invocation.register_strings != 0 {
             // Includes moved-from slots whose charge was held until suspension.
@@ -1223,6 +1246,11 @@ impl Machine<'_> {
                 Err(error) => return self.trap(error),
             }
         }
+        // A declined immediate cleanup carries no scheduler proof. Strip
+        // all private bits before detaching a genuine suspended frame.
+        let (b, c) = if OPCODE == 42 && c & aot::AWAIT_READY_WINDOW != 0 {
+            (b & 255, 0)
+        } else { (b, c) };
         let result = self.async_value::<OPCODE>(a, b, c).and_then(|value| {
             // Scalar reads and Date/clock primitives cannot increase the retained heap.
             // Mutable operations validate the combined active/suspended/retained quota.
@@ -1316,7 +1344,7 @@ impl Machine<'_> {
                 get(b)?
             })?,
             38 => {
-                let Value::Cell(cell) = get(b)? else {
+                let Value::Cell(cell) = register(&self.registers, b)? else {
                     return Err("expected a captured variable".into());
                 };
                 let value = cell.borrow().clone();
@@ -1326,17 +1354,22 @@ impl Machine<'_> {
                 value
             }
             39 => {
-                let Value::Cell(cell) = get(a)? else {
+                let Value::Cell(cell) = register(&self.registers, a)? else {
                     return Err("expected a captured variable".into());
                 };
                 let value = get(b)?;
-                let grows = value.string_bytes() > cell.borrow().string_bytes();
-                *cell.borrow_mut() = value;
-                if grows {
-                    self.native.asynchronous.forget_storage_bound();
-                }
-                if grows
-                    && *self.live_strings
+                let grows = {
+                    let mut payload = cell.borrow_mut();
+                    let grows = value.string_bytes() > payload.string_bytes();
+                    *payload = value;
+                    grows
+                };
+                // The cell already belongs to the registry. Replacing a
+                // scalar or shrinking a payload can't raise either bound.
+                if !grows { return Ok(None); }
+                self.retained_storage = None;
+                self.native.asynchronous.forget_storage_bound();
+                if *self.live_strings
                         + self.invocation.register_strings
                         + self.suspended_strings
                         + self.native.retained_storage_bytes()
@@ -1918,6 +1951,70 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         assert_eq!(count("repeat-general"), 1);
     }
     assert!(native.asynchronous.tasks.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn immediate_await_clears_possible_owners_and_real_suspension_uses_the_full_mask() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 2, 0, 0), instruction(42, 2, 3, 0), instruction(16, 2, 0, 0),
+    ], 50);
+    f.arity = 50;
+    f.is_async = true;
+    f.modern_values = true;
+    f.suspension_masks = vec![
+        aot::SuspendMask { pc: 0, first: 0, dead: 1 },
+        aot::SuspendMask { pc: 1, first: 0, dead: 1 << 3 | 1 << 4 },
+        aot::SuspendMask { pc: 1, first: 32, dead: 1 << 1 | 1 << 2 | 1 << 17 },
+    ].into_boxed_slice();
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let resume = uvm_aot_resume_pc(ctx);
+        if resume == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 2, 0, 0);
+        }
+        if resume == 1 {
+            if uvm_aot_tick(ctx, 0, 1) != OK { return TRAP; }
+            let packed = 3 | (3 << 8) | (1 << 31) | (1 << 16);
+            let mask = AWAIT_READY_WINDOW as u32 | (1 << 30) | 1;
+            let status = uvm_aot_await(ctx, 2, packed, mask);
+            if status != OK { return status; }
+        }
+        let m = &*ctx.cast::<Machine<'_>>();
+        if m.invocation.register_strings != 4
+            || [3, 33, 34, 49].iter().any(|&i| m.registers[i].is_some())
+            || m.registers[4].is_none() != (resume == 2)
+            || !matches!(m.registers[1], Some(Value::String(_)))
+        { return TRAP; }
+        uvm_aot_return(ctx, 2)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    for delayed in [false, true] {
+        let mut native = NativeState::default();
+        let mut metrics = Metrics::default();
+        let promise = native.asynchronous.promise().unwrap();
+        let output = native.values.new_array(Vec::new(), 0).unwrap();
+        let mut inputs = vec![Value::Bool(true); 50];
+        inputs[1] = Value::String("live".into());
+        inputs[3] = Value::Promise(promise.clone());
+        for i in [33, 34, 49] { inputs[i] = Value::String("old".into()); }
+        if !delayed { async_state::settle(&promise, output.clone(), false); }
+        execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [],
+            0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+        let completion = native.asynchronous.tasks[0].completion.clone();
+        poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+        if delayed {
+            assert_eq!(native.asynchronous.tasks.len(), 1);
+            async_state::settle(&promise, output.clone(), false);
+            poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+        }
+        assert!(matches!(async_state::settlement(&completion),
+            async_state::Settlement::Fulfilled(value) if value == output));
+    }
 }
 
 #[cfg(test)]

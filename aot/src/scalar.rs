@@ -1879,25 +1879,54 @@ fn scalar_await_sites(f: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<bool> 
 // suspensions. An immediate bare scalar need not scan the dead mask if
 // none of those slots or the overwritten destination can hold a root.
 // This weaker proof never authorizes cross-site scheduler shortcuts.
-fn clean_await_releases(f: &Function) -> Vec<bool> {
+#[derive(Clone, Copy, Default)]
+struct AwaitRelease {
+    keep_roots: bool,
+    window: Option<(usize, usize)>,
+}
+
+fn await_releases(f: &Function) -> Vec<AwaitRelease> {
     if !f.is_async || f.is_generator || f.rest_index.is_some()
         || f.verified_tags.len() != f.registers || !f.handlers.is_empty()
         || f.blocks.iter().any(|b| b.catch.is_some())
     { return Vec::new(); }
     let Some(entries) = crate::suspension_entries(f, true) else { return Vec::new(); };
-    let mut clean = vec![false; f.blocks.len()];
+    let mut plan = vec![AwaitRelease::default(); f.blocks.len()];
     for block in &f.blocks {
         let Operation::Value { opcode: 42, a, b, .. } = block.operation else { continue };
         let pc = block.pc;
-        if !verified_kind(f, b).is_some_and(Kind::native)
-            || entries[pc][a / 32] & (1 << (a % 32)) != 0 { continue; }
         let start = f.suspensions.partition_point(|row| (row.pc as usize) < pc);
         let rows = &f.suspensions[start..];
-        clean[pc] = rows.first().is_some_and(|row| row.pc as usize == pc)
-            && rows.iter().take_while(|row| row.pc as usize == pc)
-                .all(|row| entries[pc][row.first as usize / 32] & row.dead == 0);
+        if !rows.first().is_some_and(|row| row.pc as usize == pc) { continue; }
+        // At a fully spilled await the ordinary helper publishes the result,
+        // including when it overwrites a managed destination. Its immediate
+        // edge can ignore dead scalar slots even for a real Promise. Lay out
+        // only possible owners, in the original release order. Wide windows
+        // use the full fixed table. Never apply this reduction to a queued
+        // task, whose saved slots must also preserve the exact holes.
+        let mut owners = rows.iter().take_while(|row| row.pc as usize == pc)
+            .flat_map(|row| {
+                let possible = row.dead & entries[pc][row.first as usize / 32];
+                (0..32).filter_map(move |i| (possible & (1 << i) != 0).then_some(row.first as usize + i))
+            }).peekable();
+        let first = owners.peek().copied();
+        plan[pc].keep_roots = first.is_none() && verified_kind(f, b).is_some_and(Kind::native)
+            && entries[pc][a / 32] & (1 << (a % 32)) == 0;
+        let first = first.unwrap_or(0);
+        let mut packed = b | (first << 8);
+        let mut mask = uvm_runtime::aot::AWAIT_READY_WINDOW;
+        if owners.all(|slot| {
+            match slot.checked_sub(first) {
+                Some(i @ 0..=30) => mask |= 1 << (30 - i),
+                Some(i @ 31..=46) => packed |= 1 << (62 - i),
+                _ => return false,
+            }
+            true
+        }) {
+            plan[pc].window = Some((packed, mask));
+        }
     }
-    clean
+    plan
 }
 
 /// On a loop back edge a scalar await can often resume without changing
@@ -3866,10 +3895,9 @@ pub(super) fn emit(
     } else {
         Vec::new()
     };
-    let clean_releases = if single && analysis.ready_awaits.iter().enumerate().any(|(pc, &mode)|
-        matches!(mode, NATIVE_AWAIT | uvm_runtime::aot::AWAIT_READY_DISCARD)
-            && scalar_sites.get(pc) != Some(&true))
-    { clean_await_releases(function) } else { Vec::new() };
+    let await_releases = if single && !function.suspensions.is_empty() {
+        await_releases(function)
+    } else { Vec::new() };
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let arithmetic = arithmetic::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
@@ -4055,6 +4083,7 @@ pub(super) fn emit(
     };
     let indexes = indexes::plan(program, function, analysis, single && !mixed_reads, produces_index);
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
+    let insertions = lookup::insertions(function, analysis, single && !mixed_reads && verified_fixed);
     let dense_lookups = lookup::Dense::plan(program, function, analysis, &number_keys);
     dense_lookups.entry(out);
     let polls = if single {
@@ -4513,7 +4542,7 @@ pub(super) fn emit(
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
             let await_mode = if discard && scalar_sites.get(pc) == Some(&true) {
                 uvm_runtime::aot::AWAIT_READY_SCALAR_FRAME
-            } else if discard && clean_releases.get(pc) == Some(&true) {
+            } else if discard && await_releases.get(pc).is_some_and(|p| p.keep_roots) {
                 uvm_runtime::aot::AWAIT_READY_KEEP_ROOTS
             } else { await_mode };
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
@@ -4541,9 +4570,11 @@ pub(super) fn emit(
             window.resume(out, pc);
         }
         let indexed_read = indexes.get(&pc);
-        if indexed_read.is_some() || direct_input.is_some() || matches!(function.blocks[pc].operation, Operation::Value { opcode: 72, .. }) {
+        let insert = insertions.get(&pc);
+        if insert.is_some() || indexed_read.is_some() || direct_input.is_some() || matches!(function.blocks[pc].operation, Operation::Value { opcode: 72, .. }) {
             let dirty: Vec<_> = dirty_at[pc].iter().copied()
-                .filter(|&r| Some(r) != direct_input && !constructors.temporary(pc, r)
+                .filter(|&r| Some(r) != direct_input && !insert.is_some_and(|site| site.argument(r))
+                    && !constructors.temporary(pc, r)
                     && !indexed_read.is_some_and(|read| read.argument(r))).collect();
             flush(out, &analysis.kinds, &dirty, pc);
         } else {
@@ -4815,6 +4846,9 @@ class_ready_{pc}:
                         pc, opcode, b, c,
                     ).unwrap();
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
+                    let (b, c) = if opcode == 42 && c == 0 {
+                        await_releases.get(pc).and_then(|p| p.window).unwrap_or((b, c))
+                    } else { (b, c) };
                     staged.skip_repeat(out, pc, &next, pinned);
                     dense_lookups.reuse_receiver(out, pc, &next);
                     if matches!(opcode, 0 | 3) && !analysis.kinds[a].native()
@@ -4822,7 +4856,11 @@ class_ready_{pc}:
                     {
                         continue;
                     }
-                    writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
+                    if let Some(site) = insert {
+                        site.emit(out, pc, slot, b, c);
+                    } else {
+                        writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
+                    }
                 }
                 if opcode == 42 && analysis.kinds[a].native() && needs_copy(pc, a) {
                     let status = format!("value_{pc}");
@@ -7570,6 +7608,33 @@ mod tests {
     }
 
     #[test]
+    fn await_release_window_covers_both_mask_words_and_declines_wide_owners() {
+        use uvm_runtime::aot::{AWAIT_READY_WINDOW, SuspendMask};
+        let mut f = function(vec![op(42, 2, 5, 0), Operation::Return { register: 2 }], 56);
+        f.arity = 56;
+        f.is_async = true;
+        f.verified_tags = vec![Some(2); f.registers];
+        for i in [5, 35, 36, 51] {
+            f.verified_tags[i] = None;
+        }
+        f.suspensions = vec![
+            SuspendMask { pc: 0, first: 0, dead: u32::MAX },
+            SuspendMask { pc: 0, first: 32, dead: 0x00ff_ffff },
+        ];
+        // Leading scalars don't count. Offsets 0, 30, 31 and 46 cover the
+        // boundary bits in both words, even when the operand is also dead.
+        let plan = await_releases(&f);
+        assert_eq!(plan[0].window,
+            Some((5 | (5 << 8) | (1 << 31) | (1 << 16), AWAIT_READY_WINDOW | (1 << 30) | 1)));
+        f.verified_tags[52] = None;
+        assert_eq!(await_releases(&f)[0].window, None);
+        f.suspensions[1].dead = 0;
+        assert_eq!(await_releases(&f)[0].window, Some((5 | (5 << 8), AWAIT_READY_WINDOW | (1 << 30))));
+        f.blocks[0].catch = Some(CatchTarget { block: 1, register: 2 });
+        assert!(await_releases(&f).is_empty());
+    }
+
+    #[test]
     fn mixed_await_skips_only_root_free_dead_sets_including_the_old_result() {
         use uvm_runtime::aot::SuspendMask;
         let mut f = function(vec![
@@ -7590,8 +7655,8 @@ mod tests {
         // r1 stays live. r3 dies at the second await, so its backedge
         // cannot contaminate the first site.
         let check = |f: &Function| {
-            let sites = clean_await_releases(f);
-            (sites[0], sites[3])
+            let sites = await_releases(f);
+            (sites[0].keep_roots, sites[3].keep_roots)
         };
         assert_eq!(check(&f), (true, false));
         f.suspensions[1].dead = 4;
@@ -7601,7 +7666,7 @@ mod tests {
         f.verified_tags[0] = None;
         assert_eq!(check(&f), (false, false));
         f.blocks[2].catch = Some(CatchTarget { block: 3, register: 2 });
-        assert!(clean_await_releases(&f).is_empty());
+        assert!(await_releases(&f).is_empty());
     }
 
     #[test]

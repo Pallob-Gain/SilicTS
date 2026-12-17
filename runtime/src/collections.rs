@@ -210,6 +210,12 @@ impl Table {
 
     #[inline]
     pub(super) fn fresh(&self) -> bool { self.next_sequence == 0 }
+    // Only the general representation can store an owning edge. This
+    // classification is local to one collection, since aliases can widen it.
+    pub(super) fn scalar_storage(&self) -> bool {
+        !matches!(self.entries, Entries::General(_))
+    }
+
     pub(super) fn visit_values<E>(
         &self,
         visitor: &mut impl FnMut(&Value) -> std::result::Result<(), E>,
@@ -473,10 +479,28 @@ impl Iterator {
 
 pub(super) fn valid_operation(operation: usize, count: usize) -> bool {
     match operation {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-create")))]
         160 | 167 => count == 0,
-        161 | 163 | 164 | 168 | 169 | 170 | 173 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-lookup")))]
+        161 | 163 | 169 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-insert")))]
         162 => count == 3,
-        165 | 166 | 171 | 172 | 174..=179 | 214..=217 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-insert")))]
+        168 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-delete")))]
+        164 | 170 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-clear")))]
+        165 | 171 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-size")))]
+        166 | 172 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-iterator-create")))]
+        173 => count == 2,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-iterator-result")))]
+        174 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-checks")))]
+        175..=179 => count == 1,
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-cursors")))]
+        214..=217 => count == 1,
         _ => false,
     }
 }
@@ -704,6 +728,11 @@ pub(super) fn cursor_word(source: &Value, lane: u8) -> Option<u64> {
             let row = rows.get(i)?;
             (if key { row.key } else { row.value }, row.sequence + 1)
         }
+        Entries::SmallSet(set) => {
+            if !key || set.keys != lane || i >= usize::from(set.len) { return None; }
+            let word = u64::from(set.key(i));
+            (word, word + 1)
+        }
         Entries::General(_) => return None,
     };
     drop(table);
@@ -731,6 +760,8 @@ pub(super) fn cursor_words(source: &Value, pair: bool, lane: u8) -> Option<(*con
     // Derive from the entire allocation and require the exact stride the
     // native reduction selected. A narrow column on a wide row declines.
     let (rows, count, keys, values, offset) = match &table.entries {
+        Entries::SmallSet(set) if !value && !pair && set.dense() =>
+            (set.window().cast::<u8>(), usize::from(set.len), set.keys, 0, 0),
         Entries::Compact { rows, keys, values } if !matches!(lane, 7 | 8 | 10) => (
             rows.as_ptr().cast::<u8>(), rows.len(), *keys, *values,
             if value { std::mem::offset_of!(entries::Words, value) }
@@ -786,7 +817,7 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
             let second = if pair && !set { f64::from_bits(row.value) } else { first };
             ((first, second), row.sequence + 1)
         }
-        Entries::Compact { .. } => return None,
+        Entries::Compact { .. } | Entries::SmallSet(_) => return None,
     };
     drop(table);
     state.index = i + 1;
@@ -849,6 +880,22 @@ impl values::Registry {
         self.table_set_budgeted(table, key, value, |_| Some(other), || hint)
     }
 
+    // Physical storage may be inline or preallocated. Logical capacity
+    // still grows on the original schedule and retries the exact minimum.
+    #[inline]
+    fn charge_dense(&self, old: usize, capacity: usize, minimum: usize,
+        budget: impl FnOnce(Option<usize>) -> Option<usize>,
+    ) -> Result<usize> {
+        let growth = (capacity - old) * std::mem::size_of::<Entry>();
+        let other = budget(Some(growth));
+        if (growth == 0 && other.is_none()) || self.check_growth(growth, other.unwrap_or(0)).is_ok() {
+            Ok(capacity)
+        } else {
+            self.check_growth((minimum - old) * std::mem::size_of::<Entry>(), other.unwrap_or(0))?;
+            Ok(minimum)
+        }
+    }
+
     // The fixed caller can prove headroom using the current owner and
     // external queues. None means that proof succeeded. Interpreter and
     // near-limit writes always provide the exact non-registry charge.
@@ -862,18 +909,28 @@ impl values::Registry {
         // A compiler reservation supplies memory, never quota. Resolve
         // the exact row and its growth once, while the borrow is shared.
         // A storage scan can safely revisit the table during preflight.
+        if let Entries::SmallSet(set) = &current.entries {
+            let index = usize::from(set.len);
+            if index < usize::from(set.capacity) && current.next_sequence == index as u64
+                && matches!(value, Value::Undefined)
+                && matches!(key, Value::Primitive(k, bits) if *k == set.keys && bits.0 == index as u64)
+            {
+                let old = current.charged_capacity();
+                let capacity = old.max(entry_capacity(index + 1));
+                let charged = self.charge_dense(old, capacity, old.max(index + 1), budget)?;
+                drop(current);
+                let mut table = table.borrow_mut();
+                let Entries::SmallSet(set) = &mut table.entries else { unreachable!() };
+                set.live |= 1 << index;
+                set.len += 1;
+                table.spare = (usize::from(set.capacity) - charged) as u16;
+                table.next_sequence += 1;
+                return Ok(());
+            }
+        }
         if let Some((row, old, capacity)) = current.dense_row(key, value) {
             let minimum = old.max(row.key as usize + 1);
-            let growth = (capacity - old) * std::mem::size_of::<Entry>();
-            let other = budget(Some(growth));
-            let charged = if (growth == 0 && other.is_none())
-                || self.check_growth(growth, other.unwrap_or(0)).is_ok()
-            {
-                capacity
-            } else {
-                self.check_growth((minimum - old) * std::mem::size_of::<Entry>(), other.unwrap_or(0))?;
-                minimum
-            };
+            let charged = self.charge_dense(old, capacity, minimum, budget)?;
             drop(current);
             let mut table = table.borrow_mut();
             let Entries::Compact { rows, .. } = &mut table.entries else { unreachable!() };
@@ -897,8 +954,21 @@ impl values::Registry {
                 self.check_growth(growth, budget(Some(growth)).unwrap_or(0))?;
                 // Layout and both tags are known. Build off-table so neither
                 // generic widening nor a failed reservation mutates the owner.
+                let hint = reservation();
+                if values == 0 && (2..=entries::SmallSet::LIMIT).contains(&hint) {
+                    let capacity = entry_capacity(hint);
+                    drop(current);
+                    let mut table = table.borrow_mut();
+                    table.entries = Entries::SmallSet(entries::SmallSet {
+                        live: 1, len: 1, keys: *keys, capacity: capacity as u8,
+                    });
+                    table.spare = (capacity - 1) as u16;
+                    table.mixed_values = true;
+                    table.next_sequence = 1;
+                    return Ok(());
+                }
                 let mut rows = Vec::new();
-                growth::reserve(&mut rows, 1, 1, reservation())?;
+                growth::reserve(&mut rows, 1, 1, hint)?;
                 rows.push(entries::Words { sequence: 0, key: 0, value: payload });
                 drop(current);
                 let mut table = table.borrow_mut();
@@ -1398,8 +1468,11 @@ impl values::Registry {
         other: usize,
     ) -> Result<Value> {
         match operation {
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-create")))]
             160 | 167 => self.new_table(operation == 167, other),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-lookup")))]
             161 => lookup::<161>(args[0], args[1]),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-insert")))]
             162 | 168 => {
                 let table = if operation == 162 {
                     map(args[0])?
@@ -1418,8 +1491,11 @@ impl values::Registry {
                 )?;
                 Ok(args[0].clone())
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-lookup")))]
             163 => lookup::<163>(args[0], args[1]),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-lookup")))]
             169 => lookup::<169>(args[0], args[1]),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-delete")))]
             164 | 170 => {
                 let table = if operation == 164 {
                     map(args[0])?
@@ -1432,6 +1508,7 @@ impl values::Registry {
                 }
                 Ok(Value::Bool(index.is_some()))
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-clear")))]
             165 | 171 => {
                 let table = if operation == 165 {
                     map(args[0])?
@@ -1446,19 +1523,30 @@ impl values::Registry {
                 table.mixed_values = false;
                 Ok(Value::Undefined)
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-table-size")))]
             166 | 172 => Ok(Value::Number(table_len(args[0], operation == 172)? as f64)),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-iterator-create")))]
             173 => self.new_iterator(args[0], args[1], other),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-iterator-result")))]
             174 => {
                 let item = self.iterator_step(iterator(args[0])?, other, false)?;
                 self.iterator_result(item, other)
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-cursors")))]
             214 => self.cursor::<214>(args[0], other),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-cursors")))]
             215 => self.cursor::<215>(args[0], other),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-cursors")))]
             216 => self.cursor::<216>(args[0], other),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-cursors")))]
             217 => self.cursor::<217>(args[0], other),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-checks")))]
             175 => Ok(Value::Bool(matches!(args[0], Value::Map(_)))),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-checks")))]
             176 => Ok(Value::Bool(matches!(args[0], Value::Set(_)))),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-checks")))]
             177 => Ok(Value::Bool(matches!(args[0], Value::Iterator(_)))),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-checks")))]
             178 => {
                 if matches!(args[0], Value::Object(_) | Value::Array(_)) {
                     Ok(args[0].clone())
@@ -1468,6 +1556,7 @@ impl values::Registry {
                     Err("Map constructor entries must be ordinary objects or arrays".into())
                 }
             }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collection-checks")))]
             179 => {
                 if matches!(args[0], Value::Callable(_))
                     || matches!(args[0], Value::Object(object) if object.borrow().is_class())
@@ -1872,6 +1961,79 @@ mod tests {
         assert_eq!(registry.storage_bytes(), before);
         assert_eq!(table.borrow().entries.capacity(), 1);
         assert_eq!(lookup::<161>(&other, &Value::from(0i32)).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn inline_set_holes_reinsertion_and_clear_preserve_cursor_identity() {
+        let mut reg = values::Registry::default();
+        let owner = reg.new_table(true, 0).unwrap();
+        let table = set(&owner).unwrap();
+        let base = reg.storage_bytes();
+        for i in 0..32i32 {
+            reg.table_set_hint(table, &Value::from(i), &Value::Undefined, 0, 32).unwrap();
+            assert_eq!(reg.storage_bytes(), base + entry_capacity(i as usize + 1) * std::mem::size_of::<Entry>());
+        }
+        assert!(matches!(&table.borrow().entries, Entries::SmallSet(s) if s.live == u32::MAX));
+        let private = run(&mut reg, 173, &[owner.clone(), number(0.)]);
+        assert!(cursor_words(&private, false, 5).is_none());
+        let (words, count) = cursor_words(&private, false, 6).unwrap();
+        assert_eq!(count, 32);
+        for i in 0..32 {
+            // SAFETY: The checked window has 32 immutable keys with stride 16.
+            assert_eq!(unsafe { *words.add(i * 4) }, i as u32);
+        }
+        assert_eq!(next(&mut reg, &private), (Value::Undefined, true));
+        let it = run(&mut reg, 173, &[owner.clone(), number(0.)]);
+        assert_eq!(cursor_word(&it, 6), Some(0));
+        for key in [0i32, 1, 17, 30] {
+            assert_eq!(run(&mut reg, 170, &[owner.clone(), Value::from(key)]), Value::Bool(true));
+        }
+        let after_delete = run(&mut reg, 173, &[owner.clone(), number(0.)]);
+        assert!(cursor_words(&after_delete, false, 6).is_none());
+        assert_eq!(cursor_word(&it, 6), Some(2));
+        assert_eq!(cursor_word(&after_delete, 6), Some(2));
+        assert_eq!(table.borrow().find(&Value::from(31u32)), Some(27));
+        assert_eq!(table.borrow().find(&Value::from(17i32)), None);
+        run(&mut reg, 168, &[owner.clone(), Value::from(1i32)]);
+        assert!(matches!(table.borrow().entries, Entries::Compact { .. }));
+        for key in (3..=31u64).filter(|i| *i != 17 && *i != 30).chain([1]) {
+            assert_eq!(cursor_word(&it, 6), Some(key));
+        }
+        assert_eq!(next(&mut reg, &it), (Value::Undefined, true));
+        run(&mut reg, 171, &[owner.clone()]);
+        run(&mut reg, 168, &[owner, text("ok")]);
+        assert_eq!(next(&mut reg, &after_delete), (text("ok"), false));
+    }
+
+    #[test]
+    fn inline_set_keeps_quota_and_handles_overruns_and_mixed_rows() {
+        for clear in [true, false] {
+            let mut reg = values::Registry::default();
+            let owner = reg.new_table(true, 0).unwrap();
+            let table = set(&owner).unwrap();
+            let row = std::mem::size_of::<Entry>();
+            let quota = crate::MAX_STRING_STORAGE_BYTES - reg.storage_bytes();
+            for i in 0..8u32 {
+                let key = Value::from(i);
+                let other = quota - (i as usize + 1) * row;
+                assert!(reg.table_set_hint(table, &key, &Value::Undefined, other + 1, 8).is_err());
+                assert_eq!(table.borrow().next_sequence, u64::from(i));
+                reg.table_set_hint(table, &key, &Value::Undefined, other, 8).unwrap();
+                assert_eq!(table.borrow().charged_capacity(), i as usize + 1);
+            }
+            let it = run(&mut reg, 173, &[owner.clone(), number(2.)]);
+            assert_eq!(cursor_word(&it, 5), Some(0));
+            if clear {
+                run(&mut reg, 171, &[owner.clone()]);
+                run(&mut reg, 168, &[owner, text("new")]);
+                assert_eq!(next(&mut reg, &it), (text("new"), false));
+            } else {
+                run(&mut reg, 168, &[owner.clone(), Value::from(8u32)]);
+                for key in 1..=8 { assert_eq!(cursor_word(&it, 5), Some(key)); }
+                run(&mut reg, 168, &[owner, text("last")]);
+                assert_eq!(next(&mut reg, &it), (text("last"), false));
+            }
+        }
     }
 
     #[test]

@@ -62,6 +62,79 @@ pub(super) fn plan(
     keys
 }
 
+/// A verified argument copy that only the immediately following mutation
+/// can observe. Keep the original receiver, charge, poll and failure PC.
+/// The second argument of Map.set must meet the same proof as its key.
+pub(super) struct Insert {
+    key: usize,
+    map: bool,
+}
+
+impl Insert {
+    pub(super) fn argument(&self, r: usize) -> bool {
+        r == self.key || (self.map && r == self.key + 1)
+    }
+
+    pub(super) fn emit(&self, out: &mut String, pc: usize, slot: usize, source: usize, hint: usize) {
+        let key = self.key;
+        writeln!(out, "  %insert_key_{pc} = load i32, ptr %r{key}").unwrap();
+        if self.map {
+            writeln!(out, "  %insert_item_{pc} = load i32, ptr %r{}", key + 1).unwrap();
+            writeln!(out, "  %value_{pc} = call i32 @uvm_aot_map_set_i32(ptr %ctx, i32 {slot}, i32 {source}, i32 %insert_key_{pc}, i32 %insert_item_{pc}, i32 {hint})").unwrap();
+        } else {
+            writeln!(out, "  %value_{pc} = call i32 @uvm_aot_set_add_i32(ptr %ctx, i32 {slot}, i32 {source}, i32 %insert_key_{pc}, i32 {hint})").unwrap();
+        }
+    }
+}
+
+pub(super) fn insertions(f: &Function, a: &Analysis, fixed: bool) -> BTreeMap<usize, Insert> {
+    let mut sites = BTreeMap::new();
+    if !fixed || !f.bindings.machine_numbers || f.verified_tags.is_empty()
+        || f.is_async || f.is_generator || a.suspends || !f.handlers.is_empty()
+        || !f.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 55, b: 162 | 168, .. }))
+    {
+        return sites;
+    }
+    let mut uses = vec![0u8; f.registers];
+    let mut defs = vec![0u8; f.registers];
+    let mut target = vec![false; f.blocks.len()];
+    for block in &f.blocks {
+        if block.catch.is_some() { return sites; }
+        match block.operation {
+            Operation::Branch { when_false: to, .. } | Operation::Jump { target: to } => {
+                target[to] = true;
+            }
+            _ => {}
+        }
+        for reg in writes(block.operation).into_iter().flatten() {
+            defs[reg] = defs[reg].saturating_add(1);
+        }
+        crate::values::reads(block.operation, |r| uses[r] = uses[r].saturating_add(1));
+    }
+    for block in &f.blocks {
+        let pc = block.pc;
+        let Operation::Value { opcode: 55, b: op @ (162 | 168), c, .. } = block.operation
+            else { continue };
+        let words = if op == 162 { 2 } else { 1 };
+        let key = (c & 0xffff) + 1;
+        if c >> 16 != words + 1 || pc < words || key < f.arity || key + words > f.registers
+            || target[pc + 1 - words..=pc].contains(&true)
+        {
+            continue;
+        }
+        if (0..words).all(|offset| {
+            let i = pc - words + offset;
+            let r = key + offset;
+            uses[r] == 1 && defs[r] == 1 && verified_kind(f, r) == Some(Kind::Primitive(6))
+                && a.kinds[r] == Kind::Primitive(6) && a.pure[i] && a.dirty_at[pc].contains(&r)
+                && writes(f.blocks[i].operation)[0] == Some(r)
+        }) {
+            sites.insert(pc, Insert { key, map: op == 162 });
+        }
+    }
+    sites
+}
+
 /// Only borrow a table in a single-entry, non-suspending counted loop.
 /// Its first lookup performs the ordinary checked operation and establishes
 /// an uncharged scalar destination. No caller-supplied type or name is used

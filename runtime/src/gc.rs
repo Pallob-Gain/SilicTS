@@ -434,6 +434,10 @@ impl Node {
     fn terminal(&self) -> bool {
         match self {
             Self::Cell(cell) => cell.try_borrow().is_ok_and(|v| Self::leaf(&v)),
+            Self::Table(table) => table.try_borrow().is_ok_and(|v| v.scalar_storage()),
+            Self::Iterator(iterator) => iterator.try_borrow().is_ok_and(|v| {
+                v.source_value().is_none_or(Self::leaf)
+            }),
             Self::Object(object) => object.try_borrow().is_ok_and(|v| {
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
                 if v.symbols.is_some() { return false; }

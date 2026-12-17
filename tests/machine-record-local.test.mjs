@@ -114,6 +114,70 @@ test('machine record aliases snapshot the lhs and preserve initializer order, na
 		assert.match(ir, /add i64/);
 	}));
 
+const freshFields = `
+class Bundle { constructor(public x:i32,public data:i32[], public label:string) {} }
+function mark(i:i32):string {
+	console.log(i);
+	if(i===5) throw new Error('stop');
+	return 'ok';
+}
+function pick(data:i32[]):i32[] {
+	return (new Bundle(data[0]++,data,mark(data[0])))['data'];
+}
+function first(x:i32):i32 { return ({x,tag:mark(++x)}).x; }
+function fromLiteral(a:i32[]):i32[] { return ({x:1,a})['a']; }
+function stamp(a:i32[]):i32 { return new Bundle(a[0]++,a,mark(a[0])).x; }
+function field(n:i32):i32 {
+	return ({x:1,get y(){ console.log('getter');return n+3; }}).y;
+}
+function run() {
+	const data:i32[]=[1];
+	const alias=pick(data);
+	alias[0]++;
+	console.log(first(6),alias===data,fromLiteral(data)===data,stamp(data),data[0]);
+	try { first(4); } catch(e) { console.log('caught'); }
+	console.log(field(5));
+}
+run();
+class Escape {
+	constructor(public x:i32,public y:i32) {}
+	value():i32 { return this.x+this.y; }
+}
+function make(x:i32):Escape { return new Escape(x,3); }
+function makeLiteral(x:i32):{[name:string]:i32} {return {x,y:3};}
+function escaping(){
+	const prior=make(4), latest=make(4);
+	latest.x++;
+	const item=makeLiteral(1);
+	const key:string='x';
+	const dynamic:{[name:string]:i32}=item;
+	dynamic[key]=55;
+	dynamic['new']=11;
+	console.log(prior!==latest,prior instanceof Escape,prior.value(),latest.value(),item.x);
+	console.log(JSON.stringify(item),JSON.stringify(prior));
+}
+escaping();
+`;
+
+test('temporary fields keep sibling effects and escaping records use one ordinary constructor', () => {
+	const code = instructions(freshFields);
+	for (const name of ['pick', 'first', 'fromLiteral', 'stamp']) {
+		for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.VALUE_OP, OP.INVOKE])
+			assert.deepEqual(code(name, op), [], name);
+	}
+	// A getter is observable even on a fresh object.
+	assert.ok(code('field', OP.CALL).length);
+	for (const name of ['make', 'makeLiteral']) {
+		assert.equal(code(name, OP.STRUCT_NEW).length, 1, name);
+		assert.deepEqual(code(name, OP.INVOKE), [], name);
+	}
+	assert.deepEqual(code('makeLiteral', OP.VALUE_OP), []);
+});
+
+test('direct temporary fields preserve reference identity, exceptions, order and dictionary growth', t =>
+	compareTyped(t, freshFields, ['2','7','4','6 true true 3 4','5','caught','getter','8',
+		'true true 7 8 55','{"x":55,"y":3,"new":11} {"x":4,"y":3}'], () => {}));
+
 const machineCalls = `
 class Point { constructor(public x:i32,public y:i32){} }
 class Label { constructor(public x:i32,public name:string){} }

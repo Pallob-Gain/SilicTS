@@ -166,6 +166,10 @@ export class LibraryLanguage {
 			checker.getIndexTypeOfType(type, ts.IndexKind.String);
 		return !!element && !checker.isTypeAssignableTo(checker.getUndefinedType(), element);
 	}
+	literalInputs(fn, node) {
+		return node.properties.map(field => ts.isShorthandPropertyAssignment(field)
+			? this.shorthand(fn, field) : fn.expression(field.initializer));
+	}
 	struct(fn, node, layout, prototype, values) {
 		this.use(fn, node);
 		return fn.callValues(OP.STRUCT_NEW, this.compiler.constant(layout, node), [prototype, ...values], node);
@@ -331,20 +335,6 @@ export class LibraryLanguage {
 		this.use(fn, node);
 		// A mutable binding still needs a snapshot before the RHS runs.
 		const receiver = node.expression;
-		const heap = this.compiler.machineFields;
-		const index = heap?.immediateReads.get(node);
-		if (index !== undefined && !fn.expressionValues?.has(receiver)) {
-			// A copy-only constructor with no observable identity. Evaluate
-			// the inputs once before checking the stored fields in order.
-			const inputs = heap.inputs.get(receiver).map(arg => fn.expression(arg));
-			const fields = heap.constructors.get(receiver);
-			const slots = inputs.map((value, i) => {
-				const slot = fn.register(receiver);
-				copyField(fn, slot, value, fields[i][1], receiver);
-				return slot;
-			});
-			return { get: () => slots[index] };
-		}
 		const local = ts.isIdentifier(receiver) && !fn.expressionValues?.has(receiver) && fn.local(receiver);
 		const object = local && local.mutable === false && !local.cell ? local.register : fn.expression(receiver);
 		const descriptor = (field.kind << 16) | this.compiler.constant(field.key, node);
@@ -455,6 +445,29 @@ export class LibraryLanguage {
 			return;
 		}
 		if (!this.object(type)) return;
+		const heap = this.compiler.machineFields;
+		const plan = !fn.fixedRegisters && heap?.immediateReads.get(node);
+		if (plan && !fn.expressionValues?.has(plan.site) && !fn.expressionValues?.has(node.expression)) {
+			this.use(fn, node);
+			// Preserve argument and property effects, including throws from
+			// unused siblings. Only the selected reference needs a root here.
+			const { site, index, shape } = plan;
+			const inputs = ts.isObjectLiteralExpression(site) ? this.literalInputs(fn, site) :
+				heap.inputs.get(site).map(arg => fn.expression(arg));
+			let result;
+			for (const [i, value] of inputs.entries()) {
+				const tag = shape[i][1];
+				if (tag === 13 && i !== index) continue;
+				const slot = fn.register(site);
+				copyField(fn, slot, value, tag, site);
+				if (i === index) {
+					result = slot;
+					// The read check belongs to this move, before any sibling copy.
+					if (tag === 13) fn.checkScalarRead(node, slot, type);
+				}
+			}
+			return result;
+		}
 		const field = this.fieldReference(fn, node);
 		if (field) return field.get();
 		const object = fn.expression(node.expression);
@@ -471,17 +484,14 @@ export class LibraryLanguage {
 			if (this.compiler.collectionLanguage?.protocol.inlineSources.has(node)) return this.undefined(fn, node);
 			const proven = this.compiler.machineFields?.layouts.get(node);
 			const whole = proven && node.properties.length <= 64 && !fn.fixedRegisters;
-			// A small escaping literal may still have a compact mixed body.
-			// This is only an allocation hint. No receiver or field shortcut
-			// follows from it, and descriptor changes still use the dictionary.
-			const mixed = this.compiler.machine && !fn.fixedRegisters && node.properties.length <= 8;
-			const layout = proven ?? recordLayout(this.compiler, node, whole || mixed);
-			if (layout && (whole || mixed && layout.recordLayout.some(([, kind]) => kind === 13))) {
+			// Small escaping records can initialize their whole property
+			// table in one operation. Only whole-owner proofs permit sealing.
+			const small = this.compiler.machine && !fn.fixedRegisters && node.properties.length <= 8;
+			const layout = proven ?? recordLayout(this.compiler, node, whole || small);
+			if (layout && (whole || small)) {
 				const sealed = whole && this.compiler.machineFields.sealed.has(node) && !layout.recordLayout.some(([, kind]) => kind === 13);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
-				const values = node.properties.map(field => ts.isShorthandPropertyAssignment(field)
-					? this.shorthand(fn, field) : fn.expression(field.initializer));
-				return this.struct(fn, node, layout, prototype, values);
+				return this.struct(fn, node, layout, prototype, this.literalInputs(fn, node));
 			}
 			const value = this.op(fn, layout ? 208 : VALUE.OBJECT, [fn.loadConstant(layout ?? null, node)], node);
 			// A wide generic literal can exhaust the frame with one separate

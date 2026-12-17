@@ -249,6 +249,14 @@ SameValueZero equality, including across different integer widths.
   binary64. A successful first checked step and exact storage validation
   precede direct loads. Integer induction uses the actual index on every
   trip, including after wraparound.
+* `uvm_aot_map_set_i32(ctx, dst, source, key, value, hint)` and
+  `uvm_aot_set_add_i32(ctx, dst, source, key, hint)` consume the exact
+  32-bit words for proven i32 arguments. The receiver remains in its
+  source slot. Each omitted slot must have one pure adjacent definition
+  and one use, with no alternative entry, catch or suspension. Preserve
+  the mutation's original collection point, budget, error PC and result.
+  Thread snapshots reconstruct the argument window before conversion.
+  These entry points accept the same reservation hints as ordinary writes.
 * The last argument of `uvm_aot_map_set` and `uvm_aot_set_add` is a
   physical reserve hint for a zero-based, unit-step insertion loop. Zero
   disables it. A literal supplies up to 65,535 rows. Bit 16 marks an
@@ -258,7 +266,12 @@ SameValueZero equality, including across different integer widths.
   most 32 KiB per step. ESP-IDF checks headroom before speculative growth.
   Failure retries the original reservation, then the exact minimum.
   Each write checks quotas at the original logical capacity and insertion
-  sequence. Widening copies only live entries.
+  sequence. Widening copies only live entries. For a hinted run of
+  2–32 consecutive i32/u32 keys with undefined payload, a live bitmap can
+  stand in for the first rows. The key is also the insertion sequence.
+  A deletion clears a bit. A nonconsecutive or mixed insertion builds
+  the replacement in order before publication. Private dense cursors can
+  read these keys at the same 16-byte stride from immutable data.
 * `uvm_aot_cursor_words` accepts the cursor register in bits 0–7, machine
   kind 0–9 in bits 8–15, a pair flag at bit 16 and the usual GC hint. The low
   byte of the scratch word counts up to seven following register bytes.
@@ -354,6 +367,17 @@ drop set and the overwritten destination, and register strings are clear.
 A first suspension or scheduler decline still spills through mode 0.
 Only mode 4 permits scalar-only cross-site admission. Fixed suspension
 records may shift and merge adjacent masks in ascending slot order.
+
+A fully spilled fixed `uvm_aot_await` may use bit 31 of `c` to select an
+immediate cleanup window. The source slot is in bits 7–0 of `b`. Bits
+15–8 of `b` give the first slot. Bits 30–0 of `c`, then bits 31–16 of
+`b`, mark up to 47 consecutive positions in ascending slot order, most
+significant bit first. The compiler intersects the suspension dead set
+with a conservative union of all possible owner slots on incoming paths.
+Only the ready continuation may omit dead scalars. A real suspension
+uses the original operand and the full physical mask. This permission
+does not bypass admission, result assignment, storage, GC or turn checks.
+The package itself retains zero in the third operand of opcode 42.
 The package retains aligned logical masks.
 
 ### Linked widget prefix

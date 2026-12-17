@@ -791,12 +791,24 @@ test('verified value families are independently removed, preserving implicit ite
 			[74, 'string-lowercase'], [75, 'string-uppercase'], [76, 'string-split'],
 			[77, 'string-replace'], [78, 'string-repeat'], [79, 'string-from-char-code'],
 		],
+		collections: [
+			[160, 'table-create'], [167, 'table-create'],
+			[161, 'table-lookup'], [163, 'table-lookup'], [169, 'table-lookup'],
+			[162, 'table-insert'], [168, 'table-insert'],
+			[164, 'table-delete'], [170, 'table-delete'],
+			[165, 'table-clear'], [171, 'table-clear'],
+			[166, 'table-size'], [172, 'table-size'],
+			[173, 'iterator-create'],
+			[174, 'iterator-result'],
+			[175, 'collection-checks'], [176, 'collection-checks'], [177, 'collection-checks'], [178, 'collection-checks'], [179, 'collection-checks'],
+			[214, 'collection-cursors'], [215, 'collection-cursors'], [216, 'collection-cursors'], [217, 'collection-cursors'],
+		],
 		// Abs, min/max, sign, imul, clz32, isFinite and isNaN keep only `math`.
 		math: Array.from({ length: 20 }, (_, i) => [96 + i, MATH_GROUPS.find(([, ...ops]) => ops.includes(96 + i))?.[0] ?? null]),
 	};
 	for (const [key, first, last] of families) {
 		const group = divided[key];
-		const selectors = group?.map(([op]) => op) ?? Array.from({ length: last - first + 1 }, (_, i) => first + i);
+		const selectors = group?.map(([op]) => op).sort((a, b) => a - b) ?? Array.from({ length: last - first + 1 }, (_, i) => first + i);
 		for (const op of selectors) {
 			const own = group?.find(([id]) => id === op)[1];
 			const omitted = [...new Set(group?.map(([, name]) => name).filter(name => name !== null && name !== own))].map(name => 'fixed-no-' + (key === 'math' ? 'math-' : '') + name);
@@ -808,6 +820,11 @@ test('verified value families are independently removed, preserving implicit ite
 	assert.deepEqual(firmwareFixedValueFeatures(fixed, [5, 128], ['generators']), all);
 	assert.deepEqual(firmwareFixedValueFeatures({ ...fixed, nativeBitwise: true }, [37, 43], []), all);
 	assert.ok(!firmwareFixedValueFeatures({ ...fixed, nativeBitwise: 1 }, [37], []).includes('fixed-no-bitwise'));
+	for (const [ops, features] of [[[220], []], [[], ['iterator-protocols']]]) {
+		const flags = firmwareFixedValueFeatures(fixed, ops, features);
+		assert.ok(!flags.includes('fixed-no-iterator-create') && !flags.includes('fixed-no-iterator-result'));
+		assert.ok(flags.includes('fixed-no-table-insert') && flags.includes('fixed-no-table-delete'));
+	}
 	for (const [ops, features] of [[[214], []], [[215], []], [[216], []], [[217], []], [[222], []], [[], ['iterator-protocols']]])
 		assert.ok(!firmwareFixedValueFeatures(fixed, ops, features).includes('fixed-no-collections'));
 	for (const metadata of [[undefined, [], []], [fixed, [2, 1], []], [fixed, [], undefined],

@@ -76,6 +76,33 @@ fn gc_scalar_quota_entries_use_no_graph_scratch_and_can_later_close_cycles() {
 }
 
 #[test]
+fn gc_inline_compact_and_wide_tables_rejoin_after_widening() {
+    for (hint, key) in [(8, Value::from(0i32)), (0, Value::from(0i32)), (0, Value::from(0u64))] {
+        let mut native = NativeState::default();
+        let set = native.values.new_table(true, 0).unwrap();
+        let Value::Set(table) = &set else { unreachable!() };
+        native.values.table_set_hint(table, &key, &Value::Undefined, 0, hint).unwrap();
+        let it = native.values.new_iterator(&set, &Value::Number(0.), 0).unwrap();
+        let root = native.values.new_array(vec![Some(set.clone()), Some(set.clone())], 0).unwrap();
+        let stats = collect(&mut native);
+        assert_eq!((stats.scanned_nodes, stats.scratch_bytes), (0, 0));
+        let borrowed = table.borrow();
+        assert!(native.collect_cycles().deferred);
+        drop(borrowed);
+        native.values.operation(168, &[&set, &root], 0).unwrap();
+        assert!(!table.borrow().scalar_storage());
+        let weak = Rc::downgrade(table);
+        drop((root, set));
+        // An active cursor keeps its widened source and the cycle alive.
+        assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+        assert!(weak.upgrade().is_some());
+        drop(it);
+        assert_eq!(collect(&mut native).reclaimed_nodes, 2);
+        assert!(weak.upgrade().is_none());
+    }
+}
+
+#[test]
 fn gc_external_owners_preserve_cycles_until_the_last_owner_is_dropped() {
     let mut native = NativeState::default();
     let value = array(&mut native);

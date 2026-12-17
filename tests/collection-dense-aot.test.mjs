@@ -3,6 +3,37 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
 
+test('native i32 insertions preserve signed words, return identity and overwrite aliases', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function mutate(k: i32, v: i32) {
+		const m = new Map<i32, i32>();
+		const set = new Set<i32>();
+		// Produce native words before testing both direct insertion and
+		// subsequent argument copies. Plain incoming slots can stay boxed.
+		const a = m.set(k | 0, v | 0);
+		const b = set.add(k | 0);
+		a.set(k, k);
+		set.add(k);
+		console.log(a === m, b === set, m.get(k), set.has(k), set.size);
+		const wide = new Map<i32, u64>();
+		wide.set(k, u64('9007199254740993'));
+		console.log(wide.get(k));
+	}
+	mutate(-7, 12);
+	mutate(0, 1);
+	`, ['true true -7 true 1', '9007199254740993', 'true true 0 true 1', '9007199254740993'], ir => {
+		const calls = [...ir.matchAll(/call i32 @uvm_aot_(map_set|set_add)_i32\(ptr %ctx, i32 \d+, i32 (\d+), i32 %insert_key_(\d+)/g)];
+		assert.ok(calls.some(m => m[1] === 'map_set'));
+		assert.ok(calls.some(m => m[1] === 'set_add'));
+		for (const [, op, source, pc] of calls) {
+			const first = Number(source) + 1;
+			for (const slot of op === 'map_set' ? [first, first + 1] : [first])
+				assert.ok(!ir.includes('%flush_primitive_' + pc + '_' + slot + '_bits'));
+		}
+		assert.match(ir, /call i32 @uvm_aot_map_set\(/, 'wide values stay exact');
+	}));
+
 test('direct reads pin dense keys for just one stable pass, then recheck after mutations', {
 	timeout: 360000,
 }, t => compareTyped(t, `
@@ -42,8 +73,8 @@ test('direct reads pin dense keys for just one stable pass, then recheck after m
 		assert.match(ir, /%word_\d+ = load i32, ptr %address_\d+/);
 		assert.match(ir, /%needs_receiver_\d+ = icmp eq/);
 		assert.match(ir, /call i32 @uvm_aot_map_get_word\(/);
-		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 65536\)/);
-		assert.match(ir, /call i32 @uvm_aot_set_add\([^\n]+i32 65536\)/);
+		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 65536\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 65536\)/);
 	}));
 
 // The mutable capture puts the checked size in argument slot 1. A native
@@ -66,8 +97,8 @@ test('guarded captured bounds retain capacity hints and immutable next projectio
 	fill(8); console.log(seen);
 	fill(0); console.log(seen);
 	`, ['36', '0'], ir => {
-		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 65537\)/);
-		assert.match(ir, /call i32 @uvm_aot_set_add\([^\n]+i32 65537\)/);
+		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 65537\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 65537\)/);
 		const step = /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 214, i32 (\d+), i32 262,/.exec(ir);
 		assert.ok(step, 'nullable i32 projection must stay fused');
 		const owner = Number(step[1]) & 0xffff;
@@ -91,8 +122,8 @@ test('only unconditional dense insertion loops receive physical reservation hint
 	}
 	console.log(fill());
 	`, ['48'], ir => {
-		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 32\)/);
-		assert.match(ir, /call i32 @uvm_aot_set_add\([^\n]+i32 0\)/);
+		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 32\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 0\)/);
 	}));
 
 test('mutation, calls, skipped keys, non-unit progress and nonzero starts retain checked probes', {
@@ -277,7 +308,7 @@ test('wide cursor sums retain full precision and large literal trip counts survi
 	}
 	run();
 	`, ['9007199254740993 1024'], ir => {
-		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 1024\)/);
+		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 1024\)/);
 		assert.match(ir, /call ptr @uvm_aot_cursor_words\(/);
 		assert.match(ir, /%cw_\d+_0 = load i64/);
 	}));

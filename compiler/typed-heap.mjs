@@ -492,7 +492,7 @@ export function machineRecordSites(compiler, classes) {
 	const { machine } = compiler;
 	const localRecords = new Map(), fieldCalls = new Map(), signatures = new Map(), candidates = [];
 	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map();
-	const uses = new Map(), classUses = new Map(), roots = new Map(), allocations = [];
+	const uses = new Map(), classUses = new Map(), roots = new Map(), allocations = [], temporaries = [];
 	let startupSuspends = false;
 	function visit(node) {
 		node = compiledNode(compiler, node);
@@ -500,6 +500,8 @@ export function machineRecordSites(compiler, classes) {
 		if ((ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier) &&
 			!ts.findAncestor(node, ts.isFunctionLike)) startupSuspends = true;
 		if (ts.isNewExpression(node)) allocations.push(node);
+		if (ts.isObjectLiteralExpression(node) && node.properties.length <= 8 && keyOf(outer(node).parent))
+			temporaries.push(node);
 		if (binding(node) && node.initializer) {
 			candidates.push(node);
 			const value = inner(node.initializer);
@@ -835,7 +837,7 @@ export function machineRecordSites(compiler, classes) {
 	for (const node of allocations) {
 		if (constructors.has(node)) continue;
 		const plan = planFor(node);
-		if (plan?.fields.some(([, kind]) => kind === 13)) {
+		if (plan && (plan.fields.length <= 8 || plan.fields.some(([, kind]) => kind === 13))) {
 			constructors.set(node, plan.fields);
 			inputs.set(node, plan.inputs);
 		}
@@ -866,14 +868,14 @@ export function machineRecordSites(compiler, classes) {
 		// disappear. In particular its seed may be a shared module object.
 		if (!replacements && ts.isNewExpression(node)) replaced.add(node);
 	}
-	// A scalar read of a temporary still evaluates every constructor input.
-	// Drop the receiver only after proving the family and its TDZ closed.
+	// Reading a field of a fresh copy-only instance cannot expose its owner.
+	// Dropping that owner also needs the family's prototype and TDZ proof.
 	const immediateReads = new Map();
 	for (const node of allocations) {
 		const target = outer(node), access = target.parent, key = keyOf(access);
 		if (!key || access.expression !== target || ts.isAssignmentTarget(outer(access))) continue;
 		const plan = planFor(node), kind = plan?.fields.find(([name]) => name === key)?.[1];
-		if (!kind || kind === 13 || !checkField(access, key, kind) || !reserveLayout(compiler, plan.fields)) continue;
+		if (!kind || !checkField(access, key, kind) || !reserveLayout(compiler, plan.fields)) continue;
 		constructors.set(node, plan.fields);
 		inputs.set(node, plan.inputs);
 		fields.set(access, { key, kind });
@@ -957,15 +959,25 @@ export function machineRecordSites(compiler, classes) {
 	for (const plan of receivers.values()) for (const node of plan.stores.values()) replaced.add(node);
 	const { erased, layouts: erasedLayouts } = eraseDataClasses(compiler, classUses,
 		constructors, closed, classes, brands, replaced);
+	function immediate(site, shape) {
+		const target = outer(site), access = target.parent, key = keyOf(access);
+		if (!shape || shape.length > 8 || !key || access.expression !== target ||
+			ts.isAssignmentTarget(outer(access))) return;
+		const index = shape.findIndex(([name]) => name === key);
+		if (index < 0 || !checkField(access, key, shape[index][1])) return;
+		// Managed slots preserve identity via ordinary moves. Scalar fields
+		// must have exact producers, including conversions at the boundary.
+		const args = inputs.get(site);
+		if (args && !shape.every(([, tag], i) => tag === 13 || scalar(args[i]) === tag)) return;
+		immediateReads.set(access, { site, index, shape });
+	}
 	for (const [site, layout] of erasedLayouts) {
 		layouts.set(site, layout);
-		const access = site.parent, shape = constructors.get(site);
-		if (!sealed.has(site) || shape.length > 8 || !ts.isPropertyAccessExpression(access) ||
-			access.expression !== site || access.questionDotToken || !ts.isIdentifier(access.name) ||
-			ts.isAssignmentTarget(outer(access)) || !fields.has(access)) continue;
-		const index = shape.findIndex(([key]) => key === access.name.text);
-		if (index >= 0 && shape.every(([, tag], i) => tag !== 13 && scalar(inputs.get(site)[i]) === tag))
-			immediateReads.set(access, index);
+		immediate(site, constructors.get(site));
+	}
+	for (const site of temporaries) {
+		if (compiler.collectionLanguage?.protocol.inlineSources.has(site)) continue;
+		immediate(site, recordFields(compiler, site, true, true));
 	}
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, immediateReads, ...modules.bindings };

@@ -21,8 +21,60 @@ const _: () = {
     assert!(std::mem::offset_of!(WideWords, value) == std::mem::offset_of!(WideWords, key) + 8);
 };
 
+// A short counted Set of consecutive i32/u32 keys needs only a live bit
+// per insertion. Until we promote it, each key is its original sequence.
+// Holes preserve ordering and allow allocation-free delete and clear.
+#[derive(Debug)]
+pub(super) struct SmallSet {
+    pub(super) live: u32,
+    pub(super) len: u8,
+    pub(super) keys: u8,
+    pub(super) capacity: u8,
+}
+
+impl SmallSet {
+    pub(super) const LIMIT: usize = u32::BITS as usize;
+
+    #[inline]
+    pub(super) fn dense(&self) -> bool {
+        self.live & self.live.wrapping_add(1) == 0
+    }
+
+    #[inline]
+    pub(super) fn key(&self, position: usize) -> u32 {
+        debug_assert!(position < self.len as usize);
+        if self.dense() { return position as u32; }
+        let mut live = self.live;
+        for _ in 0..position { live &= live - 1; }
+        live.trailing_zeros()
+    }
+
+    fn before(&self, sequence: u64) -> usize {
+        if sequence >= Self::LIMIT as u64 { return self.len as usize; }
+        (self.live & ((1u32 << sequence) - 1)).count_ones() as usize
+    }
+
+    // A private numeric reduction reads keys with the existing 16-byte
+    // stride. Share a single immutable sequence instead of allocating and
+    // filling a separate vector for each dense Set.
+    pub(super) fn window(&self) -> *const u32 {
+        const STRIDE: usize = std::mem::size_of::<Words>() / std::mem::size_of::<u32>();
+        static KEYS: [u32; SmallSet::LIMIT * STRIDE] = {
+            let mut keys = [0; SmallSet::LIMIT * STRIDE];
+            let mut i = 0;
+            while i < SmallSet::LIMIT {
+                keys[i * STRIDE] = i as u32;
+                i += 1;
+            }
+            keys
+        };
+        KEYS.as_ptr()
+    }
+}
+
 #[derive(Debug)]
 pub(super) enum Entries {
+    SmallSet(SmallSet),
     General(Vec<Entry>),
     Compact { rows: Vec<Words>, keys: u8, values: u8 },
     Wide { rows: Vec<WideWords>, keys: u8, values: u8 },
@@ -79,6 +131,7 @@ impl Entries {
     #[inline]
     pub(super) fn len(&self) -> usize {
         match self {
+            Self::SmallSet(set) => set.len as usize,
             Self::General(rows) => rows.len(),
             Self::Compact { rows, .. } => rows.len(),
             Self::Wide { rows, .. } => rows.len(),
@@ -88,6 +141,7 @@ impl Entries {
     #[inline]
     pub(super) fn capacity(&self) -> usize {
         match self {
+            Self::SmallSet(set) => set.capacity as usize,
             Self::General(rows) => rows.capacity(),
             Self::Compact { rows, .. } => rows.capacity(),
             Self::Wide { rows, .. } => rows.capacity(),
@@ -96,6 +150,7 @@ impl Entries {
 
     pub(super) fn clear(&mut self) {
         match self {
+            Self::SmallSet(set) => { set.live = 0; set.len = 0; }
             Self::General(rows) => rows.clear(),
             Self::Compact { rows, .. } => rows.clear(),
             Self::Wide { rows, .. } => rows.clear(),
@@ -104,6 +159,11 @@ impl Entries {
 
     pub(super) fn remove(&mut self, i: usize) -> usize {
         match self {
+            Self::SmallSet(set) => {
+                set.live &= !(1 << set.key(i));
+                set.len -= 1;
+                0
+            }
             Self::General(rows) => {
                 let row = rows.remove(i);
                 row.key.string_bytes() + row.value.string_bytes()
@@ -116,6 +176,7 @@ impl Entries {
     #[inline]
     pub(super) fn sequence(&self, i: usize) -> u64 {
         match self {
+            Self::SmallSet(set) => u64::from(set.key(i)),
             Self::General(rows) => rows[i].sequence,
             Self::Compact { rows, .. } => rows[i].sequence,
             Self::Wide { rows, .. } => rows[i].sequence,
@@ -124,6 +185,7 @@ impl Entries {
 
     pub(super) fn position(&self, next_sequence: u64) -> usize {
         match self {
+            Self::SmallSet(set) => set.before(next_sequence),
             Self::General(rows) => rows.partition_point(|row| row.sequence < next_sequence),
             Self::Compact { rows, .. } => rows.partition_point(|row| row.sequence < next_sequence),
             Self::Wide { rows, .. } => rows.partition_point(|row| row.sequence < next_sequence),
@@ -133,6 +195,7 @@ impl Entries {
     #[inline]
     pub(super) fn slot(&self, i: usize, mask: usize) -> usize {
         match self {
+            Self::SmallSet(set) => slot(&scalar(set.keys, set.key(i)), mask),
             Self::General(rows) => slot(&rows[i].key, mask),
             Self::Compact { rows, keys, .. } => slot(&scalar(*keys, rows[i].key), mask),
             Self::Wide { rows, keys, .. } => slot(&scalar(*keys, rows[i].key), mask),
@@ -142,6 +205,7 @@ impl Entries {
     #[inline]
     pub(super) fn matches(&self, i: usize, key: &Value) -> bool {
         match self {
+            Self::SmallSet(set) => matches_word(set.keys, u64::from(set.key(i)), key),
             Self::General(rows) => same_value_zero(&rows[i].key, key),
             Self::Compact { rows, keys, .. } => matches_word(*keys, u64::from(rows[i].key), key),
             Self::Wide { rows, keys, .. } => matches_word(*keys, rows[i].key, key),
@@ -150,6 +214,10 @@ impl Entries {
 
     pub(super) fn find_sorted(&self, index: usize) -> Option<usize> {
         match self {
+            Self::SmallSet(set) => {
+                (index < SmallSet::LIMIT && set.live & (1 << index) != 0)
+                    .then(|| set.before(index as u64))
+            }
             Self::General(rows) => rows.binary_search_by_key(&index, |e| key_index(&e.key).unwrap()).ok(),
             Self::Compact { rows, keys, .. } =>
                 rows.binary_search_by_key(&index, |e| key_index(&scalar(*keys, e.key)).unwrap()).ok(),
@@ -161,6 +229,7 @@ impl Entries {
     #[inline]
     pub(super) fn payload(&self, i: usize, key: bool) -> usize {
         match self {
+            Self::SmallSet(_) => 0,
             Self::General(rows) => (if key { &rows[i].key } else { &rows[i].value }).string_bytes(),
             Self::Compact { .. } | Self::Wide { .. } => 0,
         }
@@ -169,6 +238,7 @@ impl Entries {
     #[inline]
     pub(super) fn undefined_value(&self, i: usize) -> bool {
         match self {
+            Self::SmallSet(_) => true,
             Self::General(rows) => matches!(rows[i].value, Value::Undefined),
             Self::Compact { values, .. } | Self::Wide { values, .. } => *values == 0,
         }
@@ -177,6 +247,7 @@ impl Entries {
     #[inline]
     pub(super) fn read(&self, i: usize, key: bool) -> Value {
         match self {
+            Self::SmallSet(set) => if key { scalar(set.keys, set.key(i)) } else { Value::Undefined },
             Self::General(rows) => project(if key { &rows[i].key } else { &rows[i].value }),
             Self::Compact { rows, keys, values } => if key {
                 scalar(*keys, rows[i].key)
@@ -210,6 +281,7 @@ impl Entries {
 
     pub(super) fn replace(&mut self, i: usize, value: &Value, capacity: usize) -> Result<()> {
         match self {
+            Self::SmallSet(_) => {}
             Self::General(rows) => { rows[i].value = project(value); return Ok(()); }
             Self::Compact { rows, values, .. } => {
                 if let Some((tag, bits)) = word(value) {
@@ -240,6 +312,26 @@ impl Entries {
             }
         }
         match self {
+            Self::SmallSet(set) => {
+                if let Some(((kt, k), (0, _))) = payload {
+                    if kt == set.keys {
+                        // Promotion is transactional. A rejected reinsert must
+                        // leave every cursor and existing bit unchanged.
+                        let mut rows = Vec::new();
+                        reserve(&mut rows, capacity, minimum, 0)?;
+                        let mut live = set.live;
+                        while live != 0 {
+                            let key = live.trailing_zeros();
+                            live &= live - 1;
+                            rows.push(Row { sequence: u64::from(key), key, value: 0 });
+                        }
+                        rows.push(Row { sequence, key: k as u32, value: 0 });
+                        *self = Self::Compact { rows, keys: kt, values: 0 };
+                        return Ok(());
+                    }
+                }
+                self.widen(capacity, minimum)?;
+            }
             Self::Compact { rows, keys, values } => {
                 if let Some(((kt, k), (vt, v))) = payload {
                     if *keys == kt && *values == vt || rows.is_empty() && small(kt) && small(vt) {

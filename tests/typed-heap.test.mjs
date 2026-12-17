@@ -288,12 +288,12 @@ test('objects needing generic access retain a property table, including aliases 
 		}
 		run();
 	`);
-	// A configuration-only constant folds. The remaining layout hints
-	// are ordinary property tables (VALUE 208) populated by SET.
-	assert.deepEqual(prototypes(result), []);
+	// A configuration-only constant folds. Populate ordinary property
+	// tables once, retaining dynamic reads and the assignment helper.
+	assert.deepEqual(prototypes(result), Array(4).fill(REP.NULL));
 	assert.deepEqual(fields(result.all), []);
-	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 4);
-	assert.equal([...result.body('startup'), ...result.body('run')].filter(i => i.op === OP.VALUE_OP && i.b === VALUE.SET).length, 4);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
+	assert.equal([...result.body('startup'), ...result.body('run')].filter(i => i.op === OP.VALUE_OP && i.b === VALUE.SET).length, 0);
 	assert.ok(result.body('run').some(i => i.op === OP.CALL && i.b === result.id('__set_property')));
 	await checkOutput(t, result.binary, ['1 2', '3 5 6 6']);
 });
@@ -305,8 +305,8 @@ test('optional chains consume every receiver step but leave independent argument
 		const read=(value:f64) => value;
 		console.log(left.x?.toString(), right['y'].toString?.(), read?.(alias.n), read?.(folded.n), alias===arg);
 	`);
-	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 2);
-	assert.deepEqual(prototypes(result), [REP.UNDEFINED]);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
+	assert.deepEqual(prototypes(result), [REP.NULL, REP.NULL, REP.UNDEFINED]);
 	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
 	// Numeric instance methods are a lowering-only probe. Exercise the two
 	// receiver forms at runtime with supported string methods as well.

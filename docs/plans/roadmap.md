@@ -43,6 +43,14 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Follow-up candidate
+
+The [local changes](changes.md#follow-up-on-dev_pending) address short Set
+construction, i32 inserts, record materialization, mixed ready awaits, text
+and JSON validation, GC scans and collection dependency selection. Keep
+device measurements separate from compiler and host tests. None of these
+source changes alone satisfies a timing requirement.
+
 ### Integration measurements
 
 The third [paired comparison](native-integration-results.md) reached

@@ -284,37 +284,51 @@ mod json_text {
     use super::{hash_byte, Builder, Str};
     use super::JSON_EAGER_HASH;
 
-    // Xtensa decomposes an unaligned u32 into four byte loads and shifts.
-    // Peel up to three bytes once. Stop before a whole word that might
-    // contain a delimiter, escape, control byte or non-ASCII lead. The main
-    // scanner handles that word at the original byte offset.
+    // Use aligned loads throughout, including text after the first Unicode
+    // character. A leading byte contributes one UTF-16 unit (two for a
+    // four-byte scalar) regardless of where an aligned group splits it.
     #[inline(never)]
-    pub(super) fn plain_run(bytes: &[u8]) -> usize {
+    pub(super) fn plain_run(bytes: &[u8]) -> (usize, u32) {
+        const HI: u32 = 0x8080_8080;
+        #[inline]
+        fn units(word: u32) -> u32 {
+            let first = (!word | (word << 1)) & HI;
+            let pair = word & (word << 1);
+            let astral = pair & (pair << 2) & HI;
+            let counts = (first >> 7) + (astral >> 7);
+            counts.wrapping_mul(0x0101_0101) >> 24
+        }
         // SAFETY: only complete naturally aligned groups inside this
         // immutable byte slice are read. Every bit pattern is a valid u32.
         let (prefix, words, _) = unsafe { bytes.align_to::<u32>() };
-        let mut len = 0;
-        for &byte in prefix {
-            if !(32..128).contains(&byte) || byte == b'"' || byte == b'\\' {
-                return len;
-            }
-            len += 1;
+        let mut count = 0;
+        for (n, &byte) in prefix.iter().enumerate() {
+            if matches!(byte, 0..=31 | b'"' | b'\\') { return (n, count); }
+            count += ((byte & 0xc0) != 0x80) as u32 + (byte >= 0xf0) as u32;
         }
-        // Combine two aligned checks before branching. On the first
-        // suspect pair, restart with individual words to keep the byte
-        // cursor and the UTF-16 count exact for either half.
         let mut remaining = words;
-        while let [a, b, tail @ ..] = remaining {
-            if (string_flags(*a) | string_flags(*b)) & 0x8080_8080 != 0 {
-                break;
-            }
-            len += 8;
+        // Keep the common ASCII loop free of UTF-16 accounting or
+        // per-word branches. Restart a suspect group at its first word.
+        while let [a, b, c, d, tail @ ..] = remaining {
+            let flags = string_flags(*a) | string_flags(*b) | string_flags(*c) | string_flags(*d);
+            if flags & HI != 0 { break; }
+            count += 16;
             remaining = tail;
         }
-        if remaining.first().is_some_and(|&w| string_flags(w) & 0x8080_8080 == 0) {
-            len += 4;
+        while let [a, b, tail @ ..] = remaining {
+            let fa = string_flags(*a);
+            let fb = string_flags(*b);
+            if (fa | fb) & HI == 0 {
+                count += 8;
+            } else if (fa & !a | fb & !b) & HI == 0 {
+                count += units(*a) + units(*b);
+            } else {
+                break;
+            }
+            remaining = tail;
         }
-        len
+        // The caller finishes a suspect pair or short tail bytewise.
+        (prefix.len() + 4 * (words.len() - remaining.len()), count)
     }
 
     // Count simple escaped ASCII first, then fill one exact immutable
@@ -373,6 +387,23 @@ mod json_text {
     pub(super) fn decoded(len: usize, chars: impl Iterator<Item = char>) -> Option<Str> {
         if !(1..=crate::MAX_STRING_BYTES).contains(&len) {
             return None;
+        }
+        // Keep short escaped values in the same inline representation as
+        // plain JSON text. Use the validated characters, never the raw
+        // escape bytes. A bad predicted width must still fail atomically.
+        if len <= 6 {
+            let mut bytes = [0; 6];
+            let mut used = 0;
+            for ch in chars {
+                let end = used + ch.len_utf8();
+                ch.encode_utf8(bytes.get_mut(used..end)?);
+                used = end;
+            }
+            if used != len { return None; }
+            // SAFETY: all bytes up to used came from char::encode_utf8.
+            let text = unsafe { std::str::from_utf8_unchecked(&bytes[..used]) };
+            let (units, hash) = super::metrics(text, 0, super::SEED);
+            return Some(Str::short(text, "", units, hash));
         }
         let mut data = Builder::new(len);
         let body = data.data();
@@ -557,39 +588,13 @@ impl Str {
         let start = *pos + 1;
         let rest = &text.as_bytes()[start..];
         let length = rest.len().min(limit.saturating_add(1));
-        let mut bytes = &rest[..length];
-        // Input is valid UTF-8. JSON delimiters are always ASCII and a
-        // multi-byte code point may straddle two groups. Count UTF-16 units
-        // by leading bytes, independent of alignment, endian or boundaries.
-        const HI: u32 = 0x8080_8080;
-        let mut units = 0u32;
-        while let Some(chunk) = bytes.first_chunk::<4>() {
-            let word = u32::from_ne_bytes(*chunk);
-            if json_scan::string_flags(word) & !word & HI != 0 {
-                break;
-            }
-            units += if word & HI == 0 {
-                4
-            } else {
-                // Each lane contributes 0 (10xxxxxx continuation), 1
-                // (ASCII or BMP lead), or 2 (1111xxxx astral lead).
-                let first = (!word | (word << 1)) & HI;
-                let pair = word & (word << 1);
-                let astral = pair & (pair << 2) & HI;
-                let counts = (first >> 7) + (astral >> 7);
-                counts.wrapping_mul(0x0101_0101) >> 24
-            };
-            // An initial valid word avoids calling plain_run for tiny
-            // labels. Then use aligned groups even for unaligned payloads.
-            if bytes.len() == length && length >= 20 {
-                let skipped = json_text::plain_run(&bytes[4..]);
-                units += skipped as u32;
-                bytes = &bytes[4 + skipped..];
-                continue;
-            }
-            bytes = &bytes[4..];
-        }
-        let consumed = length - bytes.len();
+        let bytes = &rest[..length];
+        let (consumed, mut units) = if bytes.len() >= 20 {
+            json_text::plain_run(bytes)
+        } else {
+            (0, 0)
+        };
+        let bytes = &bytes[consumed..];
         for (i, &b) in bytes.iter().enumerate() {
             match b {
                 b'"' => {
@@ -1149,6 +1154,19 @@ mod tests {
                 assert_eq!(text.fingerprint(), expected.fingerprint());
                 assert_eq!(text.ready_hash(), Some(expected.fingerprint()));
             }
+        }
+    }
+
+    #[test]
+    fn escaped_small_text_has_inline_storage_and_exact_width() {
+        for text in ["x", "\n", "\u{1f680}", "\u{00e9}\u{1f680}", "\0\t1234"] {
+            let got = Str::json_decoded(text.len(), text.chars()).unwrap();
+            assert!(got.inline().is_some());
+            assert_eq!(got.as_str(), text);
+            assert_eq!(got.utf16_len(), text.encode_utf16().count());
+            assert_eq!(got.fingerprint(), Str::from(text).fingerprint());
+            assert!(Str::json_decoded(text.len() - 1, text.chars()).is_none());
+            assert!(Str::json_decoded(text.len() + 1, text.chars()).is_none());
         }
     }
 

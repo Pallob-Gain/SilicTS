@@ -62,7 +62,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "machine_length_scalar", "lane_list_window", "machine_view_window",
             "primitive_scalar", "alloc_scalar", "scalar_field_slot", "try_scalar_field",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
-            "cursor_numbers", "cursor_words", "class_id", "dataview_get", "view_read", "sequence_read",
+            "map_set_i32", "set_add_i32", "cursor_numbers", "cursor_words", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
         for selector in 0..=255 {
@@ -852,6 +852,30 @@ mod size_tests {
     }
 
     #[test]
+    fn physical_suspensions_keep_dead_scalars_across_an_immediate_await() {
+        use Operation::*;
+        let mut f = suspension_fixture(&[
+            Value { opcode: 42, a: 2, b: 0, c: 0 },
+            KnownTagTest { destination: 33, result: true },
+            Value { opcode: 42, a: 3, b: 0, c: 0 },
+            Value { opcode: 42, a: 4, b: 0, c: 0 },
+            Return { register: 0 },
+        ], false);
+        f.verified_tags = vec![None; f.registers];
+        f.verified_tags[33] = Some(2);
+        // After initial admission, pc 2 can complete in place without
+        // clearing r33. A real suspension at pc 3 must clear it.
+        let rows = physical_suspensions(&f);
+        for pc in [2, 3] {
+            assert!(rows.contains(&SuspendMask { pc, first: 32, dead: 2 }));
+        }
+        // The next ready path still knows the old owner r2 was dropped.
+        let owners = suspension_entries(&f, true).unwrap();
+        assert_eq!(owners[3][0], 1 | 1 << 3);
+        assert_eq!(owners[3][1], 0);
+    }
+
+    #[test]
     fn physical_suspensions_forget_cleared_slots_and_keep_both_yield_writes() {
         use Operation::*;
         let f = suspension_fixture(&[
@@ -1089,6 +1113,13 @@ fn emit_llvm_reporting(
         out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_scalar_counted(ptr, i32, i64, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     bindings::declarations(&mut out, program);
+    for op in typed_operations(program) {
+        match op {
+            "map_set" => out.push_str("declare i32 @uvm_aot_map_set_i32(ptr, i32, i32, i32, i32, i32)\n"),
+            "set_add" => out.push_str("declare i32 @uvm_aot_set_add_i32(ptr, i32, i32, i32, i32)\n"),
+            _ => {}
+        }
+    }
     if typed_operations(program).any(|op| matches!(op, "map_get" | "map_has" | "set_has")) {
         out.push_str("declare ptr @uvm_aot_dense_window(ptr, i32, i32, ptr)\n");
     }
@@ -1592,7 +1623,15 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
         let block = &function.blocks[pc];
         let before = entry[pc];
         let mut after = before;
-        if matches!(block.operation, Operation::Value { opcode: 42 | 62 | 63, .. }) {
+        // A ready continuation may skip dead scalars, including scalars
+        // in opaque slots. Only owners are then guaranteed to have been
+        // cleared. A later queued await must still restore all dead holes.
+        let clears = match block.operation {
+            Operation::Value { opcode: 42, .. } => roots_only || function.verified_tags.is_empty(),
+            Operation::Value { opcode: 62 | 63, .. } => true,
+            _ => false,
+        };
+        if clears {
             let first = rows.partition_point(|row| (row.pc as usize) < pc);
             for row in rows[first..].iter().take_while(|row| row.pc as usize == pc) {
                 after[row.first as usize / 32] &= !row.dead;
@@ -2080,6 +2119,11 @@ fn emit_registration_impl(
     }
     for name in typed_operations(program) {
         writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
+        match name {
+            "map_set" => out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_map_set_i32;\n"),
+            "set_add" => out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_set_add_i32;\n"),
+            _ => {}
+        }
         if name == "class_tag" {
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32) -> u32 = uvm_runtime::aot::uvm_aot_class_id;\n");
         }

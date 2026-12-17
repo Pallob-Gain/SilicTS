@@ -10,7 +10,10 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-The [latest measured candidate](native-integration-results.md) is
+See the [follow-up implementation](changes.md#follow-up-on-dev_pending)
+for subsequent work on each path. Pin new measurements separately.
+
+The [latest full ownership comparison](native-integration-results.md) is
 `99e3ece48` against control `1dec344fc`. Continue locally on `dev_pending`.
 All three suite means improved. Four of 38 timing requirements passed.
 Display was restored to the ES3C28P. The report distinguishes the one

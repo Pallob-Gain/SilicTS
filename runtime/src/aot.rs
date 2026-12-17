@@ -2552,6 +2552,10 @@ pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
 /// As DISCARD, with no managed destination or dead roots at this site.
 /// The rest of the frame may be managed. Keep full scheduler admission.
 pub const AWAIT_READY_KEEP_ROOTS: usize = 5;
+/// An ordinary fully spilled await with an immediate-only cleanup window.
+/// c[30:0] and b[31:16] are a most-significant-first mask starting at
+/// b[15:8]. b[7:0] remains the operand. A queued job uses the full mask.
+pub const AWAIT_READY_WINDOW: usize = 1 << 31;
 /// Reuse a proven scalar continuation at the same await site.
 /// # Safety
 /// See the module's native execution contract.
@@ -2700,6 +2704,28 @@ collection_build!(uvm_aot_map_set, 162);
 collection_build!(uvm_aot_set_new, 167);
 collection_build!(uvm_aot_set_add, 168);
 collection_build!(uvm_aot_iterator_new, 173);
+
+/// # Safety
+/// The checked caller supplies the sole uses of both i32 argument slots.
+/// The source register contains the original receiver.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_map_set_i32(
+    ctx: *mut Context, dst: u32, source: u32, key: u32, item: u32, hint: u32,
+) -> i32 {
+    machine(ctx).collection_insert_i32::<162>(dst as usize, source as usize, key, item, hint as usize)
+}
+
+/// # Safety
+/// The checked caller supplies the sole use of the i32 argument slot.
+/// The source register contains the original receiver.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_set_add_i32(
+    ctx: *mut Context, dst: u32, source: u32, key: u32, hint: u32,
+) -> i32 {
+    machine(ctx).collection_insert_i32::<168>(dst as usize, source as usize, key, 0, hint as usize)
+}
 
 macro_rules! collection_read {
     ($name:ident, $selector:literal) => {

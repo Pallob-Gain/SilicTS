@@ -13,6 +13,32 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## Follow-up on dev_pending
+
+* The compiler projects fields from eligible fresh literals and constructors
+  while evaluating all siblings in order. Small escaping numeric records
+  keep their identities and prototypes in a single mutable allocation.
+* Fixed AOT passes private i32 insertion arguments as native words. Short
+  hinted runs of consecutive integer keys with undefined payloads use an
+  inline bitmap. Deletion keeps insertion sequences. Widening prepares
+  replacement storage before changing the table. Tracing rechecks leaf
+  storage on every collection, including after a table gains references.
+* Immediate awaits release only possible owners within a bounded window.
+  The next real suspension still clears every possibly populated dead
+  slot. Cell growth invalidates both retained and suspended storage bounds.
+* Ordered JSON projections validate discarded scalar tuples and disjoint
+  token unions, including array items. Fixed keys and short escaped text
+  use bounded reads. Unmatched inputs retain the checked decoder.
+* The firmware builder selects ten collection operation groups separately.
+  Verification and dispatch share the exclusions. Protocols retain implicit
+  iterator creation and step operations.
+
+Focused checks include ordered-table mutation and quotas, cycle re-entry,
+ready and pending awaits, physical frame masks, JSON error and budget
+parity, LLVM argument passing, and firmware feature selection. Preserve
+the original performance thresholds and the earlier measured pins.
+Keep D7 off, the standard allocator, and the default flash placement.
+
 ## Integration on dev_pending
 
 ### Native records and ownership

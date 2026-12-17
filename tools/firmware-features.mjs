@@ -597,9 +597,22 @@ const STRING_GROUPS = [
 	['string-replace', 77], ['string-repeat', 78], ['string-from-char-code', 79],
 ];
 
-// All platform sources/dependencies added to the generated IDF component live
-// here. Native-library recipe sources remain independent and are appended by
-// the builder, including direct display libraries that do not need LVGL.
+// Separate Map and Set storage from iteration over buffers, strings and
+// ordinary arrays. The implicit iterator protocol uses both creation and
+// result projection, even when neither selector occurs in the package.
+const COLLECTION_GROUPS = [
+	['table-create', 160, 167],
+	['table-lookup', 161, 163, 169],
+	['table-insert', 162, 168],
+	['table-delete', 164, 170],
+	['table-clear', 165, 171],
+	['table-size', 166, 172],
+	['iterator-create', 173],
+	['iterator-result', 174],
+	['collection-checks', 175, 176, 177, 178, 179],
+	['collection-cursors', 214, 215, 216, 217],
+];
+
 // Restrict only the verified fixed dispatcher. Iterator builtins may enter
 // selectors 173/174 implicitly even without an explicit collection opcode.
 export function firmwareFixedValueFeatures(lowering, operations, languageFeatures) {
@@ -627,8 +640,9 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 	const math = firmwareFixedMath(lowering, operations);
 	if (!math.core) disabled.push('fixed-no-math');
 	else disabled.push(...MATH_GROUPS.filter(([name]) => !math.groups.includes(name)).map(([name]) => 'fixed-no-math-' + name));
-	if (!uses(160, 179) && !uses(214, 217) && !uses(220, 224) && !languageFeatures.includes('iterator-protocols'))
-		disabled.push('fixed-no-collections');
+	const implicitIterator = uses(220, 224) || languageFeatures.includes('iterator-protocols');
+	disabled.push(...exclusions(implicitIterator ? [...operations, 173, 174] : operations,
+		'fixed-no-collections', COLLECTION_GROUPS));
 	return disabled;
 }
 

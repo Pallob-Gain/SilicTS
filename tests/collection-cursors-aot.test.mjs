@@ -187,7 +187,7 @@ test('typed map and set lookups and private steps preserve live iteration and pa
 		'9 true true -1', '2113 key0:0 key1:1 key2:2', '7 true', 'false 4 5 6 true undefined', '11', 'false key1:1 key2:2', '2112', 'a 1', 'b 2',
 		'9 0 14 0 3 20', '12 1 6', 'okok', '8 14 9 10',
 	], ir => {
-		for (const op of ['map_new', 'map_set', 'set_new', 'set_add', 'iterator_new', 'map_get', 'map_has', 'set_has', 'cursor_next', 'cursor_done', 'cursor_key', 'cursor_value'])
+		for (const op of ['map_new', 'map_set', 'set_new', 'set_add_i32', 'iterator_new', 'map_get', 'map_has', 'set_has', 'cursor_next', 'cursor_done', 'cursor_key', 'cursor_value'])
 			assert.ok(ir.includes('call i32 @uvm_aot_' + op + '('), op);
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 (?:16[0-37-9]|173|21[4-7]),/);
 		for (const op of ['map_get', 'map_has', 'set_has']) {

@@ -989,16 +989,16 @@ impl Machine<'_> {
         // keep the cached bound. Calls/async/native operations default to dirty.
         if matches!(OPCODE, 35..=59 | 72)
             && !fixed_native_storage
-            // Reading a captured cell only clones existing roots. A returned
-            // string is still charged by assign; cell writes remain dirty.
-            && OPCODE != 38
+            // Cell reads charge copies on assignment. The write path
+            // invalidates both bounds before testing a larger payload.
+            && !matches!(OPCODE, 38 | 39)
             // A queued suspension invalidates explicitly. An in-place scalar
             // resumption can only release roots from the current frame.
             && OPCODE != 42
-            // Synchronous invocation transfers the bound through the callee's
-            // mutation guards; async/rest/resolver paths invalidate it before
-            // allocating scheduler or rest storage.
-            && !matches!(OPCODE, 40 | 56..=58)
+            // call_inputs transfers the bound through the callee's guards.
+            // Async suspension, adoption, rejection, charged settlements,
+            // rest packing and resolvers all invalidate it explicitly.
+            && !matches!(OPCODE, 40 | 41 | 56..=58)
             // Buffer/value handlers classify argument-dependent aliases and
             // existing-slot stores, invalidating all other growing operations.
             && !matches!(OPCODE, 54 | 55)
@@ -2157,7 +2157,9 @@ impl Machine<'_> {
     // for subsequent writes and iterator steps. External producers are
     // sampled afresh. Near pressure the registry gets the exact remainder.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    fn build_collection_hint<const OP: usize>(&mut self, destination: usize, source: usize, hint: usize) -> Result<()> {
+    fn build_collection_hint<const OP: usize>(
+        &mut self, destination: usize, source: usize, hint: usize, direct: Option<(&Value, &Value)>,
+    ) -> Result<()> {
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let native = &mut *self.native;
         let cached = &mut self.retained_storage;
@@ -2177,10 +2179,17 @@ impl Machine<'_> {
             native.values.new_table(OP == 167, other)?
         } else {
             let receiver = register(&self.registers, source)?;
-            let key = register(&self.registers, source + 1)?;
+            let key = match direct {
+                Some((key, _)) => key,
+                None => register(&self.registers, source + 1)?,
+            };
             // Thread snapshots have distinct conversion and error rules.
             #[cfg(feature = "threading")]
             if matches!(receiver, Value::Frozen(_)) {
+                if let Some((key, item)) = direct {
+                    self.assign(source + 1, key.clone())?;
+                    if OP == 162 { self.assign(source + 2, item.clone())?; }
+                }
                 let count = if OP == 162 { 3 } else { 2 };
                 return self.value_operation(destination, OP, (count << 16) | source);
             }
@@ -2188,7 +2197,11 @@ impl Machine<'_> {
                 let other = budget(Some(std::mem::size_of::<collections::Iterator>() + receiver.string_bytes())).unwrap_or(0);
                 native.values.new_iterator(receiver, key, other)?
             } else {
-                let item = if OP == 162 { register(&self.registers, source + 2)? } else { &Value::Undefined };
+                let item = match direct {
+                    Some((_, item)) => item,
+                    None if OP == 162 => register(&self.registers, source + 2)?,
+                    None => &Value::Undefined,
+                };
                 let table = match (OP, receiver) {
                     (162, Value::Map(table)) | (168, Value::Set(table)) => table,
                     (162, _) => return Err("Map operation requires a Map receiver".into()),
@@ -2201,6 +2214,13 @@ impl Machine<'_> {
                         _ => 0,
                     }
                 })?;
+                // Repeated mutation returns the same receiver. Only elide
+                // the assignment when the slot already owns that identity.
+                if let Some(Some(prior)) = self.registers.get(destination) {
+                    if let (Value::Map(a), Value::Map(b)) | (Value::Set(a), Value::Set(b)) = (prior, receiver) {
+                        if std::rc::Rc::ptr_eq(a, b) { return Ok(()); }
+                    }
+                }
                 receiver.clone()
             }
         };
@@ -2210,13 +2230,29 @@ impl Machine<'_> {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     #[cfg(test)]
     fn build_collection<const OP: usize>(&mut self, dst: usize, source: usize) -> Result<()> {
-        self.build_collection_hint::<OP>(dst, source, 0)
+        self.build_collection_hint::<OP>(dst, source, 0, None)
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn collection_build<const OP: usize>(&mut self, dst: usize, source: usize, hint: usize) -> i32 {
         let dst = self.gc_operand(dst);
-        match self.build_collection_hint::<OP>(dst, source, hint) {
+        match self.build_collection_hint::<OP>(dst, source, hint, None) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    // Both arguments are private, single-use i32 temporaries in the
+    // verified function. No register spill or dynamic conversion is needed.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    pub(super) fn collection_insert_i32<const OP: usize>(
+        &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
+    ) -> i32 {
+        let dst = self.gc_operand(dst);
+        let key = Value::from(key as i32);
+        let item = if OP == 162 { Value::from(item as i32) } else { Value::Undefined };
+        match self.build_collection_hint::<OP>(dst, source, hint, Some((&key, &item))) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
         }

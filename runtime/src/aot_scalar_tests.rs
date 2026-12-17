@@ -1359,13 +1359,14 @@ fn guarded_scalar_array_store_keeps_exact_quota_failure_and_gc_invalidation() {
         assert!(machine.retained_storage.is_none());
         assert_eq!(machine.native.retained_storage_bytes(), bound);
 
-        // Async boundaries remain dirty even when the previous managed call
-        // preserved its upper bound.
-        machine.retained_storage = Some(bound);
+        // Promise.resolve invalidates the prior bound, then republishes a
+        // fresh owner bound after settlement. Distinguish a refresh from
+        // accidentally preserving an older conservative upper bound.
+        machine.retained_storage = Some(bound + 1024);
         assert_eq!(machine.perform::<44>(3, 2, 0), OK);
-        assert!(machine.retained_storage.is_none());
+        assert_eq!(machine.retained_storage, Some(bound));
+        assert_eq!(machine.native.owner_retained_storage_bytes(), bound);
         // The scalar clock read cannot grow owner-managed retained payload.
-        machine.retained_storage = Some(bound);
         machine.imports = &[native::Import::ClockMicroseconds];
         assert_eq!(machine.perform::<35>(3, 0, 0), OK);
         assert_eq!(machine.retained_storage, Some(bound));
@@ -1722,6 +1723,34 @@ fn async_await_reuses_owner_bound_only_for_direct_uncharged_completions() {
             assert!(m.assign(1, Value::String("x".into())).is_err());
         });
     }
+}
+
+#[test]
+fn async_await_counter_updates_and_direct_calls_preserve_safe_owner_headroom() {
+    let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
+    target.arity = 1;
+    target.is_async = true;
+    target.modern_values = true;
+    with_function_machine(&[target], vec![None; 4], 0, None, |m| {
+        let cell = m.native.asynchronous.cell(Value::String("old".into())).unwrap();
+        m.assign(0, cell).unwrap();
+        let bound = m.native.owner_retained_storage_bytes() + 1024;
+        m.retained_storage = Some(bound);
+        for value in [Value::String("new".into()), Value::Number(1.0), Value::Number(2.0)] {
+            m.assign(1, value.clone()).unwrap();
+            assert_eq!(m.perform::<39>(0, 1, 0), OK);
+            assert_eq!(m.perform::<38>(2, 0, 0), OK);
+            assert_eq!(m.registers[2], Some(value));
+            assert_eq!(m.retained_storage, Some(bound));
+        }
+        assert_eq!(m.perform::<41>(3, 0, 1 | 1 << 16), OK);
+        assert_eq!(m.retained_storage, Some(bound));
+        assert!(m.native.owner_retained_storage_bytes() <= bound);
+        m.assign(1, Value::String("growing".into())).unwrap();
+        assert_eq!(m.perform::<39>(0, 1, 0), OK);
+        assert!(m.retained_storage.is_none());
+        assert_eq!(m.native.asynchronous.storage_bound(), 7);
+    });
 }
 
 #[test]
