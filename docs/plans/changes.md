@@ -4323,3 +4323,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Distinguish promoted fields from escaping records, optimized loop projections from observable iterator objects and dynamic argument guards from row provenance. Check actual method targets and exact-width mismatches.
 - Verify generic audio defaults and nullable checked input before the concrete integer ABI. All 34 focused cases passed.
+
+### Indirect calls and relocation (2026-12-17)
+
+- Resolve Function.call and Function.apply against actual receiver and formal slots, including defaults, tuple tails, and mixed scalar and object arguments. Reject incompatible existing storage. Fresh argument lists support per-position conversion.
+- Five focused numeric tests, two library cases and three post-lowering tests passed. Relocation covers live calls, generator targets, closures and callback IDs. A default argument followed by a rest spread can require an explicit tuple annotation in TypeScript.

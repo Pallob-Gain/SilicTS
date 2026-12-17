@@ -339,7 +339,8 @@ class SoundValidator {
 			// checkWriteTarget. Its TS context can erase the original widths.
 			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent) &&
 				!this.options.machineReport?.patternLiterals?.has(node) &&
-				// Function.apply checked each argument against its actual slot.
+				// The SDK's generic A is inferred from the caller. Compare a fresh
+				// Function.apply list with each actual callee slot in checkCall.
 				!this.options.machineReport?.appliedLists?.has(node)) {
 				const exact = this.options.machineReport && ts.isObjectLiteralExpression(node) &&
 					(contextual.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
@@ -865,6 +866,12 @@ class SoundValidator {
 			}
 		}
 		if (!signature) return;
+		// The generic Function.call/apply signature can reflect the caller's
+		// tuple. Also check actual callee contracts, including the receiver.
+		for (const { value, formal, type } of this.options.machineReport?.indirectArguments?.get(node) ?? []) {
+			const target = this.types.parameterType(this.types.type(type), formal);
+			this.compare(value, target, value, 'Indirect argument');
+		}
 		// Exact SDK Math and console calls have already checked each scalar.
 		// Their editor-only tuple constraints cannot express machine promotion.
 		const conversion = this.options.machineReport?.scalarIntrinsics?.has(node) || ['number-conversion', 'numeric-conversion'].includes(intrinsic?.kind) ||

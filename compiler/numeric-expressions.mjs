@@ -30,7 +30,7 @@ export function machineExpressions(validator, declarations, options) {
 	const kinds = new Map(), conversions = new Map(), casts = new Map(), operations = new Map(), adapters = new Map();
 	const patternStores = new Map(), patternLiterals = new Set(), patternTargets = new Set();
 	const callbacks = new Set(), callbackReceivers = new Map(), scalarIntrinsics = new WeakSet(), inferredSets = new Map();
-	const appliedLists = new Set();
+	const appliedLists = new Set(), indirectArguments = new Map();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	const typeAt = node => checker.getTypeAtLocation(node);
 	const symbolOf = node => types.symbol(node);
@@ -613,43 +613,132 @@ export function machineExpressions(validator, declarations, options) {
 			node = decl.initializer;
 		}
 	}
+	function convertDefault(formal, arg) {
+		const initial = constant(formal.initializer);
+		if (initial && initial.family !== 'floating' && arg.getSourceFile() === formal.getSourceFile()) {
+			if (fractionalWrite(arg))
+				report(formal, 98016, 'A floating argument needs an explicit type on this integer default parameter.');
+		}
+		convert(arg, binding(formal));
+	}
 	// The SDK's generic Function.call/apply signature infers its rest tuple
 	// from the arguments. That tuple can say "number" for every slot, even
 	// when the actual receiver has a default i32 and an i16 rest parameter.
 	// Only a single concrete target signature can replace that inference.
 	function indirectNumbers(node, receiver, name, args) {
 		const signatures = typeAt(receiver).getCallSignatures();
-		if (signatures.length !== 1 || signatures[0].typeParameters?.length) return;
-		const signature = signatures[0], params = signature.getParameters();
-		const target = signature.declaration;
+		if (signatures.length !== 1 || signatures[0].typeParameters?.length || !args.length ||
+			ts.isSpreadElement(args[0])) return;
+		const signature = signatures[0], target = signature.declaration;
 		if (!target || js(target)) return;
+		const fixed = [];
+		let rest;
+		for (const symbol of signature.getParameters()) {
+			const formal = symbol.valueDeclaration;
+			if (!formal || !ts.isParameter(formal)) return;
+			const type = checker.getTypeOfSymbolAtLocation(symbol, node);
+			if (!formal.dotDotDotToken) {
+				const width = formal.initializer && !formal.type ? binding(formal) : annotated(type);
+				fixed.push({ formal, type, width });
+			} else if (checker.isArrayType(type)) {
+				const item = indexType(type);
+				rest = { formal, type: item, width: annotated(item) };
+			} else if (checker.isTupleType(type) && !type.target.elementFlags.some(flag => flag & ts.ElementFlags.Variable)) {
+				for (const item of checker.getTypeArguments(type))
+					fixed.push({ formal, type: item, width: tupleSlot(item) });
+			} else return;
+		}
+		const slot = i => fixed[i] ?? rest;
 		const list = name === 'apply' && args[1] && unwrap(args[1]);
-		if (list && !ts.isArrayLiteralExpression(list)) return;
-		const values = list ? list.elements : args.slice(1);
-		if (values.some(x => ts.isSpreadElement(x) || ts.isOmittedExpression(x))) return;
-		const slots = [];
-		for (const [i, value] of values.entries()) {
-			const index = Math.min(i, params.length - 1), symbol = params[index];
-			const formal = symbol?.valueDeclaration;
-			if (!formal || !ts.isParameter(formal) || i !== index && !formal.dotDotDotToken) return;
-			let type = checker.getTypeOfSymbolAtLocation(symbol, node);
-			if (formal.dotDotDotToken) {
-				if (!checker.isArrayType(type)) return;
-				type = indexType(type);
+		const existing = list && !ts.isArrayLiteralExpression(list);
+		const values = existing ? [] : list ? list.elements : args.slice(1);
+		// INVOKE_METHOD_ARRAY reads an existing argument vector unchanged.
+		// Its generic A may describe the caller's tuple rather than the actual
+		// callee. Prove the stored widths by position, including aliases.
+		function hasNumeric(item) {
+			return numeric(item) || types.nativeKind(item) || item.isUnion() && item.types.some(hasNumeric);
+		}
+		function stored(source, start) {
+			const type = typeAt(source);
+			const issue = () => report(source, 98019,
+				'Indirect call argument storage differs from the parameter widths. Pass the values explicitly in a fresh argument list.');
+			function verify(item, width, dest) {
+				if (!dest) return;
+				if (dest.width ? width !== dest.width && hasNumeric(item)
+					: mismatch(item, dest.type, source)) issue();
 			}
-			const concrete = type && checker.getNonNullableType(type);
-			if (!concrete || !checker.isTypeAssignableTo(concrete, checker.getNumberType()) ||
-				!checker.isTypeAssignableTo(typeAt(value), checker.getNumberType())) return;
-			const width = formal.initializer && !formal.type ? binding(formal) : annotated(concrete);
-			if (!width || concrete.flags & ts.TypeFlags.NumberLiteral) return;
-			slots.push(width);
+			if (checker.isTupleType(type) && !type.target.elementFlags.some(flag => flag & ts.ElementFlags.Variable)) {
+				const items = checker.getTypeArguments(type);
+				for (const [i, item] of items.entries()) verify(item, tupleSlot(item), slot(start + i));
+				return type.target.elementFlags.includes(ts.ElementFlags.Optional) ? undefined : items.length;
+			}
+			if (checker.isArrayType(type)) {
+				const item = indexType(type), width = arrayElement(source);
+				for (const dest of fixed.slice(start)) verify(item, width, dest);
+				verify(item, width, rest);
+			} else if (rest?.width || fixed.slice(start).some(dest => dest.width)) issue();
 		}
-		for (const [i, value] of values.entries()) convert(value, slots[i]);
-		if (list) {
+		if (existing) stored(list, 0);
+		const slots = [];
+		let index = 0, spread = false;
+		for (const [i, value] of values.entries()) {
+			if (ts.isOmittedExpression(value)) return;
+			if (ts.isSpreadElement(value)) {
+				spread = true;
+				const count = stored(value.expression, index);
+				if (count === undefined && i + 1 < values.length && index < fixed.length) {
+					report(value, 98019, 'A variable-length spread cannot prove the widths of later indirect arguments.');
+					return;
+				}
+				index += count ?? 0;
+				continue;
+			}
+			const dest = slot(index++);
+			if (!dest) return;
+			slots.push({ value, ...dest });
+		}
+		const receiverType = signature.thisParameter && checker.getTypeOfSymbolAtLocation(signature.thisParameter, node);
+		if (receiverType) slots.unshift({ value: args[0], formal: signature.thisParameter.valueDeclaration,
+			type: receiverType, width: annotated(receiverType) });
+		for (const { value, formal, type, width } of slots) {
+			if (formal?.initializer && !formal.type) convertDefault(formal, value);
+			else if (width) convert(value, width);
+			else {
+				matchStorage(value, type, true);
+				// A generic argument can contextually widen a fresh object's
+				// fields or a fresh array to number. Preserve the real stores
+				// when the regular literal walk visits them later.
+				const literal = unwrap(value);
+				if (ts.isObjectLiteralExpression(literal)) {
+					for (const field of literal.properties) {
+						if (!ts.isPropertyAssignment(field)) continue;
+						const to = conversions.get(field.initializer)?.to;
+						if (to) bindings.set(field, to);
+					}
+				} else if (ts.isArrayLiteralExpression(literal) && checker.isArrayType(type) &&
+					!literal.elements.some(ts.isSpreadElement)) {
+					const to = annotated(indexType(type));
+					if (to) {
+						arrayKinds.set(literal, to);
+						appliedLists.add(literal);
+						for (const item of literal.elements) convert(item, to);
+					}
+				}
+			}
+		}
+		// Existing containers keep the full shared-storage check above.
+		// TS widens their inferred members to number, so only re-check the
+		// by-value conversions and fresh literals against individual slots.
+		const checked = slots.filter(({ value, width }) => width || pattern(value) ||
+			(typeAt(value).flags & (ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
+				ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
+		indirectArguments.set(node, checked);
+		if (list && !existing) {
 			arrayKinds.set(list, undefined);
-			appliedLists.add(list);
+			if (!spread && (!values.length || checked.filter(s => s.value !== args[0]).length === values.length))
+				appliedLists.add(list);
 		}
-		return { result: target.type ? annotated(signature.getReturnType()) : returns(target) };
+		return { receiverType, result: target.type ? annotated(signature.getReturnType()) : returns(target) };
 	}
 	function call(node, destination) {
 		const callee = unwrap(node.expression);
@@ -879,7 +968,7 @@ export function machineExpressions(validator, declarations, options) {
 			checker.isArrayType(typeAt(prop.expression)) && indexType(typeAt(prop.expression))?.flags === ts.TypeFlags.Number
 			? arrayElement(prop.expression) : undefined;
 		for (const [i, arg] of args.entries()) {
-			if (indirect && i > 0) continue;
+			if (indirect && (i > 0 || indirect.receiverType)) continue;
 			const j = Math.min(i, params.length - 1), p = params[j];
 			if (!p) continue;
 			if (i === 0 && conversions.get(arg)?.mode === 'copy') continue;
@@ -905,12 +994,7 @@ export function machineExpressions(validator, declarations, options) {
 				const from = arrayElement(arg.expression);
 				if (from) conversions.set(arg, { mode: 'copy', from, to });
 			} else if (formal?.initializer && !formal.type) {
-				const initial = constant(formal.initializer);
-				if (initial && initial.family !== 'floating' && arg.getSourceFile() === formal.getSourceFile()) {
-					if (fractionalWrite(arg))
-						report(formal, 98016, 'A floating argument needs an explicit type on this integer default parameter.');
-				}
-				convert(arg, binding(formal));
+				convertDefault(formal, arg);
 			} else if (to) convert(arg, to);
 			else {
 				const immediate = i === 0 && owned && prop &&
@@ -1284,5 +1368,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { appliedLists, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, diagnostics: validator.diagnostics };
+	return { appliedLists, indirectArguments, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, diagnostics: validator.diagnostics };
 }
