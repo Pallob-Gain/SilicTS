@@ -1016,6 +1016,23 @@ impl Registry {
         }
     }
 
+    // Numeric lists use a live counter and recycled JSON rows reuse a
+    // vacated registry slot. Neither grows a weak vector. Its unpruned
+    // length is an upper bound, so prune only when a dead slot might
+    // change a GC request or quota decision. Always account for bytes.
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists", feature = "reuse-json-block"))]
+    fn room_without_new_slot(&mut self, additional: usize, other: usize) -> Result<()> {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+        let threshold = super::gc::CONTAINER_PRESSURE - 1;
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+        let threshold = MAX_CONTAINERS;
+        if self.container_slots() < threshold {
+            self.check_growth(additional, other)
+        } else {
+            self.room(additional, other)
+        }
+    }
+
     pub(super) fn room(&mut self, additional: usize, other: usize) -> Result<()> {
         self.prune_objects();
         self.arrays.retain(|v| v.strong_count() > 0);
@@ -1158,18 +1175,7 @@ impl Registry {
         #[cfg(feature = "reuse-json-block")]
         if let Some((mut header, _)) = self.json_spare.take() {
             if let Some(value) = Rc::get_mut(&mut header) {
-                // Recycling removed one tracked weak slot. Reuse it without
-                // walking every unrelated live owner on each parse. Near
-                // pressure, prune first so the GC and quota decision is exact.
-                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
-                let threshold = super::gc::CONTAINER_PRESSURE - 1;
-                #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
-                let threshold = MAX_CONTAINERS;
-                if self.container_slots() < threshold {
-                    self.check_growth(OBJECT_BYTES + charge, other)?;
-                } else {
-                    self.room(OBJECT_BYTES + charge, other)?;
-                }
+                self.room_without_new_slot(OBJECT_BYTES + charge, other)?;
                 value.get_mut().properties = properties;
                 self.register_object(&header);
                 return Ok(Value::Object(header));
@@ -1687,7 +1693,7 @@ impl Registry {
                     _ if op == 212 => return Err("invalid number list length".into()),
                     _ => return Err("invalid primitive list length".into()),
                 };
-                self.room(super::typed::list::cost(len), other)?;
+                self.room_without_new_slot(super::typed::list::cost(len), other)?;
                 if op == 212 {
                     Value::List(self.lists.new_list(len)?)
                 } else {

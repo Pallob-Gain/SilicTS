@@ -4435,3 +4435,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - After the GC and storage checks a compact Map iterator can refill its prior primitive result slot. Resolve the current sequence for each step. A changed representation, wrong lane, exhausted source or insufficient headroom declines before advancing.
 - Both targeted public cursor tests passed with aliasing, delete and reinsert, clear, quota pressure, widening and exhaustion. The device comparison pinned at 1ff19cc4e predates this change.
+
+### Numeric list headroom (2026-12-17)
+
+- Creating a list uses a live counter. Share the recycled JSON row check that skips pruning unrelated weak references below container pressure. The full byte check always runs and the original prune occurs whenever it can affect GC scheduling or acceptance.
+- Six focused tests passed, including mapped output accounting, an abandoned object at the pressure boundary and cycle reclamation with live lists. Device timing is pending.

@@ -1117,6 +1117,22 @@ fn gc_leaf_growth_cannot_hide_pressure_inside_a_quiet_window() {
 }
 
 #[test]
+fn gc_number_list_prunes_stale_headers_before_deciding_pressure() {
+    let mut native = NativeState::default();
+    let dead = native.values.new_object(None, 0).unwrap();
+    let mut lists: Vec<_> = (0..CONTAINER_PRESSURE - 2)
+        .map(|_| native.values.operation(219, &[&Value::from(0u64)], 0).unwrap())
+        .collect();
+    drop(dead);
+    assert_eq!(native.values.container_slots(), CONTAINER_PRESSURE - 1);
+    lists.push(native.values.operation(212, &[], 0).unwrap());
+    assert_eq!(native.values.container_slots(), lists.len());
+    assert!(!native.values.gc_requested.get());
+    lists.push(native.values.operation(219, &[&Value::from(0u64)], 0).unwrap());
+    assert!(native.values.gc_requested.get());
+}
+
+#[test]
 fn gc_number_list_pressure_reclaims_prior_cycles_and_idle_turns_stay_quiet() {
     let mut native = NativeState::default();
     let weak = cycle(&mut native);
