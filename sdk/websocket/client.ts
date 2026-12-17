@@ -17,7 +17,7 @@ export type { Message } from './common';
 /** A connected byte stream, such as a `@silicts/tls` or `@silicts/tcp` socket. */
 export interface Stream {
 	read(maxBytes?: int, timeoutMs?: int): Promise<Buffer>;
-	write(data: string | Buffer, timeoutMs?: int): Promise<void>;
+	write<T extends NativeNumeric = int>(data: string | Buffer, wait?: T): Promise<void>;
 	close(): Promise<void>;
 }
 export interface Headers { [name: string]: string | undefined }

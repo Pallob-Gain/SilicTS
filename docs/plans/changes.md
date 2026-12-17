@@ -4328,3 +4328,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Resolve Function.call and Function.apply against actual receiver and formal slots, including defaults, tuple tails, and mixed scalar and object arguments. Reject incompatible existing storage. Fresh argument lists support per-position conversion.
 - Five focused numeric tests, two library cases and three post-lowering tests passed. Relocation covers live calls, generator targets, closures and callback IDs. A default argument followed by a rest spread can require an explicit tuple annotation in TypeScript.
+
+### Socket deadlines (2026-12-17)
+
+- Preserve the caller's numeric width through TCP and TLS write validation, including the HTTP and WebSocket transport contracts. A fractional duration or wide value must never become an unbounded zero timeout by conversion.
+- All five focused cases passed using local mock writes and compiled SDK adapters. TCP, TLS, HTTP, HTTPS and WebSocket callers compiled. No remote connections were needed.

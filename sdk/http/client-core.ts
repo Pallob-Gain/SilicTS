@@ -16,7 +16,7 @@ export interface RequestOptions {
 }
 export interface Transport {
 	read(maxBytes?: int, timeoutMs?: int): Promise<Buffer>;
-	write(data: string | Buffer, timeoutMs?: int): Promise<void>;
+	write<T extends NativeNumeric = int>(data: string | Buffer, wait?: T): Promise<void>;
 	close(): Promise<void>;
 }
 export interface PreparedRequest {

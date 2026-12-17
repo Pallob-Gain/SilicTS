@@ -17,9 +17,12 @@ export class Socket {
 		if (this.closed) throw new Error('TLS socket is closed');
 		return Buffer.from(await native.tlsRead(this.handle, maxBytes, timeoutMs));
 	}
-	async write(data: string | Buffer, timeoutMs: int = 30000): Promise<void> {
+	async write<T extends NativeNumeric = int>(data: string | Buffer, wait?: T): Promise<void> {
 		if (this.closed) throw new Error('TLS socket is closed');
-		if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 60000) throw new Error('TLS write timeout must be 0..60000 ms');
+		// Validate the original numeric width. Narrowing a fraction to zero
+		// here would turn a bounded write into an unlimited one.
+		const timeoutMs = wait === undefined ? 30000 : int.tryFrom(wait);
+		if (timeoutMs === undefined || timeoutMs < 0 || timeoutMs > 60000) throw new Error('TLS write timeout must be 0..60000 ms');
 		const deadline = timeoutMs === 0 ? 0 : timer.getMicroseconds() + timeoutMs * 1000;
 		const bytes = typeof data === 'string' ? Buffer.from(data) : data;
 		let offset = 0;
