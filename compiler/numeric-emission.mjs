@@ -1,9 +1,9 @@
-// SilicTS UVM39 scalar lowering. Project license not selected.
+// SilicTS UVM40 scalar lowering. Project license not selected.
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 import { closedCalls } from './closed-calls.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
-import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, typedOperation } from './numeric-rules.mjs';
+import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, singleLiteral, typedOperation } from './numeric-rules.mjs';
 
 const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
 const arithmetic = new Map([
@@ -26,7 +26,7 @@ const conversions = new Map([['checked', M.CONVERT], ['wrap', M.WRAP], ['trunc',
 
 function requireMachine(fn) {
 	if (fn.compiler.packageVersion !== MACHINE_PACKAGE_VERSION)
-		throw new Error('Machine numeric lowering requires UVM39');
+		throw new Error('Machine numeric lowering requires UVM40');
 }
 
 const absentMask = (1 << REP.NULL) | (1 << REP.UNDEFINED);
@@ -72,6 +72,37 @@ function literal(kind, value) {
 		bits = bytes.readUInt32LE();
 	} else bits = BigInt.asUintN(Number(scalars[kind].slice(1)), value);
 	return { primitive: kind, bits: String(bits) };
+}
+
+// Fold only side-effect-free literal operands. Stop at the target limit
+// instead of building an arbitrarily large integer for an invalid string.
+function parsedLiteral(text, kind, radix) {
+	text = text.trim();
+	if (!kind || kind === 9) {
+		if (/^[+-]?nan$/i.test(text)) return NaN;
+		if (/^[+-]?inf(?:inity)?$/i.test(text)) return text.startsWith('-') ? -Infinity : Infinity;
+		if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return;
+		return kind === 9 ? singleLiteral(text) : Number(text);
+	}
+	const negative = text.startsWith('-');
+	if (negative || text.startsWith('+')) text = text.slice(1);
+	if (radix === undefined) {
+		radix = ({ '0x': 16, '0b': 2, '0o': 8 })[text.slice(0, 2).toLowerCase()] ?? 10;
+		if (radix !== 10) text = text.slice(2);
+	}
+	if (!text.length || radix < 2 || radix > 36) return;
+	const { lo, hi } = integerLayout(Number(scalars[kind].slice(1)), kind % 2 === 0);
+	const maximum = negative ? -lo : hi;
+	let x = 0n;
+	for (let i = 0; i < text.length; i++) {
+		const code = text.charCodeAt(i);
+		const lower = code | 32;
+		const digit = code >= 48 && code <= 57 ? code - 48 : lower >= 97 && lower <= 122 ? lower - 87 : 36;
+		if (digit >= radix) return;
+		x = x * BigInt(radix) + BigInt(digit);
+		if (x > maximum) return;
+	}
+	return negative ? -x : x;
 }
 
 export class NumericEmission {
@@ -152,6 +183,20 @@ export class NumericEmission {
 		fn.emit(OP.MOVE, result, fn.compiler.libraryLanguage.undefined(fn, node));
 		fn.patch(end);
 		return result;
+	}
+
+	parse(fn, node, type) {
+		const kind = this.kind(type);
+		const [text, radix] = node.arguments;
+		if (ts.isStringLiteralLike(text) && /^[\x00-\x7f]*$/.test(text.text) &&
+			(!radix || ts.isNumericLiteral(radix) && Number.isSafeInteger(Number(radix.text)) && Number(radix.text) <= 2147483647)) {
+			const value = parsedLiteral(text.text, kind, radix && Number(radix.text));
+			this.foldedAttempts.set(node, value === undefined ? 'absent' : 'numeric');
+			return value === undefined ? fn.compiler.libraryLanguage.undefined(fn, node) : load(fn, node, kind, value);
+		}
+		const args = [fn.expression(text)];
+		if (radix) args.push(fn.expression(radix, 6));
+		return fn.compiler.libraryLanguage.op(fn, 225 + (kind || 10), args, node, false);
 	}
 
 	explicit(fn, node, arg, to, mode) {
@@ -408,6 +453,29 @@ export class NumericEmission {
 		if (shape === 'absent') return op === '&&' ? value : fn.expression(right);
 		if (op === '??' && shape === 'numeric') return this.coerce(fn, left, value, from, kind);
 
+		// Preserve a single private producer/test/default span for AOT. Only a
+		// literal of the same destination width can bypass the two MOVEs. The
+		// interpreter still checks the actual tag on the selected present arm.
+		if (op === '??' && shape === 'optional' && this.kind(from) === this.kind(kind) &&
+			ts.isNumericLiteral(ts.skipParentheses(right))) {
+			const [op, dst, selector] = fn.instructions.at(-1) ?? [];
+			const fallback = this.stateLiteral(right);
+			const resultType = this.report.conversions.get(right)?.to ?? this.report.kinds.get(right);
+			if (op === OP.VALUE_OP && dst === value && (selector === 161 || selector >= 226 && selector <= 235) &&
+				fallback !== undefined && (typeof fallback !== 'number' || Number.isFinite(fallback)) &&
+				resultType && this.kind(resultType) === this.kind(kind)) {
+				const missing = fn.register(node), result = fn.register(node);
+				fn.emit(OP.TAG_TEST, missing, value, absentMask, left);
+				const present = fn.emit(OP.JUMP_FALSE, missing);
+				fn.emit(OP.CONST, result, fn.compiler.constant(fallback, right), 0, right);
+				const done = fn.emit(OP.JUMP);
+				fn.patch(present);
+				fn.emit(OP.UNBOX, result, value, scalarRep(this.kind(from)), left);
+				fn.patch(done);
+				return result;
+			}
+		}
+
 		let condition, leftFirst;
 		if (op === '??') {
 			condition = fn.register(node);
@@ -505,11 +573,12 @@ export class NumericEmission {
 		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
 			(node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken))
 			return this.update(fn, node, kind);
-		if (ts.isCallExpression(node) && node.arguments.length === 1) {
+		if (ts.isCallExpression(node)) {
 			// The checker proves the receiver as well as the declaration,
 			// including when text or BigInt operands have no numeric kind.
 			const mode = this.report.casts.get(node);
-			if (mode) return this.explicit(fn, node, node.arguments[0], kind, mode);
+			if (mode === 'parse') return this.parse(fn, node, kind);
+			if (mode && node.arguments.length === 1) return this.explicit(fn, node, node.arguments[0], kind, mode);
 		}
 	}
 

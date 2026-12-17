@@ -8,7 +8,7 @@ import { programTypes } from '../compiler/types.mjs';
 const packed = (kind, op, right = 0) => (kind | op << 8 | right << 16) >>> 0;
 const scalar = kind => kind ? { primitive: kind, bits: '1' } : 1;
 const result = kind => kind ? REP.U8 + kind - 1 : REP.NUMBER;
-const bad = /UVM39/;
+const bad = /UVM40/;
 function derive(instructions, constants = [], packageVersion = MACHINE_PACKAGE_VERSION, registers = 5) {
 	const program = { packageVersion, constants, startup: 0, handlers: [], callables: [{ fn: 0, arity: 1 }],
 		functions: [{ instructions, registers }] };
@@ -31,8 +31,8 @@ test('an always-absent asserted input traps at UNWRAP and never proves a numeric
 });
 
 test('machine proof is package-selected and preserves UVM38 scalar and Number storage', () => {
-	assert.equal(CURRENT_PACKAGE_VERSION, 39);
-	assert.equal(MACHINE_PACKAGE_VERSION, 39);
+	assert.equal(CURRENT_PACKAGE_VERSION, 40);
+	assert.equal(MACHINE_PACKAGE_VERSION, 40);
 	const old = [[OP.CONST, 1, 0, 0], [OP.UNBOX, 2, 0, 15], [OP.PRIMITIVE, 3, 1, packed(10, M.NEG)]];
 	assert.deepEqual([...derive(old, [scalar(10)], 38)], [REP.DYN, REP.F64, REP.F64, REP.F64, REP.DYN]);
 	assert.throws(() => derive([], [scalar(10)]), bad);
@@ -135,6 +135,45 @@ test('invalid machine words or contradictory concrete operands fail even with un
 	assert.equal(derive([[OP.PRIMITIVE, 1, 0, packed(7, M.TRUNC)]])[1], REP.U64);
 });
 
+test('record layouts propagate through calls without becoming scalar tags', () => {
+	const descriptor = 0x8000;
+	const layout = key => ({ recordLayout: [[key, 11]] });
+	const program = {
+		packageVersion: CURRENT_PACKAGE_VERSION, startup: 0, callables: [{ fn: 1, arity: 1 }],
+		constants: [layout('x'), layout('other'), null, 42, 'x'],
+		functions: [
+			{ registers: 5, instructions: [
+				[OP.CONST, 0, 2, 0], [OP.CONST, 1, 3, 0],
+				[OP.STRUCT_NEW, 2, 0, 2 << 16], [OP.CALL, 3, 1, 1 << 16 | 2],
+				[OP.FIELD_GET, 4, 3, 11 << 16 | 4], [OP.RETURN, 4, 0, 0],
+			] },
+			{ registers: 2, instructions: [[OP.MOVE, 1, 0, 0], [OP.RETURN, 1, 0, 0]] },
+		],
+	};
+	const facts = programTypes(program);
+	assert.equal(facts.parameters[1][0], descriptor);
+	assert.equal(facts.results[1], descriptor);
+	assert.deepEqual([...facts.registers[0]], [REP.NULL, REP.NUMBER, descriptor, descriptor, REP.NUMBER]);
+	const body = program.functions[0].instructions;
+	// An object on one path is insufficient for a proven-present result.
+	body.splice(3, 0, [OP.JUMP_FALSE, 1, 0, 5], [OP.CONST, 2, 2, 0]);
+	for (const absent of [null, undefined]) {
+		program.constants[2] = absent;
+		const joined = programTypes(program);
+		assert.equal(joined.parameters[1][0], REP.DYN);
+		assert.equal(joined.results[1], REP.DYN);
+		assert.equal(joined.registers[0][3], REP.DYN);
+	}
+	program.constants[2] = null;
+	body.splice(4, 1, [OP.STRUCT_NEW, 2, 1, 2 << 16]);
+	assert.equal(programTypes(program).results[1], REP.DYN);
+	body.splice(4, 1, [OP.STRUCT_NEW, 2, 0, 2 << 16]);
+	assert.equal(programTypes(program).results[1], descriptor);
+	program.functions[1].instructions[0][0] = OP.BOX;
+	assert.equal(programTypes(program).results[1], REP.DYN);
+	assert.throws(() => derive([[OP.UNBOX, 1, 0, descriptor]]), bad);
+});
+
 test('generic arithmetic rejects concrete native inputs after the four-round call proof', () => {
 	for (const op of [OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MOD, OP.LT, OP.LE, OP.NEG]) {
 		for (const [b, c] of (op === OP.NEG ? [[1, 0]] : [[1, 0], [0, 1]]))
@@ -142,7 +181,7 @@ test('generic arithmetic rejects concrete native inputs after the four-round cal
 	}
 	assert.equal(derive([[OP.CONST, 1, 0, 0], [OP.EQ, 2, 0, 1]], [scalar(7)])[2], REP.BOOL);
 	const consumer = [OP.ADD, 1, 0, 0];
-	const program = { packageVersion: 39, startup: 0, constants: [scalar(8)], handlers: [],
+	const program = { packageVersion: 40, startup: 0, constants: [scalar(8)], handlers: [],
 		callables: [{ fn: 1, arity: 1 }], functions: [
 			{ registers: 2, instructions: [[OP.CONST, 0, 0, 0], [OP.CALL, 1, 1, 1 << 16], [OP.RETURN, 1, 0, 0]] },
 			{ registers: 2, instructions: [consumer, [OP.RETURN, 1, 0, 0]] },

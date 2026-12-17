@@ -73,13 +73,17 @@ function local(compiler, decl, binding = decl) {
 
 // This proof only limits materialization. The decoder must still validate
 // every key and value against the complete schema, in original input order.
-export function jsonProjection(compiler, call, nodes, isCollection = () => false, isLeaf = () => false) {
-	const fields = nodes?.at(-1)?.fields;
+export function jsonProjection(compiler, call, nodes, isCollection = () => false, isLeaf = () => false, root = {}) {
+	const fields = root.open ? [] : root.fields ?? nodes?.at(-1)?.fields;
 	if (!fields || !typedParse(compiler, call)) return;
 	const known = new Set(fields.map(field => field.key)), needed = new Set(), sites = [], dataSites = [];
 	const paths = [];
 	function select({ key, access, direct, path = [{ key, access }], plain = false }) {
-		if (!known.has(key)) return false;
+		if (!root.open && !known.has(key)) return false;
+		// Numeric expressions can change spelling when lowered at a
+		// narrower width. Keep the complete dictionary in that case.
+		if (root.open && access && ts.isElementAccessExpression(access)
+			&& !ts.isStringLiteralLike(access.argumentExpression)) return false;
 		needed.add(key);
 		paths.push({ path, plain });
 		if (access) dataSites.push(access);
@@ -122,15 +126,16 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		}
 	}
 	function result() {
+		if (root.open) return needed.size ? needed : undefined;
 		needed.dataSites = dataSites;
 		if (scalar && needed.size === 1) needed.sites = sites;
-		if (paths.some(({ path }) => {
+		if (root.fields || paths.some(({ path }) => {
 			if (path.length <= 1) return false;
 			const child = nodes[fields.find(f => f.key === path[0].key).id];
-			return child?.fields || isCollection(child);
+			return child?.fields || child?.ids || child?.id !== undefined || isCollection(child);
 		})) {
 			needed.paths = paths;
-			needed.immutable = immutable && !transferred;
+			needed.immutable = !root.fields && immutable && !transferred;
 		}
 		if (needed.size && (needed.sites || needed.paths || needed.size < known.size)) return needed;
 	}
@@ -159,6 +164,9 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		for (const path of paths) select({ ...path[0], path, direct: false });
 		return true;
 	}
+	function sameBindingType(decl, value) {
+		return !decl.type || compiler.checker.getTypeFromTypeNode(decl.type) === compiler.checker.getTypeAtLocation(value);
+	}
 	let scalar = true, immutable = true, transferred = false;
 	const expr = outer(call), parent = expr.parent;
 	if (ts.isExpressionStatement(parent)) return needed;
@@ -179,7 +187,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 		const next = target.parent;
 		if (immediate.plain && aliasable(immediate.path) && pass(target, immediate.path)) return result();
 		if (!immediate.plain || immediate.path.length >= 16 || !ts.isVariableDeclaration(next) ||
-			next.initializer !== target || next.type || !(next.parent.flags & ts.NodeFlags.Const) ||
+			next.initializer !== target || !sameBindingType(next, target) || !(next.parent.flags & ts.NodeFlags.Const) ||
 			!local(compiler, next) || !aliasable(immediate.path))
 			return select(immediate) ? result() : undefined;
 		decl = next;
@@ -213,7 +221,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 				if (!field || field.optional) return false;
 				node = nodes[field.id];
 			}
-			if (!node?.fields && !isCollection(node)) return false;
+			if (!node?.fields && node?.id === undefined && !isCollection(node)) return false;
 		}
 		return true;
 	}
@@ -267,7 +275,7 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 				const target = outer(path.at(-1).access), next = target.parent;
 				if (aliasable(path) && pass(target, path)) continue;
 				if (ts.isVariableDeclaration(next) && next.initializer === target &&
-					!next.type && (next.parent.flags & ts.NodeFlags.Const) && aliasable(path)) {
+					sameBindingType(next, target) && (next.parent.flags & ts.NodeFlags.Const) && aliasable(path)) {
 					const alias = local(compiler, next);
 					if (alias && !family.has(alias)) {
 						family.set(alias, path);

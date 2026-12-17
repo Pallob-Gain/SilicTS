@@ -1,4 +1,4 @@
-// SilicTS UVM39 callback adapters. Project license not yet selected.
+// SilicTS UVM40 callback adapters. Project license not yet selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -23,7 +23,7 @@ for (const [name, source] of previewSdk().files) {
 
 function compile(source, logs, options = {}) {
 	const { binary, sourceMap, warnings } = compileSourceArtifact(source, {
-		fileName: path.join(root, 'main.ts'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 39, ...options,
+		fileName: path.join(root, 'main.ts'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40, ...options,
 	});
 	const adapters = sourceMap.functions.filter(({ name }) => name.startsWith('__numeric_adapter_')).map(({id}) => {
 		const first = instructionOffset(binary, id);

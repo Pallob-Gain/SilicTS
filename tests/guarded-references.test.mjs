@@ -7,7 +7,7 @@ import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const fixture = `
-	interface Item { count: number }
+	interface Item { count: f64 }
 	function check(read: Item, selected: Item) {
 		if (read.count === 0) throw new Error('retry');
 		return selected;
@@ -37,7 +37,7 @@ const fixture = `
 `;
 
 function opcodes(source, name) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40 });
 	const start = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === name).id);
 	return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, pc) => binary[start + 8 * pc]);
 }

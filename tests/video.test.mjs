@@ -1,4 +1,5 @@
 // SilicTS Video source, package and bounded MJPEG regressions. No license selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync} from 'node:fs';
@@ -10,9 +11,9 @@ const root=resolve(import.meta.dirname,'..');
 const directory=mkdtempSync(join(root,'out/video-test-'));
 const imports=`import{View,render}from'@silicts/ui';import{Video,Canvas}from'@silicts/widgets';import{createVideoRef}from'@silicts/video';import{createCanvasRef}from'@silicts/canvas';import{createDisplay}from'@silicts/display';`;
 const compile=body=>compileSource(imports+body,{fileName:join(directory,'main.tsx'),target:'desktop'});
-test('Video compiles a UVM31 static surface and real opaque ref, reset invalidates/reacquires',()=>{
+test('Video compiles a static surface and real opaque ref, reset invalidates/reacquires',()=>{
  const data=compile(`const ref=createVideoRef();function App(){return <View><Video ref={ref} width={320} height={240}/></View>;}console.log('BEFORE',ref.current===null);render(App,{display:createDisplay()});console.log('VIDEO',ref.current!.width,ref.current!.height);`);
- assert.equal(data.toString('ascii',0,4),'UVMb');const file=join(directory,'app.uvm');writeFileSync(file,data);
+ assert.equal(data.toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);const file=join(directory,'app.uvm');writeFileSync(file,data);
  const result=spawnSync(join(root,'target/debug/uvm-runtime.exe'),[file],{encoding:'latin1',input:'reset\nquit\n',timeout:20000,windowsHide:true});
  assert.equal(result.status,0,result.stderr);const snapshots=decodeOutput(result.stdout);assert.equal(snapshots.length,2);for(const snapshot of snapshots){assert.equal(snapshot.faulted,false,JSON.stringify(snapshot.failure));assert.deepEqual(snapshot.logs,['BEFORE true','VIDEO 320 240']);assert.equal(snapshot.widgets[1].kind,'Video');}
 });

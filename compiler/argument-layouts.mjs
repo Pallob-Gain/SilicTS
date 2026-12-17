@@ -69,7 +69,7 @@ export function argumentLayouts(compiler, state) {
 		return kind;
 	}
 
-	const constructor = state.constructorFor(producer);
+	const constructor = state.constructorFor?.(producer);
 	const formalSites = new Map(), allocations = new Map(), caches = new Map(), fieldMethods = new Map();
 	const deferred = [], memberUses = new Map();
 	function prove(first) {
@@ -88,6 +88,13 @@ export function argumentLayouts(compiler, state) {
 				const decl = graph.functionDeclaration(node.expression);
 				if (!direct(decl)?.includes(node)) return false;
 				queue.add(decl);
+				return true;
+			}
+			if (state.machineGroup) {
+				// Keep the prototype and the machine constructor's actual widths.
+				// No structural type, assertion or opaque origin is admissible.
+				if (!ts.isNewExpression(node) || !constructors.has(node)) return false;
+				origins.set(node, new Map(constructors.get(node)));
 				return true;
 			}
 			if (ts.isNewExpression(node) && !constructors.has(node)) {
@@ -134,13 +141,18 @@ export function argumentLayouts(compiler, state) {
 			}
 			if (ts.isReturnStatement(use)) {
 				const fn = owner(use);
-				if (!direct(fn)) return false;
+				const all = direct(fn);
+				if (!all) return false;
+				// A private result discarded at every edge cannot escape, even
+				// if the callee's normal exits pass through a finally block.
+				if (state.machineGroup && all.every(call => ts.isExpressionStatement(call.parent))) return true;
 				queue.add(fn);
 				return true;
 			}
 			if (ts.isCallExpression(use) && ts.isIdentifier(use.expression)) {
 				const fn = graph.functionDeclaration(use.expression), i = use.arguments.indexOf(target);
-				if (i < 0 || !direct(fn)?.includes(use)) return false;
+				if (i < 0) return false;
+				if (!direct(fn)?.includes(use)) return state.machineGroup?.callback(use, target, direct, reads) ?? false;
 				const param = fn.parameters[i];
 				queue.add(param);
 				edges.push({ decl, param, target, call: use });
@@ -149,6 +161,10 @@ export function argumentLayouts(compiler, state) {
 			if (ts.isExpressionStatement(use) && ts.isCallExpression(target)) return true;
 			const key = keyOf(use);
 			if (!key || use.expression !== target || chainRead(use)) return false;
+			if (state.machineGroup) {
+				reads.push({ use });
+				return true;
+			}
 			const access = outer(use), context = access.parent;
 			const method = state.methodSites.get(use);
 			const selector = compiler.methodChoices?.get(use);
@@ -219,6 +235,7 @@ export function argumentLayouts(compiler, state) {
 			}
 		}
 		if (!origins.size || !reads.length && !(observesPrototype && closedTests)) return;
+		if (state.machineGroup) return state.machineGroup.publish(origins, reads);
 		// Field order may differ across allocations. Each receiver carries
 		// its own offsets. Only share the proven key and physical kind.
 		const members = reads.filter(r => r.member);
@@ -363,6 +380,7 @@ export function argumentLayouts(compiler, state) {
 			if (type && !type.isUnion() && compiler.libraryLanguage.object(type) && !compiler.libraryLanguage.array(type)) prove(fn);
 		}
 	}
+	if (state.machineGroup) return;
 	const signatures = new Map(), checked = new Set();
 	// Visit callees first. Recursive and partially known groups keep their
 	// reference ABI. A relay passes the same scalar slots to every consumer.

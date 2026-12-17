@@ -88,7 +88,7 @@ impl State {
         let Value::Callable(callback) = value else {
             return Err("widget event requires a callable closure".into());
         };
-        let mut slot = Value::Undefined;
+        let mut slot = [const { Value::Undefined }; 2];
         let Some((function, captures)) = callback.function(&mut slot) else {
             return Err("widget event cannot bind a Promise resolver".into());
         };

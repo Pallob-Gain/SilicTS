@@ -1,27 +1,27 @@
 // SilicTS offline ES3C28P sequence and suspension check. Project license not selected.
 import { scheduler, timer } from '@silicts/system';
 
-function* stepped(begin: number, end: number, stride: number): Generator<number, void, undefined> {
+function* stepped(begin: i32, end: i32, stride: i32): Generator<i32, void, undefined> {
 	for (let i = begin; i < end; i += stride) yield (i * 2) & 31;
 }
-function sumRange(n: number) {
+function sumRange(n: i32) {
 	let sum = 0;
 	for (const x of stepped(1, n, 2)) sum += x;
 	return sum;
 }
-async function sumAsync(n: number) {
+async function sumAsync(n: i32) {
 	let sum = 0;
 	for await (const x of stepped(1, n, 2)) sum += x;
 	return sum;
 }
-function* readings(n: number): Generator<Promise<number>, void, undefined> {
+function* readings(n: i32): Generator<Promise<i32>, void, undefined> {
 	let i = 0;
 	while (i < n) {
 		yield Promise.resolve(i + 1);
 		i++;
 	}
 }
-async function sumReadings(n: number) {
+async function sumReadings(n: i32) {
 	let sum = 0;
 	for await (const x of readings(n)) sum += x;
 	return sum;

@@ -4,18 +4,18 @@ use super::Rep;
 use crate::Instruction;
 use crate::{primitives, Result};
 
-pub(crate) const VERSION: usize = 39;
+pub(crate) const VERSION: usize = 40;
 
 pub(crate) fn constant(version: usize, kind: u8, bits: u64) -> Result<primitives::Primitive> {
     if version == VERSION && kind == 10 {
-        return Err("UVM39 requires f64 constants to use Number".into());
+        return Err("UVM40 requires f64 constants to use Number".into());
     }
     primitives::Primitive::new(kind, bits)
 }
 
 pub(super) fn decode(version: usize, id: usize) -> Result<Rep> {
     if version == VERSION && id >= 15 {
-        return Err(format!("invalid UVM39 representation {id}"));
+        return Err(format!("invalid UVM40 representation {id}"));
     }
     Rep::decode(id)
 }
@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn result_changes_reach_the_independent_proof_only_in_uvm39() {
+    fn result_changes_reach_the_independent_proof_only_in_uvm40() {
         for (inst, prev, expected) in [
             (op(30, 4, 1, 0), Number, P(6)),
             (op(31, 4, 1, 2), Number, P(1)),
@@ -436,7 +436,7 @@ mod tests {
                 invalid[index] = forged;
                 let error = verify(&invalid, fits).unwrap_err();
                 assert!(error.contains(if forged == 15 {
-                    "invalid UVM39 representation"
+                    "invalid UVM40 representation"
                 } else {
                     "mismatch"
                 }));

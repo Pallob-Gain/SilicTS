@@ -19,26 +19,26 @@ function primitiveSnapshot(bytes: Uint8Array) {
 	return sum;
 }
 function adjusted(bytes: Uint8Array, trim: boolean) {
-	let length: number = bytes.length;
+	let length: f32 = bytes.length;
 	if (trim) length = 1.5;
 	let sum = 0;
 	for (let i = 0; i < length; i++) sum += bytes[i];
 	return sum;
 }
 function transform() {
-	const list: number[] = [3, 2, 1, 0, -7];
+	const list: i32[] = [3, 2, 1, 0, -7];
 	const mapped = list.map((value, index) => value * 2 + index);
 	return mapped[2] + mapped[4];
 }
 function fromList() {
-	const list: number[] = [1, 2, 3, 4];
+	const list: i32[] = [1, 2, 3, 4];
 	const size = list.length;
 	let sum = 0;
 	for (let i = 0; i < size; i++) sum += list[i];
 	return sum;
 }
 function empty() {
-	const list: number[] = [];
+	const list: i32[] = [];
 	return list.map(x => x + 1).length;
 }
 const bytes = new Uint8Array([9, 4, 2, 1, 0, 12]).subarray(1, 5);

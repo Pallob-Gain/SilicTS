@@ -1,4 +1,4 @@
-// SilicTS UVM39 quadrature package validation. Project license not selected.
+// SilicTS UVM40 quadrature package validation. Project license not selected.
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -68,20 +68,20 @@ function resourceOffset(binary, p) {
 	return offset;
 }
 
-test('UVM39 requires matching package and ABI versions for encoders, PCNT and RMT', () => {
+test('UVM40 requires matching package and ABI versions for encoders, PCNT and RMT', () => {
 	const good = encodeFixture(fixture([encoder(), generator()]));
-	assert.equal(good.toString('ascii', 0, 4), 'UVMd');
-	assert.equal(good.readUInt16LE(4), 39); assert.equal(good.readUInt16LE(6), 39);
+	assert.equal(good.toString('ascii', 0, 4), 'UVMe');
+	assert.equal(good.readUInt16LE(4), 40); assert.equal(good.readUInt16LE(6), 40);
 	accepts(good);
 	for (const offset of [4, 6]) {
 		const mismatch = Buffer.from(good); mismatch.writeUInt16LE(21, offset);
 		rejects(mismatch, /version|ABI/i);
 	}
 	const downgraded = Buffer.from(good); downgraded.write('UVMc'); downgraded.writeUInt16LE(38, 4); downgraded.writeUInt16LE(38, 6);
-	rejects(downgraded, /version|magic|UVM39/i);
+	rejects(downgraded, /version|magic|UVM40/i);
 	const ordinary = fixture([counter(4), transmitter(8)]);
 	const binary = encodeFixture(ordinary);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 	accepts(binary);
 	// A non-encoder record cannot smuggle a decoder kind without its second pin.
 	const forged = Buffer.from(binary); const offset = resourceOffset(forged, ordinary.application.peripherals[0]);
@@ -89,7 +89,7 @@ test('UVM39 requires matching package and ABI versions for encoders, PCNT and RM
 	rejects(checked(forged), /configuration|kind/i);
 });
 
-test('UVM39 requires distinct usable phase pins and forbids phase B on single-pin resources', () => {
+test('UVM40 requires distinct usable phase pins and forbids phase B on single-pin resources', () => {
 	for (const record of [encoder(), generator()]) {
 		accepts(fixture([record]));
 		for (const pinB of [undefined, record.pin, 19, 20, 26, 64, 65534, 65535]) {

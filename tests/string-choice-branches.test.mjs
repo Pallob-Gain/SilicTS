@@ -10,7 +10,7 @@ import { instructionOffset } from './package-sections.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
-const compile = source => compileSourceArtifact(source, { fileName:'main.ts', target:'desktop', packageVersion:38 });
+const compile = source => compileSourceArtifact(source, { fileName:'main.ts', target:'desktop' });
 
 function check(source, expected) {
 	const { binary, sourceMap } = compile(source);
@@ -39,8 +39,8 @@ function check(source, expected) {
 test('inline string choices branch at their leaves, including default fallthrough and unmatched exits', () => {
 	const { binary, ops } = check(`
 		let calls = 0;
-		function mark(i:number) { calls++; return i===0; }
-		function pick(i:number) {
+		function mark(i:i32) { calls++; return i===0; }
+		function pick(i:i32) {
 			let total=0;
 			sw:switch ((mark(i) ? 'sw_inline_'+'a' : (mark(i-1) ? 'sw_inline_c' : 'sw_inline_unknown'))) {
 				case 'sw_inline_a': total+=1;
@@ -50,12 +50,12 @@ test('inline string choices branch at their leaves, including default fallthroug
 			}
 			return total;
 		}
-		function route(i:number) {
+		function route(i:i32) {
 			const key:string=(mark(i) ? 'sw_local_a' : 'sw_local_b');
 			switch(key) { case 'sw_local_a': return 10; case 'sw_local_b': return 20; }
 			return 0;
 		}
-		function unmatched(i:number) {
+		function unmatched(i:i32) {
 			let out=0;
 			switch (mark(i) ? 'sw_nomatch_a' : 'sw_nomatch_other') {
 				case 'sw_nomatch_a': out++; break;

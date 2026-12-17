@@ -1,4 +1,5 @@
 // SilicTS labelled-loop and async-from-sync LLVM conformance. Project license not selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -70,7 +71,7 @@ test('LLVM labelled exits and async-from-sync iteration match Node and the inter
 		assert.equal(oracle.status, 0, oracle.stderr);
 		const expected = oracle.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
 		const binary = compileSource(source, { fileName: join(directory, `case-${index}.ts`) });
-		assert.equal(binary.readUInt16LE(4), Math.max(26,fixture.version??0));
+		assert.equal(binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
 		const input = join(directory, `case-${index}.uvm`); await writeFile(input, binary);
 		for (const opt of ['0', '2']) {
 			const stem = join(directory, `case-${index}-${opt}`), ir = `${stem}.ll`;

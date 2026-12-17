@@ -4,6 +4,9 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+mod entries;
+use entries::Entries;
+
 const MAX_ENTRIES: usize = 65536;
 const MAX_PROTOTYPES: usize = 64;
 const SEEN_ENTRY_BYTES: usize = std::mem::size_of::<String>() + 6 * std::mem::size_of::<usize>();
@@ -32,9 +35,11 @@ enum KeyOrder {
 
 #[derive(Debug, Default)]
 pub(super) struct Table {
-    entries: Vec<Entry>,
+    entries: Entries,
     next_sequence: u64,
-    slots: Vec<u16>,
+    // The index always has an exact power-of-two length. Use its spare
+    // capacity word for the row representation and the two column tags.
+    slots: Box<[u16]>,
     // Total payload cannot exceed the combined 4 MiB storage quota. Keep
     // the two conservative classifications inside the existing allocation.
     payload: u32,
@@ -176,25 +181,32 @@ fn entry_capacity(len: usize) -> usize {
 }
 
 impl Table {
+    #[inline]
+    pub(super) fn fresh(&self) -> bool { self.next_sequence == 0 }
     pub(super) fn visit_values<E>(
         &self,
         visitor: &mut impl FnMut(&Value) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        for entry in &self.entries {
-            visitor(&entry.key)?;
-            visitor(&entry.value)?;
+        // Inline words have no outgoing GC edges.
+        if let Entries::General(rows) = &self.entries {
+            for entry in rows {
+                visitor(&entry.key)?;
+                visitor(&entry.value)?;
+            }
         }
         Ok(())
     }
     pub fn storage_bytes(&self) -> usize {
+        // Charge full logical rows even when the physical rows are smaller.
+        // Widening in place must never introduce a new logical quota failure.
         std::mem::size_of::<Self>()
             + self.entries.capacity() * std::mem::size_of::<Entry>()
-            + self.slots.capacity() * std::mem::size_of::<u16>()
+            + self.slots.len() * std::mem::size_of::<u16>()
             + self.payload as usize
     }
     pub fn clear_storage(&mut self) {
-        self.entries = Vec::new();
-        self.slots = Vec::new();
+        self.entries = Entries::default();
+        self.slots = Box::default();
         self.payload = 0;
         self.order = KeyOrder::Dense;
         self.mixed_values = false;
@@ -206,7 +218,7 @@ impl Table {
         if self.order != KeyOrder::Other {
             return self.find_index(key_index(key)?);
         }
-        self.probe(|mask| slot(key, mask), |stored| same_value_zero(stored, key))
+        self.probe(|mask| slot(key, mask), |index| self.entries.matches(index, key))
     }
     #[inline]
     fn find_index(&self, index: usize) -> Option<usize> {
@@ -215,7 +227,7 @@ impl Table {
         }
         // Only deletion can leave an ordered hole, so every remaining key
         // is still an exact index even when its storage kind differs.
-        self.entries.binary_search_by_key(&index, |entry| key_index(&entry.key).unwrap()).ok()
+        self.entries.find_sorted(index)
     }
     fn find_number(&self, key: f64) -> Option<usize> {
         let bits = key.to_bits();
@@ -223,29 +235,33 @@ impl Table {
             let index = dense_index(bits)?;
             return self.find_index(index);
         }
+        let Entries::General(rows) = &self.entries else {
+            return self.probe(|mask| bucket(number_hash(bits), mask),
+                |index| self.entries.matches(index, &Value::Number(key)));
+        };
         self.probe(
             |mask| bucket(number_hash(bits), mask),
-            |stored| match stored {
+            |index| match &rows[index].key {
                 Value::Number(n) => same_number(n.to_bits(), bits),
                 // A primitive key may compare equal across representations.
                 // In particular a rounded 64-bit integer hash is not proof.
-                Value::Primitive(..) => same_value_zero(stored, &Value::Number(key)),
+                stored @ Value::Primitive(..) => same_value_zero(stored, &Value::Number(key)),
                 _ => false,
             },
         )
     }
     #[inline]
     fn probe(
-        &self, home: impl FnOnce(usize) -> usize, matches: impl Fn(&Value) -> bool,
+        &self, home: impl FnOnce(usize) -> usize, matches: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        if self.slots.is_empty() || self.entries.is_empty() {
-            return self.entries.iter().position(|entry| matches(&entry.key));
+        if self.slots.is_empty() || self.entries.len() == 0 {
+            return (0..self.entries.len()).find(|i| matches(*i));
         }
         let mask = self.slots.len() - 1;
         let mut at = home(mask);
         loop {
             let index = self.slots[at] as usize;
-            if matches(&self.entries[index].key) {
+            if matches(index) {
                 return Some(index);
             }
             if index == 0 {
@@ -256,7 +272,7 @@ impl Table {
     }
     fn index_entry(&mut self, index: usize) {
         let mask = self.slots.len() - 1;
-        let mut at = slot(&self.entries[index].key, mask);
+        let mut at = self.entries.slot(index, mask);
         while self.slots[at] != 0 {
             at = (at + 1) & mask;
         }
@@ -270,13 +286,13 @@ impl Table {
     }
     fn remove(&mut self, index: usize) {
         if self.entries.len() <= INDEX_AT / 2 {
-            self.slots = Vec::new();
+            self.slots = Box::default();
         } else if !self.slots.is_empty() {
             // Index zero is implicit. When deleting the first entry its
             // successor becomes implicit, so unlink position one instead.
             let erased = index.max(1);
             let mask = self.slots.len() - 1;
-            let mut hole = slot(&self.entries[erased].key, mask);
+            let mut hole = self.entries.slot(erased, mask);
             while self.slots[hole] as usize != erased {
                 hole = (hole + 1) & mask;
             }
@@ -284,8 +300,7 @@ impl Table {
             // crossed it. Modular distances handle wraparound clusters.
             let mut next = (hole + 1) & mask;
             while self.slots[next] != 0 {
-                let key = &self.entries[self.slots[next] as usize].key;
-                let home = slot(key, mask);
+                let home = self.entries.slot(self.slots[next] as usize, mask);
                 if (hole.wrapping_sub(home) & mask) < (next.wrapping_sub(home) & mask) {
                     self.slots[hole] = self.slots[next];
                     hole = next;
@@ -299,9 +314,8 @@ impl Table {
                 }
             }
         }
-        let entry = self.entries.remove(index);
-        self.payload -= (entry.key.string_bytes() + entry.value.string_bytes()) as u32;
-        if self.entries.is_empty() {
+        self.payload -= self.entries.remove(index) as u32;
+        if self.entries.len() == 0 {
             self.order = KeyOrder::Dense;
             self.mixed_values = false;
         } else if self.order == KeyOrder::Dense && index != self.entries.len() {
@@ -329,12 +343,12 @@ impl Table {
         }
         // The index remains exact across appends, updates and deletions at
         // or after the cursor. Only a shifted predecessor requires a search.
-        if state.index == 0 || self.entries.get(state.index - 1)
-            .is_some_and(|e| e.sequence + 1 == state.next_sequence)
+        if state.index == 0 || (state.index <= self.entries.len() &&
+            self.entries.sequence(state.index - 1) + 1 == state.next_sequence)
         {
             state.index
         } else {
-            self.entries.partition_point(|e| e.sequence < state.next_sequence)
+            self.entries.position(state.next_sequence)
         }
     }
 }
@@ -492,6 +506,12 @@ fn iterator(value: &Value) -> Result<&Rc<RefCell<Iterator>>> {
 // Typed fixed code selects the concrete entry point at build time. The
 // checked interpreter calls the same routines after validating the selector.
 #[inline]
+pub(super) fn table_len(receiver: &Value, is_set: bool) -> Result<usize> {
+    let table = if is_set { set(receiver)? } else { map(receiver)? };
+    Ok(table.borrow().entries.len())
+}
+
+#[inline]
 pub(super) fn lookup<const OP: usize>(receiver: &Value, key: &Value) -> Result<Value> {
     let owner = if OP == 169 { set(receiver)? } else { map(receiver)? };
     let table = owner.borrow();
@@ -506,10 +526,10 @@ pub(super) fn lookup_number<const OP: usize>(receiver: &Value, key: f64) -> Resu
 }
 
 /// Borrow only a dense table of consecutive numeric keys. A Map.get also
-/// requires every value to be a Number. Never transmute Value or assume a
-/// Rust field offset. Form the address inside the full entries allocation
-/// from a live Number payload and export the actual target stride.
+/// requires every value to match the requested lane. Never transmute Value or
+/// assume a Rust field offset. Export the actual payload and target stride.
 pub(super) fn dense_window(receiver: &Value, selector: usize) -> Option<(*const u8, u32, u32)> {
+    let (selector, lane) = (selector & 0xffff, selector >> 16);
     let owner = match (selector, receiver) {
         (161 | 163, Value::Map(owner)) | (169, Value::Set(owner)) => owner,
         _ => return None,
@@ -518,9 +538,17 @@ pub(super) fn dense_window(receiver: &Value, selector: usize) -> Option<(*const 
     if table.order != KeyOrder::Dense { return None; }
     let len = table.entries.len() as u32;
     if selector != 161 { return Some((std::ptr::null(), len, 0)); }
+    if lane != 0 {
+        let Entries::Compact { rows, values, .. } = &table.entries else { return None };
+        if *values as usize != lane { return None; }
+        let base = rows.as_ptr().cast::<u8>();
+        let offset = std::ptr::from_ref(&rows.first()?.value).addr() - base.addr();
+        return Some((base.wrapping_add(offset), len, std::mem::size_of::<entries::Words>() as u32));
+    }
     if table.mixed_values { return None; }
-    let Value::Number(value) = &table.entries.first()?.value else { return None };
-    let base = table.entries.as_ptr().cast::<u8>();
+    let Entries::General(rows) = &table.entries else { return None };
+    let Value::Number(value) = &rows.first()?.value else { return None };
+    let base = rows.as_ptr().cast::<u8>();
     let offset = std::ptr::from_ref(value).addr() - base.addr();
     Some((base.wrapping_add(offset), len, std::mem::size_of::<Entry>() as u32))
 }
@@ -528,7 +556,7 @@ pub(super) fn dense_window(receiver: &Value, selector: usize) -> Option<(*const 
 #[inline]
 fn project_lookup<const OP: usize>(table: &Table, found: Option<usize>) -> Value {
     if OP == 161 {
-        found.map_or(Value::Undefined, |i| project(&table.entries[i].value))
+        found.map_or(Value::Undefined, |i| table.entries.read(i, false))
     } else {
         Value::Bool(found.is_some())
     }
@@ -544,6 +572,20 @@ fn project(value: &Value) -> Value {
     }
 }
 
+// List cursors own the list, never its backing pointer or a length snapshot.
+// A push through another alias may relocate the words between any two steps.
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+#[inline]
+fn list_item(source: &Value, index: usize, keys: bool) -> Option<Value> {
+    match source {
+        Value::List(list) if !keys => list.get(index),
+        Value::PrimitiveList(list) if !keys => list.get(index),
+        Value::List(list) if index < list.len() => Some(Value::from(index as i32)),
+        Value::PrimitiveList(list) if index < list.len() => Some(Value::from(index as i32)),
+        _ => None,
+    }
+}
+
 // The caller must first prove that the current combined quota allows
 // a zero-growth step. Only internal projections qualify. No observer can
 // mutate the table between selecting a live entry and advancing the cursor.
@@ -553,6 +595,15 @@ pub(super) fn scalar_cursor<const OP: usize>(source: &Value) -> Option<Value> {
     let Value::Iterator(cursor) = source else { return None };
     let mut state = cursor.borrow_mut();
     let (table, key) = match (OP, &state.source, state.mode) {
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        (214, Some(list @ (Value::List(_) | Value::PrimitiveList(_))), mode @ 0..=2) => {
+            if let Some(item) = list_item(list, state.index, mode == 1) {
+                state.index += 1;
+                return Some(item);
+            }
+            state.finish();
+            return Some(Value::Undefined);
+        }
         (214, Some(Value::Map(t)), mode @ (1 | 2)) => (t, mode == 1),
         (214, Some(Value::Set(t)), 0..=2) => (t, true),
         (216, Some(Value::Map(t)), 0 | 3) | (216, Some(Value::Set(t)), 3) => (t, true),
@@ -560,21 +611,51 @@ pub(super) fn scalar_cursor<const OP: usize>(source: &Value) -> Option<Value> {
     };
     let table = table.borrow();
     let i = table.position(&state);
-    let Some(entry) = table.entries.get(i) else {
+    if i >= table.entries.len() {
         drop(table);
         state.finish();
         return Some(Value::Undefined);
-    };
-    let item = if key { &entry.key } else { &entry.value };
-    if item.string_bytes() != 0 {
+    }
+    if table.entries.payload(i, key) != 0 {
         return None;
     }
-    let result = project(item);
-    let sequence = entry.sequence + 1;
+    let result = table.entries.read(i, key);
+    let sequence = table.entries.sequence(i) + 1;
     drop(table);
     state.index = i + 1;
     state.next_sequence = sequence;
     Some(result)
+}
+
+// Only a fresh, unaliased iterator can hand its remaining rows to the
+// native loop. A successful borrow keeps the owner alive and positions
+// the iterator immediately before the final ordinary exhaustion step.
+pub(super) fn cursor_words(source: &Value, pair: bool, lane: u8) -> Option<(*const u32, u32)> {
+    let Value::Iterator(cursor) = source else { return None };
+    if !matches!(lane, 5 | 6) || Rc::strong_count(cursor) != 1 { return None; }
+    let mut state = cursor.borrow_mut();
+    if state.index != 0 || state.next_sequence != 0 { return None; }
+    let (table, value) = match (&state.source, state.mode, pair) {
+        (Some(Value::Map(t)), 0 | 3, true) => (t, false),
+        (Some(Value::Map(t)), mode @ (1 | 2), false) => (t, mode == 2),
+        (Some(Value::Set(t)), 0..=2, false) => (t, false),
+        _ => return None,
+    };
+    let table = table.borrow();
+    let Entries::Compact { rows, keys, values, .. } = &table.entries else { return None };
+    if rows.is_empty() || (!value && *keys != lane) || ((value || pair) && *values != lane) {
+        return None;
+    }
+    // Derive from the entire allocation, never a borrow of one row/field.
+    let offset = if value { std::mem::offset_of!(entries::Words, value) }
+        else { std::mem::offset_of!(entries::Words, key) };
+    let base = rows.as_ptr().cast::<u8>().wrapping_add(offset).cast::<u32>();
+    let count = rows.len();
+    let sequence = table.next_sequence;
+    drop(table);
+    state.index = count;
+    state.next_sequence = sequence;
+    Some((base, count as u32))
 }
 
 /// Preflight the exact projections before changing any cursor state. A miss
@@ -592,7 +673,8 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
     };
     let table = table.borrow();
     let i = table.position(&state);
-    let entry = table.entries.get(i)?;
+    let Entries::General(rows) = &table.entries else { return None };
+    let entry = rows.get(i)?;
     let Value::Number(first) = (if value_first { &entry.value } else { &entry.key }) else { return None };
     let second = if pair && !set {
         let Value::Number(v) = &entry.value else { return None };
@@ -627,18 +709,29 @@ impl values::Registry {
         value: &Value,
         other: usize,
     ) -> Result<()> {
+        self.table_set_hint(table, key, value, other, 0)
+    }
+
+    pub(super) fn table_set_hint(
+        &mut self,
+        table: &Rc<RefCell<Table>>,
+        key: &Value,
+        value: &Value,
+        other: usize,
+        hint: usize,
+    ) -> Result<()> {
         let current = table.borrow();
         let appending = current.order == KeyOrder::Dense && index_key(key, current.entries.len());
         if let Some(index) = if appending { None } else { current.find(key) } {
-            let previous = current.entries[index].value.string_bytes();
+            let previous = current.entries.payload(index, false);
             let bytes = value.string_bytes();
             self.check_growth(bytes.saturating_sub(previous), other)?;
-            if matches!(value, Value::Undefined) && matches!(current.entries[index].value, Value::Undefined) {
+            if matches!(value, Value::Undefined) && current.entries.undefined_value(index) {
                 return Ok(()); // Set.add on an existing key
             }
             drop(current);
             let mut table = table.borrow_mut();
-            table.entries[index].value = project(value);
+            table.entries.replace(index, value)?;
             table.payload = table.payload - previous as u32 + bytes as u32;
             table.mixed_values |= !matches!(value, Value::Number(_));
             return Ok(());
@@ -682,27 +775,21 @@ impl values::Registry {
             self.check_growth(minimum, other)?;
         }
         let mut table = table.borrow_mut();
-        if capacity > old_capacity && table.entries.try_reserve_exact(capacity - index).is_err() {
-            table.entries.try_reserve_exact(1).map_err(|_| "Map/Set entry allocation failed")?;
-        }
-        if slots > old_slots && table.slots.try_reserve_exact(slots - old_slots).is_err() {
-            slots = 0;
-        }
+        let sequence = table.next_sequence;
+        table.entries.append(capacity, sequence, key, value, hint)?;
         table.payload += payload as u32;
         if !appending { table.order = KeyOrder::Other; }
         table.mixed_values |= !matches!(value, Value::Number(_));
-        let sequence = table.next_sequence;
         table.next_sequence += 1;
-        table.entries.push(Entry {
-            sequence,
-            key: canonical_key(key),
-            value: project(value),
-        });
         if slots > old_slots {
-            table.slots.resize(slots, 0);
-            table.reindex();
+            let mut index = std::mem::take(&mut table.slots).into_vec();
+            if index.try_reserve_exact(slots - old_slots).is_ok() {
+                index.resize(slots, 0);
+                table.slots = index.into_boxed_slice();
+                table.reindex();
+            }
         } else if slots == 0 && old_slots != 0 {
-            table.slots = Vec::new();
+            table.slots = Box::default();
         } else if slots != 0 && index > 0 {
             table.index_entry(index);
         }
@@ -722,6 +809,8 @@ impl values::Registry {
         if mode != 4 {
             match value {
                 Value::Map(_) | Value::Set(_) | Value::Array(_) => {}
+                #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+                Value::List(_) | Value::PrimitiveList(_) => {}
                 #[cfg(feature = "threading")]
                 Value::Frozen(frozen) if frozen.is_array() => {}
                 Value::String(_) if matches!(mode, 0 | 2) => {}
@@ -784,10 +873,10 @@ impl values::Registry {
                 _ => return Err("expected an entry iterator".into()),
             };
             let table = table.borrow();
-            let entry = state.index.checked_sub(1).and_then(|i| table.entries.get(i))
-                .filter(|e| e.sequence + 1 == state.next_sequence)
+            let index = state.index.checked_sub(1)
+                .filter(|&i| i < table.entries.len() && table.entries.sequence(i) + 1 == state.next_sequence)
                 .ok_or("entry cursor has no current pair")?;
-            return Ok(project(if is_set { &entry.key } else { &entry.value }));
+            return Ok(table.entries.read(index, is_set));
         }
         Ok(self.iterator_step(cursor, other, OP == 216)?.unwrap_or(Value::Undefined))
     }
@@ -814,33 +903,33 @@ impl values::Registry {
             Value::Map(table) | Value::Set(table) => {
                 let table = table.borrow();
                 let next = table.position(&state);
-                if let Some(entry) = table.entries.get(next) {
+                if next < table.entries.len() {
                     let is_set = matches!(source, Value::Set(_));
                     let pair = !project_key && (mode == 3 || (!is_set && mode == 0));
-                    let growth = if pair {
-                        entry.key.string_bytes()
-                            + if is_set {
-                                entry.key.string_bytes()
-                            } else {
-                                entry.value.string_bytes()
-                            }
-                    } else if project_key || mode == 1 || is_set {
-                        entry.key.string_bytes()
-                    } else {
-                        entry.value.string_bytes()
-                    };
+                    let key = pair || project_key || mode == 1 || is_set;
+                    let growth = table.entries.payload(next, key)
+                        + if pair { table.entries.payload(next, is_set) } else { 0 };
                     self.check_growth(growth, other)?;
+                    let first = table.entries.read(next, key);
                     let value = if pair {
-                        let second = if is_set { &entry.key } else { &entry.value };
-                        self.new_array(vec![Some(entry.key.clone()), Some(second.clone())], other)?
-                    } else if project_key || mode == 1 || is_set {
-                        entry.key.clone()
-                    } else {
-                        entry.value.clone()
-                    };
-                    (Some(value), next + 1, entry.sequence + 1)
+                        let second = table.entries.read(next, is_set);
+                        self.new_array(vec![Some(first), Some(second)], other)?
+                    } else { first };
+                    (Some(value), next + 1, table.entries.sequence(next) + 1)
                 } else {
                     (None, index, state.next_sequence)
+                }
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Value::List(_) | Value::PrimitiveList(_) => {
+                match list_item(source, index, mode == 1) {
+                    Some(item) => {
+                        let value = if mode == 3 {
+                            self.new_array(vec![Some(Value::from(index as i32)), Some(item)], other)?
+                        } else { item };
+                        (Some(value), index + 1, state.next_sequence)
+                    }
+                    None => (None, index, state.next_sequence),
                 }
             }
             Value::Array(array) => {
@@ -1142,20 +1231,13 @@ impl values::Registry {
                 };
                 let mut table = table.borrow_mut();
                 table.entries.clear();
-                table.slots = Vec::new();
+                table.slots = Box::default();
                 table.payload = 0;
                 table.order = KeyOrder::Dense;
                 table.mixed_values = false;
                 Ok(Value::Undefined)
             }
-            166 | 172 => {
-                let table = if operation == 166 {
-                    map(args[0])?
-                } else {
-                    set(args[0])?
-                };
-                Ok(Value::Number(table.borrow().entries.len() as f64))
-            }
+            166 | 172 => Ok(Value::Number(table_len(args[0], operation == 172)? as f64)),
             173 => self.new_iterator(args[0], args[1], other),
             174 => {
                 let item = self.iterator_step(iterator(args[0])?, other, false)?;
@@ -1264,6 +1346,36 @@ mod tests {
         let value = run(registry, 1, &[result.clone(), text("value")]);
         let done = run(registry, 1, &[result, text("done")]) == Value::Bool(true);
         (value, done)
+    }
+
+    #[test]
+    fn private_word_cursor_checks_mode_width_and_owner_before_advancing() {
+        let mut registry = values::Registry::default();
+        let map = run(&mut registry, 160, &[]);
+        for (a, b) in [(-2i32, 10i32), (1, 3)] {
+            run(&mut registry, 162, &[map.clone(), Value::from(a), Value::from(b)]);
+        }
+        let cursor = run(&mut registry, 173, &[map.clone(), number(0.)]);
+        assert!(cursor_words(&cursor, false, 6).is_none());
+        assert!(cursor_words(&cursor, true, 5).is_none());
+        let alias = cursor.clone();
+        assert!(cursor_words(&cursor, true, 6).is_none());
+        drop(alias);
+        let (base, len) = cursor_words(&cursor, true, 6).unwrap();
+        assert_eq!(len, 2);
+        // SAFETY: two unchanged compact rows with adjacent 32-bit words.
+        unsafe {
+            assert_eq!(*base, (-2i32) as u32);
+            assert_eq!(*base.add(1), 10);
+            assert_eq!(*base.add(4), 1);
+            assert_eq!(*base.add(5), 3);
+        }
+        assert!(cursor_words(&cursor, true, 6).is_none());
+        assert_eq!(next(&mut registry, &cursor), (Value::Undefined, true));
+        let values = run(&mut registry, 173, &[map, number(2.)]);
+        let (base, _) = cursor_words(&values, false, 6).unwrap();
+        // SAFETY: first value of the unchanged compact table.
+        assert_eq!(unsafe { *base }, 10);
     }
 
     #[test]
@@ -1445,6 +1557,103 @@ mod tests {
     }
 
     #[test]
+    fn compact_reservations_charge_only_normal_growth_and_preserve_mutations() {
+        let mut registry = values::Registry::default();
+        let m = run(&mut registry, 160, &[]);
+        let table = map(&m).unwrap();
+        let initial = registry.storage_bytes();
+        for n in 0..256i32 {
+            registry.table_set_hint(table, &Value::from(n), &Value::from(n + 1), 0, 256).unwrap();
+            let len = (n + 1) as usize;
+            let charged = entry_capacity(len);
+            assert_eq!(registry.storage_bytes(), initial + charged * std::mem::size_of::<Entry>());
+            let state = table.borrow();
+            let Entries::Compact { rows, .. } = &state.entries else { panic!("missing compact rows") };
+            assert_eq!(rows.capacity(), 256);
+            assert_eq!(state.entries.capacity(), charged);
+        }
+
+        let other = run(&mut registry, 160, &[]);
+        let table = map(&other).unwrap();
+        registry.table_set_hint(table, &Value::from(0i32), &Value::from(1i32), 0, 256).unwrap();
+        let before = registry.storage_bytes();
+        registry.table_set(table, &Value::from(0i32), &Value::Null, 0).unwrap();
+        assert_eq!(registry.storage_bytes(), before);
+        assert_eq!(table.borrow().entries.capacity(), 1);
+        assert_eq!(lookup::<161>(&other, &Value::from(0i32)).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn compact_word_tables_preserve_quota_order_and_exact_widening() {
+        let mut registry = values::Registry::default();
+        let owner = run(&mut registry, 160, &[]);
+        let table = map(&owner).unwrap();
+        let initial = registry.storage_bytes();
+        for n in 0..16i32 {
+            registry.table_set(table, &Value::from(n), &Value::from(-n), 0).unwrap();
+        }
+        assert!(matches!(&table.borrow().entries, Entries::Compact { keys: 6, values: 6, .. }));
+        assert_eq!(registry.storage_bytes(), initial + 16 * std::mem::size_of::<Entry>());
+        assert!(dense_window(&owner, 161).is_none()); // Never expose i32 rows as doubles.
+        assert!(dense_window(&owner, 161 | (5 << 16)).is_none());
+        let (words, count, stride) = dense_window(&owner, 161 | (6 << 16)).unwrap();
+        assert_eq!((count, stride), (16, 16));
+        // The table remains owned, dense and unmodified for this read.
+        assert_eq!(unsafe { words.add(3 * stride as usize).cast::<i32>().read() }, -3);
+        let it = run(&mut registry, 173, &[owner.clone(), number(3.)]);
+        assert_eq!(scalar_cursor::<216>(&it), Some(Value::from(0i32)));
+        assert_eq!(registry.cursor::<217>(&it, 0).unwrap(), Value::from(0i32));
+        assert_eq!(run(&mut registry, 164, &[owner.clone(), number(0.)]), Value::Bool(true));
+        registry.table_set(table, &Value::from(0i32), &Value::from(42i32), 0).unwrap();
+        assert!(!table.borrow().slots.is_empty());
+        registry.table_set(table, &number(1.), &Value::from(-21i32), 0).unwrap();
+        assert!(matches!(&table.borrow().entries, Entries::Compact { .. }));
+        let quota = super::super::MAX_STRING_STORAGE_BYTES - registry.storage_bytes();
+        assert!(registry.table_set(table, &number(2.), &text("a"), quota).is_err());
+        assert!(matches!(&table.borrow().entries, Entries::Compact { .. }));
+        assert!(matches!(lookup::<161>(&owner, &number(2.)).unwrap(),
+            Value::Primitive(6, bits) if bits.0 == u64::from((-2i32) as u32)));
+        let wide = Value::from((1u64 << 62) + 3);
+        registry.table_set(table, &number(2.), &wide, 0).unwrap();
+        assert!(matches!(&table.borrow().entries, Entries::General(_)));
+        for n in (1..16i32).chain([0]) {
+            let key = scalar_cursor::<216>(&it).unwrap();
+            assert!(matches!(key, Value::Primitive(6, bits) if bits.0 == n as u64));
+            let expected = match n { 0 => Value::from(42i32), 1 => Value::from(-21i32),
+                2 => wide.clone(), _ => Value::from(-n) };
+            assert_eq!(registry.cursor::<217>(&it, 0).unwrap(), expected);
+            assert_eq!(lookup::<161>(&owner, &number(n as f64)).unwrap(), expected);
+        }
+        assert_eq!(scalar_cursor::<216>(&it), Some(Value::Undefined));
+    }
+
+    #[test]
+    fn compact_word_keys_keep_nan_and_canonicalize_only_key_zero() {
+        let mut registry = values::Registry::default();
+        let owner = run(&mut registry, 167, &[]);
+        let table = set(&owner).unwrap();
+        for v in [-0.0f32, 0.0, f32::NAN, f32::from_bits(0x7fc0_1234), 1., 2., 3., 4., 5., 6., 7.] {
+            registry.table_set(table, &Value::from(v), &Value::Undefined, 0).unwrap();
+        }
+        assert!(matches!(&table.borrow().entries, Entries::Compact { keys: 9, values: 0, .. }));
+        assert_eq!(table_len(&owner, true).unwrap(), 9);
+        assert_eq!(lookup::<169>(&owner, &number(f64::NAN)).unwrap(), Value::Bool(true));
+        assert_eq!(lookup::<169>(&owner, &Value::from(4u8)).unwrap(), Value::Bool(true));
+        let it = run(&mut registry, 173, &[owner.clone(), number(2.)]);
+        assert!(matches!(scalar_cursor::<214>(&it), Some(Value::Primitive(9, bits)) if bits.0 == 0));
+        registry.table_set(table, &Value::from(u64::MAX), &Value::Undefined, 0).unwrap();
+        assert!(matches!(&table.borrow().entries, Entries::General(_)));
+        assert_eq!(lookup::<169>(&owner, &Value::from(u64::MAX)).unwrap(), Value::Bool(true));
+        assert!(matches!(scalar_cursor::<214>(&it),
+            Some(Value::Primitive(9, bits)) if f32::from_bits(bits.0 as u32).is_nan()));
+        let owner = run(&mut registry, 160, &[]);
+        let table = map(&owner).unwrap();
+        registry.table_set(table, &Value::from(-0f32), &Value::from(-0f32), 0).unwrap();
+        assert!(matches!(lookup::<161>(&owner, &number(0.)).unwrap(),
+            Value::Primitive(9, bits) if bits.0 == (-0f32).to_bits() as u64));
+    }
+
+    #[test]
     fn machine_numeric_tables_stay_dense_until_an_out_of_order_insertion() {
         let primitive = |kind, bits| Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
         let mut registry = values::Registry::default();
@@ -1621,8 +1830,8 @@ mod tests {
             table.borrow_mut().remove(index);
             let view = table.borrow();
             assert_eq!(view.find(&keys[i]), None);
-            for (id, entry) in view.entries.iter().enumerate() {
-                assert_eq!(view.find(&entry.key), Some(id));
+            for id in 0..view.entries.len() {
+                assert_eq!(view.find(&view.entries.read(id, true)), Some(id));
             }
         }
     }
@@ -1911,6 +2120,37 @@ mod tests {
         assert!(matches!(packed(7.0, Value::from(wide)), Value::Primitive(7, bits) if bits.0 == wide));
         assert!(matches!(packed(10.0, number(-0.0)), Value::Number(n) if n.to_bits() == (-0.0f64).to_bits()));
     }
+    #[test]
+    fn numeric_list_cursors_follow_live_aliases_and_stay_done() {
+        let mut registry = values::Registry::default();
+        let wide = (1u64 << 53) + 1;
+        let list = run(&mut registry, 219, &[Value::from(0u64)]);
+        let alias = list.clone();
+        let values = run(&mut registry, 173, &[list.clone(), number(2.0)]);
+        let keys = run(&mut registry, 173, &[list.clone(), number(1.0)]);
+        let entries = run(&mut registry, 173, &[list.clone(), number(3.0)]);
+        for i in 0..32u64 {
+            run(&mut registry, 6, &[alias.clone(), Value::from(wide + i)]);
+            assert!(matches!(scalar_cursor::<214>(&values),
+                Some(Value::Primitive(7, bits)) if bits.0 == wide + i));
+            assert!(matches!(scalar_cursor::<214>(&keys),
+                Some(Value::Primitive(6, bits)) if bits.0 == i));
+        }
+        assert!(scalar_cursor::<214>(&entries).is_none());
+        let (pair, false) = next(&mut registry, &entries) else { panic!("missing entry") };
+        assert!(matches!(run(&mut registry, 1, &[pair, number(1.0)]),
+            Value::Primitive(7, bits) if bits.0 == wide));
+        assert_eq!(scalar_cursor::<214>(&values), Some(Value::Undefined));
+        run(&mut registry, 6, &[alias, Value::from(0u64)]);
+        assert_eq!(next(&mut registry, &values), (Value::Undefined, true));
+        assert_eq!(next(&mut registry, &keys), (Value::from(32i32), false));
+
+        let floats = run(&mut registry, 212, &[Value::from(1i32)]);
+        let it = run(&mut registry, 173, &[floats.clone(), number(0.0)]);
+        run(&mut registry, 7, &[floats]);
+        assert_eq!(next(&mut registry, &it), (Value::Undefined, true));
+    }
+
     #[test]
     fn for_in_orders_keys_skips_deletions_and_masks_inherited_non_enumerable_shadows() {
         let mut registry = values::Registry::default();

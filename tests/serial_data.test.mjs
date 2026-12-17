@@ -34,15 +34,15 @@ function healthy(result) {
 
 test('onData and onReadable remain distinct callback modes in board-policy packages', () => {
 	const binary = compile(`${prelude} serial.onData(buffer=>serial.write(buffer));`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
-	assert.equal(binary.readUInt16LE(4), 39); assert.equal(binary.readUInt16LE(6), 39);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
+	assert.equal(binary.readUInt16LE(4), 40); assert.equal(binary.readUInt16LE(6), 40);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const result = execute(binary);
 	healthy(result);
 	const descriptor = result.replies[0].application.uarts[0];
 	assert.equal(descriptor.onReadable, null); assert.equal(typeof descriptor.onData, 'number');
 	const legacy = compile(`${prelude} serial.onReadable(()=>{let byte=serial.read();while(byte!==null){serial.write(byte);byte=serial.read();}});`);
-	assert.equal(legacy.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(legacy.toString('ascii', 0, 4), 'UVMe');
 	const previous = execute(legacy, ['serial 1 00ff']);
 	healthy(previous);
 	assert.equal(previous.replies[0].application.uarts[0].onData, null);
@@ -208,7 +208,7 @@ test('onData composes with retained widgets, Progress, PNG assets and exception 
 			<Progress value={count.value}/><Image source={icon}/><Text>{count.value}</Text>
 			<Button onClick={()=>count.value++}>Increment</Button></View></View>;}
 		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 	const result = execute(binary, ['serial 1 0020ff', 'click 5', 'assets', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.replies[1].widgets[2].value, 3); assert.equal(result.replies[1].widgets[4].text, '3');

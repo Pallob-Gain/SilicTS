@@ -1,4 +1,5 @@
 // SilicTS UVM37 compiled widget style/config records. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -47,7 +48,7 @@ test('native configuration records are exact, bounded and reject unknown keys', 
 	assert.throws(() => encodeConfig(3, {}), /invalid widget kind/);
 });
 
-test('UVM37 packages carry no JSON style or configuration text and snapshots decode the records', () => {
+test('Widget packages carry no JSON style or configuration text and snapshots decode the records', () => {
 	const binary = compileSource(`import {createDisplay} from '@silicts/display';import {render} from '@silicts/ui';import {App} from './app';
 		const display=createDisplay();render(App,{display});`, { fileName: join(directory, 'main.ts'), target: 'desktop', files: {
 		'app.tsx': `import {View,Text,state} from '@silicts/ui';import {Dropdown} from '@silicts/widgets';
@@ -56,8 +57,8 @@ test('UVM37 packages carry no JSON style or configuration text and snapshots dec
 				<Dropdown options={['North','South']} selected={selected.value} onChange={value=>selected.value=value}/>
 			</View>;}`,
 	} });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
-	assert.deepEqual([binary.readUInt16LE(4), binary.readUInt16LE(6)], [37, 37]);
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.deepEqual([binary.readUInt16LE(4), binary.readUInt16LE(6)], [CURRENT_PACKAGE_VERSION, CURRENT_PACKAGE_VERSION]);
 	for (const text of ['"width"', '"options"', 'navy', 'flexDirection']) assert.equal(binary.includes(text), false, `${text} must not be packaged as text`);
 	const sections = packageSections(binary);
 	let offset = sections.nativeWidgets;

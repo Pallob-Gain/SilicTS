@@ -1,4 +1,5 @@
 // uVM ESP-IDF firmware assembly. Project license not yet selected.
+import { selectEmitter } from './ownership-audit.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile, appendFile, copyFile, lstat, realpath, readdir, stat, open, unlink } from 'node:fs/promises';
@@ -34,12 +35,12 @@ import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
+import { helperReportFile, inspectNativeAudit, nativeAuditSummary } from './firmware-native-audit.mjs';
 import { aotLoweringArgs, expectedAotLowering, readAotLowering, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { firmwarePackageValidation, validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
 import { firmwareCxxPolicy, firmwareCxxSdkconfig, validateFirmwareCxxConfig } from './firmware-cxx.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-const suffix=process.platform==='win32'?'.exe':'';
 const rustTarget='xtensa-esp32s3-espidf';
 const quote=value=>JSON.stringify(String(value).replaceAll('\\','/'));
 function run(command,args,{env=process.env,cwd=root,capture=false}={}) {
@@ -245,9 +246,10 @@ export async function buildFirmware(options) {
 	if(sourceMap)await writeFile(`${packaged}.map.json`,JSON.stringify(sourceMap)+'\n');
 	else await unlink(`${packaged}.map.json`).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	const tools=await ensureEspTools({setup:options.setup});
-	run('cargo',['build','--release','-p','uvm-aot']);
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
-	const emitter=join(hostTarget,'release',`uvm-aot${suffix}`),projectRoot=resolve(options.projectRoot??process.cwd());
+	const {emitter,ownershipAudit}=await selectEmitter(hostTarget,fastOnly);
+	if(!ownershipAudit)run('cargo',['build','--release','-p','uvm-aot']);
+	const projectRoot=resolve(options.projectRoot??process.cwd());
 	const registry=await nativeRegistryForProject(projectRoot,{directory:join(directory,'all-native')});
 	const description=JSON.parse(run(emitter,[packaged,'--describe','--native-registry',registry.registryTsv],{capture:true}));
 	const board=firmwareBoard(description.application),consoleConfig=firmwareConsole(consoleMode,board);
@@ -432,9 +434,9 @@ export async function buildFirmware(options) {
 	validateFirmwareImageIntegrityConfig(resolvedConfig,packageValidation);
 	run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
 	let asyncHotPathTrial;
+	const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,{env:tools.env,capture:true});
 	if(asyncTrial) {
 		// Check the linked section before exporting, merging or sealing the trial.
-		const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,{env:tools.env,capture:true});
 		const symbols=inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
 		const dump=inspect('objdump',[...asyncTrialDumpArgs,rustLibrary]);
 		asyncHotPathTrial=asyncTrialRecord(asyncTrial,symbols,dump);
@@ -459,7 +461,14 @@ export async function buildFirmware(options) {
 	// `--fixed-firmware` emits fast-only native code; explicit budgets are rejected at mount.
 	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only',nativeLayout:prelude?.nativeLayout},lowering);
 	// verify-firmware re-derives the --no-integer-loops control from application.uvm.
+	if(ownershipAudit)manifest.ownershipAudit=ownershipAudit;
 	if(loopReport)manifest.integerLoops=integerLoopSummary(loopReport);
+	const auditPath=join(directory,helperReportFile);
+	if(typed&&fastOnly) {
+		const audit=inspectNativeAudit(await readFile(ir,'utf8'),elf,inspect);
+		manifest.nativeAudit=nativeAuditSummary(audit);
+		await writeFile(auditPath,JSON.stringify(audit)+'\n');
+	} else await unlink(auditPath).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	manifest.buildOptions=buildOptions;
 	if(asyncHotPathTrial)manifest.asyncHotPathTrial=asyncHotPathTrial;
 	manifest.debug={sourceMap:sourceMap?'application.uvm.map.json':null,elfSha256:packageHash(await readFile(elf)),pathPrefixes:firmwarePathPrefixRecord(pathPrefixes)};
@@ -501,6 +510,10 @@ export async function buildFirmware(options) {
 	await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest,null,'\t')+'\n');
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	console.log(formatFirmwareSizeReport(manifest.sizeReport));
+	if(manifest.nativeAudit) {
+		const {irGapSites,linkedGapSites,unresolvedTransfers}=manifest.nativeAudit;
+		console.log(`Native audit lists ${irGapSites} IR sites to review, ${linkedGapSites} linked direct sites and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
+	}
 	if(loopReport)console.log(formatLoopReport(loopReport));
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	const performance=buildOptions.performance;

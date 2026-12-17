@@ -18,6 +18,27 @@ pub(super) struct Prefix {
     pub string_bytes: usize,
     pub states: &'static [[u8; 4]],
     pub functions: &'static [[u8; 8]],
+    pub ui: Option<WidgetRows>,
+    pub metadata: Option<super::fixed_metadata::Linked>,
+}
+
+pub(super) struct WidgetRows {
+    pub styles: &'static [u8],
+    pub data: &'static [u8],
+    pub text: &'static [[u8; 4]],
+    pub events: &'static [[u8; 4]],
+}
+
+impl WidgetRows {
+    pub fn pair([a, b, c, d]: [u8; 4]) -> (usize, usize) {
+        (u16::from_le_bytes([a, b]) as usize, u16::from_le_bytes([c, d]) as usize)
+    }
+    pub fn next(data: &mut &'static [u8], size: u8) -> (u8, usize, usize, &'static [u8]) {
+        let (row, tail) = (*data).split_at(5 + size as usize);
+        *data = tail;
+        (row[0], u16::from_le_bytes([row[1], row[2]]) as usize,
+            u16::from_le_bytes([row[3], row[4]]) as usize, &row[5..])
+    }
 }
 
 // SAFETY: the only constructor below creates scalars or Str::fixed over
@@ -222,7 +243,47 @@ impl<const N: usize> FixedConstants<N> {
         assert!(function_count <= 4096);
         let functions = bytes.split_at(at).1.split_at(8 * function_count).0.as_chunks::<8>().0;
         at += 8 * function_count;
-        Self { values, schemas, prefix: Prefix { bytes: at - 16, string_bytes, states, functions } }
+        Self { values, schemas, prefix: Prefix { bytes: at - 16, string_bytes, states, functions, ui: None, metadata: None } }
+    }
+
+    pub const fn with_metadata<const I: usize, const R: usize>(
+        mut self, table: &'static super::aot::FixedMetadata<I, R>,
+    ) -> Self {
+        self.prefix.metadata = Some(table.linked());
+        self
+    }
+
+    /// Linked styles remain in the image until an individual property is
+    /// changed. Both event lists have fixed stride and need no offset array.
+    pub const fn with_widget_rows(mut self, image: &'static [u8], styles: &'static [u8]) -> Self {
+        const fn u16_at(b: &[u8], i: usize) -> usize {
+            u16::from_le_bytes([b[i], b[i + 1]]) as usize
+        }
+        let mut at = self.prefix.bytes + 16;
+        assert!(styles.len() <= 4096 && styles.len() == u16_at(image, at));
+        at += 2;
+        let start = at;
+        let mut i = 0;
+        while i < styles.len() {
+            let len = styles[i] as usize;
+            assert!(len > 0 && len <= super::widget_records::MAX_STYLE_BYTES);
+            at += 5 + len;
+            i += 1;
+        }
+        let data = image.split_at(start).1.split_at(at - start).0;
+        let bindings = u16_at(image, at);
+        assert!(bindings <= styles.len());
+        at += 2;
+        let text = image.split_at(at).1.split_at(bindings * 4).0.as_chunks::<4>().0;
+        at += 4 * bindings;
+        let count = u16_at(image, at);
+        assert!(count <= styles.len());
+        at += 2;
+        let events = image.split_at(at).1.split_at(count * 4).0.as_chunks::<4>().0;
+        at += 4 * count;
+        self.prefix.bytes = at - 16;
+        self.prefix.ui = Some(WidgetRows { data, styles, text, events });
+        self
     }
 
     pub(super) fn linked(&'static self) -> LinkedConstants {
@@ -240,6 +301,37 @@ impl<const N: usize> FixedConstants<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_widget_styles_copy_only_when_the_value_changes() {
+        static IMAGE: &[u8] = &[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            1, 0, 0, 0, 0, 0, 0, // one null constant, no states or functions
+            2, 0, 0, 255, 255, 0, 0, 0, // root
+            1, 0, 0, 0, 0, 1, 1, 8, 0, // child: width 8
+            1, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0,
+        ];
+        static POOL: FixedConstants<1> =
+            FixedConstants::from_image(IMAGE, &[]).with_widget_rows(IMAGE, &[1, 4]);
+        assert_eq!(FixedString::widget_style_lengths(IMAGE).unwrap(), [1, 4]);
+        assert!(FixedString::widget_style_lengths(&IMAGE[..IMAGE.len() - 13]).is_err());
+        let linked = POOL.linked();
+        assert_eq!(linked.prefix.bytes, IMAGE.len() - 16);
+        let rows = linked.prefix.ui.as_ref().unwrap();
+        assert_eq!(rows.text, &[[1, 0, 0, 0]]);
+        assert_eq!(rows.events, &[[1, 0, 0, 0]]);
+        let mut data = rows.data;
+        let (_, parent, _, _) = WidgetRows::next(&mut data, rows.styles[0]);
+        assert_eq!(parent, 65535);
+        let (_, _, _, bytes) = WidgetRows::next(&mut data, rows.styles[1]);
+        assert!(data.is_empty());
+        let mut style = crate::widget_records::StyleRecord::linked(bytes);
+        assert!(!style.set(&[1, 8, 0]));
+        assert_eq!(style.bytes().as_ptr(), bytes.as_ptr());
+        assert!(style.set(&[1, 9, 0]));
+        assert_eq!(style.bytes(), &[1, 1, 9, 0]);
+        assert_eq!(bytes, &[1, 1, 8, 0]);
+    }
 
     #[test]
     fn linked_bigints_are_exact_small_values_and_keep_following_offsets() {

@@ -1,4 +1,5 @@
 // uVM visibility/progress compiler-runtime tests. No project license selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -36,10 +37,10 @@ test('bootstrap GUI features include board policy while direct App.tsx entries a
 		['<View visible={true}/>', {}], ['<Progress value={0}/>', {}],
 		['', { rootStyle: "{borderRadius:12,borderWidth:1,borderColor:'#123456'}" }],
 		['<Text style={{fontWeight:"bold",textAlign:"right"}}>text</Text>', {}],
-	]) assert.equal(version(compile(children, options)), 'UVMb');
-	assert.equal(version(compile('<Text>ordinary</Text>')), 'UVMb');
-	assert.equal(version(compile('', { prefix: 'console.error("diagnostic");' })), 'UVMb');
-	assert.equal(version(compile('', { imports: `import {uart} from '@uvm/hardware';`, prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});` })), 'UVMb');
+	]) assert.equal(version(compile(children, options)), CURRENT_PACKAGE_MAGIC);
+	assert.equal(version(compile('<Text>ordinary</Text>')), CURRENT_PACKAGE_MAGIC);
+	assert.equal(version(compile('', { prefix: 'console.error("diagnostic");' })), CURRENT_PACKAGE_MAGIC);
+	assert.equal(version(compile('', { imports: `import {uart} from '@uvm/hardware';`, prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});` })), CURRENT_PACKAGE_MAGIC);
 	assert.throws(() => compileSource(`import {View} from '@uvm/ui';export function App(){return <View/>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });
 
@@ -143,7 +144,7 @@ test('out-of-range and nonfinite Progress results panic in binding evaluation an
 	assert.equal(result.replies[2].faulted, false); assert.equal(result.replies[2].widgets[1].value, 50);
 });
 
-test('UVM17 combines embedded images, visibility, Progress, errors and UART callbacks without version downgrade', () => {
+test('Current package combines embedded images, visibility, Progress, errors and UART callbacks without version downgrade', () => {
 	const pixels = Buffer.from([255, 0, 0, 128]);
 	writeFileSync(join(temporary, 'icon.png'), PNG.sync.write({ width: 1, height: 1, data: pixels }));
 	const binary = compile(`<View visible={true}><Progress value={charge.value}/><Image source={icon}/>
@@ -152,7 +153,7 @@ test('UVM17 combines embedded images, visibility, Progress, errors and UART call
 		prefix: `const charge=state(10);const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});
 			serial.onReadable(()=>{let byte=serial.read();while(byte!==null){serial.write(byte);charge.value=byte%101;byte=serial.read();}});`,
 	});
-	assert.equal(version(binary), 'UVMb');
+	assert.equal(version(binary), CURRENT_PACKAGE_MAGIC);
 	const result = execute(binary, ['click 4', 'serial 1 ff', 'assets']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies[1].logs, ['Error: notice']); assert.deepEqual(result.replies[1].logLevels, ['error']);

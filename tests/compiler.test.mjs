@@ -1,5 +1,6 @@
 // uVM prototype compiler tests. A project license has not yet been selected.
 
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
@@ -129,9 +130,9 @@ test('counter compiles into a checksummed binary with stable widget and state re
 			<Button onClick={() => count.value = 0}>Reset</Button>
 		</View>;
 	`));
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
-	assert.equal(binary.readUInt16LE(4), 37);
-	assert.equal(binary.readUInt16LE(6), 37);
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
+	assert.equal(binary.readUInt16LE(6), CURRENT_PACKAGE_VERSION);
 	assert.equal(binary.readUInt32LE(8), binary.length - 16);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const output = decode(binary);
@@ -195,7 +196,7 @@ test('unknown JSX properties and invalid styles are rejected; state-driven style
 	// A non-static style value compiles to a typed reactive binding, not a static record entry.
 	const reactive = compileApp(app('const count = state(0); return <View style={{width: count.value}}/>;'));
 	const fixed = compileApp(app('const count = state(0); return <View style={{width: 0}}/>;'));
-	assert.equal(reactive.readUInt16LE(4), 37);
+	assert.equal(reactive.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	assert.notDeepEqual(reactive, fixed);
 	assert.throws(() => compileApp(app('const name = state("red"); return <View style={{backgroundColor: name.value}}/>;')),
 		/Reactive backgroundColor must be a color string literal or a 0xRRGGBBAA number/);
@@ -215,9 +216,9 @@ export function App() { const count = state(0); return <View><Text>Count: {count
 test('main.ts compiles a display-free startup with logging and scalar state', () => {
 	const binary = compileSource(`import { log, state } from '@uvm/core';
 		const count = state(0); count.value = 2; const first = count.value; log(first);`, { fileName: 'main.ts' });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(binary.readUInt16LE(4), 26);
-	assert.equal(binary.readUInt16LE(6), 26);
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
+	assert.equal(binary.readUInt16LE(6), CURRENT_PACKAGE_VERSION);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const output = decode(binary);
 	assert.deepEqual(output.widgets, []);

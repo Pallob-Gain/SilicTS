@@ -1,4 +1,4 @@
-// SilicTS UVM39 package boundaries and isolated firmware language features.
+// SilicTS UVM40 package boundaries and isolated firmware language features.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,writeFileSync,existsSync} from 'node:fs';
@@ -55,12 +55,12 @@ function offsets(bytes){
 function withOperation(opcode,selector,count){const program=fixture();program.functions[0].instructions=[...Array.from({length:count},(_,i)=>[OP.CONST,i,2,0]),[opcode,3,selector,count<<16],[OP.RETURN,3,0,0]];return program;}
 function generator(){const program=fixture();program.functions[1].generator=true;program.functions[1].instructions=[[OP.GENERATOR_START,0,0,0],[OP.CONST,0,2,0],[OP.GENERATOR_YIELD,1,0,2],[OP.RETURN,1,0,0]];program.functions[0].instructions=[[OP.GENERATOR_CALL,0,1,0],[OP.RETURN,0,0,0]];return program;}
 
-test('UVM39 fixed build accepts validated records, Symbols and generator metadata',()=>{
+test('UVM40 fixed build accepts validated records, Symbols and generator metadata',()=>{
  const program=generator();program.constants.push({recordLayout:[['count',5],['gain',9],['active',12]]},{symbol:1},{symbol:2});
- const bytes=accepted(program);assert.equal(bytes.toString('ascii',0,4),'UVMd');
+ const bytes=accepted(program);assert.equal(bytes.toString('ascii',0,4),'UVMe');
  const result=run(bytes,'fixed');assert.equal(result.status,0,result.stderr);assert.ok(existsSync(result.registration));assert.ok(existsSync(result.ir));
 });
-test('UVM39 packed layout kinds, lengths, keys and budgets are validated before fixed proof',()=>{
+test('UVM40 packed layout kinds, lengths, keys and budgets are validated before fixed proof',()=>{
  const program=fixture();program.constants.push({recordLayout:[['a',5],['b',11]]});const good=accepted(program),layout=offsets(good).constants.at(-1);
  for(const change of [
   b=>{b[layout.start+1]=0;},b=>{b[layout.start+1]=65;},b=>{b[layout.fields[0].kind]=0;},b=>{b[layout.fields[0].kind]=14;},
@@ -70,23 +70,23 @@ test('UVM39 packed layout kinds, lengths, keys and budgets are validated before 
  const long=fixture();long.constants.push({recordLayout:[['a'.repeat(2050),1],['b'.repeat(2050),1]]});rejected(long,/4096/);
  const many=fixture();many.constants.push(...Array.from({length:1000},()=>({recordLayout:[['x',1]]})));rejected(many,/64 KiB/);
  const largest=fixture();largest.constants.push({recordLayout:Array.from({length:64},(_,i)=>[`f${i}`,8])});accepted(largest);
- rejected(downgrade(good),/version|magic|UVM39/i);
+ rejected(downgrade(good),/version|magic|UVM40/i);
 });
-test('UVM39 well-known Symbol tags reject unknown identifiers and old versions',()=>{
+test('UVM40 well-known Symbol tags reject unknown identifiers and old versions',()=>{
  for(const id of [1,2]){const program=fixture();program.constants.push({symbol:id});const good=accepted(program),offset=offsets(good).constants.at(-1).start;
   for(const value of [0,3,255]){const bad=Buffer.from(good);bad[offset+1]=value;rejected(checked(bad),/well-known Symbol/);}
-  rejected(downgrade(good),/version|magic|UVM39/i);
+  rejected(downgrade(good),/version|magic|UVM40/i);
  }
 });
-test('UVM39 value and packed-buffer selectors require their version and exact argument windows',()=>{
+test('UVM40 value and packed-buffer selectors require their version and exact argument windows',()=>{
  for(const [opcode,selector,count] of [[OP.VALUE_OP,208,1],...[220,221,222,223,224].map(selector=>[OP.VALUE_OP,selector,1]),[OP.BUFFER_OP,34,2],[OP.BUFFER_OP,35,1]]){
-  const good=accepted(withOperation(opcode,selector,count));rejected(downgrade(good),/version|magic|UVM39/i);
+  const good=accepted(withOperation(opcode,selector,count));rejected(downgrade(good),/version|magic|UVM40/i);
   rejected(withOperation(opcode,selector,count-1),/invalid instruction/);rejected(withOperation(opcode,selector,count+1),/invalid instruction/);
   const bad=Buffer.from(good),instruction=offsets(good).functions[0].instructions+count*8;bad.writeUInt32LE((count<<16)|4,instruction+4);rejected(checked(bad),/invalid instruction/);
  }
 });
-test('UVM39 generator flags, target ownership and suspension instructions are validated',()=>{
- const good=accepted(generator());rejected(downgrade(good),/version|magic|UVM39/i);
+test('UVM40 generator flags, target ownership and suspension instructions are validated',()=>{
+ const good=accepted(generator());rejected(downgrade(good),/version|magic|UVM40/i);
  const bytes=accepted(fixture()),offset=packageSections(bytes).captures+5;
  for(const flags of [3,4,255]){const bad=Buffer.from(bytes);bad[offset]=flags;rejected(checked(bad),/async function flags/);}
  for(const edit of [
@@ -100,10 +100,10 @@ test('UVM39 generator flags, target ownership and suspension instructions are va
  const captured=generator();captured.callables[0].arity=1;captured.functions[1].captureCount=1;captured.functions[0].instructions.unshift([OP.CONST,0,2,0]);captured.functions[0].instructions[1][3]=1<<16;rejected(captured,/uncaptured generator/);
  const resume=withOperation(OP.GENERATOR_RESUME,0,2);accepted(resume);
  rejected(withOperation(OP.GENERATOR_RESUME,3,2),/invalid instruction/);rejected(withOperation(OP.GENERATOR_RESUME,0,1),/invalid instruction/);
- rejected(downgrade(encodeFixture(resume)),/version|magic|UVM39/i);
+ rejected(downgrade(encodeFixture(resume)),/version|magic|UVM40/i);
 });
 
-test('UVM39 delegated yield accepts only bit16 and a distinct bounded resume-kind register',()=>{
+test('UVM40 delegated yield accepts only bit16 and a distinct bounded resume-kind register',()=>{
  const program=generator();program.functions[1].instructions[2][3]=(1<<16)|2;
  // Both yield destinations become initialized, including the masked kind slot.
  program.functions[1].instructions[3][1]=2;
@@ -113,11 +113,11 @@ test('UVM39 delegated yield accepts only bit16 and a distinct bounded resume-kin
   const bad=Buffer.from(good);bad.writeUInt32LE(c,instruction+4);rejected(checked(bad),/invalid instruction/);
  }
 });
-test('UVM39 does not repurpose the separate receiver metadata flags',()=>{
+test('UVM40 does not repurpose the separate receiver metadata flags',()=>{
  const bytes=accepted(fixture()),offset=packageSections(bytes).functionShapes+4;
  for(const flags of [2,3,255]){const bad=Buffer.from(bytes);bad[offset]=flags;rejected(checked(bad),/library function flags/);}
 });
-test('UVM39 verified language features select independent firmware support',()=>{
+test('UVM40 verified language features select independent firmware support',()=>{
  const plain=fixture(),record=fixture(),symbol=fixture();record.constants.push({recordLayout:[['x',5]]});symbol.constants.push({symbol:1});
  const headless=firmwareFeatures({application:{display:null,touch:null}}),baseline=firmwareComponents(headless);
  for(const [program,expected] of [[plain,[]],[record,['packed-records']],[symbol,['iterator-protocols']],[generator(),['generators']],

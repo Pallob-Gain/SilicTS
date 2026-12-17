@@ -5,6 +5,9 @@
 use super::*;
 use crate::aot::FixedLayout;
 
+#[path = "ordered.rs"]
+mod ordered;
+
 #[derive(Debug)]
 pub enum FixedJsonNode {
     Null,
@@ -19,6 +22,8 @@ pub enum FixedJsonNode {
     TextValue(&'static str),
     Array(u16),
     Record(u16),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+    RecordSubset(u16, &'static [&'static str]),
     Tuple(&'static [u16]),
     Union(&'static [u16], Option<u16>),
     Object {
@@ -31,6 +36,7 @@ pub enum FixedJsonNode {
 
 #[derive(Debug)]
 pub struct FixedJsonSchema {
+    read: Option<ordered::Reader>,
     pub offset: usize,
     pub wire: &'static [u8],
     pub nodes: &'static [FixedJsonNode],
@@ -62,6 +68,10 @@ impl FixedJsonSchema {
         let mut i = 0;
         while i < nodes.len() {
             match nodes[i] {
+                #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+                FixedJsonNode::RecordSubset(_, keys) => {
+                    storage += keys.len() * size_of::<Cow<'static, str>>();
+                }
                 FixedJsonNode::Tuple(ids) | FixedJsonNode::Union(ids, _) => {
                     storage += ids.len() * size_of::<u16>();
                 }
@@ -82,7 +92,10 @@ impl FixedJsonSchema {
             }
             i += 1;
         }
-        Self { offset, wire, storage, nodes }
+        Self {
+            read: None,
+            offset, wire, storage, nodes,
+        }
     }
 
     pub const fn span(image: &'static [u8], at: usize, len: usize) -> &'static [u8] {
@@ -115,6 +128,9 @@ impl FixedJsonSchema {
             P::TextValue(s) => Node::Literal(Literal::Text(Cow::Borrowed(s))),
             P::Array(id) => Node::Array(id),
             P::Record(id) => Node::Record(id),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+            P::RecordSubset(id, keys) => Node::RecordSubset(id,
+                keys.iter().map(|&name| Cow::Borrowed(name)).collect()),
             P::Tuple(ids) => Node::Tuple(ids.into()),
             P::Union(ids, key) => Node::Union(ids.into(), key),
             P::Object { fields, direct, layout } => {
@@ -135,7 +151,6 @@ impl FixedJsonSchema {
             }
         }).collect();
         Schema {
-            #[cfg(feature = "threading")]
             fixed: Some(self),
             bytes: Cow::Borrowed(self.wire), nodes, storage: self.storage,
         }
@@ -154,6 +169,7 @@ impl FixedJsonSchema {
         let schema = Schema::from_wire(Cow::Owned(wire.to_vec()))?;
         let mut at = 0;
         let mut text_bytes = 0;
+        let mut name_bytes = 0;
         let mut text = |key: &str| -> crate::Result<String> {
             let len = key.len();
             if len != 0 {
@@ -179,6 +195,20 @@ impl FixedJsonSchema {
                 Node::Literal(Literal::Text(s)) => format!("TextValue({})", text(s)?),
                 Node::Array(id) => format!("Array({id})"),
                 Node::Record(id) => format!("Record({id})"),
+                Node::RecordSubset(id, keys) => {
+                    let mut names = String::new();
+                    // Lookup names follow *all* node declarations, after
+                    // the bitmap. Do not advance the declaration cursor.
+                    for key in keys {
+                        let len = key.len();
+                        let at = if len == 0 { 0 } else {
+                            wire.windows(len).rposition(|span| span == key.as_bytes()).ok_or(INVALID)?
+                        };
+                        name_bytes += len;
+                        write!(names, "S::text(FIXED_IMAGE, {}, {len}),", at + start).unwrap();
+                    }
+                    format!("RecordSubset({id}, &[{names}])")
+                }
                 Node::Tuple(ids) => format!("Tuple(&{ids:?})"),
                 Node::Union(ids, key) => format!("Union(&{ids:?}, {key:?})"),
                 Node::Object(obj) => {
@@ -203,9 +233,11 @@ impl FixedJsonSchema {
             };
             writeln!(rows, "        N::{entry},").unwrap();
         }
+        text_bytes += name_bytes;
+        let reader = ordered::generate(&schema);
         // Keep the arrays in named statics. Passing a temporary array
         // containing a Cow directly to a const function can require Drop.
-        Ok(format!("    {{\n    static NODES: &[N] = &[\n{rows}    ];\n    S::new(FIXED_IMAGE, {start}, {}, {text_bytes}, NODES)\n    }},\n", wire.len()))
+        Ok(format!("    {{\n    static NODES: &[N] = &[\n{rows}    ];\n    S::new(FIXED_IMAGE, {start}, {}, {text_bytes}, NODES){reader}\n    }},\n", wire.len()))
     }
 }
 

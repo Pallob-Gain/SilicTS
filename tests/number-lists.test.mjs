@@ -1,4 +1,4 @@
-// SilicTS UVM38 dense numeric callback lowering. Project license not selected.
+// SilicTS dense numeric callback lowering. Project license not selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -10,8 +10,8 @@ import { VALUE } from '../compiler/library.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-async function check(t, source, expected, packageVersion = 38) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'reduce.ts', packageVersion });
+async function check(t, source, expected) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'reduce.ts' });
 	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 	await mkdir(resolve('out'), { recursive: true });
@@ -37,16 +37,16 @@ async function check(t, source, expected, packageVersion = 38) {
 	});
 }
 
-const list = i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST;
+const list = i => i.op === OP.VALUE_OP && (i.b === VALUE.PRIMITIVE_LIST || i.b === VALUE.NUMBER_LIST);
 const ordered = `
 function ordered() {
 	const a = [1, 3, 4], alias = a;
 	let seed = 19;
 	const total = alias.reduce((sum, value, index) => sum - value + index, seed);
-	const digits = [2, 3].map(x => x * 2).reduce<number>((sum, x) => sum * 10 + x, 1);
-	const empty: number[] = [];
-	const zero = empty.reduce((sum, x) => sum + x, -0);
-	const literal = [5, 7].reduce((sum, x) => sum / 2 + x, 4);
+	const digits = [2, 3].map(x => x * 2).reduce<i32>((sum, x) => sum * 10 + x, 1);
+	const empty: f64[] = [];
+	const zero = empty.reduce((sum, x) => sum + x, -0.0);
+	const literal = [5, 7].reduce<f64>((sum, x) => sum / 2 + x, 4);
 	console.log(total, seed, digits, 1 / zero, literal);
 }
 ordered();
@@ -60,9 +60,7 @@ test('numeric reduce preserves order, index, the seed binding and empty negative
 	assert.equal(code.filter(i => i.op === OP.SEQ_GET).length, 5);
 	assert.equal(code.filter(i => i.op === OP.SEQ_SET).length, 1); // map only
 	assert.ok(!code.some(i => [OP.CLOSURE, OP.INVOKE, OP.INVOKE_METHOD].includes(i.op)));
-	const legacy = await check(t, ordered, expected, 37);
-	assert.ok(!legacy.some(list));
-	assert.ok(legacy.some(i => i.op === OP.INVOKE));
+	assert.throws(() => compileSourceArtifact(ordered, { packageVersion: 37 }), /Package version must be/);
 });
 
 test('reduce keeps ordinary dispatch for effects, captures, missing or non-number seeds and escapes', async t => {
@@ -91,7 +89,7 @@ test('reduce keeps ordinary dispatch for effects, captures, missing or non-numbe
 
 test('single numeric pushes use direct operands and preserve alias and evaluation order', async t => {
 	const source = `
-		const a: number[] = [], b = a;
+		const a: i32[] = [], b = a;
 		const len = a.push(b.push(4) + 4);
 		console.log(len, a.length, b.pop() ?? 17, a.pop() ?? 19, b.pop() ?? 23);
 	`;

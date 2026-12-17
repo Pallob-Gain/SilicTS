@@ -1,4 +1,5 @@
 // SilicTS slider and backlight integration tests. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -38,8 +39,8 @@ const controls = `<Slider value={brightness.value} onChange={value=>{setBrightne
 
 test('Slider delivers numeric changes and brightness tracks state through reset', () => {
 	const binary = compile(controls);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
-	assert.equal(binary.readUInt16LE(4), 37);
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	assert.deepEqual(compile(controls, undefined, '@uvm'), binary);
 	const { status, stderr, replies } = execute(binary, ['change 1 25', 'change 1 0', 'change 1 100', 'reset']);
 	assert.equal(status, 0, stderr);

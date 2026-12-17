@@ -159,7 +159,7 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 	counter.test(condition, length);
 	const end = fn.emit(OP.JUMP_FALSE, condition);
 	const ref = (array, offset) => Object.assign([array, offset], { viewKind });
-	// UVM39 selects storage from the actual receiver, never the callback's
+	// UVM40 selects storage from the actual receiver, never the callback's
 	// potentially different parameter type. PackedArray carries its own kind.
 	const storage = viewKind === 12
 		? language.packedKind(compiler.checker.getTypeAtLocation(expression.expression), node)

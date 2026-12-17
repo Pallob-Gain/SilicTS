@@ -21,7 +21,7 @@ const cases = [
 	['absent', 'unwrap of null or undefined', 'return value! + 1'],
 ];
 
-test('UVM39 direct access is distinct from optional access', () => {
+test('UVM40 direct access is distinct from optional access', () => {
 	const source = `
 		const list = [10, 20];
 		list[list.length] = 30;
@@ -33,7 +33,7 @@ test('UVM39 direct access is distinct from optional access', () => {
 		const start = instructionOffset(binary, 0);
 		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + i * 8]);
 	}
-	const typed = code(39);
+	const typed = code(40);
 	assert.equal(typed.filter(op => op === OP.SEQ_AT).length, 2);
 	assert.equal(typed.filter(op => op === OP.SEQ_GET).length, 2);
 	assert.equal(typed.filter(op => op === OP.SEQ_SET).length, 1);
@@ -66,7 +66,7 @@ async function checkBinaryIndices(runtime, dir) {
 	assert.deepEqual(failure.logs, ['2 42 2', '0 3']);
 	assert.equal(failure.failure.message, 'panic: index 0.0 outside sequence of length 0');
 
-	// The checked UVM39 selector carries a view-kind hint. The panic PC
+	// The checked UVM40 selector carries a view-kind hint. The panic PC
 	// must still name the exact access that failed, including subtypes.
 	for (const [initializer, read, write] of [
 		['Buffer.alloc(2)', 58, 57],
@@ -74,7 +74,7 @@ async function checkBinaryIndices(runtime, dir) {
 		['new PackedArray<u16>(2)', 60, 37],
 	]) {
 		const setup = `import { Buffer } from '@silicts/buffer'; const values = ${initializer};`;
-		const compile = (body, packageVersion = 39) =>
+		const compile = (body, packageVersion = 40) =>
 			compileSource(setup + body, { fileName: join(dir, 'indices.ts'), packageVersion });
 		const execute = async (binary, status) => {
 			await writeFile(file, binary);
@@ -112,7 +112,7 @@ async function checkBinaryIndices(runtime, dir) {
 	}
 }
 
-test('UVM39 failure positions, handler bypass, success paths and resets agree across executors', { timeout: 300000 }, async t => {
+test('UVM40 failure positions, handler bypass, success paths and resets agree across executors', { timeout: 300000 }, async t => {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;

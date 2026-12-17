@@ -19,6 +19,74 @@ pub(super) struct Resource {
     verified: Cell<bool>,
 }
 
+/// The checked loader owns decoded strings, data and lazy seek positions.
+/// A fixed image has immutable flash rows plus one verification byte per file,
+/// local to a mount. An external file is still CRC-checked before first use.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Row<'a> {
+    pub route: &'a str,
+    pub mime: &'a str,
+    pub length: usize,
+    pub checksum: u32,
+    pub data: &'a [u8],
+    pub offset: Option<u64>,
+    pub path: Option<&'a str>,
+}
+
+#[derive(Debug)]
+pub(super) enum Table {
+    Owned(Vec<Resource>),
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-resources")))]
+    Linked(&'static [Row<'static>], Box<[Cell<bool>]>),
+}
+
+impl Default for Table {
+    fn default() -> Self { Self::Owned(Vec::new()) }
+}
+
+impl From<Vec<Resource>> for Table {
+    fn from(rows: Vec<Resource>) -> Self { Self::Owned(rows) }
+}
+
+impl Table {
+    pub(super) fn linked(rows: &'static [Row<'static>]) -> Result<Self> {
+        if rows.is_empty() { return Ok(Self::default()); }
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-resources"))]
+        return Err("fixed firmware omits raw resources".into());
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-resources")))]
+        Ok(Self::Linked(rows, vec![Cell::new(false); rows.len()].into_boxed_slice()))
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Owned(items) => items.len(),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-resources")))]
+            Self::Linked(items, _) => items.len(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool { self.len() == 0 }
+
+    fn get(&self, id: usize) -> Option<(Row<'_>, &Cell<bool>)> {
+        match self {
+            Self::Owned(items) => {
+                let item = items.get(id)?;
+                Some((Row {
+                    route: &item.route, mime: &item.mime, length: item.length,
+                    checksum: item.checksum, data: &item.data, offset: item.offset,
+                    path: item.path.as_deref(),
+                }, &item.verified))
+            }
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-resources")))]
+            Self::Linked(items, flags) => Some((*items.get(id)?, &flags[id])),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (Row<'_>, &Cell<bool>)> {
+        (0..self.len()).map(|id| self.get(id).unwrap())
+    }
+}
+
 pub(super) fn valid_path(path: &str) -> bool {
     path.len() == 75
         && path.starts_with("assets/")
@@ -113,11 +181,14 @@ impl Resource {
         Ok(resources)
     }
 
+}
+
+impl Row<'_> {
     fn json(&self, id: usize, output: &mut String) {
         let _ = write!(output, "{{\"id\":{id},\"route\":");
-        json_string(output, &self.route);
+        json_string(output, self.route);
         output.push_str(",\"mime\":");
-        json_string(output, &self.mime);
+        json_string(output, self.mime);
         let _ = write!(
             output,
             ",\"byteLength\":{},\"checksum\":{},\"storage\":",
@@ -142,7 +213,7 @@ impl Resource {
 impl Assets {
     pub(super) fn resources_json(&self, output: &mut String) {
         output.push('[');
-        for (id, item) in self.resources.iter().enumerate() {
+        for (id, (item, _)) in self.resources.iter().enumerate() {
             if id != 0 {
                 output.push(',');
             }
@@ -154,18 +225,18 @@ impl Assets {
     /// Typed metadata for an exact public route; Null when absent.
     pub(super) fn resource_info(&self, route: &str) -> crate::native_async::OwnedData {
         use crate::native_async::OwnedData;
-        let Some((id, item)) = self
+        let Some((id, (item, _))) = self
             .resources
             .iter()
             .enumerate()
-            .find(|(_, item)| item.route == route)
+            .find(|(_, (item, _))| item.route == route)
         else {
             return OwnedData::Null;
         };
         let mut fields = vec![
             ("id".into(), OwnedData::I32(id as i32)),
-            ("route".into(), OwnedData::String(item.route.clone())),
-            ("mime".into(), OwnedData::String(item.mime.clone())),
+            ("route".into(), OwnedData::String(item.route.into())),
+            ("mime".into(), OwnedData::String(item.mime.into())),
             ("byteLength".into(), OwnedData::I32(item.length as i32)),
             ("checksum".into(), OwnedData::U32(item.checksum)),
             (
@@ -180,16 +251,16 @@ impl Assets {
                 ),
             ),
         ];
-        if let Some(path) = &item.path {
-            fields.push(("path".into(), OwnedData::String(path.clone())));
+        if let Some(path) = item.path {
+            fields.push(("path".into(), OwnedData::String(path.into())));
         }
         OwnedData::Object(fields)
     }
 
     pub(super) fn invalidate_resources(&self) {
-        for resource in &self.resources {
+        for (resource, verified) in self.resources.iter() {
             if resource.path.is_some() {
-                resource.verified.set(false);
+                verified.set(false);
             }
         }
     }
@@ -200,17 +271,17 @@ impl Assets {
         offset: usize,
         maximum: usize,
     ) -> Result<Vec<u8>> {
-        let item = self.resources.get(id).ok_or("invalid raw resource ID")?;
+        let (item, verified) = self.resources.get(id).ok_or("invalid raw resource ID")?;
         if maximum == 0 || maximum > MAX_CHUNK || offset > item.length {
             return Err("invalid raw resource read range".into());
         }
         let length = maximum.min(item.length - offset);
-        if let Some(path) = &item.path {
+        if let Some(path) = item.path {
             let provider = self
                 .external_source
                 .as_ref()
                 .ok_or("missing external resource source")?;
-            if !item.verified.get() {
+            if !verified.get() {
                 // Generated content-addressed sidecars/flash are immutable for the mount.
                 // Validate once with bounded scratch, never retain a whole file in RAM.
                 let mut source = provider.open(path)?;
@@ -230,7 +301,7 @@ impl Assets {
                 {
                     return Err("raw resource size or checksum mismatch".into());
                 }
-                item.verified.set(true);
+                verified.set(true);
             }
             let mut source = provider.open_at(path, offset as u64)?;
             let mut bytes = vec![0; length];
@@ -372,7 +443,7 @@ mod tests {
         let largest = Rc::new(Cell::new(0));
         let opens = Rc::new(Cell::new(0));
         let assets = Assets {
-            resources: vec![resource(&bytes, true)],
+            resources: vec![resource(&bytes, true)].into(),
             external_source: Some(Box::new(Files {
                 bytes: bytes.clone(),
                 largest: largest.clone(),
@@ -408,10 +479,35 @@ mod tests {
         assert_eq!(opens.get(), 5);
     }
     #[test]
+    fn linked_external_crc_flags_are_local_to_each_mount() {
+        static ROWS: [Row<'static>; 1] = [Row {
+            route: "/x.bin", mime: "text/plain", length: 3, checksum: 0x352441c2,
+            path: Some("assets/x.bin"), data: &[], offset: None,
+        }];
+        let opens = Rc::new(Cell::new(0));
+        let new_mount = || Assets {
+            resources: Table::linked(&ROWS).unwrap(),
+            external_source: Some(Box::new(Files {
+                bytes: b"abc".to_vec(), largest: Rc::new(Cell::new(0)), opens: opens.clone(),
+            })),
+            ..Default::default()
+        };
+        let a = new_mount();
+        let b = new_mount();
+        for owner in [&a, &b, &a] {
+            assert_eq!(owner.read_resource(0, 1, 1).unwrap(), b"b");
+        }
+        assert_eq!(opens.get(), 5);
+        a.invalidate_resources();
+        assert!(!a.resources.get(0).unwrap().1.get());
+        assert!(b.resources.get(0).unwrap().1.get());
+    }
+
+    #[test]
     fn corrupt_or_extended_external_resource_fails_before_returning_data() {
         for bytes in [b"bad".to_vec(), b"good!".to_vec()] {
             let assets = Assets {
-                resources: vec![resource(b"good", true)],
+                resources: vec![resource(b"good", true)].into(),
                 external_source: Some(Box::new(Files {
                     bytes,
                     largest: Rc::new(Cell::new(0)),
@@ -420,7 +516,7 @@ mod tests {
                 ..Assets::default()
             };
             assert!(assets.read_resource(0, 0, 1).is_err());
-            assert!(!assets.resources[0].verified.get());
+            assert!(!assets.resources.get(0).unwrap().1.get());
         }
     }
     #[test]

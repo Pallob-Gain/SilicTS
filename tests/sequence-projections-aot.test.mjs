@@ -6,9 +6,9 @@ import { compareTyped } from './typed-executors.mjs';
 test('numeric cursors preserve division, remainder and unary minus across private done checks',
 	{ timeout: 360000 }, t => compareTyped(t, `
 		function cursorNumbers() {
-			const table = new Map<number, number>();
+			const table = new Map<f64, f64>();
 			table.set(9, 2); table.set(6, 3);
-			let total = 0;
+			let total: f64 = 0;
 			for (const [k,v] of table) total += k / v;
 			for (const [k,v] of table) total += k % v;
 			const cursor = table.values();

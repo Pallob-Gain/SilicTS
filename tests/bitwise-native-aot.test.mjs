@@ -1,4 +1,4 @@
-// SilicTS UVM38 bitwise Number parity. Project license not selected.
+// SilicTS UVM40 bitwise Number parity. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { aotLoweringMetadata } from '../tools/aot-lowering.mjs';
@@ -58,7 +58,7 @@ test('a bounded loop passes i & 1 to a local callback as native arithmetic', { t
 	`, ['11 4'], ir => {
 		assert.match(ir, /and i32 %bits_left_\d+, 1/);
 		assert.doesNotMatch(ir, /@silicts_to_uint32|call i32 @uvm_aot_(?:invoke|unbox|cell_get|cell_set)\(/);
-		assert.equal(aotLoweringMetadata(ir.slice(0, 256), 38).nativeBitwise, true);
+		assert.equal(aotLoweringMetadata(ir.slice(0, 256), 40).nativeBitwise, true);
 		assert.doesNotMatch(ir, /@uvm_aot_value_(?:op|scalar)\([^,]*, i32 \d+, i32 (?:3[7-9]|4[0-3]),/);
 	});
 });
@@ -79,7 +79,7 @@ test('Number bitwise operators truncate and wrap both operands and mask shift co
 		${cases.map(([a, b]) => `show(${a}, ${b});`).join('\n')}
 	`, expected, ir => {
 		for (const op of ['and', 'or', 'xor', 'shl', 'ashr', 'lshr']) assert.ok(ir.includes('= ' + op + ' i32 %bits_left_'));
-		assert.equal(aotLoweringMetadata(ir, 38).nativeBitwise, true);
+		assert.equal(aotLoweringMetadata(ir, 40).nativeBitwise, true);
 	});
 });
 
@@ -92,7 +92,7 @@ test('signed chains reuse low words and fold wrapped and fractional constants', 
 		assert.doesNotMatch(ir, /@silicts_to_uint32/);
 		assert.match(ir, /ashr i32 %bits_\d+,/);
 		assert.match(ir, /lshr i32 %bits_\d+,/);
-		assert.equal(aotLoweringMetadata(ir, 38).nativeBitwise, true);
+		assert.equal(aotLoweringMetadata(ir, 40).nativeBitwise, true);
 	});
 });
 
@@ -110,7 +110,7 @@ test('dense map and reduce preserve unsigned elements and signed accumulators', 
 		assert.equal(ir.match(/load double, ptr %list_addr_/g)?.length, 2);
 		assert.match(ir, /uitofp i32 %list_word_\d+ to double/);
 		assert.match(ir, /xor i32 %bits_\d+,/);
-		assert.equal(aotLoweringMetadata(ir, 38).nativeBitwise, true);
+		assert.equal(aotLoweringMetadata(ir, 40).nativeBitwise, true);
 	});
 });
 
@@ -145,6 +145,6 @@ test('bitwise assignments preserve the previous value, evaluate references once 
 		'36893488147419103235 -36893488147419103236 2',
 	], ir => {
 		assert.match(ir, /@uvm_aot_value_op\([^,]*, i32 \d+, i32 (?:3[7-9]|4[0-3]),/);
-		assert.equal(aotLoweringMetadata(ir, 38).nativeBitwise, undefined);
+		assert.equal(aotLoweringMetadata(ir, 40).nativeBitwise, undefined);
 	});
 });

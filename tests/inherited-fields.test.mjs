@@ -5,7 +5,7 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const build = (source, prune = true) =>
-	compileSourceArtifact(source, { fileName: 'fields.ts', packageVersion: 38, prune });
+	compileSourceArtifact(source, { fileName: 'fields.ts', packageVersion: 40, prune });
 
 const simple = `
 	class Base {

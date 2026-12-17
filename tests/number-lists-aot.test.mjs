@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
 
 const fixture = `
-const items: number[] = [];
+const items: i32[] = [];
 const other = items;
 for (let i = 0; i < 8; i++) items.push(i);
 function read() {
@@ -53,9 +53,9 @@ function readBytes() {
 	for (let i = 0; i < 5; i++) sum += local.readInt16LE(i);
 	return sum;
 }
-function readWords(limit: number) {
+function readWords(limit: i32) {
 	const local = words;
-	let sum = 0;
+	let sum: f32 = 0;
 	for (let i = 0; i < limit; i++) sum += local.getUint16(i, false);
 	return sum;
 }
@@ -70,7 +70,7 @@ function readFloats() {
 console.log(readBytes(), readWords(0), readWords(4), readFloats());
 const out = Buffer.alloc(16);
 const view = new DataView(out.buffer, out.byteOffset + 1, 9);
-function storeLE(n: number) {
+function storeLE(n: i32) {
 	const local = out;
 	for (let i = 0; i < n; i++) local.writeUInt16LE(i, i);
 }

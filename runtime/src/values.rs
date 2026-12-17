@@ -292,6 +292,10 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         219 => matches!(count, 1 | 2),
         225 => matches!(count, 2 | 3),
+        #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
+        226..=233 => matches!(count, 1 | 2),
+        #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
+        234 | 235 => count == 1,
         207 => count == 1,
         208 | 220..=224 => count == 1,
         0
@@ -384,7 +388,7 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
         1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
             | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
             | 130..=131 | 133..=139
-            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218
+            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218 | 226..=235
     )
 }
 
@@ -1263,7 +1267,7 @@ impl Registry {
         } else {
             let mut packed = super::record_layout::Packed::new(layout.clone());
             for (field, value) in layout.fields().iter().zip(fields) {
-                if !packed.push(&field.key, value.as_ref().ok_or("uninitialized register")?) {
+                if !packed.push(&field.key, value.as_ref().ok_or(crate::typed::panic::UNASSIGNED_REGISTER)?) {
                     break;
                 }
             }
@@ -1276,14 +1280,14 @@ impl Registry {
         let result = self.new_object(prototype, other)?;
         let receiver = object(&result)?;
         for (field, value) in layout.fields().iter().zip(fields) {
-            let value = value.as_ref().ok_or("uninitialized register")?;
+            let value = value.as_ref().ok_or(crate::typed::panic::UNASSIGNED_REGISTER)?;
             self.put_data(receiver, &field.key, value.clone(), other)?;
         }
         Ok(result)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-    fn allocate_record(
+    pub(super) fn allocate_record(
         &mut self,
         properties: Properties,
         prototype: Option<Rc<RefCell<Object>>>,
@@ -1672,29 +1676,27 @@ impl Registry {
             192 | 195 | 196 => self.regexp_operation(op, args, other, || Ok(()))?,
             193 | 194 => return Err("RegExp matching requires execution checkpoints".into()),
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-            212 => {
-                let len = match args {
-                    [] => 0,
-                    [Value::Number(n)] if (0.0..=MAX_ITEMS as f64).contains(n)
-                        && *n as usize as f64 == *n => *n as usize,
-                    _ => return Err("invalid number list length".into()),
-                };
-                self.room(super::typed::list::cost(len), other)?;
-                Value::List(self.lists.new_list(len)?)
-            }
-            225 => machine_search(op, args)?,
-            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-            219 => {
-                let len = match args.get(1) {
+            212 | 219 => {
+                // SEQ_OP already supplies a checked i32 length. Only the
+                // primitive constructor has a leading element-kind argument.
+                let len = match args.get(usize::from(op == 219)) {
                     None => 0,
                     Some(Value::Primitive(6, bits)) if bits.0 <= MAX_ITEMS as u64 => bits.0 as usize,
                     Some(Value::Number(n)) if (0.0..=MAX_ITEMS as f64).contains(n)
                         && *n as usize as f64 == *n => *n as usize,
+                    _ if op == 212 => return Err("invalid number list length".into()),
                     _ => return Err("invalid primitive list length".into()),
                 };
                 self.room(super::typed::list::cost(len), other)?;
-                Value::PrimitiveList(super::typed::list::PrimitiveList::new(&mut self.lists, args[0], len)?)
+                if op == 212 {
+                    Value::List(self.lists.new_list(len)?)
+                } else {
+                    Value::PrimitiveList(super::typed::list::PrimitiveList::new(&mut self.lists, args[0], len)?)
+                }
             }
+            225 => machine_search(op, args)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
+            226..=235 => super::primitives::parse_value((op - 225) as u8, args)?,
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-new")))]
             0 => self.new_object(
                 match args[0] {
@@ -3090,6 +3092,10 @@ fn parse_float(input: &str) -> f64 {
 }
 
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+#[path = "json_encode.rs"]
+mod json_encode;
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 fn json_value(
     value: &Value,
     out: &mut String,
@@ -3116,14 +3122,7 @@ fn json_value(
                 out.push_str("null");
             }
         }
-        Value::Primitive(k, bits) => {
-            let v = bits.unpack(*k);
-            if v.kind <= 8 || v.float().is_finite() {
-                out.push_str(&v.display());
-            } else {
-                out.push_str("null");
-            }
-        }
+        Value::Primitive(k, bits) => json_encode::primitive(out, bits.unpack(*k)),
         Value::String(v) => super::json_string(out, v),
         // Acyclic by construction: no seen-set entry is needed.
         #[cfg(feature = "threading")]
@@ -3135,21 +3134,27 @@ fn json_value(
             }
             seen.push(id);
             out.push('{');
-            let mut first = true;
-            for key in keys(value)? {
-                let val = get(value, &key)?;
-                #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
-                if matches!(val,Value::Symbol(_)){continue;}
-                if matches!(val, Value::Undefined | Value::Callable(_)) {
-                    continue;
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            let encoded = json_encode::record(&o.borrow().properties, out, seen, depth)?;
+            #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
+            let encoded = false;
+            if !encoded {
+                let mut first = true;
+                for key in keys(value)? {
+                    let val = get(value, &key)?;
+                    #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
+                    if matches!(val,Value::Symbol(_)){continue;}
+                    if matches!(val, Value::Undefined | Value::Callable(_)) {
+                        continue;
+                    }
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    super::json_string(out, &key);
+                    out.push(':');
+                    json_value(&val, out, seen, depth + 1)?;
                 }
-                if !first {
-                    out.push(',');
-                }
-                first = false;
-                super::json_string(out, &key);
-                out.push(':');
-                json_value(&val, out, seen, depth + 1)?;
             }
             out.push('}');
             seen.pop();
@@ -3198,14 +3203,9 @@ impl<'a> JsonParser<'a> {
             pos: 0,
         }
     }
+    #[inline]
     fn space(&mut self) {
-        while self
-            .bytes
-            .get(self.pos)
-            .is_some_and(|v| matches!(v, b' ' | b'\t' | b'\n' | b'\r'))
-        {
-            self.pos += 1;
-        }
+        self.pos = crate::text::json_scan::space(self.bytes, self.pos);
     }
     fn take(&mut self, value: u8) -> bool {
         self.space();
@@ -3249,6 +3249,7 @@ impl<'a> JsonParser<'a> {
         let mut unpaired = false;
         let mut start = self.pos;
         loop {
+            self.pos = crate::text::json_scan::string_end(self.bytes, self.pos);
             let byte = *self.bytes.get(self.pos).ok_or("unterminated JSON string")?;
             if byte == b'"' || byte == b'\\' {
                 // Both delimiters are ASCII, so the chunk ends on a character
@@ -3465,24 +3466,33 @@ impl<'a> JsonParser<'a> {
                 if self.bytes[self.pos] == b'-' {
                     self.pos += 1;
                 }
-                // The common integer case fits an MCU word. Accumulate while
-                // scanning and avoid 64-bit multiply and a second pass.
+                use crate::text::json_scan::{digit_group, small_double, POW10};
                 let begin = self.pos;
-                let mut small = 0u32;
-                if self.bytes.get(self.pos) == Some(&b'0') {
-                    self.pos += 1;
+                let negative = begin != start;
+                // Leave a second leading digit for the parent delimiter
+                // check, matching the ordinary parser's diagnostic.
+                let (first, end) = if self.bytes.get(begin) == Some(&b'0') {
+                    (0, begin + 1)
                 } else {
-                    while let Some(&digit @ b'0'..=b'9') = self.bytes.get(self.pos) {
-                        small = small.wrapping_mul(10).wrapping_add(u32::from(digit - b'0'));
+                    digit_group(self.bytes, begin)
+                };
+                if begin == end { return Err("invalid JSON number".into()); }
+                self.pos = end;
+                if end - begin == 9 && self.bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                    let (second, tail) = digit_group(self.bytes, end);
+                    self.pos = tail;
+                    if !matches!(self.bytes.get(tail), Some(b'0'..=b'9' | b'.' | b'e' | b'E')) {
+                        let n = u64::from(first) * u64::from(POW10[tail - end]) + u64::from(second);
+                        // The combined value is exact in u64 for up to 18 digits.
+                        // Convert only once, including values on either side of 2^53.
+                        let magnitude = n as f64;
+                        return Ok(Value::Number(if negative { -magnitude } else { magnitude }));
+                    }
+                    while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
                         self.pos += 1;
                     }
-                    if begin == self.pos {
-                        return Err("invalid JSON number".into());
-                    }
-                }
-                if self.pos - begin <= 9 && !matches!(self.bytes.get(self.pos), Some(b'.' | b'e' | b'E')) {
-                    let magnitude = f64::from(small);
-                    return Ok(Value::Number(if begin != start { -magnitude } else { magnitude }));
+                } else if !matches!(self.bytes.get(end), Some(b'.' | b'e' | b'E')) {
+                    return Ok(Value::Number(small_double(first, 0, negative)));
                 }
                 if self.bytes.get(self.pos) == Some(&b'.') {
                     self.pos += 1;
@@ -3514,17 +3524,6 @@ impl<'a> JsonParser<'a> {
                     if begin == self.pos {
                         return Err("invalid JSON exponent".into());
                     }
-                }
-                // Integers of at most 15 digits are exact doubles; summing their
-                // digits gives the same value as decimal parsing, including -0.
-                let negative = self.bytes[start] == b'-';
-                let digits = &self.bytes[start + usize::from(negative)..self.pos];
-                if digits.len() <= 15 && digits.iter().all(u8::is_ascii_digit) {
-                    let magnitude = digits
-                        .iter()
-                        .fold(0u64, |sum, digit| sum * 10 + u64::from(digit - b'0'))
-                        as f64;
-                    return Ok(Value::Number(if negative { -magnitude } else { magnitude }));
                 }
                 let text = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid JSON number")?;

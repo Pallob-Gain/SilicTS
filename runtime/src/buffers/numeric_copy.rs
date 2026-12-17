@@ -1,4 +1,4 @@
-// SilicTS UVM39 typed view stores and numeric copies. Project license not selected.
+// SilicTS UVM40 typed view stores and numeric copies. Project license not selected.
 use super::{
     constructor_kind, element_length, indexed_position,
     numeric::{element_kind, word},

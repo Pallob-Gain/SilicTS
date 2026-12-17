@@ -1,8 +1,11 @@
 // SilicTS machine numeric bytecode rules. Project license not selected.
-// UVM39 machine instruction result rules.
+// UVM40 machine instruction result rules.
 import { OP, REP, writes } from './opcodes.mjs';
 
 export { CURRENT_PACKAGE_VERSION as MACHINE_PACKAGE_VERSION } from './opcodes.mjs';
+
+// Only u16 register/signature table entries may carry a layout index.
+export const RECORD_REP = 0x8000;
 
 // Selector numbers 0..15 retain their UVM24 meaning. Kind 0 is the
 // binary64 scalar tag. Kind 10 exists only in element and field layouts.
@@ -29,14 +32,14 @@ export function checkMachineInputs({ constants, functions }) {
 		const kind = value?.primitive;
 		if (kind === undefined) continue;
 		if (!Number.isInteger(kind) || kind < 1 || kind > 9)
-			throw new Error('Invalid UVM39 primitive constant kind. Use 1 through 9 or Number for f64');
+			throw new Error('Invalid UVM40 primitive constant kind. Use 1 through 9 or Number for f64');
 	}
 	for (const [id, fn] of functions.entries()) {
 		const count = Math.max(fn.registers, 1);
 		for (const [pc, instruction] of fn.instructions.entries())
 			for (const slot of writes(instruction))
 				if (!Number.isInteger(slot) || slot < 0 || slot >= count)
-					throw new Error('Invalid UVM39 destination in function ' + id + ' at ' + pc);
+					throw new Error('Invalid UVM40 destination in function ' + id + ' at ' + pc);
 	}
 }
 
@@ -46,7 +49,7 @@ function primitiveResult(c) {
 	if (kind > 9 || op > M.POW || (unaryMachineOp(op) && c >>> 16) ||
 		(op >= M.FLOOR && kind !== 0 && kind !== 9) ||
 		(integerOnly && !integer(scalarRep(kind))))
-		throw new Error('Invalid UVM39 primitive instruction');
+		throw new Error('Invalid UVM40 primitive instruction');
 	if ((op >= M.EQ && op <= M.LE) || op === M.FITS || (op >= M.MIXED_EQ && op <= M.MIXED_LE)) return REP.BOOL;
 	return scalarRep(kind);
 }
@@ -119,7 +122,7 @@ function validView(b, c, reps) {
 // must match the declared storage kind unless that field is traced (13).
 function validField(op, a, b, c, reps) {
 	const kind = c >>> 16;
-	if (kind < 1 || kind > 13 || reps[b] !== REP.DYN) return false;
+	if (kind < 1 || kind > 13 || reps[b] !== REP.DYN && reps[b] < RECORD_REP) return false;
 	if (op === OP.FIELD_GET) return true;
 	if (kind === 13 || reps[a] === REP.DYN) return true;
 	const want = kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : storageRep(kind);
@@ -141,6 +144,6 @@ export function checkMachineOperands(code, reps, id) {
 			case OP.FIELD_GET: case OP.FIELD_SET: valid = reg(b) && reg(a) && validField(op, a, b, c, reps); break;
 			default: continue;
 		}
-		if (!valid) throw new Error(`UVM39 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`);
+		if (!valid) throw new Error(`UVM40 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`);
 	}
 }

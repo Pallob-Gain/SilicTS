@@ -1,4 +1,5 @@
 // SilicTS reusable source-library examples. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -26,7 +27,7 @@ before(() => { mkdirSync(output, { recursive: true }); directory = mkdtempSync(j
 after(() => { if (directory) { assert.equal(dirname(resolve(directory)), output); rmSync(directory, { recursive: true, force: true }); } });
 function compile(source) {
 	const binary = compileSource(source, { fileName: join(directory, 'main.ts'), files, target: 'desktop' });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const input = join(directory, `${sequence++}.uvm`); writeFileSync(input, binary); return input;
 }
 function execute(input, commands = [], executable = runtime, native = false) {

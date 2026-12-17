@@ -14,8 +14,8 @@ const scalar = `
 		function increment(value:u32):u32 { return value + u32(1); }
 		function wide(value:u64):u64 { return value + u64('9007199254740993'); }
 		function rounded(value:f32):f32 { return (value + f32(1)) - value; }
-		function twice(value:number):number { return value * 2; }
-		function positive(value:number):boolean { return value > 0; }
+		function twice(value:int):int { return value * 2; }
+		function positive(value:int):boolean { return value > 0; }
 		let sum:u32=0;
 		for(let i:u32=0;i<u32(20);i++){sum+=directIncrement(i);}
 		console.log('direct',sum,wide(u64(2)),rounded(f32(16777216)));
@@ -26,9 +26,9 @@ const scalar = `
 		const wideValues:u64[]=[u64(0),u64(1)];
 		console.log('wide map',wideValues.map(wide).join(','));
 		console.log('done');`;
-const dynamicSource = `function append(value:string|number):string|number{if(typeof value==='string')return value+1;return value+1;}
+const dynamicSource = `function append(value:string|int):string|int{if(typeof value==='string')return value+1;return value+1;}
 function narrow(value:u8):u8{return value+u8(1);}
-const mixed:(string|number)[]=['x',2];console.log('dynamic',mixed.map(append).join(','));
+const mixed:(string|int)[]=['x',2];console.log('dynamic',mixed.map(append).join(','));
 const valid:u8[]=[u8(254)];console.log('typed',valid.map(narrow).join(','));
 const wrapped:u8[]=[u8(255)];console.log('wrapped',wrapped.map(narrow).join(','));`;
 const mapSource = `
@@ -36,7 +36,7 @@ const mapSource = `
 			let count=0;
 			const mapped=source.map((value,index,array)=>{count++;array.push(10);if(index===0&&array.length>2)array[2]=9;return value+index;});
 			console.log('dense',mapped.length,1 in mapped,mapped.join(','),count,source.length);
-			function withReceiver(this:{offset:number}, value:number){return this.offset+value;}
+			function withReceiver(this:{offset:int}, value:int){return this.offset+value;}
 			console.log('receiver',[1,2].map(withReceiver,{offset:10}).join(','));
 			try{[1,2,3].map(value=>{if(value===2)throw new Error('stop');console.log('visit',value);return value;});}
 			catch(error){console.log('caught',error.message);}finally{console.log('finally');}
@@ -44,15 +44,15 @@ const mapSource = `
 const budgetSource = `function direct(value:u8):u8{return value+u8(1);}function inc(value:u8):u8{return value+u8(1);}console.log(direct(u8(5)));console.log([u8(8)].map(inc).join(','));`;
 const stackSource = `
 			function leaf(value:u32):u32{return value+u32(1);}
-			function descend(depth:number,value:u32):u32 {if(depth===0)return leaf(value);return descend(depth-1,value);}
+			function descend(depth:int,value:u32):u32 {if(depth===0)return leaf(value);return descend(depth-1,value);}
 			console.log(descend(29,u32(0)));console.log(descend(30,u32(0)));`;
 
 const additionSource = `
-			function add(a:number,b:number):number{return a+b;}
-			function sum3(a:number,b:number,c:number):number{return a+b+c;}
-			function same(a:number,b:number):boolean{return a===b;}
-			function run():number{let total=0;for(let i=0;i<20;i++){total=add(total,i);total=sum3(total,i,1);}return total;}
-			function count():number{let equal=0;for(let i=0;i<20;i++){if(same(i,3)){equal++;}}return equal;}
+			function add(a:int,b:int):int{return a+b;}
+			function sum3(a:int,b:int,c:int):int{return a+b+c;}
+			function same(a:int,b:int):boolean{return a===b;}
+			function run():int{let total=0;for(let i=0;i<20;i++){total=add(total,i);total=sum3(total,i,1);}return total;}
+			function count():int{let equal=0;for(let i=0;i<20;i++){if(same(i,3)){equal++;}}return equal;}
 			console.log('numbers',run(),count());
 			console.log('map',[1,2,3].map(value=>add(value,1)).join(','));`;
 
@@ -137,15 +137,15 @@ test('native scalar calls preserve direct, dynamic and Array.map semantics', {
 	});
 	await t.test('nested scalar branches charge only the calls and paths actually executed', async () => {
 		const source = `
-			function inc(n:number):number { return n+1; }
-			function choose(b:boolean,n:number):number { if(b) return inc(n); return n; }
-			function adjust(b:boolean,n:number):number { return choose(b,n)*2; }
-			function calc(a:boolean,b:boolean,n:number):number {
+			function inc(n:int):int { return n+1; }
+			function choose(b:boolean,n:int):int { if(b) return inc(n); return n; }
+			function adjust(b:boolean,n:int):int { return choose(b,n)*2; }
+			function calc(a:boolean,b:boolean,n:int):int {
 				if(a) return adjust(b,n)+inc(n);
 				return choose(b,n);
 			}
 			console.log(calc(false,false,2),calc(false,true,2),calc(true,false,2),calc(true,true,2));`;
-		const fixed = await compile(source, '2', { packageVersion: 38, fixedShape: true });
+		const fixed = await compile(source, '2', { packageVersion: 40, fixedShape: true });
 		assert.deepEqual(equal(fixed).logs, ['2 3 7 9']);
 		const ir = readFileSync(fixed.ir, 'utf8');
 		const bodies = [...ir.matchAll(/define internal [^\n]* @uvm_aot_scalar_kernel_\d+\([^\n]*ptr %pending\)[^{]*\{([\s\S]*?)\n\}/g)];
@@ -154,21 +154,21 @@ test('native scalar calls preserve direct, dynamic and Array.map semantics', {
 			assert.match(body, /call .*@uvm_aot_scalar_kernel_/);
 			assert.doesNotMatch(body, /@uvm_aot_(?:prepare_call|finish_call|set_number|move)\(/);
 		}
-		const budgeted = await compile(source, '2', { packageVersion: 38 });
+		const budgeted = await compile(source, '2', { packageVersion: 40 });
 		const total = equal(budgeted).metrics.instructions;
 		for (const budget of [1, Math.floor(total/2), total-1, total, total+1])
 			equal(budgeted, ['--budget', String(budget)]);
 	});
 	await t.test('conditional native calls can return on a shallow path at the stack limit', async () => {
 		const app = await compile(`
-			function inc(n:number):number { return n+1; }
-			function choose(b:boolean,n:number):number { if(b) return inc(n); return n; }
-			function descend(count:number,b:boolean,n:number):number {
+			function inc(n:int):int { return n+1; }
+			function choose(b:boolean,n:int):int { if(b) return inc(n); return n; }
+			function descend(count:int,b:boolean,n:int):int {
 				if(count===0) { const offset=n*2; return choose(b,n)+offset; }
 				return descend(count-1,b,n);
 			}
 			if(descend(29,false,3)!==9) throw new Error('shallow arm failed');
-			console.log(descend(29,true,3));`, '2', { packageVersion: 38, fixedShape: true });
+			console.log(descend(29,true,3));`, '2', { packageVersion: 40, fixedShape: true });
 		const snapshot = equal(app);
 		assert.equal(snapshot.faulted, true);
 		assert.equal(snapshot.failure.function, 'choose');
@@ -210,8 +210,8 @@ test('native-call source rejects implicit numeric conversions, top types and spa
 
 test('strict numeric kernels reject string callers instead of relying on runtime guards', () => {
 	for (const source of [
-		'function add(a:number,b:number):number{return a+b;}console.log(add("x",1));',
-		'function sum3(a:number,b:number,c:number):number{return a+b+c;}console.log(sum3("x",1,2));',
-		'function same(a:number,b:number):boolean{return a===b;}console.log(same("x","y"));',
-	]) assert.throws(() => compileSource(source, {target: 'desktop'}), /[Aa]rgument|assignable|number|[Ss]calar/);
+		'function add(a:int,b:int):int{return a+b;}console.log(add("x",1));',
+		'function sum3(a:int,b:int,c:int):int{return a+b+c;}console.log(sum3("x",1,2));',
+		'function same(a:int,b:int):boolean{return a===b;}console.log(same("x","y"));',
+	]) assert.throws(() => compileSource(source, {target: 'desktop'}), /[Aa]rgument|assignable|int|[Ss]calar/);
 });

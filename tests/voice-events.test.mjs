@@ -65,7 +65,7 @@ test('offline voice events use typed control messages and preserve direct and ov
 		console.log('refused', refused.ended, refused.reason);
 		console.log('done');
 	`;
-	const binary = compileSource(source, { fileName: 'voice-events.ts', packageVersion: 38 });
+	const binary = compileSource(source, { fileName: 'voice-events.ts' });
 	const dir = await mkdtemp(join(tmpdir(), 'silicts-voice-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'events.uvm');

@@ -4247,3 +4247,10 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Reuse the source checker for the selected entry and imports in the local TypeScript plugin. Include VS Code configuration, an extension manifest and regression coverage.
 - Host tools only. Verification of the combined changes is deferred until after implementation.
+
+### UVM40 and native execution integration checkpoint (2026-12-16)
+
+- Emitted and independently verified descriptor provenance and discarded immediate results in UVM40. Kept dynamic receivers, mutable aliases and possible exceptions on checked paths.
+- Added numeric and view lowering, local records and compact ordered storage, scalar async entries, continuation and FIFO changes, JSON scanning and encoding, immutable image data and native helper reports. Retained the system heap.
+- Added physical lifetime checks, per-type collector analysis and a separate instrumented D7 audit. Production borrowing remains disabled pending the safety and parity checks.
+- This is a local implementation checkpoint. Host compilation and the first focused checks exposed fixture and verification issues. Further focused fixes, the final integrated suite and the paired hardware run are pending. No device results are claimed here.

@@ -8,9 +8,9 @@ import { compareTyped } from './typed-executors.mjs';
 
 const source = `
 class Entry {
-	constructor(public code: number, public label: string) {}
+	constructor(public code: int, public label: string) {}
 }
-function entry(code: number) { return new Entry(code, 'a'); }
+function entry(code: int) { return new Entry(code, 'a'); }
 function consume(item: Entry) {
 	const prev = item.label;
 	item.label = 'ab';
@@ -22,7 +22,7 @@ console.log(mixed);
 `;
 
 function emitted(text) {
-	const { binary, sourceMap } = compileSourceArtifact(text, { fileName: 'temporary.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(text, { fileName: 'temporary.ts', packageVersion: 40 });
 	const code = sourceMap.functions.flatMap(f => {
 		const start = instructionOffset(binary, f.id);
 		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + 8 * i]);
@@ -53,27 +53,27 @@ test('observable initialization, shared callers, escapes and extra effects keep 
 });
 
 test('scalar erasure preserves evaluation, overwritten values and UTF-16 on both executors', t => {
-	const dynamic = source.replace('entry(code: number)', 'entry(code: number, text: string)')
+	const dynamic = source.replace('entry(code: int)', 'entry(code: int, text: string)')
 		.replace("new Entry(code, 'a')", 'new Entry(code, text)')
 		.replace('entry(j)', "entry(j, (j & 1) === 0 ? 'a' : '😀')");
 	assert.deepEqual(emitted(dynamic).names, ['startup']);
 	const effects = `
-		class Part { constructor(public amount:number, public label:string) {} }
+		class Part { constructor(public amount:int, public label:string) {} }
 		function take(p: Part) {
 			const before = p.amount;
 			p.amount = p.amount + 1;
 			return before * p.amount + p.label.length;
 		}
-		function next(i:number) { console.log('next', i); return i; }
-		function readName(i:number) { console.log('name', i); return 'a'; }
+		function next(i:int) { console.log('next', i); return i; }
+		function readName(i:int) { console.log('name', i); return 'a'; }
 		for (let i = 0; i < 2; ++i) console.log(take(new Part(next(i), readName(i))));
 	`;
 	return compareTyped(t, dynamic + effects, ['608', 'next 0', 'name 0', '1', 'next 1', 'name 1', '3'], () => {});
 });
 
 const staged = `
-class Tick { constructor(public code:number, public label:string) {} }
-function pack(code:number,label:string) { return new Tick(code,label); }
+class Tick { constructor(public code:int, public label:string) {} }
+function pack(code:int,label:string) { return new Tick(code,label); }
 function take(item:Tick) {
 	const alias=item;
 	const old=alias.label;
@@ -81,7 +81,7 @@ function take(item:Tick) {
 	alias.code=alias.code+2;
 	return old.length*100 + item.code*10 + alias.label.length;
 }
-function nameFor(i:number) {
+function nameFor(i:int) {
 	console.log('input',i);
 	return i%2===0 ? '😀' : 'x';
 }
@@ -99,7 +99,7 @@ for(let i=0;i<3;++i) {
 console.log(total);
 `;
 const literal = staged
-	.replace('class Tick { constructor(public code:number, public label:string) {} }', 'interface Tick { code:number; label:string; }')
+	.replace('class Tick { constructor(public code:int, public label:string) {} }', 'interface Tick { code:int; label:string; }')
 	.replace('return new Tick(code,label);', 'return {code,label};');
 
 test('local const aliases preserve the original input slots for mixed factories and constructors', () => {
@@ -150,7 +150,7 @@ test('a factory entered before its class keeps the original initialization error
 });
 
 test('a later factory argument cannot change the earlier value snapshot', t => {
-	const text = source.replace('entry(code: number)', 'entry(code: number, label: string)')
+	const text = source.replace('entry(code: int)', 'entry(code: int, label: string)')
 		.replace("new Entry(code, 'a')", 'new Entry(code, label)')
 		.replace('let mixed = 0;', 'let mixed = 0; let cursor = 0;')
 		.replace('entry(j)', "entry(cursor, (++cursor & 1) === 0 ? 'a' : 'bc')");

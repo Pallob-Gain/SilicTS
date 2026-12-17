@@ -10,7 +10,7 @@ import { compareTyped } from './typed-executors.mjs';
 
 function inspect(source) {
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'class-native.ts', packageVersion: 38,
+		fileName: 'class-native.ts', packageVersion: 40,
 	});
 	const body = name => {
 		const start = instructionOffset(binary, functions.find(f => f.name === name).id);
@@ -32,7 +32,7 @@ class BaseMeter {
 class Voltage extends BaseMeter {}
 class Current extends BaseMeter {}
 class Alternate extends BaseMeter { override read() { return 'other'; } }
-function meter(kind:number):BaseMeter {
+function meter(kind:int):BaseMeter {
 	console.log('make',kind);
 	if (kind < 0) throw new Error('invalid');
 	if (kind === 0) return new Voltage('voltage');
@@ -44,7 +44,7 @@ function mixedFactory(flag:boolean):BaseMeter {
 	if (flag) return item;
 	return new Alternate('alternate');
 }
-function direct(kind:number) { return meter(kind).read(); }
+function direct(kind:int) { return meter(kind).read(); }
 function dynamic(flag:boolean) { return mixedFactory(flag).read(); }
 console.log(direct(0),direct(1),dynamic(true),dynamic(false));
 try { direct(-1); } catch (e) { console.log('caught'); }
@@ -67,7 +67,7 @@ class Sensor { read() { return 'base'; } }
 class A extends Sensor {}
 class B extends Sensor {}
 class C extends Sensor { override read() { return 'override'; } }
-function selectSensor(i:number):Sensor {
+function selectSensor(i:int):Sensor {
 	switch (i) {
 		case 0: case 1: return new A();
 		case 2: break;
@@ -75,15 +75,15 @@ function selectSensor(i:number):Sensor {
 	}
 	return new B();
 }
-function shared(i:number) { return selectSensor(i).read(); }
-function withBreak(i:number):Sensor {
+function shared(i:int) { return selectSensor(i).read(); }
+function withBreak(i:int):Sensor {
 	switch (i) {
 		case 0: if (i === 0) break;
 		default: return new A();
 	}
 	return new C();
 }
-function uncertain(i:number) { return withBreak(i).read(); }
+function uncertain(i:int) { return withBreak(i).read(); }
 function guarded(sensor:Sensor) {
 	if (!(sensor instanceof C)) return sensor.read();
 	return sensor.read();
@@ -117,25 +117,25 @@ test('switch exits, early returns and short-circuit guards prove direct receiver
 
 const taggedFactories = `
 class BaseTag {
-	constructor(public v: number) {}
-	read(n: number) { return this.v + n; }
+	constructor(public v: int) {}
+	read(n: int) { return this.v + n; }
 	get level() { return this.v; }
-	set level(n: number) { this.v = n; }
+	set level(n: int) { this.v = n; }
 }
 class GroupTag extends BaseTag {}
 class LeafTag extends GroupTag {
-	override read(n: number) { return this.v * n; }
+	override read(n: int) { return this.v * n; }
 	override get level() { return this.v + 1; }
-	override set level(n: number) { this.v = n + 1; }
+	override set level(n: int) { this.v = n + 1; }
 }
 class TwinTag extends BaseTag {}
-function makeTag(i: number): BaseTag {
+function makeTag(i: int): BaseTag {
 	if (i === 0) return new BaseTag(10);
 	if (i === 1) return new GroupTag(20);
 	if (i === 2) return new LeafTag(30);
 	return new TwinTag(40);
 }
-function useTag(i: number) {
+function useTag(i: int) {
 	const value = makeTag(i);
 	value.level = value.level + 2;
 	return (value instanceof GroupTag ? 1000 : 0) + (value instanceof LeafTag ? 500 : 0) + value.read(2);
@@ -168,24 +168,24 @@ test('factory results retain their most-derived slot with or without a class gua
 test('numeric setters and mutating methods update the same owner through inherited aliases', async t => {
 	const source = `
 		class Meter {
-			constructor(public n:number) {}
-			set value(v:number) { this.n = v + 1; }
+			constructor(public n:int) {}
+			set value(v:int) { this.n = v + 1; }
 			get value(){ return this.n * 2; }
-			add(d:number){ this.n += d; return this.n; }
+			add(d:int){ this.n += d; return this.n; }
 		}
 		class Offset extends Meter {
-			override set value(v:number) { this.n = v * 3; }
+			override set value(v:int) { this.n = v * 3; }
 			override get value(){ return this.n + 10; }
-			override add(d:number){this.n -= d; return this.n;}
+			override add(d:int){this.n -= d; return this.n;}
 		}
 		class Next extends Offset {}
 		class Other extends Meter {}
-		function make(i:number):Meter{
+		function make(i:int):Meter{
 			if (i===1) return new Offset(6);
 			if (i===2) return new Next(7);
 			return new Other(8);
 		}
-		function edit(a:Meter,v:number){
+		function edit(a:Meter,v:int){
 			const alias=a;
 			a.value = v;
 			const before=alias.value;
@@ -207,17 +207,17 @@ test('numeric setters and mutating methods update the same owner through inherit
 test('mutating overrides keep different fields, postfix values and observable effects', async t => {
 	const source = `
 		class A {
-			constructor(public x:number, public y:number) {}
-			set n(v:number) { this.x = v; }
+			constructor(public x:int, public y:int) {}
+			set n(v:int) { this.x = v; }
 			step() { return ++this.x; }
 			before() { return this.x++; }
 		}
 		class B extends A {
-			override set n(v:number) { this.y = v; }
+			override set n(v:int) { this.y = v; }
 			override step() { return --this.y; }
 			override before() { console.log('effect');return this.y++; }
 		}
-		function update(a:A,v:number) {
+		function update(a:A,v:int) {
 			a.n=v;
 			const result=a.step();
 			return result * 100 + a.x * 10 + a.y;
@@ -424,8 +424,8 @@ test('a proven primitive index does not invalidate unrelated guarded method call
 	assert.deepEqual(targets('readSensor').filter(name => name.endsWith('_read')), ['Sensor_read', 'Digital_read']);
 	assert.ok(!body('readSensor').some(i => i.op === OP.INVOKE_METHOD));
 	const open = inspect(indexedReceivers + `
-		function put(table: Record<string, number>, key: string) { table[key] = 1; }
-		const table: Record<string, number> = {};
+		function put(table: Record<string, int>, key: string) { table[key] = 1; }
+		const table: Record<string, int> = {};
 		put(table, 'value');
 	`);
 	assert.ok(open.body('readSensor').some(i => i.op === OP.INVOKE_METHOD));
@@ -445,11 +445,11 @@ test('numeric property names remain checked through forwarding helpers', () => {
 });
 
 const mixed = `
-class Sample {label='idle'; constructor(public x:number, public values:number[]){}}
+class Sample {label='idle'; constructor(public x:int, public values:int[]){}}
 class Meter {
-	constructor(public label:string, public n:number, public payload:number[]){}
+	constructor(public label:string, public n:int, public payload:int[]){}
 }
-function update(input:number[]){
+function update(input:int[]){
 	const sample=new Sample(1,input);
 	const old=sample.values;
 	sample.values=[4];
@@ -472,12 +472,12 @@ function get(){return device.payload;}
 console.log(bump(),show(),get()===original);
 
 class Packet {
-	constructor(public id:number, public text:string){}
+	constructor(public id:int, public text:string){}
 }
 class Reply extends Packet {
-	constructor(id:number, text:string, public extra:number[]){super(id,text);}
+	constructor(id:int, text:string, public extra:int[]){super(id,text);}
 }
-function create(items:number[]){return new Reply(7,'ok',items);}
+function create(items:int[]){return new Reply(7,'ok',items);}
 const items=[1];
 const reply=create(items);
 items[0]=3;
@@ -499,8 +499,8 @@ test('mixed classes retain managed identities and pass one module instance throu
 
 test('mixed class construction uses wide bodies and leaves reference-only data in ordinary storage', () => {
 	const { body } = inspect(`
-		class Big {constructor(public one:number,public two:number,public three:number,public four:number,public five:number,public name:string){}}
-		class Many {constructor(public one:number,public a:string,public b:string,public c:string){}}
+		class Big {constructor(public one:int,public two:int,public three:int,public four:int,public five:int,public name:string){}}
+		class Many {constructor(public one:int,public a:string,public b:string,public c:string){}}
 		class TextOnly {constructor(public a:string,public b:string){}}
 		function big(){return new Big(1,2,3,4,5,'big');}
 		function many(){return new Many(1,'a','b','c');}
@@ -511,11 +511,11 @@ test('mixed class construction uses wide bodies and leaves reference-only data i
 });
 
 const dispatch = `
-interface Read {v:number; apply(n:number):number;}
-class Base {v=1; apply(n:number){return n+this.v;}}
-class Child extends Base {override apply(n:number){return n+this.v+3;}}
+interface Read {v:int; apply(n:int):int;}
+class Base {v=1; apply(n:int){return n+this.v;}}
+class Child extends Base {override apply(n:int){return n+this.v+3;}}
 class Leaf extends Child {}
-function run(input:Read,n:number){
+function run(input:Read,n:int){
 	const item=input;
 	let sum=0;
 	for(let i=0;i<n;i++)sum+=item.apply(i);
@@ -527,11 +527,11 @@ function invoke(flag:boolean){
 	return run(x,2)+run(flag?new Leaf():new Base(),2);
 }
 console.log(invoke(true),invoke(false),run(new Base(),2));
-class Step {run(n:number){return n+1;}}
-class Twice extends Step {override run(n:number){return n*2;}}
+class Step {run(n:int){return n+1;}}
+class Twice extends Step {override run(n:int){return n*2;}}
 class Also extends Twice {}
-class Minus extends Step {override run(n:number){return n-3;}}
-function apply(times:number){
+class Minus extends Step {override run(n:int){return n-3;}}
+function apply(times:int){
 	let op:Step=new Step();
 	let n=0;
 	for(let i=0;i<times;i++){
@@ -545,11 +545,11 @@ console.log(apply(2),apply(3),apply(4),apply(5));
 class Block {
 	x=1;
 	get count(){return this.x;}
-	set count(n:number){this.x=n;}
+	set count(n:int){this.x=n;}
 }
 class Other extends Block {
 	override get count(){return this.x*2;}
-	override set count(n:number){this.x=n*3;}
+	override set count(n:int){this.x=n*3;}
 }
 function twice(flag:boolean){
 	let current=new Block();
@@ -591,7 +591,7 @@ test('unknown writes, destructuring, captures and exceptions cannot leave a stal
 });
 
 const persistent = `
-class Gauge {constructor(public value:number, public label:string){}}
+class Gauge {constructor(public value:int, public label:string){}}
 const gauge = new Gauge(7, 'rpm');
 const meter = { total: 4, label: 'idle', samples: [2] };
 function currentLabel(){
@@ -625,7 +625,7 @@ test('persistent receivers pass through const chains and trace mixed single-scal
 
 test('escaping callbacks copy a stable receiver while escaping objects keep checked access', () => {
 	const { body } = inspect(`
-		class Gauge {constructor(public value:number){}}
+		class Gauge {constructor(public value:int){}}
 		const shared=new Gauge(1), state={total:1, label:'a'};
 		function capture(){const first=shared; const next=first; return () => next.value++;}
 		function get(){const first=state; const next=first;next.total++;return next;}
@@ -638,9 +638,9 @@ test('escaping callbacks copy a stable receiver while escaping objects keep chec
 
 const stableAliases = `
 class Pair {
-	constructor(public n:number,public name:string, public data:number[]){}
+	constructor(public n:int,public name:string, public data:int[]){}
 }
-function local(data:number[]) {
+function local(data:int[]) {
 	let p=new Pair(5,'live',data);
 	const first=p;
 	let next=first;
@@ -689,11 +689,11 @@ const get=captured();
 console.log(plain(),replaced(),get(),get(),sameReference(),tick(),tick());
 
 class BaseOp {
-	constructor(public x:number) {}
-	read(n:number){return this.x+n;}
+	constructor(public x:int) {}
+	read(n:int){return this.x+n;}
 }
 class SameOp extends BaseOp {}
-class OtherOp extends BaseOp { override read(n:number){return this.x*n;} }
+class OtherOp extends BaseOp { override read(n:int){return this.x*n;} }
 function shared(flag:boolean) {
 	let item=new BaseOp(3);
 	if(flag)item=new SameOp(5);
@@ -748,11 +748,11 @@ test('stable aliases preserve shared mutation, identity, replacement snapshots a
 });
 
 const remapped = `
-class LeftOp { calc(n:number){return n+10;} }
-class MidOp extends LeftOp { override calc(n:number){return n+20;} }
-class RightOp extends LeftOp { override calc(n:number){return n+30;} }
-function readOne(item:LeftOp,n:number){const result=item.calc(n); return result+1;}
-function readTwo(item:LeftOp,n:number){const result=item.calc(n); return result+2;}
+class LeftOp { calc(n:int){return n+10;} }
+class MidOp extends LeftOp { override calc(n:int){return n+20;} }
+class RightOp extends LeftOp { override calc(n:int){return n+30;} }
+function readOne(item:LeftOp,n:int){const result=item.calc(n); return result+1;}
+function readTwo(item:LeftOp,n:int){const result=item.calc(n); return result+2;}
 console.log(readOne(new RightOp(),3),readTwo(new MidOp(),3));
 function branches(flag:boolean){
 	const item=flag?new LeftOp():new MidOp();
@@ -760,11 +760,11 @@ function branches(flag:boolean){
 	flag=!flag;
 	return original+readOne(item,1)+readTwo(item,2);
 }
-function reverse(k:number){
+function reverse(k:int){
 	const item=k===0?new MidOp():k===1?new RightOp():new LeftOp();
 	return readOne(item,k);
 }
-function repeated(k:number){
+function repeated(k:int){
 	return readOne(k===0?new LeftOp():k===1?new MidOp():new LeftOp(),k);
 }
 console.log(branches(true),branches(false),reverse(0),reverse(1),reverse(2),repeated(0),repeated(1),repeated(2));
@@ -810,12 +810,12 @@ test('twelve distinct assigned overrides project once or share a window when ide
 
 const replacement = `
 class Probe {
-	constructor(public x: number) {}
-	read(k: number) { return (this.x + k) * 2; }
+	constructor(public x: int) {}
+	read(k: int) { return (this.x + k) * 2; }
 	get bias() { return this.x; }
 }
 class Adjusted extends Probe {
-	override read(k: number) { return (this.x + k) * 3; }
+	override read(k: int) { return (this.x + k) * 3; }
 	override get bias() { return this.x + 5; }
 }
 function change() {
@@ -829,7 +829,7 @@ function change() {
 	return sum;
 }
 class Identity {
-	constructor(public origin: number) {}
+	constructor(public origin: int) {}
 	read() { return this.origin; }
 }
 class Shift extends Identity { override read() { return this.origin + 2; } }
@@ -852,10 +852,10 @@ function alias() {
 	other.x = 13;
 	return p.read(1);
 }
-class Increase { read(n:number) { return n + 3; } }
-class Scale extends Increase { override read(n:number) { return n * 2; } }
-class Decrease extends Increase { override read(n:number) { return n - 5; } }
-function branches(index: number) {
+class Increase { read(n:int) { return n + 3; } }
+class Scale extends Increase { override read(n:int) { return n * 2; } }
+class Decrease extends Increase { override read(n:int) { return n - 5; } }
+function branches(index: int) {
 	const r = index++ === 0 ? new Probe(9) : index++ === 2 ? new Adjusted(7) : new Probe(3);
 	return r.read(2) + index;
 }
@@ -889,7 +889,7 @@ test('projected methods keep replacements, getter selection, signed zero and exa
 
 test('structural views cannot hide incompatible scalar returns or parameters', () => {
 	assert.throws(() => inspect(`
-		interface Reading { readonly size: number; read(): number }
+		interface Reading { readonly size: int; read(): int }
 		class ByteReading {
 			constructor(public value: u8) {}
 			get size(): u8 { return this.value; }
@@ -902,8 +902,8 @@ test('structural views cannot hide incompatible scalar returns or parameters', (
 		console.log(exposed());
 	`), /native numeric kinds are disjoint/);
 	assert.throws(() => inspect(`
-		interface ByteInput { accept(n: u8): number }
-		class Plain { accept(n: number) { return n + 1; } }
+		interface ByteInput { accept(n: u8): int }
+		class Plain { accept(n: int) { return n + 1; } }
 		function contextual() {
 			const view: ByteInput = new Plain();
 			const x = 2;
@@ -916,8 +916,8 @@ test('structural views cannot hide incompatible scalar returns or parameters', (
 test('structural setter writes through a wrapper keep their observable effect', () => {
 	const { body } = inspect(`
 		class WithSetter {
-			get n(): number { return 1; }
-			set n(x: number) { console.log(x); }
+			get n(): int { return 1; }
+			set n(x: int) { console.log(x); }
 		}
 		function write() {
 			const view = new WithSetter();
@@ -933,22 +933,22 @@ const wide = `
 class Family {
 	n = 1;
 	get score() { return this.n; }
-	set score(value:number) { this.n = value; }
-	read(a:number,b:number,c:number) { return -1; }
+	set score(value:int) { this.n = value; }
+	read(a:int,b:int,c:int) { return -1; }
 }
 class OtherFamily extends Family {
 	override get score() { return this.n + 1; }
-	override set score(value:number) { this.n = value * 2; }
+	override set score(value:int) { this.n = value * 2; }
 }
 ${family.map(i => `class V${i} extends ${i % 2 ? 'OtherFamily' : 'Family'} {
-	override read(a:number,b:number,c:number) { return 100*a + 10*b + c + ${i}${i % 2 ? ' + this.n' : ''}; }
+	override read(a:int,b:int,c:int) { return 100*a + 10*b + c + ${i}${i % 2 ? ' + this.n' : ''}; }
 }`).join('\n')}
 function consumeFamily(item:Family) {
 	let state=1;
 	const result = item.read(state++, state++, state++);
 	return result*10+state;
 }
-function exerciseFamily(k:number) {
+function exerciseFamily(k:int) {
 	const item = ${family.slice(0,-1).map(i => `k===${i} ? new V${i}() : `).join('')}new V15();
 	item.score += 1;
 	return consumeFamily(item);
@@ -977,10 +977,10 @@ const many = (() => {
 	const calls = Array.from({ length: 17 }, (_, i) => `consumeWide(new W${i}())`).join(',');
 	const stores = Array.from({ length: 16 }, (_, i) => `if(k===${i+1}) item=new W${i+1}();`).join('\n');
 	return `
-		class WideBase {run(){return -1;} shared(k:number){return k+5;}}
+		class WideBase {run(){return -1;} shared(k:int){return k+5;}}
 		${variants}
 		function consumeWide(v:WideBase){const n=v.run();return n+1;}
-		function selectWide(k:number){
+		function selectWide(k:int){
 			let item:WideBase=new W0();
 			${stores}
 			return item.run()+item.shared(k);
@@ -998,16 +998,16 @@ test('seventeen distinct overrides keep every target and one inherited implement
 });
 
 const chain = `
-interface StepOp {run(x:number):number; extra():number}
-class AddOp {run(x:number){return x+1} extra(){return 3}}
-class ScaleOp {run(x:number){return x*3} extra(){return 4}}
-class OffsetOp extends ScaleOp {override run(x:number){return x-1}}
-function finalStep(item:StepOp,x:number){const n=item.run(x);return n+1}
-function relayStep(item:StepOp,x:number){
+interface StepOp {run(x:int):int; extra():int}
+class AddOp {run(x:int){return x+1} extra(){return 3}}
+class ScaleOp {run(x:int){return x*3} extra(){return 4}}
+class OffsetOp extends ScaleOp {override run(x:int){return x-1}}
+function finalStep(item:StepOp,x:int){const n=item.run(x);return n+1}
+function relayStep(item:StepOp,x:int){
 	const alias=(item as StepOp);
 	return finalStep(alias,x)+item.extra();
 }
-function enterStep(item:StepOp,x:number){return relayStep(item,x)+1}
+function enterStep(item:StepOp,x:int){return relayStep(item,x)+1}
 function exchangeStep(flag:boolean){
 	let obj:StepOp=new AddOp();
 	if(flag)obj=new ScaleOp();
@@ -1079,7 +1079,7 @@ test('mixed layout and closed selector execution agree across interpreter and na
 
 const storedTags = `
 class BaseValue {
-	constructor(public n: number) {}
+	constructor(public n: int) {}
 	read() { return this.n; }
 }
 class FirstValue extends BaseValue {}
@@ -1138,38 +1138,38 @@ test('local stores keep sibling IDs distinct across inherited calls and private 
 
 const inheritedThis = `
 class Channel {
-	constructor(public value: number) {}
-	read(delta: number) { return this.convert(delta); }
-	convert(delta: number) { return this.value + delta; }
+	constructor(public value: int) {}
+	read(delta: int) { return this.convert(delta); }
+	convert(delta: int) { return this.value + delta; }
 }
 class Inherited extends Channel {}
 class Scaled extends Channel {
-	override convert(delta: number) { return this.value * delta; }
+	override convert(delta: int) { return this.value * delta; }
 }
 class Remote extends Scaled {}
-function makeChannel(index: number): Channel {
+function makeChannel(index: int): Channel {
 	if (index === 0) return new Inherited(4);
 	if (index === 1) return new Scaled(5);
 	return new Remote(6);
 }
-function throughFactory(index: number) {
+function throughFactory(index: int) {
 	let calls = 2;
 	const ch = makeChannel(index);
 	const result = ch.read(++calls);
 	return result + calls;
 }
-function viaBase(ch: Channel, n: number) {
+function viaBase(ch: Channel, n: int) {
 	const reading = ch.read(n);
 	return reading + 1;
 }
-function oneTarget(n: number) {
+function oneTarget(n: int) {
 	const ch = new Remote(n);
 	console.log(ch instanceof Channel);
 	return ch.read(3);
 }
 class DerivedChannel extends Channel {
-	override read(delta: number) { return super.read(delta) + 1; }
-	override convert(delta: number) { return this.value - delta; }
+	override read(delta: int) { return super.read(delta) + 1; }
+	override convert(delta: int) { return this.value - delta; }
 }
 console.log(throughFactory(0), throughFactory(1), throughFactory(2));
 console.log(viaBase(new Inherited(4), 2), viaBase(new Remote(6), 2), oneTarget(8));
@@ -1195,20 +1195,20 @@ test('forwarding keeps side effects, reordered parameters, mutable fields and ov
 	const source = `
 		class Meter {
 			n = 0;
-			step(x: number) { this.n++; return this.gain(x); }
-			gain(x: number) { return this.n + x; }
-			read(a: number, b: number) { return this.diff(b, a); }
-			diff(a: number, b: number) { return a - b; }
-			measure(x: number) { return this.gain(x); }
+			step(x: int) { this.n++; return this.gain(x); }
+			gain(x: int) { return this.n + x; }
+			read(a: int, b: int) { return this.diff(b, a); }
+			diff(a: int, b: int) { return a - b; }
+			measure(x: int) { return this.gain(x); }
 		}
-		class Other extends Meter { override measure(x: number) { return x + 10; } }
+		class Other extends Meter { override measure(x: int) { return x + 10; } }
 		class Mutable {
-			apply = (n: number) => n;
-			run(x: number) { return this.apply(x); }
+			apply = (n: int) => n;
+			run(x: int) { return this.apply(x); }
 		}
 		function testMeter(m: Meter) { return m.step(2) + m.read(5, 3) + m.measure(2); }
 		function testMutable(m: Mutable) {
-			m.apply = (n: number) => n + 20;
+			m.apply = (n: int) => n + 20;
 			return m.run(1);
 		}
 		console.log(testMeter(new Meter()), testMeter(new Other()), testMutable(new Mutable()));
@@ -1244,24 +1244,24 @@ test('repeated calls keep a shared wrapper after two polymorphic expansions', ()
 });
 
 const fiveReaders = `
-interface Reader { read(n: number): number }
+interface Reader { read(n: int): int }
 class Base implements Reader {
-	read(n: number) { return this.convert(n); }
-	convert(n: number) { return n + 1; }
+	read(n: int) { return this.convert(n); }
+	convert(n: int) { return n + 1; }
 }
 class A extends Base {}
-class B extends Base { override convert(n: number) { return n + 2; } }
-class C extends Base { override convert(n: number) { return n + 3; } }
-class D extends Base { override convert(n: number) { return n + 4; } }
-class Fifth extends Base { override convert(n: number) { return n + 5; } }
+class B extends Base { override convert(n: int) { return n + 2; } }
+class C extends Base { override convert(n: int) { return n + 3; } }
+class D extends Base { override convert(n: int) { return n + 4; } }
+class Fifth extends Base { override convert(n: int) { return n + 5; } }
 class E extends Fifth {}
 `;
 
 test('inherited interface wrappers share the target budget across one, two and five implementations', async t => {
 	const fixture = fiveReaders + `
-function one(r: Reader, n: number) { const y = r.read(n); return y + 100; }
-function two(r: Reader, n: number) { const y = r.read(n); return y + 100; }
-function five(r: Reader, n: number) { const y = r.read(n); return y + 100; }
+function one(r: Reader, n: int) { const y = r.read(n); return y + 100; }
+function two(r: Reader, n: int) { const y = r.read(n); return y + 100; }
+function five(r: Reader, n: int) { const y = r.read(n); return y + 100; }
 console.log(one(new E(), 10), two(new A(), 10), two(new E(), 10));
 console.log(five(new E(), 10), five(new A(), 10), five(new D(), 10), five(new B(), 10), five(new C(), 10));
 `;
@@ -1276,15 +1276,15 @@ console.log(five(new E(), 10), five(new A(), 10), five(new D(), 10), five(new B(
 
 test('a five-way class ID split leaves the second large call on the shared inherited wrapper', async t => {
 	const fixture = fiveReaders + `
-function make(i: number): Reader {
+function make(i: int): Reader {
 	if (i === 0) return new A();
 	if (i === 1) return new B();
 	if (i === 2) return new C();
 	if (i === 3) return new D();
 	return new E();
 }
-function viaID(i: number) { return make(i).read(20); }
-function again(i: number) { return make(i).read(30); }
+function viaID(i: int) { return make(i).read(20); }
+function again(i: int) { return make(i).read(30); }
 for (let i = 0; i < 5; ++i) console.log(viaID(i), again(i));
 `;
 	const { targets, body } = inspect(fixture);
@@ -1298,16 +1298,16 @@ test('a captured inner method keeps the direct outer call, while native referenc
 	const source = `
 		let bias = 2;
 		class Input {
-			read(n: number) { return this.apply(n); }
-			apply(n: number) { return bias + n; }
+			read(n: int) { return this.apply(n); }
+			apply(n: int) { return bias + n; }
 		}
-		class Twice extends Input { override apply(n:number){return n*2;} }
+		class Twice extends Input { override apply(n:int){return n*2;} }
 		function one(x:Input){const y=x.read(4); return y;}
 		function both(x: Input) {const y=x.read(3); return y;}
 		console.log(one(new Input()), both(new Input()), both(new Twice()));
 		bias=5;
 		console.log(one(new Input()));
-		interface RecordRef { n: number }
+		interface RecordRef { n: int }
 		class Selector {
 			pick(a: RecordRef, b: RecordRef) { return this.select(a, b); }
 			select(a: RecordRef, b: RecordRef) { return a; }
@@ -1335,20 +1335,20 @@ test('a captured inner method keeps the direct outer call, while native referenc
 test('forwarding chains resolve the first actual split and preserve an intermediate override', async t => {
 	const source = `
 		class Reading {
-			read(x:number) { return this.transform(x); }
-			transform(x:number) { return this.convert(x); }
-			convert(x:number) { return this.finish(x); }
-			finish(x:number) { return x + 1; }
+			read(x:int) { return this.transform(x); }
+			transform(x:int) { return this.convert(x); }
+			convert(x:int) { return this.finish(x); }
+			finish(x:int) { return x + 1; }
 		}
 		class Sensor extends Reading {}
-		class Scaled extends Sensor { override finish(x:number) { return x * 3; } }
+		class Scaled extends Sensor { override finish(x:int) { return x * 3; } }
 		class Remote extends Scaled {}
 		class Offset extends Scaled {
-			override transform(x:number) { return this.convert(x) + 10; }
+			override transform(x:int) { return this.convert(x) + 10; }
 		}
-		function deep(ch:Reading, x:number) { const result = ch.read(x); return result; }
-		function middle(ch:Reading, x:number) { const result = ch.read(x); return result; }
-		function exact(ch:Reading, x:number) { const result = ch.read(x); return result; }
+		function deep(ch:Reading, x:int) { const result = ch.read(x); return result; }
+		function middle(ch:Reading, x:int) { const result = ch.read(x); return result; }
+		function exact(ch:Reading, x:int) { const result = ch.read(x); return result; }
 		let calls = 0;
 		const r = new Remote();
 		console.log(deep(new Sensor(), 5), deep(r, 5), exact(r, ++calls), calls);
@@ -1364,10 +1364,10 @@ test('forwarding chains resolve the first actual split and preserve an intermedi
 test('cyclic forwarding preserves the outer entry and never recurses in the compiler', () => {
 	const { targets } = inspect(`
 		class Recursive {
-			read(x:number):number { return this.next(x); }
-			next(x:number):number { return this.read(x); }
+			read(x:int):int { return this.next(x); }
+			next(x:int):int { return this.read(x); }
 		}
-		function use(ch:Recursive, x:number) { const result = ch.read(x); return result; }
+		function use(ch:Recursive, x:int) { const result = ch.read(x); return result; }
 		console.log(use(new Recursive(), 1));
 	`);
 	assert.deepEqual(targets('use'), ['Recursive_read']);
@@ -1375,8 +1375,8 @@ test('cyclic forwarding preserves the outer entry and never recurses in the comp
 
 test('private record arguments stay scalar across early returns, relays and shadowed locals', async t => {
 	const source = `
-		interface Pair { x: number; y: number }
-		function pick(p: Pair, mode: number) {
+		interface Pair { x: int; y: int }
+		function pick(p: Pair, mode: int) {
 			if (mode < 0) return p.x;
 			const a = p.y;
 			if (mode === 0) {
@@ -1387,11 +1387,11 @@ test('private record arguments stay scalar across early returns, relays and shad
 				return p.x - a;
 			}
 		}
-		function relay(p: Pair, mode: number) {
+		function relay(p: Pair, mode: int) {
 			if (mode === 4) return p.y;
 			return pick(p, mode);
 		}
-		function read(mode: number) {
+		function read(mode: int) {
 			const pair = { y: 5, x: 2 };
 			return relay(pair, mode);
 		}
@@ -1407,7 +1407,7 @@ test('private record arguments stay scalar across early returns, relays and shad
 
 test('a write in the cold branch keeps the shared argument and its identity', async t => {
 	const source = `
-		interface Pair { x: number; y: number }
+		interface Pair { x: int; y: int }
 		function read(p: Pair, write: boolean) {
 			if (!write) return p.x;
 			p.x = p.y;
@@ -1424,11 +1424,11 @@ test('a write in the cold branch keeps the shared argument and its identity', as
 
 test('sealed sibling layouts keep distinct IDs through a switch factory and immutable aliases', async t => {
 	const source = `
-		class Root { constructor(public n: number) {} }
+		class Root { constructor(public n: int) {} }
 		class Left extends Root {}
 		class Leaf extends Left {}
 		class Right extends Root {}
-		function make(i: number): Root {
+		function make(i: int): Root {
 			switch (i) {
 				case 0: return new Left(10);
 				case 1: return new Leaf(20);
@@ -1454,7 +1454,7 @@ test('sealed sibling layouts keep distinct IDs through a switch factory and immu
 
 test('a mutable receiver and its earlier snapshot do not share a class ID', async t => {
 	const source = `
-		class Base { constructor(public n: number) {} }
+		class Base { constructor(public n: int) {} }
 		class Child extends Base {}
 		function score(flag: boolean) {
 			let r = new Base(2);
@@ -1472,7 +1472,7 @@ test('a mutable receiver and its earlier snapshot do not share a class ID', asyn
 
 test('a traced sibling shares the class ID scheme and preserves writes through its alias', async t => {
 	const source = `
-		class Base { constructor(public n: number) {} }
+		class Base { constructor(public n: int) {} }
 		class Child extends Base { label = 'child'; }
 		function make(flag: boolean): Base { if (flag) return new Base(1); return new Child(5); }
 		function run(flag: boolean) {
@@ -1490,17 +1490,17 @@ test('a traced sibling shares the class ID scheme and preserves writes through i
 
 const scalarSlots = `
 	class Root {
-		constructor(public n: number) {}
-		read(d: number) { return this.n + d; }
+		constructor(public n: int) {}
+		read(d: int) { return this.n + d; }
 		get scale() { return this.n * 2; }
 	}
 	class Left extends Root {
-		override read(d: number) { return this.n * d; }
+		override read(d: int) { return this.n * d; }
 		override get scale() { return this.n + 2; }
 	}
 	class Leaf extends Left {}
 	class Right extends Root {}
-	function make(i: number): Root {
+	function make(i: int): Root {
 		switch (i) {
 			case 0: return new Left(10);
 			case 1: return new Leaf(20);
@@ -1550,11 +1550,11 @@ test('one side-effecting override keeps the actual receiver and call for the ent
 test('rooted class slots keep traced writes and override selection without property windows', async t => {
 	const source = `
 		class Item {
-			constructor(public n: number, public label: string) {}
-			read(d: number) { return this.n + d; }
+			constructor(public n: int, public label: string) {}
+			read(d: int) { return this.n + d; }
 		}
 		class Selected extends Item {
-			override read(d: number) { return this.n * d; }
+			override read(d: int) { return this.n * d; }
 		}
 		function select(on: boolean): Item {
 			if (on) return new Selected(7, 'first');
@@ -1582,17 +1582,17 @@ test('rooted class slots keep traced writes and override selection without prope
 test('guarded scalar locals and reassignments remove all allocations, prototype reads and calls', async t => {
 	const source = `
 		class Root {
-			constructor(public n: number) {}
-			read(d: number) { return this.n + d; }
+			constructor(public n: int) {}
+			read(d: int) { return this.n + d; }
 		}
-		class Left extends Root { override read(d: number){return this.n * d;} }
+		class Left extends Root { override read(d: int){return this.n * d;} }
 		class Leaf extends Left {}
 		class Right extends Root {}
-		function score(i: number) {
+		function score(i: int) {
 			const x = i === 0 ? new Left(10) : i === 1 ? new Leaf(20) : new Right(30);
 			return x.read(3) + (x instanceof Left ? 100 : 0) + (x instanceof Leaf ? 200 : 0);
 		}
-		function change(i: number) {
+		function change(i: int) {
 			let x: Root = new Left(10);
 			const old = x instanceof Left;
 			if (i === 1) x = new Leaf(20);
@@ -1623,15 +1623,15 @@ test('a top-level effect allows late family erasure only when every caller runs 
 test('local setters and mutating overrides keep active field projections coherent without allocating', async t => {
 	const source = `
 		class Meter {
-			constructor(public n:number) {}
-			set value(v:number) { this.n = v + 1; }
+			constructor(public n:int) {}
+			set value(v:int) { this.n = v + 1; }
 			get value(){ return this.n * 2; }
-			add(d:number){ this.n += d; return this.n; }
+			add(d:int){ this.n += d; return this.n; }
 		}
 		class Offset extends Meter {
-			override set value(v:number) { this.n = v * 3; }
+			override set value(v:int) { this.n = v * 3; }
 			override get value(){ return this.n + 10; }
-			override add(d:number){this.n -= d; return this.n;}
+			override add(d:int){this.n -= d; return this.n;}
 		}
 		class Next extends Offset {}
 		class Other extends Meter {}
@@ -1645,7 +1645,7 @@ test('local setters and mutating overrides keep active field projections coheren
 		}
 		console.log(calc(true),calc(false));
 		class First {
-			constructor(public x:number, public y:number) {}
+			constructor(public x:int, public y:int) {}
 			step(){ return ++this.x; }
 		}
 		class Second extends First { override step(){return ++this.y;} }
@@ -1669,20 +1669,20 @@ test('local setters and mutating overrides keep active field projections coheren
 test('writes through unrelated literal arguments cannot disable numeric setter projection', async t => {
 	const source = `
 		class Gauge {
-			constructor(public x: number) {}
+			constructor(public x: int) {}
 			get value() { return this.x; }
-			set value(v: number) { this.x = v + 1; }
+			set value(v: int) { this.x = v + 1; }
 		}
 		class Scaled extends Gauge {
 			override get value() { return this.x * 2; }
-			override set value(v: number) { this.x = v * 3; }
+			override set value(v: int) { this.x = v * 3; }
 		}
 		function update(on: boolean) {
 			const g: Gauge = on ? new Scaled(0) : new Gauge(0);
 			g.value = 4;
 			return g.value;
 		}
-		function unrelated(c: { value: number }) { const p = c; p.value += 1; }
+		function unrelated(c: { value: int }) { const p = c; p.value += 1; }
 		const c = { value: 4 };
 		unrelated(c);
 		console.log(update(true), update(false), c.value);`;

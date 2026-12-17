@@ -1,4 +1,4 @@
-// SilicTS UVM39 numeric state and JSX contracts. Project license not yet selected.
+// SilicTS UVM40 numeric state and JSX contracts. Project license not yet selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { decodeOutput } from '../tools/protocol.mjs';
@@ -34,7 +34,7 @@ function compile(init, handler = '()=>count.value++', child = '<Text>{count.valu
 		render(App,{display});
 	`;
 	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName: path.join(root, 'main.tsx'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 39,
+		fileName: path.join(root, 'main.tsx'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40,
 	});
 	const body = name => {
 		const first = instructionOffset(binary, sourceMap.functions.find(fn => fn.name.startsWith(name)).id);

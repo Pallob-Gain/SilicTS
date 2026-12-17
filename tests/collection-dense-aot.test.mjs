@@ -6,27 +6,27 @@ import { compareTyped } from './typed-executors.mjs';
 test('direct reads pin dense keys for just one stable pass, then recheck after mutations', {
 	timeout: 360000,
 }, t => compareTyped(t, `
-	function sum(size: number) {
-		const m = new Map<number, number>();
-		const s = new Set<number>();
-		for (let i = 0; i < size; i++) {
+	function sum(size: i32) {
+		const m = new Map<i32, i32>();
+		const s = new Set<i32>();
+		for (let i: i32 = 0; i < size; i++) {
 			m.set(i, i + 1);
 			s.add(i);
 		}
-		let total = 0;
+		let total: i32 = 0;
 		for (let pass = 0; pass < 3; pass++) {
-			for (let i = 0; i < size + 2; i++) total += m.get(i) ?? 4;
-			for (let i = 0; i < size + 2; i++) if (m.has(i)) total++;
-			for (let i = 0; i < size + 2; i++) if (s.has(i)) total++;
+			for (let i: i32 = 0; i < size + 2; i++) total += m.get(i) ?? 4;
+			for (let i: i32 = 0; i < size + 2; i++) if (m.has(i)) total++;
+			for (let i: i32 = 0; i < size + 2; i++) if (s.has(i)) total++;
 			if (pass === 0) {
 				m.delete(1);
 				s.delete(1);
 			} else {
 				m.clear();
 				s.clear();
-				m.set(-0, 9);
+				m.set(0, 9);
 				m.set(1, 12);
-				s.add(-0);
+				s.add(0);
 			}
 		}
 		// An opaque later reduction cannot contaminate the numeric prefix.
@@ -39,26 +39,44 @@ test('direct reads pin dense keys for just one stable pass, then recheck after m
 	console.log(sum(0));
 	`, ['76', '0', '40', '0'], ir => {
 		assert.equal(ir.match(/call ptr @uvm_aot_dense_window\(/g)?.length, 3);
-		assert.match(ir, /%payload_\d+ = load i64, ptr %address_\d+/);
+		assert.match(ir, /%word_\d+ = load i32, ptr %address_\d+/);
 		assert.match(ir, /%needs_receiver_\d+ = icmp eq/);
-		assert.match(ir, /call i32 @uvm_aot_map_get_number\(/);
+		assert.match(ir, /call i32 @uvm_aot_map_get_word\(/);
+		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 65536\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add\([^\n]+i32 65536\)/);
+	}));
+
+test('only unconditional dense insertion loops receive physical reservation hints', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function fill() {
+		const m = new Map<i32, i32>();
+		for (let i: i32 = 0; i < 32; i++) m.set(i, i);
+		const s = new Set<i32>();
+		for (let i: i32 = 0; i < 32; i++) if ((i & 1) === 0) s.add(i);
+		return m.size + s.size;
+	}
+	console.log(fill());
+	`, ['48'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 32\)/);
+		assert.match(ir, /call i32 @uvm_aot_set_add\([^\n]+i32 0\)/);
 	}));
 
 test('mutation, calls, skipped keys, non-unit progress and nonzero starts retain checked probes', {
 	timeout: 360000,
 }, t => compareTyped(t, `
-	function remove(m: Map<number, number>, k: number) { m.delete(k); }
-	function mixed(size: number) {
-		const m = new Map<number, number>();
-		for (let i = 0; i < size; i++) m.set(i, i * 2);
+	function remove(m: Map<i32, i32>, k: i32) { m.delete(k); }
+	function mixed(size: i32) {
+		const m = new Map<i32, i32>();
+		for (let i: i32 = 0; i < size; i++) m.set(i, i * 2);
 		let n = 0;
 		for (let i = 1; i < size; i++) if (m.has(i)) n++;
-		for (let i = 0; i < size; i += 2) if (m.has(i)) n++;
-		for (let i = 0; i < size; i++) {
+		for (let i: i32 = 0; i < size; i += 2) if (m.has(i)) n++;
+		for (let i: i32 = 0; i < size; i++) {
 			if (i === 1) continue;
 			if (m.has(i)) n++;
 		}
-		for (let i = 0; i < size; i++) {
+		for (let i: i32 = 0; i < size; i++) {
 			if (m.has(i)) n++;
 			remove(m, i + 1);
 		}
@@ -67,4 +85,51 @@ test('mutation, calls, skipped keys, non-unit progress and nonzero starts retain
 	console.log(mixed(5));
 	`, ['12'], ir => {
 		assert.doesNotMatch(ir, /call ptr @uvm_aot_dense_window\(/);
+	}));
+
+test('fresh word reductions use current ordered rows and preserve wraparound', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function sum(mode: i32) {
+		const m = new Map<i32, i32>();
+		const s = new Set<i32>();
+		if (mode > 0) {
+			m.set(1, 3);
+			m.set(2, 5);
+			s.add(-4);
+		}
+		if (mode > 1) {
+			m.delete(1);
+			m.set(1, 2147483647);
+		}
+		let total: i32 = 0;
+		for (const [k, v] of m) total += k * v;
+		for (const n of s) total -= n;
+		return total;
+	}
+	console.log(sum(0));
+	console.log(sum(1));
+	console.log(sum(2));
+	`, ['0', '17', '-2147483635'], ir => {
+		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
+		assert.match(ir, /%cw_\d+_0 = load i32/);
+	}));
+
+test('destructive and aliased cursor iteration keeps checked advancement', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	const s = new Set<i32>();
+	s.add(1);
+	s.add(2);
+	s.add(3);
+	let sum: i32 = 0;
+	for (const n of s) {
+		s.delete(2);
+		sum += n;
+	}
+	const it = s.values();
+	for (const n of it) sum += n;
+	console.log(sum, it.next().done);
+	`, ['8 true'], ir => {
+		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\(/);
 	}));

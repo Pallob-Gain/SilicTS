@@ -29,7 +29,6 @@ const INVALID: &str = "invalid typed JSON schema";
 
 #[derive(Debug)]
 pub(crate) struct Schema {
-    #[cfg(feature = "threading")]
     fixed: Option<&'static linked_json::FixedJsonSchema>,
     bytes: Cow<'static, [u8]>,
     nodes: Box<[Node]>,
@@ -156,6 +155,8 @@ enum Node<F = Cow<'static, [Field]>> {
     Array(u16),
     Tuple(Box<[u16]>),
     Record(u16),
+    #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+    RecordSubset(u16, Box<[Cow<'static, str>]>),
     Object(Object<F>),
     // Index in the first object branch's field table, when needed.
     Union(Box<[u16]>, Option<u16>),
@@ -172,6 +173,15 @@ enum Kind {
 }
 
 impl Node {
+    fn record_child(&self) -> Option<u16> {
+        match self {
+            Self::Record(id) => Some(*id),
+            #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+            Self::RecordSubset(id, _) => Some(*id),
+            _ => None,
+        }
+    }
+
     fn kind(&self) -> Option<Kind> {
         Some(match self {
             Self::Literal(Literal::Null) => Kind::Null,
@@ -180,6 +190,8 @@ impl Node {
             Self::Text | Self::Base64 | Self::Literal(Literal::Text(_)) => Kind::Text,
             Self::Array(_) | Self::Tuple(_) => Kind::Array,
             Self::Record(_) | Self::Object(_) => Kind::Object,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+            Self::RecordSubset(..) => Kind::Object,
             Self::Union(..) | Self::Any => return None,
         })
     }
@@ -498,7 +510,6 @@ impl Schema {
             Cow::Owned(data) => Self::read_nodes(data, |s| Cow::Owned(s.to_owned()))?,
         };
         Ok(Self {
-            #[cfg(feature = "threading")]
             fixed: None,
             bytes,
             nodes,
@@ -520,7 +531,7 @@ impl Schema {
         };
         let version = reader.byte()?;
         if version != 1 && !(cfg!(any(not(target_os = "espidf"), feature = "json-projection"))
-            && matches!(version, 2..=5)) {
+            && matches!(version, 2..=6)) {
             return Err(INVALID.into());
         }
         reader.flag()?;
@@ -581,8 +592,13 @@ impl Schema {
         self.bytes[0] != 1
     }
 
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(crate) fn has_packed_layout(&self) -> bool {
+        self.nodes.iter().any(|n| matches!(n, Node::Object(Object { layout: Some(_), .. })))
+    }
+
     pub(crate) fn has_record(&self) -> bool {
-        self.nodes.iter().any(|node| matches!(node, Node::Record(_)))
+        self.nodes.iter().any(|node| node.record_child().is_some())
     }
 
     pub(crate) fn has_base64(&self) -> bool {
@@ -622,6 +638,14 @@ impl Schema {
         // No callbacks or asynchronous work can run while the builder owns
         // this scope. Its accounting snapshot is discarded even on data errors.
         let mut decode = |registry: &mut Registry| {
+            // An ordered reader consumes the exact full input before
+            // publishing any slot. Malformed and reordered input returns
+            // to the original decoder with a fresh cursor and budgets.
+            if let Some(result) = self.fixed.and_then(|plan| {
+                plan.decode_ordered(text, root, registry, *other)
+            }) {
+                return result;
+            }
             let mut decoder = Decoder {
                 cursor: Cursor { text, pos: 0 },
                 dynamic,
@@ -792,10 +816,9 @@ impl<'a> Cursor<'a> {
             Err(error("syntax", self.pos))
         }
     }
+    #[inline]
     fn space(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\r' | b'\n' | b'\t')) {
-            self.pos += 1;
-        }
+        self.pos = crate::text::json_scan::space(self.text.as_bytes(), self.pos);
     }
     fn hex(&mut self) -> Decoded<u32> {
         // An escaped surrogate pair uses eight digits. A small shared
@@ -1069,6 +1092,7 @@ impl<'a> Cursor<'a> {
         let mut start = self.pos;
         let mut out: Option<String> = None;
         loop {
+            self.pos = crate::text::json_scan::string_end(self.text.as_bytes(), self.pos);
             match self.peek() {
                 Some(c @ (b'"' | b'\\')) => {
                     // These delimiters cannot occur inside a UTF-8 code point.
@@ -1228,37 +1252,17 @@ impl<'a> Cursor<'a> {
         }
         Ok(exponent)
     }
-    // A group of up to nine digits always fits in a u32. On a 32-bit
-    // MCU this avoids a wide multiply at every byte, even for a u64 ID.
-    #[inline]
-    fn digit_group(bytes: &[u8], start: usize) -> (u32, usize) {
-        let mut end = start;
-        let mut n = 0u32;
-        while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
-            if end - start == 9 {
-                break;
-            }
-            n = n * 10 + u32::from(digit - b'0');
-            end += 1;
-        }
-        (n, end)
-    }
-
     #[inline]
     fn first_group(&self) -> Option<(u32, usize, bool)> {
         let bytes = self.text.as_bytes();
         let negative = bytes.get(self.pos) == Some(&b'-');
         let start = self.pos + usize::from(negative);
-        let (n, end) = Self::digit_group(bytes, start);
+        let (n, end) = crate::text::json_scan::digit_group(bytes, start);
         if end == start || (end - start > 1 && bytes[start] == b'0') {
             return None;
         }
         Some((n, end, negative))
     }
-
-    const POW10: [u32; 10] = [
-        1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
-    ];
 
     // pos points to e/E. Leave malformed or very long exponents for the
     // grammar scanner so it can report its exact error offset.
@@ -1303,7 +1307,7 @@ impl<'a> Cursor<'a> {
                 let mut scan = Self { text: self.text, pos: end };
                 let scale = places as i32 - scan.small_exponent()?;
                 if scale < 0 {
-                    magnitude = magnitude.checked_mul(*Self::POW10.get((-scale) as usize)?)?;
+                    magnitude = magnitude.checked_mul(*crate::text::json_scan::POW10.get((-scale) as usize)?)?;
                     places = 0;
                 } else if scale <= 9 {
                     places = scale as u32;
@@ -1333,19 +1337,7 @@ impl<'a> Cursor<'a> {
             }
             n = q;
         }
-        // Up to 32 significant bits and at most nine fractional places.
-        // Normalize in one machine word, including the sign of JSON -0.
-        let sign = u32::from(negative) << 31;
-        let bits = if n == 0 {
-            u64::from(sign) << 32
-        } else {
-            let shift = n.leading_zeros();
-            let normalized = n << shift;
-            let exponent = 1023 + 31 - shift - places;
-            let high = sign | (exponent << 20) | ((normalized & 0x7fff_ffff) >> 11);
-            (u64::from(high) << 32) | u64::from(normalized << 21)
-        };
-        Some(f64::from_bits(bits))
+        Some(crate::text::json_scan::small_double(n, places, negative))
     }
 
     // An integer token has at most two complete groups plus two digits.
@@ -1364,7 +1356,7 @@ impl<'a> Cursor<'a> {
             }
             let mut value = n as f32;
             if places != 0 {
-                value /= Self::POW10[places as usize] as f32;
+                value /= crate::text::json_scan::POW10[places as usize] as f32;
             }
             self.pos = end;
             let bits = (if negative { -value } else { value }).to_bits();
@@ -1374,8 +1366,8 @@ impl<'a> Cursor<'a> {
         let bytes = self.text.as_bytes();
         let mut n = u64::from(first);
         if matches!(bytes.get(end), Some(b'0'..=b'9')) {
-            let (second, next) = Self::digit_group(bytes, end);
-            n = n * u64::from(Self::POW10[next - end]) + u64::from(second);
+            let (second, next) = crate::text::json_scan::digit_group(bytes, end);
+            n = n * u64::from(crate::text::json_scan::POW10[next - end]) + u64::from(second);
             end = next;
             if let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
                 // Even nineteen nines fit in u64.
@@ -1720,6 +1712,13 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                     let node = &nodes[id as usize];
                     if let Node::Object(object) = node {
                         if discriminator(nodes, object, key).is_some_and(|lit| token.matches(lit)) {
+                            // A projected branch validates the entire wire object,
+                            // including a discarded discriminator. Replay from the
+                            // opening key without charging or swapping its order.
+                            #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+                            if self.schema.projected() && projection::selected(object) {
+                                return Ok((node, None));
+                            }
                             if first {
                                 self.cursor = scan;
                                 return Ok((
@@ -1891,7 +1890,9 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         let (fields, direct) = match node {
             Node::Object(obj) => {
                 #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
-                if self.schema.projected() && (depth == 1 || projection::selected(obj)) {
+                if self.schema.projected() && (projection::selected(obj)
+                    || depth == 1 && matches!(self.schema.nodes.last(), Some(Node::Object(_))))
+                {
                     return self.projected_object(obj, depth, true);
                 }
                 let mut direct = obj.direct.as_deref();
@@ -1921,7 +1922,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 ..
             }) => self.registry.new_record(layout.clone(), self.other)?,
             #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
-            Node::Record(_) if !self.dynamic => self.registry.new_json_dict(self.other)?,
+            n if !self.dynamic && n.record_child().is_some() => self.registry.new_json_dict(self.other)?,
             _ => self.registry.new_object(None, self.other)?,
         };
         let Value::Object(object) = &value else {
@@ -2010,12 +2011,26 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                     .bytes
                     .checked_sub(key.len())
                     .ok_or_else(|| error("limit", at).field(&key))?;
-                if let Node::Record(id) = node {
-                    &self.schema.nodes[*id as usize]
+                if let Some(id) = node.record_child() {
+                    &self.schema.nodes[id as usize]
                 } else {
                     node
                 }
             };
+            #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
+            if let Node::RecordSubset(_, names) = node {
+                if names.binary_search_by(|name| name.as_ref().cmp(key.as_ref())).is_err() {
+                    self.discard(child, depth).map_err(|e| e.field(&key))?;
+                    // Keep the original key and ordinal, so a later duplicate
+                    // takes precedence over its value's syntax/range errors.
+                    // No suppressed subtree can escape the compiler proof.
+                    #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+                    self.registry.append_json_dict(object, key, Value::Undefined, self.other)?;
+                    #[cfg(all(target_os = "espidf", not(feature = "json-record")))]
+                    self.registry.put_data(object, &key, Value::Undefined, self.other)?;
+                    continue;
+                }
+            }
             let item = if let Some(token) = prefetched {
                 self.values = self
                     .values
@@ -2031,7 +2046,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                     .append_schema_field(object, &key, item, self.other)?;
             } else {
                 #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
-                if !self.dynamic && matches!(node, Node::Record(_)) {
+                if !self.dynamic && node.record_child().is_some() {
                     self.registry.append_json_dict(object, key, item, self.other)?;
                     continue;
                 }
@@ -3708,6 +3723,57 @@ mod tests {
         ] {
             let err = parse(&s, text).unwrap_err();
             assert_eq!((err.code, err.path.as_str()), (code, "$.t"));
+        }
+    }
+
+
+    #[test]
+    fn projected_dictionary_validates_unretained_values_before_and_after_indexing() {
+        let full = schema(&[&[4, 1], &[7, 0, 0]]);
+        let subset = nested_schema(&full, 6, 2, &[1, 0, 1, 0, b'z']).unwrap();
+        assert!(subset.has_record());
+        assert!(linked_json::FixedJsonSchema::registration(subset.bytes(), 100).unwrap()
+            .contains("RecordSubset(0, &[S::text("));
+        for bad in [&[0, 0][..], &[1, 0, 2, 0, b'z'], &[2, 0, 1, 0, b'z', 1, 0, b'z'],
+            &[2, 0, 1, 0, b'z', 1, 0, b'a'], &[1, 0, 1, 0, 255]] {
+            assert!(nested_schema(&full, 6, 2, bad).is_err());
+        }
+        for n in [6, 7, 8, 9, 254, 255] {
+            let fields = (0..n).map(|i| format!(r#""k{i}":1"#)).collect::<Vec<_>>().join(",");
+            for tail in [r#""z":17}"#, r#""k\u0030":"#, r#""extra":256}"#, r#""z":3}!"#] {
+                let input = format!("{{{fields},{tail}");
+                let error = |s: &Schema| parse(s, &input).err().map(|e| (e.code, e.path, e.offset));
+                assert_eq!(error(&subset), error(&full), "{input}");
+            }
+        }
+        let mut registry = Registry::default();
+        let selected = subset.decode(r#"{"x":6,"z":17}"#, &mut registry,
+            &mut crate::buffers::Registry::default(), &mut 0).unwrap();
+        assert_eq!(field(&selected, "z"), Value::from(17u8));
+        assert_eq!(field(&selected, "x"), Value::Undefined);
+        let text = schema(&[&[3], &[7, 0, 0]]);
+        let mask = nested_schema(&text, 6, 2, &[1, 0, 1, 0, b'z']).unwrap();
+        for size in [MAX_DECODED - 2, MAX_DECODED - 1, MAX_DECODED] {
+            let input = format!(r#"{{"a":"{}","z":""}}"#, " ".repeat(size));
+            let error = |s: &Schema| parse(s, &input).err().map(|e| (e.code, e.path, e.offset));
+            assert_eq!(error(&mask), error(&text), "{size}");
+        }
+    }
+
+    #[test]
+    fn projected_union_keeps_input_diagnostics_when_discriminator_is_first_or_last() {
+        let full = schema(&[
+            &[8, 1, 0, b'a'], &[8, 1, 0, b'b'], &[4, 1],
+            &[6, 2, 0, 1, 0, b't', 0, 0, 0, 1, 0, b'x', 2, 0, 0],
+            &[6, 2, 0, 1, 0, b't', 1, 0, 0, 1, 0, b'x', 2, 0, 0],
+            &[9, 2, 0, 3, 0, 4, 0],
+        ]);
+        let subset = nested_schema(&full, 4, 0b11_1000, &[2, 2]).unwrap();
+        for text in [r#"{"t":"a","x":1}"#, r#"{"x":1,"t":"b"}"#,
+            r#"{"t":"a","x":256}"#, r#"{"t":"c","x":0}"#, r#"{"x":2,"t":"a","t":"a"}"#,
+            r#"{"t":"b","x":1}!"#, r#"{"t":"b","x":1,"x":"#] {
+            let error = |s: &Schema| parse(s, text).err().map(|e| (e.code, e.path, e.offset));
+            assert_eq!(error(&subset), error(&full), "{text}");
         }
     }
 

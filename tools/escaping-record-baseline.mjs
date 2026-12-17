@@ -1,5 +1,6 @@
 // SilicTS fixed AOT escaping-record helper census. Project license not selected.
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +8,11 @@ import { compileSource } from '../compiler/index.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const fixture = join(root, 'tests/fixtures/escaping-record');
+// Keep the original control and helper counts frozen. The machine fixture
+// differs only in the type spelling of its exact, bounded integer inputs.
+export const machineFixture = readFileSync(join(fixture, 'main.ts'), 'utf8')
+	.replace(/:\s*number\b/g, ': int');
+
 export function helperCensus(ir) {
 	const functions = {};
 	let total = 0;
@@ -29,7 +35,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 	await mkdir(join(root, 'out'), { recursive: true });
 	const scratch = await mkdtemp(join(root, 'out', 'escaping-record-'));
 	try {
-		const source = await readFile(join(fixture, 'main.ts'), 'utf8');
+		const source = machineFixture;
 		await writeFile(join(scratch, 'test.uvm'), compileSource(source, { fileName: 'fixture.ts' }));
 		// Match buildAot({fixedShape:true}). Omitting the layout measures
 		// the portable lowering instead of the native string operations.
@@ -39,7 +45,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
 		execFileSync(emitter, ['test.uvm', '--emit-llvm', 'test.ll', '--fixed-shape',
 			'--target-triple', triple, '--emit-layout', 'layout.h'], { cwd: scratch, windowsHide: true });
 		const report = helperCensus(await readFile(join(scratch, 'test.ll'), 'utf8'));
-		await writeFile(join(fixture, 'ir-baseline.json'), JSON.stringify(report, null, '\t') + '\n');
+		await writeFile(join(root, 'out', 'escaping-record-current.json'), JSON.stringify(report, null, '\t') + '\n');
 		console.log(report.total, 'calls in', Object.keys(report.functions).length, 'functions');
 	} finally {
 		await rm(scratch, { recursive: true, force: true });

@@ -1,4 +1,5 @@
 // uVM finally lowering integration. Project license not yet selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -111,8 +112,8 @@ test('startup finally runs on both normal and exceptional completion with board 
 		`try{try{throw new Error('handled');}finally{console.log('inner');}}catch(error){console.log(error);}finally{console.log('outer');}`,
 	]) {
 		const binary = compile(body), expected = reference(body);
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
-		assert.equal(binary.readUInt16LE(4), 26); assert.equal(binary.readUInt16LE(6), 26);
+		assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+		assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION); assert.equal(binary.readUInt16LE(6), CURRENT_PACKAGE_VERSION);
 		const result = execute(binary, ['reset']);
 		assert.equal(result.status, expected.failure ? 1 : 0, result.stderr);
 		for (const snapshot of result.replies) {
@@ -122,15 +123,15 @@ test('startup finally runs on both normal and exceptional completion with board 
 			if (expected.failure) assert.equal(snapshot.failure.phase, 'startup');
 		}
 	}
-	assert.equal(compile('console.log("ordinary");').toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(compile(`${uart}serial.onReadable(()=>{});`).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile('console.log("ordinary");').toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(compile(`${uart}serial.onReadable(()=>{});`).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 });
 
 test('legacy UART callbacks finalize returns without consuming the next chunk', () => {
 	const binary = compile(`${uart}import {state} from '@uvm/core';const calls=state(0);
 		serial.onReadable(()=>{try{let byte=serial.read();while(byte!==null){serial.write(byte);byte=serial.read();}return;}
 		finally{calls.value++;console.log('cleanup',calls.value);}});`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const result = execute(binary, ['serial 1 00ff', 'serial 1 4142', 'snapshot', 'reset']);
 	healthy(result);
 	assert.deepEqual(result.replies[1].serialTx, [{ port: 1, data: '00ff' }]);
@@ -142,7 +143,7 @@ test('legacy UART callbacks finalize returns without consuming the next chunk', 
 
 test('data-buffer finalizers preserve every byte and callback lifetime through return and reset', () => {
 	const binary = compile(`${uart}serial.onData(buffer=>{try{return;}finally{serial.write(buffer);console.log(buffer.length,buffer.toString('hex'));}});`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const bytes = Buffer.from(Array.from({ length: 256 }, (_, index) => index)).toString('hex');
 	const result = execute(binary, [`serial 1 ${bytes}`, 'serial 1 00', 'reset', 'serial 1 ff']);
 	healthy(result);
@@ -177,7 +178,7 @@ test('finally composes with assets, typed bindings and buffer identity in one ba
 		catch(error){console.log(error===failure&&failure.buffer===buffer);count.value++;}});
 		function Screen(){return <View><Progress value={count.value}/><Image source={image}/><Text>{count.value}</Text></View>;}
 		render(Screen,{display});`, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const result = execute(binary, ['serial 1 00ff', 'serial 1 010203', 'assets', 'reset']);
 	assert.equal(result.status, 0, result.stderr);
 	for (const [index, value, bytes, logs] of [[1, 3, '00ff', ['cleanup 00ff']], [2, 8, '010203', ['cleanup 010203', 'true']]]) {

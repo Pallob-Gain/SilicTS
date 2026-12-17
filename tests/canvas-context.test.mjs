@@ -1,4 +1,5 @@
 // SilicTS Canvas refs, SDK semantics and compiler integration. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -36,7 +37,7 @@ test('Canvas ref attaches at render, caches context and publishes native records
  assert.deepEqual(snapshot.logs,['BEFORE true','SIZE 120 80 true true','STATE 1 1 #f008 false']);
  const commands=snapshot.widgets[1].value.commands;assert.equal(commands[0].color,0xff0000);assert.ok(Math.abs(commands[0].args[0]-136/255)<1e-6);assert.equal(commands[1].args[0],.25);}
  // Canvas context scalar state now uses the v34 packed-record representation.
- assert.equal(compile(setup+'render(App,{display});').toString('ascii',0,4),'UVMb');
+ assert.equal(compile(setup+'render(App,{display});').toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);
 });
 test('Canvas refs forward through static child components and callbacks',()=>{
  const snapshots=run(`const ref=createRef();

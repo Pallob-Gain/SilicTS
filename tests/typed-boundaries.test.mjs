@@ -1,4 +1,4 @@
-// SilicTS UVM38 boundary and direct-call parity. Project license not selected.
+// SilicTS UVM40 boundary and direct-call parity. Project license not selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -12,7 +12,7 @@ import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
 
-function compile(source, packageVersion = 38) {
+function compile(source, packageVersion = 40) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion });
 	let signature = packageSections(binary).signatures;
 	const functions = sourceMap.functions.map(({ name, id }) => {
@@ -32,17 +32,17 @@ const source = `
 		if (typeof x === 'string') return x;
 		return 'fallback';
 	}
-	function add(a: number, b: number) { return a + b; }
-	function twice(a: number) { return add(a, a); }
+	function add(a: f64, b: f64) { return a + b; }
+	function twice(a: f64) { return add(a, a); }
 	function choose(flag: boolean) { return flag ? 7 : 'x'; }
 	function optional(x: string | undefined) { return x ?? 'missing'; }
-	function numeric(n: number) { return typeof n === 'number'; }
+	function numeric(n: f64) { return typeof n === 'number'; }
 	let checks = 0;
 	function get(): string { checks++; return 'x'; }
-	class Scaler { times(n: number) { return n * 2; } }
+	class Scaler { times(n: f64) { return n * 2; } }
 	const scaler = new Scaler();
-	function once(n: number) { return scaler.times(n); }
-	function sum(n: number) {
+	function once(n: f64) { return scaler.times(n); }
+	function sum(n: f64) {
 		const target = scaler;
 		let total = 0;
 		for (let i = 0; i < n; i++) total += target.times(i);
@@ -51,12 +51,12 @@ const source = `
 	console.log(twice(21), choose(false), choose(true), optional(undefined), sum(4), once(7));
 	console.log('string' === typeof get(), checks, typeof u8(4) === 'number', numeric(10), typeof false !== 'boolean');
 	class Base {
-		constructor(public offset: number) {}
-		run(x: number) { return this.offset + x; }
+		constructor(public offset: f64) {}
+		run(x: f64) { return this.offset + x; }
 	}
-	class Child extends Base { override run(x: number) { return x - this.offset; } }
+	class Child extends Base { override run(x: f64) { return x - this.offset; } }
 	class Inherited extends Base {}
-	class ViaSuper extends Base { override run(x: number) { return 3 * super.run(x); } }
+	class ViaSuper extends Base { override run(x: f64) { return 3 * super.run(x); } }
 	const original = new Base(2);
 	const sub: Base = new Child(2);
 	const inherited = new Inherited(2);
@@ -73,9 +73,9 @@ const source = `
 	function withSuper() { return new ViaSuper(2).run(5); }
 	console.log(exact(), dispatch(original), dispatch(sub), same(false), mixed(true), mixed(false), fresh(), order, withSuper());
 	class Pair {
-		left: number;
-		right: number;
-		constructor(x: number, y: number) { this.left = x; this.right = y; }
+		left: f64;
+		right: f64;
+		constructor(x: f64, y: f64) { this.left = x; this.right = y; }
 	}
 	function copyLoop() {
 		let result = 0;
@@ -95,7 +95,7 @@ const source = `
 		let initial = 7;
 		const snapshot = initial;
 		initial++;
-		return (n:number) => snapshot + n;
+		return (n:f64) => snapshot + n;
 	}
 	function makeScaled() {
 		const x = u16(10), y = u16(3);
@@ -103,12 +103,12 @@ const source = `
 	}
 	const offset = makeOffset(), scaled = makeScaled();
 	console.log(offset(2), scaled(u16(1)), offset === makeOffset());
-	function accumulate(count: number, positive: boolean) {
+	function accumulate(count: f64, positive: boolean) {
 		let total = 0;
 		for (let i = 0; i < count; i++) total += positive ? i : -i;
 		return total;
 	}
-	function applyLoop(run: (n: number, sign: boolean) => number, start: number, count: number, positive: boolean) {
+	function applyLoop(run: (n: f64, sign: boolean) => number, start: f64, count: f64, positive: boolean) {
 		return start + run(count, positive);
 	}
 	console.log(applyLoop(accumulate, 2, 4, true));
@@ -157,12 +157,12 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 
 test('loop sums stay numeric after proving direct parameters and call results before boxing', () => {
 	const { binary, functions, body } = compile(`
-		function acc(n: number) {
+		function acc(n: f64) {
 			let sum = 0;
 			for (let i = 0; i < n; ++i) sum += n;
 			return sum;
 		}
-		function nested(n: number) {
+		function nested(n: f64) {
 			let sum = 0;
 			for (let i = 0; i < n; ++i) sum += acc(i);
 			return sum;
@@ -199,24 +199,24 @@ test('closure producers prove only the immutable scalar prefix, independently of
 
 test('async checks use the argument window and never become signature claims', () => {
 	const program = `
-		interface Reading { value: number; }
-		async function twice(value: number, positive: boolean) {
+		interface Reading { value: f64; }
+		async function twice(value: f64, positive: boolean) {
 			await Promise.resolve();
 			return positive ? value * 2 : -value;
 		}
 		class Scale {
 			factor = 3;
-			async apply(input: number) { await Promise.resolve(); return input * this.factor; }
+			async apply(input: f64) { await Promise.resolve(); return input * this.factor; }
 		}
-		function make(offset: number) {
-			return async (x: number) => { await Promise.resolve(); return offset + x * 2; };
+		function make(offset: f64) {
+			return async (x: f64) => { await Promise.resolve(); return offset + x * 2; };
 		}
-		async function read(r: Reading, index: number, items: number[]) {
+		async function read(r: Reading, index: f64, items: f64[]) {
 			await Promise.resolve();
 			return r.value * items[index];
 		}
-		async function defaulted(x: number = 2) { return x * 3; }
-		async function maybe(x?: number) { return (x ?? 1) * 3; }
+		async function defaulted(x: f64 = 2) { return x * 3; }
+		async function maybe(x?: f64) { return (x ?? 1) * 3; }
 		const applyOffset = make(3);
 		console.log(await twice(3, true), await new Scale().apply(4), await applyOffset(1));
 		console.log(await read({ value: 4 }, 0, [2]), await defaulted(), await maybe());
@@ -244,22 +244,22 @@ test('async checks use the argument window and never become signature claims', (
 	assert.ok(compile(program, 37).functions.every(f => !f.code.some(i => i.op === OP.UNBOX)));
 });
 
-test('UVM38 literal parameter defaults check only supplied values and keep the required prefix', () => {
+test('UVM40 literal parameter defaults check only supplied values and keep the required prefix', () => {
 	const program = `
 		class Scale {
-			async apply(x: number, gain = 3, invert: boolean = false) {
+			async apply(x: f64, gain = 3, invert: boolean = false) {
 				await Promise.resolve();
 				return invert ? -(gain * x) : gain * x;
 			}
 		}
-		function adjust(gain: number = 2, invert = true) { return invert ? -gain : gain; }
+		function adjust(gain: f64 = 2, invert = true) { return invert ? -gain : gain; }
 		function mixed(n = 3, label = '', timeoutMs = 4) { return label ? n : timeoutMs; }
-		function optional(n = 2, position?: number) { return position ?? n; }
-		function nullable(n: number | null = 2) { return n; }
+		function optional(n = 2, position?: f64) { return position ?? n; }
+		function nullable(n: f64 | null = 2) { return n; }
 		function computed(n = 1 + 2) { return n * 2; }
-		function rest(n = 3, ...xs: number[]) { return n + xs.length; }
-		function unpack(n = 2, { value }: { value: number }) { return n + value; }
-		function* steps(n = 3): Generator<number, void, undefined> { yield n; }
+		function rest(n = 3, ...xs: f64[]) { return n + xs.length; }
+		function unpack(n = 2, { value }: { value: f64 }) { return n + value; }
+		function* steps(n = 3): Generator<f64, void, undefined> { yield n; }
 		console.log(await new Scale().apply(3), adjust(), adjust(0, false), mixed(), optional());
 		console.log(nullable(null), computed(), rest(), unpack(undefined, { value: 3 }), steps().next().value);
 	`;
@@ -286,7 +286,7 @@ test('UVM38 literal parameter defaults check only supplied values and keep the r
 	assert.ok(compile(program, 37).functions.every(f => !f.code.some(i => i.op === OP.UNBOX || i.op === OP.TAG_TEST)));
 });
 
-test('UVM38 checks setter inputs and private decorator and spread state only', () => {
+test('UVM40 checks setter inputs and private decorator and spread state only', () => {
 	const program = `
 		function registered(value: typeof Meter, context: ClassDecoratorContext<typeof Meter>) {
 			context.addInitializer(function () { console.log('ready'); });
@@ -295,8 +295,8 @@ test('UVM38 checks setter inputs and private decorator and spread state only', (
 		@registered
 		class Meter {
 			#value = 0;
-			set reading(value: number) { this.#value = value * 2; }
-			set text(value: string | number) { console.log(value); }
+			set reading(value: f64) { this.#value = value * 2; }
+			set text(value: string | f64) { console.log(value); }
 		}
 		const meter = new Meter();
 		meter.reading = 7;
@@ -330,7 +330,7 @@ test('loop inlining caps expansion and evaluates each argument once, even with t
 	const { body, functions } = compile(`
 		let calls = 0;
 		function next() { return ++calls; }
-		function twice(x: number) { return x + x; }
+		function twice(x: f64) { return x + x; }
 		function hot() {
 			let result = 0;
 			for (let i = 0; i < 3; i++) {
@@ -362,16 +362,16 @@ test('a competing entry or an overwritten source prevents branch narrowing', () 
 
 test('method replacement is rejected, but a callable data field stays writable', () => {
 	assert.throws(() => compile(`
-		class Operation { run(n: number) { return n + 1; } }
+		class Operation { run(n: f64) { return n + 1; } }
 		const op = new Operation();
 		const alias = op;
-		alias.run = (x: number) => x * 3;
+		alias.run = (x: f64) => x * 3;
 	`), /method/i);
 	const { body } = compile(`
-		class Operation { run = (n: number) => n + 1; }
+		class Operation { run = (n: f64) => n + 1; }
 		const op = new Operation();
 		const alias = op;
-		alias.run = (x: number) => x * 3;
+		alias.run = (x: f64) => x * 3;
 		function invoke() { return op.run(7); }
 		console.log(invoke());
 	`);
@@ -469,11 +469,11 @@ test('signatures, polls, and fatal UNBOX are enforced by checked and native exec
 	// A malformed async call must fail the second parameter on fresh entry.
 	// AWAIT never starts, and the fatal check must not become a rejection.
 	const asyncCall = compile(`
-		async function checked(x: number, ok: boolean) {
+		async function checked(x: f64, ok: boolean) {
 			await Promise.resolve();
 			return ok ? x * 2 : -x;
 		}
-		async function send(pad: number, x: number, ok: boolean) {
+		async function send(pad: f64, x: f64, ok: boolean) {
 			return pad + await checked(x, ok);
 		}
 		console.log(await send(7, 2, true));

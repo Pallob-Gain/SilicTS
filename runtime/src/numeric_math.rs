@@ -78,7 +78,7 @@ fn checked(kind: u8, value: &Value) -> Result<Value> {
         };
     }
     if matches!(value, Value::Primitive(10, _)) {
-        return Err("UVM39 f64 register requires Number".into());
+        return Err("UVM40 f64 register requires Number".into());
     }
     if kind == 0 {
         return Ok(Value::Number(convert(10, value)?.float()));
@@ -213,14 +213,14 @@ pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> R
         || !valid_primitive(VERSION, usize::from(kind) | op << 8, 1)
         || unary(op) != rhs.is_none()
     {
-        return Err("invalid UVM39 primitive operation".into());
+        return Err("invalid UVM40 primitive operation".into());
     }
     if op == 0 {
         return checked(kind, left);
     }
     if matches!(op, 16..=19) {
         if matches!(left, Value::Primitive(10, _)) {
-            return Err("UVM39 f64 register requires Number".into());
+            return Err("UVM40 f64 register requires Number".into());
         }
         return integer_conversion(kind, op, left);
     }
@@ -287,7 +287,7 @@ pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> R
         12 => Value::Bool(*a == b),
         13 => Value::Bool(*a < b),
         14 => Value::Bool(*a <= b),
-        _ => return Err("invalid UVM39 binary64 operation".into()),
+        _ => return Err("invalid UVM40 binary64 operation".into()),
     })
 }
 

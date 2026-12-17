@@ -372,6 +372,18 @@ impl Properties {
         let _ = (index, kind);
         false
     }
+    // An ordinary shape may also hold accessors. Only the packed layouts
+    // guarantee that this slice covers every application reference.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+    pub(super) fn traced_roots(&self) -> Option<&[Value]> {
+        match self {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(_) => Some(&[]),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(data) => Some(data.traced_roots()),
+            _ => None,
+        }
+    }
     pub fn native_scalar_at(&self, index: usize, kind: u8) -> Option<u64> {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if let Self::Packed(data) = self {

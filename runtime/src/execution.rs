@@ -219,7 +219,7 @@ impl Machine<'_> {
         if self.tick(function, pc) != OK {
             return TRAP;
         }
-        self.trap("call stack depth exceeds 32 frames")
+        self.trap(crate::typed::panic::CALL_DEPTH)
     }
 
     pub(super) fn checkpoint(&mut self, function: usize, pc: usize, executed: u32) -> i32 {
@@ -479,7 +479,7 @@ impl Machine<'_> {
         // Keep a loan in its slot until leave() restores the caller. Only
         // then can we see whether that destination already owns the result.
         if let Some(caller) = self.suspended.last_mut().filter(|f| f.base.borrows(register_id)) {
-            if self.registers[register_id].is_none() { return self.trap("uninitialized register"); }
+            if self.registers[register_id].is_none() { return self.trap(crate::typed::panic::UNASSIGNED_REGISTER); }
             let take = register_id < aot::CALL_OWNER_BITS && caller.owner & (1 << register_id) != 0;
             caller.owner = RETURN_LOAN | register_id as u8 | if take { RETURN_TAKE } else { 0 };
             return OK;
@@ -489,7 +489,7 @@ impl Machine<'_> {
                 self.returned = Some(value);
                 OK
             }
-            None => self.trap("uninitialized register"),
+            None => self.trap(crate::typed::panic::UNASSIGNED_REGISTER),
         }
     }
 
@@ -502,7 +502,7 @@ impl Machine<'_> {
         } else {
             self.registers.get(slot).and_then(Option::clone)
         };
-        let Some(value) = result else { return self.trap("uninitialized register"); };
+        let Some(value) = result else { return self.trap(crate::typed::panic::UNASSIGNED_REGISTER); };
         self.error = Some(ExecutionError::Thrown(value));
         THROWN
     }
@@ -538,7 +538,7 @@ impl Machine<'_> {
     fn checked_roots(&mut self, callee: usize, destination: usize, window: usize, chain: bool)
         -> Result<(std::ops::Range<usize>, usize)> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
-            return Err("call stack depth exceeds 32 frames".into());
+            return Err(crate::typed::panic::CALL_DEPTH.into());
         }
         let filtered = window & aot::CALL_STORAGE_PROOF != 0;
         let raw = if filtered { window & !(aot::CALL_STORAGE_PROOF | aot::CALL_STORAGE_MASK) } else { window };
@@ -836,6 +836,13 @@ impl Machine<'_> {
     }
 
     pub(super) fn finish_call(&mut self, status: i32) -> i32 {
+        self.complete_frame::<false>(status)
+    }
+
+    // Native-only specialization for a checked, never-readable immediate
+    // result. Still pop the same frame and propagate failure and loans.
+    #[inline]
+    pub(super) fn complete_frame<const DISCARD: bool>(&mut self, status: i32) -> i32 {
         let Some(caller) = self.suspended.pop() else {
             return self.trap(typed::panic::UNEXPECTED_RETURN);
         };
@@ -852,7 +859,7 @@ impl Machine<'_> {
                 let result = if let Some(slot) = caller.returned_parameter() {
                     self.publish_argument(destination, caller.base.source(slot), caller.owner & RETURN_TAKE != 0)
                 } else if let Some(value) = self.returned.take() {
-                    self.assign(destination, value)
+                    if DISCARD { Ok(()) } else { self.assign(destination, value) }
                 } else {
                     return self.trap(typed::panic::NO_RESULT);
                 };
@@ -1093,7 +1100,7 @@ impl Machine<'_> {
     #[inline]
     pub(super) fn read_clock_i64<const WALL: bool>(&mut self, poll: bool, out: &mut i64) -> i32 {
         if self.gc_operand(if poll { 0 } else { aot::GC_FRESH }) != 0 {
-            return self.trap("unverified clock collection hint");
+            return self.trap(crate::typed::panic::UNVERIFIED_CLOCK);
         }
         let sample = if WALL {
             self.native.wall_time_ms_i64()
@@ -1331,6 +1338,20 @@ impl Machine<'_> {
                 &target, key, self.invocation.position.function, self.invocation.position.pc,
             ).or_else(|| target.properties.find(key)).ok_or_else(typed::panic::typed_violation)?
         };
+        // A verified fixed slot has a plain data descriptor. Read its
+        // checked width directly instead of constructing a generic property
+        // and inspecting its tag again. Traced fields, changed shapes and
+        // mismatched descriptors must still use the guarded path below.
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if incoming.is_none() {
+            if let Some(bits) = target.properties.native_scalar_at(slot, kind) {
+                return Ok(match kind {
+                    11 => Value::Number(f64::from_bits(bits)),
+                    12 => Value::Bool(bits != 0),
+                    _ => Value::primitive(primitives::Primitive { kind, bits }),
+                });
+            }
+        }
         if let Some((_, bits)) = incoming {
             if target.properties.is_packed() || target.properties.scalar_kind_at(slot, kind) {
                 if !target.properties.set_native_scalar_at(slot, kind, bits) {
@@ -1515,6 +1536,16 @@ impl Machine<'_> {
             (55, 213) => self.number_pop_or(c),
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
             (55, 218) if c >> 16 == 1 => values::class_tag(register(slots, base)?),
+            #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
+            (55, 226..=235) => {
+                let text = register(slots, base)?;
+                let kind = (b - 225) as u8;
+                match c >> 16 {
+                    1 => primitives::parse_value(kind, &[text]),
+                    2 if kind <= 8 => primitives::parse_value(kind, &[text, register(slots, base + 1)?]),
+                    _ => Err(typed::panic::BAD_SCALAR_OPERATION.into()),
+                }
+            }
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
             (55, 161 | 163 | 169) if c >> 16 == 2 => {
                 let owner = register(slots, base)?;
@@ -1609,9 +1640,22 @@ impl Machine<'_> {
         collections::dense_window(self.registers.get(source)?.as_ref()?, selector)
     }
 
-    /// A successful projection leaves only native arithmetic and an
-    /// in-place Number store. No allocation, charged data or reference
-    /// may be skipped. A refusal does not advance the iterator.
+    /// Check old scratch owners before borrowing rows for native arithmetic.
+    /// A refusal does not advance the iterator.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn cursor_words(&mut self, flags: usize, scratch: u64) -> Option<(*const u32, u32)> {
+        let flags = self.gc_operand(flags);
+        if flags >> 17 != 0 { return None; }
+        let bytes = scratch.to_le_bytes();
+        for &reg in bytes[1..].get(..usize::from(bytes[0]))? {
+            if !matches!(self.registers.get(usize::from(reg))?,
+                None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined))
+            { return None; }
+        }
+        collections::cursor_words(self.registers.get(flags & 255)?.as_ref()?,
+            flags & (1 << 16) != 0, (flags >> 8) as u8)
+    }
+
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn cursor_numbers(
         &mut self, slots: u32, scratch: u64, values: &mut [f64; 3],
@@ -1652,6 +1696,25 @@ impl Machine<'_> {
             .and_then(|owner| collections::lookup_number::<OP>(owner, key));
         match value {
             Ok(value) => self.commit_scalar(dst, value, tag, out),
+            Err(error) => self.trap(error),
+        }
+    }
+
+    // The generated caller proved that this is the final use of a native
+    // key temporary. Consume its raw bits without a frame store or f64 cast.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    pub(super) fn word_lookup<const OP: usize>(
+        &mut self, dst: usize, source: usize, bits: u32, flags: u32, out: &mut u64,
+    ) -> i32 {
+        let dst = self.gc_operand(dst);
+        let kind = flags >> 16;
+        if !matches!(kind, 1..=6 | 9) {
+            return self.trap(typed::panic::BAD_SCALAR_OPERATION);
+        }
+        let key = Value::Primitive(kind as u8, primitives::Bits(bits as u64));
+        match register(&self.registers, source).and_then(|owner| collections::lookup::<OP>(owner, &key)) {
+            Ok(value) => self.commit_scalar(dst, value, flags & 0xffff, out),
             Err(error) => self.trap(error),
         }
     }
@@ -2000,7 +2063,7 @@ impl Machine<'_> {
     // for subsequent writes and iterator steps. External producers are
     // sampled afresh. Near pressure the registry gets the exact remainder.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    fn build_collection<const OP: usize>(&mut self, destination: usize, source: usize) -> Result<()> {
+    fn build_collection_hint<const OP: usize>(&mut self, destination: usize, source: usize, hint: usize) -> Result<()> {
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let native = &mut *self.native;
         let cached = &mut self.retained_storage;
@@ -2037,9 +2100,19 @@ impl Machine<'_> {
                     (162, _) => return Err("Map operation requires a Map receiver".into()),
                     _ => return Err("Set operation requires a Set receiver".into()),
                 };
-                let growth = table.borrow().dense_growth(key, item);
+                let current = table.borrow();
+                let growth = current.dense_growth(key, item);
+                let reserve = if hint == 0 || !current.fresh() || growth.is_none() {
+                    0
+                } else if hint & 0x10000 != 0 {
+                    match self.registers.get(hint & 0xffff).and_then(Option::as_ref) {
+                        Some(Value::Primitive(5 | 6, bits)) if bits.0 <= i32::MAX as u64 => bits.0 as usize,
+                        _ => 0,
+                    }
+                } else { hint };
+                drop(current);
                 let other = budget(growth);
-                native.values.table_set(table, key, item, other)?;
+                native.values.table_set_hint(table, key, item, other, reserve.min(256))?;
                 receiver.clone()
             }
         };
@@ -2047,9 +2120,15 @@ impl Machine<'_> {
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    pub(super) fn collection_build<const OP: usize>(&mut self, dst: usize, source: usize) -> i32 {
+    #[cfg(test)]
+    fn build_collection<const OP: usize>(&mut self, dst: usize, source: usize) -> Result<()> {
+        self.build_collection_hint::<OP>(dst, source, 0)
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn collection_build<const OP: usize>(&mut self, dst: usize, source: usize, hint: usize) -> i32 {
         let dst = self.gc_operand(dst);
-        match self.build_collection::<OP>(dst, source) {
+        match self.build_collection_hint::<OP>(dst, source, hint) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
         }
@@ -2125,6 +2204,10 @@ impl Machine<'_> {
         match (operation, count) {
             (161, 2) => return self.read_collection::<161>(destination, range.start, range.start + 1),
             (163, 2) => return self.read_collection::<163>(destination, range.start, range.start + 1),
+            (166 | 172, 1) => {
+                let n = collections::table_len(register(&self.registers, range.start)?, operation == 172)?;
+                return self.assign(destination, self.sequence_count(n)?);
+            }
             (169, 2) => return self.read_collection::<169>(destination, range.start, range.start + 1),
             (214, 1) => return self.read_collection::<214>(destination, range.start, 0),
             (215, 1) => return self.read_collection::<215>(destination, range.start, 0),
@@ -2134,20 +2217,17 @@ impl Machine<'_> {
         }
         #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
         if (operation == 6 && count == 2) || (operation == 7 && count == 1) {
-            if let Value::List(list) = register(&self.registers, range.start)? {
-                // A single-number push and a pop cover most dense mutations.
-                // Do not build a 32-entry argument window or enter the general
-                // object dispatcher. Pop can only reduce the retained bound.
-                let value = if operation == 7 {
-                    list.pop()
-                } else {
-                    let item = register(&self.registers, range.start + 1)?;
-                    self.retained_storage = None;
-                    let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
-                        + self.native.non_value_storage_bytes();
-                    list.push(&[item], &self.native.values, other)?
-                };
-                return self.assign_builtin(destination, operation, value);
+            // Keep the exact list element tag on pop. A push uses the same
+            // preflight and cached quota bound as the direct SEQ_OP path.
+            let result = match register(&self.registers, range.start)? {
+                Value::List(list) if operation == 7 => Some(list.pop()),
+                Value::PrimitiveList(list) if operation == 7 => Some(list.pop()),
+                Value::List(_) | Value::PrimitiveList(_) =>
+                    Some(self.push_number(range.start, range.start + 1)?),
+                _ => None,
+            };
+            if let Some(value) = result {
+                return self.assign(destination, value);
             }
         }
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
@@ -2157,15 +2237,6 @@ impl Machine<'_> {
         let mut slots = [&Value::Undefined; MAX_CALL_ARGUMENTS];
         for (slot, id) in slots.iter_mut().zip(range) {
             *slot = register(&self.registers, id)?;
-        }
-        // A UVM39 map takes its preallocated length directly from SEQ_OP
-        // (i32). Keep the existing Number-list constructor strict in UVM38.
-        let length;
-        if operation == 212 && count == 1 && crate::machine_numbers(self.functions) {
-            if let Value::Primitive(6, bits) = slots[0] {
-                length = Value::Number(bits.0 as u32 as i32 as f64);
-                slots[0] = &length;
-            }
         }
         let args = &slots[..count];
         if crate::machine_numbers(self.functions) && matches!(operation, 12 | 13 | 225) {
@@ -2777,9 +2848,23 @@ impl Machine<'_> {
         self.trap(typed::panic::REQUIRE_NATIVE)
     }
 
+    // Audit builds run the original checked interpreter. Compare a shadow
+    // count (the count without the proposed copy) with real Rc counts at
+    // both ends of the loan. Observations themselves never own a reference.
+    #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+    fn shadow_owner(&self, slot: usize) -> Option<(usize, usize)> {
+        match self.registers.get(slot)?.as_ref()? {
+            Value::Object(root) => Some((Rc::as_ptr(root) as usize, Rc::strong_count(root))),
+            Value::Heap(root) => Some(root.shadow_refcount()),
+            _ => None,
+        }
+    }
+
     #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
     fn interpret(&mut self) -> i32 {
         let mut pc = self.resume;
+        #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+        let mut pending: Option<(usize, usize, usize, usize)> = None;
         loop {
             if self.tick(self.function_id, pc) != OK {
                 return TRAP;
@@ -2803,7 +2888,9 @@ impl Machine<'_> {
                 16 => return self.return_value(a),
                 27 => self.throw_value(a),
                 33 => {
-                    if self.prepare_call(b, a, c) != OK {
+                    // Keep normal publication for interpreter debug checks.
+                    // The independently verified native path may skip it.
+                    if self.prepare_call(b, a, c & !crate::CALL_DISCARD) != OK {
                         return TRAP;
                     }
                     let status = self.interpret();
@@ -2816,7 +2903,23 @@ impl Machine<'_> {
                 3 | 69 => {
                     #[cfg(not(target_os = "espidf"))]
                     let c = self.functions[self.function_id].move_operand(pc);
-                    self.perform::<3>(a, b, c)
+                    #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+                    let before = if c == 0 && a != b && self.registers[a].is_none()
+                        && self.functions[self.function_id].code.get(pc + 1).is_some_and(|op|
+                            op.opcode == 73 && op.b == a && op.a != b && (1..=12).contains(&((op.c >> 16) & 255)))
+                    {
+                        self.shadow_owner(b)
+                    } else { None };
+                    let status = self.perform::<3>(a, b, c);
+                    #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+                    if status == OK {
+                        if let Some((key, shadow)) = before {
+                            assert_eq!(self.shadow_owner(a), Some((key, shadow + 1)), "D7 retained copy");
+                            assert_eq!(self.shadow_owner(b), Some((key, shadow + 1)), "D7 owner identity");
+                            pending = Some((a, b, key, shadow));
+                        }
+                    }
+                    status
                 }
                 4 => self.perform::<4>(a, b, c),
                 5 => self.perform::<5>(a, b, c),
@@ -2894,6 +2997,21 @@ impl Machine<'_> {
 
                 _ => self.trap(typed::panic::BAD_OPCODE),
             };
+            #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+            if opcode == 73 && status == OK {
+                if let Some((temp, owner, key, shadow)) = pending.take() {
+                    // A release mask can kill unrelated aliases on entry to
+                    // this block. Only compare sites with an intact owner.
+                    if let Some((current, count)) = self.shadow_owner(owner) {
+                        assert_eq!(current, key, "D7 changed owner");
+                        let extra = usize::from(a != temp);
+                        assert!(count > extra && count <= shadow + extra, "D7 invalid read count");
+                        if extra != 0 { assert_eq!(self.shadow_owner(temp), Some((key, count))); }
+                        eprintln!("D7 shadow function={} pc={} read={pc} present={} loaned={shadow} after={count}",
+                            self.function_id, pc - 1, shadow + 1);
+                    }
+                }
+            }
             if status == THROWN {
                 let function = &self.functions[self.function_id];
                 let Some(handler) = function.exception_handler(pc) else {
@@ -3394,6 +3512,33 @@ mod accounting_tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn machine_list_fast_paths_preserve_exact_values_and_empty_pop() {
+        let mut native = NativeState::default();
+        let mut f = function(vec![instruction(16, 0, 0, 0)], 16);
+        f.machine_numbers = true;
+        with_function(&mut native, &[], &[], &[f], |m| {
+            m.assign(0, Value::from(2i32)).unwrap();
+            m.value_operation(1, 212, 1 << 16).unwrap();
+            assert!(matches!(&m.registers[1], Some(Value::List(list)) if list.len() == 2));
+            m.assign(0, Value::from(-1i32)).unwrap();
+            assert!(m.value_operation(2, 212, 1 << 16).is_err());
+            assert!(m.registers[2].is_none());
+            m.assign(0, Value::from(0u64)).unwrap();
+            m.value_operation(2, 219, 1 << 16).unwrap();
+            let wide = (1u64 << 53) + 1;
+            m.assign(3, Value::from(wide)).unwrap();
+            m.value_operation(4, 6, (2 << 16) | 2).unwrap();
+            assert!(matches!(&m.registers[4], Some(Value::Primitive(6, bits)) if bits.0 == 1));
+            m.assign(3, Value::from(1i32)).unwrap();
+            assert!(m.value_operation(4, 6, (2 << 16) | 2).is_err());
+            m.value_operation(5, 7, (1 << 16) | 2).unwrap();
+            assert!(matches!(&m.registers[5], Some(Value::Primitive(7, bits)) if bits.0 == wide));
+            m.value_operation(5, 7, (1 << 16) | 2).unwrap();
+            assert!(matches!(&m.registers[5], Some(Value::Undefined)));
+        });
     }
 
     #[test]
@@ -3945,6 +4090,15 @@ mod accounting_tests {
             assert_eq!(m.registers[3], m.registers[2]);
             assert!(m.rooted_field(1, field | 1, Some(2)).is_err());
             assert_eq!(m.checked_field(1, (11 << 16) | 1, None).unwrap(), Value::Number(5.0));
+            // The ordinal hint incorrectly points at "label". Resolve the
+            // real key, preserve exact signed zero and reject the wrong width.
+            let stale = (2 << 24) | (11 << 16) | 1;
+            m.assign(2, Value::Number(-0.0)).unwrap();
+            m.checked_field(0, stale, Some(2)).unwrap();
+            let Value::Number(n) = m.checked_field(1, stale, None).unwrap() else { panic!() };
+            assert_eq!(n.to_bits(), (-0.0_f64).to_bits());
+            assert!(m.checked_field(1, (6 << 16) | 1, None).is_err());
+            assert!(m.checked_field(1, 11 << 16, None).is_err());
             assert_eq!(values::class_id(register(&m.registers, 0).unwrap()).unwrap(), 42);
         });
     }
@@ -4105,6 +4259,26 @@ mod accounting_tests {
             assert!(m.retained_storage.is_some());
             m.read_collection::<217>(2, 3, 0).unwrap();
             assert_eq!(m.registers[2], Some(Value::Number(9.0)));
+        });
+    }
+
+    #[test]
+    fn word_lookups_preserve_signed_keys_and_unsigned_results() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let optional_u32 = (6 << 16) | 5 | aot::SCALAR_OPTIONAL;
+            let key = (-2i32) as u32;
+            let mut bits = 0;
+            m.value_operation(0, 160, 0).unwrap();
+            m.assign(1, Value::from(-2i32)).unwrap();
+            m.assign(2, Value::from(u32::MAX)).unwrap();
+            m.value_operation(3, 162, 3 << 16).unwrap();
+            assert_eq!(m.word_lookup::<161>(2, 0, key, optional_u32, &mut bits), OK);
+            assert_eq!(bits, u64::from(u32::MAX));
+            assert_eq!(m.word_lookup::<163>(2, 0, key, (6 << 16) | 12, &mut bits), OK);
+            assert_eq!(bits, 1);
+            assert_eq!(m.word_lookup::<161>(2, 0, 0, optional_u32, &mut bits), aot::SCALAR_NULLISH);
+            assert_eq!(m.registers[2], Some(Value::Undefined));
         });
     }
 
@@ -5286,7 +5460,7 @@ mod accounting_tests {
             native.canvas = canvas::State::configure(&[Widget {
                 kind: 16,
                 parent: None,
-                text: String::new(),
+                text: Default::default(),
                 style: "{}".into(),
                 style_revision: 0,
                 visible: None,

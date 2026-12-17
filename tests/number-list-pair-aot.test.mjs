@@ -6,9 +6,9 @@ import { compareTyped } from './typed-executors.mjs';
 test('only an unobserved balanced push/pop forwards its native value after the first checked pass', {
 	timeout: 360000,
 }, t => compareTyped(t, `
-	const stack: number[] = [];
+	const stack: i32[] = [];
 	stack.push(40);
-	function balanced(count: number) {
+	function balanced(count: i32) {
 		const list = stack;
 		let sum = 0;
 		for (let i = 0; i < count; i++) {
@@ -17,8 +17,8 @@ test('only an unobserved balanced push/pop forwards its native value after the f
 		}
 		return sum;
 	}
-	function observed(count: number) {
-		const list: number[] = [];
+	function observed(count: i32) {
+		const list: i32[] = [];
 		let sum = 0;
 		for (let i = 0; i < count; i++) {
 			sum += list.push(i);
@@ -26,8 +26,8 @@ test('only an unobserved balanced push/pop forwards its native value after the f
 		}
 		return sum;
 	}
-	function mutated(count: number) {
-		const list: number[] = [];
+	function mutated(count: i32) {
+		const list: i32[] = [];
 		const alias = list;
 		let sum = 0;
 		for (let i = 0; i < count; i++) {

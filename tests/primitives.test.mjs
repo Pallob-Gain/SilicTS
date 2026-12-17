@@ -24,7 +24,7 @@ function compile(source,target='desktop',options={}) {
 
 test('all twelve global numeric types preserve widths, precision and exact integer values',async()=>{
 	const app=compile(arithmetic);
-	assert.equal(app.bytes.subarray(0,4).toString(),'UVMd');
+	assert.equal(app.bytes.subarray(0,4).toString(),'UVMe');
 	assert.deepEqual((await execute(runtime,[app.input])).logs,arithmeticLogs);
 });
 
@@ -44,7 +44,7 @@ test('usize and isize use the compiled target width in the interpreter',async()=
 
 test('inferred integers promote narrow operands and fractional literals select floating division',async()=>{
 	const app=compile(`console.log('promotions',16777216+1,1/2,1/2.0,u8(255)+u16(2));console.log('done');`);
-	assert.equal(app.bytes.subarray(0,4).toString(),'UVMd');
+	assert.equal(app.bytes.subarray(0,4).toString(),'UVMe');
 	assert.deepEqual((await execute(runtime,[app.input])).logs,['promotions 16777217 0 0.5 257','done']);
 });
 

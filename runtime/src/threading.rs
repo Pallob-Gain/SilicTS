@@ -86,15 +86,14 @@ const OPERATIONS: &[(Operation, &str, usize)] = &[
     (Operation::QueueSend, "silicts.thread.queue.send", 2),
 ];
 impl Operation {
-    pub fn lookup(name: &str, version: usize) -> Option<Self> {
-        (version == 1)
-            .then(|| {
-                OPERATIONS
-                    .iter()
-                    .find(|(_, n, _)| *n == name)
-                    .map(|(o, _, _)| *o)
-            })
-            .flatten()
+    pub const fn lookup(name: &str, version: usize) -> Option<Self> {
+        let mut i = 0;
+        while version == 1 && i < OPERATIONS.len() {
+            let (operation, key, _) = OPERATIONS[i];
+            if crate::native::same_name(key, name) { return Some(operation); }
+            i += 1;
+        }
+        None
     }
     pub fn name(self) -> &'static str {
         OPERATIONS.iter().find(|(o, _, _)| *o == self).unwrap().1
@@ -694,7 +693,7 @@ impl Drop for Worker {
 struct Program {
     identity: super::aot::Identity,
     functions: Vec<Function>,
-    imports: Vec<native::Import>,
+    imports: native::ImportTable,
     constants: Vec<Data>,
     pool: Option<&'static dyn super::fixed_constants::WorkerPool>,
     compiled: Option<aot::CompiledProgram>,
@@ -1217,7 +1216,7 @@ impl Graph {
             Value::ThreadHandle(handle) => Node::Handle(handle.clone()),
             Value::Cell(cell) => Node::Cell(self.add(&cell.borrow(), infrastructure, seen)?),
             Value::Callable(callable) => {
-                let mut slot = Value::Undefined;
+                let mut slot = [const { Value::Undefined }; 2];
                 let (function, captures) = callable.function(&mut slot)
                     .ok_or("Promise resolvers cannot cross threads")?;
                 Node::Callable(

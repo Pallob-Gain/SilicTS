@@ -78,18 +78,25 @@ function project(compiler, root, inputs) {
 		}
 		const result = statement(decl.body);
 		const signature = checker.getSignatureFromDeclaration(decl);
-		if (!signature || checker.getReturnTypeOfSignature(signature) !==
-			(depth ? checker.getStringType() : checker.getNumberType())) return;
+		if (!signature) return;
+		const output = checker.getReturnTypeOfSignature(signature);
+		if (depth ? output !== checker.getStringType() :
+			!checker.isTypeAssignableTo(output, checker.getNumberType())) return;
 		return result;
 	}
 	return run(root, inputs, 0);
 }
 
 export function inlineLiteralLength(fn, callee, decl, node) {
-	if (fn.compiler.packageVersion !== 38 || fn.fixedRegisters || fn.pure || !fn.loops.length ||
+	if (fn.fixedRegisters || fn.pure || !fn.loops.length ||
 		callee.receivesThis || callee.async || callee.generator || callee.parameterDispatch?.length ||
 		(callee.inlineSites ?? 0) >= 2 || node.arguments.length < 2 || node.arguments.length > 4 ||
 		!ts.isIdentifier(node.expression) || decl !== fn.compiler.resolveSymbol(node.expression)?.valueDeclaration) return;
+	// Project only exact .length results. Let ordinary lowering perform
+	// any narrow or floating conversion at the boundary of the call.
+	const type = fn.compiler.machine.report.kinds.get(node);
+	if (!type || fn.compiler.machine.kind(type) !== 6) return;
+	const word = length => ({ primitive: 6, bits: String(length) });
 	const flag = node.arguments.findIndex(arg => !ts.isStringLiteralLike(arg));
 	if (flag < 0 || !node.arguments.every((arg, i) => i === flag || ts.isStringLiteralLike(arg))) return;
 	const evaluate = value => project(fn.compiler, decl, node.arguments.map((arg, i) => i === flag ? value : arg.text));
@@ -102,10 +109,10 @@ export function inlineLiteralLength(fn, callee, decl, node) {
 	const condition = fn.expression(node.arguments[flag]);
 	callee.inlineSites = (callee.inlineSites ?? 0) + 1;
 	const out = fn.register(node), otherwise = fn.emit(OP.JUMP_FALSE, condition);
-	fn.emit(OP.CONST, out, fn.compiler.constant(yes), 0, node);
+	fn.emit(OP.CONST, out, fn.compiler.constant(word(yes)), 0, node);
 	const end = fn.emit(OP.JUMP);
 	fn.patch(otherwise);
-	fn.emit(OP.CONST, out, fn.compiler.constant(no), 0, node);
+	fn.emit(OP.CONST, out, fn.compiler.constant(word(no)), 0, node);
 	fn.patch(end);
 	return out;
 }

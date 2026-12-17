@@ -1,4 +1,4 @@
-// SilicTS UVM38 scalar records and native field loops. Project license not selected.
+// SilicTS UVM40 scalar records and native field loops. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
@@ -13,12 +13,12 @@ class Ticks {
 	read(): u8 { return this.#counter; }
 }
 class Point {
-	x: number; y: number;
-	constructor(x: number, y: number) { this.x = x; this.y = y; }
+	x: f64; y: f64;
+	constructor(x: f64, y: f64) { this.x = x; this.y = y; }
 }
-interface Size { width: number; height: number }
+interface Size { width: f64; height: f64 }
 function pixels(size: Size) { return size.width * size.height; }
-function area(n: number) {
+function area(n: f64) {
 	let sum = 0;
 	for (let i = 0; i < n; i++) {
 		const size = { width: i, height: 2 };
@@ -34,18 +34,18 @@ ticks.count++;
 console.log('private', ticks.read(), ticks instanceof Ticks, timer.getMicroseconds() >= start);
 const point = new Point(7, 12);
 const record = { width: 3, name: 'mixed' };
-function sum(n: number) {
+function sum(n: f64) {
 	const p = point;
 	let total = 0;
 	for (let i = 0; i < n; i++) total += p.x;
 	return total;
 }
-function write(n: number) {
+function write(n: f64) {
 	const p = point;
 	for (let i = 0; i < n; i++) p.y = i;
 	return p.y;
 }
-function mixed(n: number) {
+function mixed(n: f64) {
 	const r = record;
 	let total = 0;
 	for (let i = 0; i < n; i++) total += r.width;
@@ -63,12 +63,12 @@ const enabled = packed.enabled;
 console.log('bits', packed.wide, packed.tiny, packed.fraction, enabled);
 
 const narrow = { a: u8(7), ok: true, b: u16(515), c: f32(0.25) };
-function writeBytes(n: number) {
+function writeBytes(n: f64) {
 	const target = narrow;
 	for (let i = 0; i < n; i++) target.a = u8(i);
 	for (let i = 0; i < n; i++) target.c = f32(i);
 }
-function twoFields(n: number) {
+function twoFields(n: f64) {
 	const target = point;
 	let total = 0;
 	for (let i = 0; i < n; i++) total += target.x + target.y;
@@ -77,7 +77,7 @@ function twoFields(n: number) {
 writeBytes(249);
 console.log('neighbors', narrow.a, narrow.ok, narrow.b, narrow.c, twoFields(3));
 const counter = { value: 3, tiny: u8(254) };
-function addToCounter(n: number) {
+function addToCounter(n: f64) {
 	const p = counter;
 	for (let i = 0; i < n; i++) {
 		if (i > 0) p.value += i;
@@ -89,7 +89,7 @@ console.log('updated', addToCounter(0), addToCounter(1), addToCounter(5), counte
 const observed = { value: 5 };
 const alias = observed;
 function change() { alias.value++; }
-function withEffect(n: number) {
+function withEffect(n: f64) {
 	const p = observed;
 	let total = 0;
 	for (let i = 0; i < n; i++) { total += p.value; change(); }
@@ -97,12 +97,12 @@ function withEffect(n: number) {
 }
 console.log('effect', withEffect(3), observed.value);
 
-class Base { get value(): number { return 3; } }
-class Derived extends Base { override get value(): number { return super.value + 2; } }
+class Base { get value(): f64 { return 3; } }
+class Derived extends Base { override get value(): f64 { return super.value + 2; } }
 function read(p: Base) { return p.value; }
 const derived = new Derived();
 const visible = new Point(1, 2);
-function* sequence(): Generator<number | undefined, number, void> {
+function* sequence(): Generator<f64 | undefined, f64, void> {
     try { yield 1; yield undefined; yield 3; return 7; }
     finally {console.log('closed');}
 }
@@ -115,7 +115,7 @@ async function continuation(reject:boolean) {
 	const left = {label:'kept on success'}, right = {label:'kept on reject'};
 	const cleanup = {value:8};
 	try {
-		const n = await (reject ? Promise.reject<number>(new Error('no')) : Promise.resolve(2));
+		const n = await (reject ? Promise.reject<f64>(new Error('no')) : Promise.resolve(2));
 		console.log('resume', left.label, n);
 	} catch {
 		console.log('reject', right.label);
@@ -136,7 +136,7 @@ const expected = [
 	'resume kept on success 2', 'finally 8', 'reject kept on reject', 'finally 8',
 ];
 
-test('UVM38 field loops preserve zero trips, exact bits, observable mutations and prototype identity', { timeout: 300000 }, async t => {
+test('UVM40 field loops preserve zero trips, exact bits, observable mutations and prototype identity', { timeout: 300000 }, async t => {
 	await compareTyped(t, fixture, expected, ir => {
 		assert.equal((ir.match(/call i32 @uvm_aot_clock_i64\(/g) ?? []).length, 2);
 		assert.ok(/%seen_field_\d+ = load i1/.test(ir), 'cache the first successful read');
@@ -148,11 +148,11 @@ test('UVM38 field loops preserve zero trips, exact bits, observable mutations an
 
 test('nested inherited reads and scalar calls share only stable fields', async t => {
 	await compareTyped(t, `
-		class Sensor { constructor(public gain: number) {} }
+		class Sensor { constructor(public gain: f64) {} }
 		class Probe extends Sensor {}
 		const sensor = new Probe(3);
-		function scale(value: number) { return value * 2; }
-		function sample(rounds: number, size: number) {
+		function scale(value: f64) { return value * 2; }
+		function sample(rounds: f64, size: f64) {
 			const device = sensor;
 			let total = 0;
 			for (let i = 0; i < rounds; i++) {
@@ -170,12 +170,12 @@ test('nested inherited reads and scalar calls share only stable fields', async t
 
 test('an outer receiver assignment invalidates a nested read even with a pure scalar callee', async t => {
 	await compareTyped(t, `
-		class Sensor { constructor(public gain: number) {} }
+		class Sensor { constructor(public gain: f64) {} }
 		class Probe extends Sensor {}
 		const sensor = new Probe(5);
 		const other = new Probe(8);
-		function scale(value: number) { return value * 2; }
-		function changing(rounds: number) {
+		function scale(value: f64) { return value * 2; }
+		function changing(rounds: f64) {
 			let device = sensor;
 			let total = 0;
 			for (let i = 0; i < rounds; i++) {
@@ -192,8 +192,8 @@ test('an outer receiver assignment invalidates a nested read even with a pure sc
 
 test('conditional writes and repeated reads share a single native address for a stable field', async t => {
 	await compareTyped(t, `
-		interface Counter { value: number }
-		function adjust(c: Counter, n: number, start: number) {
+		interface Counter { value: f64 }
+		function adjust(c: Counter, n: f64, start: f64) {
 			const p = c;
 			let total = 0;
 			for (let i = 0; i < n; i++) {

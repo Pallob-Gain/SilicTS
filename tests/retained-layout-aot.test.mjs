@@ -6,7 +6,7 @@ import { compareTyped } from './typed-executors.mjs';
 test('array-published scalar instances keep distinct identity across replacement and reset', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
 		class Point {
-			constructor(public x: number, public y: number, public z: number) {}
+			constructor(public x: f64, public y: f64, public z: f64) {}
 		}
 		function retain() {
 			const entries: Point[] = [];

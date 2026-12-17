@@ -384,8 +384,8 @@ test('short-circuited flags prune dormant diagnostic dependencies and preserve e
 		if (effect() || true) console.log('after');
 		if (!trace && effect()) console.log('rhs');
 	`;
-	const { artifact, classes } = analyze(source, { packageVersion: 38 });
-	const control = analyze(source, { packageVersion: 38, prune: false }).artifact;
+	const { artifact, classes } = analyze(source, { packageVersion: 40 });
+	const control = analyze(source, { packageVersion: 40, prune: false }).artifact;
 	includes(classes, ['Diagnostics']);
 	for (const marker of ['SKIPPED_TABLE', 'SKIPPED_REPORT']) {
 		assert.ok(control.binary.includes(marker), marker);

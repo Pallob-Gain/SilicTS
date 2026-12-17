@@ -1,4 +1,5 @@
 // SilicTS raw resources: original bytes, lazy ranges, and LLVM parity. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -52,7 +53,7 @@ test('raw public resources retain original bytes in embedded and relocated exter
 	for (const mode of ['embedded', 'external']) {
 		const folder = join(directory, mode); await mkdir(folder);
 		const artifact = compileSourceArtifact(source, { fileName: join(folder, 'main.ts'), target: 'desktop', assets: mode, publicDir });
-		assert.equal(artifact.binary.subarray(0, 4).toString(), 'UVMQ');
+		assert.equal(artifact.binary.subarray(0, 4).toString(), CURRENT_PACKAGE_MAGIC);
 		const input = join(folder, 'app.uvm'); await writeFile(input, artifact.binary);
 		if (mode === 'external') {
 			assert.equal(artifact.assets.length, 2);

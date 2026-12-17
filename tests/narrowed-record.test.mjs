@@ -9,7 +9,7 @@ import { decodeOutput } from '../tools/protocol.mjs';
 
 test('checked JSON domain fields lower through ordinary record access', () => {
 	const source = `
-		function read(text: string): number {
+		function read(text: string): f64 {
 			const value = JSON.parse(text);
 			if (typeof value !== 'object' || value === null || !('id' in value) || typeof value.id !== 'number')
 				return -1;
@@ -21,8 +21,8 @@ test('checked JSON domain fields lower through ordinary record access', () => {
 		const record: Record<'value', number> = { value: 2 };
 		record.value = 4;
 		console.log(record.value);
-		interface Left { left: number }
-		interface Right { right: number }
+		interface Left { left: f64 }
+		interface Right { right: f64 }
 		function sum(value: Left & Right) { return value.left + value.right; }
 		console.log(sum({ left: 3, right: 5 }));
 		// Genuine native carriers must retain their native lowering.

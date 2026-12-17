@@ -1,4 +1,5 @@
 // uVM asynchronous compiler and runtime conformance. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -56,10 +57,10 @@ test('async and timer capabilities compile while unused async helpers add no run
 	assert.deepEqual(compile(`async function unused():Promise<void>{await Promise.resolve();}console.log('plain');`), compile(`console.log('plain');`));
 	assert.deepEqual(compile(`let value=0;async function unused():Promise<void>{console.log(value);await Promise.resolve();}console.log('plain');`), compile(`let value=0;console.log('plain');`));
 	const binary = compile(`async function work():Promise<void>{await new Promise<void>(resolve=>setTimeout(resolve,1));}await work();`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC); assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 });
 
-test('UVM26 policy preserves immediate synchronous startup failure and GPIO cleanup', async () => {
+test('Current package policy preserves immediate synchronous startup failure and GPIO cleanup', async () => {
 	const result = await run(`import {gpio} from '@silicts/hardware';const led=gpio.output({pin:7});
 		led.write(true);try{throw new Error('panic');}finally{console.error('cleanup');}`, { fault: true });
 	assert.equal(result.snapshots[0].faulted, true);
@@ -69,9 +70,9 @@ test('UVM26 policy preserves immediate synchronous startup failure and GPIO clea
 	assert.equal('application' in result.snapshots[0], false);
 });
 
-test('UVM26 policy preserves top-level await and explicit async Promise ordering', async () => {
+test('Current package policy preserves top-level await and explicit async Promise ordering', async () => {
 	const result = await run(`import {gpio} from '@silicts/hardware';const led=gpio.output({pin:7});
-		async function value():Promise<number>{return 42;}
+		async function value():Promise<int>{return 42;}
 		led.write(true);const pending=value();console.log('before');
 		await new Promise<void>(resolve=>setTimeout(resolve,10));
 		console.log('value',await pending);led.write(false);console.log('done');`);
@@ -83,7 +84,7 @@ test('UVM26 policy preserves top-level await and explicit async Promise ordering
 });
 
 test('microtasks run after their current task and before the next timer', async () => {
-	const result = await run(`async function one():Promise<number>{console.log('begin');await 1;console.log('resume');return 4;}
+	const result = await run(`async function one():Promise<int>{console.log('begin');await 1;console.log('resume');return 4;}
 		const pending=one();setTimeout(()=>console.log('timer'),0);console.log('caller');console.log('value',await pending);
 		await new Promise<void>(resolve=>setTimeout(resolve,5));console.log('done');`);
 	assert.deepEqual(result.logs, ['begin', 'caller', 'resume', 'value 4', 'timer', 'done']);
@@ -99,16 +100,16 @@ test('timer cancellation aliases and interval closures retain shared lexical cel
 });
 
 test('for-let callbacks retain per-iteration bindings and function values share captures', async () => {
-	const result = await run(`let total=0;function add(value:number):number{total+=value;return total;}
+	const result = await run(`let total=0;function add(value:int):int{total+=value;return total;}
 		const alias=add;console.log('alias',alias(2));
 		for(let index=0;index<3;index++){setTimeout(()=>console.log('index',index),1);}
-		const plus=(value:number)=>{total+=value;return total;};console.log('plus',plus(3));
+		const plus=(value:int)=>{total+=value;return total;};console.log('plus',plus(3));
 		await new Promise<void>(resolve=>setTimeout(resolve,10));console.log('done');`);
 	assert.deepEqual(result.logs, ['alias 2', 'plus 5', 'index 0', 'index 1', 'index 2', 'done']);
 });
 
 test('for-let initializer closures retain the initializer environment before the first iteration', async () => {
-	const result = await run(`let initial=()=>0;function capture(fn:()=>number):number{initial=fn;return 0;}
+	const result = await run(`let initial=()=>0;function capture(fn:()=>number):int{initial=fn;return 0;}
 		for(let index=capture(()=>index);index<2;index++){index++;console.log('initial',initial(),'loop',index);}
 		console.log('done');`);
 	assert.deepEqual(result.logs, ['initial 0 loop 1', 'done']);

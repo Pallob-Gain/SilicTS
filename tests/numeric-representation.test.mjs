@@ -37,7 +37,7 @@ test('the checked-in SDK uses f64 for binary64 and rejects number annotations', 
 	assert.throws(() => compileSource(source.replace('f64', 'number')), /instead of number/);
 });
 
-test('binary64 annotations preserve UVM39 paths through closures, lists, classes and JSON', () => {
+test('binary64 annotations preserve UVM40 paths through closures, lists, classes and JSON', () => {
 	const source = `
 		interface Point { x: f64; y: f64 }
 		class Scale {
@@ -55,7 +55,7 @@ test('binary64 annotations preserve UVM39 paths through closures, lists, classes
 		}
 		console.log(run(5));`;
 	const binary = compileSource(source, ordinary);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 	assert.deepEqual(binary, compileSource(source, machine));
 });
 

@@ -1,6 +1,6 @@
 # UVM39 numeric instruction contract
 
-UVM39 is the default package format for [SilicTS numeric types](../numeric-types.md). Both the desktop simulator and native firmware build use the same package. Rebuild older packages from source. See [UVM38](package-v38.md) for the inherited record formats.
+> Historical numeric contract. The compiler and loaders now require [UVM40](package-v40.md). Rebuild applications from source.
 
 ## Version selection
 
@@ -188,3 +188,19 @@ The [compiler](../../compiler/types.mjs) and [Rust verifier](../../runtime/src/t
 The [expression emitter](../../compiler/numeric-emission.mjs) selects floating operations at the checked width. Nullable equality evaluates both operands once in source order. If either operand is absent, strict equality compares tags and loose equality accepts any pair of nullish values.
 
 Run `node tests/numeric-machine-preview.mjs` from the project root with the host C++ and Rust tools, pinned Clang and cached Cargo dependencies. Despite its historical filename, the probe uses the default SDK and runtime. It compares the interpreter, LLVM O0 and O2, and fixed-shape O2 with C++ bindings, including instruction counts. It also checks pointer-sized signatures for both target widths. This host check does not establish MCU timing.
+
+### Fallible machine parsing
+
+`VALUE_OP` (55) selectors 226 through 235 parse a complete string. Subtract
+225 to obtain the storage kind, in order `u8`, `i8`, `u16`, `i16`, `u32`,
+`i32`, `u64`, `i64`, `f32`, `f64`. Pointer-sized aliases use the selected
+target's storage kind. Selectors 226 through 233 accept one extra argument,
+an `i32` radix or `undefined`. Floating selectors take only the input string.
+An invalid spelling, invalid radix or integer outside the destination range
+produces `undefined`. Malformed operands trap. The verifier must preserve
+the optional result until a successful presence check. See the
+[numeric guide](../numeric-types.md) for the supported input syntax.
+
+The source compiler can replace pure literal inputs with the exact constant.
+Dynamic inputs select the numeric parser at link time. The integer path never
+uses a binary64 intermediate. The binary32 path rounds directly to its target.

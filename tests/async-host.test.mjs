@@ -54,7 +54,7 @@ test('headless EOF keeps an interval alive until its callback clears it', () => 
 
 async function recover(command, source) {
 	const input = compile(source ?? `console.log('started');
-		await new Promise<void>(resolve=>setTimeout(resolve,100));console.log('finished');`, source ? 38 : undefined);
+		await new Promise<void>(resolve=>setTimeout(resolve,100));console.log('finished');`, source ? 40 : undefined);
 	const child = spawn(runtime, [input], { cwd: root, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 	let buffer = '', stderr = '', closing;
 	const replies = [];
@@ -96,13 +96,13 @@ test('reset drops suspended work from the previous mount', async () => {
 
 test('reset and disposal isolate live callback cells across private async iterator suspension', async () => {
 	const source = `
-		async function work(start:number) {
+		async function work(start:int) {
 			let total = 0;
-			const add = (v:number) => { total += v; return total; };
+			const add = (v:int) => { total += v; return total; };
 			const steps = {
 				[Symbol.asyncIterator]() {
 					let i = start;
-					return { async next():Promise<IterationResult<number>> {
+					return { async next():Promise<IterationResult<int>> {
 						if (i === 4) return {done:true};
 						return {value:i++ & 3};
 					} };

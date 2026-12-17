@@ -1,4 +1,5 @@
 // SilicTS typed TrueType asset producer regressions. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
@@ -50,8 +51,8 @@ function fonts(bytes) {
 
 test('GUI37 carries current default faces while headless26 and legacy1 stay compatible', () => {
 	const result = compile();
-	assert.equal(result.binary.subarray(0, 4).toString(), 'UVMb');
-	assert.equal(result.binary.readUInt16LE(4), 37); assert.equal(result.binary.readUInt16LE(6), 37);
+	assert.equal(result.binary.subarray(0, 4).toString(), CURRENT_PACKAGE_MAGIC);
+	assert.equal(result.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION); assert.equal(result.binary.readUInt16LE(6), CURRENT_PACKAGE_VERSION);
 	// No style can select bold, so the default bold face is not packaged.
 	const metadata = fonts(result.binary);
 	assert.deepEqual(metadata.faces.map(face => face.data), [regular]);
@@ -62,7 +63,7 @@ test('GUI37 carries current default faces while headless26 and legacy1 stay comp
 	assert.deepEqual(heavy.families, [{ normal: 0, bold: 1 }]);
 	assert.deepEqual(fonts(compile('fontWeight:"normal"').binary).faces.map(face => face.data), [regular]);
 	const headless = compileSourceArtifact(`import unused from './missing.ttf'; console.log('No display');`, { fileName: join(temporary, 'main.ts'), assets: 'external' });
-	assert.equal(headless.binary.subarray(0, 4).toString(), 'UVMQ'); assert.deepEqual(headless.assets, []);
+	assert.equal(headless.binary.subarray(0, 4).toString(), CURRENT_PACKAGE_MAGIC); assert.deepEqual(headless.assets, []);
 	assert.throws(() => compileSourceArtifact(`import {View,Text} from '@silicts/ui';export function App(){return <View><Text>Legacy</Text></View>;}`), /main\.ts bootstrap/);
 });
 

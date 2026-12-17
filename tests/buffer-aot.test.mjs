@@ -1,4 +1,5 @@
 // uVM mutable buffer native conformance. Project license not yet selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -167,7 +168,7 @@ test('LLVM buffers match Node copy/view, coercion, endian and encoding semantics
 	try {
 		const input = join(directory, 'buffers.uvm');
 		const binary = compileSource(source, { fileName: join(directory, 'main.ts') });
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+		assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 		await writeFile(input, binary);
 		for (const opt of ['0', '2']) {
 			const ir = join(directory, `buffers-${opt}.ll`);

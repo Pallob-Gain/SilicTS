@@ -21,11 +21,11 @@ for (const [name, source] of previewSdk().files) {
 }
 function compile(source, fileName = path.join(root, 'main.ts')) {
 	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName, sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 39,
+		fileName, sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
-	assert.equal(binary.readUInt16LE(4), 39);
-	assert.equal(binary.readUInt16LE(6), 39);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
+	assert.equal(binary.readUInt16LE(4), 40);
+	assert.equal(binary.readUInt16LE(6), 40);
 	let signature = packageSections(binary).signatures;
 	const functions = new Map();
 	for (const { name, id } of sourceMap.functions) {
@@ -42,6 +42,39 @@ function compile(source, fileName = path.join(root, 'main.ts')) {
 	}
 	return name => functions.get(name);
 }
+
+test('immediate async arithmetic keeps the await boundary and escaping promises keep identity', () => {
+	const fn = compile(`
+		async function inc(n:i32):Promise<i32> { return n + 1; }
+		async function hot(n:i32):Promise<i32> { return await inc(n); }
+		async function later(n:i32):Promise<i32> { const p = inc(n); return (await p) + (await p); }
+		async function risky(n:i32):Promise<i32> { return 12 / n; }
+		async function guarded(n:i32):Promise<i32> { return await risky(n); }
+		console.log(await hot(4), await later(7), await guarded(2));
+	`);
+	const count = (name, opcode) => fn(name).code.filter(x => x.op === opcode).length;
+	assert.equal(count('hot', OP.ASYNC_CALL), 0);
+	assert.equal(count('hot', OP.AWAIT), 1);
+	assert.equal(count('later', OP.ASYNC_CALL), 1);
+	assert.equal(count('later', OP.AWAIT), 2);
+	assert.equal(count('guarded', OP.ASYNC_CALL), 1);
+});
+
+test('local machine arrows keep a narrow result and static string choices use int lengths', () => {
+	const fn = compile(`
+		function narrow(n:u8):u8 { const copy = (x:u8):u8 => x; return copy(n); }
+		function size(a:string, b:string, flag:boolean):int { return (flag ? a : b).length; }
+		function total(n:int):int {
+			let sum:int = 0;
+			for (let i:int = 0; i < n; i++) sum += size("one", "four", i < 2);
+			return sum;
+		}
+		console.log(narrow(u8(255)), total(5));
+	`);
+	assert.ok(!fn('narrow').code.some(i => [OP.CLOSURE, OP.INVOKE].includes(i.op)));
+	assert.ok(!fn('total').code.some(i => i.op === OP.CALL));
+});
+
 function selects(code, op, kind) {
 	return code.some(ins => ins.op === OP.PRIMITIVE && ins.selector === op && ins.kind === kind);
 }
@@ -96,14 +129,14 @@ test('only closed numeric helpers with literal defaults supply the constant at t
 	assert.equal(bind(fn.replace('=3','=x+1')+'console.log(bias(2));'), true);
 });
 
-test('UVM39 and the checked-in machine SDK are the only public build path', () => {
+test('UVM40 and the checked-in machine SDK are the only public build path', () => {
 	const source = 'const x:int = 3; console.log(x);';
 	const { binary } = compileSourceArtifact(source);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
-	assert.equal(binary.readUInt16LE(4), 39);
-	assert.deepEqual(compileSourceArtifact(source, { packageVersion: 39, numerics: 'machine', sdkDirectory }).binary, binary);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
+	assert.equal(binary.readUInt16LE(4), 40);
+	assert.deepEqual(compileSourceArtifact(source, { packageVersion: 40, numerics: 'machine', sdkDirectory }).binary, binary);
 	assert.throws(() => compileSourceArtifact('const x:number = 2;'), /instead of number/);
-	for (const packageVersion of [37, 38]) assert.throws(() => compileSourceArtifact(source, { packageVersion }), /Package version must be 39/);
+	for (const packageVersion of [37, 38]) assert.throws(() => compileSourceArtifact(source, { packageVersion }), /Package version must be 40/);
 });
 
 test('source types drive package contracts, integer loops, narrowing and checkpoint placement', () => {
@@ -238,14 +271,14 @@ test('library ABI controls parameter conversion and checks opaque return values 
 test('ABI1 potential integer precision loss is diagnosed before the native call', () => {
 	const { fileName, declaration } = install('number', 1);
 	assert.throws(() => compileSourceArtifact('import { echo } from "@silicts-libs/fixture"; echo(1);', {
-		fileName, sdkDirectory, numerics:'machine', packageVersion:39,
+		fileName, sdkDirectory, numerics:'machine', packageVersion:40,
 		files: { [declaration]: 'export declare function echo(x:u8):u8;' },
 	}), /binding source contents were replaced/);
 	const { warnings } = compileSourceArtifact(`
 		import { echo } from '@silicts-libs/fixture';
 		function send(x:u64):f64 {return echo(x);}
 		console.log(send(18446744073709551615));
-	`, { fileName, sdkDirectory, target:'desktop', numerics:'machine', packageVersion:39 });
+	`, { fileName, sdkDirectory, target:'desktop', numerics:'machine', packageVersion:40 });
 	assert.ok(warnings.some(w => w.code === 98108));
 });
 

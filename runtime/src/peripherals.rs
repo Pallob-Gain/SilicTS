@@ -572,7 +572,7 @@ pub(super) enum Operation {
     EncoderStop,
 }
 impl Operation {
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Handle => "uvm.peripheral.handle",
             Self::AdcRead => "uvm.adc.read",
@@ -595,11 +595,11 @@ impl Operation {
             _ => 1,
         }
     }
-    pub fn lookup(name: &str, version: usize) -> Option<Self> {
+    pub const fn lookup(name: &str, version: usize) -> Option<Self> {
         if version != 1 {
             return None;
         }
-        [
+        let operations = [
             Self::Handle,
             Self::AdcRead,
             Self::PwmSet,
@@ -611,9 +611,14 @@ impl Operation {
             Self::EncoderGenerate,
             Self::EncoderStart,
             Self::EncoderStop,
-        ]
-        .into_iter()
-        .find(|op| op.name() == name)
+        ];
+        let mut i = 0;
+        while i < operations.len() {
+            let op = operations[i];
+            if crate::native::same_name(op.name(), name) { return Some(op); }
+            i += 1;
+        }
+        None
     }
 }
 pub(super) fn invoke(op: Operation, args: &[&Value], native: &mut NativeState) -> Result<Value> {

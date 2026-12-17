@@ -1,4 +1,4 @@
-// SilicTS fatal UVM38 diagnostics. Project license not selected.
+// SilicTS fatal execution diagnostics. Project license not selected.
 // Keep diagnostics on the cold edge. These are VM traps, never user throws.
 pub(crate) const UNWRAP: u8 = 1;
 const UNREACHABLE: u8 = 2;
@@ -50,6 +50,17 @@ pub(crate) const WORKER_RESOURCES: &str = diagnostic!("C29", "mounted applicatio
 pub(crate) const LOCKED_AWAIT: &str = diagnostic!("C30", "cannot await while holding a thread mutex or Shared update lock");
 pub(crate) const WORKER_IMPORT: &str = diagnostic!("C31", "native binding is not transferable to an application worker thread");
 pub(crate) const IMPORT_ARITY: &str = diagnostic!("C32", "native call argument count mismatch");
+pub(crate) const CALL_DEPTH: &str = diagnostic!("C33", "call stack depth exceeds 32 frames");
+pub(crate) const UNASSIGNED_REGISTER: &str = diagnostic!("C34", "uninitialized register");
+pub(crate) const UNVERIFIED_CLOCK: &str = diagnostic!("C35", "unverified clock collection hint");
+pub(crate) const BAD_CONTINUATION: &str = diagnostic!("C36", "invalid strict native continuation");
+pub(crate) const BAD_KERNEL_RESULT: &str = diagnostic!("C37", "invalid native scalar kernel result");
+pub(crate) const BAD_ASYNC_EXECUTION: &str = diagnostic!("C38", "invalid async execution completion");
+pub(crate) const BAD_ASYNC_STATUS: &str = diagnostic!("C39", "invalid async status");
+pub(crate) const MISSING_ASYNC_THROW: &str = diagnostic!("C40", "missing async exception");
+pub(crate) const BAD_ASYNC_WINDOW: &str = diagnostic!("C41", "invalid async argument window");
+pub(crate) const BAD_ASYNC_OPERATION: &str = diagnostic!("C42", "invalid async operation");
+pub(crate) const BAD_ASYNC_COMPLETION: &str = diagnostic!("C43", "invalid async completion");
 
 pub(crate) fn valid(kind: usize) -> bool {
     matches!(u8::try_from(kind), Ok(UNWRAP | UNREACHABLE | MISSING_KEY))

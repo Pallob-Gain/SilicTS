@@ -9,11 +9,11 @@ test('proven numeric conversions use typed signatures and preserve checked bound
 	await compareTyped(t, `
 		function expand(code: u8): u32 { return u32(code) * u32(257); }
 		function signed(n: i8): i32 { return i32(n) + i32(1); }
-		function join(a: u8, b: i8): number {
+		function join(a: u8, b: i8): f64 {
 			return Number(expand(a)) + Number(signed(b));
 		}
 		function rounded(value: u64): f32 { return f32(value); }
-		function gain(value: number): f32 { return f32(value); }
+		function gain(value: f64): f32 { return f32(value); }
 		function lift(value: f32): f64 { return f64(value); }
 		function risky(value: i16): u32 { return u32(value); }
 		console.log(join(u8(255), i8(-3)), risky(i16(12)));

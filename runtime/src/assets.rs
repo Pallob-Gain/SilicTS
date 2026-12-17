@@ -126,7 +126,9 @@ pub(super) struct Assets {
     /// Loaded from a stripped fixed-execution image: embedded payloads carry no
     /// per-payload checksums on the device. External storage keeps its checks.
     pub fixed_image: bool,
-    pub resources: Vec<super::resources::Resource>,
+    pub resources: super::resources::Table,
+    #[cfg(not(target_os = "espidf"))]
+    pub linked_offsets: Option<[usize; 2]>,
     pub items: Vec<Asset>,
     pub images: Vec<Option<ImageRef>>,
     pub locations: Vec<Option<Location>>,

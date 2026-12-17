@@ -2,15 +2,13 @@
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
-import { REP } from './types.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-choices.mjs';
-import { prepareReceiverTables } from './receiver-tables.mjs';
 import { classTest } from './class-tags.mjs';
 import { emitReceiver } from './scalar-dispatch.mjs';
 import { selectorArms } from './field-dispatch.mjs';
-import { machineRecordSites, typedHeapSites } from './typed-heap.mjs';
-import { reserveLayout } from './records.mjs';
+import { machineRecordSites } from './typed-heap.mjs';
+import { machineFieldKind, reserveLayout } from './records.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
 const decorators = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
@@ -92,54 +90,6 @@ export class ClassLanguage {
 			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
 			this.directTargets = new Map();
 		}
-		if (this.compiler.packageVersion === 38) {
-			this.compiler.typedHeap = typedHeapSites(this.compiler, this);
-			this.directSites = this.compiler.typedHeap.methodSites;
-			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
-			for (const wrapper of this.compiler.receiverWrappers?.values() ?? []) this.directOwners.add(wrapper.parent);
-			this.selectors = new Map();
-			this.receiverStores = new Map();
-			prepareReceiverTables(this.compiler);
-			const registerSources = tags => {
-				// The caller can evaluate a local alias before the callee is
-				// compiled. Preserve its actual branch until argument binding.
-				for (const source of tags.values()) {
-					if (typeof source !== 'object' || source.relay) continue;
-					const list = this.selectors.get(source.selector) ?? [];
-					if (!list.some(plan => plan.required === source)) list.push({ required: source });
-					this.selectors.set(source.selector, list);
-				}
-			};
-			for (const [selector, tags] of this.compiler.receiverRelays) {
-				if (ts.isParameter(selector)) registerSources(tags);
-				else for (const [node, tag] of tags) this.receiverStores.set(node, { selector, tag });
-			}
-			const register = choice => {
-				if (choice.disabled) return;
-				if (choice.thresholds) {
-					for (const slot of choice.arms) this.directOwners.add((slot.method ?? slot.get ?? slot.set).parent);
-					return;
-				}
-				const plans = this.selectors.get(choice.selector) ?? [];
-				plans.push(choice);
-				this.selectors.set(choice.selector, plans);
-				if (choice.stores) for (const [node, tag] of choice.stores)
-					this.receiverStores.set(node, { selector: choice.selector, tag });
-				if (choice.tag) registerSources(choice.tag);
-				if (typeof choice.key === 'function') return;
-				for (const slot of choice.arms)
-					this.directOwners.add((slot.method ?? slot.get ?? slot.set).parent);
-			};
-			for (const choice of this.compiler.methodChoices?.values() ?? []) register(choice);
-			for (const { choice } of this.compiler.classGuards?.values() ?? []) if (choice) register(choice);
-			for (const { method, choice } of this.compiler.methodForwarders?.values() ?? []) {
-				if (choice) register(choice);
-				else this.directOwners.add(method.parent);
-			}
-			this.directTargets = new Map();
-			for (const node of this.compiler.typedHeap.erased)
-				this.compiler.asyncLanguage.captured.delete(this.compiler.resolveSymbol(node.name));
-		}
 	}
 	record(node) {
 		if (this.records.has(node)) return this.records.get(node);
@@ -160,7 +110,7 @@ export class ClassLanguage {
 	// can use the actual base initializer. The class and prototype stay
 	// distinct. Resolve the base once at definition, as for ordinary extends.
 	canShareInitializer(record) {
-		if (!this.compiler.prune || this.compiler.packageVersion !== 38 ||
+		if (!this.compiler.prune ||
 			!record.base || !ts.isIdentifier(record.base) || record.constructor ||
 			!record.members.every(m => ts.isSemicolonClassElement(m) ||
 				ts.isMethodDeclaration(m) && ts.isIdentifier(m.name))) return false;
@@ -384,18 +334,16 @@ export class ClassLanguage {
 		const environment = !!record && this.needsEnvironment(record, node);
 		const compiler = this.compiler, captured = this.captures(owner, node, environment ? record : undefined);
 		const fn = compiler.makeFunction(`${record?.name ?? 'Object'}_${label}_${compiler.functions.length}`);
-		if (compiler.packageVersion === 38 && receivesThis && record?.plain && ts.isMethodDeclaration(node) &&
+		if (receivesThis && record?.plain && ts.isMethodDeclaration(node) &&
 			!environment && !captured.size && !node.asteriskToken && !node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
 			parameters.length < 32 && parameters.every(p => !p.dotDotDotToken && p.name.text !== 'this') && !usesReceiver(node)) {
 			// No receiver slot means an otherwise pure numeric method can use
 			// the same guarded AOT scalar kernel as a standalone function.
 			receivesThis = false;
-			if (!parameters.length && node.body?.statements.length === 1 && !compiler.primitiveLanguage.kind(node.name)) {
+			if (!parameters.length && node.body?.statements.length === 1) {
 				const [only] = node.body.statements;
-				if (ts.isReturnStatement(only) && only.expression && ts.isNumericLiteral(only.expression) &&
-					!compiler.primitiveLanguage.typeKind(compiler.checker.getReturnTypeOfSignature(
-						compiler.checker.getSignatureFromDeclaration(node))))
-					fn.constantResult = Number(only.expression.text);
+				if (ts.isReturnStatement(only) && only.expression && ts.isNumericLiteral(only.expression))
+					fn.constantResult = compiler.machine.stateLiteral(only.expression);
 			}
 		}
 		fn.captureCount = captured.size; fn.receivesThis = receivesThis;
@@ -415,7 +363,6 @@ export class ClassLanguage {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
 			if (receivesThis) child.thisRegister = child.register(node);
 			const values = ordinary.map(parameter => child.register(parameter));
-			if (ts.isMethodDeclaration(node) || ts.isSetAccessorDeclaration(node)) child.scalarParameters(node);
 			if (record) {
 				child.classContext = record;
 				child.classStatic = isStatic(node);
@@ -471,7 +418,6 @@ export class ClassLanguage {
 		// The queue is an internal array. Re-read its length each iteration,
 		// since invoking an initializer can run arbitrary application code.
 		const start = fn.instructions.length, length = this.get(fn, queue, 'length', node);
-		fn.recordScalarRead(length, REP.NUMBER);
 		const condition = fn.register(node);
 		fn.emit(OP.LT, condition, index, length); const end = fn.emit(OP.JUMP_FALSE, condition);
 		const callback = this.get(fn, queue, index, node);
@@ -509,7 +455,6 @@ export class ClassLanguage {
 		const add = this.manual(fn, node, [queue, active], 1, false, (child, [initializers, state], [callback]) => {
 			// Only the decorator machinery can write this private Boolean.
 			const open = this.get(child, state, 'open', node);
-			child.recordScalarRead(open, REP.BOOL);
 			const closed = child.emit(OP.JUMP_FALSE, open);
 			const callable = this.op(child, VALUE.TYPEOF, [callback], node), valid = child.register(node);
 			child.emit(OP.EQ, valid, callable, child.loadConstant('function', node)); const invalid = child.emit(OP.JUMP_FALSE, valid);
@@ -821,7 +766,7 @@ export class ClassLanguage {
 	// effects on the general path, including any access to an existing field.
 	initialFieldCopies(record) {
 		const ctor = record.constructor;
-		if (this.compiler.packageVersion !== 38 || !record.plain || record.base || record.table || !ctor?.body ||
+		if (!record.plain || record.base || record.table || !ctor?.body ||
 			ctor.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.modifiers?.length)) return;
 		const fields = record.members.filter(m => !isStatic(m) && !omitted(m) && ts.isPropertyDeclaration(m));
 		if (!fields.length || fields.length !== ctor.body.statements.length) return;
@@ -836,7 +781,10 @@ export class ClassLanguage {
 				!ts.isPropertyAccessExpression(expr.left) || expr.left.expression.kind !== ts.SyntaxKind.ThisKeyword ||
 				expr.left.name.text !== field.name.text || !ts.isIdentifier(expr.right)) return;
 			const symbol = checker.getSymbolAtLocation(expr.right);
-			if (!symbol || !parameters.has(symbol) || checker.getTypeAtLocation(expr.right) !== checker.getTypeAtLocation(field.name)) return;
+			const conversion = this.compiler.machine.report.conversions.get(expr.right);
+			if (!symbol || !parameters.has(symbol) || conversion && (!machineFieldKind(this.compiler, expr.right) ||
+				machineFieldKind(this.compiler, expr.right, false) !== machineFieldKind(this.compiler, expr.right)) ||
+				checker.getTypeAtLocation(expr.right) !== checker.getTypeAtLocation(field.name)) return;
 			copies.push(expr);
 		}
 		return copies;
@@ -846,7 +794,7 @@ export class ClassLanguage {
 		// brand needs no closure when neither it nor any derived class can
 		// instantiate it. Type flow propagates derived instances to bases.
 		const flow = this.compiler.typeFlow;
-		if (this.compiler.packageVersion === 38 && this.compiler.prune && record.plain &&
+		if (this.compiler.prune && record.plain &&
 			!record.constructor && flow.definedClasses.has(record.node) && !flow.instantiated.has(record.node))
 			return owner.loadConstant(null, record.node);
 		const node = record.constructor ?? record.node, environment = !record.plain || record.table;
@@ -1168,7 +1116,6 @@ export class ClassLanguage {
 			get: () => {
 				if (!getters || tag === undefined) return this.lib.readMember(fn, node, type, object, fn.loadConstant(choice.key, node));
 				const value = dispatchChoice(fn, node, tag, getters, object, [], choice.thresholds);
-				fn.checkScalarRead(node, value, type);
 				return value;
 			},
 			set: value => {
@@ -1253,7 +1200,6 @@ export class ClassLanguage {
 				const type = this.compiler.checker.getTypeAtLocation(node.expression);
 				if (!getter) return this.lib.readMember(fn, node, type, object, fn.loadConstant(key, node));
 				const value = call(getter, [object]);
-				if (!base) fn.checkScalarRead(node, value, type);
 				return value;
 			},
 			set: value => {
@@ -1299,7 +1245,6 @@ export class ClassLanguage {
 					get: () => {
 						const value = fn.register(node);
 						fn.emit(OP.FIELD_GET, value, object, operand, node);
-						fn.checkScalarRead(node, value, this.compiler.checker.getTypeAtLocation(node.expression));
 						return value;
 					},
 					set: value => {
@@ -1313,7 +1258,6 @@ export class ClassLanguage {
 				object,
 				get: () => {
 					const value = this.windowOp(fn, VALUE.GET, [object, key], node);
-					fn.checkScalarRead(node, value, this.compiler.checker.getTypeAtLocation(node.expression));
 					return value;
 				},
 				set: value => this.windowOp(fn, VALUE.SET, [object, key, value], node),
@@ -1330,14 +1274,8 @@ export class ClassLanguage {
 			if (this.compiler.machineFields?.fields.has(node) && !fn.fixedRegisters) return this.lib.fieldReference(fn, node);
 			const receiver = this.expression(fn, node.expression);
 			const key = ts.isPropertyAccessExpression(node) ? this.lib.key(fn, node.name) : fn.expression(node.argumentExpression);
-			return { object: receiver, key, get: () => {
-				const value = this.get(fn, receiver, key, node);
-				// Keep receiver evaluation and accessor dispatch intact. Only the
-				// completed read of a declared scalar is eligible for a contract.
-				if (this.compiler.packageVersion === 38)
-					fn.checkScalarRead(node, value, this.compiler.checker.getTypeAtLocation(node.expression));
-				return value;
-			}, set: value => this.set(fn, receiver, key, value, node) };
+			return { object: receiver, key, get: () => this.get(fn, receiver, key, node),
+				set: value => this.set(fn, receiver, key, value, node) };
 		}
 		if (node.expression.kind !== ts.SyntaxKind.SuperKeyword) return;
 		this.assertThis(fn, node);

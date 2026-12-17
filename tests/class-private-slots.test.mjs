@@ -11,7 +11,7 @@ import { instructionOffset } from './package-sections.mjs';
 
 async function check(t, source, expected, projected = []) {
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'private-slots.ts', packageVersion: 38,
+		fileName: 'private-slots.ts', packageVersion: 40,
 	});
 	const names = functions.map(f => f.name);
 	if (projected.length) {
@@ -45,12 +45,12 @@ async function check(t, source, expected, projected = []) {
 test('closed private setters and numeric methods share the projected slot across calls', t => check(t, `
 	class Meter {
 		#value = 0;
-		constructor(initial:number) { this.#value = initial; }
+		constructor(initial:int) { this.#value = initial; }
 		get scaled() { return this.#value * 10; }
-		set scaled(n:number) { this.#value = n + 2; }
-		step(delta:number) { this.#value += delta; return this.#value; }
+		set scaled(n:int) { this.#value = n + 2; }
+		step(delta:int) { this.#value += delta; return this.#value; }
 	}
-	function update(start:number, delta:number) {
+	function update(start:int, delta:int) {
 		const meter = new Meter(start);
 		const alias = meter;
 		const before = alias.scaled;
@@ -63,9 +63,9 @@ test('closed private setters and numeric methods share the projected slot across
 
 test('private names are distinct in a base and an overriding subclass at every selector arm', t => check(t, `
 	class Base {
-		#n:number;
-		constructor(n:number) { this.#n = n; }
-		add(v:number) { return this.#n += v; }
+		#n:int;
+		constructor(n:int) { this.#n = n; }
+		add(v:int) { return this.#n += v; }
 		score() { return this.#n * 10; }
 	}
 	class Child extends Base {
@@ -83,8 +83,8 @@ test('private names are distinct in a base and an overriding subclass at every s
 test('a public property and a private slot of the same spelling remain independent', t => check(t, `
 	class Pair {
 		#n = 6;
-		constructor(public n:number) {}
-		adjust(v:number) { this.#n -= v; return this.#n; }
+		constructor(public n:int) {}
+		adjust(v:int) { this.#n -= v; return this.#n; }
 		both() { return this.n * 10 + this.#n; }
 	}
 	function run() {
@@ -99,7 +99,7 @@ test('a public property and a private slot of the same spelling remain independe
 test('another allocation may expose the same private brand and retain the class', t => check(t, `
 	class Counter {
 		#n = 7;
-		read(d:number) { return this.#n + d; }
+		read(d:int) { return this.#n + d; }
 		has(other:object) { return #n in other; }
 	}
 	function local() {

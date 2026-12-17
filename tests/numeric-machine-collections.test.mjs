@@ -10,7 +10,7 @@ import { COLLECTION as C } from '../compiler/collections.mjs';
 import { previewSdk } from '../tools/numeric-codemod.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-test('UVM39 keeps Map/Set literals, keys and private cursor projections native', t => {
+test('UVM40 keeps Map/Set literals, keys and private cursor projections native', t => {
 	const sdkDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-n1-tables-'));
 	t.after(() => fs.rmSync(sdkDirectory, { recursive: true, force: true }));
 	for (const [file, source] of previewSdk().files) {
@@ -18,7 +18,7 @@ test('UVM39 keeps Map/Set literals, keys and private cursor projections native',
 		fs.mkdirSync(path.dirname(dest), { recursive: true });
 		fs.writeFileSync(dest, source);
 	}
-	const options = { fileName: 'main.ts', numerics: 'machine', sdkDirectory, packageVersion: 39, target: 'desktop' };
+	const options = { fileName: 'main.ts', numerics: 'machine', sdkDirectory, packageVersion: 40, target: 'desktop' };
 	const { binary, sourceMap } = compileSourceArtifact(`
 		function scan() {
 			const m = new Map<u8,i32>([[257,3],[1,8]]);

@@ -1,4 +1,5 @@
 // SilicTS compile-time layout expressions. Project license not selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -41,7 +42,7 @@ test('display arithmetic folds into styles with normal precedence and no package
 	const binary = compile(`export function App(){return <View style={{width:display.getWidth()-40,height:display.getHeight()-80}}>
 		<View style={{width:(80+20)*2,height:100/4,gap:11%4,padding:2**3}}/>
 	</View>;}`);
-	assert.equal(binary.readUInt16LE(4), 37);
+	assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	const literal = compile(`export function App(){return <View style={{width:280,height:160}}>
 		<View style={{width:200,height:25,gap:3,padding:8}}/>
 	</View>;}`);

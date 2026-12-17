@@ -110,9 +110,9 @@ test("run checks the package header before starting the headless or graphical ru
 	bytes.writeUInt16LE(38, 4);
 	bytes.writeUInt16LE(38, 6);
 	writeFileSync(file, bytes);
-	for (const mode of ["--headless", "--gui"]) reject(mode, /UVM39.*Rebuild/);
-	bytes.write("UVMd");
-	bytes.writeUInt16LE(39, 4);
+	for (const mode of ["--headless", "--gui"]) reject(mode, /UVM40.*Rebuild/);
+	bytes.write("UVMe");
+	bytes.writeUInt16LE(40, 4);
 	writeFileSync(file, bytes);
 	reject("--headless", /unsupported package version or native ABI/);
 	writeFileSync(file, bytes.subarray(0, 5));
@@ -123,7 +123,7 @@ test("run checks the package header before starting the headless or graphical ru
 	reject("--gui", /8 MiB/);
 });
 
-test("UVM39 profiling skips repeat checks only after verifying the package", t => {
+test("UVM40 profiling skips repeat checks only after verifying the package", t => {
 	const output = join(root, "out"); mkdirSync(output, { recursive: true });
 	const dir = mkdtempSync(join(output, "typed-cli-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -149,9 +149,9 @@ test("UVM39 profiling skips repeat checks only after verifying the package", t =
 		[["build", source, "--warning", "missing=off", "-o", file], /Unknown numeric warning category/],
 		[["run", file, "--warning", "default=off"], /only supported by build/],
 		[["build", source, "--package-version", "38"], /Package version/],
-		[["build", source, "--package-version", "37"], /Package version must be 39/],
-		[["build", source, "--package-version", "39", "--package-version", "39"], /Duplicate option/],
-		[["run", file, "--package-version", "39"], /only supported by build/],
+		[["build", source, "--package-version", "37"], /Package version must be 40/],
+		[["build", source, "--package-version", "40", "--package-version", "40"], /Duplicate option/],
+		[["run", file, "--package-version", "40"], /only supported by build/],
 		[["run", file, "--typed-debug"], /requires --headless/],
 		[["build", source, "--typed-debug"], /only supported by run/],
 		[["run", file, "--typed-debug", "--typed-debug"], /Duplicate option/],
@@ -165,9 +165,9 @@ test("UVM39 profiling skips repeat checks only after verifying the package", t =
 	const build = cli("build", source, "-o", file);
 	assert.equal(build.status, 0, build.stderr);
 	const application = readFileSync(file);
-	assert.equal(application.toString("ascii", 0, 4), "UVMd");
-	assert.equal(application.readUInt16LE(4), 39);
-	const pinned = cli("build", source, "--package-version", "39", "-o", file);
+	assert.equal(application.toString("ascii", 0, 4), "UVMe");
+	assert.equal(application.readUInt16LE(4), 40);
+	const pinned = cli("build", source, "--package-version", "40", "-o", file);
 	assert.equal(pinned.status, 0, pinned.stderr);
 	assert.deepEqual(readFileSync(file), application);
 	const run = (...flags) => cli("run", file, "--headless", "--runtime", runtime, ...flags);

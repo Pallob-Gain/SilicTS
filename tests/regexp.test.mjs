@@ -1,4 +1,5 @@
 // SilicTS RegExp interpreter/native conformance. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, {before} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,writeFileSync,readFileSync} from 'node:fs';
@@ -37,7 +38,7 @@ function logs(result){
 	return result.replies.flatMap(reply=>reply.logs??[]);
 }
 for(const fixture of regexpCases)test(`RegExp interpreter: ${fixture.name}`,()=>{
-	const app=compile(fixture.source);assert.equal(app.binary.toString('ascii',0,4),'UVMX');
+	const app=compile(fixture.source);assert.equal(app.binary.toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);
 	assert.deepEqual(logs(run(runtime,[app.input])),oracle(fixture.source));
 });
 test('RegExp rejects unsupported syntax and runtime pattern creation at build time',()=>{

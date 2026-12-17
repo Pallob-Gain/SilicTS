@@ -98,7 +98,7 @@ the general path. Cancellation checkpoints remain bounded at 256 completed
 instructions. Explicit instruction budgets select strict execution.
 
 UVM34 introduced immutable record metadata and a construction selector. Current
-[UVM39](spec/package-v39.md) packages use [AOT ABI v10](spec/aot-abi-v10.md)
+[UVM40](spec/package-v40.md) packages use [AOT ABI v10](spec/aot-abi-v10.md)
 for native code. The desktop simulator interprets the same package.
 The compiler derives [machine field layouts](../compiler/typed-heap.mjs)
 from the numeric kinds of the fields. Some earlier binary64-specific
@@ -112,7 +112,86 @@ scalar/byte storage is deliberate and must not become unsafe cross-thread `Rc`
 sharing. Native calls retain their declared borrowed/owned ABI contracts. Passing
 a struct-like object does not authorize a driver to retain an application pointer.
 
-## Closed scalar records in UVM38
+## Machine records and ownership in UVM40
+
+A synchronous function may hold a small private record in frame slots. LLVM
+can promote individual slots to native registers. For example, this record
+has no observable identity and its fields have independent machine widths.
+
+```ts
+interface Point { x: i32; y: f32 }
+function advance(x: i32, y: f32): f32 {
+    const p: Point = { x, y };
+    const alias = p;
+    alias.x++;
+    p.y += 0.5;
+    return p.y;
+}
+```
+
+The compiler checks all uses, including immutable aliases, before removing an
+allocation. Up to eight scalar fields can qualify. Initializers keep their
+source order, reads capture the original value before a right-hand side can
+mutate it, and stores still perform the declared conversion. Each checked
+copy uses the field's exact machine tag. The independent verifier can fold
+the check where the tag is already known. A copy-only class also needs
+proof that its definition has executed. One private helper that only reads a
+field can consume the slot directly.
+
+A single-use literal or copy-only factory can feed a small arithmetic helper
+inside a loop. The compiler evaluates the arguments once and lowers the
+original typed arithmetic. Reordered fields, integer promotions, floating
+point rounding and the declared return conversion retain their normal
+meaning. Captures, mutable aliases, exceptions, suspension, observable
+identity and traced fields keep their real owner unless a separate proof
+applies. A compact mixed record can retain native numeric words and traced
+references together. Ordinary construction preserves the prototype, and
+unproven dynamic accesses retain descriptor and key checks.
+
+### Auditing ownership elision
+
+The ordinary build leaves D7 elision disabled. On Windows x64 with MSVC,
+nightly Rust and Clang installed, run `node tools/check-ownership-asan.mjs` from
+the repository root. It uses an isolated Cargo target directory, runs
+mutation tests, cross-checks the original interpreter's reference counts
+against the proposed borrowed count and instruments generated LLVM with
+AddressSanitizer. It also instruments the final application's Rust runtime
+and checks that the linked runtime emitted instrumented field reads.
+A second executable adds a checked, width-matched probe for each selected
+field address at the exact reader PC.
+The shadow interpreter, compiler and dependencies run without ASan.
+The audit fails if no selected site executes.
+
+The liveness report lists candidates under `borrowCandidates`. A candidate
+does not authorize a rewrite. An independent AOT verifier follows the
+physical register definitions to a fresh record, checks the old destination
+is empty, ensures the copy has one adjacent scalar reader, and checks
+physical lifetime through reuse or return. The original instruction and
+source position remain charged. A join, handler, possible suspension,
+unresolved owner, traced read or conflicting release keeps the normal copy.
+
+Only after the audit, parity and hardware gates pass should a production
+builder opt in by running `node tools/check-ownership-asan.mjs --enable`.
+This builds a separate host emitter after the checks pass. It must reproduce
+the audited LLVM before a local receipt is written. Set `SILICTS_D7=1` for
+native firmware or fixed-shape host builds. Leave it unset for the ordinary
+emitter. Re-verification follows the manifest independently of this variable.
+If any compiler sources, audited tools, ASan libraries or the approved
+emitter change, repeat the audit. The
+separate `ownership-audit` feature enables host diagnostics. Neither flag
+changes the UVM format. Mutable captured environments, general virtual
+calls and allocations crossing suspension points still need broader proofs.
+See [machine record tests](../tests/machine-record-local.test.mjs) and
+[the collector proofs](memory-stability.md#proving-that-a-collector-can-be-omitted).
+
+## Historical UVM38 optimization designs
+
+The following sections describe earlier rules, including examples that
+use the retired `number` annotation. The active compiler accepts UVM40
+machine types. The earlier cases document the intent for subsequent ports,
+and do not establish current coverage.
+
+
 
 The [compiler](../compiler/typed-heap.mjs) follows aliases of object literals
 and simple class instances back to their allocations. It checks the writers of

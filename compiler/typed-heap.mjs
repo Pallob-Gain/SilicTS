@@ -1,10 +1,12 @@
-// SilicTS closed scalar field proofs for UVM38 and UVM39. Project license not selected.
+// SilicTS closed scalar field proofs for UVM38 and UVM40. Project license not selected.
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { compiledNode } from './reachability.mjs';
 import { machineFieldKind, recordFields, recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
+import { machineFamilies } from './record-families.mjs';
 import { temporarySites } from './temporary-records.mjs';
+import { localMachineRecord, machineFieldHelper, machineRecordFactories } from './native-records.mjs';
 import { privateDataField } from './private-slots.mjs';
 import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
@@ -229,13 +231,13 @@ function methodProjection(compiler, call, method, receiver, own, scalar) {
 	if (left && right && (left.key || right.key)) return { decl: method, receiver, left, right, op };
 }
 
-// UVM39 dense arrays carry one element kind outside the backing words.
+// UVM40 dense arrays carry one element kind outside the backing words.
 // Confine them to operations that implement the compact sequence protocol.
 // A declared element type alone cannot authorize an escaped or sparse array.
 export function machineListSites(compiler) {
 	const { checker, machine, primitiveLanguage } = compiler;
 	const lists = new Map(), listLoops = new Map(), listPushes = new Set(), reads = new Map();
-	const listMaps = new Map(), listReductions = new Map(), mapKinds = new Map();
+	const listMaps = new Map(), listReductions = new Map(), mapKinds = new Map(), cursorLoops = new Map();
 	const roots = [], uses = new Map();
 	function visit(node) {
 		node = compiledNode(compiler, node);
@@ -290,7 +292,7 @@ export function machineListSites(compiler) {
 		if (ts.isArrayLiteralExpression(literal)) {
 			if (literal.elements.some(item => output(item) !== kind)) return;
 		} else if (!listMaps.has(literal) || mapKinds.get(literal) !== kind) return;
-		const aliases = [root], seen = new Set(), loops = [], pushes = [], indices = [], callbacks = [];
+		const aliases = [root], seen = new Set(), loops = [], pushes = [], indices = [], callbacks = [], cursors = [];
 		for (const declaration of aliases) {
 			if (!(declaration.parent.flags & ts.NodeFlags.Const) || listKind(declaration.name) !== kind ||
 				declaration.parent.parent.modifiers?.some(m => m.kind === K.ExportKeyword)) return;
@@ -329,6 +331,16 @@ export function machineListSites(compiler) {
 					callbacks.push(parent);
 					continue;
 				}
+				// A built-in cursor retains the list owner, never a pointer to
+				// its elements. Each step reads the current length and value.
+				if (key === 'keys' || key === 'values' || key === 'entries') {
+					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) ||
+						parent.expression !== access || parent.questionDotToken || parent.arguments.length) return;
+					const loop = parent.parent;
+					if (ts.isForOfStatement(loop) && !loop.awaitModifier && loop.expression === parent)
+						cursors.push([loop, { kind, key, receiver: access.expression }]);
+					continue;
+				}
 				if (key === 'push' || key === 'pop' || key === 'at' ||
 					key === 'indexOf' || key === 'lastIndexOf' || key === 'includes') {
 					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) || parent.expression !== access ||
@@ -357,6 +369,7 @@ export function machineListSites(compiler) {
 		}
 		lists.set(literal, kind);
 		for (const loop of loops) listLoops.set(loop, kind);
+		for (const [loop, cursor] of cursors) cursorLoops.set(loop, cursor);
 		for (const access of indices) reads.set(access, kind);
 		for (const push of pushes) listPushes.add(push);
 		for (const call of callbacks) {
@@ -374,20 +387,23 @@ export function machineListSites(compiler) {
 		}
 	}
 	for (const root of roots) prove(root);
-	return { lists, listLoops, reads, listPushes, listMaps, listReductions };
+	return { lists, listLoops, reads, listPushes, listMaps, listReductions, cursorLoops };
 }
 
-// UVM39 records use the actual numeric conversions recorded for this
+// UVM40 records use the actual numeric conversions recorded for this
 // program. A structural annotation by itself does not prove the backing
 // object, the absence of accessors, or the width stored by a later write.
 export function machineRecordSites(compiler, classes) {
 	const { machine } = compiler;
+	const localRecords = new Map(), fieldCalls = new Map(), candidates = [];
 	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map(), methodSites = new Map();
-	const uses = new Map(), classUses = new Map(), roots = new Map();
+	const uses = new Map(), classUses = new Map(), roots = new Map(), allocations = [];
 	function visit(node) {
 		node = compiledNode(compiler, node);
 		if (!node) return;
+		if (ts.isNewExpression(node)) allocations.push(node);
 		if (binding(node) && node.initializer) {
+			candidates.push(node);
 			const value = inner(node.initializer);
 			if (ts.isObjectLiteralExpression(value)) roots.set(value, [node]);
 			if (ts.isNewExpression(value) && ts.isIdentifier(value.expression)) {
@@ -438,8 +454,30 @@ export function machineRecordSites(compiler, classes) {
 		return declaredClassMembers(decl, base);
 	}
 
-	function prove(group) {
-		const literal = inner(group[0].initializer);
+	function checkField(access, key, kind) {
+		if (!kind || chainRead(access)) return false;
+		const prop = outer(access), parent = prop.parent;
+		if (asserted(parent) || ts.isDeleteExpression(parent) ||
+			ts.isCallExpression(parent) && parent.expression === prop) return false;
+		if (kind !== 13 && machineFieldKind(compiler, access, false) !== kind) return false;
+		if (ts.isAssignmentTarget(prop)) {
+			if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {
+				if (kind !== 13 && scalar(parent.right) !== kind) return false;
+			} else {
+				// An enclosing expression can replace the result conversion.
+				// The machine store still targets the original lvalue width.
+				const left = machine.report.operations.get(parent)?.left;
+				if (update(parent)) {
+					if (machineFieldKind(compiler, parent, false) !== kind) return false;
+				} else if (!ts.isBinaryExpression(parent) || parent.left !== prop || !left ||
+					(machine.kind(left) || 10) !== kind) return false;
+			}
+		}
+		return true;
+	}
+
+	function prove(group, factory) {
+		const literal = factory ?? inner(group[0].initializer);
 		const plans = new Map();
 		let shape;
 		if (ts.isNewExpression(literal)) {
@@ -457,24 +495,7 @@ export function machineRecordSites(compiler, classes) {
 		const queue = group.slice();
 		function field(access) {
 			const key = keyOf(access), kind = own.get(key);
-			if (!kind || chainRead(access)) return false;
-			const prop = outer(access), parent = prop.parent;
-			if (asserted(parent) || ts.isDeleteExpression(parent) ||
-				ts.isCallExpression(parent) && parent.expression === prop) return false;
-			if (kind !== 13 && machineFieldKind(compiler, access, false) !== kind) return false;
-			if (ts.isAssignmentTarget(prop)) {
-				if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {
-					if (kind !== 13 && scalar(parent.right) !== kind) return false;
-				} else {
-					// An enclosing expression can replace the result conversion.
-					// The machine store still targets the original lvalue width.
-					const left = machine.report.operations.get(parent)?.left;
-					if (update(parent)) {
-						if (machineFieldKind(compiler, parent, false) !== kind) return false;
-					} else if (!ts.isBinaryExpression(parent) || parent.left !== prop || !left ||
-						(machine.kind(left) || 10) !== kind) return false;
-				}
-			}
+			if (!checkField(access, key, kind)) return false;
 			sites.set(access, { key, kind });
 			return true;
 		}
@@ -547,11 +568,53 @@ export function machineRecordSites(compiler, classes) {
 			constructors.set(site, plan.fields);
 			inputs.set(site, plan.inputs);
 		}
+		const projected = [], helpers = new Set();
+		const localSites = new Map(sites);
+		for (const param of params) {
+			const helper = machineFieldHelper(compiler, param, sites, uses);
+			if (!helper) continue;
+			helpers.add(param);
+			localSites.delete(helper.read);
+			for (const call of helper.calls) {
+				fieldCalls.set(call, helper.plan);
+				projected.push([call, helper.plan]);
+			}
+		}
 		if (!plans.size) layouts.set(literal, layout);
+		if (!factory && !calls.size && plans.size <= 1) {
+			// The class allocation can disappear only when constructorPlans
+			// proved an ordered copy, and a hoisted call cannot observe its TDZ.
+			const type = plans.size && compiler.resolveSymbol(literal.expression)?.valueDeclaration;
+			if (!plans.size || type && dataClass(type) && type.getSourceFile() === literal.getSourceFile() &&
+				type.parent.statements.every(stmt => stmt.pos >= type.pos || inert(stmt))) {
+				const local = localMachineRecord(compiler, literal, shape,
+					queue.filter(decl => !helpers.has(decl)), localSites, uses, projected);
+				if (local) {
+					layouts.set(literal, layout);
+					localRecords.set(group[0], local);
+				}
+			}
+		}
 		for (const [access, desc] of sites) fields.set(access, desc);
 	}
 	for (const group of roots.values()) prove(group);
-	return { fields, constructors, inputs, layouts, methodSites };
+	for (const [group, factory] of machineRecordFactories(compiler, uses)) prove(group, factory);
+	// Escapes invalidate whole-owner assumptions but cannot change how a
+	// plain copy-only constructor initializes the record. Keep its real
+	// prototype and use ordinary property operations for unproved accesses.
+	for (const node of allocations) {
+		if (constructors.has(node)) continue;
+		const plan = planFor(node);
+		if (plan?.fields.some(([, kind]) => kind === 13)) {
+			constructors.set(node, plan.fields);
+			inputs.set(node, plan.inputs);
+		}
+	}
+	machineFamilies(compiler, {
+		classes, constructors, classUses, fields, uses, binding, inner, outer, keyOf, chainRead, field: checkField,
+	});
+	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls,
+		temporarySites: temporarySites(compiler, candidates, uses, true) };
 }
 
 // A layout is only an allocation hint. FIELD_GET/SET additionally require a

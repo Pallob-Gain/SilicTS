@@ -1,4 +1,5 @@
 // SilicTS bounded native RegExp string-method conformance. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test,{before} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdirSync,mkdtempSync,writeFileSync} from 'node:fs';
@@ -19,14 +20,14 @@ function oracle(source){const logs=[];runInNewContext(ts.transpileModule(source,
 function compile(source){const id=sequence++,input=join(directory,`${id}.uvm`);const binary=compileSource(source,{fileName:join(directory,`${id}.ts`),target:'desktop'});writeFileSync(input,binary);return {input,binary};}
 function run(executable,args=[]){const result=spawnSync(executable,args,{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:30000});assert.equal(result.error,undefined,result.error?.message);return {status:result.status,stderr:result.stderr,replies:decodeOutput(result.stdout)};}
 function logs(result){assert.equal(result.status,0,result.stderr||JSON.stringify(result.replies));assert.ok(result.replies.every(reply=>!reply.faulted),JSON.stringify(result.replies));return result.replies.flatMap(reply=>reply.logs??[]);}
-for(const fixture of regexpStringCases)test(`RegExp string interpreter: ${fixture.name}`,()=>{const app=compile(fixture.source);assert.equal(app.binary.toString('ascii',0,4),'UVMY');assert.deepEqual(logs(run(runtime,[app.input])),oracle(fixture.source));});
+for(const fixture of regexpStringCases)test(`RegExp string interpreter: ${fixture.name}`,()=>{const app=compile(fixture.source);assert.equal(app.binary.toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);assert.deepEqual(logs(run(runtime,[app.input])),oracle(fixture.source));});
 test('RegExp strings reject dynamic patterns and async callbacks',()=>{
 	for(const source of [`function scan(pattern:string){return 'abc'.match(pattern);}console.log(scan('b'));`,`function scan(pattern:string){return 'abc'.search(pattern);}console.log(scan('b'));`,`console.log('a'.replace(/a/,async()=> 'b'));`])assert.throws(()=>compile(source),/compile-time|runtime pattern|synchronous|async|Promise/);
 });
 test('unused RegExp string helpers do not change a package',()=>{
 	const baseline=compile('console.log(1);').binary;
 	assert.deepEqual(compile("console.log(1);function unused(){return 'a'.replace(/a/g,'b');}").binary,baseline);
-	assert.notEqual(compile("console.log('a'.replace('a','b'));").binary.readUInt16LE(4),34);
+	assert.equal(compile("console.log('a'.replace('a','b'));").binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
 });
 test('RegExp string methods select only their required firmware extension',()=>{
 	const headless=firmwareFeatures({application:{display:null,touch:null}}),baseline=firmwareComponents(headless);

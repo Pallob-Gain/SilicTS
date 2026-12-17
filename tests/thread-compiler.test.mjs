@@ -1,4 +1,5 @@
 // SilicTS real-thread compiler contracts. Project license not yet selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
@@ -8,13 +9,13 @@ const imports = binary => [...binary.toString('utf8').matchAll(/silicts\.thread\
 
 test('unused thread classes do not initialize or link the threading SDK', () => {
 	const binary = compile(`import {Thread,Shared,Mutex,Signal,Notify,SignalQueue} from '@silicts/thread';console.log('unused');`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.deepEqual(imports(binary), []);
 });
 
 test('thread yield remains separate and does not link spawn or synchronization', () => {
 	const binary = compile(`import {Thread} from '@silicts/thread';import {scheduler} from '@silicts/system';Thread.yield();scheduler.yield();`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); // Unused Thread statics (Priority) are pruned: no packed metadata.
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC); // Unused Thread statics (Priority) are pruned: no packed metadata.
 	assert.deepEqual(imports(binary), ['silicts.thread.yield']);
 	assert.ok(binary.includes(Buffer.from('uvm.scheduler.yield')));
 });
@@ -23,7 +24,7 @@ test('shared property access, atomic update and async worker entry compile toget
 	const binary = compile(`import {Thread,Shared} from '@silicts/thread';const count=new Shared<number>(0);
 		const worker=Thread.spawn(async()=>{await new Promise<void>(resolve=>setTimeout(resolve,1));count.value=2;return count.update(value=>value+1);},{core:1,priority:Thread.Priority.low});
 		console.log(await worker.join(),count.read());`);
-	assert.equal(binary.readUInt16LE(4), 34);
+	assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	assert.ok(imports(binary).includes('silicts.thread.spawn'));
 	assert.ok(imports(binary).includes('silicts.thread.join'));
 	assert.ok(imports(binary).includes('silicts.thread.shared.lock'));

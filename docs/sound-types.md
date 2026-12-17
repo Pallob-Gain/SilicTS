@@ -20,8 +20,8 @@ The later typed-native execution path and its performance gains are not yet comp
 | --- | --- | --- |
 | Source types | Reject unsafe assignments, assertions, native-kind mixing and invalid narrowing | Extend proofs where useful |
 | Standard library | Use the supported SilicTS declarations with `noLib`; expose concrete payloads, closed unions and optional results | Additional APIs as their implementation is supported |
-| Bytecode and execution | Keep the existing package and execution machinery | CLI builds use UVM39 with register verification and checked interpretation. Typed call boundaries remain open. |
-| Bounds and absence | Reject statically visible holes and unsafe source assumptions | UVM39 checks direct indices, required keys and non-null assertions. General tagged unions remain open. |
+| Bytecode and execution | Keep the existing package and execution machinery | CLI builds use UVM40 with register verification and checked interpretation. Typed call boundaries remain open. |
+| Bounds and absence | Reject statically visible holes and unsafe source assumptions | UVM40 checks direct indices, required keys and non-null assertions. General tagged unions remain open. |
 | Native performance | Establish prerequisites; no measured MCU speedup is implied | Direct typed native operations, specialized calls and direct eligible storage access |
 | Interfaces and JSON | Describe ordinary program values; parsing is an explicit boundary | Typed heap layouts and schema-aware JSON decoding |
 
@@ -210,7 +210,7 @@ method syntax and interface method signatures. A writable alias cannot
 introduce an optional property that could overwrite a hidden method. Declare
 the optional field on the original type or create a fresh record.
 
-The UVM39 compiler can use the construction site above to select
+The UVM40 compiler can use the construction site above to select
 `Child.run`. A parameter typed as `Base` may hold any valid subclass, so a
 call through that parameter retains dispatch. Methods using `super` and
 decorators retain their class environment.
@@ -227,7 +227,7 @@ through a universal value type.
 
 Sparse literals, deleting array elements and length-only allocation without
 filling are rejected. Array-length changes need a proven shrinking form.
-With [UVM39](spec/package-v39.md), a direct `list[i]` outside the array traps.
+With [UVM40](spec/package-v40.md), a direct `list[i]` outside the array traps.
 Use `list.at(i)` for an optional result. A write at exactly `list.length`
 appends one element. A write beyond it traps. Fixed-size views cannot append.
 A failing `x!` or missing required index key stops execution and bypasses

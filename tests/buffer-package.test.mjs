@@ -42,18 +42,18 @@ function rejects(program, pattern = /invalid|buffer|argument|register|opcode|bin
 	assert.match(result.stderr, pattern);
 }
 
-test('UVM39 buffer operations require current package and ABI metadata', () => {
+test('UVM40 buffer operations require current package and ABI metadata', () => {
 	const good = encodeFixture(fixture());
-	assert.equal(good.toString('ascii', 0, 4), 'UVMd');
-	assert.equal(good.readUInt16LE(4), 39);
+	assert.equal(good.toString('ascii', 0, 4), 'UVMe');
+	assert.equal(good.readUInt16LE(4), 40);
 	assert.equal(inspect(good).status, 0);
 	const old = Buffer.from(good); old.write('UVMc', 0); old.writeUInt16LE(38, 4); old.writeUInt16LE(38, 6);
 	const rejected = inspect(old);
 	assert.notEqual(rejected.status, 0);
-	assert.match(rejected.stderr, /version|magic|UVM39/i);
+	assert.match(rejected.stderr, /version|magic|UVM40/i);
 });
 
-test('UVM39 validates every buffer suboperation argument count and register window', () => {
+test('UVM40 validates every buffer suboperation argument count and register window', () => {
 	const binary = encodeFixture(fixture());
 	const arities = [1, 3, 4, 1, 1, 1, 1, 2, 3, 3, 3, 5, 3, 4, 1, 4, 3, 3, null, 2, 1, 1, 5, 5, 2, 2, 4, 5, 2, 2, 2, 4, 4, 5, 2, 1, 2, 3,
 		...Array(9).fill(2), ...Array(9).fill(3), null, 3, ...Array(10).fill(2), ...Array(10).fill(3), 2, 2, 2];
@@ -65,7 +65,7 @@ test('UVM39 validates every buffer suboperation argument count and register wind
 		rejects(patchInstruction(binary, 0, 1, [OP.BUFFER_OP, 1, operation, window]));
 });
 
-test('UVM39 requires initialized arguments including every variadic concatenation input', () => {
+test('UVM40 requires initialized arguments including every variadic concatenation input', () => {
 	let program = fixture();
 	program.functions[0].instructions[1] = [OP.BUFFER_OP, 1, 0, (1 << 16) | 2];
 	rejects(program, /uninitialized register/i);
@@ -74,7 +74,7 @@ test('UVM39 requires initialized arguments including every variadic concatenatio
 	rejects(program, /uninitialized register/i);
 });
 
-test('UVM39 rejects buffer operations directly and transitively in reactive bindings', () => {
+test('UVM40 rejects buffer operations directly and transitively in reactive bindings', () => {
 	for (const indirect of [false, true]) {
 		const program = fixture();
 		program.application.display = { driver: 'virtual', width: 64, height: 64, connection: null };

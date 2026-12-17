@@ -5,6 +5,11 @@ edition = "2021"
 description = "uVM verified package to LLVM ahead-of-time compiler"
 publish = false
 
+[features]
+# Off by default. The audit feature adds the simulator shadow checks too.
+ownership-elision = []
+ownership-audit = ["ownership-elision", "uvm-runtime/ownership-audit"]
+
 [dependencies]
 uvm-runtime = { path = "../runtime" }
 

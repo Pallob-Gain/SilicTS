@@ -262,13 +262,20 @@ pub(super) fn search_integer_bits(kind: u8, needle: &Value) -> Option<u64> {
 }
 
 fn string_integer(text: &str) -> Result<i128> {
+    parse_integer(text, None).ok_or_else(|| "invalid primitive integer string".into())
+}
+
+fn parse_integer(text: &str, radix: Option<u32>) -> Option<i128> {
     let text = text.trim();
     let (negative, text) = if let Some(t) = text.strip_prefix('-') {
         (true, t)
     } else {
         (false, text.strip_prefix('+').unwrap_or(text))
     };
-    let (radix, text) = if let Some(t) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+    let (radix, text) = if let Some(radix) = radix {
+        if !(2..=36).contains(&radix) { return None; }
+        (radix, text)
+    } else if let Some(t) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
     {
         (16, t)
     } else if let Some(t) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
@@ -280,12 +287,34 @@ fn string_integer(text: &str) -> Result<i128> {
     };
     // from_str_radix accepts its own sign; only the single leading sign above
     // belongs to the public grammar. Reject nested signs before parsing.
-    if text.is_empty() || !text.chars().all(|character| character.is_digit(radix)) {
-        return Err("invalid primitive integer string".into());
-    }
-    let magnitude =
-        i128::from_str_radix(text, radix).map_err(|_| "invalid primitive integer string")?;
-    Ok(if negative { -magnitude } else { magnitude })
+    if text.starts_with(['+', '-']) { return None; }
+    let magnitude = i128::from(u64::from_str_radix(text, radix).ok()?);
+    Some(if negative { -magnitude } else { magnitude })
+}
+
+// The selector supplies the destination kind. Invalid text is an optional
+// miss; malformed argument tags in bytecode remain runtime errors.
+#[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
+pub(super) fn parse_value(kind: u8, args: &[&Value]) -> Result<Value> {
+    let [Value::String(text), rest @ ..] = args else {
+        return Err("numeric parse requires text".into());
+    };
+    let value = match (kind, rest) {
+        (9, []) => text.trim().parse::<f32>().ok().map(Value::from),
+        (10, []) => text.trim().parse::<f64>().ok().map(Value::Number),
+        (1..=8, _) => {
+            let radix = match rest {
+                [] | [Value::Undefined] => None,
+                [Value::Primitive(6, bits)] => Some(bits.0 as u32),
+                _ => return Err("integer parse requires an optional int radix".into()),
+            };
+            let (min, max) = bounds(kind);
+            parse_integer(text, radix).filter(|n| (min..=max).contains(n))
+                .map(|n| Value::primitive(Primitive::wrapped(kind, n as u64)))
+        }
+        _ => return Err("invalid numeric parse selector or argument count".into()),
+    };
+    Ok(value.unwrap_or(Value::Undefined))
 }
 pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
     width(kind).ok_or("invalid primitive numeric kind")?;

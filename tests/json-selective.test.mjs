@@ -5,7 +5,7 @@ import { compareTyped } from './typed-executors.mjs';
 
 test('destructuring validates siblings before defaults and retains exact scalar aliases', async t => {
 	await compareTyped(t, `
-		interface Packet { id:u64; label?:string; child:{x:number}; ok:boolean }
+		interface Packet { id:u64; label?:string; child:{x:f64}; ok:boolean }
 		function fallback() { console.log('default'); return 'untitled'; }
 		function read(text:string) {
 			try {
@@ -25,7 +25,7 @@ test('destructuring validates siblings before defaults and retains exact scalar 
 
 test('projected fields survive native aliases and throw on malformed siblings', async t => {
 	await compareTyped(t, `
-		interface Sample { id: u64; label: string; data: number[]; valid: boolean }
+		interface Sample { id: u64; label: string; data: f64[]; valid: boolean }
 		function read(text: string) {
 			const s = JSON.parse<Sample>(text);
 			const alias = s;
@@ -57,7 +57,7 @@ test('projected fields survive native aliases and throw on malformed siblings', 
 
 test('private JSON consumers observe validated records and ordinary accessor receivers', async t => {
 	await compareTyped(t, `
-		interface Head { id:u64; label:string; drop:number }
+		interface Head { id:u64; label:string; drop:f64 }
 		interface Packet { readonly head:Head; ok:boolean; unused:string }
 		function report(p:Packet) {
 			const head=p.head;
@@ -79,7 +79,7 @@ test('private JSON consumers observe validated records and ordinary accessor rec
 
 test('private decoder results and nested bindings validate omitted fields and retain the leaf type', async t => {
 	await compareTyped(t, `
-		interface Packet { id:boolean; head:{id:number; label:string; omitted:number}; unused:string }
+		interface Packet { id:boolean; head:{id:f64; label:string; omitted:f64}; unused:string }
 		function decode(s:string) { return JSON.parse<Packet>(s); }
 		function label(p:Packet) {
 			const { head:h }=p;
@@ -128,7 +128,7 @@ test('nested scalar and shared-object plans preserve complete typed validation',
 
 test('projected arrays and tuples validate each item and retain count, order and aliases', async t => {
 	await compareTyped(t, `
-		interface Row { id:number; label:string; active:boolean }
+		interface Row { id:f64; label:string; active:boolean }
 		interface Group { rows:Row[]; pair:[Row,Row]; tag:string }
 		function report(text:string) {
 			try {
@@ -152,7 +152,7 @@ test('projected arrays and tuples validate each item and retain count, order and
 
 test('a projected empty array still traps at its first required index', async t => {
 	await compareTyped(t, `
-		interface Packet { items:{id:number; note:string}[]; marker:boolean }
+		interface Packet { items:{id:f64; note:string}[]; marker:boolean }
 		function first(text:string) {
 			const p=JSON.parse<Packet>(text), rows=p.items;
 			console.log(rows.length);
@@ -166,8 +166,8 @@ test('a projected empty array still traps at its first required index', async t 
 test('changing payloads never reuse stale subset keys, values or getter results', async t => {
 	await compareTyped(t, `
 		interface Reading {
-			id:number; note?:string; voltage:number; zone:string; enabled:boolean;
-			humidity:number; quality?:number; label:string; seq:number; word:u64;
+			id:f64; note?:string; voltage:f64; zone:string; enabled:boolean;
+			humidity:f64; quality?:f64; label:string; seq:f64; word:u64;
 		}
 		function report(text:string) {
 			const p=JSON.parse<Reading>(text);
@@ -184,7 +184,7 @@ test('changing payloads never reuse stale subset keys, values or getter results'
 
 test('a hot scalar projection evaluates the argument once and catches bad siblings in its caller', async t => {
 	await compareTyped(t, `
-		interface Packet { event: { reading: number }; tag: string }
+		interface Packet { event: { reading: f64 }; tag: string }
 		function extract(text: string) { return JSON.parse<Packet>(text).event.reading; }
 		const inputs = ['{"event":{"reading":5},"tag":"a"}', '{"event":{"reading":7},"tag":false}',
 			'{"tag":"b","event":{"reading":9}}', '{"event":{"reading":3}}'];
@@ -219,4 +219,58 @@ test('typed projections pass exact words and boolean conditions directly to thei
 	`, ['9007199254740995', 'bad word'], ir => {
 		assert.equal(ir.match(/call i32 @uvm_aot_json_parse_typed_scalar\(/g)?.length, 2);
 	});
+});
+
+test('ordered JSON readers check discarded scalar fields and trailing input', async t => {
+	await compareTyped(t, `
+		interface Row { x:u64; y:f32; z:boolean }
+		interface Packet { text:string; level:u8; ready:boolean }
+		function read(s:string, p:string) {
+			try {
+				const r=JSON.parse<Row>(s);
+				const data=JSON.parse<Packet>(p);
+				console.log(JSON.stringify(r), JSON.stringify(data));
+			} catch (e) { console.log('rejected'); }
+			try { console.log(JSON.parse<Packet>(p).ready); }
+			catch (e) { console.log('invalid'); }
+		}
+		const row='{"x":9007199254740993,"y":0.125,"z":true}';
+		const packet='{"text":"valid","level":1,"ready":false}';
+		read(row,packet);
+		read(row+'!',packet);
+		read(row,'{"text":"ok","level":256,"ready":true}');
+		read(row,'{"text":"ok","level":1,"ready":true,"level":2}');
+	`, ['{"x":9007199254740993,"y":0.125,"z":true} {"text":"valid","level":1,"ready":false}',
+		'false', 'rejected', 'false', 'rejected', 'invalid', 'rejected', 'invalid'], () => {});
+});
+
+test('literal dictionary reads retain validation, escaped-key duplicates and both discriminator orders', async t => {
+	await compareTyped(t, `
+		type Sample={kind:"a"; id:u64; x:u8}|{kind:"b"; id:u64; y:boolean};
+		interface Packet { sample:Sample; rows:Record<string,u8>; unused:string }
+		function read(s:string) {
+			try {
+				const p=JSON.parse<Packet>(s);
+				const rows=p.rows;
+				console.log(p.sample.id, rows.show);
+			} catch (e) { console.log('rejected'); }
+		}
+		function show(s:string) {
+			try {
+				const p=JSON.parse<Sample>(s);
+				console.log(p.id);
+			} catch (e) { console.log('rejected'); }
+		}
+		const a='{"kind":"a","id":9007199254740993,"x":255}';
+		const b='{"id":0,"y":true,"kind":"b"}';
+		const bad='{"kind":"a","id":5,"x":256}';
+		const end=',"unused":"tail"}';
+		show(a); show(b); show(bad);
+		read('{"sample":'+a+',"rows":{"skip":7,"show":2}'+end);
+		read('{"sample":'+b+',"rows":{"show":3,"skip":9}'+end);
+		read('{"sample":'+b+',"rows":{"show":1,"skip":256}'+end);
+		read('{"sample":'+a+',"rows":{"skip":1,"s\\\\u006bip":2,"show":7}'+end);
+		read('{"sample":'+bad+',"rows":{"show":7}'+end);
+	`, ['9007199254740993', '0', 'rejected', '9007199254740993 2', '0 3',
+		'rejected', 'rejected', 'rejected'], () => {});
 });

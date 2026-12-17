@@ -7,6 +7,13 @@ const operand = (kind, x) => ({ kind, value: kind === 'string' ? x : kind === 'f
 	: kind === 'f64' ? Number(x) : BigInt(x) });
 
 function* focused() {
+	// Every implicit storage transition, including both pointer widths.
+	// Keep the focused set independent of the compiler's conversion table.
+	for (const pointer of [32, 64]) for (const left of kinds) for (const to of kinds) {
+		if (pointer === 64 && !left.endsWith('size') && !to.endsWith('size')) continue;
+		const x = floating(left) ? -257.25 : left.startsWith('i') ? -1 : left === 'u64' ? 9007199254740993n : 255;
+		yield { op: 'implicit', a: operand(left, x), to, pointer };
+	}
 	// One row per exceptional branch plus a sample from every kind. Use
 	// actual operands here, not values inferred from the expected results.
 	const pairs = [

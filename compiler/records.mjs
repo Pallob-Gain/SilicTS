@@ -19,7 +19,7 @@ export function fitsRecordBody(fields, minimumScalars = 1) {
 	return numeric <= 512 && (!roots || fields.length - roots >= minimumScalars);
 }
 
-// K10 is binary64 storage in UVM39. An expression's result kind can
+// K10 is binary64 storage in UVM40. An expression's result kind can
 // differ from its stored kind, e.g. assigning a computed i32 to a u8.
 export function machineFieldKind(compiler, node, stored = true) {
 	const { checker, machine } = compiler, { kinds, conversions } = machine.report;
@@ -39,7 +39,7 @@ export function machineFieldKind(compiler, node, stored = true) {
 }
 
 export function recordLayout(compiler, node, allowMixed = false, shared = compiler.typedHeap?.sharedRecords) {
-	const fields = recordFields(compiler, node, allowMixed, shared?.has(node));
+	const fields = recordFields(compiler, node, allowMixed, !!compiler.machine || shared?.has(node));
 	return fields && reserveLayout(compiler, fields);
 }
 

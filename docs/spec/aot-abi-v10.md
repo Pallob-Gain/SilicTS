@@ -2,7 +2,7 @@
 
 ## Current boundary
 
-The host and firmware builders use ABI 10 for verified UVM39. The
+The host and firmware builders use ABI 10 for verified UVM40. The
 [application calling convention](aot-abi-v9.md) is unchanged. The typed feature
 word requires TYPED (1) and STRINGS (4), plus HEAP (2) for typed heap operations.
 The runtime accepts exactly 5 or 7 and checks them against the verified program.
@@ -14,7 +14,7 @@ representation or a successful tag test. The buffer and view rows remain reserve
 
 ## Proven scalar Math
 
-[UVM39](package-v39.md) selects numeric operations at the proven width.
+[UVM40](package-v40.md) selects numeric operations at the proven width.
 For example, an eligible `Math.abs` call on `f32` can return a single-precision
 value directly. An explicit `f64` context can select the binary64 path.
 Preserve the required handling of signed zero, infinities and NaNs. Mixed
@@ -94,6 +94,30 @@ count when converted to or from a raw pointer. Each copy owns a count. The last
 release frees once. A count of one only permits mutation after all borrowed
 views have ended. Thread messages still transfer owned data.
 
+D7 receiver borrowing is an opt-in host compiler transformation and adds
+no ABI field or opcode. The checked package supplies liveness candidates.
+The AOT verifier checks the actual receiver definition, physical slot
+writes, incoming transfers, release masks and lifetime independently.
+Only a fresh record feeding one adjacent, checked scalar field load can
+qualify. The original copy becomes a charged no-op and the read uses the
+live owner directly. No outstanding previous destination payload, unknown
+receiver, handler, join or suspension may cross a loan. All original
+instruction positions and release rows survive.
+
+The `ownership-audit` feature adds host interpreter shadow counts. The
+[isolated Windows x64 audit](../../tools/check-ownership-asan.mjs) requires
+mutation rejections and probes real field addresses in the selected LLVM
+functions under AddressSanitizer. Both the generated application and its
+Rust runtime use ASan. A second run adds width-matched probes of the
+selected field addresses at their original read PCs. Dependencies and the
+shadow interpreter remain outside ASan. After parity checks, running
+`node tools/check-ownership-asan.mjs --enable` builds an opt-in tool only
+if the audit succeeds. Production emission must match the audited LLVM.
+`SILICTS_D7=1` selects that emitter for fixed-shape builds. Verification
+uses the recorded policy, source and toolchain fingerprint and emitter
+digest, requiring a matching local audit receipt. Ordinary builds leave
+the transformation disabled.
+
 A string has the common header, then three 32-bit words at 8, 12 and 16 for
 byte length, UTF-16 units and FNV-1a 32 of the UTF-8 bytes. Bytes begin at 20.
 Flag bit 0 means the hash is pending. Bit 1 is reserved. Bits 2 through 15
@@ -151,6 +175,76 @@ to retained storage. Any future exception needs a separate proof for each
 property. Discard cached quota answers at every checkpoint. Keep Rust buffer
 borrows out of generated code, and keep view geometry immutable.
 
+## Machine table reads
+
+Homogeneous primitive key and value columns of up to 32 bits can use
+16-byte rows. An eight-byte insertion sequence precedes the key and value
+words. Mixed writes widen to general storage before publishing the change.
+The runtime charges full logical rows throughout. Numeric keys retain
+SameValueZero equality, including across different integer widths.
+
+* `uvm_aot_map_get_word`, `uvm_aot_map_has_word` and
+  `uvm_aot_set_has_word` consume a private key temporary. The high 16 bits
+  of the flags identify its primitive kind (1–6 or 9). The low 16 bits
+  identify the expected result and optional flag. Pass the low word of
+  the payload without converting it to floating point.
+* `uvm_aot_dense_window` accepts the lookup selector in the low half.
+  The high half requests a specific primitive result kind or zero for
+  binary64. A successful first checked step and exact storage validation
+  precede direct loads. Integer induction uses the actual index on every
+  trip, including after wraparound.
+* The last argument of `uvm_aot_map_set` and `uvm_aot_set_add` is a
+  physical reserve hint for a zero-based, unit-step insertion loop. Zero
+  disables it. A literal supplies up to 256 rows. Bit 16 marks an unwritten
+  argument register in the low half. Only a fresh table at its first
+  insertion may reserve extra compact storage, bounded to 4 KiB per table.
+  Failed reservations retry ordinary growth. Each write still checks
+  quotas at the original logical capacity and insertion sequence. Widening
+  copies only the charged capacity.
+* `uvm_aot_cursor_words` accepts the cursor register in bits 0–7, kind 5
+  or 6 in bits 8–15, a pair flag at bit 16 and the usual GC hint. The low
+  byte of the scratch word counts up to seven following register bytes.
+  An unmatched layout or live scratch owner returns null and count zero.
+  Success borrows the first projected word, with a 16-byte row stride
+  and an adjacent value for Map pairs. Only a private fresh iterator in
+  a closed reduction qualifies. It advances to the end while retaining
+  the source until the ordinary exhaustion operation. No mutation,
+  callback, release or suspension may intervene. Each iteration still
+  visits the original poll and charges the original executed instructions.
+
+## Fixed metadata after the constant prefix
+
+The checked loader records both native import and raw resource section
+offsets, subtracting the earlier stripped image ranges. Registration
+passes those offsets, the verified row counts and the target registries to
+`FixedMetadata<I, R>`. Rust resolves names and versions during compilation
+with the same resolver as the checked loader. An unavailable binding fails
+compilation. The import slice in flash contains target descriptors only.
+On fixed ESP-IDF builds the owner and workers borrow that slice. Mount
+still validates registry contracts and checks both positions before the
+bounded seeks. The two sections can have unrelated rows between them.
+
+Fixed resource rows borrow route, MIME, external path or embedded bytes
+directly from the linked image. A mount retains one verification byte per
+file. The first external read still checks the complete size and CRC.
+Changing providers clears verification for that owner. Checked packages
+retain their owned tables and full validation. Other configuration and
+hardware sections keep their existing bounded readers.
+
+## Host-side helper report
+
+Fixed typed firmware writes `application.helpers.json` alongside the ELF.
+The `nativeAudit` object in `firmware.json` records counts and the report
+hash. `verify-firmware` rebuilds the report from the LLVM module and ELF.
+For each generated body, `pcs` lists emitted helper references. Null marks
+internal code with no source PC. `linkedOffsets` lists resolved direct
+transfers relative to the linked body. Inlining can change both lists.
+The host rejects direct managed helper references from scalar kernels
+and adapters. Retained helper and Rust runtime sizes count distinct
+symbol ranges per category. Indirect and ambiguous branch targets remain
+unresolved. Stage and reason labels identify work to review. They cannot
+establish call frequency or whether a guard can be removed.
+
 ## Focused checks
 
 `cargo test -p uvm-runtime --lib -- kernel::` checks allocation limits, final
@@ -169,3 +263,36 @@ typed view kind because ordinary and clamped byte writes differ. The first
 iteration performs checked operations. Later iterations preserve source
 order even when subviews overlap. The shortest span limits the direct path.
 Rebuild the paired emitter and runtime together.
+
+### Async scalar entries
+
+Bit 8 of a scalar kernel version is `SCALAR_ASYNC`. The remaining bits
+select version 2 (fixed charge) or 3 (counted). Attachment checks the async
+flag against the registered function. This flag is valid only for a scalar
+body that cannot suspend or reject. A synchronous native caller cannot
+select that body as an ordinary scalar-returning function. The async entry
+reserves the completion slot before the adapter runs and settles it once.
+Escaping promises retain their identity. An immediately awaited pure
+expression can be lowered by the source compiler before registration.
+The caller still executes `AWAIT` with the private slot and ordering charge.
+
+A nested callee can execute in a suffix of the caller's register arena.
+On suspension only the child suffix moves to the scheduler. Publish the
+restored register base after every transfer and before any native access.
+The per-turn microtask FIFO stores only the kinds of consecutive ready
+jobs. The owner queues retain the actual roots. A pending adoption or an
+unordered or saturated clock boundary requires stable key selection.
+
+### Linked widget prefix
+
+After host verification, the emitter supplies the immutable widget bytes
+and one byte of style length per widget. Constant evaluation derives the
+end of the variable rows and slices the two four-byte binding and event
+tables. A widget header is one kind byte and little-endian parent and
+text constant indices. The linked reader starts the next section at the
+end of the event rows. There are no native references into a host buffer.
+
+The owner borrows constant label text and style bytes. Writes acquire
+private storage on the first change. A second owner starts from the same
+immutable image. Charge logical bytes independently of physical storage.
+The checked package reader still verifies full records.

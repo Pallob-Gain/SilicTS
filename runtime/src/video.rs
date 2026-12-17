@@ -28,7 +28,7 @@ mod surface {
         CloseFramer,
     }
     impl Operation {
-        pub fn name(self) -> &'static str {
+        pub const fn name(self) -> &'static str {
             match self {
                 Self::Acquire => "silicts.video.jpeg.acquire",
                 Self::Mounted => "silicts.video.jpeg.mounted",
@@ -49,11 +49,11 @@ mod surface {
                 1
             }
         }
-        pub fn lookup(name: &str, version: usize) -> Option<Self> {
+        pub const fn lookup(name: &str, version: usize) -> Option<Self> {
             if version != 1 {
                 return None;
             }
-            [
+            let operations = [
                 Self::Acquire,
                 Self::Mounted,
                 Self::FindMarker,
@@ -62,9 +62,14 @@ mod surface {
                 Self::FramerError,
                 Self::FinishFramer,
                 Self::CloseFramer,
-            ]
-            .into_iter()
-            .find(|op| op.name() == name)
+            ];
+            let mut i = 0;
+            while i < operations.len() {
+                let op = operations[i];
+                if crate::native::same_name(op.name(), name) { return Some(op); }
+                i += 1;
+            }
+            None
         }
     }
     #[derive(Default)]

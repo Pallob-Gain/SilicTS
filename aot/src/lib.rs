@@ -14,6 +14,7 @@ mod primitive;
 mod property;
 mod refs;
 mod scalar;
+mod table_capacity;
 use scalar::budgeted;
 mod values;
 
@@ -49,7 +50,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     static HELPERS: OnceLock<BTreeSet<String>> = OnceLock::new();
     let helpers = HELPERS.get_or_init(|| {
         let mut names = [
-            "collect_if_due", "strings_grow", "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call",
+            "collect_if_due", "strings_grow", "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call", "finish_call_discard",
             "resume_pc", "register_initialized", "fast_enabled", "enter", "account", "release",
             "return_counted", "enter_strict", "try_get_number", "try_get_bool", "try_get_primitive",
             "checkpoint", "set_number", "set_bool", "is_undefined", "set_primitive", "call_depth",
@@ -61,7 +62,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "machine_length_scalar", "machine_list_window", "machine_view_window",
             "primitive_scalar", "alloc_scalar", "scalar_field_slot", "try_scalar_field",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
-            "cursor_numbers", "class_id", "dataview_get", "view_read", "sequence_read",
+            "cursor_numbers", "cursor_words", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
         for selector in 0..=255 {
@@ -79,6 +80,9 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
         }
         for op in ["dataview_get", "view_read", "sequence_read", "map_get", "map_has", "set_has"] {
             names.insert(format!("{op}_number"));
+        }
+        for op in ["map_get", "map_has", "set_has"] {
+            names.insert(format!("{op}_word"));
         }
         names
     });
@@ -278,7 +282,8 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
     })
 }
 
-fn native_operation(function: &ir::Function, typed: bool, opcode: u8, b: usize, c: usize) -> Option<(&str, usize, usize)> {
+fn native_operation<'a>(function: &'a ir::Function, program: Option<&Program>, pc: usize, opcode: u8, b: usize, c: usize) -> Option<(&'a str, usize, usize)> {
+    let typed = program.is_some();
     if typed && opcode == 35 {
         if let Some(name) = function.bindings.direct(b, c) {
             return Some((name, c & 0xffff, 0));
@@ -292,7 +297,9 @@ fn native_operation(function: &ir::Function, typed: bool, opcode: u8, b: usize, 
     if typed && opcode == 55 {
         if let Some(name) = direct_value_name(b) {
             let source = c & 0xffff;
-            let second = if c >> 16 == 2 { source + 1 } else { 0 };
+            let second = if matches!(b, 162 | 168) {
+                table_capacity::hint(program?, function, pc).unwrap_or(0)
+            } else if c >> 16 == 2 { source + 1 } else { 0 };
             return Some((name, source, second));
         }
     }
@@ -921,7 +928,7 @@ fn emit_llvm_reporting(
         out.push_str("; Fast-only native code: explicit instruction budgets are unsupported.\n");
     }
     out.push_str(NATIVE_METADATA);
-    out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\n");
+    out.push_str("declare i32 @uvm_aot_tick(ptr, i32, i32)\ndeclare i32 @uvm_aot_condition(ptr, i32)\ndeclare i32 @uvm_aot_return(ptr, i32)\ndeclare i32 @uvm_aot_throw(ptr, i32)\ndeclare i32 @uvm_aot_catch(ptr, i32)\ndeclare i32 @uvm_aot_prepare_call(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_finish_call(ptr, i32)\ndeclare i32 @uvm_aot_finish_call_discard(ptr, i32)\n");
     out.push_str("declare i32 @uvm_aot_resume_pc(ptr)\ndeclare i32 @uvm_aot_register_initialized(ptr, i32)\n");
     if dispatch == Dispatch::Dual {
         out.push_str("declare i32 @uvm_aot_fast_enabled(ptr)\n");
@@ -976,6 +983,9 @@ fn emit_llvm_reporting(
             if uses_clock(program) {
                 out.push_str("declare i32 @uvm_aot_clock_i64(ptr, i32, ptr)\n");
             }
+            for width in [16, 32, 64] {
+                writeln!(out, "declare i{width} @llvm.bswap.i{width}(i{width})").unwrap();
+            }
             out.push_str("declare ptr @uvm_aot_byte_window(ptr, i32, ptr)\ndeclare ptr @uvm_aot_byte_store_window(ptr, i32, ptr)\n");
             out.push_str("declare ptr @uvm_aot_packed_window(ptr, i32, i32, ptr)\ndeclare ptr @uvm_aot_numeric_window(ptr, i32, i32, ptr)\n");
             out.push_str("declare void @uvm_aot_packed_windows(ptr, i32, i32, i32, ptr)\n");
@@ -1002,6 +1012,7 @@ fn emit_llvm_reporting(
     }
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("declare ptr @uvm_aot_cursor_numbers(ptr, i32, i64, ptr)\n");
+        out.push_str("declare ptr @uvm_aot_cursor_words(ptr, i32, i64, ptr)\n");
     }
     primitive::declarations(&mut out);
     if program.machine_numbers() {
@@ -1021,11 +1032,14 @@ fn emit_llvm_reporting(
         }
         if matches!(name, "map_get" | "map_has" | "set_has") {
             writeln!(out, "declare i32 @uvm_aot_{name}_number(ptr, i32, i32, double, i32, ptr)").unwrap();
+            if program.machine_numbers() {
+                writeln!(out, "declare i32 @uvm_aot_{name}_word(ptr, i32, i32, i32, i32, ptr)").unwrap();
+            }
         }
     }
     check_helper_declarations(&out)?;
     let kernels = scalar::kernels(program);
-    scalar::emit_kernels(&mut out, program, &kernels, optimize, limit)?;
+    scalar::emit_kernels(&mut out, program, &scalar::adapters(program, &kernels), optimize, limit)?;
     let kernel_mask: Vec<bool> = kernels.iter().map(Option::is_some).collect();
     // Only a final, single-body lowering can discharge the package selectors.
     // A size fallback starts a fresh emission without this proof.
@@ -1236,7 +1250,7 @@ fn emit_strict(
             Operation::Value { opcode, a, b, c } => {
                 // Keep the selector for exception routing. Direct native
                 // operands are source registers, including for JSON.parse<T>.
-                let (name, source, second) = native_operation(function, typed.is_some(), opcode, b, c)
+                let (name, source, second) = native_operation(function, program, pc, opcode, b, c)
                     .ok_or("control opcode in AOT value operation")?;
                 writeln!(
                     out,
@@ -1297,7 +1311,8 @@ fn emit_strict(
                     &format!("prepare_{pc}"),
                     &format!("call_{pc}"),
                 );
-                writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
+                let suffix = if function.bindings.discards(pc) { "_discard" } else { "" };
+                writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)\n  %finish_{pc} = call i32 @uvm_aot_finish_call{suffix}(ptr %ctx, i32 %callee_result_{pc})").unwrap();
                 unwind.status(out, pc, &format!("finish_{pc}"), block.catch, Some(&next));
             }
         }
@@ -1429,9 +1444,9 @@ pub fn emit_fixed_registration_with_registries(
         return Err("fixed registration requires a stripped fixed-execution image".into());
     }
     if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-        && (!program.machine_numbers() || u16::from_le_bytes([image[4], image[5]]) != 39)
+        && (!program.machine_numbers() || u16::from_le_bytes([image[4], image[5]]) != 40)
     {
-        return Err("typed AOT registration requires a UVM39 source image".into());
+        return Err("typed AOT registration requires a UVM40 source image".into());
     }
     emit_registration_impl(
         program,
@@ -1789,7 +1804,7 @@ fn emit_registration_impl(
     let direct = |id: usize| fixed.is_some()
         && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
         && program.functions[id].bindings.direct_only;
-    let kernels: Vec<_> = scalar::kernels(program).into_iter().enumerate()
+    let kernels: Vec<_> = scalar::adapters(program, &scalar::kernels(program)).into_iter().enumerate()
         .map(|(id, kernel)| kernel.filter(|k| !direct(id)
             && k.adapter_version(&program.functions[id]).is_some())).collect();
     let property_kernels = property::kernels(program);
@@ -1908,6 +1923,7 @@ fn emit_registration_impl(
     }
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut [f64; 3]) -> *mut f64 = uvm_runtime::aot::uvm_aot_cursor_numbers;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut u32) -> *const u32 = uvm_runtime::aot::uvm_aot_cursor_words;\n");
     }
     for name in typed_operations(program) {
         writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
@@ -1916,6 +1932,9 @@ fn emit_registration_impl(
         }
         if matches!(name, "map_get" | "map_has" | "set_has") {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, f64, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_number;").unwrap();
+            if program.machine_numbers() {
+                writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_word;").unwrap();
+            }
         }
     }
     let flash_pool = fixed.is_some() && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
@@ -1937,13 +1956,24 @@ fn emit_registration_impl(
             out.push_str("];\n");
         }
         emit_fixed_image(&mut out, package_path, image);
+        let rows = if flash_pool {
+            let styles = uvm_runtime::aot::FixedString::widget_style_lengths(image)?;
+            let mut rows = format!(".with_widget_rows(FIXED_IMAGE, &{styles:?})");
+            if let Some((starts, imports, resources)) = program.functions.first().and_then(|f| f.bindings.metadata) {
+                let sync = if registry_module.is_some() { "native_bindings::BINDINGS" } else { "&[]" };
+                let asynchronous = if async_registry_module.is_some() { "native_async_bindings::BINDINGS" } else { "&[]" };
+                writeln!(out, "static FIXED_METADATA: uvm_runtime::aot::FixedMetadata<{imports}, {resources}> = uvm_runtime::aot::FixedMetadata::new(FIXED_IMAGE, {starts:?}, {sync}, {asynchronous});").unwrap();
+                rows.push_str(".with_metadata(&FIXED_METADATA)");
+            }
+            rows
+        } else { String::new() };
         if flash_pool && emit_fixed_bigints(&mut out, &program.constants, image)? {
             let schemas = if json_plans { "FIXED_JSON" } else { "&[]" };
-            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::with_bigints(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, {schemas}, FIXED_BIGINTS);", program.constants.len()).unwrap();
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::with_bigints(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, {schemas}, FIXED_BIGINTS){rows};", program.constants.len()).unwrap();
         } else if flash_pool && json_plans {
-            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_plans(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, FIXED_JSON);", program.constants.len()).unwrap();
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_plans(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns, FIXED_JSON){rows};", program.constants.len()).unwrap();
         } else if flash_pool {
-            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns);", program.constants.len()).unwrap();
+            writeln!(out, "static FIXED_CONSTANTS: uvm_runtime::aot::FixedConstants<{}> = uvm_runtime::aot::FixedConstants::from_descriptors(FIXED_IMAGE, FIXED_STRINGS, FIXED_EXECUTION.layouts, FIXED_EXECUTION.patterns){rows};", program.constants.len()).unwrap();
         }
     }
     out.push_str("pub fn compiled_package() -> Result<(Package, CompiledProgram), String> {\n");

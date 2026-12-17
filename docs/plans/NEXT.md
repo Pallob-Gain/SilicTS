@@ -10,7 +10,20 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev
 
-### UVM39 default on local dev
+### Implementation batch on 2026-12-16
+
+The current source targets [UVM40](../spec/package-v40.md), magic `UVMe`, and typed AOT ABI 10. Rebuild the simulator, package, AOT and firmware together. Older wire payloads are rejected by production readers. Local historical unit fixtures and benchmark controls are separate. Use the ESP-IDF system heap. The ES3C28P was last reported on COM46.
+
+The user asked to finish implementation first and then isolate failures one area at a time. The entries below are implementation checkpoints. They do not establish board parity, time improvements or final acceptance.
+
+1. Verify the numeric oracle, source checker, current package header, Rust verification and record provenance. Exercise rejected legacy inputs, invalid destinations, descriptor substitution and exact callback widths. Keep the original escaping mixed-record baseline available.
+2. Check AOT adapters, narrow integer comparisons, buffer access windows, generator and iterator suspension, and observable Promise job order. Verify cold errors under budget, cancellation, overflows and controls with the optimized path declined.
+3. Compare ordered maps, sets and lists through mutation, widening and allocation failure. Check the JSON scanner, projected fields, skipped input, encoded bytes and numeric errors. Check fixed import, widget and resource data against the host loader, including reset and cross-owner isolation.
+4. D7 was approved on 2026-12-16 with all three safety checks. Run `node tools/check-ownership-asan.mjs` after the host prerequisites are ready. Require the independent verifier mutations, reference-count shadow and AddressSanitizer checks to pass on actual selected code before enabling firmware borrowing. Do not infer general ownership safety from one positive fixture.
+5. Recheck helper reports and panic decoding against linked binaries. Only after integration, compare table growth with system heap controls. Run `npm.cmd test` once for the final suite. It includes `cargo test --workspace`. Re-run only failing cases while fixing problems.
+6. Re-pin the final candidate commit in the private board configuration. Preserve the controls and rebuild all candidate images before starting the paired board run. Never flash a partial set. Keep IRAM placement, position stores and any retirement of proof modules behind their measured gates. Record latency and throughput first, internal RAM/PSRAM/stack next, then firmware and assets. Keep changes local on `dev`.
+
+### Historical UVM39 default on local dev
 
 The user approved moving the public switch forward. Use the checked-in SDK, normal Cargo features and normal build commands. Regenerate old packages and native artifacts from source. The public compiler, simulator CLI, AOT builder and firmware modes now require UVM39. The low-level encoder and production loaders reject prior formats. Historical parser inputs stay isolated in Rust unit tests.
 
@@ -105,7 +118,7 @@ finished.
 | NG1 integer loop nests | Implemented, reviewed, findings fixed. Measured on the COM8 reference board: main suite 0.447, extended 0.954, async 0.996 of the control | `d49f7e9d5` |
 | NG2 pooled allocator and geometric table growth | Implemented with the user's requirements H1 to H5. The independent recheck found a critical lost retry (two tasks failing at once could report out of memory while memory was free) and a missed slab reclaim. Both are fixed and have regression tests | `f88f37b43`, `c09f45668` |
 | Merge of NG1 and NG2 | Done on branch `wave1-integration`, with the AGENTS.md amendments. **Not on `dev`** | `74596ac80` |
-| Decisions | D1 to D6 and D8 taken with conditions; D7 deferred to wave 6 | [table](roadmap.md#decisions-for-the-ng-stages) |
+| Decisions | D1 to D6 and D8 taken with conditions; D7 approved with safety checks on 2026-12-16 | [table](roadmap.md#decisions-for-the-ng-stages) |
 | N1 (remove `number`) | Specified and reviewed on paper. No code | [design/numeric](design/numeric/README.md) |
 | Wave 2 | Planned in detail. No code | [waves.md](design/numeric/waves.md), [wave2-plan.md](design/wave2-plan.md) |
 
@@ -219,8 +232,7 @@ backup. It may hold credentials too. Hold `out/com8.lock` meanwhile.
 2. **D8 rules are binding** and come from the user: [native-numeric-types.md](design/native-numeric-types.md). Lossy
    implicit conversions warn and never reject, explicit casts stay, integers wrap, and there are no mandatory overflow
    panics. AGENTS.md still describes `number`; it changes with N1.
-3. **Waves 3 to 6** follow the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10). Ask the user about D7
-   before NG10.
+3. **Waves 3 to 6** follow the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10). D7 was approved with the gates in the current implementation batch.
 4. **Per wave:** independent review of each stage, focused suites, one ES3C28P session, one merge commit per stage. A
    stage that fails its gate is held back. The accepted build becomes the next control.
 

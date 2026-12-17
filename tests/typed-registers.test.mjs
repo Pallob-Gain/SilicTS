@@ -1,4 +1,4 @@
-// SilicTS UVM39 emission and allocation tests. Project license not selected.
+// SilicTS UVM40 emission and allocation tests. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
@@ -7,15 +7,15 @@ import { REP, registerRepresentations } from '../compiler/types.mjs';
 import { allocateFunction, allocateRegisters } from '../compiler/registers.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
 
-test('UVM39 is required and protects its canonical register and signature tables with the package CRC', () => {
+test('UVM40 is required and protects its canonical register and signature tables with the package CRC', () => {
 	const source = 'function step(i: u8) { return u8(i + u8(1)); } console.log(step(u8(7)));';
 	const build = packageVersion => compileSource(source, { fileName: 'app.ts', packageVersion });
 	const bytes = build();
-	assert.deepEqual(build(39), bytes);
-	for (const version of [37, 38, 40]) assert.throws(() => build(version), /Package version must be 39/);
-	assert.equal(bytes.toString('ascii', 0, 4), 'UVMd');
-	assert.equal(bytes.readUInt16LE(4), 39);
-	assert.equal(bytes.readUInt16LE(6), 39);
+	assert.deepEqual(build(40), bytes);
+	for (const version of [37, 38, 39, 41]) assert.throws(() => build(version), /Package version must be 40/);
+	assert.equal(bytes.toString('ascii', 0, 4), 'UVMe');
+	assert.equal(bytes.readUInt16LE(4), 40);
+	assert.equal(bytes.readUInt16LE(6), 40);
 	assert.equal(bytes.readUInt32LE(12), crc32(bytes.subarray(16)));
 	const { functions, types } = packageSections(bytes);
 	assert.equal(bytes.readUInt32LE(types), 0x101);
@@ -100,13 +100,13 @@ test('earlier contiguous capture cells feed a closure without temporary moves', 
 	assert.ok(!code.some(at => bytes[at] === OP.MOVE));
 });
 
-test('UVM39 proves the successful string length result independently of the input tag', () => {
+test('UVM40 proves the successful string length result independently of the input tag', () => {
 	const fn = { registers: 5, instructions: [
 		[OP.VALUE_OP, 1, 64, 1 << 16], [OP.MOVE, 2, 1, 0],
 		[OP.VALUE_OP, 3, 65, 2 << 16], [OP.GENERATOR_RESUME, 4, 0, 1 << 16],
 	] };
 	const { I32, DYN } = REP;
-	const analyze = handlers => [...registerRepresentations(fn, [], 1, handlers, undefined, undefined, 39)];
+	const analyze = handlers => [...registerRepresentations(fn, [], 1, handlers, undefined, undefined, 40)];
 	assert.deepEqual(analyze([]), [DYN, I32, I32, DYN, DYN]);
 	assert.deepEqual(analyze([{ catchRegister: 1 }]), [DYN, DYN, DYN, DYN, DYN]);
 });
@@ -116,7 +116,7 @@ test('loop facts propagate, mixed writes widen dependent values and unseeded cyc
 		[OP.CONST, 0, 0, 0], [OP.MOVE, 1, 0, 0], [OP.ADD, 2, 1, 0], [OP.MOVE, 1, 2, 0],
 		[OP.LT, 3, 1, 0], [OP.JUMP_FALSE, 3, 2, 0], [OP.MOVE, 4, 5, 0], [OP.MOVE, 5, 4, 0],
 	] };
-	const analyze = () => [...registerRepresentations(fn, [1, 'changed'], 0, [], undefined, undefined, 39)];
+	const analyze = () => [...registerRepresentations(fn, [1, 'changed'], 0, [], undefined, undefined, 40)];
 	const { NUMBER, BOOL, DYN } = REP;
 	assert.deepEqual(analyze(), [NUMBER, NUMBER, NUMBER, BOOL, DYN, DYN]);
 	fn.instructions.push([OP.CONST, 1, 1, 0]);
@@ -130,16 +130,16 @@ test('implicit writes, primitive widths, booleans and string concatenation retai
 		[OP.CONST, 6, 1, 0], [OP.PRIMITIVE, 7, 6, (6 << 16) | (12 << 8) | 9],
 		[OP.CONST, 8, 2, 0], [OP.CONST, 9, 3, 0],
 	] };
-	const reps = registerRepresentations(fn, ['A', { primitive: 9 }, null, undefined], 1, [{ catchRegister: 1 }], undefined, undefined, 39);
+	const reps = registerRepresentations(fn, ['A', { primitive: 9 }, null, undefined], 1, [{ catchRegister: 1 }], undefined, undefined, 40);
 	const { DYN, STRING, F32, BOOL, NULL, UNDEFINED } = REP;
 	assert.deepEqual([...reps], [DYN, DYN, DYN, DYN, STRING, STRING, F32, BOOL, NULL, UNDEFINED]);
 });
 
-test('UVM39 allocation separates incompatible results even when lifetimes are disjoint', () => {
+test('UVM40 allocation separates incompatible results even when lifetimes are disjoint', () => {
 	const fn = { id: 0, registers: 2, instructions: [
 		[OP.GPIO_READ, 0, 0, 0], [OP.LOG, 0, 0, 0], [OP.DATE_NOW, 1, 0, 0], [OP.RETURN, 1, 0, 0],
 	] };
-	const slots = () => allocateFunction(fn, { constants: [], functions: [fn], packageVersion: 39 })?.registers ?? fn.registers;
+	const slots = () => allocateFunction(fn, { constants: [], functions: [fn], packageVersion: 40 })?.registers ?? fn.registers;
 	assert.equal(slots(), 2);
 	fn.instructions[2][0] = OP.MONOTONIC_US;
 	assert.equal(slots(), 2);
@@ -147,7 +147,7 @@ test('UVM39 allocation separates incompatible results even when lifetimes are di
 	assert.equal(slots(), 1);
 });
 
-test('UVM39 preserves private scalar slots and retries with exact-width sharing under pressure', () => {
+test('UVM40 preserves private scalar slots and retries with exact-width sharing under pressure', () => {
 	function allocate(count) {
 		const instructions = [];
 		for (let i = 0; i < count; i++) {
@@ -155,7 +155,7 @@ test('UVM39 preserves private scalar slots and retries with exact-width sharing 
 		}
 		instructions.push([OP.RETURN, count - 1, 0, 0]);
 		const fn = { id: 0, registers: count, instructions };
-		allocateRegisters({ packageVersion: 39, functions: [fn], constants: [], startup: 0 },
+		allocateRegisters({ packageVersion: 40, functions: [fn], constants: [], startup: 0 },
 			{ enabled: true, report: false });
 		return fn;
 	}
@@ -166,40 +166,39 @@ test('UVM39 preserves private scalar slots and retries with exact-width sharing 
 	for (let i = 0; i < writes.length; i++) assert.equal(writes[i][1], i % 2);
 });
 
-// Exercise the Number-only entry-check pass with synthetic IR. Public
-// compilation rejects UVM38, and UVM39 uses machine operands instead.
-// A callable with no known callers starts with dynamic arguments.
-function entryGuards(...functions) {
-	const callables = functions.map((fn, id) => {
-		fn.id = id;
-		fn.scalarInputs = Array.from({ length: fn.arity }, (_, register) => ({ register, rep: REP.NUMBER }));
-		return { fn: id, arity: fn.arity };
-	});
-	allocateRegisters({ packageVersion: 38, functions, callables, handlers: [], constants: [2, ':'] },
-		{ enabled: true, report: false });
-	return functions.map(fn => fn.instructions.filter(([op]) => op === OP.UNBOX).map(([, reg]) => reg));
-}
-
-test('only arithmetic consumers request a numeric entry check across chained text concatenation', () => {
-	const format = { arity: 2, registers: 8, instructions: [
-		[OP.CONST, 2, 0, 0], [OP.MUL, 3, 0, 2], [OP.CONST, 4, 1, 0],
-		[OP.ADD, 5, 3, 4], [OP.MOVE, 6, 5, 0], [OP.ADD, 7, 6, 1], [OP.RETURN, 7, 0, 0],
-	] };
-	assert.deepEqual(entryGuards(format), [[0]]);
+test('UVM40 keeps opaque parameter reads until exact machine operands can prove the leaf', () => {
+	function leaf(called, size = 5) {
+		const fn = { id: 1, registers: size, instructions: [
+			[OP.MOVE, 1, 0, 0],
+			...Array.from({ length: size - 2 }, (_, i) => [OP.PRIMITIVE, i + 2, i + 1, (6 << 8) | 6]),
+			[OP.RETURN, size - 1, 0, 0],
+		] };
+		const caller = { id: 0, registers: 2, instructions: [
+			[OP.CONST, 0, 0, 0],
+			...(called ? [[OP.CALL, 1, 1, 1 << 16], [OP.CALL, 0, 1, (1 << 16) | 1]] : []),
+			[OP.RETURN, 0, 0, 0],
+		] };
+		allocateRegisters({ packageVersion: 40, startup: 0, functions: [caller, fn],
+			callables: [{ fn: 1, arity: 1 }], constants: [{ primitive: 6, bits: '2' }] },
+			{ enabled: true, report: false });
+		assert.ok(!fn.instructions.some(([op]) => op === OP.UNBOX));
+		return fn.instructions;
+	}
+	assert.equal(leaf(false)[0][0], OP.MOVE);
+	const compact = leaf(true);
+	assert.deepEqual(compact[0], [OP.PRIMITIVE, 1, 0, (6 << 8) | 6]);
+	assert.equal(compact.length, 4);
+	assert.equal(leaf(true, 128).length, 127);
+	assert.equal(leaf(true, 129).length, 129);
 });
 
-test('optional entry checks preserve the 128-instruction budget for leaves and repeated calls', () => {
-	const leaf = size => ({ arity: 1, registers: size, instructions: [
-		...Array.from({ length: size - 1 }, (_, i) => [OP.NEG, i + 1, i, 0]),
-		[OP.RETURN, size - 1, 0, 0],
-	] });
-	const twice = () => ({ arity: 1, registers: 3, instructions: [
-		[OP.CALL, 1, 1, 1 << 16], [OP.CALL, 2, 1, (1 << 16) | 1], [OP.RETURN, 2, 0, 0],
-	] });
-	assert.deepEqual(entryGuards(leaf(127)), [[0]]);
-	assert.deepEqual(entryGuards(leaf(128)), [[]]);
-	// 3 + 2 * 61 instructions leave room for all three checks. At 62
-	// only the outer check fits, even though the leaf alone has space.
-	assert.deepEqual(entryGuards(twice(), leaf(61)), [[0], [0]]);
-	assert.deepEqual(entryGuards(twice(), leaf(62)), [[0], []]);
+test('UVM40 does not insert speculative argument checks into mixed arithmetic and concatenation', () => {
+	const format = { id: 0, registers: 8, instructions: [
+		[OP.CONST, 2, 0, 0], [OP.PRIMITIVE, 3, 0, (2 << 16) | (3 << 8) | 6], [OP.CONST, 4, 1, 0],
+		[OP.ADD, 5, 4, 1], [OP.MOVE, 6, 5, 0], [OP.ADD, 7, 6, 1], [OP.RETURN, 7, 0, 0],
+	] };
+	allocateRegisters({ packageVersion: 40, functions: [format], callables: [{ fn: 0, arity: 2 }],
+		constants: [{ primitive: 6, bits: '2' }, ':'] }, { enabled: true, report: false });
+	assert.ok(!format.instructions.some(([op]) => op === OP.UNBOX));
+	assert.ok(format.instructions.some(([op]) => op === OP.MOVE));
 });

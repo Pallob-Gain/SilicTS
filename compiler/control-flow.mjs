@@ -67,10 +67,10 @@ function emitChoice(fn, init, direct, leaf) {
 	emit(init);
 }
 
-// Require every occurrence to be a direct, later switch read in this
+// Require a direct switch read or a proven literal comparison in this
 // function. Reject even ambiguous same-name references (e.g. shorthand
 // property writes), captures, and any assignment, including destructuring.
-function switchUses(compiler, decl) {
+function switchUses(compiler, decl, compare) {
 	const owner = ts.findAncestor(decl, ts.isFunctionLike);
 	const symbol = compiler.resolveSymbol(decl.name);
 	if (!owner || symbol?.declarations?.length !== 1 || compiler.asyncLanguage.captured.has(symbol)) return;
@@ -78,14 +78,19 @@ function switchUses(compiler, decl) {
 	const visit = node => {
 		if (ts.isIdentifier(node) && node !== decl.name && node.text === decl.name.text) {
 			const use = node.parent;
-			if (!ts.isSwitchStatement(use) || use.expression !== node || use.pos < decl.end ||
-				compiler.resolveSymbol(node) !== symbol ||
+			if (use.pos < decl.end || compiler.resolveSymbol(node) !== symbol ||
 				ts.findAncestor(use, p => ts.isFunctionLike(p) || ts.isClassLike(p)) !== owner) return true;
-			uses.push(use);
+			if (ts.isSwitchStatement(use) && use.expression === node) uses.push(use);
+			else if (compare && ts.isBinaryExpression(use) && [ts.SyntaxKind.EqualsEqualsEqualsToken,
+				ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(use.operatorToken.kind)) {
+				const other = use.left === node ? use.right : use.left;
+				if (!ts.isStringLiteralLike(other) || !shortKey(other.text)) return true;
+				compare.set(use, other.text);
+			} else return true;
 		}
 		return ts.forEachChild(node, visit);
 	};
-	if (!visit(owner) && uses.length) return uses;
+	if (!visit(owner) && (uses.length || compare?.size)) return uses;
 }
 
 // Find a collision-free projection of short literal cases. The native selector
@@ -194,13 +199,14 @@ export class ControlFlowLanguage {
 	bindStringChoice(fn, decl) {
 		const init = decl.initializer;
 		if ((!ts.isConditionalExpression(init) && !ts.isParenthesizedExpression(init)) ||
-			this.compiler.packageVersion !== 38 || !this.compiler.sdk || fn.pure ||
+			!this.compiler.sdk || fn.pure ||
 			fn.async || fn.generator || fn.fixedRegisters ||
 			!ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent) ||
 			fn.local(decl.name) || ts.findAncestor(decl, ts.isTryStatement)) return;
 		const leaves = choiceLeaves(this.compiler, init);
 		if (!leaves) return;
-		const uses = switchUses(this.compiler, decl);
+		const compare = new Map();
+		const uses = switchUses(this.compiler, decl, compare);
 		if (!uses) return;
 		const switches = new Map();
 		for (const use of uses) {
@@ -210,7 +216,8 @@ export class ControlFlowLanguage {
 			switches.set(use, new Map(labels.map((key, i) => [key, clauses[i]])));
 		}
 		const choices = new Set(leaves.values());
-		const keys = [...choices].filter(key => [...switches.values()].some(map => map.has(key)));
+		const observed = new Set(compare.values());
+		const keys = [...choices].filter(key => observed.has(key) || [...switches.values()].some(map => map.has(key)));
 		// Bound the emitted decision tree by the size of each original switch.
 		if ([...switches.values()].some(map => keys.length > map.size)) return;
 		const index = fn.register(decl);
@@ -218,6 +225,14 @@ export class ControlFlowLanguage {
 			const id = keys.indexOf(leaves.get(node));
 			fn.emit(OP.CONST, index, this.compiler.constant({ primitive: 1, bits: String(id < 0 ? keys.length : id) }, node));
 		});
+		if (compare.size) {
+			fn.ordinalComparisons ??= new Map();
+			for (const [use, key] of compare) {
+				// 255 cannot collide with either a real leaf or the miss sentinel.
+				const ordinal = keys.indexOf(key);
+				fn.ordinalComparisons.set(use, { index, ordinal: ordinal < 0 ? 255 : ordinal });
+			}
+		}
 		fn.stringChoices ??= new Map();
 		for (const [use, labels] of switches) {
 			// If all possible choices were assigned a real ordinal, the
@@ -227,7 +242,7 @@ export class ControlFlowLanguage {
 		return true;
 	}
 	inlineStringChoice(fn, node, cases) {
-		if (this.compiler.packageVersion !== 38 || !this.compiler.sdk || fn.pure ||
+		if (!this.compiler.sdk || fn.pure ||
 			fn.async || fn.generator || fn.fixedRegisters) return;
 		const leaves = choiceLeaves(this.compiler, node.expression);
 		if (!leaves) return;
@@ -243,7 +258,7 @@ export class ControlFlowLanguage {
 	// before the switch still do no string work. The ordinal never keeps a
 	// string, object or reference alive. A nested loop resets its own cache.
 	loopSwitch(fn, loop) {
-		if (this.compiler.packageVersion !== 38 || !this.compiler.sdk || fn.pure ||
+		if (!this.compiler.sdk || fn.pure ||
 			fn.async || fn.generator || fn.fixedRegisters) return;
 		const body = loop.statement;
 		const node = ts.isBlock(body) ? body.statements.find(ts.isSwitchStatement) : body;
@@ -317,7 +332,7 @@ export class ControlFlowLanguage {
 		const discriminant = promoted === undefined ? fn.expression(node.expression) : undefined;
 		fn.scopes.push(new Map());
 		this.compiler.asyncLanguage.prepareScope(fn,clauses.flatMap(clause=>[...clause.statements]));
-		const table = cache?.table ?? (promoted === undefined && this.compiler.packageVersion === 38 && this.compiler.sdk
+		const table = cache?.table ?? (promoted === undefined && this.compiler.sdk
 			? switchTable(this.compiler, cases) : undefined);
 		let otherwise;
 		if (promoted?.leaves) {
@@ -387,7 +402,6 @@ export class ControlFlowLanguage {
 	// cursor skips only the unobserved IteratorResult inside the consuming loop.
 	// Public next/return/throw and iterator closing still use the actual instance.
 	plainGenerator(fn, node, source) {
-		if (this.compiler.packageVersion !== 38) return false;
 		const last = fn.instructions.at(-1);
 		if (last?.[1] !== source) return false;
 		const call = this.immutableOrigin(node.expression);
@@ -434,11 +448,16 @@ export class ControlFlowLanguage {
 		// is one at run time (arrayLoop); every other source keeps the iterator.
 		const indexed=!isIn&&!awaiting&&this.compiler.libraryLanguage.array(type);
 		const retained = indexed && this.compiler.typedHeap?.retainedLoops?.has(node);
-		const dense = this.compiler.libraryLanguage.machineLists?.listLoops.get(node);
+		const lists = this.compiler.libraryLanguage.machineLists;
+		// Only a fresh synchronous cursor is private. Named cursors keep their
+		// position across breaks. Public pair objects retain distinct identities.
+		const cursor = lists?.cursorLoops.get(node);
+		const direct = cursor?.key === 'entries' && !collection.entryPattern(node) ? undefined : cursor;
+		const dense = direct?.kind ?? lists?.listLoops.get(node);
 		fn.scopes.push(new Map());
-		const source=fn.expression(node.expression);
+		const source=fn.expression(direct?.receiver ?? node.expression);
 		let record,start,value,exits,tail,indexing,pair;
-		const range = !isIn && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
+		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateAsync = awaiting && protocol.privateAsyncIterator(node);
 		if (range) {
 			({ record, start, value, exits } = range);
@@ -456,8 +475,16 @@ export class ControlFlowLanguage {
 			fn.emit(OP.SEQ_OP, length, source, 0);
 			counter.test(more, length);
 			exits = [fn.emit(OP.JUMP_FALSE, more)];
-			fn.emit(OP.SEQ_GET, value, source, counter.index);
-			if (!retained) fn.emit(OP.UNBOX, value, value, counter.rep, node);
+			if (direct?.key === 'keys') fn.emit(OP.MOVE, value, counter.index);
+			else {
+				fn.emit(OP.SEQ_GET, value, source, counter.index);
+				if (!retained) fn.emit(OP.UNBOX, value, value, counter.rep, node);
+				if (direct?.key === 'entries') {
+					const key = fn.register(node);
+					fn.emit(OP.MOVE, key, counter.index);
+					pair = [key, value];
+				}
+			}
 			counter.advance();
 		} else if (!isIn && this.plainGenerator(fn, node, source)) {
 			protocol.use(fn, node);
@@ -576,7 +603,7 @@ export class ControlFlowLanguage {
 			const step=protocol.next(fn,record,node),present=fn.emit(OP.JUMP_FALSE,step.done),exhausted=fn.emit(OP.JUMP);fn.patch(present);
 			// Native NEXT constructs its own plain result. Read value just
 			// like done. A custom iterator can still supply a getter.
-			const item = this.compiler.packageVersion === 38 && record.builtin
+			const item = record.builtin
 				? collection.value(fn, step.result, node) : protocol.value(fn, step, node);
 			fn.emit(OP.MOVE,value,item);fn.emit(OP.JUMP,0,0,body);
 			return [exhausted];

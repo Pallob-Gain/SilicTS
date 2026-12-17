@@ -386,7 +386,7 @@ fn typed_aot_registration_binds_features_proofs_and_source_version() {
 fn machine_registration_handles_checked_fixed_and_linked_packages() {
     let mut bytes = typed_package();
     let prior = Package::from_bytes(&bytes).unwrap().aot_typed_fingerprint();
-    bytes[..8].copy_from_slice(b"UVMd\x27\0\x27\0");
+    bytes[..8].copy_from_slice(b"UVMe\x28\0\x28\0");
     repair(&mut bytes);
     assert_ne!(Package::from_bytes(&bytes).unwrap().aot_typed_fingerprint(), prior);
     check_typed_registration(bytes, true);
@@ -1236,18 +1236,19 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
 
 #[test]
 #[cfg(not(target_os = "espidf"))]
-fn machine_f64_field_storage_normalizes_only_in_uvm39() {
+fn machine_f64_field_storage_normalizes_only_in_uvm40() {
     let package = |machine: bool, get_kind: u16, set_kind: u16| {
         let mut bytes = typed_package();
         let end = typed_constant_end(&bytes);
         let rep = if machine { 1 } else { 15 };
         if machine {
-            bytes[..8].copy_from_slice(b"UVMd\x27\0\x27\0");
+            bytes[..8].copy_from_slice(b"UVMe\x28\0\x28\0");
         }
         // Replace the startup proof and body. r0 is the null prototype, r1
         // is f64, r2 is the record and r3 gets the checked field value.
         bytes.truncate(bytes.len() - 14);
-        bytes.extend_from_slice(&[3, 1, 0, 0, 1, 0, 4, 0, 4, 0, rep, 0, 0, 0, rep, 0, 0, 4, 0, 0]);
+        let r2 = if machine { [8, 0x80] } else { [0, 0] };
+        bytes.extend_from_slice(&[3, 1, 0, 0, 1, 0, 4, 0, 4, 0, rep, 0, r2[0], r2[1], rep, 0, 0, 4, 0, 0]);
         let mut body = vec![4, 0, 6, 0, 0, 0];
         for (op, a, b, lo, hi) in [
             (0, 0, 7, 0, 0), (0, 1, 9, 0, 0), (72, 2, 8, 0, 2),

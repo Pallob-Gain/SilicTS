@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { cases as collectionCases } from './iterator-generators-fixtures.mjs';
 import { decodeOutput, replyLines } from '../tools/protocol.mjs';
@@ -63,7 +64,7 @@ test('LLVM custom iterator protocols and synchronous generators match Node and t
 		assert.equal(oracle.status, 0, oracle.stderr);
 		const expected = oracle.stdout.replace(/\r?\n$/, '').split(/\r?\n/);
 		const binary = compileSource(source, { fileName: join(directory, `case-${index}.ts`) });
-		assert.equal(binary.readUInt16LE(4), 34);
+		assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 		const input = join(directory, `case-${index}.uvm`); await writeFile(input, binary);
 		for (const opt of ['0', '2']) {
 			const stem = join(directory, `case-${index}-${opt}`), ir = `${stem}.ll`;

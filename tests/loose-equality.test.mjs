@@ -1,4 +1,5 @@
 // SilicTS loose-equality interpreter/native conformance. No project license selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -41,7 +42,7 @@ function logs(result) {
 }
 for (const fixture of looseEqualityCases) test(`loose equality: ${fixture.name}`, () => {
 	const app = compile(fixture.source);
-	assert.equal(app.binary.toString('ascii', 0, 4), 'UVMW');
+	assert.equal(app.binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.deepEqual(logs(run(runtime, [app.input])), oracle(fixture.source));
 });
 test(nativeEqualityCase.name, () => {
@@ -49,7 +50,7 @@ test(nativeEqualityCase.name, () => {
 });
 test('loose equality has a version gate and strict-only programs retain their earlier package version', () => {
 	const app = compile('function compare(value:number|string){console.log(value=="1",value!="2");}compare(1);');
-	assert.equal(app.binary.readUInt16LE(4), 32);
+	assert.equal(app.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	const downgraded = Buffer.from(app.binary);
 	downgraded.write('UVMV', 0); downgraded.writeUInt16LE(31, 4); downgraded.writeUInt16LE(31, 6);
 	const file = join(directory, 'invalid-v31.uvm'); writeFileSync(file, downgraded);
@@ -58,13 +59,13 @@ test('loose equality has a version gate and strict-only programs retain their ea
 	assert.notEqual(result.status, 0);
 	assert.match(result.stderr + result.stdout, /invalid instruction/);
 	const strict = compile('let left=1;let right=1;console.log(left===right,left!==right);');
-	assert.equal(strict.binary.readUInt16LE(4), 26);
+	assert.equal(strict.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	assert.deepEqual(logs(run(runtime, [strict.input])), ['true false']);
 });
 test('proven scalar UI equality is pure while asserted mutable values cannot invoke coercion in bindings', () => {
 	const prefix = `import {createDisplay} from '@silicts/display';import {render,View,Text,state} from '@silicts/ui';`;
 	const app = compile(prefix + `function App(){const count=state(0);return <View style={{width:1==1?120:80}}><Text>{count.value==0?'zero':'nonzero'}</Text><Text>{count.value!=null?'present':'absent'}</Text></View>;}render(App,{display:createDisplay()});`);
-	assert.equal(app.binary.readUInt16LE(4), 37);
+	assert.equal(app.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	const result = run(runtime, [app.input]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.ok(result.replies.every(reply => !reply.faulted), JSON.stringify(result.replies));

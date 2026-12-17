@@ -1,5 +1,6 @@
 // uVM loop lowering and abrupt-completion integration tests.
 // Project license not yet selected. Applications execute as compiled bytecode.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -34,9 +35,9 @@ function healthy(result) {
 
 test('for initializes once, checks before the body, and increments after continue but not break', () => {
 	const result = execute(compile(`
-		function begin():number {console.log('initialize');return 0;}
-		function check(value:number):boolean {console.log('check',value);return value<4;}
-		function next(value:number):number {console.log('increment',value);return value+1;}
+		function begin():int {console.log('initialize');return 0;}
+		function check(value:int):boolean {console.log('check',value);return value<4;}
+		function next(value:int):int {console.log('increment',value);return value+1;}
 		for(let index=begin();check(index);index=next(index)) {
 			console.log('body',index);if(index===1)continue;if(index===2)break;
 			console.log('tail',index);
@@ -57,7 +58,7 @@ test('for supports multiple declarations, expression initializers, omitted claus
 		for(;;){sum++;break;}
 		for(;index<4;index++);
 		console.log(sum,index);`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ', 'Loops reuse existing instructions and package formats');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC, 'Loops reuse existing instructions and package formats');
 	const result = execute(binary);
 	healthy(result);
 	assert.deepEqual(result.replies[0].logs, ['17 4']);
@@ -135,9 +136,9 @@ test('imported loop helpers remain pure and preserve reactive dependencies', () 
 		const count=state(4);const display=createDisplay({driver:'virtual',width:320,height:240});
 		function Screen(){return <View><Text>{sum(count.value)}</Text><Button onClick={()=>{for(let index=0;index<2;index++)count.value++;}}>Run</Button></View>;}
 		render(Screen,{display});`, {
-		'logic.ts': `export function sum(limit:number):number{let sum=0;for(let index=0;index<limit;index++){if(index===1)continue;if(index===5)break;sum+=index;}return sum;}`,
+		'logic.ts': `export function sum(limit:int):int{let sum=0;for(let index=0;index<limit;index++){if(index===1)continue;if(index===5)break;sum+=index;}return sum;}`,
 	}, { fileName: join(temporary, 'main.tsx') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const result = execute(binary, ['click 2', 'reset']);
 	healthy(result);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[1].text), ['5', '9', '5']);
@@ -177,9 +178,9 @@ test('for-of over an array indexes it instead of stepping an iterator', () => {
 	const perElement = protocols => {
 		const run = passes => {
 			const result = execute(compile(`
-				const list:number[]=[];for(let index=0;index<64;index++)list.push(index);
+				const list:int[]=[];for(let index=0;index<64;index++)list.push(index);
 				let sum=0;for(let pass=0;pass<${passes};pass++){for(const value of list)sum+=value;}console.log(sum);
-				${protocols ? 'function* steps():Generator<number,void,undefined>{yield 1;}console.log([...steps()].length);' : ''}
+				${protocols ? 'function* steps():Generator<int,void,undefined>{yield 1;}console.log([...steps()].length);' : ''}
 			`));
 			healthy(result);
 			return result.replies[0].metrics.instructions;

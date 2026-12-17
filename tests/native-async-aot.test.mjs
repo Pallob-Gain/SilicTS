@@ -1,5 +1,6 @@
 // SilicTS async native operations through trusted SDK descriptors and real LLVM.
 // Project license not yet selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -54,7 +55,7 @@ test('trusted async native imports resume generated LLVM and preserve ownership,
 		const fixture = join(directory, 'sdk/async-fixture');
 		await mkdir(fixture);
 		await writeFile(join(fixture, 'native.d.ts'), `import type {SerialBuffer} from '@silicts/hardware';
-export function read(value:number):Promise<number>;
+export function read(value:f64):Promise<f64>;
 export function exchange(value:ArrayBuffer|ArrayBufferView):Promise<SerialBuffer>;
 export function fail():Promise<void>;`);
 		await writeFile(join(fixture, 'bindings.mjs'), `import {fileURLToPath} from 'node:url';
@@ -70,7 +71,7 @@ export const NATIVE_BINDINGS=[
 			(await readFile(catalog, 'utf8')).replace('const modules = [', 'const modules = [asyncFixture, '));
 		const { compileSource } = await import(pathToFileURL(join(directory, 'compiler/index.mjs')).href);
 		const binary = compileSource(source, { fileName: join(directory, 'main.ts'), target: 'desktop' });
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+		assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 		const input = join(directory, 'async.uvm');
 		await writeFile(input, binary);
 		const metadata = join(directory, 'async.tsv');

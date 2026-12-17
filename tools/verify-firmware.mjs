@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 // uVM linked-firmware artifact verification. Project license not selected.
 // Inspects files only; this tool never connects to or flashes hardware.
+import { selectEmitter } from './ownership-audit.mjs';
 import { requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { verifyPrelude, layoutHeader } from './aot-layout.mjs';
+import { helperReportFile, inspectNativeAudit, validateNativeAudit } from './firmware-native-audit.mjs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, dirname, join, basename } from 'node:path';
@@ -128,7 +130,7 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 	const sourceMap=manifest.debug?.sourceMap??null;
 	check(sourceMap===null||sourceMap==='application.uvm.map.json','Invalid firmware source map name');
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
-	const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
+	const {emitter}=await selectEmitter(hostTarget,true,manifest);
 	const packaged=join(directory,'application.uvm');
 	const scratch=await mkdtemp(join(tmpdir(),'silicts-loops-'));
 	const countArgs=firmwareInstructionCountArgs(firmwareManifestOwnerTurn(manifest,description));
@@ -228,7 +230,7 @@ export async function verifyFirmware(directory,tools) {
 	// verified description and must carry every current selection record.
 	{
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
-		const emitter=join(hostTarget,'release',process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
+		const {emitter}=await selectEmitter(hostTarget,manifest.mode==='aot'&&manifest.nativeDispatch==='fast-only'&&!manifest.legacyLowering,manifest);
 		const scratch=fixedImage?await mkdtemp(join(tmpdir(),'silicts-fixed-')):undefined;
 		try {
 			const derived=scratch?['--emit-fixed-image',join(scratch,'application.fixed')]:[];
@@ -297,7 +299,7 @@ export async function verifyFirmware(directory,tools) {
 	const cxxSymbols=manifest.cxxRuntime!==undefined?validateFirmwareCxxSymbols(symbols,manifest.cxxRuntime):undefined;
 	// Builds before fast-only fixed firmware keep their dual-dispatch native code.
 	const {nativeDispatch,aotAbiVersion,legacyLowering}=manifest;
-	let aotHelpers,aotReachability;
+	let aotHelpers,aotReachability,nativeAudit;
 	if(manifest.mode==='aot'||nativeDispatch!==undefined||aotAbiVersion!==undefined||legacyLowering!==undefined) {
 		check(manifest.mode==='aot'&&nativeDispatch==='fast-only','Invalid firmware AOT dispatch metadata');
 		const llvm=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8');
@@ -310,8 +312,13 @@ export async function verifyFirmware(directory,tools) {
 		if(aotAbiVersion===TYPED_AOT_ABI_VERSION) {
 			validateFirmwareInstructionCount(firmwareManifestOwnerTurn(manifest,description),llvm,registration);
 			aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
+			const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,tools.env);
+			const report=inspectNativeAudit(llvm,join(directory,'firmware.elf'),inspect);
+			const saved=await readFile(await assertFirmwareOutputPath(directory,join(directory,helperReportFile)),'utf8');
+			nativeAudit=validateNativeAudit(manifest.nativeAudit,report,saved);
 		}
 	}
+	if(!nativeAudit)check(manifest.nativeAudit===undefined,'Unexpected native helper audit for firmware without typed AOT');
 	let integerLoops;
 	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===TYPED_AOT_ABI_VERSION&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
 	else {
@@ -415,7 +422,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeAudit,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 // Optional audit of pinned inputs. Do not choose a budget by filename:
 // application paths are arbitrary and benchmarks change over time.

@@ -7,10 +7,11 @@ import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP, REP } from '../compiler/opcodes.mjs';
 import { VALUE } from '../compiler/library.mjs';
+import { COLLECTION } from '../compiler/collections.mjs';
 import { previewSdk } from '../tools/numeric-codemod.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-test('UVM39 dense numeric arrays preserve element kinds across aliases, loops and callbacks', t => {
+test('UVM40 dense numeric arrays preserve element kinds across aliases, loops and callbacks', t => {
 	const sdkDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-n1-lists-'));
 	t.after(() => fs.rmSync(sdkDirectory, { recursive: true, force: true }));
 	for (const [file, source] of previewSdk().files) {
@@ -44,8 +45,28 @@ test('UVM39 dense numeric arrays preserve element kinds across aliases, loops an
 			const b:i32[] = a.map((v,i) => v+i);
 			return b.reduce((s,v) => s+v, 0);
 		}
+		function privateCursors() {
+			const b:f64[] = [1.25];
+			const alias = b;
+			for (const k of alias.keys()) console.log(k + 1);
+			for (const v of b.values()) console.log(v * 2);
+			for (const [i,x] of alias.entries()) {
+				if (i === 0) b.push(2.5);
+				console.log(i + 1, x * 2);
+			}
+		}
+		function publicCursors() {
+			const a:u64[] = [9007199254740993];
+			const b:f64[] = [1.25];
+			const it = a.values();
+			a.push(5);
+			console.log(it.next().value, it.next().value);
+			for (const pair of b.entries()) console.log(pair[0] + 1, pair[1] * 2);
+		}
+		privateCursors();
+		publicCursors();
 		console.log(escapeAlias(), fold());`,
-		{ fileName: 'main.ts', numerics: 'machine', sdkDirectory, packageVersion: 39, target: 'desktop' });
+		{ fileName: 'main.ts', numerics: 'machine', sdkDirectory, packageVersion: 40, target: 'desktop' });
 	function instructions(name) {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const base = instructionOffset(binary, id);
@@ -70,4 +91,14 @@ test('UVM39 dense numeric arrays preserve element kinds across aliases, loops an
 	const fold = instructions('fold');
 	assert.equal(fold.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 2);
 	assert.ok(!fold.some(i => i.op === OP.CLOSURE || i.op === OP.INVOKE || i.op === OP.CALL));
+	const privateLoops = instructions('privateCursors');
+	assert.equal(privateLoops.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST).length, 1);
+	assert.equal(privateLoops.filter(i => i.op === OP.SEQ_GET).length, 2);
+	const cursors = [COLLECTION.ITERATOR, COLLECTION.NEXT, COLLECTION.CURSOR_NEXT, COLLECTION.CURSOR_KEY, COLLECTION.CURSOR_VALUE];
+	assert.ok(!privateLoops.some(i => i.op === OP.VALUE_OP && cursors.includes(i.b)));
+	const projected = instructions('publicCursors');
+	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST));
+	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST));
+	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === COLLECTION.NEXT));
+	assert.ok(projected.some(i => i.op === OP.VALUE_OP && i.b === COLLECTION.CURSOR_NEXT));
 });

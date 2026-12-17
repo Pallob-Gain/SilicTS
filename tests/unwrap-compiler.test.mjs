@@ -1,4 +1,4 @@
-// SilicTS UVM39 non-null checks and register operands. Project license not selected.
+// SilicTS UVM40 non-null checks and register operands. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
@@ -7,7 +7,7 @@ import { allocateFunction } from '../compiler/registers.mjs';
 import { REP, registerRepresentations } from '../compiler/types.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-function compile(source, packageVersion = 39) {
+function compile(source, packageVersion = 40) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion });
 	return name => {
 		const fn = sourceMap.functions.find(f => f.name === name);
@@ -23,7 +23,7 @@ function compile(source, packageVersion = 39) {
 
 const checks = code => code.filter(i => i.op === OP.UNWRAP);
 
-test('UVM39 checks one evaluated register in place with the assertion location', () => {
+test('UVM40 checks one evaluated register in place with the assertion location', () => {
 	const input = `function next(): int | null { return null; }
 function read() {
 	return (next()! as int);
@@ -103,14 +103,14 @@ test('a non-null assertion cannot bypass source typing or convert another union 
 	assert.throws(() => compile('function f(x?: string | int) { return x! as int; } f();'), /Unsafe type assertion/);
 });
 
-test('UVM39 register allocation remaps check, sequence and truncation operands independently of immediate kinds', () => {
+test('UVM40 register allocation remaps check, sequence and truncation operands independently of immediate kinds', () => {
 	const fn = { id: 0, registers: 32, instructions: [
 		[OP.CONST, 14, 0, 0], [OP.CONST, 17, 1, 0], [OP.UNWRAP, 14, 0, 0],
 		[OP.SEQ_GET, 18, 14, 17], [OP.SEQ_SET, 14, 17, 18], [OP.SEQ_AT, 22, 14, 17],
 		[OP.SEQ_OP, 23, 14, 0], [OP.SEQ_OP, 24, 14, 18], [OP.PANIC, 3, 0, 0],
 	] };
 	const constants = [null, 0];
-	const allocated = allocateFunction(fn, { packageVersion: 39, constants, functions: [fn] });
+	const allocated = allocateFunction(fn, { packageVersion: 40, constants, functions: [fn] });
 	assert.ok(allocated.registers < 14);
 	const [seq, index, guard, read, write, at, length, truncate, panic] = allocated.instructions;
 	assert.deepEqual(guard, [OP.UNWRAP, seq[1], 0, 0]);

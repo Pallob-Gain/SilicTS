@@ -214,10 +214,10 @@ fn binding_refresh_reuses_text_without_losing_updates_or_string_charges() {
 fn binding_refresh_keeps_scalar_text_spelling_and_releases_large_labels() {
     let mut package = screens();
     package.functions[0] = function(vec![instruction(1, 0, 0, 0), instruction(16, 0, 0, 0)], 1);
-    package.widgets[3].text = "x".repeat(4096);
+    package.widgets[3].text = "x".repeat(4096).into();
     let mut runtime = Runtime::new(package, DEFAULT_BUDGET).unwrap();
     assert_eq!(runtime.widgets[3].text, "0");
-    assert_eq!(runtime.widgets[3].text.capacity(), 1);
+    assert!(matches!(&runtime.widgets[3].text, std::borrow::Cow::Owned(s) if s.capacity() == 1));
     for value in [
         Value::Number(-0.0),
         Value::Bool(true),

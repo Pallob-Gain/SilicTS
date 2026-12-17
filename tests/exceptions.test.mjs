@@ -1,4 +1,5 @@
 // uVM exception compiler/runtime integration. No project license selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -39,10 +40,10 @@ function healthy(result) {
 }
 
 test('bootstrap errors, scalars and UART retain board policy while direct App.tsx entries are rejected', () => {
-	assert.equal(compile('console.error("diagnostic");').toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(compile('const error=new Error(); console.log(error);').toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(compile('console.log("ordinary");').toString('ascii', 0, 4), 'UVMQ');
-	assert.equal(compile(uart).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(compile('console.error("diagnostic");').toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(compile('const error=new Error(); console.log(error);').toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(compile('console.log("ordinary");').toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(compile(uart).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const legacy = `import {View} from '@uvm/ui'; export function App(){return <View/>;}`;
 	assert.throws(() => compile(legacy, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });

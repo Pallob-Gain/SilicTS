@@ -31,9 +31,9 @@ test('verified constant dependencies select BigInt and RegExp without unrelated 
 
 
 test('synchronous captured inputs can omit graph collection but self-capturing cells cannot', () => {
-	const describe = source => inspect(source, { packageVersion: 38, target: 'ES3C28P' });
+	const describe = source => inspect(source, { packageVersion: 40, target: 'ES3C28P' });
 	const safe = describe(`
-		function scale(factor:number) { return (x:number) => x * factor; }
+		function scale(factor:int) { return (x:int) => x * factor; }
 		const twice = scale(2);
 		console.log(twice(3), twice(5));
 	`);
@@ -53,12 +53,12 @@ test('synchronous captured inputs can omit graph collection but self-capturing c
 	assert.equal(firmwareCycleCollector(lowering, cycle, []), 'retained');
 });
 
-test('UVM38 collector proof distinguishes plain telemetry from cyclic collection entries', () => {
-	const inspectTyped = source => inspect(source, { packageVersion: 38, target: 'ES3C28P' });
+test('UVM40 collector proof distinguishes plain telemetry from cyclic collection entries', () => {
+	const inspectTyped = source => inspect(source, { packageVersion: 40, target: 'ES3C28P' });
 	const telemetry = inspectTyped(`
-		interface Packet { event:{ reading:number; id:string }; label:string }
+		interface Packet { event:{ reading:int; id:string }; label:string }
 		function read(input:string) { return JSON.parse<Packet>(input).event.reading; }
-		const counts = new Map<string,number>();
+		const counts = new Map<string,int>();
 		counts.set('ok', 2);
 		const samples = ['hot', 'cool'];
 		console.log(read('{"event":{"reading":2.5,"id":"a"},"label":"b"}'), counts.get('ok'), samples[1]);
@@ -79,21 +79,21 @@ test('UVM38 collector proof distinguishes plain telemetry from cyclic collection
 });
 
 test('typed open keys select ordered dictionary support without charging fixed schemas', () => {
-	const describe = source => inspect(source, { packageVersion: 38, target: 'ES3C28P' });
+	const describe = source => inspect(source, { packageVersion: 40, target: 'ES3C28P' });
 	const typed = describe(`
 		function read(text:string) {
-			const values = JSON.parse<Record<string, number>>(text);
+			const values = JSON.parse<Record<string, int>>(text);
 			console.log(values['x'], Object.keys(values).length);
 		}
 		read('{"x":7}');
 	`);
 	assert.ok(typed.languageFeatures.includes('json-decode'));
 	assert.ok(typed.languageFeatures.includes('json-record'));
-	const closed = describe(`function read(text:string) { return JSON.parse<{x:number}>(text).x; } console.log(read('{"x":7}'));`);
+	const closed = describe(`function read(text:string) { return JSON.parse<{x:int}>(text).x; } console.log(read('{"x":7}'));`);
 	assert.equal(closed.languageFeatures.includes('json-record'), false);
 });
 
-test('fixed UVM38 pools link BigInts through 4096 bits without changing feature pruning', () => {
+test('fixed UVM40 pools link BigInts through 4096 bits without changing feature pruning', () => {
 	const headless = firmwareFeatures({ application: { display: null, touch: null } });
 	for (const [args, wide, expected] of [
 		['17', false, []],
@@ -105,7 +105,7 @@ test('fixed UVM38 pools link BigInts through 4096 bits without changing feature 
 	]) {
 		const name = join(directory, String(sequence++));
 		const binary = compileSource(`console.log(${args});`, {
-			fileName: name + '.ts', packageVersion: 38, target: 'desktop',
+			fileName: name + '.ts', packageVersion: 40, target: 'desktop',
 		});
 		writeFileSync(name + '.uvm', binary);
 		const result = spawnSync(emitter, [name + '.uvm', '--describe', '--fixed-firmware',
@@ -126,7 +126,7 @@ test('fixed UVM38 pools link BigInts through 4096 bits without changing feature 
 
 test('dynamic numeric updates honor ECMAScript whitespace without selecting BigInt',()=>{
 	// A union exercises ToNumeric without introducing a BigInt constant.
-	const source=`function increment(value:number|bigint){const previous=value++;console.log(previous,value);}
+	const source=`function increment(value:int|bigint){const previous=value++;console.log(previous,value);}
 	increment(Number('\\uFEFF4\\uFEFF'));`;
 	assert.throws(()=>compileSource("let value:any='4';value++;",{fileName:join(directory,'invalid.ts')}),/any is not supported/);
 	const id=sequence++,input=join(directory,`${id}.uvm`);
@@ -147,13 +147,13 @@ test('dynamic numeric updates honor ECMAScript whitespace without selecting BigI
 test('fixed typed JSON registrations link field plans for both projection and complete objects', () => {
 	const name = join(directory, String(sequence++));
 	const source = `
-		interface Sensor { uniqueKey: number; ok: boolean; }
-		interface Header { id: number; name: string; }
+		interface Sensor { uniqueKey: int; ok: boolean; }
+		interface Header { id: int; name: string; }
 		function decode(text:string) { return JSON.parse<Sensor>(text); }
 		function read(text:string) { return JSON.parse<Header>(text).id; }
 		console.log(JSON.stringify(decode('{"uniqueKey":8,"ok":true}')), read('{"id":4,"name":"Io"}'));
 	`;
-	writeFileSync(name + '.uvm', compileSource(source, { packageVersion: 38, target: 'desktop' }));
+	writeFileSync(name + '.uvm', compileSource(source, { packageVersion: 40, target: 'desktop' }));
 	const result = spawnSync(emitter, [name + '.uvm', '--fixed-firmware',
 		'--emit-llvm', name + '.ll', '--emit-registration', name + '.rs'],
 		{cwd:root,windowsHide:true,encoding:'utf8',timeout:10000});

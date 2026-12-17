@@ -1,6 +1,6 @@
 // SilicTS pull-driven synchronous generator lowering. No project license selected.
 import ts from 'typescript';
-import { isNumberAnnotation } from './numeric-representation.mjs';
+import { MACHINE_OP as M } from './numeric-bytecode.mjs';
 import { OP } from './bytecode.mjs';
 import { ITERATION } from './iterators.mjs';
 
@@ -10,8 +10,14 @@ import { ITERATION } from './iterators.mjs';
 // ordinary suspension protocol.
 function rangePlan(compiler, decl) {
     const k = ts.SyntaxKind, parameters = decl.parameters;
+    // A private induction variable has exactly one machine width. Never
+    // narrow a JS numeric literal or bypass a conversion at a yield boundary.
+    const { bindings, kinds, conversions } = compiler.machine.report;
+    const word = type => type === 'i32' || type === 'int';
+    const wordValue = expr => word(kinds.get(expr)) &&
+        (!conversions.has(expr) || word(conversions.get(expr).to));
     if (!parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
-        !p.initializer && !p.dotDotDotToken && !p.questionToken && isNumberAnnotation(compiler, p.type))) return;
+        !p.initializer && !p.dotDotDotToken && !p.questionToken && word(bindings.get(p)))) return;
     const symbols = parameters.map(p => compiler.resolveSymbol(p.name));
     if (symbols.some(s => !s) || new Set(symbols).size !== symbols.length) return;
     const strip = expr => {
@@ -89,7 +95,7 @@ function rangePlan(compiler, decl) {
             initializer.declarations.length !== 1) return;
         const variable = initializer.declarations[0];
         if (!ts.isIdentifier(variable.name) || symbol(variable.name) !== index ||
-            (variable.type && !isNumberAnnotation(compiler, variable.type)) || !variable.initializer) return;
+            !word(bindings.get(variable)) || !variable.initializer) return;
         name = variable.name;
         initial = strip(variable.initializer);
     } else {
@@ -107,7 +113,10 @@ function rangePlan(compiler, decl) {
             sign = expr.operator === k.MinusToken ? -1 : 1;
             expr = strip(expr.operand);
         }
-        if (ts.isNumericLiteral(expr) && Number.isFinite(Number(expr.text))) return { literal: sign * Number(expr.text) };
+        if (ts.isNumericLiteral(expr)) {
+            const value = sign * Number(expr.text);
+            if (Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return { literal: value };
+        }
     };
     const begin = initializer ? operand(initial) : { parameter: symbols.indexOf(index) };
     const indexLeft = symbol(strip(condition.left)) === index;
@@ -154,14 +163,14 @@ function rangePlan(compiler, decl) {
     // and reads of a local before its initializer has completed.
     for (const local of locals) {
         const binding = symbol(local.name);
-        if (!binding || visible.has(binding) || (local.type && !isNumberAnnotation(compiler, local.type)) ||
+        if (!binding || visible.has(binding) || !word(bindings.get(local)) ||
             !local.initializer || !projection(local.initializer)) return;
         visible.add(binding);
     }
     if (guard && (!ts.isBinaryExpression(guard) || ![k.EqualsEqualsEqualsToken, k.ExclamationEqualsEqualsToken,
         k.LessThanToken, k.LessThanEqualsToken, k.GreaterThanToken, k.GreaterThanEqualsToken].includes(guard.operatorToken.kind) ||
         !projection(guard.left) || !projection(guard.right))) return;
-    if (!projection(yielded)) return;
+    if (!wordValue(yielded) || !projection(yielded)) return;
     // Preserve the comparison independently of the step. Zero, signed and
     // fractional steps must use the source arithmetic, never a trip count.
     const reversed = comparison === k.GreaterThanToken || comparison === k.GreaterThanEqualsToken;
@@ -177,7 +186,7 @@ export class GeneratorLanguage {
     equal(fn,value,constant,node){const result=fn.register(node);fn.emit(OP.EQ,result,value,fn.loadConstant(constant,node));return result;}
     suspend(fn,value,node,raw=false){const sent=fn.register(node),kind=fn.register(node);fn.emit(OP.GENERATOR_YIELD,sent,value,kind|(raw?65536:0));return {sent,kind};}
     rangeLoop(fn, node, source) {
-        if (this.compiler.packageVersion !== 38 || fn.fixedRegisters) return;
+        if (fn.fixedRegisters) return;
         const op = fn.instructions.at(-1);
         let call = node.expression;
         while (ts.isParenthesizedExpression(call)) call = call.expression;
@@ -195,15 +204,18 @@ export class GeneratorLanguage {
         // All arguments have already run in source order. Keep the original
         // instruction position and copy the index into the former result slot.
         const args = op[3] & 0xffff, index = source;
+        const word = n => ({ primitive: 6, bits: String(n >>> 0) });
         fn.instructions[fn.instructions.length - 1] = begin.parameter === undefined
-            ? [OP.CONST, index, this.compiler.constant(begin.literal, node), 0]
+            ? [OP.CONST, index, this.compiler.constant(word(begin.literal), node), 0]
             : [OP.MOVE, index, args + begin.parameter, 0];
-        const read = input => input.parameter === undefined ? fn.loadConstant(input.literal, node) : args + input.parameter;
+        const read = input => input.parameter === undefined ? fn.loadConstant(word(input.literal), node) : args + input.parameter;
         const bound = read(limit), amount = read(stride);
         const more = fn.register(node), start = fn.instructions.length;
-        fn.emit(inclusive ? OP.LE : OP.LT, more, indexFirst ? index : bound, indexFirst ? bound : index, condition);
+        const binary = (dest, left, op, right, at) =>
+            fn.emit(OP.PRIMITIVE, dest, left, (6 | op << 8 | right << 16) >>> 0, at);
+        binary(more, indexFirst ? index : bound, inclusive ? M.LE : M.LT, indexFirst ? bound : index, condition);
         const exhausted = fn.emit(OP.JUMP_FALSE, more);
-        const advance = () => fn.emit(addition ? OP.ADD : OP.SUB, index, index, amount, update);
+        const advance = () => binary(index, index, addition ? M.ADD : M.SUB, amount, update);
         if (advanceFirst) advance();
         fn.scopes.push(new Map());
         decl.parameters.forEach((parameter, i) => fn.bind(parameter.name, { register: args + i }));
@@ -224,7 +236,10 @@ export class GeneratorLanguage {
                 fn.patch(keep);
             } else fn.emit(OP.JUMP_FALSE, test, 0, start);
         }
-        const value = fn.expression(yielded);
+        // A plain identifier may be the induction slot itself. Snapshot
+        // the yielded word before advancing, including on a continued loop.
+        const value = fn.register(node);
+        fn.emit(OP.MOVE, value, fn.expression(yielded), 0, yielded);
         fn.scopes.pop();
         if (!advanceFirst && !plan.guard) advance();
         if (!node.awaitModifier) return { record: { builtin: true }, start, value, exits: [exhausted] };
@@ -232,7 +247,7 @@ export class GeneratorLanguage {
         // value on that edge without evaluating the source yield expression.
         const ready = fn.emit(OP.JUMP);
         fn.patch(exhausted);
-        fn.emit(OP.CONST, value, this.compiler.constant(0, node));
+        fn.emit(OP.CONST, value, this.compiler.constant(word(0), node));
         fn.patch(ready);
         this.protocol.awaitPair(fn, value, more, node);
         return { record: { builtin: true, awaiting: true, range: true }, start, value, exits: [fn.emit(OP.JUMP_FALSE, more)] };

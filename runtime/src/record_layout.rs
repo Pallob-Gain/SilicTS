@@ -15,6 +15,9 @@ pub(crate) struct Layout {
     fields: Cow<'static, [Field]>,
     byte_len: u16,
     roots: u8,
+    // Part of the generated output plan. Fits the existing alignment gap.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    pub(crate) json_ordered: bool,
     // Zero describes an ordinary record. A closed class shares its ID
     // across all scalar or mixed instances of this layout.
     pub(crate) class_id: u16,
@@ -86,12 +89,34 @@ impl Layout {
         }
         let body_charge = Self::body_charge(output.len(), keys);
         Ok(Self {
+            #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+            json_ordered: Self::json_ordered(&output),
             fields: Cow::Owned(output),
             byte_len: byte_len as u16,
             roots,
             class_id,
             body_charge: body_charge as u16,
         })
+    }
+    // For a fixed descriptor rustc proves the output order and escaping
+    // once at build time. Numeric-looking keys keep the ordinary JS sort.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    const fn json_ordered(fields: &[Field]) -> bool {
+        let mut i = 0;
+        while i < fields.len() {
+            let key = match &fields[i].key {
+                Cow::Borrowed(key) => key.as_bytes(),
+                Cow::Owned(key) => key.as_bytes(),
+            };
+            if !key.is_empty() && key[0].is_ascii_digit() { return false; }
+            let mut j = 0;
+            while j < key.len() {
+                if matches!(key[j], 0..=31 | b'"' | b'\\') { return false; }
+                j += 1;
+            }
+            i += 1;
+        }
+        true
     }
     const fn body_charge(count: usize, keys: usize) -> usize {
         count * 3 * std::mem::size_of::<Value>() + keys
@@ -111,6 +136,8 @@ impl Layout {
         }
         assert!(keys <= MAX_KEY_BYTES);
         Self { fields: Cow::Borrowed(fields), byte_len, roots, class_id,
+            #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+            json_ordered: Self::json_ordered(fields),
             body_charge: Self::body_charge(fields.len(), keys) as u16 }
     }
     pub fn fields(&self) -> &[Field] {
@@ -262,6 +289,18 @@ impl Packed {
         self.initialized += 1;
         self.key_bytes += key.len() as u16;
         true
+    }
+    // A generated JSON reader already matched this field's exact name.
+    // Retain the layout checks before performing the native-width store.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    #[inline]
+    pub(crate) fn push_json(&mut self, kind: u8, bits: u64) -> Option<()> {
+        let field = self.layout.fields.get(self.len())?;
+        if field.kind != kind || !canonical_bits(kind, bits) { return None; }
+        Self::write_field(&mut self.words, field, bits);
+        self.initialized += 1;
+        self.key_bytes += field.key.len() as u16;
+        Some(())
     }
     // The layout proves alignment and bounds. A lease may only write the
     // exact field width; adjacent fields can occupy the rest of the word.
@@ -472,7 +511,7 @@ impl Mixed {
         for (field, slot) in self.layout.fields().iter().zip(fields) {
             let value = slot.as_ref().ok_or_else(|| {
                 if self.layout.class_id != 0 { super::typed::panic::typed_violation() }
-                else { "uninitialized register".into() }
+                else { crate::typed::panic::UNASSIGNED_REGISTER.into() }
             })?;
             if field.kind == 13 {
                 charge += value.string_bytes();
@@ -494,6 +533,11 @@ impl Mixed {
     }
     pub fn storage_bytes(&self) -> usize {
         usize::from(self.layout.body_charge) + self.data.parts().1.iter().map(Value::string_bytes).sum::<usize>()
+    }
+    // Logical roots only. Small payloads can reserve an unused second slot.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+    pub(super) fn traced_roots(&self) -> &[Value] {
+        &self.data.parts().1[..usize::from(self.layout.roots)]
     }
     pub fn get(&self, index: usize) -> crate::object_shapes::PropertyValue<'_> {
         use crate::object_shapes::PropertyValue;

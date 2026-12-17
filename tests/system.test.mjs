@@ -1,5 +1,6 @@
 // uVM scheduler/watchdog SDK and interpreter integration tests.
 // Project license not yet selected. Applications execute compiled packages.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -43,7 +44,7 @@ test('normal execution completes one million iterations without an explicit budg
 
 test('unused system imports stay inert and unreachable watchdog start never arms a timer', () => {
 	const unused = compile(`${system}console.log('unused');`);
-	assert.equal(unused.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(unused.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.deepEqual(execute(unused, [], ['--inspect']).replies[0].nativeImports, []);
 	healthy(execute(unused));
 	const result = execute(compile(`${system}

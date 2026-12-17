@@ -1,4 +1,5 @@
 // SilicTS fixed-AOT font provenance boundary; no ESP toolchain or device needed.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -149,12 +150,12 @@ test('embedded fonts also require structure validation before trusted AOT regist
 	rejected(emit(f.packaged, f.device, 'embedded-malformed'), /TrueType|glyf|font format/i);
 });
 
-test('headless fixed packages keep UVM26 and need neither font files nor a font snapshot directory', async () => {
+test('headless fixed packages need neither font files nor a font snapshot directory', async () => {
 	const directory = join(temporary, `headless-${sequence++}`), device = join(directory, 'device');
 	await mkdir(device, { recursive: true });
 	const artifact = compileSourceArtifact(`import unused from './missing.ttf';console.log('headless');`,
 		{ fileName: join(directory, 'main.ts'), target: 'desktop', assets: 'external' });
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMQ'); assert.deepEqual(artifact.assets, []);
+	assert.equal(artifact.binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC); assert.deepEqual(artifact.assets, []);
 	const input = join(directory, 'app.uvm'); await writeFile(input, artifact.binary);
 	const packed = await packFirmwareAssets(input, [], device);
 	assert.deepEqual(packed, { entries: [], bytes: 0 });

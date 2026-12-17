@@ -62,20 +62,38 @@ impl Callable {
                 return Self::Scalar { function, kind, bits: bits.to_ne_bytes() };
             }
         }
+        // Two word-sized captures fit in the same payload. A real
+        // 64-bit value still has its own full-width singleton encoding.
+        if let [Some(a), Some(b)] = slots {
+            let x = SavedSlot::tag(&slots[0]);
+            let y = SavedSlot::tag(&slots[1]);
+            if matches!(x, 1..=6 | 9 | 12) && matches!(y, 1..=6 | 9 | 12) {
+                let lo = super::aot::scalar_parts(a).1;
+                let hi = super::aot::scalar_parts(b).1;
+                return Self::Scalar { function, kind: x | (y << 4), bits: (lo | (hi << 32)).to_ne_bytes() };
+            }
+        }
         Self::Function {
             function,
             captures: slots.iter().map(|s| s.clone().expect("checked capture window")).collect(),
         }
     }
 
-    // The caller owns one temporary only for an inline scalar. Ordinary
+    // The caller owns the temporary slots for inline captures. Ordinary
     // environments stay borrowed from their live closure throughout entry.
-    pub fn function<'a>(&'a self, slot: &'a mut Value) -> Option<(&'a usize, &'a [Value])> {
+    pub fn function<'a>(&'a self, slot: &'a mut [Value; 2]) -> Option<(&'a usize, &'a [Value])> {
         match self {
             Self::Function { function, captures } => Some((function, captures)),
             Self::Scalar { function, kind, bits } => {
-                *slot = restore_scalar(*kind, u64::from_ne_bytes(*bits));
-                Some((function, std::slice::from_ref(slot)))
+                let raw = u64::from_ne_bytes(*bits);
+                if *kind < 16 {
+                    slot[0] = restore_scalar(*kind, raw);
+                    Some((function, &slot[..1]))
+                } else {
+                    slot[0] = restore_scalar(*kind & 15, raw & u32::MAX as u64);
+                    slot[1] = restore_scalar(*kind >> 4, raw >> 32);
+                    Some((function, slot))
+                }
             }
             _ => None,
         }
@@ -1242,21 +1260,9 @@ impl Scheduler {
         Ok(())
     }
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    #[cfg(test)]
     pub fn reaction_job(&self) -> Option<(usize, (u64, u64))> {
-        self.reactions
-            .iter()
-            .enumerate()
-            .filter_map(|(i, reaction)| {
-                if reaction.ready_order != 0 {
-                    Some((i, (reaction.ready_order, reaction.registered_order)))
-                } else {
-                    let promise = reaction.waiting.borrow();
-                    promise
-                        .ready()
-                        .then_some((i, (promise.order, reaction.registered_order)))
-                }
-            })
-            .min_by_key(|(_, key)| *key)
+        ReadyRun::default().pick(&self.reactions, reaction_order)
     }
     pub fn run_adoption(&mut self, index: usize) {
         let promise = self.promises[index].clone();
@@ -1379,6 +1385,150 @@ impl Drop for Scheduler {
     }
 }
 
+/// A single FIFO of ready job kinds. Each bit consumes the front of a
+/// typed owner queue. A reaction is one, a resumed task is zero. Keep all
+/// captures in their original slots, so a timer-only program pays no heap
+/// cost and a queued reaction never reserves space for an entire frame.
+#[derive(Default)]
+pub(super) struct Microtasks {
+    tasks: ReadyRun,
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    reactions: ReadyRun,
+    bits: u32,
+    pending: u8,
+}
+
+pub(super) enum Job {
+    Resume(usize),
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    Reaction(usize),
+    Adopt(usize),
+}
+
+impl Microtasks {
+    // Entries are valid only for this turn. Registration and settlement
+    // advance the same clock. No future job precedes this prefix, even if
+    // executing a callback appends new work. Never cache a saturated key
+    // or pass an adoption (its registry index is not stable across jobs).
+    pub fn take(&mut self, owner: &Scheduler) -> Option<Job> {
+        if self.pending != 0 {
+            return Some(self.front());
+        }
+        let task = self.tasks.pick(&owner.tasks, ready_order);
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        let reaction = self.reactions.pick(&owner.reactions, reaction_order);
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
+        let reaction: Option<(usize, (u64, u64))> = None;
+        let adoption = owner.adoption_job();
+        if let Some((i, key)) = adoption {
+            if task.is_none_or(|(_, t)| key < t) && reaction.is_none_or(|(_, r)| key < r) {
+                return Some(Job::Adopt(i));
+            }
+        }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        if self.tasks.remaining != 0 && self.reactions.remaining != 0 {
+            let mut ti = 0;
+            let mut ri = 0;
+            // Stop on exhaustion of either proven run. Its unexamined tail
+            // might then win over the other queue. Equal keys prefer tasks.
+            while ti < self.tasks.remaining && ri < self.reactions.remaining && self.pending < 32 {
+                let t = ready_order(&owner.tasks[ti]).unwrap();
+                let r = reaction_order(&owner.reactions[ri]).unwrap();
+                if adoption.is_some_and(|(_, a)| a < t.min(r)) { break; }
+                if r < t {
+                    self.bits |= 1 << self.pending;
+                    ri += 1;
+                } else {
+                    ti += 1;
+                }
+                self.pending += 1;
+            }
+            return Some(self.front());
+        }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        if let Some((i, key)) = reaction {
+            if task.is_none_or(|(_, t)| key < t) {
+                self.reactions.popped(i);
+                return Some(Job::Reaction(i));
+            }
+        }
+        let (i, _) = task?;
+        self.tasks.popped(i);
+        Some(Job::Resume(i))
+    }
+
+    #[inline]
+    fn front(&mut self) -> Job {
+        debug_assert!(self.pending != 0);
+        let reaction = self.bits & 1 != 0;
+        self.bits >>= 1;
+        self.pending -= 1;
+        if reaction {
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+            {
+                self.reactions.popped(0);
+                return Job::Reaction(0);
+            }
+        }
+        self.tasks.popped(0);
+        Job::Resume(0)
+    }
+}
+
+// A turn can have hundreds of already-settled peers. Their settlement and
+// registration keys cannot change. Consume the ordered prefix of each ring
+// without rescanning the tail. Newly settled or registered work always has
+// a later key. Unordered queues and saturated clocks use stable selection.
+// The cursor is local to a poll and never owns jobs or managed references.
+#[derive(Default)]
+pub(super) struct ReadyRun {
+    remaining: usize,
+}
+
+impl ReadyRun {
+    pub fn pick<T>(&mut self, queue: &VecDeque<T>, order: impl Fn(&T) -> Option<(u64, u64)>)
+        -> Option<(usize, (u64, u64))>
+    {
+        let head = queue.front()?;
+        if self.remaining != 0 || queue.len() == 1 {
+            return order(head).map(|key| (0, key));
+        }
+        let mut first = None;
+        let mut previous = (0, 0);
+        let mut prefix = 0;
+        for (i, job) in queue.iter().enumerate() {
+            let Some(key) = order(job) else { continue };
+            if first.is_none_or(|(_, old)| key < old) {
+                first = Some((i, key));
+            }
+            if prefix == i && key >= previous && key.0 != u64::MAX {
+                prefix += 1;
+                previous = key;
+            } else if key < previous {
+                // A later element belongs inside the prefix. Determine the
+                // winner normally and reconsider the prefix after removal.
+                prefix = 0;
+            }
+        }
+        self.remaining = prefix;
+        first
+    }
+
+    pub fn popped(&mut self, index: usize) {
+        debug_assert!(index == 0 || self.remaining == 0);
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+pub(super) fn reaction_order(reaction: &Reaction) -> Option<(u64, u64)> {
+    if reaction.ready_order != 0 {
+        return Some((reaction.ready_order, reaction.registered_order));
+    }
+    let promise = reaction.waiting.borrow();
+    promise.ready().then_some((promise.order, reaction.registered_order))
+}
+
 pub(super) fn ready_order(task: &Task) -> Option<(u64, u64)> {
     if task.ready_order != 0 {
         return Some((task.ready_order, task.registered_order));
@@ -1392,6 +1542,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ready_prefix_matches_stable_selection_under_appends_and_out_of_order_settlements() {
+        let mut run = ReadyRun::default();
+        let mut queue = VecDeque::new();
+        for i in 1..=32u64 {
+            queue.push_back((i <= 12).then_some((i, i)));
+        }
+        for step in 0..64u64 {
+            if step == 4 {
+                queue[22] = Some((40, 27));
+                queue[17] = Some((41, 22));
+            }
+            if step < 12 { queue.push_back(Some((50 + step, 50 + step))); }
+            if step == 16 {
+                for (i, key) in queue.iter_mut().enumerate() {
+                    if key.is_none() { *key = Some((80, i as u64)); }
+                }
+            }
+            if step == 47 { queue.extend([Some((u64::MAX, 7)), Some((u64::MAX, 2))]); }
+            let expected = queue.iter().enumerate().filter_map(|(i, x)| x.map(|key| (i, key)))
+                .min_by_key(|(_, key)| *key);
+            let selected = run.pick(&queue, |job| *job);
+            assert_eq!(selected, expected);
+            // Losing to an adoption or reaction cannot advance this cursor.
+            assert_eq!(run.pick(&queue, |job| *job), expected);
+            if let Some((index, _)) = selected {
+                queue.remove(index);
+                run.popped(index);
+            }
+        }
+        assert!(queue.is_empty());
+    }
+
+
+
+    #[test]
     fn scalar_closures_keep_exact_bits_distinct_identity_and_the_live_quota() {
         let mut owner = Scheduler::default();
         for value in [
@@ -1403,11 +1588,25 @@ mod tests {
             let expected = crate::aot::scalar_parts(&value);
             let closure = Callable::closure(7, &[Some(value)]);
             assert!(matches!(closure, Callable::Scalar { .. }));
-            let mut slot = Value::Undefined;
+            let mut slot = [const { Value::Undefined }; 2];
             let (function, captures) = closure.function(&mut slot).unwrap();
             assert_eq!((*function, captures.len()), (7, 1));
             assert_eq!(crate::aot::scalar_parts(&captures[0]), expected);
         }
+        for (x, y) in [(6, 9), (1, 2), (3, 5), (9, 9), (12, 6)] {
+            let pair = [Some(restore_scalar(x, if x == 12 { 1 } else { 0xff })),
+                Some(restore_scalar(y, if y == 2 { 0xfe } else { 0x8000_0000 }))];
+            let closure = Callable::closure(3, &pair);
+            assert!(matches!(closure, Callable::Scalar { .. }));
+            let mut slots = [const { Value::Undefined }; 2];
+            let (function, captures) = closure.function(&mut slots).unwrap();
+            assert_eq!((*function, captures.len()), (3, 2));
+            for (value, input) in captures.iter().zip(pair) {
+                assert_eq!(crate::aot::scalar_parts(value), crate::aot::scalar_parts(&input.unwrap()));
+            }
+        }
+        let wide = [Some(restore_scalar(8, u64::MAX)), Some(Value::Bool(false))];
+        assert!(matches!(Callable::closure(1, &wide), Callable::Function { .. }));
         let empty = Callable::closure(2, &[]);
         assert!(matches!(empty, Callable::Function { captures, .. } if captures.capacity() == 0));
         let cell = Rc::new(RefCell::new(Value::Bool(false)));
@@ -1829,6 +2028,41 @@ mod tests {
         }
         keep.clear();
         assert_storage(&s, 0);
+    }
+
+    #[test]
+    fn one_microtask_fifo_merges_awaits_and_reactions_across_word_boundaries() {
+        let mut owner = Scheduler::default();
+        let done = owner.promise().unwrap();
+        let ready = owner.settled_promise(Value::Number(4.0), false).unwrap();
+        let pending = owner.promise().unwrap();
+        for _ in 0..41 {
+            let order = owner.register_private_wait().unwrap();
+            owner.tasks.push_back(Task {
+                function: 0, registers: SavedRegisters::default(),
+                pc: 1, await_pc: 0, destination: 0, registered_order: order,
+                ready_order: order, waiting: None, completion: done.clone(),
+            });
+            owner.reaction(ready.clone(), ReactionAction::Then {
+                fulfilled: Value::Undefined, rejected: Value::Undefined, completion: done.clone(),
+            }).unwrap();
+        }
+        owner.reaction(pending.clone(), ReactionAction::Then {
+            fulfilled: Value::Undefined, rejected: Value::Undefined, completion: done.clone(),
+        }).unwrap();
+        let mut jobs = Microtasks::default();
+        for i in 0..41 {
+            assert!(matches!(jobs.take(&owner), Some(Job::Resume(0))));
+            owner.tasks.pop_front().unwrap();
+            if i == 1 {
+                settle(&pending, Value::Number(1.0), false);
+            }
+            assert!(matches!(jobs.take(&owner), Some(Job::Reaction(0))));
+            assert!(Rc::ptr_eq(&owner.reactions.pop_front().unwrap().waiting, &ready));
+        }
+        assert!(matches!(jobs.take(&owner), Some(Job::Reaction(0))));
+        assert!(Rc::ptr_eq(&owner.reactions.pop_front().unwrap().waiting, &pending));
+        assert!(jobs.take(&owner).is_none());
     }
 
     #[test]

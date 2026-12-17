@@ -71,7 +71,7 @@ test('sound source lowering preserves checked records, native words and optional
 		assert.ok(frames.every(frame => !frame.faulted), JSON.stringify(frames));
 		return frames;
 	};
-	for (const [opt, version] of [['0', undefined], ['2', undefined], ['2', 38]]) {
+	for (const [opt, version] of [['0', undefined], ['2', undefined], ['2', 40]]) {
 		await writeFile(input, compile(version));
 		const native = await buildAot({ input, output: join(directory, 'app-' + (version ?? 'default') + '-O' + opt + (process.platform === 'win32' ? '.exe' : '.native')), clang, opt }, { build: opt === '0', quiet: true });
 		const interpreted = execute(native.runtime, [input]);

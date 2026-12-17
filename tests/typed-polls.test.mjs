@@ -1,4 +1,4 @@
-// SilicTS UVM38 poll placement tests. Project license not selected.
+// SilicTS UVM40 poll placement tests. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { OP } from '../compiler/opcodes.mjs';
@@ -13,7 +13,7 @@ const loads = n => Array(n).fill(load);
 const polls = fn => fn.instructions.flatMap(([op], pc) => op === OP.POLL ? [pc] : []);
 function program(...functions) {
 	return {
-		packageVersion: 38, handlers: [], sourceMap: new SourceMapCollector(),
+		packageVersion: 40, handlers: [], sourceMap: new SourceMapCollector(),
 		functions: functions.map((instructions, id) => ({ id, instructions })),
 		fail(_, message) { throw new Error(message); },
 	};
@@ -24,7 +24,7 @@ test('POLL respects the exact 256-operation bound, disconnected code and legacy 
 	compiler.packageVersion = 37;
 	insertPolls(compiler);
 	assert.deepEqual(compiler.functions.map(polls), [[], [], []]);
-	compiler.packageVersion = 38;
+	compiler.packageVersion = 40;
 	insertPolls(compiler);
 	assert.deepEqual(compiler.functions.map(polls), [[], [256, 513], [257]]);
 	insertPolls(compiler);

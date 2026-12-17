@@ -362,7 +362,24 @@ fn reject_enclosing_or_crossing_back_edges_even_with_a_pure_inner_loop() {
 }
 
 #[test]
-fn skip_resumable_functions_and_both_forms_of_handler_metadata() {
+fn avoid_suspension_inside_nested_loops_but_keep_separate_scalar_regions() {
+    for opcode in [42, 63, 64] {
+        let mut f = fixture(&[
+            value(opcode, 3, 4, 0),
+            READ,
+            Operation::Branch { register: FLAG, when_false: 1 },
+            DONE,
+        ]);
+        f.is_async = opcode == 42;
+        f.is_generator = opcode != 42;
+        assert_eq!(analyze(&f).at(1), Some(Access::ReuseRead));
+        f.blocks[3].operation = Operation::Jump { target: 0 };
+        assert_eq!(analyze(&f).at(1), None, "suspension {opcode}");
+    }
+}
+
+#[test]
+fn reuse_only_uninterrupted_regions_without_handler_metadata() {
     let mut f = fixture(&[
         READ,
         Operation::Branch {
@@ -373,10 +390,10 @@ fn skip_resumable_functions_and_both_forms_of_handler_metadata() {
     ]);
     assert_eq!(analyze(&f).at(0), Some(Access::ReuseRead));
     f.is_async = true;
-    assert_eq!(analyze(&f).at(0), None);
+    assert_eq!(analyze(&f).at(0), Some(Access::ReuseRead));
     f.is_async = false;
     f.is_generator = true;
-    assert_eq!(analyze(&f).at(0), None);
+    assert_eq!(analyze(&f).at(0), Some(Access::ReuseRead));
     f.is_generator = false;
     f.blocks[0].catch = Some(CatchTarget {
         block: 2,

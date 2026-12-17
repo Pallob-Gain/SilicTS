@@ -36,7 +36,7 @@ pub(super) fn slider_package() -> Package {
     let widget = |kind, parent| Widget {
         kind,
         parent,
-        text: String::new(),
+        text: Default::default(),
         style: "{}".into(),
         style_revision: 0,
         visible: None,

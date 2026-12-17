@@ -10,6 +10,9 @@ pub(crate) enum Rep {
     Null,
     Undefined,
     Primitive(u8),
+    // The object originated at a checked STRUCT_NEW for this layout.
+    // Its current physical storage may have changed through an alias.
+    Record(u16),
 }
 
 impl Rep {
@@ -28,11 +31,25 @@ impl Rep {
         }
     }
 
+    pub(super) const RECORD: usize = 0x8000;
+
+    pub(crate) fn managed(self) -> bool {
+        matches!(self, Self::Dyn | Self::Record(_))
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    pub(crate) fn wire_id(self) -> usize {
+        match self {
+            Self::Record(descriptor) => Self::RECORD | usize::from(descriptor),
+            _ => usize::from(self.id()),
+        }
+    }
+
     // Representation IDs double as runtime tags only for the listed scalars.
     // An opaque slot can hold any of them. Runtime tag 0 is for other values.
     pub(crate) fn id(self) -> u8 {
         match self {
-            Self::Dyn => 0,
+            Self::Dyn | Self::Record(_) => 0,
             Self::Number => 1,
             Self::Bool => 2,
             Self::String => 3,

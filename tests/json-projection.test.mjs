@@ -40,7 +40,7 @@ for (const [i, use] of unsafe.entries())
 
 function inspect() {
 	const source = `
-		interface Packet { id:number; label?:string; child:{id:number}; items:number[] }
+		interface Packet { id:f64; label?:string; child:{id:f64}; items:f64[] }
 		${Object.entries(inputs).map(([name, body]) => `function f_${name}(text:string) { ${body} }`).join('\n')}`;
 	const options = { noLib: true, noEmit: true, strict: true, types: [], target: ts.ScriptTarget.ES2022 };
 	const library = path.resolve('sdk/lib/silicts.d.ts'), file = path.resolve('out/json-projection.ts');
@@ -73,7 +73,7 @@ function inspect() {
 
 test('direct and aliased object bindings select the source keys and elide scalar lookups', () => {
 	const { schemas, code } = emitted(`
-		interface Packet { id:number; label?:string; flag:boolean; extra:string }
+		interface Packet { id:f64; label?:string; flag:boolean; extra:string }
 		function renamed(s:string) { const {id: extra} = (JSON.parse<Packet>(s)); return extra + 1; }
 		function viaLocal(s:string) { const p = JSON.parse<Packet>(s); const {id} = p; return id + p.id; }
 		function subset(s:string) {
@@ -124,7 +124,7 @@ test('observable identity, captures, writes, dynamic keys and foreign calls keep
 
 // Read the actual schema constants and opcodes emitted for each fixture.
 function emitted(source) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'projection.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'projection.ts', packageVersion: 40 });
 	const schemas = [];
 	let at = 18;
 	for (let i = binary.readUInt16LE(16); i; i--) {
@@ -157,8 +157,8 @@ function emitted(source) {
 
 test('scalar and record projections append little-endian root masks to the complete validation schema', () => {
 	const { schemas, code } = emitted(`
-		interface Packet { id:number; label:string; note?:number; ok:boolean; x:number; y:number;
-			zone:string; enabled:boolean; seq:number; word:u64 }
+		interface Packet { id:f64; label:string; note?:f64; ok:boolean; x:f64; y:f64;
+			zone:string; enabled:boolean; seq:f64; word:u64 }
 		function whole(s:string) { return JSON.parse<Packet>(s); }
 		function viaAlias(s:string) { const p=JSON.parse<Packet>(s); const a=p; return a.id+p['id']; }
 		function nameOf(s:string) { return JSON.parse<Packet>(s).label; }
@@ -195,17 +195,17 @@ test('scalar and record projections append little-endian root masks to the compl
 });
 
 test('dynamic projections span 256 fields and leave literal construction and invalid inputs intact', () => {
-	const fields = n => Array.from({ length: n }, (_, i) => 'f' + i + ':number').join(';');
+	const fields = n => Array.from({ length: n }, (_, i) => 'f' + i + ':f64').join(';');
 	const { schemas, code } = emitted(`
-		interface Small { id:number }
+		interface Small { id:f64 }
 		interface Wide { ${fields(64)} }
 		interface Larger { ${fields(65)} }
-		interface Max { ${fields(255).replaceAll(':number', '?:number')}; f255:number }
+		interface Max { ${fields(255).replaceAll(':f64', '?:f64')}; f255:f64 }
 		function small(text:string) { return JSON.parse<Small>(text).id; }
 		function wide(text:string) { return JSON.parse<Wide>(text).f63; }
 		function larger(text:string) { return JSON.parse<Larger>(text).f64; }
 		function last(text:string) { return JSON.parse<Max>(text).f255; }
-		function literal() { return JSON.parse<{id:number; ok:boolean; label:string}>('{"id":7,"ok":true,"label":"ok"}').id; }
+		function literal() { return JSON.parse<{id:f64; ok:boolean; label:string}>('{"id":7,"ok":true,"label":"ok"}').id; }
 		function invalid() { JSON.parse<Small>('{}'); }
 		let s='{}';
 		small(s); wide(s); larger(s); last(s); literal(); invalid();
@@ -226,7 +226,7 @@ test('dynamic projections span 256 fields and leave literal construction and inv
 
 test('nested required scalar paths bypass every intermediate property and inspect the leaf type', () => {
 	const { schemas, code } = emitted(`
-		interface Message { id:string; meta:{sensor:{id:number; label:string}}; extra:boolean }
+		interface Message { id:string; meta:{sensor:{id:f64; label:string}}; extra:boolean }
 		function scalar(text:string) {
 			const p=JSON.parse<Message>(text), alias=p;
 			return p.meta.sensor.id + alias["meta"].sensor["id"];
@@ -262,7 +262,7 @@ test('nested required scalar paths bypass every intermediate property and inspec
 
 test('immutable aliases can split one scalar path across several local declarations', () => {
 	const { schemas, code } = emitted(`
-		interface Message { meta:{child:{code:number; ignored:boolean}; extra:string}; unused:number }
+		interface Message { meta:{child:{code:f64; ignored:boolean}; extra:string}; unused:f64 }
 		function scalar(text:string) {
 			const root=JSON.parse<Message>(text);
 			const info=root.meta;
@@ -280,7 +280,7 @@ test('immutable aliases can split one scalar path across several local declarati
 
 test('escaping, mutable and unused child aliases retain their complete subtrees', () => {
 	const { schemas } = emitted(`
-		interface Child { x:number; label:string }
+		interface Child { x:f64; label:string }
 		interface Pair { a:Child; b:Child; other:string }
 		function escape(text:string) {
 			const p=JSON.parse<Pair>(text), a=p.a, b=p.b;
@@ -301,7 +301,7 @@ test('escaping, mutable and unused child aliases retain their complete subtrees'
 });
 
 test('nested projections retain a high ordinal from a child beyond the compact plan', () => {
-	const fields = Array.from({length: 65}, (_, i) => 'f' + i + ':number').join(';');
+	const fields = Array.from({length: 65}, (_, i) => 'f' + i + ':f64').join(';');
 	const { schemas } = emitted(`
 		interface Packet { child:{ ${fields} }; extra:boolean }
 		function read(text:string) { const p = JSON.parse<Packet>(text); return p.child.f64; }
@@ -312,7 +312,7 @@ test('nested projections retain a high ordinal from a child beyond the compact p
 
 test('shared descriptors union array and object paths and preserve escaping children and open reads', () => {
 	const { schemas } = emitted(`
-		interface Child { n:number; name:string; ignored:boolean }
+		interface Child { n:f64; name:string; ignored:boolean }
 		interface Pair { left:Child; right:Child; raw:string }
 		interface Group { left:Child; items:Child[]; raw:string }
 		function together(text:string) { const p=JSON.parse<Pair>(text); return p.left.n+p.right.name.length; }
@@ -329,14 +329,14 @@ test('shared descriptors union array and object paths and preserve escaping chil
 
 test('array and tuple projections mark only paths that keep checked element reads', () => {
 	const { schemas } = emitted(`
-		interface Child { id:number; label:string; extra:boolean }
+		interface Child { id:f64; label:string; extra:boolean }
 		interface Group { list:Child[]; pair:[Child,Child]; tag:string }
 		function read(text:string) {
 			const p=JSON.parse<Group>(text), list=p.list, rows=list, pair=p.pair;
 			const first=rows[0], last=pair[1];
 			return rows.length ? first.id + last.label.length : 0;
 		}
-		function dynamic(text:string,i:number) {
+		function dynamic(text:string,i:f64) {
 			const p=JSON.parse<Group>(text); return p.list[i].id+p.pair[0].id;
 		}
 		function escape(text:string) {
@@ -357,7 +357,7 @@ test('array and tuple projections mark only paths that keep checked element read
 
 test('optional paths select objects without collapsing absent values into scalars', () => {
 	const { schemas } = emitted(`
-		interface Packet { child?: { code?:number; unused:string }; marker:string }
+		interface Packet { child?: { code?:f64; unused:string }; marker:string }
 		function read(text:string) { const x = JSON.parse<Packet>(text); return x.child?.code ?? -1; }
 		function fallback(text:string) {const {child = {unused:"fallback",code:1}} = JSON.parse<Packet>(text); return child.unused;}
 		let s='{}';
@@ -369,8 +369,8 @@ test('optional paths select objects without collapsing absent values into scalar
 
 test('real shorthand escapes and structurally compatible replacements keep their full schemas', () => {
 	const { schemas } = emitted(`
-		interface R { a:number; b:number }
-		interface S { b:number; a:number }
+		interface R { a:f64; b:f64 }
+		interface S { b:f64; a:f64 }
 		function box(s:string) {
 			const x = JSON.parse<R>(s);
 			const box = {x};
@@ -389,7 +389,7 @@ test('real shorthand escapes and structurally compatible replacements keep their
 
 
 const packetTypes = `
-	interface Head { id:number; label:string; drop:number }
+	interface Head { id:f64; label:string; drop:f64 }
 	interface Packet { head:Head; ok:boolean; unused:string }
 `;
 
@@ -456,7 +456,7 @@ test('private JSON consumers keep escaping subtrees and stop at recursive or dee
 			id(p);
 			return p.head;
 		}
-		function loop(p:Packet):number { return p.ok ? p.head.id : loop(p); }
+		function loop(p:Packet):f64 { return p.ok ? p.head.id : loop(p); }
 		function relay1(p:Packet) { return id(p); }
 		function relay2(p:Packet) { return relay1(p); }
 		function relay3(p:Packet) { return relay2(p); }
@@ -532,7 +532,7 @@ test('private decoder fan-out abandons the entire projection when cumulative use
 
 test('hot scalar decoder calls retain the complete schema and a bounded inline budget', () => {
 	const { schemas, code, sourceMap } = emitted(`
-		interface Packet { event: { reading: number }; tag: string }
+		interface Packet { event: { reading: f64 }; tag: string }
 		function extract(text: string) { return JSON.parse<Packet>(text).event["reading"]; }
 		const inputs = ['{"event":{"reading":5},"tag":"a"}','{"tag":"b","event":{"reading":9}}'];
 		let sum = 0;
@@ -555,7 +555,7 @@ test('hot scalar decoder calls retain the complete schema and a bounded inline b
 });
 test('hot scalar decoders follow only complete immutable chains and keep other statements', () => {
 	const { schemas, code, sourceMap } = emitted(`
-		interface Packet { event: { reading: number }; tag: string }
+		interface Packet { event: { reading: f64 }; tag: string }
 		function extract(text: string) {
 			const p = JSON.parse<Packet>(text);
 			const event = p["event"];
@@ -580,4 +580,36 @@ test('hot scalar decoders follow only complete immutable chains and keep other s
 	assert.equal(sourceMap.functions.some(f => f.name === 'noisy'), true);
 	assert.equal(code('startup').filter(i => i.op === OP.VALUE_OP && i.b === 209).length, 1);
 	assert.equal(code('startup').filter(i => i.op === OP.CALL).length, 1);
+});
+
+test('tagged branches retain independent masks and open key lists use UTF-8 order', () => {
+	const { schemas } = emitted(`
+		type Sample = {kind:"a"; id:u64; x:u8} | {kind:"b"; id:u64; y:boolean};
+		interface Envelope { sample: Sample; rows: Record<string,string>; ignored:string }
+		function tag(s:string) {
+			const t=JSON.parse<Sample>(s);
+			return t.id;
+		}
+		function keys(s:string) {
+			const r=JSON.parse<Record<string,string>>(s), alias=r;
+			return r.z + alias["a"];
+		}
+		function nested(s:string) {
+			const p=JSON.parse<Envelope>(s);
+			const entries=p.rows;
+			console.log(p.sample.id, entries.z);
+		}
+		function full(s:string, key:string) {
+			const r=JSON.parse<Record<string,string>>(s);
+			return r[key] + r.z;
+		}
+		let input="{}";
+		console.log(tag(input),keys(input),full(input,"z"));
+		nested(input);
+	`);
+	assert.ok(schemas.some(s => s[0] === 4), 'object union dependencies are marked');
+	const plans = schemas.filter(s => s[0] === 6);
+	assert.equal(plans.length, 2);
+	assert.ok(plans.some(s => s.subarray(-8).equals(Buffer.from([2,0,1,0,97,1,0,122]))));
+	assert.ok(schemas.some(s => s[0] === 1), 'unbounded reads preserve every entry');
 });

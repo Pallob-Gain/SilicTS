@@ -40,7 +40,7 @@ function rejects(program, message = /invalid|uninitialized|binding|capture|async
 	assert.doesNotMatch(result.stderr, /panicked at|stack backtrace/);
 }
 
-test('UVM39 metadata rejects invalid counts, flags and capture ownership before execution', () => {
+test('UVM40 metadata rejects invalid counts, flags and capture ownership before execution', () => {
 	const good = encodeFixture(fixture());
 	assert.equal(inspect(good).status, 0);
 	const { captures } = packageSections(good);
@@ -54,7 +54,7 @@ test('UVM39 metadata rejects invalid counts, flags and capture ownership before 
 	}
 });
 
-test('UVM39 call kinds and capture windows must match the declared target', () => {
+test('UVM40 call kinds and capture windows must match the declared target', () => {
 	for (const mutate of [
 		program => { program.functions[0].instructions.unshift([OP.CLOSURE, 0, 99, 0]); },
 		program => { program.callables[0].arity = 1; program.functions[1].captureCount = 1; program.functions[0].instructions.unshift([OP.CLOSURE, 0, 1, 0]); },
@@ -64,7 +64,7 @@ test('UVM39 call kinds and capture windows must match the declared target', () =
 	]) { const program = fixture(); mutate(program); rejects(program); }
 });
 
-test('UVM39 await and captures retain definite initialization across rejection edges', () => {
+test('UVM40 await and captures retain definite initialization across rejection edges', () => {
 	let program = fixture();
 	program.functions[0].instructions.splice(1, 0, [OP.AWAIT, 0, 0, 0]);
 	rejects(program);
@@ -77,7 +77,7 @@ test('UVM39 await and captures retain definite initialization across rejection e
 	rejects(program, /uninitialized register/);
 });
 
-test('UVM39 bindings cannot hide callback creation behind an ordinary helper', () => {
+test('UVM40 bindings cannot hide callback creation behind an ordinary helper', () => {
 	const program = fixture();
 	program.application.display = { driver: 'virtual', width: 64, height: 64, connection: null };
 	program.widgets = [{ kind: 0, parent: 65535, text: 3, style: 4 }, { kind: 1, parent: 0, text: 3, style: 4 }];

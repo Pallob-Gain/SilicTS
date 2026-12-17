@@ -1,4 +1,4 @@
-// SilicTS UVM38 numeric read contracts. Project license not selected.
+// SilicTS UVM40 numeric read contracts. Project license not selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -12,9 +12,9 @@ import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset, patchInstruction } from './package-sections.mjs';
 
 const source = `
-	interface Reading { readonly amount: number; }
+	interface Reading { readonly amount: f64; }
 	class Gauge {
-		get amount(): number { console.log('numeric getter'); return 7; }
+		get amount(): f64 { console.log('numeric getter'); return 7; }
 		get label(): string { console.log('text getter'); return 'ok'; }
 	}
 	function title(g: Gauge) { return g.label; }
@@ -23,12 +23,12 @@ const source = `
 		for (let i = 0; i < 2; i++) sum += r.amount;
 		return sum;
 	}
-	function sumArray(values: number[]) {
+	function sumArray(values: f64[]) {
 		let sum = 0;
 		for (let i = 0; i < 2; i++) sum += values[i];
 		return sum;
 	}
-	function sumLoop(values: number[]) {
+	function sumLoop(values: f64[]) {
 		let sum = 0;
 		for (const value of values) sum += value;
 		return sum;
@@ -39,8 +39,8 @@ const source = `
 		for (let i = 0; i < 2; i++) sum += values[i];
 		return sum;
 	}
-	interface Options { maybe?: number; mixed: number | null; caption: string; }
-	function optional(r: Options, values: number[], bytes: Uint8Array, text: string) {
+	interface Options { maybe?: f64; mixed: f64 | null; caption: string; }
+	function optional(r: Options, values: f64[], bytes: Uint8Array, text: string) {
 		let sum = 0;
 		let result = '';
 		for (let i = 0; i < 2; i++) {
@@ -58,24 +58,24 @@ const source = `
 		return count;
 	}
 	function checkedEnabled(r: { enabled: boolean }) { return r.enabled ? 1 : 0; }
-	function multiply(k: number) { return k * 2; }
-	function apply(fn: (k: number) => number) { return fn(5); }
-	interface Variant { readonly amount: number | string; }
+	function multiply(k: f64) { return k * 2; }
+	function apply(fn: (k: f64) => number) { return fn(5); }
+	interface Variant { readonly amount: f64 | string; }
 	class Varying {
 		n = 0;
-		get amount(): number | string { this.n++; return this.n === 1 ? 1 : 'ok'; }
+		get amount(): f64 | string { this.n++; return this.n === 1 ? 1 : 'ok'; }
 	}
 	function readMixed(r: Variant) {
 		if (typeof r.amount !== 'number') return 'missing';
 		return r.amount + 1;
 	}
-	function nullableField(r: { amount?: number | null; label?: string }) {
+	function nullableField(r: { amount?: f64 | null; label?: string }) {
 		let sum = 0;
 		for (let i = 0; i < 2; i++) sum += r.amount ?? 3;
 		return sum;
 	}
 	function nullableFlag(r: { enabled?: boolean }) { return r.enabled ?? true; }
-	function nullableAt(values: number[]) {
+	function nullableAt(values: f64[]) {
 		let sum = 0;
 		for (let i = 0; i < 3; i++) sum += values.at(i) ?? 4;
 		return sum;
@@ -133,8 +133,8 @@ function compile(packageVersion) {
 }
 
 let typed;
-test('UVM38 checks required reads and checks nullable scalar defaults only on the present branch', () => {
-	const { body, id, varyingGetter } = typed ??= compile(38);
+test('UVM40 checks required reads and checks nullable scalar defaults only on the present branch', () => {
+	const { body, id, varyingGetter } = typed ??= compile(40);
 	const getter = id('__get_property');
 	for (const [name, op, selector, rep = REP.NUMBER] of [
 		['sumField', OP.CALL, getter],
@@ -201,7 +201,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
 		t.skip('LLVM is unavailable'); return;
 	}
-	const { binary, body, id, varyingGetter } = typed ??= compile(38);
+	const { binary, body, id, varyingGetter } = typed ??= compile(40);
 	// Redirect only the final key from amount to label. Both keys are strings,
 	// so the verifier sees unchanged register proofs. Each native build runs
 	// all the successful reads before reaching this deliberately bad result.

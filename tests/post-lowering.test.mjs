@@ -7,10 +7,10 @@ import { instructionOffset, packageSections } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const build = (source, prune = true, target = 'desktop') =>
-	compileSourceArtifact(source, { fileName: 'main.ts', packageVersion: 38, prune, target });
+	compileSourceArtifact(source, { fileName: 'main.ts', packageVersion: 40, prune, target });
 const body = `
-function* countOnly(limit: number): Generator<number, void, undefined> { for (let i = 0; i < limit; i++) yield i; }
-function twiceOnly(n: number) { return n * 2; }
+function* countOnly(limit: f64): Generator<f64, void, undefined> { for (let i = 0; i < limit; i++) yield i; }
+function twiceOnly(n: f64) { return n * 2; }
 let out = 0;
 for (const i of countOnly(5)) out += twiceOnly(i);
 console.log(out);
@@ -35,7 +35,7 @@ test('fully fused functions and their names disappear, surviving calls and closu
 
 test('relocation preserves exceptions, switch IDs, class fields, mixed references and source positions', async t => {
 	const source = body + `
-	function ordinal(key: string): number {
+	function ordinal(key: string): f64 {
 		switch (key) {
 			case 'a': return 11;
 			case 'b': return 22;

@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 
-const compile = source => compileSourceArtifact(source, { fileName: 'cycles.ts', packageVersion: 38 });
+const compile = source => compileSourceArtifact(source, { fileName: 'cycles.ts', packageVersion: 40 });
 test('an optional field or collection element can form a reference back-edge', () => {
 	const source = `interface Parent { children: Child[] }
 interface Child { parent?: Parent }
@@ -31,7 +31,7 @@ console.log(head.next);`);
 test('unused declarations, plain data and non-capturing fields stay quiet', () => {
 	const result = compile(`
 		interface Unused { next?: Unused }
-		interface Leaf { v: number }
+		interface Leaf { v: int }
 		interface Group { items: Leaf[] }
 		const data: Group = {items: [{v: 4}]};
 		class Reader { read = () => 1; }

@@ -127,7 +127,7 @@ fn encode<'a, const MACHINE: bool>(
 ) -> Result<AbiValueV2> {
     let mut argument = AbiValueV2::default();
     match (value, expected) {
-        // ABI2 tag 26 is an exact double. UVM39 uses Number for this
+        // ABI2 tag 26 is an exact double. UVM40 uses Number for this
         // representation in registers. No numerical cast or NaN canonicalization.
         (Value::Number(x), Type::Primitive(10)) if MACHINE => {
             argument.kind = 26;
@@ -285,7 +285,9 @@ pub(crate) fn verify_machine_imports(functions: &[crate::Function], imports: &[I
             if args.len() != binding.parameters.len() { return Err("native call argument count mismatch".into()); }
             for (index, (reg, &ty)) in args.zip(binding.parameters).enumerate() {
                 let expected = representation(ty);
-                if reps[reg] != Rep::Dyn && reps[reg] != expected {
+                if reps[reg] != Rep::Dyn && reps[reg] != expected
+                    && !(expected == Rep::Dyn && reps[reg].managed())
+                {
                     return Err(format!("native argument {} width or type mismatch for {} at {pc}", index + 1, binding.name));
                 }
             }

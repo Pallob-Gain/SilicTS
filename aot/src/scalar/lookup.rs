@@ -22,8 +22,15 @@ pub(super) fn plan(
         let Operation::Value { opcode: 55, a, b: selector @ (161 | 163 | 169), c } = block.operation
         else { continue };
         let key = (c & 0xffff) + 1;
-        if c >> 16 == 2 && produces_index(pc, 55, a, selector) && key >= function.arity
-            && verified_kind(function, key) == Some(Kind::Number) && analysis.kinds[key].numeric()
+        if c >> 16 != 2 || key >= analysis.kinds.len() { continue; }
+        let kind = analysis.kinds[key];
+        let exact = match verified_kind(function, key) {
+            Some(Kind::Number) => kind.numeric(),
+            Some(rep @ Kind::Primitive(1..=6 | 9)) => function.bindings.machine_numbers && kind == rep,
+            _ => false,
+        };
+        if produces_index(pc, 55, a, selector) && key >= function.arity
+            && exact
             && analysis.pure[pc - 1] && writes(function.blocks[pc - 1].operation)[0] == Some(key)
             && analysis.dirty_at[pc].contains(&key)
         {
@@ -123,9 +130,14 @@ fn prove(p: &Program, f: &Function, analysis: &Analysis, pc: usize, key: usize) 
     let V { opcode: 55, a: dst, b: selector, .. } = op(pc) else { return None };
     let V { opcode: 3, a, b: counter, c: 0 } = op(pc - 1) else { return None };
     let V { opcode: 3, a: receiver, b: source, c: 0 } = op(pc.checked_sub(2)?) else { return None };
+    let lane = match verified_kind(f, counter)? {
+        Kind::Number if analysis.kinds[key].numeric() => 0,
+        Kind::Primitive(k @ (5 | 6)) if f.bindings.machine_numbers &&
+            analysis.kinds[key] == Kind::Primitive(k) => k,
+        _ => return None,
+    };
     if a != key || receiver + 1 != key || counter == receiver || source == receiver
-        || dst < f.arity || [source, receiver, counter].contains(&dst)
-        || verified_kind(f, counter) != Some(Kind::Number) { return None; }
+        || dst < f.arity || [source, receiver, counter].contains(&dst) { return None; }
     let end = code.iter().skip(pc + 1).take(64)
         .find(|b| matches!(b.operation, Jump { target } if target <= pc))?.pc;
     let Jump { target: start } = op(end) else { return None };
@@ -137,17 +149,25 @@ fn prove(p: &Program, f: &Function, analysis: &Analysis, pc: usize, key: usize) 
     let V { opcode: 0, a: init, b: zero, .. } = op(start - 2) else { return None };
     let V { opcode: 3, a: tmp, b, c: 0 } = op(end - 4) else { return None };
     let V { opcode: 0, a: step, b: one, .. } = op(end - 3) else { return None };
-    let V { opcode: 4, a: next, b: lhs, c: rhs } = op(end - 2) else { return None };
+    let next = match op(end - 2) {
+        V { opcode: 4, a, b, c } if lane == 0 && b == tmp && c == step => a,
+        V { opcode: 60, a, b, c } if f.bindings.machine_numbers && b == tmp &&
+            crate::primitive::decode(c) == (lane, 1, step) => a,
+        _ => return None,
+    };
+    let exact = |constant, bits| {
+        if lane == 0 { p.constants.get(constant) == Some(&Constant::Number(bits as f64)) }
+        else { p.constants.get(constant) == Some(&Constant::Primitive { kind: lane, bits }) }
+    };
     if op(start - 1) != (V { opcode: 3, a: counter, b: init, c: 0 })
-        || p.constants.get(zero) != Some(&Constant::Number(0.0))
-        || p.constants.get(one) != Some(&Constant::Number(1.0))
-        || b != counter || step == tmp || lhs != tmp || rhs != step
+        || !exact(zero, 0) || !exact(one, 1) || b != counter || step == tmp
         || op(end - 1) != (V { opcode: 3, a: counter, b: next, c: 0 })
     { return None; }
     // The raw result has no managed consumers. Retaining the first checked
     // number/bool in its slot preserves both lifetime and logical storage.
     if selector == 161 {
-        if !analysis.optional_reads.get(&pc).is_some_and(|read| read.source == dst && read.tag == 1) {
+        if !analysis.optional_reads.get(&pc).is_some_and(|read|
+            read.source == dst && matches!(read.tag, 1 | 6..=11 | 14)) {
             return None;
         }
     } else if !analysis.read_checks.contains_key(&(pc + 1))
@@ -192,14 +212,31 @@ pub(super) fn emit(
   br i1 %general_{pc}, label %probe_{pc}, label %dense_{pc}
 probe_{pc}:").unwrap();
     }
-    if kind == Kind::UInt32 {
-        writeln!(out, "  %lookup_u32_{pc} = load i32, ptr %r{key}\n  %lookup_key_{pc} = uitofp i32 %lookup_u32_{pc} to double").unwrap();
-    } else {
-        writeln!(out, "  %lookup_key_{pc} = load double, ptr %r{key}").unwrap();
-    }
     let status = if window { "probe_status" } else { "producer" };
-    writeln!(out, "  %{status}_{pc} = call i32 @uvm_aot_{name}_number(ptr %ctx, i32 {dst}, i32 {receiver}, double %lookup_key_{pc}, i32 {tag}, ptr %produced_bits)").unwrap();
+    if let Kind::Primitive(repr) = kind {
+        let ty = kind.llvm();
+        if ty == "i32" {
+            writeln!(out, "  %lookup_key_{pc} = load i32, ptr %r{key}").unwrap();
+        } else {
+            let op = if repr == 9 { "bitcast" } else { "zext" };
+            writeln!(out, "  %lookup_raw_{pc} = load {ty}, ptr %r{key}\n  %lookup_key_{pc} = {op} {ty} %lookup_raw_{pc} to i32").unwrap();
+        }
+        let flags = tag | u32::from(repr) << 16;
+        writeln!(out, "  %{status}_{pc} = call i32 @uvm_aot_{name}_word(ptr %ctx, i32 {dst}, i32 {receiver}, i32 %lookup_key_{pc}, i32 {flags}, ptr %produced_bits)").unwrap();
+    } else {
+        if kind == Kind::UInt32 {
+            writeln!(out, "  %lookup_u32_{pc} = load i32, ptr %r{key}\n  %lookup_key_{pc} = uitofp i32 %lookup_u32_{pc} to double").unwrap();
+        } else {
+            writeln!(out, "  %lookup_key_{pc} = load double, ptr %r{key}").unwrap();
+        }
+        writeln!(out, "  %{status}_{pc} = call i32 @uvm_aot_{name}_number(ptr %ctx, i32 {dst}, i32 {receiver}, double %lookup_key_{pc}, i32 {tag}, ptr %produced_bits)").unwrap();
+    }
     if !window { return; }
+    // Zero means a binary64 payload. Compact rows must advertise exactly
+    // the output kind requested by the expression's present arm.
+    let result = tag & !uvm_runtime::aot::SCALAR_OPTIONAL;
+    let word = selector == 161 && matches!(result, 1..=6 | 9);
+    let request = if word { selector | (result as usize) << 16 } else { selector };
     // -2 starts a new loop. -1 permanently declines this pass. Only an
     // actual successful first read can pin storage; traps are never replayed.
     writeln!(out, "  %first_{pc} = icmp eq i32 %extent_{pc}, -2
@@ -208,18 +245,24 @@ probe_{pc}:").unwrap();
   store i32 -1, ptr %dense_len_{pc}
   br i1 %pin_{pc}, label %pin_table_{pc}, label %lookup_done_{pc}
 pin_table_{pc}:
-  %base_{pc} = call ptr @uvm_aot_dense_window(ptr %ctx, i32 {receiver}, i32 {selector}, ptr %shape_{pc})
+  %base_{pc} = call ptr @uvm_aot_dense_window(ptr %ctx, i32 {receiver}, i32 {request}, ptr %shape_{pc})
   %n_{pc} = load i32, ptr %shape_{pc}
   store i32 %n_{pc}, ptr %dense_len_{pc}
   store ptr %base_{pc}, ptr %dense_data_{pc}
   store i32 1, ptr %dense_pos_{pc}
   br label %lookup_done_{pc}
-dense_{pc}:
-  %pos_{pc} = load i32, ptr %dense_pos_{pc}
+dense_{pc}:").unwrap();
+    // Integer induction may wrap. Read the actual native key every time.
+    if matches!(kind, Kind::Primitive(5 | 6)) {
+        writeln!(out, "  %pos_{pc} = load i32, ptr %r{key}
+  %hit_{pc} = icmp ult i32 %pos_{pc}, %extent_{pc}").unwrap();
+    } else {
+        writeln!(out, "  %pos_{pc} = load i32, ptr %dense_pos_{pc}
   %hit_{pc} = icmp ult i32 %pos_{pc}, %extent_{pc}
   %step_{pc} = zext i1 %hit_{pc} to i32
   %advance_{pc} = add i32 %pos_{pc}, %step_{pc}
   store i32 %advance_{pc}, ptr %dense_pos_{pc}").unwrap();
+    }
     let extra = if selector == 161 {
         writeln!(out, "  br i1 %hit_{pc}, label %dense_number_{pc}, label %lookup_done_{pc}
 dense_number_{pc}:
@@ -227,9 +270,14 @@ dense_number_{pc}:
   %stride_{pc} = load i32, ptr %stride_ptr_{pc}
   %offset_{pc} = mul i32 %pos_{pc}, %stride_{pc}
   %table_data_{pc} = load ptr, ptr %dense_data_{pc}
-  %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}
-  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2
-  store i64 %payload_{pc}, ptr %produced_bits
+  %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}").unwrap();
+        if word {
+            writeln!(out, "  %word_{pc} = load i32, ptr %address_{pc}, align 4, !noalias !2
+  %payload_{pc} = zext i32 %word_{pc} to i64").unwrap();
+        } else {
+            writeln!(out, "  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2").unwrap();
+        }
+        writeln!(out, "  store i64 %payload_{pc}, ptr %produced_bits
   br label %lookup_done_{pc}").unwrap();
         format!("[{}, %dense_{pc}], [0, %dense_number_{pc}]", uvm_runtime::aot::SCALAR_NULLISH)
     } else {

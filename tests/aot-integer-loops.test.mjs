@@ -12,7 +12,7 @@ import { firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwa
 import { verifyIntegerLoops } from '../tools/verify-firmware.mjs';
 import { buildPrelude, layoutHeader } from '../tools/aot-layout.mjs';
 
-// UVM39 lowers the loop directly at i32 width. Its counter never needs
+// UVM40 lowers the loop directly at i32 width. Its counter never needs
 // a second copy or a runtime test for binary64 integrality.
 const valueFixture = `
 function sum(count: i32): i32 {
@@ -274,7 +274,7 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	await writeFile(bindings, '');
 	const run = (...args) => spawnSync(emitter, [input, '--emit-llvm', llvm, ...args], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	const flag = '--no-instruction-count';
-	assert.throws(() => compileSource('console.log(42);', { packageVersion: 38 }), /Package version must be 39/);
+	assert.throws(() => compileSource('console.log(42);', { packageVersion: 38 }), /Package version must be 40/);
 	await writeFile(input, compileSource(valueFixture, { fileName: join(dir, 'values.ts') }));
 	for (const args of [[], ['--fixed-shape', '--legacy-lowering'], ['--fixed-shape', '--emit-host', join(dir, 'host.rs')], ['--fixed-shape', flag]]) {
 		const rejected = run(flag, ...args);

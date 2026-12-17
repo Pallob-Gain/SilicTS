@@ -1,4 +1,5 @@
 // SilicTS language compatibility against Node and LLVM. No license selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync,mkdtempSync,writeFileSync } from 'node:fs';
@@ -27,17 +28,17 @@ for(const fixture of languageCases)test(fixture.name,async()=>{
 	assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...expected,...expected]);
 });
 test('built-in iterable bindings consume elisions, rest and Unicode code points without custom protocols',async()=>{
-	const source=`function select([a,,c=7,...tail]:Set<number>){console.log('set',a,c,tail.join(','));}
+	const source=`function select([a,,c=7,...tail]:Set<int>){console.log('set',a,c,tail.join(','));}
 	const items=new Set([2,3,4,5]);select(items);select(new Set([9]));
 	const cursor=items.values();const [first]=cursor;const [,third,...remaining]=cursor;
 	console.log('iterator',first,third,remaining.join(','));
-	const pairs=new Map<string,number>();pairs.set('alpha',4);pairs.set('beta',6);
+	const pairs=new Map<string,int>();pairs.set('alpha',4);pairs.set('beta',6);
 	const [[key,value],...rest]=pairs;console.log('map',key,value,rest[0].join(':'));
 	const [head,face,...end]='A😀B🌟';console.log('text',head,face,end.length,end.join(''));
 	const [x,,z,...extra]=[1,2,3,4];console.log('array',x,z,extra.join(','));
 	console.log('done');`;
 	const expected=oracle(source),app=compile(source);
-	assert.ok(app.binary.readUInt16LE(4)<34,'built-in bindings do not require Symbol or generator support');
+	assert.equal(app.binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
 	assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...expected,...expected]);
 });
 test('strict object patterns reject unchecked operands, unproven rest sources and rest writes',()=>{
@@ -47,9 +48,9 @@ test('strict object patterns reject unchecked operands, unproven rest sources an
 		assert.throws(()=>compile(source),/any is forbidden/);
 	for(const source of [
 		'const {...rest}={get a(){return 1;}};',
-		'function read({a,...rest}:{a:number,b:number}){return rest.b;}',
+		'function read({a,...rest}:{a:int,b:int}){return rest.b;}',
 	]) assert.throws(()=>compile(source),/Object rest needs a proven plain-record source/);
-	for(const source of ['let rest={};({...rest}=null);','let rest={};({...rest}={a:1});','let rest:number[]=[];[...rest]=[1];'])
+	for(const source of ['let rest={};({...rest}=null);','let rest={};({...rest}={a:1});','let rest:int[]=[];[...rest]=[1];'])
 		assert.throws(()=>compile(source),/Rest assignment requires a complete own-field/);
 });
 test('do while obeys explicit instruction budgets',async()=>{

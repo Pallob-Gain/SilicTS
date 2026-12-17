@@ -41,7 +41,7 @@ test('project checks and default builds share the machine SDK and project warnin
 	assert.throws(() => compileFileArtifact(entry), error => error.message.includes(expected[0].messageText));
 	fs.writeFileSync(path.join(root, 'silicts.json'), '{"target":"desktop"}');
 	const artifact = build();
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMe');
 	assert.deepEqual(artifact.warnings.map(d => d.code), expected.map(d => d.code));
 	assert.equal(artifact.warnings[0].file.replaceAll('\\', '/'), entry.replaceAll('\\', '/'));
 	assert.equal(artifact.warnings[0].line, 1);

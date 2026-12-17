@@ -12,8 +12,8 @@ import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-function check(source, version, fast, logs) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'main.ts', target: 'desktop', packageVersion: version });
+function check(source, fast, logs) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'main.ts', target: 'desktop' });
 	const selectors = [];
 	for (const { id } of sourceMap.functions) {
 		const first = instructionOffset(binary, id);
@@ -44,8 +44,8 @@ function check(source, version, fast, logs) {
 
 const source = [
 	'let calls=0;',
-	'function once(s:string|number) { calls++; return s; }',
-	'function run(s:string|number) {',
+	'function once(s:string|i32) { calls++; return s; }',
+	'function run(s:string|i32) {',
 	'  let out="";',
 	'  outer:switch(once(s)){',
 	'    case "alpha": out+="a";',
@@ -64,15 +64,15 @@ const source = [
 
 test('literal string switch evaluates once and preserves source-order fallthrough and labels', () => {
 	const expected = ['ab b x e z g', 'dx dx dx 9'];
-	check(source, 38, true, expected);
-	check(source, 37, false, expected);
+	check(source, true, expected);
+	assert.throws(() => compileSourceArtifact(source, { packageVersion: 37 }), /Package version must be/);
 });
 
 test('literal string selector compares UTF-8, NUL, and empty keys exactly', () => {
 	check('function choose(x:string){ switch(x){' +
 		'case "":return 1; case "a\\0":return 2; case "\\u00e9":return 3; case "b":return 4;' +
 		'} return -1;} console.log(choose(""),choose("a\\0"),choose("\\u00e9"),choose("b"),choose("ab"));',
-	38, true, ['1 2 3 4 -1']);
+	true, ['1 2 3 4 -1']);
 });
 
 test('cached UTF-8 fingerprints select cases without a unique byte and reject nonmembers', () => {
@@ -80,17 +80,17 @@ test('cached UTF-8 fingerprints select cases without a unique byte and reject no
 		'function code(s:string){switch(s){case "aa":return 1;case "ab":return 2;case "ba":return 3;case "bb":return 4;}return 0;}',
 		'console.log(code("aa"),code("ab"),code("ba"),code("bb"),code("ac"),code("ca"),code(""));',
 		'function join(a:string,b:string){return a+b;} console.log(code(join("b","a")),code(join("c","a")));',
-	].join('\n'), 38, true, ['1 2 3 4 0 0 0','3 0']);
+	].join('\n'), true, ['1 2 3 4 0 0 0','3 0']);
 });
 
 test('duplicates, mixed keys, and effectful test expressions keep ordered comparisons', () => {
 	check([
 		'let count=0; function test(){ count++;return "b"; }',
 		'function duplicate(s:string){switch(s){case "a":return 1;case "b":return 2;case "a":return 3;case "c":return 4;case "d":return 5;}return 0;}',
-		'function mixed(s:string|number){switch(s){case "1":return 1;case 1:return 2;case "c":return 3;case "d":return 4;case "e":return 5;}return 0;}',
+		'function mixed(s:string|i32){switch(s){case "1":return 1;case 1:return 2;case "c":return 3;case "d":return 4;case "e":return 5;}return 0;}',
 		'function dynamic(s:string){switch(s){case "a":return 1;case test():return 2;case "c":return 3;case "d":return 4;case "e":return 5;}return 0;}',
 		'console.log(duplicate("a"), mixed("1"), mixed(1), dynamic("a"), dynamic("b"), count);',
-	].join('\n'), 38, false, ['1 1 2 1 2 1']);
+	].join('\n'), false, ['1 1 2 1 2 1']);
 });
 
 test('loop dispatch caches only an outer immutable local and resets on re-entry', () => {
@@ -102,25 +102,25 @@ test('loop dispatch caches only an outer immutable local and resets on re-entry'
 			for(let i=0;i<4;i++){ if(i===0) continue; switch(name){${body}} }
 		}
 		return n;
-	} console.log(count(["a","b","z","c"]));`, 38, true, ['33']);
+	} console.log(count(["a","b","z","c"]));`, true, ['33']);
 	check(`function count() {
 		let n=0, name='a';
 		for(let i=0;i<4;i++){ switch(name){${body}} name='b'; }
 		return n;
-	} console.log(count());`, 38, true, ['7']);
+	} console.log(count());`, true, ['7']);
 	check(`function count(first:string) {
 		let n=0;
 		for(let i=0;i<4;i++){ const name=i===0?first:'c'; switch(name){${body}} }
 		return n;
-	} console.log(count("d"));`, 38, true, ['13']);
+	} console.log(count("d"));`, true, ['13']);
 });
 
 test('private conditional strings become ordinals at declaration, preserving fallthrough and unmatched defaults', async t => {
 	const source = `
 		const enum Code { A='S5_absent_A', B='S5_absent_B', C='S5_absent_C', D='S5_absent_D' }
 		let calls=0;
-		function mark(i:number){ calls++; return i===0; }
-		function pick(i:number){
+		function mark(i:i32){ calls++; return i===0; }
+		function pick(i:i32){
 			const key:string = mark(i) ? Code.A : (mark(i-1) ? Code['C'] : 'S5_absent_miss');
 			if(i===3) return calls;
 			let n = 100*calls;
@@ -141,14 +141,14 @@ test('private conditional strings become ordinals at declaration, preserving fal
 		}
 		console.log(pick(0),pick(1),pick(2),pick(3));`;
 	const expected = ['104 311 512 7'];
-	const { binary } = check(source, 38, false, expected);
+	const { binary } = check(source, false, expected);
 	await compareTyped(t, source, expected, ir => assert.ok(!ir.includes('S5_absent_')));
 	assert.equal(binary.includes('S5_absent_'), false, 'neither the selected text nor the case keys should survive');
 });
 
 test('private choices share an ordinal across reordered, missing and fallthrough labels', () => {
 	const source = `
-		function route(n:number) {
+		function route(n:i32) {
 			const key:string = n===1?'ord_one':n===2?'ord_two':n===3?'ord_three':'ord_neither';
 			let total=0;
 			switch(key) {
@@ -167,7 +167,7 @@ test('private choices share an ordinal across reordered, missing and fallthrough
 			return total;
 		}
 		console.log(route(1),route(2),route(3),route(4));`;
-	const { binary } = check(source, 38, false, ['14 28 3 8']);
+	const { binary } = check(source, false, ['14 28 3 8']);
 	assert.equal(binary.includes('ord_'), false);
 });
 
@@ -178,21 +178,21 @@ test('direct const-enum labels select one string table while ordinary enum label
 			return -1;
 		}
 		console.log(color('green'),color('blue'),color('missing'));`;
-	check('const ' + program, 38, true, ['2 3 -1']);
-	check(program, 38, false, ['2 3 -1']);
+	check('const ' + program, true, ['2 3 -1']);
+	check(program, false, ['2 3 -1']);
 });
 
 test('escaping and mutable conditional strings keep their observable values', () => {
 	const body = 'case "a":return 1;case "b":return 2;case "c":return 3;case "d":return 4;default:return 5;';
-	check(`function pick(i:number){
+	check(`function pick(i:i32){
 		const key:string=i===0?"a":"b"; const box={key};
 		console.log(box.key);
 		switch(key){${body}}
-	} console.log(pick(0),pick(1));`, 38, true, ['a','b','1 2']);
-	check(`function pick(i:number){
+	} console.log(pick(0),pick(1));`, true, ['a','b','1 2']);
+	check(`function pick(i:i32){
 		let key:string=i===0?"a":"b"; if(i===1)key="d";
 		switch(key){${body}}
-	} console.log(pick(0),pick(1));`, 38, true, ['1 4']);
+	} console.log(pick(0),pick(1));`, true, ['1 4']);
 });
 
 test('loop selector cache admits unmodified parameters and rejects writes', () => {
@@ -202,10 +202,10 @@ test('loop selector cache admits unmodified parameters and rejects writes', () =
 		for(let i=0;i<4;i++){ if(i===0)continue; switch(key){${body}} ${change} }
 		return n;
 	} console.log(count("a"),count("z"));`;
-	const { binary, selectors } = check(program(''), 38, true, ['3 15']);
+	const { binary, selectors } = check(program(''), true, ['3 15']);
 	assert.equal(binary[selectors[0]+8], OP.MOVE, 'cache the selector result');
 	assert.equal(binary[selectors[0]+16], OP.CONST, 'clear the first-read marker');
-	check(program('key="b";'), 38, true, ['5 9']);
+	check(program('key="b";'), true, ['5 9']);
 });
 
 test('firmware only selects the string switch extension for reachable selector 211', () => {

@@ -16,6 +16,9 @@ fn fixed_result(instruction: Instruction, constants: &[Value], version: usize) -
         0 => Rep::of(&constants[instruction.b]),
         9..=12 | 20 | 26 | 68 => Rep::Bool,
         69 => Rep::Dyn, // BOX intentionally forgets the source representation.
+        72 if version == numeric::VERSION && instruction.b < Rep::RECORD
+            && matches!(constants.get(instruction.b), Some(Value::RecordLayout(_))) =>
+            Rep::Record(instruction.b as u16),
         73 => field_rep(instruction, version), // The successful read already checked the exact kind.
         17 | 24 | 25 | 32 => Rep::String,
         30 | 31 | 48 | 49 | 52 | 53 | 84 => Rep::Number,
@@ -165,12 +168,12 @@ fn check_registers(function: &Function, facts: &[Rep], version: usize) -> Result
     // initializer can still construct an ordinary data object without coercion.
     for (pc, op) in function.code.iter().enumerate() {
         if version == numeric::VERSION && !numeric::compatible(*op, facts) {
-            return Err(format!("UVM39 numeric operand mismatch in {} at {pc}", function.name));
+            return Err(format!("UVM40 numeric operand mismatch in {} at {pc}", function.name));
         }
         let valid = match op.opcode {
-            72 => matches!(facts[op.c & 0xffff], Rep::Dyn | Rep::Null | Rep::Undefined),
+            72 => matches!(facts[op.c & 0xffff], Rep::Dyn | Rep::Record(_) | Rep::Null | Rep::Undefined),
             73 | 74 => {
-                facts[op.b] == Rep::Dyn
+                facts[op.b].managed()
                     && (op.opcode == 73 || op.c >> 16 == 13 || facts[op.a] == Rep::Dyn || facts[op.a] == field_rep(*op, version))
             }
             _ => continue,
@@ -346,7 +349,7 @@ fn derive_signatures(
             for op in &function.code {
                 match op.opcode {
                     33 if !opaque[op.b] => {
-                        let args = arguments(op.c, function.registers).unwrap();
+                        let args = arguments(op.window_operand(), function.registers).unwrap();
                         for (slot, arg) in next[op.b].inputs.iter_mut().zip(args) {
                             observe(slot, reps[arg]);
                         }
@@ -384,6 +387,13 @@ pub(crate) fn verify_program(
                 "UVM{version} signature mismatch in {} (function {id})",
                 function.name
             ));
+        }
+        for op in &function.code {
+            if op.discards_result() && !matches!(signatures[op.b].result,
+                Rep::Number | Rep::Primitive(_) | Rep::Bool | Rep::Null | Rep::Undefined)
+            {
+                return Err(format!("UVM{version} discarded CALL requires immediate result in {}", function.name));
+            }
         }
         let facts = derive_registers(function, constants, &signatures[id].inputs, &signatures, version)?;
         check_registers(function, &facts, version)?;

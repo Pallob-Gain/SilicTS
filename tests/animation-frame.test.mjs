@@ -1,6 +1,7 @@
 // SilicTS UVM35 animation frames: request order, one batch per frame,
 // cancellation, microtasks, older-package rejection and LLVM AOT parity.
 // Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
@@ -65,7 +66,7 @@ function workspace(body) {
 
 test('animation frames run in request order, one batch per frame', () => {
 	workspace((directory, input, binary) => {
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMZ');
+		assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 		assert.deepEqual(logs(runtime, [input]), expected);
 	});
 });

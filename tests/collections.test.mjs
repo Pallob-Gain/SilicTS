@@ -7,10 +7,9 @@ import {dirname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
-import {crc32} from '../compiler/bytecode.mjs';
 import {collectionCases} from './collection-fixtures.mjs';
-import {OP} from '../compiler/opcodes.mjs';
-import {instructionOffset,packageSections,patchInstruction} from './package-sections.mjs';
+import {CURRENT_PACKAGE_MAGIC,CURRENT_PACKAGE_VERSION,OP} from '../compiler/opcodes.mjs';
+import {instructionOffset,patchInstruction} from './package-sections.mjs';
 import { decodeOutput, replyLines } from '../tools/protocol.mjs';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..'),output=join(root,'out');
 const runtime=join(process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target'),'debug',process.platform==='win32'?'uvm-runtime.exe':'uvm-runtime');
@@ -22,7 +21,7 @@ for(const fixture of collectionCases)test(fixture.name,async()=>{
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
 	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding: 'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
-	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),Math.max(26,fixture.version));
+	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
 	const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 	const logs=[];let pending='',stderr='',complete=false;
@@ -39,23 +38,23 @@ for(const fixture of collectionCases)test(fixture.name,async()=>{
 });
 test('unsupported iterator protocols and untrusted collection methods fail explicitly',()=>{
 	for(const [source,reason] of [
-		[`const values=new Map<string,number>();const get=values.get;get('key');`,/method cannot be extracted/],
+		[`const values=new Map<string,i32>();const get=values.get;get('key');`,/method cannot be extracted/],
 		[`const iterator=[1,2].values();iterator.return?.();`,/Built-in iterators support next/],
 	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),reason,source);
 });
 
 test('iterable covariance is limited to compatible readonly results and safe iteration protocols',()=>{
 	for(const [source,reason] of [
-		[`const m=new Map<string,string>();new Map<string,number>(m);`,/not assignable/],
-		[`const m=new Map<string,u8>();new Map<string,number>(m);`,/Argument:.*not assignable|native numeric kinds/],
-		[`new Set<number>(new Set<string>());`,/not assignable/],
-		[`const m={ [Symbol.iterator](){return {next():IteratorResult<[string,number]>{return {done:false,value:['key',1]};},
-			return(x:number){return {done:true};}};}};new Map<string,number>(m);`,/Argument:.*not assignable|iterator return/],
-		[`const pair={get 0(){return 'k';},get 1(){return 3;}};new Map<string,number>([pair]);`,/not assignable/],
-		[`const a:IteratorYieldResult<readonly [string,number]>={value:['k',2]};
-			const b:IteratorYieldResult<[string,number]>=a;`,/readonly.*mutable/],
-		[`interface Box<T>{value:T}const mutable:Box<[string,number]>={value:['k',1]};
-			const wide:Box<readonly [string,number]>=mutable;`,/mutable|invariant/],
+		[`const m=new Map<string,string>();new Map<string,i32>(m);`,/not assignable/],
+		[`const m=new Map<string,u8>();new Map<string,i32>(m);`,/Argument:.*not assignable|native numeric kinds/],
+		[`new Set<i32>(new Set<string>());`,/not assignable/],
+		[`const m={ [Symbol.iterator](){return {next():IteratorResult<[string,i32]>{return {done:false,value:['key',1]};},
+			return(x:i32){return {done:true};}};}};new Map<string,i32>(m);`,/Argument:.*not assignable|iterator return/],
+		[`const pair={get 0(){return 'k';},get 1(){return 3;}};new Map<string,i32>([pair]);`,/not assignable/],
+		[`const a:IteratorYieldResult<readonly [string,i32]>={value:['k',2]};
+			const b:IteratorYieldResult<[string,i32]>=a;`,/readonly.*mutable/],
+		[`interface Box<T>{value:T}const mutable:Box<[string,i32]>={value:['k',1]};
+			const wide:Box<readonly [string,i32]>=mutable;`,/mutable|invariant/],
 	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),reason,source);
 });
 
@@ -63,11 +62,11 @@ test('strict source rejects sparse arrays, prototype mutation, method replacemen
 	for(const [source,reason] of [
 		[`const values=[1,,3];`,/Sparse array/],
 		[`const values=[1,2];values.length=5;`,/length may only shrink/],
-		[`const values=[1];function* replacement():Generator<number>{yield 4;}values[Symbol.iterator]=replacement;`,/Cannot replace/],
+		[`const values=[1];function* replacement():Generator<i32>{yield 4;}values[Symbol.iterator]=replacement;`,/Cannot replace/],
 		[`const object=Object.create({x:1});`,/not assignable.*null/],
 		[`Object.setPrototypeOf({},{x:1});`,/setPrototypeOf.*does not exist/],
 		[`const object={b:1};delete object.b;`,/must be optional/],
-		[`const map=new Map<string,number>();console.log(map.clear()===undefined);`,/void result/],
+		[`const map=new Map<string,i32>();console.log(map.clear()===undefined);`,/void result/],
 	])assert.throws(()=>compileSource(source,{fileName:join(temporary,'main.ts')}),reason,source);
 });
 
@@ -80,14 +79,14 @@ test('unused collection helpers preserve older package selection and collection 
 	for(const effect of [`const values=new Set([value]);return values.size;`,`for(const item of [value])return item;return 0;`]) {
 		const screen=`import {View,Text,render,state} from '@silicts/ui';import {createDisplay} from '@silicts/display';
 			const count=state(1);const display=createDisplay({driver:'virtual',width:320,height:240});
-			function effect(value:number):number{${effect}}function middle(value:number):number{return effect(value);}
+			function effect(value:i32):i32{${effect}}function middle(value:i32):i32{return effect(value);}
 			function Screen(){return <View><Text>{middle(count.value)}</Text></View>;}render(Screen,{display});`;
 		assert.throws(()=>compileSource(screen,{fileName:join(temporary,'main.tsx')}),/Reactive bindings.*(effect|helper|object|mutable|collection)/i);
 	}
 });
 
 test('Map and Set validate callbacks even when empty and retain fatal operand policy',()=>{
-	for(const constructor of ['new Map<number,number>()','new Map([[1,2]])','new Set<number>()','new Set([1])']) {
+	for(const constructor of ['new Map<i32,i32>()','new Map([[1,2]])','new Set<i32>()','new Set([1])']) {
 		const fileName=join(temporary,'main.ts');
 		assert.throws(()=>compileSource(`${constructor}.forEach(123);`,{fileName}),/not assignable|callback/);
 		// Feed an invalid operand through a checked package to exercise runtime validation
@@ -108,25 +107,23 @@ test('Map and Set validate callbacks even when empty and retain fatal operand po
 
 test('collection instructions cannot be loaded by changing only the package version header',()=>{
 	const binary=compileSource(`const values=new Map([['key',1]]);console.log(values.get('key'));`,{fileName:join(temporary,'main.ts')});
-	assert.equal(binary.toString('ascii',0,4),'UVMQ');
-	const legacyEnd=packageSections(binary).resources;
+	assert.equal(binary.toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);
 	binary.write('UVMD',0,'ascii');binary.writeUInt16LE(13,4);binary.writeUInt16LE(13,6);
 	const file=join(temporary,'downgraded.uvm');writeFileSync(file,binary);
 	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
-	assert.equal(result.status,1,result.stderr||result.stdout);assert.match(result.stderr,/trailing payload bytes/i);
-	// Remove newer sections too, so validation reaches the version-gated collection opcode.
-	const legacy=Buffer.from(binary.subarray(0,legacyEnd));
-	legacy.writeUInt32LE(legacy.length-16,8);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);
-	writeFileSync(file,legacy);
+	assert.equal(result.status,1,result.stderr||result.stdout);assert.match(result.stderr,/invalid package magic/i);
+	// Even with the current magic, the obsolete version and ABI must be rejected.
+	binary.write(CURRENT_PACKAGE_MAGIC,0,'ascii');
+	writeFileSync(file,binary);
 	const checked=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});
-	assert.equal(checked.status,1,checked.stderr||checked.stdout);assert.match(checked.stderr,/invalid instruction|collection.*(?:UVM14|version 14)/i);
+	assert.equal(checked.status,1,checked.stderr||checked.stdout);assert.match(checked.stderr,/unsupported package version or native ABI/i);
 });
 
 test('imported aliases and namespace reads share one named function identity',()=>{
 	const source=`import original,{key as alias,aliasKey} from './key';import * as namespace from './key';
 		function getter(){return namespace.key;}class Holder{get(){return namespace.key;}}
-		const map=new Map<()=>number,number>([[original,1]]);console.log(original===alias,alias===aliasKey,map.has(namespace.key),map.has(getter()),map.has(new Holder().get()));`;
-	const module=`let value=4;export default function key():number;export default function key(){return value;}export {key,key as aliasKey};`;
+		const map=new Map<()=>i32,i32>([[original,1]]);console.log(original===alias,alias===aliasKey,map.has(namespace.key),map.has(getter()),map.has(new Holder().get()));`;
+	const module=`let value=4;export default function key():i32;export default function key(){return value;}export {key,key as aliasKey};`;
 	const fileName=join(temporary,'main.ts'),binary=compileSource(source,{fileName,files:{'key.ts':module}}),file=join(temporary,'aliases.uvm');writeFileSync(file,binary);
 	writeFileSync(join(temporary,'key.mjs'),ts.transpileModule(module,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
 	writeFileSync(join(temporary,'aliases.mjs'),ts.transpileModule(source.replaceAll("'./key'","'./key.mjs'"),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText);
@@ -138,7 +135,7 @@ test('imported aliases and namespace reads share one named function identity',()
 test('collection brand checks remain pure inside reactive helper expressions',()=>{
 	const source=`import {View,Text,render,state} from '@silicts/ui';import {createDisplay} from '@silicts/display';
 		const count=state(1);const display=createDisplay({driver:'virtual',width:320,height:240});
-		function label(value:number|Map<string,number>|Set<number>):string{return value instanceof Map?'map':value instanceof Set?'set':'scalar';}
+		function label(value:i32|Map<string,i32>|Set<i32>):string{return value instanceof Map?'map':value instanceof Set?'set':'scalar';}
 		function Screen(){return <View><Text>{label(count.value)}</Text></View>;}render(Screen,{display});`;
 	const file=join(temporary,'pure-brands.uvm');writeFileSync(file,compileSource(source,{fileName:join(temporary,'main.tsx')}));
 	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'quit\n',encoding:'latin1',timeout:10000});assert.equal(result.status,0,result.stderr||result.stdout);

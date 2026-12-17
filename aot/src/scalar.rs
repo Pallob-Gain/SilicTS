@@ -16,6 +16,7 @@ mod flow;
 mod indexes;
 mod lookup;
 mod cursor;
+mod cursor_words;
 mod polls;
 mod spills;
 mod stack_pair;
@@ -45,7 +46,7 @@ fn guarded_index_read(opcode: u8, b: usize) -> bool {
 }
 
 fn optional_index_read(opcode: u8, b: usize) -> bool {
-    opcode == 83 || (opcode == 55 && b == 161)
+    opcode == 83 || (opcode == 55 && matches!(b, 161 | 226..=235))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +104,7 @@ fn verified_kind(function: &Function, register: usize) -> Option<Kind> {
     Some(rep_kind(usize::from(tag)))
 }
 
-// UVM39's dedicated clock opcodes return an exact i64. The SDK's
+// UVM40's dedicated clock opcodes return an exact i64. The SDK's
 // zero-argument native import retains its documented binary64 result.
 fn clock_kind(function: &Function, opcode: u8) -> Kind {
     if function.bindings.machine_numbers && matches!(opcode, 48 | 49) {
@@ -113,7 +114,7 @@ fn clock_kind(function: &Function, opcode: u8) -> Kind {
     }
 }
 
-// UVM39 encodes f64 as zero, which is not a legal primitive width.
+// UVM40 encodes f64 as zero, which is not a legal primitive width.
 fn numeric_kind(function: &Function, code: u8) -> Kind {
     if function.bindings.machine_numbers {
         machine_plan::kind(code)
@@ -122,7 +123,7 @@ fn numeric_kind(function: &Function, code: u8) -> Kind {
     }
 }
 
-// A successful UVM39 load establishes the result representation. The
+// A successful UVM40 load establishes the result representation. The
 // receiver, bounds and byte order are still checked at its original PC.
 fn machine_read_kind(opcode: u8, b: usize, c: usize) -> Option<Kind> {
     let code = match (opcode, b, c >> 16) {
@@ -216,8 +217,9 @@ impl Kernel {
     /// A child may return through several blocks since its work is already
     /// included in the caller's native counter.
     pub(crate) fn adapter_version(&self, function: &Function) -> Option<u32> {
+        let flag = if function.is_async { uvm_runtime::aot::SCALAR_ASYNC } else { 0 };
         if !self.branching {
-            return Some(uvm_runtime::aot::SCALAR_KERNEL_VERSION);
+            return Some(flag | uvm_runtime::aot::SCALAR_KERNEL_VERSION);
         }
         // Leaf adapters encode exactly one pass over their instructions.
         // Keep a larger bounded loop cost private to direct native calls.
@@ -226,7 +228,7 @@ impl Kernel {
         }
         let single_return = !function.blocks[..self.return_pc].iter()
             .any(|block| matches!(block.operation, Operation::Return { .. }));
-        single_return.then_some(uvm_runtime::aot::SCALAR_COUNTED_KERNEL_VERSION)
+        single_return.then_some(flag | uvm_runtime::aot::SCALAR_COUNTED_KERNEL_VERSION)
     }
 
     pub(crate) fn parameter_tags(&self) -> Vec<u32> {
@@ -298,9 +300,31 @@ fn share_kernel(instructions: usize, sites: usize) -> bool {
 }
 
 fn prove_kernel(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Option<Kernel> {
+    if program.functions[id].is_async { return None; }
+    prove_body(program, id, kernels)
+}
+
+// An async leaf can return a scalar through a Promise. Only the adapter
+// table is extended. Direct native calls must never treat the Promise as
+// a raw result, including inside other proven scalar bodies.
+pub(crate) fn adapters(program: &Program, direct: &[Option<Kernel>]) -> Vec<Option<Kernel>> {
+    direct.iter().enumerate().map(|(id, kernel)| {
+        let f = &program.functions[id];
+        if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && f.is_async
+            && f.handlers.is_empty() && !f.blocks.iter().any(|b| matches!(
+                b.operation, Operation::Value { opcode: 42 | 62 | 63, .. }
+            ))
+        {
+            prove_body(program, id, direct)
+        } else {
+            kernel.clone()
+        }
+    }).collect()
+}
+
+fn prove_body(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Option<Kernel> {
     let function = &program.functions[id];
-    if function.is_async
-        || function.is_generator
+    if function.is_generator
         // Only immutable closure values whose scalar tags were derived
         // from every CLOSURE producer can become adapter parameters.
         || (function.captures != 0 && (program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
@@ -2208,7 +2232,10 @@ impl Analysis {
             let pc = span[0].pc;
             let Operation::Value { opcode: 68, a: flag, b: source, c: 48 } = span[1].operation else { continue };
             let Operation::Value { opcode: 0, a: destination, b: literal, .. } = span[3].operation else { continue };
-            let Operation::Value { opcode: 70, a, b, c: tag @ (1 | 2) } = span[5].operation else { continue };
+            let Operation::Value { opcode: 70, a, b, c: tag @ (1 | 2 | 6..=14) } = span[5].operation else { continue };
+            if tag >= 6 && (!function.bindings.machine_numbers ||
+                !matches!(span[0].operation, Operation::Value { opcode: 55, b: 161 | 226..=235, .. }))
+            { continue; }
             if source == flag || source == destination || flag == destination
                 || a != destination || b != source || source < function.arity
                 || live.needs(pc + 6, source) || live.needs(pc + 6, flag)
@@ -3840,6 +3867,10 @@ pub(super) fn emit(
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
+    let reduction_windows = cursor_words::plan(function, analysis, &sites, single && !mixed_reads);
+    for (&pc, window) in &reduction_windows {
+        window.entry(out, pc);
+    }
     if !cursor_steps.is_empty() {
         out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
     }
@@ -4303,6 +4334,9 @@ pub(super) fn emit(
             }
             continue;
         }
+        if let Some(window) = reduction_windows.get(&pc) {
+            window.resume(out, pc);
+        }
         let indexed_read = indexes.get(&pc);
         if indexed_read.is_some() || direct_input.is_some() || matches!(function.blocks[pc].operation, Operation::Value { opcode: 72, .. }) {
             let dirty: Vec<_> = dirty_at[pc].iter().copied()
@@ -4313,6 +4347,9 @@ pub(super) fn emit(
             flush(out, &analysis.kinds, &dirty_at[pc], pc);
         }
         let gc_hint = polls.hint(pc);
+        if let Some(window) = reduction_windows.get(&pc) {
+            window.emit(out, pc, gc_hint);
+        }
         if let Some(step) = cursor_steps.get(&pc) {
             step.emit(out, pc, gc_hint);
         }
@@ -4561,7 +4598,8 @@ class_ready_{pc}:
                         _ => a,
                     };
                     let (name, b, c) = crate::native_operation(
-                        function, program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION, opcode, b, c,
+                        function, (program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION).then_some(program),
+                        pc, opcode, b, c,
                     ).unwrap();
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
                     staged.skip_repeat(out, pc, &next, pinned);
@@ -4659,6 +4697,13 @@ class_ready_{pc}:
                 writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
                 fast_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
                 writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)").unwrap();
+                // Preserve specialized property reload joins. A dedicated
+                // sink has no consumers on either normal or exceptional edges.
+                if function.bindings.discards(pc) && !analysis.property_reads[pc] {
+                    writeln!(out, "  %finish_{pc} = call i32 @uvm_aot_finish_call_discard(ptr %ctx, i32 %callee_result_{pc})").unwrap();
+                    unwind.status(out, pc, &format!("finish_{pc}"), block.catch, Some(&next));
+                    continue;
+                }
                 let kind = analysis.kinds[destination];
                 if produces(kind) {
                     let tag = requested(kind);
@@ -4995,6 +5040,24 @@ mod tests {
             prune_dead_scalar_temporaries(&f, &[Kind::Number; 6], &pure, &[], &mut dirty);
             assert_eq!(dirty[5], expected);
         }
+    }
+
+    #[test]
+    fn async_leaf_has_only_a_promise_adapter_and_never_a_direct_scalar_target() {
+        let mut p = leaf_program(vec![constant(0), Operation::Return { register: 0 }], 0);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].is_async = true;
+        let direct = kernels(&p);
+        assert!(direct[0].is_none());
+        let mut ir = String::new();
+        let proofs = adapters(&p, &direct);
+        let proof = proofs[0].as_ref().unwrap();
+        assert_eq!(proof.adapter_version(&p.functions[0]),
+            Some(uvm_runtime::aot::SCALAR_ASYNC | uvm_runtime::aot::SCALAR_KERNEL_VERSION));
+        emit_kernels(&mut ir, &p, &proofs, true, usize::MAX).unwrap();
+        assert!(ir.contains("@uvm_aot_scalar_adapter_0"));
+        p.functions[0].blocks[0].operation = op(42, 0, 1, 0);
+        assert!(adapters(&p, &direct)[0].is_none());
     }
 
     fn leaf_program(operations: Vec<Operation>, arity: usize) -> Program {
@@ -5784,6 +5847,59 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_endian = "little")]
+    fn machine_byte_offsets_keep_full_bounds_dynamic_order_and_trap_edges() {
+        // The trip count is independent of the byte view. A successful
+        // first read alone cannot prove any subsequent offset in range.
+        let mut p = guard_program(vec![
+            Operation::Poll, Operation::Branch { register: 1, when_false: 9 },
+            op(3, 2, 0, 0), op(3, 3, 2, 0), op(3, 4, 8, 0), op(3, 5, 9, 0),
+            op(54, 6, 76, 3 << 16 | 3), op(3, 7, 6, 0), Operation::Jump { target: 0 },
+            Operation::Return { register: 7 },
+        ], 10, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![None; 10];
+        let mut a = Analysis::plain(f);
+        for pc in [1, 4, 5, 7] { a.pure[pc] = true; }
+        for slot in [4, 8] { a.kinds[slot] = Kind::Primitive(6); }
+        for slot in [1, 5, 9] { a.kinds[slot] = Kind::Bool; }
+        a.kinds[6] = Kind::Primitive(9);
+        a.dirty_at[6].extend([4, 5]);
+        let read = |p: &Program, a: &Analysis| seq::Loops::analyze(p, &p.functions[0], a).read(6);
+        let mut code = String::new();
+        let load = read(&p, &a).unwrap();
+        load.emit(&mut code);
+        load.pin(&mut code);
+        for part in [
+            "icmp ult i32 %byte_index_6, %byte_limit_6",
+            "load i32, ptr %offset_addr_6, align 1",
+            "call i32 @llvm.bswap.i32", "select i1 %offset_little_6",
+            "bitcast i32 %offset_word_6 to float", "store i1 false, ptr %dirty_5",
+            "call ptr @uvm_aot_byte_window(ptr %ctx, i32 3,",
+            "sub i32 %offset_bytes_6, 3", "select i1 %offset_short_6, i32 0",
+        ] { assert!(code.contains(part), "{part}"); }
+        for (pc, changed) in [
+            (2, op(3, 2, 3, 0)), // receiver overwrite aliases owner
+            (5, op(3, 5, 4, 0)), // stale index input
+            (6, op(54, 6, 77, 3 << 16 | 3)), // wrong result type
+            (7, op(3, 3, 6, 0)), // clobber pinned view
+            (9, Operation::Return { register: 5 }), // order register escapes
+        ] {
+            let mut q = p.clone();
+            q.functions[0].blocks[pc].operation = changed;
+            assert!(read(&q, &a).is_none(), "{changed:?}");
+        }
+        for (slot, kind) in [(4, Kind::Primitive(5)), (5, Kind::Dynamic)] {
+            let original = a.kinds[slot];
+            a.kinds[slot] = kind;
+            assert!(read(&p, &a).is_none());
+            a.kinds[slot] = original;
+        }
+    }
+
+    #[test]
     fn machine_windows_preserve_the_list_type_check_and_f32_bits() {
         let mut p = guard_program(vec![
             Operation::Poll, op(84, 1, 0, 0), op(60, 2, 3, 6 | 13 << 8 | 1 << 16),
@@ -5846,7 +5962,7 @@ mod tests {
             p.validate().unwrap();
             p.functions[0].bindings.machine_numbers = true;
             p.functions[0].verified_tags[1] = Some(1);
-            assert!(p.validate().unwrap_err().contains("UVM39 f64 field"));
+            assert!(p.validate().unwrap_err().contains("UVM40 f64 field"));
         }
     }
 

@@ -297,7 +297,7 @@ mod tests {
         Widget {
             kind,
             parent: None,
-            text: String::new(),
+            text: Default::default(),
             style: crate::widget_records::StyleRecord::new(vec![0]).unwrap(),
             style_revision: 0,
             visible: None,

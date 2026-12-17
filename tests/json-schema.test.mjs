@@ -6,7 +6,7 @@ import { OP } from '../compiler/opcodes.mjs';
 import { VALUE } from '../compiler/library.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-const compile = (source, packageVersion = 38) =>
+const compile = (source, packageVersion = 40) =>
 	compileSourceArtifact(source, { fileName: 'schema.ts', packageVersion }).binary;
 
 // These fixtures use only string, schema and nullish constants. Check the
@@ -56,7 +56,7 @@ test('fresh JSON.parse literal records use exact slots without runtime parsers',
 		}
 		function raw() { return JSON.parse('{"first":1,"4":-0,"1":3,"text":"hello"}'); }
 		console.log(packet().id, raw() === raw());
-	`, { fileName: 'schema.ts', packageVersion: 38 });
+	`, { fileName: 'schema.ts', packageVersion: 40 });
 	for (const name of ['packet', 'raw']) {
 		const offset = instructionOffset(binary, sourceMap.functions.find(f => f.name === name).id);
 		const ops = Array.from({ length: binary.readUInt32LE(offset - 4) }, (_, i) => binary[offset + i * 8]);
@@ -77,10 +77,10 @@ test('invalid JSON, duplicate keys, extra fields and uncertain primitive convers
 		const e = JSON.parse<{x: u64}>('{"x":18446744073709551616}');
 		const f = JSON.parse<{x: i16}>('{"x":1.0}');
 		const g = JSON.parse<{x: f32}>('{"x":0.1}');
-		const h = JSON.parse<{x: number}>('{"x":1,"other":2}');
+		const h = JSON.parse<{x: f64}>('{"x":1,"other":2}');
 		const i = JSON.parse<{x: boolean}>('{"x":0}');
 		let input = '{"x":1}';
-		const j = JSON.parse<{x: number}>(input);
+		const j = JSON.parse<{x: f64}>(input);
 		const k = JSON.parse(input);
 	`);
 	assert.deepEqual(calls.map(([op]) => op), [129,129,129,209,209,209,209,209,209,209,129]);
@@ -88,20 +88,20 @@ test('invalid JSON, duplicate keys, extra fields and uncertain primitive convers
 
 test('immutable text aliases preserve fresh records without treating mutable producers as constants', () => {
 	const { binary, sourceMap } = compileSourceArtifact(`
-		interface Device {id:number;name:string;on:boolean}
+		interface Device {id:f64;name:string;on:boolean}
 		const table={text:'{"id":7,"name":"lamp","on":true}'};
 		function known(){const text=table.text; const copy=text; return JSON.parse<Device>(copy);}
 		function raw(){const x='{"n":1}'; return JSON.parse(x);}
 		const moving={text:'{"n":1}'};
 		const saved=moving;
-		function aliased(){return JSON.parse<{n:number}>(moving.text);}
+		function aliased(){return JSON.parse<{n:f64}>(moving.text);}
 		saved.text='{"n":2}';
 		let content='{"n":3}';
 		function variable(){const x=content; return JSON.parse(x);}
 		function shadowed(content:string){const x=content;return JSON.parse(x);}
-		function bad(){const broken='{"n":2,"n":3}'; return JSON.parse<{n:number}>(broken);}
+		function bad(){const broken='{"n":2,"n":3}'; return JSON.parse<{n:f64}>(broken);}
 		console.log(known(),raw(),aliased(),variable(),shadowed('null'),bad());
-	`, { fileName: 'schema.ts', packageVersion: 38 });
+	`, { fileName: 'schema.ts', packageVersion: 40 });
 	for (const [name, opcode] of Object.entries({ known: 0, raw: 0, aliased: 209, variable: 129, shadowed: 129, bad: 209 })) {
 		const start = instructionOffset(binary, sourceMap.functions.find(f => f.name === name).id);
 		const offsets = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => start + 8 * i);
@@ -115,16 +115,16 @@ test('immutable text aliases preserve fresh records without treating mutable pro
 	assert.throws(() => compile(`
 		console.log(run());
 		const input='{"n":1}';
-		function run(){return JSON.parse<{n:number}>(input);}
+		function run(){return JSON.parse<{n:f64}>(input);}
 	`), /before initialization/);
 });
 
 test('flat mixed records select slot actions and larger objects carry UTF-8 sorted dispatch', () => {
 	const {schemas: [flat, indexed]} = inspect(`
-		interface Device { id: number; name: string; on: boolean; word: u64 }
+		interface Device { id: f64; name: string; on: boolean; word: u64 }
 		const device = JSON.parse<Device>('{}');
-		type Frame = { y?: number; b: boolean; '𐀀': number; a: number;
-			'': number; c: number; z: boolean; f: number };
+		type Frame = { y?: f64; b: boolean; '𐀀': f64; a: f64;
+			'': f64; c: f64; z: boolean; f: f64 };
 		const frame = JSON.parse<Frame>('{}');
 	`);
 	assert.deepEqual(flat, [
@@ -147,9 +147,9 @@ test('flat mixed records select slot actions and larger objects carry UTF-8 sort
 });
 
 test('flat plans bound numeric runs and skip optional groups using only spare action bits', () => {
-	const required = Array.from({length: 19}, (_, i) => 'n' + i + ': number').join(';');
+	const required = Array.from({length: 19}, (_, i) => 'n' + i + ': f64').join(';');
 	const {schemas: [plan]} = inspect(`
-		interface Frame { id: boolean; a?: number; b?: boolean; ${required}; note?: number }
+		interface Frame { id: boolean; a?: f64; b?: boolean; ${required}; note?: f64 }
 		const value = JSON.parse<Frame>('{}');
 	`);
 	const actions = [];
@@ -168,9 +168,9 @@ test('flat plans bound numeric runs and skip optional groups using only spare ac
 
 test('nested required fields carry one ordered plan while pure numeric records stay packed', () => {
 	const {schemas: [nested, scalar]} = inspect(`
-		type Event = { x: string; y: number[]; z: number };
+		type Event = { x: string; y: f64[]; z: f64 };
 		const event = JSON.parse<Event>('{}');
-		const point = JSON.parse<{ x: number; y: number }>('{}');
+		const point = JSON.parse<{ x: f64; y: f64 }>('{}');
 	`);
 	assert.deepEqual(nested.slice(-21), [
 		15, 3, 0, 1, 0, 120, 0, 0, 0, 1, 0, 121, 2, 1, 0, 1, 0, 122, 1, 2, 0,
@@ -180,10 +180,10 @@ test('nested required fields carry one ordered plan while pure numeric records s
 
 test('nested optional records plan only a stable required prefix', () => {
 	const {schemas: [nested, early, flat]} = inspect(`
-		type Event = { x: string; y: number[]; z?: number };
+		type Event = { x: string; y: f64[]; z?: f64 };
 		const event = JSON.parse<Event>('{}');
-		const other = JSON.parse<{ x: number; y?: string[]; z: number }>('{}');
-		const flat = JSON.parse<{ x: number; y?: string; z: number }>('{}');
+		const other = JSON.parse<{ x: f64; y?: string[]; z: f64 }>('{}');
+		const flat = JSON.parse<{ x: f64; y?: string; z: f64 }>('{}');
 	`);
 	assert.deepEqual(nested.slice(-21), [
 		15, 3, 0, 1, 0, 120, 0, 0, 0, 1, 0, 121, 2, 1, 0, 1, 0, 122, 1, 2, 1,
@@ -199,7 +199,7 @@ test('Base64 requires the canonical SDK type and a distinct string token', () =>
 		import type { Base64 as Binary } from '@silicts/json';
 		type Link = Binary;
 		const data = JSON.parse<Link>('""');
-		interface Base64 { byte: number }
+		interface Base64 { byte: f64 }
 		const unrelated = JSON.parse<Base64>('{}');
 	`);
 	assert.deepEqual(schemas[0], [1, 0, 1, 0, 14]);
@@ -215,7 +215,7 @@ test('schema DAG keeps exact primitive widths, tuple literals and SDK dynamic no
 	const { schemas } = inspect(`
 		import type { JsonObject, JsonValue } from '@silicts/json';
 		const widths = JSON.parse<[u8, i8, u16, i16, u32, i32, u64, i64, f32, f64]>('[]');
-		const tuple = JSON.parse<readonly [number, false, 3.5, 'µ', null, number]>('[]');
+		const tuple = JSON.parse<readonly [number, false, 3.5, 'µ', null, f64]>('[]');
 		const dynamic = JSON.parse<JsonValue>('null');
 		const object = JSON.parse<JsonObject>('{}');
 		const rows = JSON.parse<Record<string, readonly number[]>>('{}');
@@ -233,8 +233,8 @@ test('schema DAG keeps exact primitive widths, tuple literals and SDK dynamic no
 test('anonymous schema sharing respects field order, optionality and primitive widths', () => {
 	const { schemas: [wire] } = inspect(`
 		const rows = JSON.parse<[
-			{ x: number; y: boolean }[], { x: number; y: boolean }[],
-			{ y: boolean; x: number }[], { x?: number; y: boolean }[],
+			{ x: f64; y: boolean }[], { x: f64; y: boolean }[],
+			{ y: boolean; x: f64 }[], { x?: f64; y: boolean }[],
 			{ x: u8; y: boolean }[]
 		]>('[]');
 	`);
@@ -248,20 +248,20 @@ test('a required null literal is a valid distinct object discriminator', () => {
 		const event = JSON.parse<Event>('{"tag":null,"next":"ok"}');
 	`));
 	assert.throws(() => compile(`
-		type Event = { tag: null; x: number } | { tag: null; y: boolean };
+		type Event = { tag: null; x: f64 } | { tag: null; y: boolean };
 		const event = JSON.parse<Event>('{}');
 	`), /one shared required field/);
 });
 
 test('unions require disjoint token kinds, distinct literals or a required discriminant', () => {
 	const { schemas } = inspect(`
-		type Result = { ok: true; value: number } | { ok: false; reason: string };
+		type Result = { ok: true; value: f64 } | { ok: false; reason: string };
 		const a = JSON.parse<Result>('{}');
 		const b = JSON.parse<'on' | 'off' | null | boolean>('null');
 	`);
 	assert.equal(schemas.length, 2);
 	assert.deepEqual(schemas[0].slice(-7), [9, 2, 0, 2, 0, 5, 0]);
-	for (const type of ['u8 | i32', 'string[] | number[]', '{ a: number } | { b: number }', "{ k?: 'x' } | { k: 'y' }"]) {
+	for (const type of ['u8 | i32', 'string[] | f64[]', '{ a: f64 } | { b: f64 }', "{ k?: 'x' } | { k: 'y' }"]) {
 		assert.throws(() => compile(`const a = JSON.parse<${type}>('{}');`), /ambiguous JSON union|one shared required field/);
 	}
 });
@@ -269,25 +269,25 @@ test('unions require disjoint token kinds, distinct literals or a required discr
 test('schemas reject non-data, recursive, unresolved and unbounded layouts', () => {
 	for (const source of [
 		"class C { x = 1 } const c = JSON.parse<C>('{}');",
-		"interface A { get key(): number } const a = JSON.parse<A>('{}');",
+		"interface A { get key(): f64 } const a = JSON.parse<A>('{}');",
 		"interface A { next?: A } const a = JSON.parse<A>('{}');",
 		"const a = JSON.parse<[number, string?]>('[]');",
 		"const a = JSON.parse<Uint8Array>('[]');",
-		"function f<T>() { return JSON.parse<T>('{}'); } f<number>();",
-		"function f<T>() { return JSON.parse<{ [K in keyof T]: T[K] }>('{}'); } f<{ x: number }>();",
+		"function f<T>() { return JSON.parse<T>('{}'); } f<f64>();",
+		"function f<T>() { return JSON.parse<{ [K in keyof T]: T[K] }>('{}'); } f<{ x: f64 }>();",
 	]) assert.throws(() => compile(source), /JSON schema at/);
 	const record = n => Array.from({ length: n }, (_, i) => 'k' + i + ': ' + i).join(', ');
 	for (const [type, error] of [
 		['{x:'.repeat(32) + 'string' + '}'.repeat(32), /nesting exceeds/],
 		['{' + record(257) + '}', /more than 256 members/],
 		['{' + record(256) + '}', /exceeds 256 nodes/],
-		["{ '" + 'x'.repeat(4097) + "': number }", /exceeds 4096 UTF-8 bytes/],
+		["{ '" + 'x'.repeat(4097) + "': f64 }", /exceeds 4096 UTF-8 bytes/],
 		["'" + 'x'.repeat(65530) + "'", /exceeds 65536 bytes/],
 	]) assert.throws(() => compile(`const a = JSON.parse<${type}>('{}');`), error);
 });
 
-test('typed JSON requires UVM38 and compile-time options, without dropping side effects', () => {
-	assert.throws(() => compile("const a = JSON.parse<number>('1');", 37), /requires UVM38/);
+test('typed JSON requires UVM40 and compile-time options, without dropping side effects', () => {
+	assert.throws(() => compile("const a = JSON.parse<f64>('1');", 37), /Package version must be 40/);
 	assert.throws(() => compile(`
 		import { decode } from '@silicts/json';
 		function mode(): 'strip' { console.log('effect'); return 'strip'; }
@@ -304,35 +304,35 @@ test('HTTP schemas stay private to nominal Request receivers and the trusted met
 	`;
 	for (const type of ['Narrow', 'Other | Request', 'Request | Other'])
 		assert.throws(() => compile(setup + `
-			async function read(r:${type}) { return await r.json<number>(); }
+			async function read(r:${type}) { return await r.json<f64>(); }
 			console.log(read(new Other()));
 		`), /Call Request.json directly/);
 	assert.throws(() => compile(setup + `
-		function read(r:Request|Other){return (r as Request).json<number>();}
+		function read(r:Request|Other){return (r as Request).json<f64>();}
 		console.log(read(new Other()));
 	`), /Unsafe type assertion/);
 	assert.throws(() => compile(setup + `
-		async function read(r:Request){const v:Narrow=r; return await v['json']<number>();}
+		async function read(r:Request){const v:Narrow=r; return await v['json']<f64>();}
 		console.log(read);
 	`), /Call Request.json directly/);
 	assert.doesNotThrow(() => compile(setup + `
 		class Sub extends Request {}
-		async function read(r:Sub|undefined){return await r?.json<number>();}
-		console.log(read, new Other().json<number>());
+		async function read(r:Sub|undefined){return await r?.json<f64>();}
+		console.log(read, new Other().json<f64>());
 	`));
 });
 
 test('HTTP body schemas use the verified decoder and a direct explicit type', () => {
 	const handler = expr => "import type {Request} from '@silicts/http'; async function read(r: Request) {" + expr + "} console.log(read);";
-	assert.throws(() => compile(handler("const bad: number = await r.json();")), /JsonValue/);
+	assert.throws(() => compile(handler("const bad: f64 = await r.json();")), /JsonValue/);
 	assert.throws(() => compile(handler("await r.json<Date>();")), /JSON schema/);
-	assert.throws(() => compile("import type {Request} from '@silicts/http'; import type {DecodeOptions} from '@silicts/json'; async function read(r:Request,opts:DecodeOptions){await r.json<number>(opts);} console.log(read);"), /literal/);
+	assert.throws(() => compile("import type {Request} from '@silicts/http'; import type {DecodeOptions} from '@silicts/json'; async function read(r:Request,opts:DecodeOptions){await r.json<f64>(opts);} console.log(read);"), /literal/);
 	for (const chain of ['r?.json', 'r.json?.']) {
 		assert.throws(() => compile(handler('await ' + chain + '<Date>();')), /JSON schema/);
-		assert.doesNotThrow(() => compile(handler('await ' + chain + '<{x:number}>();')));
+		assert.doesNotThrow(() => compile(handler('await ' + chain + '<{x:f64}>();')));
 	}
 	assert.throws(() => compile(handler("await r.json.call(r);")), /Call Request.json directly/);
-	assert.throws(() => compile(handler("await r['json']<number>();")), /Call Request.json directly/);
+	assert.throws(() => compile(handler("await r['json']<f64>();")), /Call Request.json directly/);
 	assert.throws(() => compile("import {Request} from '@silicts/http'; class Other extends Request { override async json<T>(): Promise<T> { throw new Error('no'); } }"), /Request.json is an SDK/);
-	assert.doesNotThrow(() => compile("class Other { json(): number { return 1; } } console.log(new Other().json());"));
+	assert.doesNotThrow(() => compile("class Other { json(): f64 { return 1; } } console.log(new Other().json());"));
 });

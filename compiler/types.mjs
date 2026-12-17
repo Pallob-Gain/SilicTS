@@ -1,9 +1,9 @@
-// SilicTS register representations for UVM38. Project license not selected.
-import { OP, REP, writes } from './opcodes.mjs';
-import { MACHINE_PACKAGE_VERSION, machineResult, checkMachineInputs, checkMachineOperands } from './numeric-bytecode.mjs';
+// SilicTS register representations for UVM40. Project license not selected.
+import { CALL_DISCARD, OP, REP, writes } from './opcodes.mjs';
+import { MACHINE_PACKAGE_VERSION, RECORD_REP, machineResult, checkMachineInputs, checkMachineOperands } from './numeric-bytecode.mjs';
 
 export { REP } from './opcodes.mjs';
-const UNSEEN = 255;
+const UNSEEN = RECORD_REP - 1; // outside the wire scalar and record ranges
 
 function constantRep(value) {
 	if (value === null) return REP.NULL;
@@ -62,7 +62,7 @@ function dependentResult([opcode, , b, c], reps) {
  */
 export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38) {
 	const count = Math.max(fn.registers, 1);
-	const reps = new Uint8Array(count).fill(UNSEEN);
+	const reps = new Uint16Array(count).fill(UNSEEN);
 	const dependents = new Array(count), pending = [];
 	function merge(slot, incoming) {
 		if (incoming === UNSEEN || reps[slot] === incoming || reps[slot] === REP.DYN) return;
@@ -83,8 +83,16 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 			if (binary && c !== b) (dependents[c] ??= []).push(instruction);
 		} else {
 			for (const destination of writes(instruction)) {
-				const specific = version === MACHINE_PACKAGE_VERSION ? machineResult(instruction) : undefined;
-				merge(destination, opcode === OP.CALL && results ? results[b] : specific ?? directResult(instruction, constants));
+				// Only a checked allocation seeds this descriptor. Moves and
+				// direct calls carry it through the same proof as scalar facts.
+				// BOX, opaque producers and disagreeing layouts forget it.
+				if (version === MACHINE_PACKAGE_VERSION && opcode === OP.STRUCT_NEW && b < RECORD_REP &&
+					Array.isArray(constants[b]?.recordLayout)) {
+					merge(destination, RECORD_REP | b);
+				} else {
+					const specific = version === MACHINE_PACKAGE_VERSION ? machineResult(instruction) : undefined;
+					merge(destination, opcode === OP.CALL && results ? results[b] : specific ?? directResult(instruction, constants));
+				}
 			}
 		}
 	}
@@ -171,6 +179,11 @@ function indirectEntries(program) {
 	return excluded;
 }
 
+// Dropping the result must not release a managed root early, transfer an
+// argument or change string quota. Require a proven immediate on every exit.
+export const discardableResult = rep => rep === REP.NUMBER || rep === REP.BOOL ||
+	rep === REP.NULL || rep === REP.UNDEFINED || rep >= REP.U8 && rep <= REP.F32;
+
 export function programTypes(program) {
 	const { functions, constants, packageVersion } = program;
 	if (packageVersion === MACHINE_PACKAGE_VERSION) checkMachineInputs(program);
@@ -179,13 +192,13 @@ export function programTypes(program) {
 	const handlers = functions.map(() => []);
 	for (const handler of program.handlers ?? []) handlers[handler.function].push(handler);
 	const excluded = indirectEntries(program);
-	let parameters = arity.map(n => new Uint8Array(n)), results = new Uint8Array(functions.length);
+	let parameters = arity.map(n => new Uint16Array(n)), results = new Uint16Array(functions.length);
 	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results, packageVersion);
 	// A bounded proof depth keeps host verification linear even on cyclic
 	// graphs. Round N reads only round N-1. A cycle cannot prove itself.
 	for (let round = 0; round < 4; ++round) {
-		const inputs = arity.map(n => new Uint8Array(n).fill(UNSEEN));
-		const outputs = new Uint8Array(functions.length).fill(UNSEEN);
+		const inputs = arity.map(n => new Uint16Array(n).fill(UNSEEN));
+		const outputs = new Uint16Array(functions.length).fill(UNSEEN);
 		for (const [id, fn] of functions.entries()) {
 			const reps = analyze(fn, id);
 			for (const [op, a, b, c] of fn.instructions) {
@@ -193,7 +206,8 @@ export function programTypes(program) {
 				// CLOSURE supplies the verified capture prefix. Its callers
 				// cannot choose the captures, only the arguments that follow.
 				if (op !== OP.CALL && op !== OP.CLOSURE) continue;
-				const base = c & 0xffff, target = inputs[b], count = c >>> 16;
+				const args = op === OP.CALL && packageVersion === MACHINE_PACKAGE_VERSION ? c & ~CALL_DISCARD : c;
+				const base = args & 0xffff, target = inputs[b], count = args >>> 16;
 				for (let i = 0; i < count; ++i) target[i] = mergeRep(target[i], reps[base + i]);
 			}
 		}
@@ -208,8 +222,14 @@ export function programTypes(program) {
 	const registers = functions.map(analyze);
 	// Check only the final proof. Intermediate rounds start with opaque
 	// parameters and results. A source annotation is never a wire guarantee.
-	if (packageVersion === MACHINE_PACKAGE_VERSION)
-		for (const [id, fn] of functions.entries()) checkMachineOperands(fn.instructions, registers[id], id);
+	if (packageVersion === MACHINE_PACKAGE_VERSION) {
+		for (const [id, fn] of functions.entries()) {
+			checkMachineOperands(fn.instructions, registers[id], id);
+			for (const [op, , target, window] of fn.instructions)
+				if (op === OP.CALL && (window & CALL_DISCARD) && !discardableResult(results[target]))
+					throw new Error('Discarded CALL needs an immediate return in function ' + id);
+		}
+	}
 	return { registers, parameters, results };
 }
 

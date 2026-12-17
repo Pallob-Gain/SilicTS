@@ -27,9 +27,7 @@ impl Loops {
         native_field: impl Fn(usize, usize, usize, bool) -> bool,
     ) -> Self {
         let mut result = Self::default();
-        if function.is_async
-            || function.is_generator
-            || !function.handlers.is_empty()
+        if !function.handlers.is_empty()
             || function.blocks.iter().any(|block| block.catch.is_some())
         {
             return result;
@@ -85,6 +83,16 @@ impl Loops {
                 end = end.max(next);
             }
             let region = &function.blocks[start..=end];
+            // The cache is allocated by the native entry. A resumed call
+            // starts with empty slots. A suspend point outside this merged
+            // backedge region cannot revisit it without an enclosing edge,
+            // which would itself be part of the region. Never retain even
+            // a scalar read across an await, delegation or generator yield.
+            if (function.is_async || function.is_generator) && region.iter().any(|block| {
+                matches!(block.operation, Operation::Value { opcode: 42 | 62..=64, .. })
+            }) {
+                continue;
+            }
             // Only a proven scalar kernel that cannot enter a managed
             // frame, including on its deepest path, can cross a lease.
             if region.iter().any(|block| match block.operation {

@@ -1,4 +1,4 @@
-// SilicTS UVM39 scalar binary reads. Project license not selected.
+// SilicTS UVM40 scalar binary reads. Project license not selected.
 use super::{
     element_length, encoded_length, encoding, numeric_bounds, numeric_target, view, View, WIDTHS,
 };
@@ -8,7 +8,7 @@ use crate::{primitives::Primitive, typed::numeric_bytecode::VERSION, Result, Val
 // Use exact primitive tags even for values that arrived through opaque slots.
 pub(crate) fn numeric_load(version: usize, operation: usize, args: &[&Value]) -> Result<Value> {
     if version != VERSION {
-        return Err("typed view loads require UVM39".into());
+        return Err("typed view loads require UVM40".into());
     }
     let count = match (operation, args) {
         (3, [receiver]) => element_length(receiver)?,
@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn length_offset_and_byte_length_report_i32_in_uvm39() {
+    fn length_offset_and_byte_length_report_i32_in_uvm40() {
         let mut registry = Registry::default();
         let backing = registry.allocate(16, Other::exact(0)).unwrap();
         let array = registry.view(backing, 4, 2, 3).unwrap();

@@ -27,7 +27,11 @@ pub(super) fn plan(program: &Program, f: &Function) -> Vec<Plan> {
         .collect();
     if program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
         || f.is_async || f.is_generator || !f.suspensions.is_empty()
-        || !f.blocks.iter().any(|b| operands(b.operation).is_some())
+        || !f.blocks.iter().any(|b| {
+            operands(b.operation).is_some()
+                || f.bindings.machine_numbers && matches!(b.operation,
+                    Operation::Value { opcode: 60, c, .. } if matches!(decode(c).1, 23..=25))
+        })
     {
         return plans;
     }

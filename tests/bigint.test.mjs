@@ -1,4 +1,5 @@
 // SilicTS bounded exact BigInt interpreter/native parity. No project license selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
@@ -86,7 +87,7 @@ const fixtures = [
 	` },
 ];
 for (const fixture of fixtures) test(`BigInt: ${fixture.name}`, () => {
-	const app = compile(fixture.source); assert.equal(app.binary.readUInt16LE(4), 33);
+	const app = compile(fixture.source); assert.equal(app.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	assert.deepEqual(logs(run(runtime, [app.input])), oracle(fixture.source));
 });
 // Strict programs cannot defer these type errors to the VM. Keep the
@@ -165,7 +166,7 @@ test('BigInt literals and operations are versioned and bounded during compilatio
 	const path = join(directory, 'forged-old.uvm'); writeFileSync(path, old);
 	const result = spawnSync(runtime, [path], { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'latin1', timeout: 10000 });
 	assert.notEqual(result.status, 0); assert.match(result.stderr + result.stdout, /constant|version|BigInt/i);
-	assert.ok(compile('console.log(1+2);').binary.readUInt16LE(4) < 33);
+	assert.equal(compile('console.log(1+2);').binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 });
 // Each case compiles at its original entry scope. Wrapping a register-dense
 // fixture adds closure/setup registers and can exceed the same 256-register
@@ -175,7 +176,7 @@ const nativeBatches = [...fixtures, { name:'native fixed-width comparisons', sou
 	expected:fixture.expected ?? oracle(fixture.source),
 }));
 test('BigInt native fixture batches stay within compiler register limits', () => {
-	for(const batch of nativeBatches) assert.equal(compile(batch.source).binary.readUInt16LE(4),33);
+	for(const batch of nativeBatches) assert.equal(compile(batch.source).binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
 });
 let clang, missing;try { clang = findClang(); } catch (error) { missing = error.message; }
 test('BigInt LLVM O0/O2 retains exact values, errors and instruction budgets', { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 1800000 }, async t => {

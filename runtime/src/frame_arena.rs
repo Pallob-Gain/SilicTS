@@ -216,6 +216,19 @@ impl Registers {
         self.slots
     }
 
+    /// Most async callees complete on their initial call. They can share
+    /// the owner arena with synchronous callers up to their first await.
+    /// At a true suspension only the active suffix belongs to the job.
+    pub(super) fn detach_await(&mut self) -> Result<Vec<Option<Value>>> {
+        if self.base == 0 {
+            return Ok(std::mem::take(&mut self.slots));
+        }
+        let mut frame = Vec::new();
+        frame.try_reserve_exact(self.len()).map_err(|_| "await frame allocation failed")?;
+        frame.extend(self.slots.drain(self.base..));
+        Ok(frame)
+    }
+
     pub(super) fn suspend(self) -> Vec<Option<Value>> {
         // Only a root await or yield may suspend. SavedRegisters compacts a
         // suspended frame to its live storage, excluding unused capacity.
@@ -228,7 +241,32 @@ impl Registers {
 mod tests {
     use super::*;
     #[test]
+    fn nested_async_suspension_detaches_only_child_and_preserves_owner_capacity() {
+        let mut regs = Registers::from(vec![Some(Value::Bool(true)), Some(Value::Null)]);
+        let parent = regs.enter_callback(4).unwrap().0;
+        regs[2] = Some(Value::Bool(false));
+        let inner = regs.enter_callback(2).unwrap().0;
+        regs[1] = Some(Value::Number(42.0));
+        let high_water = regs.slots.capacity();
+        let child = regs.detach_await().unwrap();
+        assert_eq!(child.len(), 2);
+        assert!(matches!(child[1], Some(Value::Number(x)) if x == 42.0));
+        regs.leave(inner);
+        assert_eq!(regs.len(), 4);
+        assert!(matches!(regs[2], Some(Value::Bool(false))));
+        let outer = regs.detach_await().unwrap();
+        regs.leave(parent);
+        assert_eq!(outer.len(), 4);
+        assert_eq!(regs.slots.capacity(), high_water);
+        assert!(matches!(regs[0], Some(Value::Bool(true))));
+        assert!(matches!(regs[1], Some(Value::Null)));
+        let root = regs.detach_await().unwrap();
+        assert_eq!(root.len(), 2);
+        assert!(regs.is_empty());
+    }
+
     #[cfg(panic = "unwind")]
+    #[test]
     fn unwind_drops_all_active_frames_even_without_explicit_leave() {
         let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -120,6 +120,7 @@ pub(crate) enum Proof {
     None,
     ShiftInRange,
     NoSignedOverflow,
+    ExactFloat { integer: u8, float: u8 },
 }
 
 /// Inputs have exact kinds, and integer division has a proven nonzero divisor.

@@ -103,7 +103,7 @@ test('encoder waveform calls reject invalid bounds and concurrent reuse without 
 		const result = execute(file);
 		assert.notEqual(result.status, 0, expression);
 		if (kind === 'f64') {
-			assert.match(result.stderr, /UVM39 register representation mismatch/);
+			assert.match(result.stderr, /UVM40 register representation mismatch/);
 			assert.equal(result.replies.length, 0);
 			continue;
 		}

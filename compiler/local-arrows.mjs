@@ -1,6 +1,6 @@
-// SilicTS UVM38 local arrow specialization. Project license not selected.
+// SilicTS UVM40 local arrow specialization. Project license not selected.
 import ts from 'typescript';
-import { isNumberAnnotation, numericRepresentation } from './numeric-representation.mjs';
+import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -34,6 +34,12 @@ export function localArrowCell(origin, declaration, owner) {
 // Substitute only a small numeric expression or one outermost write. Each
 // capture still reads the caller's live binding, including shared cells. The
 // cost limit keeps repeated call sites from duplicating a larger callback.
+function isNumberAnnotation(compiler, type) {
+	if (!type) return false;
+	const { checker } = compiler;
+	return checker.isTypeAssignableTo(checker.getTypeFromTypeNode(type), checker.getNumberType());
+}
+
 function inlineOf(compiler, declaration, calls, owner) {
 	if (calls.length > 2) return;
 	const arrow = declaration.initializer;
@@ -53,6 +59,27 @@ function inlineOf(compiler, declaration, calls, owner) {
 	}
 	if (discarded && calls.some(call => !ts.isExpressionStatement(call.parent))) return;
 	if (arrow.type && (discarded ? arrow.type.kind !== ts.SyntaxKind.VoidKeyword : !isNumberAnnotation(compiler, arrow.type))) return;
+	const { machine } = compiler, { bindings, kinds, conversions } = machine.report;
+	const argumentKinds = [];
+	for (const [i, p] of arrow.parameters.entries()) {
+		const target = bindings.get(p);
+		if (!target) return;
+		const kind = machine.kind(target);
+		if (kind < 0 || !calls.every(call => {
+			const input = call.arguments[i];
+			const converted = conversions.get(input)?.to ?? kinds.get(input);
+			return converted && machine.kind(converted) === kind;
+		})) return;
+		argumentKinds.push(kind);
+	}
+	// Inline only if the last expression already includes the declared
+	// result conversion. A conversion on the call itself still runs once.
+	if (!discarded) {
+		const value = returned ?? expression;
+		const converted = conversions.get(value)?.to ?? kinds.get(value);
+		if (!converted || calls.some(call => !kinds.has(call) ||
+			machine.kind(kinds.get(call)) !== machine.kind(converted))) return;
+	}
 	const captures = [], argumentsUsed = new Map();
 	const ownerNumber = target => target && ts.isParameter(target) && target.parent === owner &&
 		ts.isIdentifier(target.name) && isNumberAnnotation(compiler, target.type) &&
@@ -108,7 +135,7 @@ function inlineOf(compiler, declaration, calls, owner) {
 	// the updated binding, as do the assignment and prefix forms already.
 	const reread = ts.isPostfixUnaryExpression(expression) && returned;
 	if ((captures.length || parameters.size) && new Set(argumentsUsed.values()).size === parameters.size)
-		return { expression, captures, argumentsUsed, reread };
+		return { expression, captures, argumentsUsed, argumentKinds, reread };
 }
 
 // Gather same-block, inferred const aliases before inspecting references.
@@ -190,9 +217,10 @@ export function callLocalArrow(fn, node, local) {
 	// Evaluate every argument once before checking any of them. A later
 	// argument may mutate a captured binding or throw before the call.
 	for (const [index, arg] of node.arguments.entries()) {
-		if (fn.compiler.typedHeap?.numberProducer(arg)) continue;
+		const kind = local.inline.argumentKinds[index];
+		if (!kind && fn.compiler.typedHeap?.numberProducer(arg)) continue;
 		const checked = fn.register(node);
-		fn.emit(OP.UNBOX, checked, values[index], REP.NUMBER, arg);
+		fn.emit(OP.UNBOX, checked, values[index], kind ? REP.U8 + kind - 1 : REP.NUMBER, arg);
 		values[index] = checked;
 	}
 	// Reuse ordinary expression lowering (including lexical lookup and

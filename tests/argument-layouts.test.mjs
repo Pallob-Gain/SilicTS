@@ -14,11 +14,11 @@ function instructions({ binary, sourceMap }, name) {
 		return { op: binary[at], c: binary.readUInt32LE(at + 4) };
 	});
 }
-const compile = source => compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 38 });
+const compile = source => compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40 });
 const native = op => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW, OP.VALUE_OP].includes(op);
 
 test('f32 record arguments become scalar function inputs with no materialized receiver', () => {
-	const app = compileFileArtifact('tests/fixtures/argument-layouts.ts', { packageVersion: 38 });
+	const app = compileFileArtifact('tests/fixtures/argument-layouts.ts', { packageVersion: 40 });
 	const measure = instructions(app, 'measure');
 	assert.deepEqual(measure.filter(i => i.op === OP.CALL).map(i => i.c >>> 16), [2, 3]);
 	assert.ok(!measure.some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
@@ -30,8 +30,8 @@ test('f32 record arguments become scalar function inputs with no materialized re
 });
 
 const arithmetic = `
-	interface Pair { x: number; y: number }
-	function weighted(a: Pair, b: Pair, scale: number) {
+	interface Pair { x: f64; y: f64 }
+	function weighted(a: Pair, b: Pair, scale: f64) {
 		const product = a.x * b.y;
 		return (product + a.y - b.x) * scale;
 	}
@@ -55,8 +55,8 @@ test('multiple receivers, repeated aliases and reordered keys keep one scalar im
 
 test('reassignment and later argument effects observe original receiver and final field contents', async t => {
 	const source = `
-		interface Point { x:number; y:number }
-		function calc(p:Point, factor:number){ return p.x * factor + p.y; }
+		interface Point { x:f64; y:f64 }
+		function calc(p:Point, factor:f64){ return p.x * factor + p.y; }
 		function run(){
 			let p={x:1,y:2};
 			const same=p;
@@ -70,7 +70,7 @@ test('reassignment and later argument effects observe original receiver and fina
 
 test('returns, private calls and caught failures propagate real owners', async t => {
 	const source = `
-		interface Box { n: number }
+		interface Box { n: f64 }
 		function choose(a: Box,b: Box,flag: boolean) { if(flag) return a; return b; }
 		function increment(item: Box) {
 			const alias = item;
@@ -92,7 +92,7 @@ test('returns, private calls and caught failures propagate real owners', async t
 
 test('hot owned fields survive throw, alias writes, and a second direct observer', async t => {
 	const source = `
-		interface Item { n: number }
+		interface Item { n: f64 }
 		function choose(a:Item,b:Item) {
 			if (a.n === 0) throw new Error('retry');
 			return b;
@@ -116,7 +116,7 @@ test('hot owned fields survive throw, alias writes, and a second direct observer
 
 test('an open edge, accessor, dynamic key or leaked alias invalidates the whole proof', async t => {
 	const source = `
-		interface P { readonly x:number }
+		interface P { readonly x:f64 }
 		function square(p:P) { const x=p.x; return x*x; }
 		const a={x:2};
 		const b={get x(){console.log('getter'); return 4;}};
@@ -125,24 +125,24 @@ test('an open edge, accessor, dynamic key or leaked alias invalidates the whole 
 	checked(source);
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:2};', 'const a={x:2}; const escaped=[a];'));
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:2};',
-		"const a:{x:number;[k:string]:number}={x:2}; const key:string='x'; a[key]=7;"));
+		"const a:{x:f64;[k:string]:f64}={x:2}; const key:string='x'; a[key]=7;"));
 	await compareTyped(t, source, ['getter','4 16'], () => {});
 });
 
 test('private class formulas and helper aliases pass only the fields their bodies read', async t => {
 	const source = `
-		interface Metric { calc(v: number): number; readonly scale: number }
+		interface Metric { calc(v: f64): f64; readonly scale: f64 }
 		class Base {
-			constructor(public x:number, public y:number) {}
-			calc(v:number) { return this.x * v + this.y; }
+			constructor(public x:f64, public y:f64) {}
+			calc(v:f64) { return this.x * v + this.y; }
 			get scale() { return this.y; }
 		}
 		class Derived extends Base {}
-		function read(sensor:Metric, value:number) {
+		function read(sensor:Metric, value:f64) {
 			const local = sensor;
 			return local.calc(value) + local.scale;
 		}
-		function relay(sensor:Metric, n:number) { return read(sensor,n); }
+		function relay(sensor:Metric, n:f64) { return read(sensor,n); }
 		function run() {
 			const s = new Derived(2,3);
 			return relay(s,4);
@@ -167,8 +167,8 @@ test('wide owned records retain the same managed payload through borrowed return
 
 test('recursive activations at the same allocation site keep separate owners', async t => {
 	const source = `
-		interface P { x:number }
-		function inner(p:P,n:number):P {
+		interface P { x:f64 }
+		function inner(p:P,n:f64):P {
 			if (n===0) return p;
 			const alias=inner({x:5},0);
 			for (let i=0;i<2;i++){ console.log(alias.x); alias.x++; }
@@ -212,7 +212,7 @@ test('a switch branch can skip an alias initializer before creating a closure', 
 	const app = compile(`
 		console.log('start');
 		const data = {name: 'x', n: 1};
-		function use(k: number) {
+		function use(k: f64) {
 			switch (k) {
 				case 0: const alias = data; break;
 				case 1: const show = () => console.log(alias.name); show(); break;
@@ -226,8 +226,8 @@ test('a switch branch can skip an alias initializer before creating a closure', 
 
 test('flat literal assignments reuse only private identical records and preserve zero-trip loops', async t => {
 	const source = `
-		interface Packet { value: number; label: string; on: boolean }
-		function cached(n: number) {
+		interface Packet { value: f64; label: string; on: boolean }
+		function cached(n: f64) {
 			const input = '{"value":7,"label":"ok","on":true}';
 			let full = JSON.parse<Packet>(input);
 			let maybe: Packet | null = null;
@@ -237,7 +237,7 @@ test('flat literal assignments reuse only private identical records and preserve
 			}
 			return full.label + ':' + (maybe === null ? '-' : String(maybe.value));
 		}
-		function live(n: number) {
+		function live(n: f64) {
 			let full = JSON.parse<Packet>('{"value":7,"label":"ok","on":true}');
 			const first = full;
 			for (let i = 0; i < n; i++) {
@@ -246,7 +246,7 @@ test('flat literal assignments reuse only private identical records and preserve
 			}
 			console.log(first === full, first.value, full.value);
 		}
-		function changed(n: number) {
+		function changed(n: f64) {
 			let full = JSON.parse<Packet>('{"value":7,"label":"ok","on":true}');
 			for (let i = 0; i < n; i++) full = JSON.parse<Packet>('{"value":2,"label":"new","on":true}');
 			return full.value;

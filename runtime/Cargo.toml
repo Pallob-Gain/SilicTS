@@ -11,6 +11,8 @@ default = ["native-widgets", "threading", "canvas2d", "simulation"]
 # simulated encoder generators and RMT/encoder loopback wires. Firmware never
 # selects it; physical peripherals are driven by the connected hardware.
 simulation = []
+# Host reference-count cross-checks used only by the isolated D7 audit.
+ownership-audit = []
 # Compiled UVM37 control records need no JSON parser.
 native-widgets = []
 canvas2d = ["native-widgets"]
@@ -35,6 +37,7 @@ json-parse = []
 json-stringify = []
 string-switch = []
 number-lists = []
+numeric-parse = []
 reuse-scalar-block = ["packed-records"]
 reuse-list-block = ["number-lists"]
 reuse-json-block = []

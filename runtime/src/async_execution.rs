@@ -256,7 +256,7 @@ impl Machine<'_> {
 
     pub(super) fn enter_strict(&mut self, next_pc: usize) -> i32 {
         if next_pc >= self.functions[self.function_id].instruction_count {
-            return self.trap("invalid strict native continuation");
+            return self.trap(crate::typed::panic::BAD_CONTINUATION);
         }
         self.resume = next_pc;
         OK
@@ -399,7 +399,7 @@ impl Machine<'_> {
         }
         // Untaken branches and their nested calls cost nothing. Version 2
         // continues to use its compile-time charge and a zero reserved word.
-        let (charge, valid) = if kernel.version == aot::SCALAR_COUNTED_KERNEL_VERSION {
+        let (charge, valid) = if kernel.version & !aot::SCALAR_ASYNC == aot::SCALAR_COUNTED_KERNEL_VERSION {
             let valid = (1..=kernel.instructions).contains(&result.reserved);
             (if valid { result.reserved } else { 0 }, valid)
         } else {
@@ -414,7 +414,7 @@ impl Machine<'_> {
             return Some(Err(error.into()));
         }
         if status != OK || result.tag != kernel.result || !valid {
-            return Some(Err("invalid native scalar kernel result".into()));
+            return Some(Err(crate::typed::panic::BAD_KERNEL_RESULT.into()));
         }
         let value = match result.tag {
             1..=10 => primitives::Primitive::new(result.tag as u8, result.bits)
@@ -422,7 +422,7 @@ impl Machine<'_> {
                 .map_err(Into::into),
             11 => Ok(Value::Number(f64::from_bits(result.bits))),
             12 if result.bits <= 1 => Ok(Value::Bool(result.bits != 0)),
-            _ => Err("invalid native scalar kernel result".into()),
+            _ => Err(crate::typed::panic::BAD_KERNEL_RESULT.into()),
         };
         if value.is_ok() {
             self.invocation.position = caller;
@@ -518,7 +518,7 @@ impl Machine<'_> {
         force_async: bool,
     ) -> std::result::Result<Value, ExecutionError> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
-            return Err("call stack depth exceeds 32 frames".into());
+            return Err(crate::typed::panic::CALL_DEPTH.into());
         }
         #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
         if self.functions[function].is_generator {
@@ -537,7 +537,7 @@ impl Machine<'_> {
             };
             return self.generator_create(function, args);
         }
-        if !force_async && receiver.is_none() {
+        if !force_async && !self.functions[function].is_async && receiver.is_none() {
             if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
                 return result;
             }
@@ -560,12 +560,30 @@ impl Machine<'_> {
         } else {
             None
         };
-        // Synchronous callbacks cannot suspend. Lend the entire allocation
-        // to the child while keeping all caller roots in its hidden prefix.
-        // A failed contiguous reserve has consumed no inputs, so a separate
-        // allocation still works on a fragmented heap. Async frames must own
-        // their slots because they can outlive this invocation.
-        let shared = if asynchronous || self.registers.is_empty() {
+        // Reserve the observable identity and quota first. The build host
+        // admits only non-suspending, non-throwing scalar bodies here. Extra
+        // arguments could carry a managed charge, so require exact arity.
+        if let Some(promise) = &completion {
+            if target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
+                if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
+                    async_state::settle(promise, result?, false);
+                    return Ok(Value::Promise(promise.clone()));
+                }
+            }
+        }
+        // Keep the caller roots in the hidden prefix. Async callees can
+        // finish here or detach their suffix on a real suspension. A failed
+        // contiguous reserve consumes no inputs, so a separate allocation
+        // still works on a fragmented heap. Avoid reserving large known
+        // suspension frames twice. Empty masks are only a placement hint.
+        let separate = asynchronous && target.registers > 16 && match target.fixed {
+            Some(fixed) => !fixed.suspensions.is_empty(),
+            #[cfg(not(target_os = "espidf"))]
+            None => !target.suspension_masks.is_empty(),
+            #[cfg(target_os = "espidf")]
+            None => true,
+        };
+        let shared = if separate || self.registers.is_empty() {
             None
         } else {
             self.registers.enter_callback(target.registers).ok()
@@ -636,7 +654,7 @@ impl Machine<'_> {
         self.native.asynchronous.depth -= 1;
         if status == TRAP {
             self.set_failure(failed_function, failed_pc);
-            return Err(error.unwrap_or_else(|| "invalid async execution completion".into()));
+            return Err(error.unwrap_or_else(|| crate::typed::panic::BAD_ASYNC_EXECUTION.into()));
         }
         if let Some(promise) = completion {
             if status == OK {
@@ -645,10 +663,10 @@ impl Machine<'_> {
                 if let Some(ExecutionError::Thrown(value)) = error {
                     async_state::settle(&promise, value, true)
                 } else {
-                    return Err("missing async exception".into());
+                    return Err(crate::typed::panic::MISSING_ASYNC_THROW.into());
                 }
             } else if status != SUSPENDED {
-                return Err("invalid async status".into());
+                return Err(crate::typed::panic::BAD_ASYNC_STATUS.into());
             }
             Ok(Value::Promise(promise))
         } else if status == OK {
@@ -698,7 +716,7 @@ impl Machine<'_> {
                 })
             }
             async_state::Callable::Function { .. } | async_state::Callable::Scalar { .. } => {
-                let mut slot = Value::Undefined;
+                let mut slot = [const { Value::Undefined }; 2];
                 let (function, captures) = callable.function(&mut slot).unwrap();
                 let target = &self.functions[*function];
                 if target.modern_values
@@ -773,7 +791,7 @@ impl Machine<'_> {
         debug_assert!(self.registers.is_empty() && self.suspended.is_empty()
             && self.base_depth == 0 && self.completion.is_none());
         if let Value::Callable(root) = &callable {
-            let mut slot = Value::Undefined;
+            let mut slot = [const { Value::Undefined }; 2];
             if let Some((function, captures)) = root.function(&mut slot) {
                 let target = &self.functions[*function];
                 if self.compiled.is_some() && self.budget == 0 && !target.is_async
@@ -838,7 +856,7 @@ impl Machine<'_> {
     fn enter_timer_root(
         &mut self, root: &Rc<async_state::Callable>, arguments: &mut Option<Value>,
     ) -> Result<bool> {
-        let mut slot = Value::Undefined;
+        let mut slot = [const { Value::Undefined }; 2];
         let Some((function, captures)) = root.function(&mut slot) else {
             return Ok(false);
         };
@@ -1197,16 +1215,16 @@ impl Machine<'_> {
         let get = |id| register(&self.registers, id).cloned();
         let args = |window| -> Result<Vec<Value>> {
             arguments(window, self.registers.len())
-                .ok_or("invalid async argument window")?
+                .ok_or(crate::typed::panic::BAD_ASYNC_WINDOW)?
                 .map(get)
                 .collect()
         };
         let input_window = |window| -> Result<std::ops::Range<usize>> {
             let range = arguments(window, self.registers.len())
-                .ok_or("invalid async argument window")?;
+                .ok_or(crate::typed::panic::BAD_ASYNC_WINDOW)?;
             // Preserve eager failure even for surplus arguments that the callee ignores.
             if self.registers[range.clone()].iter().any(Option::is_none) {
-                return Err("uninitialized register".into());
+                return Err(crate::typed::panic::UNASSIGNED_REGISTER.into());
             }
             Ok(range)
         };
@@ -1313,7 +1331,8 @@ impl Machine<'_> {
                         let (registered, ready) = self.native.asynchronous.register_wait(&waiting);
                         (Some(waiting), registered, ready, None)
                     };
-                let mut registers = self.take_registers().suspend();
+                let mut registers = self.registers.detach_await()?;
+                self.registers.publish(&mut self.invocation);
                 self.functions[self.function_id].release_at_suspension(self.failure_pc(), &mut registers);
                 let mut upper = self.invocation.register_strings;
                 if let Some(value) = inline {
@@ -1426,7 +1445,7 @@ impl Machine<'_> {
             53 => Value::Number(date::utc(&args(c)?)?),
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
             59 => self.promise_operation(b, c)?,
-            _ => return Err("invalid async operation".into()),
+            _ => return Err(crate::typed::panic::BAD_ASYNC_OPERATION.into()),
         };
         let value = if crate::machine_numbers(self.functions) && matches!(OPCODE, 46 | 51) {
             crate::primitives::machine::result(OPCODE, b, c, value)?
@@ -2145,6 +2164,7 @@ pub(super) fn poll_with_scratch(
     }
     const TURN_LIMIT: u16 = 1024;
     let mut remaining = TURN_LIMIT;
+    let mut jobs = async_state::Microtasks::default();
     // Observe only adjacent resumed jobs in this turn. Record the identity
     // without retaining the promise, changing use counts or dereferencing it.
     #[cfg(feature = "profiling")]
@@ -2156,18 +2176,7 @@ pub(super) fn poll_with_scratch(
         remaining -= 1;
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        let ready_task = native
-            .asynchronous
-            .tasks
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| async_state::ready_order(t).map(|order| (i, order)))
-            .min_by_key(|(_, order)| *order);
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-        let ready_reaction = native.asynchronous.reaction_job();
-        #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
-        let ready_reaction: Option<(usize, (u64, u64))> = None;
-        let ready_adoption = native.asynchronous.adoption_job();
+        let job = jobs.take(&native.asynchronous);
         #[cfg(feature = "profiling")]
         let picked = AwaitStamp::start();
         #[cfg(feature = "profiling")]
@@ -2175,63 +2184,60 @@ pub(super) fn poll_with_scratch(
         // Consume this even if a reaction, adoption or timer wins instead.
         #[cfg(feature = "profiling")]
         let previous = last_completion.take();
-        if let Some((index, key)) = ready_adoption {
-            if ready_task.is_none_or(|(_, task_key)| key < task_key)
-                && ready_reaction.is_none_or(|(_, reaction_key)| key < reaction_key)
-            {
-                native.asynchronous.run_adoption(index);
-                if *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
-                    return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-                }
-                continue;
+        if let Some(async_state::Job::Adopt(index)) = job {
+            native.asynchronous.run_adoption(index);
+            if *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+                return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
             }
+            continue;
         }
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-        if let Some((index, key)) = ready_reaction {
-            if ready_task.is_none_or(|(_, task_key)| key < task_key) {
-                let reaction = native.asynchronous.reactions.remove(index).unwrap();
-                let mut machine = Machine {
-                    assets: &package.assets,
-                    functions: &package.functions,
-                    imports: &package.native_imports,
-                    constants: package.constants(),
-                    states,
-                    changed,
-                    budget,
-                    metrics,
-                    live_strings,
-                    native,
-                    function_id: 0,
-                    // The reaction only invokes its callee. No startup frame is executed.
-                    registers: Registers::default(),
-                    retained_storage: None,
-                    suspended: Vec::new(),
-                    suspended_strings: 0,
-                    dependencies: Vec::new(), // owner turns are never reactive reads
-                    returned: None,
-                    error: None,
-                    invocation: aot::Invocation::new(0, 0, 0),
-                    resume: 0,
-                    turn_jobs: 0,
-                    base_depth: 0,
-                    compiled,
-                    completion: None,
-                    #[cfg(any(not(target_os="espidf"),feature="generators"))]
-                    generator:None,
-                };
-                machine.publish_invocation();
-                machine.run_reaction(reaction, &mut job_slots).map_err(|error| {
-                    fail(error, machine.failure_function(), machine.failure_pc())
-                })?;
-                if *machine.live_strings + machine.native.retained_storage_bytes()
-                    > MAX_STRING_STORAGE_BYTES
-                {
-                    return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-                }
-                continue;
+        if let Some(async_state::Job::Reaction(index)) = job {
+            let reaction = native.asynchronous.reactions.remove(index).unwrap();
+            let mut machine = Machine {
+                assets: &package.assets,
+                functions: &package.functions,
+                imports: &package.native_imports,
+                constants: package.constants(),
+                states,
+                changed,
+                budget,
+                metrics,
+                live_strings,
+                native,
+                function_id: 0,
+                // The reaction only invokes its callee. No startup frame is executed.
+                registers: Registers::default(),
+                retained_storage: None,
+                suspended: Vec::new(),
+                suspended_strings: 0,
+                dependencies: Vec::new(), // owner turns are never reactive reads
+                returned: None,
+                error: None,
+                invocation: aot::Invocation::new(0, 0, 0),
+                resume: 0,
+                turn_jobs: 0,
+                base_depth: 0,
+                compiled,
+                completion: None,
+                #[cfg(any(not(target_os="espidf"),feature="generators"))]
+                generator:None,
+            };
+            machine.publish_invocation();
+            machine.run_reaction(reaction, &mut job_slots).map_err(|error| {
+                fail(error, machine.failure_function(), machine.failure_pc())
+            })?;
+            if *machine.live_strings + machine.native.retained_storage_bytes()
+                > MAX_STRING_STORAGE_BYTES
+            {
+                return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
             }
+            continue;
         }
-        let task_index = ready_task.map(|(i, _)| i);
+        let task_index = match job {
+            Some(async_state::Job::Resume(index)) => Some(index),
+            _ => None,
+        };
         let (function, registers, strings, pc, completion, callback) = if let Some(index) = task_index {
             let mut task = native.asynchronous.tasks.remove(index).unwrap();
             #[cfg(feature = "profiling")]
@@ -2346,7 +2352,7 @@ pub(super) fn poll_with_scratch(
                     machine
                         .error
                         .take()
-                        .unwrap_or_else(|| "invalid async completion".into()),
+                        .unwrap_or_else(|| crate::typed::panic::BAD_ASYNC_COMPLETION.into()),
                     machine.failure_function(),
                     machine.failure_pc(),
                 ));
@@ -2362,10 +2368,10 @@ pub(super) fn poll_with_scratch(
                     if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
                         async_state::settle(&completion, value, true)
                     } else {
-                        return Err(fail("missing async exception".into(), function, pc));
+                        return Err(fail(crate::typed::panic::MISSING_ASYNC_THROW.into(), function, pc));
                     }
                 } else if status != SUSPENDED {
-                    return Err(fail("invalid async status".into(), function, pc));
+                    return Err(fail(crate::typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
                 }
                 #[cfg(feature = "profiling")]
                 if task_index.is_some() && matches!(status, OK | THROWN) {

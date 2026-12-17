@@ -2,7 +2,6 @@
 export const libraryCases = [
 	{
 		name: 'objects and arrays retain identity and evaluate assignment receivers once',
-		packageHeader: 'UVMY', // Eligible scalar records carry v34 layout metadata.
 		source: `const box={value:2};const alias=box;const list=[box];
 			alias.value+=3;list.push({value:9});console.log(box===alias,list[0]===box,list.length,box.value);
 			let calls=0;function select(){calls++;return list[0];}
@@ -13,7 +12,6 @@ export const libraryCases = [
 	},
 	{
 		name:'undefined, defaults, optional access, destructuring and rest parameters',
-		packageHeader: 'UVMY',
 		source:`function choose(value:number|null|undefined=7){return value??9;}
 			function sum(first=1,...rest:number[]){let total=first;for(let i=0;i<rest.length;i++)total+=rest[i];return total;}
 			function read(options:{amount?:number}|undefined){return options?.amount??4;}
@@ -80,7 +78,6 @@ export const libraryCases = [
 	},
 	{
 		name:'object copying reads accessors explicitly and dense arrays retain undefined entries',
-		packageHeader:'UVMY', // A fresh scalar record is the source of each copy.
 		source:`let effects=0;const source={get value(){effects++;return 4;}};const target={set value(value:number){effects+=value;}};
 			console.log(Object.assign(target,{value:source.value})===target,effects);
 			const data={value:source.value};const copy={...data};data.value=11;console.log(copy.value,effects,Object.keys(copy).join(','));
@@ -120,7 +117,6 @@ export const libraryCases = [
 	},
 	{
 		name:'closure shorthand properties capture lexical parameters and imported module cells',
-		packageHeader: 'UVMY',
 		files:{'capture.ts':`export let shared=7;export function bump(){shared++;}`},
 		source:`import {shared,bump} from './capture';
 			function factory(value:number){return ()=>({value,shared});}

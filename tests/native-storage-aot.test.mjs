@@ -38,7 +38,7 @@ test('counted JavaScript views keep Number conversion, slow-path clamping and si
 		console.log(run_${v}(a_${v}.subarray(1,5)),a_${v}[0],a_${v}[4],a_${v}[5]);
 	`).join('\n');
 	await compareTyped(t, source + `
-		function fill(dst: Uint8ClampedArray, x:number) {
+		function fill(dst: Uint8ClampedArray, x:f64) {
 			for(let i=0; i<dst.length; i++) dst[i]=x;
 		}
 		const a = new Uint8ClampedArray(3);
@@ -62,11 +62,11 @@ test('counted JavaScript views keep Number conversion, slow-path clamping and si
 test('sealed scalar class initialization stores fields directly and retains previous aliases', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
 		class Point {
-			x:number; y:number; z:number;
-			constructor(x:number,y:number,z:number){this.x=x;this.y=y;this.z=z;}
+			x:f64; y:f64; z:f64;
+			constructor(x:f64,y:f64,z:f64){this.x=x;this.y=y;this.z=z;}
 		}
 		const first=new Point(12,13,14);
-		function run(count:number) {
+		function run(count:f64) {
 			let current=first;
 			for(let i=0;i<count;i++) current=new Point(i,1,2);
 			return current.x+current.y+current.z;
@@ -74,7 +74,7 @@ test('sealed scalar class initialization stores fields directly and retains prev
 		console.log(run(0),run(6),first.x);
 		const shared=new Point(1,2,3);
 		function step(){const local=shared;local.x++;return local.x;}
-		function total(n:number){return shared.x+shared.y+shared.z+n;}
+		function total(n:f64){return shared.x+shared.y+shared.z+n;}
 		function advance(){return total(step());}
 		console.log(advance(),advance(),shared.x);
 	`, ['39 8 12', '9 11 3'], ir => {
@@ -85,10 +85,10 @@ test('sealed scalar class initialization stores fields directly and retains prev
 
 test('forward scalar branches stay native on both arms and retain exact source charges', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
-		function max(a:number, b:number) {return a>b ? a : b;}
-		function choose(flag:boolean, a:number, b:number) {if(flag) return a; return b;}
-		function abs(x:number) {return x<0 ? -x : x;}
-		function cap(x:number, hi:number) {let y=x; if(x>hi) y=hi; return y;}
+		function max(a:f64, b:f64) {return a>b ? a : b;}
+		function choose(flag:boolean, a:f64, b:f64) {if(flag) return a; return b;}
+		function abs(x:f64) {return x<0 ? -x : x;}
+		function cap(x:f64, hi:f64) {let y=x; if(x>hi) y=hi; return y;}
 		console.log(max(2,1), max(1,3), choose(false,2,4), choose(true,5,0), abs(-6), abs(7), cap(4,2), cap(3,4));
 	`, ['2 3 4 5 6 7 2 3'], ir => {
 		const bodies = [...ir.matchAll(/define internal .*? @uvm_aot_scalar_kernel_\d+\(.*ptr %pending\)[^{]*\{([\s\S]*?)\n\}/g)];

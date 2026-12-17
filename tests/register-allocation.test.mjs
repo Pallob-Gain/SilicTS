@@ -118,7 +118,7 @@ test('allocated and virtual registers execute identically across catch, loops, a
 
 test('a function with more than 256 virtual registers compiles after allocation', async () => {
 	// Dynamic temporaries die at the end of each statement and share registers.
-	// Each UVM39 length is an i32 with its own scalar slot. Keep that
+	// Each UVM40 length is an i32 with its own scalar slot. Keep that
 	// operation in one helper so the stress case measures string temporaries.
 	const lines = Array.from({ length: 100 }, (_, i) => `\ttotal += label('${i}') + ':' + label(withLength(total));`);
 	const source = `function label(n: string): string { return 'n' + n; }

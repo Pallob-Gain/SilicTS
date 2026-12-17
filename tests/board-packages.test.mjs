@@ -1,4 +1,5 @@
 // SilicTS independently supplied board definitions. Project license not selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -219,7 +220,7 @@ test('policy v3 freezes quad and octal memory through binary inspection without 
 		delete description.firmware.flashSizeMiB;
 		const target = write('frozen-memory-' + (psram?.interface ?? 'none') + '.json', description);
 		const binary = compileSource('console.log(42);', { fileName: path.join(directory, 'memory.ts'), target });
-		assert.equal(binary.readUInt16LE(4), 26, 'policy v3 has its own version, independent of application features');
+		assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION, 'policy v3 has its own version, independent of application features');
 		const sections = packageSections(binary);
 		assert.equal(binary[sections.boardPolicy], 3);
 		assert.deepEqual([...binary.subarray(sections.boardPsram, sections.boardPsram + 2)],

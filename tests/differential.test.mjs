@@ -115,7 +115,7 @@ async function checkI686(t, dir, input, clang, host, runtime, expected) {
 	}
 }
 
-test('UVM38 differential execution across checked, typed and legacy lowering', { timeout: 420000 }, async t => {
+test('UVM40 differential execution across checked, typed and legacy lowering', { timeout: 420000 }, async t => {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1' || process.env.UVM_REQUIRE_I686 === '1') throw error;
@@ -125,7 +125,7 @@ test('UVM38 differential execution across checked, typed and legacy lowering', {
 	const dir = await mkdtemp(resolve('out', 'differential-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
-	await writeFile(input, compileSource(source, { fileName: 'main.ts', packageVersion: 38 }));
+	await writeFile(input, compileSource(source, { fileName: 'main.ts', packageVersion: 40 }));
 	const build = (name, options = {}) => buildAot({
 		input, clang, output: join(dir, name + (suffix || '.native')), ...options,
 	}, { build: name === 'dual', quiet: true });
@@ -153,7 +153,7 @@ test('UVM38 differential execution across checked, typed and legacy lowering', {
 			/@uvm_aot_fn_\d+_strict\(|guard_fallback:|call [^\n]*@uvm_aot_(?:enter_strict|try_get_)/);
 		assert.deepEqual(observe(fixed.output), expected.normal);
 	});
-	await t.test('ABI v8 rollback on the identical UVM38 package', async () => {
+	await t.test('ABI v8 rollback on the identical UVM40 package', async () => {
 		const legacy = await build('legacy', { legacyLowering: true });
 		assert.equal(legacy.manifest.aotAbiVersion, 8);
 		checkDual(legacy.output, expected);

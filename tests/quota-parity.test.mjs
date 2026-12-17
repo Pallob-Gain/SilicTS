@@ -54,7 +54,7 @@ test('typed allocations after unwinding fail at the same allocation and PC acros
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
 	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'quota.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'quota.ts', packageVersion: 40 });
 	await writeFile(input, binary);
 	const app = await buildAot({ input, output, clang, fixedShape: true },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });

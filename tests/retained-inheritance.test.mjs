@@ -12,7 +12,7 @@ import { instructionOffset } from './package-sections.mjs';
 
 async function check(t, source, expected, name, panic) {
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'retained.ts', packageVersion: 38,
+		fileName: 'retained.ts', packageVersion: 40,
 	});
 	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');

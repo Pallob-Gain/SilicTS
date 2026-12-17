@@ -578,7 +578,7 @@ fn llvm_verifies_all_opcode_lowerings_and_exception_paths() {
 
 // -- Integer loop versions (NG1) --------------------------------------------
 
-/// Compile TypeScript to a verified UVM39 package (typed ABI v10).
+/// Compile TypeScript to a verified UVM40 package (typed ABI v10).
 fn typed_program(name: &str, source: &str) -> Program {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let directory = std::env::temp_dir().join(format!("uvm-aot-ng1-{}", std::process::id()));

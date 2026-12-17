@@ -12,12 +12,12 @@ import { aotLoweringArgs, aotLoweringMetadata, requireCurrentPackage } from '../
 import { decodeOutput } from '../tools/protocol.mjs';
 
 test('the package encoder and compiler reject implicit legacy and mismatched program versions', () => {
-	for (const packageVersion of [1, 26, 34, 37, 38, 40]) {
-		assert.throws(() => encodePackage({ packageVersion }), /Expected a UVM39 program/);
-		assert.throws(() => compileSource('console.log(1)', { packageVersion }), /Package version must be 39/);
+	for (const packageVersion of [1, 26, 34, 37, 38, 39, 41]) {
+		assert.throws(() => encodePackage({ packageVersion }), /Expected a UVM40 program/);
+		assert.throws(() => compileSource('console.log(1)', { packageVersion }), /Package version must be 40/);
 	}
-	assert.throws(() => encodePackage({ minimumVersion: 38 }), /Expected a UVM39 program/);
-	assert.throws(() => encodePackage({ packageVersion: 39, minimumVersion: 40 }), /Expected a UVM39 program/);
+	assert.throws(() => encodePackage({ minimumVersion: 38 }), /Expected a UVM40 program/);
+	assert.throws(() => encodePackage({ packageVersion: 40, minimumVersion: 41 }), /Expected a UVM40 program/);
 });
 
 test('AOT and firmware reject stale package headers before building', async t => {
@@ -26,21 +26,21 @@ test('AOT and firmware reject stale package headers before building', async t =>
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm'), output = join(dir, 'device');
 	const current = compileSource('console.log(1);');
-	assert.equal(requireCurrentPackage(current), 39);
+	assert.equal(requireCurrentPackage(current), 40);
 	for (const field of [0, 4, 6]) {
 		const corrupt = Buffer.from(current);
 		corrupt[field] ^= 1;
-		assert.throws(() => requireCurrentPackage(corrupt), /UVM39/);
+		assert.throws(() => requireCurrentPackage(corrupt), /UVM40/);
 	}
-	assert.throws(() => requireCurrentPackage(current.subarray(0, 7)), /UVM39/);
+	assert.throws(() => requireCurrentPackage(current.subarray(0, 7)), /UVM40/);
 	const old = Buffer.from(current);
-	old.write('UVMc', 0);
-	old.writeUInt16LE(38, 4);
-	old.writeUInt16LE(38, 6);
+	old.write('UVMd', 0);
+	old.writeUInt16LE(39, 4);
+	old.writeUInt16LE(39, 6);
 	await writeFile(input, old);
-	await assert.rejects(buildAot({ input, clang: join(dir, 'missing') }, { build: false }), /UVM39.*Rebuild/);
+	await assert.rejects(buildAot({ input, clang: join(dir, 'missing') }, { build: false }), /UVM40.*Rebuild/);
 	for (const mode of ['vm', 'aot'])
-		await assert.rejects(buildFirmware({ input, mode, output }), /UVM39.*Rebuild/);
+		await assert.rejects(buildFirmware({ input, mode, output }), /UVM40.*Rebuild/);
 	await assert.rejects(access(output), { code: 'ENOENT' });
 });
 
@@ -64,14 +64,14 @@ test('legacy lowering is an explicit host switch independent of fixed dispatch',
 });
 
 test('AOT manifest matches emitted ABI, verified package version and legacy selection', () => {
-	assert.deepEqual(aotLoweringMetadata('; AOT ABI 10,', 39), { aotAbiVersion: 10, legacyLowering: false });
-	for (const version of [37, 38, 40]) {
-		assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', version, true), /Expected a UVM39 package/);
-		assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', version), /Expected a UVM39 package/);
+	assert.deepEqual(aotLoweringMetadata('; AOT ABI 10,', 40), { aotAbiVersion: 10, legacyLowering: false });
+	for (const version of [37, 38, 39, 41]) {
+		assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', version, true), /Expected a UVM40 package/);
+		assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', version), /Expected a UVM40 package/);
 	}
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 39), /Expected AOT ABI 10/);
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 39), /Expected AOT ABI 10/);
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', 39, true), /machine numbers require typed AOT/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 40), /Expected AOT ABI 10/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 40), /Expected AOT ABI 10/);
+	assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', 40, true), /machine numbers require typed AOT/);
 });
 
 test('fixed native strings preserve aliases, UTF-16 units and reset across slot reuse', { timeout: 240000 }, async t => {

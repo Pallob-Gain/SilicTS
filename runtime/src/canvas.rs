@@ -82,7 +82,7 @@ mod context {
         Mounted,
     }
     impl Operation {
-        pub fn name(self) -> &'static str {
+        pub const fn name(self) -> &'static str {
             match self {
                 Self::Acquire => "silicts.canvas.acquire",
                 Self::Command => "silicts.canvas.command",
@@ -99,13 +99,18 @@ mod context {
                 1
             }
         }
-        pub fn lookup(name: &str, version: usize) -> Option<Self> {
+        pub const fn lookup(name: &str, version: usize) -> Option<Self> {
             if version != 1 {
                 return None;
             }
-            [Self::Acquire, Self::Command, Self::Mounted, Self::StrokeLines]
-                .into_iter()
-                .find(|op| op.name() == name)
+            let operations = [Self::Acquire, Self::Command, Self::Mounted, Self::StrokeLines];
+            let mut i = 0;
+            while i < operations.len() {
+                let op = operations[i];
+                if crate::native::same_name(op.name(), name) { return Some(op); }
+                i += 1;
+            }
+            None
         }
     }
 
@@ -557,7 +562,7 @@ mod context {
             Widget {
                 kind: 16,
                 parent: Some(0),
-                text: String::new(),
+                text: Default::default(),
                 style: "{}".into(),
                 style_revision: 0,
                 visible: None,

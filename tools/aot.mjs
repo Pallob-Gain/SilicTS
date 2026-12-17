@@ -1,4 +1,5 @@
 // uVM LLVM AOT build orchestration. Project license not yet selected.
+import { selectEmitter } from './ownership-audit.mjs';
 import { existsSync } from 'node:fs';
 import { constants as fsConstants } from 'node:fs';
 import { mkdir, mkdtemp, open, lstat, realpath, readFile, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
@@ -213,7 +214,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (!triple || !/^(x86_64|aarch64)-(pc-windows-msvc|unknown-linux-gnu|apple-darwin)$/.test(triple)) throw new Error(`Unsupported native host target: ${triple}`);
 	const target = process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CARGO_TARGET_DIR) : join(root, 'target');
 	const cargoMessages=build?buildRuntime(quiet):undefined;
-	const emitter = join(target, 'release', `uvm-aot${executableSuffix}`);
+	const { emitter, ownershipAudit } = await selectEmitter(target, fastOnly);
 	const runtime = join(target, 'release', `uvm-runtime${executableSuffix}`);
 	const library = join(target, 'release', 'libuvm_runtime.rlib');
 	const cargoNativePaths = await cargoNativeLinkArgs(target,{messages:cargoMessages,quiet});
@@ -283,6 +284,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 			buildMs: { lowering: emitted - start, codegen: compiled - emitted, linking: linked - compiled } };
 		// Stage all artifacts before publication. Each file is replaced atomically;
 		// the optional IR/manifest/executable set is not a filesystem transaction.
+		if (ownershipAudit) manifest.ownershipAudit = ownershipAudit;
 		await writeFile(join(scratch, 'manifest.json'), JSON.stringify(manifest, null, '\t') + '\n');
 		if (options.emitIr) await rename(ir, resolve(options.emitIr));
 		if (options.loopReport) await rename(loops, resolve(options.loopReport));

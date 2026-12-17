@@ -1,4 +1,5 @@
 // SilicTS compiled audio SDK conformance. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
@@ -45,7 +46,7 @@ test('audio links only reachable operations and preserves opaque handles', () =>
  for (const unused of [`import {open} from '@silicts/audio';console.log('plain');`, `import {open} from '@silicts/audio';async function unused(){await open();}console.log('plain');`]) {
   const binary=compileSource(unused,options);
   assert.equal(binary.includes(Buffer.from('silicts.audio.')),false);
-  assert.ok(binary.readUInt16LE(4)<28,'Unused audio must retain older package encoding');
+  assert.equal(binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
   assert.equal(binary.readUInt8(packageSections(binary).boardPolicy),3);
  }
  assert.throws(()=>compileSource(`import {audioRead} from '../sdk/audio/native';import type {NativeAudioHandle} from '../sdk/audio/types';await audioRead(1 as unknown as NativeAudioHandle,2,1);`,options),/a genuine sdk:audioHandle value is required/);
@@ -54,7 +55,7 @@ test('audio links only reachable operations and preserves opaque handles', () =>
 test('audio PCM buffers and device lifecycle work through compiled SDK modules',{timeout:60000},async()=>{
  const {input,binary}=await fixture(source);
  // Numeric option records select v34; audio policy/section isolation stays intact.
- assert.equal(binary.subarray(0,4).toString(),'UVMY');
+ assert.equal(binary.subarray(0,4).toString(),CURRENT_PACKAGE_MAGIC);
  const sections=packageSections(binary);
  assert.equal(binary.readUInt8(sections.boardPolicy),3);
  assert.equal(binary.readUInt16LE(sections.fonts),0);

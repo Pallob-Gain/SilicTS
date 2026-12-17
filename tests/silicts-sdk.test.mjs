@@ -1,4 +1,5 @@
 // SilicTS public SDK naming and uVM package compatibility tests. No license selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -44,7 +45,7 @@ scheduler.yield();
 console.log(enabled.value,bytes.length,bytes[0],timer.getMicroseconds()>=0);`;
 	const binary = compile(source, { target: 'uvm-esp32s3-reference' });
 	assert.deepEqual(binary, compile(legacy(source), { target: 'uvm-esp32s3-reference' }));
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.deepEqual(execute(binary).logs, ['true 3 2 true']);
 });
 
@@ -91,7 +92,7 @@ const symbols=new Uint32Array(1);symbols[0]=rmt.symbol(true,500,false,500);
 pulse.transmit(symbols);console.log(count.read());`;
 	const options = { target: 'uvm-esp32s3-reference' };
 	const binary = compile(source, options);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	assert.deepEqual(binary, compile(legacy(source), options));
 	assert.deepEqual(execute(binary).logs, ['0']);
 });
@@ -109,7 +110,7 @@ test('old and renamed native-library manifests resolve both scopes to the same d
 				version: 1, parameters: [{ name: 'value', type: 'number' }], result: { type: 'number' } }] }));
 		const source = `import {twice} from '@silicts-libs/fixture';console.log(twice(3));`;
 		const binary = compile(source);
-		assert.equal(binary.toString('ascii', 0, 4), 'UVMQ');
+		assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 		assert.deepEqual(binary, compile(legacy(source)));
 		if (expected) assert.deepEqual(binary, expected);
 		expected = binary;

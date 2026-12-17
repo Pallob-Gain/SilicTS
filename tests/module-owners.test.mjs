@@ -13,7 +13,7 @@ import { root, runtime } from './thread-fixtures.mjs';
 
 function check(t, source, expected, commands = [], files = {}) {
 	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName: 'owner.tsx', target: 'desktop', packageVersion: 38, files,
+		fileName: 'owner.tsx', target: 'desktop', packageVersion: 40, files,
 	});
 	const code = new Map();
 	for (const { id, name } of sourceMap.functions) {
@@ -49,7 +49,7 @@ test('private callbacks retain one mixed receiver across suspension, generator y
 			return () => {last.label='ready'; last.count++; return ++last.samples[0];};
 		}
 		async function tick(){shared.count++;await Promise.resolve(0);return ++shared.count;}
-		function* steps():Generator<number,void,undefined>{yield ++shared.count;yield ++shared.count;}
+		function* steps():Generator<f64,void,undefined>{yield ++shared.count;yield ++shared.count;}
 		const a=make(), b=make();
 		console.log(a(),b(),shared.label,shared.samples===samples);
 		console.log(await tick(),shared.count);
@@ -67,7 +67,7 @@ test('private callbacks retain one mixed receiver across suspension, generator y
 test('only the field with an unverified value uses checked access', t => {
 	const has = check(t, `
 		const meter={value:5,ticks:0,label:'rpm'};
-		function add(n:number){meter.value+=n;meter.ticks++;return meter.value*meter.ticks;}
+		function add(n:f64){meter.value+=n;meter.ticks++;return meter.value*meter.ticks;}
 		console.log(add(5),add(4),meter.value,meter.ticks);
 	`, ['10 28 14 2']);
 	assert.equal(has(OP.CELL).length, 0);
@@ -77,7 +77,7 @@ test('only the field with an unverified value uses checked access', t => {
 
 test('module aliases keep a fresh mixed class owner and defer opaque constructor values', t => {
 	const has = check(t, `
-		class Reading {constructor(public x:number, public n:number, public title:string){}}
+		class Reading {constructor(public x:f64, public n:f64, public title:string){}}
 		function seed(){return 4;}
 		const meter=new Reading(seed(),1,'rpm'), first=meter, alias=first;
 		function tick(){const current=alias; ++current.n; return current.x+current.n;}
@@ -91,7 +91,7 @@ test('module aliases keep a fresh mixed class owner and defer opaque constructor
 
 test('module arrays keep mixed elements live across element replacement and callbacks', t => {
 	const has = check(t, `
-		class Sample {constructor(public n:number, public title:string, public bytes:number[]){}}
+		class Sample {constructor(public n:f64, public title:string, public bytes:f64[]){}}
 		const payload=[7];
 		const samples=[new Sample(1,'init',payload),new Sample(3,'two',[8])];
 		function tick(){const first=samples[0];first.n++;first.title='x';first.bytes[0]++;return first.n;}
@@ -153,9 +153,9 @@ test('a private factory keeps effects and passes immutable views through repeate
 				return {input, output, count:0};
 			}
 			const state=create();
-			function write(n:number) {state.output[0]=state.input[0]+n;}
+			function write(n:f64) {state.output[0]=state.input[0]+n;}
 			function pair(){write(1);write(1);}
-			export async function advance(n:number) {
+			export async function advance(n:f64) {
 				for(let i=0;i<n;i++){ pair();state.count++;await Promise.resolve(0); }
 				console.log(state.count);
 				return state.output[0];
@@ -202,7 +202,7 @@ test('unverified sibling writes propagate through field copies and const aliases
 			s.stable=s.stable+1;
 			console.log(s.first,s.second,s.third,s.previous,s.stable);
 		}
-		function change(i:number){
+		function change(i:f64){
 			const source=new PackedArray<u8>(1);
 			source[0]=8;
 			s.first=source[i];

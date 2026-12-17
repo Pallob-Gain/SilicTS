@@ -1,4 +1,4 @@
-// SilicTS UVM39 numeric callback adapters. Project license not yet selected.
+// SilicTS UVM40 numeric callback adapters. Project license not yet selected.
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 

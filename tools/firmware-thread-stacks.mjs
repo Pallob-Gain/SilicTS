@@ -197,7 +197,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	const checks = size('checked_arguments') + size('checked_roots');
 	const assign = size('assign') + size('assignment_slot');
 	const publish = size('publish_argument') + Math.max(size('transfer_value') + size('assignment_slot'), size('copy_owner'), assign);
-	const finish = size('finish_call') + Math.max(size('leave'), publish);
+	const finish = size('finish_call') + size('complete_frame') + Math.max(size('leave'), publish);
 	const read = operation => size('try_selected_read') + Math.max(checks, size('projection_fits'), assign, size(operation));
 	const helpers = {
 		// A value operation may allocate or throw, but has unwound before
@@ -205,6 +205,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		value_op: size('perform') + Math.max(size('value_operation'), size('json_schema')),
 		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, size('enter_window')),
 		finish_call: finish,
+		finish_call_discard: finish,
 		finish_call_scalar: size('finish_call_scalar') + finish,
 		release: size('release_slots'),
 		forward_ref: size('forward_ref') + Math.max(size('checked_roots'), size('projection_fits'), publish),

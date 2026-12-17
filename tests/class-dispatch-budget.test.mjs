@@ -16,7 +16,7 @@ test('factory dispatch shares a budget across sites and keeps the outer call whe
 		class D extends Base {}
 		class E extends Base { override id(){return 4;} }
 		class F extends Base {}
-		function make(i: number): Base {
+		function make(i: int): Base {
 			if (i===0) return new Base();
 			if (i===1) return new A();
 			if (i===2) return new B();
@@ -35,12 +35,12 @@ test('factory dispatch shares a budget across sites and keeps the outer call whe
 		`).join('')}
 		function overflow(x: Base) { return x.id() + x.read(); }
 		console.log(overflow(make(5)));
-		function smaller(i: number): Base { if (i===0) return new A(); return new C(); }
+		function smaller(i: int): Base { if (i===0) return new A(); return new C(); }
 		function independent(x: Base) { return x.id() + 1; }
 		console.log(independent(smaller(0)));
 	`;
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'dispatch-budget.ts', packageVersion: 38,
+		fileName: 'dispatch-budget.ts', packageVersion: 40,
 	});
 	function calls(name) {
 		const start = instructionOffset(binary, functions.find(fn => fn.name === name).id);

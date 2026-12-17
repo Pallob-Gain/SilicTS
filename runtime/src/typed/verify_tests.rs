@@ -4,6 +4,53 @@ use crate::tests::{function, instruction};
 use crate::{primitives::Primitive, Handler, Value};
 
 #[test]
+fn uvm40_record_provenance_crosses_direct_calls_and_rejects_forged_layouts() {
+    use crate::record_layout::{Layout, LayoutRef};
+    use Rep::{Dyn, Number, Null, Record};
+    let record = |key: &str| Value::RecordLayout(LayoutRef::new(Layout::new(vec![
+        (key.into(), 11),
+    ]).unwrap()));
+    let constants = [record("x"), record("other"), Value::Null, Value::Number(42.0),
+        Value::String("x".into())];
+    let mut caller = function(vec![
+        instruction(0, 0, 2, 0), instruction(0, 1, 3, 0),
+        instruction(72, 2, 0, 2 << 16), instruction(33, 3, 1, 1 << 16 | 2),
+        instruction(73, 4, 3, 11 << 16 | 4), instruction(16, 4, 0, 0),
+    ], 5);
+    caller.register_reps = Some(Box::new([Null, Number, Record(0), Record(0), Number]));
+    let mut echo = function(vec![instruction(3, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+    echo.arity = 1;
+    echo.register_reps = Some(Box::new([Record(0), Record(0)]));
+    let mut functions = [caller, echo];
+    let mut claims = [
+        Signature { inputs: vec![], result: Dyn },
+        Signature { inputs: vec![Record(0)], result: Record(0) },
+    ];
+    let version = super::numeric_bytecode::VERSION;
+    let check = |f: &[crate::Function], c: &[Signature]| verify_program(f, &constants, [0], c, version);
+    check(&functions, &claims).unwrap();
+    for wrong in [Dyn, Record(1), Number] {
+        claims[1].result = wrong;
+        assert!(check(&functions, &claims).unwrap_err().contains("signature mismatch"));
+        claims[1].result = Record(0);
+        functions[0].register_reps.as_mut().unwrap()[3] = wrong;
+        assert!(check(&functions, &claims).unwrap_err().contains("representation mismatch"));
+        functions[0].register_reps.as_mut().unwrap()[3] = Record(0);
+    }
+    assert!(super::numeric_bytecode::decode(version, Record(0).wire_id()).is_err());
+
+    // The join is allowed to return null. Even a self-consistent set of
+    // forged present-object claims must fail the independent register proof.
+    functions[0].code.insert(3, instruction(15, 1, 0, 5));
+    functions[0].code.insert(4, instruction(0, 2, 2, 0));
+    assert!(check(&functions, &claims).is_err());
+    functions[0].register_reps.as_mut().unwrap()[2..4].fill(Dyn);
+    functions[1].register_reps.as_mut().unwrap().fill(Dyn);
+    claims[1] = Signature { inputs: vec![Dyn], result: Dyn };
+    check(&functions, &claims).unwrap();
+}
+
+#[test]
 fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
     use super::verify_heap_features;
     use crate::{record_layout::Layout, verify_binding, verify_function_with_hardware};
@@ -599,5 +646,44 @@ fn typed_primitive_width_and_comparison_checks_are_exact() {
         f.check_register(1, &constants[0], 1).unwrap();
         let message = f.check_register(1, &Value::Number(1.0), 1).unwrap_err();
         assert!(message.contains("test@1: r1"), "{message}");
+    }
+}
+
+#[test]
+fn call_discard_needs_a_dedicated_slot_and_an_immediate_contract() {
+    use crate::{verify_function_full, CALL_DISCARD};
+    use Rep::{Dyn, Number, String as Text};
+    let version = super::numeric_bytecode::VERSION;
+    let mut caller = function(vec![
+        instruction(0, 0, 0, 0),
+        instruction(33, 1, 1, CALL_DISCARD | (1 << 16)),
+        instruction(16, 0, 0, 0),
+    ], 2);
+    let operands = |f: &crate::Function| verify_function_full(f, 1, 0, None, version, 0, &[None, Some(1)], &[]);
+    operands(&caller).unwrap();
+    caller.code[2].a = 1;
+    assert!(operands(&caller).unwrap_err().contains("discarded CALL"));
+    caller.code[2].a = 0;
+    caller.code[1].c |= 1;
+    assert!(operands(&caller).unwrap_err().contains("discarded CALL"));
+    caller.code[1].c ^= 1;
+    let mut callee = function(vec![instruction(16, 0, 0, 0)], 1);
+    callee.arity = 1;
+    for (constant, rep, valid) in [
+        (Value::Number(2.0), Number, true),
+        (Value::String("live".into()), Text, false),
+    ] {
+        caller.register_reps = Some(Box::new([rep, rep]));
+        callee.register_reps = Some(Box::new([rep]));
+        let claims = [
+            Signature { inputs: vec![], result: Dyn },
+            Signature { inputs: vec![rep], result: rep },
+        ];
+        let result = verify_program(&[caller.clone(), callee.clone()], &[constant], [0], &claims, version);
+        if valid {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().contains("discarded CALL"));
+        }
     }
 }

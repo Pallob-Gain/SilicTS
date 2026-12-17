@@ -6,7 +6,7 @@ import { compareTyped } from './typed-executors.mjs';
 test('fixed Math entries preserve results and argument order across executors', {
 	timeout: 360000,
 }, t => compareTyped(t, `
-	function calculate(x: number, text: string) {
+	function calculate(x: f64, text: string) {
 		console.log(Math.round(x - 0.5), Math.sqrt(x), Math.sign(-x), Math.imul(x, -2), Math.clz32(x));
 		console.log(Math.sin(x - 9), Math.cos(x - 9), Math.tan(x - 9), Math.log(x - 8), Math.exp(x - 9));
 		console.log(parseInt(text, 16), parseFloat(text));
@@ -21,7 +21,7 @@ test('fixed Math entries preserve results and argument order across executors', 
 test('proven unary Math handles signs, subnormals, infinities and NaNs at the operand width', {
 	timeout: 300000,
 }, t => compareTyped(t, `
-	function inspect(x: number) {
+	function inspect(x: f64) {
 		console.log(Math.abs(x), Math.sign(x), Number.isFinite(x), Number.isNaN(x));
 	}
 	function single(x: f32) {

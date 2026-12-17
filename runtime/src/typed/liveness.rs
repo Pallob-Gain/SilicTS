@@ -1,4 +1,4 @@
-// SilicTS UVM38 Rule L proof, build host only. Project license not selected.
+// SilicTS UVM40 Rule L proof, build host only. Project license not selected.
 use super::Rep;
 use crate::{
     can_throw, edge_writes, instruction_reads, set_bit, successors, Function, Package, Registers,
@@ -212,10 +212,8 @@ impl Function {
             // so its old payload is dropped only after all checks succeed.
             matches!(op.opcode, 3 | 69)
                 && op.a != op.b
-                && matches!(
-                    (reps[op.b], reps[op.a]),
-                    (Rep::String, Rep::String | Rep::Dyn) | (Rep::Dyn, Rep::Dyn)
-                )
+                && (matches!((reps[op.b], reps[op.a]), (Rep::String, Rep::String | Rep::Dyn))
+                    || reps[op.b].managed() && reps[op.a].managed())
         };
         if !self.code.iter().any(candidate) {
             return;
@@ -257,7 +255,7 @@ impl Function {
     pub(crate) fn move_operand(&self, pc: usize) -> usize {
         if let (Some(reps), Some(op)) = (&self.register_reps, self.code.get(pc)) {
             if !self.releases.is_empty() && matches!(op.opcode, 3 | 69) && op.a != op.b
-                && reps[op.b] == Rep::Dyn && reps[op.a] == Rep::Dyn {
+                && reps[op.b].managed() && reps[op.a].managed() {
                 let start = self.releases.partition_point(|row| row.pc as usize <= pc);
                 if self.releases[start..].iter().take_while(|row| row.pc as usize == pc + 1)
                     .any(|row| row.first as usize == op.b / 32 * 32 && row.dead & (1 << (op.b % 32)) != 0)
@@ -275,7 +273,7 @@ impl Function {
         }
         match self.register_reps.as_ref().unwrap()[self.code[pc].b] {
             Rep::String => crate::aot::MOVE_LAST_STRING,
-            Rep::Dyn => crate::aot::MOVE_LAST_LEAF,
+            rep if rep.managed() => crate::aot::MOVE_LAST_LEAF,
             _ => 0,
         }
     }
@@ -313,7 +311,7 @@ impl<'a> Proof<'a> {
         let mut references = EMPTY;
         let reps = f.register_reps.as_ref().expect("verified typed function");
         for (i, rep) in reps.iter().enumerate() {
-            if matches!(rep, Rep::Dyn | Rep::String) {
+            if rep.managed() || *rep == Rep::String {
                 set_bit(&mut references, i);
             }
         }
@@ -324,6 +322,60 @@ impl<'a> Proof<'a> {
             before,
             references,
         }
+    }
+
+    // Host diagnostic only. A temporary copy whose sole consumer is a
+    // read of its receiver can potentially borrow that receiver. Prove a
+    // single-entry straight-line interval, a distinct still-live root, and
+    // death of the copy after the read. No user code, suspension, cleanup
+    // edge or poll can interpose. A future lowering still has to discharge
+    // any previous destination payload and preserve the virtual byte charge.
+    fn borrow_candidates(&self, mut visit: impl FnMut(usize, usize) -> io::Result<()>) -> io::Result<()> {
+        let f = self.f;
+        let contains = |bits: &Registers, reg: usize| bits[reg / 64] & (1 << (reg % 64)) != 0;
+        let mut incoming = vec![0u8; f.code.len()];
+        for (pc, &active) in self.reachable.iter().enumerate() {
+            if !active { continue; }
+            for next in successors(f, pc).into_iter().flatten() {
+                incoming[next] = incoming[next].saturating_add(1);
+            }
+        }
+        for (pc, op) in f.code.iter().enumerate() {
+            if !self.reachable[pc] || op.opcode != 3 || op.a == op.b
+                || !contains(&self.references, op.b) || !contains(&self.references, op.a)
+                || f.move_operand(pc) != 0
+            {
+                continue;
+            }
+            // Only cross scalar argument setup. Limit work even for a
+            // hostile program containing long stretches of setup code.
+            for read in pc + 1..(pc + 10).min(f.code.len()) {
+                let use_op = &f.code[read];
+                let scalar_field = use_op.opcode == 73 && (1..=12).contains(&((use_op.c >> 16) & 255));
+                if incoming[read] != 1 || use_op.a == op.a && !scalar_field || use_op.a == op.b
+                    || can_throw(use_op) && f.handler_at[read].is_some()
+                {
+                    break;
+                }
+                match use_op.opcode {
+                    0 | 3 if !contains(&self.references, use_op.a)
+                        && (use_op.opcode == 0 || use_op.b != op.a) => continue,
+                    68 | 73 | 81 | 83 if use_op.b == op.a => {}
+                    84 if use_op.c == 0 && use_op.b == op.a => {} // length only
+                    54 if matches!(use_op.b, 3..=5 | 58..=80) && use_op.c & 0xffff == op.a => {}
+                    _ => break,
+                }
+                let after = &self.before[read + 1];
+                if (scalar_field || !contains(&self.references, use_op.a)) && contains(after, op.b)
+                    && (use_op.a == op.a || !contains(after, op.a))
+                    && instruction_reads(use_op, f.registers).filter(|&r| r == op.a).count() == 1
+                {
+                    visit(pc, read)?;
+                }
+                break;
+            }
+        }
+        Ok(())
     }
 
     // Rows are post-write kills, so reusing an input as a live destination
@@ -385,6 +437,25 @@ impl<'a> Proof<'a> {
 }
 
 impl Package {
+    /// Potential receiver loans from verified liveness, never instructions
+    /// to remove ownership. The AOT pass must discharge physical-lifetime
+    /// obligations independently after all register and transfer choices.
+    pub fn aot_borrow_candidates(&self, function: usize) -> Vec<(usize, usize)> {
+        let Some(f) = self.functions.get(function) else { return Vec::new() };
+        if !matches!(self.identity, crate::aot::Identity::Checked(_, true)) || f.code.is_empty()
+            || f.code.len() > 4096 || f.register_reps.is_none() || f.is_async || f.is_generator
+            || !f.handlers.is_empty() || !f.code.windows(2).any(|w| w[0].opcode == 3 && w[1].opcode == 73)
+        {
+            return Vec::new();
+        }
+        let mut sites = Vec::new();
+        Proof::compute(f).borrow_candidates(|pc, read| {
+            if read == pc + 1 && f.code[read].opcode == 73 { sites.push((pc, read)); }
+            Ok(())
+        }).expect("collecting borrow sites without IO");
+        sites
+    }
+
     pub fn aot_releases(&self, function: usize) -> &[crate::aot::SuspendMask] {
         self.functions.get(function).map_or(&[], |f| &f.releases)
     }
@@ -405,7 +476,7 @@ impl Package {
         self.aot_move_operand(function, pc) == crate::aot::MOVE_LAST_STRING
     }
 
-    /// Write a read-only Rule L diagnostic from checked, full UVM38 bytecode.
+    /// Write a read-only Rule L diagnostic from checked, full UVM40 bytecode.
     /// Execution coalesces edge deaths at successor entries.
     pub fn describe_lifetimes(&self, mut output: impl Write) -> io::Result<()> {
         if !matches!(self.identity, crate::aot::Identity::Checked(_, true))
@@ -413,7 +484,7 @@ impl Package {
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "lifetime analysis requires a verified full UVM38 package",
+                "lifetime analysis requires a verified full UVM40 package",
             ));
         }
         output.write_all(br#"{"version":1,"active":false,"allocationOwners":true,"functions":["#)?;
@@ -439,9 +510,18 @@ impl Package {
                     separator = ",";
                 }
             }
+            let proof = Proof::compute(function);
+            output.write_all(br#"],"borrowCandidates":["#)?;
+            let mut separator = "";
+            proof.borrow_candidates(|pc, read| {
+                let op = &function.code[pc];
+                write!(output, r#"{separator}{{"pc":{pc},"read":{read},"owner":{},"copy":{}}}"#, op.b, op.a)?;
+                separator = ",";
+                Ok(())
+            })?;
             output.write_all(br#"],"rows":["#)?;
             let mut first = true;
-            Proof::compute(function).rows(|pc, point, mask| {
+            proof.rows(|pc, point, mask| {
                 if !first {
                     output.write_all(b",")?;
                 }
@@ -919,6 +999,32 @@ mod tests {
             f.prepare_final_moves();
             assert_eq!(f.transfers_string(0), catch_register != 0 && result != 0);
         }
+    }
+
+    #[test]
+    fn borrow_report_requires_one_reader_and_a_live_owner_in_one_block() {
+        fn candidates(code: Vec<crate::Instruction>) -> Vec<(usize, usize)> {
+            let mut f = fixture(function(code, 4), 1);
+            f.register_reps = Some(Box::new([Rep::Dyn, Rep::Dyn, Rep::Bool, Rep::Bool]));
+            let mut found = Vec::new();
+            Proof::compute(&f).borrow_candidates(|pc, read| {
+                found.push((pc, read));
+                Ok(())
+            }).unwrap();
+            assert!(f.final_moves.is_empty() && f.releases.is_empty());
+            found
+        }
+
+        let copy = || op(3, 1, 0, 0);
+        let inspect = || op(68, 2, 1, 1 << 2);
+        let finish = || op(16, 0, 0, 0);
+        assert_eq!(candidates(vec![copy(), inspect(), finish()]), [(0, 1)]);
+        assert_eq!(candidates(vec![copy(), op(0, 3, 0, 0), inspect(), finish()]), [(0, 2)]);
+        assert!(candidates(vec![copy(), inspect(), inspect(), finish()]).is_empty());
+        assert!(candidates(vec![copy(), inspect(), op(16, 2, 0, 0)]).is_empty());
+        assert!(candidates(vec![copy(), op(0, 0, 0, 0), inspect(), finish()]).is_empty());
+        assert!(candidates(vec![copy(), op(65, 0, 0, 0), inspect(), finish()]).is_empty());
+        assert!(candidates(vec![copy(), op(15, 0, 0, 3), copy(), inspect(), finish()]).is_empty());
     }
 
     #[test]

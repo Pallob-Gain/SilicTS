@@ -108,8 +108,8 @@ pub(crate) fn add_into(
     };
     let x = source(a)?;
     let y = source(b)?;
-    let left = x.or(slot.as_ref()).ok_or("uninitialized register")?;
-    let right = y.or(slot.as_ref()).ok_or("uninitialized register")?;
+    let left = x.or(slot.as_ref()).ok_or(crate::typed::panic::UNASSIGNED_REGISTER)?;
+    let right = y.or(slot.as_ref()).ok_or(crate::typed::panic::UNASSIGNED_REGISTER)?;
     let mut buf = [0; 24];
     // At most one conversion. Keep it independent from all register
     // borrows so it never needs repeating after the output is validated.

@@ -160,6 +160,9 @@ pub struct RawScalar {
 pub type ScalarFunction = unsafe extern "C" fn(*const RawScalar, *mut RawScalar) -> i32;
 pub const SCALAR_KERNEL_VERSION: u32 = 2;
 pub const SCALAR_COUNTED_KERNEL_VERSION: u32 = 3;
+/// Adapter-only async scalar leaf. Its caller must reserve and settle the
+/// original completion promise; it is never a synchronous scalar call.
+pub const SCALAR_ASYNC: u32 = 1 << 8;
 pub const MAX_SCALAR_KERNEL_DEPTH: usize = 8;
 /// A size-limited native module may decline an optional adapter without effects.
 pub const SCALAR_DECLINED: i32 = 4;
@@ -389,6 +392,7 @@ pub use super::typed::decode::{Action as FixedJsonAction, linked_json::{FixedJso
 pub enum FixedJsonSchema {}
 
 pub use super::fixed_constants::FixedConstants;
+pub use super::fixed_metadata::FixedMetadata;
 pub use super::text::{FixedImage, FixedString};
 
 /// Magic of a stripped fixed-execution image. It is not a `.uvm` magic, so no
@@ -817,8 +821,12 @@ impl CompiledProgram {
                 continue;
             };
             let count = kernel.instructions as usize;
-            if !matches!(kernel.version, SCALAR_KERNEL_VERSION | SCALAR_COUNTED_KERNEL_VERSION)
-                || (kernel.version == SCALAR_COUNTED_KERNEL_VERSION
+            let version = kernel.version & !SCALAR_ASYNC;
+            if !matches!(version, SCALAR_KERNEL_VERSION | SCALAR_COUNTED_KERNEL_VERSION)
+                || (kernel.version & SCALAR_ASYNC != 0) != function.is_async
+                || (function.is_async && (self.features & FEATURE_TYPED == 0
+                    || function.code.iter().any(|ins| matches!(ins.opcode, 42 | 62 | 63))))
+                || (version == SCALAR_COUNTED_KERNEL_VERSION
                     && (self.features & FEATURE_TYPED == 0 || count < 2))
                 || kernel.parameters.len() != function.arity
                 || kernel
@@ -837,7 +845,6 @@ impl CompiledProgram {
                 || kernel.depth as usize > MAX_SCALAR_KERNEL_DEPTH
                 || (kernel.depth == 1 && count != kernel.return_pc as usize + 1)
                 || (kernel.depth > 1 && count <= kernel.return_pc as usize + 1)
-                || function.is_async
                 || function.is_generator
                 || (function.captures != 0 && self.features & FEATURE_TYPED == 0)
                 || function.receives_this
@@ -996,7 +1003,24 @@ impl Package {
     #[cfg(not(target_os = "espidf"))]
     pub fn aot_register_tag(&self, function: usize, register: usize) -> Option<u8> {
         let rep = *self.functions.get(function)?.register_reps.as_deref()?.get(register)?;
-        (rep != super::typed::Rep::Dyn).then(|| rep.id())
+        (!rep.managed()).then(|| rep.id())
+    }
+
+    /// Verified sink positions are separate from the ordinary AOT argument
+    /// window. The latter may use its high bits for independent loan proofs.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_discard_calls(&self, function: usize) -> Vec<usize> {
+        self.functions[function].code.iter().enumerate()
+            .filter_map(|(pc, op)| op.discards_result().then_some(pc)).collect()
+    }
+
+    /// The construction descriptor identifies a candidate slot, not a
+    /// guarantee that aliases have preserved the current physical layout.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn aot_record_layout(&self, function: usize, register: usize) -> Option<usize> {
+        let rep = *self.functions.get(function)?.register_reps.as_deref()?.get(register)?;
+        let super::typed::Rep::Record(index) = rep else { return None };
+        Some(usize::from(index))
     }
 
     /// Return true for an always-present register and false for an always-nullish
@@ -1008,7 +1032,7 @@ impl Package {
         match self.functions.get(function)?.register_reps.as_ref()?.get(register)? {
             Rep::Dyn => None,
             Rep::Null | Rep::Undefined => Some(false),
-            Rep::Number | Rep::Bool | Rep::String | Rep::Primitive(_) => Some(true),
+            Rep::Number | Rep::Bool | Rep::String | Rep::Primitive(_) | Rep::Record(_) => Some(true),
         }
     }
 
@@ -1075,7 +1099,7 @@ impl Package {
                             opcode: instruction.opcode,
                             a: instruction.a,
                             b: instruction.b,
-                            c: instruction.c,
+                            c: instruction.window_operand(),
                         })
                         .collect(),
                     handlers: (0..function.handler_count())
@@ -1187,7 +1211,7 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
     let mut hash = Identity(0xcbf29ce484222325, features & FEATURE_HEAP != 0);
     // Identical instruction bytes can have different result representations.
     if package.aot_machine_numbers() {
-        hash.bytes(b"UVMd");
+        hash.bytes(&crate::PACKAGE_MAGIC);
     }
     if features & FEATURE_TYPED != 0 {
         hash.number(TYPED_ABI_VERSION as usize);
@@ -1226,7 +1250,7 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
             let reps = function.register_reps.as_deref().expect("verified UVM38 register table");
             hash.number(reps.len());
             for rep in reps {
-                hash.number(rep.id() as usize);
+                hash.number(rep.wire_id());
             }
         }
         hash.number(function.code.len());
@@ -1245,7 +1269,7 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
         }
     }
     hash.number(package.native_imports.len());
-    for import in &package.native_imports {
+    for import in package.native_imports.iter() {
         hash.text(import.name());
         hash.number(import.arity());
         hash.text(&import.signature_identity());
@@ -1477,7 +1501,7 @@ pub unsafe extern "C" fn uvm_aot_packed_window(
 /// their exact packed representation. Set this bit for a numeric view
 /// and store the view kind in the low bits, including clamped writes.
 pub const TRANSFORM_NUMERIC: u8 = 0x80;
-/// UVM39 reads identify the exact machine element, regardless of whether
+/// UVM40 reads identify the exact machine element, regardless of whether
 /// it comes from a PackedArray or a typed array. Never authorize a write
 /// from this flag, since ordinary and clamped u8 reads are indistinguishable.
 pub const TRANSFORM_MACHINE: u8 = 0x40;
@@ -2242,6 +2266,15 @@ pub unsafe extern "C" fn uvm_aot_finish_call(ctx: *mut Context, status: i32) -> 
     machine(ctx).finish_call(status)
 }
 
+/// Pop a checked call without publishing a dead immediate return.
+/// # Safety
+/// As for uvm_aot_finish_call. The caller also proved that this destination
+/// is a dedicated sink and that every normal return is an immediate value.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_finish_call_discard(ctx: *mut Context, status: i32) -> i32 {
+    machine(ctx).complete_frame::<true>(status)
+}
+
 /// Complete a managed call and deliver its exact scalar result on the same
 /// boundary. SCALAR_MISMATCH and SCALAR_NULLISH leave the managed result in the caller.
 /// # Safety
@@ -2629,8 +2662,8 @@ macro_rules! collection_build {
         /// See the module's native execution contract.
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
         #[no_mangle]
-        pub unsafe extern "C" fn $name(ctx: *mut Context, dst: u32, source: u32, _: u32) -> i32 {
-            machine(ctx).collection_build::<$selector>(dst as usize, source as usize)
+        pub unsafe extern "C" fn $name(ctx: *mut Context, dst: u32, source: u32, hint: u32) -> i32 {
+            machine(ctx).collection_build::<$selector>(dst as usize, source as usize, hint as usize)
         }
     };
 }
@@ -2662,8 +2695,8 @@ collection_read!(uvm_aot_cursor_done, 215);
 collection_read!(uvm_aot_cursor_key, 216);
 collection_read!(uvm_aot_cursor_value, 217);
 
-macro_rules! number_lookup {
-    ($name:ident, $selector:literal) => {
+macro_rules! numeric_lookup {
+    ($name:ident, $selector:literal, $key:ty, $lookup:ident) => {
         /// The verified key temporary is passed directly, without a frame slot write.
         /// # Safety
         /// See the module's native execution contract. Output must address
@@ -2671,10 +2704,10 @@ macro_rules! number_lookup {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
         #[no_mangle]
         pub unsafe extern "C" fn $name(
-            ctx: *mut Context, dst: u32, source: u32, key: f64, tag: u32, out: *mut u64,
+            ctx: *mut Context, dst: u32, source: u32, key: $key, tag: u32, out: *mut u64,
         ) -> i32 {
             let mut bits = 0;
-            let result = machine(ctx).number_lookup::<$selector>(
+            let result = machine(ctx).$lookup::<$selector>(
                 dst as usize, source as usize, key, tag, &mut bits,
             );
             if result == OK {
@@ -2685,9 +2718,13 @@ macro_rules! number_lookup {
     };
 }
 
-number_lookup!(uvm_aot_map_get_number, 161);
-number_lookup!(uvm_aot_map_has_number, 163);
-number_lookup!(uvm_aot_set_has_number, 169);
+numeric_lookup!(uvm_aot_map_get_number, 161, f64, number_lookup);
+numeric_lookup!(uvm_aot_map_has_number, 163, f64, number_lookup);
+numeric_lookup!(uvm_aot_set_has_number, 169, f64, number_lookup);
+// The high half of tag identifies the zero-extended key bits (including f32).
+numeric_lookup!(uvm_aot_map_get_word, 161, u32, word_lookup);
+numeric_lookup!(uvm_aot_map_has_word, 163, u32, word_lookup);
+numeric_lookup!(uvm_aot_set_has_word, 169, u32, word_lookup);
 
 /// Snapshot the native shape after the first successful numeric lookup.
 /// u32::MAX in the length field declines. Only MAP_GET returns a payload.
@@ -2704,6 +2741,22 @@ pub unsafe extern "C" fn uvm_aot_dense_window(
         .unwrap_or((std::ptr::null(), u32::MAX, 0));
     info.write(length);
     info.add(1).write(stride);
+    base
+}
+
+/// Borrow a compact table for a closed numeric reduction.
+/// # Safety
+/// `ctx` must be active and `count` disjoint writable storage. On success
+/// the generated loop must consume all rows before any release, mutation,
+/// call or suspension, preserving the private cursor through its final step.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_cursor_words(
+    ctx: *mut Context, flags: u32, scratch: u64, count: *mut u32,
+) -> *const u32 {
+    let (base, len) = machine(ctx).cursor_words(flags as usize, scratch)
+        .unwrap_or((std::ptr::null(), 0));
+    count.write(len);
     base
 }
 

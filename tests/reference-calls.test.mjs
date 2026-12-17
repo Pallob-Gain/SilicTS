@@ -647,7 +647,7 @@ test('selector wrappers read fields on caller roots and leave noisy selectors al
 	});
 });
 
-const escaped = readFileSync(new URL('./fixtures/escaping-record/quota.ts', import.meta.url), 'utf8');
+const escaped = readFileSync(new URL('./fixtures/escaping-record/quota.ts', import.meta.url), 'utf8').replace(/:\s*number\b/g, ': int');
 
 for (const [name, expected, trap, line] of [
 	['containers', ['row 0', 'row 256', 'row 512', 'row 768'],
@@ -658,7 +658,7 @@ for (const [name, expected, trap, line] of [
 ]) {
 	test('escaping record quota parity for ' + name, async t => {
 		const source = escaped + '\ntry { ' + name + "(); } finally { console.log('finally must not run'); }";
-		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 38 });
+		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
 		await compareTyped(t, source, expected, (_, failure) => {
 			const location = sourceLocation(sourceMap, failure.function, failure.pc);
 			assert.ok(source.split('\n')[location.line - 1].includes(line), JSON.stringify(location));

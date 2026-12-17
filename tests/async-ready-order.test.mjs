@@ -122,7 +122,7 @@ test('the isolated handoff control finishes sixteen timer-driven calls', async t
 	// Run one complete round on the host. The board repeats for sampling.
 	const once = source.replace('setTimeout(run, 60);', '');
 	assert.notEqual(once, source);
-	await writeFile(input, compileSource(once, { fileName, packageVersion: 38, target: 'desktop' }));
+	await writeFile(input, compileSource(once, { fileName, packageVersion: 40, target: 'desktop' }));
 	const frames = decodeOutput(run(runtime, [input], '', dir));
 	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
 	const logs = frames.flatMap(frame => frame.logs);
@@ -149,7 +149,7 @@ test('ready await and completion boundaries agree with Node, the interpreter and
 		const dir = await mkdtemp(join(directory, 'case-'));
 		const expected = await expectedLogs(source, dir);
 		const input = join(dir, 'app.uvm');
-		await writeFile(input, compileSource(source, { fileName: join(dir, 'main.ts'), packageVersion: 38, target: 'desktop' }));
+		await writeFile(input, compileSource(source, { fileName: join(dir, 'main.ts'), packageVersion: 40, target: 'desktop' }));
 		let reference;
 		for (const opt of ['0', '2']) {
 			const app = await buildAot({ input, output: join(dir, 'app-' + opt + suffix), clang, opt }, { build, quiet: true });

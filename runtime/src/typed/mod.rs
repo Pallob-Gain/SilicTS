@@ -84,7 +84,20 @@ pub(super) fn read(
     constants: &[crate::Value],
     version: usize,
 ) -> Result<Contracts> {
-    let decode = |id| numeric_bytecode::decode(version, id);
+    // Only UVM40 register and signature tables carry descriptor provenance.
+    // UNBOX and TAG_TEST still accept scalar tags only. No claim is used
+    // before the independent program proof checks its exact layout index.
+    let decode = |id: usize| {
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if version == numeric_bytecode::VERSION && id & Rep::RECORD != 0 {
+            let layout = id & (Rep::RECORD - 1);
+            if !matches!(constants.get(layout), Some(crate::Value::RecordLayout(_))) {
+                return Err(format!("invalid UVM{version} record descriptor {layout}"));
+            }
+            return Ok(Rep::Record(layout as u16));
+        }
+        numeric_bytecode::decode(version, id)
+    };
     let features = reader.u32()?;
     if features == TYPED {
         return Err(
@@ -197,7 +210,11 @@ impl Function {
             return Ok(());
         };
         let expected = *reps.get(id).ok_or("invalid register")?;
-        if expected != Rep::Dyn && expected != Rep::of(value) {
+        let matches = match expected {
+            Rep::Record(_) => matches!(value, crate::Value::Object(_) | crate::Value::Heap(_)),
+            _ => expected == Rep::Dyn || expected == Rep::of(value),
+        };
+        if !matches {
             return Err(format!(
                 "typed register violation in {}@{pc}: r{id} expected {expected:?}, found {:?} (compiler bug)",
                 self.name,

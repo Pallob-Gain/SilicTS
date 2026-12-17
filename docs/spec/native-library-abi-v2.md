@@ -7,7 +7,7 @@ and wrappers remain supported; new `silicts bind` output defaults to ABI2.
 
 ## Machine numeric preview
 
-In the [UVM39 host preview](package-v39.md#native-interfaces), a C `float` takes an `f32` and a C `double` takes an `f64`. A call such as `send(Math.pow(x, 2))` uses the destination precision when `x` is an `f32`. The bridge copies the binary64 register bits into ABI2 tag 26 and back. Both ordinary and direct native calls preserve integer widths, signed zero and NaN payloads. ABI1 uses binary64 and the preview exposes its numeric declarations as `f64`. A potentially lossy 64-bit integer conversion can produce diagnostic 98108.
+In the [UVM40 host preview](package-v40.md#native-interfaces), a C `float` takes an `f32` and a C `double` takes an `f64`. A call such as `send(Math.pow(x, 2))` uses the destination precision when `x` is an `f32`. The bridge copies the binary64 register bits into ABI2 tag 26 and back. Both ordinary and direct native calls preserve integer widths, signed zero and NaN payloads. ABI1 uses binary64 and the preview exposes its numeric declarations as `f64`. A potentially lossy 64-bit integer conversion can produce diagnostic 98108.
 
 Bind each target separately for signatures containing `size_t`, `ptrdiff_t` or pointer-sized integers. The machine declarations use `usize` and `isize`. The manifest and C++ wrapper use concrete widths, for example `u32` for ESP32-S3 and `u64` on a 64-bit desktop. The checker projects generated declarations in memory. The files used by the public compiler stay unchanged.
 

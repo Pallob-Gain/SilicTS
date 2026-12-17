@@ -1,4 +1,4 @@
-// SilicTS UVM39 native scalar operations. Project license not selected.
+// SilicTS UVM40 native scalar operations. Project license not selected.
 // Inputs are independently verified machine register codes (0 = binary64).
 // This layer never loads a tagged value or falls back to the UVM38 ABI.
 use super::{conversion, primitive, Kind};
@@ -277,7 +277,9 @@ fn compare_int(ir: &mut Ir, op: u8, a: u8, b: u8, x: &str, y: &str) -> String {
     ir.value(format!("select i1 {negative}, i1 {answer}, i1 {cmp}"))
 }
 
-fn compare_real(ir: &mut Ir, op: u8, a: u8, b: u8, x: &str, y: &str) -> String {
+fn compare_real(
+    ir: &mut Ir, op: u8, a: u8, b: u8, x: &str, y: &str, proof: primitive::Proof,
+) -> String {
     let pred = ["oeq", "olt", "ole"][usize::from(op - 23)];
     if float(a) && float(b) {
         let mut promote = |k, val: &str| {
@@ -296,9 +298,17 @@ fn compare_real(ir: &mut Ir, op: u8, a: u8, b: u8, x: &str, y: &str) -> String {
     let t = primitive::llvm(ik);
     let f = scalar(fk).llvm();
     let signed = primitive::signed(ik);
-    if width(ik) <= if fk == 9 { 24 } else { 53 } {
-        let cast = if signed { "sitofp" } else { "uitofp" };
-        let converted = ir.value(format!("{cast} {t} {int} to {f}"));
+    let proven = proof == (primitive::Proof::ExactFloat { integer: ik, float: fk });
+    if proven || width(ik) <= if fk == 9 { 24 } else { 53 } {
+        let converted = if fk == 9 && width(ik) == 64 {
+            // The proved interval lies within ±2^24. Even a u64 in
+            // that interval fits a signed i32 and needs no soft i64 cast.
+            let low = ir.value(format!("trunc i64 {int} to i32"));
+            ir.value(format!("sitofp i32 {low} to float"))
+        } else {
+            let cast = if signed { "sitofp" } else { "uitofp" };
+            ir.value(format!("{cast} {t} {int} to {f}"))
+        };
         let (left, right) = if reverse {
             (real, converted.as_str())
         } else {
@@ -444,7 +454,7 @@ pub(crate) fn emit_with_proof(
             primitive::emit(ir.out, code, op - 11, &x, &y, pc, primitive::Proof::None)
         }
         23..=25 if float(k) || float(right.unwrap()) => {
-            compare_real(&mut ir, op, k, right.unwrap(), &x, &y)
+            compare_real(&mut ir, op, k, right.unwrap(), &x, &y, proof)
         }
         23..=25 => compare_int(&mut ir, op, k, right.unwrap(), &x, &y),
         26..=37 => real_math(&mut ir, op, k, &x, &y),
@@ -502,6 +512,24 @@ mod tests {
         assert!(ir(9, 29, 9, None).contains("fcmp olt float"));
         assert!(ir(5, 11, 5, Some(1)).contains("@llvm.fshr.i32"));
         assert!(ir(6, 20, 6, None).contains("i1 false"));
+    }
+
+    #[test]
+    fn proven_mixed_comparisons_use_one_exact_conversion() {
+        for op in 23..=25 {
+            for (left, right) in [(8u8, 9u8), (9, 8)] {
+                let mut out = String::new();
+                let c = usize::from(left) | (op << 8);
+                let proof = primitive::Proof::ExactFloat { integer: 8, float: 9 };
+                emit_with_proof(&mut out, c, left, Some(right), 1, false, proof).unwrap();
+                assert!(out.contains("trunc i64") && out.contains("sitofp i32"));
+                assert!(out.contains("fcmp o") && !out.contains(".sat."));
+                out.clear();
+                let wrong = primitive::Proof::ExactFloat { integer: 8, float: 0 };
+                emit_with_proof(&mut out, c, left, Some(right), 1, false, wrong).unwrap();
+                assert!(out.contains(".sat.") && !out.contains("sitofp"));
+            }
+        }
     }
 
     #[test]

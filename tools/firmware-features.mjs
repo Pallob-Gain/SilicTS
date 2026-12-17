@@ -222,27 +222,34 @@ function validSelectors(operations) {
 
 // Mirror the host's closed data-operation set. The verified host is also
 // responsible for proving the representation of each stored operand.
+function acyclicNumericValue(op) {
+	return op === 219 || op >= 225 && op <= 235;
+}
+
 function acyclicDataOperation(op) {
 	return op <= 16 || op === 18 || op === 19 || op === 21 || op === 23 || op === 25 ||
 		op >= 32 && op <= 44 || op === 47 || op === 48 || op >= 64 && op <= 79 ||
 		op >= 96 && op <= 115 || op === 128 || op === 129 || op === 132 ||
-		op >= 160 && op <= 179 || op >= 208 && op <= 217;
+		op >= 160 && op <= 179 || op >= 208 && op <= 217 || acyclicNumericValue(op);
 }
 
 // Host proof covers every retained instruction, including cold branches,
 // implicit rest arrays, callback tables and the actual resolved import variants.
-// Its absence is never evidence. The typed ABI is verified against the packaged UVM39
+// Its absence is never evidence. The typed ABI is verified against the packaged UVM40
 // before this policy is consulted, and VM builds have no lowering metadata.
 export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 	const proof = description?.collectorProof, hardware = description?.application;
-	const data = proof?.kind === 'acyclic-data-v1';
+	const records = proof?.kind === 'acyclic-records-v1';
+	const data = records || proof?.kind === 'acyclic-data-v1';
 	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
 		(!data && proof?.kind !== 'acyclic-v1') || !Array.isArray(nativeLibraries) || nativeLibraries.length ||
 		!Array.isArray(description.nativeImports) || description.nativeImports.length !== proof.nativeImportCount ||
 		!validSelectors(description.valueOperations) || description.valueOperations.some(op => data
 			? !acyclicDataOperation(op)
-			: !(op === 6 || op === 7 || op >= 32 && op <= 44 || op >= 96 && op <= 115 || op >= 211 && op <= 213)) ||
+			: !(op === 6 || op === 7 || op === 12 || op === 13 || op >= 32 && op <= 44 ||
+				op >= 96 && op <= 115 || op >= 211 && op <= 213 || acyclicNumericValue(op))) ||
 		!Array.isArray(description.languageFeatures) ||
+		records && !description.languageFeatures.includes('rooted-fields') ||
 		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'rooted-fields' && feature !== 'wide-records' &&
 			!(data && ['json-decode', 'json-projection', 'json-base64', 'json-record'].includes(feature))) ||
 		!description.languageFeatures.includes('json-decode') &&
@@ -296,7 +303,7 @@ export function firmwareIoSelection(lowering, description, nativeLibraries) {
 	};
 }
 
-// A checked UVM39 description covers every code body, even callbacks
+// A checked UVM40 description covers every code body, even callbacks
 // retained only through a native registration. Await and adoption jobs
 // still run when timer and explicit reaction producers are absent.
 export function firmwareOwnerJobs(lowering, description) {
@@ -344,7 +351,7 @@ export function validateFirmwareEntryScratch(manifest, description, symbols) {
 
 // Every owner turn polls native completions and flushes reactive bindings,
 // and every external callback (widget event, GPIO interrupt, serial data)
-// enters through one event path. The checked UVM39 description counts what
+// enters through one event path. The checked UVM40 description counts what
 // can use each (ownerTurn: async and thread imports, bindings, callbacks).
 // Native libraries may register asynchronous bindings, so any library keeps
 // the completion bridge. Missing counts, VM builds and legacy lowering keep
@@ -460,7 +467,7 @@ function exclusions(operations, aggregate, groups) {
 	return absent.length === groups.length ? [aggregate] : absent.map(([name]) => 'fixed-no-' + name);
 }
 
-// readAotLowering verifies the typed ABI against the exact fixed UVM39 package. Its
+// readAotLowering verifies the typed ABI against the exact fixed UVM40 package. Its
 // description covers every function, including callbacks and cold branches.
 // Only explicit VALUE_OPs use these descriptor, class and private-slot paths.
 // Missing metadata, VM builds and legacy lowering retain the full dispatcher.
@@ -716,6 +723,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	if (valueOperations.includes(129)) cargoFeatures.push('json-parse');
 	if (valueOperations.includes(211)) cargoFeatures.push('string-switch');
 	if (valueOperations.includes(212) || valueOperations.includes(213) || valueOperations.includes(219)) cargoFeatures.push('number-lists');
+	if (valueOperations.some(op => op >= 226 && op <= 235)) cargoFeatures.push('numeric-parse');
 	// Selector 225 is lastIndexOf, independent of the iterator protocol.
 	if (languageFeatures.includes('iterator-protocols') || valueOperations.some(operation => operation >= 220 && operation <= 224)) cargoFeatures.push('iterator-protocols');
 	if (languageFeatures.includes('generators')) cargoFeatures.push('generators');

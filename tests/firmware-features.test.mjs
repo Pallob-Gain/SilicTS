@@ -192,6 +192,18 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 	assert.equal(choose(data), fixed.cycleCollector);
 	assert.equal(choose({ ...data, collectorProof: scalar.collectorProof }), 'retained');
 	assert.equal(choose({ ...data, languageFeatures: ['json-projection'] }), 'retained');
+	const records = {
+		...data, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-records-v1' },
+		languageFeatures: [...data.languageFeatures, 'packed-records', 'rooted-fields'],
+	};
+	assert.equal(choose(records), fixed.cycleCollector);
+	assert.equal(choose({ ...records, languageFeatures: ['packed-records'] }), 'retained');
+	assert.equal(choose({ ...records, languageFeatures: ['rooted-fields'] }), 'retained');
+	assert.equal(choose({ ...records, valueOperations: [22] }), 'retained');
+	for (const candidate of [scalar, data, records]) {
+		assert.equal(choose({ ...candidate, valueOperations: [12, 13, 219, 225, 226, 235] }), fixed.cycleCollector);
+		for (const op of [220, 224, 236]) assert.equal(choose({ ...candidate, valueOperations: [op] }), 'retained');
+	}
 	for (const op of [17, 20, 22, 24, 26, 30, 45, 139, 218])
 		assert.equal(choose({ ...data, valueOperations: [op] }), 'retained');
 	assert.doesNotThrow(() => validateFirmwareCycleCollector(fixed, data, ''));
@@ -727,6 +739,13 @@ test('JSON readers and writer are independent firmware dependencies', () => {
 		valueOperations: [209], languageFeatures: ['json-decode', 'json-record'],
 	}).cargoFeatures, ['json-decode', 'json-record']);
 	assert.throws(() => firmwareComponents(app, { languageFeatures: ['json-record'] }), /verified JSON schema/);
+});
+
+test('fallible machine parsing links only the numeric parser', () => {
+	const app = firmwareFeatures({ application: { display: null }, nativeImports: [] });
+	for (let op = 226; op <= 235; ++op)
+		assert.deepEqual(firmwareComponents(app, { valueOperations: [op] }).cargoFeatures, ['numeric-parse']);
+	assert.deepEqual(firmwareComponents(app, { valueOperations: [225] }).cargoFeatures, []);
 });
 
 test('compact arrays and typed pop keep native number list storage', () => {

@@ -60,7 +60,7 @@ function round32(a: f32, b: f32, c: f32): void {
 }
 const args = new PackedArray<f32>([1.00000011920928955078125, 0.99999988079071044921875, -1]);
 round32(args[0], args[1], args[2]);
-function scale(x: number, n: number): number {
+function scale(x: f64, n: f64): f64 {
 	for (let i = 0; i < n; i++) {
 		x *= 2;
 		x /= 4;
@@ -116,7 +116,7 @@ test('IEEE scalar operations preserve separate f32 rounding, NaN payloads and si
 	const dir = await mkdtemp(resolve('out', 'ieee-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'fp.uvm'), emitIr = join(dir, 'fp.ll');
-	await writeFile(input, compileSource(source, { fileName: 'ieee.ts', packageVersion: 38 }));
+	await writeFile(input, compileSource(source, { fileName: 'ieee.ts', packageVersion: 40 }));
 	const a = 1 + 2 ** -23, b = 1 - 2 ** -23;
 	const rounded = Math.fround(Math.fround(a * b) - 1);
 	const answers = new Float32Array([rounded, rounded, 1 - Math.fround(a * b), a / 4 + b, Math.fround(rounded * b) - 1]);

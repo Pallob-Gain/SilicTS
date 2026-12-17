@@ -221,7 +221,7 @@ fn default_machine_package_registers_fixed_firmware_and_rejects_legacy_lowering(
     let bytes = fs::read(&fixture.input).unwrap();
     let package = Package::from_bytes(&bytes).unwrap();
     let typed = Program::from_package(&package).unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 39);
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 40);
     assert!(package.aot_machine_numbers());
     assert_eq!(typed.abi_version, 10);
     assert!(Program::from_legacy_package(&package).is_err());
@@ -248,7 +248,7 @@ fn default_machine_package_registers_fixed_firmware_and_rejects_legacy_lowering(
         assert!(!fixed.contains(forbidden), "{forbidden}");
     }
     let image = fs::read(fixture.directory.join("app.fixed")).unwrap();
-    assert_eq!(u16::from_le_bytes([image[4], image[5]]), 39);
+    assert_eq!(u16::from_le_bytes([image[4], image[5]]), 40);
     let mut wrong = image.clone();
     wrong[4..6].copy_from_slice(&38_u16.to_le_bytes());
     assert!(emit_fixed_registration_with_registries(&typed, &fixture.input, &wrong, None, None).is_err());

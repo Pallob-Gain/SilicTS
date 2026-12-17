@@ -113,7 +113,7 @@ test("loader rejects corrupt, truncated, oversized, incompatible and obsolete GU
 	stale.write("UVMc"); stale.writeUInt16LE(38, 4); stale.writeUInt16LE(38, 6);
 	const legacy = run(stale);
 	assert.notEqual(legacy.status, 0);
-	assert.match(legacy.stderr, /version|magic|UVM39/i);
+	assert.match(legacy.stderr, /version|magic|UVM40/i);
 	const badVersion = Buffer.from(valid); badVersion.writeUInt16LE(99, 4);
 	const badAbi = Buffer.from(valid); badAbi.writeUInt16LE(99, 6);
 	const corrupt = Buffer.from(valid); corrupt[corrupt.length - 1] ^= 1;

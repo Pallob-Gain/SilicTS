@@ -50,6 +50,17 @@ function typedPanic(prefix) {
 		case 'C30': return 'cannot await while holding a thread mutex or Shared update lock';
 		case 'C31': return 'native binding is not transferable to an application worker thread';
 		case 'C32': return 'native call argument count mismatch';
+		case 'C33': return 'call stack depth exceeds 32 frames';
+		case 'C34': return 'uninitialized register';
+		case 'C35': return 'unverified clock collection hint';
+		case 'C36': return 'invalid strict native continuation';
+		case 'C37': return 'invalid native scalar kernel result';
+		case 'C38': return 'invalid async execution completion';
+		case 'C39': return 'invalid async status';
+		case 'C40': return 'missing async exception';
+		case 'C41': return 'invalid async argument window';
+		case 'C42': return 'invalid async operation';
+		case 'C43': return 'invalid async completion';
 	}
 	const payload = /^P([56]) (-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|inf|NaN)) (\d+)$/.exec(code);
 	if (!payload) return;

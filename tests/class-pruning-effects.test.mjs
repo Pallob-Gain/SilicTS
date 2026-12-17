@@ -19,7 +19,7 @@ async function compare(t, source, expected, panic) {
 	const results = [];
 	for (const prune of [true, false]) {
 		const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-			fileName: 'pruning.ts', packageVersion: 38, prune,
+			fileName: 'pruning.ts', packageVersion: 40, prune,
 		});
 		await writeFile(input, binary);
 		const run = spawnSync(runtime, [input], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
@@ -47,7 +47,7 @@ async function compare(t, source, expected, panic) {
 test('discarded statics, subclasses, dynamic writes and method bodies do not retain the parent', async t => {
 	const [live, control] = await compare(t, `
 	class Counter {
-		constructor(public n:number){}
+		constructor(public n:int){}
 		read(){return this.n*3;}
 		static hidden = 'UNUSED_FIELD';
 		static unused() { return 'UNUSED_METHOD'; }
@@ -133,15 +133,15 @@ test('Object.assign with fresh fields follows the inherited setter and the actua
 		class Base {
 			n = 1;
 			get level() { console.log('get'); return this.n; }
-			set level(input:number) { this.n = this.convert(input); console.log('set', this.n); }
-			convert(input:number) { console.log('UNUSED_BASE'); return input; }
+			set level(input:int) { this.n = this.convert(input); console.log('set', this.n); }
+			convert(input:int) { console.log('UNUSED_BASE'); return input; }
 			idle() { return 'UNUSED_IDLE'; }
-			set disabled(input:number) { console.log('UNUSED_SETTER', input); }
+			set disabled(input:int) { console.log('UNUSED_SETTER', input); }
 		}
 		class Meter extends Base {
 			offset = 0;
 			source: Source | undefined;
-			override convert(input:number) { return input * 2; }
+			override convert(input:int) { return input * 2; }
 			get disabledReading() { return 'UNUSED_GETTER'; }
 		}
 		function mark() { console.log('next'); return 4; }
@@ -160,12 +160,12 @@ test('Object.assign with fresh fields follows the inherited setter and the actua
 test('Object.assign respects accessor overrides and keeps computed keys conservative', async t => {
 	const source = `
 		class Base {
-			set level(input:number) { console.log('UNUSED_SETTER', input); }
+			set level(input:int) { console.log('UNUSED_SETTER', input); }
 			get level() { console.log('UNUSED_GETTER'); return 0; }
 		}
 		class Meter extends Base {
 			n = 0;
-			override set level(input:number) { this.n = input; console.log('write', input); }
+			override set level(input:int) { this.n = input; console.log('write', input); }
 			override get level() { console.log('read'); return this.n; }
 		}
 		const level = 8;
@@ -188,11 +188,11 @@ test('Object.assign respects accessor overrides and keeps computed keys conserva
 test('Object.assign follows an inherited static setter to a derived method', async t => {
 	const [live, control] = await compare(t, `
 		class Base {
-			static set level(input:number) { console.log('updated', this.convert(input)); }
-			static convert(input:number) { console.log('UNUSED_CONVERT'); return input; }
+			static set level(input:int) { console.log('updated', this.convert(input)); }
+			static convert(input:int) { console.log('UNUSED_CONVERT'); return input; }
 		}
 		class Meter extends Base {
-			static override convert(input:number) { return input * 2; }
+			static override convert(input:int) { return input * 2; }
 			static hidden() { return 'UNUSED_STATIC'; }
 		}
 		Object.assign(Meter, {level: 7});
@@ -206,7 +206,7 @@ test('Object.assign follows an inherited static setter to a derived method', asy
 test('computed names on an unconstructed class run before its static initializers in source order', async t => {
 	await compare(t, `
 	function key(value:string){console.log('key',value); return value;}
-	function init(n:number){console.log('init',n);return n;}
+	function init(n:int){console.log('init',n);return n;}
 	class Base {static x=init(1); static {console.log('base',this.x);} }
 	class Dormant extends Base {
 		[key('one')](){return 1;}
@@ -242,7 +242,7 @@ test('decorator targets and their sibling methods remain observable', async t =>
 
 test('an active static initializer keeps the base identity, dynamic writes and callable aliases', async t => {
 	const [live] = await compare(t, `
-	class Counter { constructor(public n:number) {} read(){return this.n*3;} fixed(){return 1;} }
+	class Counter { constructor(public n:int) {} read(){return this.n*3;} fixed(){return 1;} }
 	class Inactive extends Counter {
 		static result=Object.assign({}, {x:5});
 		static { console.log('live',this.result.x); }
@@ -296,7 +296,7 @@ test('earlier lexical bindings and the inner class name still allow definition p
 
 test('an unread static initializer still evaluates its checked assertion', async t => {
 	await compare(t, `
-		function readNumber():number|undefined { return undefined; }
+		function readNumber():int|undefined { return undefined; }
 		const value = readNumber();
 		class Unused { static n = (value!); }
 		console.log('unreachable');

@@ -1,4 +1,5 @@
 // SilicTS source-library native conformance. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -101,7 +102,7 @@ function completion(): void {
 objects(); values(); strings(); receiverAndRest(); completion();
 `;
 
-async function compareSource(source, prefix, asynchronous = false, packageHeader = 'UVMQ') {
+async function compareSource(source, prefix, asynchronous = false) {
 	assert.ok(clang, missing);
 	const oracleSource = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 	const oracle = spawnSync(process.execPath, ['--input-type=module', '-e', oracleSource], { windowsHide: true, encoding: 'utf8' });
@@ -111,7 +112,7 @@ async function compareSource(source, prefix, asynchronous = false, packageHeader
 	const directory = await mkdtemp(join(root, 'out', `${prefix}-aot-`));
 	const input = join(directory, 'library.uvm');
 	const binary = compileSource(source, { fileName: join(directory, 'main.ts') });
-	assert.equal(binary.toString('ascii', 0, 4), packageHeader);
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	await writeFile(input, binary);
 	for (const opt of ['0', '2']) {
 		const ir = join(directory, `library-${opt}.ll`);
@@ -131,7 +132,7 @@ async function compareSource(source, prefix, asynchronous = false, packageHeader
 
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 300000 };
 test('LLVM source libraries preserve values, receivers, rest arguments and exception edges at O0/O2', options,
-	() => compareSource(source, 'library', false, 'UVMY')); // Scalar records require v34.
+	() => compareSource(source, 'library'));
 
 test('LLVM classes preserve inheritance, accessors, decorators and initializers at O0/O2', options,
 	() => compareSource(`
@@ -298,7 +299,7 @@ function layouts(): void {
 	console.log('prototype', other.x, Object.getPrototypeOf(other) === null, Object.getPrototypeOf(child) === Object.getPrototypeOf(p), Object.keys(other).join(','));
 }
 layouts();
-`, 'layout-library', false, 'UVMW'));
+`, 'layout-library'));
 
 // Undecorated classes compile without decorator queues: hidden brands, private
 // values, computed keys and the base class live in one slot array.

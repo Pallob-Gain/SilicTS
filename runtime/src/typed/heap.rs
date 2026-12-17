@@ -167,7 +167,7 @@ impl Heap {
         }
         let record = self.reserve(layout);
         for (field, value) in layout.fields().iter().zip(fields) {
-            let value = value.as_ref().ok_or("uninitialized register")?;
+            let value = value.as_ref().ok_or(crate::typed::panic::UNASSIGNED_REGISTER)?;
             let bits = aot::scalar_bits(value, field.kind.into())
                 .ok_or_else(super::panic::typed_violation)?;
             record.write(field, bits);
@@ -290,6 +290,11 @@ impl Drop for ObjRef {
 }
 
 impl ObjRef {
+    #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+    pub(crate) fn shadow_refcount(&self) -> (usize, usize) {
+        (self.words.as_ptr() as usize, Rc::strong_count(&self.words))
+    }
+
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
     #[inline]
     pub(crate) fn class_id(&self) -> u16 {

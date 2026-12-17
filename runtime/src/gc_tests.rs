@@ -904,6 +904,47 @@ fn gc_traces_named_array_properties_and_clears_them_on_disposal() {
 }
 
 #[test]
+fn gc_mixed_cells_and_scalar_captures_skip_leaf_edges_then_rejoin_actual_cycles() {
+    let mut native = NativeState::default();
+    let root = array(&mut native);
+    let weak = Rc::downgrade(&root);
+    let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![
+        ("x".into(), 11), ("child".into(), 13),
+    ]).unwrap());
+    let mixed = native.values.new_struct(&layout, &Value::Null,
+        &[Some(Value::Number(3.0)), Some(Value::String("safe".into()))], 0).unwrap();
+    let cell = native.asynchronous.cell(Value::Number(1.0)).unwrap();
+    let callback = native.asynchronous.callable(async_state::Callable::Function {
+        function: 0, captures: vec![Value::String("capture".into()), Value::Bool(true)],
+    }).unwrap();
+    root.borrow_mut().items.extend([
+        Some(Value::Array(root.clone())), Some(mixed.clone()), Some(cell.clone()), Some(callback),
+    ]);
+    native.values.storage_bytes();
+    let bytes = native.retained_storage_bytes();
+    let stats = collect(&mut native);
+    assert_eq!((stats.scanned_nodes, stats.reclaimed_nodes), (1, 0));
+    assert_eq!(native.retained_storage_bytes(), bytes);
+
+    // Neither skipped owner left its quota registry. New reverse edges
+    // enter the very next collection, preserving the external cell root.
+    native.values.set_key(&mixed, "child", Value::Array(root.clone()), 0).unwrap();
+    let Value::Cell(held) = cell else { panic!() };
+    *held.borrow_mut() = Value::Array(root.clone());
+    drop(mixed);
+    drop(root);
+    let live = collect(&mut native);
+    assert_eq!((live.scanned_nodes, live.reclaimed_nodes), (3, 0));
+    let guard = held.borrow();
+    assert!(collect(&mut native).deferred);
+    assert!(weak.upgrade().is_some());
+    drop(guard);
+    drop(held);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 3);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
 fn gc_mixed_record_keeps_managed_slots_traced_before_and_after_shape_changes() {
     for change in [false, true] {
         let mut native = NativeState::default();
@@ -1301,7 +1342,16 @@ fn gc_scalar_proof_requires_checked_code_and_resolved_scalar_imports() {
         p.functions[2].code[0] = op(opcode, 0, selector, 0);
         assert!(p.acyclic_collector_proof(), "{opcode} / {selector}");
     }
-    for (opcode, selector) in [(36, 0), (37, 0), (40, 0), (42, 0), (54, 56), (54, 58), (55, 0), (55, 5),
+    for selector in 58..=80 {
+        p.functions[2].code[0] = op(54, 0, selector, 0);
+        assert_eq!(p.collector_proof_kind(), Some("acyclic-v1"));
+    }
+    for selector in [12, 13, 219, 225, 226, 235] {
+        p.functions[2].code[0] = op(55, 0, selector, 0);
+        assert_eq!(p.collector_proof_kind(), Some("acyclic-v1"));
+    }
+    for (opcode, selector) in [(36, 0), (37, 0), (40, 0), (42, 0), (54, 56), (54, 81), (55, 0), (55, 5),
+        (55, 220), (55, 224), (55, 236),
         (55, 76), (55, 160), (55, 210), (57, 0), (75, 0), (255, 0)] {
         p.functions[2].code[0] = op(opcode, 0, selector, 0);
         assert!(!p.acyclic_collector_proof(), "{opcode} / {selector}");
@@ -1338,6 +1388,44 @@ fn gc_traced_field_stores_require_a_verified_leaf_source() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_record_graph_includes_initializers_branches_aliases_and_all_functions() {
+    use crate::record_layout::{Layout, LayoutRef};
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::{Dyn, Number};
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    let layout = |name: &str| Value::RecordLayout(LayoutRef::new(Layout::new(vec![
+        (name.into(), 6), ("child".into(), 13),
+    ]).unwrap()));
+    p.constants = vec![Value::Null, Value::Number(1.0), layout("x"), layout("y"), Value::String("child".into())];
+    let traced = (2 << 24) | (13 << 16) | 4;
+    let mut f = function(vec![
+        op(0, 0, 0, 0), op(0, 1, 1, 0), op(0, 2, 0, 0),
+        op(72, 3, 2, 3 << 16), op(3, 2, 0, 0), op(72, 4, 3, 3 << 16),
+        op(3, 5, 4, 0), op(74, 5, 3, traced), op(16, 3, 0, 0),
+    ], 6);
+    f.register_reps = Some(Box::new([Dyn, Number, Dyn, Dyn, Dyn, Dyn]));
+    p.functions = vec![f.clone()];
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-records-v1"));
+    for (index, op) in [
+        (4, op(3, 2, 3, 0)),  // initial child already points back
+        (6, op(3, 5, 3, 0)),  // alias of the receiver
+        (6, op(73, 5, 4, traced)), // unknown field as source
+        (6, op(14, 0, 0, 7)), // discard origins on the join
+        (6, op(55, 5, 5, 0)), // a generic array is not a record
+    ] {
+        p.functions[0] = f.clone();
+        p.functions[0].code[index] = op;
+        assert_eq!(p.collector_proof_kind(), None, "rejected {op:?}");
+    }
+    p.functions = vec![f.clone(), f];
+    p.functions[1].code[7] = op(74, 3, 4, traced);
+    assert_eq!(p.collector_proof_kind(), None);
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_data_proof_checks_every_stored_owner_across_function_boundaries() {
     use crate::tests::{function, instruction as op};
     use crate::typed::Rep::{Dyn, Number, String as Text};
@@ -1366,11 +1454,17 @@ fn gc_data_proof_checks_every_stored_owner_across_function_boundaries() {
             p.functions[1].register_reps.as_mut().unwrap()[slot] = old;
         }
     }
-    for selector in [1, 4, 129, 160, 167, 173, 209, 210, 214] {
+    for selector in [58, 67, 68, 77, 78, 80] {
+        p.functions[1].code[0] = op(54, 0, selector, 0);
+        assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+    }
+    p.functions[1].code[0] = op(54, 0, 81, 0);
+    assert!(!p.acyclic_collector_proof());
+    for selector in [1, 4, 129, 160, 167, 173, 209, 210, 214, 219, 225, 226, 235] {
         p.functions[1].code[0] = op(55, 0, selector, 2 << 16);
         assert!(p.acyclic_collector_proof(), "selector {selector}");
     }
-    for selector in [17, 20, 22, 24, 26, 30, 45, 220] {
+    for selector in [17, 20, 22, 24, 26, 30, 45, 220, 224, 236] {
         p.functions[1].code[0] = op(55, 0, selector, 2 << 16);
         assert!(!p.acyclic_collector_proof(), "selector {selector}");
     }

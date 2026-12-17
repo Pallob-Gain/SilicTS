@@ -79,7 +79,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 					<Button onClick={()=>count.value++}>Tap</Button></View>;}`, {
 				fileName: join(directory, 'touch.tsx'), target: 'hosyond-esp32s3-2.8cap',
 			});
-			assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+			assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 			const app = await compile(binary);
 			const description = equal(app, [], ['--inspect']).replies[0];
 			assert.deepEqual(description.application.touch.orientation, { mirrorX: true, mirrorY: false, swapXY: true });
@@ -141,7 +141,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			}
 		});
 
-		await t.test('UVM39 serial callbacks preserve bytes across a native loop', async () => {
+		await t.test('UVM40 serial callbacks preserve bytes across a native loop', async () => {
 			const serial = encodeFixture({
 				constants: ['startup', 'receive', null], states: [],
 				functions: [
@@ -156,7 +156,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], display: null,
 					uarts: [{ port: 1, pins: { tx: 17, rx: 18 }, baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, onReadable: 1 }] },
 			});
-			assert.equal(serial.toString('ascii', 0, 4), 'UVMd');
+			assert.equal(serial.toString('ascii', 0, 4), 'UVMe');
 			const result = equal(await compile(serial), ['serial 1 00017fff', 'reset']);
 			assert.equal(result.status, 0);
 			assert.equal(result.replies[1].serialTx.map(record => record.data).join(''), '00017fff');

@@ -1,7 +1,7 @@
 // SilicTS inherited layout and resumed record parity. Project license not selected.
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { helperCensus } from '../tools/escaping-record-baseline.mjs';
+import { helperCensus, machineFixture } from '../tools/escaping-record-baseline.mjs';
 import { buildAot } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import test from 'node:test';
@@ -11,11 +11,11 @@ import { compareTyped } from './typed-executors.mjs';
 test('retained inherited calls keep checked indexes, object identity and override selection across awaits', async t => {
 	await compareTyped(t, `
 		class Counter {
-			constructor(public n:number, public name:string) {}
-			step(d:number){ return this.n+=d; }
+			constructor(public n:int, public name:string) {}
+			step(d:int){ return this.n+=d; }
 		}
 		class Offset extends Counter { bias=1; }
-		class Scaled extends Counter { override step(d:number){return this.n-=d;} }
+		class Scaled extends Counter { override step(d:int){return this.n-=d;} }
 		class Child extends Scaled { active=true; }
 		function run() {
 			const first=new Offset(3,'one');
@@ -49,8 +49,17 @@ test('escaping records preserve alias, super, getter, catch and reentrant reads'
 		'finally a3=7+1', 'get scaled a3', 'b3 a3=9+1 18 false over a3',
 		'5 42', '208',
 	];
-	await compareTyped(t, fixture('main.ts'), expected, ir => {
-		assert.deepEqual(helperCensus(ir), JSON.parse(fixture('ir-baseline.json')));
+	await compareTyped(t, machineFixture, expected, ir => {
+		const historical = JSON.parse(fixture('ir-baseline.json'));
+		// Do not make function order or a cold helper count part of the ABI.
+		// Require the old general-property paths to give way to typed fields.
+		const calls = report => Object.values(report.functions).reduce((n, row) =>
+			n + (row.uvm_aot_try_property_call ?? 0) + (row.uvm_aot_try_property_scalar ?? 0), 0);
+		const current = helperCensus(ir);
+		assert.ok(calls(current) < calls(historical), 'expected fewer generic own-property calls');
+		assert.match(ir, /call .*@uvm_aot_struct_new\(/);
+		assert.match(ir, /call .*@uvm_aot_field_get(?:_scalar)?\(/);
+		assert.match(ir, /call .*@uvm_aot_field_set\(/);
 	}, undefined, async ({ runtime, input, output, clang, check }) => {
 		function observe(exe, args) {
 			const run = spawnSync(exe, args, { input: 'quit\n', windowsHide: true, timeout: 15000 });
@@ -75,9 +84,9 @@ test('escaping records preserve alias, super, getter, catch and reentrant reads'
 
 test('dirty scalar locals survive throwing calls and getters at both managed and native readers', async t => {
 	await compareTyped(t, `
-		function fail():number { throw new Error('call'); }
-		class Reader { get value():number { throw new Error('getter'); } }
-		function probe(reader:Reader, mode:boolean, start:number) {
+		function fail():int { throw new Error('call'); }
+		class Reader { get value():int { throw new Error('getter'); } }
+		function probe(reader:Reader, mode:boolean, start:int) {
 			let sum=start+7;
 			try {
 				console.log('before');

@@ -55,14 +55,14 @@ function checked(binary) {
 	return binary;
 }
 
-test('UVM39 requires matching peripheral package and native ABI versions', () => {
+test('UVM40 requires matching peripheral package and native ABI versions', () => {
 	const good = encodeFixture(fixture());
-	assert.equal(good.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(good.toString('ascii', 0, 4), 'UVMe');
 	assert.equal(inspect(good).status, 0);
 	const mismatch = Buffer.from(good); mismatch.writeUInt16LE(11, 4);
 	rejects(mismatch, /version|ABI/i);
 	const downgraded = Buffer.from(good); downgraded.write('UVMc'); downgraded.writeUInt16LE(38, 4); downgraded.writeUInt16LE(38, 6);
-	rejects(downgraded, /version|magic|UVM39/i);
+	rejects(downgraded, /version|magic|UVM40/i);
 	for (const name of ['uvm.peripheral.handle', 'uvm.adc.read', 'uvm.pwm.setDuty', 'uvm.pwm.readDuty',
 		'uvm.pcnt.read', 'uvm.pcnt.clear', 'uvm.rmt.transmit', 'uvm.gpio.eventLevel', 'uvm.gpio.setMode', 'uvm.gpio.getMode']) {
 		const program = fixture(); program.nativeImports[0] = { name, version: 65535 };
@@ -70,7 +70,7 @@ test('UVM39 requires matching peripheral package and native ABI versions', () =>
 	}
 });
 
-test('UVM39 verifies peripheral kinds, channels, field ranges and physical pin ownership', () => {
+test('UVM40 verifies peripheral kinds, channels, field ranges and physical pin ownership', () => {
 	const ledc = peripheral('ledc', 4, { frequency: 1000, resolution: 10 });
 	const pcnt = peripheral('pcnt', 15, { resolution: 1, filterNs: 1000 });
 	const motor = peripheral('mcpwm', 8, { frequency: 20000 });
@@ -100,7 +100,7 @@ test('UVM39 verifies peripheral kinds, channels, field ranges and physical pin o
 	rejects(checked(unknown), /unknown peripheral resource/i);
 });
 
-test('UVM39 bounds peripheral/callback tables and rejects malformed or truncated entries', () => {
+test('UVM40 bounds peripheral/callback tables and rejects malformed or truncated entries', () => {
 	const good = encodeFixture(fixture());
 	const tooMany = Buffer.from(good); tooMany.writeUInt16LE(33, packageSections(good).peripherals);
 	rejects(checked(tooMany), /peripheral|limit|many/i);
@@ -111,7 +111,7 @@ test('UVM39 bounds peripheral/callback tables and rejects malformed or truncated
 	rejects(trailing, /trailing/i);
 });
 
-test('UVM39 rejects invalid GPIO callback targets, output pins, duplicates and edge/debounce metadata', () => {
+test('UVM40 rejects invalid GPIO callback targets, output pins, duplicates and edge/debounce metadata', () => {
 	const good = encodeFixture(fixture());
 	const start = packageSections(good).gpioCallbacks + 2;
 	for (const [offset, value, size] of [[0, 2, 2], [0, 1, 2], [2, 65535, 2], [2, 0, 2], [4, 0, 1], [4, 4, 1], [5, 60001, 2]]) {
@@ -131,7 +131,7 @@ test('UVM39 rejects invalid GPIO callback targets, output pins, duplicates and e
 	]) { const program = fixture(); change(program); rejects(program, /GPIO|callback|async|capture|shared/i); }
 });
 
-test('UVM39 native effects remain forbidden directly and transitively in reactive bindings', () => {
+test('UVM40 native effects remain forbidden directly and transitively in reactive bindings', () => {
 	for (const indirect of [false, true]) {
 		const program = fixture();
 		program.application.target = 'desktop'; program.application.chip = 'desktop';
@@ -147,7 +147,7 @@ test('UVM39 native effects remain forbidden directly and transitively in reactiv
 	}
 });
 
-test('UVM39 validates peripheral native import versions and argument windows', () => {
+test('UVM40 validates peripheral native import versions and argument windows', () => {
 	let program = fixture(); program.nativeImports[0].version = 2; rejects(program, /native import/i);
 	program = fixture(); program.nativeImports[0].name = 'uvm.peripheral.unknown'; rejects(program, /native import/i);
 	program = fixture(); program.nativeImports[0].name = 'uvm.peripheral.handle'; rejects(program, /instruction|argument/i);

@@ -52,7 +52,7 @@ fn root() -> Widget {
         control: None,
         kind: 0,
         parent: None,
-        text: String::new(),
+        text: Default::default(),
         style: "{}".into(),
         style_revision: 0,
     }
@@ -113,7 +113,7 @@ pub(super) fn fixture() -> Package {
                 control: None,
                 kind: 1,
                 parent: Some(0),
-                text: String::new(),
+                text: Default::default(),
                 style: "{}".into(),
                 style_revision: 0,
             },
@@ -124,7 +124,7 @@ pub(super) fn fixture() -> Package {
                 control: None,
                 kind: 2,
                 parent: Some(0),
-                text: String::new(),
+                text: Default::default(),
                 style: "{}".into(),
                 style_revision: 0,
             },
@@ -230,7 +230,7 @@ pub(super) fn encode(package: &Package) -> Vec<u8> {
     for widget in &package.widgets {
         payload.push(widget.kind);
         u16_bytes(&mut payload, widget.parent.unwrap_or(65535));
-        u16_bytes(&mut payload, constant(&Value::String(widget.text.as_str().into())));
+        u16_bytes(&mut payload, constant(&Value::String(widget.text.as_ref().into())));
         u16_bytes(&mut payload, constant(&Value::String(widget.style.json().into())));
     }
     u16_bytes(
@@ -945,7 +945,7 @@ fn dependency_tracking_switches_branches_and_releases_old_edges() {
         control: None,
         kind: 2,
         parent: Some(0),
-        text: String::new(),
+        text: Default::default(),
         style: "{}".into(),
         style_revision: 0,
     });
@@ -1013,7 +1013,7 @@ fn aggregate_strings_prevent_references_amplifying_memory_without_limit() {
             control: None,
             kind: 1,
             parent: Some(0),
-            text: "a".repeat(MAX_STRING_BYTES),
+            text: "a".repeat(MAX_STRING_BYTES).into(),
             style: "{}".into(),
             style_revision: 0,
         });

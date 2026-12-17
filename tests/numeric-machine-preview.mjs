@@ -1,4 +1,4 @@
-// SilicTS UVM39 native parity probe. Project license not selected.
+// SilicTS UVM40 native parity probe. Project license not selected.
 // Exercise the public toolchain with an isolated Cargo target.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -290,10 +290,10 @@ const boardCall = provider => compileSource(`
 	function offset(x:usize, y:isize) { console.log(exactSize(x),exactOffset(y)); }
 	offset(303,-7);
 `, { ...options, target: 'uvm-esp32s3-reference' });
-assert.equal(boardCall('board').subarray(0,4).toString(), 'UVMd');
+assert.equal(boardCall('board').subarray(0,4).toString(), 'UVMe');
 if (host64) assert.throws(() => boardCall('probe'), /argument requires u64/);
 const { binary: bytes, sourceMap } = compileSourceArtifact(source, options);
-assert.equal(bytes.subarray(0,4).toString(), 'UVMd');
+assert.equal(bytes.subarray(0,4).toString(), 'UVMe');
 writeFileSync(app, bytes);
 function execute(exe, args = []) {
 	const proc = spawnSync(exe, args, {cwd:root, windowsHide:true});

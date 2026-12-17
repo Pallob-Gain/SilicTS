@@ -418,11 +418,103 @@ fn builtin_async() -> impl Iterator<Item = &'static super::native_async::Binding
     return [].iter();
 }
 
-pub(super) fn read_imports(
-    reader: &mut Reader<'_>,
+// The fixed loader borrows the exact import rows materialized by rustc. The
+// checked loader and unit-fixture constructors continue to own their imports.
+#[cfg(all(target_os = "espidf", feature = "fixed-aot"))]
+pub(super) type ImportTable = std::borrow::Cow<'static, [Import]>;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+pub(super) type ImportTable = Vec<Import>;
+
+pub(crate) const fn same_name(left: &str, right: &str) -> bool {
+    if left.len() != right.len() { return false; }
+    let mut i = 0;
+    while i < left.len() {
+        if left.as_bytes()[i] != right.as_bytes()[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+// Exactly the same name/version resolver for checked packages and the
+// const-evaluated import array. An index always refers to the registry of
+// the linked target, never to the host stub registry.
+pub(super) const fn resolve_import(
+    name: &str,
+    version: usize,
     registry: &'static [Binding],
     async_registry: &'static [super::native_async::Binding],
-) -> Result<Vec<Import>> {
+) -> std::result::Result<Import, &'static str> {
+    macro_rules! builtin {
+        ($name:literal, $version:literal, $kind:ident) => {
+            if version == $version && same_name(name, $name) { return Ok(Import::$kind); }
+        };
+    }
+    builtin!("uvm.gpio.read", 1, GpioRead);
+    builtin!("uvm.gpio.write", 1, GpioWrite);
+    builtin!("uvm.gpio.removeInterrupt", 1, GpioRemoveInterrupt);
+    builtin!("uvm.gpio.setMode", 1, GpioSetMode);
+    builtin!("uvm.gpio.getMode", 1, GpioGetMode);
+    builtin!("uvm.display.brightness.set", 1, DisplayBrightness);
+    builtin!("silicts.audio.isSimulated", 1, AudioIsSimulated);
+    #[cfg(feature = "native-widgets")]
+    builtin!("silicts.ui.bindEvent", 1, UiBindEvent);
+    builtin!("uvm.scheduler.yield", 1, SchedulerYield);
+    builtin!("uvm.clock.microseconds", 1, ClockMicroseconds);
+    #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
+    builtin!("silicts.ssr.snapshot", 2, SsrSnapshot);
+    builtin!("uvm.watchdog.start", 1, WatchdogStart);
+    builtin!("uvm.watchdog.feed", 1, WatchdogFeed);
+    builtin!("uvm.watchdog.stop", 1, WatchdogStop);
+    builtin!("uvm.resource.info", 2, ResourceInfo);
+    builtin!("uvm.resource.read", 1, ResourceRead);
+    builtin!("uvm.resource.read", 2, ResourceReadOwned);
+    #[cfg(feature = "canvas2d")]
+    if let Some(op) = super::canvas::Operation::lookup(name, version) { return Ok(Import::Canvas(op)); }
+    #[cfg(feature = "native-widgets")]
+    if let Some(op) = super::video::Operation::lookup(name, version) { return Ok(Import::Video(op)); }
+    #[cfg(feature = "threading")]
+    if let Some(op) = super::threading::Operation::lookup(name, version) { return Ok(Import::Thread(op)); }
+    if let Some(op) = super::peripherals::Operation::lookup(name, version) { return Ok(Import::Peripheral(op)); }
+    if let Some(op) = super::io::Operation::lookup(name, version) { return Ok(Import::Io(op)); }
+    let mut i = 0;
+    while i < registry.len() {
+        let item = &registry[i];
+        if item.version as usize == version && same_name(item.name, name) { return Ok(Import::External(item)); }
+        i += 1;
+    }
+    #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
+    {
+        let _ = async_registry;
+        Err("unsupported native import name or version (asynchronous operations were not linked)")
+    }
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
+    {
+        let tables = [async_registry, super::network::BINDINGS, super::filesystem::BINDINGS,
+            super::audio::BINDINGS, super::video::BINDINGS];
+        let mut j = 0;
+        while j < tables.len() {
+            let mut i = 0;
+            while i < tables[j].len() {
+                let item = &tables[j][i];
+                if item.version as usize == version && same_name(item.name, name) {
+                    if matches!(item.result, Type::Data)
+                        && !cfg!(any(not(target_os = "espidf"), feature = "native-data")) {
+                        return Err("native metadata support was not linked");
+                    }
+                    return Ok(Import::Async(item));
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+        Err("unsupported native import name or version")
+    }
+}
+
+pub(super) fn validate_registry(
+    registry: &'static [Binding],
+    async_registry: &'static [super::native_async::Binding],
+) -> Result<()> {
     if registry.len() + async_registry.len() > 256 {
         return Err("native registry exceeds 256 bindings".into());
     }
@@ -498,6 +590,15 @@ pub(super) fn read_imports(
             return Err("native library descriptors disagree about disposal".into());
         }
     }
+    Ok(())
+}
+
+pub(super) fn read_imports(
+    reader: &mut Reader<'_>,
+    registry: &'static [Binding],
+    async_registry: &'static [super::native_async::Binding],
+) -> Result<Vec<Import>> {
+    validate_registry(registry, async_registry)?;
     let mut imports = Vec::new();
     for _ in 0..reader.count(64, "native imports")? {
         let length = reader.u32()?;
@@ -507,77 +608,7 @@ pub(super) fn read_imports(
         let name =
             String::from_utf8(reader.bytes(length)?).map_err(|_| "invalid native import UTF-8")?;
         let version = reader.u16()?;
-        let import = match (name.as_str(), version) {
-            ("uvm.gpio.read", 1) => Import::GpioRead,
-            ("uvm.gpio.write", 1) => Import::GpioWrite,
-            ("uvm.gpio.removeInterrupt", 1) => Import::GpioRemoveInterrupt,
-            ("uvm.gpio.setMode", 1) => Import::GpioSetMode,
-            ("uvm.gpio.getMode", 1) => Import::GpioGetMode,
-            ("uvm.display.brightness.set", 1) => Import::DisplayBrightness,
-            ("silicts.audio.isSimulated", 1) => Import::AudioIsSimulated,
-            #[cfg(feature = "native-widgets")]
-            ("silicts.ui.bindEvent", 1) => Import::UiBindEvent,
-            #[cfg(feature = "canvas2d")]
-            _ if super::canvas::Operation::lookup(&name, version).is_some() => {
-                Import::Canvas(super::canvas::Operation::lookup(&name, version).unwrap())
-            }
-            #[cfg(feature = "native-widgets")]
-            _ if super::video::Operation::lookup(&name, version).is_some() => {
-                Import::Video(super::video::Operation::lookup(&name, version).unwrap())
-            }
-            ("uvm.scheduler.yield", 1) => Import::SchedulerYield,
-            ("uvm.clock.microseconds", 1) => Import::ClockMicroseconds,
-            #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
-            ("silicts.ssr.snapshot", 2) => Import::SsrSnapshot,
-            ("uvm.watchdog.start", 1) => Import::WatchdogStart,
-            ("uvm.watchdog.feed", 1) => Import::WatchdogFeed,
-            ("uvm.watchdog.stop", 1) => Import::WatchdogStop,
-            // Version 2 returns typed metadata; the JSON-string version is gone.
-            ("uvm.resource.info", 2) => Import::ResourceInfo,
-            ("uvm.resource.read", 1) => Import::ResourceRead,
-            ("uvm.resource.read", 2) => Import::ResourceReadOwned,
-            #[cfg(feature = "threading")]
-            _ if super::threading::Operation::lookup(&name, version).is_some() => {
-                Import::Thread(super::threading::Operation::lookup(&name, version).unwrap())
-            }
-            _ if super::peripherals::Operation::lookup(&name, version).is_some() => {
-                Import::Peripheral(super::peripherals::Operation::lookup(&name, version).unwrap())
-            }
-            _ if super::io::Operation::lookup(&name, version).is_some() => {
-                Import::Io(super::io::Operation::lookup(&name, version).unwrap())
-            }
-            _ => match registry
-                .iter()
-                .find(|binding| binding.name == name && usize::from(binding.version) == version)
-            {
-                Some(binding) => Import::External(binding),
-                // Fixed firmware built for a package without asynchronous
-                // imports links no operation table, completion queue or async
-                // binding names, so an asynchronous import is unknown here.
-                #[cfg(all(target_os = "espidf", feature = "fixed-no-native-async"))]
-                None => {
-                    return Err(
-                        "unsupported native import name or version (asynchronous operations were not linked)"
-                            .into(),
-                    )
-                }
-                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
-                None => match async_registry
-                    .iter()
-                    .chain(builtin_async())
-                    .find(|binding| binding.name == name && usize::from(binding.version) == version)
-                {
-                    Some(binding)
-                        if binding.result != Type::Data
-                            || cfg!(any(not(target_os = "espidf"), feature = "native-data")) =>
-                    {
-                        Import::Async(binding)
-                    }
-                    Some(_) => return Err("native metadata support was not linked".into()),
-                    None => return Err("unsupported native import name or version".into()),
-                },
-            },
-        };
+        let import = resolve_import(&name, version, registry, async_registry)?;
         if imports.contains(&import) {
             return Err("duplicate native import".into());
         }

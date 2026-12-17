@@ -1,4 +1,4 @@
-// SilicTS UVM38 captured numeric arrows. Project license not selected.
+// SilicTS UVM40 captured numeric arrows. Project license not selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -13,7 +13,7 @@ import { instructionOffset } from './package-sections.mjs';
 const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
-function compile(source, packageVersion = 38) {
+function compile(source, packageVersion = 40) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'arrows.ts', packageVersion });
 	function body(name) {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
@@ -47,7 +47,7 @@ test('local arrows inline small captured reads and returned writes with live bin
 	const source = `
 		function scaled() {
 			const scale = 2;
-			const mult = (x: number) => x * scale;
+			const mult = (x: f64) => x * scale;
 			let sum = 0;
 			for (let i = 0; i < 4; i++) sum += mult(i);
 			return sum;
@@ -55,18 +55,18 @@ test('local arrows inline small captured reads and returned writes with live bin
 		function mutate() {
 			let sum = 2;
 			const scale = 3;
-			const grow = (x: number) => { sum += x * scale; return sum; };
+			const grow = (x: f64) => { sum += x * scale; return sum; };
 			const first = grow(++sum);
 			{ let sum = 50; const scale = 9; return first + grow(sum); }
 		}
 		function read() {
 			let bias = 4;
-			const f = (x: number): number => x * x + bias;
+			const f = (x: f64): f64 => x * x + bias;
 			return f(++bias) + f(bias++);
 		}
 		function assign() {
 			let sum = 1;
-			const add = (x: number) => (sum = sum + x);
+			const add = (x: f64) => (sum = sum + x);
 			return add(2) + add(4);
 		}
 		console.log(scaled(), mutate(), read(), assign());`;
@@ -84,7 +84,7 @@ test('local arrows keep other closure observers and the checked argument boundar
 	const { binary, body } = compile(`
 		function shared() {
 			let total = 2;
-			const multiply = (x: number) => total *= x;
+			const multiply = (x: f64) => total *= x;
 			const read = () => total;
 			// Keep a callable observer alive even when direct zero-argument reads inline.
 			const observe = read;
@@ -99,8 +99,8 @@ test('local arrows keep other closure observers and the checked argument boundar
 	const guard = compile(`
 		function guard() {
 			const bias = 2;
-			const f = (x: number) => x + bias;
-			let arg: number = 1;
+			const f = (x: f64) => x + bias;
+			let arg: f64 = 1;
 			(arg as number | string) = 'changed';
 			return f(arg);
 		}
@@ -110,29 +110,29 @@ test('local arrows keep other closure observers and the checked argument boundar
 
 test('multi-argument numeric arrows use live captures and preserve argument evaluation order', async t => {
 	const { binary, body } = compile(`
-		function combine(bias:number) {
-			const f = (x:number, y:number) => x * y + bias;
+		function combine(bias:f64) {
+			const f = (x:f64, y:f64) => x * y + bias;
 			const first = f(bias, ++bias);
 			bias += 1;
 			return first + f(++bias, bias++);
 		}
 		function accumulate() {
 			let total = 1;
-			const add = (a:number, b:number):void => { total += a * b; };
+			const add = (a:f64, b:f64):void => { total += a * b; };
 			add(total++, ++total);
 			return total;
 		}
 		function direct() {
-			const sum = (a:number, b:number, c:number) => a + b + c;
+			const sum = (a:f64, b:f64, c:f64) => a + b + c;
 			return sum(1,2,3);
 		}
 		function reused() {
-			const sum = (a:number, b:number, c:number) => a + b + c;
+			const sum = (a:f64, b:f64, c:f64) => a + b + c;
 			return sum(1,2,3) + sum(4,5,6) + sum(7,8,9);
 		}
 		function escaped() {
 			let x = 3;
-			const f = (a:number,b:number) => a * b + x;
+			const f = (a:f64,b:f64) => a * b + x;
 			const obj = { f };
 			return f(2,3) + obj.f(1,2);
 		}
@@ -150,21 +150,21 @@ test('multi-argument numeric arrows use live captures and preserve argument eval
 
 test('reused local arrows lift immutable scalars and forward live cells to one callable body', async t => {
 	const { binary, body } = compile(`
-		function late() { const f = (x: number) => x + b; let b = 2; return f(5); }
-		function costly() { const b = 2; const f = (x: number) => x * b + b + x; return f(5); }
-		function broad() { const b = 2; const f = (x: number) => x * b; return f(5) + f(6) + f(7); }
-		function alias() { let b = 2; const f = (x: number) => b *= x; const box = { f }; return box.f(5) + f(2); }
-		function convert() { let gain: u8 = 3; const f = (x: number) => x + Number(gain); return f(2); }
+		function late() { const f = (x: f64) => x + b; let b = 2; return f(5); }
+		function costly() { const b = 2; const f = (x: f64) => x * b + b + x; return f(5); }
+		function broad() { const b = 2; const f = (x: f64) => x * b; return f(5) + f(6) + f(7); }
+		function alias() { let b = 2; const f = (x: f64) => b *= x; const box = { f }; return box.f(5) + f(2); }
+		function convert() { let gain: u8 = 3; const f = (x: f64) => x + Number(gain); return f(2); }
 		function mixed() {
 			const scale = 3;
 			let total = 0;
-			const add = (x:number) => { total += x * scale; return total; };
+			const add = (x:f64) => { total += x * scale; return total; };
 			return add(1) + add(2) + add(3);
 		}
 		function shadow() {
 			let count = 1;
 			const offset = 4, scale = 5;
-			const f = (x:number, y:number) => scale * (x+y) + offset;
+			const f = (x:f64, y:f64) => scale * (x+y) + offset;
 			{ const scale = 11, offset = 9; return f(count++,++count) + scale + offset; }
 		}
 		console.log(late(), costly(), broad(), alias(), convert(), mixed(), shadow());`);
@@ -190,11 +190,11 @@ test('reused local arrows lift immutable scalars and forward live cells to one c
 
 test('direct cell prefixes preserve argument mutations, secondary observers and exceptional exits', async t => {
 	const { binary, body } = compile(`
-		function owner(scale: number) {
+		function owner(scale: f64) {
 			let total = 1;
 			const read = () => total + scale;
 			const observe = read;
-			const add = (x: number) => {
+			const add = (x: f64) => {
 				total += x * scale;
 				if (x < 0) throw new Error('negative');
 				return total;
@@ -215,19 +215,19 @@ test('direct cell prefixes preserve argument mutations, secondary observers and 
 
 test('block-local numeric updates and nested event activations reuse their own live slots', async t => {
 	const { binary, body, functions } = compile(`
-		function work(seed: number) {
+		function work(seed: f64) {
 			let total = 0;
 			for (let i = 0; i < 3; i++) {
-				const update = (n: number) => { total += n * seed; return total; };
+				const update = (n: f64) => { total += n * seed; return total; };
 				{ let seed = 10; update(i + seed); }
 			}
 			return total;
 		}
 		function register() {
-			return (sample: number) => {
+			return (sample: f64) => {
 				let last = 0;
 				if (sample > 0) {
-					const add = (n: number) => { last += n; return last; };
+					const add = (n: f64) => { last += n; return last; };
 					add(sample++);
 					add(sample);
 				}
@@ -247,7 +247,7 @@ test('block-local numeric updates and nested event activations reuse their own l
 
 test('private increments preserve prefix, postfix and the live result of a following return', async t => {
 	const { binary, body } = compile(`
-		function work(n: number) {
+		function work(n: f64) {
 			let counter = n;
 			const next = () => counter++;
 			const before = () => --n;
@@ -263,14 +263,14 @@ test('private increments preserve prefix, postfix and the live result of a follo
 
 test('block-local direct calls share live outer cells with retained per-iteration readers', async t => {
 	const { binary, body } = compile(`
-		function run(step: number) {
+		function run(step: f64) {
 			let n = 1;
 			const readers: (() => number)[] = [];
 			for (let i = 0; i < 2; ++i) {
 				let current = i;
 				readers.push(() => current);
 				{
-					const add = (v: number) => { current += v; n += current * step; };
+					const add = (v: f64) => { current += v; n += current * step; };
 					const take = () => { ++current; return n + current; };
 					add(++step);
 					n = take();
@@ -288,11 +288,11 @@ test('block-local direct calls share live outer cells with retained per-iteratio
 test('method-local helpers can read and update captures without allocating a closure', async t => {
 	const { binary, functions } = compile(`
 		class Counter {
-			read(seed:number) {
+			read(seed:f64) {
 				let n = seed;
 				const get = () => n;
 				const inc = () => { n += 1; return n; };
-				const mask = (x:number) => x & 1;
+				const mask = (x:f64) => x & 1;
 				const before = get();
 				return before + mask(inc()) + get();
 			}
@@ -307,10 +307,10 @@ test('retained callbacks keep separate iteration captures and late mutation', as
 	const { binary, body } = compile(`
 		function retain() {
 			let count = 0;
-			const callbacks: ((n: number) => number)[] = [];
+			const callbacks: ((n: f64) => number)[] = [];
 			for (let i = 0; i < 2; i++) {
 				let local = 1;
-				const add = (n: number) => { local += n; return local; };
+				const add = (n: f64) => { local += n; return local; };
 				callbacks.push(add);
 				count += add(1);
 			}
@@ -323,16 +323,16 @@ test('retained callbacks keep separate iteration captures and late mutation', as
 
 test('closed numeric callback aliases share one expansion budget and current mutable bindings', async t => {
 	const { binary, body, functions } = compile(`
-		function twice(seed:number) {
+		function twice(seed:f64) {
 			let sum = seed;
-			const update = (n:number) => { sum += n; return sum; };
+			const update = (n:f64) => { sum += n; return sum; };
 			const first = update, other = first;
 			const old = first(++sum);
 			{ const sum = 3; return old + other(sum); }
 		}
 		function repeated() {
 			let n = 1;
-			const add = (x:number) => n += x;
+			const add = (x:f64) => n += x;
 			const a = add, b = a;
 			return add(1) + a(2) + b(3);
 		}
@@ -348,18 +348,18 @@ test('earlier nested observers, escaped aliases and late captures preserve closu
 	const { binary, body } = compile(`
 		function ahead() {
 			const observe = () => relay(2);
-			const f = (n:number) => n * 3;
+			const f = (n:f64) => n * 3;
 			const relay = f;
 			return relay(1) + observe();
 		}
 		function escaped() {
-			const f = (n:number) => n * 4;
+			const f = (n:f64) => n * 4;
 			const alias = f;
 			const table = { alias };
 			return table.alias === f ? alias(2) + table.alias(1) : -1;
 		}
 		function late() {
-			const f = (n:number) => n + offset;
+			const f = (n:f64) => n + offset;
 			const alias = f;
 			let offset = 7;
 			return alias(1);
@@ -377,16 +377,16 @@ test('a discarded local callback chain drops its tables, captures and native imp
 		import { setBrightness } from '@silicts/display';
 		const data = ['EXTRA_PAYLOAD'];
 		function dark() { setBrightness(60); return data[0]; }
-		function read(start:number) {
+		function read(start:f64) {
 			const inspect = () => dark() + start;
 			const hidden = function() { return inspect() + 'EXTRA_FUNCTION'; };
-			const add = (n:number) => start + n;
+			const add = (n:f64) => start + n;
 			const alias = add;
 			const relay = alias;
 			return relay(2) + alias(3);
 		}
 		console.log(read(4));`;
-	const options = { fileName: 'prune.ts', packageVersion: 38, target: 'ES3C28P' };
+	const options = { fileName: 'prune.ts', packageVersion: 40, target: 'ES3C28P' };
 	const current = compileSourceArtifact(source, options);
 	const control = compileSourceArtifact(source, { ...options, prune: false });
 	for (const marker of ['EXTRA_PAYLOAD', 'EXTRA_FUNCTION', 'uvm.display.brightness.set']) {
@@ -401,7 +401,7 @@ test('a discarded local callback chain drops its tables, captures and native imp
 test('local closure pruning follows shorthand uses, default arguments and observable factories', async t => {
 	const { binary } = compile(`
 		function make() { console.log('factory'); return () => 4; }
-		function setup(seed:number) {
+		function setup(seed:f64) {
 			const unused = make();
 			const dead = () => 'EXTRA_CALLBACK';
 			const read = () => seed++;
@@ -417,8 +417,8 @@ test('local closure pruning follows shorthand uses, default arguments and observ
 test('a disabled callback reference cannot force a cell or closure in its live owner', async t => {
 	const { binary, body, functions } = compile(`
 		let counter = 1;
-		function diagnostic(n:number) { return n + counter; }
-		function read(start:number) {
+		function diagnostic(n:f64) { return n + counter; }
+		function read(start:f64) {
 			if (false) {
 				const alias = diagnostic;
 				console.log(alias(3));
@@ -435,9 +435,9 @@ test('a disabled callback reference cannot force a cell or closure in its live o
 test('a forwarded numeric call keeps its argument check after a widening write', () => {
 	const { body } = compile(`
 		function checked() {
-			const f = (n:number) => n + 2;
+			const f = (n:f64) => n + 2;
 			const relay = f;
-			let value:number = 1;
+			let value:f64 = 1;
 			(value as number|string) = 'changed';
 			return relay(value);
 		}

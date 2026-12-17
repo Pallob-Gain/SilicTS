@@ -11,7 +11,7 @@ const literal = node => ts.isNumericLiteral(node) || ts.isStringLiteral(node) ||
 // exception rules inside the caller's current try/catch/finally region.
 export function inlineGuardedReference(fn, callee, declaration, args, call) {
 	const { compiler } = fn;
-	if (compiler.packageVersion !== 38 || !fn.loops.length || fn.fixedRegisters || fn.pure ||
+	if (!fn.loops.length || fn.fixedRegisters || fn.pure ||
 		callee.async || callee.generator || callee.captureCount || callee.receivesThis ||
 		callee.parameterDispatch?.length || (callee.inlineSites ?? 0) >= 2 ||
 		!ts.isFunctionDeclaration(declaration) || declaration.typeParameters || !declaration.body ||

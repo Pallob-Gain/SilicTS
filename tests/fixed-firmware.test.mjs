@@ -248,7 +248,7 @@ entry:
 }
 `;
 	const validate = changes => validateFirmwareNativeDispatch('fast-only', 'aot', {
-		registration, llvm, symbols: '', packageVersion: 39, aotAbiVersion: 10, legacyLowering: false, ...changes,
+		registration, llvm, symbols: '', packageVersion: 40, aotAbiVersion: 10, legacyLowering: false, ...changes,
 	});
 	assert.equal(validate({}), 'fast-only');
 	const borrowed = registration.replace('new_with_kernels(', 'new_with_fixed_kernels(');
@@ -284,7 +284,7 @@ entry:
 	assert.throws(() => validate({ llvm: llvm + llvm }), /Duplicate fixed/);
 	assert.throws(() => validate({ registration: registration.replace('uvm_aot_fn_0', 'uvm_aot_fn_1') }), /one native body/);
 	assert.throws(() => validate({ registration: registration.replace('.with_typed_features(5)?', '') }), /typed features/);
-	assert.throws(() => validate({ packageVersion: 37 }), /Expected a UVM39 package/);
+	assert.throws(() => validate({ packageVersion: 37 }), /Expected a UVM40 package/);
 	assert.throws(() => validate({ aotAbiVersion: 8 }), /metadata/);
 	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: 9 }), /Expected AOT ABI 10/);
 	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: undefined, legacyLowering: undefined }), /metadata/);
@@ -294,10 +294,10 @@ entry:
 	assert.throws(() => validate({ legacyLowering: undefined }), /metadata/);
 	const legacy = { packageVersion: 37, registration: registration.replace('.with_typed_features(5)?', ''),
 		llvm: llvm.replace('ABI 10', 'ABI 8').replace('; AOT feature STRINGS\n', ''), aotAbiVersion: 8, legacyLowering: true };
-	assert.throws(() => validate(legacy), /Expected a UVM39 package/);
-	assert.throws(() => validate({ ...legacy, registration }), /Expected a UVM39 package/);
+	assert.throws(() => validate(legacy), /Expected a UVM40 package/);
+	assert.throws(() => validate({ ...legacy, registration }), /Expected a UVM40 package/);
 	assert.throws(() => validate({ llvm: llvm.replace('; AOT feature STRINGS', '') }), /typed features/);
-	assert.throws(() => validate({ ...legacy, llvm: legacy.llvm + '; AOT feature STRINGS\n' }), /Expected a UVM39 package/);
+	assert.throws(() => validate({ ...legacy, llvm: legacy.llvm + '; AOT feature STRINGS\n' }), /Expected a UVM40 package/);
 });
 
 test('fixed firmware links fast-only native code without budget dispatch', () => {

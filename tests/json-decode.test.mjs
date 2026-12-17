@@ -5,7 +5,7 @@ import { compareTyped } from './typed-executors.mjs';
 
 const fixture = String.raw`import { decode, tryParse, type Base64 } from '@silicts/json';
 interface Device { id: u64; enabled: boolean; readings: u8[]; label?: string | null }
-interface Lamp { id: number; name: string; on: boolean; word: u64 }
+interface Lamp { id: f64; name: string; on: boolean; word: u64 }
 function lamp(text: string) { return JSON.parse<Lamp>(text); }
 const row = '{"id":7,"name":"lamp","on":true,"word":9007199254740993}';
 const one = lamp(row), two = lamp(row);
@@ -13,7 +13,7 @@ one.id = 9;
 console.log('slots', one !== two, two.id, two.on, two.name, two.word);
 const alt = lamp('{"word":0,"name":"other","on":false,"id":12,"ignored":true}');
 console.log('reordered', alt.id, alt.name, alt.on, 'ignored' in alt);
-type Frame = { y?: number; b: boolean; '𐀀': number; a: number; '': number; c: number; z: boolean; f: number };
+type Frame = { y?: f64; b: boolean; '𐀀': f64; a: f64; '': f64; c: f64; z: boolean; f: f64 };
 const frame = JSON.parse<Frame>('{"b":true,"f":2,"z":false,"a":1,"":4,"c":3,"𐀀":5,"unknown":[] }');
 console.log('sorted', frame.b, frame.f, frame[''], frame['𐀀'], 'y' in frame);
 const duplicate = decode<Frame>('{"b":true,"z":false,"b":false}');
@@ -22,7 +22,7 @@ const decoded = JSON.parse<Device>('{"id":9007199254740993,"readings":[0,255],"e
 console.log('device', decoded.id, decoded.readings[1], decoded.enabled, 'other' in decoded, 'label' in decoded);
 const empty = JSON.parse<Device>('{"id":0,"enabled":false,"readings":[],"label":null}');
 console.log('nullable', 'label' in empty, empty.label);
-type Envelope = { id: number; row: { id: u64; title: string; locale?: string }; note?: string };
+type Envelope = { id: f64; row: { id: u64; title: string; locale?: string }; note?: string };
 const title = '\\u6771\\u4eac\\ud83d\\ude80'.repeat(40);
 const nested = JSON.parse<Envelope>('{"id":7,"row":{"id":9007199254740993,"title":"' + title + '","locale":"ja"}}');
 console.log('nested', nested.row.id, nested.row.title.length, nested.row.title === '東京🚀'.repeat(40),
@@ -42,14 +42,14 @@ check('{"id":1,"bad":[2,]}');
 check('{"id":4,"enabled":true,"readings":[4]}');
 const extra = decode<{name:string}>('{"name":"ok","more":true}', {unknownFields:'reject'});
 if (!extra.ok) console.log('extra', extra.code, extra.path);
-type Packet = { kind: 'a'; n: number } | { kind:'b'; text: string };
+type Packet = { kind: 'a'; n: f64 } | { kind:'b'; text: string };
 const late = JSON.parse<Packet>('{"text":"hello","kind":"b"}');
 if (late.kind === 'b') console.log('late', late.text);
 const unknown = decode<Packet>('{"kind":"c"}');
 if (!unknown.ok) console.log('variant', unknown.code);
 function recovery() {
 	let done = 0;
-	try { const n = JSON.parse<{x:number}>('{"x":false}'); done = n.x; }
+	try { const n = JSON.parse<{x:f64}>('{"x":false}'); done = n.x; }
 	catch (e) { if (e instanceof Error) console.log('caught', e.name, e.message); done = 1; }
 	finally { done += 2; }
 	return done;
@@ -73,7 +73,7 @@ if (packet.ok) console.log('wire', packet.value.label.trim(), packet.value.paylo
 const invalid = decode<string>(new Uint8Array([34, 0xc2, 0x20, 34]));
 if (!invalid.ok) console.log('utf8', invalid.code, invalid.offset);
 const data = new Uint8Array([52, 50]);
-const scalar = decode<number>(data.buffer);
+const scalar = decode<f64>(data.buffer);
 if (scalar.ok) console.log('bytes', scalar.value);
 console.log('dynamic', tryParse('{"ok":1}').ok, tryParse('{').ok, JSON.parse('null'));
 `;

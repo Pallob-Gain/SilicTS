@@ -32,13 +32,14 @@ function parity(source) {
 
 test('Array and string at preserve relative indices and undefined absence', () => {
 	parity(`
-		const list: readonly number[] = [10, 20, 30];
+		const list: readonly i32[] = [10, 20, 30];
 		const text = 'h\u00e9llo';
-		for (const index of [0, 1, -1, -3, 3, -4, 1.9, -0.9, -1.9, NaN, Infinity, -Infinity]) {
+		const indices: f64[] = [0, 1, -1, -3, 3, -4, 1.9, -0.9, -1.9, NaN, Infinity, -Infinity];
+		for (const index of indices) {
 			console.log('a', index, list.at(index));
 			console.log('s', index, text.at(index));
 		}
-		const empty: number[] = [];
+		const empty: i32[] = [];
 		console.log('empty', empty.at(0), ''.at(-1));
 		console.log('tuple', ([4, 'five'] as const).at(-1));
 	`);
@@ -50,14 +51,15 @@ test('at evaluates receiver and argument once before observing mutated length', 
 		function receiver() { receivers++; return data; }
 		function index() { indices++; data.pop(); return -1; }
 		console.log(receiver().at(index()), receivers, indices, data.length);
-		const optional: (number | undefined)[] = [1, undefined, 3];
+		const optional: (i32 | undefined)[] = [1, undefined, 3];
 		console.log('optional', optional.at(1), optional.at(3));
 	`);
 });
 test('Buffer and typed-array at return undefined rather than null outside their bounds', () => {
 	parity(`
 		const bytes = Buffer.from([4, 5, 6]), words = new Uint16Array([100, 200]);
-		for (const index of [0, -1, 1.9, -0.9, -2.9, 3, -4, NaN, Infinity, -Infinity]) {
+		const indices: f64[] = [0, -1, 1.9, -0.9, -2.9, 3, -4, NaN, Infinity, -Infinity];
+		for (const index of indices) {
 			console.log(bytes.at(index), words.at(index));
 		}
 		console.log('absent', bytes.at(3) === undefined, bytes.at(3) === null);

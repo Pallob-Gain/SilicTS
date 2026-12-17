@@ -12,11 +12,15 @@ its own collector and asynchronous scheduler.
 
 ## Proving that a collector can be omitted
 
-For verified UVM39 packages the host inspects the full instruction stream,
+For verified UVM40 packages the host inspects the full instruction stream,
 including cold functions and resolved native imports. An eligible program
 can hold scalars, sealed numeric records, dense number lists and binary
 views. A view owns its byte backing and no references to other application
-values. A struct constructor can also create an ordinary object with edges
+values. All proofs allow typed view reads, byte searches, packed numeric
+lists and scalar parsing. A primitive list owns only numeric words. Search
+and parse operations retain none of their inputs.
+
+A struct constructor can also create an ordinary object with edges
 to previously constructed objects. Subsequent permitted field writes accept
 only scalars, so those edges cannot form a cycle.
 
@@ -35,10 +39,31 @@ collection enabled. The verifier also rejects a closure over the startup
 function, mismatched captures, generators, user promises, external
 bindings and widget or peripheral callbacks.
 
-The desktop skips collection for an owner with this proof. Fixed ABI v9
+A third host proof, `acyclic-records-v1`, also permits assigning one packed
+record to a traced field of another. It tracks allocations and copies within
+each basic block, then builds a graph of possible edges between record layouts
+across all retained functions. Constructor inputs include the prototype and
+all field values. The graph must be acyclic. Unknown stored references,
+unresolved branch inputs and edges back to the same layout keep collection
+enabled. Other stores must still satisfy the data proof. The graph is never
+built or stored on the MCU.
+
+The desktop skips collection for an owner with this proof. Fixed ABI v10
 firmware can report `omitted-acyclic-v1` in `firmware.json`. The builder
 excludes the collector and the verifier checks the ELF for leftover collector
 symbols. The usual allocation and byte quotas still apply.
+
+## Inspecting temporary reference copies
+
+Run `uvm-aot out/app.uvm --describe-lifetimes` on the build host. Each
+function's `borrowCandidates` lists temporary copies by instruction index
+(`pc`), the single scalar read (`read`), and the source and destination
+registers (`owner` and `copy`). The verifier has proved the owner stays live
+and the temporary dies at the read. Calls, polls, branches, mutation and
+suspension interrupt the proof. These entries are diagnostic only. They
+do not change code generation, release times or memory accounting.
+
+## Source warnings
 
 The compiler can issue `SILICTS_CYCLE` for a field with a path back to its
 owner or for a stored arrow that captures its receiver. For example, a
@@ -66,8 +91,14 @@ cycle also releases their storage when no other view or owner retains it.
 A function without captures, a built-in iterator or generator method and
 an Error without nested errors cannot point back into the graph. The
 collector skips those leaves at entry and while scanning edges. Closure
-quotas still apply. Promise resolvers and functions with captures remain
-candidates.
+quotas still apply. An immutable closure containing only physical leaves
+can be skipped as well. A cell with a scalar payload and a mixed record
+with only leaf roots and no hidden references cannot close a cycle. Each
+incoming edge gets this check again at the next collection. The registry
+keeps both owners, so a later reference store automatically restores
+tracing. Mixed payloads visit only the descriptor's actual root slice.
+Repeated references in distinct slots still count separately. Promise
+resolvers and closures that hold managed owners remain candidates.
 
 On a mixed heap, the collector inspects weak quota entries before
 allocating scratch records. An owner with no outgoing managed edges and

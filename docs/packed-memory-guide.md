@@ -18,7 +18,7 @@ bytes. A view and its backing also have a fixed management cost. A packed
 element carries no per-element type tag. The compiler knows its stride from
 the element type.
 
-UVM39 keeps all integer index bits until the bounds check. A negative or
+UVM40 keeps all integer index bits until the bounds check. A negative or
 out-of-range bracket access traps. Use `.at(-1)` for the last element and
 `.at(i)` when a missing element should give `undefined`. Reads, including
 iterator values, preserve the element type. Keys and byte counts are `int`.
@@ -63,7 +63,7 @@ setters return `void`.
 
 See [the example](../examples/packed-memory/main.ts),
 [conformance tests](../tests/packed-memory.test.mjs), and
-[package v39](spec/package-v39.md). Exact C/C++ calls use
+[package v39](spec/package-v40.md). Exact C/C++ calls use
 [native-library ABI2](spec/native-library-abi-v2.md).
 
 

@@ -268,7 +268,7 @@ target and flex layout, requires the blend targets and `lv_grid_init` that
 libraries) `lv_label_set_text_fmt`, and checks that the renderer's
 control decoder (`ControlConfig::decode`, `controls::validate`, `Data::new`) is
 linked exactly when `nativeControls` is set. Firmware built from a current
-(UVM39) package must carry every selection record the current builder writes,
+(UVM40) package must carry every selection record the current builder writes,
 at its current version: `ownerTurn`, `fixedSections`, `debug.pathPrefixes`,
 `cycleCollector`, `entryScratch`, `nativeData`, `cxxRuntime`, `packageValidation`
 (version 3 for AOT, 2 for VM), `guiWidgets` (version 2 or `null`), the feature,

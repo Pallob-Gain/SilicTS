@@ -3,34 +3,34 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
 import { compileSourceArtifact } from '../compiler/index.mjs';
-import { OP } from '../compiler/opcodes.mjs';
+import { OP, REP } from '../compiler/opcodes.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
 const reads = `
-const numbers = new Map<number, number | null>();
+const numbers = new Map<i32, i32 | null>();
 numbers.set(1, 3);
 numbers.set(2, null);
-const members = new Set<number>();
+const members = new Set<i32>();
 members.add(1);
-function invariant(length: number) {
+function invariant(length: i32) {
 	const alias = numbers;
 	const key = 1;
-	let sum = 0;
+	let sum: i32 = 0;
 	for (let i = 0; i < length; i++) sum += alias.get(key) ?? 7;
 	return sum;
 }
-function guarded(length: number) {
-	let sum = 0;
+function guarded(length: i32) {
+	let sum: i32 = 0;
 	for (let i = 0; i < length; i++) if (i > 0) sum += numbers.get(2) ?? 7;
 	return sum;
 }
-function present(length: number) {
-	let sum = 0;
+function present(length: i32) {
+	let sum: i32 = 0;
 	for (let i = 0; i < length; i++) if (members.has(1)) sum++;
 	return sum;
 }
-function varying(length: number) {
-	let sum = 0;
+function varying(length: i32) {
+	let sum: i32 = 0;
 	for (let i = 0; i < length; i++) sum += numbers.get(i) ?? 7;
 	for (let i = 0; i < length; i++) if (members.has(i)) sum++;
 	for (let i = 0; i < length; i++) if (numbers.has(i)) sum++;
@@ -39,7 +39,7 @@ function varying(length: number) {
 console.log(invariant(3), invariant(0), guarded(3), guarded(0), present(3), varying(3));
 function mutate() {
 	const alias = numbers;
-	let sum = 0;
+	let sum: i32 = 0;
 	for (let i = 0; i < 3; i++) {
 		sum += numbers.get(1) ?? 7;
 		alias.set(1, i + 4);
@@ -48,7 +48,7 @@ function mutate() {
 }
 function update() { members.clear(); }
 function callback() {
-	let sum = 0;
+	let sum: i32 = 0;
 	for (let i = 0; i < 3; i++) {
 		if (members.has(1)) sum++;
 		update();
@@ -56,7 +56,7 @@ function callback() {
 	return sum;
 }
 function outer() {
-	let sum = 0;
+	let sum: i32 = 0;
 	for (let j = 0; j < 3; j++) {
 		numbers.set(1, j);
 		for (let i = 0; i < 2; i++) sum += numbers.get(1) ?? 7;
@@ -65,7 +65,7 @@ function outer() {
 }
 console.log(mutate(), callback(), outer());
 function mixed() {
-	const table = new Map<string, number | string>();
+	const table = new Map<string, i32 | string>();
 	table.set('key', 'ok');
 	let sum = '';
 	for (let i = 0; i < 2; i++) sum += table.get('key') ?? 7;
@@ -73,34 +73,34 @@ function mixed() {
 }
 console.log(mixed());
 function escaped() {
-	const m = new Map<number, number>();
+	const m = new Map<i32, i32>();
 	const object = { m };
 	object.m.set(1, 4);
-	let sum = 0;
+	let sum: i32 = 0;
 	for (let i = 0; i < 2; i++) sum += m.get(1) ?? 7;
 	return sum;
 }
-function generic(table: Map<number, number>) {
-	let sum = 0;
+function generic(table: Map<i32, i32>) {
+	let sum: i32 = 0;
 	for (let i = 0; i < 2; i++) sum += table.get(1) ?? 7;
 	return sum;
 }
 function width() {
-	const m = new Map<number, number>();
+	const m = new Map<i32, i32>();
 	const v: u8 = 9;
 	m.set(1, v);
 	return m.get(1) ?? 7;
 }
-function erased(n: number) {
-	const m = new Map<number, number>();
+function erased(n: i32) {
+	const m = new Map<i32, i32>();
 	m.set(1, n);
 	return m.get(1) ?? 7;
 }
-console.log(escaped(), generic(new Map<number, number>()), width(), erased(10));
+console.log(escaped(), generic(new Map<i32, i32>()), width(), erased(10));
 `;
 
 test('typed loop lookup caching excludes effects, changing keys and non-scalar values', () => {
-	const { sourceMap, binary } = compileSourceArtifact(reads, { fileName: 'read-loops.ts', packageVersion: 38 });
+	const { sourceMap, binary } = compileSourceArtifact(reads, { fileName: 'read-loops.ts' });
 	function lookupGuard(name, selector) {
 		const fn = sourceMap.functions.find(fn => fn.name === name);
 		const start = instructionOffset(binary, fn.id);
@@ -111,7 +111,14 @@ test('typed loop lookup caching excludes effects, changing keys and non-scalar v
 		const read = code.findIndex(i => i.op === OP.VALUE_OP && i.b === selector);
 		assert.ok(read > 0, name);
 		if (name === 'invariant') assert.ok(!code.some(i => i.op === OP.BOX));
-		if (['escaped', 'generic', 'width', 'erased'].includes(name)) assert.ok(!code.some(i => i.op === OP.UNBOX), name);
+		// A map read remains optional. Only its non-nullish branch may
+		// refine the value to the machine width used by the accumulator.
+		if (['escaped', 'generic', 'width', 'erased'].includes(name)) {
+			const result = code[read].a;
+			const check = code.findIndex(i => i.op === OP.TAG_TEST && i.b === result);
+			const unbox = code.findIndex(i => i.op === OP.UNBOX && i.b === result && i.c === REP.I32);
+			assert.ok(check > read && unbox > check, name);
+		}
 		return code.slice(0, read).some(i => i.op === OP.JUMP_FALSE && i.c > read &&
 			code[i.c - 1].op === OP.CONST && code[i.c - 1].a === i.a);
 	}
@@ -122,14 +129,14 @@ test('typed loop lookup caching excludes effects, changing keys and non-scalar v
 });
 
 const fixture = `
-const rooms = new Map<string, number>();
-const ids = new Set<number>();
+const rooms = new Map<string, i32>();
+const ids = new Set<i32>();
 for (let i = 0; i < 64; i++) {
 	rooms.set("key" + i, i);
 	ids.add(i);
 }
 console.log(rooms.get("key9"), rooms.has("key3"), ids.has(63), rooms.get("missing") ?? -1);
-let sum = 0;
+let sum: i32 = 0;
 const callbacks: (() => string)[] = [];
 const alias = rooms;
 for (let [key, value] of alias) {
@@ -150,12 +157,12 @@ for (const [key, value] of names) {
 	if (key === 5) { ids.clear(); ids.add(127); }
 }
 console.log(same, names.next().done);
-const cursor = new Set([4,5,6]).values();
+const cursor = new Set<i32>([4,5,6]).values();
 const saved = cursor.next();
 const later = cursor.next();
 console.log(saved === later, saved.value, later.value, cursor.next().value, cursor.next().done, cursor.next().value);
 let visited = 0;
-const values = new Map<number, number | undefined>();
+const values = new Map<i32, i32 | undefined>();
 values.set(1, undefined);
 values.set(2, 10);
 for (const item of values.values()) visited += item === undefined ? 1 : item;
@@ -184,13 +191,13 @@ test('typed map and set lookups and private steps preserve live iteration and pa
 			assert.ok(ir.includes('call i32 @uvm_aot_' + op + '('), op);
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 (?:16[0-37-9]|173|21[4-7]),/);
 		for (const op of ['map_get', 'map_has', 'set_has']) {
-			const calls = ir.split('\n').filter(line => line.includes('call i32 @uvm_aot_' + op + '_number('));
+			const calls = ir.split('\n').filter(line => line.includes('call i32 @uvm_aot_' + op + '_word('));
 			assert.ok(calls.length, op + ' consumes a native numeric key');
 			// A guarded integer loop version (AOT ABI v9, "Integer loop
 			// versions") repeats a lookup in its copy, whose names end in .i;
 			// both versions must consume the key natively.
 			for (const line of calls) {
-				const [, receiver, pc, copy = ''] = /i32 (\d+), double %lookup_key_(\d+)(\.i)?,/.exec(line);
+				const [, receiver, pc, copy = ''] = /i32 (\d+), i32 %lookup_key_(\d+)(\.i)?,/.exec(line);
 				const start = ir.lastIndexOf('\npc_' + pc + copy + ':', ir.indexOf(line));
 				assert.ok(start >= 0);
 				assert.ok(!ir.slice(start, ir.indexOf(line)).includes(

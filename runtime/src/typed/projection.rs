@@ -10,12 +10,36 @@ const SCALAR_ONLY: u8 = 4;
 // selected by the compiler. It never doubles as a growth proof there.
 const NESTED: u8 = 4;
 
+#[cfg(not(target_os = "espidf"))]
+pub(super) fn retain(field: &Field) -> bool { field.flags & DISCARD == 0 }
+
+#[cfg(not(target_os = "espidf"))]
+pub(super) fn no_object(field: &Field) -> bool { field.flags & NO_OBJECT != 0 }
+
 pub(super) fn selected(obj: &Object) -> bool {
     obj.fields.first().is_some_and(|f| f.flags & NESTED != 0)
 }
 
 pub(super) fn marked(bitmap: &[u8], id: usize) -> bool {
     bitmap.get(id / 8).is_some_and(|b| b & (1 << (id % 8)) != 0)
+}
+
+// Schema version 6 supplies a sorted UTF-8 set of observed names for
+// a selected string dictionary. Only the lookup result is observable.
+fn record_subset(reader: &mut Reader<'_>, nodes: &mut [Node]) -> crate::Result<()> {
+    let Some(Node::Record(child)) = nodes.last() else { return Err(INVALID.into()) };
+    let child = *child;
+    let count = reader.count()?;
+    if count == 0 { return Err(INVALID.into()); }
+    let mut names: Vec<Cow<'static, str>> = Vec::with_capacity(count);
+    for _ in 0..count {
+        let key = reader.string(MAX_KEY)?;
+        if names.last().is_some_and(|previous| previous >= &key) { return Err(INVALID.into()); }
+        names.push(key);
+    }
+    reader.storage += count * size_of::<Cow<'static, str>>();
+    *nodes.last_mut().unwrap() = Node::RecordSubset(child, names.into_boxed_slice());
+    Ok(())
 }
 
 // A descriptor may be shared. Only a selected object or an explicitly
@@ -28,6 +52,10 @@ pub(super) fn nested(
     bitmap: &[u8],
 ) -> crate::Result<()> {
     let root = nodes.len() - 1;
+    let open = version == 6;
+    let mut has_subset = false;
+    // Open dictionaries extend container masks, never scalar replacement.
+    let version = if open { 4 } else { version };
     if !marked(bitmap, root) || bitmap[root / 8] >> (root % 8) != 1 {
         return Err(INVALID.into());
     }
@@ -45,13 +73,21 @@ pub(super) fn nested(
             if invalid { return Err(INVALID.into()); }
             continue;
         }
+        if let Node::Record(child) = nodes[id] {
+            // A retained dictionary entry is observable in its entirety.
+            if !open || marked(bitmap, child as usize) { return Err(INVALID.into()); }
+            record_subset(reader, &mut nodes[..=id])?;
+            has_subset = true;
+            continue;
+        }
         // A collection is never scalarized and has no field mask.
         // Keep normal array construction, cardinality and checked indexing.
         // Its bit proves every use of this descriptor permits child masks.
-        if version == 4 && id != root {
+        if version == 4 {
             let children: Option<&[u16]> = match &nodes[id] {
-                Node::Array(child) => Some(std::slice::from_ref(child)),
-                Node::Tuple(ids) => Some(ids),
+                Node::Array(child) if id != root => Some(std::slice::from_ref(child)),
+                Node::Tuple(ids) if id != root => Some(ids),
+                Node::Union(ids, _) => Some(ids),
                 _ => None,
             };
             if let Some(children) = children {
@@ -81,7 +117,7 @@ pub(super) fn nested(
             return Err(INVALID.into());
         }
     }
-    if &reached[..bitmap.len()] != bitmap { return Err(INVALID.into()); }
+    if open != has_subset || &reached[..bitmap.len()] != bitmap { return Err(INVALID.into()); }
     Ok(())
 }
 
@@ -224,7 +260,7 @@ impl Cursor<'_> {
     }
 
     #[inline]
-    fn skip_finite(&mut self, narrow: bool) -> Decoded<()> {
+    pub(super) fn skip_finite(&mut self, narrow: bool) -> Decoded<()> {
         let start = self.pos;
         let exponent = self.scan_number()?;
         // Decimal tokens of at most 38 or 308 bytes are smaller than
@@ -270,12 +306,13 @@ impl Cursor<'_> {
 
     // Even unobserved schema strings consume decoded length budget. Check
     // escape validity, including surrogate pairs, without creating a String.
-    fn discard_text(&mut self, limit: usize) -> Decoded<usize> {
+    pub(super) fn discard_text(&mut self, limit: usize) -> Decoded<usize> {
         let at = self.pos;
         self.pos += 1;
         let mut start = self.pos;
         let mut len = 0;
         loop {
+            self.pos = crate::text::json_scan::string_end(self.text.as_bytes(), self.pos);
             match self.peek() {
                 Some(c @ (b'"' | b'\\')) => {
                     len += self.pos - start;
@@ -303,7 +340,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
     // An unobserved subtree still has to pass exactly the same validation.
     // Specialize matching kinds only. Mismatches and complex variants use
     // value() so syntax errors still take precedence over kind errors.
-    fn discard(&mut self, node: &'s Node, depth: usize) -> Decoded<()> {
+    pub(super) fn discard(&mut self, node: &'s Node, depth: usize) -> Decoded<()> {
         self.cursor.space();
         let at = self.cursor.pos;
         if self.values == 0 {

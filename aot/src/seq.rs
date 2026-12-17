@@ -1180,6 +1180,7 @@ enum Mode {
     Byte,
     Packed(u8),
     MachineView(u8, Option<usize>),
+    MachineOffset(u8, Option<usize>),
     MachineList(u8),
     TransformRead(u8, Option<usize>, Transform),
     TransformStore(u8, Option<usize>, Transform),
@@ -1626,9 +1627,9 @@ fixed_move_{pc}:",
             r.copy == Some(pc)
                 || matches!(r.mode, Mode::TransformRead(_, Some(p), _) | Mode::TransformStore(_, Some(p), _) if p == pc)
                 || r.alias == Some(pc)
-                || matches!(r.mode, Mode::MachineView(_, Some(p)) if p == pc)
+                || matches!(r.mode, Mode::MachineView(_, Some(p)) | Mode::MachineOffset(_, Some(p)) if p == pc)
                 || matches!(r.mode, Mode::MachineList(_)) && r.length == Some(pc)
-                || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..) | Mode::MachineView(..))
+                || matches!(r.mode, Mode::Byte | Mode::Packed(_) | Mode::Numeric(_) | Mode::ViewStore(..) | Mode::MachineView(..) | Mode::MachineOffset(..))
                     && (r.length == Some(pc) || r.length == Some(pc + 1))
         }) {
             writeln!(
@@ -1641,7 +1642,7 @@ byte_move_{pc}:",
                 read.likely_hit()
             )
             .unwrap();
-            return matches!(read.mode, Mode::MachineView(..) | Mode::MachineList(_));
+            return matches!(read.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_));
         }
         false
     }
@@ -1664,27 +1665,34 @@ fn dense_callback(body: &[crate::ir::Block], analysis: &Analysis) -> bool {
 }
 
 impl Read {
-    // A UVM39 counted loop may stage the invariant receiver once for
-    // .length and again for the subscript. Keep both original checks on
-    // the first iteration. Only an exact, nonempty window permits reuse.
+    // A UVM40 loop may stage its invariant view for .length and for the
+    // access, or use an independent loop limit. Pin only after a successful
+    // checked read. All subsequent byte offsets still use the actual view
+    // bounds, including when the loop limit is larger than the view.
     fn machine_read(
         f: &Function, a: &Analysis, start: usize, end: usize, effects: &[&crate::ir::Block],
     ) -> Option<Self> {
         use Operation::Value as V;
-        let (aliases, length, args, read) = match effects {
-            [alias, arg, length, body, copy, read] =>
-                (Some((*alias, *body)), *length, Some((*arg, *copy)), *read),
-            [arg, length, copy, read] if matches!(read.operation, V { opcode: 54, .. }) =>
-                (None, *length, Some((*arg, *copy)), *read),
-            [alias, length, body, read] => (Some((*alias, *body)), *length, None, *read),
-            [length, read] => (None, *length, None, *read),
+        let read = *effects.last()?;
+        let pc = read.pc;
+        let (aliases, arg, length, copy) = match (read.operation, effects) {
+            (V { opcode: 54, .. }, [alias, arg, length, body, copy, _]) =>
+                (Some((*alias, *body)), Some(*arg), Some(*length), Some(*copy)),
+            (V { opcode: 54, .. }, [arg, length, copy, _]) =>
+                (None, Some(*arg), Some(*length), Some(*copy)),
+            (V { opcode: 54, .. }, [body, copy, _]) =>
+                (Some((*body, *body)), None, None, Some(*copy)),
+            (V { opcode: 54, .. }, [copy, _]) => (None, None, None, Some(*copy)),
+            (V { opcode: 81, .. }, [alias, length, body, _]) =>
+                (Some((*alias, *body)), None, Some(*length), None),
+            (V { opcode: 81, .. }, [length, _]) => (None, None, Some(*length), None),
             _ => return None,
         };
-        let pc = read.pc;
-        let test = length.pc + 2;
+        let test = f.blocks[start..pc].iter()
+            .find(|b| matches!(b.operation, Operation::Branch { .. }))?.pc;
         // One entry, one exit and no way to revisit a pin after leaving the
         // region. Release masks are separate from ordinary register writes.
-        if test >= pc || pc >= end
+        if pc >= end || length.is_some_and(|l| l.pc >= test)
             || !matches!(f.blocks[end].operation, Operation::Jump { target } if target == start)
             || !matches!(f.blocks[test].operation, Operation::Branch { when_false, .. } if when_false == end + 1)
             || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
@@ -1700,23 +1708,42 @@ impl Read {
             V { opcode: 3, a, b, c: 0 } if a != b && a >= f.arity => Some((a, b)),
             _ => None,
         };
-        let (mode, staged, receiver, len, destination, index) = match (length.operation, read.operation, args) {
-            (V { opcode: 54, a: len, b: 3, c: one },
-             V { opcode: 54, a: dst, b: op @ 58..=67, c: two }, Some((arg, copy))) => {
-                let (slot, staged) = moved(arg.operation)?;
-                let (receiver, source) = moved(copy.operation)?;
-                let tag = (op - 57) as u8;
-                if arg.pc + 1 != length.pc || copy.pc + 2 != pc || staged != source
-                    || one != (1 << 16 | slot) || two != (2 << 16 | receiver)
-                    || slot == receiver || slot == len || slot == dst || slot == receiver + 1
+        let mut length_slot = None;
+        let mut endian = None;
+        let (mode, staged, receiver, len, destination, index) = match (read.operation, copy) {
+            (V { opcode: 54, a: dst, b: op @ 58..=77, c: args }, Some(copy)) => {
+                let (receiver, staged) = moved(copy.operation)?;
+                let bytes = op >= 68;
+                let count = if bytes { 3 } else { 2 };
+                let tag = (op - if bytes { 67 } else { 57 }) as u8;
+                if copy.pc <= test || copy.pc + count != pc || args != (count << 16 | receiver)
                     || cfg!(target_endian = "big") && tag > 2
-                    || super::machine_read_kind(54, op, two) != Some(a.kinds[dst])
+                    || super::machine_read_kind(54, op, args) != Some(a.kinds[dst])
                 { return None; }
-                (Mode::MachineView(tag, aliases.map(|(_, b)| b.pc)),
-                    staged, receiver, len, dst, receiver + 1)
+                let len = if let Some(length) = length {
+                    let arg = arg?;
+                    let (slot, source) = moved(arg.operation)?;
+                    let V { opcode: 54, a: len, b: 3 | 4, c: one } = length.operation else { return None };
+                    if arg.pc + 1 != length.pc || staged != source || one != (1 << 16 | slot)
+                        || (receiver..receiver + count).contains(&slot) || slot == len || slot == dst
+                    { return None; }
+                    length_slot = Some((slot, arg.pc));
+                    Some(len)
+                } else { None };
+                let body = aliases.map(|(_, b)| b.pc);
+                let mode = if bytes {
+                    let order = receiver + 2;
+                    if a.kinds[receiver + 1] != Kind::Primitive(6) || a.kinds[order] != Kind::Bool
+                        || !a.pure[pc - 1] || !matches!(f.blocks[pc - 1].operation,
+                            V { opcode: 3, a, .. } if a == order)
+                    { return None; }
+                    endian = Some(order);
+                    Mode::MachineOffset(tag, body)
+                } else { Mode::MachineView(tag, body) };
+                (mode, staged, receiver, len, dst, receiver + 1)
             }
-            (V { opcode: 84, a: len, b: staged, c: 0 },
-             V { opcode: 81, a: dst, b: receiver, c: index }, None) => {
+            (V { opcode: 81, a: dst, b: receiver, c: index }, None) => {
+                let V { opcode: 84, a: len, b: staged, c: 0 } = length?.operation else { return None };
                 let &(reg, rep) = a.read_checks.get(&(pc + 1))?;
                 if receiver != staged || reg != dst || super::rep_kind(rep) != a.kinds[dst]
                     || !a.buffer_reads[pc] || !matches!(f.blocks[pc + 1].operation, Operation::ProvenUnwrap)
@@ -1726,7 +1753,7 @@ impl Read {
                     Kind::Number => 10,
                     _ => return None,
                 };
-                (Mode::MachineList(tag), staged, receiver, len, dst, index)
+                (Mode::MachineList(tag), staged, receiver, Some(len), dst, index)
             }
             _ => return None,
         };
@@ -1739,29 +1766,30 @@ impl Read {
         } else { staged };
         // Loads of the scalar spills can be skipped only for private scalar
         // operands. In particular, never drop an unrelated dirty definition.
+        let index_pc = pc.checked_sub(if endian.is_some() { 2 } else { 1 })?;
         if !matches!(a.kinds[index], Kind::Primitive(5 | 6))
-            || a.kinds[len] != Kind::Primitive(6)
-            || [index, len, destination].iter().any(|&r| r < f.arity)
-            || index == destination || !matches!(f.blocks[pc - 1].operation,
+            || len.is_some_and(|r| a.kinds[r] != Kind::Primitive(6) || r < f.arity)
+            || [index, destination].iter().any(|&r| r < f.arity)
+            || index == destination || !matches!(f.blocks[index_pc].operation,
                 V { opcode: 3, a, .. } if a == index)
-            || !a.pure[pc - 1] || a.dirty_at[pc].iter().any(|&r| r != index)
+            || !a.pure[index_pc] || a.dirty_at[pc].iter().any(|&r| r != index && Some(r) != endian)
         { return None; }
         let mut used = false;
         for block in &f.blocks {
             let at = block.pc;
             for r in writes(block.operation).into_iter().flatten() {
-                if r == index && at != pc - 1 || r == destination && at != pc { return None; }
+                if r == index && at != index_pc || Some(r) == endian && at != pc - 1
+                    || r == destination && at != pc { return None; }
                 if (start..=end).contains(&at) && (r == owner
                     || r == staged && !aliases.is_some_and(|(first, second)| first.pc == at || second.pc == at)
-                    || r == len && at != length.pc
-                    || args.is_some_and(|(arg, copy)| {
-                        r == receiver && at != copy.pc || at != arg.pc && matches!(arg.operation, V { a, .. } if a == r)
-                    }))
+                    || Some(r) == len && length.is_some_and(|l| at != l.pc)
+                    || copy.is_some_and(|copy| r == receiver && at != copy.pc)
+                    || length_slot.is_some_and(|(slot, arg)| r == slot && at != arg))
                 { return None; }
             }
             let mut valid = true;
             reads(block.operation, |r| {
-                if r == index && at != pc { valid = false; }
+                if (r == index || Some(r) == endian) && at != pc { valid = false; }
                 if r == destination {
                     used = true;
                     valid &= a.pure[at] && (pc + 1..end).contains(&at);
@@ -1771,8 +1799,8 @@ impl Read {
         }
         used.then_some(Self {
             pc, pair: None, mode, receiver, destination, index, index_type: "i32", bounded: false,
-            alias: aliases.map(|(first, _)| first.pc), length: Some(length.pc),
-            copy: args.map(|(_, copy)| copy.pc).or_else(|| aliases.map(|(_, body)| body.pc)),
+            alias: aliases.map(|(first, _)| first.pc), length: length.map(|l| l.pc),
+            copy: copy.map(|copy| copy.pc).or_else(|| aliases.map(|(_, body)| body.pc)),
         })
     }
 
@@ -1817,7 +1845,7 @@ impl Read {
             let pc = effect.pc;
             match effect.operation {
                 V { opcode: 54, a: item, b: code @ 58..=67, c: get } if machine => {
-                    // UVM39 encodes the checked result in the load itself.
+                    // UVM40 encodes the checked result in the load itself.
                     // The following instruction can already stage the next read.
                     let input = get & 0xffff;
                     if channels.len() >= 2 || pc < earliest || pc + 4 > store
@@ -2561,7 +2589,7 @@ clamp_{pc}:").unwrap();
     // A direct slot load has no fallible operation. Keep the diagnostic
     // store on the checked edge, before any flush or runtime operation.
     pub(super) fn direct_load(self) -> bool {
-        matches!(self.mode, Mode::Number | Mode::MachineView(..) | Mode::MachineList(_))
+        matches!(self.mode, Mode::Number | Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_))
             && self.pair.is_none() && !self.bounded
     }
 
@@ -2688,6 +2716,36 @@ byte_load_{pc}:
   store {ty} %list_value_{pc}, ptr %r{destination}"),
                 }.unwrap();
             }
+            Mode::MachineOffset(tag, _) => {
+                // Byte offsets are relative to the current view, with no
+                // alignment promise. Preserve the bit pattern of IEEE loads,
+                // including -0 and NaN payloads, regardless of byte order.
+                let order = index + 1;
+                let word = match tag {
+                    1 | 2 => "i8",
+                    3 | 4 => "i16",
+                    5 | 6 | 9 => "i32",
+                    7 | 8 | 10 => "i64",
+                    _ => unreachable!(),
+                };
+                writeln!(out, "  %offset_addr_{pc} = getelementptr i8, ptr %byte_ptr_{pc}, i32 %byte_index_{pc}
+  %offset_bits_{pc} = load {word}, ptr %offset_addr_{pc}, align 1, !noalias !2").unwrap();
+                if word == "i8" {
+                    writeln!(out, "  store i8 %offset_bits_{pc}, ptr %r{destination}").unwrap();
+                } else {
+                    writeln!(out, "  %offset_little_{pc} = load i1, ptr %r{order}
+  %offset_swap_{pc} = call {word} @llvm.bswap.{word}({word} %offset_bits_{pc})
+  %offset_word_{pc} = select i1 %offset_little_{pc}, {word} %offset_bits_{pc}, {word} %offset_swap_{pc}").unwrap();
+                    if matches!(tag, 9 | 10) {
+                        let ty = Kind::Primitive(tag).llvm();
+                        writeln!(out, "  %offset_float_{pc} = bitcast {word} %offset_word_{pc} to {ty}
+  store {ty} %offset_float_{pc}, ptr %r{destination}").unwrap();
+                    } else {
+                        writeln!(out, "  store {word} %offset_word_{pc}, ptr %r{destination}").unwrap();
+                    }
+                }
+                writeln!(out, "  store i1 false, ptr %dirty_{order}").unwrap();
+            }
             Mode::MachineView(tag, _) | Mode::Packed(tag) | Mode::TransformRead(tag, _, _) => {
                 // PackedArray can share a byte allocation with another view.
                 // Only the scalar width and native endianness are guaranteed.
@@ -2795,7 +2853,7 @@ byte_checked_{pc}:",
             Mode::MachineView(tag, _) => ("machine_view", format!("i32 {tag}, ")),
             Mode::MachineList(10) => ("number", String::new()),
             Mode::MachineList(tag) => ("machine_list", format!("i32 {tag}, ")),
-            Mode::Byte => ("byte", String::new()),
+            Mode::Byte | Mode::MachineOffset(..) => ("byte", String::new()),
             Mode::Packed(tag) => ("packed", format!("i32 {tag}, ")),
             Mode::Numeric(view) | Mode::ViewStore(view, _) => ("numeric", format!("i32 {view}, ")),
             Mode::Store(_) | Mode::Number => ("number", String::new()),
@@ -2803,12 +2861,30 @@ byte_checked_{pc}:",
         // Even a signed or wider view can reuse its receiver and length.
         // A declined window has length zero and all reads stay checked.
         writeln!(out, "byte_pin_{pc}:").unwrap();
-        if matches!(self.mode, Mode::MachineView(..) | Mode::MachineList(_)) {
+        if matches!(self.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_)) {
             // A declined acquisition leaves *all* operations checked. Re-pin
             // after each slow read, never carry its previous bound forward.
             writeln!(out, "  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
-  store ptr %byte_window_{pc}, ptr %byte_base_{pc}
-  %byte_acquired_{pc} = icmp ne ptr %byte_window_{pc}, null
+  store ptr %byte_window_{pc}, ptr %byte_base_{pc}").unwrap();
+            if let Mode::MachineOffset(tag, _) = self.mode {
+                let tail = match tag {
+                    1 | 2 => 0,
+                    3 | 4 => 1,
+                    5 | 6 | 9 => 3,
+                    7 | 8 | 10 => 7,
+                    _ => unreachable!(),
+                };
+                // Count permitted starting offsets. Saturating subtraction
+                // also keeps the declined window (length 0) on the slow path.
+                if tail != 0 {
+                    writeln!(out, "  %offset_bytes_{pc} = load i32, ptr %byte_len_{pc}
+  %offset_short_{pc} = icmp ult i32 %offset_bytes_{pc}, {tail}
+  %offset_bound_{pc} = sub i32 %offset_bytes_{pc}, {tail}
+  %offset_limit_{pc} = select i1 %offset_short_{pc}, i32 0, i32 %offset_bound_{pc}
+  store i32 %offset_limit_{pc}, ptr %byte_len_{pc}").unwrap();
+                }
+            }
+            writeln!(out, "  %byte_acquired_{pc} = icmp ne ptr %byte_window_{pc}, null
   store i1 %byte_acquired_{pc}, ptr %byte_seen_{pc}
   br label %pc_{}", pc + 1).unwrap();
             return;

@@ -1,6 +1,6 @@
 # Numeric types in SilicTS
 
-Use the global numeric types directly in TypeScript and TSX. No import is needed. The default compiler, simulator and firmware builder use [UVM39](spec/package-v39.md). Rebuild earlier packages and their native artifacts from source.
+Use the global numeric types directly in TypeScript and TSX. No import is needed. The default compiler, simulator and firmware builder use [UVM40](spec/package-v40.md). Rebuild earlier packages and their native artifacts from source.
 
 ## Choosing a type
 
@@ -39,11 +39,41 @@ Give an ambiguous binding a type at its declaration. For example, use `let gain:
 - Use `u8(x)` for a checked conversion, `u8.tryFrom(x)` for a fallible conversion, `u8.wrap(x)` for a deliberate wrap or `u8.saturate(x)` to clamp. The same operations are available on other integer types.
 - For shifts, the promoted left operand determines the result width. Comparisons of signed, unsigned and floating values follow the [numeric rules](plans/design/numeric/spec.md).
 
+## Reading numeric text
+
+Use `T.parse(text)` for input that can be malformed. It returns `T | undefined`. Use `T(text)` when malformed or out-of-range input should stop the program. Integer parsing goes directly to the requested width so all 64 bits survive.
+
+```ts
+const serial = u64.parse('9007199254740993');
+const color = u16.parse('ff80', 16);    // 65408
+const level = u8.parse('256');           // undefined
+const voltage = f32.parse('3.125');      // rounded once to binary32
+if (serial !== undefined) console.log(serial);
+```
+
+- Integer input permits surrounding spaces and one optional sign. With no radix, decimal is the default and `0x`, `0o` and `0b` select hexadecimal, octal and binary. Supply an explicit radix from 2 to 36 for digits without a prefix.
+- The parser consumes the entire trimmed input. For example, `int.parse('12ms')` returns `undefined`.
+- `f32.parse` and `f64.parse` take decimal text with an optional exponent. Neither takes a radix. `Number(text)` retains JavaScript's text rules and returns `f64`.
+
+The compiler can fold ASCII text literals with a constant radix at build time. Dynamic text keeps its conversion at the call site.
+
 ## Values across calls and storage
 
 Numeric arguments and return values convert at their declared boundaries. Mutable containers retain their exact element types. An `i32[]` cannot be passed as a writable `u8[]`. Use an explicit copy when converting a collection.
 
 Keep exact integers in their declared kinds when passing them to native code. For example, `u64('9007199254740993')` preserves a value that binary64 cannot represent exactly. See [packed memory](packed-memory-guide.md) and the [native calls example](../examples/native-numbers/main.ts). Target-sized native signatures must match the target.
+
+## Native execution
+
+The AOT compiler can use a single floating comparison when it proves every possible integer operand is exactly representable at the other operand's precision. For example, an `i32` counter limited to 0 through 100 can be compared directly to an `f32` threshold. A wider range keeps the exact mixed comparison so an integer such as 16777217 remains distinct from `f32(16777216)`.
+
+In eligible loops, a checked read establishes a stable window on a typed array, packed array, Buffer or DataView. Byte-offset reads honor the selected endianness and require room for the full value. A changing receiver, an escaping temporary or a possible intervening mutation keeps the checked path.
+
+## Editor diagnostics
+
+In this checkout, `npm install` links the local [TypeScript plugin](../tools/vscode-extension/README.md). In VS Code select **TypeScript: Select TypeScript Version** and choose **Use Workspace Version**. The language service needs Node 22.12 or newer. Hover over `const peak = 0.0` to see `f32`. Numeric diagnostics share the compiler's target and warning policy.
+
+By default the open TypeScript file serves as the entry. Use `entries` in the nearest `silicts.json` to analyze a shared file in the context of specific applications. For command-line diagnostics run `node tools/typecheck.mjs --project tsconfig.json`. Plain `tsc` does not load language-service plugins.
 
 ## Compilation and example
 

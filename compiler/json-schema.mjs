@@ -78,6 +78,25 @@ export function jsonSchema(compiler, call, resultForm) {
 	return buildJsonSchema(compiler, call.typeArguments[0], call.arguments[1]);
 }
 
+// UTF-8 order matches str::cmp on the target. Bound the table by both
+// schema capacity and the maximum number of decoded keys.
+function recordKeys(names) {
+	if (!names.size || names.size > 256) return;
+	const sorted = [];
+	let length = 2;
+	for (const name of names) {
+		if (!name.isWellFormed()) return;
+		const bytes = Buffer.from(name);
+		length += bytes.length + 2;
+		if (bytes.length > 4096 || length > MAX_BYTES) return;
+		sorted.push(bytes);
+	}
+	const encoded = [names.size & 255, names.size >> 8];
+	for (const bytes of sorted.sort(Buffer.compare))
+		encoded.push(bytes.length & 255, bytes.length >> 8, ...bytes);
+	return encoded;
+}
+
 // Descriptor IDs can be shared by several keys. Union the selected
 // ordinals, then propagate full-value requirements downwards in reverse
 // schema order. A subtree that escapes can never see a narrowed sibling.
@@ -85,35 +104,57 @@ function nestedProjection(nodes, schema, kept) {
 	const root = nodes.length - 1, requests = new Map(), full = new Set();
 	let scalar = kept.immutable;
 	const sites = [], dataSites = [];
+	function request(id) {
+		if (!requests.has(id)) requests.set(id, new Set());
+		return requests.get(id);
+	}
 	for (const { path, plain } of kept.paths) {
-		let id = root;
+		let frontier = new Set([root]), branched = false;
 		scalar &&= plain && path.length > 1;
 		for (const { key, access } of path) {
-			const node = nodes[id];
-			if (collection(node)) {
-				// Keep the container, every index and its bounds checks. Only
-				// element object fields can disappear. A length read needs
-				// the container itself, without observing any element.
-				scalar = false;
-				const child = collectionElement(node, key);
-				if (child === undefined && key !== 'length') break;
-				if (!requests.has(id)) requests.set(id, new Set());
-				id = child;
-				if (id === undefined) break;
-				continue;
+			const next = new Set();
+			const readField = id => {
+				const fields = nodes[id].fields;
+				const index = fields?.findIndex(field => field.key === key) ?? -1;
+				if (index < 0) { scalar = false; full.add(id); return; }
+				const selected = request(id);
+				selected.add(index);
+				if (!branched && access) dataSites.push({ id, access });
+				scalar &&= selected.size === 1 && !fields[index].optional;
+				next.add(fields[index].id);
+			};
+			for (const id of frontier) {
+				const node = nodes[id];
+				if (node.tag === N.RECORD) {
+					scalar = false;
+					if (access && ts.isElementAccessExpression(access) &&
+						!ts.isStringLiteralLike(access.argumentExpression)) { full.add(id); continue; }
+					request(id).add(key);
+					// The entire value of each observed key can escape.
+					full.add(node.id);
+				} else if (node.tag === N.UNION) {
+					// The discriminator still selects a full schema at runtime.
+					// Union the observations in each object branch independently.
+					// Never replace a nullable or tagged receiver with a scalar.
+					branched = true;
+					scalar = false;
+					request(id);
+					for (const child of node.ids) readField(child);
+				} else if (collection(node)) {
+					// Preserve every index and bound. A length read observes
+					// only the container, never any individual element.
+					scalar = false;
+					const child = collectionElement(node, key);
+					if (child === undefined && key !== 'length') { full.add(id); continue; }
+					request(id);
+					if (child !== undefined) next.add(child);
+				} else readField(id);
 			}
-			const fields = node.fields;
-			const index = fields?.findIndex(field => field.key === key) ?? -1;
-			if (index < 0) { scalar = false; break; }
-			if (!requests.has(id)) requests.set(id, new Set());
-			const selected = requests.get(id);
-			selected.add(index);
-			if (access) dataSites.push({ id, access });
-			scalar &&= selected.size === 1 && !fields[index].optional;
-			id = fields[index].id;
+			frontier = next;
 		}
-		if (id !== undefined) full.add(id);
-		scalar &&= [N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE].includes(nodes[id].tag);
+		for (const id of frontier) full.add(id);
+		scalar &&= frontier.size === 1 &&
+			[N.BOOL, N.NUMBER, N.STRING, N.PRIMITIVE].includes(nodes[frontier.values().next().value].tag);
 		if (scalar) for (let i = path.length - 1; i >= 0; --i) sites.push(path[i].access);
 	}
 	for (let id = root; id >= 0; --id) {
@@ -127,13 +168,22 @@ function nestedProjection(nodes, schema, kept) {
 	// Children precede parents. Omit a redundant all-ones mask unless
 	// an intermediate object must route the decoder to a deeper mask.
 	const bitmap = new Array(Math.ceil(nodes.length / 8)).fill(0), masks = [];
-	let count = 0;
+	let count = 0, open = false;
 	for (let id = 0; id <= root; ++id) {
 		const selected = requests.get(id);
 		if (!selected) continue;
 		const node = nodes[id];
-		if (collection(node)) {
-			// A collection bit carries reachability only. The child masks
+		if (node.tag === N.RECORD) {
+			const keys = recordKeys(selected);
+			if (!keys || schema.jsonSchema.length + bitmap.length + masks.length + keys.length > MAX_BYTES) return;
+			masks.push(...keys);
+			bitmap[id >> 3] |= 1 << (id & 7);
+			count++;
+			open = true;
+			continue;
+		}
+		if (collection(node) || node.tag === N.UNION) {
+			// A container bit carries reachability only. The child masks
 			// describe the common shape across every occurrence of an item.
 			const children = node.ids ?? [node.id];
 			if (children.some(child => bitmap[child >> 3] & (1 << (child & 7)))) {
@@ -154,7 +204,7 @@ function nestedProjection(nodes, schema, kept) {
 	if (count < 2 || scalar && count !== kept.paths[0].path.length || !(bitmap[root >> 3] & (1 << (root & 7))) ||
 		schema.jsonSchema.length + bitmap.length + masks.length > MAX_BYTES) return;
 	const bytes = schema.jsonSchema.slice();
-	bytes[0] = scalar ? 5 : 4;
+	bytes[0] = open ? 6 : scalar ? 5 : 4;
 	bytes.splice(4, 0, ...bitmap);
 	bytes.push(...masks);
 	return { schema: { jsonSchema: bytes }, sites: scalar ? sites : undefined,
@@ -167,6 +217,29 @@ function nestedProjection(nodes, schema, kept) {
 // dropped fields are validated by the very same schema as a full decode.
 export function projectJsonSchema(compiler, call, { schema, nodes }) {
 	const root = nodes.at(-1);
+	// Open records may retain a finite set of literal keys. Keep their
+	// regular indexed reads, including a missing-key result. The decoder
+	// still checks every key, value, duplicate and length limit.
+	if (root.tag === N.RECORD) {
+		if (constantJsonText(compiler, call.arguments[0]) !== undefined) return;
+		const kept = jsonProjection(compiler, call, nodes, collection, scalarLeaf, { open: true });
+		const keys = kept && recordKeys(kept);
+		const bitmap = new Array(Math.ceil(nodes.length / 8)).fill(0);
+		if (!keys || schema.jsonSchema.length + bitmap.length + keys.length > MAX_BYTES) return;
+		bitmap[bitmap.length - 1] = 1 << ((nodes.length - 1) & 7);
+		const bytes = schema.jsonSchema.slice();
+		bytes[0] = 6;
+		bytes.splice(4, 0, ...bitmap);
+		bytes.push(...keys);
+		return { schema: { jsonSchema: bytes } };
+	}
+	if (root.tag === N.UNION && root.ids.some(id => nodes[id].fields?.length)) {
+		if (constantJsonText(compiler, call.arguments[0]) !== undefined) return;
+		const fields = root.ids.flatMap(id => nodes[id].fields ?? []);
+		const kept = jsonProjection(compiler, call, nodes, collection, scalarLeaf, { fields });
+		if (kept?.paths) return nestedProjection(nodes, schema, kept);
+		return;
+	}
 	// Each mask spans the checked object width, up to 256 fields. The
 	// decoder reserves its compact direct plan for the first 64-field tier.
 	if (root.tag !== N.OBJECT || !root.fields.length) return;

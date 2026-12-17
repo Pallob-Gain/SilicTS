@@ -1,4 +1,4 @@
-// SilicTS UVM39 exact-width records. Project license not yet selected.
+// SilicTS UVM40 exact-width records. Project license not yet selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -22,7 +22,7 @@ for (const [name, source] of previewSdk().files) {
 
 function compile(source, logs) {
 	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName: path.join(root, 'main.ts'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 39,
+		fileName: path.join(root, 'main.ts'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40,
 	});
 	const instructions = sourceMap.functions.flatMap(({ id, name }) => {
 		const first = instructionOffset(binary, id);

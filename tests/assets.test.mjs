@@ -1,4 +1,5 @@
 // uVM embedded PNG compiler/runtime tests. No project license selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -133,7 +134,7 @@ test('compiled assets are portable, preserve pixels and distinct import identiti
 	const binary = compileSource(`import {render} from '@uvm/ui'; import {createDisplay} from '@uvm/display';
 		import {Screen} from './screen'; const display=createDisplay({driver:'virtual',width:320,height:240});render(Screen,{display});`,
 	{ fileName: join(temporary, 'main.ts'), files: { 'screen.tsx': component } });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 	for (const name of ['logo.png', 'other.png', 'same.png']) rmSync(join(temporary, name));
 	const [mounted, reply, clicked, reset, again] = execute(binary, ['assets', 'click 5', 'reset', 'assets'], { cwd: output });
 	assert.equal(mounted.faulted, false);
@@ -148,7 +149,7 @@ test('compiled assets are portable, preserve pixels and distinct import identiti
 
 test('unused PNG imports do not read missing files, bundle data or change package version', () => {
 	const binary = compileSource(`import ignored from './missing.png'; console.log('ordinary');`, { fileName: join(temporary, 'main.ts') });
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 	assert.deepEqual(execute(binary)[0].assets, []);
 });
 
@@ -179,7 +180,7 @@ test('GUI packages retain UART callbacks and exception handlers compiled after a
 		imports: `import {uart} from '@uvm/hardware';`,
 		prefix: `const serial=uart.open({port:'UART1',pins:{tx:17,rx:18}});serial.onReadable(()=>{let value=serial.read();while(value!==null){serial.write(value);value=serial.read();}});`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 	const replies = execute(binary, ['click 2', 'serial 1 00ff80', 'assets']);
 	assert.equal(replies[1].faulted, false);
 	assert.deepEqual(replies[1].logs, ['Error: click']); assert.deepEqual(replies[1].logLevels, ['error']);
@@ -187,7 +188,7 @@ test('GUI packages retain UART callbacks and exception handlers compiled after a
 	assert.equal(replies[3].assets.length, 1);
 });
 
-test('UVM39 allows embedded pixels above 1 MiB while retaining the smaller executable prefix limit', () => {
+test('UVM40 allows embedded pixels above 1 MiB while retaining the smaller executable prefix limit', () => {
 	asset('logo.png', rgba(1024, 1024, Buffer.alloc(4 * 1024 * 1024)));
 	const binary = compile();
 	assert.ok(binary.length > 4 * 1024 * 1024);
@@ -210,7 +211,7 @@ test('panel conversion keeps LVGL RGB565 truncation and adds an alpha plane only
 	assert.deepEqual([panel.assets[0].format, panel.bytes], ['rgb565', 4]);
 });
 
-test('board targets compile images to RGB565 panel data in UVM39 GUI packages while desktop keeps RGBA8', () => {
+test('board targets compile images to RGB565 panel data in UVM40 GUI packages while desktop keeps RGBA8', () => {
 	asset('logo.png', rgba(2, 1, redGreen));
 	asset('opaque.png', rgba(1, 2, Buffer.from([0x87, 0x45, 0x23, 255, 255, 255, 255, 255])));
 	const source = `import {View,Image,render} from '@silicts/ui'; import {createDisplay} from '@silicts/display';
@@ -219,11 +220,11 @@ test('board targets compile images to RGB565 panel data in UVM39 GUI packages wh
 		function Screen(){return <View><Image source={logo}/><Image source={opaque}/></View>;} render(Screen,{display});`;
 	const fileName = join(temporary, 'panel.tsx'), target = 'uvm-esp32s3-reference';
 	const desktop = compileSource(source, { fileName });
-	assert.equal(desktop.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(desktop.toString('ascii', 0, 4), 'UVMe');
 	assert.deepEqual(execute(desktop)[0].assets.map(({ kind, byteLength }) => [kind, byteLength]), [['rgba8', 8], ['rgba8', 8]]);
 	const board = compileSource(source, { fileName, target });
-	assert.equal(board.toString('ascii', 0, 4), 'UVMd');
-	assert.deepEqual([board.readUInt16LE(4), board.readUInt16LE(6)], [39, 39]);
+	assert.equal(board.toString('ascii', 0, 4), 'UVMe');
+	assert.deepEqual([board.readUInt16LE(4), board.readUInt16LE(6)], [CURRENT_PACKAGE_VERSION, CURRENT_PACKAGE_VERSION]);
 	const pixels = [[0x00, 0xf8, 0xe0, 0x07, 255, 128], [0x24, 0x82, 0xff, 0xff]];
 	const [mounted, reply] = execute(board, ['assets']);
 	assert.equal(mounted.faulted, false);
@@ -245,13 +246,13 @@ test('board targets compile images to RGB565 panel data in UVM39 GUI packages wh
 		application: { target: 'desktop', chip: 'desktop', revision: '1', buses: [], gpios: [], display: null },
 		assets: [{ width: 1, height: 1, format: 'rgb565', data: Buffer.alloc(2) }] };
 	const binary = encodeFixture(program);
-	assert.equal(binary.readUInt16LE(4), 39);
+	assert.equal(binary.readUInt16LE(4), 40);
 	const [accepted] = execute(binary, ['assets']);
 	assert.deepEqual(accepted.assets.map(({ kind, byteLength }) => [kind, byteLength]), [['rgb565', 2]]);
 	binary.write('UVMZ', 0, 'ascii'); binary.writeUInt16LE(35, 4); binary.writeUInt16LE(35, 6);
 	const rejected = spawnSync(runtime, [asset(`${sequence++}.uvm`, binary)], { cwd: root, encoding: 'latin1', timeout: 10000, input: 'quit\n' });
 	assert.notEqual(rejected.status, 0);
-	assert.match(rejected.stdout + rejected.stderr, /version|magic|UVM39/i);
+	assert.match(rejected.stdout + rejected.stderr, /version|magic|UVM40/i);
 	program.assets[0].format = 'rgb888';
 	assert.throws(() => encodeFixture(program), /Unsupported image asset format rgb888/);
 });

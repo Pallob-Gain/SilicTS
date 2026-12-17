@@ -1,4 +1,5 @@
 // SilicTS Promise reaction semantics compared with JavaScript. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test,{before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
@@ -18,7 +19,7 @@ async function compare(source){
 	const js=ts.transpileModule(full,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
 	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding:'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
-	const binary=compileSource(full,{fileName:join(temporary,'main.ts')});assert.equal(binary.toString('ascii',0,4),'UVMQ');
+	const binary=compileSource(full,{fileName:join(temporary,'main.ts')});assert.equal(binary.toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
 	const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 	const logs=[];let pending='',stderr='',complete=false;

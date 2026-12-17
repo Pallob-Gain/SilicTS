@@ -1,4 +1,4 @@
-// SilicTS seeded UVM39 differential checks. Project license not selected.
+// SilicTS seeded UVM40 differential checks. Project license not selected.
 // Run with node --test tools/typed-fuzz.mjs. Set SILICTS_FUZZ_SEED to replay.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';

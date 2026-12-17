@@ -16,7 +16,7 @@ const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR 
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
 async function check(t, source, functionName = 'consume') {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts' });
 	const { id } = sourceMap.functions.find(fn => fn.name === functionName);
 	const base = instructionOffset(binary, id);
 	const ops = Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => binary[base + pc * 8]);
@@ -46,7 +46,7 @@ test('completion values with a checked unwrap keep the original panic site', () 
 async function consume() {
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				return { done: true, value: undefined! };
 			} };
 		}
@@ -54,7 +54,7 @@ async function consume() {
 	for await (const value of stream) console.log(value);
 }
 await consume();
-`, { fileName: 'checked.ts', packageVersion: 38 });
+`, { fileName: 'checked.ts' });
 	assert.ok(sourceMap.functions.some(({ id }) => {
 		const start = instructionOffset(binary, id);
 		for (let i = 0; i < binary.readUInt32LE(start - 4); i++)
@@ -73,7 +73,7 @@ async function consume() {
 	let index = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				if (index === 16) return { done: true, value: undefined };
 				return { done: false, value: index++ };
 			} };
@@ -121,7 +121,7 @@ async function consume() {
 	console.log('byte', await Promise.resolve(count));
 	console.log('escaped', await Promise.resolve(earlier), await Promise.resolve('string'));
 	{
-		const Promise = { resolve: (n: number) => n + 1 };
+		const Promise = { resolve: (n: i32) => n + 1 };
 		console.log('local', await Promise.resolve(9));
 	}
 }
@@ -137,12 +137,12 @@ await job;
 
 test('a private scalar resolution still needs a free Promise slot', async t => {
 	const { binary } = compileSourceArtifact(`
-const keep: Promise<number>[] = [];
+const keep: Promise<i32>[] = [];
 for (let i = 0; i < 255; ++i) keep.push(Promise.resolve(i));
 console.log('full', keep.length);
 await Promise.resolve(7);
 console.log('unexpected', keep.length);
-`, { fileName: 'capacity.ts', packageVersion: 38 });
+`, { fileName: 'capacity.ts' });
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'scalar-capacity-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
@@ -161,7 +161,7 @@ async function consume() {
 	let index = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				if (index === 16) return { done: true, value: undefined };
 				return { done: false, value: index++ };
 			} };
@@ -189,10 +189,10 @@ async function consume() {
 	const stream = {
 		[Symbol.asyncIterator]() {
 			let index = 0;
-			return { async next(): Promise<IteratorResult<number, number>> {
+			return { async next(): Promise<IteratorResult<i32, i32>> {
 				const n = index++;
 				if ((n === 0 || ++guards > 0) && n < 2) {
-					const base: number = ++effects;
+					const base: i32 = ++effects;
 					return { done: false, value: base ** 2 / 2 };
 				}
 				const remainder = ++effects % 3;
@@ -219,7 +219,7 @@ async function consume() {
 	let index = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<boolean, number>> {
+			return { async next(): Promise<IteratorResult<boolean, i32>> {
 				const n = index++;
 				if (n < 1) return { value: !n };
 				if (n < 2) return { value: true };
@@ -248,7 +248,7 @@ async function consume() {
 	let index = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, number>> {
+			return { async next(): Promise<IteratorResult<i32, i32>> {
 				if (index < 2) {
 					const value = index++;
 					return { done: false, value };
@@ -269,13 +269,13 @@ await consume();
 
 test('private next leaves observable initializers and unproven yields on the method path', async t => {
 	const cases = [
-		['number', 'const n = source.value;', 'n'],
-		['number', 'const n = read();', 'n'],
-		['number', 'const n = await 7;', 'n'],
-		['number', 'let n = 3;', 'n++'],
-		['number | boolean', 'if (count++ > 0) return { value: false };', '1'],
-		['number', 'if (count === 0 && read() > 0) return { value: 1 };', '2'],
-		['number', Array.from({ length: 8 }, (_, i) => 'if (count === ' + i + ') return { value: 1 };').join(' '), '2'],
+		['i32', 'const n = source.value;', 'n'],
+		['i32', 'const n = read();', 'n'],
+		['i32', 'const n = await 7;', 'n'],
+		['i32', 'let n = 3;', 'n++'],
+		['i32 | boolean', 'if (count++ > 0) return { value: false };', '1'],
+		['i32', 'if (count === 0 && read() > 0) return { value: 1 };', '2'],
+		['i32', Array.from({ length: 8 }, (_, i) => 'if (count === ' + i + ') return { value: 1 };').join(' '), '2'],
 	];
 	for (const [kind, prefix, value] of cases) {
 		const ops = await check(t, `
@@ -303,7 +303,7 @@ await pending;
 
 test('typed generator arithmetic resumes natively with return, throw and finally semantics',
 	{ timeout: 360000 }, t => compareTyped(t, `
-function* totals(initial:number): Generator<number, number, undefined> {
+function* totals(initial:f64): Generator<f64, f64, undefined> {
 	let total = initial;
 	try {
 		for (let i = 0; i < 4; i++) {
@@ -460,7 +460,7 @@ async function consume() {
 	let index = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				return index < 512 ? { done: false, value: index++ } : { done: true, value: undefined };
 			} };
 		}
@@ -514,7 +514,7 @@ async function consume() {
 	let index = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, number>> {
+			return { async next(): Promise<IteratorResult<i32, i32>> {
 				if (index >= 6) return { value: ++index, done: true };
 				if (index === 0) return { value: index++, done: false };
 				return { done: false, value: index++ * 2 };
@@ -545,7 +545,7 @@ async function consume() {
 	let i = 0;
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				if (i > 3) { return { done: true, value: undefined }; }
 				return { done: false, value: ++i };
 			} };
@@ -571,7 +571,7 @@ test('a later declaration keeps the original closure and its initialization orde
 async function consume() {
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				if (index === 2) return { done: true, value: undefined };
 				return { done: false, value: index++ };
 			} };
@@ -588,11 +588,11 @@ await consume();
 
 test('a call inside next that can throw still rejects asynchronously', async t => {
 	const ops = await check(t, `
-function fail(): number { throw new Error('rejected'); }
+function fail(): i32 { throw new Error('rejected'); }
 async function consume() {
 	const stream = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				return { done: false, value: fail() };
 			} };
 		}
@@ -613,14 +613,14 @@ async function consume() {
 	let i = 0;
 	const first = {
 		[Symbol.asyncIterator]() {
-			return { next: async (): Promise<IteratorResult<number, undefined>> =>
+			return { next: async (): Promise<IteratorResult<i32, undefined>> =>
 				i < 2 ? { done: false, value: i++ } : { done: true, value: undefined } };
 		}
 	};
 	for await (const n of first) console.log('first', n);
 	const second = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
 				if (i >= 5) { return { done: true, value: undefined }; }
 				else { return { done: false, value: ++i }; }
 			} };
@@ -645,10 +645,10 @@ async function consume() {
 			[Symbol.asyncIterator]() {
 				let index = 0;
 				return {
-					async next(): Promise<IteratorResult<number, undefined>> {
+					async next(): Promise<IteratorResult<i32, undefined>> {
 						return index < 3 ? { done: false, value: index++ } : { done: true, value: undefined };
 					},
-					async return(): Promise<IteratorResult<number, undefined>> {
+					async return(): Promise<IteratorResult<i32, undefined>> {
 						++closes;
 						console.log('close', index);
 						await 0;
@@ -687,12 +687,12 @@ async function consume() {
 	};
 	const finalResult = {
 		get done(): true { console.log('end', index); return true; },
-		get value(): number { throw new Error('unreachable final value'); }
+		get value(): i32 { throw new Error('unreachable final value'); }
 	};
 	const stream = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, number>> {
+				async next(): Promise<IteratorResult<i32, i32>> {
 					++index;
 					await 0;
 					if (index === 3) return finalResult;
@@ -700,7 +700,7 @@ async function consume() {
 				},
 				get return() {
 					console.log('unreachable return');
-					return async (): Promise<IteratorResult<number, number>> => ({ done: true, value: 0 });
+					return async (): Promise<IteratorResult<i32, i32>> => ({ done: true, value: 0 });
 				}
 			};
 		}
@@ -709,10 +709,10 @@ async function consume() {
 	const stop = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> { return { done: false, value: 7 }; },
+				async next(): Promise<IteratorResult<i32, undefined>> { return { done: false, value: 7 }; },
 				get return() {
 					console.log('get return');
-					return async (): Promise<IteratorResult<number, undefined>> => {
+					return async (): Promise<IteratorResult<i32, undefined>> => {
 						await 0;
 						throw new Error('close failed');
 					};

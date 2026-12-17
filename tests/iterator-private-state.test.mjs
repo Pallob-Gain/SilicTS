@@ -10,13 +10,13 @@ import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const source = `
-async function maskSteps(start:number, stop:number, mask:number) {
+async function maskSteps(start:i32, stop:i32, mask:i32) {
 	const job = Promise.resolve(0).then(() => { mask = 1; });
 	const values = {
 		[Symbol.asyncIterator]() {
 			let i = start;
 			return {
-				async next(): Promise<IterationResult<number>> {
+				async next(): Promise<IterationResult<i32>> {
 					if (i >= stop) return { done: true };
 					return { value: i++ & mask };
 				}
@@ -24,7 +24,7 @@ async function maskSteps(start:number, stop:number, mask:number) {
 		}
 	};
 	let total = 0;
-	const add = (x:number) => { total += x; return total; };
+	const add = (x:i32) => { total += x; return total; };
 	for await (const x of values) add(x);
 	await job;
 	console.log('masked', total, mask);
@@ -37,7 +37,7 @@ async function collect() {
 			let index = seed++;
 			const limit = index + 3;
 			return {
-				async next(): Promise<IterationResult<number>> {
+				async next(): Promise<IterationResult<i32>> {
 					if (index === limit) return { done: true };
 					return { value: index++ * 2 };
 				}
@@ -62,18 +62,18 @@ const task = collect();
 console.log('caller');
 await task;
 
-function* forward(begin: number, end: number): Generator<number, void, undefined> {
+function* forward(begin: i32, end: i32): Generator<i32, void, undefined> {
 	for (let i = begin; i < end; i++) yield (i - begin) * 2 + end;
 }
-function* backward(begin: number, end: number): Generator<number, void, undefined> {
+function* backward(begin: f32, end: f32): Generator<f32, void, undefined> {
 	for (let i = begin; i >= end; --i) yield i * 3;
 }
-function* squares(end: number): Generator<number, void, undefined> {
+function* squares(end: i32): Generator<i32, void, undefined> {
 	for (let i = 0; i < end; ++i) yield i * i;
 }
 function ranges() {
 	let begin = 2, end = 6;
-	const kept: (() => number)[] = [];
+	const kept: (() => i32)[] = [];
 	for (const i of forward(begin++, end++)) {
 		begin = 99; end = 100;
 		if (i === 8) continue;
@@ -114,7 +114,7 @@ const jobs = ticks();
 console.log('returned', await projected());
 await jobs;
 
-function* effectful(n: number): Generator<number, void, undefined> {
+function* effectful(n: i32): Generator<i32, void, undefined> {
 	let shift = 0;
 	for (let i = 0; i < n; ++i) yield i + (++shift);
 }
@@ -123,7 +123,7 @@ async function retain() {
 	const stream = {
 		[Symbol.asyncIterator]() {
 			let n = initial();
-			return { async next(): Promise<IterationResult<number>> {
+			return { async next(): Promise<IterationResult<i32>> {
 				if (n === 3) return { done: true };
 				return { value: n++ };
 			} };
@@ -135,7 +135,7 @@ async function retain() {
 	const borrowed = {
 		[Symbol.asyncIterator]() {
 			let index = 1;
-			return { async next(): Promise<IterationResult<number>> {
+			return { async next(): Promise<IterationResult<i32>> {
 				return index === 3 ? { done: true } : { value: index++ };
 			} };
 		}
@@ -149,7 +149,7 @@ async function retain() {
 await retain();
 
 async function snapshots() {
-	const items: (number | undefined)[] = [undefined, 2, 3];
+	const items: (i32 | undefined)[] = [undefined, 2, 3];
 	const cursor = items.values();
 	for (let pass = 0; pass < 2; pass++) {
 		const initial = cursor.next();
@@ -175,7 +175,7 @@ visible();
 `;
 
 test('private factory state and projected ranges omit iterator allocation only for closed uses', () => {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
 	const ops = (name, collection = false) => {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const base = instructionOffset(binary, id);

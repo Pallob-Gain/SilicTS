@@ -1,4 +1,5 @@
 // uVM external asset compilation and atomic publication. No project license selected.
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -54,11 +55,11 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	assert.deepEqual(embeddedArtifact.assets, []);
 	validateSourceMap(embeddedArtifact.sourceMap, embedded);
 	assertSameArtifact(compileFileArtifact(file), embeddedArtifact);
-	assert.equal(embedded.toString('ascii', 0, 4), 'UVMb');
+	assert.equal(embedded.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const artifact = compileFileArtifact(file, { assets: 'external' });
 	validateSourceMap(artifact.sourceMap, artifact.binary);
-	assert.equal(artifact.binary.toString('ascii', 0, 4), 'UVMb');
-	assert.equal(artifact.binary.readUInt16LE(4), 37); assert.equal(artifact.binary.readUInt16LE(6), 37);
+	assert.equal(artifact.binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
+	assert.equal(artifact.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION); assert.equal(artifact.binary.readUInt16LE(6), CURRENT_PACKAGE_VERSION);
 	// The image and the default normal face: no style selects the bold face.
 	assert.equal(artifact.assets.length, 2);
 	assert.equal(artifact.assets.filter(asset => asset.path.endsWith('.ttf')).length, 1);
@@ -82,7 +83,7 @@ test('artifact APIs retain embedded bytes and emit deterministic GUI sidecars wi
 	assert.throws(() => compileSource('', { assets: 'other' }), /embedded or external/);
 	assert.throws(() => compileSourceArtifact('', { assets: null }), /embedded or external/);
 	const unused = compileSourceArtifact(`import unused from './missing.png';console.log('No images');`, { fileName: join(dir, 'main.ts'), assets: 'external' });
-	assert.equal(unused.binary.toString('ascii', 0, 4), 'UVMQ'); assert.deepEqual(unused.assets, []);
+	assert.equal(unused.binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC); assert.deepEqual(unused.assets, []);
 });
 
 test('external asset identity includes dimensions and deduplicates pixels independently of source names', () => {
@@ -110,7 +111,7 @@ test('external asset aggregate allows 64 MiB while embedded retains its 4 MiB ca
 
 test('CLI publishes exact reusable sidecars before the package and preserves unrelated assets', () => {
 	const { dir, file } = fixture(), packageFile = join(dir, 'deploy', 'app.uvm');
-	const expected = compileFileArtifact(file, { assets: 'external', packageVersion: 38 });
+	const expected = compileFileArtifact(file, { assets: 'external', packageVersion: 40 });
 	const build = () => cli(['build', file, '--assets', 'external', '-o', packageFile]);
 	const first = build(); assert.equal(first.status, 0, first.stderr);
 	assert.deepEqual(readFileSync(packageFile), expected.binary);
@@ -127,7 +128,7 @@ test('CLI publishes exact reusable sidecars before the package and preserves unr
 	assert.equal(other.status, 0, other.stderr);
 	const embedded = cli(['build', file, '--assets', 'embedded', '-o', packageFile]);
 	assert.equal(embedded.status, 0, embedded.stderr);
-	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), 'UVMc');
+	assert.equal(readFileSync(packageFile).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	validateSourceMap(JSON.parse(readFileSync(`${packageFile}.map.json`, 'utf8')), readFileSync(packageFile));
 	assert.deepEqual(readFileSync(sidecar), pixels);
 });
@@ -215,7 +216,7 @@ test('external catalogs larger than 4 MiB require individual reads and remain sm
 	assert.deepEqual(Buffer.from(result.replies[3].asset.data, 'base64'), large);
 });
 
-test('UVM17 external images compose with retained bindings, serial buffers and finally without replaying output', () => {
+test('External images compose with retained bindings, serial buffers and finally without replaying output', () => {
 	const { file } = fixture();
 	writeFileSync(file, `import {View,Image,Progress,Text,render} from '@uvm/ui';import {createDisplay} from '@uvm/display';
 		import {state} from '@uvm/core';import {uart} from '@uvm/hardware';import logo from './logo.png';

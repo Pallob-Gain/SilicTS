@@ -74,6 +74,7 @@ mod storage_config;
 #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
 mod string_switch;
 mod fixed_constants;
+mod fixed_metadata;
 mod text;
 use text::Str;
 mod system;
@@ -455,6 +456,20 @@ struct Instruction {
     c: usize,
 }
 
+// UVM40 CALL.c bit 31 is independent of all AOT argument-window hints.
+// Never pass the wire flag to helpers interpreting native ownership flags.
+const CALL_DISCARD: usize = 1 << 31;
+
+impl Instruction {
+    fn discards_result(&self) -> bool {
+        self.opcode == 33 && self.c & CALL_DISCARD != 0
+    }
+
+    fn window_operand(&self) -> usize {
+        if self.opcode == 33 { self.c & !CALL_DISCARD } else { self.c }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Handler {
     start: usize,
@@ -576,7 +591,7 @@ struct Progress {
 struct Widget {
     kind: u8,
     parent: Option<usize>,
-    text: String,
+    text: std::borrow::Cow<'static, str>,
     style: widget_records::StyleRecord,
     /// Changes whenever a style binding rewrites `style`; 0 is the compiled record.
     style_revision: u32,
@@ -666,7 +681,7 @@ pub struct Package {
     // None preserves the pre-UVM7 metadata shape; Some includes null entries.
     on_data: Option<Vec<Option<usize>>>,
     callables: Option<Vec<Option<usize>>>,
-    native_imports: Vec<native::Import>,
+    native_imports: native::ImportTable,
 }
 
 trait PackageRead: Read + Seek {}
@@ -805,7 +820,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !value
 }
 
-const PACKAGE_MAGIC: [u8; 4] = *b"UVMd";
+const PACKAGE_MAGIC: [u8; 4] = *b"UVMe";
 const LATEST_PACKAGE_VERSION: usize = typed::numeric_bytecode::VERSION;
 
 fn package_version(header: &mut Reader<'_>) -> Result<usize> {
@@ -817,15 +832,15 @@ fn package_version(header: &mut Reader<'_>) -> Result<usize> {
         return tests::fixture_version(&magic, header);
     }
     if magic.as_slice() != PACKAGE_MAGIC {
-        return Err("invalid package magic: expected UVM39, rebuild from source".into());
+        return Err("invalid package magic: expected UVM40, rebuild from source".into());
     }
     if header.u16()? != LATEST_PACKAGE_VERSION || header.u16()? != LATEST_PACKAGE_VERSION {
-        return Err("unsupported package version or native ABI: expected UVM39".into());
+        return Err("unsupported package version or native ABI: expected UVM40".into());
     }
     Ok(LATEST_PACKAGE_VERSION)
 }
 
-// UVM39 permits storage code 10 for f64 fields, but the only runtime
+// UVM40 permits storage code 10 for f64 fields, but the only runtime
 // representation of these values is Number (scalar ABI tag 11). Compare
 // the entire wire kind so reserved high bits still fail validation.
 fn loaded_field_kind(version: usize, kind: usize) -> usize {
@@ -972,7 +987,15 @@ impl Package {
         if self
             .constants()
             .iter()
-            .any(|value| matches!(value, Value::RecordLayout(_)))
+            .any(|value| {
+                // An unprojected typed JSON schema can own its own layout
+                // even when no STRUCT_NEW instruction needs a separate one.
+                #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+                if value.schema(&self.assets).is_some_and(|s| s.has_packed_layout()) {
+                    return true;
+                }
+                matches!(value, Value::RecordLayout(_))
+            })
         {
             language_features.push("packed-records");
             if self.functions.iter().any(|f| f.code.iter().any(|op|
@@ -1376,7 +1399,8 @@ impl Package {
     ///
     /// # Safety
     /// The contract of `from_fixed_aot_execution_with_registries` applies.
-    /// The pool must be derived from the same image, strings and record layouts.
+    /// The pool must be derived from the same image, strings, record layouts
+    /// and linked native registries (including any external descriptors).
     pub unsafe fn from_fixed_aot_with_constants<const N: usize>(
         image: &'static [u8],
         execution: &'static aot::FixedExecution,
@@ -1832,7 +1856,11 @@ impl Package {
             };
             functions.push(function);
         }
-        let widget_count = reader.count(4096, "widgets")?;
+        let ui = prefix.and_then(|p| p.ui.as_ref());
+        let widget_count = match ui {
+            Some(rows) => rows.styles.len(),
+            None => reader.count(4096, "widgets")?,
+        };
         // Headless fixed firmware links no style record or widget tree parser.
         #[cfg(all(target_os = "espidf", feature = "fixed-no-widget-records"))]
         if widget_count != 0 {
@@ -1841,13 +1869,19 @@ impl Package {
         if widget_count == 0 && version == 1 {
             return Err("package needs a root View".into());
         }
-        let mut widgets: Vec<Widget> = Vec::new();
+        let mut widgets: Vec<Widget> = Vec::with_capacity(widget_count);
+        let mut rows = ui.map_or(&[][..], |rows| rows.data);
         for id in 0..widget_count {
-            let kind = reader.u8()?;
-            let parent = reader.u16()?;
-            let text = constant_string(&constants, reader.u16()?)?.to_string();
-            // UVM37 carries a compiled style record; older packages a JSON constant.
-            let style = if version >= 37 {
+            let (kind, parent, text_id, linked_style) = if let Some(ui) = ui {
+                let (k, p, t, s) = fixed_constants::WidgetRows::next(&mut rows, ui.styles[id]);
+                (k, p, t, Some(s))
+            } else {
+                (reader.u8()?, reader.u16()?, reader.u16()?, None)
+            };
+            let text = constant_string(&constants, text_id)?.into_name();
+            let style = if let Some(style) = linked_style {
+                widget_records::StyleRecord::linked(style)
+            } else if version >= 37 {
                 let count = reader.u8()?;
                 let mut record = vec![count];
                 for _ in 0..count.min(16) {
@@ -1896,31 +1930,41 @@ impl Package {
                 control: None,
             });
         }
-        let binding_count = reader.count(4096, "bindings")?;
-        let mut bindings = Vec::new();
-        let mut bound = vec![false; widget_count];
-        for _ in 0..binding_count {
-            let widget = reader.u16()?;
-            let function = reader.u16()?;
-            if widget >= widget_count || !matches!(widgets[widget].kind, 1 | 2) || bound[widget] {
+        let binding_count = match ui {
+            Some(rows) => rows.text.len(),
+            None => reader.count(4096, "bindings")?,
+        };
+        let mut bindings = Vec::with_capacity(binding_count);
+        let mut bound = if CHECK_CODE { vec![false; widget_count] } else { Vec::new() };
+        for i in 0..binding_count {
+            let (widget, function) = match ui {
+                Some(rows) => fixed_constants::WidgetRows::pair(rows.text[i]),
+                None => (reader.u16()?, reader.u16()?),
+            };
+            if widget >= widget_count || !matches!(widgets[widget].kind, 1 | 2) || (CHECK_CODE && bound[widget]) {
                 return Err("invalid or duplicate text binding".into());
             }
             let function_record = functions.get(function).ok_or("invalid binding function")?;
             if CHECK_CODE {
                 verify_binding(function_record)?;
             }
-            bound[widget] = true;
+            if CHECK_CODE { bound[widget] = true; }
             bindings.push(Binding {
                 widget,
                 function,
                 property: Property::Text,
             });
         }
-        let event_count = reader.count(4096, "events")?;
+        let event_count = match ui {
+            Some(rows) => rows.events.len(),
+            None => reader.count(4096, "events")?,
+        };
         let mut events = vec![None; widget_count];
-        for _ in 0..event_count {
-            let widget = reader.u16()?;
-            let function = reader.u16()?;
+        for i in 0..event_count {
+            let (widget, function) = match ui {
+                Some(rows) => fixed_constants::WidgetRows::pair(rows.events[i]),
+                None => (reader.u16()?, reader.u16()?),
+            };
             if widget >= widget_count
                 || !widgets::interactive(widgets[widget].kind)
                 || events[widget].is_some()
@@ -1990,7 +2034,8 @@ impl Package {
         };
         if version >= 6 {
             let count = reader.count(4096 - bindings.len(), "combined property bindings")?;
-            let mut properties = vec![0u64; widget_count];
+            bindings.reserve_exact(count);
+            let mut properties = if CHECK_CODE { vec![0u64; widget_count] } else { Vec::new() };
             for _ in 0..count {
                 let widget = reader.u16()?;
                 let property = reader.u8()?;
@@ -1998,13 +2043,13 @@ impl Package {
                 let record = widgets
                     .get_mut(widget)
                     .ok_or("invalid property binding widget")?;
-                if (version < 19 && bound[widget])
+                if (CHECK_CODE && version < 19 && bound[widget])
                     || (property > 8 && (version < 37 || !(17..=32).contains(&property)))
-                    || properties[widget] & (1 << property) != 0
+                    || (CHECK_CODE && properties[widget] & (1 << property) != 0)
                 {
                     return Err("duplicate or invalid property binding".into());
                 }
-                properties[widget] |= 1 << property;
+                if CHECK_CODE { properties[widget] |= 1 << property; }
                 let property = match property {
                     0 if (record.kind == 0
                         || (version >= 19 && widgets::container(record.kind)))
@@ -2036,7 +2081,7 @@ impl Package {
                 } else if function >= functions.len() {
                     return Err("invalid property binding function".into());
                 }
-                bound[widget] = true;
+                if CHECK_CODE { bound[widget] = true; }
                 bindings.push(Binding {
                     widget,
                     function,
@@ -2061,7 +2106,7 @@ impl Package {
                     value: 0.0,
                 });
             }
-            if widgets.iter().enumerate().any(|(id, widget)| {
+            if CHECK_CODE && widgets.iter().enumerate().any(|(id, widget)| {
                 matches!(widget.kind, 4 | 5)
                     && (properties[id] & 2 == 0 || widget.progress.is_none())
             }) {
@@ -2106,7 +2151,12 @@ impl Package {
         } else {
             None
         };
-        let (callables, native_imports) = if version >= 9 {
+        // Earlier ranges (code, handlers, layout payloads) have already
+        // shifted both suffix sections by the same checked byte count.
+        #[cfg(not(target_os = "espidf"))]
+        let shift = elided.as_ref().map(|ranges| ranges.iter().map(|r| r.len()).sum::<usize>());
+        let linked_metadata = prefix.and_then(|p| p.metadata.as_ref());
+        let (callables, native_imports): (_, native::ImportTable) = if version >= 9 {
             let mut callables = vec![None; functions.len()];
             for _ in 0..reader.count(4096, "callable functions")? {
                 let id = reader.u16()?;
@@ -2142,12 +2192,17 @@ impl Package {
                 }
                 callables[id] = Some(arity);
             }
-            (
-                Some(callables),
-                native::read_imports(&mut reader, registry, async_registry)?,
-            )
+            #[cfg(not(target_os = "espidf"))]
+            if let Some(n) = shift { assets.linked_offsets = Some([reader.position + 16 - n, 0]); }
+            let imports = match linked_metadata {
+                Some(rows) => rows.imports(&mut reader, registry, async_registry)?,
+                None if FLASH_POOL && cfg!(all(target_os = "espidf", feature = "fixed-aot")) =>
+                    return Err("missing linked native imports".into()),
+                None => native::read_imports(&mut reader, registry, async_registry)?.into(),
+            };
+            (Some(callables), imports)
         } else {
-            (None, Vec::new())
+            (None, Default::default())
         };
         if version >= 10 {
             if reader.u16()? != functions.len() {
@@ -2279,7 +2334,16 @@ impl Package {
             return Err("asynchronous native imports require UVM14".into());
         }
         if version >= 15 {
-            assets.resources = fixed_sections::resources::<CHECK_CODE>(&mut reader)?;
+            #[cfg(not(target_os = "espidf"))]
+            if let (Some(offsets), Some(n)) = (&mut assets.linked_offsets, shift) {
+                offsets[1] = reader.position + 16 - n;
+            }
+            assets.resources = match linked_metadata {
+                Some(rows) => rows.resources(&mut reader)?,
+                None if FLASH_POOL && cfg!(all(target_os = "espidf", feature = "fixed-aot")) =>
+                    return Err("missing linked resource table".into()),
+                None => fixed_sections::resources::<CHECK_CODE>(&mut reader)?.into(),
+            };
         } else if native_imports.iter().any(|import| {
             matches!(
                 import,
@@ -2862,7 +2926,7 @@ fn instruction_reads(instruction: &Instruction, registers: usize) -> impl Iterat
     let window = match instruction.opcode {
         72 => struct_inputs(instruction.c, registers).expect("verified record window"),
         33 | 35 | 36 | 40 | 41 | 53 | 54 | 55 | 57 | 58 | 59 | 61 | 64 =>
-            arguments(instruction.c, registers).expect("verified argument window"),
+            arguments(instruction.window_operand(), registers).expect("verified argument window"),
         _ => 0..0,
     };
     reads(instruction)
@@ -2927,6 +2991,31 @@ fn verify_function_with_hardware(
     verify_function_full(function, constants, states, hardware, version, 0, &[], &[])
 }
 
+// All instruction operands are already bounded here. A sink is a spare
+// destination inaccessible on every edge, including exception and loop
+// edges. The ordinary verifier still checks its slot and type just like a
+// normal call, independently of the optional native result optimization.
+fn verify_discard_sinks(function: &Function, parameters: usize) -> Result<()> {
+    let mut sinks = [0; 4];
+    for op in &function.code {
+        if op.discards_result() {
+            set_bit(&mut sinks, op.a);
+        }
+    }
+    let sink = |r: usize| r < function.registers && sinks[r / 64] & (1 << (r % 64)) != 0;
+    if function.is_async || function.is_generator || (0..parameters).any(sink)
+        || function.handlers.iter().any(|h| sink(h.register))
+        || function.code.iter().any(|op| {
+            (!op.discards_result() && writes(op).is_some_and(sink))
+                || (op.opcode == 63 && sink(op.c & 65535))
+                || instruction_reads(op, function.registers).any(sink)
+        })
+    {
+        return Err(format!("invalid discarded CALL destination in {}", function.name));
+    }
+    Ok(())
+}
+
 fn verify_function_full(
     function: &Function,
     constants: usize,
@@ -2988,7 +3077,8 @@ fn verify_function_full(
             33 => {
                 version >= 9
                     && a < function.registers
-                    && arguments(c, function.registers).is_some_and(|arguments| {
+                    && (!instruction.discards_result() || version == typed::numeric_bytecode::VERSION)
+                    && arguments(instruction.window_operand(), function.registers).is_some_and(|arguments| {
                         callables.get(b).copied().flatten() == Some(arguments.len())
                     })
             }
@@ -3070,7 +3160,7 @@ fn verify_function_full(
                 version >= 13
                     && (!(130..=133).contains(&b) || version >= 32)
                     && (!matches!(b, 209..=217) || version >= 38)
-                    && (!matches!(b, 219 | 225) || version == typed::numeric_bytecode::VERSION)
+                    && (!matches!(b, 219 | 225..=235) || version == typed::numeric_bytecode::VERSION)
                     && (!(134..=139).contains(&b) && !(192..=199).contains(&b) || version >= 33)
                     && (b < 200 || version >= 34)
                     && (b < 160 || version >= 14)
@@ -3176,6 +3266,9 @@ fn verify_function_full(
         if !valid {
             return Err(format!("invalid instruction in {} at {pc}", function.name));
         }
+    }
+    if function.code.iter().any(Instruction::discards_result) {
+        verify_discard_sinks(function, parameters)?;
     }
     if version >= 38 {
         typed::verify_polls(function)?;
@@ -3463,7 +3556,7 @@ fn register(registers: &[Option<Value>], id: usize) -> Result<&Value> {
     registers
         .get(id)
         .and_then(Option::as_ref)
-        .ok_or_else(|| "uninitialized register".into())
+        .ok_or_else(|| crate::typed::panic::UNASSIGNED_REGISTER.into())
 }
 
 #[derive(Debug)]
@@ -4327,18 +4420,20 @@ impl Runtime {
                         other => other.display().into(),
                     };
                     let current = &mut self.widgets[binding.widget].text;
-                    if changed.is_none() || *current != text {
+                    if changed.is_none() || current.as_ref() != text.as_str() {
                         let next = self.live_strings - current.len() + text.len() * 2;
                         if next > MAX_STRING_STORAGE_BYTES {
                             return Err(binding_failure("live string storage exceeds 4 MiB"));
                         }
                         // Keep the allocation for same-size refreshes (e.g.
                         // counters), never pin an oversized previous label.
-                        if current.capacity() == text.len() {
-                            current.clear();
-                            current.push_str(&text);
-                        } else {
-                            *current = text.as_str().to_owned();
+                        match current {
+                            slot if text.as_fixed().is_some() => *slot = text.clone().into_name(),
+                            std::borrow::Cow::Owned(buffer) if buffer.capacity() == text.len() => {
+                                buffer.clear();
+                                buffer.push_str(&text);
+                            }
+                            slot => *slot = std::borrow::Cow::Owned(text.to_string()),
                         }
                         self.updates
                             .push((binding.widget, Property::Text, Value::String(text)));
@@ -4625,7 +4720,7 @@ impl Runtime {
     ) {
         #[cfg(feature = "native-widgets")]
         if let Some(callback) = self.native.ui_events.callback(widget) {
-            let mut slot = Value::Undefined;
+            let mut slot = [const { Value::Undefined }; 2];
             let Some((function, captures)) = callback.function(&mut slot) else {
                 unreachable!("verified widget callback")
             };

@@ -84,7 +84,7 @@ async function build(t, name, source, options) {
 	const dir = await mkdtemp(resolve('out', `integer-loops-${name}-`));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
-	await writeFile(input, compileSource(source, { fileName: join(dir, name + options.extension), packageVersion: 38, ...options.compile }));
+	await writeFile(input, compileSource(source, { fileName: join(dir, name + options.extension), packageVersion: 40, ...options.compile }));
 	const output = join(dir, 'fast' + (executable || '.native'));
 	const ir = join(dir, 'fast.ll'), loops = join(dir, 'fast.loops.json');
 	const fast = await buildAot({ input, output, clang, emitIr: ir, loopReport: loops, fixedShape: true, integerLoops: true },

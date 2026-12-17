@@ -45,16 +45,16 @@ function cli(file, args = []) {
 
 test('UART bootstrap packages include board policy while direct App.tsx entries are rejected', () => {
 	const binary = compile(prelude);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMd');
-	assert.equal(binary.readUInt16LE(4), 39);
-	assert.equal(binary.readUInt16LE(6), 39);
+	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
+	assert.equal(binary.readUInt16LE(4), 40);
+	assert.equal(binary.readUInt16LE(6), 40);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const { status, stderr, replies } = execute(binary);
 	assert.equal(status, 0, stderr);
 	assert.deepEqual(replies[0].application.uarts, [{ port: 1, pins: { tx: 17, rx: 18 }, baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, onReadable: null, onData: null }]);
 	assert.deepEqual(replies[0].serial, [{ id: 0, port: 1, rxPending: 0 }]);
 	const withoutUart = compile('console.log("without UART");');
-	assert.equal(withoutUart.toString('ascii', 0, 4), 'UVMd');
+	assert.equal(withoutUart.toString('ascii', 0, 4), 'UVMe');
 	assert.equal(Object.hasOwn(execute(withoutUart).replies[0].application, 'uarts'), false);
 	assert.throws(() => compileSource(`import {View} from '@uvm/ui'; export function App(){return <View/>;}`, { fileName: 'app.tsx' }), /main\.ts bootstrap/);
 });

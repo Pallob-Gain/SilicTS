@@ -139,6 +139,50 @@ impl FixedString {
 
     #[cfg(not(target_os = "espidf"))]
     fn walk<const FIXED: bool>(image: &[u8], wanted: u8) -> Result<Vec<(usize, usize)>, String> {
+        Ok(Self::scan::<FIXED>(image, wanted)?.0)
+    }
+
+    /// Locate the first variable-length widget row after the immutable
+    /// constants, states and stripped functions. Only the build host walks
+    /// style tags. The emitted offsets refer to these same verified bytes.
+    #[cfg(not(target_os = "espidf"))]
+    pub fn widget_style_lengths(image: &[u8]) -> Result<Vec<u8>, String> {
+        let (_, at) = Self::scan::<true>(image, u8::MAX)?;
+        let mut rest = &image[at..];
+        fn take<'a>(rest: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
+            let (row, tail) = rest.split_at_checked(n).ok_or("truncated fixed widget prefix")?;
+            *rest = tail;
+            Ok(row)
+        }
+        fn count(rest: &mut &[u8], max: usize) -> Result<usize, String> {
+            let len = u16::from_le_bytes(take(rest, 2)?.try_into().unwrap()) as usize;
+            if len > max { return Err("invalid fixed widget prefix count".into()); }
+            Ok(len)
+        }
+        let states = count(&mut rest, 1024)?;
+        take(&mut rest, states * 4)?;
+        let functions = count(&mut rest, 4096)?;
+        take(&mut rest, functions * 8)?;
+        let widgets = count(&mut rest, 4096)?;
+        let mut lengths = Vec::with_capacity(widgets);
+        for _ in 0..widgets {
+            take(&mut rest, 5)?;
+            let record = rest;
+            let entries = take(&mut rest, 1)?[0];
+            if entries > 16 { return Err("invalid fixed widget style".into()); }
+            for _ in 0..entries {
+                let tag = take(&mut rest, 1)?[0];
+                take(&mut rest, crate::widget_records::style_payload(tag)?)?;
+            }
+            let length = record.len() - rest.len();
+            crate::widget_records::validate_style(&record[..length])?;
+            lengths.push(length as u8);
+        }
+        Ok(lengths)
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    fn scan<const FIXED: bool>(image: &[u8], wanted: u8) -> Result<(Vec<(usize, usize)>, usize), String> {
         let mut spans = Vec::new();
         let mut bytes = image.get(16..).ok_or("truncated fixed header")?;
         fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Result<&'a [u8], String> {
@@ -178,7 +222,7 @@ impl FixedString {
                 spans.push((start, len));
             }
         }
-        Ok(spans)
+        Ok((spans, image.len() - bytes.len()))
     }
 
     #[cfg(not(target_os = "espidf"))]
@@ -229,6 +273,9 @@ const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
     (units, hash)
 }
 const JSON_PREFIX: usize = 16;
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+#[path = "json_scan.rs"]
+pub(crate) mod json_scan;
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 mod json_text {
     use super::{hash_byte, Builder, Str};

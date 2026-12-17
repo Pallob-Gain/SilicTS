@@ -67,7 +67,7 @@ function combine(left: Float32Array, right: Uint16Array) {
 	return left.map((value, i) => value + right[i]);
 }
 function bytes(left: Buffer, right: Uint8Array) {
-	const sum = (value: number, i: number) => value + right[i];
+	const sum = (value: u8, i: i32) => value + right[i];
 	return left.map(sum);
 }
 function clamp(left: Uint8ClampedArray, right: Float32Array) {

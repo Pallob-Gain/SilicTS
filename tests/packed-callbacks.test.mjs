@@ -65,7 +65,7 @@ function boundaryTest(){
 mapTest();filterTest();reduceTest();mutationTest();adapterTest();boundaryTest();console.log('done');`;
 const logs=['map 3,6,9,12 1,2,3,4 16','float 2.5,5','filter 9007199254740993,18446744073709551615 16 16','empty 0','reduce 6 16','initial 7','error TypeError','mutation 1,9,3 1,9,3 3','receiver 3,27,9','adapted 2,3','accumulator 4 4 525','boundaries 0,1 0,1','all 1,2','done'];
 test('packed callbacks preserve exact widths, live reads, receivers and reductions', async()=>{
- const app=compile(source);assert.equal(app.bytes.readUInt16LE(4),39);
+ const app=compile(source);assert.equal(app.bytes.readUInt16LE(4),40);
  assert.deepEqual((await execute(runtime,[app.input],{reset:true})).logs,[...logs,...logs]);
 });
 test('packed callbacks reject removed number annotations', ()=>{

@@ -1,4 +1,4 @@
-// SilicTS UVM38 synchronous generator cursor parity. Project license not selected.
+// SilicTS synchronous generator cursor parity. Project license not selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -14,7 +14,7 @@ const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR 
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
 async function check(t, source, pairs, awaits) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'cursor.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'cursor.ts' });
 	const cursors = [];
 	let suspensions = 0;
 	for (const { id } of sourceMap.functions) {
@@ -59,8 +59,8 @@ async function check(t, source, pairs, awaits) {
 
 test('immutable generator aliases, captures and direct nested calls preserve identity and order', t => check(t, `
 let offset = 5;
-function arg(x: number) { console.log('arg', x); return x; }
-function* pair(a: number, b: number): Generator<number, void, undefined> {
+function arg(x: i32) { console.log('arg', x); return x; }
+function* pair(a: i32, b: i32): Generator<i32, void, undefined> {
 	try { yield offset + a; yield offset + b; } finally { console.log('close', a); }
 }
 for (const x of (pair(arg(1), arg(2)))) { console.log('start', x); break; }
@@ -71,19 +71,19 @@ console.log('manual', cursor.next().value);
 offset = 10;
 for (const x of alias) console.log('rest', x);
 console.log('end', cursor.next().done);
-function outer(n: number) {
-	function* nested(x: number, y: number): Generator<number, void, undefined> {
+function outer(n: i32) {
+	function* nested(x: i32, y: i32): Generator<i32, void, undefined> {
 		yield x * y + n;
 	}
 	for (const x of nested(2, 3)) console.log('nested', x);
 }
 outer(5);
-const fn = function* (n: number): Generator<number | undefined, void, undefined> {
+const fn = function* (n: i32): Generator<i32 | undefined, void, undefined> {
 	yield undefined;
 	yield n;
 };
-function* containing(): Generator<number, void, undefined> {
-	function* nested(): Generator<number, void, undefined> { yield* [4, 9]; }
+function* containing(): Generator<i32, void, undefined> {
+	function* nested(): Generator<i32, void, undefined> { yield* [4, 9]; }
 	yield 1;
 }
 for (const x of containing()) console.log('plain', x);
@@ -91,7 +91,7 @@ for (const x of fn(42)) console.log('expr', x);
 `, 5));
 
 test('generator cursors preserve public return and throw across yielding cleanup and abrupt close', t => check(t, `
-function* values(): Generator<number, number | undefined, undefined> {
+function* values(): Generator<i32, i32 | undefined, undefined> {
 	try { yield 1; yield 2; } finally { yield 3; console.log('cleanup'); }
 	return 7;
 }
@@ -106,7 +106,7 @@ const injected = values();
 console.log('injected', injected.next().value, injected.throw(new Error('sent')).value);
 try { for (const x of injected) console.log('unexpected', x); }
 catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
-function* failing(): Generator<number, void, undefined> {
+function* failing(): Generator<i32, void, undefined> {
 	try { yield 1; } finally { throw new Error('cleanup-failure'); }
 }
 const throwing = failing();
@@ -123,14 +123,14 @@ console.log('result', leave());
 
 
 test('private count generators fuse while argument snapshots and per-item bindings remain distinct', t => check(t, `
-function* forward(end: number): Generator<number, void, undefined> {
+function* forward(end: f32): Generator<i32, void, undefined> {
 	for (let i = 0; i < end; i++) yield i;
 }
-function* back(end: number): Generator<number, void, undefined> {
+function* back(end: i32): Generator<i32, void, undefined> {
 	for (let i = 4; i >= end; --i) { yield i; }
 }
 let end = 5;
-const callbacks: (() => number)[] = [];
+const callbacks: (() => i32)[] = [];
 for (const i of forward(end++)) {
 	end = 0;
 	if (i === 2) continue;
@@ -144,27 +144,27 @@ for (const i of forward(5)) { if (i === 2) break; console.log(i); }
 const publicCursor = forward(4);
 console.log(publicCursor.next().value);
 for (const i of publicCursor) console.log(i);
-function* withEffects(n: number): Generator<number, void, undefined> {
+function* withEffects(n: i32): Generator<i32, void, undefined> {
 	for (let i = 0; i < n; ++i) { console.log('side effect'); yield i; }
 }
 for (const i of withEffects(1)) console.log(i);
 `, 2));
 
 test('private numeric filters skip synchronously, preserve captures and only await emitted items', t => check(t, `
-function* choose(start:number, stop:number, stride:number, mask:number): Generator<number,void,undefined> {
+function* choose(start:i32, stop:i32, stride:i32, mask:i32): Generator<i32,void,undefined> {
 	for (let i=start; i<stop; i+=stride) {
 		const bits = i & mask, shifted = i + 7;
-		const score:number = shifted * 2;
+		const score:i32 = shifted * 2;
 		if (bits === 0) { yield score + i; }
 	}
 }
-function* down(start:number, stride:number): Generator<number,void,undefined> {
+function* down(start:f32, stride:f32): Generator<f32,void,undefined> {
 	for (let i=start; i>=0; i-=stride) {
 		if (i % 3 !== 0) continue;
 		yield i;
 	}
 }
-function* offset(stop:number): Generator<number,void,undefined> {
+function* offset(stop:i32): Generator<i32,void,undefined> {
 	for (let i=0; i<stop; ++i) {
 		const value = i * 3;
 		yield value - 1;
@@ -172,7 +172,7 @@ function* offset(stop:number): Generator<number,void,undefined> {
 }
 function run() {
 	let end=8, mask=1;
-	const callbacks: (() => number)[] = [];
+	const callbacks: (() => i32)[] = [];
 	for (const value of choose(0, end, 1, mask)) {
 		end=0; mask=7;
 		if (value === 20) continue;
@@ -205,11 +205,11 @@ test('private async iterator retains one real await, successful steps and Promis
 async function consume() {
 	let index = 0;
 	const promised = Promise.resolve(9);
-	function same(value: number | Promise<number>) { return value === promised; }
+	function same(value: i32 | Promise<i32>) { return value === promised; }
 	const source = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<Promise<number>, undefined>> {
+				async next(): Promise<IteratorResult<Promise<i32>, undefined>> {
 					if (index++ === 2) return { done: true, value: undefined };
 					return { done: false, value: promised };
 				}
@@ -231,7 +231,7 @@ async function consume() {
 	const source = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<i32, undefined>> {
 					if (step++ > 0) throw new Error('stop');
 					return { get done(): false { console.log('done'); return false; },
 						get value() { console.log('value'); return 4; } };
@@ -253,7 +253,7 @@ test('aliased sources retain protocol lookup and known async iterators still awa
 async function consume() {
 	const source = {
 		[Symbol.asyncIterator]() {
-			return { async next(): Promise<IteratorResult<number, undefined>> { return { done: false, value: 1 }; } };
+			return { async next(): Promise<IteratorResult<i32, undefined>> { return { done: false, value: 1 }; } };
 		}
 	};
 	const alias = source;
@@ -262,7 +262,7 @@ async function consume() {
 	const observable = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> { return { done: false, value: 2 }; },
+				async next(): Promise<IteratorResult<i32, undefined>> { return { done: false, value: 2 }; },
 				async return(): Promise<IteratorReturnResult<undefined>> {
 					console.log('returned'); return { done: true, value: undefined };
 				}
@@ -276,7 +276,7 @@ console.log('complete');
 `, 0, 13));
 
 test('async-from-sync defers thrown steps and cleanup, closing yielded rejections before peers', t => check(t, `
-function* records(mode: number): Generator<Promise<number>, void, undefined> {
+function* records(mode: i32): Generator<Promise<i32>, void, undefined> {
 	if (mode === 0) throw new Error('next');
 	try {
 		if (mode === 1) yield Promise.reject(new Error('yield'));
@@ -291,7 +291,7 @@ async function tick(label: string) {
 	await 0;
 	console.log(label);
 }
-async function direct(mode: number) {
+async function direct(mode: i32) {
 	try {
 		for await (const n of records(mode)) {
 			console.log('item', n);
@@ -301,7 +301,7 @@ async function direct(mode: number) {
 		}
 	} catch (e) { if (e instanceof Error) console.log('caught', e.message); else throw e; }
 }
-async function generic(mode: number) {
+async function generic(mode: i32) {
 	const cursor = records(mode);
 	try {
 		for await (const n of cursor) {
@@ -326,7 +326,7 @@ async function checkGetter() {
 	const iterable = {
 		[Symbol.iterator]() {
 			return {
-				next() { return { done: false as const, get value():number { throw new Error('getter'); } }; },
+				next() { return { done: false as const, get value():i32 { throw new Error('getter'); } }; },
 				return(): IteratorReturnResult<undefined> { console.log('getter cleanup'); throw new Error('close failed'); }
 			};
 		}
@@ -340,7 +340,7 @@ await getter;
 async function realAsync() {
 	const iterable = {
 		[Symbol.asyncIterator]() {
-			return { next(): Promise<IteratorResult<number, undefined>> { throw new Error('direct throw'); } };
+			return { next(): Promise<IteratorResult<i32, undefined>> { throw new Error('direct throw'); } };
 		}
 	};
 	try { for await (const n of iterable) console.log('unexpected', n); }
@@ -353,22 +353,22 @@ await real;
 
 test('shadowed protocol symbols and generator helpers use their own definitions', t => check(t, `
 const key: typeof Symbol.asyncIterator = Symbol.asyncIterator;
-function* numbers(limit: number): Generator<number, void, undefined> {
+function* numbers(limit: i32): Generator<i32, void, undefined> {
 	for (let i = 0; i < limit; ++i) yield i;
 }
 async function run() {
 	const Symbol: { asyncIterator: typeof key } = { asyncIterator: key };
-	const stream: AsyncIterable<number> = {
+	const stream: AsyncIterable<i32> = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<i32, undefined>> {
 					return { done: false, value: 8 };
 				}
 			};
 		}
 	};
 	for await (const n of stream) { console.log(n); break; }
-	const numbers = (end: number) => [end + 1, end + 2];
+	const numbers = (end: i32) => [end + 1, end + 2];
 	for (const n of numbers(2)) console.log(n);
 }
 await run();
@@ -380,7 +380,7 @@ async function consume() {
 	const stream = {
 		[Symbol.asyncIterator]() {
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<i32, undefined>> {
 					await Promise.resolve();
 					console.log('step', value);
 					return { done: false, value: ++value };
@@ -402,8 +402,8 @@ console.log(await consume());
 `, 0, 3));
 
 test('mutable factories, delegated yields and custom iterator methods stay on the protocol path', t => check(t, `
-function* base(): Generator<number, void, undefined> { yield 1; }
-function* delegate(): Generator<number, void, undefined> { yield* [2, 3]; }
+function* base(): Generator<i32, void, undefined> { yield 1; }
+function* delegate(): Generator<i32, void, undefined> { yield* [2, 3]; }
 let make = base;
 make = delegate;
 for (const x of make()) console.log('dynamic', x);
@@ -413,7 +413,7 @@ for (const x of cursor) console.log('delegated', x);
 let other = base();
 other = delegate();
 for (const x of other) console.log('variable', x);
-const wrapper = (): Generator<number, void, undefined> => delegate();
+const wrapper = (): Generator<i32, void, undefined> => delegate();
 for (const x of wrapper()) console.log('wrapped', x);
 const own = { [Symbol.iterator](){ console.log('custom'); return [8].values(); } };
 for (const x of own) console.log('custom', x);

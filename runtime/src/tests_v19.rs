@@ -6,7 +6,7 @@ fn widget(kind: u8, parent: Option<usize>) -> Widget {
     Widget {
         kind,
         parent,
-        text: String::new(),
+        text: Default::default(),
         style: "{}".into(),
         style_revision: 0,
         visible: None,
@@ -565,7 +565,7 @@ fn machine_numeric_widget_events_deliver_declared_integer_kind() {
         Package::from_bytes(&super::tests_v18::bytes(&super::tests_v18::slider_package())).unwrap(),
         DEFAULT_BUDGET,
     ).unwrap();
-    // The independent fixture encoders predate UVM39. Model the current
+    // The independent fixture encoders predate UVM40. Model the current
     // compiler's int state and callback contract on the mounted controls.
     let machine_int = |runtime: &mut Runtime| {
         for function in &mut runtime.package.functions { function.machine_numbers = true; }

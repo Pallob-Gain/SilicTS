@@ -66,7 +66,7 @@ async function completeAsync(executable, args) {
 	}
 }
 
-test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and rejection', {
+test('fixed UVM40 resumes restore only live scalar inputs after fulfillment and rejection', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 300000,
 }, async t => {
@@ -78,7 +78,7 @@ test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and 
 	const emitIr = join(directory, 'resume.ll');
 	await writeFile(input, compileSource(`
 		// Constants can be rematerialized. Use parameters to exercise real resume slots.
-		async function value(fail: boolean, success: number, base: number, failure: number): Promise<number> {
+		async function value(fail: boolean, success: f64, base: f64, failure: f64): Promise<f64> {
 			// An edge-only slot before the shared input changes its packed index.
 			try {
 				await (fail ? Promise.reject(new Error('rejected')) : Promise.resolve());
@@ -90,13 +90,13 @@ test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and 
 		}
 		class Gauge {
 			count = 0;
-			get amount(): number {
+			get amount(): f64 {
 				this.count++;
 				if (this.count === 2) throw new Error('second read');
 				return 7;
 			}
 		}
-		async function sample(g: Gauge, factor: number): Promise<number> {
+		async function sample(g: Gauge, factor: f64): Promise<f64> {
 			await Promise.resolve();
 			try {
 				return g.amount * factor;
@@ -112,7 +112,7 @@ test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and 
 		console.log(await value(false, 2.5, 10.25, 3.5));
 		console.log(await value(true, 2.5, 10.25, 3.5));
 		console.log('done');
-	`, { fileName: join(directory, 'resume.ts'), target: 'desktop', packageVersion: 38 }));
+	`, { fileName: join(directory, 'resume.ts'), target: 'desktop', packageVersion: 40 }));
 	const app = await buildAot({ input, output: join(directory, 'resume' + suffix), clang, emitIr,
 		fixedShape: true }, { quiet: true });
 	const expected = await completeAsync(app.runtime, [input]);
@@ -128,7 +128,7 @@ test('fixed UVM38 resumes restore only live scalar inputs after fulfillment and 
 	assert.doesNotMatch(ir, /call i32 @uvm_aot_(?:register_initialized|try_get_)/);
 });
 
-test('fixed UVM38 preserves async completion through awaited finally cleanup and scalar defaults', {
+test('fixed UVM40 preserves async completion through awaited finally cleanup and scalar defaults', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
 	timeout: 300000,
 }, async t => {
@@ -138,7 +138,7 @@ test('fixed UVM38 preserves async completion through awaited finally cleanup and
 	t.after(() => rm(directory, { recursive: true, force: true }));
 	const input = join(directory, 'finally.uvm');
 	await writeFile(input, compileSource(`
-		async function run(mode: number): Promise<number> {
+		async function run(mode: f64): Promise<f64> {
 			try {
 				await (mode === 3 ? Promise.reject(new Error('rejected')) : Promise.resolve());
 				if (mode === 1) return 41;
@@ -154,12 +154,12 @@ test('fixed UVM38 preserves async completion through awaited finally cleanup and
 			try { console.log(await run(mode)); }
 			catch (error) { console.log(error.message); }
 		}
-		function scale(x: number = 2.5, positive: boolean = true, factor: number = 4): number {
+		function scale(x: f64 = 2.5, positive: boolean = true, factor: f64 = 4): f64 {
 			return positive ? x * factor : -x * factor;
 		}
 		console.log(scale(), scale(0, true), scale(undefined, false, 3), scale(4, undefined, 2));
 		class Meter {
-			async read(x: number = 7, double: boolean = false): Promise<number> {
+			async read(x: f64 = 7, double: boolean = false): Promise<f64> {
 				await Promise.resolve();
 				return double ? x * 2 : x + 1;
 			}
@@ -170,7 +170,7 @@ test('fixed UVM38 preserves async completion through awaited finally cleanup and
 		console.log(await meter.read(0, false));
 		console.log(await meter.read(3, true));
 		console.log('done');
-	`, { fileName: join(directory, 'finally.ts'), target: 'desktop', packageVersion: 38 }));
+	`, { fileName: join(directory, 'finally.ts'), target: 'desktop', packageVersion: 40 }));
 	const app = await buildAot({ input, output: join(directory, 'finally' + suffix), clang, fixedShape: true }, { quiet: true });
 	const expected = await completeAsync(app.runtime, [input]);
 	assert.deepEqual(expected, [
@@ -183,11 +183,11 @@ test('fixed UVM38 preserves async completion through awaited finally cleanup and
 test('strict numeric calls reject type erasure, unsafe casts and untyped failures', () => {
 	for (const [source, diagnostic] of [
 		[`function mixed(value:any):any{return value+1;}`, /any is not supported/],
-		[`function late(value:number){return value*2;}late('bad' as unknown as number);`, /Unsafe type assertion/],
-		[`function late(value:number){return value*2;}late('bad');`, /not assignable/],
+		[`function late(value:f64){return value*2;}late('bad' as unknown as number);`, /Unsafe type assertion/],
+		[`function late(value:f64){return value*2;}late('bad');`, /not assignable/],
 		[`throw 2;`, /Error protocol/],
 		[`Promise.reject('rejected');`, /Error|not assignable/],
-	]) assert.throws(() => compileSource(source, { fileName: join(output, 'strict-numeric.ts'), target: 'desktop', packageVersion: 38 }), diagnostic);
+	]) assert.throws(() => compileSource(source, { fileName: join(output, 'strict-numeric.ts'), target: 'desktop', packageVersion: 40 }), diagnostic);
 });
 
 test('fixed scalar calls keep short primitive loops and proven nonzero choices native', {
@@ -209,7 +209,7 @@ test('fixed scalar calls keep short primitive loops and proven nonzero choices n
 		}
 		console.log(mix(u32(7), u32(4)), choose(true, u32(60)), choose(false, u32(60)));
 		console.log(mix(u32(4294967295), u32(1)));
-	`, { fileName: join(directory, 'calls.ts'), target: 'desktop', packageVersion: 38 }));
+	`, { fileName: join(directory, 'calls.ts'), target: 'desktop', packageVersion: 40 }));
 	const app = await buildAot({ input, output: join(directory, 'calls' + suffix), clang, opt: '2', emitIr,
 		fixedShape: true }, { quiet: true });
 	const expected = execute(app.runtime, [input]);
@@ -240,7 +240,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 		const id = sequence++;
 		const input = join(directory, `${id}.uvm`);
 		const ir = join(directory, `${id}.ll`);
-		await writeFile(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop', packageVersion: 38 }));
+		await writeFile(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop', packageVersion: 40 }));
 		const app = await buildAot({ input, output: join(directory, `${id}${suffix}`), clang, opt, emitIr: ir }, { build: first, quiet: true });
 		first = false;
 		return { ...app, input, ir };
@@ -255,7 +255,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 		await t.test('number/boolean joins, backedges and long straight-line regions retain all values', async () => {
 			const longRegion = Array.from({ length: 70 }, (_, i) => `value=value+${i % 7 + 1};`).join('\n');
 			const app = await compile(`
-				function linear():number{let value=0.25;${longRegion}return value;}
+				function linear():f64{let value=0.25;${longRegion}return value;}
 				let value=0.25;let positive=true;
 				for(let i=0;i<103;i++){
 					const term=i%3===0?i*0.25:-i*0.125;
@@ -280,8 +280,8 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('IEEE values and rounding agree at O0 and O2', async () => {
 			const source = `
-				function reciprocal(value:number):number{return 1/value;}
-				function compare(value:number):boolean{return value<=0;}
+				function reciprocal(value:f64):f64{return 1/value;}
+				function compare(value:f64):boolean{return value<=0;}
 				let nan=0/0;let positiveInfinity=1/0;let negativeZero=-0;
 				console.log(nan===nan,nan<0,nan<=0,nan>0,nan>=0);
 				console.log(positiveInfinity,-positiveInfinity,1/negativeZero,negativeZero===0);
@@ -301,13 +301,13 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('calls, captured mutations and catch/finally see current scalar locals', async () => {
 			const app = await compile(`
-				function leaf(value:number):number {if(value===2)throw new Error(String(value));return value*2;}
-				function mixed(value:number|string):number|string {
+				function leaf(value:f64):f64 {if(value===2)throw new Error(String(value));return value*2;}
+				function mixed(value:f64|string):f64|string {
 					if(typeof value==='number')return value+1;
 					return value+1;
 				}
-				function exercise():number {
-					let total:number=0;let captured=4;const mutate=()=>{captured+=7;};
+				function exercise():f64 {
+					let total:f64=0;let captured=4;const mutate=()=>{captured+=7;};
 					for(let i=0;i<6;i++){
 						try{total+=leaf(i);if(i===3)mutate();}
 						catch(error){total-=3;console.log('caught',error.message,total);}
@@ -326,23 +326,23 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 		await t.test('integer specialization preserves width boundaries and rejects lossy loop shapes', async () => {
 			const app = await compile(`
 				import {scheduler} from '@silicts/system';
-				function eligible():number{let count=0;for(let i=0;i<1000;i++){count++;if(i%100===0)scheduler.yield();}return count;}
-				function unsignedOverflow():number{let value=4294967294;for(let i=0;i<3;i++)value++;return value;}
-				function signedOverflow():number{let value=2147483646;for(let i=0;i<3;i++)value++;return value;}
-				function precisionLimit():number{let value=9007199254740991;for(let i=0;i<3;i++)value++;return value;}
-				function multiplyWidth():number{let value=1073741824;for(let i=0;i<3;i++)value*=2;return value;}
-				function unsignedCounter():number{let count=0;for(let i=4294967294;i<4294967297;i++)count++;return count;}
-				function signedCounter():number{let count=0;for(let i=2147483646;i<2147483649;i++)count++;return count;}
-				function empty():number{let count=0;for(let i=0;i<0;i++)count++;return count;}
-				function reversed():number{let count=0;for(let i=5;i<3;i++)count++;return count;}
-				function emptyZero():number{let value=-0;for(let i=0;i<0;i++)value++;return 1/value;}
-				function exits():number{let value=0;for(let i=0;i<10;i++){if(i===5)break;if(i===2)continue;value+=i;}return value;}
-				function stride():number{let value=0;for(let i=2;i<9;i+=2)value+=i;return value;}
-				function branches():number{let value=0;for(let i=0;i<8;i++){if(i%2===0)value+=i*3;else value-=i;}return value;}
-				function remainderZero():number{let value=0;for(let i=-4;i>-10;i-=2)value=i%2;return 1/value;}
-				function signedZero():number{let value=-0;for(let i=0;i<3;i++)value*=1;return 1/value;}
-				function fractional():number{let value=0.25;for(let i=0;i<3;i++)value++;return value;}
-				function dynamic(limit:number):number{let count=0;for(let i=0;i<limit;i++){if(i===5)break;count++;}return count;}
+				function eligible():f64{let count=0;for(let i=0;i<1000;i++){count++;if(i%100===0)scheduler.yield();}return count;}
+				function unsignedOverflow():f64{let value=4294967294;for(let i=0;i<3;i++)value++;return value;}
+				function signedOverflow():f64{let value=2147483646;for(let i=0;i<3;i++)value++;return value;}
+				function precisionLimit():f64{let value=9007199254740991;for(let i=0;i<3;i++)value++;return value;}
+				function multiplyWidth():f64{let value=1073741824;for(let i=0;i<3;i++)value*=2;return value;}
+				function unsignedCounter():f64{let count=0;for(let i=4294967294;i<4294967297;i++)count++;return count;}
+				function signedCounter():f64{let count=0;for(let i=2147483646;i<2147483649;i++)count++;return count;}
+				function empty():f64{let count=0;for(let i=0;i<0;i++)count++;return count;}
+				function reversed():f64{let count=0;for(let i=5;i<3;i++)count++;return count;}
+				function emptyZero():f64{let value=-0;for(let i=0;i<0;i++)value++;return 1/value;}
+				function exits():f64{let value=0;for(let i=0;i<10;i++){if(i===5)break;if(i===2)continue;value+=i;}return value;}
+				function stride():f64{let value=0;for(let i=2;i<9;i+=2)value+=i;return value;}
+				function branches():f64{let value=0;for(let i=0;i<8;i++){if(i%2===0)value+=i*3;else value-=i;}return value;}
+				function remainderZero():f64{let value=0;for(let i=-4;i>-10;i-=2)value=i%2;return 1/value;}
+				function signedZero():f64{let value=-0;for(let i=0;i<3;i++)value*=1;return 1/value;}
+				function fractional():f64{let value=0.25;for(let i=0;i<3;i++)value++;return value;}
+				function dynamic(limit:f64):f64{let count=0;for(let i=0;i<limit;i++){if(i===5)break;count++;}return count;}
 				console.log('width',unsignedOverflow(),signedOverflow(),precisionLimit(),multiplyWidth());
 				console.log('counter',unsignedCounter(),signedCounter());
 				console.log('zero',empty(),reversed(),emptyZero());
@@ -365,7 +365,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('every explicit budget boundary retains strict effects and diagnostics', async () => {
 			const app = await compile(`
-				let total:number=0;console.log('start');
+				let total:f64=0;console.log('start');
 				try{for(let i=0;i<5;i++){total+=i*0.5;if(i===2)console.log('middle',total);}}
 				finally{console.log('finally',total);}
 				console.log('end',total);
@@ -379,7 +379,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('failed scalar unwrap preserves effects before a fatal numeric operand trap', async () => {
 			const app = await compile(`
-				function late(value:number|undefined):number{console.log('before operand');return value!*2;}
+				function late(value:f64|undefined):f64{console.log('before operand');return value!*2;}
 				try{console.log(late(undefined));}
 				finally{console.log('must not finalize');}
 			`);
@@ -392,8 +392,8 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('async suspension preserves typed values and synchronous helpers', async () => {
 			const app = await compile(`
-				function step(value:number,index:number):number{return value*2+index;}
-				async function work():Promise<number>{
+				function step(value:f64,index:f64):f64{return value*2+index;}
+				async function work():Promise<f64>{
 					let value=0.5;let captured=1;const mutate=()=>{captured+=2;};
 					try{for(let i=0;i<4;i++){value=step(value,i);await Promise.resolve(i);mutate();value+=0.25;}}
 					finally{await Promise.resolve();console.log('finally',value,captured);}
@@ -409,15 +409,15 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 
 		await t.test('async resume guards preserve union locals and rejection handlers', async () => {
 			const app = await compile(`
-				async function work(value:number|string):Promise<void>{
+				async function work(value:f64|string):Promise<void>{
 					console.log('before',value);
 					const joined=typeof value==='number'?value+1:value+'1';
 					value=2;
 					await Promise.resolve();
 					console.log('after',joined,value);
 				}
-				async function rejection():Promise<number>{
-					let value:number=0.25;
+				async function rejection():Promise<f64>{
+					let value:f64=0.25;
 					try{value+=2;await Promise.reject(new Error('rejected'));value=100;}
 					catch(error){value*=3;console.log(error.message,value);await Promise.resolve();value+=0.5;}
 					finally{await Promise.resolve();value+=1;console.log('finalized',value);}
@@ -434,7 +434,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 				'rejected 6.75', 'finalized 8.25', 'answer 8.25', 'done']);
 			const ir = await readFile(app.ir, 'utf8');
 			assert.match(ir, /restore_entry:/, 'Async functions should enter the typed continuation restoration path');
-			// UVM38 verifies each continuation's initialized slots. This fixture
+			// UVM40 verifies each continuation's initialized slots. This fixture
 			// needs different saved inputs on fulfillment and rejection.
 			assert.match(ir, /%initialized_\d+ = icmp (?:eq|ne) i32 %resume_pc,/);
 			assert.match(ir, /%restore_\d+_input = load i64/);

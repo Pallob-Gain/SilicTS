@@ -71,7 +71,7 @@ export class AsyncLanguage {
 			if (ts.isExpressionWithTypeArguments(node)) return visit(node.expression);
 			if (this.compiler.graph.namespaces.has(node)) return;
 			if(ts.isImportDeclaration(node)||ts.isExportDeclaration(node)||ts.isInterfaceDeclaration(node)||ts.isTypeAliasDeclaration(node)||ts.isTypeNode(node))return;
-			if (this.compiler.packageVersion === 38 && ts.isVariableDeclaration(node) && !this.localArrows.has(node)) {
+			if (ts.isVariableDeclaration(node) && !this.localArrows.has(node)) {
 				const plan = localArrow(this.compiler, node);
 				if (plan) {
 					this.localArrows.set(node, plan);

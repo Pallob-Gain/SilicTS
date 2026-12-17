@@ -2,8 +2,8 @@
 import { timer } from '@silicts/system';
 
 let round = 0;
-function report(name: string, elapsed: number, operations: number): void {
-	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(elapsed * 1000 / operations) / 1000);
+function report(name: string, elapsed: i64, operations: i32): void {
+	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(f64(elapsed) * 1000 / operations) / 1000);
 }
 
 async function run(): Promise<void> {
@@ -15,7 +15,7 @@ async function run(): Promise<void> {
 		[Symbol.asyncIterator]() {
 			let emptyIndex = 0;
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<i32, undefined>> {
 					if (emptyIndex === 0) return { done: true, value: undefined };
 					return { done: false, value: emptyIndex++ };
 				}
@@ -34,7 +34,7 @@ async function run(): Promise<void> {
 		[Symbol.asyncIterator]() {
 			let shortIndex = 0;
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<i32, undefined>> {
 					if (shortIndex === 16) return { done: true, value: undefined };
 					return { done: false, value: shortIndex++ };
 				}
@@ -50,7 +50,7 @@ async function run(): Promise<void> {
 		[Symbol.asyncIterator]() {
 			let longIndex = 0;
 			return {
-				async next(): Promise<IteratorResult<number, undefined>> {
+				async next(): Promise<IteratorResult<i32, undefined>> {
 					if (longIndex === 512) return { done: true, value: undefined };
 					return { done: false, value: longIndex++ };
 				}

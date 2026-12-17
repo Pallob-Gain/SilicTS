@@ -1,0 +1,246 @@
+// SilicTS checked receiver borrows. Project license not selected.
+//
+// The package liveness proof proposes a move and its single read. This
+// independent verifier reasons about physical slots in the emitted AOT IR.
+// Neither proof accepts a source declaration or any wire annotation as a loan.
+use super::{Function, Operation};
+use crate::values::{reads, writes};
+
+fn writes_slot(op: Operation, slot: usize) -> bool {
+    writes(op).contains(&Some(slot))
+}
+
+fn released(f: &Function, pc: usize, r: usize) -> bool {
+    f.releases.iter().any(|row| row.pc as usize == pc &&
+        row.first as usize / 32 == r / 32 && row.dead & (1 << (r % 32)) != 0)
+}
+
+// A register write is not by itself evidence that the old value has
+// already expired. In particular a call executes before its result is
+// written. Keep both discovery and the physical expiry walk conservative.
+fn passive(op: Operation, owner: usize) -> bool {
+    match op {
+        Operation::Value { opcode: 3, b, c, .. } => b != owner || c == 0,
+        Operation::Value { opcode: 0 | 4..=13 | 48 | 49 | 60 | 68 | 70, .. }
+        | Operation::ProvenUnwrap | Operation::KnownTagTest { .. } => true,
+        Operation::Value { opcode: 73, c, .. } => (1..=12).contains(&((c >> 16) & 255)),
+        _ => false,
+    }
+}
+
+// Fresh STRUCT_NEW results are records even if a packed layout has to use
+// its ordinary-object fallback. A bare Dyn input could be a string with a
+// per-register byte charge, so follow actual definitions, never the tag.
+fn fresh(f: &Function, mut end: usize, mut r: usize) -> bool {
+    for _ in 0..8 {
+        let Some(def) = f.blocks[..end].iter().rev().find(|b| writes_slot(b.operation, r)) else {
+            return false;
+        };
+        // A consuming MOVE clears its source without writing that register.
+        // Check every segment of the alias chain, including release masks
+        // at entry to the consuming instruction itself.
+        for step in &f.blocks[def.pc + 1..=end] {
+            // End may be the exact handoff that acquired the alias in
+            // the previous iteration. Its source must exist on entry,
+            // and its release at the following PC must match the move.
+            let handoff = step.pc == end && matches!(step.operation,
+                Operation::Value { opcode: 3, a, b, c: uvm_runtime::aot::MOVE_OWNED }
+                    if b == r && a != r && released(f, end + 1, r));
+            if released(f, step.pc, r) || (!handoff && !passive(step.operation, r)) {
+                return false;
+            }
+        }
+        match def.operation {
+            Operation::Value { opcode: 72, .. } => return true,
+            Operation::Value { opcode: 3, a, b, c } if a != b &&
+                (c == 0 || c == uvm_runtime::aot::MOVE_OWNED && released(f, def.pc + 1, b)) => {
+                r = b;
+                end = def.pc;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Loan {
+    owner: usize,
+    temp: usize,
+}
+
+// Only a single-entry straight-line body for this first ownership pass.
+// The temporary must previously be empty and the original owner must still
+// be present at the exact physical end of the temporary's lifetime. No
+// release is moved, even when the logical value would die much earlier.
+fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
+    if f.is_async || f.is_generator || f.rest_index.is_some() || !f.handlers.is_empty()
+        || f.blocks.iter().enumerate().any(|(i, b)| b.pc != i || b.catch.is_some() ||
+            matches!(b.operation, Operation::Jump { .. } | Operation::Branch { .. }))
+        || read != pc.checked_add(1)?
+    {
+        return None;
+    }
+    let Operation::Value { opcode: 3, a: temp, b: owner, c: 0 } = f.blocks.get(pc)?.operation else {
+        return None;
+    };
+    let Operation::Value { opcode: 73, a, b, c } = f.blocks.get(read)?.operation else {
+        return None;
+    };
+    if b != temp || temp == owner || temp < f.arity || temp >= f.registers || owner >= f.registers
+        || a == owner || !(1..=12).contains(&((c >> 16) & 255))
+        || released(f, pc, owner) || released(f, read, owner) || released(f, read, temp)
+        || !fresh(f, pc, owner)
+    {
+        return None;
+    }
+    // A previous definition may have a destructor. Only a proven release
+    // at this exact entry may clear such a slot before its omitted write.
+    if !released(f, pc, temp) && f.blocks[..pc].iter().any(|b| writes_slot(b.operation, temp)) {
+        return None;
+    }
+    let loan = Loan { owner, temp };
+    if a == temp { return Some(loan); }
+    for block in &f.blocks[read + 1..] {
+        if released(f, block.pc, temp) && !released(f, block.pc, owner) { return Some(loan); }
+        if released(f, block.pc, owner) { return None; }
+        let op = block.operation;
+        let mut used = false;
+        reads(op, |r| used |= r == temp);
+        if used { return None; }
+        if matches!(op, Operation::Return { .. }) { return Some(loan); }
+        if !passive(op, owner) || writes_slot(op, owner) { return None; }
+        if writes_slot(op, temp) { return Some(loan); }
+    }
+    None
+}
+
+pub(super) fn apply(id: usize, f: &mut Function, candidates: &[(usize, usize)]) -> usize {
+    let _ = id;
+    let mut count = 0;
+    // Check later aliases first so an omitted later MOVE cannot hide an
+    // earlier loan's physical expiry. Bound work on hostile large bodies.
+    if f.blocks.len() > 4096 { return 0; }
+    for &(pc, read) in candidates.iter().take(128).rev() {
+        let Some(Loan { owner, .. }) = verify(f, pc, read) else { continue };
+        let Operation::Value { b, c, .. } = &mut f.blocks[read].operation else { unreachable!() };
+        let operand = *c & 0xffffff;
+        *b = owner;
+        // ProvenUnwrap is an existing charged no-op. Preserve the original
+        // block, instruction budget, source position and all release rows.
+        f.blocks[pc].operation = Operation::ProvenUnwrap;
+        let _ = operand;
+        #[cfg(feature = "ownership-audit")]
+        eprintln!("D7 borrow function={id} pc={pc} read={read} owner={owner} operand={operand}");
+        count += 1;
+    }
+    count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::{Block, CatchTarget};
+
+    fn value(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
+        Operation::Value { opcode, a, b, c }
+    }
+
+    fn fixture() -> Function {
+        let code = [
+            value(72, 0, 0, 2 << 16), value(3, 1, 0, 0),
+            value(73, 2, 1, 6 << 16), Operation::Return { register: 0 },
+        ];
+        Function {
+            name: "record".into(), registers: 4, arity: 0, captures: 0,
+            verified_tags: vec![None; 4], releases: vec![], suspensions: vec![],
+            bindings: Default::default(), is_async: false, is_generator: false,
+            receives_this: false, rest_index: None, modern_values: true,
+            handlers: vec![], blocks: code.into_iter().enumerate()
+                .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
+        }
+    }
+
+    #[test]
+    fn receiver_copy_removed_without_changing_charge_or_result_slot() {
+        let mut f = fixture();
+        assert_eq!(apply(0, &mut f, &[(1, 2)]), 1);
+        assert_eq!(f.blocks[1].operation, Operation::ProvenUnwrap);
+        assert_eq!(f.blocks[2].operation, value(73, 2, 0, 6 << 16));
+        assert_eq!(f.blocks.iter().map(|b| b.pc).collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn reject_mutated_loans_even_when_the_proposer_claims_safety() {
+        for (position, changed) in [
+            (0, value(0, 0, 0, 0)), // Could be a string.
+            (1, value(3, 1, 0, uvm_runtime::aot::MOVE_OWNED)),
+            (2, value(73, 0, 1, 6 << 16)), // overwrites owner
+            (2, value(73, 2, 1, 13 << 16)),
+            (2, value(74, 2, 1, 6 << 16)),
+            (3, Operation::Return { register: 1 }),
+            (3, Operation::Jump { target: 2 }),
+            (3, Operation::Call { target: 0, destination: 1, arguments: 0 }),
+            (3, value(3, 1, 0, uvm_runtime::aot::MOVE_OWNED)),
+        ] {
+            let mut f = fixture();
+            f.blocks[position].operation = changed;
+            assert_eq!(apply(0, &mut f, &[(1, 2)]), 0, "{changed:?}");
+        }
+        let mut f = fixture();
+        assert_eq!(apply(0, &mut f, &[(usize::MAX, 0), (1, 3), (1, 0)]), 0);
+        f.arity = 2;
+        assert!(verify(&f, 1, 2).is_none());
+        f.arity = 0;
+        f.blocks[2].catch = Some(CatchTarget { block: 3, register: 1 });
+        assert!(verify(&f, 1, 2).is_none());
+        f.blocks[2].catch = None;
+        for (pc, dead) in [(1, 1), (2, 1), (2, 2)] {
+            f.releases = vec![uvm_runtime::aot::SuspendMask { pc, dead, first: 0 }];
+            assert!(verify(&f, 1, 2).is_none());
+            f.blocks[2].operation = value(73, 1, 1, 6 << 16); // read overwrites the temp itself
+            assert!(verify(&f, 1, 2).is_none());
+        }
+    }
+
+    #[test]
+    fn fresh_owned_destination_can_lend_on_a_matching_release_but_old_source_cannot() {
+        let mut f = fixture();
+        f.blocks.insert(1, Block {
+            pc: 1, operation: value(3, 3, 0, uvm_runtime::aot::MOVE_OWNED), catch: None,
+        });
+        f.blocks[2].operation = value(3, 0, 3, 0);
+        f.blocks[3].operation = value(73, 2, 0, 6 << 16);
+        f.blocks[4].operation = Operation::Return { register: 3 };
+        for (pc, block) in f.blocks.iter_mut().enumerate() { block.pc = pc; }
+        assert!(verify(&f, 2, 3).is_none());
+        f.releases.push(uvm_runtime::aot::SuspendMask { pc: 2, dead: 1, first: 0 });
+        assert!(verify(&f, 2, 3).is_some());
+        f.blocks[2].operation = value(3, 1, 0, 0);
+        f.blocks[3].operation = value(73, 2, 1, 6 << 16);
+        assert!(verify(&f, 2, 3).is_none());
+    }
+
+    #[test]
+    fn transfer_and_release_before_an_alias_invalidate_the_receiver() {
+        let mut f = fixture();
+        f.blocks.insert(1, Block { pc: 1, operation: value(3, 3, 0, 0), catch: None });
+        f.blocks[2].operation = value(3, 1, 3, 0);
+        f.blocks[4].operation = Operation::Return { register: 3 };
+        for (pc, block) in f.blocks.iter_mut().enumerate() { block.pc = pc; }
+        assert!(verify(&f, 2, 3).is_some());
+        f.releases.push(uvm_runtime::aot::SuspendMask { pc: 1, dead: 1, first: 0 });
+        assert!(verify(&f, 2, 3).is_none());
+        f.releases.clear();
+        f.blocks[1].operation = Operation::Poll;
+        f.blocks[2].operation = value(3, 1, 0, 0);
+        assert!(verify(&f, 2, 3).is_none());
+        f.blocks[2].operation = value(3, 1, 3, 0);
+        f.blocks[1].operation = value(3, 3, 0, uvm_runtime::aot::MOVE_OWNED);
+        assert!(verify(&f, 2, 3).is_none());
+        // The source is transferred away while the proposed loan still
+        // names the empty old source.
+        f.blocks[2].operation = value(3, 1, 0, 0);
+        assert!(verify(&f, 2, 3).is_none());
+    }
+}

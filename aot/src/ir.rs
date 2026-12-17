@@ -3,6 +3,10 @@
 // no target register, machine instruction, LLVM value, or SDK API name occurs.
 use uvm_runtime::{aot, Package};
 
+#[cfg(any(test, feature = "ownership-elision"))]
+#[path = "ownership.rs"]
+mod ownership;
+
 pub const MAX_INSTRUCTIONS: usize = uvm_runtime::MAX_EXECUTABLE_BYTES / 8;
 
 fn argument_window(window: usize, registers: usize) -> Result<usize, String> {
@@ -99,7 +103,7 @@ pub struct Function {
     pub name: String,
     pub registers: usize,
     pub arity: usize,
-    /// Exact UVM39 register facts from the immutable host verifier only.
+    /// Exact UVM40 register facts from the immutable host verifier only.
     /// Empty for raw inspection IR. Never emitted into the firmware image.
     pub(crate) verified_tags: Vec<Option<u8>>,
     pub(crate) suspensions: Vec<aot::SuspendMask>,
@@ -279,6 +283,11 @@ fn field_positions(constants: &[aot::Constant]) -> std::collections::HashMap<(&s
     positions
 }
 
+fn layout_position(constants: &[aot::Constant], layout: usize, key: &str, kind: u8) -> Option<usize> {
+    let aot::Constant::RecordLayout(fields, _) = constants.get(layout)? else { return None };
+    fields.iter().position(|(name, k)| name == key && *k == kind).map(|i| i + 1)
+}
+
 // When unrelated layouts put a key at different positions, follow only
 // exact reaching allocations and their copies. Different definitions in a
 // live register (including catch writes) cannot supply a common position.
@@ -318,9 +327,8 @@ fn local_field_positions(function: &mut Function, constants: &[aot::Constant]) {
             match origins[value] {
                 Some(Origin::Copy(source)) => value = source,
                 Some(Origin::Layout(index)) => {
-                    let aot::Constant::RecordLayout(fields, _) = &constants[index] else { break };
-                    if let Some(slot) = fields.iter().position(|(name, kind)| name == key && *kind == (*c >> 16) as u8) {
-                        *c |= (slot + 1) << 24;
+                    if let Some(position) = layout_position(constants, index, key, (*c >> 16) as u8) {
+                        *c |= position << 24;
                     }
                     break;
                 }
@@ -340,6 +348,21 @@ impl Program {
     }
 
     pub fn from_package(package: &Package) -> Result<Self, String> {
+        // Only the post-audit build step sets this at compile time. An
+        // ordinary feature build (including --all-features) stays safe.
+        let verified = cfg!(feature = "ownership-elision") && !cfg!(feature = "ownership-audit")
+            && option_env!("SILICTS_D7_AUDITED").is_some_and(|proof|
+                proof.len() == 64 && proof.bytes().all(|b| b.is_ascii_hexdigit()));
+        Self::from_package_with_loans(package, verified)
+    }
+
+    #[cfg(feature = "ownership-audit")]
+    #[doc(hidden)]
+    pub fn from_ownership_audit(package: &Package) -> Result<Self, String> {
+        Self::from_package_with_loans(package, true)
+    }
+
+    fn from_package_with_loans(package: &Package, _loans: bool) -> Result<Self, String> {
         let mut program = Self::lower_checked(package.aot_ir(), package.aot_machine_numbers())?;
         let Some(fingerprint) = package.aot_typed_fingerprint() else {
             return Ok(program);
@@ -354,13 +377,14 @@ impl Program {
         // Never trust source assertions, speculative scalar kinds or edited IR.
         for (id, function) in program.functions.iter_mut().enumerate() {
             if !package.aot_has_verified_tags(id) {
-                return Err("missing UVM39 register proof".into());
+                return Err("missing UVM40 register proof".into());
             }
             function.verified_tags = (0..function.registers)
                 .map(|reg| package.aot_register_tag(id, reg))
                 .collect();
             function.bindings = bindings.clone();
             function.bindings.direct_only = direct_only[id];
+            function.bindings.discarded_calls = package.aot_discard_calls(id);
             function.bindings.depth_bound = Some(depths[id]);
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
@@ -369,9 +393,16 @@ impl Program {
                 if let Operation::Value { opcode: 3, c, .. } = &mut block.operation {
                     *c = package.aot_move_operand(id, block.pc);
                 }
-                if let Operation::Value { opcode: 73 | 74, c, .. } = &mut block.operation {
+                if let Operation::Value { opcode: 73 | 74, b, c, .. } = &mut block.operation {
                     if let aot::Constant::String(key) = &program.constants[*c & 0xffff] {
-                        if let Some(position) = positions.get(&(key.as_str(), (*c >> 16) as u8)) {
+                        // A direct call or branch join can preserve a specific
+                        // constructor even where unrelated layouts disagree.
+                        // All physical accesses still check the live slot.
+                        let kind = (*c >> 16) as u8;
+                        let position = package.aot_record_layout(id, *b)
+                            .and_then(|layout| layout_position(&program.constants, layout, key, kind))
+                            .or_else(|| positions.get(&(key.as_str(), kind)).copied());
+                        if let Some(position) = position {
                             *c |= position << 24;
                         }
                     }
@@ -383,6 +414,10 @@ impl Program {
                         None => continue,
                     };
                 }
+            }
+            #[cfg(feature = "ownership-elision")]
+            if _loans && package.aot_machine_numbers() {
+                ownership::apply(id, function, &package.aot_borrow_candidates(id));
             }
             local_field_positions(function, &program.constants);
             function.fuse_transfers();
@@ -715,10 +750,10 @@ impl Program {
                             }
                         }
                         if matches!(opcode, 73 | 74) {
-                            // The UVM39 verifier proves Number for field code 10, but
+                            // The UVM40 verifier proves Number for field code 10, but
                             // checked field storage still requires the legacy primitive tag.
                             if machine && ((c >> 16) & 255) == 10 {
-                                return Err("unsupported UVM39 f64 field storage".into());
+                                return Err("unsupported UVM40 f64 field storage".into());
                             }
                             if !(1..=13).contains(&((c >> 16) & 255)) || c >> 24 > uvm_runtime::MAX_RECORD_FIELDS
                                 || (c >> 24 != 0 && self.abi_version != aot::TYPED_ABI_VERSION) {
@@ -763,7 +798,7 @@ impl Program {
                         if opcode == 55 {
                             let count = argument_window(c, function.registers)?;
                             if !function.modern_values
-                                || (!machine && matches!(b, 219 | 225))
+                                || (!machine && matches!(b, 219 | 225..=235))
                                 || !uvm_runtime::valid_value_operation(b, count)
                             {
                                 return Err(

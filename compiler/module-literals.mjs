@@ -43,7 +43,7 @@ export function readsModuleLiteral(compiler, node) {
 // computed keys, resource acquisition and applications of user code.
 export function inertModuleValues(compiler) {
 	const candidates = new Set();
-	if (compiler.packageVersion !== 38 || !compiler.prune) return candidates;
+	if (!compiler.prune) return candidates;
 	function inert(node) {
 		node = unparen(node);
 		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return true;
@@ -83,41 +83,6 @@ export function inertModuleValues(compiler) {
 function numeric(node) {
 	return ts.isNumericLiteral(node) || ts.isPrefixUnaryExpression(node) &&
 		(node.operator === K.PlusToken || node.operator === K.MinusToken) && ts.isNumericLiteral(unparen(node.operand));
-}
-
-// Accept only inert own fields. An annotation (including readonly) alone
-// cannot prove immutability or exclude a getter, spread or prototype change.
-function dataFields(compiler, init) {
-	if (ts.isAsExpression(init) && ts.isTypeReferenceNode(init.type) &&
-		ts.isIdentifier(init.type.typeName) && init.type.typeName.text === 'const') init = unparen(init.expression);
-	if (!ts.isObjectLiteralExpression(init) || !init.properties.length || init.properties.length > 31) return;
-	const fields = new Map(), primitive = compiler.primitiveLanguage;
-	for (const field of init.properties) {
-		if (!ts.isPropertyAssignment(field) || !(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name))) return;
-		const key = field.name.text, expr = unparen(field.initializer);
-		if (key === '__proto__' || fields.has(key) || !key.isWellFormed() || Buffer.byteLength(key) > 4096) return;
-		let value;
-		if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && !expr.questionDotToken &&
-			!expr.typeArguments && expr.arguments.length === 1 && !ts.isSpreadElement(expr.arguments[0])) {
-			const symbol = compiler.checker.getSymbolAtLocation(expr.expression);
-			const kind = primitive.trusted(symbol) && primitive.nameKind(symbol.name);
-			if (!kind || (primitive.context(field.initializer) || kind) !== kind) return;
-			value = primitive.constantValue(expr.arguments[0], kind);
-			if (!value) return;
-		} else {
-			// Contextual native widths require the normal conversion/diagnostic path.
-			if (primitive.context(field.initializer)) return;
-			if (ts.isPrefixUnaryExpression(expr) && numeric(expr))
-				value = Number(unparen(expr.operand).text) * (expr.operator === K.MinusToken ? -1 : 1);
-			else if (ts.isNumericLiteral(expr) || ts.isStringLiteralLike(expr) ||
-				[K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(expr.kind)) value = compiler.literal(expr);
-			else return;
-			if ((typeof value === 'number' && !Number.isFinite(value)) ||
-				(typeof value === 'string' && (!value.isWellFormed() || Buffer.byteLength(value) > 65536))) return;
-		}
-		fields.set(key, value);
-	}
-	return fields;
 }
 
 function foldableRead(access) {
@@ -164,15 +129,27 @@ function closedReads(compiler, candidates) {
 				candidates.delete(symbol);
 				return;
 			}
-			const access = base.parent;
-			let key;
-			if (access.expression === base && !ts.isOptionalChain(access)) {
-				if (ts.isPropertyAccessExpression(access)) key = access.name.text;
-				else if (ts.isElementAccessExpression(access) && ts.isStringLiteral(access.argumentExpression))
-					key = access.argumentExpression.text;
+			let access = base, value = item.fields;
+			while (value instanceof Map) {
+				const next = access.parent;
+				let key;
+				if (next.expression === access && !ts.isOptionalChain(next)) {
+					if (ts.isPropertyAccessExpression(next)) key = next.name.text;
+					else if (ts.isElementAccessExpression(next)) {
+						const index = next.argumentExpression;
+						if (ts.isStringLiteral(index)) key = index.text;
+						else if (ts.isNumericLiteral(index) && Number.isSafeInteger(Number(index.text))) key = String(Number(index.text));
+					}
+				}
+				if (!value.has(key)) { candidates.delete(symbol); return; }
+				access = next;
+				value = value.get(key);
 			}
-			if (!item.fields.has(key) || !foldableRead(access)) candidates.delete(symbol);
-			else item.reads.push([access, item.fields.get(key)]);
+			const type = compiler.machine.report.kinds.get(access);
+			const stored = value?.primitive ?? (typeof value === 'number' ? 0 : undefined);
+			if (!foldableRead(access) || (stored !== undefined && (!type || compiler.machine.kind(type) !== stored)))
+				candidates.delete(symbol);
+			else item.reads.push([access, value]);
 			return;
 		}
 		ts.forEachChild(node, visit);
@@ -205,33 +182,64 @@ function machineLiterals(compiler) {
 	return { values, objects: new Set(), reads: new Map() };
 }
 
-export function moduleLiterals(compiler) {
-	if (compiler.machine) return machineLiterals(compiler);
-	const values = new Map(), candidates = new Map(), primitive = compiler.primitiveLanguage;
-	function collect(decl) {
-		if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
-		const name = compiler.resolveSymbol(decl.name), init = unparen(decl.initializer);
-		if (name?.declarations?.length !== 1 || compiler.graph.constants.get(name) !== decl) return false;
-		const fields = dataFields(compiler, init);
-		if (fields) {
-			candidates.set(name, { decl, fields, reads: [] });
-			return true;
-		}
-		const kind = primitive.kind(decl.name);
-		if (!kind) return numeric(init) || ts.isStringLiteralLike(init) ||
-			[K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(init.kind);
-		let value;
-		if (numeric(init)) value = primitive.constantValue(init, kind);
-		else if (ts.isCallExpression(init) && ts.isIdentifier(init.expression) && !init.questionDotToken &&
-			!init.typeArguments && init.arguments.length === 1 && !ts.isSpreadElement(init.arguments[0])) {
-			const symbol = compiler.checker.getSymbolAtLocation(init.expression);
-			if (!primitive.trusted(symbol) || primitive.nameKind(symbol.name) !== kind) return false;
-			value = primitive.constantValue(init.arguments[0], kind);
-		} else value = values.get(moduleReference(compiler, init));
-		if (value?.primitive !== kind) return false;
-		values.set(name, value);
-		return true;
+// Module data that never escapes does not need mutable startup storage.
+// Walk the actual literal, keeping a separate map for every nested object.
+// Only constant paths are substituted. A computed key, assignment, alias,
+// getter or use of object identity keeps the entire original root.
+function staticData(compiler, node, depth = 0) {
+	if (depth > 16) return;
+	const value = unparen(node);
+	if (ts.isAsExpression(value) && ts.isTypeReferenceNode(value.type) &&
+		ts.isIdentifier(value.type.typeName) && value.type.typeName.text === 'const')
+		return staticData(compiler, value.expression, depth + 1);
+	if (ts.isStringLiteralLike(value)) {
+		compiler.checkStringLiteral(value.text, value);
+		return value.text;
 	}
+	if (value.kind === K.TrueKeyword || value.kind === K.FalseKeyword) return value.kind === K.TrueKeyword;
+	if (value.kind === K.NullKeyword) return null;
+	if (numeric(value)) {
+		const literal = compiler.machine.stateLiteral(node);
+		return typeof literal === 'number' && !Number.isFinite(literal) ? undefined : literal;
+	}
+	const fields = new Map();
+	if (ts.isArrayLiteralExpression(value)) {
+		if (value.elements.length > 256) return;
+		fields.set('length', { primitive: 6, bits: String(value.elements.length) });
+		for (const [i, expr] of value.elements.entries()) {
+			const leaf = staticData(compiler, expr, depth + 1);
+			if (leaf === undefined) return;
+			fields.set(String(i), leaf);
+		}
+	} else if (ts.isObjectLiteralExpression(value)) {
+		if (value.properties.length > 31) return;
+		for (const field of value.properties) {
+			if (!ts.isPropertyAssignment(field) || !(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name))) return;
+			const key = field.name.text;
+			if (key === '__proto__' || fields.has(key) || !key.isWellFormed() || Buffer.byteLength(key) > 4096) return;
+			const leaf = staticData(compiler, field.initializer, depth + 1);
+			if (leaf === undefined) return;
+			fields.set(key, leaf);
+		}
+	} else return;
+	return fields;
+}
+
+export function moduleLiterals(compiler) {
+	const { values } = machineLiterals(compiler);
+	const candidates = new Map();
+	const collect = decl => {
+		if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
+		const name = compiler.resolveSymbol(decl.name);
+		if (name?.declarations?.length !== 1 || compiler.graph.constants.get(name) !== decl) return false;
+		if (values.has(name)) return true;
+		const data = staticData(compiler, decl.initializer);
+		if (data === undefined) return false;
+		if (data instanceof Map) candidates.set(name, { decl, fields: data, reads: [] });
+		return true;
+	};
+	// A call before the declaration can invoke a hoisted consumer. Stop at
+	// the first non-literal initialization in each dependency.
 	for (const file of compiler.graph.files) {
 		for (const statement of file.statements) {
 			if (ts.isImportDeclaration(statement) || ts.isExportDeclaration(statement) || ts.isEmptyStatement(statement) ||
@@ -241,15 +249,5 @@ export function moduleLiterals(compiler) {
 		}
 	}
 	const { objects, reads } = closedReads(compiler, candidates);
-	// Unlike the inert prefix, these bindings may follow arbitrary effects.
-	// moduleOwner has proved initialization order for every alias, including
-	// uses reached through hoisted functions. Only erase literal data when
-	// every consumer is a direct read and no field can change.
-	for (const { root, pending, sites } of compiler.typedHeap?.literalOwners ?? []) {
-		const fields = dataFields(compiler, root.initializer);
-		if (!fields || !sites.every(([access, field]) => fields.has(field.key) && foldableRead(access))) continue;
-		for (const decl of pending) objects.add(compiler.resolveSymbol(decl.name));
-		for (const [access, field] of sites) reads.set(access, fields.get(field.key));
-	}
 	return { values, objects, reads };
 }

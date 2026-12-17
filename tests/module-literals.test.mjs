@@ -1,4 +1,4 @@
-// SilicTS UVM38 native module constants. Project license not selected.
+// SilicTS UVM40 native module constants. Project license not selected.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { instructionOffset } from './package-sections.mjs';
 import { root, runtime, execute } from './thread-fixtures.mjs';
 
 function compile(source, files = {}, target = 'desktop') {
-	const { binary, sourceMap } = compileSourceArtifact(source, { files, target, fileName: 'literals.ts', packageVersion: 38 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { files, target, fileName: 'literals.ts', packageVersion: 40 });
 	const body = name => {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const start = instructionOffset(binary, id);
@@ -91,7 +91,7 @@ test('native constants retain TDZ, import-cycle and conversion errors', () => {
 	assert.throws(() => compile('read(); const v=u8(1); function read(){console.log(v);}'), /before initialization/);
 	assert.throws(() => compile("import './a';", { 'a.ts': "import './b';", 'b.ts': "import './a';" }), /Circular/);
 	assert.throws(() => compile('const v=u8(256);'), /Invalid u8 literal/);
-	assert.throws(() => compile('const v=u8(4);const invalid:number=v;'), /explicit numeric conversion|Number\(value\)/);
+	assert.throws(() => compile('const v=u8(4);const invalid:f64=v;'), /explicit numeric conversion|Number\(value\)/);
 	assert.throws(() => compile('const v=u8(4);const invalid:i8=v;'), /not assignable|different native|disjoint/);
 });
 
@@ -120,7 +120,7 @@ test('closed module objects read literals through named, namespace and re-export
 
 test('module object reads use lexical identity and keep aliases, indirect writes and computed reads live', async t => {
 	const { binary, body } = compile(`
-		interface Settings { readonly value: number }
+		interface Settings { readonly value: f64 }
 		const fixed: Settings = { value: 5 };
 		const mutable = { value: 6 };
 		const wrapped = { value: 7 };
@@ -139,7 +139,7 @@ test('module object reads use lexical identity and keep aliases, indirect writes
 		(wrapped.value as number | string) = 17;
 		[pattern.value] = [18];
 		function access(key: 'value') { return dynamic[key]; }
-		function change(obj: { value: number }) { obj.value = 20; }
+		function change(obj: { value: f64 }) { obj.value = 20; }
 		change(exported);
 		console.log(stable(), shadow({ value: 4 }), live(), effect(), destructured(), computed(), access('value'), passed());
 		console.log('done');

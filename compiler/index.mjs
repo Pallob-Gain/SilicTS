@@ -7,6 +7,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
+import { machineFieldKind } from './records.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
@@ -161,7 +162,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	const numeric = report?.diagnostics ?? [];
 	if (!report?.kinds) {
 		if (numeric.length) throwSourceDiagnostics([...diagnostics, ...numeric]);
-		throw new Error('UVM39 requires the SilicTS numeric declarations');
+		throw new Error('UVM40 requires the SilicTS numeric declarations');
 	}
 	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
 		numerics, machineReport: report,
@@ -882,7 +883,6 @@ class BootstrapCompiler extends Compiler {
 				const register = fn.register(parameter);
 				parameters.push({ parameter, register });
 			}
-			fn.scalarParameters(declaration);
 			if (fn.recordSignature) {
 				fn.recordSlots = new Map();
 				fn.promotedAliases = new Set(fn.recordSignature.aliases);
@@ -894,8 +894,6 @@ class BootstrapCompiler extends Compiler {
 						argumentsByIndex[field.index] = register;
 						slots.set(field.key, register);
 						for (const site of field.sites) fn.recordSlots.set(site, register);
-						const rep = field.kind === 11 ? REP.NUMBER : field.kind === 12 ? REP.BOOL : undefined;
-						if (rep !== undefined) (fn.scalarInputs ??= []).push({ register, rep, node: field.sites[0] });
 					}
 					for (const [arg, position] of fn.recordSignature.forwarded)
 						if (position === index) fn.recordSlots.set(arg, slots);
@@ -994,7 +992,7 @@ class BootstrapCompiler extends Compiler {
 		if (!declaration || !this.graph.functions.has(declaration)) return;
 		for (const argument of node.arguments) this.assertRuntimeValue(ts.isSpreadElement(argument)?argument.expression:argument);
 		this.libraryLanguage.checkArguments(node);
-		const projection = this.typedHeap?.fieldCalls.get(node);
+		const projection = (this.machineFields ?? this.typedHeap)?.fieldCalls.get(node);
 		if (projection?.decl === declaration) return this.libraryLanguage.inlineFieldCall(fn, node, projection);
 		if (this.methodForwarders?.has(node)) {
 			const result = this.classes.forwardMethod(fn, node, declaration);
@@ -1027,8 +1025,9 @@ class BootstrapCompiler extends Compiler {
 		for (const dispatch of callee.parameterDispatch ?? [])
 			args.push(this.classes.argumentSelector(fn, dispatch, node));
 		if(callee.receivesThis) args.unshift(this.libraryLanguage.undefined(fn,node));
-		return fn.inlineArithmetic(callee, declaration, args, node) ??
-			this.libraryLanguage.inlineJsonScalar(fn, callee, declaration, args) ??
+		return fn.inlineAwaitedScalar(callee, declaration, args, node) ??
+			fn.inlineArithmetic(callee, declaration, args, node) ??
+			this.libraryLanguage.inlineJsonScalar(fn, callee, declaration, args, node) ??
 			inlineGuardedReference(fn, callee, declaration, args, node) ??
 			fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
 	}
@@ -1670,88 +1669,17 @@ class FunctionCompiler {
 		this.compiler.sourceMap?.record(this,this.instructions.length,source);
 		this.instructions.push([opcode, a, b, c]); return this.instructions.length - 1;
 	}
-	// The call graph can prove many parameter tags without emitting a check.
-	// Record only candidates here. Select the remaining checks after allocation.
-	scalarParameters(declaration) {
-		if (this.compiler.packageVersion !== 38 || this.generator || !declaration.body) return;
-		const params = declaration.parameters.filter(p => p.name?.text !== 'this');
-		if (!params.length || params.some(p => p.dotDotDotToken || !ts.isIdentifier(p.name))) return;
-		// A literal default accepts undefined as the raw argument. Check its
-		// present edge at the binding site, never in the required-argument prefix.
-		const { checker } = this.compiler;
-		for (const p of params) {
-			const init = p.initializer;
-			if (!init) continue;
-			const type = p.type ? checker.getTypeFromTypeNode(p.type) : checker.getTypeAtLocation(p.name);
-			if (ts.isNumericLiteral(init) && numericRepresentation(type).exact)
-				(this.scalarDefaults ??= new Map()).set(p, REP.NUMBER);
-			else if ((init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword) &&
-				type === checker.getBooleanType())
-				(this.scalarDefaults ??= new Map()).set(p, REP.BOOL);
-		}
-		if (params.some(p => p.questionToken || (p.initializer && !this.scalarDefaults?.has(p)))) return;
-		// All captures, the receiver and the argument window are already reserved.
-		const base = this.registers - params.length;
-		for (const [index, p] of params.entries()) {
-			if (p.initializer || !p.type || this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(p.name))) continue;
-			const type = checker.getTypeAtLocation(p.name);
-			const rep = numericRepresentation(type).exact ? REP.NUMBER :
-				type === checker.getBooleanType() ? REP.BOOL : undefined;
-			if (rep !== undefined) (this.scalarInputs ??= []).push({ register: base + index, rep, node: p });
-		}
-	}
-	// A scalar JSON projection replaces a whole family of immutable reads.
-	// Attach an exact consumer check to the one completed parse, before its
-	// result is copied to aliases. The operation can still fail or throw.
-	recordJsonScalar(call, value, sites) {
+	// Projection keeps validation in the decoder. Remember only aliases
+	// that the projection proof allows to consume the scalar directly.
+	recordJsonScalar(sites) {
 		this.jsonScalarSites ??= new Set();
 		for (const site of sites) this.jsonScalarSites.add(site);
-		// Nested paths list their leaf first. Check its declared owner,
-		// which can have a different same-named field than the root.
-		const owner = ts.isBindingElement(sites[0]) ? sites[0].parent : sites[0].expression;
-		this.checkScalarRead(sites[0], value, this.compiler.checker.getTypeAtLocation(owner));
-	}
-	// Keep the read and its check adjacent. Only use the declared type of a
-	// required field or index. A narrowing of a previous getter call says
-	// nothing about its next result, and a missing optional field is legal.
-	checkScalarRead(node, value, owner, indexed = false) {
-		if (this.compiler.packageVersion !== 38 || this.pure || this.generator ||
-			this.fixedRegisters || node.questionDotToken || owner.isUnion()) return;
-		const checker = this.compiler.checker;
-		let type;
-		if (indexed) {
-			type = checker.getIndexTypeOfType(owner, ts.IndexKind.Number);
-		} else {
-			const arg = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
-			if (arg && !ts.isStringLiteralLike(arg) && !ts.isNumericLiteral(arg)) return;
-			const key = ts.isBindingElement(node) ? node.propertyName ?? node.name : arg ?? node.name;
-			const field = checker.getPropertyOfType(owner, key.text);
-			const decl = field?.valueDeclaration;
-			if (!decl || field.flags & ts.SymbolFlags.Optional ||
-				!(ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl) ||
-					ts.isShorthandPropertyAssignment(decl) || ts.isGetAccessorDeclaration(decl) || ts.isParameter(decl))) return;
-			type = checker.getTypeOfSymbolAtLocation(field, decl);
-		}
-		if (!type) return;
-		const kind = this.compiler.primitiveLanguage.typeKind(type);
-		const rep = kind ? REP.U8 + kind - 1 :
-			numericRepresentation(type).exact ? REP.NUMBER :
-			type === checker.getBooleanType() ? REP.BOOL : undefined;
-		if (rep !== undefined) this.recordScalarRead(value, rep);
-	}
-	// The read must be the instruction just emitted. Compiler-owned keys and
-	// queues use the same consumer selection and poll placement as source reads.
-	recordScalarRead(value, rep) {
-		if (this.compiler.packageVersion === 38)
-			(this.scalarReads ??= []).push({ pc: this.instructions.length - 1, value, rep });
 	}
 	// A read-only guard preserves the value and its register. A checked
 	// reference read (e.g. obj.field!++) must not re-evaluate its receiver.
 	checkPresent(input, value) {
-		if (this.compiler.packageVersion >= 38) {
-			const node = unwrapValue(input, true);
-			if (ts.isNonNullExpression(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
-		}
+		const node = unwrapValue(input, true);
+		if (ts.isNonNullExpression(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
 		return value;
 	}
 	call(opcode, target, arguments_, node) {
@@ -1760,34 +1688,95 @@ class FunctionCompiler {
 	}
 	// Only duplicate one arithmetic expression on a hot path. Arguments have
 	// already run once, in source order. Keep defaults, managed receivers,
-	// primitive-width arithmetic and larger bodies on the ordinary call path.
+	// non-scalar inputs and larger bodies on the ordinary call path.
+	// A private, immediately awaited numeric leaf has no observable promise
+	// identity. Keep the outer AWAIT to charge the private slot, enqueue the
+	// continuation and preserve order. Never lift a possible rejection into
+	// a synchronous throw in the caller.
+	inlineAwaitedScalar(callee, declaration, args, call) {
+		if (!this.async || !callee.async || callee.generator || callee.captureCount ||
+			callee.receivesThis || callee.recordSignature || callee.parameterDispatch?.length ||
+			!ts.isAwaitExpression(call.parent) || call.parent.expression !== call ||
+			!ts.isFunctionDeclaration(declaration) || declaration.typeParameters ||
+			!declaration.body || declaration.body.statements.length !== 1 ||
+			!args.length || args.length > 3 || args.length !== call.arguments.length ||
+			args.length !== declaration.parameters.length || (callee.inlineSites ?? 0) >= 2) return;
+		const statement = declaration.body.statements[0], c = this.compiler;
+		if (!ts.isReturnStatement(statement) || !statement.expression) return;
+		const result = statement.expression;
+		const kind = machineFieldKind(c, call.parent, false);
+		if (!kind || kind !== machineFieldKind(c, result)) return;
+		const { bindings, operations, conversions, kinds } = c.machine.report;
+		const values = new Map();
+		for (const [i, p] of declaration.parameters.entries()) {
+			if (!ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.questionToken) return;
+			const type = bindings.get(p), symbol = c.resolveSymbol(p.name);
+			if (!symbol || !type || !machineFieldKind(c, call.arguments[i]) ||
+				(c.machine.kind(type) || 10) !== machineFieldKind(c, call.arguments[i])) return;
+			values.set(symbol, args[i]);
+		}
+		const previous = this.expressionValues, replacements = new Map(previous);
+		let budget = 3;
+		function safe(expr) {
+			// Explicit checked conversions, division, property reads and
+			// function calls retain the original async exception boundary.
+			// The result annotation records an identity boundary even when
+			// arithmetic already produced the exact promised scalar. A real
+			// conversion, an assignment or a checked mode stays in the callee.
+			const boundary = conversions.get(expr);
+			if (boundary && (boundary.mode || boundary.writeBack || !boundary.to || kinds.get(expr) !== boundary.to)) return false;
+			if (ts.isParenthesizedExpression(expr)) return safe(expr.expression);
+			if (ts.isNumericLiteral(expr)) return true;
+			if (ts.isIdentifier(expr)) {
+				const value = values.get(c.resolveSymbol(expr));
+				if (value === undefined) return false;
+				replacements.set(expr, value);
+				return true;
+			}
+			if (!ts.isBinaryExpression(expr) || --budget < 0 || !operations.has(expr)) return false;
+			const op = expr.operatorToken.kind, k = ts.SyntaxKind;
+			return [k.PlusToken, k.MinusToken, k.AsteriskToken, k.BarToken, k.AmpersandToken,
+				k.CaretToken].includes(op) && safe(expr.left) && safe(expr.right);
+		}
+		if (!safe(result)) return;
+		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
+		this.expressionValues = replacements;
+		try { return this.expression(result); }
+		finally { this.expressionValues = previous; }
+	}
 	inlineArithmetic(callee, declaration, args, node) {
-		if (this.compiler.packageVersion !== 38 || !this.loops.length || callee.captureCount ||
+		if (!this.loops.length || this.fixedRegisters || callee.captureCount ||
 			callee.receivesThis || callee.async || callee.generator || (callee.inlineSites ?? 0) >= 2 ||
 			!declaration.body || !ts.isBlock(declaration.body) || declaration.body.statements.length !== 1 ||
 			!args.length || args.length > 2 || declaration.parameters.length !== args.length) return;
 		const statement = declaration.body.statements[0];
 		if (!ts.isReturnStatement(statement) || !statement.expression || !ts.isBinaryExpression(statement.expression)) return;
 		const { left, operatorToken, right } = statement.expression;
-		const op = operatorToken.kind === ts.SyntaxKind.PlusToken ? OP.ADD :
-			operatorToken.kind === ts.SyntaxKind.MinusToken ? OP.SUB :
-			operatorToken.kind === ts.SyntaxKind.AsteriskToken ? OP.MUL : undefined;
-		if (op === undefined || (ts.isNumericLiteral(left) && ts.isNumericLiteral(right))) return;
-		const checker = this.compiler.checker, values = new Map();
+		const c = this.compiler, kind = machineFieldKind(c, statement.expression);
+		if (!kind || !c.machine.report.operations.has(statement.expression) ||
+			![ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken].includes(operatorToken.kind) ||
+			kind !== machineFieldKind(c, node, false) || args.length !== node.arguments.length ||
+			(ts.isNumericLiteral(left) && ts.isNumericLiteral(right))) return;
+		const parameters = new Map();
 		for (const [i, p] of declaration.parameters.entries()) {
-			if (!ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.questionToken ||
-				!numericRepresentation(checker.getTypeAtLocation(p)).exact) return;
-			values.set(checker.getSymbolAtLocation(p.name), args[i]);
+			if (!ts.isIdentifier(p.name) || p.initializer || p.dotDotDotToken || p.questionToken) return;
+			parameters.set(c.checker.getSymbolAtLocation(p.name), i);
 		}
-		const parameter = expr => ts.isIdentifier(expr) ? values.get(checker.getSymbolAtLocation(expr)) : undefined;
-		const a = parameter(left), b = parameter(right);
-		if ((a === undefined && !ts.isNumericLiteral(left)) || (b === undefined && !ts.isNumericLiteral(right))) return;
-		const lhs = a ?? this.loadConstant(Number(left.text), node);
-		const rhs = b ?? this.loadConstant(Number(right.text), node);
-		const result = this.register(node);
-		this.emit(op, result, lhs, rhs, node);
+		// Substitute already evaluated arguments. Reuse the original machine
+		// lowering for promotions, operation width and result conversion.
+		const previous = this.expressionValues, substitutions = new Map(previous);
+		for (const expr of [left, right]) {
+			if (ts.isNumericLiteral(expr)) continue;
+			if (!ts.isIdentifier(expr)) return;
+			const i = parameters.get(c.checker.getSymbolAtLocation(expr));
+			const source = machineFieldKind(c, expr, false);
+			if (i === undefined || !source || source !== machineFieldKind(c, node.arguments[i])) return;
+			substitutions.set(expr, args[i]);
+		}
 		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
-		return result;
+		this.expressionValues = substitutions;
+		try { return this.expression(statement.expression); }
+		finally { this.expressionValues = previous; }
 	}
 	argumentWindow(values, node, opcode) {
 		// STRUCT_NEW reads a register slice directly. Its first slot holds
@@ -1871,7 +1860,7 @@ class FunctionCompiler {
 		// A dead implicit return otherwise occupies a dedicated undefined slot
 		// in every typed frame. A patched branch may still enter this epilogue.
 		const last = this.instructions.at(-1)?.[0];
-		if (this.compiler.packageVersion >= 38 && (last === OP.RETURN || last === OP.THROW) &&
+		if ((last === OP.RETURN || last === OP.THROW) &&
 			!this.instructions.some(([op, , , target]) =>
 				(op === OP.JUMP || op === OP.JUMP_FALSE) && target === this.instructions.length) &&
 			!this.compiler.handlers.some(handler => handler.function === this.id)) return;
@@ -1994,6 +1983,15 @@ class FunctionCompiler {
 		} finally { this.sourceNode = previous; }
 	}
 	compileExpression(node, primitiveKind = 0, skipPrimitive = false) {
+		const choice = this.ordinalComparisons?.get(node);
+		if (choice) {
+			const key = this.loadConstant({ primitive: 1, bits: String(choice.ordinal) }, node);
+			const equal = this.compiler.primitiveLanguage.op(this, 1, 12, choice.index, key, node);
+			if (node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken) return equal;
+			const result = this.register(node);
+			this.emit(OP.NOT, result, equal, 0, node);
+			return result;
+		}
 		if (!skipPrimitive && this.compiler.machine) {
 			const adapter = this.compiler.numericAdapters?.nodes.get(ts.skipParentheses(node));
 			if (adapter) return this.compiler.numericAdapters.emit(this, node, adapter);
@@ -2005,7 +2003,7 @@ class FunctionCompiler {
 			if (primitive !== undefined) return primitive;
 		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
-		node = unwrapValue(node, this.compiler.packageVersion >= 38);
+		node = unwrapValue(node, true);
 		if (ts.isNonNullExpression(node)) {
 			// Optional built-in chains cache a receiver including its assertions.
 			const cached = this.expressionValues?.get(unwrap(node));
@@ -2200,7 +2198,7 @@ class FunctionCompiler {
 		for (const declaration of list.declarations) this.variable(declaration, !!(list.flags & ts.NodeFlags.Const));
 	}
 	discardExpression(node) {
-		node = unwrapValue(node, this.compiler.packageVersion >= 38);
+		node = unwrapValue(node, true);
 		const assign = this.recordAssignments?.get(node);
 		if (assign) return assign();
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) {

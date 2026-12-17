@@ -15,16 +15,16 @@ function family(count, formula, body, order) {
 	const rows = indices(count);
 	const construct = i => `new C${i}(${i+10})`;
 	const classes = rows.map(i => `class C${i} extends Base {
-		${formula(i) ? 'override run(d:number) { return ' + formula(i) + '; }' : ''}
+		${formula(i) ? 'override run(d:f64) { return ' + formula(i) + '; }' : ''}
 	}`).join('\n');
 	const input = order ? order.map(i => `console.log(score(${construct(i)}));`).join('\n') : `
-		function make(k:number):Op {
+		function make(k:f64):Op {
 			${rows.map(i => (i < count-1 ? 'if(k===' + i + ') ' : '') + 'return ' + construct(i) + ';').join('\n')}
 		}
 		for (let i=0; i<${count}; i++) console.log(score(make(i)));`;
 	return `
-		interface Op { n:number; run(d:number):number; }
-		class Base { constructor(public n:number) {} run(d:number) { return this.n+d; } }
+		interface Op { n:f64; run(d:f64):f64; }
+		class Base { constructor(public n:f64) {} run(d:f64) { return this.n+d; } }
 		${classes}
 		function score(item:Op) { ${body} }
 		${input}`;
@@ -32,7 +32,7 @@ function family(count, formula, body, order) {
 
 async function check(t, source, expected, projected = true) {
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'field-dispatch.ts', packageVersion: 38,
+		fileName: 'field-dispatch.ts', packageVersion: 40,
 	});
 	const first = instructionOffset(binary, functions.find(f => f.name === 'score').id);
 	const code = Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
@@ -112,7 +112,7 @@ test('a second eligible call on the same object shares the family budget', async
 test('identical arithmetic with different write destinations keeps both stores', async t => {
 	const source = family(12, i => i%2 ? 'this.m = d*2' : 'this.n = d*2',
 		'return item.run(2) + item.n*10 + item.m;')
-		.replace('interface Op {', 'interface Op { m:number;')
+		.replace('interface Op {', 'interface Op { m:f64;')
 		.replace('class Base {', 'class Base { m = 5;');
 	const count = await check(t, source, indices(12).map(i => i%2 ? (i+10)*10+8 : 49));
 	assert.equal(count(OP.FIELD_SET), 2);

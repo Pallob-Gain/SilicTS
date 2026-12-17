@@ -154,12 +154,24 @@ export function machineExpressions(validator, declarations, options) {
 		results.set(decl, result);
 		return result;
 	}
+	// An entries() pair has two distinct widths. The numeric index signature
+	// joins them and loses f64's identity, so project literal slots separately.
+	function entrySlot(decl, index) {
+		if (!decl || !ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent) ||
+			!(decl.parent.flags & ts.NodeFlags.Const) || !ts.isForOfStatement(decl.parent.parent)) return;
+		return projectedMember(decl.parent.parent.expression, 'entry')?.[index];
+	}
 	function binding(decl) {
 		if (!decl) return;
 		if (bindings.has(decl)) return bindings.get(decl);
 		if (contexts.has(decl)) return contexts.get(decl);
 		if (decl.type) return declared(decl);
 		if (ts.isGetAccessorDeclaration(decl)) return returns(decl);
+		if (ts.isBindingElement(decl) && !decl.initializer && !decl.dotDotDotToken &&
+			ts.isArrayBindingPattern(decl.parent)) {
+			const field = entrySlot(decl.parent.parent, decl.parent.elements.indexOf(decl));
+			if (field) return field;
+		}
 		if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
 			ts.isForOfStatement(decl.parent.parent)) {
 			const iterable = decl.parent.parent.expression;
@@ -369,7 +381,13 @@ export function machineExpressions(validator, declarations, options) {
 					report(callee, 98028, 'Call the conversion directly on a primitive type, for example u8.wrap(x).');
 					return result;
 				}
-				if (declaration.name !== 'parse') casts.set(node, mode);
+				if (declaration.name === 'parse') {
+					casts.set(node, 'parse');
+					expression(args[0]);
+					if (args[1]) convert(args[1], 'i32');
+					return result;
+				}
+				casts.set(node, mode);
 				convert(args[0], result, { mode });
 				return result;
 			}
@@ -397,10 +415,12 @@ export function machineExpressions(validator, declarations, options) {
 		// through native cursors and their immutable aliases.
 		if (owned && (name === 'keys' || name === 'values') && builtins.isType(typeAt(node), 'ArrayIterator'))
 			resolved.cursor = name === 'keys' ? 'i32' : arrayElement(prop.expression);
+		if (owned && name === 'entries' && builtins.isType(typeAt(node), 'ArrayIterator'))
+			resolved.entry = ['i32', arrayElement(prop.expression)];
 		if (owned && name === 'next' && builtins.isType(typeAt(prop.expression), 'ArrayIterator'))
 			resolved.value = projectedMember(prop.expression, 'cursor');
 		if (resolved.state) resolved.value = resolved.state;
-		if (resolved.awaited || resolved.value || resolved.cursor) projected.set(node, resolved);
+		if (resolved.awaited || resolved.value || resolved.cursor || resolved.entry) projected.set(node, resolved);
 		if (inline && name === 'map' && !node.typeArguments && numeric(indexType(typeAt(node)))) {
 			const element = returns(arrayCallback);
 			if (element) arrayKinds.set(node, element);
@@ -495,6 +515,11 @@ export function machineExpressions(validator, declarations, options) {
 			if (op === '+' || op === '-' || op === '~') return compute(node, op, node.operand, undefined, destination);
 		}
 		if (ts.isElementAccessExpression(node)) {
+			const base = unwrap(node.expression), index = unwrap(node.argumentExpression);
+			if (ts.isIdentifier(base) && ts.isNumericLiteral(index) && (index.text === '0' || index.text === '1')) {
+				const field = entrySlot(symbolOf(base)?.valueDeclaration, Number(index.text));
+				if (field) return field;
+			}
 			const element = arrayElement(node.expression);
 			if (element) {
 				convert(node.argumentExpression, 'i32', { mode: 'index' });

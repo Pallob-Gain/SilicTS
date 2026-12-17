@@ -1,4 +1,5 @@
 // SilicTS source drivers and opaque bus/serial capabilities. No project license selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -51,7 +52,7 @@ test('resource materializers and native event initializers coexist with primitiv
 		const button= gpio.input({pin:6,pull:'up'});
 		button.attachInterrupt(level=>{console.log('level',level);},'falling');
 		const word:u32=u32(4294967295);console.log(word);`, files);
-	assert.equal(readFileSync(input).toString('ascii', 0, 4), 'UVMQ');
+	assert.equal(readFileSync(input).toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const result = execute(input, ['gpio 6 0']);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies[0].logs, ['ready', '4294967295']);
@@ -60,7 +61,7 @@ test('resource materializers and native event initializers coexist with primitiv
 
 test('ordinary imported functions receive SPI/I2C/UART capabilities and simulation uses explicit replies', () => {
 	const input=compile(source,files);
-	assert.equal(readFileSync(input).toString('ascii',0,4),'UVMQ');
+	assert.equal(readFileSync(input).toString('ascii',0,4),CURRENT_PACKAGE_MAGIC);
 	const result=execute(input,commands);
 	assert.equal(result.status,0,result.stderr);
 	assert.deepEqual(result.replies[3].logs,['sample 6400','spi aabb','poll null']);

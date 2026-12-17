@@ -1,0 +1,210 @@
+// SilicTS nonescaping machine records. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { CALL_DISCARD, OP, REP } from '../compiler/opcodes.mjs';
+import { machineFixture } from '../tools/escaping-record-baseline.mjs';
+import { instructionOffset } from './package-sections.mjs';
+import { compareTyped } from './typed-executors.mjs';
+
+const source = `
+interface Sample { x:i32; y:f32; k:u64; d:f64; ok:boolean; }
+function step(x:i32,y:f32,k:u64) {
+	const p:Sample={x,y,k,d:0.125,ok:true};
+	const alias=p;
+	for(let i=0;i<3;i++) {
+		alias.x+=2; p.y+=0.5; alias.k++; p.d*=2;
+	}
+	alias.ok=false;
+	console.log(p.x,alias.y,p.k,alias.d,p.ok);
+}
+step(1,1.5,0x20000000000001);
+interface Tiny {x:u8; y:f32; z:i32;}
+function trace(n:i32):i32 { console.log(n); return n; }
+function mutable(x:i32) {
+	const one:Tiny={x,y:trace(2),z:trace(3)};
+	const p=one, q=p;
+	const two:Tiny={x:10,y:1.25,z:1};
+	q.x++;
+	one.z += (q.z=7);
+	p.y=16777217;
+	two.x+=p.x;
+	console.log(p.x,one.y,q.z,two.x,two.y,two.z);
+}
+mutable(511);
+`;
+
+function instructions(source) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
+	return (name, op) => {
+		const { id } = sourceMap.functions.find(fn => fn.name === name);
+		const start = instructionOffset(binary, id), values = [];
+		for (let pc = 0; pc < binary.readUInt32LE(start - 4); pc++) {
+			const position = start + pc * 8;
+			if (binary[position] === op) values.push(binary.readUInt32LE(position + 4));
+		}
+		return values;
+	};
+}
+
+test('private scalar records remove containers and retain exact machine tags', () => {
+	const code = instructions(source);
+	for (const name of ['step', 'mutable']) {
+		for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.VALUE_OP])
+			assert.deepEqual(code(name, op), []);
+	}
+	assert.deepEqual(new Set(code('step', OP.UNBOX)), new Set([REP.I32, REP.F32, REP.U64, REP.NUMBER, REP.BOOL]));
+	// An identical program with a mutable alias takes the ordinary checked path.
+	const control = instructions(source.replace('const alias=p', 'let alias=p'));
+	for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET]) assert.ok(control('step', op).length);
+});
+
+test('passing, capturing, returning, catching, suspending and traced data keep the original owner', () => {
+	const code = instructions(`
+interface Pair {x:i32;y:i32}
+function change(p:Pair){p.x++;}
+function explicit(x:i32){
+	const p:Pair={x,y:2};
+	change(p);
+	console.log(p.x);
+}
+function captured(x:i32){
+	const p:Pair={x,y:2};
+	const next=():i32=> ++p.x;
+	console.log(next(),p.x);
+}
+function escapedPair(x:i32):Pair{
+	const p:Pair={x,y:3};
+	p.y++;
+	return p;
+}
+function caught(x:i32) {
+	 const p:Pair={x,y:2};
+	 try {p.x++; throw new Error('stop');}
+	 catch(e) { console.log(p.x); }
+}
+function mixed(x:i32) {
+	const p = {x, label:'tag'};
+	p.x++;
+	console.log(p.x,p.label);
+}
+async function suspended(x:i32) {
+	const p:Pair={x,y:2};
+	p.x++;
+	await Promise.resolve();
+	console.log(p.x);
+}
+explicit(1);captured(2);console.log(escapedPair(3).y);caught(4);mixed(5);suspended(6);
+`);
+	for (const name of ['explicit', 'captured', 'caught', 'mixed', 'suspended'])
+		assert.equal(code(name, OP.STRUCT_NEW).length, 1, name);
+	assert.ok(code('escapedPair', OP.VALUE_OP).length);
+});
+
+test('machine record aliases snapshot the lhs and preserve initializer order, narrowing and wide integers', t =>
+	compareTyped(t, source, ['7 3 9007199254740996 1 false', '2', '3', '0 16777216 10 10 1.25 1'], ir => {
+		assert.doesNotMatch(ir, /call .*@uvm_aot_(?:struct_new|field_get|field_set)/);
+		assert.match(ir, /fadd float/);
+		assert.match(ir, /add i64/);
+	}));
+
+const machineCalls = `
+class Point { constructor(public x:i32,public y:i32){} }
+class Label { constructor(public x:i32,public name:string){} }
+class Base {
+	constructor(public x:i32,public y:i32){}
+	width():u8 { return 255; }
+	plus(t:i32):i32 { return t+4; }
+}
+class Child extends Base {}
+interface Pair { x:i32; y:i32 }
+function readX(p:Pair):i32 { return p.x; }
+function project(x:i32):i32 {
+	const p:Pair={x,y:12};
+	const alias=p;
+	alias.x++;
+	return readX(alias)+p.y;
+}
+function data(x:i32):i32 {
+	const p=new Point(x,3);
+	p.y+=p.x;
+	return p.y;
+}
+function label(x:i32,name:string):Label { return new Label(x,name); }
+function record(x:i32,name:string) { return {x,name}; }
+function twice(x:i32):i32 { return x*2; }
+function difference(p:Pair):i32 { return p.y-p.x; }
+function pair(x:i32,y:i32):Pair { return {y,x}; }
+function loop(x:i32):i32 {
+	let sum:i32=0;
+	for (let i=0;i<2;i++) {
+		const a=pair(x,9);
+		const b=a;
+		x++;
+		sum+=difference(b);
+		sum+=twice(x);
+		sum+=difference({x,y:9});
+	}
+	return sum;
+}
+function derived(x:i32):i32 {
+	const p=new Child(x,3);
+	let n:i32=0;
+	for (let i=0;i<2;i++) n+=p.width()+p.plus(i);
+	return n+p.x+p.y;
+}
+const a=label(9,'nine'),b=record(3,'three');
+console.log(project(2),data(5),loop(1),derived(8));
+console.log(a.x,a.name,a instanceof Label,b.x,b.name);
+`;
+
+test('machine helpers and temporary records share scalar slots without erasing escaping class identity', () => {
+	const code = instructions(machineCalls);
+	for (const name of ['data', 'project', 'loop']) {
+		for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.CALL])
+			assert.deepEqual(code(name, op), [], name + ' opcode ' + op);
+	}
+	for (const name of ['label', 'record']) assert.equal(code(name, OP.STRUCT_NEW).length, 1, name);
+});
+
+test('UVM40 field projection keeps real prototypes, source order and snapshots in both executors', t =>
+	compareTyped(t, machineCalls, ['15 8 38 530', '9 nine true 3 three'], () => {}));
+
+test('a call before the class declaration keeps its temporal dead zone check', () => {
+	const code = instructions(`
+	function run(x:i32):i32 { const p=new Early(x,3);return p.x; }
+	console.log(run(4));
+	class Early { constructor(public x:i32,public y:i32){} }
+	`);
+	assert.ok(code('run', OP.STRUCT_NEW).length || code('run', OP.VALUE_OP).length);
+});
+
+test('mixed record loans retain fresh field reads across callbacks and caller aliases', () => {
+	const proved = instructions(machineFixture);
+	assert.equal(proved('visit', OP.FIELD_GET).length, 2);
+	assert.equal(proved('mutation', OP.FIELD_SET).length, 1);
+	// A second invocation is outside the single-borrow proof. A family
+	// cannot acquire a scalar slot contract from its TS declaration alone.
+	const generic = instructions(machineFixture.replace('callback(target);', 'callback(target); callback(target);'));
+	assert.equal(generic('visit', OP.FIELD_GET).length, 0);
+	assert.equal(generic('mutation', OP.FIELD_SET).length, 0);
+});
+
+const sink = `function act(n:i32):i32 { console.log(n); if(n<0) throw new Error("negative"); return n+1; }
+function bridge(){ act(1); act(2); try { act(-1); } catch (e) { console.log('caught'); } }
+function used(n:i32):i32 {return act(n);}
+bridge(); console.log(used(7));`;
+
+test('only isolated immediate call destinations use the discard flag', () => {
+	const code = instructions(sink);
+	assert.equal(code('bridge', OP.CALL).filter(c => c & CALL_DISCARD).length, 3);
+	assert.ok(code('used', OP.CALL).every(c => !(c & CALL_DISCARD)));
+	const text = instructions(sink.replace('act(n:i32):i32', 'act(n:i32):string')
+		.replace('return n+1;', 'return String(n);').replace('used(n:i32):i32', 'used(n:i32):string'));
+	assert.ok(text('bridge', OP.CALL).every(c => !(c & CALL_DISCARD)));
+});
+
+test('discarded calls still run effects and enter catch before unwinding', t =>
+	compareTyped(t, sink, ['1', '2', '-1', 'caught', '7', '8'], ir => {
+		assert.match(ir, /call i32 @uvm_aot_finish_call_discard\(/);
+	}));

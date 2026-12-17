@@ -7,6 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
+import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -33,7 +34,7 @@ function compare(source) {
 
 test('binary memory compiles while unused Buffer imports and helpers add no runtime work', () => {
 	const binary = compile(`import {Buffer} from '@uvm/buffer';console.log(Buffer.from('uVM').toString());`);
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMQ'); assert.equal(binary.readUInt16LE(4), 26);
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC); assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	assert.deepEqual(compile(`import {Buffer} from '@uvm/buffer';function unused(){return Buffer.alloc(8);}console.log('old');`), compile(`console.log('old');`));
 });
 
@@ -109,10 +110,10 @@ test('unsupported binary-memory operations and transitive mutable bindings fail 
 	assert.throws(() => compile(`const a=[1,2];Uint8Array.from(a);`), /Dynamic ordinary array/);
 	assert.throws(() => compile(`const b=new BigInt64Array(4);`), /Cannot find name.*BigInt64Array/);
 	compare(`const Buffer={alloc:()=>1};console.log(Buffer.alloc());`);
-	assert.throws(() => compile(`function fill(offsetOrEncoding:number|'utf8'){Buffer.alloc(4).fill('x',offsetOrEncoding);}fill(1);`), /statically known string or numeric/);
-	assert.throws(() => compile(`interface Forged {readonly length:number;readonly [index:number]:number;}function size(value:Forged){return value.length;}console.log(size(new Uint8Array(4)));`), /opaque|binary|interface|Runtime function values/i);
+	assert.throws(() => compile(`function fill(offsetOrEncoding:i32|'utf8'){Buffer.alloc(4).fill('x',offsetOrEncoding);}fill(1);`), /statically known string or numeric/);
+	assert.throws(() => compile(`interface Forged {readonly length:i32;readonly [index:i32]:u8;}function size(value:Forged){return value.length;}console.log(size(new Uint8Array(4)));`), /opaque|binary|interface|Runtime function values/i);
 	const ui = `import {createDisplay} from '@uvm/display';import {render,View,Text} from '@uvm/ui';
-		function read():number{const b=new Uint8Array(1);return b[0];}
+		function read():u8{const b=new Uint8Array(1);return b[0];}
 		function App(){return <View><Text>{read()}</Text></View>;}const display=createDisplay({driver:'virtual',width:10,height:10});render(App,{display});`;
 	assert.throws(() => compile(ui), /Reactive|reactive|effect|pure/);
 });

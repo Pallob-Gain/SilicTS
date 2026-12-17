@@ -22,7 +22,7 @@ impl Machine<'_> {
 		Ok(result)
 	}
 	fn generator_run(&mut self,owner:Rc<std::cell::RefCell<generator_state::Generator>>,registers:Vec<Option<Value>>,strings:usize,resume:usize)->std::result::Result<(i32,Value),ExecutionError>{
-		if self.base_depth+self.suspended.len()+1>=MAX_CALL_DEPTH{owner.borrow_mut().clear();return Err("call stack depth exceeds 32 frames".into());}
+		if self.base_depth+self.suspended.len()+1>=MAX_CALL_DEPTH{owner.borrow_mut().clear();return Err(crate::typed::panic::CALL_DEPTH.into());}
 		let function=owner.borrow().function;
 		self.retained_storage=None;
 		let mut child = Machine {

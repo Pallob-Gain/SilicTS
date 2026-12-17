@@ -1,4 +1,5 @@
 // uVM compile-time component composition integration. Project license not selected.
+import { CURRENT_PACKAGE_MAGIC } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -44,7 +45,7 @@ test('imported components forward shared state and static scalar props without w
 			export function Readout(props:{count:State<number>}){return <ValueText count={props.count}/>;}`,
 		'value.tsx': `import {Text,type State} from '@uvm/ui';export function ValueText(props:{count:State<number>}){return <Text>{props.count.value}</Text>;}`,
 	});
-	assert.equal(binary.toString('ascii', 0, 4), 'UVMb');
+	assert.equal(binary.toString('ascii', 0, 4), CURRENT_PACKAGE_MAGIC);
 	const initial = run(binary)[0];
 	assert.deepEqual(initial.widgets.map(widget => widget.kind), ['View', 'View', 'Button', 'Text', 'Text']);
 	assert.equal(initial.widgets[1].style.width, 120);

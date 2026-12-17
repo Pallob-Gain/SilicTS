@@ -1,4 +1,5 @@
 // SilicTS reactive style bindings (UVM37 property codes 17..32). Project license not selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -46,7 +47,7 @@ export function App(){return <View style={{width: size.value + 100, backgroundCo
 
 test('state-driven styles update the binary record and its revision; static entries stay', () => {
 	const binary = compile(toggle);
-	assert.equal(binary.readUInt16LE(4), 37);
+	assert.equal(binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 	const [initial, toggled, same, back, reset] = execute(binary, ['click 1', 'click 2', 'click 1', 'reset']);
 	assert.equal(initial.faulted, false);
 	assert.deepEqual(initial.widgets[0].style, { width: 140, gap: 4, backgroundColor: '#ff000080', flexDirection: 'column' });

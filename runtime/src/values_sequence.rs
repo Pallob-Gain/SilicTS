@@ -92,7 +92,7 @@ pub(crate) fn search_range(
     Ok(if reverse { 0..len.min(position + 1) } else { position.min(len)..len })
 }
 
-// UVM39 shares the two forward selectors with
+// UVM40 shares the two forward selectors with
 // UVM38. Keep the latter's Number return and behavior in the legacy path.
 pub(crate) fn machine_search(op: usize, args: &[&Value]) -> Result<Value> {
     let reverse = op == 225;

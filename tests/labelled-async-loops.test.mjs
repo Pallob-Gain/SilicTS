@@ -1,4 +1,5 @@
 // SilicTS labelled loop and async-from-sync interpreter conformance. Project license not selected.
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import test,{before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,spawnSync} from 'node:child_process';
@@ -21,7 +22,7 @@ console.log('${marker}');`;
 	const js=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
 	const oracle=spawnSync(process.execPath,['--input-type=module','-e',js],{encoding: 'utf8',windowsHide:true,timeout:10000});
 	assert.equal(oracle.status,0,oracle.stderr);
-	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),Math.max(26,fixture.version??0));
+	const binary=compileSource(source,{fileName:join(temporary,'main.ts')});assert.equal(binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);
 	const file=join(temporary,`${sequence++}.uvm`);writeFileSync(file,binary);
 	const child=spawn(runtime,[file],{cwd:root,windowsHide:true,stdio:['pipe','pipe','pipe']});
 	const logs=[];let pending='',stderr='',runs=0;
@@ -79,7 +80,7 @@ export function App(){const count=state(0);return <View><Text>{count.value}</Tex
 	count.value=total;
 }}>Run</Button></View>;}`;
 	const file=join(temporary,'tsx-loops.uvm'),binary=compileApp(source,{fileName:join(temporary,'main.ts')});
-	assert.equal(binary.readUInt16LE(4),37);writeFileSync(file,binary);
+	assert.equal(binary.readUInt16LE(4),CURRENT_PACKAGE_VERSION);writeFileSync(file,binary);
 	const result=spawnSync(runtime,[file],{cwd:root,windowsHide:true,input:'click 2\nquit\n',encoding:'latin1',timeout:10000});
 	assert.equal(result.status,0,result.stderr);
 	const replies=decodeOutput(result.stdout);

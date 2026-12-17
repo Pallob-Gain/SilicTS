@@ -7,13 +7,13 @@ test('cursor arithmetic preserves projection order, mutation, nullish defaults a
 	timeout: 360000,
 }, t => compareTyped(t, `
 	function totals() {
-		const table = new Map<number, number>();
+		const table = new Map<f64, f64>();
 		table.set(4, 8); table.set(9, 11); table.set(5, 3);
-		let sum = 0;
+		let sum: f64 = 0;
 		for (const [k, v] of table) sum += k - v;
 		console.log(sum);
 		for (const value of table.values()) sum += value;
-		const items = new Set<number>();
+		const items = new Set<f64>();
 		items.add(4); items.add(7);
 		for (const value of items) sum += value;
 		const keys = table.keys();
@@ -21,10 +21,10 @@ test('cursor arithmetic preserves projection order, mutation, nullish defaults a
 		console.log(sum, keys.next().done);
 	}
 	function replaceCursor() {
-		const table = new Map<number, number>();
+		const table = new Map<f64, f64>();
 		table.set(2, 10); table.set(3, 20); table.set(5, 30);
 		let it = table.keys();
-		let total = 0;
+		let total: f64 = 0;
 		for (let i = 0; i < 4; i++) {
 			if (i === 2) it = table.values();
 			total += it.next().value ?? 0;
@@ -32,9 +32,9 @@ test('cursor arithmetic preserves projection order, mutation, nullish defaults a
 		console.log(total, it.next().value);
 	}
 	function changes() {
-		const table = new Map<number, number>();
+		const table = new Map<f64, f64>();
 		table.set(1, 3); table.set(2, 5); table.set(3, 9);
-		let total = 0;
+		let total: f64 = 0;
 		for (const [k, v] of table) {
 			total += k * v;
 			if (total === 3) {
@@ -44,7 +44,7 @@ test('cursor arithmetic preserves projection order, mutation, nullish defaults a
 			}
 		}
 		console.log(total);
-		const nullable = new Map<number, number | undefined>();
+		const nullable = new Map<f64, f64 | undefined>();
 		nullable.set(0, 6); nullable.set(1, undefined); nullable.set(2, 1);
 		const it = nullable.values();
 		let defaults = 0;

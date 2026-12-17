@@ -11,7 +11,7 @@ import { execute, root, runtime } from './thread-fixtures.mjs';
 
 async function check(t, source, expected) {
 	const { binary, sourceMap } = compileSourceArtifact(source + "\nconsole.log('done');",
-		{ fileName: 'sequence.ts', packageVersion: 38 });
+		{ fileName: 'sequence.ts' });
 	const folder = join(root, 'out');
 	await mkdir(folder, { recursive: true });
 	const dir = await mkdtemp(join(folder, 'sequence-projection-'));
@@ -86,7 +86,7 @@ test('resizing, writes through subview aliases and result identity remain observ
 test('private steps snapshot done and value even across alias advances and source changes', async t => {
 	const count = await check(t, `
 		function run() {
-			const items: (number | undefined)[] = [undefined, 2, 3];
+			const items: (i32 | undefined)[] = [undefined, 2, 3];
 			const it = items.values(), alias = it;
 			for (let i = 0; i < 2; i++) {
 				const step = it.next();

@@ -151,7 +151,7 @@ pub(super) enum Operation {
     UartWrite,
 }
 impl Operation {
-    pub fn name(self) -> &'static str {
+    pub const fn name(self) -> &'static str {
         match self {
             Self::SpiHandle => "uvm.spi.handle",
             Self::I2cHandle => "uvm.i2c.handle",
@@ -172,11 +172,11 @@ impl Operation {
             Self::SpiTransfer | Self::I2cWriteRead => 4,
         }
     }
-    pub fn lookup(name: &str, version: usize) -> Option<Self> {
+    pub const fn lookup(name: &str, version: usize) -> Option<Self> {
         if version != 1 {
             return None;
         }
-        [
+        let operations = [
             Self::SpiHandle,
             Self::I2cHandle,
             Self::UartHandle,
@@ -186,9 +186,14 @@ impl Operation {
             Self::I2cWriteRead,
             Self::UartRead,
             Self::UartWrite,
-        ]
-        .into_iter()
-        .find(|operation| operation.name() == name)
+        ];
+        let mut i = 0;
+        while i < operations.len() {
+            let op = operations[i];
+            if crate::native::same_name(op.name(), name) { return Some(op); }
+            i += 1;
+        }
+        None
     }
 }
 

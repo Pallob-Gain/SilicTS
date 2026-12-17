@@ -44,7 +44,6 @@ export class IteratorLanguage {
 	// synchronous fallback. Keep the actual iterator whenever return()
 	// might be observable, or a method can expose its receiver.
 	privateAsyncIterator(node) {
-		if (this.compiler.packageVersion !== 38) return;
 		let source = node.expression, block = node.parent;
 		// Follow a chain only when each binding feeds exactly the next one.
 		// Strictly earlier declarations exclude cycles and premature reads.
@@ -170,13 +169,17 @@ export class IteratorLanguage {
 			if (!parent || ts.isFunctionLike(parent) || ts.isClassLike(parent)) return;
 		}
 		const captures = new Set(), privateLocals = new Set();
+		const { bindings, kinds, conversions } = this.compiler.machine.report;
+		const word = type => type === 'i32' || type === 'int';
+		const wordValue = expr => word(kinds.get(expr)) &&
+			(!conversions.has(expr) || word(conversions.get(expr).to));
 		const local = (id, write = false) => {
 			if (!ts.isIdentifier(id)) return false;
 			const symbol = this.compiler.resolveSymbol(id), decl = symbol?.valueDeclaration;
 			// A required numeric argument already belongs to this async
 			// activation. Keep a live cell if another callback can change it.
 			if (decl && ts.isParameter(decl) && decl.parent === owner && ts.isIdentifier(decl.name) &&
-				decl.type?.kind === ts.SyntaxKind.NumberKeyword && !decl.questionToken &&
+				word(bindings.get(decl)) && !decl.questionToken &&
 				!decl.initializer && !decl.dotDotDotToken) {
 				captures.add(symbol);
 				return true;
@@ -186,8 +189,7 @@ export class IteratorLanguage {
 				(!privateLocals.has(symbol) && (decl.parent.parent.parent !== block ||
 					decl.end > source.pos || !decl.initializer || !ts.isNumericLiteral(decl.initializer))) ||
 				!(decl.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
-				(decl.type && decl.type.kind !== ts.SyntaxKind.NumberKeyword) ||
-				!(this.compiler.checker.getTypeAtLocation(decl.name).flags & ts.TypeFlags.NumberLike)) return false;
+				!word(bindings.get(decl))) return false;
 			captures.add(symbol);
 			return true;
 		};
@@ -197,6 +199,8 @@ export class IteratorLanguage {
 		const number = expr => {
 			if (--budget < 0) return false;
 			if (ts.isParenthesizedExpression(expr)) return number(expr.expression);
+			// Never hoist a trap across the rejected-promise boundary.
+			if (!wordValue(expr)) return false;
 			if (ts.isNumericLiteral(expr)) return true;
 			if (ts.isIdentifier(expr)) return local(expr);
 			if (ts.isPrefixUnaryExpression(expr) && [k.TildeToken, k.PlusToken, k.MinusToken].includes(expr.operator))
@@ -204,9 +208,7 @@ export class IteratorLanguage {
 			if (ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr))
 				return [k.PlusPlusToken, k.MinusMinusToken].includes(expr.operator) && local(expr.operand, true);
 			return ts.isBinaryExpression(expr) && [k.PlusToken, k.MinusToken, k.AsteriskToken,
-				k.SlashToken, k.PercentToken, k.AsteriskAsteriskToken,
-				k.AmpersandToken, k.BarToken, k.CaretToken, k.LessThanLessThanToken,
-				k.GreaterThanGreaterThanToken, k.GreaterThanGreaterThanGreaterThanToken].includes(expr.operatorToken.kind) &&
+				k.AmpersandToken, k.BarToken, k.CaretToken].includes(expr.operatorToken.kind) &&
 				number(expr.left) && number(expr.right);
 		};
 		const predicate = (expr, guard) => {
@@ -232,7 +234,7 @@ export class IteratorLanguage {
 					(list.flags & ts.NodeFlags.Using)) return false;
 				for (const decl of list.declarations) {
 					if (!ts.isIdentifier(decl.name) || !decl.initializer || !number(decl.initializer) ||
-						(decl.type && decl.type.kind !== ts.SyntaxKind.NumberKeyword)) return false;
+						!word(bindings.get(decl))) return false;
 					const symbol = this.compiler.resolveSymbol(decl.name);
 					if (!symbol || symbol.declarations?.length !== 1 || symbol.valueDeclaration !== decl) return false;
 					privateLocals.add(symbol);
@@ -288,7 +290,7 @@ export class IteratorLanguage {
 			// effects but publish the same scalar kind on every incoming path.
 			if (step.done) {
 				if (step.value) fn.discardExpression(step.value);
-				fn.emit(OP.CONST, value, this.compiler.constant(yieldsBoolean ? false : 0, node));
+				fn.emit(OP.CONST, value, this.compiler.constant(yieldsBoolean ? false : { primitive: 6, bits: '0' }, node));
 			} else fn.emit(OP.MOVE, value, fn.expression(step.value));
 			if (step.guard) {
 				ready.push(fn.emit(OP.JUMP));
@@ -429,12 +431,9 @@ export class IteratorLanguage {
 	next(fn,record,node,sent,readDone=true) {
 		const collection=this.compiler.collectionLanguage;
 		if (record.builtin) {
-			if (record.awaiting && this.compiler.packageVersion === 38)
+			if (record.awaiting)
 				return this.awaitSyncStep(fn, collection.cursor(fn, record.iterator, node), node, record);
-			const step = collection.next(fn, record.iterator, node);
-			if (!record.awaiting) return step;
-			const fields = this.syncFields(fn, step.result, node);
-			return { result: step.result, ...this.awaitSyncStep(fn, fields, node, record) };
+			return collection.next(fn, record.iterator, node);
 		}
 		const call = record.awaiting && fn.beginHandler(node, fn.register(node));
 		const result=fn.register(node),builtin=fn.emit(OP.JUMP_FALSE,this.isMode(fn,record,0,node));

@@ -1,4 +1,4 @@
-// SilicTS UVM39 range facts at instruction entry. Project license not selected.
+// SilicTS UVM40 range facts at instruction entry. Project license not selected.
 use super::{
     decode, signed, transfer, unary, valid_constant, width, writes, Constant, Function, Interval,
     Operation, Program,
@@ -279,6 +279,26 @@ pub(crate) fn machine_proofs(
             continue;
         };
         let (k, op, r) = decode(c);
+        if matches!(op, 23..=25) {
+            // Verify both representations independently of the selector. A
+            // bound on the integer is enough: IEEE ordered comparisons already
+            // implement the required NaN, infinity and signed-zero behavior.
+            let real = |reg: usize| match f.verified_tags[reg] {
+                Some(14) => Some(9), // f32
+                Some(1) => Some(0),  // f64
+                _ => None,
+            };
+            let (integer, float, reg) = match (kind(f, b), kind(f, r), real(b), real(r)) {
+                (Some(i), _, _, Some(real)) if i == k => (i, real, b),
+                (_, Some(i), Some(real), _) if real == k => (i, real, r),
+                _ => continue,
+            };
+            let exact = 1i128 << if float == 9 { 24 } else { 53 };
+            if state[reg].0 >= -exact && state[reg].1 <= exact {
+                publish(block.pc, Proof::ExactFloat { integer, float });
+            }
+            continue;
+        }
         if !matches!(k, 1..=8) || kind(f, b) != Some(k) {
             continue;
         }
@@ -498,6 +518,33 @@ mod tests {
             let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
             assert!(ir.contains("sdiv i32"));
             assert_eq!(ir.contains("primitive_overflow_8"), guarded);
+        }
+    }
+
+    #[test]
+    fn mixed_comparisons_keep_the_first_inexact_integer_on_the_exact_path() {
+        // Use both argument orders. The inclusive mantissa endpoint is
+        // exact, but the very next integer must never be rounded to it.
+        for (integer, float, limit) in [(6u8, 9u8, 1u64 << 24), (7, 0, 1u64 << 53)] {
+            for reverse in [false, true] {
+                for bits in [limit, limit + 1] {
+                    let mut p = sample();
+                    p.constants.push(Constant::Primitive { kind: integer, bits });
+                    let f = &mut p.functions[0];
+                    f.verified_tags[5] = Some(integer + 5);
+                    f.verified_tags[6] = Some(if float == 9 { 14 } else { 1 });
+                    f.blocks[7].operation = value(0, 5, 3, 0);
+                    let (k, lhs, rhs) = if reverse { (float, 6, 5) } else { (integer, 5, 6) };
+                    f.blocks[8].operation = value(60, 4, lhs, usize::from(k) | (24 << 8) | (rhs << 16));
+                    let mut found = false;
+                    machine_proofs(&p, &p.functions[0], |pc, proof| {
+                        if pc == 8 {
+                            found = proof == (Proof::ExactFloat { integer, float });
+                        }
+                    });
+                    assert_eq!(found, bits == limit);
+                }
+            }
         }
     }
 

@@ -146,7 +146,7 @@ impl Runtime {
                 WidgetRecord {
                     kind: widget.kind,
                     parent: widget.parent,
-                    text: widget.text.clone(),
+                    text: widget.text.to_string(),
                     style: widget.style.bytes().to_vec(),
                     style_revision: widget.style_revision,
                     visible: widget.visible,

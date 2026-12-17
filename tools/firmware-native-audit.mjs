@@ -1,0 +1,195 @@
+// SilicTS host-side native helper audit. Project license not selected.
+// The IR identifies sites. The ELF independently identifies retained functions
+// and direct call edges after inlining. Neither set measures execution frequency.
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+
+export const helperReportFile = 'application.helpers.json';
+const generated = /^uvm_aot_(fn|scalar_adapter|scalar_kernel)_(\d+)(?:_\w+)?$/;
+const helper = name => /^uvm_(?:aot_|machine_|kernel_|str_|sref_|sview_|fnv1a)/.test(name) && !generated.test(name);
+
+// These are the obligations at a boundary, not proof that the compiler
+// cannot discharge them. Leave unclassified Value operations visible.
+function classify(name) {
+	const op = name.replace(/^uvm_aot_/, '');
+	if (/^uvm_machine_/.test(name)) return ['native', 'Native floating-point library'];
+	if (/^(?:checkpoint|tick|account|call_depth(?:_trap)?|panic|throw|catch)$/.test(op))
+		return ['control', 'Checkpoint, depth limit or exceptional control flow'];
+	if (/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/.test(op))
+		return ['boundary', 'Platform interaction or native binding'];
+	if (/^(?:try_|is_undefined|tag_test|unbox|register_initialized|condition)/.test(op))
+		return ['guarded', 'NG6', 'Tag, shape or presence test'];
+	if (/window|packed_mix|list_pair_room|cursor_numbers|cursor_words/.test(op))
+		return ['guarded', 'NG7', 'Storage extent, layout or aliasing check'];
+	if (/^(?:view_|buffer_|dataview_|seq|map_|set_(?:new|add|has)|cursor_|iterator_|machine_length|number_pop)/.test(op))
+		return ['managed', 'NG7', 'Sequence or collection operation through the runtime'];
+	if (/^(?:await|async_|promise_|generator_|resume_pc|set_timer|clear_timer)/.test(op))
+		return ['managed', 'NG8', 'Suspension, scheduling or resumption state'];
+	if (/^json_/.test(op)) return ['managed', 'NG9', 'JSON input or output processing'];
+	if (/^(?:collect_|release|forward_ref|uvm_sref_|uvm_kernel_free)/.test(op))
+		return ['managed', 'NG10', 'Ownership, lifetime or collection boundary'];
+	if (/^(?:uvm_|text|switch_string|strings_)/.test(op))
+		return ['managed', 'NG5', 'String storage or comparison'];
+	if (/^(?:add|sub|mul|div|mod|neg|not|eq|lt|le|math_\w+|primitive_\w+)$/.test(op))
+		return ['managed', 'NG3', 'Arithmetic or comparison outside the native scalar path'];
+	if (/^(?:value_op|value_scalar)$/.test(op))
+		return ['managed', 'NG10', 'Generic value dispatch. Inspect the selector at this PC'];
+	return ['managed', 'NG6', 'Value, frame or object operation. Inspect the signature and lifetime proof'];
+}
+
+function describe(name) {
+	const [kind, first, second] = classify(name);
+	return { kind, ...(second && { stage: first }), reason: second ?? first, linkedBytes: null };
+}
+
+function collectIr(llvm) {
+	const bodies = {}, helpers = {};
+	let body, pc;
+	function reference(owner, name) {
+		const item = helpers[name] ??= describe(name);
+		if (owner.scalar && (item.stage || item.kind === 'boundary'))
+			throw new Error('Scalar body ' + owner.symbol + ' references ' + name);
+		return owner.calls[name] ??= { pcs: [], linkedOffsets: [] };
+	}
+	for (const raw of llvm.split('\n')) {
+		if (/^\}/.test(raw)) { body = undefined; continue; }
+		const header = /^define\b[^@]*@([\w.$-]+)\(/.exec(raw);
+		if (header) {
+			const match = generated.exec(header[1]);
+			body = undefined;
+			pc = null;
+			if (match) {
+				const symbol = match[0];
+				if (bodies[symbol]) throw new Error('Duplicate generated body ' + symbol);
+				body = bodies[symbol] = { symbol, functionId: Number(match[2]), scalar: match[1] !== 'fn',
+					calls: {}, linkedBytes: null, unresolvedTransfers: 0 };
+			}
+			continue;
+		}
+		if (!body) continue;
+		const marker = /^(?:pc_(\d+):|\s*; silicts-pc (\d+)\s*$)/.exec(raw);
+		if (marker) pc = Number(marker[1] ?? marker[2]);
+		if (/^(?:entry|invalid_resume|invalid_fallthrough|primitive_reload_trap|guard_fallback):|^\s*; silicts-internal\s*$/.test(raw))
+			pc = null;
+		if (!raw.includes('@')) continue;
+		const code = raw.replace(/"[^"]*"|;.*/g, '');
+		for (const [, name] of code.matchAll(/@(uvm_\w+)\b/g)) {
+			if (body.scalar && /^uvm_aot_fn_/.test(name)) throw new Error('Scalar body calls a frame entry ' + name);
+			if (helper(name)) reference(body, name).pcs.push(pc);
+		}
+	}
+	return { bodies, helpers, linked(owner, name, offset) {
+		if (owner.scalar && /^uvm_aot_fn_/.test(name)) throw new Error('Scalar body calls a frame entry ' + name);
+		if (helper(name)) reference(owner, name).linkedOffsets.push(offset);
+	} };
+}
+
+function unionBytes(ranges) {
+	let end = 0, bytes = 0;
+	for (const { start, stop } of ranges.sort((a, b) => a.start - b.start)) {
+		bytes += Math.max(0, stop - Math.max(start, end));
+		end = Math.max(end, stop);
+	}
+	return bytes;
+}
+
+// Bounded objdump requests avoid reading the entire IDF image or overflowing
+// the host tool's output buffer. Only follow direct Xtensa calls and tail
+// jumps. callx and jx do not identify their target at the instruction.
+function inspectCalls(owners, targets, dump, linked) {
+	const ranges = [...owners.values()].sort((a, b) => a.start - b.start);
+	for (let i = 0; i < ranges.length;) {
+		let next = i + 1;
+		const start = ranges[i].start;
+		let stop = ranges[i].stop;
+		while (next < ranges.length && ranges[next].stop <= start + 128 * 1024)
+			stop = Math.max(stop, ranges[next++].stop);
+		const found = new Set();
+		let index = i;
+		for (const line of dump(start, stop).split(/\r?\n/)) {
+			const ins = /^\s*([\da-f]+):\s+([\w.]+)(?:\s+(?:0x)?([\da-f]+)\b)?/i.exec(line);
+			if (!ins) continue;
+			const at = parseInt(ins[1], 16);
+			while (index < next && at >= ranges[index].stop) index++;
+			if (index === next || at < ranges[index].start) continue;
+			const range = ranges[index];
+			found.add(range);
+			if (!/^(?:callx?(?:0|4|8|12)|jx?)$/.test(ins[2])) continue;
+			const dest = parseInt(ins[3], 16);
+			if (ins[2] === 'j' && dest >= range.start && dest < range.stop) continue;
+			const targetsAt = ins[2].includes('x') ? undefined : targets.get(dest);
+			for (const body of range.bodies) {
+				if (!targetsAt || targetsAt.size !== 1) { body.unresolvedTransfers++; continue; }
+				const [name] = targetsAt;
+				linked(body, name, at - range.start);
+			}
+		}
+		if (found.size !== next - i) throw new Error('Missing linked application disassembly');
+		i = next;
+	}
+}
+
+// nm -C -S lists aliases separately. Count each byte once per category,
+// and do not attribute an ambiguous target to either aliased helper.
+export function firmwareNativeAudit(llvm, symbols, dump) {
+	const { bodies, helpers, linked } = collectIr(llvm);
+	const owners = new Map(), targets = new Map(), runtime = [], retained = [];
+	for (const line of symbols.split(/\r?\n/)) {
+		const entry = /^\s*([\da-f]+)\s+(?:([\da-f]+)\s+)?[TtWw]\s+(.+?)\s*$/i.exec(line);
+		if (!entry) continue;
+		const name = entry[3], start = parseInt(entry[1], 16), bytes = parseInt(entry[2] ?? '0', 16);
+		const stop = start + bytes;
+		if (!targets.has(start)) targets.set(start, new Set());
+		targets.get(start).add(name);
+		if (/^<?uvm_runtime::/.test(name)) runtime.push({ start, stop });
+		if (helper(name)) {
+			retained.push({ start, stop });
+			(helpers[name] ??= describe(name)).linkedBytes = bytes;
+		}
+		if (!generated.test(name)) continue;
+		const body = bodies[name];
+		if (!body || !bytes || bytes > 16 * 1024 * 1024 || body.linkedBytes !== null)
+			throw new Error('Missing, ambiguous or invalid generated body ' + name);
+		body.linkedBytes = bytes;
+		if (!owners.has(start)) owners.set(start, { start, stop, bodies: [] });
+		const owner = owners.get(start);
+		owner.stop = Math.max(owner.stop, stop);
+		owner.bodies.push(body);
+	}
+	if (!owners.size) throw new Error('No linked AOT bodies for native helper audit');
+	inspectCalls(owners, targets, dump, linked);
+	const totals = { generatedBytes: unionBytes([...owners.values()]), helperBytes: unionBytes(retained),
+		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, linkedGapSites: 0, unresolvedTransfers: 0 };
+	for (const body of Object.values(bodies)) {
+		for (const [name, refs] of Object.entries(body.calls))
+			if (helpers[name].stage) totals.irGapSites += refs.pcs.length;
+	}
+	// A folded alias shares exactly one set of physical transfers.
+	for (const { bodies: [body] } of owners.values()) {
+		totals.unresolvedTransfers += body.unresolvedTransfers;
+		for (const [name, refs] of Object.entries(body.calls))
+			if (helpers[name].stage) totals.linkedGapSites += refs.linkedOffsets.length;
+	}
+	return { version: 1, totals, helpers, bodies };
+}
+
+// The host invokes the same Xtensa tools during construction and verification.
+export function inspectNativeAudit(llvm, elf, inspect) {
+	const symbols = inspect('nm', ['-C', '-S', '--defined-only', elf]);
+	return firmwareNativeAudit(llvm, symbols, (start, stop) => inspect('objdump', [
+		'-d', '--no-show-raw-insn', '--start-address=0x' + start.toString(16),
+		'--stop-address=0x' + stop.toString(16), elf,
+	]));
+}
+
+export function nativeAuditSummary(report) {
+	return { version: report.version, file: helperReportFile, ...report.totals,
+		sha256: createHash('sha256').update(JSON.stringify(report) + '\n').digest('hex') };
+}
+
+export function validateNativeAudit(expected, report, saved) {
+	const summary = nativeAuditSummary(report);
+	if (!isDeepStrictEqual(expected, summary) || saved !== JSON.stringify(report) + '\n')
+		throw new Error('Native helper audit differs from generated IR or linked firmware');
+	return summary;
+}

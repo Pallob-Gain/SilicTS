@@ -23,6 +23,22 @@ const ALLOCATION_INTERVAL: u64 = 64;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 pub(super) const CONTAINER_PRESSURE: usize = 1008;
 
+// All whole-program proofs permit these UVM40 leaf operations. Buffer
+// selectors 58..=80 only read numeric lanes or search bytes. No stored
+// application edge can be created. Keep selector 56 and future selectors
+// out of the proof, even on a cold path.
+#[cfg(not(target_os = "espidf"))]
+fn acyclic_buffer(selector: usize) -> bool {
+    matches!(selector, 0..=55 | 57..=80)
+}
+
+// PrimitiveList (219) owns only numeric words. Reverse search (225) and
+// numeric parsing (226..=235) never retain an argument or call user code.
+#[cfg(not(target_os = "espidf"))]
+fn acyclic_numeric_value(selector: usize) -> bool {
+    matches!(selector, 219 | 225..=235)
+}
+
 // A positive proof for the fixed firmware builder, derived only from the
 // fully verified host package. Neither a stripped image nor names or register
 // hints establish this property. Unknown operations always retain collection.
@@ -61,6 +77,7 @@ impl super::Package {
         }
         let mut simple = !self.constants().iter().any(|v| matches!(v, Value::JsonSchema(_)));
         let mut data = true;
+        let mut records = true;
         for (id, f) in self.functions.iter().enumerate() {
             // Startup can own an implicit completion. It is never a register,
             // and no await, adoption, or user promise is possible here. A
@@ -71,7 +88,7 @@ impl super::Package {
                 || f.code.is_empty() || f.code.len() != f.instruction_count {
                 return None;
             }
-            // The two proofs cover whole programs. Mixing the rules at
+            // All proofs cover whole programs. Mixing the rules at
             // individual sites would allow an arbitrary write into an array
             // constructed in a different function.
             simple = simple && f.captures == 0 && f.code.iter().all(|op| match op.opcode {
@@ -82,17 +99,112 @@ impl super::Package {
                 // promises. Views retain only their backing and dense
                 // lists accept only numbers. No store can close a cycle.
                 // Keep an explicit upper bound on the buffer ABI as well.
-                54 => matches!(op.b, 0..=55 | 57),
-                55 => matches!(op.b, 6 | 7 | 32..=44 | 96..=115 | 211..=213),
+                54 => acyclic_buffer(op.b),
+                55 => acyclic_numeric_value(op.b)
+                    || matches!(op.b, 6 | 7 | 12 | 13 | 32..=44 | 96..=115 | 211..=213),
                 72..=73 | 81..=84 => true,
                 74 => (op.c >> 16) & 255 != 13,
                 _ => false,
             });
-            data = data && f.code.iter().all(|op| acyclic_data_instruction(self, f, op));
-            if !simple && !data { return None; }
+            if records {
+                for op in &f.code {
+                    if acyclic_data_instruction(self, f, op) { continue; }
+                    data = false;
+                    if op.opcode != 74 || (op.c >> 16) & 255 != 13 {
+                        records = false;
+                        break;
+                    }
+                }
+            }
+            if !simple && !records { return None; }
         }
-        Some(if simple { "acyclic-v1" } else { "acyclic-data-v1" })
+        if simple { return Some("acyclic-v1"); }
+        if data { return Some("acyclic-data-v1"); }
+        acyclic_record_graph(self)
     }
+}
+
+// Whole-package type graph for writes between packed records. All other
+// operations obey the data proof. Thus any new cycle must include one of
+// these writes. Account for every constructor input (even the prototype
+// and scalar fallback inputs), and conservatively merge all allocations
+// using the same layout. No compiler-provided escape or type hint is used.
+#[cfg(not(target_os = "espidf"))]
+fn acyclic_record_graph(package: &super::Package) -> Option<&'static str> {
+    #[derive(Clone, Copy)]
+    enum Origin { Unknown, Leaf, Record(usize) }
+    use Origin::*;
+    let constants = package.constants();
+    let mut edges = vec![Vec::new(); constants.len()];
+    let mut incoming = vec![0usize; constants.len()];
+    let mut count = 0usize;
+    let mut edge = |owner: usize, value: Origin| -> Option<()> {
+        match value {
+            Leaf => {}
+            Unknown => return None,
+            Record(target) => {
+                if owner == target || count == MAX_EDGES { return None; }
+                count += 1;
+                edges.get_mut(owner)?.push(target);
+                *incoming.get_mut(target)? += 1;
+            }
+        }
+        Some(())
+    };
+    for f in &package.functions {
+        let slots = f.register_reps.as_deref().filter(|r| r.len() == f.registers)?;
+        let mut origins = vec![Unknown; f.registers];
+        // Forget reaching definitions at every possible alternate entry.
+        // Calls cannot change caller registers. A field read, parameter,
+        // capture or returned object never establishes an origin.
+        let mut entries = vec![false; f.code.len()];
+        for op in &f.code {
+            if matches!(op.opcode, 14 | 15) { *entries.get_mut(op.c)? = true; }
+        }
+        for handler in &f.handlers { *entries.get_mut(handler.catch_pc)? = true; }
+        for (pc, op) in f.code.iter().enumerate() {
+            if entries[pc] { origins.fill(Unknown); }
+            let read = |r: usize| match slots.get(r) {
+                Some(rep) if rep.managed() => origins.get(r).copied().unwrap_or(Unknown),
+                Some(_) => Leaf,
+                None => Unknown,
+            };
+            let result = match op.opcode {
+                // The package predicate allows only scalar or immutable
+                // descriptor constants, none with an application edge.
+                0 => { constants.get(op.b)?; Leaf }
+                3 | 69 => read(op.b),
+                72 => {
+                    let Value::RecordLayout(layout) = constants.get(op.b)? else { return None; };
+                    let inputs = super::struct_inputs(op.c, f.registers)?;
+                    if inputs.len() != layout.len() + 1 { return None; }
+                    for input in inputs { edge(op.b, read(input))?; }
+                    Record(op.b)
+                }
+                74 if (op.c >> 16) & 255 == 13 => {
+                    let source = read(op.a);
+                    if !matches!(source, Leaf) {
+                        let Record(owner) = read(op.b) else { return None; };
+                        edge(owner, source)?;
+                    }
+                    Unknown
+                }
+                _ => Unknown,
+            };
+            if let Some(dst) = super::writes(op) { *origins.get_mut(dst)? = result; }
+        }
+    }
+
+    // Iterative topological elimination also detects cycles spanning cold
+    // branches, different functions and mutually recursive declarations.
+    let mut ready = incoming.iter().enumerate().filter_map(|(i, n)| (*n == 0).then_some(i)).collect::<Vec<_>>();
+    while let Some(owner) = ready.pop() {
+        for &target in &edges[owner] {
+            incoming[target] -= 1;
+            if incoming[target] == 0 { ready.push(target); }
+        }
+    }
+    incoming.iter().all(|n| *n == 0).then_some("acyclic-records-v1")
 }
 
 // With ordinary containers, new owners may reference only earlier values.
@@ -102,11 +214,10 @@ impl super::Package {
 fn acyclic_data_instruction(
     package: &super::Package, f: &super::Function, op: &super::Instruction,
 ) -> bool {
-    use super::typed::Rep;
     let Some(slots) = f.register_reps.as_deref().filter(|r| r.len() == f.registers) else {
         return false;
     };
-    let leaf = |index: usize| slots.get(index).is_some_and(|r| *r != Rep::Dyn);
+    let leaf = |index: usize| slots.get(index).is_some_and(|r| !r.managed());
     let stores = |skip| super::arguments(op.c, f.registers)
         .is_some_and(|range| range.len() >= skip && range.skip(skip).all(leaf));
     match op.opcode {
@@ -123,8 +234,8 @@ fn acyclic_data_instruction(
         }),
         37 | 38 | 40 => true,
         39 => leaf(op.b),
-        54 => matches!(op.b, 0..=55 | 57),
-        55 => match op.b {
+        54 => acyclic_buffer(op.b),
+        55 => acyclic_numeric_value(op.b) || match op.b {
             // set, push/unshift, splice and map/set insertion. Map keys
             // are also owners. The leading receiver is never stored.
             2 => stores(2),
@@ -204,13 +315,45 @@ enum Node {
 }
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl Node {
-    // Callable bodies are immutable. Keep closure quota entries, but a
-    // function with no captures cannot retain a graph node. The same rule
-    // must apply to weak registry roots and to every incoming edge.
+    // The collector runs under the owner at a safe point. Never infer
+    // leaf status from a property name or annotation. Only values whose
+    // physical representation cannot retain a graph node qualify here.
+    fn leaf(value: &Value) -> bool {
+        match value {
+            Value::Number(_) | Value::Bool(_) | Value::String(_) | Value::Primitive(..)
+            | Value::Null | Value::Undefined | Value::Uninitialized | Value::Buffer(_)
+            | Value::ArrayBuffer(_) | Value::ByteView(_) | Value::Date(_) => true,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Value::Heap(_) => true,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Value::List(_) | Value::PrimitiveList(_) => true,
+            Value::Error(value) => value.errors.is_none(),
+            _ => false,
+        }
+    }
+
+    // A cell or a mixed record can acquire a mutable edge later. Inspect
+    // its actual root slots anew at every collection. Never deregister it
+    // from storage accounting or follow unknown roots recursively here.
+    fn terminal(&self) -> bool {
+        match self {
+            Self::Cell(cell) => cell.try_borrow().is_ok_and(|v| Self::leaf(&v)),
+            Self::Object(object) => object.try_borrow().is_ok_and(|v| {
+                #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+                if v.symbols.is_some() { return false; }
+                v.prototype.is_none() && v.constructor.is_none() && v.private.is_empty()
+                    && v.properties.traced_roots().is_some_and(|roots| roots.iter().all(Self::leaf))
+            }),
+            _ => false,
+        }
+    }
+
+    // Callable captures are immutable. Apply exactly the same predicate
+    // at weak registry seeds and every incoming edge.
     fn callable_candidate(value: &async_state::Callable) -> bool {
         use async_state::Callable;
         match value {
-            Callable::Function { captures, .. } => !captures.is_empty(),
+            Callable::Function { captures, .. } => !captures.iter().all(Self::leaf),
             Callable::Scalar { .. } => false,
             Callable::Resolver { .. } => true,
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
@@ -275,10 +418,16 @@ impl Node {
         match self {
             Self::Object(v) => {
                 let v = v.try_borrow().map_err(|_| "managed value is borrowed")?;
-                for property in &v.properties {
-                    value(&property.value)?;
-                    value(&property.getter)?;
-                    value(&property.setter)?;
+                if let Some(roots) = v.properties.traced_roots() {
+                    // Visit each physical edge once. Repeated references in
+                    // distinct slots still contribute separate incoming counts.
+                    for root in roots { value(root)?; }
+                } else {
+                    for property in &v.properties {
+                        value(&property.value)?;
+                        value(&property.getter)?;
+                        value(&property.setter)?;
+                    }
                 }
                 if let Some(constructor) = &v.constructor {
                     value(constructor)?;
@@ -481,12 +630,7 @@ impl Graph {
     fn edge(&mut self, target: Node) -> GcResult<()> {
         // Leaves cannot retain a candidate. Their ordinary Rc owners
         // determine their lifetime, even when one owner is a dead cycle.
-        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-        if let Node::Object(object) = &target {
-            if object.try_borrow().is_ok_and(|object| object.scalar_leaf()) {
-                return Ok(());
-            }
-        }
+        if target.terminal() { return Ok(()); }
         if self.edges.len() >= MAX_EDGES {
             return Err("cycle collector edge limit");
         }

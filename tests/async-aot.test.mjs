@@ -58,15 +58,15 @@ async function observe(executable, args, { fault = false, resets = 0 } = {}) {
 }
 
 const source = `import {timer} from '@uvm/system';
-async function wait(ms:number):Promise<void>{await new Promise<void>(resolve=>setTimeout(resolve,ms));}
-async function step():Promise<number>{console.log('async begin');await Promise.resolve(4);console.log('async resumed');return 7;}
+async function wait(ms:int):Promise<void>{await new Promise<void>(resolve=>setTimeout(resolve,ms));}
+async function step():Promise<int>{console.log('async begin');await Promise.resolve(4);console.log('async resumed');return 7;}
 const begin=timer.getMicroseconds();const wall=Date.now();
 const first=step();console.log('caller');console.log('answer',await first);
-let resolveA=(value:number)=>{};let resolveB=(value:number)=>{};
-const pa=new Promise<number>(resolve=>{resolveA=resolve;});const pb=new Promise<number>(resolve=>{resolveB=resolve;});
-async function order(promise:Promise<number>,label:string):Promise<void>{console.log(label,await promise);}
+let resolveA=(value:int)=>{};let resolveB=(value:int)=>{};
+const pa=new Promise<int>(resolve=>{resolveA=resolve;});const pb=new Promise<int>(resolve=>{resolveB=resolve;});
+async function order(promise:Promise<int>,label:string):Promise<void>{console.log(label,await promise);}
 const orderedA=order(pa,'a');const orderedB=order(pb,'b');resolveB(2);resolveA(1);await orderedA;await orderedB;
-async function adopted(){await new Promise<number>(resolve=>resolve(Promise.resolve(1)));console.log('adopted');}
+async function adopted(){await new Promise<int>(resolve=>resolve(Promise.resolve(1)));console.log('adopted');}
 async function direct(){await 0;console.log('direct');}
 const adoptedResult=adopted();const directResult=direct();await adoptedResult;await directResult;
 async function returning(){return Promise.resolve(2);}
@@ -74,7 +74,7 @@ async function wrapped(){console.log('wrapped',await returning());}
 const wrappedResult=wrapped();const directAgain=direct();await wrappedResult;await directAgain;
 const timeout=setTimeout(()=>console.log('cancelled timeout'),1);clearInterval(timeout);
 const interval=setInterval(()=>console.log('cancelled interval'),1);clearTimeout(interval);
-const rounds=await new Promise<number>(resolve=>{
+const rounds=await new Promise<int>(resolve=>{
 	let count=0;const repeat=setInterval(()=>{count++;if(count===3){const result=count;clearInterval(repeat);resolve(result);}},2);
 });console.log('rounds',rounds);
 async function failing():Promise<void>{
@@ -83,11 +83,11 @@ async function failing():Promise<void>{
 	finally{await wait(2);console.log('async finally');}
 }
 try{await failing();}catch(error){console.log('outer catch',error instanceof Error);}
-async function replacement():Promise<number>{try{return 9;}finally{await wait(2);return 10;}}
+async function replacement():Promise<int>{try{return 9;}finally{await wait(2);return 10;}}
 console.log('replacement',await replacement());
 // The second suspension must retain the new scalar even though it is
 // dead at the first wait and only the rejection edge can observe it.
-async function catchOnly(seed:number):Promise<number>{
+async function catchOnly(seed:int):Promise<int>{
 	let value=seed+100;
 	await wait(1);
 	value=seed+7;

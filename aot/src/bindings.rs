@@ -19,6 +19,9 @@ pub(crate) struct Bindings {
     pub primitive_lists: bool,
     /// Set per function only after checking all package entry points.
     pub direct_only: bool,
+    /// AOT-only sink PCs, populated solely by the verified package path.
+    pub discarded_calls: Vec<usize>,
+    pub metadata: Option<([usize; 2], usize, usize)>,
     /// None for raw, legacy and otherwise unverified program views.
     pub depth_bound: Option<usize>,
     exact: Arc<BTreeMap<usize, Entry>>,
@@ -34,7 +37,13 @@ impl Bindings {
         let primitive_lists = program.functions.iter().flat_map(|f| &f.blocks).any(|block|
             matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
-            clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None }
+            clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
+            discarded_calls: Vec::new(),
+            metadata: package.aot_metadata() }
+    }
+
+    pub fn discards(&self, pc: usize) -> bool {
+        self.discarded_calls.binary_search(&pc).is_ok()
     }
 
     pub fn direct(&self, id: usize, window: usize) -> Option<&str> {

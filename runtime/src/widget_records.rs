@@ -39,18 +39,23 @@ const DIRECTIONS: [&str; 3] = ["vertical", "horizontal", "both"];
 
 /// Validated compiled style record: a count byte and ordered property entries.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StyleRecord(Box<[u8]>);
+pub(crate) struct StyleRecord(std::borrow::Cow<'static, [u8]>);
 
 impl Default for StyleRecord {
     fn default() -> Self {
-        Self(Box::new([0]))
+        Self(std::borrow::Cow::Borrowed(&[0]))
     }
 }
 
 impl StyleRecord {
     pub(crate) fn new(bytes: Vec<u8>) -> Result<Self> {
         validate_style(&bytes)?;
-        Ok(Self(bytes.into_boxed_slice()))
+        Ok(Self(std::borrow::Cow::Owned(bytes)))
+    }
+    // The immutable descriptor and length were validated together by
+    // the build host. A reactive write must first acquire its own bytes.
+    pub(crate) fn linked(bytes: &'static [u8]) -> Self {
+        Self(std::borrow::Cow::Borrowed(bytes))
     }
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.0
@@ -72,7 +77,7 @@ impl StyleRecord {
                 if self.0[offset..end] == *entry {
                     return false;
                 }
-                self.0[offset..end].copy_from_slice(entry);
+                self.0.to_mut()[offset..end].copy_from_slice(entry);
                 return true;
             }
             if other >= id {
@@ -82,7 +87,7 @@ impl StyleRecord {
                 out.extend_from_slice(&self.0[1..offset]);
                 out.extend_from_slice(entry);
                 out.extend_from_slice(&self.0[if replace { end } else { offset }..]);
-                self.0 = out.into_boxed_slice();
+                self.0 = std::borrow::Cow::Owned(out);
                 return true;
             }
             offset = end;
@@ -91,7 +96,7 @@ impl StyleRecord {
         out.push(self.0[0] + 1);
         out.extend_from_slice(&self.0[1..]);
         out.extend_from_slice(entry);
-        self.0 = out.into_boxed_slice();
+        self.0 = std::borrow::Cow::Owned(out);
         true
     }
     /// Desktop snapshot form; property order follows the record.
