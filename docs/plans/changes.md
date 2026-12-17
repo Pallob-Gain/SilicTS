@@ -134,6 +134,21 @@ a reservation runs out. Physical reservation, allocation retry, charged
 capacity, key identity and widening rules still apply. All 41 collection
 cases passed in the isolated trial. Target results are separate.
 
+### Async calls with private lexical cells
+
+Private module functions used only by fixed-arity direct async calls can
+receive their lexical cells in the existing argument prefix. The cells
+retain their identity when another argument or a suspended caller writes
+to them. Value uses, unsupported signatures and exports retain closures.
+The generated call still creates the completion and preserves the await.
+
+Pass an existing retained-storage upper bound through a call without rest
+packing. Reuse it after a direct uncharged fulfillment. New string or
+buffer payloads, adoption, rejection and real suspension force a refresh.
+After Promise construction, replace any intermediate bound the executor
+cached before it rejected. Focused checks on the integrated runtime passed
+87 cases across async behavior, heap aliases and collections.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.

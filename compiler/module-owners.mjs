@@ -210,7 +210,27 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 			}
 		}
 	}
-	return { stableRoot, plan, share, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners, moduleViews: views } };
+	// A private async helper called directly at every reference can receive
+	// the existing lexical cells as hidden parameters. Value references must
+	// keep the original closure arity, identity and invocation convention.
+	const directAsync = new Set();
+	for (const [symbol, refs] of uses) {
+		const fn = symbol.valueDeclaration;
+		if (!fn || !ts.isFunctionDeclaration(fn) || !ts.isSourceFile(fn.parent) || !fn.body ||
+			!fn.name || fn.asteriskToken || fn.typeParameters || symbol.declarations?.length !== 1 ||
+			fn.modifiers?.length !== 1 || fn.modifiers[0].kind !== K.AsyncKeyword ||
+			compiler.asyncLanguage.namedValues.has(fn) ||
+			fn.parent.statements.some(item => ts.isExportDeclaration(item) || ts.isExportAssignment(item)) ||
+			fn.parameters.some(p =>
+				!ts.isIdentifier(p.name) || p.name.text === 'this' || p.initializer || p.questionToken || p.dotDotDotToken)) continue;
+		if (refs.length && refs.every(id => {
+			const call = id.parent;
+			return id.getSourceFile() === fn.parent && ts.isCallExpression(call) && call.expression === id &&
+				!chainRead(call) && !call.typeArguments && call.arguments.length === fn.parameters.length &&
+				!call.arguments.some(ts.isSpreadElement) && compiler.graph.functionDeclaration(id) === fn;
+		})) directAsync.add(fn);
+	}
+	return { stableRoot, plan, share, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners, moduleViews: views, directAsync } };
 }
 
 // Fixed-width arithmetic emits an exact primitive or throws. Follow only

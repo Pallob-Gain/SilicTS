@@ -1015,12 +1015,22 @@ class BootstrapCompiler extends Compiler {
 		this.minimumVersion = Math.max(this.minimumVersion, 9);
 		fn.calls.add(callee.id);
 		fn.callSites.push({ function: callee.id, node });
-		const receivers = (this.machineFields ?? this.typedHeap)?.moduleReceivers.get(declaration);
-		if (receivers && !callee.receivesThis && callee.captureSymbols?.length &&
-			callee.captureSymbols.every(symbol => receivers.has(symbol))) {
+		const heap = this.machineFields ?? this.typedHeap;
+		const receivers = heap?.moduleReceivers.get(declaration);
+		const cells = heap?.directAsync?.has(declaration) && !callee.captureThis && !callee.recordSignature &&
+			callee.captureSymbols?.every(symbol => {
+				const decl = symbol.valueDeclaration;
+				return decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) &&
+					(decl.parent.flags & ts.NodeFlags.Let) && ts.isVariableStatement(decl.parent.parent) &&
+					decl.parent.parent.parent === declaration.parent && !this.asyncLanguage.copiedCaptures?.has(symbol);
+			});
+		if (!callee.receivesThis && callee.captureSymbols?.length &&
+			(cells || receivers && callee.captureSymbols.every(symbol => receivers.has(symbol)))) {
 			// The queued body already reserves the leading argument slots.
-			// All calls are direct, so pass the sealed instances in that order.
-			const prefix = callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
+			// Pass handles, never their contents: argument evaluation and
+			// another job during suspension may update the same lexical cell.
+			const prefix = cells ? this.asyncLanguage.capturePrefix(fn, callee, declaration, node.expression)
+				: callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
 			if (callee.moduleInputs) for (const slot of callee.moduleInputs) prefix.push(fn.viewArgument(slot, node));
 			callee.captureCount = 0;
 			const args = callee.recordSignature

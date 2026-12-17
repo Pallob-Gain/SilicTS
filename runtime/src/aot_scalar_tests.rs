@@ -1680,6 +1680,111 @@ fn synchronous_frame_entry_discards_inherited_bound_after_cycle_collection() {
 }
 
 #[test]
+fn async_await_reuses_owner_bound_only_for_direct_uncharged_completions() {
+    unsafe extern "C" fn identity(ctx: *mut Context) -> i32 {
+        uvm_aot_return(ctx, 0)
+    }
+    let compiled = unsafe { CompiledProgram::new(0, vec![identity]) };
+    for native in [false, true] {
+        let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
+        target.arity = 1;
+        target.is_async = true;
+        target.modern_values = true;
+        with_function_machine(&[target], vec![None; 2], 0, native.then_some(&compiled), |m| {
+            let next = m.native.asynchronous.callable(async_state::Callable::Function {
+                function: 0,
+                captures: vec![],
+            }).unwrap();
+            let record = m.native.values.new_object(None, 0).unwrap();
+            // A deliberately conservative bound makes an unnecessary owner
+            // rescan distinguishable from passing the existing bound through.
+            let cached = m.native.owner_retained_storage_bytes() + 1024;
+            m.retained_storage = Some(cached);
+            for input in [Value::Bool(true), record.clone(), Value::Null] {
+                let result = m.invoke_values(next.clone(), vec![input.clone()]).unwrap();
+                let Value::Promise(p) = result else { panic!() };
+                assert!(matches!(async_state::settlement(&p),
+                    async_state::Settlement::Fulfilled(v) if v == input));
+                assert_eq!(m.retained_storage, Some(cached));
+                assert!(m.native.owner_retained_storage_bytes() <= cached);
+            }
+            let pending = m.native.asynchronous.promise().unwrap();
+            let adopted = m.invoke_values(next.clone(), vec![Value::Promise(pending)]).unwrap();
+            assert!(matches!(adopted, Value::Promise(_)));
+            assert!(m.retained_storage.is_none());
+            // Near the quota even a stale large upper bound must refresh
+            // before checking captured arguments and the fulfilled value.
+            m.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
+            let charged = m.invoke_values(next, vec![Value::String("value".into())]).unwrap();
+            assert!(matches!(charged, Value::Promise(_)));
+            assert!(m.retained_storage.is_none());
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes();
+            assert!(m.assign(1, Value::String("x".into())).is_err());
+        });
+    }
+}
+
+#[test]
+fn async_await_suspension_and_rejection_do_not_export_the_child_bound() {
+    for suspend in [false, true] {
+        let code = if suspend {
+            vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)]
+        } else {
+            vec![instruction(27, 0, 0, 0)]
+        };
+        let mut target = function(code, 2);
+        target.arity = 1;
+        target.is_async = true;
+        target.modern_values = true;
+        with_function_machine(&[target], vec![None; 2], 0, None, |m| {
+            m.retained_storage = Some(0);
+            let promise = m.call_values(0, vec![Value::String("live".into())], true).unwrap();
+            assert!(matches!(promise, Value::Promise(_)));
+            assert!(m.retained_storage.is_none());
+            assert_eq!(m.native.asynchronous.tasks.len(), usize::from(suspend));
+            assert!(m.native.owner_retained_storage_bytes() >= 4);
+        });
+    }
+}
+
+#[test]
+fn async_await_charges_each_fulfilled_result_before_register_replacement() {
+    let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
+    target.is_async = true;
+    target.arity = 1;
+    with_function_machine(&[target], vec![Some(Value::String("value".into())), None], 0, None, |m| {
+        assert_eq!(m.perform::<41>(1, 0, 1 << 16), OK);
+        assert_eq!(m.retained_storage, Some(5));
+        assert_eq!(m.native.owner_retained_storage_bytes(), 5);
+        *m.live_strings = MAX_STRING_STORAGE_BYTES - 10;
+        // The first Promise remains rooted while the second is created.
+        assert_eq!(m.perform::<44>(1, 0, 0), TRAP);
+    });
+}
+
+#[test]
+fn async_await_executor_rejection_replaces_the_intermediate_call_bound() {
+    let mut target = function(vec![instruction(27, 0, 0, 0)], 3);
+    target.arity = 3;
+    target.captures = 1;
+    target.modern_values = true;
+    with_function_machine(&[target], vec![None; 2], 0, None, |m| {
+        let executor = m.native.asynchronous.callable(async_state::Callable::Function {
+            function: 0,
+            captures: vec![Value::String("failure".into())],
+        }).unwrap();
+        m.assign(0, executor).unwrap();
+        assert_eq!(m.perform::<43>(1, 0, 0), OK);
+        // The executor's capture and its rejected completion both retain
+        // the payload, even though the executor frame has been released.
+        assert_eq!(m.native.owner_retained_storage_bytes(), 14);
+        assert_eq!(m.retained_storage, Some(14));
+        *m.live_strings = MAX_STRING_STORAGE_BYTES - 14;
+        assert!(m.assign(0, Value::String("x".into())).is_err());
+    });
+}
+
+#[test]
 fn async_rest_and_resolver_invocations_do_not_reuse_synchronous_bounds() {
     for (asynchronous, rest) in [(true, false), (false, true)] {
         let mut target = function(vec![instruction(16, 0, 0, 0)], 1);

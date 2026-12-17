@@ -44,6 +44,91 @@ async function check(t, source, functionName = 'consume') {
 	return ops;
 }
 
+test('direct private async helpers share module cells through argument effects, suspension and rejection', { timeout: 360000 }, async t => {
+	const source = `
+let shared = 1;
+async function step(delta: int): Promise<int> {
+	const before = shared;
+	await 0;
+	shared += delta;
+	if (delta < 0) throw new Error('negative');
+	return before * 100 + shared;
+}
+async function consume() {
+	const pending = step(++shared);
+	shared = 8;
+	console.log(await pending, shared);
+	try { await step(-1); }
+	catch { console.log('caught', shared); }
+}
+await consume();
+`;
+	const ops = await check(t, source);
+	await compareTyped(t, source, ['210 10', 'caught 9'], ir => assert.match(ir, /call i32 @uvm_aot_async_call\(/));
+	assert.equal(ops.filter(op => op === OP.ASYNC_CALL).length, 2);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 2);
+	assert.ok(!ops.includes(OP.CLOSURE) && !ops.includes(OP.INVOKE));
+});
+
+test('an escaping async helper keeps its closure identity and captured calling convention', async t => {
+	const ops = await check(t, `
+let shared = 1;
+async function step(delta: int): Promise<int> {
+	await 0;
+	shared += delta;
+	return shared;
+}
+async function consume() {
+	const alias = step;
+	console.log(alias === step, await step(1), await alias(2), shared);
+}
+await consume();
+`);
+	assert.ok(ops.includes(OP.INVOKE));
+	assert.ok(!ops.includes(OP.ASYNC_CALL));
+});
+
+test('hoisted recursive helpers carry the same cell and retain the module TDZ check', async t => {
+	const ops = await check(t, `
+let x = 3;
+const pending = total(4);
+x = 9;
+console.log(await pending, x);
+async function total(n: int): Promise<int> {
+	if (n === 0) return x;
+	x++;
+	await 0;
+	return await total(n - 1);
+}
+`, 'total');
+	assert.ok(ops.includes(OP.ASYNC_CALL));
+	assert.ok(!ops.includes(OP.CLOSURE) && !ops.includes(OP.INVOKE));
+	assert.throws(() => compileSourceArtifact(`
+const pending = read();
+let x = 3;
+console.log(await pending);
+async function read(): Promise<int> { return x; }
+`, { fileName: 'inline.ts' }), /reads x before initialization/);
+});
+
+test('export lists, re-exports and indirect lexical uses exclude the whole async helper', () => {
+	const helper = 'let x = 3; async function read(): Promise<int> { return x; }';
+	for (const [source, files] of [
+		[helper + ' console.log(await read()); export { read };'],
+		[helper + ' console.log(await read()); function unused() { return read; }'],
+		["import { alias } from './re'; console.log(await alias());", {
+			'source.ts': helper + ' export { read };',
+			're.ts': "export { read as alias } from './source';",
+		}],
+	]) {
+		const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts', files });
+		const base = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === 'startup').id);
+		const ops = Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => binary[base + pc * 8]);
+		assert.ok(ops.includes(OP.CLOSURE) && ops.includes(OP.INVOKE));
+		assert.ok(!ops.includes(OP.ASYNC_CALL));
+	}
+});
+
 test('completion values with a checked unwrap keep the original panic site', () => {
 	const { binary, sourceMap } = compileSourceArtifact(`
 async function consume() {

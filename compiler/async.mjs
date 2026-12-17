@@ -283,16 +283,19 @@ export class AsyncLanguage {
 		fn.bind(declaration.name, { mutable: false, directArrow: { callee, prefix, inline: plan.inline, aliases: plan.aliases } });
 		return true;
 	}
-	closure(fn, declaration, node = declaration) {
-		this.use(fn, node);
-		const callee = this.function(fn, declaration, node);
-		const values = (callee.captureSymbols ?? []).map(symbol => {
+	capturePrefix(fn, callee, declaration, node) {
+		return (callee.captureSymbols ?? []).map(symbol => {
 			const local = fn.localSymbol(this.compiler.classes.captureKey(symbol, node, declaration));
 			const copied = this.copiedCaptures?.has(symbol);
 			if (!local || (copied ? local.cell || local.mutable : !local.cell))
 				fn.fail(node, 'A callback capture must reference a lexical variable in the enclosing scope');
 			return local.register;
 		});
+	}
+	closure(fn, declaration, node = declaration) {
+		this.use(fn, node);
+		const callee = this.function(fn, declaration, node);
+		const values = this.capturePrefix(fn, callee, declaration, node);
 		if(callee.captureThis){const cell=fn.register(node);fn.emit(OP.CELL,cell,fn.thisRegister);values.push(cell);}
 		fn.calls.add(callee.id); fn.callSites.push({ function: callee.id, node });
 		return fn.callValues(OP.CLOSURE, callee.id, values, node);

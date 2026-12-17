@@ -545,17 +545,14 @@ impl Machine<'_> {
         }
         let target = &self.functions[function];
         let asynchronous = force_async || target.is_async;
-        // Ordinary synchronous calls only transfer/clone existing roots. Their
-        // argument strings remain charged in register_strings below, while the
-        // owner heap bound follows the callee's existing mutation guards. Async
-        // completion and rest packing retain their conservative fresh checks.
-        let inherit_bound = !asynchronous && target.rest_index.is_none();
-        let retained_storage = if inherit_bound {
-            self.retained_storage.take()
-        } else {
+        // A pending completion holds no direct payload. Registering it
+        // may prune older roots but cannot raise the owner storage bound.
+        // As for a synchronous call, charge every argument in the child
+        // frame and propagate its mutation guards. Rest packing is separate.
+        let inherit_bound = target.rest_index.is_none();
+        if !inherit_bound {
             self.retained_storage = None;
-            None
-        };
+        }
         let completion = if asynchronous {
             Some(self.native.asynchronous.promise()?)
         } else {
@@ -571,6 +568,10 @@ impl Machine<'_> {
                 return Ok(Value::Promise(promise));
             }
         }
+        // An admitted scalar kernel above cannot charge its completion.
+        // Otherwise move the bound only after its (possibly declining)
+        // quota check. The caller remains invalidated on a real suspension.
+        let retained_storage = self.retained_storage.take();
         // Keep the caller roots in the hidden prefix. Async callees can
         // finish here or detach their suffix on a real suspension. A failed
         // contiguous reserve consumes no inputs, so a separate allocation
@@ -649,7 +650,7 @@ impl Machine<'_> {
         if let Some(registers) = loan {
             self.set_registers(registers);
         }
-        if inherit_bound {
+        if inherit_bound && !asynchronous {
             // Dropping the child frame can only release roots, leaving an upper
             // bound valid. A callee allocation/GC may instead return None; carry
             // that invalidation back even when it throws or traps.
@@ -662,6 +663,12 @@ impl Machine<'_> {
         }
         if let Some(promise) = completion {
             if status == OK {
+                // Preserve only uncharged direct fulfillments. Registered
+                // objects already belong to the child owner bound. Adoption,
+                // rejection, charged results and suspension force a refresh.
+                if inherit_bound && !matches!(value, Value::Promise(_)) && value.string_bytes() == 0 {
+                    self.retained_storage = retained_storage;
+                }
                 async_state::settle(&promise, value, false)
             } else if status == THROWN {
                 if let Some(ExecutionError::Thrown(value)) = error {
@@ -1221,18 +1228,21 @@ impl Machine<'_> {
             // Mutable operations validate the combined active/suspended/retained quota.
             if matches!(OPCODE, 36 | 37 | 40..=45 | 56..=59) {
                 let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-                let invocation = matches!(OPCODE, 40 | 56..=58);
+                let invocation = matches!(OPCODE, 40 | 41 | 56..=58);
                 let mut retained = if invocation {
-                    // Synchronous calls return the callee's valid upper bound
-                    // or its invalidation; async/resolver paths leave it dirty.
+                    // Direct and indirect calls return the callee's valid
+                    // upper bound or its invalidation.
                     self.native
                         .retained_storage_bound(&mut self.retained_storage)
                 } else {
-                    // A fresh bound of the state after this operation, kept out
-                    // of the cache, which an assign during the operation may
-                    // have refilled before the operation finished growing.
+                    // An executor can refill the cache before settling a
+                    // rejection. Only reuse a bound taken after constructing
+                    // the Promise. A queued suspension must remain dirty.
                     let mut fresh = None;
                     let retained = self.native.retained_storage_bound(&mut fresh);
+                    if matches!(OPCODE, 43..=45) {
+                        self.retained_storage = fresh;
+                    }
                     if active + retained > MAX_STRING_STORAGE_BYTES {
                         self.native.retained_storage_bytes()
                     } else {
