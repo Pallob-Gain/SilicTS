@@ -255,7 +255,8 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		assert.equal(reply.failure.message, 'panic: typed violation');
 	}
 	const emitIr = join(dir, 'fixed.ll');
-	const { runtime } = await buildAot({ input, output, clang, fixedShape: true, emitIr }, { quiet: true });
+	const { runtime } = await buildAot({ input, output, clang, fixedShape: true, emitIr },
+		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const ir = await readFile(emitIr, 'utf8');
 	assert.ok(ir.includes(`define internal double @uvm_aot_scalar_kernel_${id('multiply')}(double %arg0)`),
 		'the numeric callback retains its scalar kernel');
@@ -270,13 +271,19 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 	for (const [name, producer] of [
 		['sumField', 'finish_call_scalar'], ['checkedEnabled', 'finish_call_scalar'],
 		['countEnabled', 'field_get_scalar'],
-		['sumArray', 'sequence_read'], ['sumBytes', 'view_read'],
+		['sumArray', 'sequence_read'], ['sumBytes', 'machine_view_window'],
 		['multiply', 'enter_scalars'],
 	]) {
 		const body = fixedBody(name);
 		assert.ok(body.includes(`@uvm_aot_${producer}(`), name + ' delivers the scalar at its source');
 		assert.doesNotMatch(body, /call i32 @uvm_aot_try_get_/, name);
 	}
+	// The machine view has a raw i8 load and an exact checked miss at the
+	// same instruction. Neither a helper-only read nor an unguarded load qualifies.
+	const bytes = fixedBody('sumBytes');
+	assert.match(bytes, /%byte_inside_(\d+) = icmp ult i32 %byte_index_\1, %byte_limit_\1\s+br i1 %byte_inside_\1, label %byte_load_\1, label %byte_checked_\1/);
+	assert.match(bytes, /%packed_value_(\d+) = load i8, ptr %packed_addr_\1, align 1/);
+	assert.match(bytes, /byte_checked_(\d+):[^}]*@uvm_aot_buffer_get_scalar\(ptr %ctx, i32 \d+, i32 58,/);
 	for (const name of ['nullableField', 'nullableFlag', 'nullableAt']) {
 		const body = fixedBody(name);
 		assert.match(body, /optional_trap_/);

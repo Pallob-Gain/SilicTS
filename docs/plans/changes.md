@@ -4369,3 +4369,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Lower eligible temporary records and closed class accessors from the current machine-width proof. Follow immutable aliases and declared overrides without bypassing getter effects, declaration order or the original conversion.
 - Keep narrowed copies, escaping identities, unknown receivers and observable computed accesses on their original path. Check mixed layouts, optional chains, initialization order and inherited formulas in the targeted heap and temporary-record tests.
+
+### Native scalar entry and read checks (2026-12-17)
+
+- Let an immutable entry check establish an exact kernel input tag inside the local proof. Recognize staged nullable reads without moving a trap or repeating a getter. Only follow a constructor prototype marker through uninterrupted copies of literal undefined in the same basic block.
+- Reran register, retained-layout, inheritance, signature and typed-read cases including verifier mutations, budgets and trap positions. Reviewed the scalar proof and constructor controls on the host.

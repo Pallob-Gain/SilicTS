@@ -12,7 +12,7 @@ test('array-published scalar instances keep distinct identity across replacement
 			const entries: Point[] = [];
 			for (let i = 0; i < 24; i++) entries[i] = new Point(i, 1, 2);
 			const fifth = entries[5], sixth = entries[6], ninth = entries[9];
-			let total = 0;
+			let total: f64 = 0;
 			for (let i = 0; i < entries.length; i++) {
 				total += entries[i].x;
 				if (i % 4 !== 1) entries[i] = new Point(i, 3, 4);

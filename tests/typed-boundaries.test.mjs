@@ -419,14 +419,16 @@ test('direct targets follow construction and keep polymorphism when an override 
 	const viaSuper = method('ViaSuper');
 	assert.ok(body('withSuper').some(i => i.op === OP.CALL && i.b === viaSuper));
 	assert.ok(functions[viaSuper].code.some(i => i.op === OP.CALL && i.b === base));
-	// UVM40 reads the shared class ID once instead of passing an extra selector.
+	// A closed pair of implementations carries its boolean selector
+	// alongside the receiver. Neither path needs a class header lookup.
 	for (const name of ['mixed', 'dispatch']) {
 		assert.deepEqual(direct(name), [base, child]);
-		assert.equal(body(name).filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
+		assert.equal(body(name).filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 0);
+		assert.equal(body(name).filter(i => i.op === OP.JUMP_FALSE).length, name === 'mixed' ? 2 : 1);
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	}
 	const dispatchId = functions.find(f => f.name === 'dispatch').id;
-	assert.deepEqual(body('startup').filter(i => i.op === OP.CALL && i.b === dispatchId).map(i => i.c >>> 16), [1, 1]);
+	assert.deepEqual(body('startup').filter(i => i.op === OP.CALL && i.b === dispatchId).map(i => i.c >>> 16), [2, 2]);
 });
 
 test('signatures, polls, and fatal UNBOX are enforced by checked and native executors', { timeout: 300000 }, async t => {

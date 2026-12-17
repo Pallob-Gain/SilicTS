@@ -5,6 +5,9 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
+import { CALL_DISCARD, OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
+import { packageSections } from './package-sections.mjs';
 import { execute, runtime, root } from './thread-fixtures.mjs';
 
 const output = join(root, 'out');
@@ -140,21 +143,58 @@ console.log('done');`;
 	assert.throws(() => compile(source, { allocate: false }), /'build' needs \d+ registers; the limit is 256/);
 });
 
-// The AOT's scalar analyses summarize each register over a whole function, so
-// scalar slots and operations must retain the same shape. Physical register
-// reuse may eliminate redundant copies and change release placement.
-function shape(file) {
+// UVM40's allocation pass also removes typed MOVE instructions and marks
+// discarded call results. Check the emitted PCs against each actual package.
+function bodies(file, counts) {
+	const binary = readFileSync(file);
+	let offset = packageSections(binary).functions;
+	const count = binary.readUInt16LE(offset);
+	offset += 2;
+	return Array.from({ length: count }, (_, id) => {
+		const length = binary.readUInt32LE(offset + 4);
+		offset += 8;
+		const ops = [], primitive = [];
+		let discarded = 0;
+		for (let pc = 0; pc < length; pc++, offset += 8) {
+			const op = binary[offset], c = binary.readUInt32LE(offset + 4);
+			ops.push(op);
+			if (op === OP.PRIMITIVE) primitive.push(c & 0xffff);
+			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;
+		}
+		return { name: counts[id].name, ops, primitive, discarded };
+	});
+}
+
+function shape(file, bodies) {
 	const functions = new Map();
 	let current;
-	for (const line of readFileSync(file, 'utf8').split('\n')) {
+	for (const line of readFileSync(file, 'utf8').split(/\r?\n/)) {
 		const start = /^define [^@]*@(uvm_aot_[A-Za-z0-9_]+)\(/.exec(line);
-		if (start) { current = { lines: 0, allocas: [], calls: [] }; functions.set(start[1], current); continue; }
+		if (start) {
+			const id = /^uvm_aot_(?:fn_(\d+)_(?:fast|budgeted)|scalar_kernel_(\d+))$/.exec(start[1]);
+			current = { lines: 0, allocas: [], calls: [], native: [], ticks: [], staged: new Map(), body: id && bodies[id[1] ?? id[2]] };
+			functions.set(start[1], current);
+			continue;
+		}
 		if (!current) continue;
 		if (line === '}') { current.allocas.sort(); current.calls.sort(); current = undefined; continue; }
-		current.lines++;
+		// Reusing a slot invalidates the staged copy of an argument. The
+		// validity bits themselves and every load/branch still count.
+		const stage = /^\s*%staged_(\d+) = alloca i1$/.exec(line);
+		if (stage) current.staged.set(stage[1], 0);
+		const reset = /^\s*store i1 false, ptr %staged_(\d+)$/.exec(line);
+		if (reset) {
+			const n = current.staged.get(reset[1]) + 1;
+			assert.ok(n <= 17, 'one initialization and at most 16 invalidations per staged slot');
+			current.staged.set(reset[1], n);
+		} else current.lines++;
 		const alloca = /^\s*%(r|guard_temp_|omitted_)\d+ = alloca (\S+)/.exec(line);
 		if (alloca) current.allocas.push(alloca[1] + alloca[2]);
-		for (const match of line.matchAll(/@(uvm_aot_[A-Za-z_]+)/g)) current.calls.push(match[1]);
+		const native = /^\s*%(?:primitive|converted|scalar)_\d+ = (.*)/.exec(line);
+		if (native) current.native.push(native[1].replace(/_\d+\b/g, '_pc'));
+		const tick = /@uvm_aot_tick\(ptr %ctx, i32 (\d+), i32 (\d+)\)/.exec(line);
+		if (tick) current.ticks.push([Number(tick[1]), Number(tick[2])]);
+		for (const match of line.matchAll(/@(uvm_aot_[A-Za-z0-9_]+)/g)) current.calls.push(match[1]);
 	}
 	return functions;
 }
@@ -207,20 +247,60 @@ test('register allocation preserves native code shape and may eliminate moves', 
 			const ir = `${file}.ll`;
 			const result = spawnSync(emitter, [file, '--emit-llvm', ir], { cwd: root, windowsHide: true, encoding: 'utf8' });
 			assert.equal(result.status, 0, result.stderr);
-			return { functions: shape(ir), registers: counts.reduce((sum, item) => sum + (allocate ? item.allocated : item.virtual), 0) };
+			return { functions: shape(ir, bodies(file, counts)), registers: counts.reduce((sum, item) => sum + (allocate ? item.allocated : item.virtual), 0) };
 		});
 		assert.ok(shapes[0].registers < shapes[1].registers, `${name}: ${shapes[0].registers} allocated, ${shapes[1].registers} virtual`);
 		assert.deepEqual([...shapes[0].functions.keys()], [...shapes[1].functions.keys()], name);
 		const count = (code, call) => code.calls.filter(name => name === call).length;
-		const operations = code => code.calls.filter(call => !['uvm_aot_move', 'uvm_aot_const', 'uvm_aot_release'].includes(call));
+		const operations = code => code.calls
+			.filter(call => !['uvm_aot_move', 'uvm_aot_const', 'uvm_aot_release', 'uvm_aot_tick'].includes(call))
+			.map(call => call === 'uvm_aot_finish_call_discard' ? 'uvm_aot_finish_call' : call);
 		// Reusing a managed slot may require dropping its old owner sooner.
 		// Never trade away a scalar operation or increase total helper calls.
 		let extraCalls = 0;
 		for (const [fn, allocated] of shapes[0].functions) {
 			const virtual = shapes[1].functions.get(fn);
 			const label = name + ' ' + fn;
-			assert.deepEqual(allocated.allocas, virtual.allocas, label);
-			assert.deepEqual(operations(allocated), operations(virtual), label);
+			const budgeted = /^uvm_aot_fn_(\d+)_budgeted$/.exec(fn);
+			const slots = [...virtual.allocas];
+			assert.ok(allocated.staged.size <= virtual.staged.size, label);
+			if (allocated.body) {
+				for (const code of [allocated, virtual]) {
+					assert.ok(count(code, 'uvm_aot_finish_call_discard') <= code.body.discarded, label);
+					if (budgeted) assert.deepEqual(code.ticks,
+						code.body.ops.map((_, pc) => [Number(budgeted[1]), pc]), label);
+				}
+				const a = allocated.body, v = virtual.body;
+				assert.deepEqual(a.primitive, v.primitive, label);
+				assert.ok(a.ops.length <= v.ops.length, label);
+				assert.deepEqual(a.ops.filter(op => op !== OP.MOVE), v.ops.filter(op => op !== OP.MOVE), label);
+				// Each removed scalar copy eliminates precisely its own slot.
+				for (let n = a.ops.length; n < v.ops.length; n++) {
+					const slot = slots.indexOf(a.name === 'scaledByte' ? 'ri8' : 'ri32');
+					assert.ok(slot >= 0, label);
+					slots.splice(slot, 1);
+				}
+			}
+			const scaled = name === 'guards' && allocated.body?.name === 'scaled';
+			if (budgeted && scaled) {
+				// The two-PC debug leaf costs one checked multiply instead of
+				// two input bridges and one flush. Fast and kernel IR must
+				// both retain the original native multiplication.
+				assert.deepEqual(allocated.body.ops, [OP.PRIMITIVE, OP.RETURN]);
+				assert.deepEqual(allocated.body.primitive, [(MACHINE_OP.MUL << 8) | 6]);
+				assert.deepEqual(virtual.native, ['mul i32 %left_pc, %right_pc']);
+				assert.deepEqual(slots, ['guard_temp_i64', 'guard_temp_i64', 'ri32', 'ri32', 'ri32']);
+				assert.deepEqual(operations(virtual), ['uvm_aot_resume_pc', 'uvm_aot_return', 'uvm_aot_set_primitive',
+					'uvm_aot_try_get_primitive', 'uvm_aot_try_get_primitive']);
+				assert.deepEqual(allocated.allocas, []);
+				assert.deepEqual(allocated.native, []);
+				assert.deepEqual(operations(allocated), ['uvm_aot_primitive_op', 'uvm_aot_resume_pc', 'uvm_aot_return']);
+			} else {
+				if (scaled) assert.deepEqual(allocated.native, ['mul i32 %left_pc, %right_pc'], label);
+				assert.deepEqual(allocated.native, virtual.native, label);
+				assert.deepEqual(allocated.allocas, slots, label);
+				assert.deepEqual(operations(allocated), operations(virtual), label);
+			}
 			for (const call of ['uvm_aot_move', 'uvm_aot_const'])
 				assert.ok(count(allocated, call) <= count(virtual, call), label + ' ' + call);
 			const releases = count(allocated, 'uvm_aot_release') - count(virtual, 'uvm_aot_release');

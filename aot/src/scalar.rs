@@ -360,6 +360,18 @@ fn prove_body(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Optio
     for block in &mut prefix.blocks[..checks.len()] {
         block.operation = Operation::ProvenUnwrap;
     }
+    // A wrapping cast describes its result, never the input width. Use
+    // the discharged in-place check as evidence only inside this adapter
+    // proof. Every caller checks the exact tag before taking this path.
+    // A later definition would invalidate a register-wide fact.
+    for &(reg, tag) in &checks {
+        if (6..=14).contains(&tag)
+            && prefix.verified_tags.get(reg) == Some(&None)
+            && !prefix.blocks.iter().any(|b| crate::values::writes(b.operation).contains(&Some(reg)))
+        {
+            prefix.verified_tags[reg] = Some(tag as u8);
+        }
+    }
     let kinds = infer(program, &prefix, Proof::Kernel, kernels, &[]);
     let parameters = kinds[..function.arity].to_vec();
     if parameters.iter().any(|kind| !kind.native())
@@ -2282,15 +2294,28 @@ impl Analysis {
             let pc = span[0].pc;
             let Operation::Value { opcode: 68, a: flag, b: source, c: 48 } = span[1].operation else { continue };
             let Operation::Value { opcode: 0, a: destination, b: literal, .. } = span[3].operation else { continue };
-            if let Operation::Value { opcode: 55, a, b: 214, c } = span[0].operation {
-                if !function.bindings.machine_numbers || source != a || c >> 16 != 1 { continue; }
-                // A public next().value ?? literal may have separate arm
+            let supported = match span[0].operation {
+                Operation::Call { target, destination, .. } => source == destination
+                    && properties[target].is_some_and(|kernel| kernel.operation == 1),
+                Operation::Value { opcode, a, b, .. } => source == a && optional_index_read(opcode, b),
+                _ => false,
+            };
+            if !supported { continue; }
+            let next_value = matches!(span[0].operation, Operation::Value { opcode: 55, b: 214, .. });
+            if next_value && (!function.bindings.machine_numbers ||
+                !matches!(span[0].operation, Operation::Value { c, .. } if c >> 16 == 1))
+            { continue; }
+            if function.bindings.machine_numbers {
+                // A checked property, at(), or next().value ?? literal may have separate arm
                 // temporaries. Keep both copies and the original join. Only
                 // the private tag test and exact UNBOX are replaceable.
                 if let Operation::Value { opcode: 3, a: join, b, c: 0 } = span[4].operation {
                     let Some(arm) = function.blocks.get(pc+6..pc+8) else { continue };
                     let Operation::Value { opcode: 70, a: value, b: input, c: tag @ (1 | 2 | 6..=14) } =
                         arm[0].operation else { continue };
+                    if !next_value && (tag >= 6 || !matches!(span[0].operation,
+                        Operation::Call { .. } | Operation::Value { opcode: 83, .. }))
+                    { continue; }
                     let mut slots = [source, flag, destination, value, join];
                     slots.sort_unstable();
                     if slots[0] < function.arity || slots.windows(2).any(|s| s[0] == s[1])
@@ -2322,15 +2347,7 @@ impl Analysis {
             {
                 continue;
             }
-            let supported = match span[0].operation {
-                Operation::Call { target, destination, .. } => source == destination
-                    && properties[target].is_some_and(|kernel| kernel.operation == 1),
-                Operation::Value { opcode, a, b, .. } => source == a && optional_index_read(opcode, b),
-                _ => false,
-            };
-            if supported {
-                reads.insert(pc, OptionalRead { source, destination, tag, staged: false });
-            }
+            reads.insert(pc, OptionalRead { source, destination, tag, staged: false });
         }
         if reads.is_empty() {
             return None;
@@ -8359,6 +8376,28 @@ mod tests {
         program.functions[0].blocks[3].operation = op(42, 3, 1, 0);
         let ir = fixed(&program);
         assert!(ir.contains("label %restore_1_loaded, label %guard_fallback"));
+    }
+
+    #[test]
+    fn machine_entry_cast_requires_an_immutable_checked_argument() {
+        let mut p = guard_program(vec![
+            op(70, 0, 0, 8), op(3, 1, 0, 0),
+            op(60, 2, 1, 6 | 16 << 8), Operation::Return { register: 2 },
+        ], 3, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].bindings.machine_numbers = true;
+        p.functions[0].verified_tags = vec![None; 3];
+        let k = prove_kernel(&p, 0, &[]).expect("convert guarded u16 to i32");
+        assert_eq!(k.instructions, 4);
+        assert_eq!(k.parameter_tags(), [3]);
+        assert_eq!(k.call_kind(1 << 16, &[Kind::Primitive(3)]), Kind::Primitive(6));
+        assert_eq!(k.call_kind(1 << 16, &[Kind::Primitive(4)]), Kind::Dynamic);
+        assert_eq!(p.functions[0].verified_tags[0], None);
+        p.functions[0].verified_tags[0] = Some(9);
+        assert!(prove_kernel(&p, 0, &[]).is_none());
+        p.functions[0].verified_tags[0] = None;
+        p.functions[0].blocks[0].operation = Operation::Poll;
+        assert!(prove_kernel(&p, 0, &[]).is_none());
     }
 
     #[test]

@@ -23,7 +23,7 @@ test('retained inherited calls keep checked indexes, object identity and overrid
 			const previous=rows[1];
 			rows[1]=new Offset(10,'next');
 			rows.push(new Scaled(4,'three'));
-			let sum=0;
+			let sum:int=0;
 			for (const row of rows) sum+=row.step(2)+(row instanceof Scaled?100:0);
 			return {sum, old:previous.step(4), same:first===rows[0], label:rows[1].name};
 		}

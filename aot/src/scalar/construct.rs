@@ -58,6 +58,9 @@ impl Constructors {
         }
         let private = |r: usize| r >= f.arity && defs[r] == 1 && uses[r] == 1;
         let mut last = vec![None; f.registers];
+        // A conversion can force the argument packer to copy the prototype
+        // marker. Track only a literal undefined within this basic block.
+        let mut undefined = vec![false; f.registers];
         let mut start = 0;
         for b in &f.blocks {
             let pc = b.pc;
@@ -81,17 +84,8 @@ impl Constructors {
                     if marker < start || fields.len() + 1 != c >> 16 {
                         return None;
                     }
-                    // Only the literal undefined marker means sealed storage.
                     // Null and class prototypes have observable identity.
-                    let V {
-                        opcode: 0,
-                        b: literal,
-                        ..
-                    } = f.blocks[marker].operation
-                    else {
-                        return None;
-                    };
-                    if !matches!(program.constants[literal], Constant::Undefined) {
+                    if !undefined[base] {
                         return None;
                     }
                     let offsets = FixedLayout::offsets(fields).ok()?;
@@ -121,7 +115,9 @@ impl Constructors {
                     Some((marker, stores))
                 };
                 if let Some((marker, stores)) = build() {
-                    if private(base) {
+                    // Only elide the original direct literal load. A copied
+                    // marker can have a shared source, which must stay live.
+                    if private(base) && matches!(f.blocks[marker].operation, V { opcode: 0, .. }) {
                         result.markers.insert(marker);
                     }
                     if join.get(pc + 1) == Some(&false) && matches!(f.blocks.get(pc + 1).map(|b| b.operation),
@@ -131,7 +127,15 @@ impl Constructors {
                     result.sites.insert(pc, stores);
                 }
             }
+            // Read the old fact before updating any destination. A target
+            // of a branch or catch may have a different incoming prototype.
+            let marker = match b.operation {
+                V { opcode: 0, b, .. } => matches!(program.constants.get(b), Some(Constant::Undefined)),
+                V { opcode: 3, b, .. } => undefined[b] && last[b].is_some_and(|at| at >= start),
+                _ => false,
+            };
             for r in writes(b.operation).into_iter().flatten() {
+                undefined[r] = marker;
                 last[r] = Some(pc);
             }
         }
@@ -226,5 +230,54 @@ init_{pc}:"
         }
         writeln!(out, "  br label %{next}").unwrap();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Block;
+    use Operation::{Branch, Return, Value};
+
+    #[test]
+    fn scalar_constructor_marker_needs_an_unbroken_undefined_copy() {
+        let undefined = Value { opcode: 0, a: 2, b: 0, c: 0 };
+        let null = Value { opcode: 0, a: 2, b: 1, c: 0 };
+        let unknown = Value { opcode: 3, a: 2, b: 1, c: 0 };
+        let copy = Value { opcode: 3, a: 3, b: 2, c: 0 };
+        let native = |mut ops: Vec<Operation>| {
+            ops.extend([
+                Value { opcode: 0, a: 4, b: 2, c: 0 },
+                Value { opcode: 72, a: 5, b: 3, c: (2 << 16) | 3 },
+                Return { register: 5 },
+            ]);
+            let function = Function {
+                name: "marker".into(), registers: 6, arity: 2, captures: 0,
+                verified_tags: vec![Some(2), None, None, None, Some(2), None],
+                suspensions: vec![], releases: vec![], bindings: Default::default(),
+                is_async: false, is_generator: false, receives_this: false,
+                rest_index: None, modern_values: true, handlers: vec![],
+                blocks: ops.into_iter().enumerate()
+                    .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
+            };
+            let program = Program {
+                abi_version: uvm_runtime::aot::TYPED_ABI_VERSION,
+                fingerprint: 0,
+                constants: vec![
+                    Constant::Undefined, Constant::Null, Constant::Bool(true),
+                    Constant::RecordLayout(vec![("flag".into(), 12)], 0),
+                ],
+                functions: vec![function],
+            };
+            let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+            ir.contains("call ptr @uvm_aot_alloc_scalar(")
+        };
+        assert!(native(vec![undefined, copy]));
+        assert!(native(vec![undefined, copy, null])); // the copied value survives
+        assert!(!native(vec![null, copy]));
+        assert!(!native(vec![undefined, unknown, copy]));
+        assert!(!native(vec![undefined, copy, Value { opcode: 3, a: 3, b: 1, c: 0 }]));
+        assert!(!native(vec![null, Branch { register: 0, when_false: 3 }, undefined, copy]));
+        assert!(!native(vec![null, copy, Branch { register: 0, when_false: 5 }, undefined, copy]));
     }
 }
