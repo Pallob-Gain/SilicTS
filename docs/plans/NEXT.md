@@ -10,6 +10,15 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev
 
+### Integration and physical checks on 2026-12-17
+
+The latest measured source is `d897a368e` on local `dev`. See the [paired device results](uvm40-board-check.md) for exact targets, comparison commits, performance flags and memory evidence. Keep the standard ESP-IDF allocator. Do not enable receiver borrowing or change the default await placement based on these measurements.
+
+1. Reproduce the outstanding eight-entry table and raw JSON regressions against `1ff19cc4e` with identical firmware flags. Use separate cold and warm timings. For the eight-entry cases, measure table construction and first iterator registration separately from successive entries. For the raw JSON cases, separate string allocation and copying from validation, and inspect linked code placement. The same input sizes use different paths for a four-byte inline string and longer heap strings. Preserve duplicate keys, order, error positions, exact quotas and fresh identities.
+2. Reuse the recorded async controls to isolate mixed-frame cleanup, entry work and scheduler costs. Preserve cancellation checks, pending job order, completion identity, rejection and genuine suspension. The IRAM trial is evidence for this benchmark only. It lacks application-specific reserve and workload approval.
+3. Continue the native mixed-record, escaping-store, list/cursor loop, iterator, JSON and collector work in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10). Current partial paths retain checked fallback. Prove cycles impossible before omitting tracing. Class prototypes and closures that capture their own callback cell need special care.
+4. The full host test invocation and failure isolation are recorded in the device results. Keep fixes local. Re-run affected checks on later changes. A new source revision requires fresh ownership preparation, image verification and a new paired session. Preserve historical freezes. Do not reuse the trial receipt or relax a threshold. The original NG10 application and reference matrix is still open.
+
 ### Implementation batch on 2026-12-16
 
 The current source targets [UVM40](../spec/package-v40.md), magic `UVMe`, and typed AOT ABI 10. Rebuild the simulator, package, AOT and firmware together. Older wire payloads are rejected by production readers. Local historical unit fixtures and benchmark controls are separate. Use the ESP-IDF system heap. The ES3C28P was last reported on COM46.

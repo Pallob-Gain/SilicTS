@@ -4450,3 +4450,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - The 1ff19cc4e async control profile spent about 8,430 cycles per sampled release. In the linked Xtensa image each set bit walked through a software population count. Shift the mask at each successive position, skip empty slots and preserve forwarding and low-to-high release order. Normal sparse last-use masks are unchanged.
 - All 25 selected suspension, forwarding and await tests passed with profiling enabled. Instrumented phase costs are diagnostic only. Board timing on the new loop is still needed.
+
+### ES3C28P integration checks (2026-12-17)
+
+- Both 20-image sets were verified before the respective board sessions. Each session passed its control checks, captured all probes and workloads, and restored Display. The latest candidate `d897a368e` measured 0.3701 main, 0.5606 extended and 1.0067 async against the archived control. Only four of 38 stage checks passed. Keep D7 borrowing disabled.
+- Recorded the [measurement details](uvm40-board-check.md), including firmware plus assets, memory, helper text, the single full host invocation and focused reruns. Updated the roadmap and restart notes to distinguish implemented paths from outstanding work. No thresholds were changed.

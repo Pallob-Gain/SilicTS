@@ -32,6 +32,19 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 ## Execution order from 2026-12-14: NG1 to NG10
 
+### UVM40 verification checkpoint on 2026-12-17
+
+[Device results and open gates](uvm40-board-check.md) supersede the implementation-only status below. Production reads UVM40 with AOT ABI 10. NG1 remains the accepted starting point, NG2 retains the ESP-IDF heap and NG3–NG10 still have open measurements or implementation work.
+
+| Stage | Verified in this batch | Outstanding |
+|---|---|---|
+| NG3–NG5 | Clock and string lowering, direct list and byte windows, and linked helper counts. Flash and IRAM await images ran on the board. | Keep exact checkpoints and PC reporting. String concatenation, the cold async cost, full application placement evidence and remaining dynamic string tables still need work. |
+| NG6 | Scalar field paths, inheritance and class identity checks, and the escaping fixture have host coverage. The board measures both local and escaping records. | Escaping fields, reference-bearing records and captures still use managed storage in some paths. Broaden direct typed calls and prove lifetimes before moving additional records onto the stack. |
+| NG7 | Numeric list lanes, compact table growth and direct cursor paths ran with mutation, quota and alias checks. | The first few insertions and public cursor setup remain expensive. Recover the eight-entry times. Improve array indexing, mapping and ordered iteration against their cycle limits. |
+| NG8 | Per-site scalar continuation eligibility, immediate repeat and mixed-frame cleanup passed the focused tests. | Some suspended frames and iterator jobs still materialize through managed storage. Finish native states for proved cases and measure entry, resume, error and close paths. |
+| NG9 | Ordered generated readers include optional scalars. Projection and complete validation are independently checked. | General and nested schemas still need fallback. Trace untyped payload regressions and reduce copies while retaining UTF-16 accounting. |
+| NG10 | Shadow counts, ASan, mutation checks, linked symbols, panic attribution, ownership probes and Display restore were checked. | The combined performance gate withheld device approval. Broader ownership elimination, cycle proofs, code-size reduction, reference builds and offline application comparisons remain open. Keep production D7 off. |
+
 ### UVM39 default decision
 
 The user approved activating UVM39 before the original wave 3 switch. Rebuild older packages from source. This supersedes the opt-in preview and separate SDK requirements below. The cutover is independent of performance acceptance. Complete the remaining numeric reference matrix, editor integration, migration of old source fixtures and independent verifier checks as applicable. Keep the combined wave 2 hardware comparison, the later numeric board comparisons and the full NG10 suite as separate gates.
