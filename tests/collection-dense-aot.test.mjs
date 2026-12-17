@@ -157,6 +157,54 @@ test('private table parameters use native rows only across closed, unmodified ca
 		assert.match(ir, /%cw_\d+_1 = load i32/);
 	}));
 
+test('public cursor coalescing keeps the integer sum native and advances exactly once', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function sum(count: int, mutate: boolean) {
+		const map = new Map<int, int>();
+		map.set(2147483647, 1);
+		map.set(1, 2);
+		map.set(5, 3);
+		const keys = map.keys();
+		const alias = keys;
+		let total: int = 0;
+		for (let i = 0; i < count; i++) {
+			total += keys.next().value ?? 7;
+			if (mutate && i === 0) {
+				map.delete(1);
+				map.set(9, 4);
+			}
+		}
+		console.log(total, alias.next().value, keys.next().done);
+	}
+	sum(0, false);
+	sum(2, false);
+	sum(2, true);
+	sum(5, true);
+	function nullable(set: Set<int | undefined>, count: int) {
+		const values = set.values();
+		let total: int = 0;
+		for (let i = 0; i < count; i++) total += values.next().value ?? 4;
+		console.log(total, values.next().done);
+	}
+	const set = new Set<int | undefined>();
+	set.add(undefined);
+	set.add(11);
+	nullable(set, 3);
+	`, ['0 2147483647 false', '-2147483648 5 true', '-2147483644 9 true', '-2147483621 undefined true', '19 true'], ir => {
+		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\(/);
+		const steps = [...ir.matchAll(/call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 214, i32 \d+, i32 262,/g)];
+		assert.equal(steps.length, 2);
+		for (const step of steps) {
+			const body = ir.slice(step.index, ir.indexOf('\n}', step.index));
+			const add = body.indexOf(' = add i32 %left_');
+			assert.ok(add > 0);
+			assert.match(body.slice(0, add), /@uvm_aot_unbox\([^\n]+ cold/);
+			assert.doesNotMatch(body.slice(0, add), /@uvm_aot_(?:tag_test|condition|primitive_scalar|move)\(/);
+		}
+		assert.match(ir, /call i32 @uvm_aot_cursor_done\(/);
+	}));
+
 test('wide cursor sums retain full precision and large literal trip counts survive lowering', {
 	timeout: 360000,
 }, t => compareTyped(t, `

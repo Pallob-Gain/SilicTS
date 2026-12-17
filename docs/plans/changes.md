@@ -4348,3 +4348,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Collapse bounded, already-proven reference choices into LLVM selects of caller slot numbers. Preserve scratch reservations, return PCs, branch-specific instruction counts, retries and the fallback for effects or conflicting aliases.
 - All 19 focused Rust ownership checks and 14 selected interpreter and native comparisons passed, including shared suffixes, binary64 field loads and UTF-16 lengths.
+
+### Public iterator projection (2026-12-17)
+
+- Recognize a checked scalar cursor read with an exact nullish default. Advance once, retain the actual mismatched value for error handling and leave mutation, aliases, exhaustion and quota checks observable.
+- Three focused interpreter and AOT comparisons and a Rust quota and mixed-key test passed. All 12 ES3C28P fixed-image inputs generated. The extended benchmark emits native i32 addition after its checked key step. Board timing remains separate.

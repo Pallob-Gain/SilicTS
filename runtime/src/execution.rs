@@ -1625,7 +1625,6 @@ impl Machine<'_> {
         out: &mut u64,
     ) -> i32 {
         // Keep the original BUFFER_OP and VALUE_OP collection points.
-        // Neither scalar producer can grow retained storage.
         #[cfg(feature = "profiling")]
         let sample = if OPCODE == 54 { self.native.profiler.buffer_reads.begin(3) } else { None };
         let a = if matches!(OPCODE, 54 | 55) { self.gc_operand(a) } else { a };
@@ -1634,6 +1633,14 @@ impl Machine<'_> {
         let mut compute = || -> Result<Value> {
             if OPCODE == 73 {
                 return self.checked_field(b, c, None);
+            }
+            // Advancing is observable, including on a nullish or mismatched
+            // result. Use the very same quota checks and single cursor step
+            // as the ordinary read. commit_scalar retains the original value
+            // in the frame for the present arm's checked conversion.
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+            if OPCODE == 55 && b == 214 && c >> 16 == 1 {
+                return self.collection_value::<214>(c & 0xffff, 0);
             }
             let slots = &self.registers;
             match OPCODE {
@@ -2178,9 +2185,16 @@ impl Machine<'_> {
     fn read_collection<const OP: usize>(
         &mut self, destination: usize, source: usize, key: usize,
     ) -> Result<()> {
+        let value = self.collection_value::<OP>(source, key)?;
+        self.assign(destination, value)
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    fn collection_value<const OP: usize>(&mut self, source: usize, key: usize) -> Result<Value> {
         let owner = register(&self.registers, source)?;
-        let value = if matches!(OP, 161 | 163 | 169) {
-            collections::lookup::<OP>(owner, register(&self.registers, key)?)?
+        if matches!(OP, 161 | 163 | 169) {
+            collections::lookup::<OP>(owner, register(&self.registers, key)?)
         } else {
             // A numeric table step or an existing container alias adds no
             // retained bytes. Check the combined bound before advancing. Any
@@ -2190,7 +2204,7 @@ impl Machine<'_> {
                 let bound = self.native.retained_storage_bound(&mut self.retained_storage);
                 if active.saturating_add(bound) <= MAX_STRING_STORAGE_BYTES {
                     if let Some(item) = collections::scalar_cursor::<OP>(owner) {
-                        return self.assign(destination, item);
+                        return Ok(item);
                     }
                 }
             }
@@ -2201,9 +2215,8 @@ impl Machine<'_> {
             } else {
                 0
             };
-            self.native.values.cursor::<OP>(owner, other)?
-        };
-        self.assign(destination, value)
+            self.native.values.cursor::<OP>(owner, other)
+        }
     }
 
     fn value_operation(
@@ -4221,6 +4234,43 @@ mod accounting_tests {
             m.assign(1, Value::Number(9.)).unwrap();
             m.build_collection::<168>(3, 0).unwrap();
             assert!(m.retained_storage.is_none());
+        });
+    }
+
+    #[test]
+    fn public_word_cursor_observes_mutation_mismatch_and_quota_before_advancing() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let key = Value::Primitive(6, primitives::Bits(7));
+            let text = Value::String("next".into());
+            m.build_collection::<160>(0, 0).unwrap();
+            m.assign(1, key.clone()).unwrap();
+            m.assign(2, Value::Bool(true)).unwrap();
+            m.build_collection::<162>(4, 0).unwrap();
+            m.assign(1, Value::Number(1.0)).unwrap(); // keys()
+            m.build_collection::<173>(3, 0).unwrap();
+            let mut bits = 0;
+            let step = |m: &mut Machine<'_>, bits: &mut u64|
+                m.produce_scalar::<55>(4, 214, (1 << 16) | 3, 6 | aot::SCALAR_OPTIONAL, bits);
+            assert_eq!(step(m, &mut bits), OK);
+            assert_eq!(bits, 7);
+            assert_eq!(m.registers[4], Some(key));
+
+            // A key of another width upgrades compact storage. At quota,
+            // copying its text must fail without consuming the entry.
+            m.assign(1, text.clone()).unwrap();
+            m.build_collection::<162>(4, 0).unwrap();
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes()
+                - m.invocation.register_strings;
+            assert!(m.collection_value::<214>(3, 0).unwrap_err().contains("storage"));
+            *m.live_strings = 0;
+            assert_eq!(step(m, &mut bits), aot::SCALAR_MISMATCH);
+            assert_eq!(m.registers[4], Some(text));
+            assert_eq!(bits, 7);
+            assert_eq!(step(m, &mut bits), aot::SCALAR_NULLISH);
+            assert_eq!(m.registers[4], Some(Value::Undefined));
+            m.read_collection::<215>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(true)));
         });
     }
 

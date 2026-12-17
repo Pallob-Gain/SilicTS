@@ -46,7 +46,7 @@ fn guarded_index_read(opcode: u8, b: usize) -> bool {
 }
 
 fn optional_index_read(opcode: u8, b: usize) -> bool {
-    opcode == 83 || (opcode == 55 && matches!(b, 161 | 226..=235))
+    opcode == 83 || (opcode == 55 && matches!(b, 161 | 214 | 226..=235))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1723,6 +1723,13 @@ struct OptionalRead {
     source: usize,
     destination: usize,
     tag: usize,
+    // Staged cursor projections copy each branch into a common slot.
+    staged: bool,
+}
+
+impl OptionalRead {
+    fn unbox(self) -> usize { if self.staged { 6 } else { 5 } }
+    fn last(self) -> usize { if self.staged { 7 } else { 5 } }
 }
 
 type OptionalReads = BTreeMap<usize, OptionalRead>;
@@ -2275,9 +2282,34 @@ impl Analysis {
             let pc = span[0].pc;
             let Operation::Value { opcode: 68, a: flag, b: source, c: 48 } = span[1].operation else { continue };
             let Operation::Value { opcode: 0, a: destination, b: literal, .. } = span[3].operation else { continue };
+            if let Operation::Value { opcode: 55, a, b: 214, c } = span[0].operation {
+                if !function.bindings.machine_numbers || source != a || c >> 16 != 1 { continue; }
+                // A public next().value ?? literal may have separate arm
+                // temporaries. Keep both copies and the original join. Only
+                // the private tag test and exact UNBOX are replaceable.
+                if let Operation::Value { opcode: 3, a: join, b, c: 0 } = span[4].operation {
+                    let Some(arm) = function.blocks.get(pc+6..pc+8) else { continue };
+                    let Operation::Value { opcode: 70, a: value, b: input, c: tag @ (1 | 2 | 6..=14) } =
+                        arm[0].operation else { continue };
+                    let mut slots = [source, flag, destination, value, join];
+                    slots.sort_unstable();
+                    if slots[0] < function.arity || slots.windows(2).any(|s| s[0] == s[1])
+                        || b != destination || input != source
+                        || span[2].operation != (Operation::Branch { register: flag, when_false: pc + 6 })
+                        || span[5].operation != (Operation::Jump { target: pc + 8 })
+                        || arm[1].operation != (Operation::Value { opcode: 3, a: join, b: value, c: 0 })
+                        || targets[pc+1..=pc+7] != [0, 0, 0, 0, 0, 1, 0]
+                        || live.needs(pc + 8, source) || live.needs(pc + 8, flag)
+                        || constant_kind(program.constants.get(literal)) != rep_kind(tag)
+                        || [destination, value, join].iter().any(|&r| verified_kind(function, r) != Some(rep_kind(tag)))
+                    { continue; }
+                    reads.insert(pc, OptionalRead { source, destination: value, tag, staged: true });
+                    continue;
+                }
+            }
             let Operation::Value { opcode: 70, a, b, c: tag @ (1 | 2 | 6..=14) } = span[5].operation else { continue };
             if tag >= 6 && (!function.bindings.machine_numbers ||
-                !matches!(span[0].operation, Operation::Value { opcode: 55, b: 161 | 226..=235, .. }))
+                !matches!(span[0].operation, Operation::Value { opcode: 55, b: 161 | 214 | 226..=235, .. }))
             { continue; }
             if source == flag || source == destination || flag == destination
                 || a != destination || b != source || source < function.arity
@@ -2297,7 +2329,7 @@ impl Analysis {
                 _ => false,
             };
             if supported {
-                reads.insert(pc, OptionalRead { source, destination, tag });
+                reads.insert(pc, OptionalRead { source, destination, tag, staged: false });
             }
         }
         if reads.is_empty() {
@@ -2311,7 +2343,7 @@ impl Analysis {
                 let Operation::Value { a: flag, .. } = function.blocks[pc + 1].operation else { unreachable!() };
                 // The emitter replaces this placeholder with the producer flag.
                 fast.blocks[pc + 1].operation = Operation::KnownTagTest { destination: flag, result: false };
-                fast.blocks[pc + 5].operation = Operation::Value {
+                fast.blocks[pc + read.unbox()].operation = Operation::Value {
                     opcode: 3, a: read.destination, b: read.source, c: 0,
                 };
             }
@@ -2320,12 +2352,12 @@ impl Analysis {
             let before = reads.len();
             reads.retain(|&pc, read| {
                 let exact = (analysis.property_reads[pc] || analysis.buffer_reads[pc])
-                    && !analysis.pure[pc] && analysis.pure[pc + 1..=pc + 5].iter().all(|&p| p)
+                    && !analysis.pure[pc] && analysis.pure[pc + 1..=pc + read.last()].iter().all(|&p| p)
                     && analysis.kinds[read.source] == rep_kind(read.tag)
                     && analysis.kinds[read.destination] == rep_kind(read.tag);
                 if !exact {
                     fast.blocks[pc + 1].operation = function.blocks[pc + 1].operation;
-                    fast.blocks[pc + 5].operation = function.blocks[pc + 5].operation;
+                    fast.blocks[pc + read.unbox()].operation = function.blocks[pc + read.unbox()].operation;
                 }
                 exact
             });
@@ -2389,7 +2421,7 @@ impl Analysis {
             })
             || self.optional_reads.iter().any(|(&pc, d)| {
                 !(analysis.property_reads[pc] || analysis.buffer_reads[pc]) || analysis.pure[pc]
-                    || !analysis.pure[pc + 1..=pc + 5].iter().all(|&p| p)
+                    || !analysis.pure[pc + 1..=pc + d.last()].iter().all(|&p| p)
                     || analysis.kinds[d.destination] != rep_kind(d.tag)
                     || analysis.kinds[d.source] != rep_kind(d.tag)
             })
@@ -2447,7 +2479,7 @@ impl Analysis {
             {
                 continue;
             }
-            evidence.defaults.insert(pc, OptionalRead { source, destination, tag });
+            evidence.defaults.insert(pc, OptionalRead { source, destination, tag, staged: false });
         }
         if evidence.defaults.is_empty() { return None; }
         let mut analysis = Self::analyze(program, function, kernels, &OptionalReads::new(), evidence)?;
@@ -3489,7 +3521,7 @@ fn producer_status(out: &mut String, pc: usize, status: &str, allow_mixed: bool,
 /// status 5 chooses the literal. Status 4 must trap at the present arm's
 /// UNBOX after the two original test/branch charges and any checkpoint.
 fn optional_arm(out: &mut String, pc: usize, read: OptionalRead) {
-    let OptionalRead { source, destination, tag } = read;
+    let OptionalRead { source, destination, tag, .. } = read;
     writeln!(out, "  %optional_check_{pc} = load i32, ptr %optional_status\n  %invalid_{pc} = icmp eq i32 %optional_check_{pc}, 4\n  br i1 %invalid_{pc}, label %optional_trap_{pc}, label %optional_present_{pc}, !prof !4\noptional_trap_{pc}:\n  ; silicts-pc {pc}\n  store i32 {pc}, ptr %position_pc, !alias.scope !2\n  %optional_pending_{pc} = load i32, ptr %pending\n  %optional_charge_{pc} = add i32 %optional_pending_{pc}, 1\n  store i32 %optional_charge_{pc}, ptr %pending\n  %optional_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {destination}, i32 {source}, i32 {tag}) cold\n  store i32 %optional_error_{pc}, ptr %exit_status\n  br label %exit\noptional_present_{pc}:").unwrap();
 }
 
@@ -4197,7 +4229,8 @@ pub(super) fn emit(
             if single && start == 0 {
                 let _ = aliases::terminal(out, program, function, analysis, &sites, &mut alias_budget);
             }
-            if let Some(read) = start.checked_sub(5).and_then(|pc| analysis.optional_reads.get(&pc)) {
+            if let Some(read) = [5, 6].into_iter().find_map(|offset|
+                analysis.optional_reads.get(&start.checked_sub(offset)?).filter(|r| r.unbox() == offset)) {
                 optional_arm(out, start, *read);
             }
             let count = match function.blocks[start].operation {
@@ -4222,7 +4255,7 @@ pub(super) fn emit(
                 if let Some(d) = block.pc.checked_sub(4).and_then(|pc| analysis.checked_defaults.get(&pc)) {
                     let pc = block.pc;
                     debug_assert_eq!(pc, start);
-                    let OptionalRead { source, destination, tag } = *d;
+                    let OptionalRead { source, destination, tag, .. } = *d;
                     writeln!(out, "  ; silicts-pc {pc}").unwrap();
                     load_input(out, [inputs; 2], source, destination, rep_kind(tag), &format!("arg_{pc}"), Some(&format!("arg_trap_{pc}")));
                     writeln!(out, "  store i1 true, ptr %dirty_{destination}\n  br label %arg_ok_{pc}\narg_trap_{pc}:\n  store i32 {pc}, ptr %position_pc, !alias.scope !2\n  %arg_pending_{pc} = load i32, ptr %pending\n  %arg_charged_{pc} = add i32 %arg_pending_{pc}, 1\n  store i32 %arg_charged_{pc}, ptr %pending\n  %arg_error_{pc} = call i32 @uvm_aot_unbox(ptr %ctx, i32 {destination}, i32 {source}, i32 {tag}) cold\n  store i32 %arg_error_{pc}, ptr %exit_status\n  br label %exit\narg_ok_{pc}:").unwrap();
