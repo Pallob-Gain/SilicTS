@@ -327,6 +327,14 @@ The per-turn microtask FIFO stores only the kinds of consecutive ready
 jobs. The owner queues retain the actual roots. A pending adoption or an
 unordered or saturated clock boundary requires stable key selection.
 
+Ready-await mode 5 uses the same scheduler checks as discard mode 2.
+It can omit a cleanup scan only when dataflow excludes roots from the
+drop set and the overwritten destination, and register strings are clear.
+A first suspension or scheduler decline still spills through mode 0.
+Only mode 4 permits scalar-only cross-site admission. Fixed suspension
+records may shift and merge adjacent masks in ascending slot order.
+The package retains aligned logical masks.
+
 ### Linked widget prefix
 
 After host verification, the emitter supplies the immutable widget bytes

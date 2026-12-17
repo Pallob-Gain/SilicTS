@@ -936,7 +936,7 @@ impl Machine<'_> {
     #[inline(always)]
     pub(super) fn await_repeat_fast(&mut self, destination: usize, operand: usize, mode: usize) -> bool {
         let next = self.failure_pc() + 1;
-        if !matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_REPEAT)
+        if !matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_KEEP_ROOTS | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_REPEAT)
             || self.compiled.is_none() || self.budget != 0 || self.turn_jobs == 0
             || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty()
             || (self.resume != next && (mode != aot::AWAIT_READY_SCALAR_FRAME || self.resume == 0))
@@ -1021,7 +1021,7 @@ impl Machine<'_> {
         }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
-        let value = if matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME) {
+        let value = if matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_KEEP_ROOTS | aot::AWAIT_READY_SCALAR_FRAME) {
             if self.compiled.is_none() || self.budget != 0 {
                 #[cfg(feature = "profiling")]
                 scheduler.await_profile.record(AwaitOutcome::Budget);
@@ -1047,6 +1047,15 @@ impl Machine<'_> {
             }
             if !consumed && !scheduler.consume_ready_await(None)? {
                 return Ok(false);
+            }
+            // In mixed frames a prior move can leave a stale string
+            // charge. Recompute it on the ordinary path in that case.
+            // The scheduler has admitted exactly one job either way.
+            if mode == aot::AWAIT_READY_KEEP_ROOTS && self.invocation.register_strings == 0 {
+                #[cfg(feature = "profiling")]
+                scheduler.await_profile.record(AwaitOutcome::NewSite);
+                self.resume = pc + 1;
+                return self.continue_await(pc);
             }
             // A new site still needs full suspension cleanup. The result
             // is dead and the scalar operand may exist only in LLVM.
@@ -1181,7 +1190,8 @@ impl Machine<'_> {
             match self.resume_ready_await(a, b, c) {
                 Ok(true) => return OK,
                 Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_DISCARD
-                    | aot::AWAIT_READY_REPEAT | aot::AWAIT_READY_SCALAR_FRAME) => return aot::SCALAR_DECLINED,
+                    | aot::AWAIT_READY_REPEAT | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS)
+                    => return aot::SCALAR_DECLINED,
                 Ok(false) => self.retained_storage = None,
                 Err(error) => return self.trap(error),
             }
@@ -1840,7 +1850,8 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
             if uvm_aot_tick(ctx, 0, pc) != OK { return TRAP; }
             let frame = &mut *ctx.cast::<Machine<'_>>();
             let next = pc as usize + 1;
-            if frame.await_repeat_fast(next, 0, AWAIT_READY_DISCARD)
+            if frame.await_repeat_fast(next, 0, AWAIT_READY_KEEP_ROOTS)
+                || frame.await_repeat_fast(next, 0, AWAIT_READY_DISCARD)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_REPEAT)
                 || !frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME)
                 || frame.resume != next || frame.failure_pc() != next
@@ -1877,6 +1888,55 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         assert_eq!(count("repeat-general"), 1);
     }
     assert!(native.asynchronous.tasks.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_await_requires_first_spill_and_keeps_the_live_owner_across_sites() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 2, 0, 0), instruction(42, 2, 0, 0), instruction(16, 1, 0, 0),
+    ], 3);
+    f.is_async = true;
+    f.modern_values = true;
+    f.arity = 2;
+    f.suspension_masks = vec![
+        aot::SuspendMask { pc: 0, first: 0, dead: 4 },
+        aot::SuspendMask { pc: 1, first: 0, dead: 4 },
+    ].into_boxed_slice();
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let ready = AWAIT_READY_KEEP_ROOTS as u32;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 2, 0, ready) != SCALAR_DECLINED {
+                return TRAP;
+            }
+            return uvm_aot_await(ctx, 2, 0, 0);
+        }
+        if uvm_aot_tick(ctx, 0, 1) != OK || uvm_aot_await(ctx, 2, 0, ready) != OK {
+            return TRAP;
+        }
+        let frame = &*ctx.cast::<Machine<'_>>();
+        if frame.resume != 2 || frame.failure_pc() != 2
+            || !matches!(frame.registers[2], Some(Value::Bool(true))) { return TRAP; }
+        uvm_aot_return(ctx, 1)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    let owner = native.values.new_array(Vec::new(), 0).unwrap();
+    execute_arguments(&package.functions, 0, &[Value::Bool(true), owner.clone()],
+        &[], &[], &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native,
+        &package.assets, Some(&abi)).unwrap();
+    let completion = native.asynchronous.tasks[0].completion.clone();
+    let before = native.asynchronous.allocations;
+    poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+    assert_eq!(native.asynchronous.allocations - before, 1);
+    assert!(native.asynchronous.tasks.is_empty());
+    assert!(matches!(async_state::settlement(&completion),
+        async_state::Settlement::Fulfilled(value) if value == owner));
 }
 
 #[cfg(test)]
@@ -2049,6 +2109,60 @@ fn finally_quota_failure_after_a_successful_job_keeps_the_owner_position() {
     assert!(matches!(err.error, ExecutionError::Trap(ref message) if message.contains("live promise limit")));
     assert_eq!((err.function.as_str(), err.pc), ("test", 0));
     assert_eq!(native.asynchronous.depth, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_resumes_share_empty_storage_across_completion_and_throw() {
+    use crate::tests::{function, instruction};
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 20);
+    f.is_async = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let m = &*ctx.cast::<Machine<'_>>();
+        if m.resume_pc() != 1 || m.registers.iter().flatten().count() != 2
+            || m.invocation.register_strings != 4 { return TRAP; }
+        SEEN.with(|seen| seen.borrow_mut().push(m.registers.as_ptr() as usize));
+        if matches!(m.registers[1], Some(Value::Bool(false))) {
+            uvm_aot_throw(ctx, 1)
+        } else { uvm_aot_return(ctx, 1) }
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut scratch = EntryScratch::default();
+    let spare = Vec::<Option<Value>>::with_capacity(24);
+    let address = spare.as_ptr() as usize;
+    scratch.save(spare.into(), Vec::new());
+    let mut native = NativeState::default();
+    let scheduler = &mut native.asynchronous;
+    let mut results = Vec::new();
+    for (i, result) in [false, true].into_iter().enumerate() {
+        let mut values = vec![None; 20];
+        values[1] = Some(Value::String("old".into()));
+        values[10 + i] = Some(Value::String("live".into()));
+        let completion = scheduler.promise().unwrap();
+        completion.borrow_mut().mark_handled();
+        results.push(completion.clone());
+        let waiting = scheduler.settled_promise(Value::Bool(result), false).unwrap();
+        let (registered_order, ready_order) = scheduler.register_wait(&waiting);
+        scheduler.enqueue_await(async_state::Task {
+            function: 0, pc: 1, await_pc: 0, destination: 1, completion,
+            registers: async_state::SavedRegisters::suspend(values, true, 7),
+            waiting: Some(waiting), registered_order, ready_order,
+        }, None);
+    }
+    poll_with_scratch(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
+        &mut native, Some(&abi), &mut scratch).unwrap();
+    assert_eq!(SEEN.with(|seen| seen.take()), [address, address]);
+    let spare = &scratch.0.as_ref().unwrap().slots;
+    assert!(spare.is_empty());
+    assert_eq!(spare.as_ptr() as usize, address);
+    assert!(matches!(async_state::settlement(&results[0]), async_state::Settlement::Rejected(Value::Bool(false))));
+    assert!(matches!(async_state::settlement(&results[1]), async_state::Settlement::Fulfilled(Value::Bool(true))));
 }
 
 #[cfg(test)]
@@ -2273,8 +2387,9 @@ pub(super) fn poll_with_scratch(
     };
     // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
     let mut ran_timer = false;
-    // Borrow only an existing event/binding allocation. A timer-only owner
-    // still releases its spare at the end of this microtask checkpoint.
+    // Reuse vacant storage across callbacks and sparse task resumptions
+    // in this checkpoint. Only an existing event owner may retain the
+    // capped allocation after the turn.
     let mut job_slots = Vec::new();
     #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
     if let Some(buffers) = _scratch.0.as_mut() {
@@ -2356,6 +2471,7 @@ pub(super) fn poll_with_scratch(
             Some(async_state::Job::Resume(index)) => Some(index),
             _ => None,
         };
+        let recycle_slots;
         let (function, registers, strings, pc, completion, callback) = if let Some(index) = task_index {
             let mut task = native.asynchronous.tasks.remove(index).unwrap();
             #[cfg(feature = "profiling")]
@@ -2384,8 +2500,9 @@ pub(super) fn poll_with_scratch(
                 }
                 _ => unreachable!(),
             };
+            recycle_slots = matches!(&task.registers, async_state::SavedRegisters::Sparse { .. });
             let (registers, strings) = task.registers
-                .resume(write.as_mut_slice())
+                .resume_into(write.as_mut_slice(), &mut job_slots)
                 .map_err(|error| fail(error.into(), task.function, task.await_pc))?;
             (
                 task.function,
@@ -2402,6 +2519,7 @@ pub(super) fn poll_with_scratch(
             let Some((callback, arguments)) = native.asynchronous.take_timer(&mut ran_timer) else {
                 break;
             };
+            recycle_slots = true;
             // Queued events have no caller registers. Retain the existing
             // logical owner frame for depth, diagnostics and async ordering.
             (
@@ -2491,10 +2609,10 @@ pub(super) fn poll_with_scratch(
                 } else if status != SUSPENDED {
                     return Err(fail(crate::typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
                 }
-                // A ready await may already have released the callback root.
-                // Only the initial timer borrowed job_slots, never a resumed task.
-                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-                if task_index.is_none() && matches!(status, OK | THROWN) {
+                // A suspension owns its detached frame. On completion, clear
+                // every root before sharing storage. Leave an undersized spare
+                // intact if the task had to allocate a separate register file.
+                if recycle_slots && job_slots.capacity() == 0 && matches!(status, OK | THROWN) {
                     machine.recycle_job_slots(&mut job_slots);
                 }
                 #[cfg(feature = "profiling")]

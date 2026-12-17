@@ -204,7 +204,7 @@ into the generated registration. These static Rust rows are separate from the
 | Field | Meaning |
 | --- | --- |
 | `pc: u16` | Original instruction index of the await, generator start or yield. |
-| `first: u8` | Zero-based register index divisible by 32. |
+| `first: u8` | Zero-based register index divisible by 32 in logical masks. Fixed native registration can rebase a mask to its first possible release. |
 | `dead: u32` | Bit `i` clears the previous contents of slot `first + i`. |
 
 The builder omits zero masks. Rows are strictly ordered by `(pc, first)`.

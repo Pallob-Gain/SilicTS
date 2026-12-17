@@ -427,6 +427,8 @@ pub struct FixedCatch {
 
 /// Dead managed registers in a 32-slot window at a suspension boundary.
 /// Rows are ordered by (pc, first), derived from both continuation edges.
+/// The verifier uses aligned windows. Fixed emission can shift the start
+/// to the first clear while preserving the exact ordered slot sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SuspendMask {
     pub pc: u16,
@@ -505,14 +507,18 @@ impl FixedFunction {
         let mut i = 0;
         while i < self.suspensions.len() {
             let row = self.suspensions[i];
-            if row.pc as u32 >= self.instructions || row.first % 32 != 0 || row.dead == 0
+            if row.pc as u32 >= self.instructions || row.dead == 0
+                || (row.first % 32 != 0 && row.dead & 1 == 0)
                 || row.first as usize + (32 - row.dead.leading_zeros()) as usize > registers
             {
                 return false;
             }
             if i > 0 {
                 let prev = self.suspensions[i - 1];
-                if row.pc < prev.pc || (row.pc == prev.pc && row.first <= prev.first) {
+                // Shifted rows need not start 32 positions apart. They
+                // must still be disjoint and preserve forward drop order.
+                let end = prev.first as usize + (32 - prev.dead.leading_zeros()) as usize;
+                if row.pc < prev.pc || (row.pc == prev.pc && (row.first as usize) < end) {
                     return false;
                 }
             }
@@ -2542,6 +2548,9 @@ pub const AWAIT_READY_REPEAT: usize = 3;
 /// As DISCARD, with only scalar values in the entire verified frame.
 /// Distinct ready sites can skip releasing slots that cannot own roots.
 pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
+/// As DISCARD, with no managed destination or dead roots at this site.
+/// The rest of the frame may be managed. Keep full scheduler admission.
+pub const AWAIT_READY_KEEP_ROOTS: usize = 5;
 /// Reuse a proven scalar continuation at the same await site.
 /// # Safety
 /// See the module's native execution contract.

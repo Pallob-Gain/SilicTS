@@ -1875,6 +1875,31 @@ fn scalar_await_sites(f: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<bool> 
     scalar
 }
 
+// A mixed activation may keep captured objects live across many
+// suspensions. An immediate bare scalar need not scan the dead mask if
+// none of those slots or the overwritten destination can hold a root.
+// This weaker proof never authorizes cross-site scheduler shortcuts.
+fn clean_await_releases(f: &Function) -> Vec<bool> {
+    if !f.is_async || f.is_generator || f.rest_index.is_some()
+        || f.verified_tags.len() != f.registers || !f.handlers.is_empty()
+        || f.blocks.iter().any(|b| b.catch.is_some())
+    { return Vec::new(); }
+    let Some(entries) = crate::suspension_entries(f, true) else { return Vec::new(); };
+    let mut clean = vec![false; f.blocks.len()];
+    for block in &f.blocks {
+        let Operation::Value { opcode: 42, a, b, .. } = block.operation else { continue };
+        let pc = block.pc;
+        if !verified_kind(f, b).is_some_and(Kind::native)
+            || entries[pc][a / 32] & (1 << (a % 32)) != 0 { continue; }
+        let start = f.suspensions.partition_point(|row| (row.pc as usize) < pc);
+        let rows = &f.suspensions[start..];
+        clean[pc] = rows.first().is_some_and(|row| row.pc as usize == pc)
+            && rows.iter().take_while(|row| row.pc as usize == pc)
+                .all(|row| entries[pc][row.first as usize / 32] & row.dead == 0);
+    }
+    clean
+}
+
 /// On a loop back edge a scalar await can often resume without changing
 /// frames. Restrict the probe to typed, non-catching sites. Other awaits
 /// retain the single normal bridge and its exact exceptional spill set.
@@ -3841,6 +3866,10 @@ pub(super) fn emit(
     } else {
         Vec::new()
     };
+    let clean_releases = if single && analysis.ready_awaits.iter().enumerate().any(|(pc, &mode)|
+        matches!(mode, NATIVE_AWAIT | uvm_runtime::aot::AWAIT_READY_DISCARD)
+            && scalar_sites.get(pc) != Some(&true))
+    { clean_await_releases(function) } else { Vec::new() };
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let arithmetic = arithmetic::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
@@ -4482,6 +4511,8 @@ pub(super) fn emit(
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
             let await_mode = if discard && scalar_sites.get(pc) == Some(&true) {
                 uvm_runtime::aot::AWAIT_READY_SCALAR_FRAME
+            } else if discard && clean_releases.get(pc) == Some(&true) {
+                uvm_runtime::aot::AWAIT_READY_KEEP_ROOTS
             } else { await_mode };
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
@@ -7529,6 +7560,41 @@ mod tests {
     }
 
     #[test]
+    fn mixed_await_skips_only_root_free_dead_sets_including_the_old_result() {
+        use uvm_runtime::aot::SuspendMask;
+        let mut f = function(vec![
+            op(42, 2, 0, 0),
+            Operation::Branch { register: 0, when_false: 3 },
+            op(3, 3, 1, 0),
+            op(42, 2, 0, 0),
+            Operation::Branch { register: 0, when_false: 0 },
+            Operation::Return { register: 1 },
+        ], 4);
+        f.arity = 2;
+        f.is_async = true;
+        f.verified_tags = vec![Some(2), None, None, None];
+        f.suspensions = vec![
+            SuspendMask { pc: 0, first: 0, dead: 12 },
+            SuspendMask { pc: 3, first: 0, dead: 12 },
+        ];
+        // r1 stays live. r3 dies at the second await, so its backedge
+        // cannot contaminate the first site.
+        let check = |f: &Function| {
+            let sites = clean_await_releases(f);
+            (sites[0], sites[3])
+        };
+        assert_eq!(check(&f), (true, false));
+        f.suspensions[1].dead = 4;
+        assert_eq!(check(&f), (false, true));
+        f.blocks[2].operation = op(3, 2, 1, 0);
+        assert_eq!(check(&f), (true, false));
+        f.verified_tags[0] = None;
+        assert_eq!(check(&f), (false, false));
+        f.blocks[2].catch = Some(CatchTarget { block: 3, register: 2 });
+        assert!(clean_await_releases(&f).is_empty());
+    }
+
+    #[test]
     fn immediate_loop_await_scalar_prefix_preserves_the_clock_and_managed_exit() {
         let mut p = guard_program(vec![
             op(49, 0, 0, 0), op(0, 1, 5, 0), op(42, 2, 1, 0),
@@ -7548,10 +7614,12 @@ mod tests {
         assert!(ir.contains("spill_2:"));
         assert!(ir.contains("%await_slow_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 0)"));
         assert!(ir.contains("%flushed_status_4_0"));
-        // An opaque producer before the loop keeps the full release sweep.
+        // The opaque owner remains live at this site. Only dead scalars are skipped.
         p.functions[0].blocks[0].operation = op(35, 0, 7, 0);
         let mixed = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
-        assert!(mixed.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 2)"));
+        assert!(mixed.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 5)"));
+        assert!(mixed.contains("spill_2:"));
+        assert!(mixed.contains("%await_slow_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 0)"));
     }
 
     #[test]

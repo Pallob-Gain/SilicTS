@@ -486,15 +486,26 @@ impl SavedRegisters {
         }
     }
 
+    #[cfg(test)]
     pub fn restore(self) -> Result<Vec<Option<Value>>> {
+        self.restore_into(&mut Vec::new())
+    }
+
+    // Dense frames already own their register storage. Only a sparse
+    // resume may consume a vacant callback allocation. Never grow the
+    // spare or move roots out of a suspended frame before reserving.
+    fn restore_into(self, spare: &mut Vec<Option<Value>>) -> Result<Vec<Option<Value>>> {
         let (len, slots) = match self {
             Self::Dense(registers, _) => return Ok(registers.into_vec()),
             Self::Sparse { last, slots, .. } => (last as usize + 1, slots),
         };
-        let mut registers = Vec::new();
-        registers
-            .try_reserve_exact(len)
-            .map_err(|_| "suspended frame allocation failed")?;
+        let mut registers = if spare.is_empty() && spare.capacity() >= len {
+            std::mem::take(spare)
+        } else {
+            let mut fresh = Vec::new();
+            fresh.try_reserve_exact(len).map_err(|_| "suspended frame allocation failed")?;
+            fresh
+        };
         registers.resize_with(len, || None);
         for slot in slots.into_vec() {
             slot.restore(&mut registers);
@@ -511,9 +522,16 @@ impl SavedRegisters {
 
     // Account for the actual resumed slots, including an old payload
     // overwritten by a catch register or the sent value of a generator.
+    #[cfg(any(test, not(target_os = "espidf"), feature = "generators"))]
     pub fn resume(self, writes: &mut [(usize, Value)]) -> Result<(Vec<Option<Value>>, usize)> {
+        self.resume_into(writes, &mut Vec::new())
+    }
+
+    pub fn resume_into(
+        self, writes: &mut [(usize, Value)], spare: &mut Vec<Option<Value>>,
+    ) -> Result<(Vec<Option<Value>>, usize)> {
         let mut bytes = self.direct_bytes();
-        let mut registers = self.restore()?;
+        let mut registers = self.restore_into(spare)?;
         for (index, value) in writes {
             bytes -= registers[*index].as_ref().map_or(0, Value::string_bytes);
             bytes += value.string_bytes();
@@ -2550,6 +2568,33 @@ mod tests {
             completion,
         };
         assert!(ready_order(&a) < ready_order(&b));
+    }
+
+    #[test]
+    fn sparse_resume_reuses_only_a_fitting_empty_spare_and_keeps_exact_charges() {
+        for (pack, capacity, occupied) in [(true, 32, false), (true, 8, false),
+            (true, 32, true), (false, 32, false)]
+        {
+            let mut spare = Vec::with_capacity(capacity);
+            if occupied { spare.push(Some(Value::Bool(true))); }
+            let address = spare.as_ptr();
+            let mut original = vec![None; 24];
+            original[3] = Some(Value::String("old".into()));
+            original[21] = Some(Value::from(u64::MAX));
+            let saved = SavedRegisters::suspend(original, pack, 3);
+            let (registers, bytes) = saved.resume_into(
+                &mut [(3, Value::String("catch".into()))], &mut spare,
+            ).unwrap();
+            let reused = pack && capacity >= 24 && !occupied;
+            assert_eq!(registers.as_ptr() == address, reused);
+            assert_eq!(spare.capacity() == 0, reused);
+            if occupied { assert_eq!(spare, [Some(Value::Bool(true))]); }
+            assert_eq!(bytes, 5);
+            assert_eq!(registers.len(), 24);
+            assert_eq!(registers[3], Some(Value::String("catch".into())));
+            assert_eq!(registers[21], Some(Value::from(u64::MAX)));
+            assert_eq!(registers.iter().flatten().count(), 2);
+        }
     }
 
     #[test]

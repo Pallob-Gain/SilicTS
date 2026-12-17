@@ -185,6 +185,96 @@ console.log('end');
 		OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET, OP.VALUE_OP]) assert.ok(!ops.includes(op), 'unexpected opcode ' + op);
 });
 
+test('private sibling loops initialize the iterator factory afresh without allocating closures', async t => {
+	const source = `
+async function consume() {
+	const stream = {
+		[Symbol.asyncIterator]() {
+			let i = 0;
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
+				if (i === 2) return { done:true, value:undefined };
+				return { done:false, value:i++ };
+			} };
+		}
+	};
+	for await (const n of stream) console.log('first', n);
+	for await (const n of stream) console.log('second', n);
+}
+await consume();
+`;
+	const ops = await check(t, source);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 2);
+	assert.ok(!ops.includes(OP.CLOSURE));
+	assert.ok(!ops.includes(OP.INVOKE_METHOD));
+	// A non-loop use still observes the source object.
+	const escaped = await check(t, source.replace("for await (const n of stream) console.log('second', n);",
+		"const alias = stream; console.log(alias === stream); for await (const n of alias) console.log('second', n);"));
+	assert.ok(escaped.includes(OP.INVOKE_METHOD));
+});
+
+test('guarded private steps resume exactly once across delayed, ready and peer jobs', async t => {
+	const ops = await check(t, `
+async function consume(offset: i32, delayed: boolean) {
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
+				if (index === 4) return { done:true, value:undefined };
+				if (index === 0 && delayed) await Promise.resolve(5);
+				return { done:false, value:offset + index++ };
+			} };
+		}
+	};
+	for await (const n of stream) {
+		console.log('step', n, index);
+		if (n === offset + 1) Promise.resolve(0).then(() => console.log('peer', index));
+	}
+}
+const first = consume(10, true);
+const second = consume(20, false);
+console.log('start');
+await first;
+await second;
+console.log('finish');
+`);
+	// One site for the original next() and one for its proven scalar arm.
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 2);
+	assert.ok(ops.includes(OP.INVOKE_METHOD));
+	assert.ok(ops.includes(OP.CELL));
+});
+
+test('guarded suspension preserves rejection and never repeats a stateful condition', async t => {
+	const source = `
+async function consume() {
+	let index = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<i32, undefined>> {
+				if (index === 4) return { done:true, value:undefined };
+				if (index === 1) await Promise.reject(new Error('stopped'));
+				return { done:false, value:index++ };
+			} };
+		}
+	};
+	try {
+		for await (const n of stream) console.log('step', n, index);
+	} catch (err) {
+		console.log('error', err.message, index);
+	}
+}
+await consume();
+`;
+	const ops = await check(t, source);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 2);
+	for (const variant of [
+		source.replace('index === 1', 'index++ === 2'),
+		source.replace('index === 4', 'index++ === 4'),
+	]) {
+		const original = await check(t, variant);
+		assert.equal(original.filter(op => op === OP.AWAIT).length, 1);
+	}
+});
+
 test('private next runs numeric locals at their original guard and preserves short-circuit effects', async t => {
 	const ops = await check(t, `
 async function consume() {
@@ -405,7 +495,7 @@ console.log(await task);
 	for (const [, pc] of probes) assert.ok(ir.includes('spill_' + pc + ':'));
 }));
 
-test('a string parameter alone blocks scalar-only cleanup across ready sites',
+test('a dead string parameter needs cleanup once and blocks cross-site scalar admission',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function sum(owner: string) {
 	let total = 0;
@@ -418,7 +508,8 @@ async function sum(owner: string) {
 console.log(await sum("retained"));
 `, ['28'], ir => {
 	assert.doesNotMatch(ir, /%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 4\)/);
-	assert.equal([...ir.matchAll(/%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 2\)/g)].length, 2);
+	const probes = [...ir.matchAll(/%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 (\d+)\)/g)];
+	assert.deepEqual(probes.map(p => p[1]), ['2', '5']);
 }));
 
 test('alternating awaits preserve intervening effects and defer scalar spills until a scheduler decline',
@@ -445,8 +536,8 @@ await work;
 await other;
 console.log('end');
 `, ['start', 'peer 1', 'peer 2', 'step 1', 'sum 276', 'end'], ir => {
-	const probes = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 2\)/g)];
-	assert.equal(probes.length, 2);
+	const probes = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 (\d+)\)/g)];
+	assert.deepEqual(probes.map(p => p[3]), ['5', '2']);
 	for (const probe of probes) {
 		const [, pc, input] = probe;
 		const spill = ir.indexOf('spill_' + pc + ':', probe.index);

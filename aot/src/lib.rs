@@ -774,6 +774,58 @@ mod size_tests {
     }
 
     #[test]
+    fn physical_suspensions_shift_and_merge_only_on_fixed_output() {
+        use uvm_runtime::aot::FixedFunction;
+        let source = vec![
+            SuspendMask { pc: 0, first: 0, dead: 0xc000_0000 },
+            SuspendMask { pc: 0, first: 32, dead: 0b101 },
+            SuspendMask { pc: 1, first: 32, dead: 1 << 31 },
+            SuspendMask { pc: 1, first: 64, dead: 0xffff_ffff },
+            SuspendMask { pc: 2, first: 224, dead: 1 << 31 },
+        ];
+        let compact = compact_suspensions(source.clone());
+        assert_eq!(compact, [
+            SuspendMask { pc: 0, first: 30, dead: 0b10111 },
+            SuspendMask { pc: 1, first: 63, dead: 1 },
+            SuspendMask { pc: 1, first: 64, dead: 0xffff_ffff },
+            SuspendMask { pc: 2, first: 255, dead: 1 },
+        ]);
+        let steps = |rows: &[SuspendMask]| rows.iter().map(|r| 32 - r.dead.leading_zeros()).sum::<u32>();
+        assert_eq!((steps(&source), steps(&compact)), (131, 39));
+        let fixed = FixedFunction {
+            instructions: 3, handlers: &[], catches: &[],
+            suspensions: Box::leak(compact.into_boxed_slice()),
+        };
+        assert!(fixed.valid_suspensions(256));
+        assert!(!fixed.valid_suspensions(255));
+        static OVERLAP: &[SuspendMask] = &[
+            SuspendMask { pc: 0, first: 30, dead: 0b10111 },
+            SuspendMask { pc: 0, first: 32, dead: 1 },
+        ];
+        assert!(!FixedFunction { suspensions: OVERLAP, ..fixed }.valid_suspensions(256));
+    }
+
+    #[test]
+    fn physical_suspensions_keep_exact_drop_order_for_any_pair_of_windows() {
+        let slots = |rows: &[SuspendMask]| rows.iter().flat_map(|r| {
+            (0..32).filter(move |i| r.dead & (1 << i) != 0)
+                .map(move |i| (r.pc, usize::from(r.first) + i))
+        }).collect::<Vec<_>>();
+        for start in 0..32 {
+            for end in 0..32 {
+                let source = vec![
+                    SuspendMask { pc: 1, first: 0, dead: u32::MAX << start },
+                    SuspendMask { pc: 1, first: 32, dead: u32::MAX >> end },
+                    SuspendMask { pc: 2, first: 64, dead: 1 },
+                ];
+                let output = compact_suspensions(source.clone());
+                assert_eq!(slots(&source), slots(&output));
+                assert_eq!(output.len(), if start + end >= 32 { 2 } else { 3 });
+            }
+        }
+    }
+
+    #[test]
     fn physical_suspensions_include_backedges_and_exceptional_writes() {
         use Operation::*;
         let mut f = suspension_fixture(&[
@@ -1495,14 +1547,35 @@ pub fn emit_fixed_registration_with_registries(
 /// identity. This pass can only remove writes of None to already empty slots.
 fn physical_suspensions(function: &ir::Function) -> Vec<uvm_runtime::aot::SuspendMask> {
     let mut rows = function.suspensions.clone();
-    if rows.is_empty() || rows.iter().any(|row| row.pc as usize >= function.blocks.len()) {
+    let Some(entry) = suspension_entries(function, false) else {
         return rows;
+    };
+    rows.retain_mut(|row| {
+        row.dead &= entry[row.pc as usize][row.first as usize / 32];
+        row.dead != 0
+    });
+    rows
+}
+
+// Upper bounds immediately before each instruction. The fixed descriptor
+// needs every possibly populated slot. The immediate continuation only
+// needs to know which slots might hold an owner, including a stale one.
+fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[u32; 8]>> {
+    let rows = &function.suspensions;
+    if rows.is_empty() || function.registers > 256 || rows.iter().any(|row|
+        row.pc as usize >= function.blocks.len() || row.first as usize >= 256 || row.first % 32 != 0)
+    {
+        return None;
     }
     // The verified entry frame contains exactly the arguments, including
     // captures, the receiver and any packed rest argument. Conservatively
     // ignore ownership moves and early releases: they can only empty slots.
     type Slots = [u32; 8];
-    let mark = |slots: &mut Slots, reg: usize| slots[reg / 32] |= 1 << (reg % 32);
+    let mark = |slots: &mut Slots, reg: usize| {
+        if !roots_only || !function.storage_free(reg) {
+            slots[reg / 32] |= 1 << (reg % 32);
+        }
+    };
     let mut entry = vec![[0; 8]; function.blocks.len()];
     for reg in 0..function.arity {
         mark(&mut entry[0], reg);
@@ -1512,7 +1585,7 @@ fn physical_suspensions(function: &ir::Function) -> Vec<uvm_runtime::aot::Suspen
     let mut visits = 1_000_000usize;
     while let Some(pc) = work.pop_front() {
         // Abandon the optional reduction, never publish a partial proof.
-        if visits == 0 { return rows; }
+        if visits == 0 { return None; }
         visits -= 1;
         queued[pc] = false;
         let block = &function.blocks[pc];
@@ -1525,8 +1598,15 @@ fn physical_suspensions(function: &ir::Function) -> Vec<uvm_runtime::aot::Suspen
             }
         }
         // A successful resume writes its destination(s) after the clear.
-        for reg in values::writes(block.operation).into_iter().flatten() {
-            mark(&mut after, reg);
+        // Successful bare-scalar awaits cannot publish an owner. Do not
+        // kill an old destination merely because a new definition is
+        // scalar: LLVM can defer that write until the next spill.
+        if !roots_only || !matches!(block.operation,
+            Operation::Value { opcode: 42, b, .. } if function.storage_free(b))
+        {
+            for reg in values::writes(block.operation).into_iter().flatten() {
+                mark(&mut after, reg);
+            }
         }
         let mut merge = |next: usize, incoming: Slots| {
             let old = entry[next];
@@ -1548,10 +1628,40 @@ fn physical_suspensions(function: &ir::Function) -> Vec<uvm_runtime::aot::Suspen
             merge(catch.block, exceptional);
         }
     }
-    rows.retain_mut(|row| {
-        row.dead &= entry[row.pc as usize][row.first as usize / 32];
-        row.dead != 0
-    });
+    Some(entry)
+}
+
+// Only the final fixed registration uses shifted masks. Retain word-aligned
+// liveness rows for all compiler proofs and spills. The MCU walks each row
+// from bit zero through its last one, so skip leading empty slots here.
+// Join consecutive windows only if doing so adds no empty positions.
+fn compact_suspensions(mut rows: Vec<uvm_runtime::aot::SuspendMask>) -> Vec<uvm_runtime::aot::SuspendMask> {
+    if rows.iter().any(|r| r.dead == 0 || r.first % 32 != 0)
+        || rows.windows(2).any(|p| (p[0].pc, p[0].first) >= (p[1].pc, p[1].first))
+    {
+        // Do not repair malformed metadata before the registration check.
+        return rows;
+    }
+    let mut len = 0;
+    for read in 0..rows.len() {
+        let mut row = rows[read];
+        let skip = row.dead.trailing_zeros();
+        row.first += skip as u8;
+        row.dead >>= skip;
+        if len != 0 {
+            let prev = &mut rows[len - 1];
+            let width = 32 - prev.dead.leading_zeros();
+            if prev.pc == row.pc && u32::from(prev.first) + width == u32::from(row.first)
+                && width <= row.dead.leading_zeros()
+            {
+                prev.dead |= row.dead << width;
+                continue;
+            }
+        }
+        rows[len] = row;
+        len += 1;
+    }
+    rows.truncate(len);
     rows
 }
 
@@ -1737,7 +1847,7 @@ fn emit_fixed_execution(
             writeln!(out, "            uvm_runtime::aot::FixedCatch {{ start: {start}, end: {end}, handler: {handler} }},").unwrap();
         }
         out.push_str("        ], suspensions: &[\n");
-        for row in physical_suspensions(function) {
+        for row in compact_suspensions(physical_suspensions(function)) {
             writeln!(out, "            uvm_runtime::aot::SuspendMask {{ pc: {}, first: {}, dead: {} }},",
                 row.pc, row.first, row.dead).unwrap();
         }

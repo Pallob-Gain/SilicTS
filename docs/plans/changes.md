@@ -32,6 +32,15 @@ Map and Set retain insertion order across compact growth and widening.
 Focused tests cover float bits, live aliases, growth, predicates and cursor
 projection. Board timing is pending.
 
+### Native suspension and resumption
+
+Private streams now admit successive loops with the same proven producer.
+Immediate awaits distinguish a mixed frame with no roots to release from a
+fully scalar frame. The first wait still spills. Generated masks coalesce
+adjacent release windows, and sparse resumes can reuse bounded idle slot
+capacity. Focused tests exercise owner lifetime, decline, effect order and
+mask equivalence. Device latency remains to be measured.
+
 ## 1. Summary
 
 The current work is in the main checkout on `dev`. The local S1a checkpoint is `afa23a52e`. The first S1b checkpoint is `e003d688b`. See [NEXT.md](NEXT.md) for the remaining steps.
