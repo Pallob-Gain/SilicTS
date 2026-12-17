@@ -7,8 +7,8 @@ import ts from 'typescript';
 import {compileSource} from '../compiler/index.mjs';
 import {startHost} from './network-fixtures.mjs';
 const root=resolve('.');
-// Transpile-only evaluation: the SilicTS native numeric casts are identities for in-range host numbers.
-const numericCasts='const u8=v=>v&255,u16=v=>v&65535,u32=v=>v>>>0,usize=v=>v,i32=v=>v|0,i64=v=>v,u64=v=>v,f32=Math.fround; ';
+// Host mocks use in-range values. The i32 alias also truncates JS division in the PCM deadline calculation.
+const numericCasts='const u8=v=>v&255,u16=v=>v&65535,u32=v=>v>>>0,usize=v=>v,i32=v=>v|0,int=i32,i64=v=>v,u64=v=>v,f32=Math.fround; ';
 async function helper(name){
 	const source=await readFile(join(root,'examples/music',name+'.ts'),'utf8');
 	const result=ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}});
@@ -96,7 +96,7 @@ test('compiled Music pipeline preserves overlapping operations and error cleanup
 	const source=`import {writeAll,finishPrefetch,readStationChunk} from '../../examples/music/playback';
 function clock():i64{return Date.now()*1000;}
 function sleep():Promise<void>{return new Promise<void>(resolve=>setTimeout(resolve,1));}
-class Writer {bytes=0;async write(pcm:Buffer):Promise<int>{await sleep();const count=Math.min(2,pcm.length);this.bytes+=count;return count;}}
+class Writer {bytes=0;async write<T extends NativeNumeric=int>(pcm:Buffer, timeoutMs?:T):Promise<int>{await sleep();const count=Math.min(2,pcm.length);this.bytes+=count;return count;}}
 class Reader {index=0;async read(bytes:int,timeout:int):Promise<Buffer>{await sleep();this.index++;if(this.index===1)return Buffer.from([1]);if(this.index===2)return Buffer.from([2,3,4]);return Buffer.alloc(0);}}
 async function normal():Promise<void>{const writer=new Writer();const reader=new Reader();const next=await finishPrefetch(writeAll(writer,Buffer.alloc(6)),readStationChunk(reader,clock));console.log('PIPELINE',writer.bytes,next.length,next.readUInt32LE(0));}
 let readFinished=false;async function delayedRead():Promise<Buffer>{await sleep();readFinished=true;return Buffer.alloc(0);}

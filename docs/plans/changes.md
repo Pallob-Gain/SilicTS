@@ -4272,3 +4272,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Reject a mismatched ownership receipt or workload capture before using it as board evidence. Retain the first periodic profile report and record minimum sampled internal RAM, PSRAM and stack headroom alongside the timings.
 - The focused host and Python capture checks passed. The ES3C28P benchmark linked and passed image verification at 51e0e0710. A full paired device session is still required on the final revision.
+
+### Exact audio input and byte references (2026-12-16)
+
+- Check PCM input types before opening devices. Keep the SDK, Music writer and metadata fixture aligned with machine widths and use the Node Buffer reference for byte conversions.
+- Root type checking, six audio checks, five Music playback checks and the Buffer example comparison passed on the host.

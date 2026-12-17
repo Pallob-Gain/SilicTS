@@ -7,7 +7,7 @@ import * as resources from '@silicts/resources';
 import {timer} from '@silicts/system';
 interface FeedState {done:boolean; error:string}
 function delay():Promise<void> {return new Promise<void>(resolve=>setTimeout(resolve,25));}
-async function feed(decoder:EncodedAudio,id:number,length:number,state:FeedState):Promise<void> {
+async function feed(decoder:EncodedAudio,id:int,length:int,state:FeedState):Promise<void> {
     try {
         for(let repeat=0;repeat<16;repeat++) {
             let offset=0;
@@ -31,10 +31,10 @@ function verify(current:DecoderInfo,previous:DecoderInfo):void {
     if(current.encodedBytes<previous.encodedBytes||current.decodedFrames<previous.decodedFrames||current.playedFrames<previous.playedFrames||current.underruns<previous.underruns)throw new Error('Non-monotonic status');
     for(let i=0;i<8;i++)if(current.levels[i]<0||current.levels[i]>100)throw new Error('Invalid levels');
 }
-function report(format:string,requests:number,total:number,maximum:number,wall:number,info:DecoderInfo):void {
+function report(format:string,requests:int,total:i64,maximum:i64,wall:i64,info:DecoderInfo):void {
     console.log('metadata-result',format,'requests',requests,'pair-total-us',total,'pair-max-us',maximum,'wall-us',wall,'encoded',info.encodedBytes,'decoded',info.decodedFrames,'played',info.playedFrames,'underruns',info.underruns,'stack-free',info.stackFree,'error',info.error);
 }
-interface Observation {requests:number;total:number;maximum:number;previous:DecoderInfo}
+interface Observation {requests:int;total:i64;maximum:i64;previous:DecoderInfo}
 async function observe(decoder:EncodedAudio,state:FeedState,initial:DecoderInfo):Promise<Observation> {
     const result:Observation={requests:0,total:0,maximum:0,previous:initial};
     do {
@@ -42,19 +42,21 @@ async function observe(decoder:EncodedAudio,state:FeedState,initial:DecoderInfo)
         const first=decoder.info();const second=decoder.info();
         const a=await first;const b=await second;
         const elapsed=timer.getMicroseconds()-start;
-        result.total+=elapsed;result.maximum=Math.max(result.maximum,elapsed);result.requests+=2;
+        result.total+=elapsed;
+        if(elapsed>result.maximum)result.maximum=elapsed;
+        result.requests+=2;
         verify(a,result.previous);verify(b,a);result.previous=b;
         if(!state.done)await delay();
     } while(!state.done);
     return result;
 }
-async function finishReport(decoder:EncodedAudio,format:string,size:number,observation:Observation,begin:number):Promise<void> {
+async function finishReport(decoder:EncodedAudio,format:string,size:int,observation:Observation,begin:i64):Promise<void> {
     const final=await decoder.info();verify(final,observation.previous);
-    if(final.state!=='ended'||final.encodedBytes!==size*16)throw new Error('Incomplete encoded stream');
+    if(final.state!=='ended'||final.encodedBytes!==u64(size)*16)throw new Error('Incomplete encoded stream');
     if(!decoder.simulated&&final.decodedFrames===0)throw new Error('Decoder produced no frames');
     report(format,observation.requests,observation.total,observation.maximum,timer.getMicroseconds()-begin,final);
 }
-async function runMeasured(decoder:EncodedAudio,format:string,id:number,size:number):Promise<void> {
+async function runMeasured(decoder:EncodedAudio,format:string,id:int,size:int):Promise<void> {
     const initial=await decoder.info();
     console.log('metadata-initial',format,'simulated',decoder.simulated,'frames',initial.decodedFrames,'errors',initial.error,'underruns',initial.underruns);
     const state:FeedState={done:false,error:''};

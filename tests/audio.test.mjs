@@ -83,17 +83,23 @@ const drain=device.drain();await rejected('DRAINBUSY',device.write(Buffer.alloc(
 async function validateGain(device:AudioDevice):Promise<void>{
 await rejected('GAIN',device.setOutputGain(25));await rejected('GAINFRACTION',device.setOutputGain(0.5));await rejected('GAINNEGATIVE',device.setOutputGain(-1));
 }
+async function validateFractions(device:AudioDevice):Promise<void>{
+await rejected('READFRACTION',device.read(2.5));
+await rejected('READTIME',device.read(2,1.5));
+await rejected('WRITETIME',device.write(Buffer.alloc(2),1.5));
+await rejected('VOLUMEFRACTION',device.setVolume(f64(3.000000001)));
+}
 await rejected('VOLUME',open({volume:1.5}));
 const device=await open();await rejected('EXCLUSIVE',open());
 await rejected('ODD',device.read(3));await rejected('ZERO',device.read(0));await rejected('LARGE',device.read(4098));
-await rejected('TIMEOUT',device.read(2,0));await rejected('VOLUME2',device.setVolume(101));await validateGain(device);
+await rejected('TIMEOUT',device.read(2,0));await rejected('VOLUME2',device.setVolume(101));await validateGain(device);await validateFractions(device);
 await rejected('WRITEODD',device.write(Buffer.alloc(3)));
 await validateDrain(device);
 const pending=device.read(2);await rejected('BUSY',device.drain());await pending;
 
 console.log('RECOVERED',(await device.read(2)).length);await device.close();console.log('DONE');`);
  const host=startHost(runtime,[input],root);
- try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['VOLUME true','EXCLUSIVE true','ODD true','ZERO true','LARGE true','TIMEOUT true','VOLUME2 true','GAIN true','GAINFRACTION true','GAINNEGATIVE true','WRITEODD true','DRAINZERO true','DRAINLARGE true','DRAINFRACTION true','DRAINBUSY true','BUSY true','RECOVERED 2','DONE']);}
+ try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['VOLUME true','EXCLUSIVE true','ODD true','ZERO true','LARGE true','TIMEOUT true','VOLUME2 true','GAIN true','GAINFRACTION true','GAINNEGATIVE true','READFRACTION true','READTIME true','WRITETIME true','VOLUMEFRACTION true','WRITEODD true','DRAINZERO true','DRAINLARGE true','DRAINFRACTION true','DRAINBUSY true','BUSY true','RECOVERED 2','DONE']);}
  finally {await host.stop();}
 });
 

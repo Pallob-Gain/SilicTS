@@ -17,7 +17,14 @@ const runtime = join(process.env.CARGO_TARGET_DIR ? resolve(root, process.env.CA
 test('complete buffer example produces the same results as Node', () => {
 	const sourcePath = join(root, 'examples/buffer/main.ts');
 	const source = readFileSync(sourcePath, 'utf8').replace(/from ['"]@(?:silicts|uvm)\/buffer['"]/, "from 'node:buffer'");
-	const reference = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
+	// Node's typed arrays provide an independent wrapping conversion.
+	const prelude = `
+		const u8 = value => Uint8Array.of(value)[0];
+		const wrapped = Type => ({wrap: value => Type.of(value)[0]});
+		const i8 = wrapped(Int8Array), i16 = wrapped(Int16Array);
+		const u16 = wrapped(Uint16Array), u32 = wrapped(Uint32Array);
+	`;
+	const reference = ts.transpileModule(prelude + source, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } }).outputText;
 	const node = spawnSync(process.execPath, ['--input-type=module'], { input: reference, encoding: 'utf8', windowsHide: true, timeout: 10000 });
 	assert.equal(node.error, undefined, node.error?.message);
 	assert.equal(node.status, 0, node.stderr);
