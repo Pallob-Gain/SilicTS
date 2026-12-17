@@ -61,6 +61,14 @@ test('native typed JSON stages invariant inputs without caching results or chang
 	});
 });
 
+// The selected operand retains the original argument, RETURN PC, work
+// before the return, and the checked scratch reservation (AOT ABI 10).
+function forwardArm(value) {
+	const operand = Number(value);
+	return [operand & 255, (operand >>> 8 & 15) | (operand >>> 25 << 4),
+		operand >>> 13 & 63, operand >>> 19 & 63];
+}
+
 test('conditional reference results preserve aliases, side effects and selection across calls', async t => {
 	await compareTyped(t, `
 		function choose(flag:boolean, a:string, b:string){if(flag)return a;return b;}
@@ -75,8 +83,16 @@ test('conditional reference results preserve aliases, side effects and selection
 		console.log(choose(true,'left','right'),choose(false,'left','right'));
 		console.log(selected===right,select(true,left,right)===left,observable(true,left,right)[0],right[0]);
 	`, ['left right','true true 2 10'], ir => {
-		assert.match(ir, /%ref_slot_\d+ = select i1 %ref_test_/);
-		assert.match(ir, /call i32 @uvm_aot_forward_ref\([^\n]+%ref_slot_/);
+		const choices = [...ir.matchAll(/%ref_slot_(\d+) = select i1 %ref_test_\1, i32 (\d+), i32 (\d+)/g)];
+		// Both array calls and both string calls are pure. The fifth
+		// call mutates a value and cannot use the eager selector.
+		assert.equal(choices.length, 4);
+		const array = [[1, 10, 8, 4], [2, 10, 7, 4]], string = [[1, 6, 6, 3], [2, 8, 6, 3]];
+		assert.deepEqual(choices.map(([, pc, yes, no]) => {
+			assert.match(ir, new RegExp('%forward_' + pc + ' = call i32 @uvm_aot_forward_ref\\([^\\n]+%ref_slot_' + pc + '\\)'));
+			assert.ok(ir.includes('label %ref_cold_' + pc + ', label %ref_done_' + pc));
+			return [forwardArm(yes), forwardArm(no)];
+		}), [array, string, string, array]);
 	});
 });
 
@@ -98,7 +114,10 @@ test('multi-branch reference calls keep alias identity on every path, including 
 		console.log(a[0],b[0],c[0],d[0]);
 		console.log(chain(true,true,'a','b','c'),chain(false,true,'a','b','c'),chain(false,false,'a','b','c'));
 	`, ['13 23 33 43','a b c'], ir => {
-		assert.match(ir, /%ref_slot_\d+ = select i1 %ref_test_\d+, i32 %ref_slot_\d+_1, i32 %ref_slot_\d+_4/);
+		assert.match(ir, /%ref_slot_(\d+) = select i1 %ref_test_\1, i32 %ref_slot_\1_1, i32 %ref_slot_\1_4/);
+		const arms = [...ir.matchAll(/%ref_slot_(\d+_[14]) = select i1 %ref_test_\1, i32 (\d+), i32 (\d+)/g)];
+		assert.deepEqual(arms.flatMap(([, , yes, no]) => [forwardArm(yes), forwardArm(no)]),
+			[[3, 26, 16, 7], [4, 26, 15, 7], [5, 26, 15, 7], [6, 26, 14, 7]]);
 		assert.match(ir, /%ref_slot_\d+ = select i1 %ref_test_\d+, i32 \d+, i32 %ref_slot_\d+_2/);
 		assert.ok((ir.match(/call i32 @uvm_aot_forward_ref\([^\n]+%ref_slot_/g) ?? []).length >= 4);
 	});
@@ -140,8 +159,8 @@ test('a shared suffix selects the original argument and charges the extra branch
 		}
 		console.log(a[0],b[0],c[0]);
 	`, ['3 5 6'], ir => {
-		const path = ir.match(/%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 8192/);
-		assert.ok(path, 'the longer edge carries one more test');
+		const path = ir.match(/%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 16384/);
+		assert.ok(path, 'the longer edge carries a Boolean copy and its test');
 		assert.ok(ir.includes('%ref_slot_' + path[1] + ' = select i1 %ref_test_' + path[1] +
 			', i32 %ref_slot_' + path[1] + '_1, i32 %ref_slot_' + path[1] + '_3'));
 	});
@@ -184,7 +203,7 @@ test('conflicting origins in a short-circuit join cannot become a shared input s
 		}
 		console.log(select(false,true,'a','b'),select(true,true,'a','b'),select(true,false,'a','b'));
 	`, ['b a b'], ir => {
-		assert.doesNotMatch(ir, /%ref_path_/);
+		assert.doesNotMatch(ir, /%ref_path_|%ref_slot_/);
 	});
 });
 
@@ -203,8 +222,8 @@ test('multiple shared suffixes compose path costs without duplicating the tails'
 		}
 		console.log(a[0],b[0],c[0],d[0]);
 	`, ['8 6 9 9'], ir => {
-		assert.match(ir, /%ref_path_(\d+)_4_6 = add i32 %ref_slot_\1_6, 8192/);
-		assert.match(ir, /%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 8192/);
+		assert.match(ir, /%ref_path_(\d+)_4_6 = add i32 %ref_slot_\1_6, 16384/);
+		assert.match(ir, /%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 16384/);
 	});
 });
 
@@ -249,7 +268,10 @@ test('post-call reference joins select real owners and charge only the chosen pa
 test('borrowed joins feed one checked scalar read, length or comparison without copying the result', async t => {
 	await compareTyped(t, `
 		function choose(flag:boolean, a:string, b:string){ if(flag) return a; return b; }
-		function length(y:boolean, x:boolean, a:string, b:string){
+		// Keep the caller window wider than the machine selector's nine
+		// registers. This exercises base trimming and alias slot rebasing.
+		function length(y:boolean, x:boolean, a:string, b:string,
+			p:boolean, q:boolean, r:boolean, s:boolean, t:boolean, u:boolean){
 			const result = choose(x,b,a);
 			let selected = a;
 			if(x) selected = result;
@@ -272,7 +294,7 @@ test('borrowed joins feed one checked scalar read, length or comparison without 
 		}
 		for(let i=0; i<4; i++){
 			const x = (i&1) === 1, y = (i&2) === 2;
-			console.log(length(y,x,'red','blue'),check(x,'red','blue'),read(x,{count:11},{count:22}));
+			console.log(length(y,x,'red','blue',x,y,x,y,x,y),check(x,'red','blue'),read(x,{count:11},{count:22}));
 		}
 	`, ['3 false 11','4 true 22','4 false 11','4 true 22'], ir => {
 		assert.equal(ir.match(/%joined_read = call i32 @uvm_aot_/g)?.length, 3);
@@ -416,7 +438,9 @@ test('successive selectors keep physical roots through argument permutations and
 		assert.match(chain, /%joined_address = call ptr @uvm_aot_try_scalar_field\(ptr %ctx, i32 %joined_slot,/);
 		assert.equal(chain.match(/%terminal_retry = icmp/g)?.length, 1);
 		assert.doesNotMatch(chain.split('terminal_done:')[1].split('joined_load:')[0], /@uvm_aot_(?:move|prepare_call)\(/);
-		for (const [kind,width] of [[1,8],[7,64],[9,32],[10,64],[12,8]]) {
+		// UVM40 f64 fields use the native binary64 value tag (11).
+		assert.match(chain, /%joined_scalar = call i32 @uvm_aot_return_scalar_counted\(ptr %ctx, i32 11, i64 %joined_bits,/);
+		for (const [kind,width] of [[1,8],[7,64],[9,32],[11,64],[12,8]]) {
 			const body = ir.split('define i32 @uvm_aot_fn_').find(fn => fn.includes('@uvm_aot_return_scalar_counted(ptr %ctx, i32 ' + kind + ','));
 			assert.ok(body?.includes('%joined_bits = load i' + width + ', ptr %joined_address'), 'native field kind ' + kind);
 		}

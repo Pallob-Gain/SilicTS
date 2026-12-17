@@ -4343,3 +4343,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Supply checked machine integer constructors and integer time to the standalone Node fixtures. Assert the actual reason for transport failure and the counts of writes and closes. A missing constructor can no longer satisfy the cancellation check.
 - Nine focused checks passed with local transports, including rounding and saturation.
+
+### Native reference selection (2026-12-17)
+
+- Collapse bounded, already-proven reference choices into LLVM selects of caller slot numbers. Preserve scratch reservations, return PCs, branch-specific instruction counts, retries and the fallback for effects or conflicting aliases.
+- All 19 focused Rust ownership checks and 14 selected interpreter and native comparisons passed, including shared suffixes, binary64 field loads and UTF-16 lengths.

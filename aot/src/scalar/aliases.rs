@@ -128,6 +128,7 @@ pub(super) fn project(
 
     let live = NativeUses::all(callee)?;
     let mut initial = vec![Alias::default(); callee.registers];
+    let mut operands = [0usize; 32];
     let mut booleans = 0u32;
     let mut may_charge = 0u32;
     let mut loaded = 0u32;
@@ -161,6 +162,7 @@ pub(super) fn project(
         } else {
             super::refs::retire(caller, pc, destination, id)
         };
+        operands[param] = selected | take;
         let predicate = if super::refs::native_boolean(caller, analysis, native_uses, pc, id) {
             let name = format!("%alias_input_{pc}_{id}");
             let bit = 1u32.checked_shl(selected as u32)?;
@@ -361,6 +363,28 @@ pub(super) fn project(
         returns.join(", ")
     )
     .unwrap();
+    if remap.is_none() && !cold_arm && callee.handlers.is_empty()
+        && !callee.blocks.iter().any(|b| b.catch.is_some())
+    {
+        for operand in &mut operands[..count] {
+            *operand |= copies << aot::FORWARD_SCRATCH_SHIFT;
+        }
+        let selector = Selector {
+            callee, live: &live, pc, first, operands,
+            // Eager tests require proven, live Boolean shadows on every edge.
+            booleans: booleans & loaded,
+            tests: vec![None; size],
+            depth: vec![usize::MAX; size],
+            adjustments: Vec::new(),
+            ids: 0,
+            ir: String::new(),
+        };
+        if let Some((compact, slot)) = selector.emit() {
+            *budget -= size;
+            out.push_str(&compact);
+            return Some((slot, copies, false));
+        }
+    }
     // Terminal calls reserve the maximum scratch in the first preflight.
     let parameter = if copies == 0 || remap.is_some() {
         format!("%alias_selected_{pc}")
@@ -376,6 +400,127 @@ pub(super) fn project(
     *budget -= size;
     out.push_str(&ir);
     Some((parameter, copies, cold_arm))
+}
+
+// Keep the full alias analysis above as the safety proof, including release
+// masks, last-use moves, Boolean inputs and the maximum copy reservation.
+// For an immutable selector, collapse the resulting CFG into selects of
+// encoded *slot numbers*. No managed value is cloned or loaded speculatively.
+// The complete path, including every virtual MOVE and JUMP, must still be
+// charged at the original RETURN PC.
+struct Selector<'a> {
+    callee: &'a Function,
+    live: &'a NativeUses,
+    pc: usize,
+    first: usize,
+    booleans: u32,
+    adjustments: Vec<(usize, usize)>,
+    operands: [usize; 32],
+    depth: Vec<usize>,
+    tests: Vec<Option<(usize, Vec<Option<usize>>)>>,
+    ids: usize,
+    ir: String,
+}
+
+impl Selector<'_> {
+    // Each distinct test emits exactly one select. A shared suffix may have
+    // been reached after more instructions on one edge. Normalize its cost to
+    // the shortest incoming path and add the difference only on longer edges.
+    fn emit(mut self) -> Option<(String, String)> {
+        let mut count = 0;
+        self.depth[0] = 0;
+        for (index, block) in self.callee.blocks.iter().enumerate() {
+            let next = self.depth[index].checked_add(1)?;
+            let mut reach = |child: usize| -> Option<()> {
+                if child <= index { return None; }
+                let depth = self.depth.get_mut(child)?;
+                *depth = (*depth).min(next);
+                Some(())
+            };
+            match block.operation {
+                Operation::Return { .. } => {}
+                Operation::Jump { target } => reach(target)?,
+                // The verified last-use hints can consume a *logical*
+                // source, but cannot change its original caller slot.
+                // project() already rejected any reuse after consumption.
+                Operation::Value { opcode: 3, c: 0 | aot::MOVE_LAST_STRING | aot::MOVE_LAST_LEAF, .. } =>
+                    reach(index + 1)?,
+                // Direct parameter branches already have refs::projection.
+                // Here the condition must come from a private copy.
+                Operation::Branch { register, when_false } if register >= self.callee.arity => {
+                    count += 1;
+                    if count > 7 { return None; }
+                    reach(index + 1)?;
+                    reach(when_false)?;
+                }
+                _ => return None,
+            }
+        }
+        if count == 0 { return None; }
+        let mut slots = vec![None; self.callee.registers];
+        for (i, slot) in slots[..self.callee.arity].iter_mut().enumerate() {
+            *slot = Some(i);
+        }
+        let selected = self.arm(0, 0, slots, 0)?;
+        Some((self.ir, selected))
+    }
+
+    fn arm(&mut self, mut index: usize, mut cost: usize, mut slots: Vec<Option<usize>>, parent: usize) -> Option<String> {
+        loop {
+            match self.callee.blocks[index].operation {
+                Operation::Value { opcode: 3, a, b, .. } => {
+                    let source = (*slots.get(b)?)?;
+                    if slots.get_mut(a)?.replace(source).is_some() { return None; }
+                    index += 1;
+                }
+                Operation::Jump { target } => index = target,
+                Operation::Return { register } => {
+                    self.ids += 1;
+                    let origin = (*slots.get(register)?)?;
+                    let operand = self.operands[origin]
+                        | ((index & 15) << aot::FORWARD_PC_SHIFT)
+                        | ((index >> 4) << aot::FORWARD_PAGE_SHIFT)
+                        | (cost << aot::FORWARD_DEPTH_SHIFT);
+                    return Some(operand.to_string());
+                }
+                Operation::Branch { register, when_false } => {
+                    let pc = self.pc;
+                    let name = |id| if id == 0 { pc.to_string() } else { format!("{pc}_{id}") };
+                    let minimum = self.depth[index];
+                    let id = if let Some((id, previous)) = &self.tests[index] {
+                        // The suffix can be shared only if every live binding
+                        // still names precisely the same physical argument.
+                        if previous.iter().zip(&slots).enumerate().any(|(i, (a, b))|
+                            a != b && self.live.needs(index, i)) { return None; }
+                        *id
+                    } else {
+                        let test = (*slots.get(register)?)?;
+                        if self.booleans & (1 << test) == 0 { return None; }
+                        let id = self.ids;
+                        self.ids += 1;
+                        self.tests[index] = Some((id, slots.clone()));
+                        let yes = self.arm(index + 1, minimum + 1, slots.clone(), id)?;
+                        let no = self.arm(when_false, minimum + 1, slots, id)?;
+                        let key = name(id);
+                        let cond = self.first + test;
+                        writeln!(self.ir, "  %ref_test_{key} = load i1, ptr %r{cond}").unwrap();
+                        writeln!(self.ir, "  %ref_slot_{key} = select i1 %ref_test_{key}, i32 {yes}, i32 {no}").unwrap();
+                        id
+                    };
+                    let result = format!("%ref_slot_{}", name(id));
+                    let extra = cost.checked_sub(minimum)? << aot::FORWARD_DEPTH_SHIFT;
+                    if extra == 0 { return Some(result); }
+                    if self.adjustments.contains(&(parent, id)) { return None; }
+                    self.adjustments.push((parent, id));
+                    let adjusted = format!("%ref_path_{pc}_{parent}_{id}");
+                    writeln!(self.ir, "  {adjusted} = add i32 {result}, {extra}").unwrap();
+                    return Some(adjusted);
+                }
+                _ => return None,
+            }
+            cost += 1;
+        }
+    }
 }
 
 // A continuation still names the original physical owner, even when
