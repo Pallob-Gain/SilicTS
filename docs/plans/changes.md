@@ -4440,3 +4440,8 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Creating a list uses a live counter. Share the recycled JSON row check that skips pruning unrelated weak references below container pressure. The full byte check always runs and the original prune occurs whenever it can affect GC scheduling or acceptance.
 - Six focused tests passed, including mapped output accounting, an abandoned object at the pressure boundary and cycle reclamation with live lists. Device timing is pending.
+
+### Scalar continuation prefixes (2026-12-17)
+
+- Mark an immediate private await eligible for scalar cleanup only where all incoming paths are free of managed roots. Propagate invalidation across loops, joins and earlier awaits. Leave calls that can create roots, handlers, opaque inputs and real suspensions on their checked paths.
+- Fifteen focused Rust tests passed. The fixed Xtensa IR selected the scalar mode for both targeted iterator fixtures and sustained iteration. The first and short timer cases still require mixed-frame cleanup. No device speed claim for this proof yet.

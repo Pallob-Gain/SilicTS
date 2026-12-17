@@ -1819,26 +1819,60 @@ fn scalar_chain_source(function: &Function) -> bool {
                 | Operation::Poll | Operation::Return { .. }))
 }
 
-// At different ready sites the suspension masks may disagree. Omitting
-// a sweep is valid only if the frame could never have owned a reference,
-// including its parameters, catch destinations and earlier temporaries.
-fn scalar_await_frame(function: &Function, pure: &[bool], kinds: &[Kind]) -> bool {
-    // The single-site loop already skips cleanup on each repeat.
-    let chain = scalar_chain_source(function);
-    function.is_async && !function.is_generator && function.rest_index.is_none()
-        && function.blocks.iter()
-            .filter(|b| matches!(b.operation, Operation::Value { opcode: 42, .. }))
-            .nth(1).is_some()
-        && (0..function.arity).all(|r| function.storage_free(r))
-        && function.blocks.iter().all(|block| block.catch.is_none() && match block.operation {
-            Operation::Value { opcode: 42, b, .. } =>
-                verified_kind(function, b).is_some_and(Kind::native) || chain && kinds[b].native(),
-            Operation::Value { opcode: 0 | 3..=13 | 60 | 68..=70, a, .. } =>
-                pure[block.pc] && kinds[a].native(),
-            Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. } |
-                Operation::Return { .. } | Operation::KnownTagTest { .. } | Operation::ProvenUnwrap => true,
-            _ => false,
-        })
+// Only successful operations can reach the next site. Clock reads still
+// execute and trap at their own PCs, but their exact result owns no roots.
+fn scalar_frame_step(f: &Function, pc: usize, pure: &[bool], kinds: &[Kind], chain: bool) -> bool {
+    let op = f.blocks[pc].operation;
+    match op {
+        Operation::Value { opcode: 42, b, .. } =>
+            verified_kind(f, b).is_some_and(Kind::native) || chain && kinds[b].native(),
+        // Private iterators use an undefined placeholder. It has no
+        // native accumulator, but the verified tags exclude all roots.
+        Operation::Value { opcode: 0, a, .. }
+            if !chain && matches!(f.verified_tags.get(a), Some(Some(4 | 5))) => true,
+        Operation::Value { opcode: 3, a, b, .. }
+            if !chain && matches!(f.verified_tags.get(a), Some(Some(4 | 5)))
+                && f.verified_tags.get(a) == f.verified_tags.get(b) => true,
+        Operation::Value { opcode: 0 | 3..=13 | 60 | 68..=70, a, .. } =>
+            pure[pc] && kinds[a].native(),
+        Operation::Value { opcode, a, .. } if f.clock_binding(op).is_some() =>
+            kinds[a] == clock_kind(f, opcode),
+        Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. } |
+            Operation::Return { .. } | Operation::KnownTagTest { .. } | Operation::ProvenUnwrap => true,
+        _ => false,
+    }
+}
+
+// An immediate continuation may skip the release sweep only when no path
+// into this site has ever owned a managed slot. Propagate invalidation
+// through joins, later awaits and backedges. A managed exit with no path
+// back cannot affect earlier sites. Reject handlers before walking normal
+// edges, since a rejected await can also write a catch binding.
+fn scalar_await_sites(f: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<bool> {
+    if !f.is_async || f.is_generator || f.rest_index.is_some() || f.verified_tags.is_empty()
+        || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
+        || !(0..f.arity).all(|r| f.storage_free(r))
+    {
+        return Vec::new();
+    }
+    let chain = scalar_chain_source(f);
+    let mut scalar = vec![true; f.blocks.len()];
+    let mut work = Vec::new();
+    for block in &f.blocks {
+        if !scalar_frame_step(f, block.pc, pure, kinds, chain) {
+            scalar[block.pc] = false;
+            work.push(block.pc);
+        }
+    }
+    while let Some(pc) = work.pop() {
+        crate::values::successors(f, pc, |next| {
+            if scalar[next] {
+                scalar[next] = false;
+                work.push(next);
+            }
+        });
+    }
+    scalar
 }
 
 /// On a loop back edge a scalar await can often resume without changing
@@ -1863,7 +1897,7 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
     // establishes the owner. All following operands have a native proof,
     // and no edge can return to the same PC or enter through a handler.
     let chain = first == function.blocks.len() && scalar_chain_source(function)
-        && scalar_await_frame(function, pure, kinds);
+        && function.blocks.iter().all(|b| scalar_frame_step(function, b.pc, pure, kinds, true));
     if chain {
         for block in function.blocks.iter()
             .filter(|b| matches!(b.operation, Operation::Value { opcode: 42, .. })).skip(1)
@@ -3802,7 +3836,11 @@ pub(super) fn emit(
     let out = &mut body;
     let mut unwind = crate::Unwind::<true>::default();
     let single = verified_fixed && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
-    let scalar_frame = single && scalar_await_frame(function, &analysis.pure, &analysis.kinds);
+    let scalar_sites = if single && !analysis.ready_awaits.is_empty() {
+        scalar_await_sites(function, &analysis.pure, &analysis.kinds)
+    } else {
+        Vec::new()
+    };
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let arithmetic = arithmetic::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
@@ -4442,7 +4480,7 @@ pub(super) fn emit(
             // Charge once, even on cancellation. A decline hasn't enqueued a
             // job or changed scheduler order, so only that edge may retry.
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
-            let await_mode = if discard && scalar_frame {
+            let await_mode = if discard && scalar_sites.get(pc) == Some(&true) {
                 uvm_runtime::aot::AWAIT_READY_SCALAR_FRAME
             } else { await_mode };
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", await_mode).unwrap();
@@ -7471,7 +7509,7 @@ mod tests {
         f.verified_tags = vec![Some(2), None, None];
         f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 4 });
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
-        let probe = fixed.find("%ready_1 = call i32 @uvm_aot_await(ptr %ctx, i32 1, i32 0, i32 2)").unwrap();
+        let probe = fixed.find("%ready_1 = call i32 @uvm_aot_await(ptr %ctx, i32 1, i32 0, i32 4)").unwrap();
         let slow = fixed.find("spill_1:").unwrap();
         assert!(probe < slow && slow < fixed.find("%flushed_status_1_0").unwrap());
         assert_eq!(fixed.matches("label %await_copy_1,").count(), 2);
@@ -7488,6 +7526,82 @@ mod tests {
         program.functions[0].blocks[1].catch = Some(CatchTarget { block: 4, register: 1 });
         let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(!caught.contains("await_copy_1"));
+    }
+
+    #[test]
+    fn immediate_loop_await_scalar_prefix_preserves_the_clock_and_managed_exit() {
+        let mut p = guard_program(vec![
+            op(49, 0, 0, 0), op(0, 1, 5, 0), op(42, 2, 1, 0),
+            Operation::Branch { register: 1, when_false: 2 },
+            effect(0), Operation::Return { register: 0 },
+        ], 3, 0);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.is_async = true;
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![Some(13), Some(2), None];
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 2, first: 0, dead: 4 });
+        let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert_eq!(ir.matches("call i32 @uvm_aot_clock_i64(").count(), 1);
+        assert!(ir.contains("fail_clock_0:"));
+        assert!(ir.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 4)"));
+        assert!(ir.contains("spill_2:"));
+        assert!(ir.contains("%await_slow_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 0)"));
+        assert!(ir.contains("%flushed_status_4_0"));
+        // An opaque producer before the loop keeps the full release sweep.
+        p.functions[0].blocks[0].operation = op(35, 0, 7, 0);
+        let mixed = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert!(mixed.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 2)"));
+    }
+
+    #[test]
+    fn immediate_loop_await_scalar_prefix_checks_every_path_before_skipping_releases() {
+        let mut f = function(vec![
+            op(35, 1, 7, 0), op(42, 2, 0, 0),
+            Operation::Branch { register: 0, when_false: 1 },
+            Operation::Branch { register: 0, when_false: 5 },
+            effect(1), op(42, 2, 0, 0),
+            Operation::Branch { register: 0, when_false: 5 },
+            Operation::Return { register: 1 },
+        ], 3);
+        f.arity = 1;
+        f.is_async = true;
+        f.bindings.clock = Some(7);
+        f.verified_tags = vec![Some(2), Some(1), None];
+        let pure = [false, false, true, true, false, false, true, false];
+        let kinds = [Kind::Bool, Kind::Number, Kind::Dynamic];
+        let eligible = |f: &Function, pc| scalar_await_sites(f, &pure, &kinds).get(pc) == Some(&true);
+        assert!(eligible(&f, 1));
+        assert!(!eligible(&f, 5)); // one managed predecessor at a join
+        let mut backedge = f.clone();
+        backedge.blocks[6].operation = Operation::Branch { register: 0, when_false: 1 };
+        assert!(!eligible(&backedge, 1));
+        let mut caught = f.clone();
+        caught.blocks[5].catch = Some(CatchTarget { block: 1, register: 1 });
+        assert!(!eligible(&caught, 1));
+        let mut opaque = f.clone();
+        opaque.verified_tags[0] = None;
+        assert!(!eligible(&opaque, 1));
+        let mut rest = f.clone();
+        rest.rest_index = Some(0);
+        assert!(!eligible(&rest, 1));
+        let mut wrong = kinds;
+        wrong[1] = Kind::Bool;
+        assert!(!scalar_await_sites(&f, &pure, &wrong)[1]);
+        f.bindings.clock = None;
+        assert!(!eligible(&f, 1));
+        // A nullish placeholder has no native local, yet both its verified
+        // definition and a copy are safe. A string or opaque slot is not.
+        f.blocks[0].operation = op(0, 1, 1, 0);
+        f.blocks[1].operation = op(3, 2, 1, 0);
+        f.blocks[4].operation = Operation::Poll;
+        f.verified_tags = vec![Some(2), Some(5), Some(5)];
+        assert!(eligible(&f, 5));
+        f.verified_tags[2] = None;
+        assert!(!eligible(&f, 5));
+        f.verified_tags[1] = Some(3);
+        f.verified_tags[2] = Some(3);
+        assert!(!eligible(&f, 5));
     }
 
     #[test]
@@ -7551,7 +7665,7 @@ mod tests {
         f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 2, first: 0, dead: 4 });
         let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         let probe = fixed.find("%ready_2 = call i32 @uvm_aot_await").unwrap();
-        assert!(fixed[probe..].starts_with("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 2)"));
+        assert!(fixed[probe..].starts_with("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 4)"));
         let decline = fixed.find("spill_2:").unwrap();
         assert!(fixed.find("%flushed_status_2_0").unwrap() > decline);
         assert!(fixed.find("%flushed_status_2_1").unwrap() > decline);

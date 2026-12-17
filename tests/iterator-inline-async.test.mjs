@@ -352,7 +352,7 @@ await work;
 await other;
 console.log('end');
 `, ['start', 'peer', '32640', 'end'], ir => {
-	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 2\)/.exec(ir);
+	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 4\)/.exec(ir);
 	assert.ok(probe, 'expected a native scalar transfer across a real await');
 	const [, pc, result, input] = probe;
 	const spill = ir.indexOf('spill_' + pc + ':', probe.index);
@@ -477,7 +477,7 @@ console.log('started');
 await task;
 console.log('finished');
 `, ['started', '130816 512', 'finished'], ir => {
-	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 2\)/.exec(ir);
+	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 4\)/.exec(ir);
 	assert.ok(probe, 'expected an effect-free ready checkpoint');
 	assert.match(ir, /%primitive_\d+ = add i32 /);
 	assert.doesNotMatch(ir, /%restore_\d+_roundtrip/);
