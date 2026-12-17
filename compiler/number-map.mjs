@@ -77,6 +77,11 @@ export function numberCallback(compiler, call, numberProducer, machine) {
 			else return false;
 			return true;
 		}
+		// The numeric report identifies the trusted integer intrinsic.
+		// Only wrap is total here, and its sole input must independently pass
+		// this closed scalar proof (including any nested list reads).
+		if (machine && ts.isCallExpression(node) && node.arguments.length === 1 &&
+			compiler.machine.report.casts.get(node) === 'wrap') return simple(node.arguments[0]);
 		if (ts.isConditionalExpression(node)) {
 			const test = node.condition;
 			return ts.isBinaryExpression(test) && comparison.has(test.operatorToken.kind) &&

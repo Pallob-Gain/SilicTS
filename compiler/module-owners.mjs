@@ -94,7 +94,7 @@ export function moduleConsumers(compiler, root, reads, uses, chainRead, importer
 
 // Prove every alias independently. An alias captured by a later arrow
 // needs a rooted reference in that arrow, but no second heap cell.
-export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer, chainRead, importers }) {
+export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer, chainRead, importers, carried }) {
 	const symbol = compiler.resolveSymbol(root.name);
 	const reads = [...(uses.get(symbol) ?? [])], aliases = new Map(), copied = [];
 	for (const alias of pending.slice(1)) {
@@ -119,7 +119,12 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 		// its reads are textually later. Keep the original lexical cell there.
 		if (!ts.isBlock(alias.parent.parent.parent)) return;
 		for (const read of refs) {
-			if (ts.isAssignmentTarget(outer(read))) return;
+			if (ts.isAssignmentTarget(outer(read))) {
+				// A carried alias snapshots the seed once. Only a proven
+				// fresh replacement can subsequently write that local.
+				if (carried?.get(alias)?.replacements?.has(outer(read).parent)) continue;
+				return;
+			}
 			let point = read;
 			for (let scope = owner(read); scope !== fn; scope = owner(scope)) {
 				if (!scope || !(ts.isArrowFunction(scope) || ts.isFunctionExpression(scope))) return;
@@ -135,6 +140,74 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 		!sites.every(([site]) => ts.isIdentifier(site.expression))) return;
 	const direct = moduleConsumers(compiler, root, reads, uses, chainRead, importers);
 	if (direct) return { direct, copied };
+}
+
+// Grouped class proofs may cover several independent allocations. Publishing
+// capture and startup plans therefore requires a separate proof per owner.
+// The direct call prefix carries the same rooted reference as a closure.
+export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, outer, chainRead, closed, sealed }) {
+	const moduleFields = new Map(), moduleAliases = new Map(), moduleReceivers = new Map(), literalOwners = [];
+	const moduleRoot = decl => (decl.parent.flags & ts.NodeFlags.Const) &&
+		ts.isVariableStatement(decl.parent.parent) && ts.isSourceFile(decl.parent.parent.parent);
+	const symbol = decl => compiler.resolveSymbol(decl.name);
+	function share(key, direct) {
+		copiedCaptures.add(key);
+		for (const fn of direct) {
+			if (!moduleReceivers.has(fn)) moduleReceivers.set(fn, new Set());
+			moduleReceivers.get(fn).add(key);
+		}
+	}
+	function component(root, group, queue, sites) {
+		const key = symbol(root), pending = [root], aliases = new Set([key]);
+		for (const decl of queue) {
+			if (group.includes(decl)) continue;
+			const init = inner(decl.initializer);
+			if (ts.isIdentifier(init) && aliases.has(compiler.resolveSymbol(init))) {
+				aliases.add(symbol(decl));
+				pending.push(decl);
+			}
+		}
+		const reads = [...sites].filter(([access]) => ts.isIdentifier(access.expression) &&
+			aliases.has(compiler.resolveSymbol(access.expression)));
+		return { key, pending, aliases, reads };
+	}
+	function stableRoot(root, group, queue, sites, carried) {
+		if (!moduleRoot(root) || !compiler.asyncLanguage.captured.has(symbol(root))) return;
+		const { key, pending, reads } = component(root, group, queue, sites);
+		const lifetime = moduleOwner(compiler, root, pending, reads, uses, { inner, outer, chainRead, carried });
+		if (lifetime) share(key, lifetime.direct);
+	}
+	function plan(group, queue, sites, shape, factory, startupSuspends) {
+		for (const root of group) {
+			if (!moduleRoot(root)) continue;
+			const { key, pending, aliases, reads } = component(root, group, queue, sites);
+			if (!reads.length) continue;
+			const lifetime = moduleOwner(compiler, root, pending, reads, uses, { inner, outer, chainRead });
+			if (!lifetime) continue;
+			const node = factory ?? inner(root.initializer);
+			if (ts.isNewExpression(node)) {
+				closed.add(node);
+				if (shape.every(([, kind]) => kind !== 13)) sealed.add(node);
+			}
+			const writes = reads.some(([access]) => ts.isAssignmentTarget(outer(access)));
+			if (!writes && !factory && ts.isObjectLiteralExpression(node) &&
+				pending.every(decl => decl.parent.flags & ts.NodeFlags.Const))
+				literalOwners.push({ node, pending, reads });
+			if ([...aliases].some(id => compiler.asyncLanguage.captured.has(id))) {
+				share(key, lifetime.direct);
+				for (const alias of pending.slice(1)) moduleAliases.set(alias, compiler.resolveSymbol(inner(alias.initializer)));
+				for (const id of lifetime.copied) {
+					if (moduleRoot(id.valueDeclaration)) share(id, lifetime.direct);
+					else copiedCaptures.add(id);
+				}
+			} else if (!factory && writes && !startupSuspends && shape.length <= 8 && pending.length === 1 &&
+				reads.every(([access]) => !ts.findAncestor(access, n => ts.isFunctionLike(n) ||
+					ts.isClassLike(n) || ts.isTryStatement(n)))) {
+				moduleFields.set(root, { node, keys: shape.map(([name]) => name), sites: reads });
+			}
+		}
+	}
+	return { stableRoot, plan, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners } };
 }
 
 // Fixed-width arithmetic emits an exact primitive or throws. Follow only

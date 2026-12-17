@@ -5,6 +5,7 @@ import { GeneratorLanguage } from './generators.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import { filterBigIntDiagnostics } from './bigint-comparisons.mjs';
 import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
@@ -136,7 +137,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 		path.dirname(path.resolve(file)) === sdkDirectory ||
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
 	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
-	const diagnostics = ts.getPreEmitDiagnostics(program);
+	const diagnostics = filterBigIntDiagnostics(program, ts.getPreEmitDiagnostics(program));
 	// Include machine diagnostics alongside TypeScript semantic errors.
 	if (diagnostics.length && program.getSyntacticDiagnostics().length)
 		throwSourceDiagnostics(diagnostics);
@@ -501,7 +502,10 @@ class Compiler {
 		return [array.arguments[0], node.arguments[0]];
 	}
 	groupState(name, node) {
-		const initial = this.literal(node);
+		// A group keeps the same static literal restriction as before,
+		// but its slots have the scalar state's checked machine width.
+		const value = this.literal(node);
+		const initial = typeof value === 'number' ? this.machine?.stateLiteral(node) ?? value : value;
 		if (this.states.length >= 1024) this.fail(node, 'At most 1024 states are supported');
 		const id = this.states.length;
 		this.states.push({ name: this.constant(name), initial: this.constant(initial, node) });
@@ -808,7 +812,7 @@ class BootstrapCompiler extends Compiler {
 		this.generatorLanguage = new GeneratorLanguage(this);
 		this.classes.prepare?.();
 		{
-			for (const symbol of this.typedHeap?.copiedCaptures ?? []) this.asyncLanguage.captured.delete(symbol);
+			for (const symbol of this.asyncLanguage.copiedCaptures ?? []) this.asyncLanguage.captured.delete(symbol);
 			const { values, objects, reads } = moduleLiterals(this);
 			this.moduleLiterals = values;
 			this.moduleObjects = objects;
@@ -870,7 +874,7 @@ class BootstrapCompiler extends Compiler {
 			if (compile) { compile(fn); continue; }
 			if (this.components.declarations.has(declaration)) this.fail(declaration, 'Rendered components cannot be called as runtime functions');
 			for (const [symbol, local] of captures) fn.scopes[0].set(symbol, {
-				register: fn.register(declaration), cell: !this.typedHeap?.copiedCaptures.has(symbol), mutable: local.mutable,
+				register: fn.register(declaration), cell: !this.asyncLanguage.copiedCaptures?.has(symbol), mutable: local.mutable,
 			});
 			if (fn.moduleInputs)
 				fn.viewRegisters = new Map(fn.moduleInputs.map(slot => [slot, fn.register(declaration)]));
@@ -899,11 +903,12 @@ class BootstrapCompiler extends Compiler {
 						if (position === index) fn.recordSlots.set(arg, slots);
 				}
 				for (const [site, { computed, operands }] of fn.recordSignature.members)
-					(fn.scalarMethods ??= new Map()).set(site, { ...computed, slots: operands.map(f => argumentsByIndex[f.index]) });
+					if (!computed.projected) (fn.scalarMethods ??= new Map()).set(site, { ...computed, slots: operands.map(f => argumentsByIndex[f.index]) });
 			}
 			if (fn.parameterDispatch) {
 				fn.receiverTags = new Map(fn.parameterDispatch.map(({ selector }) => [selector, fn.register(selector)]));
 			}
+			this.machine?.parameterChecks(fn, parameters);
 			// A consecutive in-place UNBOX prefix is independently checked
 			// and folded into the fast entry's native argument loads. Keep
 			// the original instructions for strict execution and accounting.
@@ -933,7 +938,7 @@ class BootstrapCompiler extends Compiler {
 					if (local && !local.cell)
 						local.classTag = this.classes.classTag(fn, parameter.name, local.register, parameter);
 				}
-				const cache = this.typedHeap?.caches.get(parameter);
+				const cache = (this.machineFields ?? this.typedHeap)?.caches.get(parameter);
 				if (cache && !fn.fixedRegisters) this.libraryLanguage.cacheFields(fn, register, cache);
 			}
 			const type = this.checker.getReturnTypeOfSignature(this.checker.getSignatureFromDeclaration(declaration));
@@ -1010,7 +1015,7 @@ class BootstrapCompiler extends Compiler {
 		this.minimumVersion = Math.max(this.minimumVersion, 9);
 		fn.calls.add(callee.id);
 		fn.callSites.push({ function: callee.id, node });
-		const receivers = this.typedHeap?.moduleReceivers.get(declaration);
+		const receivers = (this.machineFields ?? this.typedHeap)?.moduleReceivers.get(declaration);
 		if (receivers && !callee.receivesThis && callee.captureSymbols?.length &&
 			callee.captureSymbols.every(symbol => receivers.has(symbol))) {
 			// The queued body already reserves the leading argument slots.
@@ -1018,7 +1023,9 @@ class BootstrapCompiler extends Compiler {
 			const prefix = callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
 			if (callee.moduleInputs) for (const slot of callee.moduleInputs) prefix.push(fn.viewArgument(slot, node));
 			callee.captureCount = 0;
-			const args = this.libraryLanguage.arguments(fn, node.arguments, declaration, node);
+			const args = callee.recordSignature
+				? this.libraryLanguage.recordArguments(fn, node, callee.recordSignature)
+				: this.libraryLanguage.arguments(fn, node.arguments, declaration, node);
 			const op = callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL;
 			return fn.callValues(op, callee.id, [...prefix, ...args], node);
 		}
@@ -1105,7 +1112,9 @@ class BootstrapCompiler extends Compiler {
 					this.isApiCall(init, '@uvm/ui', 'stateTuple') || this.isApiCall(init, '@uvm/ui', 'stateObject')) {
 				if (declarations.length !== 1) this.fail(statement, 'Declare each startup state in its own const statement');
 				this.stateDeclaration(statement);
-			} else if (!this.machine?.report.kinds.has(declaration.name) && (!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) && !this.primitiveLanguage.kind(init) && (statement.declarationList.flags & ts.NodeFlags.Const) && this.staticShape(declaration.initializer) && (!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
+			} else if ((statement.declarationList.flags & ts.NodeFlags.Const) &&
+				this.staticBinding(declaration, init) && this.staticShape(declaration.initializer) &&
+				(!this.libraryLanguage.object(this.checker.getTypeAtLocation(init)) || this.staticConfiguration(declaration))) {
 				const value = this.staticValue(init), symbol = this.resolveSymbol(declaration.name);
 				if (this.sdk.isHandle(value)) this.handles.set(symbol, value);
 				else this.staticValues.set(symbol, value);
@@ -1132,6 +1141,16 @@ class BootstrapCompiler extends Compiler {
 		const constant = this.primitiveLanguage.constantValue(init, kind), width = [8, 8, 16, 16, 32, 32, 64, 64][kind - 1];
 		const value = kind % 2 === 0 ? BigInt.asIntN(width, BigInt(constant.bits)) : BigInt(constant.bits);
 		return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER);
+	}
+	staticBinding(declaration, init) {
+		const kinds = this.machine?.report.kinds;
+		// SDK configuration queries read immutable, validated metadata.
+		// Retain startup evaluation for narrowing (which can throw) and
+		// for ordinary calls, even if they happen to have the same name.
+		if (kinds && this.configurationMethod(init) && kinds.get(init) === kinds.get(declaration.name)) return true;
+		return !kinds?.has(declaration.name) &&
+			(!this.primitiveLanguage.kind(declaration.name) || this.exactNativeConstant(declaration)) &&
+			!this.primitiveLanguage.kind(init);
 	}
 	staticConfiguration(declaration, seen = new Set()) {
 		if(seen.has(declaration))return true;
@@ -1669,6 +1688,39 @@ class FunctionCompiler {
 		if (this.registers >= MAX_VIRTUAL_REGISTERS) this.fail(node, `Function exceeds ${MAX_VIRTUAL_REGISTERS} virtual registers`);
 		return this.registers++;
 	}
+	// Remember the actual instruction. A simplification can discard a read
+	// before register allocation, so a bare PC is insufficient here.
+	recordScalarRead(value, rep) {
+		if (!this.compiler.machine || this.generator || this.fixedRegisters || this.pure) return;
+		(this.scalarReads ??= []).push({ pc: this.instructions.length - 1, op: this.instructions.at(-1), value, rep });
+	}
+	checkScalarRead(node, value, owner, indexed = false) {
+		if (!this.compiler.machine || node.questionDotToken || owner.isUnion()) return;
+		const { checker } = this.compiler;
+		let declared;
+		if (indexed) {
+			// The SDK's index parameter is int. TypeScript may expose it
+			// through the array's element type instead of the number index.
+			declared = checker.getIndexTypeOfType(owner, ts.IndexKind.Number) ??
+				(checker.isArrayType(owner) ? checker.getTypeArguments(owner)[0] : undefined);
+		} else {
+			const arg = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
+			if (arg && !ts.isStringLiteralLike(arg) && !ts.isNumericLiteral(arg)) return;
+			const field = checker.getPropertyOfType(owner, arg ? arg.text : node.name.text);
+			const decl = field?.valueDeclaration;
+			if (!decl || field.flags & ts.SymbolFlags.Optional ||
+				!(ts.isPropertySignature(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl) ||
+					ts.isShorthandPropertyAssignment(decl) || ts.isGetAccessorDeclaration(decl) || ts.isParameter(decl))) return;
+			declared = checker.getTypeOfSymbolAtLocation(field, decl);
+		}
+		// Flow narrowing may describe a previous read of a getter. A union
+		// that admits undefined must keep its original missing-value path.
+		if (!declared || checker.isTypeAssignableTo(checker.getUndefinedType(), declared)) return;
+		const kind = machineFieldKind(this.compiler, node, false);
+		if (kind === 12 && declared === checker.getBooleanType()) this.recordScalarRead(value, REP.BOOL);
+		else if (kind >= 1 && kind <= 10 && checker.isTypeAssignableTo(declared, checker.getNumberType()))
+			this.recordScalarRead(value, kind === 10 ? REP.NUMBER : REP.U8 + kind - 1);
+	}
 	emit(opcode, a = 0, b = 0, c = 0, source = this.sourceNode) {
 		if (this.instructions.length >= 65536) this.fail(this.compiler.sourceFile, 'Function exceeds 65536 instructions');
 		if ([OP.STORE_STATE, OP.LOG, OP.LOG_ERROR, OP.GPIO_READ, OP.GPIO_WRITE, OP.GPIO_HANDLE, OP.SERIAL_READ, OP.SERIAL_WRITE, OP.NEW_ERROR, OP.THROW, OP.NATIVE_CALL, OP.FIELD_SET, OP.SEQ_SET].includes(opcode) ||
@@ -1928,12 +1980,17 @@ class FunctionCompiler {
 		const binaryMemory = this.compiler.bufferLanguage?.property(this, node);
 		if (binaryMemory !== undefined) return binaryMemory;
 		const groupLength = this.compiler.groupLength(node, this.componentContext, this.stateSymbols);
-		if (groupLength !== undefined) return this.loadConstant(groupLength, node);
+		if (groupLength !== undefined) return this.compiler.machine.configuration(this, node, groupLength);
 		const stateId = this.stateId(node);
 		if (typeof stateId === 'object') return this.dynamicState(stateId, node);
 		if (stateId !== undefined) { const result = this.register(node); this.emit(OP.LOAD_STATE, result, stateId); return result; }
 		const prop = this.compiler.components?.prop(node, this.componentContext);
-		if (prop?.kind === 'scalar') return this.loadConstant(prop.value, node);
+		if (prop?.kind === 'scalar') {
+			const machine = this.compiler.machine, type = machine?.report.kinds.get(node);
+			if (prop.initial !== undefined && (!type || machine.kind(type) === (prop.initial.primitive ?? 0)))
+				return this.loadConstant(prop.initial, node);
+			return type ? machine.configuration(this, node, prop.value) : this.loadConstant(prop.value, node);
+		}
 		if (prop?.kind === 'ref') return this.expression(prop.node);
 		if (prop) this.fail(node, 'Read a State component prop through its .value property');
 		const classReference=this.compiler.classes?.reference?.(this,node);

@@ -161,7 +161,7 @@ test('SerialBuffer rejects mutation, general collection methods and persistent s
 });
 
 test('invalid buffer indices are fatal serial traps that cannot be caught and reset releases the chunk', () => {
-	for (const index of ['-1', '2', '0.5', '0/0', '1/0']) {
+	for (const index of ['-1', '2', '0.5', '0.0/0.0', '1.0/0.0']) {
 		const result = execute(compile(`${prelude}serial.onData(buffer=>{try{console.log(buffer[${index}]);}catch(error){console.log('caught');}});`), ['serial 1 0102', 'reset']);
 		assert.equal(result.status, 0, result.stderr);
 		assert.equal(result.replies[1].faulted, true);

@@ -2,6 +2,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const { filterBigIntDiagnostics } = require('../../compiler/bigint-comparisons.mjs');
 const { checkProject } = require('../../compiler/source-check.mjs');
 const { readNumericConfig } = require('../../compiler/numeric-config.mjs');
 const { sdkDirectory } = require('../../compiler/builtins.mjs');
@@ -61,7 +62,7 @@ function analyze(ts, config, program, source, entries) {
 		}
 		extra.push(diagnostic);
 	}
-	return { extra, starts, ends };
+	return { extra, starts, ends, scopes };
 }
 
 function rewrite(info, kind) {
@@ -104,7 +105,8 @@ module.exports = ({ typescript: ts }) => ({
 		}
 		proxy.getSemanticDiagnostics = (file, ...args) => {
 			const standard = ls.getSemanticDiagnostics(file, ...args);
-			return standard.concat(query(file)?.extra ?? []);
+			const result = query(file), program = ls.getProgram();
+			return result?.scopes && program ? filterBigIntDiagnostics(program, standard).concat(result.extra) : standard;
 		};
 		proxy.getQuickInfoAtPosition = (file, position, ...args) => {
 			const item = ls.getQuickInfoAtPosition(file, position, ...args);

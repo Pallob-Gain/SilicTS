@@ -2552,13 +2552,22 @@ impl Machine<'_> {
                 ))
             }
             10 | 11 => {
-                let left = register(&registers, b)?.number()?;
-                let right = register(&registers, c)?.number()?;
-                Some(Value::Bool(if OPCODE == 10 {
-                    left < right
-                } else {
-                    left <= right
-                }))
+                let left = register(&registers, b)?;
+                let right = register(&registers, c)?;
+                // A BigInt union may carry two machine values on this call.
+                // Preserve all integer bits even beyond binary64 precision.
+                let result = match (left, right) {
+                    (Value::Number(a), Value::Number(b)) => {
+                        if OPCODE == 10 { a < b } else { a <= b }
+                    }
+                    (Value::Number(_) | Value::Primitive(..), Value::Number(_) | Value::Primitive(..)) => {
+                        let order = super::primitives::compare(left, right);
+                        order == Some(std::cmp::Ordering::Less)
+                            || (OPCODE == 11 && order == Some(std::cmp::Ordering::Equal))
+                    }
+                    _ => return Err("expected a number".into()),
+                };
+                Some(Value::Bool(result))
             }
             12 => Some(Value::Bool(!register(&registers, b)?.boolean()?)),
             #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]

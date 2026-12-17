@@ -7,6 +7,7 @@ import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { VALUE } from '../compiler/library.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
@@ -37,9 +38,11 @@ async function check(t, source, expected, projected = true) {
 	const first = instructionOffset(binary, functions.find(f => f.name === 'score').id);
 	const code = Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
 		const at = first + pc * 8;
-		return { op: binary[at], b: binary.readUInt16LE(at + 2) };
+		const op = binary[at];
+		// PRIMITIVE carries the arithmetic operation and width in low C.
+		return { op, operand: binary.readUInt16LE(at + (op === OP.PRIMITIVE ? 4 : 2)) };
 	});
-	const count = (op, b) => code.filter(ins => ins.op === op && (b === undefined || ins.b === b)).length;
+	const count = (op, operand) => code.filter(ins => ins.op === op && (operand === undefined || ins.operand === operand)).length;
 	if (projected) {
 		assert.ok(!functions.some(f => /_definition|_constructor|_run_/.test(f.name)));
 		assert.equal(count(OP.CALL) + count(OP.INVOKE) + count(OP.INVOKE_METHOD), 0);
@@ -67,7 +70,8 @@ test('fifteen factory overrides select one literal before a shared numeric body'
 	const source = family(15, i => 'this.n * d + ' + i, 'return item.run(2);');
 	const count = await check(t, source, indices(15).map(i => (i+10)*2 + i));
 	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	for (const op of [OP.FIELD_GET, OP.MUL, OP.ADD]) assert.equal(count(op), 1);
+	assert.equal(count(OP.FIELD_GET), 1);
+	for (const op of [MACHINE_OP.MUL, MACHINE_OP.ADD]) assert.equal(count(OP.PRIMITIVE, op << 8), 1);
 });
 
 test('separated inherited overrides share a body but keep exact class tests', async t => {
@@ -76,7 +80,8 @@ test('separated inherited overrides share a body but keep exact class tests', as
 	const count = await check(t, source, indices(12).map(i =>
 		(i%4 === 0 ? i+8 : i%4 === 1 ? (i+10)*2 : i+12) + (i === 7 ? 100 : 0)));
 	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG), 1);
-	for (const op of [OP.FIELD_GET, OP.MUL, OP.SUB]) assert.equal(count(op), 1);
+	assert.equal(count(OP.FIELD_GET), 1);
+	for (const op of [MACHINE_OP.MUL, MACHINE_OP.SUB]) assert.equal(count(OP.PRIMITIVE, op << 8), 1);
 });
 
 test('permuted caller selectors share mutations across separated equivalent runs', async t => {
@@ -86,7 +91,7 @@ test('permuted caller selectors share mutations across separated equivalent runs
 	const count = await check(t, source, order.map(i => (i+10 + 2*(1+i%4))*101));
 	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG), 0);
 	assert.equal(count(OP.FIELD_SET), 1);
-	assert.equal(count(OP.MUL), 2);
+	assert.equal(count(OP.PRIMITIVE, MACHINE_OP.MUL << 8), 2);
 });
 
 test('an expensive caller order uses two class-ID ranges', async t => {
@@ -113,7 +118,7 @@ test('identical arithmetic with different write destinations keeps both stores',
 	const source = family(12, i => i%2 ? 'this.m = d*2' : 'this.n = d*2',
 		'return item.run(2) + item.n*10 + item.m;')
 		.replace('interface Op {', 'interface Op { m:f64;')
-		.replace('class Base {', 'class Base { m = 5;');
+		.replace('class Base {', 'class Base { m:f64 = 5;');
 	const count = await check(t, source, indices(12).map(i => i%2 ? (i+10)*10+8 : 49));
 	assert.equal(count(OP.FIELD_SET), 2);
 });

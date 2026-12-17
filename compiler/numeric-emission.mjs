@@ -1,6 +1,7 @@
 // SilicTS UVM40 scalar lowering. Project license not selected.
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
+import { includesBigInt } from './bigint-comparisons.mjs';
 import { closedCalls } from './closed-calls.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, singleLiteral, typedOperation } from './numeric-rules.mjs';
@@ -41,6 +42,42 @@ function numericShape(fn, node) {
 	if (arms.some(t => !nullish(t) && !checker.isTypeAssignableTo(t, checker.getNumberType()))) return 'other';
 	if (arms.every(nullish)) return 'absent';
 	return arms.some(nullish) ? 'optional' : 'numeric';
+}
+
+// Control-flow narrowing of an earlier property access is not a proof
+// about a fresh getter invocation. Consult the declaration, even for a
+// readonly interface property supplied by a class accessor.
+function mixedTextRead(fn, operand) {
+	const node = ts.skipParentheses(operand);
+	if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
+	const { checker } = fn.compiler, owner = checker.getTypeAtLocation(node.expression);
+	const key = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
+	const field = ts.isPropertyAccessExpression(node) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)
+		? checker.getPropertyOfType(owner, key.text) : undefined;
+	const type = field ? checker.getTypeOfSymbolAtLocation(field, field.valueDeclaration ?? node.expression)
+		: checker.getIndexTypeOfType(owner, ts.IndexKind.Number);
+	return type?.isUnion() && type.types.some(t => t.flags & ts.TypeFlags.StringLike) &&
+		type.types.some(t => checker.isTypeAssignableTo(t, checker.getNumberType()));
+}
+
+function booleanDefault(fn, node) {
+	const { checker } = fn.compiler;
+	const left = checker.getTypeAtLocation(node.left);
+	if (!left.isUnion() || !left.types.some(nullish) ||
+		!left.types.every(t => nullish(t) || t.flags & ts.TypeFlags.BooleanLike) ||
+		!(checker.getTypeAtLocation(node.right).flags & ts.TypeFlags.BooleanLike)) return;
+	const value = fn.expression(node.left), missing = fn.register(node), result = fn.register(node);
+	fn.emit(OP.TAG_TEST, missing, value, absentMask, node.left);
+	const present = fn.emit(OP.JUMP_FALSE, missing);
+	const fallback = ts.skipParentheses(node.right);
+	if (fallback.kind === ts.SyntaxKind.TrueKeyword || fallback.kind === ts.SyntaxKind.FalseKeyword)
+		fn.emit(OP.CONST, result, fn.compiler.constant(fallback.kind === ts.SyntaxKind.TrueKeyword, fallback), 0, fallback);
+	else fn.emit(OP.MOVE, result, fn.expression(node.right));
+	const done = fn.emit(OP.JUMP);
+	fn.patch(present);
+	fn.emit(OP.UNBOX, result, value, REP.BOOL, node.left);
+	fn.patch(done);
+	return result;
 }
 
 // A caller may prove a parameter always absent. Even an unreachable
@@ -127,6 +164,40 @@ export class NumericEmission {
 		const to = this.report.conversions.get(node)?.to ?? this.report.kinds.get(node);
 		const constant = to && this.report.constant(node);
 		if (constant) return literal(this.kind(to), convertConstant(constant, to, this.pointer).value);
+	}
+
+	// Record argument slots before destructuring or captures can move them.
+	// An optional argument is checked only on its supplied edge. A nullable
+	// union, dynamic initializer or spread remains an ordinary JS binding.
+	parameterChecks(fn, parameters) {
+		if (fn.generator || fn.recordSignature || parameters.some(({ parameter: p }) =>
+			p.dotDotDotToken || !ts.isIdentifier(p.name))) return;
+		const { checker } = fn.compiler;
+		const required = [];
+		let prefix = true;
+		for (const { parameter: p, register } of parameters) {
+			if (p.questionToken) { prefix = false; continue; }
+			const type = p.type ? checker.getTypeFromTypeNode(p.type) : checker.getTypeAtLocation(p.name);
+			const scalar = this.report.bindings.get(p);
+			const numeric = scalar && checker.isTypeAssignableTo(type, checker.getNumberType());
+			const rep = numeric ? scalarRep(this.kind(scalar)) : type === checker.getBooleanType() ? REP.BOOL : undefined;
+			if (!p.initializer) {
+				if (rep !== undefined && p.type && !fn.compiler.asyncLanguage.captured.has(fn.compiler.resolveSymbol(p.name)))
+					required.push({ register, rep, node: p });
+				continue;
+			}
+			const init = ts.skipParentheses(p.initializer);
+			let value;
+			if (numeric && ts.isNumericLiteral(init)) {
+				const constant = this.report.constant(init);
+				if (constant) value = literal(this.kind(scalar), convertConstant(constant, scalar, this.pointer).value);
+			} else if (rep === REP.BOOL && (init.kind === ts.SyntaxKind.TrueKeyword || init.kind === ts.SyntaxKind.FalseKeyword)) {
+				value = init.kind === ts.SyntaxKind.TrueKeyword;
+			}
+			if (value === undefined || typeof value === 'number' && !Number.isFinite(value)) { prefix = false; continue; }
+			(fn.scalarDefaults ??= new Map()).set(p, { value, rep });
+		}
+		if (prefix && required.length) fn.scalarInputs = required;
 	}
 
 	// Place a constant default in the argument window only for a closed,
@@ -396,6 +467,7 @@ export class NumericEmission {
 			const count = this.report.constant(node.right)?.value;
 			if (typeof count !== 'bigint' || (count & 63n) >= 32n) return;
 		}
+		if (op === '+' && (mixedTextRead(fn, node.left) || mixedTextRead(fn, node.right))) return;
 		const lane = to === 'i32' || to === 'u32' ? to :
 			[left, right].some(t => machineType(t, this.pointer) === 'u32') ? 'u32' : 'i32';
 		const value = this.binary(fn, node, { ...operation, result: lane }, true);
@@ -432,6 +504,10 @@ export class NumericEmission {
 			const selector = this.kind(left) === this.kind(right) ? comparisonOp : comparisonOp + M.MIXED_EQ - M.EQ;
 			return emit(fn, node, this.kind(reverse ? right : left), selector, reverse ? b : a, reverse ? a : b);
 		}
+		if (op === '+' && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+			const a = mixedTextRead(fn, node.left), b = mixedTextRead(fn, node.right);
+			if (a || b) return this.mixedAdd(fn, node, left, right, result, a, b);
+		}
 		const compound = ts.tokenToString(node.operatorToken.kind) === op + '=';
 		const ref = compound && fn.compiler.primitiveLanguage.reference(fn, node.left);
 		const operand = (arg, from) => this.operand(fn, arg, from, result);
@@ -446,6 +522,44 @@ export class NumericEmission {
 		const stored = this.coerce(fn, node, output, result, left);
 		ref.set(stored);
 		return stored;
+	}
+
+	// Evaluate each operand just once, in order. ADD handles binary64 and
+	// strings directly. Other widths need distinct paths so a text result
+	// can format the original value, including all bits of a u64, while
+	// arithmetic keeps its normal promotion and wrapping rules.
+	mixedAdd(fn, node, left, right, result, textLeft, textRight) {
+		const dest = fn.register(node);
+		// Integers up to 32 bits have identical numeric and textual values
+		// as binary64. Convert that side only when it cannot itself be text.
+		const exact = (type, mixed) => !this.kind(type) || (!mixed && this.kind(type) <= 6);
+		if (!this.kind(result) && exact(left, textLeft) && exact(right, textRight)) {
+			const a = this.operand(fn, node.left, left, result);
+			const b = this.operand(fn, node.right, right, result);
+			fn.emit(OP.ADD, dest, a, b, node);
+			return dest;
+		}
+		const a = fn.expression(node.left), b = fn.expression(node.right);
+		const strings = [];
+		for (const [mixed, value] of [[textLeft, a], [textRight, b]]) {
+			if (!mixed) continue;
+			const text = fn.register(node);
+			fn.emit(OP.TAG_TEST, text, value, 1 << REP.STRING, node);
+			const next = fn.emit(OP.JUMP_FALSE, text);
+			strings.push(fn.emit(OP.JUMP));
+			fn.patch(next);
+		}
+		const x = this.coerce(fn, node.left, a, left, result);
+		const y = this.coerce(fn, node.right, b, right, result);
+		emit(fn, node, this.kind(result), M.ADD, x, y, dest);
+		const done = fn.emit(OP.JUMP);
+		for (const branch of strings) fn.patch(branch);
+		const lhs = fn.register(node), rhs = fn.register(node);
+		fn.emit(OP.TEXT, lhs, a, 0, node.left);
+		fn.emit(OP.TEXT, rhs, b, 0, node.right);
+		fn.emit(OP.ADD, dest, lhs, rhs, node);
+		fn.patch(done);
+		return dest;
 	}
 
 	update(fn, node, kind) {
@@ -644,7 +758,11 @@ export class NumericEmission {
 		// A comparison has a boolean result, but its operands still have
 		// machine kinds. Never erase its parentheses before dispatching it.
 		if (ts.isParenthesizedExpression(node)) return fn.expression(node.expression);
-		if (!kind) return;
+		if (!kind) {
+			if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+				return booleanDefault(fn, node);
+			return;
+		}
 		if (ts.isBinaryExpression(node)) {
 			const op = ts.tokenToString(node.operatorToken.kind);
 			if (op === '??' || op === '&&' || op === '||') return this.choice(fn, node, kind, op);
@@ -669,8 +787,13 @@ export class NumericEmission {
 			return result;
 		}
 		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
-			(node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken))
+			(node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken)) {
+			// A union's numeric arm gives its conversion width, not proof that
+			// this read is a machine number. Let BigIntLanguage handle mixed
+			// updates and narrowed bigint reads, keeping numeric narrows native.
+			if (includesBigInt(fn.compiler.checker.getTypeAtLocation(node.operand))) return;
 			return this.update(fn, node, kind);
+		}
 		if (ts.isCallExpression(node)) {
 			// The checker proves the receiver as well as the declaration,
 			// including when text or BigInt operands have no numeric kind.

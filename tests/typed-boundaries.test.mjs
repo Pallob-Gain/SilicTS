@@ -7,17 +7,19 @@ import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP, crc32 } from '../compiler/bytecode.mjs';
 import { VALUE } from '../compiler/library.mjs';
+import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { REP, markBoundaries } from '../compiler/types.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
 
-function compile(source, packageVersion = 40) {
+function compile(source, packageVersion = CURRENT_PACKAGE_VERSION) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion });
 	let signature = packageSections(binary).signatures;
 	const functions = sourceMap.functions.map(({ name, id }) => {
 		const first = instructionOffset(binary, id), start = signature;
-		if (packageVersion === 38) signature += 4 + binary[signature] * 2;
+		signature += 4 + binary[signature] * 2;
 		const code = Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
 			const offset = first + 8 * pc;
 			return { pc, offset, op: binary[offset], a: binary[offset+1], b: binary.readUInt16LE(offset+2), c: binary.readUInt32LE(offset+4) };
@@ -25,6 +27,14 @@ function compile(source, packageVersion = 40) {
 		return { name, id, code, signature: start };
 	});
 	return { binary, functions, body: name => functions.find(f => f.name === name).code };
+}
+
+function rejectsLegacy(program) {
+	assert.throws(() => compile(program, 37), new RegExp(`Package version must be ${CURRENT_PACKAGE_VERSION}`));
+}
+
+function binary64(i, op) {
+	return i.op === OP.PRIMITIVE && (i.c & 0xffff) === (op << 8);
 }
 
 const source = `
@@ -44,7 +54,7 @@ const source = `
 	function once(n: f64) { return scaler.times(n); }
 	function sum(n: f64) {
 		const target = scaler;
-		let total = 0;
+		let total: f64 = 0;
 		for (let i = 0; i < n; i++) total += target.times(i);
 		return total;
 	}
@@ -78,7 +88,7 @@ const source = `
 		constructor(x: f64, y: f64) { this.left = x; this.right = y; }
 	}
 	function copyLoop() {
-		let result = 0;
+		let result: f64 = 0;
 		for (let i = 0; i < 2; i++) {
 			const pair = new Pair(mark(), mark());
 			result += pair.left * 10 + pair.right;
@@ -86,7 +96,7 @@ const source = `
 		return result;
 	}
 	function secondLoop() {
-		let result = 0;
+		let result: f64 = 0;
 		for (let i = 0; i < 2; i++) result += new Pair(1, i).right;
 		return result;
 	}
@@ -104,11 +114,11 @@ const source = `
 	const offset = makeOffset(), scaled = makeScaled();
 	console.log(offset(2), scaled(u16(1)), offset === makeOffset());
 	function accumulate(count: f64, positive: boolean) {
-		let total = 0;
+		let total: f64 = 0;
 		for (let i = 0; i < count; i++) total += positive ? i : -i;
 		return total;
 	}
-	function applyLoop(run: (n: f64, sign: boolean) => number, start: f64, count: f64, positive: boolean) {
+	function applyLoop(run: (n: f64, sign: boolean) => f64, start: f64, count: f64, positive: boolean) {
 		return start + run(count, positive);
 	}
 	console.log(applyLoop(accumulate, 2, 4, true));
@@ -123,7 +133,7 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	}
 	assert.ok(body('choose').some(ins => ins.op === OP.BOX));
 	assert.ok(body('optional').some(ins => ins.op === OP.TAG_TEST && ins.c === 48));
-	assert.ok(body('numeric').some(ins => ins.op === OP.TAG_TEST && ins.c === 0xffc2));
+	assert.ok(body('numeric').some(ins => ins.op === OP.TAG_TEST && ins.c === 0x7fc2));
 	assert.ok(!body('numeric').some(ins => ins.op === OP.UNBOX));
 	assert.ok(body('label').some(ins => ins.op === OP.UNBOX && ins.c === REP.STRING));
 	// Both named and immediately consumed Pair instances lower to a sealed
@@ -144,26 +154,26 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	assert.deepEqual([first.op, first.a, first.b, first.c], [OP.UNBOX, 1, 1, REP.NUMBER]);
 	const method = functions.find(f => f.name.startsWith('Scaler_times_'));
 	assert.ok(method);
-	assert.deepEqual(method.code.map(i => i.op), [OP.UNBOX, OP.CONST, OP.MUL, OP.RETURN]);
+	assert.deepEqual(method.code.filter(i => i.op !== OP.MOVE).map(i => i.op),
+		[OP.UNBOX, OP.CONST, OP.PRIMITIVE, OP.RETURN]);
+	assert.ok(method.code.some(i => binary64(i, MACHINE_OP.MUL)));
 	assert.ok(body('once').some(ins => ins.op === OP.CALL && ins.b === method.id && (ins.c >>> 16) === 1));
-	assert.ok(body('sum').some(ins => ins.op === OP.MUL));
+	assert.ok(body('sum').some(ins => binary64(ins, MACHINE_OP.MUL)));
 	assert.ok(!body('sum').some(ins => ins.op === OP.CALL && ins.b === method.id));
 	assert.ok(!body('sum').some(ins => ins.op === OP.INVOKE_METHOD));
 	assert.ok(body('sum').some(ins => ins.op === OP.POLL));
-	const legacy = compile(source, 37);
-	assert.ok(legacy.functions.every(f => f.code.every(ins => ins.op < 65)));
-	assert.ok(legacy.body('sum').some(ins => ins.op === OP.INVOKE_METHOD));
+	rejectsLegacy(source);
 });
 
 test('loop sums stay numeric after proving direct parameters and call results before boxing', () => {
 	const { binary, functions, body } = compile(`
 		function acc(n: f64) {
-			let sum = 0;
+			let sum: f64 = 0;
 			for (let i = 0; i < n; ++i) sum += n;
 			return sum;
 		}
 		function nested(n: f64) {
-			let sum = 0;
+			let sum: f64 = 0;
 			for (let i = 0; i < n; ++i) sum += acc(i);
 			return sum;
 		}
@@ -184,7 +194,7 @@ test('loop sums stay numeric after proving direct parameters and call results be
 
 test('closure producers prove only the immutable scalar prefix, independently of argument types', () => {
 	const { binary, functions, body } = compile(source);
-	for (const [name, expected] of [['makeOffset',[REP.NUMBER]], ['makeScaled',[REP.U16,REP.U16]]]) {
+	for (const [name, expected] of [['makeOffset',[REP.I32]], ['makeScaled',[REP.U16,REP.U16]]]) {
 		const creator = body(name);
 		const op = creator.find(i => i.op === OP.CLOSURE);
 		assert.ok(op && op.c >>> 16 === expected.length);
@@ -197,6 +207,26 @@ test('closure producers prove only the immutable scalar prefix, independently of
 	}
 });
 
+test('mutable, early, nested, hoisted and mixed captures retain their shared cells', () => {
+	const { binary, functions, body } = compile(`
+		function mutable() { let n = 0; const callback = () => ++n; n++; return callback; }
+		function delayed(input: int) { const callback = () => n; const n = input; return callback; }
+		function nested(input: int) { const n = input; return () => () => n; }
+		function hoisted(input: int) { const n = input; function get() { return n; } return get; }
+		function mixed(n: int | bigint) { const snapshot = n; return () => snapshot; }
+		const m = mutable(), d = delayed(4), n = nested(5), r = n(), h = hoisted(7), u = mixed(8);
+		console.log(m(), d(), r(), h(), u());
+	`);
+	for (const name of ['mutable', 'delayed', 'nested', 'hoisted', 'mixed']) {
+		const code = body(name), closure = code.find(i => i.op === OP.CLOSURE);
+		assert.ok(code.some(i => i.op === OP.CELL), name);
+		assert.equal(closure.c >>> 16, 1, name);
+		const target = functions[closure.b];
+		assert.equal(binary.readUInt16LE(target.signature + 4), REP.DYN, name);
+		if (name !== 'nested') assert.ok(target.code.some(i => i.op === OP.CELL_GET), name);
+	}
+});
+
 test('async checks use the argument window and never become signature claims', () => {
 	const program = `
 		interface Reading { value: f64; }
@@ -205,7 +235,7 @@ test('async checks use the argument window and never become signature claims', (
 			return positive ? value * 2 : -value;
 		}
 		class Scale {
-			factor = 3;
+			factor: f64 = 3;
 			async apply(input: f64) { await Promise.resolve(); return input * this.factor; }
 		}
 		function make(offset: f64) {
@@ -225,7 +255,7 @@ test('async checks use the argument window and never become signature claims', (
 	const first = body('twice').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]);
 	assert.deepEqual(first, [[OP.UNBOX, 0, 0, REP.NUMBER], [OP.UNBOX, 1, 1, REP.BOOL]]);
 	const signature = functions.find(f => f.name === 'twice').signature;
-	for (let i = 0; i < 2; i++) assert.equal(binary.readUInt16LE(signature + 2 + i * 2), REP.DYN);
+	for (let i = 0; i < 2; i++) assert.equal(binary.readUInt16LE(signature + 4 + i * 2), REP.DYN);
 	const method = functions.find(f => f.name.startsWith('Scale_apply_'));
 	assert.equal(method.code[0].op, OP.UNBOX);
 	assert.equal(method.code[0].a, 1); // the receiver occupies slot 0
@@ -241,7 +271,7 @@ test('async checks use the argument window and never become signature claims', (
 		assert.equal(read[pc + 1].c, REP.NUMBER);
 	}
 	for (const name of ['defaulted', 'maybe']) assert.notEqual(body(name)[0].op, OP.UNBOX);
-	assert.ok(compile(program, 37).functions.every(f => !f.code.some(i => i.op === OP.UNBOX)));
+	rejectsLegacy(program);
 });
 
 test('UVM40 literal parameter defaults check only supplied values and keep the required prefix', () => {
@@ -260,7 +290,7 @@ test('UVM40 literal parameter defaults check only supplied values and keep the r
 		function rest(n = 3, ...xs: f64[]) { return n + xs.length; }
 		function unpack(n = 2, { value }: { value: f64 }) { return n + value; }
 		function* steps(n = 3): Generator<f64, void, undefined> { yield n; }
-		console.log(await new Scale().apply(3), adjust(), adjust(0, false), mixed(), optional());
+		console.log(await new Scale().apply(3), adjust(), adjust(0, false), adjust(undefined, false), mixed(), optional());
 		console.log(nullable(null), computed(), rest(), unpack(undefined, { value: 3 }), steps().next().value);
 	`;
 	const { body, functions } = compile(program);
@@ -277,13 +307,13 @@ test('UVM40 literal parameter defaults check only supplied values and keep the r
 			return [test.b, supplied.c];
 		});
 	}
-	assert.deepEqual(defaults(method), [[2, REP.NUMBER], [3, REP.BOOL]]);
+	assert.deepEqual(defaults(method), [[2, REP.I32], [3, REP.BOOL]]);
 	assert.deepEqual(defaults(body('adjust')), [[0, REP.NUMBER], [1, REP.BOOL]]);
-	assert.deepEqual(defaults(body('mixed')), [[0, REP.NUMBER], [2, REP.NUMBER]]);
-	assert.deepEqual(defaults(body('optional')), [[0, REP.NUMBER]]);
+	assert.deepEqual(defaults(body('mixed')), [[0, REP.I32], [2, REP.I32]]);
+	assert.deepEqual(defaults(body('optional')), [[0, REP.I32]]);
 	for (const name of ['nullable', 'computed', 'rest', 'unpack', 'steps'])
 		assert.deepEqual(defaults(body(name)), [], name);
-	assert.ok(compile(program, 37).functions.every(f => !f.code.some(i => i.op === OP.UNBOX || i.op === OP.TAG_TEST)));
+	rejectsLegacy(program);
 });
 
 test('UVM40 checks setter inputs and private decorator and spread state only', () => {
@@ -294,7 +324,7 @@ test('UVM40 checks setter inputs and private decorator and spread state only', (
 		}
 		@registered
 		class Meter {
-			#value = 0;
+			#value: f64 = 0;
 			set reading(value: f64) { this.#value = value * 2; }
 			set text(value: string | f64) { console.log(value); }
 		}
@@ -323,7 +353,7 @@ test('UVM40 checks setter inputs and private decorator and spread state only', (
 	assert.deepEqual(checks(functions.find(f => f.name.startsWith('__class_add_initializer_')).code), [REP.BOOL]);
 	// The keys array has numeric length. The keys and field values stay dynamic.
 	assert.deepEqual(checks(body('__spread_object')), [REP.NUMBER]);
-	assert.ok(compile(program, 37).functions.every(f => !f.code.some(i => i.op === OP.UNBOX)));
+	rejectsLegacy(program);
 });
 
 test('loop inlining caps expansion and evaluates each argument once, even with two uses', () => {
@@ -332,7 +362,7 @@ test('loop inlining caps expansion and evaluates each argument once, even with t
 		function next() { return ++calls; }
 		function twice(x: f64) { return x + x; }
 		function hot() {
-			let result = 0;
+			let result: f64 = 0;
 			for (let i = 0; i < 3; i++) {
 				result += twice(next());
 				result += twice(i);
@@ -345,7 +375,7 @@ test('loop inlining caps expansion and evaluates each argument once, even with t
 	const twice = functions.find(f => f.name === 'twice');
 	const code = body('hot');
 	assert.equal(code.filter(ins => ins.op === OP.CALL && ins.b === twice.id).length, 1);
-	assert.equal(code.filter(ins => ins.op === OP.ADD && ins.b === ins.c).length, 2);
+	assert.equal(code.filter(ins => binary64(ins, MACHINE_OP.ADD) && ins.b === (ins.c >>> 16)).length, 2);
 	assert.equal(code.filter(ins => ins.op === OP.INVOKE || ins.op === OP.CALL && ins.b !== twice.id).length, 1);
 });
 
@@ -389,13 +419,14 @@ test('direct targets follow construction and keep polymorphism when an override 
 	const viaSuper = method('ViaSuper');
 	assert.ok(body('withSuper').some(i => i.op === OP.CALL && i.b === viaSuper));
 	assert.ok(functions[viaSuper].code.some(i => i.op === OP.CALL && i.b === base));
-	// The selected branch or caller supplies the exact implementation.
+	// UVM40 reads the shared class ID once instead of passing an extra selector.
 	for (const name of ['mixed', 'dispatch']) {
 		assert.deepEqual(direct(name), [base, child]);
+		assert.equal(body(name).filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	}
 	const dispatchId = functions.find(f => f.name === 'dispatch').id;
-	assert.deepEqual(body('startup').filter(i=>i.op===OP.CALL && i.b===dispatchId).map(i=>i.c>>>16),[2,2]);
+	assert.deepEqual(body('startup').filter(i => i.op === OP.CALL && i.b === dispatchId).map(i => i.c >>> 16), [1, 1]);
 });
 
 test('signatures, polls, and fatal UNBOX are enforced by checked and native executors', { timeout: 300000 }, async t => {

@@ -18,14 +18,19 @@ function compile(source, files = {}, target = 'desktop') {
 	return { binary, body };
 }
 
-async function check(t, binary, expected) {
+async function check(t, binary, expected, fault = false) {
 	const out = join(root, 'out');
 	await mkdir(out, { recursive: true });
 	const dir = await mkdtemp(join(out, 'module-literals-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const file = join(dir, 'literals.uvm');
 	await writeFile(file, binary);
-	const { logs } = await execute(runtime, [file], { reset: true });
+	const { logs, snapshots } = await execute(runtime, [file], { reset: !fault, fault });
+	if (fault) {
+		assert.deepEqual(logs, expected);
+		assert.match(JSON.stringify(snapshots.at(-1).failure), /RangeError|out of range|cannot convert|does not fit/);
+		return;
+	}
 	assert.deepEqual(logs, [...expected,'done',...expected,'done']);
 }
 
@@ -45,7 +50,7 @@ test('native names, imports and aliases use exact constants without cells or per
 		export const LIMIT:u64=18446744073709551615;
 		export const MIN=i64('-9223372036854775808');
 		export const FLOAT=f32(16777217);
-		export const NEG:f64=-0;
+		export const NEG:f64=-0.0;
 	` });
 	for (const name of ['high', 'low', 'local']) assert.deepEqual(body(name), [OP.CONST, OP.RETURN]);
 	assert.ok(!body('show').some(op => [OP.CELL_GET, OP.PRIMITIVE].includes(op)));
@@ -87,12 +92,15 @@ test('module folding preserves getter order, lexical shadowing and later capture
 	await check(t, binary, ['read','4 7 8']);
 });
 
-test('native constants retain TDZ, import-cycle and conversion errors', () => {
+test('native constants retain TDZ, import-cycle and conversion errors', async t => {
 	assert.throws(() => compile('read(); const v=u8(1); function read(){console.log(v);}'), /before initialization/);
 	assert.throws(() => compile("import './a';", { 'a.ts': "import './b';", 'b.ts': "import './a';" }), /Circular/);
-	assert.throws(() => compile('const v=u8(256);'), /Invalid u8 literal/);
-	assert.throws(() => compile('const v=u8(4);const invalid:f64=v;'), /explicit numeric conversion|Number\(value\)/);
-	assert.throws(() => compile('const v=u8(4);const invalid:i8=v;'), /not assignable|different native|disjoint/);
+	// Implicit numeric conversions are legal. Explicit checked conversions
+	// retain their runtime trap even if the result appears to be unused.
+	const { binary, body } = compile("const v=u8(256); console.log('done');");
+	assert.ok(body('startup').includes(OP.PRIMITIVE));
+	await check(t, binary, [], true);
+	await check(t, compile("const v=u8(255);const widened:f64=v;const wrapped:i8=v;console.log(widened, wrapped);console.log('done');").binary, ['255 -1']);
 });
 
 test('closed module objects read literals through named, namespace and re-export bindings', async t => {
@@ -109,7 +117,7 @@ test('closed module objects read literals through named, namespace and re-export
 		console.log('done');
 	`, {
 		'values.ts': `export const data = { title: 'device', wide: u64('9007199254740993'), enabled: false,
-			rounded: f32(16777217), zero: -0, missing: null } as const;`,
+			rounded: f32(16777217), zero: -0.0, missing: null } as const;`,
 		'barrel.ts': `export { data as labels } from './values';`,
 	});
 	for (const name of ['label', 'wide', 'enabled', 'rounded', 'zero', 'missing'])
@@ -122,11 +130,11 @@ test('module object reads use lexical identity and keep aliases, indirect writes
 	const { binary, body } = compile(`
 		interface Settings { readonly value: f64 }
 		const fixed: Settings = { value: 5 };
-		const mutable = { value: 6 };
-		const wrapped = { value: 7 };
-		const pattern = { value: 8 };
-		const dynamic = { value: 9 };
-		const exported = { value: 10 };
+		const mutable: { value: int } = { value: 6 };
+		const wrapped: { value: int } = { value: 7 };
+		const pattern: { value: int } = { value: 8 };
+		const dynamic: { value: int } = { value: 9 };
+		const exported: { value: int } = { value: 10 };
 		function stable() { return fixed.value; }
 		function shadow(fixed: Settings) { return fixed.value; }
 		function live() { return mutable.value; }
@@ -136,16 +144,17 @@ test('module object reads use lexical identity and keep aliases, indirect writes
 		function passed() { return exported.value; }
 		const holder = { mutable };
 		holder.mutable.value = 16;
-		(wrapped.value as number | string) = 17;
+		(wrapped.value) = 17;
 		[pattern.value] = [18];
 		function access(key: 'value') { return dynamic[key]; }
-		function change(obj: { value: f64 }) { obj.value = 20; }
+		function change(obj: { value: int }) { obj.value = 20; }
 		change(exported);
 		console.log(stable(), shadow({ value: 4 }), live(), effect(), destructured(), computed(), access('value'), passed());
 		console.log('done');
 	`);
 	assert.deepEqual(body('stable'), [OP.CONST, OP.RETURN]);
-	for (const name of ['live', 'effect', 'destructured', 'computed', 'passed'])
+	assert.deepEqual(body('effect'), [OP.FIELD_GET, OP.RETURN], 'Read the updated field via its native record argument');
+	for (const name of ['live', 'destructured', 'computed', 'passed'])
 		assert.ok(body(name).includes(OP.CELL_GET), name);
 	await check(t, binary, ['5 4 16 17 18 9 9 20']);
 });
@@ -160,5 +169,7 @@ test('module data folding preserves getters, effect order, TDZ and primitive con
 	assert.ok(body('read').includes(OP.CELL_GET));
 	await check(t, binary, ['getter', 'getter', '4 4']);
 	assert.throws(() => compile('read(); const cfg = { rate: 2 }; function read() { return cfg.rate; }'), /before initialization/);
-	assert.throws(() => compile('const cfg = { rate: u8(256) }; console.log(cfg.rate);'), /Invalid u8 literal/);
+	const bad = compile("const cfg = { rate: u8(256) }; console.log(cfg.rate);console.log('done');");
+	assert.ok(bad.body('startup').includes(OP.PRIMITIVE));
+	await check(t, bad.binary, [], true);
 });

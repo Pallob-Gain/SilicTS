@@ -21,7 +21,7 @@
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
 import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
-import { discardableResult, indirectEntries, registerRepresentations, programTypes, REP } from './types.mjs';
+import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
 
@@ -660,7 +660,7 @@ function preferCallSuffix(fn, info, readers) {
 // an opaque iterator result. Give the proved numeric prefix its own slot.
 // Only a complete reset that no control-flow edge can cross divides the
 // lifetimes. This preserves all PCs, the checked lookup and all effects.
-function splitLookupSum(fn, compiler, info, baseline) {
+function splitLookupSum(fn, compiler, info, baseline, boundary) {
 	const code = fn.instructions, arity = info.arity.get(fn.id) ?? 0;
 	if (fn.async || fn.generator || fn.fixedRegisters || info.handlers.has(fn.id) ||
 		fn.registers >= MAX_VIRTUAL_REGISTERS) return;
@@ -678,11 +678,14 @@ function splitLookupSum(fn, compiler, info, baseline) {
 			for (let i = 0; i < (c >>> 16); i++) inWindow.add((c & 0xffff) + i);
 		}
 	}
+	// Only reconsider boxes introduced by the late boundary pass. A
+	// deliberate representation barrier must survive the split.
+	const copiesToBox = new Set(boundary.code === code ? boundary.boxes : []);
 	const cuts = [], reducers = new Set(), copies = new Map();
 	for (let pc = 0, crossing = 0; pc < code.length; pc++) {
 		crossing += edges[pc];
 		const [op, dest, input] = code[pc];
-		if (op !== OP.MOVE) continue;
+		if (op !== OP.MOVE && !(op === OP.BOX && copiesToBox.has(pc))) continue;
 		copies.set(dest, input);
 		if (pc <= lookup || dest < arity || inWindow.has(dest) || reps[dest] !== REP.DYN) continue;
 		// Only spend a slot on an actual self-addition after a lookup. The
@@ -700,7 +703,12 @@ function splitLookupSum(fn, compiler, info, baseline) {
 	for (const [pc, dest] of cuts.slice(-12).reverse()) {
 		const map = Int32Array.from({ length: fn.registers }, (_, i) => i);
 		map[dest] = fn.registers;
-		const instructions = code.map((ins, at) => at < pc ? rename(ins, map) : ins);
+		const instructions = code.map((ins, at) => {
+			if (at >= pc) return ins;
+			const copy = rename(ins, map);
+			if (ins[0] === OP.BOX && ins[1] === dest && copiesToBox.has(at)) copy[0] = OP.MOVE;
+			return copy;
+		});
 		const split = { ...fn, registers: fn.registers + 1, instructions };
 		const splitReps = registerRepresentations(split, compiler.constants, arity, [],
 			info.parameters[fn.id], info.results, compiler.packageVersion);
@@ -809,31 +817,110 @@ function lowerPrivateCompletions(compiler, proof, info) {
 	return changed;
 }
 
+// A bigint union uses exact generic ordering while its actual arm is
+// unknown. When every caller supplies machine numbers, the closed proof
+// determines both widths and the normal PRIMITIVE path applies instead.
+function lowerOrdering(code, reps) {
+	for (const ins of code) {
+		const [op, , b, c] = ins;
+		if (op !== OP.LT && op !== OP.LE) continue;
+		const left = reps[b], right = reps[c];
+		if (!numeric(left) || !numeric(right) || left === REP.NUMBER && right === REP.NUMBER) continue;
+		const kind = left === REP.NUMBER ? 0 : left - REP.U8 + 1;
+		const selector = left === right ? (op === OP.LT ? MACHINE_OP.LT : MACHINE_OP.LE) :
+			(op === OP.LT ? MACHINE_OP.MIXED_LT : MACHINE_OP.MIXED_LE);
+		ins[0] = OP.PRIMITIVE;
+		ins[3] = ((c << 16) | (selector << 8) | kind) >>> 0;
+	}
+}
+
+// A check on a kernel input is optional. Preserve native direct calls
+// whose inlined instruction count is already near the runtime limit.
+function protectKernelBudgets(functions, kernel) {
+	for (const root of functions) {
+		if (!kernel[root.id]) continue;
+		let cost = 0;
+		const extra = new Map();
+		function count(fn, depth) {
+			if (depth > 8) { cost = Infinity; return; } // MAX_SCALAR_KERNEL_DEPTH
+			if (fn.entryChecks?.length) extra.set(fn, (extra.get(fn) ?? 0) + fn.entryChecks.length);
+			for (const [op, , target] of fn.instructions) {
+				if (++cost > KERNEL_INSTRUCTIONS || op === OP.RETURN) break;
+				if (op === OP.CALL) count(functions[target], depth + 1);
+			}
+		}
+		count(root, 1);
+		if (cost > KERNEL_INSTRUCTIONS) continue;
+		for (const [fn, checks] of extra) {
+			if (cost + checks > KERNEL_INSTRUCTIONS) fn.entryChecks = [];
+			else cost += checks;
+		}
+	}
+}
+
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = typedVersion(compiler.packageVersion);
-	let info = enabled ? information(compiler) : undefined;
+	let info = typed || enabled ? information(compiler) : undefined;
+	const boundaries = typed && compiler.functions.map(fn => ({
+		code: fn.instructions,
+		boxes: markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []),
+	}));
 	// Use a single program-wide proof before renumbering any slots. The
 	// local pass alone sees call results as Dyn. Recompute if a scalar leaf
 	// was simplified because path-local aliases may sharpen its return.
+	if (typed && !enabled) {
+		const proof = programTypes(compiler, { lowerOrdering });
+		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results });
+	}
 	if (typed && enabled) {
-		let proof = programTypes(compiler);
+		let proof = programTypes(compiler, { lowerOrdering });
 		if (lowerPrivateCompletions(compiler, proof, info)) {
 			info = information(compiler);
-			proof = programTypes(compiler);
+			proof = programTypes(compiler, { lowerOrdering });
 		}
 		info.machineReps = proof.registers;
 		let edited = false;
 		for (const fn of compiler.functions) {
+			// Each inline argument check writes a fresh destination. Inspect
+			// the independent representation of its input across all writes,
+			// before simplification or slot reuse can conflate the two.
+			if (fn.inlineArgumentChecks) for (const ins of fn.instructions) {
+				const [op, dst, src, expected] = ins;
+				if (op === OP.UNBOX && dst !== src && fn.inlineArgumentChecks.has(ins) &&
+					info.machineReps[fn.id][src] === expected) {
+					ins[0] = OP.MOVE;
+					ins[3] = 0;
+				}
+			}
 			const before = fn.instructions;
 			simplifyLeaf(fn, compiler, info);
 			edited ||= before !== fn.instructions;
 		}
-		const { registers, parameters, results } = edited ? programTypes(compiler) : proof;
+		const { registers, parameters, results } = edited ? programTypes(compiler, { lowerOrdering }) : proof;
 		Object.assign(info, { machineReps: registers, parameters, results });
 	}
 	for (const fn of compiler.functions) {
+		if (typed) {
+			const { code, boxes } = boundaries[fn.id];
+			if (fn.instructions === code) markBoxes(fn, boxes, info.machineReps[fn.id]);
+			if (fn.scalarInputs || fn.scalarReads) {
+				const required = requiredRegisters(fn.instructions, fn.registers, info.kernel);
+				const checked = new Set();
+				for (const [op, , source] of fn.instructions) {
+					if (op !== OP.UNBOX) break;
+					checked.add(source);
+				}
+				fn.entryChecks = fn.scalarInputs?.filter(({ register }) =>
+					required[register] && !checked.has(register) && info.parameters[fn.id][register] === REP.DYN);
+				for (const { pc, op, value, rep } of fn.scalarReads ?? []) {
+					if (fn.instructions[pc] !== op || !required[value] || info.machineReps[fn.id][value] !== REP.DYN) continue;
+					if (fn.instructions[pc + 1]?.[0] !== OP.UNBOX || fn.instructions[pc + 1][2] !== value)
+						(fn.readChecks ??= new Map()).set(pc, rep);
+				}
+			}
+		}
 		let result = enabled ? allocateFunction(fn, compiler, info) : undefined;
-		if (typed && enabled) result = splitLookupSum(fn, compiler, info, result?.registers ?? fn.registers) ?? result;
+		if (typed && enabled) result = splitLookupSum(fn, compiler, info, result?.registers ?? fn.registers, boundaries[fn.id]) ?? result;
 		if (report) console.error(`registers ${compiler.constants[fn.name]}: ${fn.registers} virtual, ${result?.registers ?? fn.registers} allocated`);
 		if (result) {
 			fn.virtualRegisters = fn.registers;
@@ -854,6 +941,9 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		});
 		for (const fn of compiler.functions) preferCallSuffix(fn, info, readers);
 	}
-	if (typed) insertPolls(compiler);
+	if (typed) {
+		protectKernelBudgets(compiler.functions, info.kernel);
+		insertPolls(compiler);
+	}
 	if (typed && enabled) markDiscardedCalls(compiler, info);
 }

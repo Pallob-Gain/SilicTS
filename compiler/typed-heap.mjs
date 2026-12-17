@@ -14,7 +14,7 @@ import { constructorPlans } from './class-layouts.mjs';
 import { carriedClasses, nextFieldKind } from './carried-classes.mjs';
 import { retainedArguments } from './machine-retained.mjs';
 import { retainedClasses } from './retained-classes.mjs';
-import { moduleFactoryLiteral, moduleOwner, shareConstViews, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
+import { machineModuleOwners, moduleFactoryLiteral, moduleOwner, shareConstViews, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
 import { declaredClassMembers, directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 
@@ -93,6 +93,35 @@ function inertStatic(compiler, member) {
 	const value = member.initializer;
 	return !value || ts.isNumericLiteral(value) || ts.isStringLiteralLike(value) ||
 		[K.TrueKeyword, K.FalseKeyword, K.NullKeyword].includes(value.kind);
+}
+
+function brandLayouts(compiler, constructors, closed, sealed, brands, plans) {
+	// Receiver-table budgeting runs later. Even a planned selector can
+	// still fall back to observing the class ID. Take the preorder IDs
+	// from the proof itself and validate every possible allocation.
+	const classIds = new Map();
+	for (const table of [compiler.classGuards, compiler.methodChoices])
+		for (const plan of table?.values() ?? [])
+			for (const row of plan.rows ?? plan.byId?.rows ?? []) classIds.set(row.record.node, row.id);
+	return function markBranded(instances, origins) {
+		const ids = [];
+		for (const node of instances) {
+			const layout = constructors.get(node) ?? plans?.get(node)?.fields;
+			if (!layout || !ts.isNewExpression(node) || !ts.isIdentifier(node.expression)) return;
+			// Only unboxed fields need exact scalar producers. A traced
+			// field keeps its Value and its existing collector registration.
+			if (origins && layout.some(([key, kind]) => kind !== 13 && origins.get(node).get(key) !== kind)) return;
+			const id = classIds.get(compiler.resolveSymbol(node.expression)?.valueDeclaration);
+			if (!id || id > 0xffff) return;
+			ids.push([node, id, layout]);
+		}
+		for (const [node, id, layout] of ids) {
+			closed.add(node);
+			if (!layout.some(([, kind]) => kind === 13)) sealed.add(node);
+			brands.set(node, id);
+		}
+		return true;
+	};
 }
 
 // Account for every runtime reference to the class itself, in addition to
@@ -410,6 +439,38 @@ export function machineListSites(compiler) {
 	return { lists, listLoops, reads, listPushes, listPops, listMaps, listReductions, cursorLoops };
 }
 
+function copiedScalarCaptures(compiler, uses, scalar) {
+	// A captured const is a value when every closure is created after its
+	// initializer in the same activation. Hoisted declarations, deeper
+	// captures, class environments and TDZ reads keep the shared cell.
+	// Only copy exact scalar producers into escaping closures. The separate
+	// module proof may also forward a non-escaping instance reference.
+	const copiedCaptures = new Set();
+	for (const symbol of compiler.asyncLanguage.captured) {
+		const decl = symbol.valueDeclaration, reads = uses.get(symbol);
+		if (!decl || !binding(decl) || !(decl.parent.flags & ts.NodeFlags.Const) ||
+			!decl.initializer || !reads?.length || !scalar(decl.name)) continue;
+		const statement = decl.parent.parent, block = statement.parent;
+		if (!ts.isVariableStatement(statement) || !ts.isBlock(block)) continue;
+		const owner = ts.findAncestor(block, ts.isFunctionLike);
+		if (!owner || ts.isClassElement(owner)) continue;
+		if (reads.every(read => {
+			if (read.pos < statement.end || ts.isAssignmentTarget(outer(read))) return false;
+			let nested = false;
+			for (let node = read.parent; node; node = node.parent) {
+				if (node === block) return true;
+				if (ts.isClassLike(node)) return false;
+				if (!ts.isFunctionLike(node)) continue;
+				if (nested || node.pos < statement.end ||
+					!(ts.isArrowFunction(node) || ts.isFunctionExpression(node))) return false;
+				nested = true;
+			}
+			return false;
+		})) copiedCaptures.add(symbol);
+	}
+	return copiedCaptures;
+}
+
 // UVM40 records use the actual numeric conversions recorded for this
 // program. A structural annotation by itself does not prove the backing
 // object, the absence of accessors, or the width stored by a later write.
@@ -418,9 +479,12 @@ export function machineRecordSites(compiler, classes) {
 	const localRecords = new Map(), fieldCalls = new Map(), signatures = new Map(), candidates = [];
 	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map();
 	const uses = new Map(), classUses = new Map(), roots = new Map(), allocations = [];
+	let startupSuspends = false;
 	function visit(node) {
 		node = compiledNode(compiler, node);
 		if (!node) return;
+		if ((ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier) &&
+			!ts.findAncestor(node, ts.isFunctionLike)) startupSuspends = true;
 		if (ts.isNewExpression(node)) allocations.push(node);
 		if (binding(node) && node.initializer) {
 			candidates.push(node);
@@ -451,6 +515,7 @@ export function machineRecordSites(compiler, classes) {
 	for (const file of compiler.graph.files) visit(file);
 
 	const scalar = node => machineFieldKind(compiler, node);
+	const copiedCaptures = copiedScalarCaptures(compiler, uses, scalar);
 	const kindOf = (type, name) => compiler.primitiveLanguage.typeKind(type) ||
 		machineFieldKind(compiler, name, false);
 	const planFor = constructorPlans(compiler, classes, classUses, kindOf, scalar, validKey);
@@ -459,6 +524,7 @@ export function machineRecordSites(compiler, classes) {
 	// member formulas or erasing a whole class family.
 	let retained;
 	const plans = new Map(), closed = new Set(), sealed = new Set(), brands = new Map();
+	const modules = machineModuleOwners(compiler, uses, copiedCaptures, { inner, outer, chainRead, closed, sealed });
 	const fieldMethods = new Map(), managedFields = new Map();
 	if (allocations.length && candidates.some(d => ts.isArrayLiteralExpression(inner(d.initializer)))) {
 		const shapes = new Map();
@@ -560,6 +626,8 @@ export function machineRecordSites(compiler, classes) {
 		}
 		const members = plans.size ? methods(literal.expression, plans)?.members : undefined;
 		const calls = new Map(), checked = new Set();
+		let replaced = false, observesPrototype = false, observesIdentity = false;
+		const replacements = [];
 		function method(access) {
 			const slot = members?.get(keyOf(access));
 			if (!slot || chainRead(access) || ts.isDeleteExpression(access.parent)) return false;
@@ -595,10 +663,36 @@ export function machineRecordSites(compiler, classes) {
 				const target = outer(use), site = target.parent;
 				if (binding(site) && site.initializer === target) {
 					queue.push(site);
+				} else if (ts.isBinaryExpression(site) && site.left === target && site.operatorToken.kind === K.EqualsToken &&
+					ts.isExpressionStatement(site.parent) && !factory) {
+					// Rebinding needs a fresh object of the same shape. Check
+					// field order and converted widths at every assignment.
+					const next = inner(site.right);
+					if (ts.isNewExpression(literal)) {
+						if (!ts.isNewExpression(next) || !ts.isIdentifier(next.expression) ||
+							compiler.resolveSymbol(next.expression) !== compiler.resolveSymbol(literal.expression)) return;
+						const plan = planFor(next);
+						if (!plan || plan.fields.length !== shape.length ||
+							plan.fields.some(([key, kind], i) => key !== shape[i][0] || kind !== shape[i][1])) return;
+						plans.set(next, plan);
+					} else {
+						if (!ts.isObjectLiteralExpression(next)) return;
+						const fields = recordFields(compiler, next, true, true);
+						if (!fields || fields.length !== shape.length ||
+							fields.some(([key, kind], i) => key !== shape[i][0] || kind !== shape[i][1])) return;
+						replacements.push(next);
+					}
+					replaced = true;
+				} else if (ts.isBinaryExpression(site) && (site.operatorToken.kind === K.EqualsEqualsEqualsToken ||
+					site.operatorToken.kind === K.ExclamationEqualsEqualsToken)) {
+					// Strict equality observes identity without exposing any field.
+					// The whole-owner promotion check will retain the allocation.
+					observesIdentity = true;
 				} else if (ts.isBinaryExpression(site) && site.left === target && site.operatorToken.kind === K.InstanceOfKeyword) {
+					observesPrototype = true;
 					continue;
 				} else if (ts.isCallExpression(site) && ts.isIdentifier(site.expression) &&
-					site.arguments.includes(target) && !site.questionDotToken) {
+					site.arguments.includes(target) && !chainRead(site)) {
 					const fn = compiler.resolveSymbol(site.expression)?.valueDeclaration;
 					if (!fn || !ts.isFunctionDeclaration(fn) || !fn.name || !ts.isSourceFile(fn.parent) ||
 						!compiler.graph.functions.has(fn) || exported(fn) || fn.parameters[0]?.name.text === 'this') return;
@@ -619,13 +713,30 @@ export function machineRecordSites(compiler, classes) {
 				if (!ts.isIdentifier(arg) || !seen.has(compiler.resolveSymbol(arg))) return;
 			}
 		}
-		if (!sites.size && !calls.size) return;
+		if (!sites.size && !calls.size && !observesIdentity) return;
+		if (replaced && (calls.size || params.size || observesPrototype || shape.some(([, kind]) => kind === 13))) return;
 		const layout = reserveLayout(compiler, shape);
 		if (!layout) return;
 		for (const [access, slot] of calls) methodSites.set(access, slot);
 		for (const [site, plan] of plans) {
 			constructors.set(site, plan.fields);
 			inputs.set(site, plan.inputs);
+		}
+		if (replaced) {
+			// Keep a real record when an alias observes the previous instance.
+			// bindCarried also requires class erasure at every omitted new site.
+			if (replacements.length) {
+				for (const decl of group) layouts.set(inner(decl.initializer), layout);
+				for (const site of replacements) layouts.set(site, layout);
+				for (const [access, desc] of sites) fields.set(access, desc);
+				return;
+			}
+			for (const site of plans.keys()) { closed.add(site); sealed.add(site); }
+			for (const [access, desc] of sites) fields.set(access, desc);
+			if (own.size <= 8) for (const root of group)
+				carriedClasses(compiler, root, queue, [...sites], localRecords, uses, { inner, outer });
+			for (const root of group) modules.stableRoot(root, group, queue, sites, localRecords);
+			return;
 		}
 		const projected = [], helpers = new Set();
 		const localSites = new Map(sites);
@@ -662,6 +773,8 @@ export function machineRecordSites(compiler, classes) {
 				}
 			}
 		}
+		if (!calls.size && !params.size && !observesPrototype)
+			modules.plan(group, queue, sites, shape, factory, startupSuspends);
 		for (const [access, desc] of sites) fields.set(access, desc);
 	}
 	for (const group of machineRecordGroups(compiler, roots, uses)) prove(group);
@@ -680,27 +793,14 @@ export function machineRecordSites(compiler, classes) {
 	machineFamilies(compiler, {
 		classes, constructors, classUses, fields, uses, binding, inner, outer, keyOf, chainRead, field: checkField,
 	});
+	const markBranded = brandLayouts(compiler, constructors, closed, sealed, brands, plans);
 	if (retained) {
 		retained.finish({
 			methodSites, fieldMethods, managedFields, scalar: retainedArguments(compiler, uses),
 			// The module keeps the original captured array and every owner.
 			shareOwner() {},
 			reserveRoots: nodes => [...nodes].every(node => reserveLayout(compiler, plans.get(node).fields)),
-			markBranded(nodes) {
-				const ids = [];
-				for (const node of nodes) {
-					const decl = compiler.resolveSymbol(node.expression)?.valueDeclaration;
-					const id = classes.records.get(decl)?.classTag;
-					if (!id || id > 0xffff) return false;
-					ids.push([node, id]);
-				}
-				for (const [node, id] of ids) {
-					brands.set(node, id);
-					closed.add(node);
-					if (plans.get(node).fields.every(([, kind]) => kind !== 13)) sealed.add(node);
-				}
-				return true;
-			},
+			markBranded,
 		});
 		for (const node of closed) {
 			const plan = plans.get(node);
@@ -712,12 +812,81 @@ export function machineRecordSites(compiler, classes) {
 		for (const [site, { key }] of managedFields) fields.set(site, { key, kind: 13 });
 	}
 	const replaced = new Set();
-	for (const { node } of localRecords.values()) if (ts.isNewExpression(node)) replaced.add(node);
+	for (const { node, replacements } of localRecords.values()) {
+		// A carried binding needs the layout even if its local copies
+		// disappear. In particular its seed may be a shared module object.
+		if (!replacements && ts.isNewExpression(node)) replaced.add(node);
+	}
+	// Direct reads on a temporary still evaluate the whole constructor.
+	// Keep the prototype unless the class family and its TDZ are closed.
+	for (const node of allocations) {
+		const target = outer(node), access = target.parent, key = keyOf(access);
+		if (!key || access.expression !== target || ts.isAssignmentTarget(outer(access))) continue;
+		const plan = planFor(node), kind = plan?.fields.find(([name]) => name === key)?.[1];
+		if (!kind || kind === 13 || !checkField(access, key, kind) || !reserveLayout(compiler, plan.fields)) continue;
+		constructors.set(node, plan.fields);
+		inputs.set(node, plan.inputs);
+		fields.set(access, { key, kind });
+		closed.add(node);
+		if (!plan.fields.some(([, k]) => k === 13)) sealed.add(node);
+	}
+	// Walk the whole private alias component for relays, returned owners
+	// and multiple parameters. Widths come from converted producers and
+	// original lvalues, never from a structural annotation alone.
+	const projected = argumentLayouts(compiler, {
+		uses, fields, managedFields, sealed, constructors, closed, localRecords, projections: fieldCalls,
+		binding, inner, outer, keyOf, chainRead, asserted, scalar, markBranded, methodSites,
+		kindOf: (type, node) => node && machineFieldKind(compiler, node, false) || compiler.primitiveLanguage.typeKind(type),
+		shape(node) {
+			let shape;
+			if (ts.isNewExpression(node)) {
+				const plan = planFor(node);
+				if (!plan) return;
+				plans.set(node, plan);
+				shape = plan.fields;
+			} else if (ts.isObjectLiteralExpression(node) && !compiler.collectionLanguage?.protocol.inlineSources.has(node)) {
+				shape = recordFields(compiler, node, true, true);
+			}
+			if (shape) return new Map(shape);
+		},
+		machineSlots: {
+			checkField,
+			publish(origins) {
+				const reserved = [...origins].map(([node, own]) => [node, reserveLayout(compiler, [...own])]);
+				if (reserved.some(([, layout]) => !layout)) return false;
+				for (const [node, layout] of reserved) {
+					if (ts.isObjectLiteralExpression(node)) layouts.set(node, layout);
+					else {
+						const plan = plans.get(node);
+						constructors.set(node, plan.fields);
+						inputs.set(node, plan.inputs);
+					}
+				}
+				return true;
+			},
+		},
+	});
+	for (const [site, plan] of projected.fieldMethods) fieldMethods.set(site, plan);
+	for (const [fn, signature] of projected.signatures) if (!signatures.has(fn)) signatures.set(fn, signature);
+	// A local receiver can disappear only when the whole method family uses
+	// verified machine operands and promoteRecord will bind it in this frame.
+	const eligible = candidates.filter(root => {
+		const block = root.parent.parent.parent, fn = block.parent;
+		return ts.isBlock(block) && ts.isFunctionDeclaration(fn) && fn.body === block && ts.isSourceFile(fn.parent) &&
+			compiler.graph.functions.has(fn) && !!(root.parent.flags & ts.NodeFlags.BlockScoped);
+	});
+	const receivers = scalarReceivers(compiler, { localRecords, methodSites }, eligible, uses, {
+		scalar, privateScalar: projected.privateScalar, chainRead, planFor, outer, asserted,
+		kindOf: (type, node) => node && machineFieldKind(compiler, node, false) || compiler.primitiveLanguage.typeKind(type),
+	});
+	for (const plan of receivers.values()) for (const node of plan.stores.values()) replaced.add(node);
 	const { erased, layouts: erasedLayouts } = eraseDataClasses(compiler, classUses,
 		constructors, closed, classes, brands, replaced);
 	for (const [site, layout] of erasedLayouts) layouts.set(site, layout);
-	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, signatures, erased,
-		sealed, fieldMethods, retainedLoops: retained?.loops, taggedItems: retained?.tagged,
+	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, signatures, erased, copiedCaptures,
+		...modules.bindings,
+		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),
+		retainedLoops: retained?.loops, taggedItems: retained?.tagged,
 		temporarySites: temporarySites(compiler, candidates, uses, true) };
 }
 
@@ -1086,34 +1255,7 @@ export function typedHeapSites(compiler, classes) {
 		constructors.set(node, plan.fields);
 		inputs.set(node, plan.inputs);
 	}
-	// A captured const is a value when every closure is created after its
-	// initializer in the same activation. Hoisted declarations, deeper
-	// captures, class environments and TDZ reads keep the shared cell.
-	// Only copy exact scalar producers into escaping closures. The separate
-	// module proof below may also forward a non-escaping instance reference.
-	const copiedCaptures = new Set();
-	for (const symbol of compiler.asyncLanguage.captured) {
-		const decl = symbol.valueDeclaration, reads = uses.get(symbol);
-		if (!decl || !binding(decl) || !(decl.parent.flags & ts.NodeFlags.Const) ||
-			!decl.initializer || !reads?.length || !scalar(decl.name)) continue;
-		const statement = decl.parent.parent, block = statement.parent;
-		if (!ts.isVariableStatement(statement) || !ts.isBlock(block)) continue;
-		const owner = ts.findAncestor(block, ts.isFunctionLike);
-		if (!owner || ts.isClassElement(owner)) continue;
-		if (reads.every(read => {
-			if (read.pos < statement.end || ts.isAssignmentTarget(outer(read))) return false;
-			let nested = false;
-			for (let node = read.parent; node; node = node.parent) {
-				if (node === block) return true;
-				if (ts.isClassLike(node)) return false;
-				if (!ts.isFunctionLike(node)) continue;
-				if (nested || node.pos < statement.end ||
-					!(ts.isArrowFunction(node) || ts.isFunctionExpression(node))) return false;
-				nested = true;
-			}
-			return false;
-		})) copiedCaptures.add(symbol);
-	}
+	const copiedCaptures = copiedScalarCaptures(compiler, uses, scalar);
 	const numberProducer = node => scalar(node) === NUMBER;
 	// A proven primitive index also has a numeric property spelling. Keep
 	// this proof separate from dense lists, which require actual Numbers.
@@ -1125,32 +1267,7 @@ export function typedHeapSites(compiler, classes) {
 		constructors, inner, outer, asserted, keyOf, chainRead, kindOf, stableWrite, shape, uses, fields, closed, sealed,
 	});
 	const methodSites = directMethodSites(compiler, classes.records, numericKeyProducer, retained?.receivers);
-	// Receiver-table budgeting runs later. Even a planned selector can
-	// still fall back to observing the class ID. Take the preorder IDs
-	// from the proof itself and validate every possible allocation.
-	const brands = new Map(), classIds = new Map();
-	for (const plans of [compiler.classGuards, compiler.methodChoices])
-		for (const plan of plans?.values() ?? [])
-			for (const row of plan.rows ?? plan.byId?.rows ?? []) classIds.set(row.record.node, row.id);
-	function markBranded(instances, origins) {
-		const ids = [];
-		for (const node of instances) {
-			const layout = constructors.get(node);
-			if (!layout || !ts.isIdentifier(node.expression)) return;
-			// Only unboxed fields need exact scalar producers. A traced
-			// field keeps its Value and its existing collector registration.
-			if (origins && layout.some(([key, kind]) => kind !== 13 && origins.get(node).get(key) !== kind)) return;
-			const id = classIds.get(compiler.resolveSymbol(node.expression)?.valueDeclaration);
-			if (!id || id > 0xffff) return;
-			ids.push([node, id]);
-		}
-		for (const [node, id] of ids) {
-			closed.add(node);
-			if (!constructors.get(node).some(([, kind]) => kind === 13)) sealed.add(node);
-			brands.set(node, id);
-		}
-		return true;
-	}
+	const brands = new Map(), markBranded = brandLayouts(compiler, constructors, closed, sealed, brands);
 	for (const root of roots) prove(root);
 	const managedFields = new Map(), moduleReceivers = new Map(), sharedRecords = new Set();
 	const { signatures, caches, fieldMethods, privateScalar } = argumentLayouts(compiler, {

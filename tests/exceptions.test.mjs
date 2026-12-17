@@ -197,7 +197,7 @@ test('UART callback throws report serial panic, discard unsent output and recove
 });
 
 test('execution budgets and native runtime faults bypass application catch blocks', () => {
-	for (const source of [`try{while(true){}}catch(error){console.error('caught',error);}`, `${uart} try{serial.write(256);}catch(error){console.error('caught',error);}`]) {
+	for (const source of [`try{while(true){}}catch(error){console.error('caught',error);}`, `${uart} try{serial.write(new Uint8Array(65537));}catch(error){console.error('caught',error);}`]) {
 		const result = execute(compile(source), [], ['--budget', '100']);
 		assert.equal(result.status, 1);
 		assert.equal(result.replies[0].faulted, true);

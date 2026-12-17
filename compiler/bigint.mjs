@@ -1,6 +1,7 @@
 // SilicTS exact, resource-bounded BigInt lowering. No project license selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { includesBigInt } from './bigint-comparisons.mjs';
 
 export const BIGINT_MAX_BITS = 4096;
 export function bigintConstant(text) {
@@ -12,8 +13,7 @@ export class BigIntLanguage {
 	constructor(compiler) { this.compiler = compiler; }
 	use() { this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 33); }
 	type(node) {
-		const type = this.compiler.checker.getTypeAtLocation(node);
-		return (type.isUnion() ? type.types : [type]).some(type => !!(type.flags & ts.TypeFlags.BigIntLike));
+		return includesBigInt(this.compiler.checker.getTypeAtLocation(node));
 	}
 	dynamicUpdate(node) {
 		const type = this.compiler.checker.getTypeAtLocation(node);
@@ -33,25 +33,25 @@ export class BigIntLanguage {
 		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
 			[k.PlusPlusToken, k.MinusMinusToken].includes(node.operator) &&
 			this.dynamicUpdate(node.operand)) {
-			const library = this.compiler.libraryLanguage;
-			const ref = this.compiler.classes?.reference?.(fn, node.operand) ?? library.reference(fn, node.operand);
-			const raw = ref ? ref.get() : fn.readTarget(node.operand);
-			const old = this.op(fn, 139, [raw, fn.loadConstant(0, node)], node);
+			const ref = this.compiler.primitiveLanguage.reference(fn, node.operand);
+			const raw = ref.get(), postfix = ts.isPostfixUnaryExpression(node);
+			// The update itself converts the operand. Only postfix also needs
+			// the old ToNumeric result, e.g. for an absent indexed element.
+			const old = postfix ? this.op(fn, 139, [raw, fn.loadConstant(0, node)], node) : raw;
 			const value = this.op(fn, 139, [old, fn.loadConstant(node.operator === k.PlusPlusToken ? 1 : -1, node)], node);
-			if (ref) ref.set(value); else fn.writeTarget(node.operand, value);
-			return ts.isPostfixUnaryExpression(node) ? old : value;
+			ref.set(value);
+			return postfix ? old : value;
 		}
 		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && this.type(node.operand)) {
 			const op = node.operator;
 			if (op === k.PlusToken) fn.fail(node, 'Unary + is not defined for BigInt; use Number(value) for an explicit conversion');
 			if (op === k.PlusPlusToken || op === k.MinusMinusToken) {
 				this.use();
-				const library = this.compiler.libraryLanguage;
-				const ref = this.compiler.classes?.reference?.(fn, node.operand) ?? library.reference(fn, node.operand);
-				const old = ref ? ref.get() : fn.readTarget(node.operand);
+				const ref = this.compiler.primitiveLanguage.reference(fn, node.operand);
+				const old = ref.get();
 				const value = fn.register(node), one = this.literal(fn, '1', node);
 				fn.emit(op === k.PlusPlusToken ? OP.ADD : OP.SUB, value, old, one);
-				if (ref) ref.set(value); else fn.writeTarget(node.operand, value);
+				ref.set(value);
 				return ts.isPostfixUnaryExpression(node) ? old : value;
 			}
 			if (op === k.MinusToken) {

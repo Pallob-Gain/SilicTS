@@ -2,8 +2,10 @@
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
+import { REP } from './opcodes.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-choices.mjs';
+import { prepareReceiverTables } from './receiver-tables.mjs';
 import { classTest } from './class-tags.mjs';
 import { emitReceiver } from './scalar-dispatch.mjs';
 import { selectorArms } from './field-dispatch.mjs';
@@ -90,9 +92,46 @@ export class ClassLanguage {
 				this.compiler.asyncLanguage.captured.delete(this.compiler.resolveSymbol(decl.name));
 			this.directSites = this.compiler.machineFields.methodSites;
 			this.directOwners = new Set([...this.directSites.values()].map(slot => (slot.method ?? slot.get ?? slot.set).parent));
-			for (const choice of this.compiler.methodChoices?.values() ?? [])
+			for (const wrapper of this.compiler.receiverWrappers?.values() ?? []) this.directOwners.add(wrapper.parent);
+			this.selectors = new Map();
+			this.receiverStores = new Map();
+			prepareReceiverTables(this.compiler);
+			const registerSources = tags => {
+				// The caller can evaluate a local alias before the callee is
+				// compiled. Preserve its actual branch until argument binding.
+				for (const source of tags.values()) {
+					if (typeof source !== 'object' || source.relay) continue;
+					const list = this.selectors.get(source.selector) ?? [];
+					if (!list.some(plan => plan.required === source)) list.push({ required: source });
+					this.selectors.set(source.selector, list);
+				}
+			};
+			for (const [selector, tags] of this.compiler.receiverRelays) {
+				if (ts.isParameter(selector)) registerSources(tags);
+				else for (const [node, tag] of tags) this.receiverStores.set(node, { selector, tag });
+			}
+			const register = choice => {
+				if (choice.disabled) return;
+				if (choice.thresholds) {
+					for (const slot of choice.arms) this.directOwners.add((slot.method ?? slot.get ?? slot.set).parent);
+					return;
+				}
+				const plans = this.selectors.get(choice.selector) ?? [];
+				plans.push(choice);
+				this.selectors.set(choice.selector, plans);
+				if (choice.stores) for (const [node, tag] of choice.stores)
+					this.receiverStores.set(node, { selector: choice.selector, tag });
+				if (choice.tag) registerSources(choice.tag);
+				if (typeof choice.key === 'function') return;
 				for (const slot of choice.arms)
-					for (const member of Object.values(slot)) this.directOwners.add(member.parent);
+					this.directOwners.add((slot.method ?? slot.get ?? slot.set).parent);
+			};
+			for (const choice of this.compiler.methodChoices?.values() ?? []) register(choice);
+			for (const { choice } of this.compiler.classGuards?.values() ?? []) if (choice) register(choice);
+			for (const { method, choice } of this.compiler.methodForwarders?.values() ?? []) {
+				if (choice) register(choice);
+				else this.directOwners.add(method.parent);
+			}
 			this.directTargets = new Map();
 		}
 	}
@@ -368,6 +407,8 @@ export class ClassLanguage {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
 			if (receivesThis) child.thisRegister = child.register(node);
 			const values = ordinary.map(parameter => child.register(parameter));
+			if (ts.isMethodDeclaration(node) || ts.isSetAccessorDeclaration(node))
+				compiler.machine?.parameterChecks(child, ordinary.map((parameter, i) => ({ parameter, register: values[i] })));
 			if (record) {
 				child.classContext = record;
 				child.classStatic = isStatic(node);
@@ -423,6 +464,7 @@ export class ClassLanguage {
 		// The queue is an internal array. Re-read its length each iteration,
 		// since invoking an initializer can run arbitrary application code.
 		const start = fn.instructions.length, length = this.get(fn, queue, 'length', node);
+		fn.recordScalarRead(length, REP.NUMBER);
 		const condition = fn.register(node);
 		fn.emit(OP.LT, condition, index, length); const end = fn.emit(OP.JUMP_FALSE, condition);
 		const callback = this.get(fn, queue, index, node);
@@ -460,6 +502,7 @@ export class ClassLanguage {
 		const add = this.manual(fn, node, [queue, active], 1, false, (child, [initializers, state], [callback]) => {
 			// Only the decorator machinery can write this private Boolean.
 			const open = this.get(child, state, 'open', node);
+			child.recordScalarRead(open, REP.BOOL);
 			const closed = child.emit(OP.JUMP_FALSE, open);
 			const callable = this.op(child, VALUE.TYPEOF, [callback], node), valid = child.register(node);
 			child.emit(OP.EQ, valid, callable, child.loadConstant('function', node)); const invalid = child.emit(OP.JUMP_FALSE, valid);
@@ -924,7 +967,7 @@ export class ClassLanguage {
 	// Each startup owns its register file. Never use process-global mutable
 	// storage, or keep a pointer to these slots after startup returns.
 	promoteModuleFields(fn, declaration) {
-		const heap = this.compiler.typedHeap;
+		const heap = this.compiler.machineFields ?? this.compiler.typedHeap;
 		// A private consumer's proven const alias needs no second slot.
 		// The incoming reference lives in this activation's argument window.
 		const receiver = heap?.moduleAliases.get(declaration);
@@ -1282,7 +1325,11 @@ export class ClassLanguage {
 			if (this.compiler.machineFields?.fields.has(node) && !fn.fixedRegisters) return this.lib.fieldReference(fn, node);
 			const receiver = this.expression(fn, node.expression);
 			const key = ts.isPropertyAccessExpression(node) ? this.lib.key(fn, node.name) : fn.expression(node.argumentExpression);
-			return { object: receiver, key, get: () => this.get(fn, receiver, key, node),
+			return { object: receiver, key, get: () => {
+				const value = this.get(fn, receiver, key, node);
+				fn.checkScalarRead(node, value, this.compiler.checker.getTypeAtLocation(node.expression));
+				return value;
+			},
 				set: value => this.set(fn, receiver, key, value, node) };
 		}
 		if (node.expression.kind !== ts.SyntaxKind.SuperKeyword) return;

@@ -4277,3 +4277,10 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 
 - Check PCM input types before opening devices. Keep the SDK, Music writer and metadata fixture aligned with machine widths and use the Node Buffer reference for byte conversions.
 - Root type checking, six audio checks, five Music playback checks and the Buffer example comparison passed on the host.
+
+### UVM40 integration through class dispatch and hardware (2026-12-17)
+
+- Preserve exact machine widths in module constants, mixed BigInt ordering, typed reads, callback arguments, default values, JSX props and state. Reject incompatible storage before lowering. Keep guard checks and signed zero where observable.
+- Share preorder class IDs across private arguments and retained instances. Bound scalar method expansion, follow inherited overrides and keep rooted fields, snapshots and aliases live through mutation. Reuse the original receiver when identity or escape requires it.
+- Align the editor, independent test reader, firmware Math pruning and source locations with the current wire format and native kernels. Check real UART limit violations, since an integer conversion to a byte now wraps.
+- Strict checking passed. Focused checks cover ABI v10 fixed, budgeted and i686 execution, legacy rejection, mixed numerics, inferred storage, class dispatch, TSX, GPIO and firmware selection. The 16 collection cases passed across Node, interpreter and LLVM O0/O2 with the final case isolated after the parent timeout. The combined JavaScript run is ongoing. Ownership approval and hardware performance still require separate evidence.

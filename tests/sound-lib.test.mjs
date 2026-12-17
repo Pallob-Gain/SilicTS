@@ -4,9 +4,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
+import { installMachineDeclarations } from '../compiler/numeric-representation.mjs';
 
 const root = path.resolve(import.meta.dirname, '..');
 const library = path.join(root, 'sdk/lib/silicts.d.ts');
+// The compiler supplies these two ambient roots together, even for an isolated entry.
+const primitives = path.join(root, 'sdk/primitives.d.ts');
 const fixture = path.join(root, 'out/s1a/sound-lib-case.ts');
 const options = {
 	noLib: true, strict: true, noEmit: true, target: ts.ScriptTarget.ES2022,
@@ -20,7 +23,8 @@ function diagnostics(source, additional = []) {
 	host.getSourceFile = (name, version, error, fresh) => path.resolve(name) === fixture
 		? ts.createSourceFile(name, source, version, true)
 		: original(name, version, error, fresh);
-	const program = ts.createProgram([library, fixture, ...additional.map(name => path.join(root, name))], options, host);
+	installMachineDeclarations(host, path.join(root, 'sdk'));
+	const program = ts.createProgram([library, primitives, fixture, ...additional.map(name => path.join(root, name))], options, host);
 	return { program, errors: ts.getPreEmitDiagnostics(program) };
 }
 function message(error) { return ts.flattenDiagnosticMessageText(error.messageText, '\n'); }
@@ -164,7 +168,7 @@ test('supported arrays, collections, primitives and buffer views compose without
 		const buffer = Buffer.from(bytes);
 		const sliced: Buffer = buffer.slice(1);
 		const text: string = buffer.toString('hex');
-	`, ['sdk/primitives.d.ts', 'sdk/buffer.d.ts']);
+	`, ['sdk/buffer.d.ts']);
 	rejects(`const missing: number = [1].at(2);`, /undefined.*not assignable/s);
 	rejects(`const missing: number = new Uint8Array(1).at(2);`, /undefined.*not assignable/s);
 	rejects(`const missing: number = new Map<string, number>().get('missing');`, /undefined.*not assignable/s);

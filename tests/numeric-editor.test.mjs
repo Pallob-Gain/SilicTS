@@ -69,7 +69,7 @@ test('workspace TypeScript reports machine errors, unsaved edits and per-entry t
 	}
 	const request = server(t, dir);
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }));
-	let text = 'export function f(a:u8[]) { const x:i32[]=a; }\nexport const quantity = 1 + 2;\n';
+	let text = 'export function f(a:u8[]) { const x:i32[]=a; }\nexport const quantity = 1 + 2; export const mixedEquality = 1n == u64(1);\n';
 	const read = async () => (await request('semanticDiagnosticsSync', { file, includeLinePosition: true }))
 		.filter(item => item.source?.toLowerCase() === 'silicts');
 	const reference = entryFile => checkProject(project, {
@@ -79,6 +79,8 @@ test('workspace TypeScript reports machine errors, unsaved edits and per-entry t
 			message: ts.flattenDiagnosticMessageText(d.messageText, ts.sys.newLine) }));
 	await request('open', { file, fileContent: text });
 	const first = await read();
+	const mixed = await request('semanticDiagnosticsSync', { file, includeLinePosition: true });
+	assert.ok(!mixed.some(d => d.code === 2367), 'a loose BigInt comparison must also type-check in the editor');
 	assert.ok(first.some(d => d.code === 98019), 'workspace plugin must reject u8[] to i32[]');
 	assert.deepEqual(first.map(normalize), reference('shared.ts'));
 	const hover = await request('quickinfo', { file, line: 2, offset: 15 });

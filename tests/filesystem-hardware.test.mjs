@@ -101,8 +101,12 @@ test('runtime independently rejects corrupt storage tables and downgraded filesy
 	const badCount = Buffer.from(original); badCount.writeUInt16LE(5, start); inspect(checksum(badCount), /storage drives/);
 	const badKind = Buffer.from(original); badKind[start + 2 + 4 + 5 + 4] = 120; inspect(checksum(badKind), /unsupported drive/);
 	const badPresence = Buffer.from(original); badPresence[sections.driveEnd - 1] = 2; inspect(checksum(badPresence), /connection presence/);
-	const downgraded = Buffer.from(original.subarray(0, start)); downgraded.write('UVMK'); downgraded.writeUInt16LE(20, 4); downgraded.writeUInt16LE(20, 6);
-	inspect(checksum(downgraded), /require UVM21/);
+	// Missing storage metadata is still invalid even under the current header.
+	inspect(checksum(Buffer.from(original.subarray(0, start))), /truncated package/);
+	const downgraded = Buffer.from(original); downgraded.writeUInt16LE(20, 4); downgraded.writeUInt16LE(20, 6);
+	inspect(downgraded, /unsupported package version or native ABI/);
+	downgraded.write('UVMK');
+	inspect(downgraded, /invalid package magic/);
 	const physical = compile(source), overlap = Buffer.from(physical);
 	const partition = overlap.indexOf(Buffer.from([7, 0, 0, 0, ...Buffer.from('storage')]));
 	assert.ok(partition > 0); overlap.writeUInt32LE(0x100000, partition + 11);

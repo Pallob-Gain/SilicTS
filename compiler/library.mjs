@@ -230,6 +230,10 @@ export class LibraryLanguage {
 			const descriptor = (layout.get(key) << 16) | this.compiler.constant(key, param);
 			const slot = fn.register(param);
 			fn.emit(OP.FIELD_GET, slot, object, descriptor, param);
+			// FIELD_GET checks the exact kind before the loop. A read-only
+			// cache has no later writer that could invalidate that proof.
+			if (!sites.some(r => r.key === key && r.write))
+				(fn.readOnlyFieldSlots ??= new Set()).add(slot);
 			slots.set(key, slot);
 			for (const r of sites) if (r.key === key) {
 				fn.recordSlots.set(r.use, slot);
@@ -245,7 +249,7 @@ export class LibraryLanguage {
 			if (!signature.params.has(i)) return fn.expression(arg);
 			const slots = fn.recordSlots?.get(arg);
 			if (slots) return slots;
-			const heap = this.compiler.typedHeap;
+			const heap = this.compiler.machineFields ?? this.compiler.typedHeap;
 			if (!fn.fixedRegisters && heap?.sealed.has(arg)) {
 				if (ts.isObjectLiteralExpression(arg))
 					return this.recordValues(fn, arg, arg.properties.map(field => field.name.text));
@@ -311,7 +315,8 @@ export class LibraryLanguage {
 				// Snapshot before evaluating a RHS that may itself write the field.
 				get: () => {
 					const copy = fn.register(node);
-					move(copy, slot);
+					if (fn.readOnlyFieldSlots?.has(slot)) fn.emit(OP.MOVE, copy, slot, 0, node);
+					else move(copy, slot);
 					return copy;
 				},
 				set: value => {
@@ -349,7 +354,7 @@ export class LibraryLanguage {
 			const present = fn.emit(OP.JUMP_FALSE, missing);
 			fn.emit(OP.PANIC, 3);
 			fn.patch(present);
-		}
+		} else fn.checkScalarRead(node, value, type);
 		return value;
 	}
 	reference(fn, input) {
@@ -610,6 +615,7 @@ export class LibraryLanguage {
 			// KEYS and CONCAT both produce fresh arrays. Only their length is
 			// known here. Reads of the original object's values stay dynamic.
 			const length = this.get(helper, keys, helper.loadConstant('length', node), node);
+			helper.recordScalarRead(length, REP.NUMBER);
 			const index = helper.loadConstant(0, node), one = helper.loadConstant(1, node);
 			const begin=helper.instructions.length,condition=helper.register(node);helper.emit(OP.LT,condition,index,length);const end=helper.emit(OP.JUMP_FALSE,condition);
 			const key=this.get(helper,keys,index,node),exists=this.op(helper,48,[input,key],node),skip=helper.emit(OP.JUMP_FALSE,exists);
@@ -947,6 +953,18 @@ export class LibraryLanguage {
 		fn.fail(pattern,'Unsupported destructuring assignment target');
 	}
 	defaultValue(fn, value, initializer, node, primitiveKind=0) {
+		const fallback = fn.scalarDefaults?.get(node);
+		if (fallback) {
+			const result = fn.register(node), missing = fn.register(node);
+			fn.emit(OP.TAG_TEST, missing, value, 1 << REP.UNDEFINED, node);
+			const present = fn.emit(OP.JUMP_FALSE, missing, 0, 0, node);
+			fn.emit(OP.CONST, result, this.compiler.constant(fallback.value, initializer), 0, initializer);
+			const done = fn.emit(OP.JUMP, 0, 0, 0, node);
+			fn.patch(present);
+			fn.emit(OP.UNBOX, result, value, fallback.rep, node);
+			fn.patch(done);
+			return result;
+		}
 		const result=fn.register(node); fn.emit(OP.MOVE,result,value);
 		const missing=fn.register(node); fn.emit(OP.EQ,missing,value,this.undefined(fn,node));
 		const done=fn.emit(OP.JUMP_FALSE,missing); fn.emit(OP.MOVE,result,fn.expression(initializer,primitiveKind)); fn.patch(done); return result;
@@ -965,7 +983,7 @@ export class LibraryLanguage {
 			const fields = plan.values.map(value => fn.loadConstant(value, node));
 			return this.struct(fn, node, plan.layout, prototype, fields);
 		};
-		const owner = this.compiler.typedHeap?.repeatedOwners.get(node);
+		const owner = (this.compiler.machineFields ?? this.compiler.typedHeap)?.repeatedOwners.get(node);
 		if (!owner || fn.async || fn.generator) return build();
 		const local = fn.local(node.parent.left);
 		if (!local?.mutable || local.cell || local.register === undefined ||

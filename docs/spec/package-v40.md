@@ -86,7 +86,7 @@ For selectors 31–37 the compiler converts each operand to the selected precisi
 
 Integer conversions can also consume a BigInt held in dynamic storage under [section 6](../plans/design/numeric/spec.md#6-explicit-conversions). `fits` checks whether the checked conversion would succeed, without trapping on a numeric value outside the range. The integer shift count is masked by the width of K. Mixed comparisons preserve exact integer magnitude and handle unordered floating values. They never round a 64-bit integer through a float for comparison. For heterogeneous extrema, select using exact ordering before converting the winner. Preserve NaN propagation and the order of signed zeros.
 
-Reject generic arithmetic opcodes 4–8, 10, 11 and 13 if either input is known to hold kind 1–9. Opcode 13 has only the input in `b`. Keep generic equality (9), including on dynamic registers. The compiler emits explicit conversions to the operation kind for ordinary arithmetic. No implicit common-type computation is required in firmware.
+Reject generic arithmetic opcodes 4–8 and 13 if either input is known to hold kind 1–9. Opcode 13 has only the input in `b`. Generic ordering (10 and 11) follows the same rule unless either operand is dynamic. A union containing BigInt can use this path. Compare the actual numeric operands at the original instruction and trap on an unsupported tag. Two known machine operands still require an explicit comparison at the verified widths. Keep generic equality (9), including on dynamic registers. The compiler emits explicit conversions to the operation kind for ordinary arithmetic. No implicit common-type computation is required in firmware.
 
 ## Other successful results
 

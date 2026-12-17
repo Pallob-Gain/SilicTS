@@ -1,6 +1,7 @@
 // SilicTS project source checks. Project license not selected.
 import path from 'node:path';
 import ts from 'typescript';
+import { filterBigIntDiagnostics } from './bigint-comparisons.mjs';
 import { installMachineDeclarations } from './numeric-representation.mjs';
 import { inSdkDirectory, selectSdk } from './sdk-selection.mjs';
 import { installExceptionTypeProjection } from './exception-types.mjs';
@@ -54,7 +55,8 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	// Projects that list only their entry still need the compiler-owned globals.
 	const standard = [path.join(sdk, 'lib/silicts.d.ts'), path.join(sdk, 'primitives.d.ts')];
 	const program = ts.createProgram([...roots, ...standard], options, host);
-	const ordinary = ts.getPreEmitDiagnostics(program);
+	const raw = ts.getPreEmitDiagnostics(program);
+	const ordinary = numerics === 'machine' ? filterBigIntDiagnostics(program, raw) : raw;
 	if (ordinary.length && program.getSyntacticDiagnostics().length) return ordinary;
 	const checker = program.getTypeChecker();
 	const registry = new BindingRegistry(program, checker, catalog);

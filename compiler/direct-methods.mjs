@@ -414,10 +414,8 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		else arbitraryKeys = true;
 	}
 	function choose(node, name, members, assigned) {
-		// Current machine code derives a shared immutable class ID. Never
-		// bypass a numeric parameter/return boundary via a source-level
-		// forwarding wrapper, or pass a private selector to an open ABI.
-		if (compiler.machine) return tags.virtual(members, name);
+		// Propagate a selector only through a closed local or a fully known
+		// private call graph. Open receivers use their immutable class ID.
 		return assigned?.choice ?? (members ? receiverChoice(node, node.expression, name, choiceFacts) : undefined)
 			?? parameterChoice(node, name) ?? tags.virtual(members, name);
 	}
@@ -429,7 +427,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		ts.forEachChild(node, collectGuards);
 	}
 	for (const file of compiler.graph.files) collectGuards(file);
-	if (!compiler.machine) tags.resolve(compiler);
+	tags.resolve(compiler);
 	function visit(node) {
 		if (arbitraryKeys) return;
 		node = compiledNode(compiler, node);
@@ -495,17 +493,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	for (const [access, choice] of branches) {
 		if (mayWrite(choice.key) || !reserveClassDispatch(budgets, choice)) branches.delete(access);
 	}
-	if (compiler.machine) {
-		// Unconditional intersections and proven guards use direct call IDs.
-		// Distinct implementations share a bounded hierarchy dispatch tree.
-		// Decline before publishing tags when prototype writes are possible.
-		compiler.classGuards = tags.guards;
-		compiler.methodChoices = branches;
-		for (const plan of [...tags.guards.values(), ...branches.values()])
-			for (const row of plan.rows ?? []) row.record.classTag = row.id;
-		tags.publish(compiler, branches);
-		return sites;
-	}
+	compiler.classGuards = tags.guards;
 	// Resolve this.inner(...) on the actual class set, not the class
 	// declaring the wrapper. A lexical super call can have a more-derived
 	// receiver than its lookup base and must keep its original binding.
@@ -565,7 +553,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		if (!calls.length || !fn.body || fn.typeParameters?.length) continue;
 		// Both edges of a side-effect-free class guard sometimes forward the
 		// same virtual slot. Select that slot directly in the caller's loop.
-		const guarded = sameGuardedSlot(fn, tags.guards, declaration);
+		const guarded = sameGuardedSlot(compiler, fn, tags.guards, declaration);
 		if (!guarded && fn.body.statements.length !== 1) continue;
 		const ret = guarded ?? fn.body.statements[0];
 		if (!ts.isReturnStatement(ret) || !ret.expression || !ts.isCallExpression(ret.expression)) continue;
@@ -579,7 +567,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		// conversion or a distinct return contract.
 		const checker = compiler.checker;
 		const returns = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn));
-		if (returns !== checker.getTypeAtLocation(call)) continue;
+		if (returns !== checker.getTypeAtLocation(call) || !transparentForward(compiler, call)) continue;
 		const plans = [];
 		for (const site of calls) {
 			const slot = origin(site.arguments[0])?.get(access.name.text);
@@ -619,6 +607,17 @@ function forwardedThisChain(compiler, method, site, members, mayWrite) {
 	if (next) return { next, wrappers };
 }
 
+// A source-level forwarding call can still convert its arguments or
+// result. Such a conversion belongs to the wrapper even when TypeScript
+// reports identical widened types for the two ends of the call.
+function transparentForward(compiler, call) {
+	const { conversions, kinds } = compiler.machine.report;
+	return [call, ...call.arguments].every(value => {
+		const rule = conversions.get(value);
+		return !rule || !rule.mode && kinds.get(value) === rule.to;
+	});
+}
+
 // An inherited wrapper may still invoke an override on its actual receiver.
 // Only redirect an exact pass-through. Keep the original definition for
 // indirect calls, including borrowed methods with an unrelated receiver.
@@ -641,14 +640,19 @@ function forwardedThisSlot(compiler, outer, site) {
 	const { checker } = compiler;
 	const returns = method => checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(method));
 	const result = returns(outer);
-	if (result !== checker.getTypeAtLocation(call) || result !== checker.getTypeAtLocation(site)) return;
+	// An inferred method return can be widened by TS while an interface
+	// names its real width. Both sides must agree before bypassing it.
+	const { kinds } = compiler.machine.report;
+	const sameWidth = kinds.has(call) && kinds.get(call) === kinds.get(site);
+	if (result !== checker.getTypeAtLocation(call) || (!sameWidth && result !== checker.getTypeAtLocation(site)) ||
+		!transparentForward(compiler, call)) return;
 	const parameters = outer.parameters.map(p => checker.getTypeAtLocation(p.name));
 	const accepts = slot => plain(slot?.method) && returns(slot.method) === result &&
 		slot.method.parameters.every((p, i) => checker.getTypeAtLocation(p.name) === parameters[i]);
 	return { key: access.name.text, accepts };
 }
 
-function sameGuardedSlot(fn, guards, declaration) {
+function sameGuardedSlot(compiler, fn, guards, declaration) {
 	const [first, next] = fn.body.statements;
 	if (!fn.parameters.length || !first || !ts.isIfStatement(first) ||
 		fn.body.statements.length !== (first.elseStatement ? 1 : 2)) return;
@@ -660,7 +664,7 @@ function sameGuardedSlot(fn, guards, declaration) {
 	const single = n => ts.isBlock(n) && n.statements.length === 1 ? n.statements[0] : n;
 	const a = single(first.thenStatement), b = single(first.elseStatement ?? next);
 	if (![a, b].every(ret => ts.isReturnStatement(ret) && ret.expression && ts.isCallExpression(ret.expression) &&
-		!ret.expression.typeArguments && !ts.isOptionalChain(ret.expression) &&
+		!ret.expression.typeArguments && !ts.isOptionalChain(ret.expression) && transparentForward(compiler, ret.expression) &&
 		ts.isPropertyAccessExpression(ret.expression.expression) && !ts.isOptionalChain(ret.expression.expression) &&
 		ts.isIdentifier(ret.expression.expression.name) &&
 		declaration(ret.expression.expression.expression) === fn.parameters[0] &&

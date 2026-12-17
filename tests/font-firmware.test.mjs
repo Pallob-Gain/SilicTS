@@ -92,7 +92,7 @@ test('fixed AOT validates the same font bytes packed in flash even after origina
 	const accepted = emit(f.packaged, f.device, 'snapshot-valid', snapshotRoot);
 	assert.equal(accepted.status, 0, accepted.stderr);
 	const registration = await readFile(accepted.registration, 'utf8');
-	assert.match(registration, /from_fixed_aot_execution_with_registries/);
+	assert.match(registration, /Package::from_fixed_aot_with_constants\(bytes, &FIXED_EXECUTION, &\[\], &\[\], &FIXED_CONSTANTS\)/);
 	assert.match(registration, /include_bytes!\(".*snapshot-valid\.fixed"\)/);
 	// External fonts stay in the asset partition; the image keeps only their path and CRC.
 	const stripped = await readFile(accepted.image);
@@ -128,8 +128,19 @@ test('embedded fonts also require structure validation before trusted AOT regist
 	assert.equal(accepted.status, 0, accepted.stderr);
 	const bytes = Buffer.from(f.artifact.binary), sections = packageSections(bytes), section = sections.fonts;
 	const length = bytes.readUInt32LE(section + 3), start = section + 12;
-	// The stripped image drops exactly each function's instruction bytes and the
-	// exception table (count and records), both of which precede the font table.
+	// This fixture has only text and singleton constants. Each text length
+	// prefix is replaced with a four-byte-aligned, 20-byte fixed header.
+	let growth = 0, cursor = 18;
+	for (let left = bytes.readUInt16LE(16); left > 0; left--) {
+		const tag = bytes[cursor++];
+		if (tag === 3) {
+			growth += 16 + (-(cursor + growth) & 3);
+			cursor += 4 + bytes.readUInt32LE(cursor);
+		} else assert.ok(tag === 0 || tag === 4, 'Unexpected constant in font fixture');
+	}
+	assert.equal(cursor, sections.states);
+	// Before the font table, the fixed image omits the instructions and
+	// exception table. The register and signature contracts follow the fonts.
 	let elided = 2 + 16 * bytes.readUInt16LE(sections.handlers), offset = sections.functions + 2;
 	for (let count = bytes.readUInt16LE(sections.functions); count > 0; count--) {
 		const instructions = bytes.readUInt32LE(offset + 4);
@@ -137,9 +148,9 @@ test('embedded fonts also require structure validation before trusted AOT regist
 	}
 	const image = await readFile(accepted.image);
 	assert.ok(isFixedImageOf(image, bytes));
-	assert.equal(image.length, bytes.length - elided);
-	// So the validated face sits, byte for byte, exactly that far ahead.
-	assert.deepEqual(image.subarray(start - elided, start - elided + length), regular);
+	assert.equal(image.length, sections.types + growth - elided);
+	const fixedStart = start + growth - elided;
+	assert.deepEqual(image.subarray(fixedStart, fixedStart + length), regular);
 	// The real registration passes the link check that verify-firmware applies.
 	assert.equal(validateFixedImageLink({ application: Buffer.concat([Buffer.alloc(8), image]), fixedImage: image,
 		packageBytes: bytes, derived: image, registration: await readFile(accepted.registration, 'utf8') }), true);

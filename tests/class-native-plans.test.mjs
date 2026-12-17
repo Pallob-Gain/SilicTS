@@ -4,9 +4,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { VALUE } from '../compiler/library.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
+
+const intOp = op => i => i.op === OP.PRIMITIVE && i.start === (op << 8 | 6);
 
 function inspect(source) {
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
@@ -564,9 +567,11 @@ test('closed overrides use direct calls after dynamic arguments and local receiv
 	const { body, targets } = inspect(dispatch);
 	assert.deepEqual(targets('run'), []);
 	assert.ok(body('run').some(i => i.op === OP.FIELD_GET));
-	assert.ok(body('run').some(i => i.op === OP.ADD));
+	assert.ok(body('run').some(intOp(MACHINE_OP.ADD)));
 	assert.deepEqual(body('invoke').filter(i => i.op === OP.CALL).map(i => i.argc), [3,3]);
-	assert.deepEqual(targets('apply'), ['Step_run','Twice_run','Minus_run']);
+	assert.deepEqual(targets('apply'), []);
+	for (const op of [MACHINE_OP.ADD, MACHINE_OP.MUL, MACHINE_OP.SUB])
+		assert.ok(body('apply').some(intOp(op)));
 	assert.deepEqual(targets('twice'), Array(3).fill(['Block_count','Other_count']).flat());
 	for (const name of ['run','apply','twice']) assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 });
@@ -730,13 +735,13 @@ test('stable aliases share local field registers and inherited calls use their c
 	// The common inherited method also qualifies for a numeric projection.
 	assert.deepEqual(targets('shared'), []);
 	assert.ok(!body('shared').some(i => i.op === OP.FIELD_GET || i.op === OP.STRUCT_NEW));
-	assert.ok(body('shared').some(i => i.op === OP.ADD));
+	assert.ok(body('shared').some(intOp(MACHINE_OP.ADD)));
 	assert.ok(!body('shared').some(i => i.op === OP.INVOKE_METHOD));
 	assert.equal(body('shared').filter(i => i.op === OP.JUMP_FALSE).length, 1);
 	assert.deepEqual(targets('stable'), ['BaseOp_read','OtherOp_read']);
 	assert.deepEqual(targets('aliasOfArg'), []);
 	assert.ok(body('aliasOfArg').some(i => i.op === OP.FIELD_GET));
-	assert.ok(body('aliasOfArg').some(i => i.op === OP.MUL));
+	assert.ok(body('aliasOfArg').some(intOp(MACHINE_OP.MUL)));
 	for (const fn of ['stable','aliasOfArg']) assert.ok(!body(fn).some(i => i.op === OP.INVOKE_METHOD));
 	assert.ok(body('replacedTarget').some(i => i.op === OP.INVOKE_METHOD));
 });
@@ -784,7 +789,7 @@ function checkProjected(fixture) {
 	const { body } = inspect(fixture);
 	const code = body('measure');
 	assert.ok(!code.some(i => [OP.CALL, OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET].includes(i.op)));
-	assert.ok(code.some(i => i.op === OP.ADD));
+	assert.ok(code.some(intOp(MACHINE_OP.ADD)));
 	// Retain the observable identity in a separate copy of the fixture.
 	// It must still use the proven receiver selector and retain its data.
 	return inspect(fixture.replace('let sum = 0;', 'console.log(item === item); let sum = 0;'));
@@ -829,13 +834,13 @@ function change() {
 	return sum;
 }
 class Identity {
-	constructor(public origin: int) {}
+	constructor(public origin: f64) {}
 	read() { return this.origin; }
 }
 class Shift extends Identity { override read() { return this.origin + 2; } }
 function signedZero(flag: boolean) {
-	let a = new Identity(-0);
-	if (flag) a = new Shift(-0);
+	let a = new Identity(-f64(0));
+	if (flag) a = new Shift(-f64(0));
 	return 1 / a.read() < 0;
 }
 class Word {
@@ -883,7 +888,7 @@ test('projected methods keep replacements, getter selection, signed zero and exa
 	assert.ok(chain.body('optional').some(i => i.op === OP.STRUCT_NEW || i.op === OP.CALL));
 	for (const name of ['change', 'signedZero', 'wrap', 'select', 'branches'])
 		assert.ok(!body(name).some(i => [OP.CALL, OP.STRUCT_NEW, OP.INVOKE_METHOD, OP.FIELD_GET].includes(i.op)), name);
-	assert.ok(body('wrap').some(i => i.op === OP.PRIMITIVE && (i.start >>> 8) === 1));
+	assert.ok(body('wrap').some(intOp(MACHINE_OP.ADD)));
 	await compareTyped(t, replacement, ['47 true false -2147483648 28 8 15 23 30 14'], () => {});
 });
 
@@ -963,7 +968,8 @@ test('a full receiver table coalesces alternating inherited accessors and mixed 
 	assert.equal(targets('consumeFamily').length, 16);
 	// The two alternating accessor implementations share a single boolean
 	// selector, independent of the helper's sixteen distinct methods.
-	assert.equal(body('exerciseFamily').filter(i => i.op === OP.LT).length, 0);
+	assert.equal(body('exerciseFamily').filter(i => i.op === OP.LT || i.op === OP.PRIMITIVE &&
+		[MACHINE_OP.LT, MACHINE_OP.MIXED_LT].includes(i.start >>> 8)).length, 0);
 	const calls = body('consumeFamily').filter(i => i.op === OP.CALL);
 	assert.deepEqual([...new Set(calls.map(i => i.argc))].sort(), [3,4]);
 	assert.equal(new Set(calls.map(i => i.start + i.argc)).size, 1);
@@ -990,11 +996,14 @@ const many = (() => {
 
 test('seventeen distinct overrides keep every target and one inherited implementation', () => {
 	const { body, targets } = inspect(many);
-	for (const name of ['consumeWide','selectWide']) {
+	for (const name of ['consumeWide','selectWide'])
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
-		assert.equal(new Set(targets(name).filter(name => name.endsWith('_run'))).size, 17);
-	}
-	assert.equal(targets('selectWide').filter(name => name === 'WideBase_shared').length, 1);
+	assert.equal(new Set(targets('consumeWide').filter(name => name.endsWith('_run'))).size, 17);
+	// Local construction selects the result at each store. The shared
+	// inherited addition and final sum execute directly once each.
+	assert.deepEqual(targets('selectWide'), []);
+	assert.equal(body('selectWide').filter(i => i.op === OP.JUMP_FALSE).length, 16);
+	assert.equal(body('selectWide').filter(intOp(MACHINE_OP.ADD)).length, 2);
 });
 
 const chain = `
@@ -1179,15 +1188,15 @@ console.log(new DerivedChannel(9).read(2));
 test('an inherited pass-through selects the actual inner override, including a grandchild and a lexical super caller', async t => {
 	const { body, targets } = inspect(inheritedThis);
 	for (const name of ['throughFactory', 'viaBase']) {
-		assert.deepEqual(targets(name).filter(n => /_(read|convert)$/.test(n)).sort(),
-			name === 'throughFactory' ? ['Channel_convert','Scaled_convert'] : []);
+		assert.deepEqual(targets(name).filter(n => /_(read|convert)$/.test(n)), []);
+		assert.ok(body(name).some(i => i.op === OP.FIELD_GET));
+		assert.ok(body(name).some(intOp(MACHINE_OP.MUL)));
 		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	}
 	assert.ok(body('throughFactory').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
 	assert.ok(!body('viaBase').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
-	assert.ok(body('viaBase').some(i => i.op === OP.FIELD_GET));
-	assert.ok(body('viaBase').some(i => i.op === OP.MUL));
-	assert.deepEqual(targets('oneTarget'), ['Scaled_convert']);
+	assert.deepEqual(targets('oneTarget'), []);
+	assert.ok(body('oneTarget').some(intOp(MACHINE_OP.MUL)));
 	await compareTyped(t, inheritedThis, ['10 18 21', 'true', '7 13 24', '8'], () => {});
 });
 
@@ -1203,12 +1212,12 @@ test('forwarding keeps side effects, reordered parameters, mutable fields and ov
 		}
 		class Other extends Meter { override measure(x: int) { return x + 10; } }
 		class Mutable {
-			apply = (n: int) => n;
+			apply = (n: int): int => n;
 			run(x: int) { return this.apply(x); }
 		}
 		function testMeter(m: Meter) { return m.step(2) + m.read(5, 3) + m.measure(2); }
 		function testMutable(m: Mutable) {
-			m.apply = (n: int) => n + 20;
+			m.apply = (n: int): int => n + 20;
 			return m.run(1);
 		}
 		console.log(testMeter(new Meter()), testMeter(new Other()), testMutable(new Mutable()));
@@ -1320,7 +1329,7 @@ test('a captured inner method keeps the direct outer call, while native referenc
 			picked.n++;
 			return picked === last;
 		}
-		const left = { n: 1 }, right = { n: 2 };
+		const left: RecordRef = { n: 1 }, right: RecordRef = { n: 2 };
 		console.log(use(new Selector(), left, right), use(new Last(), left, right), left.n, right.n);
 	`;
 	const { targets, body } = inspect(source);
@@ -1392,7 +1401,7 @@ test('private record arguments stay scalar across early returns, relays and shad
 			return pick(p, mode);
 		}
 		function read(mode: int) {
-			const pair = { y: 5, x: 2 };
+			const pair: Pair = { y: 5, x: 2 };
 			return relay(pair, mode);
 		}
 		console.log(read(-1), read(0), read(1), read(2), read(4));
@@ -1413,7 +1422,7 @@ test('a write in the cold branch keeps the shared argument and its identity', as
 			p.x = p.y;
 			return p.x;
 		}
-		const pair = { x: 2, y: 5 };
+		const pair: Pair = { x: 2, y: 5 };
 		console.log(read(pair, false), read(pair, true), pair.x);
 	`;
 	const { body } = inspect(source);
@@ -1683,11 +1692,11 @@ test('writes through unrelated literal arguments cannot disable numeric setter p
 			return g.value;
 		}
 		function unrelated(c: { value: int }) { const p = c; p.value += 1; }
-		const c = { value: 4 };
+		const c: { value: int } = { value: 4 };
 		unrelated(c);
 		console.log(update(true), update(false), c.value);`;
 	const code = inspect(source).body('update');
-	assert.ok(code.some(i => i.op === OP.MUL));
+	assert.ok(code.some(intOp(MACHINE_OP.MUL)));
 	assert.ok(!code.some(i => [OP.CALL, OP.INVOKE_METHOD, OP.STRUCT_NEW].includes(i.op)));
 	await compareTyped(t, source, ['24 5 5'], () => {});
 	// A private helper with one actual class instance among its inputs

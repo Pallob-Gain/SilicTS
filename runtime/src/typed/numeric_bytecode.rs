@@ -108,7 +108,11 @@ pub(super) fn compatible(op: Instruction, facts: &[Rep]) -> bool {
     let accepts = |value, expected| value == Rep::Dyn || value == expected;
     match op.opcode {
         // Generic EQ remains legal for polymorphic code.
-        4..=8 | 10 | 11 => !native(facts[op.b]) && !native(facts[op.c]),
+        4..=8 => !native(facts[op.b]) && !native(facts[op.c]),
+        // BigInt occupies Dyn. A mixed order comparison checks the actual
+        // operands at its PC. Concrete machine pairs still use PRIMITIVE.
+        10 | 11 => facts[op.b] == Rep::Dyn || facts[op.c] == Rep::Dyn
+            || (!native(facts[op.b]) && !native(facts[op.c])),
         13 => !native(facts[op.b]),
         54 if (78..=80).contains(&op.b) => {
             let start = op.c & 0xffff;
@@ -292,7 +296,17 @@ mod tests {
             verify(9, selector, P(9), Dyn, P(9)).unwrap();
             assert!(verify(9, selector, P(9), Number, P(9)).is_err());
         }
-        for code in [4, 5, 6, 7, 8, 10, 11, 13] {
+        for code in [10, 11] {
+            let inst = op(code, 4, 1, 2);
+            for args in [[P(7), Dyn], [Dyn, P(9)]] {
+                check(VERSION, inst, &args, Bool).unwrap();
+                assert!(check(VERSION, inst, &args, P(9)).is_err());
+            }
+            for args in [[P(7), P(7)], [P(7), P(9)], [P(9), Number], [Bool, P(7)], [P(9), Str]] {
+                assert!(check(VERSION, inst, &args, Bool).unwrap_err().contains("numeric operand"));
+            }
+        }
+        for code in [4, 5, 6, 7, 8, 13] {
             let inst = op(code, 4, 1, if code == 13 { 0 } else { 2 });
             for args in [[P(1), Dyn], [Dyn, P(9)]] {
                 if code == 13 && args[0] == Dyn {

@@ -2,6 +2,7 @@
 // Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { machineFieldKind } from './records.mjs';
 import { constructorFieldKey, receiverReferences } from './private-slots.mjs';
 
 const K = ts.SyntaxKind, NUMBER = 11;
@@ -23,17 +24,20 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 	// Setters return void. Their sole input must agree with the site,
 	// the physical destination and each operand before eliding the call.
 	const kind = setter && method.parameters.length === 1
-		? kindOf(checker.getTypeAtLocation(method.parameters[0].name))
+		? kindOf(checker.getTypeAtLocation(method.parameters[0].name), method.parameters[0].name)
 		: kindOf(checker.getReturnTypeOfSignature(signature), expression);
 	if (!kind || kind > NUMBER) return;
-	// Integer field formulas can be emitted directly at their native width.
-	// For narrow promotions, floats or changed result widths keep the call.
-	if (compiler.machine && (kind !== 6 && kind !== 5 || primitiveLanguage.kind(expression) !== kind)) return;
+	// Every operand, intermediate and stored result must agree. For a narrow
+	// compound store or ++/--, only the low bits of +, - or * survive the
+	// mandatory wrap. Computing those directly at the field width is exact.
+	const actual = node => compiler.machine ? machineFieldKind(compiler, node, false) :
+		primitiveLanguage.kind(node) || NUMBER;
+	if (compiler.machine && (kind > 10 || actual(expression) !== kind)) return;
 	const parameters = new Map();
 	for (const [arg, param] of method.parameters.entries()) {
 		if (!ts.isIdentifier(param.name) || param.name.text === 'this' || param.dotDotDotToken ||
 			param.initializer || param.questionToken || ts.isSpreadElement(args[arg]) ||
-			kindOf(checker.getTypeAtLocation(param.name)) !== kind || scalar(args[arg]) !== kind) return;
+			kindOf(checker.getTypeAtLocation(param.name), param.name) !== kind || scalar(args[arg]) !== kind) return;
 		parameters.set(compiler.resolveSymbol(param.name), arg);
 	}
 	let operations = 0;
@@ -44,9 +48,14 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 			if (arg !== undefined) return { arg };
 		} else if (ts.isNumericLiteral(node)) {
 			// A fixed-width literal must carry the same conversion at its original site.
-			if (scalar(node) !== kind) return;
-			const literal = kind === NUMBER ? Number(node.text) : primitiveLanguage.constantValue(node, kind);
-			if (literal !== undefined) return { literal };
+			const source = scalar(node);
+			// The usual arithmetic conversion of an i32 literal to f64 is exact.
+			if (source !== kind && !(compiler.machine && kind === 10 && source === 6)) return;
+			let literal = compiler.machine ? compiler.machine.stateLiteral(node) :
+				kind === NUMBER ? Number(node.text) : primitiveLanguage.constantValue(node, kind);
+			if (compiler.machine && kind === 10 && source === 6 && literal?.primitive === 6)
+				literal = Number(BigInt.asIntN(32, BigInt(literal.bits)));
+			if (literal !== undefined && (typeof literal !== 'number' || Number.isFinite(literal))) return { literal };
 		} else if (ts.isPropertyAccessExpression(node) && node.expression.kind === K.ThisKeyword &&
 			!node.questionDotToken) {
 			const name = constructorFieldKey(checker, node.name);
@@ -54,7 +63,7 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 			if (field >= 0 && kindOf(checker.getTypeAtLocation(node), node) === kind) return { field };
 		} else if (ts.isBinaryExpression(node) && ++operations <= 4) {
 			const op = arithmetic.get(node.operatorToken.kind);
-			if (!op || (primitiveLanguage.kind(node) || NUMBER) !== kind) return;
+			if (!op || actual(node) !== kind) return;
 			const left = read(node.left), right = read(node.right);
 			if (left && right) return { op, left, right };
 		}
@@ -85,7 +94,7 @@ function formula(compiler, method, args, fields, scalar, kindOf, allowStore = fa
 		target = expression.operand;
 		const left = read(target);
 		if (left) tree = { op: expression.operator === K.PlusPlusToken ? OP.ADD : OP.SUB,
-			left, right: { literal: kind === NUMBER ? 1 : primitiveLanguage.one(kind) } };
+			left, right: { literal: kind === NUMBER || compiler.machine && kind === 10 ? 1 : primitiveLanguage.one(kind) } };
 	}
 	if (!tree || !target) return;
 	const slot = read(target)?.field;
@@ -110,7 +119,7 @@ export function memberOperands(compiler, site, member, origins, scalar, kindOf) 
 	if (ts.isCallExpression(site)) {
 		const sig = compiler.checker.getResolvedSignature(site);
 		if (!sig || sig.parameters.length !== args.length || sig.parameters.some(p =>
-			kindOf(compiler.checker.getTypeOfSymbolAtLocation(p, site)) !== result.kind)) return;
+			kindOf(compiler.checker.getTypeOfSymbolAtLocation(p, site), p.valueDeclaration?.name) !== result.kind)) return;
 	}
 	const lanes = [], tree = combine([result.tree], result.kind, lanes);
 	if (!tree || !lanes.length && !result.store) return;
@@ -154,12 +163,13 @@ function combine(rows, kind, lanes) {
 		return { slot: slot(items) };
 	}
 	const merged = merge(rows);
-	if (merged || kind !== NUMBER) return merged;
+	if (merged || ![5, 6, 10, NUMBER].includes(kind)) return merged;
 	const trailing = row => row.op === OP.ADD && row.right.literal !== undefined;
 	lanes.length = initial;
 	alternatives = 0;
 	if (rows.some(trailing) && !rows.every(trailing)) {
-		const added = merge(rows.map(row => trailing(row) ? row : { op: OP.ADD, left: row, right: { literal: -0 } }));
+		const zero = kind === 5 || kind === 6 ? { primitive: kind, bits: '0' } : -0;
+		const added = merge(rows.map(row => trailing(row) ? row : { op: OP.ADD, left: row, right: { literal: zero } }));
 		if (added) return added;
 		lanes.length = initial;
 		alternatives = 0;
@@ -244,12 +254,12 @@ function prove(compiler, heap, root, uses, { scalar, privateScalar, kindOf, chai
 		// An interface can expose the same property or method under a
 		// different numeric contract. Keep its original boundary checks.
 		const { checker } = compiler;
-		const kind = kindOf(checker.getTypeAtLocation(site));
+		const kind = kindOf(checker.getTypeAtLocation(site), site);
 		if (!kind) return;
 		if (method) {
 			const signature = checker.getResolvedSignature(site);
 			if (!signature || signature.parameters.length !== args.length ||
-				signature.parameters.some(param => kindOf(checker.getTypeOfSymbolAtLocation(param, site)) !== kind)) return;
+				signature.parameters.some(param => kindOf(checker.getTypeOfSymbolAtLocation(param, site), param.valueDeclaration?.name) !== kind)) return;
 		}
 		const rows = [], updates = [];
 		for (const [store, node] of stores) {
@@ -339,7 +349,7 @@ export function bindReceiver(fn, root, plan) {
 		// Resolve the class binding at the original new expression (including
 		// its TDZ). No slot is overwritten before all inputs finish evaluating.
 		const declaration = fn.compiler.resolveSymbol(node.expression)?.valueDeclaration;
-		if (!fn.compiler.typedHeap.erased.has(declaration)) fn.expression(node.expression);
+		if (!(fn.compiler.machineFields ?? fn.compiler.typedHeap).erased.has(declaration)) fn.expression(node.expression);
 		const inputs = plan.layouts.get(node).inputs.map(value => fn.expression(value));
 		for (const [i, lane] of plan.lanes.entries()) {
 			const { field, literal } = lane[index];
@@ -387,7 +397,7 @@ export function emitReceiver(fn, site, { tree, kind, args, slots, destination, c
 			if (operation === OP.MOVE) return left;
 			if (kind !== NUMBER) {
 				const op = operation === OP.ADD ? 1 : operation === OP.SUB ? 2 : 3;
-				return fn.compiler.primitiveLanguage.op(fn, kind, op, left, right, site);
+				return fn.compiler.primitiveLanguage.op(fn, fn.compiler.machine && kind === 10 ? 0 : kind, op, left, right, site);
 			}
 			const register = fn.register(site);
 			fn.emit(operation, register, left, right, site);

@@ -1,6 +1,5 @@
 // SilicTS UVM40 local arrow specialization. Project license not selected.
 import ts from 'typescript';
-import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
@@ -97,7 +96,9 @@ function inlineOf(compiler, declaration, calls, owner) {
 			!target.initializer || !(ts.isNumericLiteral(target.initializer) ||
 				ts.isIdentifier(target.initializer) && ownerNumber(compiler.resolveSymbol(target.initializer)?.valueDeclaration)) ||
 			(target.type && !isNumberAnnotation(compiler, target.type)) ||
-			!numericRepresentation(compiler.checker.getTypeAtLocation(target.name)).like) return false;
+			!bindings.has(target) ||
+			!compiler.checker.isTypeAssignableTo(compiler.checker.getTypeAtLocation(target.name),
+				compiler.checker.getNumberType())) return false;
 		captures.push(node);
 		return true;
 	}
@@ -221,6 +222,9 @@ export function callLocalArrow(fn, node, local) {
 		if (!kind && fn.compiler.typedHeap?.numberProducer(arg)) continue;
 		const checked = fn.register(node);
 		fn.emit(OP.UNBOX, checked, values[index], kind ? REP.U8 + kind - 1 : REP.NUMBER, arg);
+		// Only a post-lowering proof of this exact input register may
+		// eliminate the check. The callee's annotation is insufficient.
+		(fn.inlineArgumentChecks ??= new Set()).add(fn.instructions.at(-1));
 		values[index] = checked;
 	}
 	// Reuse ordinary expression lowering (including lexical lookup and

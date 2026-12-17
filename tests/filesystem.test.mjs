@@ -37,7 +37,7 @@ test('reset cancels previous filesystem work and remounts persistent data',{time
 	const input=join(directory,'app.uvm');
 	await mkdir(join(input+'.storage','flash'),{recursive:true});
 	await writeFile(input,compileSource(`import * as fs from '@silicts/fs';
-		await fs.mount('flash');let counter=0;
+		await fs.mount('flash');let counter:f64=0;
 		try{counter=Number(await fs.readFile('/flash/count','utf8'));}catch(error){if(!(error instanceof fs.FsError)||error.code!=='ENOENT')throw error;}
 		await fs.writeFile('/flash/count',String(counter+1));
 		const held=await fs.open('/flash/count');console.log('COUNT',counter+1);

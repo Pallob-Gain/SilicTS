@@ -135,7 +135,12 @@ export function checkMachineOperands(code, reps, id) {
 		let valid;
 		switch (op) {
 			case OP.PRIMITIVE: valid = reg(b) && validPrimitive(b, c, reps); break;
-			case OP.ADD: case OP.SUB: case OP.MUL: case OP.DIV: case OP.MOD: case OP.LT: case OP.LE:
+			// BigInt has the Dyn representation. Ordering checks it at
+			// consumption and never authorizes native arithmetic on Dyn.
+			case OP.LT: case OP.LE:
+				valid = reg(b) && reg(c) && (reps[b] === REP.DYN || reps[c] === REP.DYN ||
+					(!native(reps[b]) && !native(reps[c]))); break;
+			case OP.ADD: case OP.SUB: case OP.MUL: case OP.DIV: case OP.MOD:
 				valid = reg(b) && reg(c) && !native(reps[b]) && !native(reps[c]); break;
 			case OP.NEG: valid = reg(b) && !native(reps[b]); break;
 			case OP.UNBOX: valid = reg(b) && c > REP.DYN && c < REP.F64; break;

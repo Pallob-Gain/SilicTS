@@ -20,13 +20,17 @@ const native = op => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW, OP.VALUE_OP].in
 test('f32 record arguments become scalar function inputs with no materialized receiver', () => {
 	const app = compileFileArtifact('tests/fixtures/argument-layouts.ts', { packageVersion: 40 });
 	const measure = instructions(app, 'measure');
-	assert.deepEqual(measure.filter(i => i.op === OP.CALL).map(i => i.c >>> 16), [2, 3]);
+	const multiplyF32 = 9 | (3 << 8), addF32 = 9 | (1 << 8);
+	// The single expression in calculate now inlines. The larger helper
+	// still takes its two scalar field arguments and the original scale.
+	assert.equal(app.sourceMap.functions.some(f => f.name === 'calculate'), false);
+	assert.equal(measure.filter(i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === multiplyF32).length, 1);
+	assert.deepEqual(measure.filter(i => i.op === OP.CALL).map(i => i.c >>> 16), [3]);
 	assert.ok(!measure.some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
-	for (const name of ['calculate', 'combine']) {
-		const body = instructions(app, name);
-		assert.ok(body.some(i => i.op === OP.PRIMITIVE && (i.c & 255) === 9));
-		assert.ok(!body.some(i => native(i.op)));
-	}
+	const body = instructions(app, 'combine');
+	assert.deepEqual(body.filter(i => i.op === OP.PRIMITIVE).map(i => i.c & 0xffff),
+		[multiplyF32, multiplyF32, addF32]);
+	assert.ok(!body.some(i => native(i.op)));
 });
 
 const arithmetic = `
@@ -36,8 +40,8 @@ const arithmetic = `
 		return (product + a.y - b.x) * scale;
 	}
 	function test() {
-		const first = {x: 2, y: 4};
-		const second = {y: 6, x: 1};
+		const first: Pair = {x: 2, y: 4};
+		const second: Pair = {y: 6, x: 1};
 		const alias = first;
 		const before = weighted(alias, second, 2);
 		first.y++;
@@ -53,19 +57,35 @@ test('multiple receivers, repeated aliases and reordered keys keep one scalar im
 	});
 });
 
+test('replacing an inferred literal keeps the original field widths and alias identity', () => {
+	const app = compile(`
+		function run(){
+			const seed={x:2,y:1.5};
+			let current=seed;
+			const before=current;
+			current={x:6,y:2};
+			console.log(before.x,before.y,current.x,current.y,current===before);
+		}
+		run();`);
+	const body = instructions(app, 'run');
+	assert.equal(body.filter(i => i.op === OP.STRUCT_NEW).length, 2);
+	assert.deepEqual(body.filter(i => i.op === OP.FIELD_GET).map(i => i.c >>> 16), [6,9,6,9]);
+});
+
 test('reassignment and later argument effects observe original receiver and final field contents', async t => {
 	const source = `
 		interface Point { x:f64; y:f64 }
 		function calc(p:Point, factor:f64){ return p.x * factor + p.y; }
 		function run(){
-			let p={x:1,y:2};
+			let p:Point={x:1,y:2};
 			const same=p;
 			const a=calc(p, same.x=4);
 			const b=calc(p, (p={x:11,y:20}).x);
 			console.log(a,b,same.x,p.x);
+			console.log(calc(p, (p={x:3,y:7})['x']), p.y);
 		}
 		run();`;
-	await compareTyped(t, source, ['18 46 4 11'], () => {});
+	await compareTyped(t, source, ['18 46 4 11', '53 7'], () => {});
 });
 
 test('returns, private calls and caught failures propagate real owners', async t => {
@@ -118,13 +138,13 @@ test('an open edge, accessor, dynamic key or leaked alias invalidates the whole 
 	const source = `
 		interface P { readonly x:f64 }
 		function square(p:P) { const x=p.x; return x*x; }
-		const a={x:2};
-		const b={get x(){console.log('getter'); return 4;}};
+		const a={x:f64(2)};
+		const b={get x(){console.log('getter'); return f64(4);}};
 		console.log(square(a),square(b));`;
 	const checked = text => assert.ok(!instructions(compile(text), 'square').some(i => i.op === OP.FIELD_GET));
 	checked(source);
-	checked(source.replace('square(b)', 'square(a)').replace('const a={x:2};', 'const a={x:2}; const escaped=[a];'));
-	checked(source.replace('square(b)', 'square(a)').replace('const a={x:2};',
+	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; const escaped=[a];'));
+	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};',
 		"const a:{x:f64;[k:string]:f64}={x:2}; const key:string='x'; a[key]=7;"));
 	await compareTyped(t, source, ['getter','4 16'], () => {});
 });

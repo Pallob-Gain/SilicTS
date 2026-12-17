@@ -92,9 +92,9 @@ export function App() { const level = state(2.5); return <View><Text>Level: {lev
 
 test("state writes preserve negative zero and suppress repeated NaN updates", () => {
 	const source = `import { View, Text, Button, state } from "@uvm/ui";
-export function App() { const value = state(0); return <View><Text>{1 / value.value}</Text>
-<Button onClick={() => value.value = -0}>Negative zero</Button>
-<Button onClick={() => value.value = 0 / 0}>NaN</Button></View>; }`;
+export function App() { const value = state<f64>(0.0); return <View><Text>{1 / value.value}</Text>
+<Button onClick={() => value.value = -f64(0)}>Negative zero</Button>
+<Button onClick={() => value.value = f64(0) / 0}>NaN</Button></View>; }`;
 	const result = run(compileApp(source), ["click 2", "click 3", "click 3"]);
 	assert.equal(result.status, 0, result.stderr);
 	assert.deepEqual(result.replies.map(reply => reply.widgets[1].text), ["Infinity", "-Infinity", "NaN", "NaN"]);

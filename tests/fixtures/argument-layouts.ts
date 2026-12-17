@@ -9,7 +9,7 @@ function combine(sample: Sample, scale: f32): f32 {
 	const value = sample.temperature * sample.humidity;
 	return value + scale * sample.temperature;
 }
-function measure(round: number) {
+function measure(round: int) {
 	const s: Sample = { temperature: f32(1), humidity: f32(2) };
 	let product: f32 = f32(0);
 	const start = timer.getMicroseconds();

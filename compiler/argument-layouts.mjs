@@ -47,7 +47,7 @@ export function argumentLayouts(compiler, state) {
 	function producer(expr, depth = 0, ownReads) {
 		if (depth > 64) return 0;
 		const node = inner(expr), known = scalar(node);
-		if (known) return known;
+		if (known || state.machineSlots) return known;
 		if (ownReads?.has(node)) return ownReads.get(node);
 		if (ts.isBinaryExpression(node) && [K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken,
 			K.PercentToken, K.AmpersandToken, K.BarToken, K.CaretToken].includes(node.operatorToken.kind)) {
@@ -72,7 +72,7 @@ export function argumentLayouts(compiler, state) {
 	const constructor = state.constructorFor?.(producer);
 	const formalSites = new Map(), allocations = new Map(), caches = new Map(), fieldMethods = new Map();
 	const deferred = [], memberUses = new Map();
-	function prove(first) {
+	function prove(first, localGuard = false) {
 		const queue = new Set([first]), origins = new Map(), reads = [], edges = [], stores = [];
 		let identity = false, observesPrototype = false, closedTests = true;
 		function source(input) {
@@ -88,6 +88,12 @@ export function argumentLayouts(compiler, state) {
 				const decl = graph.functionDeclaration(node.expression);
 				if (!direct(decl)?.includes(node)) return false;
 				queue.add(decl);
+				return true;
+			}
+			if (state.machineSlots) {
+				const own = shape(node);
+				if (!own) return false;
+				origins.set(node, own);
 				return true;
 			}
 			if (state.machineGroup) {
@@ -169,6 +175,19 @@ export function argumentLayouts(compiler, state) {
 			const method = state.methodSites.get(use);
 			const selector = compiler.methodChoices?.get(use);
 			const choice = selector?.byId ?? selector;
+			if (state.machineSlots) {
+				// Reuse only already proven exact-width member projections.
+				// They retain the original AST and its numeric conversions.
+				const site = ts.isCallExpression(context) && context.expression === access ? context : use;
+				const projection = projections.get(site);
+				if (!choice?.thresholds && projection?.receiver === target && access === use && decl && ts.isIdentifier(target)) {
+					const keys = [...projection.reads.values()].map(({ key, kind }) => [key, kind]);
+					const args = ts.isCallExpression(site) ? site.arguments : [];
+					reads.push({ decl, use, member: projection.decl, site, kind: scalar(site),
+						computed: { keys, args, site, projected: true } });
+					return true;
+				}
+			}
 			if ((method || choice?.thresholds) && access === use && decl && ts.isIdentifier(use.expression)) {
 				const setter = ts.isAssignmentTarget(access);
 				if (setter && (!assignment(context) || context.left !== access)) return false;
@@ -179,6 +198,13 @@ export function argumentLayouts(compiler, state) {
 				if (bodies.some(body => !body || (memberUses.get(body) ?? 0) >= 2)) return false;
 				reads.push({ decl, use, member: bodies[0], setter, part, bodies, thresholds: choice?.thresholds,
 					selector: selector?.byId && selector, site: call ? context : use });
+				return true;
+			}
+			if (state.machineSlots) {
+				if (method || choice) return false;
+				const kind = kindOf(checker.getTypeAtLocation(use), use) || 13;
+				if (!state.machineSlots.checkField(use, key, kind)) return false;
+				reads.push({ decl, use, key, kind, write: ts.isAssignmentTarget(access) });
 				return true;
 			}
 			if (asserted(context) || ts.isDeleteExpression(context) ||
@@ -224,8 +250,8 @@ export function argumentLayouts(compiler, state) {
 			}
 			const symbol = compiler.resolveSymbol(decl.name);
 			if (symbol?.declarations?.length !== 1 || compiler.asyncLanguage.captured.has(symbol)) return;
+			visited.add(decl);
 			if (ts.isParameter(decl)) {
-				visited.add(decl);
 				const all = direct(decl.parent);
 				if (!all || !all.every(call => source(call.arguments[decl.parent.parameters.indexOf(decl)]))) return;
 			} else if (!binding(decl) || !decl.initializer || !ts.isVariableStatement(decl.parent.parent) ||
@@ -239,11 +265,22 @@ export function argumentLayouts(compiler, state) {
 		// Field order may differ across allocations. Each receiver carries
 		// its own offsets. Only share the proven key and physical kind.
 		const members = reads.filter(r => r.member);
+		// Local class tests have no argument edge to start from. Keep every
+		// owner and every binding in this path. No method, helper, or slot
+		// projection can reuse a snapshot across a receiver reassignment.
+		if (localGuard && (!observesPrototype || !closedTests || members.length ||
+			[...queue].some(decl => !binding(decl)) ||
+			[...origins.keys()].some(node => !ts.isNewExpression(node)))) return;
 		const dispatch = members.some(r => r.thresholds) || members.length && observesPrototype;
 		const inputs = new Map(reads.filter(r => !r.member && !r.write && r.kind).map(r => [r.use, r.kind]));
 		// Prove getter results before inspecting a setter's RHS. This is a
 		// compile-time dependency order only. Emission keeps the source order.
 		for (const r of members.slice().sort((a, b) => Number(a.setter) - Number(b.setter))) {
+			if (r.computed?.projected) {
+				if (!r.kind || dispatch || members.some(m => !m.computed?.projected) || r.computed.keys.some(([key, kind]) =>
+					[...origins.values()].some(own => own.get(key) !== kind))) return;
+				continue;
+			}
 			const plans = new Map();
 			for (const body of new Set(r.bodies)) {
 				const plan = memberOperands(compiler, r.site, body, origins, value => producer(value, 0, inputs), kindOf);
@@ -271,7 +308,19 @@ export function argumentLayouts(compiler, state) {
 			const ownReads = new Map(scalars.filter(r => !r.write).map(r => [r.use, r.kind]));
 			if (stores.some(s => producer(s.value, 0, ownReads) !== s.kind)) return;
 		}
+		if (state.machineSlots && !state.machineSlots.publish(origins)) return;
 		for (const { use, key, kind } of scalars) fields.set(use, { key, kind });
+		// A bounded dispatch still reads the real owner, including on mixed
+		// layouts. Only the snapshot ABI below requires scalar-only layouts.
+		if (state.machineSlots && !expand && [...origins.values()].some(own => [...own.values()].includes(13))) {
+			// Every actual origin supplies the same key and slot kind. The
+			// traced references stay rooted in the original receiver through
+			// calls and mutation; do not snapshot them into a scalar ABI.
+			if (observesPrototype && closedTests && !members.length) state.markBranded(origins.keys(), origins);
+			else if (!observesPrototype && !members.length)
+				for (const node of origins.keys()) if (constructors.has(node)) closed.add(node);
+			return;
+		}
 		for (const { use, key, managed } of reads) if (managed) managedFields.set(use, { key, origins });
 		// A single proven scalar still benefits from an offset when this
 		// mixed object crosses a private call and the callee reads it.
@@ -286,7 +335,7 @@ export function argumentLayouts(compiler, state) {
 				if (!markClassLayouts()) return;
 			} else for (const [node, own] of origins) {
 				if (constructors.has(node)) closed.add(node);
-				if ([...own.values()].every(Boolean)) sealed.add(node);
+				if ([...own.values()].every(kind => kind && kind !== 13)) sealed.add(node);
 			}
 			for (const { site, bodies, selector, plan } of members) {
 				for (const body of new Set(bodies)) memberUses.set(body, (memberUses.get(body) ?? 0) + 1);
@@ -314,6 +363,7 @@ export function argumentLayouts(compiler, state) {
 			for (const r of members) memberUses.set(r.member, (memberUses.get(r.member) ?? 0) + 1);
 			deferred.push({ members, finalize });
 		} else finalize();
+		if (localGuard) return;
 		for (const decl of queue) {
 			if (!ts.isParameter(decl)) continue;
 			const group = aliasGroup(decl, reads, edges);
@@ -381,6 +431,13 @@ export function argumentLayouts(compiler, state) {
 		}
 	}
 	if (state.machineGroup) return;
+	if (state.machineSlots) for (const [test, guard] of compiler.classGuards ?? []) {
+		const receiver = inner(test.left);
+		if (guard.value !== undefined || !ts.isIdentifier(receiver)) continue;
+		const decl = compiler.resolveSymbol(receiver)?.valueDeclaration;
+		if (decl && binding(decl) && owner(decl) && !visited.has(decl) && !localRecords.has(decl))
+			prove(decl, true);
+	}
 	const signatures = new Map(), checked = new Set();
 	// Visit callees first. Recursive and partially known groups keep their
 	// reference ABI. A relay passes the same scalar slots to every consumer.
@@ -452,7 +509,7 @@ function scalarSignature(compiler, fn, formalSites, kindOf, childPlan) {
 	for (const [index, p] of fn.parameters.entries()) {
 		const group = formalSites.get(p);
 		if (!group) {
-			if (!kindOf(compiler.checker.getTypeAtLocation(p.name))) return;
+			if (!kindOf(compiler.checker.getTypeAtLocation(p.name), p.name)) return;
 			locals.add(compiler.resolveSymbol(p.name));
 			continue;
 		}
@@ -466,6 +523,7 @@ function scalarSignature(compiler, fn, formalSites, kindOf, childPlan) {
 			if (computed) {
 				const operands = computed.keys.map(([name, type]) => field(name, type));
 				members.set(computed.site, { computed, operands });
+				if (computed.projected) forwarded.set(computed.site, index);
 			} else {
 				field(key, kind).sites.push(use);
 				access.add(use);

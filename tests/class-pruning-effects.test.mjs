@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
@@ -37,7 +38,10 @@ async function compare(t, source, expected, panic) {
 		}
 		const body = name => {
 			const start = instructionOffset(binary, functions.find(f => f.name === name).id);
-			return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, pc) => binary[start + pc * 8]);
+			return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, pc) => {
+				const offset = start + pc * 8;
+				return { op: binary[offset], selector: binary.readUInt16LE(offset + 4) };
+			});
 		};
 		results.push({ binary, body, names: functions.map(f => f.name) });
 	}
@@ -66,8 +70,8 @@ test('discarded statics, subclasses, dynamic writes and method bodies do not ret
 	console.log(score());
 	`, ['30']);
 	assert.deepEqual(live.names.sort(), ['score', 'startup']);
-	assert.ok(live.body('score').includes(OP.MUL));
-	assert.ok(!live.body('score').some(op => [OP.CALL, OP.INVOKE_METHOD, OP.CELL_GET, OP.STRUCT_NEW].includes(op)));
+	assert.ok(live.body('score').some(i => i.op === OP.PRIMITIVE && i.selector === (MACHINE_OP.MUL << 8 | 6)));
+	assert.ok(!live.body('score').some(({ op }) => [OP.CALL, OP.INVOKE_METHOD, OP.CELL_GET, OP.STRUCT_NEW].includes(op)));
 	for (const name of ['UNUSED_FIELD', 'UNUSED_METHOD', 'UNUSED_GETTER', 'UNUSED_CHILD']) {
 		assert.ok(control.binary.includes(name), name);
 		assert.ok(!live.binary.includes(name), name);
@@ -128,23 +132,23 @@ test('Object.assign with fresh fields follows the inherited setter and the actua
 	const [live, control] = await compare(t, `
 		class Source {
 			describe() { return 'attached'; }
-			get reading() { console.log('source'); return 3; }
+			get reading(): int { console.log('source'); return 3; }
 		}
 		class Base {
 			n = 1;
-			get level() { console.log('get'); return this.n; }
+			get level(): int { console.log('get'); return this.n; }
 			set level(input:int) { this.n = this.convert(input); console.log('set', this.n); }
 			convert(input:int) { console.log('UNUSED_BASE'); return input; }
 			idle() { return 'UNUSED_IDLE'; }
 			set disabled(input:int) { console.log('UNUSED_SETTER', input); }
 		}
 		class Meter extends Base {
-			offset = 0;
+			offset: int = 0;
 			source: Source | undefined;
 			override convert(input:int) { return input * 2; }
 			get disabledReading() { return 'UNUSED_GETTER'; }
 		}
-		function mark() { console.log('next'); return 4; }
+		function mark(): int { console.log('next'); return 4; }
 		const meter = new Meter();
 		const source = new Source();
 		const same = Object.assign(meter, {level: source.reading}, {'offset': mark(), source});
@@ -168,7 +172,7 @@ test('Object.assign respects accessor overrides and keeps computed keys conserva
 			override set level(input:int) { this.n = input; console.log('write', input); }
 			override get level() { console.log('read'); return this.n; }
 		}
-		const level = 8;
+		const level: int = 8;
 		const result = Object.assign(new Meter(), {level});
 		console.log(result.level);
 	`;
@@ -195,7 +199,7 @@ test('Object.assign follows an inherited static setter to a derived method', asy
 			static override convert(input:int) { return input * 2; }
 			static hidden() { return 'UNUSED_STATIC'; }
 		}
-		Object.assign(Meter, {level: 7});
+		Object.assign(Meter, {level: int(7)});
 	`, ['updated 14']);
 	for (const marker of ['UNUSED_CONVERT', 'UNUSED_STATIC']) {
 		assert.ok(control.binary.includes(marker), marker);
@@ -250,7 +254,7 @@ test('an active static initializer keeps the base identity, dynamic writes and c
 	function score() { const x=new Counter(10); const alias = x.fixed; const same = alias === x.fixed; return (same ? 100:0) + x.read(); }
 	console.log(score());
 	`, ['live 5', '130']);
-	assert.ok(live.body('score').includes(OP.INVOKE_METHOD));
+	assert.ok(live.body('score').some(i => i.op === OP.INVOKE_METHOD));
 	assert.ok(live.names.some(name => name.startsWith('Counter_fixed')));
 });
 

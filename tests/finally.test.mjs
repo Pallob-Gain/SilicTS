@@ -197,8 +197,8 @@ test('finally composes with assets, typed bindings and buffer identity in one ba
 test('fatal runtime traps bypass finally and a trap inside finally replaces a pending exception', () => {
 	for (const [body, expected] of [
 		[`try{while(true){}}finally{console.log('must not run');}`, []],
-		[`try{serial.write(256);}finally{console.log('must not run');}`, []],
-		[`try{throw new Error('pending');}finally{console.log('cleanup');serial.write(256);}`, ['cleanup']],
+		[`try{serial.write(new Uint8Array(65537));}finally{console.log('must not run');}`, []],
+		[`try{throw new Error('pending');}finally{console.log('cleanup');serial.write(new Uint8Array(65537));}`, ['cleanup']],
 		[`try{console.log('body');}finally{console.log('cleanup');while(true){}}`, ['body', 'cleanup']],
 	]) {
 		const result = execute(compile(`${uart}${body}`), [], ['--budget', '100']);

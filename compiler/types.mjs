@@ -145,7 +145,7 @@ export function markBoundaries(fn, constants, arity, handlers) {
 	// Preserve existing boundary candidates. An argument or a call result
 	// can still be Dyn here simply because signatures are not available.
 	// A BOX now would make that provisional result permanent.
-	const local = registerRepresentations(fn, constants, arity, handlers);
+	const local = registerRepresentations(fn, constants, arity, handlers, undefined, undefined, MACHINE_PACKAGE_VERSION);
 	const candidates = [];
 	for (let pc = 0; pc < code.length; ++pc) {
 		const [op, dest, source] = code[pc];
@@ -194,7 +194,7 @@ export function indirectEntries(program, privateAsync = false) {
 export const discardableResult = rep => rep === REP.NUMBER || rep === REP.BOOL ||
 	rep === REP.NULL || rep === REP.UNDEFINED || rep >= REP.U8 && rep <= REP.F32;
 
-export function programTypes(program) {
+export function programTypes(program, { lowerOrdering } = {}) {
 	const { functions, constants, packageVersion } = program;
 	if (packageVersion === MACHINE_PACKAGE_VERSION) checkMachineInputs(program);
 	const arity = functions.map(() => 0);
@@ -234,6 +234,10 @@ export function programTypes(program) {
 	// parameters and results. A source annotation is never a wire guarantee.
 	if (packageVersion === MACHINE_PACKAGE_VERSION) {
 		for (const [id, fn] of functions.entries()) {
+			// Only the compiler may specialize the comparison, and both
+			// encodings return Bool without changing reads, writes or PCs.
+			// Verification of a serialized program never rewrites code.
+			lowerOrdering?.(fn.instructions, registers[id]);
 			checkMachineOperands(fn.instructions, registers[id], id);
 			for (const [op, , target, window] of fn.instructions)
 				if (op === OP.CALL && (window & CALL_DISCARD) && !discardableResult(results[target]))

@@ -175,7 +175,18 @@ test('record layouts propagate through calls without becoming scalar tags', () =
 });
 
 test('generic arithmetic rejects concrete native inputs after the four-round call proof', () => {
-	for (const op of [OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MOD, OP.LT, OP.LE, OP.NEG]) {
+	for (const op of [OP.LT, OP.LE]) {
+		for (const [b, c] of [[1, 0], [0, 1]]) {
+			// The unknown slot can contain a BigInt. Only a checked
+			// comparison may consume it alongside a native width.
+			for (const kind of [7, 9])
+				assert.equal(derive([[OP.CONST, 1, 0, 0], [op, 2, b, c]], [scalar(kind)])[2], REP.BOOL);
+			for (const other of [scalar(7), scalar(9), scalar(0), true, 'bad'])
+				assert.throws(() => derive([[OP.CONST, 1, 0, 0], [OP.CONST, 2, 1, 0], [op, 3, b + 1, c + 1]],
+					[other, scalar(7)]), bad);
+		}
+	}
+	for (const op of [OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MOD, OP.NEG]) {
 		for (const [b, c] of (op === OP.NEG ? [[1, 0]] : [[1, 0], [0, 1]]))
 			assert.throws(() => derive([[OP.CONST, 1, 0, 0], [op, 2, b, c]], [scalar(7)]), bad);
 	}

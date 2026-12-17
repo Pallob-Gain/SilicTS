@@ -84,7 +84,7 @@ test('static component scalar props allow arithmetic without mixing repeated ins
 });
 
 test('invalid static style results are rejected; runtime-dependent styles become pure bindings', () => {
-	for (const width of ['display.getWidth()-400', '1/0', '0/0', '2**20']) {
+	for (const width of ['display.getWidth()-400', '1.0/0.0', '0.0/0.0', '2**20']) {
 		assert.throws(() => compile(`export function App(){return <View style={{width:${width}}}/>;}`), /finite|nonnegative|4096|static/i);
 	}
 	// State-driven values compile to a typed reactive style binding (UVM37 code 17).
@@ -97,7 +97,7 @@ test('invalid static style results are rejected; runtime-dependent styles become
 });
 
 test('ordinary runtime nonfinite arithmetic and short-circuit effects retain their behavior', () => {
-	const binary = compileSource(`const infinite=1/0;const missing=0/0;const text='ab'+'cd';
+	const binary = compileSource(`const infinite=1.0/0.0;const missing=0.0/0.0;const text='ab'+'cd';
 		const equal=missing===missing;const alias=missing;
 		let calls=0;function effect(){calls++;return 12;}
 		const choose=false;const untouched=choose?effect():7;

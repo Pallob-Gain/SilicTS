@@ -1317,6 +1317,16 @@ fn infer_values(
                     _ => return Kind::Dynamic,
                 }
             }
+            // A private SEQ_GET + UNBOX proves the source width even when
+            // its sole consumer is e.g. u32.wrap, which accepts any number.
+            // Keep the check at the original PC and only type its success edge.
+            if function.bindings.machine_numbers
+                && matches!(function.blocks[pc].operation, Operation::Value { opcode: 81, .. })
+            {
+                if let Some(&source @ (Kind::Number | Kind::Primitive(1..=9))) = evidence.checked_kinds.get(&pc) {
+                    return source;
+                }
+            }
             // A packed read with an in-place UNBOX establishes its source
             // width even if the only consumer asks for a wider primitive.
             // Keep the original read and mismatch trap, widening afterwards.
@@ -2409,7 +2419,7 @@ impl Analysis {
             let pc = span[0].pc;
             let Operation::Value { opcode: 68, a: flag, b: source, c: 32 } = span[0].operation else { continue };
             let Operation::Value { opcode: 0, a: destination, b: literal, .. } = span[2].operation else { continue };
-            let Operation::Value { opcode: 70, a, b, c: tag @ (1 | 2) } = span[4].operation else { continue };
+            let Operation::Value { opcode: 70, a, b, c: tag @ (1 | 2 | 6..=14) } = span[4].operation else { continue };
             if written.get(source) != Some(&false) || a != destination || b != source
                 || flag < function.arity || destination < function.arity || flag == destination
                 || !matches!(span[1].operation, Operation::Branch { register, when_false }

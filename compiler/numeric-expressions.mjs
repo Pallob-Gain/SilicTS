@@ -2,6 +2,7 @@
 // Source facts only. The general soundness pass still owns nonnumeric and
 // lifetime checks. Never use a TS arithmetic result ("number") as width proof.
 import ts from 'typescript';
+import { includesBigInt } from './bigint-comparisons.mjs';
 import { analyzeNumericRanges, numericAccessorNames } from './numeric-ranges.mjs';
 import { numericAdapter } from './numeric-adapters.mjs';
 import { createNumericConstantResolver } from './numeric-constants.mjs';
@@ -177,12 +178,36 @@ export function machineExpressions(validator, declarations, options) {
 		if (!decl?.type || ts.isFunctionLike(decl) || !checker.isTypeAssignableTo(typeAt(node), checker.getNumberType())) return;
 		return declared(decl);
 	}
+	// An unannotated literal behind an alias already has storage. TS may
+	// widen its field to number even for an exact i32 or u64 initializer.
+	function inferredMember(field) {
+		const decl = field?.valueDeclaration;
+		if (!decl || js(decl) || !(ts.isPropertyAssignment(decl) || ts.isShorthandPropertyAssignment(decl)) ||
+			checker.getContextualType(decl.parent)) return;
+		return ts.isShorthandPropertyAssignment(decl) ?
+			binding(checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration) : expression(decl.initializer);
+	}
+	// TS binds (p = { x: 1 }).x to the literal's x. The store, however,
+	// has already converted that initializer to p's original field width.
+	function assignedMember(base, key, node) {
+		const receiver = unwrap(base);
+		if (ts.isBinaryExpression(receiver) && receiver.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+			const target = checker.getNonNullableType(typeAt(receiver.left));
+			return declaredMember(receiver.left, key, node) ?? inferredMember(checker.getPropertyOfType(target, key));
+		}
+	}
 	function binding(decl) {
 		if (!decl) return;
 		if (bindings.has(decl)) return bindings.get(decl);
 		if (contexts.has(decl)) return contexts.get(decl);
 		if (decl.type) return declared(decl);
 		if (ts.isGetAccessorDeclaration(decl)) return returns(decl);
+		if (ts.isShorthandPropertyAssignment(decl) && !js(decl) && !checker.getContextualType(decl.parent)) {
+			// A shorthand snapshots its source binding. TS widens the
+			// property to number even when the binding has a known width.
+			const source = checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration;
+			if (source && source !== decl) return binding(source);
+		}
 		if (ts.isBindingElement(decl) && !decl.initializer && !decl.dotDotDotToken &&
 			ts.isObjectBindingPattern(decl.parent) && ts.isIdentifier(decl.name)) {
 			const key = decl.propertyName ?? decl.name;
@@ -238,6 +263,9 @@ export function machineExpressions(validator, declarations, options) {
 				return;
 			}
 		}
+		// The numeric arm of a union can supply a destination width but
+		// cannot prove that the current operand is a machine number.
+		if (right && relations.has(op) && operands.some(n => includesBigInt(typeAt(n)))) return;
 		const x = term(left, destination), y = right && term(right, destination);
 		if (!x || (right && !y)) return;
 		const args = { pointer, destination, op };
@@ -729,7 +757,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isElementAccessExpression(node)) {
 			const base = unwrap(node.expression), index = unwrap(node.argumentExpression);
 			if (ts.isStringLiteralLike(index)) {
-				const field = declaredMember(base, index.text, node);
+				const field = assignedMember(base, index.text, node) ?? declaredMember(base, index.text, node);
 				if (field) return field;
 			}
 			if (ts.isIdentifier(base) && ts.isNumericLiteral(index) && (index.text === '0' || index.text === '1')) {
@@ -743,6 +771,10 @@ export function machineExpressions(validator, declarations, options) {
 			}
 		}
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+			if (ts.isPropertyAccessExpression(node)) {
+				const field = assignedMember(node.expression, node.name.text, node);
+				if (field) return field;
+			}
 			if (ts.isPropertyAccessExpression(node) && node.name.text === 'value') {
 				// Mutable aliases and parameters cannot borrow a previous
 				// projection. Their narrowed brand is still direct evidence.
@@ -784,14 +816,8 @@ export function machineExpressions(validator, declarations, options) {
 		const type = symbol => checker.getTypeOfSymbolAtLocation(symbol, at);
 		function slot(symbol, actual) {
 			const decl = symbol?.valueDeclaration;
-			// An unannotated literal behind an alias already has storage.
-			// Its projection may be number even for an exact u64 field.
-			if (decl && !js(decl) && (ts.isPropertyAssignment(decl) || ts.isShorthandPropertyAssignment(decl)) &&
-				!checker.getContextualType(decl.parent)) {
-				const width = ts.isShorthandPropertyAssignment(decl) ?
-					binding(checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration) : expression(decl.initializer);
-				if (width) return width;
-			}
+			const width = inferredMember(symbol);
+			if (width) return width;
 			if (decl && !decl.type && !js(decl) && (ts.isPropertyDeclaration(decl) ||
 				ts.isParameter(decl) && decl.initializer || ts.isGetAccessorDeclaration(decl)))
 				return binding(decl) ?? annotated(actual);
@@ -889,7 +915,15 @@ export function machineExpressions(validator, declarations, options) {
 				if (!field) continue;
 				const type = checker.getTypeOfSymbolAtLocation(field, item);
 				const value = ts.isPropertyAssignment(item) ? item.initializer : item.name;
-				if (annotated(type)) convert(value, annotated(type));
+				const width = inferredMember(field);
+				if (width && (ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item))) {
+					// Give both stores the same boundary for the alias/soundness
+					// check. The original initializer already has this width.
+					const original = field.valueDeclaration.initializer ?? field.valueDeclaration.name;
+					if (!conversions.has(original)) convert(original, width);
+					bindings.set(item, width);
+					convert(value, width);
+				} else if (annotated(type)) convert(value, annotated(type));
 				else matchStorage(value, type);
 			}
 			return;
@@ -976,7 +1010,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isPropertyAssignment(node) || ts.isJsxExpression(node) && ts.isJsxAttribute(node.parent) && node.expression) {
 			const value = ts.isJsxExpression(node) ? node.expression : node.initializer;
 			const contextual = checker.getContextualType(value);
-			convert(value, annotated(contextual));
+			convert(value, bindings.get(node) ?? annotated(contextual));
 		}
 		if (ts.isArrayLiteralExpression(node)) arrayElement(node);
 		if (ts.isYieldExpression(node) && !node.asteriskToken && node.expression)

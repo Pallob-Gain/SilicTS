@@ -2,22 +2,22 @@
 import { timer } from '@silicts/system';
 
 class Base {
-	constructor(public offset: number) {}
-	read(n: number) { return n + this.offset; }
+	constructor(public offset: int) {}
+	read(n: int) { return n + this.offset; }
 }
-class C1 extends Base { override read(n: number) { return n + this.offset + 1; } }
-class C2 extends Base { override read(n: number) { return n + this.offset + 2; } }
-class C3 extends Base { override read(n: number) { return n + this.offset + 3; } }
-class C4 extends Base { override read(n: number) { return n + this.offset + 4; } }
-class C5 extends Base { override read(n: number) { return n + this.offset + 5; } }
-class C6 extends Base { override read(n: number) { return n + this.offset + 6; } }
-class C7 extends Base { override read(n: number) { return n + this.offset + 7; } }
-class C8 extends Base { override read(n: number) { return n + this.offset + 8; } }
-class C9 extends Base { override read(n: number) { return n + this.offset + 9; } }
-class C10 extends Base { override read(n: number) { return n + this.offset + 10; } }
-class C11 extends Base { override read(n: number) { return n + this.offset + 11; } }
+class C1 extends Base { override read(n: int) { return n + this.offset + 1; } }
+class C2 extends Base { override read(n: int) { return n + this.offset + 2; } }
+class C3 extends Base { override read(n: int) { return n + this.offset + 3; } }
+class C4 extends Base { override read(n: int) { return n + this.offset + 4; } }
+class C5 extends Base { override read(n: int) { return n + this.offset + 5; } }
+class C6 extends Base { override read(n: int) { return n + this.offset + 6; } }
+class C7 extends Base { override read(n: int) { return n + this.offset + 7; } }
+class C8 extends Base { override read(n: int) { return n + this.offset + 8; } }
+class C9 extends Base { override read(n: int) { return n + this.offset + 9; } }
+class C10 extends Base { override read(n: int) { return n + this.offset + 10; } }
+class C11 extends Base { override read(n: int) { return n + this.offset + 11; } }
 
-function measure(which: number) {
+function measure(which: int) {
 	let item = new Base(1);
 	if (which === 1) item = new C1(2);
 	if (which === 2) item = new C2(3);
@@ -39,7 +39,7 @@ function measure(which: number) {
 }
 
 for (let round = 0; round < 14; round++) {
-	let elapsed = 0;
+	let elapsed: i64 = 0;
 	for (let i = 0; i < 12; i++) elapsed += measure(i);
 	console.log('DISTINCT_BENCH', round, elapsed);
 }

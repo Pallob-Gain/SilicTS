@@ -7,6 +7,7 @@ import test from 'node:test';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { compileSourceArtifact, compileFileArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { REP } from '../compiler/types.mjs';
 import { VALUE } from '../compiler/library.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
@@ -30,6 +31,7 @@ function inspect({ binary, sourceMap }) {
 		id: name => functions.get(name).id, all: [...functions.values()].flatMap(fn => fn.code) };
 }
 const compile = (source, packageVersion = 40) => inspect(compileSourceArtifact(source, { fileName: 'heap.ts', packageVersion }));
+const machine = (op, kind) => i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === (op << 8 | kind);
 const fields = code => code.filter(i => i.op === OP.FIELD_GET || i.op === OP.FIELD_SET);
 
 test('UVM40 benchmark uses closed class and mixed literal fields through local aliases', () => {
@@ -37,11 +39,11 @@ test('UVM40 benchmark uses closed class and mixed literal fields through local a
 	assert.ok(!names.includes('Point_constructor'));
 	const closure = body('closureCall');
 	const loop = closure.slice(closure.findIndex(i => i.op === OP.POLL), closure.findIndex(i => i.op === OP.JUMP));
-	assert.ok(loop.filter(i => i.op === OP.ADD).length >= 2);
+	assert.ok(loop.filter(machine(MACHINE_OP.ADD, 6)).length >= 2);
 	assert.ok(!loop.some(i => i.op === OP.UNBOX));
 	assert.ok(!closure.some(i => [OP.CLOSURE, OP.INVOKE, OP.CELL, OP.CALL].includes(i.op)));
 	const method = body('methodCall');
-	assert.ok(method.some(i => i.op === OP.MUL));
+	assert.ok(method.some(machine(MACHINE_OP.MUL, 6)));
 	assert.ok(!method.some(i => [OP.CALL, OP.INVOKE, OP.INVOKE_METHOD].includes(i.op)));
 	assert.equal(flags, 0x103);
 	const layouts = body('startup').filter(i => i.op === OP.STRUCT_NEW);
@@ -61,17 +63,17 @@ test('UVM40 benchmark uses closed class and mixed literal fields through local a
 		const code = body(name), accesses = fields(code);
 		assert.deepEqual(accesses.map(i => i.op), expected, name);
 		for (const { op, b, c, pc, rep } of accesses) {
-			assert.equal(c >>> 16, 11);
+			assert.equal(c >>> 16, 6);
 			assert.ok(code[pc - 1].op !== OP.MOVE || code[pc - 1].a !== b, 'read immutable receiver in place');
 			if (op === OP.FIELD_GET) {
-				assert.equal(rep, REP.NUMBER);
+				assert.equal(rep, REP.I32);
 				assert.notEqual(code[pc + 1].op, OP.UNBOX);
 			}
 		}
 	}
 });
 
-test('UVM40 preserves packed widths, boolean and ordinary number results and key identity', () => {
+test('UVM40 preserves packed widths, boolean and inferred int results and key identity', () => {
 	const widths = ['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64'];
 	const values = [...widths.map(type => type + '(1)'), '1', 'true'];
 	const source = 'const data={' + values.map((value, i) => 'f' + i + ':' + value).join(',') +
@@ -79,10 +81,10 @@ test('UVM40 preserves packed widths, boolean and ordinary number results and key
 		'); data.f0=u8(3); alias.f10++; data.f11=false;';
 	const { all } = compile(source);
 	const reads = all.filter(i => i.op === OP.FIELD_GET);
-	assert.deepEqual(reads.map(i => i.c >>> 16), [1,2,3,4,5,6,7,8,9,10,11,12,11]);
-	assert.deepEqual(reads.map(i => i.rep), [...widths.map((_, i) => REP.U8 + i), REP.NUMBER, REP.BOOL, REP.NUMBER]);
+	assert.deepEqual(reads.map(i => i.c >>> 16), [1,2,3,4,5,6,7,8,9,10,6,12,6]);
+	assert.deepEqual(reads.map(i => i.rep), [...widths.slice(0, -1).map((_, i) => REP.U8 + i), REP.NUMBER, REP.I32, REP.BOOL, REP.I32]);
 	assert.deepEqual(all.filter(i => i.op === OP.FIELD_SET).map(i => i.c), [reads[0].c, reads[10].c, reads[11].c]);
-	assert.ok(!compile(source, 37).all.some(i => i.op >= 72 && i.op <= 74));
+	assert.throws(() => compile(source, 37), /Package version must be 40/);
 });
 
 test('derived scalar layouts retain the ordered base prefix, default fields, prototype and overrides', async t => {
@@ -109,7 +111,7 @@ test('derived scalar layouts retain the ordered base prefix, default fields, pro
 	assert.deepEqual(fields(result.body('run')).map(i => i.op),
 		[OP.FIELD_GET,OP.FIELD_SET,OP.FIELD_GET,OP.FIELD_GET,OP.FIELD_GET]);
 	const preferences = result.body('preferences');
-	assert.ok(preferences.some(i => i.op === OP.ADD));
+	assert.ok(preferences.some(machine(MACHINE_OP.ADD, 6)));
 	assert.ok(!preferences.some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET, OP.INVOKE].includes(i.op)));
 	await checkOutput(t, result.binary, ['6 5 true true x,y,done']);
 });
@@ -176,23 +178,21 @@ test('accessors, structural parameters, escapes, dynamic writes and alias replac
 	const generic = compile(`
 		interface Shape { readonly x:f64; }
 		function read(p:Shape){return p.x;}
-		const getter={get x(){console.log('once');return 3;}};
+		const getter={get x():f64{console.log('once');return 3;}};
 		console.log(read(getter),getter.x);
 	`);
 	assert.equal(generic.flags, 0x101);
 	assert.deepEqual(fields(generic.all), []);
 	const { all } = compile(`
 		function change(p:{x:f64}) { p.x++; }
-		const first={x:1}, second={x:2};
+		const first={x:f64(1)}, second={x:f64(2)};
 		const alias=first; change(alias);
 		const box={second}; change(box.second);
 		const key:string='x'; const dynamic:{[name:string]:f64}={x:3}; dynamic[key]=4;
-		let target={x:1}; const old=target;
+		let target:{x:f64}={x:1}; const old=target;
 		function replace(){target={x:9};return 3;}
 		target.x=replace();
-		let n:f64=1; (n as number|string)='x';
-		const widened={x:n};
-		console.log(first.x, second.x, dynamic.x, target.x, old.x, widened.x);
+		console.log(first.x, second.x, dynamic.x, target.x, old.x);
 	`);
 	assert.deepEqual(fields(all), []);
 });
@@ -322,7 +322,7 @@ test('sealed module instances pass directly through private consumers and reset 
 	for (const name of ['tick', 'read']) {
 		const accesses = fields(result.body(name));
 		assert.ok(accesses.length >= 2);
-		assert.ok(accesses.every(i => i.b === 0 && i.c >>> 16 === 11));
+		assert.ok(accesses.every(i => i.b === 0 && i.c >>> 16 === 10));
 	}
 	await checkOutput(t, result.binary, ['8 13 11 2']);
 });
@@ -451,7 +451,7 @@ test('observable instances keep inheritance, accessors, class identity and enume
 test('local arrows use direct calls and preserve argument order, shadowing and shared captures', async t => {
 	const source = `
 		function run() {
-			let sum = 1;
+			let sum: f64 = 1;
 			const add = (value: f64) => { sum += value; };
 			const double = (value: f64) => value * 2;
 			add(++sum);
@@ -463,7 +463,7 @@ test('local arrows use direct calls and preserve argument order, shadowing and s
 			return double(1) + double(2) + double(3);
 		}
 		function shared() {
-			let total = 2;
+			let total: f64 = 2;
 			const add = (value: f64) => { total += value; };
 			const read = () => total;
 			const observe = read;
@@ -473,11 +473,11 @@ test('local arrows use direct calls and preserve argument order, shadowing and s
 		console.log(run(), shared(), reused());`;
 	const result = compile(source);
 	assert.deepEqual(directNames(result, 'run'), []);
-	assert.ok(result.body('run').some(i => i.op === OP.MUL));
+	assert.ok(result.body('run').some(machine(MACHINE_OP.MUL, 0)));
 	assert.deepEqual(directNames(result, 'reused'), ['callback', 'callback', 'callback']);
 	assert.ok(!result.body('run').some(i => [OP.CLOSURE, OP.CELL, OP.INVOKE].includes(i.op)));
 	assert.ok(result.body('shared').some(i => i.op === OP.CELL));
-	assert.ok(compile(source, 37).body('run').some(i => i.op === OP.INVOKE));
+	assert.throws(() => compile(source, 37), /Package version must be 40/);
 	await checkOutput(t, result.binary, ['64 5 12']);
 });
 
@@ -485,19 +485,19 @@ test('small numeric arrows specialize while aliases, later bindings and deferred
 	const result = compile(`
 		function later() {
 			const add = (v: f64) => { sum += v; };
-			let sum = 3;
+			let sum: f64 = 3;
 			add(1);
 			return sum;
 		}
 		function escaped() {
-			let sum = 2;
+			let sum: f64 = 2;
 			const add = (v: f64) => { sum += v; };
 			const ref = { add };
 			add(2); ref.add(3);
 			return sum;
 		}
 		function wider() {
-			let sum = 1;
+			let sum: f64 = 1;
 			const add = (a: f64, b: f64) => { sum += a * b; };
 			add(4, 2);
 			return sum;
@@ -521,18 +521,28 @@ test('small numeric arrows specialize while aliases, later bindings and deferred
 	await checkOutput(t, result.binary, ['4 7 9 6 8']);
 });
 
-test('local arrows preserve numeric parameter guards when a value can change through a cast', () => {
-	const { body } = compile(`
+test('local arrows preserve numeric parameter guards and asserted writes cannot forge the input', () => {
+	assert.throws(() => compile(`
+		let n:f64=1; (n as f64|string)='x';
+		const widened={x:n};
+		console.log(widened.x);`), /Write through a type assertion/);
+	const source = `
 		function run() {
-			let sum = 0;
+			let sum: f64 = 0;
 			const add = (value: f64) => { sum += value; };
 			let arg: f64 = 1;
-			(arg as number | string) = 'changed';
+			(arg as f64 | string) = 'changed';
 			add(arg);
 			return sum;
 		}
-		console.log(run());`);
-	assert.ok(body('run').some(i => i.op === OP.UNBOX && i.c === REP.NUMBER));
+		console.log(run());`;
+	assert.throws(() => compile(source), /Write through a type assertion/);
+	const { body } = compile(source.replace("(arg as f64 | string) = 'changed';", 'arg = 2;'));
+	assert.ok(!body('run').some(i => i.op === OP.UNBOX));
+	const opaque = compile(source.replace('function run()', 'function run(values:f64[])')
+		.replace('run());', 'run([1]));')
+		.replace("(arg as f64 | string) = 'changed';", 'arg = values[0];'));
+	assert.ok(opaque.body('run').some(i => i.op === OP.UNBOX && i.c === REP.NUMBER));
 });
 
 function directNames(result, name = 'startup') {
@@ -543,7 +553,7 @@ test('exact dispatch respects inherited and overridden accessors through aliases
 	const result = compile(`
 		interface Meter { level:f64; scale(n:f64):f64; }
 		class Base {
-			raw=1;
+			raw:f64=1;
 			get level(){return this.raw;}
 			set level(v:f64){this.raw=v;}
 			scale(n:f64){return this.raw*n;}
@@ -576,7 +586,7 @@ test('exact dispatch respects inherited and overridden accessors through aliases
 test('direct compound access calls the receiver once and keeps getter, RHS and setter order', async t => {
 	const result = compile(`
 		class Value {
-			raw=1;
+			raw:f64=1;
 			constructor(){console.log('new');}
 			get amount(){console.log('get');return this.raw;}
 			set amount(v:f64){console.log('set',v);this.raw=v;}
@@ -590,14 +600,14 @@ test('direct compound access calls the receiver once and keeps getter, RHS and s
 
 test('a partial override shadows the entire base descriptor and a captured accessor stays indirect', async t => {
 	const result = compile(`
-		class Base { raw=1; get x(){return this.raw;} set x(v:f64){this.raw=v;} }
+		class Base { raw:f64=1; get x(){return this.raw;} set x(v:f64){this.raw=v;} }
 		class Altered extends Base { override set x(v:f64){this.raw=v*5;} }
 		const a:Base=new Altered();
 		a.x=4;
 		console.log(a.raw,a.x);
 		let reads=0;
 		class Counted {
-			raw=2;
+			raw:f64=2;
 			get amount(){reads++;return this.raw;}
 			set amount(v:f64){this.raw=v;}
 		}
@@ -642,7 +652,7 @@ test('closed helper arguments share inherited calls and lexical super keeps the 
 test('lexical base getters and setters preserve derived compound order across a helper call', async t => {
 	const result = compile(`
 		class Base {
-			raw=2;
+			raw:f64=2;
 			get value(){return this.raw;}
 			set value(n:f64){this.raw=n*2;}
 		}
@@ -754,7 +764,7 @@ test('conditional receivers choose concrete overrides once before argument effec
 	const result = compile(`
 		interface Readout {read(v:f64):f64; scaled:f64;}
 		class Base {
-			n=1;
+			n:f64=1;
 			read(v:f64) {return this.n+v;}
 			get scaled(){return this.n;}
 			set scaled(v:f64){this.n=v;}
@@ -797,7 +807,7 @@ test('a closed five-way constructor selection keeps the chosen target through a 
 		function pick(k:f64){
 			const Type=k===0?Base:k===1?Second:k===2?Third:(k===3?Fourth:Fifth);
 			const x:Readout=new Type();
-			let total=0;
+			let total:f64=0;
 			for (let i=0;i<3;i++) total+=x.read(i);
 			return total;
 		}
@@ -844,7 +854,7 @@ test('interface calls dispatch to one, two and five concrete implementations', a
 	`);
 	const result = compile('interface Reader { read():f64; }' + implementations.join('\n') + calls.join('\n'));
 	// One concrete implementation passes x directly to the projected formula.
-	assert.ok(result.body('read1').some(i => i.op === OP.ADD));
+	assert.ok(result.body('read1').some(machine(MACHINE_OP.ADD, 0)));
 	assert.ok(!result.body('read1').some(i =>
 		[OP.FIELD_GET, OP.CALL, OP.INVOKE, OP.INVOKE_METHOD].includes(i.op)));
 	for (const name of ['read2', 'read5']) assert.ok(!result.names.includes(name));
@@ -897,7 +907,7 @@ test('empty compact list allocation and iteration preserve reactive effect restr
 test('dense number map inlines pure arithmetic, snapshots once and sizes a separate compact result', async t => {
 	const result = compile(`
 		function run() {
-			const a = [1, 2, 3], alias = a;
+			const a: f64[] = [1, 2, 3], alias = a;
 			const b = alias.map((x, i) => x * 2 + i);
 			const c = b.map((x: f64): f64 => -(x / 2));
 			a[1] = 23;
@@ -937,7 +947,7 @@ test('dense number map preserves ordinary escaping results and excludes callback
 		});
 		console.log(source.length, mapped.length, mapped.join(','));
 	`);
-	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST).length, 1);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 1);
 	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
 	await checkOutput(t, result.binary, ['10,21,32 3', '6 3 2,4,12']);
 });
@@ -946,7 +956,7 @@ test('dense number map can read the current element through the callback source'
 	const result = compile(`
 		const d = [1, 2]; console.log(d.map((x, i, source) => x + source[i]).join(','));
 	`);
-	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST).length, 1);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 1);
 	assert.ok(!result.all.some(i => i.op === OP.CLOSURE));
 	await checkOutput(t, result.binary, ['2,4']);
 });
@@ -959,17 +969,17 @@ test('dense number map requires a closed source and a bounded capture-free numbe
 		const c = [1, 2]; console.log(c.map(x => x++).join(','));
 		const d = [1, 2]; console.log(d.map((x, i, source) => x + source[1 - i]).join(','));
 		const e = [1, 2]; console.log(e.map(x => u8(x)).join(','));
-		const f = [1, 2]; console.log(f.map(x => x + 1, {}).join(','));
+		const f = [1, 2]; console.log(f.map((x: int): int => x + 1, {}).join(','));
 	`);
-	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST));
+	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP && [VALUE.NUMBER_LIST, VALUE.PRIMITIVE_LIST].includes(i.b)));
 	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
 });
 
 test('compact number storage requires a closed set of array uses, including every alias', () => {
-	const lists = source => compile(source).all.filter(i => i.op === OP.VALUE_OP && i.b === 212).length;
+	const lists = source => compile(source).all.filter(i => i.op === OP.VALUE_OP && [VALUE.NUMBER_LIST, VALUE.PRIMITIVE_LIST].includes(i.b)).length;
 	assert.equal(lists('const a: f64[] = [1, 2]; const b = a; b.push(3); console.log(a[0], b.pop());'), 1);
 	for (const source of [
-		'const a = [1, 2]; const alias = a; console.log(JSON.stringify(alias));',
+		'const a: f64[] = [1, 2]; const alias = a; console.log(JSON.stringify(alias));',
 		'const a: f64[] = []; const wrapped = {a}; console.log(wrapped.a.length);',
 		'const a = [1, 2]; const b = a; console.log(b.join(" "));',
 		'const a: f64[] = []; function f(values: f64[]) { values.push(2); } f(a);',
@@ -979,8 +989,8 @@ test('compact number storage requires a closed set of array uses, including ever
 		'const a: f64[] = []; function get() { return a; } console.log(get().length);'
 	]) assert.equal(lists(source), 0, source);
 	const { body, all } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
-	// Three global lists, plus the pre-sized output of the measured map.
-	assert.deepEqual(all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.NUMBER_LIST).map(i => i.c >>> 16).sort(), [0, 0, 0, 1]);
+	// Each int list includes a type exemplar. The measured map also supplies the output length.
+	assert.deepEqual(all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).map(i => i.c >>> 16).sort(), [1, 1, 1, 2]);
 	const loop = body('arrayForOf');
 	assert.ok(loop.some(i => i.op === OP.SEQ_OP));
 	assert.ok(loop.some(i => i.op === OP.SEQ_GET));
@@ -1053,7 +1063,7 @@ test('closed numeric methods read promoted fields and inherited fields without a
 			times(n:f64){return this.x*n;}
 		}
 		function work(){
-			let total=0;
+			let total:f64=0;
 			for(let i=0;i<5;i++){
 				const item:Calc=new Vector(i,2);
 				total+=item.sum()+item.times(4);
@@ -1065,13 +1075,13 @@ test('closed numeric methods read promoted fields and inherited fields without a
 		function derived(){const p=new Child();p.x++;return p.area();}
 		console.log(work(),derived());`);
 	const code = result.body('work');
-	assert.ok(code.some(i => i.op === OP.MUL));
+	assert.ok(code.some(machine(MACHINE_OP.MUL, 0)));
 	assert.ok(!code.some(i => [OP.STRUCT_NEW,OP.CALL,OP.FIELD_GET,OP.INVOKE,OP.INVOKE_METHOD].includes(i.op)));
 	assert.ok(!result.names.some(n=>n.includes('Vector_')));
 	assert.ok(!result.body('derived').some(i=>[OP.CALL,OP.INVOKE,OP.INVOKE_METHOD].includes(i.op)));
 	const derived = result.body('derived');
 	assert.ok(!derived.some(i => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW].includes(i.op)));
-	assert.equal(derived.filter(i => i.op === OP.ADD).length, 2);
+	assert.equal(derived.filter(machine(MACHINE_OP.ADD, 6)).length, 2);
 	await checkOutput(t, result.binary, ['60 4']);
 });
 
@@ -1092,7 +1102,7 @@ test('method projections never move a read across an opaque argument or an obser
 test('scalar replacement removes transient per-iteration data classes and object layouts', async t => {
 	const result = compile(`
 		class Point {x:f64; y:f64; constructor(x:f64,y:f64){this.x=x;this.y=y;}}
-		function work(n:f64){let s=0;for(let i=0;i<n;i++){const a={x:i, y:2}; a.x+=1;const p=new Point(i,3); p.y++;s+=a.x+a.y+p.x+p.y;}return s;}
+		function work(n:f64){let s:f64=0;for(let i=0;i<n;i++){const a={x:i, y:2}; a.x+=1;const p=new Point(i,3); p.y++;s+=a.x+a.y+p.x+p.y;}return s;}
 		function widths(){const p={a:u8(255),b:i16(-2),c:true};p.a++;p.b+=i16(5);return p.c?Number(p.a)+Number(p.b):1;}
 		console.log(work(10),widths());
 		function snapshots() {
@@ -1133,15 +1143,15 @@ test('closed interface readers use scalar slots or proved fields instead of call
 		interface Vec {x:f64;y:f64}
 		function area(p:Vec){return p.x*p.y;}
 		function xOf(p:Vec){return p.x;}
-		function apply(n:f64){let sum=0;for(let i=0;i<n;i++){const p={x:i, y:3};sum+=area(p)+xOf(p);}return sum;}
-		const item={x:2,y:5}; const a=item;
-		function another(n:f64){let sum=0;for(let i=0;i<n;i++){sum+=area(a);}return sum;}
+		function apply(n:f64){let sum:f64=0;for(let i=0;i<n;i++){const p:Vec={x:i, y:3};sum+=area(p)+xOf(p);}return sum;}
+		const item:Vec={x:2,y:5}; const a=item;
+		function another(n:f64){let sum:f64=0;for(let i=0;i<n;i++){sum+=area(a);}return sum;}
 		console.log(apply(5),another(5));
 	`);
 	assert.ok(!result.names.includes('area') && !result.names.includes('xOf'));
 	for (const name of ['apply', 'another']) {
 		const code = result.body(name);
-		assert.ok(code.some(i => i.op === OP.MUL));
+		assert.ok(code.some(machine(MACHINE_OP.MUL, 0)));
 		assert.ok(!code.some(i => [OP.CALL, OP.INVOKE, OP.VALUE_OP, OP.STRUCT_NEW].includes(i.op)));
 	}
 	assert.equal(fields(result.body('apply')).length, 0);
@@ -1152,8 +1162,8 @@ test('closed interface readers use scalar slots or proved fields instead of call
 test('read projections leave record arguments available to an enclosing optional chain', () => {
 	const result = compile(`
 		function xOf(p:{x:f64}) { return p.x; }
-		function read() { const p={x:1}; return xOf(p)?.toString(); }
-		function invoke() { const p={x:2}; return xOf(p).toString?.(); }
+		function read() { const p:{x:f64}={x:1}; return xOf(p)?.toString(); }
+		function invoke() { const p:{x:f64}={x:2}; return xOf(p).toString?.(); }
 		console.log(read(), invoke());
 	`);
 	assert.ok(result.names.includes('xOf'));
@@ -1166,8 +1176,8 @@ test('read projections keep observable getters, opaque arguments and the per-fun
 		interface Item { readonly x: f64 }
 		function xOf(p: Item){return p.x;}
 		function opaque(p: Item){return xOf(p);}
-		const getter={get x(){console.log('getter');return 10;}};
-		const first={x:1}, second={x:2}, third={x:3};
+		const getter={get x(): f64 {console.log('getter');return 10;}};
+		const first:Item={x:1}, second:Item={x:2}, third:Item={x:3};
 		console.log(xOf(first), xOf(second), xOf(third), xOf(getter), opaque(getter));
 	`);
 	assert.equal(result.body('startup').filter(i => i.op === OP.CALL && i.b === result.id('xOf')).length, 2);
@@ -1206,8 +1216,8 @@ test('a 64-field inherited factory retains traced aliases through private writes
 		}
 		function read(item:Entry){return item.name+':'+item.id;}
 		function run(){
-			const first=[4];
-			const next=[9];
+			const first:f64[]=[4];
+			const next:f64[]=[9];
 			const p=make(2,'a',first), q=make(5,'b',next);
 			const prev=change(p,'ok',next);
 			console.log(p===q,read(p),read(q),prev===first,p.data===q.data,p.data[0],p.v60,q.v60);
@@ -1215,7 +1225,7 @@ test('a 64-field inherited factory retains traced aliases through private writes
 		run();`);
 	assert.deepEqual(result.body('make').filter(i => i.op === OP.STRUCT_NEW)
 		.map(i => [i.c >>> 16, i.prototypeRep]), [[65, REP.NULL]]);
-	assert.deepEqual(result.body('change').filter(i => i.op === OP.FIELD_SET).map(i => i.c >>> 16), [13, 13, 11, 11]);
+	assert.deepEqual(result.body('change').filter(i => i.op === OP.FIELD_SET).map(i => i.c >>> 16), [13, 13, 10, 6]);
 	assert.ok(!result.body('change').some(i => i.op === OP.VALUE_OP && [VALUE.GET, VALUE.SET].includes(i.b)));
 	assert.ok(!result.names.some(name => /_constructor|_definition_|__get_property|__set_property/.test(name)));
 	await checkOutput(t, result.binary, ['false ok:3 b:5 true true 9 61 60']);
@@ -1233,9 +1243,9 @@ test('private managed access keeps promoted locals in registers and respects acc
 	const open = compile(`
 		interface Item { id:f64; label:string }
 		function edit(item:Item){ const old=item.label; item.label='new'; item.id++; return old; }
-		const plain={id:4,label:'old'};
+		const plain:Item={id:4,label:'old'};
 		let word='first';
-		const rich={id:9,get label(){console.log('get');return word;},set label(v:string){console.log('set',v);word=v;}};
+		const rich:Item={id:9,get label(){console.log('get');return word;},set label(v:string){console.log('set',v);word=v;}};
 		console.log(edit(plain),plain.label,edit(rich),word,rich.id);`);
 	assert.deepEqual(fields(open.body('edit')), []);
 	assert.ok(open.names.includes('__get_property') && open.names.includes('__set_property'));
@@ -1247,19 +1257,19 @@ test('private mixed literals with one scalar use traced records regardless of de
 		interface Item { name:string; id:f64; }
 		function rename(p:Item,label:string){p.name=label;p.id++;return p.name+p.id;}
 		function run(){
-			const first={id:1,name:'old'}, second={name:'second',id:5};
+			const first:Item={id:1,name:'old'}, second:Item={name:'second',id:5};
 			console.log(rename(first,'a'),rename(second,'b'),first.name,first.id,second.id);
 		}
 		run();`);
 	assert.deepEqual(result.body('run').filter(i => i.op === OP.STRUCT_NEW).map(i => i.prototypeRep),
 		[REP.NULL, REP.NULL]);
 	assert.ok(!result.names.some(name => /__get_property|__set_property/.test(name)));
-	assert.deepEqual(result.body('rename').filter(i => i.op === OP.FIELD_SET).map(i => i.c >>> 16), [13, 11]);
+	assert.deepEqual(result.body('rename').filter(i => i.op === OP.FIELD_SET).map(i => i.c >>> 16), [13, 10]);
 	assert.ok(result.body('rename').some(i => i.op === OP.FIELD_GET && i.c >>> 16 === 13));
 	await checkOutput(t, result.binary, ['a2 b6 a 2 6']);
 });
 
-test('a single opaque scalar initializer prevents direct traced access for every private caller', async t => {
+test('a single accessor prevents direct traced access for every private caller', async t => {
 	const source = `
 		interface Reading { id:f64; name:string }
 		function label(p:Reading, next:string) {
@@ -1269,18 +1279,25 @@ test('a single opaque scalar initializer prevents direct traced access for every
 			return old;
 		}
 		function seed() { return 10; }
+		let hidden='second';
 		function demo(){
-			const a={name:'first',id:1}, b={id:7,name:'second',other:seed()};
+			const a:Reading={name:'first',id:1}, b:Reading & { other:int }={
+				id:7,get name(){return hidden;},set name(value:string){hidden=value;},other:seed()
+			};
 			console.log(label(a,'left'),label(b,'right'),a.name,b.name,a.id,b.id);
 		}
 		demo();`;
 	const generic = compile(source);
 	assert.ok(!fields(generic.all).some(i => i.c >>> 16 === 13));
-	assert.ok(generic.body('label').some(i => i.op === OP.VALUE_OP && i.b === VALUE.SET));
-	const exact = compile(source.replace('other:seed()', 'other:10'));
-	assert.deepEqual(fields(exact.body('label')).filter(i => i.c >>> 16 === 13).map(i => i.op),
-		[OP.FIELD_GET, OP.FIELD_SET]);
-	for (const program of [generic, exact])
+	for (const helper of ['__get_property', '__set_property'])
+		assert.ok(generic.body('label').some(i => i.op === OP.CALL && i.b === generic.id(helper)));
+	// A closed integer-returning helper now proves the same layout as a literal.
+	const data = source.replace('get name(){return hidden;},set name(value:string){hidden=value;}', "name:'second'");
+	const exact = compile(data), literal = compile(data.replace('other:seed()', 'other:10'));
+	for (const program of [exact, literal])
+		assert.deepEqual(fields(program.body('label')).filter(i => i.c >>> 16 === 13).map(i => i.op),
+			[OP.FIELD_GET, OP.FIELD_SET]);
+	for (const program of [generic, exact, literal])
 		await checkOutput(t, program.binary, ['first second left right 2 8']);
 });
 
@@ -1310,7 +1327,7 @@ test('escaping mixed record uses checked numeric offsets and separate managed fi
 	const { binary, body } = compile(source);
 	assert.deepEqual(body('make').filter(i => i.op === OP.STRUCT_NEW).map(i => i.prototypeRep), [REP.NULL]);
 	assert.ok(binary.includes(Buffer.from([
-		8, 3, 11, 2, 0, ...Buffer.from('id'), 13, 4, 0, ...Buffer.from('name'), 12, 6, 0, ...Buffer.from('active'),
+		8, 3, 10, 2, 0, ...Buffer.from('id'), 13, 4, 0, ...Buffer.from('name'), 12, 6, 0, ...Buffer.from('active'),
 	])));
 	for (const extra of [', host: label, state: label', ', x: id, y: id, z: id']) {
 		const wide = compile(source.replace('active: true', 'active: true' + extra));
@@ -1331,12 +1348,11 @@ test('nonescaping mixed fields preserve reference identity, evaluation and mutat
 		function buffer(){const a={bytes:new Uint8Array(4),size:4};a.bytes[0]=19;return a.bytes[0]+a.size;}
 		function replace(){const a={label:'a',x:1};a.label='b';return a.label+a.x;}
 		work(); console.log(text(), buffer(), replace());`);
-	for (const name of ['text', 'buffer']) {
+	for (const name of ['text', 'buffer', 'replace']) {
 		const ops = result.body(name);
 		assert.ok(!ops.some(i => i.op === OP.STRUCT_NEW || i.op === OP.VALUE_OP && i.b === VALUE.OBJECT), name);
 		assert.deepEqual(fields(ops), []);
 	}
-	assert.ok(result.body('replace').some(i => i.op === OP.VALUE_OP && i.b === VALUE.OBJECT || i.op === OP.STRUCT_NEW));
 	await checkOutput(t, result.binary, ['Signal 7 5 1 true', 'abc2 23 b1']);
 });
 
@@ -1409,7 +1425,7 @@ test('retained class values preserve identity and shared writes through array al
 			const second = alias[1];
 			second.x++;
 			alias[0].y = 7;
-			let total = 0;
+			let total: f64 = 0;
 			for (const item of items) total += item.x + item.y;
 			console.log(items[0]===items[1], old===second, first.x, alias[0].y, total);
 		}
@@ -1500,7 +1516,7 @@ test('class replacements keep zero-trip values and read the previous fields befo
 test('projected assignments still evaluate every initial and replacement argument in source order', async t => {
 	const result = compile(`
 		class Sample { constructor(public x:u8,public y:u8){} }
-		let order=0;
+		let order:f64=0;
 		function mark(v:f64){order=order*10+v;return v;}
 		function run(n:f64){
 			let current=new Sample(u8(mark(1)),u8(mark(2)));
@@ -1538,11 +1554,11 @@ test('shared field mutation and surviving aliases prevent replacement of a class
 
 test('copied captures preserve mixed writes, later initialization, nested environments and per-iteration values', async t => {
 	const result = compile(`
-		function mixed(){ const step=3; let count=0; return (n:f64)=>{count+=step*n;return count;}; }
+		function mixed(){ const step=3; let count:f64=0; return (n:f64)=>{count+=step*n;return count;}; }
 		function after(){ const read=()=>n; const n=8; return read; }
 		function nested(){ const first=11; return ()=>()=>first; }
 		function loop(){
-			const callbacks: (()=>number)[] = [];
+			const callbacks: (()=>int)[] = [];
 			for(let i=0;i<3;++i){ const snapshot=i; callbacks.push(()=>snapshot); }
 			return callbacks;
 		}
@@ -1583,7 +1599,7 @@ test('a private selector survives re-entry with a different receiver while evalu
 		class A {apply(n:f64){return n+1;}}
 		class B {apply(n:f64){return n*3;}}
 		interface Op {apply(n:f64):f64;}
-		function run(r:Op,next:()=>number):f64{return r.apply(next());}
+		function run(r:Op,next:()=>f64):f64{return r.apply(next());}
 		console.log(run(new A(),()=>run(new B(),()=>5)));`);
 	assert.deepEqual(directNames(result,'run').sort(), ['A_apply','B_apply']);
 	await checkOutput(t, result.binary, ['16']);

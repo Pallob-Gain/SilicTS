@@ -2,15 +2,15 @@
 import { timer } from '@silicts/system';
 
 class Base {
-	constructor(public n: number) {}
-	read(i: number) { return this.n + i; }
-	get offset() { return this.n + 1; }
+	constructor(public n: int) {}
+	read(i: int) { return this.n + i; }
+	get offset(): int { return this.n + 1; }
 }
 class Middle extends Base {
-	override read(i: number) { return this.n + i + 10; }
+	override read(i: int) { return this.n + i + 10; }
 }
 class Last extends Middle {
-	override get offset() { return this.n + 21; }
+	override get offset(): int { return this.n + 21; }
 }
 class A extends Base {}
 class B extends Middle {}
@@ -25,7 +25,7 @@ class J extends Base {}
 class K extends Middle {}
 class L extends Last {}
 
-function measure(which: number) {
+function measure(which: int) {
 	let item: Base = new A(0);
 	if (which === 1) item = new B(1);
 	if (which === 2) item = new C(2);
@@ -50,7 +50,7 @@ function measure(which: number) {
 }
 
 for (let round = 0; round < 14; round++) {
-	let elapsed = 0;
+	let elapsed: i64 = 0;
 	for (let i = 0; i < 12; i++) elapsed += measure(i);
 	console.log('FAMILY_BENCH', round, elapsed);
 }

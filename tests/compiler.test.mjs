@@ -26,7 +26,14 @@ function decode(buffer) {
 		else if (kind === 1) { constants.push(buffer.readDoubleLE(offset)); offset += 8; }
 		else if (kind === 2) constants.push(Boolean(u8()));
 		else if (kind === 4) constants.push(undefined);
-		else constants.push(string());
+		else if (kind === 5) {
+			const primitive = u8(), bits = buffer.readBigUInt64LE(offset); offset += 8;
+			assert.ok(primitive >= 1 && primitive <= 9, 'Native constant has a scalar width');
+			constants.push({ primitive, bits });
+		} else {
+			assert.equal(kind, 3, 'Expected a string constant in this fixture');
+			constants.push(string());
+		}
 	}
 	const states = Array.from({ length: u16() }, () => ({ name: constants[u16()], initial: constants[u16()] }));
 	const functions = Array.from({ length: u16() }, () => {
@@ -105,16 +112,33 @@ function decode(buffer) {
 		if (policyVersion >= 3) { assert.equal(u8(), 2, 'Octal PSRAM'); assert.equal(u8(), 8, 'PSRAM capacity'); }
 	}
 	if (version >= 27) {
-		for (let count = u16(); count > 0; count--) {
+		const fonts = u16();
+		for (let count = fonts; count > 0; count--) {
 			assert.equal(u8(), 0, 'TrueType font format');
 			const length = u32(); u32();
 			if (u8()) string(); else offset += length;
 		}
-		const families = u16(); offset += families * 4;
-		assert.ok(u16() < families, 'Default font family');
-		const refs = u16(); offset += refs * 4;
+		if (fonts) {
+			const families = u16(); offset += families * 4;
+			assert.ok(u16() < families, 'Default font family');
+			const refs = u16(); offset += refs * 4;
+		}
 	}
 	if (version >= 28) assert.equal(u8(), 0, 'Audio codec presence');
+	assert.equal(version, CURRENT_PACKAGE_VERSION);
+	assert.ok([0x101, 0x103].includes(u32()), 'Typed register and call contracts');
+	assert.equal(u16(), functions.length, 'One register table per function');
+	const rep = () => assert.ok(u16() < 15, 'Valid UVM40 representation');
+	for (const { registers } of functions) {
+		assert.equal(u16(), registers, 'One representation per register');
+		for (let slot = 0; slot < registers; slot++) rep();
+	}
+	for (const { registers } of functions) {
+		const arity = u8(), flags = u8();
+		assert.ok(arity <= registers && (flags & ~7) === 0, 'Bounded function signature');
+		rep();
+		for (let slot = 0; slot < arity; slot++) rep();
+	}
 	assert.equal(offset, buffer.length, 'All bytes belong to the documented package sections');
 	return { constants, states, functions, widgets, bindings, events, application, startup };
 }
@@ -136,7 +160,7 @@ test('counter compiles into a checksummed binary with stable widget and state re
 	assert.equal(binary.readUInt32LE(8), binary.length - 16);
 	assert.equal(binary.readUInt32LE(12), crc32(binary.subarray(16)));
 	const output = decode(binary);
-	assert.deepEqual(output.states, [{ name: 'count', initial: 0 }]);
+	assert.deepEqual(output.states, [{ name: 'count', initial: { primitive: 6, bits: 0n } }]);
 	assert.equal(output.widgets.length, 6);
 	assert.deepEqual(output.widgets.map(widget => widget.parent), [65535, 0, 0, 0, 0, 0]);
 	assert.deepEqual(output.bindings.map(binding => binding.widget), [1, 2]);
@@ -203,9 +227,11 @@ test('unknown JSX properties and invalid styles are rejected; state-driven style
 	assert.throws(() => compileApp(app('const count = state(0); return <View style={{flexDirection: count.value}}/>;')), /not assignable/);
 });
 
-test('state initializers cannot execute source and non-finite literals are rejected', () => {
-	assert.throws(() => compileApp(app('const count = state(1 + 2); return <View/>;')), /static scalar literal/);
-	assert.throws(() => compileApp(app('const count = state(1e999); return <View/>;')), /finite/);
+test('static state folds constant expressions but rejects calls and non-finite f64 literals', () => {
+	const folded = decode(compileApp(app('const count = state(1 + 2); return <View/>;')));
+	assert.deepEqual(folded.states[0].initial, { primitive: 6, bits: 3n });
+	assert.throws(() => compileApp(app('const count = state<int>(Math.sqrt(2)); return <View/>;')), /literal initializer/);
+	assert.throws(() => compileApp(app('const count = state<f64>(1e999); return <View/>;')), /finite/);
 });
 
 const componentSource = `import { View, Text, Button } from '@uvm/ui';
@@ -243,7 +269,7 @@ test('named component imports and explicit target pins become a complete SPI dis
 	assert.deepEqual(output.application.display, { driver: 'st7789', width: 320, height: 240, connection: 1, bus: 0, cs: 10, dc: 9, reset: 8, frequencyHz: 20000000, mode: 0,
 		rotation: 90, mirrorX: false, mirrorY: false, colorOrder: 'rgb', invertColor: false });
 	assert.equal(output.widgets.length, 3);
-	assert.deepEqual(output.states, [{ name: 'count', initial: 0 }]);
+	assert.deepEqual(output.states, [{ name: 'count', initial: { primitive: 6, bits: 0n } }]);
 });
 
 test('headless GPIO uses resource indices, pulled input defaults and executable read/write opcodes', () => {
@@ -263,7 +289,7 @@ test('I2C display configuration and imported static dimensions are resolved with
 		import {App} from './App'; import {width,height} from './dimensions';
 		const bus=i2c.open({port:'I2C0',pins:{sda:4,scl:5}});
 		const display=createDisplay({driver:'ssd1306',width,height,connection:{bus,address:0x3c}}); render(App,{display});`;
-	const output = decode(compileSource(source, { fileName: 'main.ts', target: 'uvm-esp32s3-reference', files: { 'App.tsx': componentSource, 'dimensions.ts': 'export const width=128; export const height=64;' } }));
+	const output = decode(compileSource(source, { fileName: 'main.ts', target: 'uvm-esp32s3-reference', files: { 'App.tsx': componentSource, 'dimensions.ts': 'export const width: u16=128; export const height: u16=64;' } }));
 	assert.deepEqual(output.application.buses, [{ kind: 1, port: 0, pinA: 4, pinB: 5, pinC: 65535, frequencyHz: 400000 }]);
 	assert.deepEqual(output.application.display, { driver: 'ssd1306', width: 128, height: 64, connection: 2, bus: 0, address: 0x3c, reset: 65535,
 		rotation: 0, mirrorX: false, mirrorY: false, colorOrder: 'rgb', invertColor: false });

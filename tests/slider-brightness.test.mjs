@@ -75,7 +75,7 @@ test('Slider bindings remain controlled and read-only sliders have no change han
 });
 
 test('invalid Slider bindings and brightness calls fault without exposing active controls', () => {
-	for (const expression of ['-1', '101', '0/0', '1/0']) {
+	for (const expression of ['-1', '101', '0.0/0.0', '1.0/0.0']) {
 		const bound = execute(compile(`<Slider value={${expression}}/>`));
 		assert.equal(bound.replies[0].faulted, true);
 		assert.deepEqual(bound.replies[0].widgets, []);

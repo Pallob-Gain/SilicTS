@@ -105,6 +105,24 @@ test('components reject recursion, dynamic props, render effects, slots and unsu
 	assert.throws(() => compile(`import {View} from '@uvm/ui';${chain}export function App(){return <Layer0/>;}`), /32 levels/);
 });
 
+test('forwarded scalar JSX props retain integer arithmetic and exact wide constants', () => {
+	const binary = compile(`import {View,Text,Button,state,type State} from '@uvm/ui';
+		interface Props { count:State<int>; step:int; wide:u64 }
+		function Counter(props:Props){return <View>
+			<Text>{props.wide+1}</Text>
+			<Button onClick={()=>props.count.value+=props.step}>{props.count.value+props.step}</Button>
+		</View>;}
+		function Forward(p:Props){return <Counter count={p.count} step={p.step} wide={p.wide}/>;}
+		export function App(){const count=state(0);return <View>
+			<Forward count={count} step={2} wide={9007199254740993}/>
+		</View>;}`);
+	const button = snapshot => snapshot.widgets.find(widget => widget.kind === 'Button');
+	const initial = run(binary)[0];
+	assert.equal(initial.widgets.find(widget => widget.kind === 'Text').text, '9007199254740994');
+	assert.equal(button(initial).text, '2');
+	assert.equal(button(run(binary, [`click ${button(initial).id}`]).at(-1)).text, '4');
+});
+
 test('fixed state groups lower to scalar states for index, field, prop and map access', () => {
 	const binary = compile(`import {View,Text,Button,state,stateTuple,stateObject,type State} from '@uvm/ui';import {Row} from './row';
 		export function App(){
@@ -162,7 +180,8 @@ const indexedTuples = `import {View,Text,Button,state,stateTuple} from '@uvm/ui'
 		const read = rows[pick(3)].value;
 		rows[pick(0)].value = 'n' + touched.value;
 		let caught = '';
-		let index: int = ROWS;
+		// Keep the second access fractional after division.
+		let index: f32 = ROWS;
 		try { rows[index].value = 'x'; } catch (error) { if (error instanceof Error) caught += error.message; }
 		index = index / 8;
 		try { caught += rows[index].value; } catch (error) { if (error instanceof Error) caught += '|' + error.message; }

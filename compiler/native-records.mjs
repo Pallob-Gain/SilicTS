@@ -6,7 +6,7 @@ import { machineFieldKind } from './records.mjs';
 // Keep FIELD_GET/SET checks when a field is promoted. The independently
 // verified AOT facts turn checks of known tags into ordinary copies.
 export function copyField(fn, to, from, kind, node) {
-	const rep = kind === 12 ? REP.BOOL : kind === 10 ? REP.NUMBER : kind ? REP.U8 + kind - 1 : REP.DYN;
+	const rep = kind === 12 ? REP.BOOL : kind === 10 ? REP.NUMBER : kind && kind < 10 ? REP.U8 + kind - 1 : REP.DYN;
 	fn.emit(rep ? OP.UNBOX : OP.MOVE, to, from, rep, node);
 }
 
@@ -16,9 +16,14 @@ export function copyField(fn, to, from, kind, node) {
 // this same invocation. A helper parameter, instanceof, or capture needs the
 // original receiver even when all its fields have statically known offsets.
 function localMachineRecord(compiler, node, shape, bindings, sites, uses, projected) {
-	// Bound the extra live registers. Traced fields need their original
-	// ownership and release points. Kind 11 is not a machine width.
-	if (shape.length > 8 || shape.some(([, k]) => k !== 12 && !(k >= 1 && k <= 10))) return;
+	// Traced members stay in managed MOVE slots. The owner and all its
+	// aliases must be private to this activation, even if a member escapes.
+	// A scalar projection may read its numeric siblings, never an
+	// untyped reference slot. Check its actual read set, not the owner.
+	if (shape.length > 8 || shape.some(([, k]) => k !== 12 && k !== 13 && !(k >= 1 && k <= 10)) ||
+		shape.some(([, k]) => k === 13) && projected.some(([, plan]) => !plan.reads ||
+			[...plan.reads.values()].some(({ key, kind }) => kind === 13 ||
+				!shape.some(([name, tag]) => name === key && tag === kind)))) return;
 	const root = bindings[0];
 	const frame = n => ts.findAncestor(n, p => ts.isFunctionLike(p) || ts.isClassLike(p) || ts.isTryStatement(p));
 	const owner = frame(root);
@@ -31,7 +36,9 @@ function localMachineRecord(compiler, node, shape, bindings, sites, uses, projec
 		consumed.add(site.expression);
 	}
 	for (const decl of bindings) {
-		if (!ts.isVariableDeclaration(decl) || !(decl.parent.flags & ts.NodeFlags.Const) ||
+		// A block-scoped let is just as stable as a const when every use
+		// below is consumed. A rebinding is never a consumed use.
+		if (!ts.isVariableDeclaration(decl) || !(decl.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) ||
 			!ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent) ||
 			frame(decl) !== owner) return;
 		if (decl !== root) {

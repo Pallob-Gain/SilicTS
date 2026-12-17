@@ -56,6 +56,17 @@ const fixtures = [
 		update(4);update(18446744073709551616n);
 		function field(value:int|bigint){const box={value};console.log(box.value++,box.value);}
 		field(9);field(99n);
+		function indexed(value:int|bigint){
+			const cells=[value];let i=0;
+			console.log(cells[i++]++,cells[0],i);
+			console.log(--cells[--i],cells[0],i);
+		}
+		indexed(7);indexed(9007199254740993n);
+		function narrowed(value:int|bigint){
+			if(typeof value==='bigint')console.log(value++,value);
+			else console.log(--value,value);
+		}
+		narrowed(5);narrowed(9007199254740993n);
 	` },
 	{ name: 'construction, conversion and chosen-width operations', source: `
 		console.log(BigInt('9007199254740993'),BigInt('0x10000000000000000'),BigInt(true),BigInt(false),BigInt(9007199254740992),BigInt(''));
@@ -96,9 +107,10 @@ const invalidSources = [
 	['mixed arithmetic', 'console.log(1n+2);', /Operator '\+' cannot be applied/],
 	['unsigned shift', 'console.log(8n>>>1n);', /Operator '>>>' cannot be applied/],
 	['number asIntN', 'console.log(BigInt.asIntN(8,1));', /'number' is not assignable to parameter of type 'bigint'/],
-	['string width', "console.log(BigInt.asIntN('8',1n));", /'string' is not assignable to parameter of type 'number'/],
-	['string radix', "console.log((255n).toString('16'));", /'string' is not assignable to parameter of type 'number'/],
-	['unconverted mixed native operands', 'const limit=u64(1);console.log(1n>limit);', /Native arithmetic requires matching numeric kinds/],
+	['string width', "console.log(BigInt.asIntN('8',1n));", /'string' is not assignable to parameter of type 'i32'/],
+	['string radix', "console.log((255n).toString('16'));", /'string' is not assignable to parameter of type 'i32'/],
+	['mixed native arithmetic', 'const limit=u64(1);console.log(1n+limit);', /Convert bigint explicitly before mixing it with a machine number/],
+	['mixed native strict equality', 'const limit=u64(1);console.log(1n===limit);', /Convert bigint explicitly before mixing it with a machine number/],
 	['string increment', "let text='4';console.log(text++);", /arithmetic operand must be/],
 	['false asserted increment', 'let value=1 as any as bigint;console.log(value++);', /Unsafe type assertion|any is not supported/],
 	['false asserted valueOf', 'const value=1 as any as bigint;console.log(value.valueOf());', /Unsafe type assertion|any is not supported/],
@@ -121,28 +133,31 @@ for (const [name, source, error] of errors) test(`BigInt rejects ${name}`, () =>
 	assert.ok(result.replies.some(reply => reply.faulted), JSON.stringify(result));
 	assert.match(JSON.stringify(result), error);
 });
-// A concrete native kind only accepts matching operands. Carry mixed
-// values through declared unions so the VM compares the original bits.
+// Ordering and loose equality compare the original bits, whether the
+// operand has a concrete machine type or a declared union with bigint.
 const nativeComparisonSource = `
 		function typed(limit:u64|bigint,fraction:f32|bigint){
 			console.log(18446744073709551616n>limit,limit<18446744073709551616n,18446744073709551615n<=limit,limit>=18446744073709551615n);
 			console.log(1n<fraction,fraction>1n,2n>fraction);
 		}
-		function dynamic(large:number|bigint,small:number|bigint,ordinary:number|bigint,limit:u64|bigint,fraction:f32|bigint){
+		function dynamic(large:int|bigint,small:int|bigint,ordinary:int|bigint,limit:u64|bigint,fraction:f32|bigint){
 			console.log(large>limit,limit<large,large===limit,limit!==large);
 			console.log(small<fraction,fraction>small);console.log(ordinary>fraction,fraction<ordinary);
 		}
-		function union(value:number|bigint,fraction:f32|bigint){console.log(value<fraction,fraction>value);}
+		function union(value:int|bigint,fraction:f32|bigint){console.log(value<fraction,fraction>value);}
+		function ordered(value:u64|bigint, bound:f64){return value>bound;}
 		function effects(){
 			let trace='';
-			function left():number|bigint{trace+='L';return 18446744073709551616n;}
+			function left():int|bigint{trace+='L';return 18446744073709551616n;}
 			function right():u64|bigint{trace+='R';return u64('18446744073709551615');}
 			console.log(left()>right(),trace);
 		}
 		const limit=u64('18446744073709551615'),fraction=f32(1.5);
+		console.log(1n>u64(1),18446744073709551616n>limit,limit==18446744073709551615n,18446744073709551616n!=limit);
+		console.log(ordered(u64('9007199254740993'),9007199254740992),ordered(9007199254740993n,9007199254740992));
 		typed(limit,fraction);dynamic(18446744073709551616n,1n,2,limit,fraction);union(1,fraction);union(1n,fraction);effects();
 	`;
-const nativeComparisonLogs = ['true true true true','true true true','true true false true','true true','true true','true true','true true','true LR'];
+const nativeComparisonLogs = ['false true true true','true true','true true true true','true true true','true true false true','true true','true true','true true','true true','true LR'];
 test('BigInt compares exactly with native fixed-width values without converting BigInt', () => {
 	assert.deepEqual(logs(run(runtime,[compile(nativeComparisonSource).input])),nativeComparisonLogs);
 });
@@ -155,8 +170,8 @@ test('dynamic increment preserves native primitive width and wrapping', () => {
 	`).input])), ['255 0 1', '18446744073709551615 0']);
 });
 test('BigInt methods require narrowing mixed numeric union receivers', () => {
-	for(const method of ['toString','valueOf']) assert.throws(()=>compile(`function report(value:number|bigint){value.${method}();}report(42);report(42n);`),/Narrow the receiver to bigint/);
-	assert.deepEqual(logs(run(runtime,[compile(`function report(value:1n|2n){console.log(value.toString(),value.valueOf());}report(1n);report(2n);function narrowed(value:number|bigint){if(typeof value==='bigint')console.log(value.toString(),value.valueOf());else console.log(String(value));}narrowed(42);narrowed(42n);`).input])),['1 1','2 2','42','42 42']);
+	for(const method of ['toString','valueOf']) assert.throws(()=>compile(`function report(value:int|bigint){value.${method}();}report(42);report(42n);`),/Narrow the receiver to bigint/);
+	assert.deepEqual(logs(run(runtime,[compile(`function report(value:1n|2n){console.log(value.toString(),value.valueOf());}report(1n);report(2n);function narrowed(value:int|bigint){if(typeof value==='bigint')console.log(value.toString(),value.valueOf());else console.log(String(value));}narrowed(42);narrowed(42n);`).input])),['1 1','2 2','42','42 42']);
 });
 test('BigInt literals and operations are versioned and bounded during compilation', () => {
 	assert.throws(() => compile(`console.log(0x1${'0'.repeat(1024)}n);`), /4096-bit resource limit/);
@@ -165,7 +180,8 @@ test('BigInt literals and operations are versioned and bounded during compilatio
 	const old = Buffer.from(app.binary); old.write('UVMW', 0); old.writeUInt16LE(32, 4); old.writeUInt16LE(32, 6);
 	const path = join(directory, 'forged-old.uvm'); writeFileSync(path, old);
 	const result = spawnSync(runtime, [path], { cwd: root, windowsHide: true, input: 'quit\n', encoding: 'latin1', timeout: 10000 });
-	assert.notEqual(result.status, 0); assert.match(result.stderr + result.stdout, /constant|version|BigInt/i);
+	assert.notEqual(result.status, 0);
+	assert.match(result.stderr + result.stdout, new RegExp(`invalid package magic: expected UVM${CURRENT_PACKAGE_VERSION}, rebuild from source`));
 	assert.equal(compile('console.log(1+2);').binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);
 });
 // Each case compiles at its original entry scope. Wrapping a register-dense

@@ -1,8 +1,8 @@
 // SilicTS mixed record and borrowed-reference device probe. Project license not selected.
 class Readout {
-	constructor(public id: number, public offset: number, public scale: number,
-		public floor: number, public ceiling: number, public name: string,
-		public unit: string, public history: number[]) {}
+	constructor(public id: int, public offset: int, public scale: int,
+		public floor: int, public ceiling: int, public name: string,
+		public unit: string, public history: int[]) {}
 }
 const data = new Readout(1, 2, 3, 0, 100, 'probe', 'C', [8]);
 const alias = data;
@@ -11,13 +11,13 @@ function change() {
 	alias.history[0]++;
 	alias.unit = 'F';
 }
-function pick(first: boolean, second: boolean, left: number[], right: number[]) {
+function pick(first: boolean, second: boolean, left: int[], right: int[]) {
 	let result = left;
 	if (first) result = right;
 	if (second) result = left;
 	return result;
 }
-function relay(left: number[], right: number[]) {
+function relay(left: int[], right: int[]) {
 	return pick(true, false, right, left);
 }
 const old = data.history;

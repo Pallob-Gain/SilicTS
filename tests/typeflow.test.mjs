@@ -53,9 +53,9 @@ function parity(source) {
 test('a getter-only read keeps the getter, not the setter or unread members', () => {
 	const { pruned } = analyze(`
 		class Temperature {
-			#celsius = 20; unused = 1;
+			#celsius: int = 20; unused = 1;
 			get celsius() { return this.#celsius; }
-			set celsius(value: number) { this.#celsius = value; }
+			set celsius(value: int) { this.#celsius = value; }
 			get kelvin() { return this.#celsius + 273; }
 			describe() { return 'temperature'; }
 		}
@@ -70,9 +70,9 @@ test('compound assignment keeps both accessors; a plain write keeps only the set
 		class Level {
 			raw = 1;
 			get value() { return this.raw; }
-			set value(next: number) { this.raw = next; }
+			set value(next: int) { this.raw = next; }
 			get limit() { return 10; }
-			set limit(next: number) { console.log('limit', next); }
+			set limit(next: int) { console.log('limit', next); }
 		}
 		const level = new Level();
 		level.value += 2;
@@ -88,14 +88,14 @@ test('receiver-preserving extracted wrappers and callbacks retain called methods
 		class Sensor {
 			value = 3;
 			read() { return this.value; }
-			scaled(factor: number) { return this.value * factor; }
+			scaled(factor: int): int { return this.value * factor; }
 			twice() { return this.value * 2; }
 			calibrate() { return 0; }
 		}
 		const sensor = new Sensor();
 		const read = () => sensor.read();
 		console.log(read());
-		const callbacks: { scaled: (factor: number) => number } = { scaled: (factor: number) => sensor.scaled(factor) };
+		const callbacks: { scaled: (factor: int) => int } = { scaled: (factor: int) => sensor.scaled(factor) };
 		const { scaled } = callbacks;
 		console.log(scaled(2));
 		console.log([1, 2].map(() => sensor.twice()).length);
@@ -245,7 +245,7 @@ test('never-instantiated classes lose their instance side; unreferenced classes 
 test('SDK classes the program never uses are removed without an SDK allow-list', () => {
 	const { classes, flow } = analyze(`
 		import { Thread, Shared, Mutex, Signal, Notify, SignalQueue } from '@silicts/thread';
-		let shared: Shared<number> | undefined;
+		let shared: Shared<int> | undefined;
 		console.log('unused', shared === undefined);
 	`);
 	includes(classes, ['Thread', 'ThreadResult', 'Shared', 'Mutex', 'Signal', 'Notify', 'SignalQueue']);
@@ -254,7 +254,7 @@ test('SDK classes the program never uses are removed without an SDK allow-list',
 
 test('decorators keep their targets and every member of a decorated class', () => {
 	const { pruned, flow } = analyze(`
-		function logged<T extends () => number>(value: T, context: ClassMethodDecoratorContext<Service, T>) { console.log('decorate', String(context.name)); return value; }
+		function logged<T extends () => int>(value: T, context: ClassMethodDecoratorContext<Service, T>) { console.log('decorate', String(context.name)); return value; }
 		class Service {
 			@logged ping() { return 1; }
 			other() { return 2; }
@@ -285,9 +285,9 @@ test('decorator replacements of members and classes are followed', { skip: !fs.e
 
 test('implicit protocol members of instantiated classes are kept', () => {
 	const { pruned } = analyze(`
-		class Version { constructor(private major: number) {} toString() { return 'v' + this.major; } unused() { return 0; } }
+		class Version { constructor(private major: int) {} toString() { return 'v' + this.major; } unused() { return 0; } }
 		class Range {
-			constructor(private end: number) {}
+			constructor(private end: int) {}
 			[Symbol.iterator]() { let index = 0; const end = this.end; return { next: () => index < end ? { value: index++, done: false } : { value: 0, done: true } }; }
 		}
 		console.log(\`\${new Version(2)}\`);
@@ -299,8 +299,8 @@ test('implicit protocol members of instantiated classes are kept', () => {
 
 test('analysis exports class sets, call targets and effect summaries', () => {
 	const source = `
-		class Circle { constructor(public radius: number) {} area() { return this.radius * this.radius * 3; } }
-		class Square { constructor(public side: number) {} area() { return this.side * this.side; } }
+		class Circle { constructor(public radius: int) {} area() { return this.radius * this.radius * 3; } }
+		class Square { constructor(public side: int) {} area() { return this.side * this.side; } }
 		function make(round: boolean) { return round ? new Circle(1) : new Square(2); }
 		function total(shape: Circle | Square) { return shape.area(); }
 		const shapes = [true, false].map(make);
@@ -346,13 +346,13 @@ test('pruned packages run accessors, inheritance and statics like the unpruned o
 		class Base {
 			raw = 2;
 			get value() { return this.raw; }
-			set value(next: number) { this.raw = next * 2; }
+			set value(next: int) { this.raw = next * 2; }
 			describe() { return 'base ' + this.value; }
 			unusedBase() { return 0; }
 		}
 		class Child extends Base {
 			override get value() { return super.value + 1; }
-			override set value(next: number) { super.value = next + 1; }
+			override set value(next: int) { super.value = next + 1; }
 			override describe() { return 'child ' + super.describe(); }
 			static create() { return new Child(); }
 			static unusedStatic() { return 0; }
@@ -534,7 +534,7 @@ test('class summaries expose nonclass and implicit undefined alternatives withou
 test('computed delete keys retain called methods', { skip: !fs.existsSync(runtime) && 'build uvm-runtime first' }, () => {
 	parity(`
 		class A { key(): 'x' { console.log('key'); return 'x'; } }
-		function run() { const a = new A(); const obj: { x?: number } = { x: 1 }; delete obj[a.key()]; console.log(obj.x); }
+		function run() { const a = new A(); const obj: { x?: int } = { x: 1 }; delete obj[a.key()]; console.log(obj.x); }
 		run();
 	`);
 });
@@ -585,7 +585,7 @@ test('source key proof caps finite unions and rejects an unknown branch', () => 
 		const expression = Array.from({ length: count - 1 }, (_, i) => `n === ${i} ? 'k${i}' : `).join('') + `'k${count - 1}'`;
 		const { pruned } = analyze(`
 			class Choice { ${members} unused() { return -1; } }
-			function run(n: number) { const key = ${expression}; console.log(new Choice()[key]()); } run(0);
+			function run(n: int) { const key = ${expression}; console.log(new Choice()[key]()); } run(0);
 		`);
 		excludes(pruned, Array.from({ length: count }, (_, i) => `Choice.k${i}`));
 		if (count === 8) includes(pruned, ['Choice.unused', 'Choice.k8']);

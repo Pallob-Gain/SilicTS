@@ -130,7 +130,7 @@ test('conditional numeric bindings track active state and suppress unchanged pro
 });
 
 test('out-of-range and nonfinite Progress results panic in binding evaluation and reset can recover', () => {
-	for (const value of ['-1', '100.01', '0/0', '1/0']) {
+	for (const value of ['-1', '100.01', '0.0/0.0', '1.0/0.0']) {
 		const result = execute(compile(`<Progress value={${value}}/>`));
 		assert.equal(result.status, 1);
 		assert.equal(result.replies[0].faulted, true); assert.equal(result.replies[0].failure.phase, 'binding');

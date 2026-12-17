@@ -88,7 +88,7 @@ test('native records preserve object behavior while specializing own scalar slot
 		alias.wide=record.wide+u64(2);record.rounded=(record.rounded+f32(1))-record.rounded;
 		console.log('record',record===alias,alias.count,record.flag,record.wide,record.rounded);
 		}
-		function numeric(){const exact={zero:-0,nan:0/0,fraction:1.25};console.log('number',1/exact.zero,exact.nan!==exact.nan,exact.fraction);}
+		function numeric(){const exact={zero:-f64(0),nan:f64(0)/0,fraction:1.25};console.log('number',1/exact.zero,exact.nan!==exact.nan,exact.fraction);}
 		function json(){
 		try{JSON.parse<Record<string,f64>>('{"2":2,"first":1,"0":0,"first":3,"last":4}');}
 		catch(error){console.log('duplicate',error.name,error.message);}

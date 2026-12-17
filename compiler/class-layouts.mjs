@@ -16,6 +16,10 @@ const literal = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(node
 // properties precede ordinary fields in the observable enumeration order.
 export function constructorPlans(compiler, classes, classUses, kindOf, scalar, validKey) {
 	const { checker } = compiler;
+	// TypeScript widens an inferred #field to number. The numeric pass records
+	// its concrete width on the declaration, not on the private identifier.
+	const inferredInt = name => ts.isPrivateIdentifier(name) &&
+		compiler.machine?.report.bindings.get(name.parent) === 'i32';
 	const cache = new Map();
 	function describe(id) {
 		if (!ts.isIdentifier(id)) return;
@@ -50,7 +54,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			const type = checker.getTypeAtLocation(name);
 			// A copied string or object is an ordinary managed Value. Keep it
 			// outside the scalar words and retain the caller's exact identity.
-			const kind = kindOf(type, name) || (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object) ? 13 : 0);
+			const kind = kindOf(type, name) || (inferredInt(name) ? 6 : 0) || (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object) ? 13 : 0);
 			if (!kind) return false;
 			const field = { key, kind };
 			if (literal(expression)) {
@@ -60,7 +64,8 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				const parameter = ctor?.parameters[params.length];
 				if (!parameter || !ts.isIdentifier(expression) ||
 					checker.getSymbolAtLocation(expression) !== checker.getSymbolAtLocation(parameter.name) ||
-					checker.getTypeAtLocation(parameter.name) !== type) return false;
+					(checker.getTypeAtLocation(parameter.name) !== type &&
+						!(inferredInt(name) && kind === 6 && scalar(parameter.name) === 6 && scalar(expression) === 6))) return false;
 				field.arg = params.length;
 				params.push(type);
 			}
@@ -103,7 +108,9 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			const next = body[statement];
 			const expr = next && ts.isExpressionStatement(next) && next.expression;
 			const replaced = ts.isPrivateIdentifier(member.name) && member.initializer &&
-				ts.isNumericLiteral(member.initializer) && scalar(member.initializer) === 11 &&
+				ts.isNumericLiteral(member.initializer) &&
+				(compiler.machine ? inferredInt(member.name) && scalar(member.initializer) === 6 :
+					scalar(member.initializer) === 11) &&
 				expr && ts.isBinaryExpression(expr) && ts.isPropertyAccessExpression(expr.left) &&
 				constructorFieldKey(checker, expr.left.name) === member;
 			if (member.initializer && !replaced) {

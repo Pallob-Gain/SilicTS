@@ -46,6 +46,7 @@ export function sequenceReference(library, fn, node, type) {
 			fn.emit(length ? OP.SEQ_OP : OP.SEQ_GET, result, object, length ? 0 : index);
 			const kind = library.machineLists?.reads.get(node);
 			if (kind !== undefined) fn.emit(OP.UNBOX, result, result, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
+			else if (!length && !string) fn.checkScalarRead(node, result, type, true);
 			return result;
 		},
 		set(value) {

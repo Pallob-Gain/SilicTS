@@ -9,7 +9,7 @@ import { OP } from '../compiler/opcodes.mjs';
 import { REP } from '../compiler/types.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
-import { instructionOffset, patchInstruction } from './package-sections.mjs';
+import { instructionOffset, packageSections, patchInstruction } from './package-sections.mjs';
 
 const source = `
 	interface Reading { readonly amount: f64; }
@@ -19,29 +19,29 @@ const source = `
 	}
 	function title(g: Gauge) { return g.label; }
 	function sumField(r: Reading) {
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 2; i++) sum += r.amount;
 		return sum;
 	}
 	function sumArray(values: f64[]) {
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 2; i++) sum += values[i];
 		return sum;
 	}
 	function sumLoop(values: f64[]) {
-		let sum = 0;
+		let sum: f64 = 0;
 		for (const value of values) sum += value;
 		return sum;
 	}
 	function wide(values: PackedArray<u64>) { return values[0] + u64(2); }
 	function sumBytes(values: Uint8Array) {
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 2; i++) sum += values[i];
 		return sum;
 	}
 	interface Options { maybe?: f64; mixed: f64 | null; caption: string; }
 	function optional(r: Options, values: f64[], bytes: Uint8Array, text: string) {
-		let sum = 0;
+		let sum: f64 = 0;
 		let result = '';
 		for (let i = 0; i < 2; i++) {
 			sum += r.maybe ?? 1;
@@ -59,7 +59,7 @@ const source = `
 	}
 	function checkedEnabled(r: { enabled: boolean }) { return r.enabled ? 1 : 0; }
 	function multiply(k: f64) { return k * 2; }
-	function apply(fn: (k: f64) => number) { return fn(5); }
+	function apply(fn: (k: f64) => f64) { return fn(5); }
 	interface Variant { readonly amount: f64 | string; }
 	class Varying {
 		n = 0;
@@ -70,13 +70,13 @@ const source = `
 		return r.amount + 1;
 	}
 	function nullableField(r: { amount?: f64 | null; label?: string }) {
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 2; i++) sum += r.amount ?? 3;
 		return sum;
 	}
 	function nullableFlag(r: { enabled?: boolean }) { return r.enabled ?? true; }
 	function nullableAt(values: f64[]) {
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 3; i++) sum += values.at(i) ?? 4;
 		return sum;
 	}
@@ -91,14 +91,14 @@ const source = `
 		return count;
 	}
 	function lastRead(r: Gauge) {
-		let sum = 0;
+		let sum: f64 = 0;
 		for (let i = 0; i < 1; i++) sum += r.amount;
 		return sum;
 	}
 	// Read through a collection so the compiler cannot bind the getters
 	// directly. The parity checks redirect a dynamic key, keeping its tag.
 	const gauge = [new Gauge()][0];
-	const list = [12, 30];
+	const list: f64[] = [12, 30];
 	const bytes = new Uint8Array(2);
 	bytes[0] = 250;
 	bytes[1] = 5;
@@ -128,27 +128,39 @@ function compile(packageVersion) {
 			return { pc, op: binary[pos], a: binary[pos + 1], b: binary.readUInt16LE(pos + 2), c: binary.readUInt32LE(pos + 4) };
 		});
 	};
+	function registerRep(name, reg) {
+		let offset = packageSections(binary).types + 6;
+		for (let i = 0; i < id(name); i++) offset += 2 + binary.readUInt16LE(offset) * 2;
+		assert.ok(reg < binary.readUInt16LE(offset));
+		return binary.readUInt16LE(offset + 2 + reg * 2);
+	}
 	const varyingGetter = sourceMap.functions.find(fn => /^Varying_amount_\d+$/.test(fn.name))?.id;
-	return { binary, body, id, varyingGetter };
+	return { binary, body, id, varyingGetter, registerRep };
 }
 
 let typed;
 test('UVM40 checks required reads and checks nullable scalar defaults only on the present branch', () => {
-	const { body, id, varyingGetter } = typed ??= compile(40);
+	const { body, id, varyingGetter, registerRep } = typed ??= compile(40);
 	const getter = id('__get_property');
 	for (const [name, op, selector, rep = REP.NUMBER] of [
 		['sumField', OP.CALL, getter],
 		['lastRead', OP.CALL, getter],
 		['checkedEnabled', OP.CALL, getter, REP.BOOL],
 		['sumArray', OP.SEQ_GET],
-		['sumBytes', OP.BUFFER_OP, 36],
-		['wide', OP.BUFFER_OP, 36, REP.U64],
 	]) {
 		const code = body(name);
 		const reads = code.filter(i => i.op === op && (selector === undefined || i.b === selector));
 		assert.equal(reads.length, 1, name);
 		const [read] = reads;
 		assert.deepEqual(code[read.pc + 1], { pc: read.pc + 1, op: OP.UNBOX, a: read.a, b: read.a, c: rep }, name);
+	}
+	// Indexed loads check the view's exact storage kind in the selector.
+	for (const [name, selector, rep] of [['sumBytes', 58, REP.U8], ['wide', 64, REP.U64]]) {
+		const code = body(name);
+		const reads = code.filter(i => i.op === OP.BUFFER_OP);
+		assert.deepEqual(reads.map(i => i.b), [selector], name);
+		assert.equal(registerRep(name, reads[0].a), rep, name);
+		assert.ok(!code.some(i => i.op === OP.UNBOX), name);
 	}
 	// An exact Boolean owner supplies one typed read before the loop.
 	const enabled = body('countEnabled');
@@ -163,20 +175,28 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	assert.ok(other.some(i => i.op === OP.SEQ_AT));
 	assert.ok(other.some(i => i.op === OP.BUFFER_OP && i.b === 30));
 	assert.ok(other.some(i => i.op === OP.SEQ_GET));
-	// Only the first three coalescing expressions use a declared scalar
-	// contract. The optional buffer expansion and text reads stay unchanged.
-	assert.equal(other.filter(i => i.op === OP.UNBOX).length, 3);
+	// The optional byte also has a scalar contract before integer promotion.
+	assert.deepEqual(other.filter(i => i.op === OP.UNBOX).map(i => i.c),
+		[REP.NUMBER, REP.NUMBER, REP.NUMBER, REP.U8]);
 	for (const [name, rep] of [['nullableField', REP.NUMBER], ['nullableFlag', REP.BOOL], ['nullableAt', REP.NUMBER]]) {
 		const code = body(name);
 		const test = code.find(i => i.op === OP.TAG_TEST);
 		assert.equal(test.c, 48);
-		const [branch, literal, end, check] = code.slice(test.pc + 1);
+		const [branch, literal] = code.slice(test.pc + 1);
 		assert.equal(branch.op, OP.JUMP_FALSE);
-		assert.equal(branch.c, check.pc);
 		assert.equal(literal.op, OP.CONST);
+		const end = code[branch.c - 1], check = code[branch.c];
 		assert.equal(end.op, OP.JUMP);
-		assert.equal(end.c, check.pc + 1);
-		assert.deepEqual(check, { pc: check.pc, op: OP.UNBOX, a: literal.a, b: test.b, c: rep });
+		assert.deepEqual(check, { pc: check.pc, op: OP.UNBOX, a: check.a, b: test.b, c: rep });
+		// Either arm can use a MOVE into the common result slot.
+		function result(from, to, value) {
+			if (from === to) return value;
+			assert.equal(to, from + 1);
+			assert.equal(code[from].op, OP.MOVE);
+			assert.equal(code[from].b, value);
+			return code[from].a;
+		}
+		assert.equal(result(literal.pc + 1, end.pc, literal.a), result(check.pc + 1, end.c, check.a));
 	}
 	// A previous getter result cannot narrow the next read of a union.
 	// The compiler can devirtualize both calls to Varying.amount. The second
@@ -190,9 +210,7 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 		assert.ok(mixed.slice(calls[1].pc + 1).some(i => i.op === OP.ADD && i.b === calls[1].a), name);
 		assert.ok(!mixed.some(i => i.op === OP.UNBOX), name);
 	}
-	const legacy = compile(37);
-	for (const name of ['sumField', 'sumArray', 'sumBytes', 'countEnabled', 'lastRead', 'nullableField', 'nullableFlag', 'nullableAt'])
-		assert.ok(!legacy.body(name).some(i => i.op === OP.UNBOX), name);
+	assert.throws(() => compile(37), /Package version must be 40/);
 });
 
 test('checked and native loops evaluate getters once and trap at the consuming UNBOX', { timeout: 300000 }, async t => {
@@ -297,4 +315,38 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 	assert.deepEqual(actual.failure, expected.failure);
 	assert.deepEqual(actual.logs, expected.logs);
 	assert.equal(actual.metrics.instructions, expected.metrics.instructions);
+});
+
+test('mixed reads preserve wide additions and evaluate boolean defaults only when absent', async t => {
+	const { runtime } = await import('./thread-fixtures.mjs');
+	const { binary } = compileSourceArtifact(`
+		interface Item { readonly value: u64 | string; }
+		class Changing {
+			reads = 0;
+			get value(): u64 | string {
+				this.reads++;
+				return this.reads === 2 ? 'ok' : u64(9007199254740993);
+			}
+		}
+		function add(item: Item) {
+			if (typeof item.value !== 'number') return 'missing';
+			return item.value + u64(9007199254740993);
+		}
+		const item = new Changing();
+		console.log(add(item), item.reads);
+		console.log(add(item), item.reads);
+		function fallback(): boolean { console.log('fallback'); return true; }
+		function flag(o: { enabled?: boolean }) { return o.enabled ?? fallback(); }
+		console.log(flag({ enabled: false }), flag({}));
+	`, { fileName: 'changing-read.ts', target: 'desktop' });
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'mixed-read-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const input = join(dir, 'read.uvm');
+	await writeFile(input, binary);
+	const result = spawnSync(runtime, [input], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
+	assert.ifError(result.error);
+	const [frame] = decodeOutput(result.stdout);
+	assert.equal(result.status, 0, result.stderr || JSON.stringify(frame?.failure));
+	assert.deepEqual(frame.logs, ['ok9007199254740993 2', '18014398509481986 4', 'fallback', 'false true']);
 });

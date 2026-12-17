@@ -1,6 +1,6 @@
 // SilicTS closed scalar override planning. Project license not selected.
 
-const NUMBER = 11, MAX_FIELD_INSTRUCTIONS = 128;
+const F64_FIELD = 10, MAX_FIELD_INSTRUCTIONS = 128;
 
 // Only compare proven scalar formulae at the same use site. Parameters are
 // already positional and fields are keyed by name and representation. Never
@@ -18,11 +18,11 @@ function sameTree(a, b) {
 	return a.op !== undefined && a.op === b.op && sameTree(a.left, b.left) && sameTree(a.right, b.right);
 }
 
-// If just one Number literal changes, select that literal in the branch
+// If just one f64 literal changes, select that literal in the branch
 // tree. The common body consumes it after the real arguments, exactly once.
 function factor(targets) {
 	const [first] = targets;
-	if (targets.length < 2 || first.kind !== NUMBER || !targets.every(arm => sameLayout(first, arm))) return;
+	if (targets.length < 2 || first.kind !== F64_FIELD || !targets.every(arm => sameLayout(first, arm))) return;
 	let literals;
 	function merge(nodes) {
 		const [head] = nodes;

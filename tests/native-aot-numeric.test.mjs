@@ -282,13 +282,13 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 			const source = `
 				function reciprocal(value:f64):f64{return 1/value;}
 				function compare(value:f64):boolean{return value<=0;}
-				let nan=0/0;let positiveInfinity=1/0;let negativeZero=-0;
+				let nan=f64(0)/0;let positiveInfinity=f64(1)/0;let negativeZero=-f64(0);
 				console.log(nan===nan,nan<0,nan<=0,nan>0,nan>=0);
 				console.log(positiveInfinity,-positiveInfinity,1/negativeZero,negativeZero===0);
-				console.log(1/(-4%2),-5%2,5%-2,0.1+0.2);
-				let rounded=9007199254740992;rounded+=1;console.log(rounded,rounded===9007199254740992);
-				let tiny=1e-300;tiny*=1e-20;console.log(tiny>0,tiny<1e-300);
-				let huge=1e308;huge*=2;console.log(huge===positiveInfinity);
+				console.log(1/(-f64(4)%2),-5%2,5%-2,f64(0.1)+f64(0.2));
+				let rounded:f64=9007199254740992;rounded+=1;console.log(rounded,rounded===9007199254740992);
+				let tiny:f64=1e-300;tiny*=f64(1e-20);console.log(tiny>0,tiny<1e-300);
+				let huge:f64=1e308;huge*=2;console.log(huge===positiveInfinity);
 				console.log(reciprocal(negativeZero),reciprocal(positiveInfinity),compare(nan));
 			`;
 			for (const opt of ['0', '2']) {
@@ -327,20 +327,20 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 			const app = await compile(`
 				import {scheduler} from '@silicts/system';
 				function eligible():f64{let count=0;for(let i=0;i<1000;i++){count++;if(i%100===0)scheduler.yield();}return count;}
-				function unsignedOverflow():f64{let value=4294967294;for(let i=0;i<3;i++)value++;return value;}
-				function signedOverflow():f64{let value=2147483646;for(let i=0;i<3;i++)value++;return value;}
-				function precisionLimit():f64{let value=9007199254740991;for(let i=0;i<3;i++)value++;return value;}
-				function multiplyWidth():f64{let value=1073741824;for(let i=0;i<3;i++)value*=2;return value;}
-				function unsignedCounter():f64{let count=0;for(let i=4294967294;i<4294967297;i++)count++;return count;}
-				function signedCounter():f64{let count=0;for(let i=2147483646;i<2147483649;i++)count++;return count;}
+				function unsignedOverflow():f64{let value:f64=4294967294;for(let i=0;i<3;i++)value++;return value;}
+				function signedOverflow():f64{let value:f64=2147483646;for(let i=0;i<3;i++)value++;return value;}
+				function precisionLimit():f64{let value:f64=9007199254740991;for(let i=0;i<3;i++)value++;return value;}
+				function multiplyWidth():f64{let value:f64=1073741824;for(let i=0;i<3;i++)value*=2;return value;}
+				function unsignedCounter():f64{let count=0;for(let i:f64=4294967294;i<4294967297;i++)count++;return count;}
+				function signedCounter():f64{let count=0;for(let i:f64=2147483646;i<2147483649;i++)count++;return count;}
 				function empty():f64{let count=0;for(let i=0;i<0;i++)count++;return count;}
 				function reversed():f64{let count=0;for(let i=5;i<3;i++)count++;return count;}
-				function emptyZero():f64{let value=-0;for(let i=0;i<0;i++)value++;return 1/value;}
+				function emptyZero():f64{let value:f64=-0;for(let i=0;i<0;i++)value++;return 1/value;}
 				function exits():f64{let value=0;for(let i=0;i<10;i++){if(i===5)break;if(i===2)continue;value+=i;}return value;}
 				function stride():f64{let value=0;for(let i=2;i<9;i+=2)value+=i;return value;}
 				function branches():f64{let value=0;for(let i=0;i<8;i++){if(i%2===0)value+=i*3;else value-=i;}return value;}
-				function remainderZero():f64{let value=0;for(let i=-4;i>-10;i-=2)value=i%2;return 1/value;}
-				function signedZero():f64{let value=-0;for(let i=0;i<3;i++)value*=1;return 1/value;}
+				function remainderZero():f64{let value:f64=0;for(let i:f64=-4;i>-10;i-=2)value=i%2;return 1/value;}
+				function signedZero():f64{let value:f64=-0;for(let i=0;i<3;i++)value*=1;return 1/value;}
 				function fractional():f64{let value=0.25;for(let i=0;i<3;i++)value++;return value;}
 				function dynamic(limit:f64):f64{let count=0;for(let i=0;i<limit;i++){if(i===5)break;count++;}return count;}
 				console.log('width',unsignedOverflow(),signedOverflow(),precisionLimit(),multiplyWidth());
@@ -348,7 +348,7 @@ test('native scalar lowering preserves numeric semantics and managed boundaries'
 				console.log('zero',empty(),reversed(),emptyZero());
 				console.log('control',exits(),stride(),branches());
 				console.log('edge',remainderZero(),signedZero(),fractional());
-				console.log('dynamic',dynamic(3.5),dynamic(-1),dynamic(0/0),dynamic(4294967296),dynamic(1e100));
+				console.log('dynamic',dynamic(3.5),dynamic(-1),dynamic(f64(0)/0),dynamic(4294967296),dynamic(1e100));
 				console.log('eligible',eligible());
 			`);
 			const result = equivalent(app, ['reset']);

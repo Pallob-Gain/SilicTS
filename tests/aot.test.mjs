@@ -168,7 +168,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				function identity(error:Error):Error{return error;}
 				const error=new Error('same');console.log(identity(error)===error,error.name,error.message,error instanceof Error);
 				console.log(arithmetic(2,3), 5-2, 5*2, 5/2, 5%2, 2<=2, 2<1, !false);
-				console.log(0/0,1/0,1/-0,(0/0)===(0/0),'x'+3,true,null);
+				const zero=f64(0);console.log(zero/zero,1/zero,1/-zero,(zero/zero)===(zero/zero),'x'+3,true,null);
 				function answer():int{try{throw new Error('discarded');}finally{return 9;}}
 				console.log(answer());`, { fileName: join(directory, 'scalar.ts') });
 			for (const opt of ['0', '2']) {
@@ -193,9 +193,9 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 		});
 
 		await t.test('scalar guards skip never-number operands and reused registers and accept omitted defaults', async () => {
-			// Each fast body below used to carry a guard that a real call always
-			// failed (a string or null operand, a class temporary reused for the
-			// receiver, an omitted default). Results must match the interpreter,
+			// The fast body reads the argument tag once. It selects the default
+			// only for undefined, and traps mismatches at the supplied-value
+			// check. Results must match the interpreter,
 			// including explicit undefined taking the same path as an omitted default.
 			const artifact = compileSourceArtifact(`interface Handle { readonly id: int }
 				class Channel {
@@ -210,7 +210,7 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 				function scaled(value: int, factor = 2): int { return value * factor; }
 				function same(value = 0): boolean { return value === 1; }
 				function flag(on = false): string { return on ? 'on' : 'off'; }
-				function total(values: int[]): int { let sum = 0; for (let i = 0; i < values.length; i++) sum += values[i]; return sum; }
+				function total(values: f64[]): f64 { let sum: f64 = 0; for (let i = 0; i < values.length; i++) sum += values[i]; return sum; }
 				const channel = new Channel({ id: 7 });
 				const enabled = true;
 				console.log(greet('a', 2), missing(null), missing('b'), scaled(3), scaled(3, 4), scaled(3, undefined));
@@ -232,9 +232,12 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 			};
 			for (const name of ['greet', 'missing', 'total', 'Channel_constructor', 'Channel_describe'])
 				assert.doesNotMatch(fast(name), /label %guard_fallback/, name);
-			for (const name of ['scaled', 'same', 'flag', 'Channel_add'])
-				assert.match(fast(name), /br i1 %guard_\d+_omitted, label %guard_\d+_default, label %guard_fallback/, name);
-			assert.match(fast('same'), /load i1, ptr %omitted_0/);
+			for (const name of ['scaled', 'same', 'flag', 'Channel_add']) {
+				const body = fast(name);
+				assert.match(body, /%arg_missing_\d+ = icmp eq i32 %arg_undefined_\d+, 1/, name);
+				assert.match(body, /br i1 %arg_\d+_\d+_ok, label %arg_\d+_\d+_loaded, label %arg_trap_\d+/, name);
+				assert.doesNotMatch(body, /label %guard_fallback/, name);
+			}
 		});
 
 		await t.test('for loops in helpers preserve continue increments and nearest-loop breaks at O0 and O2', async () => {
@@ -296,8 +299,8 @@ test('LLVM AOT executes the same verified packages as the interpreter', {
 
 		await t.test('unlimited startup, optional yielding and watchdog ownership match native execution', async () => {
 			const binary = compileSource(`import {scheduler,watchdog,type Watchdog} from '@uvm/system';
-				function work(wdt:Watchdog):int {
-					let sum=0;
+				function work(wdt:Watchdog):i64 {
+					let sum:i64=0;
 					try { for(let i=0;i<1000000;i++) {sum+=i;if(i%10000===0){scheduler.yield();wdt.feed();}} return sum; }
 					finally { console.log('cleanup'); }
 				}

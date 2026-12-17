@@ -24,6 +24,11 @@ export class AsyncLanguage {
 		this.reachableFunctions = new Set();
 		for(const source of compiler.graph.files) this.scanCaptures(source);
 	}
+	// Setup, closure construction and nested readers must agree on whether
+	// each prefix slot is a value or an activation's shared cell.
+	get copiedCaptures() {
+		return (this.compiler.machineFields ?? this.compiler.typedHeap)?.copiedCaptures;
+	}
 	isFunctionValue(node) {
 		if(ts.isPropertyAccessExpression(node.parent)&&node.parent.name===node)return false;
 		let expression=node;
@@ -265,7 +270,7 @@ export class AsyncLanguage {
 			for (const symbol of callee.captureSymbols) {
 				const local = fn.localSymbol(symbol);
 				if (local?.register === undefined) return false;
-				if (this.compiler.typedHeap?.copiedCaptures.has(symbol)) {
+				if (this.copiedCaptures?.has(symbol)) {
 					if (local.cell || local.mutable) return false;
 				} else if (!local.cell || !local.mutable ||
 					!localArrowCell(symbol.valueDeclaration, declaration, plan.owner)) return false;
@@ -282,7 +287,7 @@ export class AsyncLanguage {
 		const callee = this.function(fn, declaration, node);
 		const values = (callee.captureSymbols ?? []).map(symbol => {
 			const local = fn.localSymbol(this.compiler.classes.captureKey(symbol, node, declaration));
-			const copied = this.compiler.typedHeap?.copiedCaptures.has(symbol);
+			const copied = this.copiedCaptures?.has(symbol);
 			if (!local || (copied ? local.cell || local.mutable : !local.cell))
 				fn.fail(node, 'A callback capture must reference a lexical variable in the enclosing scope');
 			return local.register;

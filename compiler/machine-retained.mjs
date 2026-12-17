@@ -20,6 +20,11 @@ export function retainedArguments(c, uses) {
 		if (ts.isParenthesizedExpression(node)) return equal(node.expression) ? kind : 0;
 		if (ts.isBinaryExpression(node) && [K.PlusToken, K.MinusToken, K.AsteriskToken].includes(node.operatorToken.kind) &&
 			c.machine.report.operations.has(node)) return equal(node.left) && equal(node.right) ? kind : 0;
+		// Keep the conversion at the call site, including a checked parse's
+		// failure. Only a trusted scalar constructor proves its output width.
+		if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.arguments.length === 1 &&
+			(ts.isNumericLiteral(node.arguments[0]) || ts.isStringLiteralLike(node.arguments[0])) &&
+			c.primitiveLanguage.trusted(c.checker.getSymbolAtLocation(node.expression))) return kind;
 		if (!ts.isIdentifier(node)) return 0;
 		const symbol = c.resolveSymbol(node), decl = symbol?.valueDeclaration;
 		if (!decl || symbol.declarations?.length !== 1 || c.asyncLanguage.captured.has(symbol)) return 0;

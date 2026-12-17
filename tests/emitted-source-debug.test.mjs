@@ -40,14 +40,19 @@ test('actual strict fast and native-kernel LLVM retains exact imported lines at 
 	const binary=join(directory,'application.uvm'),raw=join(directory,'raw.ll'),annotated=join(directory,'application.ll');
 	writeFileSync(binary,artifact.binary);run(emitter,[binary,'--emit-llvm',raw,'--target-triple','x86_64-unknown-linux-gnu']);
 	const rawIr=readFileSync(raw,'utf8'),ir=annotateLlvm(rawIr,artifact.sourceMap);writeFileSync(annotated,ir);
-	assert.match(rawIr,/guard_fallback:/);assert.match(rawIr,/silicts-pc \d+/);
+	assert.match(rawIr,/%strict = call i32 @uvm_aot_fn_\d+_budgeted/);assert.match(rawIr,/silicts-pc \d+/);
 	const scale=artifact.sourceMap.functions.find(fn=>fn.name==='scale');assert.ok(scale);
-	const kernel=new RegExp(`^define internal double @uvm_aot_scalar_kernel_${scale.id}\\([^]*?^}`,'m').exec(ir)?.[0];assert.ok(kernel,'fixture exercises actual scalar kernels');
+	const kernel=new RegExp(`^define internal i32 @uvm_aot_scalar_kernel_${scale.id}\\([^]*?^}`,'m').exec(ir)?.[0];assert.ok(kernel,'fixture exercises actual scalar kernels');
 	const locations=new Map([...ir.matchAll(/^!(\d+) = !DILocation\(line: (\d+), column: (\d+)/gm)].map(match=>[match[1],Number(match[2])]));
-	const operations=[...kernel.matchAll(/%scalar_\d+ = (fadd|fmul) double[^\n]+!dbg !(\d+)/g)];
-	assert.deepEqual(operations.map(match=>[match[1],locations.get(match[2])]),[['fadd',2],['fmul',3]]);
-	const fallback=[...ir.matchAll(/guard_fallback:\r?\n\s+%fallback = call[^\n]+!dbg !(\d+)/g)];assert.ok(fallback.length);
-	for(const match of fallback)assert.equal(locations.get(match[1]),0,'guard fallback must not inherit a source operation');
+	const operations=[...kernel.matchAll(/%primitive_\d+ = (add|mul) i32[^\n]+!dbg !(\d+)/g)];
+	assert.deepEqual(operations.map(match=>[match[1],locations.get(match[2])]),[['add',2],['mul',3]]);
+	// Exact int arguments need no speculative entry guard. Both wrapper
+	// branches and any guard fallback are bookkeeping, never source PCs.
+	for(const target of ['native','strict','fallback']) {
+		const entries=[...ir.matchAll(new RegExp('%'+target+' = call[^\\n]+!dbg !(\\d+)','g'))];
+		if(target!=='fallback'||ir.includes('guard_fallback:'))assert.ok(entries.length,target);
+		for(const entry of entries)assert.equal(locations.get(entry[1]),0,target);
+	}
 	for(const match of ir.matchAll(/%fast = call[^\n]+!dbg !(\d+)/g))assert.equal(locations.get(match[1]),0,'entry wrapper is compiler bookkeeping');
 	for(const opt of ['0','2']) {
 		const object=join(directory,`application-O${opt}.o`),optimized=join(directory,`optimized-O${opt}.ll`);

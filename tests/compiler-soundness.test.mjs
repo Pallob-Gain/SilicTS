@@ -16,6 +16,19 @@ test('ordinary compilation rejects any and unsupported value assertions before l
 		/Unsafe type assertion: native numeric kinds are disjoint/);
 });
 
+test('an asserted write cannot widen the underlying storage', () => {
+	for (const source of [
+		"let n:f64=1; (n as f64|string)='x'; const widened={x:n}; console.log(widened.x);",
+		"let box:{x:f64}={x:1}; ((box.x as f64|string))='x';",
+		"let n:f64=1; (<f64|string>n)='x';",
+		"let n:f64=1; (n as f64|string)+='x';",
+		"let n:f64=0; (n as f64|string)||='x';",
+	]) assert.throws(() => compile(source), /Write through a type assertion/);
+	assert.throws(() => compile("let n:f64=1; [(n as f64|string)] = ['x'];"), /Destructuring assignment/);
+	assert.ok(compile("let n:f64=1; (n as f64|string)=3; console.log(n);").length);
+	assert.ok(compile("let n:f64|string=1; (n as f64|string)='x'; console.log(n);").length);
+});
+
 test('compound string concatenation accepts native operands only for string destinations', () => {
 	assert.ok(compile("let s=''; const box={s:''}; const n:u64=u64(7); s+=n; box.s+=n; console.log(s,box.s);").length);
 	assert.throws(() => compile("let n:int=3; n+='4';"), /assignable|compound arithmetic|numeric kind/i);

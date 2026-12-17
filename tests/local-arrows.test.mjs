@@ -5,7 +5,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
-import { OP } from '../compiler/opcodes.mjs';
+import { CALL_DISCARD, OP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { REP } from '../compiler/types.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
@@ -48,16 +49,16 @@ test('local arrows inline small captured reads and returned writes with live bin
 		function scaled() {
 			const scale = 2;
 			const mult = (x: f64) => x * scale;
-			let sum = 0;
+			let sum: f64 = 0;
 			for (let i = 0; i < 4; i++) sum += mult(i);
 			return sum;
 		}
 		function mutate() {
-			let sum = 2;
+			let sum: f64 = 2;
 			const scale = 3;
 			const grow = (x: f64) => { sum += x * scale; return sum; };
 			const first = grow(++sum);
-			{ let sum = 50; const scale = 9; return first + grow(sum); }
+			{ let sum: f64 = 50; const scale = 9; return first + grow(sum); }
 		}
 		function read() {
 			let bias = 4;
@@ -65,7 +66,7 @@ test('local arrows inline small captured reads and returned writes with live bin
 			return f(++bias) + f(bias++);
 		}
 		function assign() {
-			let sum = 1;
+			let sum: f64 = 1;
 			const add = (x: f64) => (sum = sum + x);
 			return add(2) + add(4);
 		}
@@ -74,16 +75,16 @@ test('local arrows inline small captured reads and returned writes with live bin
 	for (const name of ['scaled', 'mutate', 'read', 'assign']) {
 		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE, OP.CALL].includes(i.op)), name);
 	}
-	assert.ok(body('scaled').some(i => i.op === OP.MUL));
+	assert.ok(body('scaled').some(i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === MACHINE_OP.MUL << 8));
 	assert.ok(!body('scaled').some(i => i.op === OP.UNBOX));
-	assert.ok(compile(source, 37).body('scaled').some(i => i.op === OP.INVOKE));
+	assert.throws(() => compile(source, 37), /Package version must be 40/);
 	await check(t, binary, '12 174 61 10');
 });
 
 test('local arrows keep other closure observers and the checked argument boundary', async t => {
 	const { binary, body } = compile(`
 		function shared() {
-			let total = 2;
+			let total: f64 = 2;
 			const multiply = (x: f64) => total *= x;
 			const read = () => total;
 			// Keep a callable observer alive even when direct zero-argument reads inline.
@@ -97,14 +98,12 @@ test('local arrows keep other closure observers and the checked argument boundar
 	assert.ok(code.some(i => i.op === OP.CELL_SET));
 	await check(t, binary, '20');
 	const guard = compile(`
-		function guard() {
+		function guard(values: f64[]) {
 			const bias = 2;
 			const f = (x: f64) => x + bias;
-			let arg: f64 = 1;
-			(arg as number | string) = 'changed';
-			return f(arg);
+			return f(values[0]);
 		}
-		console.log(guard());`).body('guard');
+		console.log(guard([1]));`).body('guard');
 	assert.ok(guard.some(i => i.op === OP.UNBOX && i.c === REP.NUMBER));
 });
 
@@ -117,7 +116,7 @@ test('multi-argument numeric arrows use live captures and preserve argument eval
 			return first + f(++bias, bias++);
 		}
 		function accumulate() {
-			let total = 1;
+			let total: f64 = 1;
 			const add = (a:f64, b:f64):void => { total += a * b; };
 			add(total++, ++total);
 			return total;
@@ -140,7 +139,7 @@ test('multi-argument numeric arrows use live captures and preserve argument eval
 	for (const name of ['combine', 'accumulate', 'direct', 'reused'])
 		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
 	assert.ok(!body('direct').some(i => i.op === OP.CALL));
-	assert.equal(body('direct').filter(i => i.op === OP.ADD).length, 2);
+	assert.equal(body('direct').filter(i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === MACHINE_OP.ADD << 8).length, 2);
 	const calls = body('reused').filter(i => i.op === OP.CALL);
 	assert.equal(calls.length, 3);
 	assert.ok(calls.every(i => (i.c >>> 16) === 3));
@@ -150,19 +149,19 @@ test('multi-argument numeric arrows use live captures and preserve argument eval
 
 test('reused local arrows lift immutable scalars and forward live cells to one callable body', async t => {
 	const { binary, body } = compile(`
-		function late() { const f = (x: f64) => x + b; let b = 2; return f(5); }
+		function late() { const f = (x: f64) => x + b; let b: f64 = 2; return f(5); }
 		function costly() { const b = 2; const f = (x: f64) => x * b + b + x; return f(5); }
 		function broad() { const b = 2; const f = (x: f64) => x * b; return f(5) + f(6) + f(7); }
-		function alias() { let b = 2; const f = (x: f64) => b *= x; const box = { f }; return box.f(5) + f(2); }
+		function alias() { let b: f64 = 2; const f = (x: f64) => b *= x; const box = { f }; return box.f(5) + f(2); }
 		function convert() { let gain: u8 = 3; const f = (x: f64) => x + Number(gain); return f(2); }
 		function mixed() {
 			const scale = 3;
-			let total = 0;
+			let total: f64 = 0;
 			const add = (x:f64) => { total += x * scale; return total; };
 			return add(1) + add(2) + add(3);
 		}
 		function shadow() {
-			let count = 1;
+			let count: f64 = 1;
 			const offset = 4, scale = 5;
 			const f = (x:f64, y:f64) => scale * (x+y) + offset;
 			{ const scale = 11, offset = 9; return f(count++,++count) + scale + offset; }
@@ -191,7 +190,7 @@ test('reused local arrows lift immutable scalars and forward live cells to one c
 test('direct cell prefixes preserve argument mutations, secondary observers and exceptional exits', async t => {
 	const { binary, body } = compile(`
 		function owner(scale: f64) {
-			let total = 1;
+			let total: f64 = 1;
 			const read = () => total + scale;
 			const observe = read;
 			const add = (x: f64) => {
@@ -216,7 +215,7 @@ test('direct cell prefixes preserve argument mutations, secondary observers and 
 test('block-local numeric updates and nested event activations reuse their own live slots', async t => {
 	const { binary, body, functions } = compile(`
 		function work(seed: f64) {
-			let total = 0;
+			let total: f64 = 0;
 			for (let i = 0; i < 3; i++) {
 				const update = (n: f64) => { total += n * seed; return total; };
 				{ let seed = 10; update(i + seed); }
@@ -225,7 +224,7 @@ test('block-local numeric updates and nested event activations reuse their own l
 		}
 		function register() {
 			return (sample: f64) => {
-				let last = 0;
+				let last: f64 = 0;
 				if (sample > 0) {
 					const add = (n: f64) => { last += n; return last; };
 					add(sample++);
@@ -264,10 +263,10 @@ test('private increments preserve prefix, postfix and the live result of a follo
 test('block-local direct calls share live outer cells with retained per-iteration readers', async t => {
 	const { binary, body } = compile(`
 		function run(step: f64) {
-			let n = 1;
-			const readers: (() => number)[] = [];
+			let n: f64 = 1;
+			const readers: (() => f64)[] = [];
 			for (let i = 0; i < 2; ++i) {
-				let current = i;
+				let current: f64 = i;
 				readers.push(() => current);
 				{
 					const add = (v: f64) => { current += v; n += current * step; };
@@ -281,18 +280,20 @@ test('block-local direct calls share live outer cells with retained per-iteratio
 		console.log(run(2));`);
 	const code = body('run');
 	assert.equal(code.filter(i => i.op === OP.CLOSURE).length, 1);
-	assert.deepEqual(code.filter(i => i.op === OP.CALL).map(i => i.c >>> 16), [4, 2]);
+	const calls = code.filter(i => i.op === OP.CALL);
+	assert.deepEqual(calls.map(i => (i.c & ~CALL_DISCARD) >>> 16), [4, 2]);
+	assert.deepEqual(calls.map(i => !!(i.c & CALL_DISCARD)), [true, false]);
 	await check(t, binary, '4046');
 });
 
 test('method-local helpers can read and update captures without allocating a closure', async t => {
 	const { binary, functions } = compile(`
 		class Counter {
-			read(seed:f64) {
+			read(seed:int) {
 				let n = seed;
 				const get = () => n;
 				const inc = () => { n += 1; return n; };
-				const mask = (x:f64) => x & 1;
+				const mask = (x:int) => x & 1;
 				const before = get();
 				return before + mask(inc()) + get();
 			}
@@ -306,10 +307,10 @@ test('method-local helpers can read and update captures without allocating a clo
 test('retained callbacks keep separate iteration captures and late mutation', async t => {
 	const { binary, body } = compile(`
 		function retain() {
-			let count = 0;
-			const callbacks: ((n: f64) => number)[] = [];
+			let count: f64 = 0;
+			const callbacks: ((n: f64) => f64)[] = [];
 			for (let i = 0; i < 2; i++) {
-				let local = 1;
+				let local: f64 = 1;
 				const add = (n: f64) => { local += n; return local; };
 				callbacks.push(add);
 				count += add(1);
@@ -331,7 +332,7 @@ test('closed numeric callback aliases share one expansion budget and current mut
 			{ const sum = 3; return old + other(sum); }
 		}
 		function repeated() {
-			let n = 1;
+			let n: f64 = 1;
 			const add = (x:f64) => n += x;
 			const a = add, b = a;
 			return add(1) + a(2) + b(3);
@@ -432,16 +433,18 @@ test('a disabled callback reference cannot force a cell or closure in its live o
 	await check(t, binary, '6');
 });
 
-test('a forwarded numeric call keeps its argument check after a widening write', () => {
-	const { body } = compile(`
-		function checked() {
+test('a forwarded numeric call rejects widened writes and keeps the guard for an opaque producer', () => {
+	const source = `
+		function checked(values: f64[]) {
 			const f = (n:f64) => n + 2;
 			const relay = f;
 			let value:f64 = 1;
-			(value as number|string) = 'changed';
+			(value as f64|string) = 'changed';
 			return relay(value);
 		}
-		console.log(checked());`);
+		console.log(checked([1]));`;
+	assert.throws(() => compile(source), /Write through a type assertion/);
+	const { body } = compile(source.replace("(value as f64|string) = 'changed';", "value = values[0];"));
 	assert.ok(!body('checked').some(i => [OP.CLOSURE, OP.INVOKE].includes(i.op)));
 	assert.ok(body('checked').some(i => i.op === OP.UNBOX && i.c === REP.NUMBER));
 });

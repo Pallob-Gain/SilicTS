@@ -9,7 +9,7 @@ import { compileSource, compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
-import { patchInstruction } from './package-sections.mjs';
+import { instructionOffset, patchInstruction } from './package-sections.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const output = join(root, 'out');
@@ -25,7 +25,7 @@ const backlight=ledc.open({pin:5,channel:1,frequencyHz:5000,resolutionBits:10});
 const motor=mcpwm.open({pin:8,frequencyHz:20000});
 const counter=pcnt.open({pin:15,filterNs:1000});const tx=rmt.open({pin:16,resolutionHz:1000000});
 button.onChange(high=>{
-	led.write(!high);light.setDuty(analog.read()/4095);backlight.setDuty(0.5);motor.setDuty(high?0:0.25);
+	led.write(!high);light.setDuty(f32(analog.read())/4095);backlight.setDuty(0.5);motor.setDuty(high?0:0.25);
 	if(!high){const words=new Uint32Array(8);words.fill(rmt.symbol(true,500,false,500));tx.transmit(words);}
 	console.log('edge',high,'raw',analog.read(),'pulses',counter.read(),'motor',motor.readDuty());
 });console.log('ready',analog.read(),counter.read(),light.readDuty());`;
@@ -54,7 +54,7 @@ test('GPIO interrupts drive ADC/PWM/MCPWM and explicit RMT-to-PCNT loopback', ()
 	assert.deepEqual(wired.wires, [{ output: 16, input: 15 }]);
 	assert.deepEqual(falling.logs, ['edge false raw 2048 pulses 13 motor 0.25']);
 	assert.equal(falling.gpio.find(p => p.pin === 7).value, true);
-	assert.equal(peripheral(falling, 'ledc').duty, 2048 / 4095);
+	assert.equal(peripheral(falling, 'ledc').duty, Math.fround(2048 / 4095));
 	assert.equal(peripheral(falling, 'mcpwm').duty, 0.25);
 	assert.equal(peripheral(falling, 'rmt').symbolCount, 8);
 	assert.equal(peripheral(falling, 'rmt').durationUs, 8000);
@@ -148,7 +148,7 @@ test('removeInterrupt rejects output handles at runtime', () => {
 	const result = execute(compile(`import {gpio} from '@silicts/hardware';
 		const pin=gpio.output({pin:7});pin.removeInterrupt();`));
 	assert.notEqual(result.status, 0);
-	assert.equal(result.replies[0].faulted, true);
+	assert.equal(result.replies[0]?.faulted, true, result.stderr);
 	assert.match(result.replies[0].failure.message, /input/);
 });
 
@@ -228,7 +228,7 @@ test('GPIO writes use live mode and invalid dynamic modes remain fatal native er
 	function fatal(file, message) {
 		const result = execute(file);
 		assert.notEqual(result.status, 0);
-		assert.equal(result.replies[0].faulted, true);
+		assert.equal(result.replies[0]?.faulted, true, result.stderr);
 		assert.match(result.replies[0].failure.message, message);
 		assert.deepEqual(result.replies[0].logs, []);
 	}
@@ -245,12 +245,17 @@ test('GPIO writes use live mode and invalid dynamic modes remain fatal native er
 		"function selected(raw:string):GpioMode{return 'input';}",
 		{ fileName: file + '.ts', target: 'uvm-esp32s3-reference' });
 	const id = sourceMap.functions.find(fn => fn.name === 'selected').id;
-	writeFileSync(file, patchInstruction(binary, id, 0, [OP.RETURN, 0]));
+	// Preserve the typed String producers. An early return makes later
+	// registers unreachable and is rejected before the GPIO trap runs.
+	const start = instructionOffset(binary, id);
+	const pc = binary.readUInt32LE(start - 4) - 1;
+	assert.equal(binary[start + pc * 8], OP.RETURN);
+	writeFileSync(file, patchInstruction(binary, id, pc, [OP.RETURN, 0]));
 	fatal(file, /invalid GPIO mode/i);
 });
 
 test('runtime validates PWM duty and RMT payloads and releases resources on panic', () => {
-	for (const action of ['light.setDuty(1.01);', 'light.setDuty(0/0);', 'tx.transmit(new Uint8Array(3));', 'tx.transmit(new Uint32Array([0]));']) {
+	for (const action of ['light.setDuty(1.01);', 'light.setDuty(0.0/0.0);', 'tx.transmit(new Uint8Array(3));', 'tx.transmit(new Uint32Array([0]));']) {
 		const file = compile(source + `try{${action}}catch(error){console.log('caught');}finally{console.log('finally');}`);
 		const result = execute(file, ['reset']);
 		assert.notEqual(result.status, 0);

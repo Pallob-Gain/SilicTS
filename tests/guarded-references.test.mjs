@@ -30,7 +30,7 @@ const fixture = `
 			catch (error) { console.log('before write', first === second); }
 		}
 	}
-	const shared = { count: 0 };
+	const shared: Item = { count: 0 };
 	run(shared, shared);
 	run({ count: 0 }, { count: 4 });
 	snapshot({ count: 0 }, { count: 5 });

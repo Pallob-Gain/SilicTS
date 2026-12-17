@@ -30,7 +30,7 @@ function run(input, commands) {
 }
 
 test('ordinary prebuffered reset and quit preserve startup and protocol order', () => {
-	const input = compile(`let sum=0;for(let i=0;i<1000000;i++){sum+=i;}console.log(sum);`);
+	const input = compile(`let sum:i64=0;for(let i=0;i<1000000;i++){sum+=i;}console.log(sum);`);
 	const result = run(input, 'reset\nsnapshot\nquit\n');
 	assert.equal(result.status, 0, result.stderr);
 	assert.equal(result.snapshots.length, 3);

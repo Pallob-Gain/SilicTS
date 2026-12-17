@@ -362,3 +362,15 @@ test('loop inputs narrow only at closed calls with an intact dense numeric row p
 	assert.equal(entry('const indirect=count; console.log(indirect(5));'), false);
 	assert.equal(entry('', '[[1],[],[2]]'), false);
 });
+
+test('BigInt union ordering specializes only when all callers prove concrete machine values', () => {
+	const body = compile(`
+		function open(a:u64|bigint, b:f32) { return a < b; }
+		function closed(a:u64|bigint, b:f32) { return a < b; }
+		console.log(open(u64(1), f32(1.5)), open(2n, f32(1.5)), closed(u64(1), f32(1.5)));
+	`);
+	assert.ok(body('open').code.some(ins => ins.op === OP.LT));
+	assert.ok(!body('open').code.some(ins => ins.op === OP.PRIMITIVE));
+	assert.ok(body('closed').code.some(ins => ins.op === OP.PRIMITIVE && ins.selector === M.MIXED_LT && ins.kind === 7));
+	assert.throws(() => compile("const s:string='1'; console.log(1n == s);"), /no overlap/);
+});

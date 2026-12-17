@@ -14,7 +14,7 @@ export function capturedWidgetEvent(compiler, arrow, widget, arity) {
 		if (prop?.kind === 'ref') scan(prop.node);
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
 			const symbol = compiler.resolveSymbol(node), local = startup.localSymbol(symbol);
-			if (local && (local.cell || compiler.typedHeap?.copiedCaptures.has(symbol))) captured = true;
+			if (local && (local.cell || compiler.asyncLanguage.copiedCaptures?.has(symbol))) captured = true;
 			const helper = compiler.graph.functionDeclaration(node);
 			if (helper && compiler.graph.functions.has(helper)) scan(helper.body);
 		}

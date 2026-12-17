@@ -1,5 +1,6 @@
 // SilicTS module constants. Project license not selected.
 import ts from 'typescript';
+import { convert, machineType } from './numeric-rules.mjs';
 
 const K = ts.SyntaxKind;
 function unparen(node) {
@@ -103,6 +104,13 @@ function foldableRead(access) {
 	return !ts.isAssignmentTarget(target) && !ts.isDeleteExpression(target.parent);
 }
 
+function exactRead(compiler, access, value) {
+	if (value === undefined || value instanceof Map || !foldableRead(access)) return false;
+	const stored = value?.primitive ?? (typeof value === 'number' ? 0 : undefined);
+	const type = compiler.machine.report.kinds.get(access);
+	return stored === undefined || type && compiler.machine.kind(type) === stored;
+}
+
 // Work by binding and exact AST read site, never by property symbol alone:
 // shadowed objects and multiple objects of one interface have distinct data.
 // Reject the entire object on escape, even in a function never called.
@@ -145,10 +153,7 @@ function closedReads(compiler, candidates) {
 				access = next;
 				value = value.get(key);
 			}
-			const type = compiler.machine.report.kinds.get(access);
-			const stored = value?.primitive ?? (typeof value === 'number' ? 0 : undefined);
-			if (!foldableRead(access) || (stored !== undefined && (!type || compiler.machine.kind(type) !== stored)))
-				candidates.delete(symbol);
+			if (!exactRead(compiler, access, value)) candidates.delete(symbol);
 			else item.reads.push([access, value]);
 			return;
 		}
@@ -183,6 +188,28 @@ function machineLiterals(compiler) {
 }
 
 // Module data that never escapes does not need mutable startup storage.
+// Only the checked intrinsic is eligible. A failed conversion must execute
+// at its original PC, so prove the value fits before dropping the call.
+function checkedLiteral(machine, call) {
+	const { report, pointer } = machine;
+	if (call.arguments.length !== 1 || report.casts.get(call) !== 'checked') return;
+	const type = report.kinds.get(call), arg = unparen(call.arguments[0]);
+	if (!type || machine.kind(report.conversions.get(call)?.to ?? type) !== machine.kind(type)) return;
+	const kind = machine.kind(type);
+	if (kind === 0 || kind === 9) {
+		if (!numeric(arg)) return;
+		const value = machine.stateLiteral(call.arguments[0]);
+		if (value?.primitive === kind || (!kind && Number.isFinite(value))) return value;
+		return;
+	}
+	// Decimal text can carry all 64 bits. Accept only canonical short
+	// integers here and let the runtime handle every other spelling.
+	const input = numeric(arg) ? report.constant(arg) :
+		ts.isStringLiteral(arg) && /^-?(?:0|[1-9]\d{0,19})$/.test(arg.text) ? { value: BigInt(arg.text) } : undefined;
+	const exact = input && convert(input, type, pointer, 'tryFrom');
+	if (exact) return { primitive: kind, bits: String(BigInt.asUintN(Number(machineType(type, pointer).slice(1)), exact.value)) };
+}
+
 // Walk the actual literal, keeping a separate map for every nested object.
 // Only constant paths are substituted. A computed key, assignment, alias,
 // getter or use of object identity keeps the entire original root.
@@ -198,6 +225,7 @@ function staticData(compiler, node, depth = 0) {
 	}
 	if (value.kind === K.TrueKeyword || value.kind === K.FalseKeyword) return value.kind === K.TrueKeyword;
 	if (value.kind === K.NullKeyword) return null;
+	if (ts.isCallExpression(value)) return checkedLiteral(compiler.machine, value);
 	if (numeric(value)) {
 		const literal = compiler.machine.stateLiteral(node);
 		return typeof literal === 'number' && !Number.isFinite(literal) ? undefined : literal;
@@ -227,15 +255,25 @@ function staticData(compiler, node, depth = 0) {
 
 export function moduleLiterals(compiler) {
 	const { values } = machineLiterals(compiler);
-	const candidates = new Map();
+	const candidates = new Map(), initialized = new Set();
 	const collect = decl => {
 		if (!ts.isIdentifier(decl.name) || !decl.initializer) return false;
 		const name = compiler.resolveSymbol(decl.name);
 		if (name?.declarations?.length !== 1 || compiler.graph.constants.get(name) !== decl) return false;
-		if (values.has(name)) return true;
-		const data = staticData(compiler, decl.initializer);
+		// An annotated binding is a typed value, never an untyped constant.
+		// Forward its exact representation only after initialization and
+		// only across an alias with the same physical kind.
+		const source = moduleReference(compiler, unparen(decl.initializer));
+		const data = values.get(name) ?? (initialized.has(source) ? values.get(source) : staticData(compiler, decl.initializer));
 		if (data === undefined) return false;
 		if (data instanceof Map) candidates.set(name, { decl, fields: data, reads: [] });
+		else if (data?.primitive || typeof data === 'number') {
+			const type = compiler.machine.report.kinds.get(decl.name);
+			if (type && compiler.machine.kind(type) === (data?.primitive ?? 0)) {
+				values.set(name, data);
+				initialized.add(name);
+			}
+		}
 		return true;
 	};
 	// A call before the declaration can invoke a hoisted consumer. Stop at
@@ -249,5 +287,14 @@ export function moduleLiterals(compiler) {
 		}
 	}
 	const { objects, reads } = closedReads(compiler, candidates);
+	// Later module objects can still be removed when every consumer is
+	// proved to run after initialization. Elide the whole immutable chain
+	// together, or keep the original owner and all its aliases.
+	for (const { node, pending, reads: sites } of compiler.machineFields?.literalOwners ?? []) {
+		const data = staticData(compiler, node);
+		if (!(data instanceof Map) || !sites.every(([site, field]) => exactRead(compiler, site, data.get(field.key)))) continue;
+		for (const decl of pending) objects.add(compiler.resolveSymbol(decl.name));
+		for (const [site, field] of sites) reads.set(site, data.get(field.key));
+	}
 	return { values, objects, reads };
 }

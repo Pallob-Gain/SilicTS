@@ -1,5 +1,6 @@
 // SilicTS compile-time sound-subset validation. Project license not selected.
 import ts from 'typescript';
+import { mixedBigIntOrder } from './bigint-comparisons.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { SoundTypes } from './sound-types.mjs';
 import { machineExpressions } from './numeric-expressions.mjs';
@@ -74,6 +75,7 @@ class SoundValidator {
 		this.files = options.sourceFiles ?? program.getSourceFiles();
 		this.diagnostics = []; this.reported = new Set(); this.assignments = new Map(); this.functions = new Map();
 		this.writeTargets = new WeakSet();
+		this.assertedWrites = new WeakMap();
 		this.widenedSelectors = new Set();
 	}
 	error(node, code, message) {
@@ -235,6 +237,7 @@ class SoundValidator {
 			target = target.expression;
 		}
 		if (assertion) {
+			this.assertedWrites.set(unparen(original), target);
 			const value = isWrite(node) && node.left === original && node.operatorToken.kind === ts.SyntaxKind.EqualsToken ? node.right : assertion;
 			const symbol = ts.isIdentifier(target) ? this.types.symbol(target) : this.memberSymbol(target);
 			if (symbol && !this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(value), this.checker.getTypeAtLocation(target)))
@@ -550,6 +553,7 @@ class SoundValidator {
 	}
 	writableType(node) {
 		node=unparen(node);
+		node=this.assertedWrites.get(node) ?? node;
 		if(ts.isIdentifier(node)){const symbol=this.types.symbol(node),declaration=symbol?.valueDeclaration;if(declaration){if(declaration.type)return this.types.type(this.checker.getTypeFromTypeNode(declaration.type));const value=this.types.expression(node);if(this.types.containsNative(value))return value;return this.types.type(this.checker.getTypeOfSymbolAtLocation(symbol,declaration));}}
 		if(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node)){const symbol=this.memberSymbol(node),name=symbol?.name;const field=name && this.types.property(this.types.expression(node.expression),name,node);if(field)return field.write ?? field.value;}
 		return this.typeAt(node);
@@ -576,15 +580,22 @@ class SoundValidator {
 	}
 	checkAssignment(node) {
 		const op = node.operatorToken.kind;
-		if (op === ts.SyntaxKind.AmpersandAmpersandEqualsToken || op === ts.SyntaxKind.BarBarEqualsToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken) {
+		const logical = op === ts.SyntaxKind.AmpersandAmpersandEqualsToken || op === ts.SyntaxKind.BarBarEqualsToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken;
+		// Widening the read view cannot change the variable, array slot or
+		// setter that receives the result. Check the actual store, including
+		// the result of a compound operation, against the original destination.
+		const target = this.assertedWrites.get(unparen(node.left));
+		if (target) this.compare(logical || op === ts.SyntaxKind.EqualsToken ? node.right : node,
+			this.writableType(target), node, 'Write through a type assertion');
+		if (logical) {
 			// The conditional store has the same write contract as '=' even if
 			// the old value is narrowed to a falsy or nullish branch.
-			this.compare(node.right, this.writableType(node.left), node, 'Logical assignment');
+			if (!target) this.compare(node.right, this.writableType(node.left), node, 'Logical assignment');
 		} else if (op === ts.SyntaxKind.EqualsToken) {
 			if (ts.isObjectLiteralExpression(node.left) || ts.isArrayLiteralExpression(node.left)) {
 				if (ts.isArrayLiteralExpression(node.left)) this.checkIteration(node.right, false);
 				this.checkWriteTarget(node.left, this.types.expression(node.right), 'Destructuring assignment');
-			} else {
+			} else if (!target) {
 				const effective = this.types.expression(node.left);
 				this.compare(node.right, this.types.containsNative(effective) ? effective : this.typeAt(node.left), node, 'Assignment');
 			}
@@ -632,6 +643,7 @@ class SoundValidator {
 	}
 	checkNumericOperands(node) {
 		if (this.options.machineReport?.operations?.has(node)) return;
+		if (this.options.machineReport && mixedBigIntOrder(this.checker, node)) return;
 		if (![ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken,ts.SyntaxKind.AmpersandToken,ts.SyntaxKind.BarToken,ts.SyntaxKind.CaretToken,ts.SyntaxKind.LessThanLessThanToken,ts.SyntaxKind.GreaterThanGreaterThanToken,ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(node.operatorToken.kind)) return;
 		const left = this.types.expression(node.left), right = this.types.expression(node.right);
 		if (this.options.machineReport &&
@@ -660,8 +672,15 @@ class SoundValidator {
 			// The numeric pass assigns their inferred machine result.
 			if (!target) return;
 			const signatures = this.checker.getNonNullableType(target).getCallSignatures();
-			if (signatures?.length === 1 && this.checker.getReturnTypeOfSignature(signatures[0]).flags & ts.TypeFlags.Void)
-				return { kind: 'void' };
+			if (signatures.length === 1) {
+				const result = this.checker.getReturnTypeOfSignature(signatures[0]);
+				if (result.flags & ts.TypeFlags.Void) return { kind: 'void' };
+				// A typed arrow field keeps its declared result width. TS can
+				// widen the implementation's integer expression to number.
+				// Call arguments use the instantiated callback contract below.
+				if (!ts.isCallExpression(owner.parent) && signatures[0].declaration?.type && this.types.nativeKind(result))
+					return this.types.type(result);
+			}
 		}
 		if (!owner.type && ts.isCallExpression(owner.parent)) {
 			const call = owner.parent, index = call.arguments.indexOf(owner), declaration = this.checker.getResolvedSignature(call)?.declaration;

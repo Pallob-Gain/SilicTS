@@ -428,14 +428,27 @@ test('math groups follow paired fixtures of the verified description', () => {
 		return [description, firmwareFixedValueFeatures(lowering, description.valueOperations, description.languageFeatures).filter(name => name.startsWith('fixed-no-math'))];
 	};
 	const groups = ['rounding', 'sqrt', 'trig', 'tan', 'log', 'exp', 'parse-int', 'parse-float'];
+	// Imported packages can still request individual VM selectors.
+	for (const [i, op] of [97, 103, 105, 107, 108, 109, 114, 115].entries()) {
+		const flags = firmwareFixedValueFeatures(lowering, [op], []).filter(name => name.startsWith('fixed-no-math'));
+		assert.deepEqual(flags, groups.filter((_, index) => index !== i).map(name => 'fixed-no-math-' + name));
+	}
 	const [none, noneFeatures] = math('n');
 	assert.deepEqual(noneFeatures, ['fixed-no-math']);
 	for (const [label, source, used] of [
-		['abs', 'Math.abs(n)', []], ['floor', 'Math.floor(n)', ['rounding']], ['sqrt', 'Math.sqrt(n)', ['sqrt']],
-		['trig', 'Math.sin(n) + Math.cos(n)', ['trig']], ['log', 'Math.log(n) + Math.exp(n)', ['log', 'exp']],
+		['abs', 'Math.abs(n)', null], ['floor', 'Math.floor(n)', null], ['sqrt', 'Math.sqrt(n)', null],
+		['trig', 'Math.sin(n) + Math.cos(n)', null], ['log', 'Math.log(n) + Math.exp(n)', null],
+		['clz32', 'Math.clz32(u32(n))', []],
 		['parse', "parseInt('7', 10) + parseFloat('1.5')", ['parse-int', 'parse-float']],
 	]) {
 		const [description, features] = math(source);
+		// Machine arithmetic, including native libm calls, uses no Value dispatcher.
+		if (used === null) {
+			assert.deepEqual(features, ['fixed-no-math'], label);
+			assert.throws(() => validateFirmwareFixedValueSymbols(lowering, description,
+				'42000000 t uvm_runtime::values::math'), /Unused fixed value helper/, label);
+			continue;
+		}
 		assert.deepEqual(features, groups.filter(name => !used.includes(name)).map(name => 'fixed-no-math-' + name), label);
 		const linked = ['math', ...used.map(name => 'math_' + name.replace('-', '_'))].map(name => `42000000 t uvm_runtime::values::${name}`).join('\n');
 		const manifest = { ...lowering };

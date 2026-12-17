@@ -167,7 +167,16 @@ export class SoundTypes {
 		const getter = declarations.find(ts.isGetAccessorDeclaration), setter = declarations.find(ts.isSetAccessorDeclaration);
 		let value = this.type(this.checker.getTypeOfPropertyOfType(description.type,name) ?? this.checker.getTypeOfSymbolAtLocation(symbol,at ?? declaration),description.substitutions);
 		if (getter && !getter.type) { const inferred = this.returns(getter, description.substitutions); if (inferred && this.containsNative(inferred)) value = inferred; }
-		else if (declaration && !declaration.type && declaration.initializer) { const inferred = this.expression(declaration.initializer, description.substitutions); if (this.containsNative(inferred)) value = inferred; }
+		else if (declaration && !declaration.type && declaration.initializer) {
+			// The declared field storage survives TS widening of a numeric
+			// initializer. This includes private fields and auto-accessors.
+			const width = ts.isPropertyDeclaration(declaration) && this.machine?.bindings.get(declaration);
+			if (width && width !== 'f64' && value.kind === 'number') value = { kind: 'native', name: width };
+			else {
+				const inferred = this.expression(declaration.initializer, description.substitutions);
+				if (this.containsNative(inferred)) value = inferred;
+			}
+		}
 		return { value,
 			readonly: getter ? !setter : declarations.some(readonly) || !!((symbol.links?.checkFlags ?? symbol.checkFlags) & ts.CheckFlags.Readonly), getter: !!getter,
 			write: setter?.parameters[0] ? this.type(this.checker.getTypeAtLocation(setter.parameters[0]), description.substitutions) : undefined,
@@ -893,7 +902,10 @@ export class SoundTypes {
 		if (source.thisParameter) {
 			if (!target.thisParameter) return 'a receiver requirement cannot be removed';
 			const a = source.thisParameter, b = target.thisParameter;
-			const issue = this.assignable(this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0])), this.type(this.checker.getTypeOfSymbolAtLocation(a, a.valueDeclaration ?? a.declarations[0])), new Set(state));
+			const issue = this.assignable(
+				this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings),
+				this.type(this.checker.getTypeOfSymbolAtLocation(a, a.valueDeclaration ?? a.declarations[0]), sourceBindings),
+				new Set(state));
 			if (issue) return issue;
 		}
 		const retained=(parameter,bindings)=>{ if(parameter.name==='this')return false;const declaration=parameter.valueDeclaration ?? parameter.declarations?.[0];if(!declaration?.dotDotDotToken)return true;const type=this.type(this.checker.getTypeOfSymbolAtLocation(parameter,declaration),bindings);return !(type.kind==='tuple' && !type.items.length); };

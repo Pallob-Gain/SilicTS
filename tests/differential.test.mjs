@@ -115,7 +115,7 @@ async function checkI686(t, dir, input, clang, host, runtime, expected) {
 	}
 }
 
-test('UVM40 differential execution across checked, typed and legacy lowering', { timeout: 420000 }, async t => {
+test('UVM40 differential execution across checked, typed and fixed lowering', { timeout: 420000 }, async t => {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1' || process.env.UVM_REQUIRE_I686 === '1') throw error;
@@ -138,7 +138,7 @@ test('UVM40 differential execution across checked, typed and legacy lowering', {
 	assert.deepEqual(expected.normal.flatMap(frame => frame.logs), [...arithmeticLogs,
 		'dispatch 25 29 3 3', 'finally 37.25', 'resume 37.75', 'read 4']);
 	assert.equal(expected.normal.at(-1).failure.function, 'checked');
-	assert.equal(expected.normal.at(-1).failure.message, 'panic: index 2.0 outside sequence of length 2');
+	assert.equal(expected.normal.at(-1).failure.message, 'panic: index 2 outside sequence of length 2');
 	assert.match(expected.interrupted.at(-1).failure.message, /instruction budget/);
 	assert.deepEqual(observe(runtime, [input, '--unchecked-types']), expected.normal);
 	await t.test('ABI v10 dual dispatch and exact budget charges', () => {
@@ -153,10 +153,9 @@ test('UVM40 differential execution across checked, typed and legacy lowering', {
 			/@uvm_aot_fn_\d+_strict\(|guard_fallback:|call [^\n]*@uvm_aot_(?:enter_strict|try_get_)/);
 		assert.deepEqual(observe(fixed.output), expected.normal);
 	});
-	await t.test('ABI v8 rollback on the identical UVM40 package', async () => {
-		const legacy = await build('legacy', { legacyLowering: true });
-		assert.equal(legacy.manifest.aotAbiVersion, 8);
-		checkDual(legacy.output, expected);
+	await t.test('ABI v8 cannot lower a UVM40 machine-number package', async () => {
+		await assert.rejects(build('legacy', { legacyLowering: true }),
+			/UVM40 machine numbers require typed AOT without --legacy-lowering/);
 	});
 	await t.test('i686 checked, fixed and dual dispatch', t =>
 		checkI686(t, dir, input, clang, manifest.target, runtime, expected));

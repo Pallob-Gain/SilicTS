@@ -121,7 +121,12 @@ export class ComponentTemplates {
 				const forwarded = this.prop(value);
 				const constant = forwarded?.kind === 'scalar' ? forwarded.value : compiler.staticValue(value);
 				if (!scalar(constant)) compiler.fail(value, 'Component props support state handles, state groups and static scalar values only');
-				props.set(name, { kind: 'scalar', value: constant });
+				// Static style evaluation uses the plain scalar. A runtime
+				// read also needs the converted bits of the JSX literal,
+				// including integer digits outside Number's exact range.
+				const initial = typeof constant === 'number' ?
+					forwarded?.initial ?? compiler.machine?.stateLiteral(value) : undefined;
+				props.set(name, { kind: 'scalar', value: constant, initial });
 			}
 		}
 		this.render(declaration, parent, props);
