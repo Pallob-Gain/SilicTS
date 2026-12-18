@@ -243,7 +243,7 @@ fn prove(p: &Program, f: &Function, analysis: &Analysis, pc: usize, key: usize) 
             read.source == dst && matches!(read.tag, 1 | 6..=14)) {
             return None;
         }
-    } else if !analysis.read_checks.contains_key(&(pc + 1))
+    } else if analysis.kinds[dst] != Kind::Bool || !analysis.read_checks.contains_key(&(pc + 1))
         || !matches!(op(pc + 2), Branch { register, .. } if register == dst)
     { return None; }
     if f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize))) { return None; }
@@ -320,8 +320,9 @@ fn enclosing_pass(
 }
 
 pub(super) fn emit(
-    out: &mut String, pc: usize, dst: usize, selector: usize, key: usize, kind: Kind, tag: u32, dense: &Dense,
+    out: &mut String, pc: usize, dst: usize, selector: usize, key: usize, analysis: &Analysis, tag: u32, dense: &Dense,
 ) {
+    let kind = analysis.kinds[key];
     let name = crate::direct_value_name(selector).unwrap();
     let receiver = key - 1;
     let window = dense.can_bypass(pc);
@@ -367,9 +368,20 @@ probe_{pc}:").unwrap();
   br i1 %pin_{pc}, label %pin_table_{pc}, label %lookup_done_{pc}
 pin_table_{pc}:
   %base_{pc} = call ptr @uvm_aot_dense_window(ptr %ctx, i32 {receiver}, i32 {request}, ptr %shape_{pc})
-  %n_{pc} = load i32, ptr %shape_{pc}
-  store i32 %n_{pc}, ptr %dense_len_{pc}
-  store ptr %base_{pc}, ptr %dense_data_{pc}
+  %n_{pc} = load i32, ptr %shape_{pc}").unwrap();
+    // Check the actual stride once. Binary64 can also use general
+    // entries, so freeze the stride only for a fixed primitive lane.
+    let stride = (request != selector).then_some(if word { 16 } else { 24 });
+    if let Some(bytes) = stride {
+        writeln!(out, "  %layout_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
+  %bytes_{pc} = load i32, ptr %layout_{pc}
+  %compact_{pc} = icmp eq i32 %bytes_{pc}, {bytes}
+  %bounded_{pc} = select i1 %compact_{pc}, i32 %n_{pc}, i32 -1
+  store i32 %bounded_{pc}, ptr %dense_len_{pc}").unwrap();
+    } else {
+        writeln!(out, "  store i32 %n_{pc}, ptr %dense_len_{pc}").unwrap();
+    }
+    writeln!(out, "  store ptr %base_{pc}, ptr %dense_data_{pc}
   store i32 1, ptr %dense_pos_{pc}
   br label %lookup_done_{pc}
 dense_{pc}:").unwrap();
@@ -384,12 +396,28 @@ dense_{pc}:").unwrap();
   %advance_{pc} = add i32 %pos_{pc}, %step_{pc}
   store i32 %advance_{pc}, ptr %dense_pos_{pc}").unwrap();
     }
-    let extra = if selector == 161 {
-        writeln!(out, "  br i1 %hit_{pc}, label %dense_number_{pc}, label %lookup_done_{pc}
-dense_number_{pc}:
-  %stride_ptr_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
-  %stride_{pc} = load i32, ptr %stride_ptr_{pc}
-  %offset_{pc} = mul i32 %pos_{pc}, %stride_{pc}
+    // An admitted window only produces exact hits or optional misses.
+    // Publish directly to the native register. Retain the full status
+    // path for the first checked lookup and every general fallback.
+    let destination = dst & !uvm_runtime::aot::GC_FRESH;
+    let next = pc + 1;
+    if selector == 161 {
+        debug_assert!(analysis.optional_reads.contains_key(&pc));
+        writeln!(out, "  br i1 %hit_{pc}, label %dense_number_{pc}, label %dense_miss_{pc}
+dense_miss_{pc}:
+  store i32 {}, ptr %optional_status
+  store i1 false, ptr %dirty_{destination}
+  br label %pc_{next}
+dense_number_{pc}:", uvm_runtime::aot::SCALAR_NULLISH).unwrap();
+        let stride = match stride {
+            Some(bytes) => bytes.to_string(),
+            None => {
+                writeln!(out, "  %stride_ptr_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
+  %stride_{pc} = load i32, ptr %stride_ptr_{pc}").unwrap();
+                format!("%stride_{pc}")
+            }
+        };
+        writeln!(out, "  %offset_{pc} = mul i32 %pos_{pc}, {stride}
   %table_data_{pc} = load ptr, ptr %dense_data_{pc}
   %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}").unwrap();
         if word {
@@ -398,14 +426,15 @@ dense_number_{pc}:
         } else {
             writeln!(out, "  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2").unwrap();
         }
-        writeln!(out, "  store i64 %payload_{pc}, ptr %produced_bits
-  br label %lookup_done_{pc}").unwrap();
-        format!("[{}, %dense_{pc}], [0, %dense_number_{pc}]", uvm_runtime::aot::SCALAR_NULLISH)
+        super::store_bits(out, destination, analysis.kinds[destination],
+            &format!("%payload_{pc}"), &format!("dense_result_{pc}"));
+        out.push_str("  store i32 0, ptr %optional_status\n");
     } else {
-        writeln!(out, "  %present_{pc} = zext i1 %hit_{pc} to i64
-  store i64 %present_{pc}, ptr %produced_bits
-  br label %lookup_done_{pc}").unwrap();
-        format!("[0, %dense_{pc}]")
-    };
-    writeln!(out, "lookup_done_{pc}:\n  %producer_{pc} = phi i32 [%probe_status_{pc}, %probe_{pc}], [0, %pin_table_{pc}], {extra}").unwrap();
+        debug_assert_eq!(analysis.kinds[destination], Kind::Bool);
+        writeln!(out, "  store i1 %hit_{pc}, ptr %r{destination}").unwrap();
+    }
+    writeln!(out, "  store i1 false, ptr %dirty_{destination}
+  br label %pc_{next}
+lookup_done_{pc}:
+  %producer_{pc} = phi i32 [%probe_status_{pc}, %probe_{pc}], [0, %pin_table_{pc}]").unwrap();
 }

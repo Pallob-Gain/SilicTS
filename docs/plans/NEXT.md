@@ -113,16 +113,39 @@ before resuming. Uncommitted edits may be the latest work.
   After that, rejected raw flags and checked forged typed flags on
   the host. Both `insertion_owner_hint` and `gc_operand_rejects` passed
   in `out/n1/ng7flag.log`.
-- [ ] **Resume here.** Session 51 is the extended-only comparison
-  for these two changes. Check `out/n1/ng51.json`, its logs and
-  `out/waves/native-integration-51/verify` before doing anything on
-  COM46. Check the two flags and inlining in the linked image. Compare
-  against [session 50](native-integration-results.md#ng7-cycle-targets-on-a9ce86673)
-  and the paired control. Do not assume any target passed.
-- [ ] For Map/Set iteration inspect `aot/src/scalar/cursor_words.rs`
-  and the acquisition cost per pass. Compare changing keys and sizes,
-  exhausted hints and widened tables. The 256-entry Set for-of timing
-  rose 0.069 µs against session 49 even as the extended suite improved.
+- [x] [Session 51](native-integration-results.md#extended-on-b8a857b7b)
+  verified `b8a857b7b` on COM46. Display restored and verified. No job
+  running. Preserve `out/n1/ng51.json`, logs and
+  `out/waves/native-integration-51/verify`. The 256-entry Map insertion
+  now passes. Three latest case results meet 15 NG7 limits across two
+  different pins. This is not an integrated pass.
+- [x] Inspected the session 51 ELF. Rounding capacities 1–8 used a
+  general bit count on Xtensa. Simplified the first four cases, kept
+  the multiple-of-eight rule beyond four, and split the no-growth
+  check from the shared growth update in `runtime/src/collections.rs`.
+  The original pressure, exact retry and IDF reserve rules remain.
+  All 66 focused runtime tests passed in `out/n1/ng7capacity-rust.log`,
+  including comparison with the original rule for lengths 0–65,536.
+- [x] The linked session 50 loop stored and reloaded the cursor count
+  on every row. `aot/src/scalar/cursor_words.rs` now keeps that counter
+  private and distinguishes exhaustion from initial acquisition.
+  `aot/src/scalar/lookup.rs` checks primitive stride once, then sends
+  dense hits, misses and membership directly to native results.
+  The 16 LLVM collection tests in `tests/collection-dense-aot.test.mjs`
+  passed with rebuilt release tools (`out/n1/ng7lanes-*.log`), including
+  a u64 lookup and two consecutive traversals. This host build preceded
+  the capacity-only follow-up, which was tested separately above.
+- [ ] **Resume here.** Session 52 combines those changes on the
+  extended suite. Check `out/n1/ng52.json`, its logs and
+  `out/waves/native-integration-52/verify` before any new board job.
+  Compare Set.add at 8 and 256 keys, Map.get, membership and for-of
+  against sessions 50 and 51. Check Display restoration. The Set
+  result register can still own the prior Map at first use. Keep the
+  first receiver assignment. Do not infer an integrated pass.
+- [ ] For iteration inspect the per-pass overhead of creating and
+  exhausting the iterator. Compare changing keys and sizes, exhausted
+  hints and widened tables. Keep the GC check, position, polling and
+  accounting on the original edges.
 - [ ] In `aot/src/seq.rs` and `aot/src/seq/fused_exit.rs` inspect
   array-map, indexing, writes and for-of. The main image acquired two
   lane windows for the array-map transform after the first checked

@@ -2,6 +2,41 @@
 
 # Native integration on the ES3C28P
 
+## Extended on b8a857b7b
+
+Session 51 used `out/n1/ng51.json` on the ES3C28P at 240 MHz. Replaying
+`out/waves/native-integration-51/verify` verified pins, capture hashes,
+paired binary identities, order, comparison and Display restoration.
+Historical drift was 1.000819 (one JSON parse flag) and repeat drift
+was 0.998349. Both passed. There were no candidate first-use or
+steady-state flags against the paired `1dec344fc` control. The extended
+round took 73.534 ms against 96.883 ms. The geometric mean ratio was
+0.378949. The analysis returned 1 because only two of its 23 limits
+passed, Map insertion and Map keys next at 256. This run did not
+measure the main suite, async suite, peak RAM or stack.
+
+| Extended operation | Session 50 µs | Session 51 µs | Paired control µs | Cycles | NG7 limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Map set, 8 | 19.0625 | 19.625 | 26.0625 | 4710 | 1620 |
+| Set add, 8 | 8 | 10.25 | 16.0625 | 2460 | 1340 |
+| Map set, 256 | 1.926 | 1.736 | 11.594 | 416.64 | 450 |
+| Set add, 256 | 1.6505 | 1.535 | 8.088 | 368.4 | 350 |
+| Map get, 256 | 0.375 | 0.377 | 1.035 | 90.48 | 50.25 |
+| Map has, 256 | 0.2185 | 0.2215 | 0.959 | 53.16 | 40.75 |
+| Set has, 256 | 0.2275 | 0.2255 | 0.979 | 54.12 | 43.25 |
+| Map for-of, 256 | 0.487 | 0.474 | 2.738 | 113.76 | 25 |
+| Set for-of, 256 | 0.393 | 0.366 | 2.406 | 87.84 | 15 |
+| Map keys next, 256 | 0.307 | 0.309 | 2.703 | 74.16 | 100 |
+
+Session 50 is a separate run. The eight-key Set slowdown warrants
+investigation even with a faster overall suite. Its p10–p90 interval
+moved from 7.5625–8.625 to 10.0625–11.6875 µs. The fixed IR at PC 42
+uses the equal-owner flag for Map. Set at PC 79 must assign the
+previously different result owner on entry. The ELF no longer contains
+`Table::insert_reserved_i32` as a separate function. The capacity charge
+remains shared. Extended firmware grew 192 bytes to 706,768. Display
+stayed at 1,667,856. Both had zero external asset bytes.
+
 ## Main and extended on a9ce86673
 
 Session `out/waves/native-integration-50/verify` used `out/n1/ng50.json`

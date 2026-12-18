@@ -260,7 +260,10 @@ SameValueZero equality, including across different integer widths.
   extra work is scalar, the source, receiver and result survive, and
   no release, mutation, reentry or alternative entry can intervene.
   Reset the window on the enclosing exit. Binary64 positions still
-  reset on each inner exit.
+  reset on each inner exit. For primitive Map values, check the
+  returned stride at acquisition. Use 16 or 24 only on a match.
+  A dense hit can deliver bits directly to the private native result.
+  A miss must still set the optional status and select the missing arm.
 * `uvm_aot_map_set_i32(ctx, dst, source, key, value, hint)` and
   `uvm_aot_set_add_i32(ctx, dst, source, key, hint)` consume the exact
   32-bit words for proven i32 arguments. The receiver remains in its
@@ -310,6 +313,10 @@ SameValueZero equality, including across different integer widths.
   the source until the ordinary exhaustion operation. No mutation,
   callback, release or suspension may intervene. Each iteration still
   visits the original poll and charges the original executed instructions.
+  Copy the acquisition count out of the shared output word immediately.
+  The private countdown uses −1 for an unacquired iterator, positive
+  counts for live rows and zero for ordinary exhaustion. At zero the
+  original cursor operation runs without probing the same window again.
 
 * `uvm_aot_cursor_window(ctx, slots, count)` takes the cursor slot in
   bits 15–0 and the destination slot in bits 31–16. On the first

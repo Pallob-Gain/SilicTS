@@ -4117,7 +4117,8 @@ pub(super) fn emit(
     }
     // Index, property and call results are consumed immediately. All three
     // can use the same scratch slot, even on the slow path through a getter.
-    let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
+    let mut scalar_output = !reduction_windows.is_empty()
+        || analysis.property_reads.iter().any(|&read| read)
         || single && function.blocks.iter().any(|block| function.clock_binding(block.operation).is_some())
         || function.blocks.iter().any(|block| match block.operation {
             Operation::Value { opcode: 54, a, b, .. } =>
@@ -4845,7 +4846,7 @@ class_ready_{pc}:
                     } else if let Some(read) = indexed_read {
                         read.emit(out, pc, a, tag, gc_hint, &format!("producer_{pc}"));
                     } else if let Some(&key) = number_keys.get(&pc) {
-                        lookup::emit(out, pc, gc_slot, b, key, analysis.kinds[key], tag, &dense_lookups);
+                        lookup::emit(out, pc, gc_slot, b, key, analysis, tag, &dense_lookups);
                     } else if public_windows.emit(out, pc, gc_slot, c, tag) {
                         // The original producer status and optional branch follow.
                     } else if let Some(name) = direct_read {

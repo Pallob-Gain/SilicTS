@@ -191,9 +191,16 @@ fn slot(key: &Value, mask: usize) -> usize {
     };
     bucket(word, mask)
 }
-// Called only when at least one new slot is required.
+// Only the first four slots need special handling. General bit counting
+// for next_power_of_two costs dozens of instructions on Xtensa.
+#[inline]
 fn entry_capacity(len: usize) -> usize {
-    if len <= 8 { len.next_power_of_two() } else { (len + 7) & !7 }
+    match len {
+        0 | 1 => 1,
+        2 => 2,
+        3 | 4 => 4,
+        _ => (len + 7) & !7,
+    }
 }
 
 impl Table {
@@ -415,14 +422,23 @@ impl Table {
 
     // Most appends need no new logical row charge. Still check current
     // pressure, including external owners, before publishing the word.
-    #[inline]
+    #[inline(always)]
     fn charge_append(
         registry: &values::Registry, used: usize, len: usize, physical: usize, spare: &mut u16,
     ) -> Option<usize> {
         let old = physical - usize::from(*spare);
         if len < old { return registry.charge_reserved_row(used, 0).then_some(0); }
-        // An exact retry can leave a non-geometric physical capacity.
-        let charged = entry_capacity(len + 1);
+        debug_assert_eq!(len, old);
+        Self::extend_charge(registry, used, old, physical, spare)
+    }
+
+    // Share the less frequent charge update across both layouts. An
+    // exact retry can leave a non-geometric physical capacity.
+    #[inline(never)]
+    fn extend_charge(
+        registry: &values::Registry, used: usize, old: usize, physical: usize, spare: &mut u16,
+    ) -> Option<usize> {
+        let charged = entry_capacity(old + 1);
         if charged > physical { return None; }
         let growth = (charged - old) * std::mem::size_of::<Entry>();
         if !registry.charge_reserved_row(used, growth) { return None; }
@@ -2615,6 +2631,14 @@ mod tests {
             for id in 0..view.entries.len() {
                 assert_eq!(view.find(&view.entries.read(id, true)), Some(id));
             }
+        }
+    }
+
+    #[test]
+    fn row_charge_matches_the_original_capacity_for_every_table_size() {
+        for len in 0..=MAX_ENTRIES {
+            let expected = if len <= 8 { len.next_power_of_two() } else { len.div_ceil(8) * 8 };
+            assert_eq!(entry_capacity(len), expected, "length {len}");
         }
     }
 

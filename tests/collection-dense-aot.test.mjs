@@ -88,6 +88,26 @@ test('integer lookup windows survive pure outer passes and reopen after a mutati
 		}
 	}));
 
+test('pinned lookups preserve wide payloads, missing keys and each new traversal', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function sum(n: i32) {
+		const m = new Map<i32, u64>();
+		m.set(0, u64(7));
+		m.set(1, u64('9007199254740993'));
+		let total: u64 = 0;
+		for (let i = 0; i < n; i++) total += m.get(i) ?? 1;
+		for (let pass = 0; pass < 2; pass++) {
+			for (const item of m.values()) total += item;
+		}
+		return total;
+	}
+	console.log(sum(0), sum(3));
+	`, ['18014398509482000 27021597764223001'], ir => {
+		assert.match(ir, /%offset_\d+ = mul i32 %pos_\d+, 24/);
+		assert.match(ir, /%payload_\d+ = load i64, ptr %address_/);
+	}));
+
 test('direct reads pin dense keys for just one stable pass, then recheck after mutations', {
 	timeout: 360000,
 }, t => compareTyped(t, `
@@ -125,6 +145,10 @@ test('direct reads pin dense keys for just one stable pass, then recheck after m
 	`, ['76', '0', '40', '0'], ir => {
 		assert.equal(ir.match(/call ptr @uvm_aot_dense_window\(/g)?.length, 3);
 		assert.match(ir, /%word_\d+ = load i32, ptr %address_\d+/);
+		assert.match(ir, /%compact_\d+ = icmp eq i32 %bytes_\d+, 16/);
+		assert.match(ir, /%offset_\d+ = mul i32 %pos_\d+, 16/);
+		assert.doesNotMatch(ir, /store i64 %(?:payload|present)_\d+, ptr %produced_bits/);
+		assert.match(ir, /store i1 %hit_\d+, ptr %r\d+/);
 		assert.match(ir, /%needs_receiver_\d+ = icmp eq/);
 		assert.match(ir, /call i32 @uvm_aot_map_get_word\(/);
 		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 65536\)/);
@@ -231,6 +255,8 @@ test('fresh word reductions use current ordered rows and preserve wraparound', {
 	`, ['0', '17', '-2147483635'], ir => {
 		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
 		assert.match(ir, /%cw_\d+_0 = load i32/);
+		assert.match(ir, /%cw_span_\d+ = load i32, ptr %produced_bits/);
+		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\([^\n]+ptr %cw_left_/);
 	}));
 
 test('weighted numeric reductions retain exact literals, wraparound and f32 rounding', {
@@ -328,6 +354,8 @@ test('private table parameters use native rows only across closed, unmodified ca
 	`, ['22 10 1 10', '12'], ir => {
 		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
 		assert.match(ir, /%cw_\d+_0 = load i32/);
+		assert.match(ir, /%cw_span_\d+ = load i32, ptr %produced_bits/);
+		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\([^\n]+ptr %cw_left_/);
 		assert.match(ir, /%cw_\d+_1 = load i32/);
 	}));
 

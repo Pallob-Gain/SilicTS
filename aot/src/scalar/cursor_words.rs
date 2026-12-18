@@ -201,16 +201,18 @@ fn prove(program: &Program, f: &Function, a: &Analysis, sites: &[Option<usize>],
 
 impl Window {
     pub(super) fn entry(&self, out: &mut String, pc: usize) {
+        // Keep the countdown private to SSA. -1 is a new cursor, zero is
+        // a previously acquired window awaiting ordinary exhaustion.
         writeln!(out, "  %cw_left_{pc} = alloca i32
   %cw_row_{pc} = alloca ptr
-  store i32 0, ptr %cw_left_{pc}").unwrap();
+  store i32 -1, ptr %cw_left_{pc}").unwrap();
     }
 
     // Once acquired, the poll is the only possible interruption. Skip
     // materializing the accumulator for a managed step until exhaustion.
     pub(super) fn resume(&self, out: &mut String, pc: usize) {
         writeln!(out, "  %cw_remaining_{pc} = load i32, ptr %cw_left_{pc}
-  %cw_empty_{pc} = icmp eq i32 %cw_remaining_{pc}, 0
+  %cw_empty_{pc} = icmp sle i32 %cw_remaining_{pc}, 0
   br i1 %cw_empty_{pc}, label %cw_acquire_{pc}, label %cw_step_{pc}
 cw_acquire_{pc}:").unwrap();
     }
@@ -220,7 +222,15 @@ cw_acquire_{pc}:").unwrap();
         let lane = (self.flags >> 8) as u8;
         let ty = super::machine_plan::kind(lane).llvm();
         let (row, column) = if matches!(lane, 0 | 7 | 8) { (24, 8) } else { (16, 4) };
-        writeln!(out, "  %cw_ptr_{pc} = call ptr @uvm_aot_cursor_words(ptr %ctx, i32 {}, i64 {}, ptr %cw_left_{pc})
+        // The helper writes into shared producer scratch only at acquisition.
+        // At zero, the cursor already advanced. Run the ordinary exhaustion
+        // operation and its GC check without a second speculative probe.
+        writeln!(out, "  %cw_fresh_{pc} = icmp eq i32 %cw_remaining_{pc}, -1
+  br i1 %cw_fresh_{pc}, label %cw_probe_{pc}, label %cw_normal_{pc}
+cw_probe_{pc}:
+  %cw_ptr_{pc} = call ptr @uvm_aot_cursor_words(ptr %ctx, i32 {}, i64 {}, ptr %produced_bits)
+  %cw_span_{pc} = load i32, ptr %produced_bits
+  store i32 %cw_span_{pc}, ptr %cw_left_{pc}
   %cw_ready_{pc} = icmp ne ptr %cw_ptr_{pc}, null
   store ptr %cw_ptr_{pc}, ptr %cw_row_{pc}
   br i1 %cw_ready_{pc}, label %cw_step_{pc}, label %cw_normal_{pc}
@@ -262,6 +272,7 @@ cw_step_{pc}:
   %cw_charge_{pc} = add i32 %cw_count_{pc}, {}
   store i32 %cw_charge_{pc}, ptr %pending
   br label %pc_{}
-cw_normal_{pc}:", self.arithmetic.len() + 2, self.cost, pc - 1).unwrap();
+cw_normal_{pc}:
+  store i32 -1, ptr %cw_left_{pc}", self.arithmetic.len() + 2, self.cost, pc - 1).unwrap();
     }
 }
