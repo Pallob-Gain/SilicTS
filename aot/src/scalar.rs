@@ -7239,6 +7239,18 @@ mod tests {
             stage.skip_repeat(&mut code, 3, "pc_4", false);
             assert!(code.contains("label %pc_4, label %stage_3"));
 
+            // A shared result slot (e.g. after Set construction) differs
+            // on entry. Keep both first copies, then reuse both owners.
+            p.functions[0].blocks[0].operation = op(3, 2, 8, 0);
+            let shared = plan(&p);
+            assert!(!shared.redundant(2));
+            code.clear();
+            shared.skip_repeat(&mut code, 2, "pc_3", false);
+            shared.skip_repeat(&mut code, 3, "pc_4", false);
+            assert!(code.contains("label %pc_3, label %stage_2"));
+            assert!(code.contains("label %pc_4, label %stage_3"));
+            p.functions[0].blocks[0].operation = op(3, 2, 0, 0);
+
             // A separate mutation receiver must kill both copy facts.
             p.functions[0].blocks[4].operation = op(55, 2, selector, (count << 16) | 6);
             let other = plan(&p);

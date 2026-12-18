@@ -192,7 +192,7 @@ fn intersect(old: &mut [usize], other: &[usize]) -> bool {
 /// a back edge alone cannot eliminate the first quota-bearing copy.
 fn available_copies(
     p: &Program, f: &Function, analysis: &Analysis,
-    writes_at: &[BTreeSet<usize>],
+    writes_at: &mut [BTreeSet<usize>],
 ) -> BTreeSet<usize> {
     use crate::values::successors;
     use std::collections::VecDeque;
@@ -320,6 +320,18 @@ fn available_copies(
         if let Some((slot, id)) = copies[pc].or(result) { labels[slot] = source(&labels, id); }
         successors(f, pc, |next| merge(next, &labels));
     }
+    // A successful Map.set/Set.add can write back through a temporary
+    // copied from the destination. If those two registers already agree
+    // on every incoming edge, the write preserves *all* their aliases.
+    // Mark only after convergence so exhausting the proof budget, an
+    // alternative predecessor or a catch edge can never leave a stale
+    // staging fact. The mutation itself is never a redundant instruction.
+    for (pc, block) in f.blocks.iter().enumerate() {
+        if block.catch.is_some() || !before[pc].is_empty() { continue; }
+        let Operation::Value { opcode: 55, b: 162 | 168, .. } = block.operation else { continue };
+        let (Some((slot, first, 1)), Some(labels)) = (transfers[pc], &entry[pc]) else { continue };
+        if labels[slot] == labels[first] { writes_at[slot].remove(&pc); }
+    }
     redundant
 }
 
@@ -397,7 +409,7 @@ impl Staged {
                 dead &= dead - 1;
             }
         }
-        staged.redundant = available_copies(p, f, analysis, &writes_at);
+        staged.redundant = available_copies(p, f, analysis, &mut writes_at);
         // Dynamic loop flags live on the native stack for one invocation.
         // They cannot describe a frame that returned to the scheduler.
         if f.is_async || f.is_generator || analysis.suspends || !f.suspensions.is_empty() {
@@ -456,17 +468,7 @@ impl Staged {
                     repeat = true;
                     continue;
                 }
-                // Map.set and Set.add return the receiver itself. A write
-                // back to the other half of this known-equal pair preserves
-                // identity. This only removes a repeated MOVE, never a
-                // mutation. A release or catch binding still kills the pair.
-                let preserves_receiver = match (tracked, f.blocks[at].operation) {
-                    ([Some(slot), Some(owner), None], Value { opcode: 55, a, b: 162 | 168, c }) =>
-                        a == owner && c & 0xffff == slot && f.blocks[at].catch.is_none(),
-                    _ => false,
-                };
-                if roots().any(|r| incoming[r].contains(&at)
-                    || (!preserves_receiver && writes_at[r].contains(&at))) {
+                if roots().any(|r| writes_at[r].contains(&at) || incoming[r].contains(&at)) {
                     // A staged writer may skip its copy entirely. In that
                     // case the consumer still owns the correct value. A
                     // release or catch binding always runs before the skip.

@@ -2,6 +2,46 @@
 
 # Native integration on the ES3C28P
 
+## Reserved integer rows on 1e3625297
+
+The ES3C28P at 240 MHz ran only the extended suite on COM46. The
+control was `1dec344fc`. Session `out/waves/native-integration-49/verify`
+used `out/n1/ng49.json` and the same 23 timing requirements as session
+48. A read-only replay verified the configuration hash, pins, binary
+identities, capture hashes, A–B–B–A order, suite ratio and Display
+restore. Historical and repeat drift ratios passed at 1.000347 and
+1.000172. Both controls flagged the 1024-byte general JSON parse.
+
+| Median µs per operation | Control this session | Prior candidate (48) | Candidate (49) |
+| --- | ---: | ---: | ---: |
+| Map set, 8 | 26.1875 | 23.500 | 21.750 |
+| Set add, 8 | 16.125 | 11.375 | 10.875 |
+| Map get, 8 | 1.370 | 0.739 | 0.406 |
+| Map has, 8 | 1.107 | 0.376 | 0.2425 |
+| Set has, 8 | 1.1255 | 0.3665 | 0.2465 |
+| Map set, 256 | 11.570 | 5.141 | 4.311 |
+| Set add, 256 | 8.068 | 2.510 | 1.6895 |
+| Map get, 256 | 1.036 | 0.374 | 0.383 |
+| Map has, 256 | 0.959 | 0.2235 | 0.232 |
+| Set has, 256 | 0.979 | 0.227 | 0.2395 |
+| Map for-of, 256 | 2.741 | 0.463 | 0.459 |
+| Set for-of, 256 | 2.405 | 0.328 | 0.324 |
+| Map keys next, 256 | 2.699 | 0.297 | 0.299 |
+
+Compare the candidate with the same-session control for acceptance.
+Session 48 is a separate run for context. The 256-key lookup cases rose
+by 0.0085–0.0125 µs relative to that earlier candidate. The suite ratio
+against control was 0.404622, with no candidate flags on first use or
+steady runs. Round times were 96.8565 ms for control and 74.2925 ms
+for the candidate (76.106 ms in session 48).
+
+Only the 256-key projection met its absolute target, at 71.76 cycles
+against 100. Analysis exited 1 for the remaining 22 gates. The extended
+firmware was 705,616 bytes (+1,552), with zero external assets. This
+run did not sample peak RAM, run main or measure the later receiver
+alias change. The original generated IR resets the three lookup windows
+at outer exits 142, 209 and 276, but retained copies at 34 and 39.
+
 ## First cursor projection on 3ad9b0f91
 
 The ES3C28P ran the extended suite at 240 MHz on COM46. Session

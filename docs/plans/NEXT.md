@@ -65,14 +65,27 @@ before resuming. Uncommitted edits may be the latest work.
   Set `UVM_REQUIRE_LLVM=1` and `UVM_TEST_AOT_NO_BUILD=1` for
   `node --test tests/collection-dense-aot.test.mjs` in that shell.
   Keep these settings out of firmware builds.
-- [ ] **Resume here.** Check `out/n1/ng49-{build,capture,analyze}.log`
-  and `out/waves/native-integration-49/verify/session.json` before
-  starting or repeating any hardware work. Use only the board kit and
-  the verified ES3C28P on COM46. Never interrupt a session or change its
-  pins. If not started, use the same extended gates and control as
-  `out/n1/ng48.json` with a fresh candidate and session. Confirm Display
-  restoration, drift and output hashes, then compare short and long
-  Map and Set timings and image sizes. Preserve the raw evidence.
+- [x] Session 49 on `1e3625297` finished. Display restored and COM46
+  identity confirmed. Both drift checks passed, no candidate timing
+  flags. Only 1/23 gates met. The extended round took 74.2925 ms vs
+  96.8565 ms control. Keep `out/n1/ng49.json` and
+  `out/waves/native-integration-49/verify` unchanged.
+- [x] Post-session compiler change. The extended benchmark shares its
+  result slot with earlier Set construction. After convergence in
+  `aot/src/scalar/refs.rs`, suppress invalidation only on proven
+  identity-preserving mutations without a release or handler. The 20
+  borrowed-owner tests and four LLVM parity cases passed. Re-emitting
+  the unchanged session 49 package to `out/n1/ng7shared.ll` now shows
+  guards at PCs 34 and 39 and still performs the mutation at 42.
+  No board timings are attributed to this follow-up.
+- [ ] **Resume here.** See [session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297).
+  Focus next on reducing the first-row and small-table cost, then
+  measure the receiver change alongside the next NG7 changes. The
+  storage check in `runtime/src/collections/growth.rs` and physical
+  reservation are outside the repeat optimization. Separate those
+  costs before attributing the remaining gap. No evidence justifies
+  changing the IDF allocator, omitting heap headroom or charging a
+  speculative capacity. Test a changing shape and an exhausted hint.
 - [ ] Audit remaining NG7 work against the [roadmap](roadmap.md) and
   [cycle targets](native-integration-results.md#outstanding-cycle-targets-on-225600929).
   Check array indexing, mapping, mixed/reference loops, callbacks and
