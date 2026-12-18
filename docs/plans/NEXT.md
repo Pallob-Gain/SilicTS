@@ -18,8 +18,8 @@ step, record the paths, command, result and next action here. If a run
 stops, check `git status -sb`, `git log -5 --oneline`, and `git diff`
 before resuming. Uncommitted edits may be the latest work.
 
-- [x] Starting point verified. Local `dev`, local `dev_pending` and
-  published `dev_pending` share `7c6d22a45`. GitHub `dev` is older.
+- [x] At the start of this batch, local `dev` and both copies of
+  `dev_pending` matched `7c6d22a45`. Later commits are local to `dev_pending`.
   Work on `dev_pending` in the SilicTS checkout. Commit locally by path
   only, without AI attribution. Leave `dev` and the remotes alone.
   Pre-existing edits to `.gitignore`, `examples/packed-memory/main.ts`,
@@ -78,19 +78,35 @@ before resuming. Uncommitted edits may be the latest work.
   the unchanged session 49 package to `out/n1/ng7shared.ll` now shows
   guards at PCs 34 and 39 and still performs the mutation at 42.
   No board timings are attributed to this follow-up.
-- [ ] **Resume here.** See [session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297).
-  Focus next on reducing the first-row and small-table cost, then
-  measure the receiver change alongside the next NG7 changes. The
-  storage check in `runtime/src/collections/growth.rs` and physical
-  reservation are outside the repeat optimization. Separate those
-  costs before attributing the remaining gap. No evidence justifies
-  changing the IDF allocator, omitting heap headroom or charging a
-  speculative capacity. Test a changing shape and an exhausted hint.
+- [x] Direct first-row path for fresh key 0. The post-session receiver
+  change is `2816925ec`. The follow-up shares the quota and allocation
+  path between native and generic insertion in `runtime/src/collections.rs`
+  and `runtime/src/execution.rs`. Fresh native inserts no longer build
+  temporary argument Values. Clear retains sequence identity. A failed
+  charge leaves the destination and table unchanged. Passed 65 focused
+  runtime tests (add `first_word` to the filters above) and five rebuilt
+  LLVM cases for signed and wide payloads, widening, mutation and nested
+  reads. Logs are `out/n1/ng7first-{rust,build,llvm}.log`.
+- [ ] **Resume here.** The last physical measurements are [session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297).
+  Both follow-ups are host-verified only. Pin the new HEAD on
+  `dev_pending` for the next hardware comparison. The last measured
+  candidate still took 21.75 µs for small Map insertion and 10.875 µs
+  for small Set insertion per key. Separate physical reserve costs in
+  `runtime/src/collections/growth.rs` from steady insertion and probe
+  work. Preserve allocator headroom, exact retry, and the original
+  logical growth schedule. Check a changing shape and an exhausted hint.
 - [ ] Audit remaining NG7 work against the [roadmap](roadmap.md) and
   [cycle targets](native-integration-results.md#outstanding-cycle-targets-on-225600929).
-  Check array indexing, mapping, mixed/reference loops, callbacks and
-  changing-input workloads. Record RAM separately. Keep checked behavior
-  when proof is incomplete. Save full `npm test` and
+  In `aot/src/seq.rs` inspect list indexing, writes, for-of and paired
+  transform windows for `examples/benchmark/main.ts`. The earlier main
+  image acquired two lane windows for array-map after its first checked
+  step. Check mixed/reference loops, callbacks and changing-input workloads.
+  Keep checked behavior when proof is incomplete.
+- [ ] Use `tools/board-kit.mjs` only with the verified ES3C28P on COM46.
+  Leave existing evidence and locks alone. Use a new configuration and
+  output directory, selecting gates for every measured suite before
+  sealing, then run plan, build, run and analyze. Confirm Display restore
+  and record RAM separately. Reserve full `npm test` and
   `cargo test --workspace` for the final integrated stage.
 
 ### Deferred work after NG7

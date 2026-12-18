@@ -2198,14 +2198,18 @@ impl Machine<'_> {
         let mut cached = self.retained_storage;
         let result = self.native.values.table_set_budgeted(table, key, item,
             |growth| Self::collection_budget(self.native, active, &mut cached, growth),
-            || {
-                if hint & 0x10000 == 0 { return hint; }
-                match self.registers.get(hint & 0xffff).and_then(Option::as_ref) {
-                    Some(Value::Primitive(5 | 6, bits)) if bits.0 <= i32::MAX as u64 => bits.0 as usize,
-                    _ => 0,
-                }
-            });
+            || self.table_hint(hint));
         (result, cached)
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    fn table_hint(&self, hint: usize) -> usize {
+        if hint & 0x10000 == 0 { return hint; }
+        match self.registers.get(hint & 0xffff).and_then(Option::as_ref) {
+            Some(Value::Primitive(5 | 6, bits)) if bits.0 <= i32::MAX as u64 => bits.0 as usize,
+            _ => 0,
+        }
     }
 
     // The verified opcode selects the receiver and arguments at compile time.
@@ -2282,6 +2286,36 @@ impl Machine<'_> {
         }
     }
 
+    // First i32 insertion can bypass both transient Value arguments
+    // and the generic probe. A cleared table may have a live iterator
+    // waiting on its next sequence number. Only a fresh table qualifies.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    fn first_i32_row(
+        &mut self, dst: usize, source: usize, item: u32, hint: usize, is_set: bool,
+    ) -> Option<Result<()>> {
+        let receiver = self.registers.get(source)?.as_ref()?;
+        let previous = self.registers.get(dst)?.as_ref();
+        let table = match (is_set, receiver) {
+            (false, Value::Map(t)) | (true, Value::Set(t)) => t,
+            _ => return None,
+        };
+        if !table.borrow().fresh() { return None; }
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let mut cached = self.retained_storage;
+        let result = self.native.values.start_compact_table(
+            table, 6, if is_set { 0 } else { 6 }, if is_set { 0 } else { item },
+            |growth| Self::collection_budget(self.native, active, &mut cached, growth),
+            || self.table_hint(hint),
+        );
+        self.retained_storage = cached;
+        if result.is_err() { return Some(result); }
+        match (receiver, previous) {
+            (Value::Map(a), Some(Value::Map(b))) | (Value::Set(a), Some(Value::Set(b)))
+                if Rc::ptr_eq(a, b) => Some(Ok(())),
+            _ => Some(self.assign(dst, receiver.clone())),
+        }
+    }
+
     // Both arguments are private, single-use i32 temporaries in the
     // verified function. No register spill or dynamic conversion is needed.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
@@ -2319,6 +2353,14 @@ impl Machine<'_> {
     fn insert_i32_checked<const OP: usize>(
         &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
     ) -> i32 {
+        if key == 0 {
+            if let Some(result) = self.first_i32_row(dst, source, item, hint, OP == 168) {
+                return match result {
+                    Ok(()) => OK,
+                    Err(error) => self.trap(error),
+                };
+            }
+        }
         let key = Value::from(key as i32);
         let item = if OP == 162 { Value::from(item as i32) } else { Value::Undefined };
         match self.build_collection_hint::<OP>(dst, source, hint, Some((&key, &item))) {
@@ -4380,6 +4422,36 @@ mod accounting_tests {
         drop(trial);
         assert!(empty.new_struct(layout, &Value::Null, &fields, available + 1).is_err());
         empty.new_struct(layout, &Value::Null, &fields, available).unwrap();
+    }
+
+    #[test]
+    fn first_word_does_not_publish_on_pressure_or_restart_after_clear() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            for is_set in [false, true] {
+                if is_set { m.build_collection::<167>(0, 0).unwrap(); }
+                else { m.build_collection::<160>(0, 0).unwrap(); }
+                m.assign(1, Value::String("kept".into())).unwrap();
+                m.assign(6, Value::from(8i32)).unwrap();
+                let before = m.native.retained_storage_bytes();
+                *m.live_strings = MAX_STRING_STORAGE_BYTES - before - m.invocation.register_strings;
+                assert!(m.first_i32_row(1, 0, u32::MAX, 0x10006, is_set).unwrap().is_err());
+                assert_eq!(m.registers[1], Some(Value::String("kept".into())));
+                assert_eq!(m.invocation.register_strings, 4);
+                assert_eq!(m.native.retained_storage_bytes(), before);
+                *m.live_strings = 0;
+                m.first_i32_row(1, 0, u32::MAX, 0x10006, is_set).unwrap().unwrap();
+                assert_eq!(m.registers[0], m.registers[1]);
+                assert_eq!(m.invocation.register_strings, 0);
+                let owner = m.registers[0].as_ref().unwrap();
+                if !is_set {
+                    assert_eq!(collections::lookup::<161>(owner, &Value::from(0i32)).unwrap(), Value::from(-1i32));
+                }
+                let (Value::Map(table) | Value::Set(table)) = owner else { unreachable!() };
+                table.borrow_mut().clear_storage();
+                assert!(m.first_i32_row(1, 0, 0, 8, is_set).is_none());
+            }
+        });
     }
 
     #[test]

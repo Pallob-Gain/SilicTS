@@ -977,6 +977,38 @@ impl values::Registry {
         self.table_set_budgeted(table, key, value, |_| Some(other), || hint)
     }
 
+    // Both checked Value insertion and native i32 insertion initialize
+    // the same storage. Charge the first logical row before resolving
+    // a physical reservation. Publish only after allocation succeeds.
+    pub(super) fn start_compact_table(
+        &self, table: &RefCell<Table>, keys: u8, values: u8, payload: u32,
+        budget: impl FnOnce(Option<usize>) -> Option<usize>,
+        reservation: impl FnOnce() -> usize,
+    ) -> Result<()> {
+        debug_assert!(table.borrow().fresh());
+        let growth = std::mem::size_of::<Entry>();
+        self.check_growth(growth, budget(Some(growth)).unwrap_or(0))?;
+        let hint = reservation();
+        let (entries, capacity) = if values == 0 && (2..=entries::SmallSet::LIMIT).contains(&hint) {
+            let capacity = entry_capacity(hint);
+            (Entries::SmallSet(entries::SmallSet {
+                live: 1, len: 1, keys, capacity: capacity as u8,
+            }), capacity)
+        } else {
+            let mut rows = Vec::new();
+            growth::reserve(&mut rows, 1, 1, hint)?;
+            rows.push(entries::Words { sequence: 0, key: 0, value: payload });
+            let capacity = rows.capacity();
+            (Entries::Compact { rows, keys, values }, capacity)
+        };
+        let mut table = table.borrow_mut();
+        table.entries = entries;
+        table.spare = (capacity - 1) as u16;
+        table.mixed_values = true;
+        table.next_sequence = 1;
+        Ok(())
+    }
+
     // Physical storage may be inline or preallocated. Logical capacity
     // still grows on the original schedule and retries the exact minimum.
     #[inline]
@@ -1047,33 +1079,8 @@ impl values::Registry {
             if let (Value::Primitive(keys @ (5 | 6), crate::primitives::Bits(0)), Some((values, payload))) =
                 (key, compact_payload(value))
             {
-                let growth = std::mem::size_of::<Entry>();
-                self.check_growth(growth, budget(Some(growth)).unwrap_or(0))?;
-                // Layout and both tags are known. Build off-table so neither
-                // generic widening nor a failed reservation mutates the owner.
-                let hint = reservation();
-                if values == 0 && (2..=entries::SmallSet::LIMIT).contains(&hint) {
-                    let capacity = entry_capacity(hint);
-                    drop(current);
-                    let mut table = table.borrow_mut();
-                    table.entries = Entries::SmallSet(entries::SmallSet {
-                        live: 1, len: 1, keys: *keys, capacity: capacity as u8,
-                    });
-                    table.spare = (capacity - 1) as u16;
-                    table.mixed_values = true;
-                    table.next_sequence = 1;
-                    return Ok(());
-                }
-                let mut rows = Vec::new();
-                growth::reserve(&mut rows, 1, 1, hint)?;
-                rows.push(entries::Words { sequence: 0, key: 0, value: payload });
                 drop(current);
-                let mut table = table.borrow_mut();
-                table.spare = (rows.capacity() - 1) as u16;
-                table.entries = Entries::Compact { rows, keys: *keys, values };
-                table.mixed_values = true;
-                table.next_sequence = 1;
-                return Ok(());
+                return self.start_compact_table(table, *keys, values, payload, budget, reservation);
             }
         }
         let growth = current.dense_growth(key, value);
