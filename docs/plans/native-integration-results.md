@@ -2,6 +2,63 @@
 
 # Native integration on the ES3C28P
 
+## Main and extended on a9ce86673
+
+Session `out/waves/native-integration-50/verify` used `out/n1/ng50.json`
+on the ES3C28P at 240 MHz. The firmware pin `a9ce86673` includes the
+shared result-slot proof from `2816925ec` and first-row specialization
+from `2d9427e19`. The generated IR now guards both receiver moves
+at PCs 34 and 39 and executes the real insertion at 42. The same-session
+control is `1dec344fc`. Replaying the captures checked commit pins,
+configuration and capture hashes, binary identities, A–B–B–A order,
+both ratios and the Display restore. Historical and repeat control
+ratios passed at 0.999995 and 1.000413 with no flags.
+
+| Suite | Control ms/round | Candidate ms/round | Geometric mean of case ratios |
+| --- | ---: | ---: | ---: |
+| Main | 1830.0645 | 1820.8185 | 0.332348 |
+| Extended | 96.786 | 74.027 | 0.383616 |
+
+No candidate case was flagged on first use or steady timing against
+its own control. Six of 32 stage requirements passed across both
+suites. Analysis exited 1 because the absolute cycle limits remain
+unmet. Counts include separate stage requirements for the same case.
+The standalone async suite and application RAM samples were outside
+this run. Main and Display stayed at 733,008 and 1,667,856 bytes compared
+with sessions 46 and 49 respectively. Extended grew by 960 bytes from
+session 49 to 706,576. All three had zero external asset bytes.
+
+### NG7 cycle targets on a9ce86673
+
+Times are inclusive medians in microseconds per operation. The previous
+column shows a separate candidate from main session 46 or extended
+session 49. Use the paired control for acceptance. This comparison
+measures both post-49 changes together.
+
+| Case | Control | Previous | Candidate | Cycles | Target | Met |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Array index read | 0.310 | 0.097 | 0.097 | 23.28 | 9 | No |
+| Array index write | 0.114 | 0.077 | 0.077 | 18.48 | 8.4 | No |
+| Array push/pop | 1.111 | 0.125 | 0.124 | 29.76 | 36 | Yes |
+| Array for-of | 0.398 | 0.145 | 0.145 | 34.80 | 12 | No |
+| Array map inclusive | 1.779 | 1.367 | 1.322 | 317.28 | 94 | No |
+| Map set, 8 | 26.0625 | 21.75 | 19.0625 | 4575 | 1620 | No |
+| Set add, 8 | 16.125 | 10.875 | 8 | 1920 | 1340 | No |
+| Map set, 256 | 11.568 | 4.311 | 1.926 | 462.24 | 450 | No |
+| Set add, 256 | 8.068 | 1.6895 | 1.6505 | 396.12 | 350 | No |
+| Map get, 256 | 1.033 | 0.383 | 0.375 | 90 | 50.25 | No |
+| Map has, 256 | 0.9595 | 0.232 | 0.2185 | 52.44 | 40.75 | No |
+| Set has, 256 | 0.979 | 0.2395 | 0.2275 | 54.6 | 43.25 | No |
+| Map for-of, 256 | 2.74 | 0.459 | 0.487 | 116.88 | 25 | No |
+| Set for-of, 256 | 2.404 | 0.324 | 0.393 | 94.32 | 15 | No |
+| Map keys next, 256 | 2.705 | 0.299 | 0.307 | 73.68 | 100 | Yes |
+
+For eight keys, Map get fell from 0.406 to 0.393 µs since session 49.
+Map keys next rose from 6.125 to 6.3125 µs (paired control 7.25).
+Recheck the small cursor cost and 256-entry for-of cases on the next
+changing-input run. Peak RAM, stack use and comparisons with changing
+C/C++ inputs still need separate measurements.
+
 ## Reserved integer rows on 1e3625297
 
 The ES3C28P at 240 MHz ran only the extended suite on COM46. The

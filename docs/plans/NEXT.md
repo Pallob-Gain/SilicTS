@@ -12,7 +12,7 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ### Live handoff for NG7
 
-The current budget covers NG7 first. Reassess credit before starting
+Use the current budget for NG7 first. Reassess credit before starting
 NG6 and NG10. This supersedes the broader scope above. After each
 step, record the paths, command, result and next action here. If a run
 stops, check `git status -sb`, `git log -5 --oneline`, and `git diff`
@@ -87,34 +87,42 @@ before resuming. Uncommitted edits may be the latest work.
   runtime tests (add `first_word` to the filters above) and five rebuilt
   LLVM cases for signed and wide payloads, widening, mutation and nested
   reads. Logs are `out/n1/ng7first-{rust,build,llvm}.log`.
-- [ ] **Resume here.** Latest implementation `2d9427e19` passed
-  focused host checks. Session 50 is the planned hardware check of
-  both post-49 changes, including main and extended only. Look for
-  `out/n1/ng50.json`, `out/n1/ng50-{build,capture,analyze}.log` and
-  `out/waves/native-integration-50/verify/session.json` before doing
-  anything else. While a run is active leave the sources, branch,
-  COM46, lock and outputs untouched. Once it finishes, confirm restore
-  and read `report.md` even if analysis exited 1. Compare control and
-  candidate within each session, then update this checklist.
-- [ ] Prior [session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297).
-  The last measured
-  candidate still took 21.75 µs for small Map insertion and 10.875 µs
-  for small Set insertion per key. Separate physical reserve costs in
-  `runtime/src/collections/growth.rs` from steady insertion and probe
-  work. Preserve allocator headroom, exact retry, and the original
-  logical growth schedule. Check a changing shape and an exhausted hint.
-- [ ] Audit remaining NG7 work against the [roadmap](roadmap.md) and
-  [cycle targets](native-integration-results.md#outstanding-cycle-targets-on-225600929).
-  In `aot/src/seq.rs` inspect list indexing, writes, for-of and paired
-  transform windows for `examples/benchmark/main.ts`. The earlier main
-  image acquired two lane windows for array-map after its first checked
-  step. Check mixed/reference loops, callbacks and changing-input workloads.
-  Keep checked behavior when proof is incomplete.
-- [ ] Use `tools/board-kit.mjs` only with the verified ES3C28P on COM46.
-  Leave existing evidence and locks alone. Use a new configuration and
-  output directory, selecting gates for every measured suite before
-  sealing, then run plan, build, run and analyze. Confirm Display restore
-  and record RAM separately. Reserve full `npm test` and
+- [x] [Session 50](native-integration-results.md#main-and-extended-on-a9ce86673)
+  verified the receiver change `2816925ec` and first-row change
+  `2d9427e19` together on pin `a9ce86673`. The main and extended
+  controls passed drift checks. Both suites had no candidate flags.
+  Restored and verified Display. No board job is running. Analysis
+  exited 1 for unmet cycle limits. Two of 15 NG7 gates passed. Preserve
+  `out/n1/ng50.json`, `out/n1/ng50-*.log` and
+  `out/waves/native-integration-50/verify`. Do not rerun this pin.
+- [ ] **Resume here.** Start with the [13 outstanding NG7 targets](native-integration-results.md#ng7-cycle-targets-on-a9ce86673).
+  Inspect the linked Xtensa instructions at the two insertions and
+  the slow branch in `runtime/src/execution.rs::collection_insert_i32`.
+  The 256-entry Map insertion is 12.24 cycles over target. Check the
+  cost of repeated tag/identity checks and external storage sampling
+  for fixed programs with no producers. Preserve exact per-step
+  charges, GC, original polls and mutation visibility. For tiny tables
+  isolate the first allocation from repeated writes. Check the headroom
+  query in `runtime/src/collections/growth.rs` before attributing costs.
+  Keep the standard allocator, reserve floor and exact retries.
+- [ ] For Map/Set iteration inspect `aot/src/scalar/cursor_words.rs`
+  and the acquisition cost per pass. Compare changing keys and sizes,
+  exhausted hints and widened tables. The 256-entry Set for-of timing
+  rose 0.069 µs against session 49 even as the extended suite improved.
+- [ ] In `aot/src/seq.rs` and `aot/src/seq/fused_exit.rs` inspect
+  array-map, indexing, writes and for-of. The main image acquired two
+  lane windows for the array-map transform after the first checked
+  step. Preserve mixed/reference aliases, callback ordering, exact
+  panic PCs and mutation behavior. See `tests/number-lists-aot.test.mjs`
+  and `tests/sequence-snapshot-aot.test.mjs`.
+- [ ] Run the changing-input workload and buffer checks listed in
+  [NG7](native-gap-analysis.md#ng7-typed-arrays-map-and-set). Record
+  peak internal RAM, PSRAM, stack and flash plus assets. Use
+  `tools/board-kit.mjs` only with verified ES3C28P identity on COM46.
+  Copy the matching session config to a fresh path with new pins and
+  output directory. Select the measured gates before sealing. Run
+  plan, build, run and analyze, and verify Display restoration.
+  Leave old evidence and locks alone. Reserve full `npm test` and
   `cargo test --workspace` for the final integrated stage.
 
 ### Deferred work after NG7

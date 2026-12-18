@@ -52,8 +52,10 @@ The [fused cursor check](native-integration-results.md#first-cursor-projection-o
 cleared the eight-key regression. Keep the measured 256-key case
 as a control while reducing small-table setup and mutation costs.
 [Session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297)
-improved insertion and repeated small lookups. Keep first-row costs,
-large lookup timing and the later receiver change on the next check.
+improved insertion and repeated small lookups. [Session 50](native-integration-results.md#ng7-cycle-targets-on-a9ce86673)
+includes both follow-ups and shows the 13 open NG7 cycle limits.
+Keep the two passing cases as controls. See the [live handoff](NEXT.md#live-handoff-for-ng7)
+for the next experiment and remaining workload checks.
 The common GC changes still need full coverage before promotion.
 
 ### Follow-up measurement on dev_pending
