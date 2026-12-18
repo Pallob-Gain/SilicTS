@@ -139,13 +139,14 @@ test('embedded fonts also require structure validation before trusted AOT regist
 		} else assert.ok(tag === 0 || tag === 4, 'Unexpected constant in font fixture');
 	}
 	assert.equal(cursor, sections.states);
-	// Before the font table, the fixed image omits the instructions and
-	// exception table. The register and signature contracts follow the fonts.
+	// The fixed image omits instructions, exception handlers and the board
+	// policy before the font table. Register and signature contracts follow it.
 	let elided = 2 + 16 * bytes.readUInt16LE(sections.handlers), offset = sections.functions + 2;
 	for (let count = bytes.readUInt16LE(sections.functions); count > 0; count--) {
 		const instructions = bytes.readUInt32LE(offset + 4);
 		elided += 8 * instructions; offset += 8 + 8 * instructions;
 	}
+	elided += sections.fonts - sections.boardPolicy;
 	const image = await readFile(accepted.image);
 	assert.ok(isFixedImageOf(image, bytes));
 	assert.equal(image.length, sections.types + growth - elided);

@@ -621,13 +621,26 @@ await work;
 await other;
 console.log('end');
 `, ['start', 'peer 1', 'peer 2', 'step 1', 'sum 276', 'end'], ir => {
-	const probes = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 (\d+)\)/g)];
-	assert.deepEqual(probes.map(p => p[3]), ['5', '2']);
+	const probes = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 (\d+)\)/g)];
+	const retries = [...ir.matchAll(/%await_slow_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 0\)/g)];
+	assert.deepEqual(probes.map(p => p[4]), ['5', '2']);
 	for (const probe of probes) {
-		const [, pc, input] = probe;
+		const [, pc, dst, operand, mode] = probe;
 		const spill = ir.indexOf('spill_' + pc + ':', probe.index);
 		assert.ok(spill > probe.index);
-		assert.ok(ir.indexOf('%flushed_status_' + pc + '_' + input + ' =', probe.index) > spill);
+		// A discard probe can pack a cleanup window into its operands.
+		// The retry always carries the original destination and input registers.
+		const retry = retries.find(r => r[1] === pc && r.index > spill);
+		assert.ok(retry);
+		const [, , target, input] = retry;
+		if (mode === '2' && (Number(operand) & 0x80000000)) {
+			assert.equal(Number(dst) & 255, Number(target));
+		} else {
+			assert.equal(dst, target);
+			assert.equal(operand, input);
+		}
+		const flush = ir.indexOf('%flushed_status_' + pc + '_' + input + ' =', probe.index);
+		assert.ok(flush > spill && flush < retry.index);
 	}
 	assert.ok(ir.includes('%await_bits_' + probes[0][1] + ' = load'));
 	assert.ok(!ir.includes('%await_bits_' + probes[1][1] + ' = load'));

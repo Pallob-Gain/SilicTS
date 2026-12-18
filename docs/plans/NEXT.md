@@ -10,11 +10,52 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### Checkpoint verification on 682409942 (2026-12-18)
+
+The user accepts the current performance for this checkpoint. **Keep
+NG7 open and defer further implementation until work resumes.** The
+user requested this full run ahead of the final integrated stage.
+Stay on `dev_pending`. Only tests and this handoff changed after
+the run. The workspace already had the user edits listed below.
+
+- [x] Ran `npm test` once with `UVM_REQUIRE_LLVM=1`. Strict type
+  checking and `cargo build --workspace` passed. Rust passed 1,548,
+  failed 0 and ignored 4 (one loop dump and three opt-in OS audio
+  checks). Node passed 2,526, failed 2 and skipped one preview test.
+  The command exited 1 after about 3 hours 4 minutes. Original log
+  `out/n1/full-682409942.log`.
+- [x] Corrected two outdated test expectations. In
+  `tests/font-firmware.test.mjs`, the fixed image omits the board
+  policy between the drives and fonts (455 bytes in this fixture).
+  Calculate the size from the section boundaries. Keep the exact
+  font bytes, link validation and malformed-font rejection checks.
+  In `tests/iterator-inline-async.test.mjs`, a discard probe at
+  PC 32 carries a cleanup mask. The slow call carries input register
+  23. See `AwaitRelease::discard_operands` in `aot/src/scalar.rs`.
+  Check the actual input is saved after the spill label and before
+  the retry. The expected scheduler order and results are unchanged.
+- [x] Targeted retry passed 6 of 6, including both failures and the
+  skipped preview case. No second full run. See
+  `out/n1/full-682409942-targeted.log`. Reproduce on Windows from
+  the project root after the workspace build with LLVM available.
+
+```powershell
+$env:UVM_REQUIRE_LLVM = '1'
+$env:SILICTS_MACHINE_RUNTIME = (Resolve-Path target/debug/uvm-runtime.exe).Path
+node --test --test-concurrency=1 --test-name-pattern='fixed AOT|embedded fonts also require|headless fixed packages|alternating awaits preserve|preview state and rendered text' tests/font-firmware.test.mjs tests/iterator-inline-async.test.mjs tests/numeric-state-bindings.test.mjs
+```
+
+- [ ] When development resumes, start at **Resume here** below for
+  the Set regression and NG7 follow-ups. See **Deferred work after
+  NG7** for the remaining roadmap. No new board run was requested.
+  The automated suite does not measure the 15 performance targets.
+  Reserve the next full run for final integration unless requested.
+
 ### Live handoff for NG7
 
-Use the current budget for NG7 first. Reassess credit before starting
-NG6 and NG10. This supersedes the broader scope above. After each
-step, record the paths, command, result and next action here. If a run
+On resumption, prioritize NG7 and reassess the budget before starting
+NG6 and NG10. After each step, record the paths, command, result and
+next action here. If a run
 stops, check `git status -sb`, `git log -5 --oneline`, and `git diff`
 before resuming. Uncommitted edits may be the latest work.
 
