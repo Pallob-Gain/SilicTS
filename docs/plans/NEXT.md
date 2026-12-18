@@ -10,24 +10,59 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-Local `dev` and the published `dev_pending` were synchronized at
-`b3711f728`. Further work is local to `dev_pending`. The [latest board run](native-integration-results.md#first-cursor-projection-on-3ad9b0f91)
-on `3ad9b0f91` cleared the eight-key regression and met the 256-key
-goal. Display was restored. The extended suite still missed 22 of
-23 absolute timing goals. The last standalone async results are in
-[session 47](native-integration-results.md#focused-follow-up-on-3ecdda04d).
+### Live handoff for NG7
 
-1. Separate small-table setup from insertion and look for repeated
-   checks in the fixed i32 insertion path. Preserve widening, key
-   order, exhaustion and mutation semantics. Compare with the same
-   control and retain short and long cursor coverage. Select gates
-   for the measured suites before sealing a new session.
-2. Continue the [open stage work](native-integration-results.md#evidence-and-remaining-work)
-   and [remaining cycle goals](native-integration-results.md#outstanding-cycle-targets-on-225600929).
-   Keep the standard ESP-IDF heap and await code in flash. Four ownership
-   checksums passed in the earlier board session, but performance still
-   blocks D7 promotion. Keep it disabled in production. Preserve each
-   sealed session and build new pins for later comparisons.
+The current budget covers NG7 first. Reassess credit before starting
+NG6 and NG10. This supersedes the broader scope above. After each
+step, record the paths, command, result and next action here. If a run
+stops, check `git status -sb`, `git log -5 --oneline`, and `git diff`
+before resuming. Uncommitted edits may be the latest work.
+
+- [x] Starting point verified. Local `dev`, local `dev_pending` and
+  published `dev_pending` share `7c6d22a45`. GitHub `dev` is older.
+  Work on `dev_pending` in the SilicTS checkout. Commit locally by path
+  only, without AI attribution. Leave `dev` and the remotes alone.
+  Pre-existing edits to `.gitignore`, `examples/packed-memory/main.ts`,
+  the untracked evidence folders, sound-type probe logs and
+  `docs/plans/status/` belong outside this work.
+- [x] Previous board evidence. [Session 48](native-integration-results.md#first-cursor-projection-on-3ad9b0f91)
+  measured `3ad9b0f91` against `1dec344fc` at 240 MHz, restored Display,
+  and met one of 23 extended targets. Key iteration at 8/64/256 keys
+  took 6.125/0.844/0.297 microseconds per key. Keep the first-read fix.
+  The [earlier async run](native-integration-results.md#focused-follow-up-on-3ecdda04d)
+  used a different pin. Never combine them into a single pass.
+- [ ] **Resume here.** Trace small-table allocation, first insert,
+  repeated insert, and lookup separately. Start at
+  `examples/benchmark/extended.ts`, `runtime/src/collections.rs` and
+  the fixed i32 helpers in `runtime/src/aot.rs`. Eight-key Map insertion
+  measured 5640 cycles against 1620. Inspect emitted code and remove
+  redundant work where proof permits. Retain the system ESP-IDF heap.
+- [ ] Implement and test Map/Set setup, insertion and lookup changes.
+  Check duplicates, order, deletion, clear, widening, SameValueZero,
+  object identity, aliasing, quota failures and live/exhausted cursors.
+- [ ] Audit the remaining NG7 array and iteration cases against the
+  [roadmap](roadmap.md) and [cycle targets](native-integration-results.md#outstanding-cycle-targets-on-225600929).
+  Cover reference/mixed arrays, callback and mutation effects. Keep
+  checked behavior when proof is incomplete. Preserve exact PCs,
+  traps, instruction charges, polling and callback order.
+- [ ] Run focused Rust and LLVM parity checks. Save full `npm test` and
+  `cargo test --workspace` for the final integrated stage. For hardware
+  use `tools/board-kit.mjs` and a new pin/session only after verifying
+  the ES3C28P identity on COM46. Preserve the lock and prior evidence,
+  scope gates to measured suites before sealing and restore Display.
+  Record regressions, cycles, RAM and firmware plus assets where measured.
+
+### Deferred work after NG7
+
+See [open stage work](native-integration-results.md#evidence-and-remaining-work).
+NG6/NG10 cover mixed layouts, escaping owners, per-type cycle filtering
+and release cost. Keep D7 off in production until the safety and speed
+checks pass. NG8/NG4 cover native suspended frames and reaction queues
+(keep await in flash). NG5/NG9 cover string allocation and generated JSON
+decoding/serialization. NG3 and final NG10 cover remaining helper calls,
+startup tables and dependency removal. Finish with integrated tests,
+workload checks and hardware comparisons. Performance comes first,
+then RAM, then flash.
 
 ## Historical checkpoint on dev
 
