@@ -2,6 +2,46 @@
 
 # Native integration on the ES3C28P
 
+## Extended on 47e3f8a1d
+
+Session 52 compared `47e3f8a1d` with `1dec344fc` on the ES3C28P at
+240 MHz. Replaying the paired captures from
+`out/waves/native-integration-52/verify` with `out/n1/ng52.json`
+confirmed commit and image pins, configuration, hashes, ordering,
+timing results and Display restoration. Historical and repeat control
+ratios were 1.001763 and 0.999014. Each passed with a flag for
+`json-parse-1024B`. No first-use or steady candidate flags against
+the control. The extended round took 73.994 ms versus 96.8655 ms.
+The case geometric mean ratio was 0.379186. The previous candidate
+took 73.534 ms in a separate session. No overall speedup relative to
+that candidate is established.
+
+| Operation | Session 51 µs | Session 52 µs | Paired control µs | Cycles | NG7 limit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Map set, 8 | 19.625 | 18.25 | 26.375 | 4380 | 1620 |
+| Set add, 8 | 10.25 | 9.625 | 16.1875 | 2310 | 1340 |
+| Map set, 256 | 1.736 | 1.6915 | 11.57 | 405.96 | 450 |
+| Set add, 256 | 1.535 | 1.551 | 8.066 | 372.24 | 350 |
+| Map get, 256 | 0.377 | 0.366 | 1.037 | 87.84 | 50.25 |
+| Map has, 256 | 0.2215 | 0.219 | 0.959 | 52.56 | 40.75 |
+| Set has, 256 | 0.2255 | 0.2305 | 0.979 | 55.32 | 43.25 |
+| Map for-of, 256 | 0.474 | 0.473 | 2.741 | 113.52 | 25 |
+| Set for-of, 256 | 0.366 | 0.342 | 2.408 | 82.08 | 15 |
+| Map keys next, 256 | 0.309 | 0.305 | 2.703 | 73.2 | 100 |
+
+Analysis exited 1. Two of 23 extended requirements passed. Adding the
+array push/pop result from session 50 gives three of 15 NG7 targets
+across pins. Main, async, changing-input controls, peak RAM and stack
+were outside session 52. The eight-key Set interval was 9.125–10.375 µs
+(p10–p90), still above session 50. Keep this regression open.
+
+The linked Map loop at 0x4206ef56 decrements the live count in a
+register. Growth still uses a single 126-byte `extend_charge` function.
+The generated dense word lookup checks stride 16 once at PC 124.
+Membership at PCs 192 and 259 writes native booleans directly.
+Extended firmware shrank 544 bytes from session 51 to 706,224.
+Display remained 1,667,856 bytes. Both had zero external asset bytes.
+
 ## Extended on b8a857b7b
 
 Session 51 used `out/n1/ng51.json` on the ES3C28P at 240 MHz. Replaying

@@ -135,13 +135,22 @@ before resuming. Uncommitted edits may be the latest work.
   passed with rebuilt release tools (`out/n1/ng7lanes-*.log`), including
   a u64 lookup and two consecutive traversals. This host build preceded
   the capacity-only follow-up, which was tested separately above.
-- [ ] **Resume here.** Session 52 combines those changes on the
-  extended suite. Check `out/n1/ng52.json`, its logs and
-  `out/waves/native-integration-52/verify` before any new board job.
-  Compare Set.add at 8 and 256 keys, Map.get, membership and for-of
-  against sessions 50 and 51. Check Display restoration. The Set
-  result register can still own the prior Map at first use. Keep the
-  first receiver assignment. Do not infer an integrated pass.
+- [x] [Session 52](native-integration-results.md#extended-on-47e3f8a1d)
+  verified `47e3f8a1d` on COM46, including Display restoration. No job
+  running. Keep `out/n1/ng52.json`, the corresponding build, capture and
+  analysis logs and `out/waves/native-integration-52/verify` unchanged.
+  The analyzer returned 1 for unmet targets. The latest separate runs
+  meet 3/15 NG7 targets (array push/pop from session 50, Map.set and
+  Map.keys().next at 256 from session 52). All work after `6754228ad`
+  is local on `dev_pending`. Do not merge or push without a new request.
+- [ ] **Resume here.** Investigate the 8-key Set slowdown before
+  accepting these changes. 8.0 → 10.25 → 9.625 µs per operation across
+  sessions 50–52. Split first insert from subsequent rows in a separate
+  diagnostic, without changing the inclusive gate. Inspect setup,
+  previous result owner release and cold flash costs before assuming
+  a cause. Set.add at 256 still needs 22.24 cycles removed. The result
+  register can own the prior Map at first use. Keep the assignment,
+  GC and quota checks. Never pool allocations or skip the reserve floor.
 - [ ] For iteration inspect the per-pass overhead of creating and
   exhausting the iterator. Compare changing keys and sizes, exhausted
   hints and widened tables. Keep the GC check, position, polling and
@@ -149,7 +158,11 @@ before resuming. Uncommitted edits may be the latest work.
 - [ ] In `aot/src/seq.rs` and `aot/src/seq/fused_exit.rs` inspect
   array-map, indexing, writes and for-of. The main image acquired two
   lane windows for the array-map transform after the first checked
-  step. Preserve mixed/reference aliases, callback ordering, exact
+  step. Session 50 main generated `walk_fast_29` in function 21.
+  For inclusive map inspect function 31 PC 8 (selector 219) and
+  PCs 14/21 (first checked read/store). Check the constructor cost
+  in `runtime/src/values.rs` and `runtime/src/typed/list.rs` separately
+  from the pinned loop. Preserve mixed/reference aliases, callback ordering, exact
   panic PCs and mutation behavior. See `tests/number-lists-aot.test.mjs`
   and `tests/sequence-snapshot-aot.test.mjs`.
 - [ ] Run the changing-input workload and buffer checks listed in
