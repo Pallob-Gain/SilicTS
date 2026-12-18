@@ -18,8 +18,10 @@ step, record the paths, command, result and next action here. If a run
 stops, check `git status -sb`, `git log -5 --oneline`, and `git diff`
 before resuming. Uncommitted edits may be the latest work.
 
-- [x] At the start of this batch, local `dev` and both copies of
-  `dev_pending` matched `7c6d22a45`. Later commits are local to `dev_pending`.
+- [x] Fast-forwarded local `dev` from `7c6d22a45` to `6754228ad`.
+  Published only `dev_pending`. Confirmed with `git ls-remote origin`
+  that GitHub has `dev_pending` at `6754228ad` and `dev` at `4908aadab`.
+  New NG7 work after this point stays local on `dev_pending`.
   Work on `dev_pending` in the SilicTS checkout. Commit locally by path
   only, without AI attribution. Leave `dev` and the remotes alone.
   Pre-existing edits to `.gitignore`, `examples/packed-memory/main.ts`,
@@ -95,16 +97,28 @@ before resuming. Uncommitted edits may be the latest work.
   exited 1 for unmet cycle limits. Two of 15 NG7 gates passed. Preserve
   `out/n1/ng50.json`, `out/n1/ng50-*.log` and
   `out/waves/native-integration-50/verify`. Do not rerun this pin.
-- [ ] **Resume here.** Start with the [13 outstanding NG7 targets](native-integration-results.md#ng7-cycle-targets-on-a9ce86673).
-  Inspect the linked Xtensa instructions at the two insertions and
-  the slow branch in `runtime/src/execution.rs::collection_insert_i32`.
-  The 256-entry Map insertion is 12.24 cycles over target. Check the
-  cost of repeated tag/identity checks and external storage sampling
-  for fixed programs with no producers. Preserve exact per-step
-  charges, GC, original polls and mutation visibility. For tiny tables
-  isolate the first allocation from repeated writes. Check the headroom
-  query in `runtime/src/collections/growth.rs` before attributing costs.
-  Keep the standard allocator, reserve floor and exact retries.
+- [x] Split dense insertion by representation in `runtime/src/collections.rs`.
+  The fixed Map path can drop the inline Set arm. Appends within charged
+  capacity still check current pressure. Tested full-table overwrites
+  at the limit and below it. Passed 65 targeted tests in
+  `out/n1/ng7word-rust.log`. External charges were already compiled out
+  in session 50. Keep the IDF reserve query and retry logic intact.
+- [x] Checked the linked session 50 ELF. Map and Set called the same
+  general row insertion and checked both owners every time. The fixed
+  i32 emitter now uses the converged owner proof in `aot/src/scalar/refs.rs`
+  and skips the second register check only on proven paths. See
+  `docs/spec/aot-abi-v10.md`. Passed 20 AOT tests (`borrowed_`), 65
+  runtime tests above and six rebuilt LLVM cases in
+  `tests/collection-dense-aot.test.mjs` (logs `out/n1/ng7owner-*.log`).
+  After that, rejected raw flags and checked forged typed flags on
+  the host. Both `insertion_owner_hint` and `gc_operand_rejects` passed
+  in `out/n1/ng7flag.log`.
+- [ ] **Resume here.** Session 51 is the extended-only comparison
+  for these two changes. Check `out/n1/ng51.json`, its logs and
+  `out/waves/native-integration-51/verify` before doing anything on
+  COM46. Check the two flags and inlining in the linked image. Compare
+  against [session 50](native-integration-results.md#ng7-cycle-targets-on-a9ce86673)
+  and the paired control. Do not assume any target passed.
 - [ ] For Map/Set iteration inspect `aot/src/scalar/cursor_words.rs`
   and the acquisition cost per pass. Compare changing keys and sizes,
   exhausted hints and widened tables. The 256-entry Set for-of timing

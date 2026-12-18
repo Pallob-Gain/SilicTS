@@ -2323,18 +2323,23 @@ impl Machine<'_> {
     pub(super) fn collection_insert_i32<const OP: usize>(
         &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
     ) -> i32 {
-        let dst = self.gc_operand(dst);
-        // Once both slots own this receiver, a reserved i32 write
-        // needs neither transient Values nor another result owner.
+        let flagged = dst & aot::SAME_RECEIVER != 0;
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+        if flagged && !self.compiled.is_some_and(CompiledProgram::typed_native) {
+            return self.trap("invalid collection receiver flag");
+        }
+        let same = cfg!(all(target_os = "espidf", feature = "fixed-aot")) && flagged;
+        let dst = self.gc_operand(dst & !aot::SAME_RECEIVER);
+        // The fixed emitter proves identical owners across every incoming
+        // edge. Retain the source slot even then for snapshot fallback.
         if let Some(cached) = self.retained_storage {
-            let pair = (self.registers.get(source), self.registers.get(dst));
-            let table = match (OP, pair) {
-                (162, (Some(Some(Value::Map(a))), Some(Some(Value::Map(b)))))
-                | (168, (Some(Some(Value::Set(a))), Some(Some(Value::Set(b)))))
-                    if Rc::ptr_eq(a, b) => Some(a),
+            let owner = |slot| match (OP, self.registers.get(slot)) {
+                (162, Some(Some(Value::Map(t)))) | (168, Some(Some(Value::Set(t)))) => Some(t),
                 _ => None,
             };
-            if let Some(table) = table {
+            if let Some(table) = owner(source).filter(|table| {
+                same || owner(dst).is_some_and(|prior| Rc::ptr_eq(prior, table))
+            }) {
                 let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
                 let used = active.saturating_add(cached).saturating_add(self.native.external_retained_storage_bytes());
                 if let Some(growth) = table.borrow_mut().insert_reserved_i32(

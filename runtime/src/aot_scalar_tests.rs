@@ -65,6 +65,30 @@ fn with_function_machine(
 }
 
 #[test]
+fn insertion_owner_hint_never_skips_a_checked_assignment() {
+    let raw = unsafe { CompiledProgram::new(0, vec![]) };
+    for abi in [None, Some(&raw)] {
+        with_compiled_machine(vec![None; 2], 0, abi, |m| {
+            assert_eq!(m.collection_build::<160>(0, 0, 0), OK);
+            assert_eq!(m.collection_insert_i32::<162>(1 | SAME_RECEIVER, 0, 0, 4, 8), TRAP);
+            assert!(m.registers[1].is_none());
+            assert!(matches!(&m.error, Some(ExecutionError::Trap(s)) if s == "invalid collection receiver flag"));
+        });
+    }
+    let typed = raw.with_typed_features(FEATURE_TYPED | FEATURE_STRINGS).unwrap();
+    with_compiled_machine(vec![None; 3], 0, Some(&typed), |m| {
+        assert_eq!(m.collection_build::<160>(0, 0, 0), OK);
+        assert_eq!(m.collection_insert_i32::<162>(1, 0, 0, 4, 8), OK);
+        assert!(m.retained_storage.is_some());
+        // An incorrect proof would leave destination 2 empty on the
+        // second, already-reserved insertion. Checked hosts ignore it.
+        let dst = 2 | SAME_RECEIVER | GC_FRESH;
+        assert_eq!(m.collection_insert_i32::<162>(dst, 0, 1, 5, 8), OK);
+        assert_eq!(m.registers[2], m.registers[0]);
+    });
+}
+
+#[test]
 fn gc_operand_rejects_raw_flags_and_keeps_the_first_collection_point() {
     // No native body is invoked. The two registrations exercise ABI selection.
     let raw = unsafe { CompiledProgram::new(0, vec![]) };

@@ -37,6 +37,9 @@ pub const TYPED_ABI_VERSION: u32 = 10;
 /// collection point is redundant. Register IDs occupy only bits 0..7 and
 /// cursor slots bits 0..24. Never accepted in package instructions.
 pub const GC_FRESH: usize = 1 << 31;
+/// Only for the two fixed i32 insertion calls. Every incoming path
+/// already owns the same receiver in the source and result registers.
+pub const SAME_RECEIVER: usize = 1 << 30;
 
 /// Fixed firmware registrations must agree with the runtime about whether
 /// an instruction count is observable. Control checkpoints always remain.

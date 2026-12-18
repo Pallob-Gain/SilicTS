@@ -373,50 +373,60 @@ impl Table {
         Some((entries::Words { sequence: self.next_sequence, key: len as u32, value }, old, capacity))
     }
 
-    // Reuse only existing physical storage. The ordinary first write
-    // chose the layout and charged one logical row. An exact quota retry
-    // may have left fewer charged rows than the physical capacity.
-    #[inline]
+    // Reuse only existing physical storage. Specialize the two fixed
+    // selectors so Map never probes the inline Set representation. Keep
+    // one borrow of the decoded column through the final store.
+    #[inline(always)]
     pub(super) fn insert_reserved_i32(
         &mut self, registry: &values::Registry, used: usize, key: u32, item: u32, is_set: bool,
     ) -> Option<usize> {
         if self.order != KeyOrder::Dense || !self.slots.is_empty() { return None; }
         let index = key as usize;
-        let (len, physical) = match &self.entries {
-            Entries::Compact { rows, keys: 6, values } if *values == if is_set { 0 } else { 6 } =>
-                (rows.len(), rows.capacity()),
-            Entries::SmallSet(set) if is_set && set.keys == 6 =>
-                (usize::from(set.len), usize::from(set.capacity)),
-            _ => return None,
-        };
-        if index > len { return None; }
-        if index < len {
-            if !registry.charge_reserved_row(used, 0) { return None; }
-            if let Entries::Compact { rows, .. } = &mut self.entries {
-                if !is_set { rows[index].value = item; }
+        match &mut self.entries {
+            Entries::Compact { rows, keys: 6, values } if *values == if is_set { 0 } else { 6 } => {
+                let len = rows.len();
+                if index < len {
+                    if !registry.charge_reserved_row(used, 0) { return None; }
+                    if !is_set { rows[index].value = item; }
+                    return Some(0);
+                }
+                if index != len || len == rows.capacity() || len >= MAX_ENTRIES
+                    || self.next_sequence == u64::MAX
+                { return None; }
+                let growth = Self::charge_append(registry, used, len, rows.capacity(), &mut self.spare)?;
+                rows.push(entries::Words { sequence: self.next_sequence, key, value: item });
+                self.next_sequence += 1;
+                Some(growth)
             }
-            return Some(0);
+            Entries::SmallSet(set) if is_set && set.keys == 6 => {
+                let len = usize::from(set.len);
+                if index < len { return registry.charge_reserved_row(used, 0).then_some(0); }
+                let physical = usize::from(set.capacity);
+                if index != len || len == physical || self.next_sequence != len as u64 { return None; }
+                let growth = Self::charge_append(registry, used, len, physical, &mut self.spare)?;
+                set.live |= 1 << index;
+                set.len += 1;
+                self.next_sequence = u64::from(set.len);
+                Some(growth)
+            }
+            _ => None,
         }
-        if len == physical || len >= MAX_ENTRIES || self.next_sequence == u64::MAX
-            || (matches!(self.entries, Entries::SmallSet(_)) && self.next_sequence != len as u64)
-        { return None; }
-        let old = physical - usize::from(self.spare);
-        let charged = if len < old { old } else { entry_capacity(len + 1) };
+    }
+
+    // Most appends need no new logical row charge. Still check current
+    // pressure, including external owners, before publishing the word.
+    #[inline]
+    fn charge_append(
+        registry: &values::Registry, used: usize, len: usize, physical: usize, spare: &mut u16,
+    ) -> Option<usize> {
+        let old = physical - usize::from(*spare);
+        if len < old { return registry.charge_reserved_row(used, 0).then_some(0); }
+        // An exact retry can leave a non-geometric physical capacity.
+        let charged = entry_capacity(len + 1);
         if charged > physical { return None; }
         let growth = (charged - old) * std::mem::size_of::<Entry>();
         if !registry.charge_reserved_row(used, growth) { return None; }
-        match &mut self.entries {
-            Entries::Compact { rows, .. } => rows.push(entries::Words {
-                sequence: self.next_sequence, key, value: item,
-            }),
-            Entries::SmallSet(set) => {
-                set.live |= 1 << index;
-                set.len += 1;
-            }
-            _ => unreachable!(),
-        }
-        self.next_sequence += 1;
-        self.spare = (physical - charged) as u16;
+        *spare = (physical - charged) as u16;
         Some(growth)
     }
 
@@ -2262,6 +2272,13 @@ mod tests {
             let mut t = table.borrow_mut();
             assert_eq!(t.insert_reserved_i32(&registry, used, hint as u32, 0, is_set), None);
             assert_eq!(t.insert_reserved_i32(&registry, used, u32::MAX, 0, is_set), None);
+            // A full table may still be updated. Refuse an overwrite at
+            // pressure without touching the old payload or sequence.
+            assert_eq!(t.insert_reserved_i32(&registry, pressure, 1, 42, is_set), None);
+            if !is_set {
+                let Entries::Compact { rows, .. } = &t.entries else { panic!() };
+                assert_eq!(rows[1].value, u32::MAX);
+            }
             assert_eq!(t.insert_reserved_i32(&registry, used, 1, 42, is_set), Some(0));
             assert_eq!(t.next_sequence, hint as u64);
             assert_eq!(t.entries.len(), hint);

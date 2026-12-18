@@ -192,7 +192,7 @@ fn intersect(old: &mut [usize], other: &[usize]) -> bool {
 /// a back edge alone cannot eliminate the first quota-bearing copy.
 fn available_copies(
     p: &Program, f: &Function, analysis: &Analysis,
-    writes_at: &mut [BTreeSet<usize>],
+    writes_at: &mut [BTreeSet<usize>], same_receiver: &mut BTreeSet<usize>,
 ) -> BTreeSet<usize> {
     use crate::values::successors;
     use std::collections::VecDeque;
@@ -330,7 +330,10 @@ fn available_copies(
         if block.catch.is_some() || !before[pc].is_empty() { continue; }
         let Operation::Value { opcode: 55, b: 162 | 168, .. } = block.operation else { continue };
         let (Some((slot, first, 1)), Some(labels)) = (transfers[pc], &entry[pc]) else { continue };
-        if labels[slot] == labels[first] { writes_at[slot].remove(&pc); }
+        if labels[slot] == labels[first] {
+            writes_at[slot].remove(&pc);
+            same_receiver.insert(pc);
+        }
     }
     redundant
 }
@@ -340,6 +343,7 @@ fn available_copies(
 /// and its own result to survive, and does not alias either input by proof.
 #[derive(Default)]
 pub(super) struct Staged {
+    same_receiver: BTreeSet<usize>,
     redundant: BTreeSet<usize>,
     slots: BTreeSet<usize>,
     invalidate: std::collections::BTreeMap<usize, Vec<usize>>,
@@ -409,7 +413,7 @@ impl Staged {
                 dead &= dead - 1;
             }
         }
-        staged.redundant = available_copies(p, f, analysis, &mut writes_at);
+        staged.redundant = available_copies(p, f, analysis, &mut writes_at, &mut staged.same_receiver);
         // Dynamic loop flags live on the native stack for one invocation.
         // They cannot describe a frame that returned to the scheduler.
         if f.is_async || f.is_generator || analysis.suspends || !f.suspensions.is_empty() {
@@ -498,6 +502,10 @@ impl Staged {
             }
         }
         staged
+    }
+
+    pub(super) fn insertion_slot(&self, pc: usize, slot: usize) -> usize {
+        if self.same_receiver.contains(&pc) { slot | uvm_runtime::aot::SAME_RECEIVER } else { slot }
     }
 
     pub(super) fn redundant(&self, pc: usize) -> bool {

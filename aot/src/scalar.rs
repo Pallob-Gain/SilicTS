@@ -4877,7 +4877,7 @@ class_ready_{pc}:
                         continue;
                     }
                     if let Some(site) = insert {
-                        site.emit(out, pc, slot, b, c);
+                        site.emit(out, pc, staged.insertion_slot(pc, slot), b, c);
                     } else {
                         writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
                     }
@@ -7243,6 +7243,8 @@ mod tests {
             // on entry. Keep both first copies, then reuse both owners.
             p.functions[0].blocks[0].operation = op(3, 2, 8, 0);
             let shared = plan(&p);
+            let slot = 2 | uvm_runtime::aot::GC_FRESH;
+            assert_eq!(shared.insertion_slot(4, slot), slot | uvm_runtime::aot::SAME_RECEIVER);
             assert!(!shared.redundant(2));
             code.clear();
             shared.skip_repeat(&mut code, 2, "pc_3", false);
@@ -7254,6 +7256,7 @@ mod tests {
             // A separate mutation receiver must kill both copy facts.
             p.functions[0].blocks[4].operation = op(55, 2, selector, (count << 16) | 6);
             let other = plan(&p);
+            assert_eq!(other.insertion_slot(4, slot), slot);
             assert!(!other.redundant(2));
             code.clear();
             other.skip_repeat(&mut code, 3, "pc_4", false);

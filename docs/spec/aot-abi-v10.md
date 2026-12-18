@@ -271,6 +271,11 @@ SameValueZero equality, including across different integer widths.
   These entry points accept the same reservation hints as ordinary writes.
   A successful write returns the same receiver. A retained copy of that
   owner may survive the write. Never infer a cached value from identity.
+  On these two i32 calls only, destination bit 30 means that both slots
+  already own the same receiver on every incoming edge after releases.
+  It is independent of the bit 31 GC flag. Fixed firmware may omit the
+  second owner comparison. Checked hosts still compare the two owners.
+  Keep the original source for the thread snapshot fallback.
   When both slots already own that table and a dense i32 row fits in the
   existing layout, a write can publish directly after accounting for
   live owners, current external charges and logical capacity growth.
