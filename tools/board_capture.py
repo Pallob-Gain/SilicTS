@@ -173,8 +173,8 @@ class Session:
         self.final = marker(job['final']) if 'final' in job else None
         self.accounting = job.get('accounting', False)
         if self.accounting:
-            require(self.final == b'console.info: test-counts done' and
-                    set(job) == {'final', 'timeoutSec', 'accounting'})
+            require(self.accounting is True and self.final == b'console.info: test-counts done' and
+                    set(job) <= {'final', 'timeoutSec', 'accounting', 'port', 'identity', 'output', 'events'})
         self.duration = positive(job['durationSec']) if 'durationSec' in job else None
         self.period = positive(job['profileIntervalMs']) / 1000 if 'profileIntervalMs' in job else None
         confirm = job.get('confirm', [])

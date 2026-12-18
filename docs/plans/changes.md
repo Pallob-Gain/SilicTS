@@ -35,6 +35,12 @@ This file records every change made in the native-performance work so far and ev
   The timing images do not contain the new test command. The optional
   Widgets workload verifies all three tab selections with snapshots.
 
+The first hardware run passed the control trials and stopped before
+counted capture. The host validator rejected its own transport metadata.
+Allow the verified port, identity and output paths in this mode. Retain
+the restrictions on commands and the separate USB identity checks. The
+regression uses the same nested request shape as the board runner.
+
 ## First projection of a counted cursor
 
 The [two-suite check](native-integration-results.md#focused-follow-up-on-3ecdda04d)

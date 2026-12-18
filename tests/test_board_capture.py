@@ -196,6 +196,9 @@ class BoardCaptureTests(unittest.TestCase):
 
     def test_accounting_replays_one_mount_and_preserves_async_boundaries(self):
         job = {'timeoutSec': 45, 'accounting': True, 'final': 'console.info: test-counts done'}
+        # run() passes transport metadata to Session alongside the capture options.
+        job.update(port=BOARD['port'], identity=BOARD, output='counted-main.bin')
+        self.assertEqual(kit.identity(job), kit.identity(BOARD))
         command = b'test-control counts\n'
         port = Port([])
         port.responses[command] = [frame(b'first'), frame(b'second'), job['final'].encode() + b'\r\n']
