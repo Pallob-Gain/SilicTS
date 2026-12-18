@@ -41,6 +41,28 @@ Allow the verified port, identity and output paths in this mode. Retain
 the restrictions on commands and the separate USB identity checks. The
 regression uses the same nested request shape as the board runner.
 
+- `62b1a5f3a` implements the paths and probes. `2ebfe51c9` checks the
+  Widgets transitions. `19768c07e` corrects the capture validator.
+  All 12 Python capture tests passed with the correction.
+- [Session 53](native-integration-results.md#ng3-on-es3c28p) verified
+  the same candidate images on COM46. All six original limits, all
+  three instruction counts and 256 control trials passed. The kit
+  kept two tighter misses and two first-use flags. The changing-input
+  control exposed three slow paths. The [roadmap](roadmap.md#ng3-hardware-results-2026-12-18)
+  tracks them alongside the remaining iteration work. Display was
+  restored. Keep reference-count elision gated.
+- The requested full `npm test` finished successfully at 05:53 UTC−6.
+  Strict types and the workspace build passed. Across 18 Rust batches,
+  1,548 tests passed and four were ignored (one diagnostic loop dump and
+  three opt-in system audio checks). All 2,537 Node tests passed, with
+  no failures, cancellations or skips. This includes the previous font,
+  async and preview cases. Run with `UVM_REQUIRE_LLVM=1` and
+  `SILICTS_MACHINE_RUNTIME` set to the absolute path of
+  `target/debug/uvm-runtime.exe`. See `out/n1/full-ng3.log`.
+- Date allocation retains the checked storage accounting path. Any
+  wider cache needs proof that allocation and quota failures stay
+  observable at the original call.
+
 ## First projection of a counted cursor
 
 The [two-suite check](native-integration-results.md#focused-follow-up-on-3ecdda04d)

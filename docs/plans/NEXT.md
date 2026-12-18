@@ -10,13 +10,26 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-### NG3 verification in progress (2026-12-18)
+### NG3 implementation and verification (2026-12-18)
 
-NG3 resumed at the user's request after the NG7 checkpoint. Stay on
-`dev_pending`. See [the change log](changes.md) for the implementation
-and the location of the historical local archive. The older checkpoint
-and its pause instructions below are historical. Run the requested
-full suite after the NG3 changes. Preserve the remaining NG7 goals.
+Stay on `dev_pending`. The [change log](changes.md#ng3-checkpoint-on-dev_pending-2026-12-18)
+lists the implementation commits and local archive. The older checkpoint
+and its pause instructions below are historical.
+
+- [x] Full `npm test` exited 0 after about 3 h 5 min. Strict type checking
+  and the workspace build passed. Rust passed 1,548 with four ignored
+  checks. Node passed all 2,537, including the three benchmark accounting
+  tests. See `out/n1/full-ng3.log`. The host capture correction landed
+  during this run and passed all 12 separate Python tests.
+- [x] [Session 53](native-integration-results.md#ng3-on-es3c28p) verified
+  all six original NG3 limits, instruction counts and both control
+  placements. Display was restored on COM46. Use only `confirm`.
+- [ ] Performance acceptance remains open. The kit requires 25 cycles
+  for Map and 16 for generators. Keep both failures and the first-use
+  async flags. Three changing-input cases also miss their wave 2 goals.
+  Start with the [captured value and deadline proofs](roadmap.md#ng3-hardware-results-2026-12-18).
+  Extend the changing-input coverage without modifying the timed loops.
+  Keep the remaining NG7 goals and D7 safety requirements.
 
 ### Checkpoint verification on 682409942 (2026-12-18)
 

@@ -2,6 +2,120 @@
 
 # Native integration on the ES3C28P
 
+## NG3 on ES3C28P
+
+Session 53 on 2026-12-18 compared `2ebfe51c9` against the NG1 control
+`1dec344fc` at 240 MHz on COM46. This comparison includes all work since
+NG1. It cannot isolate the gain from the last NG3 patch. The board ran
+the paired images in ABBA order. Medians use rounds 2–26. The historical
+and repeat control ratios were 1.000088 and 1.000226.
+
+**All six original NG3 limits passed. The integrated report passed
+four of six.** The integrated kit uses the tighter Map and generator
+iteration limits. Keep those limits and the first-use flags open.
+The analyzer returned 1. This session gives no device approval for D7.
+
+| Operation | NG1 µs/op | Candidate µs/op | Cycles/op | Original NG3 limit | Integrated limit in session 53 |
+|---|---:|---:|---:|---:|---:|
+| Array push/pop | 1.111 | 0.124 | 29.76 | 60 | 60 |
+| Clock read | 2.340 | 1.204 | 288.96 | 330 | 330 |
+| String equality | 1.308 | 0.164 | 39.36 | 90 | 90 |
+| Map iteration, 256 entries | 2.743 | 0.465 | 111.60 | 530 | 25 |
+| Generator iteration | 0.188 | 0.109 | 26.16 | 36 | 16 |
+| Sustained ready await | 2.213 | 2.091 | 501.84 | 590 | 590 |
+
+The [original limits](native-gap-analysis.md#5-the-final-plan)
+cover six cases. Earlier integrated summaries counted four and omitted
+string equality and sustained await from the NG3 row. The equivalent
+result on those four is 2/4. Later stages also have separate limits,
+including 130 cycles for sustained await in NG4.
+
+Candidate/control geometric means were 0.3324 for main, 0.3630 for
+extended and 0.9802 for async. No steady-state cases were flagged.
+First-round async startup rose from 415 to 452 µs and short awaits
+from 7.938 to 10.188 µs. Subsequent medians were 87.5 → 86 µs and
+4.438 → 4.500 µs. Preserve these first-round measurements when
+checking the NG4/NG8 scheduler.
+
+### Changing inputs
+
+All 27 rounds of [vary.ts](../../examples/benchmark/vary.ts) passed
+their checksums. The standalone measurements include the loop and
+have no corresponding NG1 control. They miss the first three
+[wave 2 changing-input targets](design/wave2-plan.md#gates-inclusive-cycles-unless-stated).
+Keep them separate from the paired medians.
+
+| Case | µs/op | Cycles/op | Wave 2 limit |
+|---|---:|---:|---:|
+| Varying depth and calculated push value | 8.763 | 2103.12 | 70 |
+| Constructed strings and changing match | 7.294 | 1750.56 | 120 |
+| Clock deadline | 4.512 | 1082.88 | 360 |
+| Map iteration | 0.662 | 158.88 | Report only |
+| Generator iteration | 0.084 | 20.16 | Report only |
+
+The candidate IR and linked code explain why the paired loops
+cannot predict the changing cases.
+
+- In `stackTest` the receiver is staged before computing the input.
+  Reading the captured `round` and evaluating XOR at PCs 42–43 keeps
+  the push at PC 44 outside the proven pair. Function 2 in the linked
+  varying image has six unconditional calls per trip at
+  `0x420507ae–0x42050861`. Costs stayed near 8.76 µs at all four
+  depths. Extending forwarding requires a checked scalar producer,
+  stable receiver and root proofs. Merely accepting a new instruction
+  pattern would read an uninitialized native slot.
+- In `stringTest` the equality check already uses `uvm_str_eq`.
+  Repeated cell reads, index conversion and the checked list read
+  precede it. Prove the cell stays unchanged and preserve invalidation
+  on writes and reentry before reusing the scalar.
+- In `clockTest` the clock and difference are native i64. The
+  dynamic deadline comparison still flushes and calls
+  `uvm_aot_primitive_scalar` at PC 11. A future specialization needs
+  the exact argument width with a checked fallback.
+
+### Correctness and resource use
+
+- The three bounded one-round fixtures produced identical instruction
+  totals per command across the interpreter, fixed host AOT and
+  profiled test firmware. Main gave 102,878.
+  Extended gave 250,115 and 369. Async gave 27 and 10,239.
+  Timing images omit these control commands.
+- All 256 dual-core trials passed. Each placement (internal and
+  PSRAM) ran 16 trials per mode with and without PSRAM traffic.
+  Cancellation or expiry alone took at most 12 µs to observe. Races
+  retained both flags. When both were visible to the owner,
+  expiry took priority. Including timer trials
+  the maxima were 43 µs internal and 44 µs in PSRAM. These are observed
+  latencies for the application control word. The instruction bound
+  comes from the checkpoint analysis. No hardware watchdog reset was
+  required. Fatal worker failure interrupted the owner loop.
+- In the previous linked extended image the private cursor wrote
+  the PC at `0x4206ef47` on every row. In the candidate the cached
+  loop in `uvm_aot_fn_7` at `0x4206f386–0x4206f3a0` has no store.
+  The acquisition and exhaustion path retains the write at
+  `0x4206f3a9`. The countdown still charges 14 per row and publishes
+  PC 23 at the checkpoint.
+- Both profiled Widgets images showed Analytics, Shop and Profile
+  after injected input. The minimum free internal memory rose from
+  57,743 to 79,451 B. Minimum spare main stack fell from 54,160 to
+  53,672 B. Minimum sampled free PSRAM stayed at 8,089,740 B. These
+  snapshots do not measure physical touch latency.
+
+| Image | NG1 firmware B | Candidate firmware B | Assets B on each side | Total increase B |
+|---|---:|---:|---:|---:|
+| Main | 707632 | 732304 | 0 | 24672 |
+| Extended | 665328 | 707360 | 0 | 42032 |
+| Async | 495600 | 514256 | 0 | 18656 |
+| Profiled Widgets | 957696 | 986688 | 949180 | 28992 |
+
+Only the sealed `confirm` session contributes to these results. It
+contains 15 images and 23 captures. The runner restored Display and
+verified its snapshot. Keep the local configuration and captures
+together. To replay the analysis without flashing, run
+`node tools/board-kit.mjs analyze --config out/n1/ng53.json --session confirm`.
+The report is in `out/waves/native-integration-53/confirm/report.md`.
+The incomplete `verify` and `verified` attempts are excluded.
+
 ## Extended on 47e3f8a1d
 
 Session 52 compared `47e3f8a1d` with `1dec344fc` on the ES3C28P at
