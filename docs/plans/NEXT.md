@@ -87,9 +87,17 @@ before resuming. Uncommitted edits may be the latest work.
   runtime tests (add `first_word` to the filters above) and five rebuilt
   LLVM cases for signed and wide payloads, widening, mutation and nested
   reads. Logs are `out/n1/ng7first-{rust,build,llvm}.log`.
-- [ ] **Resume here.** The last physical measurements are [session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297).
-  Both follow-ups are host-verified only. Pin the new HEAD on
-  `dev_pending` for the next hardware comparison. The last measured
+- [ ] **Resume here.** Latest implementation `2d9427e19` passed
+  focused host checks. Session 50 is the planned hardware check of
+  both post-49 changes, including main and extended only. Look for
+  `out/n1/ng50.json`, `out/n1/ng50-{build,capture,analyze}.log` and
+  `out/waves/native-integration-50/verify/session.json` before doing
+  anything else. While a run is active leave the sources, branch,
+  COM46, lock and outputs untouched. Once it finishes, confirm restore
+  and read `report.md` even if analysis exited 1. Compare control and
+  candidate within each session, then update this checklist.
+- [ ] Prior [session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297).
+  The last measured
   candidate still took 21.75 µs for small Map insertion and 10.875 µs
   for small Set insertion per key. Separate physical reserve costs in
   `runtime/src/collections/growth.rs` from steady insertion and probe
