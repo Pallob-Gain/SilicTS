@@ -184,6 +184,11 @@ class Session:
         require(isinstance(script, list) and (not self.confirm or not (script or self.period)))
         self.script = [script_item(item) for item in script]
         self.waiting_for_profile = bool(self.period and self.duration and not self.script)
+        self.tabs = list(job.get('tabs', []))
+        if self.tabs:
+            require(self.tabs == [1, 2, 0] and all(type(i) is int for i in self.tabs)
+                    and self.waiting_for_profile, 'invalid tab sequence')
+        self.next_tab = False
         self.start = None if self.script or self.waiting_for_profile else 0
         # USB can enumerate while the ROM is still printing boot messages.
         # Arm the reset guard only when requesting a fresh snapshot.
@@ -233,6 +238,7 @@ class Session:
         if self.waiting_for_profile and b'USB console ready' in line:
             self.profile_at = now
         if self.profile_pending and b'Physical memory bytes:' in line:
+            self.next_tab = bool(self.tabs)
             self.profile_pending = False
             if self.waiting_for_profile:
                 self.waiting_for_profile = False
@@ -315,6 +321,10 @@ class Session:
             self.profile_at = now + max(1.0, self.period)
         if self.start is None:
             return
+        if self.next_tab:
+            self.next_tab = False
+            send(f'input 1 {self.tabs.pop(0)}')
+            send('snapshot')
         for item in self.script:
             if item['next'] is not None and item['left'] and now >= item['next']:
                 if item['command'] == 'profile':
@@ -338,6 +348,7 @@ class Session:
 
     def validate(self):
         require(self.complete, 'capture timed out')
+        require(not self.tabs, 'missing tab command')
         if self.ng3:
             require(not self.pending, 'truncated NG3 capture')
         require(not self.pending.startswith(MAGIC), 'truncated console frame')

@@ -32,7 +32,8 @@ This file records every change made in the native-performance work so far and ev
   the interpreter, fixed and budgeted execution. Added single-round
   [accounting and control probes](../profiling-guide.md#board-sessions)
   for the three suites, both control placements and fatal worker events.
-  The timing images do not contain the new test command.
+  The timing images do not contain the new test command. The optional
+  Widgets workload verifies all three tab selections with snapshots.
 
 ## First projection of a counted cursor
 

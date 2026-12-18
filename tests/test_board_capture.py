@@ -182,6 +182,18 @@ class BoardCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(kit.CaptureError, 'timed out'):
             capture(Port([ready]), job)
 
+    def test_widgets_steps_after_profile_and_captures_each_selection(self):
+        port = Port([])
+        port.responses[b'profile\n'] = [b'Physical memory bytes: internal_free=5000\n']
+        port.responses[b'snapshot\n'] = [frame(b'widgets')]
+        job = {'timeoutSec': 15, 'durationSec': 5, 'profileIntervalMs': 1000, 'tabs': [1, 2, 0]}
+        capture(port, job)
+        self.assertEqual([cmd for cmd in port.sent if cmd != b'profile\n'],
+                         [b'input 1 1\n', b'snapshot\n', b'input 1 2\n', b'snapshot\n',
+                          b'input 1 0\n', b'snapshot\n'])
+        with self.assertRaises(kit.CaptureError):
+            kit.Session({**job, 'tabs': ['reset']})
+
     def test_accounting_replays_one_mount_and_preserves_async_boundaries(self):
         job = {'timeoutSec': 45, 'accounting': True, 'final': 'console.info: test-counts done'}
         command = b'test-control counts\n'

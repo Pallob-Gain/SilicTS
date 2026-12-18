@@ -43,6 +43,12 @@ images out of the timing pairs.
   the instruction bound. These trials inject the application watchdog flag.
   They do not trigger the hardware task watchdog.
 
+For a profiled Widgets workload, set `"tabs": true` with no custom
+script. Allow at least four profile intervals. The kit selects Analytics,
+Shop and Profile through the test command and checks the selected tab in
+each snapshot. This exercises the application handlers and rendering.
+It cannot verify physical touch input.
+
 The optional `diagnostics` list builds three separate candidate images with `--profile`. Each receives a single profile request after its 26th round. The collector waits through the final counter row. The report keeps diagnostic times out of the production comparison.
 
 - `async-handoff` reports the share of active handoff cycles spent selecting the next job. Only consecutive callee and waiter resumes qualify. An absent ratio means there were no measurable pairs. Review the 10% threshold on this entry alone.

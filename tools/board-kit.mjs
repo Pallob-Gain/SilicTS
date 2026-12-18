@@ -64,7 +64,10 @@ export function plan(config) {
 		const { name, source, durationSec, profileIntervalMs } = spec;
 		requireKit(Number.isSafeInteger(durationSec) && durationSec > 0 && durationSec <= 1800 &&
 			/^examples\/(timers|widgets|smart-hub)\/main\.ts$/.test(source), 'Invalid workload');
-		return { name, capture: { durationSec, timeoutSec: durationSec + 60, script: spec.script ?? [], profileIntervalMs },
+		if (spec.tabs) requireKit(source === 'examples/widgets/main.ts' && profileIntervalMs > 0 &&
+			!spec.script?.length, 'Tab verification needs a profiled Widgets workload');
+		return { name, capture: { durationSec, timeoutSec: durationSec + 60, script: spec.script ?? [], profileIntervalMs,
+			...(spec.tabs ? { tabs: [1, 2, 0] } : {}) },
 			images: ['control', 'candidate'].map(role => add('work-' + name + '-' + role, source, config.commits[role],
 				{ testMode: true, profile: !!profileIntervalMs, external: !!spec.external })) };
 	});
@@ -77,6 +80,13 @@ export function plan(config) {
 			...(job.ng3 ? { testMode: true } : {}), ...(job.accounting ? { testMode: true, accounting: true } : {}) });
 	}
 	return { images, batches, restore, workloads, probes };
+}
+
+function checkTabs(bytes, expected) {
+	const frames = decodeOutput(bytes);
+	requireKit(isDeepStrictEqual(frames.map(frame => frame.faulted || frame.disposed ? null :
+		frame.widgets?.find(widget => widget.id === 1 && widget.kind === 'TabView')?.value), expected),
+		'Unexpected Widgets tab selection');
 }
 
 export function confirmDisplay(bytes) {
@@ -173,6 +183,7 @@ export function analyze(config, dir) {
 		const pair = selectedImages(work, work.capture).map(({ name, id }) => {
 			const { bytes, record } = verifiedRun(dir, id, images.get(name));
 			requireKit(seal.images[name].binary === record.binary, 'Workload capture belongs to another image');
+			if (work.capture.tabs) checkTabs(bytes, work.capture.tabs);
 			return work.capture.profileIntervalMs ? workloadMemory(bytes) : undefined;
 		});
 		if (work.capture.profileIntervalMs)
@@ -337,6 +348,7 @@ async function runSession(config, base, session) {
 				await touch(() => flash(job.name));
 				try {
 					const { bytes, file } = record(job, attempt);
+					if (job.capture?.tabs) checkTabs(bytes, job.capture.tabs);
 					const result = job.accounting ? analyzeCounts(bytes, job.entry) :
 						job.ng3 ? analyzeNg3(bytes, job.ng3) :
 						job.standalone ? analyzeControl(bytes, job.entry) :
