@@ -31,12 +31,18 @@ before resuming. Uncommitted edits may be the latest work.
   took 6.125/0.844/0.297 microseconds per key. Keep the first-read fix.
   The [earlier async run](native-integration-results.md#focused-follow-up-on-3ecdda04d)
   used a different pin. Never combine them into a single pass.
-- [ ] **Resume here.** Trace small-table allocation, first insert,
-  repeated insert, and lookup separately. Start at
-  `examples/benchmark/extended.ts`, `runtime/src/collections.rs` and
-  the fixed i32 helpers in `runtime/src/aot.rs`. Eight-key Map insertion
-  measured 5640 cycles against 1620. Inspect emitted code and remove
-  redundant work where proof permits. Retain the system ESP-IDF heap.
+- [x] Mixed and reference arrays now handle negative i32 `.at()` offsets
+  with checked integer subtraction in `runtime/src/values_sequence.rs`.
+  `cargo test --offline -p uvm-runtime --lib values::sequence::tests`
+  passed 9 tests including alias mutation, holes and i32::MIN.
+- [x] Traced insertion. The extended benchmark constructs both tables
+  before timing. The first write chooses the physical capacity. Fixed
+  code at PC 39 in session 48 copies the receiver every trip, then PC
+  42 constructs two runtime values and enters the full write path.
+- [ ] **Resume here.** Implement receiver reuse in `aot/src/scalar/refs.rs`
+  and a checked reserved-row path in `runtime/src/execution.rs` and
+  `runtime/src/collections.rs`. Check cached charges with external
+  producers before changing a row. Keep generic widening and retries.
 - [ ] Implement and test Map/Set setup, insertion and lookup changes.
   Check duplicates, order, deletion, clear, widening, SameValueZero,
   object identity, aliasing, quota failures and live/exhausted cursors.

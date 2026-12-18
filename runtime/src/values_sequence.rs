@@ -190,6 +190,11 @@ fn position(target: &Value, index: &Value, optional: bool) -> Result<Option<usiz
             if position.is_some() || !optional {
                 return Ok(position);
             }
+            // A missing i32 position here is a negative at() offset.
+            // Use the live length and keep i32::MIN in the unsigned domain.
+            if n.kind == 6 {
+                return Ok(len(target)?.checked_sub((n.bits as i32).unsigned_abs() as usize));
+            }
         }
     }
     let n = if optional {
@@ -504,6 +509,29 @@ mod tests {
             assert!(read(&list, &text(key), false).is_err());
         }
         assert!(read(&N(1.0), &N(f64::INFINITY), true).is_err());
+    }
+
+    #[test]
+    fn relative_i32_reads_follow_mixed_array_aliases_and_preserve_identity() {
+        let mut registry = Registry::default();
+        let item = registry.new_array(vec![], 0).unwrap();
+        let list = registry
+            .new_array(vec![Some(item.clone()), None, Some(Undefined), Some(N(4.0))], 0)
+            .unwrap();
+        let alias = list.clone();
+        let at = |i: i32| read(&list, &p(6, i as u32 as u64), true).unwrap();
+        assert_eq!(at(-4), item);
+        assert_eq!(at(-1), N(4.0));
+        for offset in [i32::MIN, -5, -3, -2, 4, i32::MAX] {
+            assert_eq!(at(offset), Undefined);
+        }
+        let last = p(6, u32::MAX as u64);
+        assert_eq!(read(&list, &last, false).unwrap_err(), panic::index(-1.0, 4));
+        truncate(&alias, &N(1.0)).unwrap();
+        assert_eq!(at(-1), item);
+        assert_eq!(at(-2), Undefined);
+        truncate(&alias, &N(0.0)).unwrap();
+        assert_eq!(at(-1), Undefined);
     }
 
     #[test]
