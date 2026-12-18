@@ -224,6 +224,19 @@ borrows out of generated code, and keep view geometry immutable.
 
 ## Machine table reads
 
+Typed collection selectors 160–179 have individual native entries. Reads
+preserve machine-sized counts, live iterator results and ordered mutation.
+Creating a public next result still checks the storage budget. A frozen
+receiver retains the thread-specific validation path.
+
+The PC must be current before every effectful helper, including register
+writeback. A closed reduction advances on its private word span without
+a helper, so it publishes the PC on acquisition and exhaustion. Dense
+lookup and counted cursor probes publish before checking the receiver.
+When a register may need flushing, publish before the flush too. The
+cached read itself has no trap or PC reader. All paths preserve the
+original charge and back-edge poll.
+
 Homogeneous primitive key and value columns of up to 32 bits use 16-byte
 rows. When either column needs 64 bits, both use 64-bit words in a 24-byte
 row. An eight-byte insertion sequence precedes the key and value words.

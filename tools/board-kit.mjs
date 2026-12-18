@@ -10,6 +10,8 @@ import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, comp
 import { allowed, buildImage, checkImage, createFolder, existing, key, output, ownershipSource, readJson, requireKit,
 	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
 import { analyzeControl, controlJob } from './board-kit-controls.mjs';
+import { accountingJobs, analyzeCounts } from './board-kit-counts.mjs';
+import { analyzeNg3, ng3Jobs } from './board-kit-ng3.mjs';
 import { analyzeProfile, diagnosticJob, workloadMemory } from './board-kit-profile.mjs';
 import { uploadFirmware } from './upload-firmware.mjs';
 import { withHostLock } from './host-lock.mjs';
@@ -37,7 +39,7 @@ export function plan(config) {
 	}
 	for (const suite of suites) {
 		const { name, source, final, rounds, timeoutSec } = suite;
-		requireKit(source !== ownershipSource, 'Ownership is a standalone control only');
+		requireKit(source !== ownershipSource && !source.startsWith('examples/benchmark/ng3-'), 'Use standalone controls outside paired suites');
 		requireKit(!names.has(key(name)) && source.startsWith('examples/benchmark/') &&
 			/^BENCH [0-9]+ [a-zA-Z0-9_-]+$/.test(final) && rounds?.[0] === 2 &&
 			Number.isSafeInteger(rounds[1]) && rounds[1] >= 26 && Number(final.split(' ')[1]) > rounds[1] &&
@@ -66,10 +68,13 @@ export function plan(config) {
 			images: ['control', 'candidate'].map(role => add('work-' + name + '-' + role, source, config.commits[role],
 				{ testMode: true, profile: !!profileIntervalMs, external: !!spec.external })) };
 	});
-	const probes = [...(config.diagnostics ?? []).map(diagnosticJob), ...(config.controls ?? []).map(controlJob)];
+	const probes = [...(config.diagnostics ?? []).map(diagnosticJob),
+		...(config.controls ?? []).flatMap(entry => entry === 'ng3' ? ng3Jobs() :
+			entry === 'counts' ? accountingJobs() : controlJob(entry))];
 	for (const job of probes) {
-		if (job.entry === 'ownership') requireKit(target === 'ES3C28P', 'Ownership trials require ES3C28P');
-		add(job.name, 'examples/benchmark/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone });
+		if (job.entry === 'ownership' || job.ng3 || job.accounting) requireKit(target === 'ES3C28P', 'Control trials require ES3C28P');
+		add(job.name, 'examples/benchmark/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone,
+			...(job.ng3 ? { testMode: true } : {}), ...(job.accounting ? { testMode: true, accounting: true } : {}) });
 	}
 	return { images, batches, restore, workloads, probes };
 }
@@ -174,12 +179,18 @@ export function analyze(config, dir) {
 			report.workloadMemory[work.name] = { control: pair[0], candidate: pair[1] };
 	}
 	report.controls = {};
-	for (const { name, id, entry, standalone } of probes) {
+	for (const { name, id, entry, standalone, ng3, accounting } of probes) {
 		const { bytes, record } = verifiedRun(dir, id, images.get(name));
 		const image = seal.images[name];
 		requireKit(image.binary === record.binary && image.spec.profile === !standalone && image.spec.source === images.get(name).source,
 			'Wrong probe image');
-		if (standalone) report.controls[entry] = analyzeControl(bytes, entry);
+		if (accounting) {
+			requireKit(isDeepStrictEqual(image.spec, images.get(name)), 'Wrong counted image');
+			(report.accounting ??= {})[entry] = analyzeCounts(bytes, entry);
+		} else if (ng3) {
+			requireKit(isDeepStrictEqual(image.spec, images.get(name)), 'Wrong NG3 test image');
+			(report.ng3 ??= {})[ng3] = analyzeNg3(bytes, ng3);
+		} else if (standalone) report.controls[entry] = analyzeControl(bytes, entry);
 		else report.diagnostics[entry] = analyzeProfile(bytes, entry);
 	}
 	if (data.placement) {
@@ -326,7 +337,9 @@ async function runSession(config, base, session) {
 				await touch(() => flash(job.name));
 				try {
 					const { bytes, file } = record(job, attempt);
-					const result = job.standalone ? analyzeControl(bytes, job.entry) :
+					const result = job.accounting ? analyzeCounts(bytes, job.entry) :
+						job.ng3 ? analyzeNg3(bytes, job.ng3) :
+						job.standalone ? analyzeControl(bytes, job.entry) :
 						job.entry ? analyzeProfile(bytes, job.entry) : suite && parseCapture(bytes, suite);
 					writeJson(join(folder, job.id + '.json'), { name: job.name, commit: images.get(job.name).commit,
 						binary: records[job.name].binary, sha256: sha256(bytes), file });

@@ -48,7 +48,7 @@ export function writeJson(file, value) {
 	writeFileSync(file, JSON.stringify(value, null, '\t') + '\n', { flag: 'wx' });
 }
 
-const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|vary|strings|dispatch|ownership)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
+const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|vary|strings|dispatch|ownership|ng3-internal|ng3-psram)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
 export function validateSource(source) {
 	requireKit(sourcePattern.test(allowed(source)), 'Unsupported board source. Network and audio fixtures must be isolated first.');
 }
@@ -67,7 +67,8 @@ function ownershipImage(spec) {
 // verifier processes. Re-verification uses the frozen manifest exclusively.
 export function imageEnvironment(spec, firmware, source = process.env) {
 	const env = { ...source };
-	for (const name of Object.keys(env)) if (name.toUpperCase() === 'SILICTS_D7') delete env[name];
+	for (const name of Object.keys(env)) if (['SILICTS_D7', 'UVM_TEST_CONTROL_PSRAM'].includes(name.toUpperCase())) delete env[name];
+	if (firmware && spec.name === 'control-only-ng3-psram' && spec.testMode) env.UVM_TEST_CONTROL_PSRAM = '1';
 	if (ownershipImage(spec) && firmware) env.SILICTS_D7 = 'trial';
 	return env;
 }
@@ -175,7 +176,24 @@ export async function buildImage(parent, spec) {
 	const node = (args, firmware = false) => runTool(process.execPath, args, {
 		cwd, stdio: 'inherit', env: imageEnvironment(spec, firmware),
 	});
-	node(build);
+	if (spec.accounting) {
+		const suite = spec.name.slice('counted-'.length);
+		requireKit(spec.name === 'counted-' + suite && ['main', 'extended', 'async'].includes(suite) &&
+			spec.source === 'examples/benchmark/' + suite + '.ts' && spec.testMode && spec.profile &&
+			spec.target === 'ES3C28P', 'Invalid counted benchmark');
+		// Use the pinned compiler and actual source path, just as the host
+		// parity test does. The derived round never replaces the timed suite.
+		node(['--input-type=module', '-e', `
+			import { readFileSync, writeFileSync } from 'node:fs';
+			import { compileSourceArtifact } from './compiler/index.mjs';
+			import { accountingSource } from './tools/board-kit-counts.mjs';
+			const [, suite, fileName, target, output] = process.argv;
+			const source = accountingSource(suite, readFileSync(fileName, 'utf8'));
+			const { binary, sourceMap } = compileSourceArtifact(source, { fileName, target });
+			writeFileSync(output, binary, { flag: 'wx' });
+			writeFileSync(output + '.map.json', JSON.stringify(sourceMap), { flag: 'wx' });
+		`, '--', suite, spec.source, spec.target, pkg]);
+	} else node(build);
 	if (spec.placement) {
 		// Private option, deliberately absent from the public CLI. Resolve it
 		// in a child so its modules and working directory both match the pin.

@@ -330,7 +330,8 @@ pub(super) fn emit(
         writeln!(out, "  %extent_{pc} = load i32, ptr %dense_len_{pc}
   %general_{pc} = icmp slt i32 %extent_{pc}, 0
   br i1 %general_{pc}, label %probe_{pc}, label %dense_{pc}
-probe_{pc}:").unwrap();
+probe_{pc}:
+  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
     }
     let status = if window { "probe_status" } else { "producer" };
     if let Kind::Primitive(repr) = kind {

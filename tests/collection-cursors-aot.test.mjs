@@ -189,7 +189,7 @@ test('typed map and set lookups and private steps preserve live iteration and pa
 	], ir => {
 		for (const op of ['map_new', 'map_set', 'set_new', 'set_add_i32', 'iterator_new', 'map_get', 'map_has', 'set_has', 'cursor_next', 'cursor_done', 'cursor_key', 'cursor_value'])
 			assert.ok(ir.includes('call i32 @uvm_aot_' + op + '('), op);
-		assert.doesNotMatch(ir, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 (?:16[0-37-9]|173|21[4-7]),/);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 (?:1[67]\d|21[4-7]),/);
 		for (const op of ['map_get', 'map_has', 'set_has']) {
 			const calls = ir.split('\n').filter(line => line.includes('call i32 @uvm_aot_' + op + '_word('));
 			assert.ok(calls.length, op + ' consumes a native numeric key');
@@ -207,5 +207,5 @@ test('typed map and set lookups and private steps preserve live iteration and pa
 			}
 		}
 		// Keeping the entire result still produces an ordinary object.
-		assert.match(ir, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 174,/);
+		assert.match(ir, /call i32 @uvm_aot_iterator_next\(/);
 	}));

@@ -2394,6 +2394,28 @@ impl Machine<'_> {
     fn read_collection<const OP: usize>(
         &mut self, destination: usize, source: usize, key: usize,
     ) -> Result<()> {
+        if matches!(OP, 166 | 172) {
+            let count = collections::table_len(register(&self.registers, source)?, OP == 172)?;
+            return self.assign(destination, self.sequence_count(count)?);
+        }
+        if matches!(OP, 164 | 165 | 170 | 171 | 174..=179) {
+            let owner = register(&self.registers, source)?;
+            let binary = matches!(OP, 164 | 170);
+            // Preserve the generic thread path's shallow-copy diagnostics.
+            #[cfg(feature = "threading")]
+            if owner.is_frozen() {
+                return self.value_operation(destination, OP, ((1 + usize::from(binary)) << 16) | source);
+            }
+            let key = if binary { register(&self.registers, key)? } else { &Value::Undefined };
+            let args = [owner, key];
+            let other = if values::needs_storage_budget(OP) {
+                self.retained_storage = None;
+                *self.live_strings + self.invocation.register_strings + self.suspended_strings
+                    + self.native.non_value_storage_bytes()
+            } else { 0 };
+            let value = self.native.values.collection_operation(OP, &args[..1 + usize::from(binary)], other)?;
+            return self.assign_builtin(destination, OP, value);
+        }
         let value = self.collection_value::<OP>(source, key)?;
         self.assign(destination, value)
     }

@@ -23,6 +23,10 @@ impl Windows {
         result
     }
 
+    pub(super) fn contains(&self, pc: usize) -> bool {
+        self.sites.contains_key(&pc)
+    }
+
     pub(super) fn entry(&self, out: &mut String) {
         for pc in self.sites.keys() {
             writeln!(out, "  %cursor_pos_{pc} = alloca ptr
@@ -49,6 +53,7 @@ impl Windows {
   %cursor_slow_{pc} = icmp eq ptr %cursor_cached_{pc}, null
   br i1 %cursor_slow_{pc}, label %cursor_probe_{pc}, label %cursor_direct_{pc}
 cursor_probe_{pc}:
+  store i32 {pc}, ptr %position_pc, !alias.scope !2
   %cursor_i_{pc} = load i32, ptr %r{counter}
   %cursor_limit_{pc} = load i32, ptr %r{bound}
   %cursor_first_{pc} = icmp eq i32 %cursor_i_{pc}, 0

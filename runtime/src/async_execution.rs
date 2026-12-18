@@ -957,18 +957,17 @@ impl Machine<'_> {
             return false;
         }
         // ready_awaits proves every path back to the same continuation
-        // without another await is pure, with no calls or releases. A
-        // different site can have arbitrary incoming work. Never carry a
-        // window through it, a managed destination or a general resume.
-        let scalar_repeat = same_site && mode != aot::AWAIT_READY_REPEAT;
-        let remaining = if scalar_repeat { self.scalar_await_window } else { 0 };
+        // without another await is pure, with no calls or releases. A live
+        // result also qualifies because both slots must pass the scalar
+        // checks below on every visit. Other sites start without a window.
+        let remaining = if same_site { self.scalar_await_window } else { 0 };
         if remaining == 0 && (self.compiled.is_none() || self.budget != 0
             || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
             || !self.native.asynchronous.repeat_ready()
         {
             return false;
         }
-        let window = if scalar_repeat {
+        let window = if same_site {
             self.native.gc_scalar_await_window(remaining).min(self.turn_jobs)
         } else {
             u16::from(self.native.gc_quiet_after(1))
@@ -1855,6 +1854,8 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                 let frame = &mut *ctx.cast::<Machine<'_>>();
                 let jobs = frame.turn_jobs;
                 let before = frame.native.asynchronous.allocations;
+                let window = frame.scalar_await_window;
+                if window == 0 { return TRAP; }
                 let mode = mode as usize;
                 frame.turn_jobs = 0;
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
@@ -1882,7 +1883,9 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                 frame.retained_storage = bound;
                 if frame.await_repeat_fast(2, 0, mode) || frame.await_repeat_fast(1, 3, mode)
                     || frame.await_repeat_fast(1, 0, 0)
+                    || frame.scalar_await_window != window
                     || !frame.await_repeat_fast(1, 0, mode)
+                    || frame.scalar_await_window != window - 1
                     || frame.native.asynchronous.allocations != before + 1
                     || frame.turn_jobs + 1 != jobs || frame.failure_pc() != 1
                 {
@@ -1894,6 +1897,8 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
             let frame = &*ctx.cast::<Machine<'_>>();
             if !matches!(frame.registers[pc as usize + 1], Some(Value::Number(n)) if n.to_bits() == value.to_bits())
                 || (pc == 1 && (frame.invocation.register_strings != 0 || frame.registers[3].is_some()))
+                // The first visit to the other site replaced a string.
+                || (pc == 1 && value == 42. && frame.scalar_await_window != 0)
             {
                 return TRAP;
             }

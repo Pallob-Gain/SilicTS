@@ -10,6 +10,14 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### NG3 verification in progress (2026-12-18)
+
+NG3 resumed at the user's request after the NG7 checkpoint. Stay on
+`dev_pending`. See [the change log](changes.md) for the implementation
+and the location of the historical local archive. The older checkpoint
+and its pause instructions below are historical. Run the requested
+full suite after the NG3 changes. Preserve the remaining NG7 goals.
+
 ### Checkpoint verification on 682409942 (2026-12-18)
 
 The user accepts the current performance for this checkpoint. **Keep

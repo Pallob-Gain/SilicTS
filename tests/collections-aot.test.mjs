@@ -74,7 +74,7 @@ test('LLVM collections and loop control match Node and the interpreter at O0/O2'
 			assert.deepEqual(native, interpreted, `native/interpreter snapshot mismatch at O${opt}`);
 			assert.deepEqual(native.flatMap(snapshot => snapshot.logs), [...expected, ...expected, ...expected]);
 			const code = await readFile(ir, 'utf8');
-			if (fixture.version >= 14) assert.match(code, /call i32 @uvm_aot_value_op/);
+			if (fixture.version >= 14) assert.match(code, /call i32 @uvm_aot_(?:value_op|map_\w+|set_\w+|iterator_\w+|cursor_\w+)\(/);
 			assert.doesNotMatch(code, /@uvm_aot_interpret|@uvm_aot_dispatch/);
 		}
 	});

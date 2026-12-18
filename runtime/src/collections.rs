@@ -1591,6 +1591,9 @@ impl values::Registry {
             enumeration.depth += 1;
         }
     }
+    // One match for the interpreter and AOT. At fixed call sites the
+    // selector and argument count are constants, so only its arm survives.
+    #[inline(always)]
     pub(super) fn collection_operation(
         &mut self,
         operation: usize,

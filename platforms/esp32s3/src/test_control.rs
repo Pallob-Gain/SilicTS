@@ -77,6 +77,23 @@ pub(super) fn command(
     renderer: &mut Option<(u64, Renderer)>,
     args: &str,
 ) {
+    // The three one-round probes use a headless profiling + test build.
+    // Read the initial charge before poll_events clears it, then each
+    // continuation independently. Never spin waiting for external work.
+    #[cfg(all(feature = "profiling", not(feature = "gui")))]
+    if args == "counts" {
+        runtime.host_reset();
+        super::write_frame(&runtime.snapshot_frame());
+        for _ in 0..4 {
+            if !runtime.is_live() || !runtime.poll_events() {
+                println!("console.info: test-counts done");
+                return;
+            }
+            super::write_frame(&runtime.snapshot_frame());
+        }
+        println!("console.error: too many continuations in counted benchmark");
+        return;
+    }
     const USAGE: &str = "test-control cancel|expire|race|timer SEED [traffic] click|change|input|serial ...";
     let mut parts = args.splitn(3, ' ');
     let mode = match parts.next() {

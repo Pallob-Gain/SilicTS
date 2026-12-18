@@ -4522,11 +4522,28 @@ pub(super) fn emit(
         // checkpoint, return or exit. The record's function is already this
         // one: `uvm_aot_enter` set it, and the runtime gives it back to this
         // frame whenever a callee, kernel or caught exception completes here.
+        // Owned word spans do no work that can read or trap at this PC.
+        // Publish it on acquisition/exhaustion before the first possible
+        // writeback or call. The back-edge poll still uses its own exact PC.
+        if let Some(window) = reduction_windows.get(&pc) {
+            window.resume(out, pc);
+        }
         let access = byte_loops.read(pc);
         if let Some(read) = access.filter(|read| read.direct_load()) {
             read.emit(out);
         }
-        writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
+        // A cached collection read cannot fail. Its probe emits the PC
+        // immediately before entering the checked path. If a frame write
+        // might run first it must still have the original diagnostic PC.
+        let deferred_read = match function.blocks[pc].operation {
+            Operation::Value { opcode: 55, a, b, .. } if produces_index(pc, 55, a, b) =>
+                (dense_lookups.can_bypass(pc) || public_windows.contains(pc))
+                    && dirty_at[pc].iter().all(|r| number_keys.get(&pc) == Some(r)),
+            _ => false,
+        };
+        if !deferred_read {
+            writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
+        }
         if let Some(read) = access.filter(|read| !read.direct_load()) {
             read.emit(out);
         }
@@ -4584,9 +4601,6 @@ pub(super) fn emit(
                 forward_await(out, pc, a, b, analysis, native_await);
             }
             continue;
-        }
-        if let Some(window) = reduction_windows.get(&pc) {
-            window.resume(out, pc);
         }
         let indexed_read = indexes.get(&pc);
         let insert = insertions.get(&pc);
@@ -4858,7 +4872,7 @@ class_ready_{pc}:
                     producer_status(out, pc, "value", opcode != 60, optional);
                 } else {
                     let slot = match (opcode, b) {
-                        (55, 160..=163 | 167..=169 | 173 | 214..=218) => gc_slot,
+                        (55, 160..=179 | 214..=218) => gc_slot,
                         _ if direct_read.is_some() => gc_slot,
                         _ => a,
                     };

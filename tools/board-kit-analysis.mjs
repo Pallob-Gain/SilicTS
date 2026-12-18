@@ -223,6 +223,22 @@ const spread = item => fmt(item.inclusive) + ' (' + fmt(item.p10) + '–' + fmt(
 export function renderReport(report) {
 	const lines = ['# Timing on ' + report.board, '', report.passed ? 'Timing gates passed.' : 'Timing gates need review.'];
 	if (report.board === 'COM8') lines.push('', 'Reference board results cannot be compared with COM46.');
+	if (report.accounting) {
+		lines.push('', '## Instruction counts per command', '');
+		for (const [suite, counts] of Object.entries(report.accounting))
+			lines.push('- ' + suite + ' — ' + counts.join(' + '));
+	}
+	if (report.ng3) {
+		lines.push('', '## NG3 control trials', '', 'Times run from the first writer timestamp to the owner observation in test mode.',
+			'', '| Control word | Startup instructions | Mode | PSRAM traffic | Samples | p50 µs | p99 µs | Max µs |',
+			'|---|---:|---|---|---:|---:|---:|---:|');
+		for (const [placement, result] of Object.entries(report.ng3)) {
+			for (const row of result.latency)
+				lines.push('| ' + [placement, result.instructions, row.mode, row.traffic ? 'yes' : 'no',
+					row.samples, row.p50, row.p99, row.max].join(' | ') + ' |');
+		}
+		if (report.ng3.psram?.workerFailure) lines.push('', 'The worker failure interrupted the owner loop.');
+	}
 	if (Object.keys(report.controls ?? {}).length) {
 		lines.push('', '## Stand-alone controls', '', 'All 27 rounds passed their checksums. Medians use rounds 2–26. ' +
 			'These programs have no NG1 counterpart and do not contribute to the paired comparison.',

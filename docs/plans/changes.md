@@ -13,6 +13,27 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG3 checkpoint on dev_pending (2026-12-18)
+
+- Local commit `4a63004cc` includes the requested ignore and example
+  edits. Moved 180 untracked historical files under the ignored local
+  `out/plans-history-20261218/docs/plans/` directory with checksums
+  verified. Historical links to workflows, reports and raw evidence below
+  refer to those local copies. Tracked plans and open requirements remain.
+- Gave the remaining Map, Set and iterator operations direct native
+  entries. Preserved storage checks, frozen diagnostics and alias order.
+  Reused the bounded scalar await window for live repeat results only
+  at the same site with proven scalar slots.
+- Removed redundant PC writes on pure cached table reads. The previous
+  extended image in session 52 had a repeated PC store at 0x4206ef47
+  on the private row path. The IR tests cover both the pure path and
+  the slow edge before any helper can observe a position.
+- Compare each typed snapshot's instruction charge and failure across
+  the interpreter, fixed and budgeted execution. Added single-round
+  [accounting and control probes](../profiling-guide.md#board-sessions)
+  for the three suites, both control placements and fatal worker events.
+  The timing images do not contain the new test command.
+
 ## First projection of a counted cursor
 
 The [two-suite check](native-integration-results.md#focused-follow-up-on-3ecdda04d)

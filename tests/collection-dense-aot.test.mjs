@@ -79,6 +79,11 @@ test('integer lookup windows survive pure outer passes and reopen after a mutati
 		const windows = [...ir.matchAll(/%base_(\d+) = call ptr @uvm_aot_dense_window\(/g)];
 		assert.equal(windows.length, 3);
 		for (const [, site] of windows) {
+			const probe = ir.indexOf('\nprobe_' + site + ':');
+			const block = ir.lastIndexOf('\npc_' + site + ':', probe);
+			assert.ok(block >= 0 && block < probe);
+			assert.doesNotMatch(ir.slice(block, probe), /ptr %position_pc/);
+			assert.ok(ir.slice(probe).startsWith('\nprobe_' + site + ':\n  store i32 ' + site + ', ptr %position_pc'));
 			const tail = ir.slice(ir.indexOf('%base_' + site + ' = call ptr @uvm_aot_dense_window('));
 			const reset = tail.indexOf('store i32 -2, ptr %dense_len_' + site);
 			assert.ok(reset > 0);
@@ -229,6 +234,26 @@ test('mutation, calls, skipped keys, non-unit progress and nonzero starts retain
 		assert.doesNotMatch(ir, /call ptr @uvm_aot_dense_window\(/);
 	}));
 
+test('verified collection operations bypass the general value dispatcher', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	const m = new Map<i32, i32>();
+	const s = new Set<i32>();
+	m.set(4, 7);
+	s.add(4);
+	const keys = m.keys();
+	const next = keys.next();
+	console.log(next.done, next.value, m.size, s.size);
+	console.log(m.delete(4), s.delete(8));
+	m.clear();
+	s.clear();
+	console.log(m.size, s.size, keys.next().done);
+	`, ['false 4 1 1', 'true false', '0 0 true'], ir => {
+		for (const op of ['map_delete', 'map_size', 'map_clear', 'set_delete', 'set_size', 'set_clear', 'iterator_next'])
+			assert.ok(ir.includes('call i32 @uvm_aot_' + op + '('), op);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 1[67]\d,/);
+	}));
+
 test('fresh word reductions use current ordered rows and preserve wraparound', {
 	timeout: 360000,
 }, t => compareTyped(t, `
@@ -255,6 +280,16 @@ test('fresh word reductions use current ordered rows and preserve wraparound', {
 	`, ['0', '17', '-2147483635'], ir => {
 		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
 		assert.match(ir, /%cw_\d+_0 = load i32/);
+		const sites = [...ir.matchAll(/^cw_acquire_(\d+):/gm)];
+		assert.equal(sites.length, 2);
+		for (const [label, pc] of sites) {
+			const step = ir.indexOf('cw_step_' + pc + ':');
+			const end = ir.indexOf('cw_normal_' + pc + ':');
+			const probe = ir.indexOf('%cw_ptr_' + pc + ' = call');
+			assert.ok(ir.indexOf(label) < probe && probe < step && step < end);
+			assert.ok(ir.slice(ir.indexOf(label), probe).includes('store i32 ' + pc + ', ptr %position_pc'));
+			assert.doesNotMatch(ir.slice(step, end), /%position_pc|@uvm_aot_/);
+		}
 		assert.match(ir, /%cw_span_\d+ = load i32, ptr %produced_bits/);
 		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\([^\n]+ptr %cw_left_/);
 	}));

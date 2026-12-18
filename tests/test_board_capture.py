@@ -182,6 +182,50 @@ class BoardCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(kit.CaptureError, 'timed out'):
             capture(Port([ready]), job)
 
+    def test_accounting_replays_one_mount_and_preserves_async_boundaries(self):
+        job = {'timeoutSec': 45, 'accounting': True, 'final': 'console.info: test-counts done'}
+        command = b'test-control counts\n'
+        port = Port([])
+        port.responses[command] = [frame(b'first'), frame(b'second'), job['final'].encode() + b'\r\n']
+        raw, _ = capture(port, job)
+        self.assertEqual(port.sent, [command])
+        self.assertTrue(raw.startswith(frame(b'first') + frame(b'second')))
+        with self.assertRaises(kit.CaptureError):
+            kit.Session({**job, 'script': []})
+
+    def test_control_trials_wait_for_owner_fault_report_and_new_mount(self):
+        job = {'timeoutSec': 120, 'ng3': 'psram',
+               'trials': [{'mode': 'timer', 'seed': 12, 'traffic': True}]}
+        ready = b'console.log: NG3 ready 16384\r\n'
+        command = b'test-control timer 12 traffic serial 1 01\n'
+        worker_trigger = b'serial 1 0102\n'
+        worker = b'console.error: RuntimeError: primitive integer division by zero (async in spin, pc 9)\n'
+        fault = b'console.error: RuntimeError: application execution cancelled (serial in spin, pc 8)\r\n'
+
+        port = Port([ready])
+        port.responses[worker_trigger] = [worker[:18], worker[18:]]
+        port.responses[b'reset\n'] = [ready]
+        port.responses[b'snapshot\n'] = [frame(b'startup')]
+        port.responses[command] = [fault[:15], fault[15:], b'console.info: test-control seed=12 ...\r\n']
+        capture(port, job)
+        commands = [b'reset\n', b'snapshot\n', command, b'reset\n']
+        self.assertEqual(port.sent, commands + [worker_trigger])
+        internal = Port([ready])
+        internal.responses = port.responses
+        capture(internal, {**job, 'ng3': 'internal'})
+        self.assertEqual(internal.sent, commands)
+        with self.assertRaisesRegex(kit.CaptureError, 'console fault'):
+            capture(Port([ready, worker]), job)
+        for malformed in ({'seed': 0}, {'mode': 'race\nreboot'}, {'traffic': 1}):
+            with self.assertRaises(kit.CaptureError):
+                kit.Session({**job, 'trials': [{**job['trials'][0], **malformed}]})
+        with self.assertRaises(kit.CaptureError):
+            kit.Session({**job, 'script': []})
+        with self.assertRaises(kit.CaptureError):
+            capture(Port([ready, fault]), job)
+        with self.assertRaises(kit.CaptureError):
+            capture(Port([fault]), JOB)
+
     def test_script_and_periodic_profile(self):
         job = {'timeoutSec': 3, 'durationSec': .8, 'profileIntervalMs': 400,
                'script': [{'at': 'ready', 'send': 'click 7', 'repeat': 2, 'intervalMs': 150}]}

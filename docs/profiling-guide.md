@@ -26,6 +26,23 @@ With profiling enabled, `profile` reports four native buffer paths. The `index` 
 
 Use a private copy of [the session template](../tools/board-kit.example.json) under `out/`. The template covers the main, extended and async suites and an isolated placement comparison. Its full candidate commit, historical control capture and local USB identity must be supplied before a run. The optional `controls` list runs the standalone `vary`, `strings` and `dispatch` benchmarks only on the candidate. The NG1 pin predates these sources. Keep them outside the paired speed result. The kit checks all samples and checksums, then reports medians for rounds 2–26. Compare the matching native references separately.
 
+For NG3 on ES3C28P, add `"counts"` and `"ng3"` to `controls`. Keep these
+images out of the timing pairs.
+
+- `counts` builds a single round of each pinned benchmark in test mode
+  with profiling. The main suite uses a fixed first trip count. All three
+  omit elapsed values in the reports and stop before scheduling a second
+  round. The headless test command `test-control counts` snapshots startup
+  and up to four immediately ready event turns. The kit checks each value
+  against the interpreter counts in `tools/board-kit-counts.mjs`.
+- `ng3` runs 128 seeded trials per memory placement with and without PSRAM
+  traffic. It compares the observed and final control words with the fault.
+  An expiry bit at the failing read wins over cancellation. The PSRAM case
+  also tests a fatal worker on the other core. Latency measures elapsed
+  time from the writer timestamp. Use the compiler cadence tests to check
+  the instruction bound. These trials inject the application watchdog flag.
+  They do not trigger the hardware task watchdog.
+
 The optional `diagnostics` list builds three separate candidate images with `--profile`. Each receives a single profile request after its 26th round. The collector waits through the final counter row. The report keeps diagnostic times out of the production comparison.
 
 - `async-handoff` reports the share of active handoff cycles spent selecting the next job. Only consecutive callee and waiter resumes qualify. An absent ratio means there were no measurable pairs. Review the 10% threshold on this entry alone.

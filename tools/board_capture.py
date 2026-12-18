@@ -103,11 +103,78 @@ def script_item(spec):
             'interval': positive(spec.get('intervalMs', 250)) / 1000, 'next': None}
 
 
+class ControlTrials:
+    """Run only the two NG3 images. Never queue a reset during a trial:
+    the console interrupt hook itself sets cancellation on receipt of reset.
+    """
+    def __init__(self, job):
+        self.external = job['ng3'] == 'psram'
+        require(job['ng3'] in ('internal', 'psram') and job.get('timeoutSec') == 120)
+        require(not any(k in job for k in ('script', 'profileIntervalMs', 'rounds', 'triggers')))
+        trials = job.get('trials')
+        require(isinstance(trials, list) and 1 <= len(trials) <= 256)
+        self.commands = []
+        for item in trials:
+            require(isinstance(item, dict) and set(item) == {'seed', 'traffic', 'mode'})
+            mode, seed, traffic = item['mode'], item['seed'], item['traffic']
+            require(mode in ('cancel', 'expire', 'race', 'timer') and type(traffic) is bool)
+            require(type(seed) is int and 0 < seed <= 0xffffffff)
+            suffix = ' traffic' if traffic else ''
+            self.commands.append(f'test-control {mode} {seed}{suffix} serial 1 01')
+        self.state = 'boot'
+        self.index = 0
+
+    def tick(self, now, send):
+        if self.state == 'boot' and now >= 1:
+            self.state = 'reset'
+        if self.state == 'reset':
+            send('reset')
+            self.state = 'mount'
+        elif self.state == 'snapshot':
+            send('snapshot')
+            self.state = 'frame'
+        elif self.state == 'start':
+            send(self.commands[self.index])
+            self.state = 'trial'
+        elif self.state == 'start-worker':
+            send('serial 1 0102')
+            self.state = 'worker'
+
+    def line(self, line):
+        if self.state == 'boot' and line == b'console.log: NG3 ready 16384':
+            self.state = 'reset'
+        elif self.state == 'mount' and line == b'console.log: NG3 ready 16384':
+            if not self.index:
+                self.state = 'snapshot'
+            elif self.index < len(self.commands):
+                self.state = 'start'
+            else:
+                self.state = 'start-worker' if self.external else 'done'
+        elif self.state == 'trial' and re.fullmatch(
+                rb'console\.error: RuntimeError: application (execution cancelled|watchdog timeout) '
+                rb'\(serial in spin, pc [0-9]+\)', line):
+            self.state = 'report'
+            return True
+        elif self.state == 'report' and line.startswith(b'console.info: test-control seed='):
+            self.index += 1
+            self.state = 'reset'
+        elif self.state == 'worker' and re.fullmatch(
+                rb'console\.error: RuntimeError: primitive integer division by zero \(async in spin, pc [0-9]+\)', line):
+            self.state = 'done'
+            return True
+        return False
+
+
 class Session:
     def __init__(self, job):
         self.timeout = positive(job.get('timeoutSec'))
-        require(sum(key in job for key in ('final', 'confirm', 'durationSec')) == 1)
+        require(sum(key in job for key in ('final', 'confirm', 'durationSec', 'ng3')) == 1)
+        self.ng3 = ControlTrials(job) if 'ng3' in job else None
         self.final = marker(job['final']) if 'final' in job else None
+        self.accounting = job.get('accounting', False)
+        if self.accounting:
+            require(self.final == b'console.info: test-counts done' and
+                    set(job) == {'final', 'timeoutSec', 'accounting'})
         self.duration = positive(job['durationSec']) if 'durationSec' in job else None
         self.period = positive(job['profileIntervalMs']) / 1000 if 'profileIntervalMs' in job else None
         confirm = job.get('confirm', [])
@@ -140,6 +207,11 @@ class Session:
         require(len(self.cases) == len(job.get('cases', [])))
 
     def line(self, line, now):
+        if self.ng3:
+            expected = self.ng3.line(line.rstrip(b'\r'))
+            self.complete = self.ng3.state == 'done'
+            if expected:
+                return
         require(not FAULT.search(line), 'console fault')
         require(not self.active or not RESET.search(line), 'unexpected board reset')
         line = line.rstrip()
@@ -197,6 +269,9 @@ class Session:
                 require(zlib.crc32(self.pending[2:end]) == int.from_bytes(self.pending[end:end+4], 'little'),
                         'bad console frame CRC')
                 require(self.pending[2] == 1, 'command failed or unexpected console frame')
+                if self.ng3:
+                    require(self.ng3.state == 'frame', 'unexpected NG3 snapshot')
+                    self.ng3.state = 'start'
                 if self.confirm and self.active and all(self.pending.find(text, 7, end) >= 0 for text in self.confirm):
                     self.complete = True
                 del self.pending[:end+4]
@@ -211,13 +286,23 @@ class Session:
                 del self.pending[:newline+1]
             else:
                 require(len(self.pending) < 65536, 'oversized console line')
-                require(not FAULT.search(self.pending), 'console fault')
+                # An expected fault may be split across USB reads. Check the
+                # complete line above, and reject trailing fragments below.
+                if not self.ng3:
+                    require(not FAULT.search(self.pending), 'console fault')
                 require(not self.active or not RESET.search(self.pending), 'unexpected board reset')
                 return
 
     def tick(self, now, send):
         if self.complete:
             return
+        if self.ng3:
+            self.ng3.tick(now, send)
+            self.active = self.ng3.state != 'boot'
+            return
+        if self.accounting and not self.active and now >= self.snapshot_at:
+            send('test-control counts')
+            self.active = True
         if self.confirm and now >= self.snapshot_at:
             send('snapshot')
             self.snapshot_at = now + 1
@@ -253,6 +338,8 @@ class Session:
 
     def validate(self):
         require(self.complete, 'capture timed out')
+        if self.ng3:
+            require(not self.pending, 'truncated NG3 capture')
         require(not self.pending.startswith(MAGIC), 'truncated console frame')
         require(not any(item['left'] for item in self.script), 'incomplete command script')
         require(not self.profile_pending, 'missing profile reply')

@@ -16,12 +16,13 @@ function check(executable, args, expected, trap) {
 		assert.ok(frames[0]?.faulted && frames[0].disposed);
 		assert.deepEqual(frames[0].logs, expected);
 		assert.equal(frames[0].failure.message, trap);
-		return frames[0].failure;
+	} else {
+		assert.ok(frames.length >= 2);
+		for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+		assert.deepEqual(frames.flatMap(frame => frame.logs), [...expected, ...expected]);
 	}
-	// Settled async continuations may emit another frame after startup and reset.
-	assert.ok(frames.length >= 2);
-	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-	assert.deepEqual(frames.flatMap(frame => frame.logs), [...expected, ...expected]);
+	// Each command clears the counters. Keep startup, reset and any async continuations separate.
+	return frames.map(({ metrics, failure }) => ({ instructions: metrics.instructions, failure }));
 }
 
 export async function compareTyped(t, fixture, expected, inspect, trap, afterBudgeted) {
@@ -38,10 +39,10 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	await writeFile(input, compileSource(fixture, { fileName: 'fixture.ts' }));
 	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
-	const failure = check(app.runtime, [input], expected, trap);
-	assert.deepEqual(check(output, [], expected, trap), failure);
-	inspect(await readFile(emitIr, 'utf8'), failure);
+	const interpreted = check(app.runtime, [input], expected, trap);
+	assert.deepEqual(check(output, [], expected, trap), interpreted, 'fixed AOT vs interpreter');
+	inspect(await readFile(emitIr, 'utf8'), interpreted[0].failure ?? undefined);
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
-	assert.deepEqual(check(output, ['--budget', '100000'], expected, trap), failure);
+	assert.deepEqual(check(output, ['--budget', '100000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');
 	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check });
 }
