@@ -255,7 +255,12 @@ SameValueZero equality, including across different integer widths.
   The high half requests a specific primitive result kind or zero for
   binary64. A successful first checked step and exact storage validation
   precede direct loads. Integer induction uses the actual index on every
-  trip, including after wraparound.
+  trip, including after wraparound. For i32 or u32 induction a single
+  enclosing loop may retain that window across repeated passes if all
+  extra work is scalar, the source, receiver and result survive, and
+  no release, mutation, reentry or alternative entry can intervene.
+  Reset the window on the enclosing exit. Binary64 positions still
+  reset on each inner exit.
 * `uvm_aot_map_set_i32(ctx, dst, source, key, value, hint)` and
   `uvm_aot_set_add_i32(ctx, dst, source, key, hint)` consume the exact
   32-bit words for proven i32 arguments. The receiver remains in its
@@ -264,6 +269,13 @@ SameValueZero equality, including across different integer widths.
   the mutation's original collection point, budget, error PC and result.
   Thread snapshots reconstruct the argument window before conversion.
   These entry points accept the same reservation hints as ordinary writes.
+  A successful write returns the same receiver. A retained copy of that
+  owner may survive the write. Never infer a cached value from identity.
+  When both slots already own that table and a dense i32 row fits in the
+  existing layout, a write can publish directly after accounting for
+  live owners, current external charges and logical capacity growth.
+  Check pressure before mutation. A refusal leaves the row and accounting
+  untouched for the ordinary checked operation.
 * The last argument of `uvm_aot_map_set` and `uvm_aot_set_add` is a
   physical reserve hint for a zero-based, unit-step insertion loop. Zero
   disables it. A literal supplies up to 65,535 rows. Bit 16 marks an
@@ -286,7 +298,10 @@ SameValueZero equality, including across different integer widths.
   Success borrows the first projected word, with a 16-byte row stride
   for kinds 1–6 and 9, or 24 bytes for kinds 0, 7 and 8. Map pairs read
   the adjacent value of the same kind. Only a fresh iterator proven private in
-  a closed reduction qualifies, including a locally bound keys or values cursor. It advances to the end while retaining
+  a closed reduction qualifies, including a locally bound keys or values
+  cursor. One additional scalar operand may feed the reduction if its exact
+  lane is verified, its native copy is live and no body write or release
+  can affect it. The cursor advances to the end while retaining
   the source until the ordinary exhaustion operation. No mutation,
   callback, release or suspension may intervene. Each iteration still
   visits the original poll and charges the original executed instructions.

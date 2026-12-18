@@ -2290,6 +2290,35 @@ impl Machine<'_> {
         &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
     ) -> i32 {
         let dst = self.gc_operand(dst);
+        // Once both slots own this receiver, a reserved i32 write
+        // needs neither transient Values nor another result owner.
+        if let Some(cached) = self.retained_storage {
+            let pair = (self.registers.get(source), self.registers.get(dst));
+            let table = match (OP, pair) {
+                (162, (Some(Some(Value::Map(a))), Some(Some(Value::Map(b)))))
+                | (168, (Some(Some(Value::Set(a))), Some(Some(Value::Set(b)))))
+                    if Rc::ptr_eq(a, b) => Some(a),
+                _ => None,
+            };
+            if let Some(table) = table {
+                let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+                let used = active.saturating_add(cached).saturating_add(self.native.external_retained_storage_bytes());
+                if let Some(growth) = table.borrow_mut().insert_reserved_i32(
+                    &self.native.values, used, key, item, OP == 168,
+                ) {
+                    self.retained_storage = Some(cached + growth);
+                    return OK;
+                }
+            }
+        }
+        self.insert_i32_checked::<OP>(dst, source, key, item, hint)
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline(never)]
+    fn insert_i32_checked<const OP: usize>(
+        &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
+    ) -> i32 {
         let key = Value::from(key as i32);
         let item = if OP == 162 { Value::from(item as i32) } else { Value::Undefined };
         match self.build_collection_hint::<OP>(dst, source, hint, Some((&key, &item))) {

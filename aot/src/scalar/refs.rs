@@ -219,6 +219,10 @@ fn available_copies(
         if analysis.pure[block.pc] { return None; }
         let (slot, first, mask) = match block.operation {
             Operation::Value { opcode: 3, a, b, c } if c != 0 && a != b => (a, b, 1),
+            // Both mutators publish the receiver on success. Propagate
+            // that equality only on the normal edge, never to a handler.
+            Operation::Value { opcode: 55, a, b: 162 | 168, c } if (c & 0xffff) < f.registers =>
+                (a, c & 0xffff, 1),
             Operation::Call { target, destination, arguments } => {
                 (destination, arguments & 0xffff, p.returned_inputs(f, target, arguments))
             }
@@ -452,7 +456,17 @@ impl Staged {
                     repeat = true;
                     continue;
                 }
-                if roots().any(|r| writes_at[r].contains(&at) || incoming[r].contains(&at)) {
+                // Map.set and Set.add return the receiver itself. A write
+                // back to the other half of this known-equal pair preserves
+                // identity. This only removes a repeated MOVE, never a
+                // mutation. A release or catch binding still kills the pair.
+                let preserves_receiver = match (tracked, f.blocks[at].operation) {
+                    ([Some(slot), Some(owner), None], Value { opcode: 55, a, b: 162 | 168, c }) =>
+                        a == owner && c & 0xffff == slot && f.blocks[at].catch.is_none(),
+                    _ => false,
+                };
+                if roots().any(|r| incoming[r].contains(&at)
+                    || (!preserves_receiver && writes_at[r].contains(&at))) {
                     // A staged writer may skip its copy entirely. In that
                     // case the consumer still owns the correct value. A
                     // release or catch binding always runs before the skip.

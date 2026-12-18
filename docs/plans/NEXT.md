@@ -39,24 +39,46 @@ before resuming. Uncommitted edits may be the latest work.
   before timing. The first write chooses the physical capacity. Fixed
   code at PC 39 in session 48 copies the receiver every trip, then PC
   42 constructs two runtime values and enters the full write path.
-- [ ] **Resume here.** Implement receiver reuse in `aot/src/scalar/refs.rs`
-  and a checked reserved-row path in `runtime/src/execution.rs` and
-  `runtime/src/collections.rs`. Check cached charges with external
-  producers before changing a row. Keep generic widening and retries.
-- [ ] Implement and test Map/Set setup, insertion and lookup changes.
-  Check duplicates, order, deletion, clear, widening, SameValueZero,
-  object identity, aliasing, quota failures and live/exhausted cursors.
-- [ ] Audit the remaining NG7 array and iteration cases against the
-  [roadmap](roadmap.md) and [cycle targets](native-integration-results.md#outstanding-cycle-targets-on-225600929).
-  Cover reference/mixed arrays, callback and mutation effects. Keep
-  checked behavior when proof is incomplete. Preserve exact PCs,
-  traps, instruction charges, polling and callback order.
-- [ ] Run focused Rust and LLVM parity checks. Save full `npm test` and
-  `cargo test --workspace` for the final integrated stage. For hardware
-  use `tools/board-kit.mjs` and a new pin/session only after verifying
-  the ES3C28P identity on COM46. Preserve the lock and prior evidence,
-  scope gates to measured suites before sealing and restore Display.
-  Record regressions, cycles, RAM and firmware plus assets where measured.
+- [x] 64 targeted runtime tests passed (`out/n1/ng7rust.log`) with
+  `cargo test --offline -p uvm-runtime --lib --features profiling,reuse-scalar-block -- collections:: cursor fixed_word_insertions fixed_collection_builders values::sequence::tests`.
+  `cargo test --offline -p uvm-aot --lib -- borrowed_` passed 20 tests
+  including the receiver transfer and unrelated-owner cases.
+  The first 14 LLVM parity tests passed, including invariant weights,
+  live mutations and captured iteration variables.
+- [x] Implemented the reserved i32 insertion and overwrite path in
+  `runtime/src/{execution,collections,values}.rs`. The first insert
+  still chooses storage. Repeated writes can reuse an existing row
+  when the result owns the same receiver and the owner bound plus
+  current external charges proves room. Pressure, exhausted capacity,
+  different keys and widening retain the checked path.
+- [x] Updated `aot/src/scalar/{refs,lookup,cursor_words}.rs`. Track
+  the successful receiver return, reuse dense integer lookups across
+  one effect-free enclosing loop and allow a verified invariant weight
+  in private reductions. Preserve real mutations, captures and polls.
+  See `docs/spec/aot-abi-v10.md` for preconditions.
+- [x] Rebuilt both host crates and passed six focused checks in
+  `tests/collection-dense-aot.test.mjs` including the new nested passes,
+  invalidation and mutation cases (`out/n1/ng7final-1.log`).
+  Reproduce with `CARGO_TARGET_DIR=target/ng41-validation`,
+  `CARGO_PROFILE_RELEASE_LTO=off`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16`
+  and `cargo build --offline -p uvm-aot -p uvm-runtime --release`.
+  Set `UVM_REQUIRE_LLVM=1` and `UVM_TEST_AOT_NO_BUILD=1` for
+  `node --test tests/collection-dense-aot.test.mjs` in that shell.
+  Keep these settings out of firmware builds.
+- [ ] **Resume here.** Check `out/n1/ng49-{build,capture,analyze}.log`
+  and `out/waves/native-integration-49/verify/session.json` before
+  starting or repeating any hardware work. Use only the board kit and
+  the verified ES3C28P on COM46. Never interrupt a session or change its
+  pins. If not started, use the same extended gates and control as
+  `out/n1/ng48.json` with a fresh candidate and session. Confirm Display
+  restoration, drift and output hashes, then compare short and long
+  Map and Set timings and image sizes. Preserve the raw evidence.
+- [ ] Audit remaining NG7 work against the [roadmap](roadmap.md) and
+  [cycle targets](native-integration-results.md#outstanding-cycle-targets-on-225600929).
+  Check array indexing, mapping, mixed/reference loops, callbacks and
+  changing-input workloads. Record RAM separately. Keep checked behavior
+  when proof is incomplete. Save full `npm test` and
+  `cargo test --workspace` for the final integrated stage.
 
 ### Deferred work after NG7
 

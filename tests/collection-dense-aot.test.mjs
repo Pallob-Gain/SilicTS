@@ -53,6 +53,41 @@ test('a hinted Map with undefined rows keeps keys and live cursor order when a v
 		assert.match(ir, /call i32 @uvm_aot_map_set\([^\n]+i32 4\)/);
 	}));
 
+test('integer lookup windows survive pure outer passes and reopen after a mutation', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function repeated(size: i32, passes: i32) {
+		const m = new Map<i32, i32>();
+		const s = new Set<i32>();
+		for (let i = 0; i < size; i++) m.set(i, i + 1);
+		for (let i = 0; i < size; i++) s.add(i);
+		let total: i32 = 0;
+		for (let p = 0; p < passes; p++) {
+			for (let i = 0; i < size; i++) total += m.get(i) ?? 0;
+		}
+		m.set(0, -7);
+		for (let p = 0; p < passes; p++) {
+			for (let i = 0; i < size; i++) if (s.has(i)) total++;
+		}
+		for (let p = 0; p < passes; p++) {
+			for (let i = 0; i < size; i++) total += m.get(i) ?? 0;
+		}
+		return total;
+	}
+	console.log(repeated(0, 3), repeated(8, 0), repeated(1, 2), repeated(8, 3));
+	`, ['0 0 -10 216'], ir => {
+		const windows = [...ir.matchAll(/%base_(\d+) = call ptr @uvm_aot_dense_window\(/g)];
+		assert.equal(windows.length, 3);
+		for (const [, site] of windows) {
+			const tail = ir.slice(ir.indexOf('%base_' + site + ' = call ptr @uvm_aot_dense_window('));
+			const reset = tail.indexOf('store i32 -2, ptr %dense_len_' + site);
+			assert.ok(reset > 0);
+			// The inner and outer back edges both precede the reset.
+			const edges = [...tail.slice(0, reset).matchAll(/br label %pc_(\d+)\b/g)];
+			assert.equal(edges.filter(([, pc]) => Number(pc) < Number(site)).length, 2);
+		}
+	}));
+
 test('direct reads pin dense keys for just one stable pass, then recheck after mutations', {
 	timeout: 360000,
 }, t => compareTyped(t, `
@@ -220,6 +255,38 @@ test('weighted numeric reductions retain exact literals, wraparound and f32 roun
 		assert.match(ir, / = mul i32 %cw_\d+_0, 3/);
 		assert.match(ir, / = fmul float %cw_\d+_0, bitcast \(i32 1069547520 to float\)/);
 		assert.match(ir, /@llvm\.arithmetic\.fence\.f32\(float %cw_\d+_\d+\)/);
+	}));
+
+test('closed Map and Set reductions accept an invariant weight but reject a changing weight', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function weighted(weight: i32) {
+		const m = new Map<i32, i32>();
+		m.set(1, 3);
+		m.set(4, -2);
+		const s = new Set<i32>();
+		s.add(2);
+		s.add(-4);
+		let total: i32 = 0;
+		for (const [k, v] of m) total += k * v * weight;
+		for (const n of s) total += weight * n;
+		return total;
+	}
+	function changing(weight: i32) {
+		const s = new Set<i32>();
+		s.add(2);
+		s.add(-4);
+		let total: i32 = 0;
+		for (const n of s) {
+			total += weight * n;
+			weight++;
+		}
+		return total;
+	}
+	console.log(weighted(4), weighted(-5), changing(4));
+	`, ['-28 35 -12'], ir => {
+		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
+		assert.equal(ir.match(/%cw_\d+_[3-9] = load i32, ptr %r\d+/g)?.length, 2);
 	}));
 
 test('private table parameters use native rows only across closed, unmodified call chains', {
@@ -405,6 +472,27 @@ test('destructive and aliased cursor iteration keeps checked advancement', {
 	const it = s.values();
 	for (const n of it) sum += n;
 	console.log(sum, it.next().done);
-	`, ['8 true'], ir => {
+	function visit() {
+		const m = new Map<i32, i32>();
+		m.set(1, 2);
+		m.set(2, 4);
+		m.set(3, 6);
+		const keep: Array<() => i32> = [];
+		function change(k: i32) {
+			if (k === 1) {
+				m.delete(2);
+				m.set(3, 7);
+				m.set(4, 9);
+			}
+		}
+		for (const [k, v] of m) {
+			keep.push(() => k * 10 + v);
+			change(k);
+		}
+		m.clear();
+		console.log(keep.length, keep[0](), keep[1](), keep[2]());
+	}
+	visit();
+	`, ['8 true', '3 12 37 49'], ir => {
 		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\(/);
 	}));

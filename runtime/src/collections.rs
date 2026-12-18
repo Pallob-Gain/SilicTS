@@ -373,6 +373,53 @@ impl Table {
         Some((entries::Words { sequence: self.next_sequence, key: len as u32, value }, old, capacity))
     }
 
+    // Reuse only existing physical storage. The ordinary first write
+    // chose the layout and charged one logical row. An exact quota retry
+    // may have left fewer charged rows than the physical capacity.
+    #[inline]
+    pub(super) fn insert_reserved_i32(
+        &mut self, registry: &values::Registry, used: usize, key: u32, item: u32, is_set: bool,
+    ) -> Option<usize> {
+        if self.order != KeyOrder::Dense || !self.slots.is_empty() { return None; }
+        let index = key as usize;
+        let (len, physical) = match &self.entries {
+            Entries::Compact { rows, keys: 6, values } if *values == if is_set { 0 } else { 6 } =>
+                (rows.len(), rows.capacity()),
+            Entries::SmallSet(set) if is_set && set.keys == 6 =>
+                (usize::from(set.len), usize::from(set.capacity)),
+            _ => return None,
+        };
+        if index > len { return None; }
+        if index < len {
+            if !registry.charge_reserved_row(used, 0) { return None; }
+            if let Entries::Compact { rows, .. } = &mut self.entries {
+                if !is_set { rows[index].value = item; }
+            }
+            return Some(0);
+        }
+        if len == physical || len >= MAX_ENTRIES || self.next_sequence == u64::MAX
+            || (matches!(self.entries, Entries::SmallSet(_)) && self.next_sequence != len as u64)
+        { return None; }
+        let old = physical - usize::from(self.spare);
+        let charged = if len < old { old } else { entry_capacity(len + 1) };
+        if charged > physical { return None; }
+        let growth = (charged - old) * std::mem::size_of::<Entry>();
+        if !registry.charge_reserved_row(used, growth) { return None; }
+        match &mut self.entries {
+            Entries::Compact { rows, .. } => rows.push(entries::Words {
+                sequence: self.next_sequence, key, value: item,
+            }),
+            Entries::SmallSet(set) => {
+                set.live |= 1 << index;
+                set.len += 1;
+            }
+            _ => unreachable!(),
+        }
+        self.next_sequence += 1;
+        self.spare = (physical - charged) as u16;
+        Some(growth)
+    }
+
     // At most one capacity step for a dense insertion. No key payload or
     // hash slots are needed. The registry still charges actual growth.
     pub(super) fn dense_growth(&self, key: &Value, value: &Value) -> Option<usize> {
@@ -2178,6 +2225,47 @@ mod tests {
                 assert_eq!(entry.value, if is_set { 0 } else if i == 0 { (-0.0f32).to_bits() } else { 0x7fc0_0000 + i });
             }
             assert_eq!(registry.storage_bytes(), initial + 8 * row);
+        }
+    }
+
+    #[test]
+    fn reserved_i32_rows_keep_charge_order_and_refuse_before_mutation() {
+        for (is_set, hint) in [(false, 8), (true, 8), (true, 64)] {
+            let mut registry = values::Registry::default();
+            let owner = registry.new_table(is_set, 0).unwrap();
+            let table = if is_set { set(&owner) } else { map(&owner) }.unwrap();
+            let item = if is_set { Value::Undefined } else { Value::from(-1i32) };
+            registry.table_set_hint(table, &Value::from(0i32), &item, 0, hint).unwrap();
+            let mut used = registry.storage_bytes();
+            let row = std::mem::size_of::<Entry>();
+            let pressure = crate::MAX_STRING_STORAGE_BYTES * 3 / 4;
+            for i in 1..hint {
+                let delta = (entry_capacity(i + 1) - entry_capacity(i)) * row;
+                let mut t = table.borrow_mut();
+                assert_eq!(t.insert_reserved_i32(&registry, pressure - delta, i as u32, 0, is_set), None);
+                assert_eq!(t.next_sequence, i as u64);
+                assert_eq!(t.entries.len(), i);
+                let word = if is_set { 0 } else { (-(i as i32)) as u32 };
+                assert_eq!(t.insert_reserved_i32(&registry, used, i as u32, word, is_set), Some(delta));
+                used += delta;
+                drop(t);
+                assert_eq!(registry.storage_bound(), used);
+                assert_eq!(registry.storage_bytes(), used);
+            }
+            let mut t = table.borrow_mut();
+            assert_eq!(t.insert_reserved_i32(&registry, used, hint as u32, 0, is_set), None);
+            assert_eq!(t.insert_reserved_i32(&registry, used, u32::MAX, 0, is_set), None);
+            assert_eq!(t.insert_reserved_i32(&registry, used, 1, 42, is_set), Some(0));
+            assert_eq!(t.next_sequence, hint as u64);
+            assert_eq!(t.entries.len(), hint);
+            drop(t);
+            if !is_set {
+                assert_eq!(lookup::<161>(&owner, &Value::from(1i32)).unwrap(), Value::from(42i32));
+            }
+            let mut t = table.borrow_mut();
+            t.remove(1);
+            assert_eq!(t.insert_reserved_i32(&registry, used, 1, 0, is_set), None);
+            assert_eq!(t.next_sequence, hint as u64);
         }
     }
 

@@ -270,7 +270,53 @@ fn prove(p: &Program, f: &Function, analysis: &Analysis, pc: usize, key: usize) 
                 || reg == dst && at != pc && at != pc + 1 { return None; }
         }
     }
+    // Integer keys always use the actual induction value. If a surrounding
+    // loop only repeats this pass, the same checked owner and dense extent
+    // remain live until that loop exits. Never reuse the f64 position.
+    if lane != 0 {
+        if let Some(outer) = enclosing_pass(f, analysis, start, exit, [source, receiver, dst]) {
+            return Some(outer);
+        }
+    }
     Some(exit)
+}
+
+/// Accept one outer loop with no effects outside the proven inner pass.
+/// Require a single entry, one exit and no additional back edges. This is
+/// a storage borrow, so even a last-use move or a release ends the proof.
+fn enclosing_pass(
+    f: &Function, a: &Analysis, start: usize, exit: usize, pinned: [usize; 3],
+) -> Option<usize> {
+    use Operation::{Branch, Jump, Poll, Value as V};
+    let end = f.blocks.iter().skip(exit).take(12)
+        .find(|b| matches!(b.operation, Jump { .. }))?.pc;
+    let Jump { target: head } = f.blocks[end].operation else { return None };
+    let after = end + 1;
+    if head >= start - 2 || start - head > 20 || f.blocks[head].operation != Poll
+        || a.groups.binary_search_by_key(&after, |g| g.0).is_err()
+        || f.releases.iter().any(|r| (head..=end).contains(&(r.pc as usize)))
+    { return None; }
+    let mut guard = false;
+    for b in &f.blocks {
+        let at = b.pc;
+        if (start..exit).contains(&at) { continue; }
+        if !(head..=end).contains(&at) {
+            if let Jump { target } | Branch { when_false: target, .. } = b.operation {
+                if (head + 1..=end).contains(&target) { return None; }
+            }
+            continue;
+        }
+        if at == head || at == end { continue; }
+        if !a.pure[at] || writes(b.operation).into_iter().flatten().any(|r| pinned.contains(&r)) {
+            return None;
+        }
+        match b.operation {
+            Branch { when_false, .. } if !guard && at < start - 2 && when_false == after => guard = true,
+            V { opcode: 0 | 60, .. } | V { opcode: 3, c: 0, .. } => (),
+            _ => return None,
+        }
+    }
+    guard.then_some(after)
 }
 
 pub(super) fn emit(

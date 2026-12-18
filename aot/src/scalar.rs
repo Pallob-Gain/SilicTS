@@ -7215,6 +7215,41 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_mutator_result_preserves_only_the_actual_receiver() {
+        for (selector, count) in [(162, 3), (168, 2)] {
+            let mut p = guard_program(vec![
+                op(3, 2, 0, 0),
+                Operation::Poll,
+                op(3, 2, 0, 0),
+                op(3, 3, 2, 0),
+                op(55, 2, selector, (count << 16) | 3),
+                Operation::Branch { register: 1, when_false: 1 },
+                Operation::Return { register: 2 },
+            ], 9, 2);
+            p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+            p.functions[0].verified_tags = vec![None; 9];
+            let plan = |p: &Program| {
+                let f = &p.functions[0];
+                refs::Staged::plan(p, f, &Analysis::plain(f))
+            };
+            let stage = plan(&p);
+            assert!(stage.redundant(2));
+            assert!(!stage.redundant(3));
+            let mut code = String::new();
+            stage.skip_repeat(&mut code, 3, "pc_4", false);
+            assert!(code.contains("label %pc_4, label %stage_3"));
+
+            // A separate mutation receiver must kill both copy facts.
+            p.functions[0].blocks[4].operation = op(55, 2, selector, (count << 16) | 6);
+            let other = plan(&p);
+            assert!(!other.redundant(2));
+            code.clear();
+            other.skip_repeat(&mut code, 3, "pc_4", false);
+            assert!(code.is_empty());
+        }
+    }
+
+    #[test]
     fn borrowed_loop_reuses_only_while_both_owners_survive() {
         let mut p = guard_program(vec![
             Operation::Poll,

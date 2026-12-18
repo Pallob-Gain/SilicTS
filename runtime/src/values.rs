@@ -854,6 +854,22 @@ impl Registry {
     fn exact_growth(&self) -> bool {
         false
     }
+    // The caller includes the registry, frame, suspended owners and fresh
+    // external charges in used. Never scan here: a reserved table row is
+    // borrowed mutably. A refusal precedes any accounting or table writes.
+    #[inline]
+    pub(super) fn charge_reserved_row(&self, used: usize, growth: usize) -> bool {
+        if used.saturating_add(growth) >= MAX_STRING_STORAGE_BYTES * 3 / 4
+            || self.exact_growth() || self.json_storage_bound.get().is_some()
+        {
+            return false;
+        }
+        if growth != 0 {
+            self.storage_bound.set(self.storage_bound.get().map(|n| n.saturating_add(growth)));
+            self.bound_growths.set(self.bound_growths.get().saturating_add(1));
+        }
+        true
+    }
     /// Charge `additional` retained bytes against the 4 MiB quota, with `other`
     /// bytes held outside this registry. Below the 3/4 pressure threshold an
     /// upper bound decides exactly as the exact total would: neither requests a

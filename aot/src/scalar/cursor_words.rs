@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 enum Step {
     Literal(String),
+    Invariant(usize),
     Binary(&'static str, usize, usize),
 }
 
@@ -91,7 +92,9 @@ fn prove(program: &Program, f: &Function, a: &Analysis, sites: &[Option<usize>],
         at += 1;
     }
     let mut arithmetic = Vec::new();
-    let mut accumulator = None;
+    let V { a: acc, .. } = op(exit - 2)? else { return None };
+    let mut reads_acc = false;
+    let mut invariant = None;
     let mut lane = None;
     while at < exit - 1 {
         let V { opcode, a: dest, b, c } = op(at)? else { return None };
@@ -100,8 +103,18 @@ fn prove(program: &Program, f: &Function, a: &Analysis, sites: &[Option<usize>],
             if let Some(v) = values.get(&r) { return *v; }
             // The ordinary native operation reads this very register.
             // A managed-only read does not prove the native copy is live.
-            if !a.pure[at] || r == cursor || *accumulator.get_or_insert(r) != r { return None; }
-            Some(2)
+            if !a.pure[at] || r == cursor { return None; }
+            if r == acc {
+                reads_acc = true;
+                return Some(2);
+            }
+            // One additional scalar may feed the expression. Prove its
+            // lane and absence of writes after seeing the entire body.
+            let (reg, slot) = *invariant.get_or_insert_with(|| {
+                arithmetic.push(Step::Invariant(r));
+                (r, arithmetic.len() + 2)
+            });
+            (r == reg).then_some(slot)
         };
         let result = match opcode {
             // A literal is an immediate operand only in its exact lane.
@@ -140,7 +153,8 @@ fn prove(program: &Program, f: &Function, a: &Analysis, sites: &[Option<usize>],
                     (false, 7) => "and", (false, 8) => "or", (false, 9) => "xor",
                     _ => return None,
                 };
-                arithmetic.push(Step::Binary(instr, read(b)?, read(right)?));
+                let (left, right) = (read(b)?, read(right)?);
+                arithmetic.push(Step::Binary(instr, left, right));
                 arithmetic.len() + 2
             }
             _ => return None,
@@ -148,18 +162,23 @@ fn prove(program: &Program, f: &Function, a: &Analysis, sites: &[Option<usize>],
         values.insert(dest, Some(result));
         at += 1;
     }
-    let acc = accumulator?;
+    let kind = lane?;
+    let expected = super::machine_plan::kind(kind);
+    if let Some((r, _)) = invariant {
+        if values.contains_key(&r) || a.kinds[r] != expected || verified_kind(f, r) != Some(expected) {
+            return None;
+        }
+    }
     // A release of the temporary source at the original poll stays on
     // both paths. Never pin across a release of any participating slot.
     for mask in f.releases_at(pc - 1) {
         let clears = |r: usize| r / 32 == usize::from(mask.first) / 32 && mask.dead & (1 << (r % 32)) != 0;
-        if clears(cursor) || values.keys().copied().any(clears) { return None; }
+        if clears(cursor) || values.keys().copied().any(clears)
+            || invariant.is_some_and(|(r, _)| clears(r)) { return None; }
     }
-    let kind = lane?;
-    let expected = super::machine_plan::kind(kind);
-    if !matches!(arithmetic.last(), Some(Step::Binary(..)))
+    if !reads_acc || !matches!(arithmetic.last(), Some(Step::Binary(..)))
         || a.kinds[acc] != expected || verified_kind(f, acc) != Some(expected)
-        || !matches!(op(exit - 2)?, V { a, .. } if a == acc) || !a.pure[exit - 2]
+        || !a.pure[exit - 2]
         || values.get(&acc) != Some(&Some(arithmetic.len() + 2))
     { return None; }
 
@@ -219,6 +238,9 @@ cw_step_{pc}:
             _ => format!("%cw_{pc}_{slot}"),
         };
         for (i, step) in self.arithmetic.iter().enumerate() {
+            if let Step::Invariant(reg) = step {
+                writeln!(out, "  %cw_{pc}_{} = load {ty}, ptr %r{reg}", i + 3).unwrap();
+            }
             let Step::Binary(op, left, right) = *step else { continue };
             let (l, r) = (operand(left), operand(right));
             if lane == 9 && matches!(op, "fadd" | "fsub") {
