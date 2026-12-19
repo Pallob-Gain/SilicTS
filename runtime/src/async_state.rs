@@ -488,7 +488,7 @@ impl SavedRegisters {
         Some(Self::Inline { layout, kinds, words })
     }
 
-    pub(super) fn dense(registers: Vec<Option<Value>>, upper: usize) -> Self {
+    fn dense(registers: Vec<Option<Value>>, upper: usize) -> Self {
         // Dead slots and moved arguments may have reduced the charge. Only
         // zero is exact without inspecting the slots surviving suspension.
         let bytes = if upper == 0 { 0 } else {
@@ -1050,31 +1050,6 @@ impl Scheduler {
         self.private_call.as_ref().is_some_and(|link| matches!(link.phase, PrivatePhase::Joining))
     }
 
-    // A lone borrowed identity has no externally held child Promise.
-    // No peer can be pruned or charged when parking these two frames.
-    // No scheduling action is taken until the caller commits the wait.
-    #[inline]
-    pub(super) fn private_park(&self, completion: &Rc<RefCell<Promise>>) -> Option<bool> {
-        let link = self.private_call.as_ref()?;
-        if !Rc::ptr_eq(&link.owner, completion) || self.promises.len() != 1
-            || self.has_reactions() || self.may_adopt()
-        { return None; }
-        match link.phase {
-            PrivatePhase::Calling if self.tasks.is_empty() => Some(false),
-            PrivatePhase::Joining if self.tasks.len() == 1 && self.tasks[0].waiting.is_none()
-                && self.tasks[0].ready_order != 0 && Rc::ptr_eq(&self.tasks[0].completion, completion)
-                => Some(true),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub(super) fn park_private_child(&mut self) -> u64 {
-        debug_assert!(self.tasks.is_empty() && self.promises.len() == 1);
-        self.discard_stable = false;
-        self.commit_private_wait()
-    }
-
     pub(super) fn register_private_parent(&mut self) -> u64 {
         debug_assert!(self.joining_private());
         self.private_call.as_mut().unwrap().phase = PrivatePhase::Waiting;
@@ -1160,7 +1135,10 @@ impl Scheduler {
 
     #[inline(always)]
     fn promise_slot_guaranteed(&self) -> bool {
-        self.promises.len() + self.tasks.len() + self.unqueued_private() < MAX_ASYNC
+        // At most one completion can be held outside the registry and
+        // the waiter queue. Avoid reading its phase on every scalar step.
+        let used = self.promises.len() + self.tasks.len();
+        used < MAX_ASYNC - 1 || (used == MAX_ASYNC - 1 && self.unqueued_private() == 0)
     }
 
     #[inline]
@@ -1837,10 +1815,22 @@ impl Microtasks {
             if self.bits != 0 { return Some(self.front()); }
             // Sole owners need no cursor, merge or registry scan. An
             // existing run still needs to be consumed before this path.
-            if self.tasks.remaining == 0 && owner.tasks.len() <= 1
+            if self.tasks.remaining == 0 && owner.tasks.len() <= 2
                 && !owner.has_reactions() && !owner.may_adopt()
             {
-                return ready_order(owner.tasks.front()?).map(|_| Job::Resume(0));
+                let first = owner.tasks.front()?;
+                // The most common nested suspension queues a ready
+                // child followed by its blocked caller. Neither a run
+                // nor an adoption cursor is needed for one eligible job.
+                let Some(second) = owner.tasks.get(1) else {
+                    return ready_order(first).map(|_| Job::Resume(0));
+                };
+                if second.ready_order == 0 && second.waiting.is_none() {
+                    return ready_order(first).map(|_| Job::Resume(0));
+                }
+                if first.ready_order == 0 && first.waiting.is_none() {
+                    return ready_order(second).map(|_| Job::Resume(1));
+                }
             }
         }
         self.select(owner)
@@ -2729,6 +2719,39 @@ mod tests {
         while take_checked(&mut s, &mut jobs).is_some() {}
         assert!(extra.borrow().ready());
         assert_eq!(s.clock.adopting.get(), 0);
+    }
+
+    #[test]
+    fn microtask_fifo_picks_a_private_child_before_and_after_its_blocked_parent() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let parent = s.promise().unwrap();
+        assert!(s.start_private(&parent));
+        let enqueue_child = |s: &mut Scheduler| {
+            let order = s.register_private_wait().unwrap();
+            s.tasks.push_back(Task {
+                function: 1, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+                destination: 0, registered_order: order, ready_order: order,
+                waiting: None, completion: parent.clone(),
+            });
+        };
+        enqueue_child(&mut s);
+        s.join_private();
+        let registered_order = s.register_private_parent();
+        s.tasks.push_back(Task {
+            function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+            destination: 0, registered_order, ready_order: 0,
+            waiting: None, completion: parent.clone(),
+        });
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
+        assert_eq!(take_checked(&mut s, &mut jobs), None);
+        enqueue_child(&mut s);
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(1)));
+        s.finish_job(&parent, Value::Bool(true), false);
+        assert_eq!(jobs.take(&s), Some(Job::Resume(0)));
+        let task = s.tasks.pop_front().unwrap();
+        assert!(matches!(s.take_private_result(&task), Some(Value::Bool(true))));
+        assert_eq!(jobs.take(&s), None);
     }
 
     #[test]

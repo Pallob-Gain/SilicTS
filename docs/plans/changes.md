@@ -13,6 +13,15 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 private waiter selection (2026-12-19)
+
+Remove the separate owned-frame transfer after session 59 showed a
+slower nested iterator and a larger worst-case fallback stack. Keep
+the wide-frame tests and the one-time stack estimate. A single ready
+child and a parked parent now skip building the queue cursor in either
+order, only when no other job can compete. Keep the private Promise
+charge at the exact slot limit without reading its phase on every step.
+
 ## NG8 direct transfer of owned suspension frames (2026-12-19)
 
 Session 58 found that the extended nested iterator spent an extra

@@ -218,16 +218,16 @@ test('suspended children charge only the larger live await path, independent of 
 	const frames = [
 		['uvm_aot_await', 48], ['_ZN11uvm_runtime3aot13await_general17hdeadbeefE', 96],
 		machine('perform', 64), machine('await_with_payload', 160),
-		machine('await_ordinary', 48), machine('async_operation', 112), machine('async_value', 256),
-		machine('park_owned_pair', 208), arena('detach_await', 80),
+		machine('async_operation', 112), machine('async_value', 256),
+		machine('resume_discard_await', 208), arena('detach_await', 80),
 	];
 	const plan = runtimePlan(['await', 'await'], frames);
-	assert.deepEqual(plan.callPaths, { await: 48 + 96 + 64 + 160 + 48 + 112 + 256 + 80 });
+	assert.deepEqual(plan.callPaths, { await: 48 + 96 + 64 + 160 + 112 + 256 + 80 });
 	assert.equal(plan.maximumPathBytes, 32);
 	assert.equal(plan.functions[0].indirect, false);
-	const parked = runtimePlan(['await'], [...frames, machine('park_owned_pair', 672)]);
-	assert.deepEqual(parked.callPaths, { await: 48 + 96 + 64 + 160 + 672 });
-	assert.equal(parked.maximumPathBytes, 32);
+	const discard = runtimePlan(['await'], [...frames, machine('finish_ready_await', 672)]);
+	assert.deepEqual(discard.callPaths, { await: 48 + 96 + 64 + 208 + 672 });
+	assert.equal(discard.maximumPathBytes, 32);
 });
 
 test('value work uses a single temporary chain even alongside recursive callbacks', () => {

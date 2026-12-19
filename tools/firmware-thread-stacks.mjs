@@ -202,14 +202,13 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	const read = operation => size('try_selected_read') + Math.max(checks, size('projection_fits'), assign, size(operation));
 	// A suspended callee unwinds before the owner resumes it. Include
 	// the largest live await chain once, never once per caller depth.
-	const ordinary = size('await_ordinary') + size('async_operation') + size('async_value')
+	const ordinary = size('async_operation') + size('async_value')
 		+ Math.max(size('detach_await'), size('pack_child') + size('try_pack'),
 			size('suspend') + Math.max(size('dense'), size('try_pack')), size('enqueue_await'));
-	const parked = size('park_owned_pair') + Math.max(size('dense'), size('enqueue_await'));
 	const awaitCost = Math.max(size('await_repeat_fast') + size('refresh_repeat_window'),
 		size('await_general') + size('perform') + Math.max(
 			size('resume_discard_await') + size('finish_ready_await') + size('continue_await'),
-			size('await_with_payload') + Math.max(ordinary, parked)));
+			size('await_with_payload') + ordinary));
 	const helpers = {
 		await: awaitCost,
 		// A value operation may allocate or throw, but has unwound before
