@@ -13,6 +13,21 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG4 board results (2026-12-18)
+
+See [the paired timings, regressions and remaining checks](native-integration-results.md#ng4-on-es3c28p).
+The NG4 probe verifies a reset while suspended and ten minutes of progress
+using independent host and device clocks. The board kit also supports
+verified page switching on the narrow Smart Hub layout.
+
+- `35ae713b5` passed 120 targeted runtime tests with profiling and
+  threading, two compact-restore tests, 17 LLVM and ordering checks,
+  22 board-kit tests and 14 Python capture tests. The new sparse
+  normal and exceptional resume case passed separately.
+- `1809c5cac` passed the 120 runtime tests again and 10 targeted
+  LLVM, order and accounting checks. Both hardware sessions restored
+  Display and verified its snapshot. Leave NG4 timing acceptance open.
+
 ## NG4 first-site follow-up (2026-12-18)
 
 Session 54 showed faster short and sustained loops but a slower first

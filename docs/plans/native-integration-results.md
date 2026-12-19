@@ -2,6 +2,113 @@
 
 # Native integration on the ES3C28P
 
+## NG4 on ES3C28P
+
+The two 240 MHz sessions on COM46 used `2ebfe51c9` as the NG3 control.
+Session 54 tested `35ae713b5`. Session 55 tested `1809c5cac` after
+moving payload handling out of the first discarded await's stack frame.
+Each session used control, candidate, candidate, control order. Times
+are medians over rounds 2–26, in µs per operation. Each session used
+its own paired control. First-round startup is separate.
+
+| Case | 54 control | 54 candidate | 55 control | 55 candidate | 55 cycles | NG4 limit |
+|---|---:|---:|---:|---:|---:|---:|
+| First await in a timer callback | 81.5 | 86.5 | 81 | 82 | 19,680 | 5,000 |
+| Short stream | 4.5315 | 3.5315 | 4.563 | 3.375 | 810 | 500 |
+| Sustained stream | 2.079 | 1.776 | 2.082 | 1.780 | 427.2 | 300 |
+| Extended for-await | 27.188 | 25.938 | 27.188 | 25.844 | 6,202.56 | 2,000 |
+| Alternating ready sites | 27.768 | 26.4645 | 27.714 | 26.964 | 6,471.36 | no more than 2% slower |
+| Varying producer | 39.259 | 39.613 | 39.262 | 39.880 | 9,571.2 | diagnostic |
+
+**Both analyses returned 1. All four original cycle limits remain
+open.** Session 55 cut short-stream time by 26.0% and sustained time by
+14.5%. The first timer await rose 1 µs. Cold startup rose from 446 to
+458 µs. Alternating awaits improved by 2.7%. The async suite's
+geometric mean ratio was 0.8618 and the varying control suite's was
+0.9977. The latter also flagged cold starts for first await, varying
+steps and handoff. Native peripheral round-trip time remains unmeasured
+because these images use no asynchronous peripheral.
+
+### Scheduler decisions
+
+- Keep separate admission for discarded results. The linked
+  `uvm_aot_await` entry went from 80 to 48 bytes of stack. In session 55
+  `await_general` went from 384 to 80 bytes. The payload path still
+  needs a separate 384-byte frame in addition to the dispatcher. These
+  entry sizes describe individual stack frames. Peak use depends on
+  the call chain.
+  The benchmark callback previously restored 12 slots.
+  It now selects 5, 6 or 2 depending on the resume position. Its frame went from 272 to 192 bytes.
+- Retain normal waiter selection. In session 54 the isolated probe
+  spent 388,545 of 12,311,106 active handoff cycles on selection
+  (3.16%, below the 10% threshold). The varying producer still had
+  13,286 general repeats. Its release phase used 28,859,217 cycles
+  across 14,170 samples. Prioritize the guarded producer, capture
+  access and dead-slot cleanup when working on NG8. Preserve rejection,
+  iterator close, and the turn between a producer and its consumer.
+- Keep production code in flash. The session 54 placement trial used
+  688 bytes of IRAM out of the 4 KiB cap. Flash to IRAM times were
+  81 to 75 µs for first await, 3.438 to 2.188 for short and 1.752 to
+  1.748 for sustained. First and sustained missed the required 10% and
+  3% gains. There is no production placement approval.
+- Session 55's extended round fell from 73.6175 to 73.1775 ms but
+  its geometric mean ratio was 1.0284. Retain the insertion regressions
+  for investigation. Set add at 8 entries rose from 9.25 to 11.125 µs.
+  At 64 entries Map set rose from 3.242 to 3.508 µs and Set add from
+  2.547 to 2.844 µs. The first round also flagged Map set and Map key
+  iteration at 8 entries. Session 54 already flagged Set add at 8.
+  The session 55 collection function's LLVM text matched exactly.
+  The Xtensa instruction sequences in that function and both insertion
+  helpers matched after normalizing addresses and literal loads. The
+  helper addresses shifted by 516 bytes. This does not establish why
+  the timings changed.
+
+### Verification and resource use
+
+Both sessions reset a suspended timer generation, verified the state
+transition from 1 to 0 and reached state 2 without a watchdog trigger.
+The replacement callbacks completed 3,141 batches in 601.161 seconds
+and 3,079 in 601.112 seconds. Each batch checked 16,384 ready awaits
+and suspended on a timer. The kit restored Display and checked a live
+snapshot after each session.
+
+Session 54 matched the profiled instruction counts for main (102,878),
+extended (250,115 and 369) and async (27 and 10,239). Timers reported
+401,372 and 401,361 µs with three ticks and cleanup. Both builds
+visited Widgets tabs 1, 2 and 0 and Smart Hub pages 1, 0, 2 and 0.
+The controls sent console input and verified state snapshots. They
+do not measure physical touch latency.
+
+| Session 54 workload | Minimum internal free, both | Minimum sampled PSRAM free, both | Minimum free main stack, control to candidate |
+|---|---:|---:|---:|
+| Timers | 286,163 | 8,386,192 | 52,872 to 52,872 |
+| Widgets | 79,451 | 8,089,740 | 53,528 to 53,720 |
+| Smart Hub | 48,871 | 7,836,876 | 51,288 to 51,480 |
+
+All sizes are bytes. Session 55 compared the three timing suites
+and reran the reset and watchdog check. Application measurements,
+placement, profiles and on-board instruction counts apply to session
+54 only. The board kit excludes audio workloads. Music still needs
+a separate muted offline latency and underrun comparison.
+
+| Image | NG3 application | Session 54 application | Session 55 application | External assets |
+|---|---:|---:|---:|---:|
+| Async | 514,256 | 514,272 | 514,512 | 0 |
+| Extended | 707,360 | 707,600 | 707,840 | 0 |
+| Async controls | 600,336 | 600,496 | 600,864 | 0 |
+| Timers | 574,272 | 574,128 | — | 0 |
+| Widgets | 990,368 | 986,688 | — | 949,180 |
+| Smart Hub | 1,007,808 | 1,007,808 | — | 1,274,644 |
+
+Local evidence lives under `out/waves/native-integration-54/verify`
+and `out/waves/native-integration-55/verify`. Keep USB identifiers,
+raw captures and the configs `out/n1/ng54.json` and `out/n1/ng55.json`
+private. Both used the original NG4 gates in
+[the template](../../tools/board-kit.example.json), extended first
+with the historical session 53 candidate, then async and async-controls.
+The latter uses rounds 2–26 and ends at `BENCH 27 async-native-rt-us`.
+Use new freeze and session names for repeat measurements.
+
 ## NG3 on ES3C28P
 
 Session 53 on 2026-12-18 compared `2ebfe51c9` against the NG1 control

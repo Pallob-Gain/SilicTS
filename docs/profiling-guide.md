@@ -84,4 +84,10 @@ must observe at least ten minutes and the final snapshot must show 2.
 A stall, unexpected restart or watchdog report fails the session without
 retrying the soak. Allow eleven minutes in addition to paired trials.
 
+For Smart Hub on the ES3C28P, set `"pages": true` on the profiled
+workload and allow at least four profile responses. Each response
+triggers one page change and a snapshot. The kit checks the page state
+for Charging, Overview, Devices and Overview in order. This workload
+uses the narrow layout's widget IDs. Review them if that layout changes.
+
 Keep private network and audio applications outside the kit. It admits only explicitly listed benchmark and UI sources. The template omits the separate floor, control-word, soak, reset, parity and offline media trials. Include those in the wave review before declaring target acceptance.

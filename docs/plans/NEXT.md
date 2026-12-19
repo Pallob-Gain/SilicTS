@@ -10,14 +10,23 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-### NG4 ready awaits (2026-12-18)
+### NG4 ready awaits and ES3C28P verification (2026-12-18)
 
-The first discarded await, repeated scalar checkpoints and sparse frame
-reloads have changed. Run the focused ordering, accounting and suspension
-checks. Compare against the NG3 image with the board kit, including the
-alternating control, placement trial and opt-in NG4 soak. Record the four
-cycle gates separately from first-round timings. Retain the current waiter
-selection below 10% of active handoff time.
+Stay on `dev_pending`. [Sessions 54 and 55](native-integration-results.md#ng4-on-es3c28p)
+compare `35ae713b5` and `1809c5cac` against the NG3 control. Both
+passed reset during suspension and the ten-minute watchdog check.
+Focused host checks covered normal and exceptional resumes, queued
+peers, timers, cancellation and instruction accounting.
+
+- Keep production placement in flash and the existing waiter selection.
+  Neither conditional change met the threshold for adoption.
+- The final short and sustained medians improved by 26% and 14.5%.
+  The four original timing limits remain open. Track the first timer
+  await and cold startup separately. Inspect guarded iterator release
+  and captured state with NG8. Recheck the small Map and Set regressions.
+- Music p99 latency and underruns need a separate muted offline test.
+  The uninstrumented async control has no native peripheral. No full
+  suite was run for this focused pass.
 
 ### NG3 implementation and verification (2026-12-18)
 
@@ -326,7 +335,7 @@ Use local `dev` and the [wave 2 order](design/numeric/waves.md#83-merge-order-fo
 | Area | On local dev | Remaining gates |
 | --- | --- | --- |
 | NG3 | Control probes, native reads, clock and Math selection, countdown and scalar calls through 3.10A. | Race, cancellation, timeout, parity and checkpoint-latency trials. Retain position stores unless measurements justify 3.11. Record 3.12 after the session. |
-| NG4 | 4.0–4.2, 4.6 and 4.7a. Ready repeats can keep their frame. Closed scalar frames can cross sites after a stable scan. Pending results and earlier jobs preserve normal queue order. | 4.3 requires measured benefit. Consider 4.4 only if selection takes at least 10% of active handoff cycles. 4.7b and 4.8 await timings and RAM evidence. |
+| NG4 | Verified discard entry, cross-site scalar allowance and sparse continuations tested on COM46. Both reset and watchdog runs passed. | [Sessions 54 and 55](native-integration-results.md#ng4-on-es3c28p) leave all four timing limits open. Retain flash and waiter selection. Recheck first use, small collections and muted Music. |
 | NG5 | Layout fingerprint, tagged slots, immortal string headers, invocation register window, direct reads, selected string stores, joins and integer formatting. The escaping mixed-record fixture uses the linker's target layout. | Physical RAM, stack and timing. NG5-E is deferred. |
 | N1 | The [private UVM39 preview](../spec/package-v39.md#implementation-boundary) now covers scalar functions, loops, typed reads and writes, dense lists, exact searches, mixed-width view copies and spreads, callback adapters and native calls. The C++ probe checks ABI1, ABI2, Math precision, pointer widths and interpreter/LLVM parity. | Steps 10–11b still need broader conversion and call coverage, the numeric cross-product and target measurements. Complete the editor, oracle and migration checks before step 13. |
 
