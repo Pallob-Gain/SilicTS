@@ -13,6 +13,35 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 suspended children and iterator continuations (2026-12-18)
+
+The [Rust async layout model](https://doc.rust-lang.org/reference/expressions/block-expr.html#async-blocks)
+motivates the per-suspension state. SilicTS keeps eager execution to the
+first await, the existing scheduler and the verified resume switch. On a
+borrowed child frame of at most 32 registers, use the suspension mask to
+save zero, one or two live scalars in the queued task. One value can use
+all 64 bits. Two must each fit a word. A rejected wait preserves any old
+destination needed by a catch. Other layouts retain their existing roots
+and storage. The saved header and package format stay the same.
+The [checked writeback](../spec/aot-abi-v10.md#checked-async-scalar-writeback)
+uses an additional typed producer in the existing ABI.
+
+- Typed fulfillment callbacks can consume an inline environment and
+  scalar settlement directly. Each reaction still has its own job. An
+  async callback keeps its inner Promise and adoption. An adapter decline
+  runs the original body once with the reserved completion.
+- A private conditional iterator can prove that only a cold edge needs
+  the async producer. On that edge the compiler saves the private scalars
+  in temporary cells and checks the writes after fulfillment. The native
+  code reloads a verified scalar after the original UNBOX. Shared cells,
+  observable cleanup and uncertain effects retain their ordinary behavior.
+- Up to two simple yield-star wrappers over fresh signed integer ranges
+  share the range loop. Public cursors and arbitrary delegates use the
+  generator protocol. Preserve polls, async close and the final done turn.
+
+Focused Rust checks passed for 199 runtime cases with threading and
+profiling, and 41 compiler cases. Keep the full suites for final integration.
+
 ## NG4 board results (2026-12-18)
 
 See [the paired timings, regressions and remaining checks](native-integration-results.md#ng4-on-es3c28p).

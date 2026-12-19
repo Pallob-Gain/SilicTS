@@ -10,6 +10,18 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### NG8 in progress (2026-12-18)
+
+[First implementation](changes.md#ng8-suspended-children-and-iterator-continuations-2026-12-18)
+covers small nested suspensions, scalar fulfillment shims, conditionally
+suspending private producers and private range delegation. Keep the
+[NG8 targets](native-gap-analysis.md#ng8-async-functions-and-generators-as-native-state-machines)
+open. Larger frames still use dense or packed storage. Remaining work
+includes wider state layouts, proof of non-escaping completions across
+suspending calls, a unified queue and broader iterator and callback cases.
+Preserve eager entry, rejection, adoption and ordering. Measure against
+the verified NG4 build before crediting any change with a speedup.
+
 ### NG4 ready awaits and ES3C28P verification (2026-12-18)
 
 Stay on `dev_pending`. [Sessions 54 and 55](native-integration-results.md#ng4-on-es3c28p)

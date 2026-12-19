@@ -95,12 +95,96 @@ impl Machine<'_> {
         }
         Ok(Value::Promise(completion))
     }
+
+    // A proven scalar .then callback can consume both the inline environment
+    // and the fulfillment directly. Keep the reaction and its completion
+    // rooted for the whole call, including a possible async adoption.
+    fn try_scalar_then(
+        &mut self,
+        reaction: &async_state::Reaction,
+        spare: &mut Vec<Option<Value>>,
+    ) -> std::result::Result<bool, ExecutionError> {
+        use async_state::{Callable, PromiseState, ReactionAction};
+        let ReactionAction::Then { fulfilled: Value::Callable(callback), completion, .. }
+            = &reaction.action else { return Ok(false) };
+        let Some(compiled) = self.compiled else { return Ok(false) };
+        if !self.fast_enabled() {
+            return Ok(false);
+        }
+        let function = match &**callback {
+            Callable::Function { function, captures } if captures.is_empty() => *function,
+            Callable::Scalar { function, .. } => *function,
+            _ => return Ok(false),
+        };
+        // The registered proof excludes receivers, rest, generators, effects
+        // and suspension. Check actual tags on this dynamic call edge.
+        let Some(kernel) = compiled.scalar_kernels.get(function) else { return Ok(false) };
+        let raw = |kind: u8, bits| aot::RawScalar { tag: u32::from(kind), bits, reserved: 0 };
+        let mut inputs = [aot::RawScalar::default(); 3];
+        let count = match &**callback {
+            Callable::Scalar { kind, bits, .. } => Callable::unpack_captures(*kind, *bits, &mut inputs, raw),
+            _ => 0,
+        };
+        if kernel.parameters.len() != count + 1 {
+            return Ok(false);
+        }
+        // Release the RefCell borrow before the scheduler can prune promises
+        // or inspect the owner's retained storage.
+        inputs[count] = match &reaction.waiting.borrow().state {
+            PromiseState::Number { value, .. } => raw(11, value.to_bits()),
+            PromiseState::Bool { value, .. } => raw(12, u64::from(*value)),
+            PromiseState::Primitive { value, .. } => raw(value.kind, value.bits),
+            _ => return Ok(false),
+        };
+        let inputs = &inputs[..=count];
+        if inputs.iter().zip(kernel.parameters).any(|(arg, tag)| arg.tag != *tag) {
+            return Ok(false);
+        }
+        let inner = if self.functions[function].is_async {
+            self.retained_storage = None;
+            Some(self.native.asynchronous.promise()?)
+        } else {
+            None
+        };
+        if let Some(result) = self.invoke_raw_scalar_kernel(function, kernel, inputs) {
+            async_state::settle_scalar(inner.as_ref().unwrap_or(completion), result?);
+            if let Some(promise) = inner {
+                async_state::settle(completion, Value::Promise(promise), false);
+            }
+        } else {
+            // An adapter can decline without effects. Enter the original body
+            // once, with the same completion, without probing the adapter again.
+            let mut slots = [const { Value::Undefined }; 2];
+            let (_, captures) = callback.function(&mut slots).unwrap();
+            let input = inputs[count];
+            let mut args = [async_state::restore_scalar(input.tag as u8, input.bits)];
+            let result = self.run_job_frame(function, captures, false, &mut args, spare, inner);
+            Self::finish_then(completion, result)?;
+        }
+        Ok(true)
+    }
+
+    fn finish_then(
+        completion: &Rc<std::cell::RefCell<async_state::Promise>>,
+        result: std::result::Result<Value, ExecutionError>,
+    ) -> std::result::Result<(), ExecutionError> {
+        match result {
+            Ok(result) => async_state::settle(completion, result, false),
+            Err(ExecutionError::Thrown(error)) => async_state::settle(completion, error, true),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     fn run_reaction(
         &mut self,
         reaction: async_state::Reaction,
         spare: &mut Vec<Option<Value>>,
     ) -> std::result::Result<(), ExecutionError> {
         use async_state::{ReactionAction, Settlement};
+        if self.try_scalar_then(&reaction, spare)? {
+            return Ok(());
+        }
         let (value, rejected) = match async_state::settlement(&reaction.waiting) {
             Settlement::Fulfilled(value) => (value, false),
             Settlement::Rejected(value) => (value, true),
@@ -116,13 +200,7 @@ impl Machine<'_> {
                 if !matches!(callback, Value::Callable(_)) {
                     async_state::settle(&completion, value, rejected);
                 } else {
-                    match self.invoke_job(callback, &mut [value], spare) {
-                        Ok(result) => async_state::settle(&completion, result, false),
-                        Err(ExecutionError::Thrown(error)) => {
-                            async_state::settle(&completion, error, true)
-                        }
-                        Err(error) => return Err(error),
-                    }
+                    Self::finish_then(&completion, self.invoke_job(callback, &mut [value], spare))?;
                 }
             }
             ReactionAction::Finally {
@@ -216,3 +294,7 @@ impl Machine<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "promise_scalar_tests.rs"]
+mod promise_scalar_tests;

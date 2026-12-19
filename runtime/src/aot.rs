@@ -2351,6 +2351,7 @@ scalar_operation!(uvm_aot_machine_length_scalar, 84);
 scalar_operation!(uvm_aot_buffer_get_scalar, 54);
 scalar_operation!(uvm_aot_value_scalar, 55);
 scalar_operation!(uvm_aot_primitive_scalar, 60);
+scalar_operation!(uvm_aot_unbox_scalar, 70);
 scalar_operation!(uvm_aot_field_get_scalar, 73);
 
 /// Packed flags for one checked, private scalar read. The destination is

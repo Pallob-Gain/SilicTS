@@ -60,7 +60,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
             "machine_length_scalar", "lane_list_window", "machine_view_window",
-            "primitive_scalar", "alloc_scalar", "scalar_field_slot", "try_scalar_field",
+            "primitive_scalar", "unbox_scalar", "alloc_scalar", "scalar_field_slot", "try_scalar_field",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
             "map_set_i32", "set_add_i32", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
@@ -1116,7 +1116,7 @@ fn emit_llvm_reporting(
             out.push_str("declare i32 @uvm_aot_get_number(ptr, i32, ptr)\n");
             out.push_str("declare i32 @uvm_aot_value_scalar(ptr, i32, i32, i32, i32, ptr)\n");
         }
-        out.push_str("declare ptr @uvm_aot_enter_slots(ptr, i32, ptr, i32, ptr, ptr)\ndeclare ptr @uvm_aot_enter_scalars(ptr, i32, i32, ptr, ptr)\ndeclare i32 @uvm_aot_finish_call_scalar(ptr, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_at_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_buffer_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_primitive_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+        out.push_str("declare ptr @uvm_aot_enter_slots(ptr, i32, ptr, i32, ptr, ptr)\ndeclare ptr @uvm_aot_enter_scalars(ptr, i32, i32, ptr, ptr)\ndeclare i32 @uvm_aot_finish_call_scalar(ptr, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_seq_at_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_buffer_get_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_unbox_scalar(ptr, i32, i32, i32, i32, ptr)\ndeclare i32 @uvm_aot_primitive_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     if typed_heap(program) {
         if constructs_records(program) {
@@ -2116,7 +2116,7 @@ fn emit_registration_impl(
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_scalars;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, i32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_finish_call_scalar;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *const u8, u32, *mut u64, *mut u8) -> *mut uvm_runtime::aot::Position = uvm_runtime::aot::uvm_aot_enter_slots;\n");
-        for name in ["seq_get_scalar", "seq_at_scalar", "buffer_get_scalar", "primitive_scalar"] {
+        for name in ["seq_get_scalar", "seq_at_scalar", "buffer_get_scalar", "primitive_scalar", "unbox_scalar"] {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();
         }
     }

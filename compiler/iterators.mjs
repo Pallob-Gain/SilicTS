@@ -1,6 +1,6 @@
 // SilicTS receiver-aware iterator protocols and abrupt completion cleanup. No project license selected.
 import ts from 'typescript';
-import { OP } from './bytecode.mjs';
+import { OP, REP } from './opcodes.mjs';
 import { VALUE } from './library.mjs';
 
 export const ITERATION = Object.freeze({ IS_OBJECT:220, IS_CALLABLE:221, TYPE_ERROR:222 });
@@ -158,7 +158,7 @@ export class IteratorLanguage {
 				const arm = statement.thenStatement;
 				if (!last && !suspension && !statement.elseStatement && ts.isExpressionStatement(arm) &&
 					ts.isAwaitExpression(arm.expression)) {
-					suspension = { condition: statement.expression, position: steps.length };
+					suspension = { condition: statement.expression, awaited: arm.expression, position: steps.length };
 					return true;
 				}
 				return branch(arm, statement.expression) &&
@@ -167,7 +167,7 @@ export class IteratorLanguage {
 			: returned(next.body);
 		// An unproven declaration keeps the original checked result path.
 		const plainResult = literalResults && plain && steps.every(step => !step.before.length && !step.inside.length);
-		return { literalResults, plainResult, source, block, steps, close, suspension,
+		return { literalResults, plainResult, source, block, steps, close, next, suspension,
 			setup: statements.slice(0, -1) };
 	}
 	// Inline only private steps proven unable to suspend or reject.
@@ -184,7 +184,7 @@ export class IteratorLanguage {
 		for (let parent = node.parent; parent !== block; parent = parent.parent) {
 			if (!parent || ts.isFunctionLike(parent) || ts.isClassLike(parent)) return;
 		}
-		const captures = new Set(), privateLocals = new Set();
+		const captures = new Set(), privateLocals = new Set(), writes = new Set();
 		const { bindings, kinds, conversions } = this.compiler.machine.report;
 		const word = type => type === 'i32' || type === 'int';
 		const numeric = type => word(type) || type === 'f32' || type === 'f64';
@@ -202,6 +202,7 @@ export class IteratorLanguage {
 				word(bindings.get(decl)) && !decl.questionToken &&
 				!decl.initializer && !decl.dotDotDotToken) {
 				captures.add(symbol);
+				if (write) writes.add(symbol);
 				return true;
 			}
 			if (!decl || !ts.isVariableDeclaration(decl) || !ts.isIdentifier(decl.name) ||
@@ -211,6 +212,7 @@ export class IteratorLanguage {
 				!(decl.parent.flags & (write ? ts.NodeFlags.Let : ts.NodeFlags.Let | ts.NodeFlags.Const)) ||
 				!word(bindings.get(decl))) return false;
 			captures.add(symbol);
+			if (write) writes.add(symbol);
 			return true;
 		};
 		const k = ts.SyntaxKind;
@@ -292,12 +294,24 @@ export class IteratorLanguage {
 				}
 			}
 		}
+		// Preserve cells shared with any other callable, including shorthand
+		// properties and callbacks scheduled between two steps.
+		const shared = symbol => {
+			const elsewhere = (child, nested = false) => {
+				if (child === source) return false;
+				if (nested && ts.isIdentifier(child) && child.text === symbol.name) return true;
+				const inside = nested || ts.isFunctionLike(child) || ts.isClassLike(child);
+				return ts.forEachChild(child, item => elsewhere(item, inside));
+			};
+			const scope = ts.isParameter(symbol.valueDeclaration) ? owner : block;
+			return ts.forEachChild(scope, child => elsewhere(child));
+		};
 		const plan = { steps, setup, yieldsBoolean, yieldedKind };
 		if (suspension) {
 			// If the first conjunct can be true, invoke the original async
 			// method. It owns all possible suspension, rejection and effects.
 			// Only already initialized scalar reads and literal comparisons
-			// may be repeated on that path. The actual captures stay alive.
+			// may be repeated on that path.
 			if (setup.length || !proof.plainResult || steps.length > 4) return;
 			const test = ts.skipParentheses(suspension.condition);
 			const gate = ts.isBinaryExpression(test) && test.operatorToken.kind === k.AmpersandAmpersandToken
@@ -306,27 +320,74 @@ export class IteratorLanguage {
 			const comparison = expr => expr && ts.isBinaryExpression(expr) && inert(expr.left) && inert(expr.right);
 			if (!comparison(gate) || !predicate(gate, true) ||
 				!steps.slice(0, suspension.position).every(step => comparison(step.guard))) return;
-			this.guardedSources.set(source, { ...plan, gate, guardedStep: steps[suspension.position] });
-			return;
+			plan.gate = gate;
+			plan.guardedStep = steps[suspension.position];
+			// A second short-circuit test can also skip the call if it is an
+			// initialized boolean binding. Keep every other RHS in next().
+			const flag = gate !== test && ts.skipParentheses(test.right);
+			const localFlag = () => {
+				if (!ts.isIdentifier(flag) || !(this.compiler.checker.getTypeAtLocation(flag).flags & ts.TypeFlags.BooleanLike))
+					return false;
+				const symbol = this.compiler.resolveSymbol(flag), decl = symbol?.valueDeclaration;
+				if (!decl?.name || !ts.isIdentifier(decl.name)) return false;
+				const parameter = ts.isParameter(decl) && decl.parent === owner &&
+					!decl.initializer && !decl.questionToken && !decl.dotDotDotToken;
+				const constant = ts.isVariableDeclaration(decl) && decl.initializer && decl.end <= source.pos &&
+					(decl.parent.flags & ts.NodeFlags.Const) && ts.isVariableStatement(decl.parent.parent) &&
+					decl.parent.parent.parent === block;
+				if (!parameter && !constant) return false;
+				captures.add(symbol);
+				return true;
+			};
+			// Only scalar result expressions can write these bindings. The
+			// awaited expression must neither update them nor retain a nested
+			// observer. Rejection then leaves their pre-call values intact.
+			const observed = child => ts.isIdentifier(child) && captures.has(this.compiler.resolveSymbol(child)) ||
+				ts.forEachChild(child, observed);
+			if (!writes.size || (flag && !localFlag()) || observed(suspension.awaited) || [...captures].some(shared)) {
+				this.guardedSources.set(source, plan);
+				return;
+			}
+			plan.flag = flag;
+			plan.direct = { next: proof.next, captures, writes };
 		}
 		this.inlineSources.set(source, plan);
 		for (const symbol of privateLocals) this.compiler.asyncLanguage.captured.delete(symbol);
-		// Eliding both factory closures makes their private captures ordinary
-		// registers. Preserve cells shared with any other callable, including
-		// object shorthand and functions scheduled between two steps.
 		for (const symbol of captures) {
-			if (privateLocals.has(symbol)) continue;
-			const elsewhere = (child, nested = false) => {
-				if (child === source) return false;
-				if (nested && ts.isIdentifier(child) && child.text === symbol.name) return true;
-				const inside = nested || ts.isFunctionLike(child) || ts.isClassLike(child);
-				return ts.forEachChild(child, item => elsewhere(item, inside));
-			};
-			const scope = ts.isParameter(symbol.valueDeclaration) ? owner : block;
-			if (!ts.forEachChild(scope, child => elsewhere(child))) this.compiler.asyncLanguage.captured.delete(symbol);
+			if (!privateLocals.has(symbol) && (plan.direct || !shared(symbol))) this.compiler.asyncLanguage.captured.delete(symbol);
 		}
 	}
-	inlineAsyncLoop(fn, node, { steps, setup, yieldsBoolean, yieldedKind = 6, gate, guardedStep }, checkedStep) {
+	// A fresh receiver with no observable identity, return() or setup can
+	// call its original async method directly. Only the suspension edge
+	// needs cell handles. They die after copying back the private writes.
+	directAsyncStep(fn, node, { next, captures, writes }) {
+		const language = this.compiler.asyncLanguage;
+		const cells = new Map(), updates = [];
+		for (const symbol of captures) {
+			const local = fn.localSymbol(symbol), cell = fn.register(node);
+			fn.emit(OP.CELL, cell, local.register, 0, node);
+			cells.set(symbol, { register: cell, mutable: local.mutable, cell: true });
+			if (writes.has(symbol)) updates.push({ cell, register: local.register });
+		}
+		fn.scopes.push(cells);
+		const callee = language.function(fn, next);
+		const prefix = language.capturePrefix(fn, callee, next, next);
+		fn.scopes.pop();
+		callee.captureCount = 0;
+		fn.calls.add(callee.id);
+		fn.callSites.push({ function: callee.id, node });
+		const pending = fn.callValues(OP.ASYNC_CALL, callee.id, prefix, node), result = fn.register(node);
+		fn.emit(OP.AWAIT, result, pending, 0, node);
+		for (const { cell, register } of updates) {
+			const raw = fn.register(node);
+			fn.emit(OP.CELL_GET, raw, cell, 0, node);
+			// local() admits writes only to int/i32. Check the actual
+			// value at this join so the ready path retains a scalar slot.
+			fn.emit(OP.UNBOX, register, raw, REP.I32, node);
+		}
+		return result;
+	}
+	inlineAsyncLoop(fn, node, { steps, setup, yieldsBoolean, yieldedKind = 6, gate, flag, guardedStep }, checkedStep) {
 		// enumerate() owns a fresh lexical scope. Initialize the private
 		// iterator state here, before the loop's back edge and first await.
 		for (const statement of setup) fn.variables(statement.declarationList);
@@ -336,9 +397,11 @@ export class IteratorLanguage {
 		for (const step of steps) {
 			if (step === guardedStep) {
 				const fast = fn.emit(OP.JUMP_FALSE, fn.condition(gate));
+				const skip = flag && fn.emit(OP.JUMP_FALSE, fn.condition(flag));
 				fn.emit(OP.MOVE, value, checkedStep(exits));
 				resumed = fn.emit(OP.JUMP);
 				fn.patch(fast);
+				if (flag) fn.patch(skip);
 			}
 			for (const statement of step.before) fn.variables(statement.declarationList);
 			const skip = step.guard && fn.emit(OP.JUMP_FALSE, fn.condition(step.guard));
@@ -368,18 +431,26 @@ export class IteratorLanguage {
 	privateAsyncLoop(fn, node, source, proof) {
 		this.use(fn, node);
 		const plan = this.inlineSources.get(proof.source);
-		if (plan) return this.inlineAsyncLoop(fn, node, plan);
+		if (plan && !plan.direct) return this.inlineAsyncLoop(fn, node, plan);
 		const own = (object, key) => this.lib.op(fn, VALUE.GET, [object, key], node, false);
-		const method = own(source, this.symbol(fn, 2, node));
-		const iterator = this.invoke(fn, method, source, [], node);
-		const next = own(iterator, fn.loadConstant('next', node));
+		let iterator, next;
+		if (!plan) {
+			const method = own(source, this.symbol(fn, 2, node));
+			iterator = this.invoke(fn, method, source, [], node);
+			next = own(iterator, fn.loadConstant('next', node));
+		}
 		const doneKey = proof.plainResult ? undefined : fn.loadConstant('done', node);
-		const valueKey = fn.loadConstant('value', node);
+		const valueKey = plan ? undefined : fn.loadConstant('value', node);
 		const checkedStep = exits => {
-			const pending = this.invoke(fn, next, iterator, [], node), result = fn.register(node);
 			// Keep one real await per step, including completion and rejection.
 			// A true async iterator never awaits its result.value a second time.
-			fn.emit(OP.AWAIT, result, pending);
+			let result;
+			if (plan) result = this.directAsyncStep(fn, node, plan.direct);
+			else {
+				const pending = this.invoke(fn, next, iterator, [], node);
+				result = fn.register(node);
+				fn.emit(OP.AWAIT, result, pending);
+			}
 			if (!proof.plainResult) this.require(fn, result, ITERATION.IS_OBJECT, 'Iterator next must return an object', node);
 			let done;
 			if (proof.plainResult) {
@@ -391,9 +462,14 @@ export class IteratorLanguage {
 			const enter = fn.emit(OP.JUMP_FALSE, done);
 			exits.push(fn.emit(OP.JUMP));
 			fn.patch(enter);
+			if (plan) {
+				const value = fn.register(node), kind = plan.yieldsBoolean ? 12 : plan.yieldedKind || 10;
+				fn.emit(OP.FIELD_GET, value, result, (kind << 16) | this.compiler.constant('value', node), node);
+				return value;
+			}
 			return proof.plainResult ? own(result, valueKey) : this.lib.get(fn, result, valueKey, node);
 		};
-		const guarded = this.guardedSources.get(proof.source);
+		const guarded = plan ?? this.guardedSources.get(proof.source);
 		if (guarded) return this.inlineAsyncLoop(fn, node, guarded, checkedStep);
 		const start = fn.instructions.length, exits = [], value = checkedStep(exits);
 		const record = proof.close ? { iterator, awaiting: true, knownAsync: true } : { noClose: true };

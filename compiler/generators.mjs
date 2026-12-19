@@ -4,11 +4,20 @@ import { MACHINE_OP as M } from './numeric-bytecode.mjs';
 import { OP } from './bytecode.mjs';
 import { ITERATION } from './iterators.mjs';
 
+function directGenerator(compiler, call) {
+	if (!ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isIdentifier(call.expression) ||
+		call.arguments.length > 4 || call.arguments.some(ts.isSpreadElement)) return;
+	const decl = compiler.graph.functionDeclaration(call.expression);
+	if (decl?.asteriskToken && ts.isFunctionDeclaration(decl) && ts.isSourceFile(decl.parent) &&
+		!decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) && decl.body &&
+		decl.parameters.length === call.arguments.length && compiler.graph.functions.has(decl)) return decl;
+}
+
 // Only a private numeric induction variable, immutable argument snapshots and
 // finite numeric literals are permitted here. Never infer purity from the
 // declared Generator type. Public cursors, captures and cleanup keep the
 // ordinary suspension protocol.
-function rangePlan(compiler, decl) {
+function rangePlan(compiler, decl, inputs, depth = 0) {
     const k = ts.SyntaxKind, parameters = decl.parameters;
     // A private induction variable has exactly one machine width. Never
     // narrow a JS numeric literal or bypass a conversion at a yield boundary.
@@ -25,8 +34,38 @@ function rangePlan(compiler, decl) {
         return expr;
     };
     const symbol = expr => ts.isIdentifier(expr) ? compiler.resolveSymbol(expr) : undefined;
+    const input = (expr, exclude) => {
+        expr = strip(expr);
+        const parameter = symbols.indexOf(symbol(expr));
+        if (parameter !== -1 && symbols[parameter] !== exclude) return { parameter };
+        let sign = 1;
+        if (ts.isPrefixUnaryExpression(expr) && [k.MinusToken, k.PlusToken].includes(expr.operator)) {
+            sign = expr.operator === k.MinusToken ? -1 : 1;
+            expr = strip(expr.operand);
+        }
+        if (ts.isNumericLiteral(expr)) {
+            const value = sign * Number(expr.text);
+            if (Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return { literal: value };
+        }
+    };
     const statements = decl.body.statements;
     const loop = statements.at(-1);
+	// A lone yield* of a fresh private range exposes neither generator nor
+	// IteratorResult. Compose parameter snapshots through at most two such
+	// wrappers. A delayed read, conversion, effect or cleanup keeps the protocol.
+	if (statements.length === 1 && ts.isExpressionStatement(loop) && depth < 2) {
+		const item = strip(loop.expression);
+		if (!ts.isYieldExpression(item) || !item.asteriskToken || !item.expression) return;
+		const call = strip(item.expression), target = directGenerator(compiler, call);
+		if (!target || compiler.resolveSymbol(call.expression)?.declarations?.length !== 1) return;
+		const forwarded = [];
+		for (const arg of call.arguments) {
+			const value = input(arg);
+			if (!value || !wordValue(arg)) return;
+			forwarded.push(value.parameter === undefined ? value : inputs[value.parameter]);
+		}
+		return rangePlan(compiler, target, forwarded, depth + 1);
+	}
     if (!loop || !(ts.isForStatement(loop) || ts.isWhileStatement(loop))) return;
     let parts = ts.isBlock(loop.statement) ? loop.statement.statements : [loop.statement];
     const locals = [];
@@ -104,20 +143,7 @@ function rangePlan(compiler, decl) {
         name = parameters[symbols.indexOf(index)].name;
         initial = name;
     }
-    const operand = expr => {
-        expr = strip(expr);
-        const parameter = symbols.indexOf(symbol(expr));
-        if (parameter !== -1 && symbols[parameter] !== index) return { parameter };
-        let sign = 1;
-        if (ts.isPrefixUnaryExpression(expr) && [k.MinusToken, k.PlusToken].includes(expr.operator)) {
-            sign = expr.operator === k.MinusToken ? -1 : 1;
-            expr = strip(expr.operand);
-        }
-        if (ts.isNumericLiteral(expr)) {
-            const value = sign * Number(expr.text);
-            if (Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return { literal: value };
-        }
-    };
+    const operand = expr => input(expr, index);
     const begin = initializer ? operand(initial) : { parameter: symbols.indexOf(index) };
     const indexLeft = symbol(strip(condition.left)) === index;
     if (!indexLeft && symbol(strip(condition.right)) !== index) return;
@@ -175,7 +201,7 @@ function rangePlan(compiler, decl) {
     // fractional steps must use the source arithmetic, never a trip count.
     const reversed = comparison === k.GreaterThanToken || comparison === k.GreaterThanEqualsToken;
     const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
-    return { name, begin, limit, stride, addition, advanceFirst, yielded, condition, update,
+    return { parameters, inputs, name, begin, limit, stride, addition, advanceFirst, yielded, condition, update,
         indexFirst: indexLeft !== reversed, inclusive, locals, guard, skipWhenTrue };
 }
 
@@ -190,25 +216,23 @@ export class GeneratorLanguage {
         const op = fn.instructions.at(-1);
         let call = node.expression;
         while (ts.isParenthesizedExpression(call)) call = call.expression;
-        if (op?.[0] !== OP.GENERATOR_CALL || op[1] !== source ||
-            !ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isIdentifier(call.expression) ||
-            call.arguments.length > 4 || (op[3] >>> 16) !== call.arguments.length ||
-            call.arguments.some(ts.isSpreadElement)) return;
-        const decl = this.compiler.graph.functionDeclaration(call.expression);
-        if (!decl?.asteriskToken || !ts.isFunctionDeclaration(decl) || !ts.isSourceFile(decl.parent) ||
-            decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) || !decl.body ||
-            decl.parameters.length !== call.arguments.length) return;
-        const plan = rangePlan(this.compiler, decl);
+		if (op?.[0] !== OP.GENERATOR_CALL || op[1] !== source) return;
+		const decl = directGenerator(this.compiler, call);
+		if (!decl || (op[3] >>> 16) !== call.arguments.length) return;
+		const plan = rangePlan(this.compiler, decl, call.arguments.map((_, parameter) => ({ parameter })));
         if (!plan) return;
         const { name, begin, limit, stride, addition, advanceFirst, yielded, condition, update, indexFirst, inclusive } = plan;
         // All arguments have already run in source order. Keep the original
         // instruction position and copy the index into the former result slot.
         const args = op[3] & 0xffff, index = source;
         const word = n => ({ primitive: 6, bits: String(n >>> 0) });
-        fn.instructions[fn.instructions.length - 1] = begin.parameter === undefined
-            ? [OP.CONST, index, this.compiler.constant(word(begin.literal), node), 0]
-            : [OP.MOVE, index, args + begin.parameter, 0];
-        const read = input => input.parameter === undefined ? fn.loadConstant(word(input.literal), node) : args + input.parameter;
+		const initial = begin.parameter === undefined ? begin : plan.inputs[begin.parameter];
+		fn.instructions[fn.instructions.length - 1] = initial.parameter === undefined
+			? [OP.CONST, index, this.compiler.constant(word(initial.literal), node), 0]
+			: [OP.MOVE, index, args + initial.parameter, 0];
+		const inputs = plan.inputs.map(input => input.parameter === undefined
+			? fn.loadConstant(word(input.literal), node) : args + input.parameter);
+		const read = input => input.parameter === undefined ? fn.loadConstant(word(input.literal), node) : inputs[input.parameter];
         const bound = read(limit), amount = read(stride);
         const more = fn.register(node), start = fn.instructions.length;
         const binary = (dest, left, op, right, at) =>
@@ -218,7 +242,7 @@ export class GeneratorLanguage {
         const advance = () => binary(index, index, addition ? M.ADD : M.SUB, amount, update);
         if (advanceFirst) advance();
         fn.scopes.push(new Map());
-        decl.parameters.forEach((parameter, i) => fn.bind(parameter.name, { register: args + i }));
+		plan.parameters.forEach((parameter, i) => fn.bind(parameter.name, { register: inputs[i] }));
         // A skipped candidate stays inside this next() call. Snapshot its
         // index before advancing so both branches share one update, and
         // branch straight back to the poll without queuing an await.

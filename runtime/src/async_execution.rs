@@ -350,6 +350,17 @@ impl Machine<'_> {
         kernel: &aot::ScalarKernel,
         arguments: &[aot::RawScalar],
     ) -> Option<std::result::Result<Value, ExecutionError>> {
+        self.invoke_raw_scalar_kernel(function, kernel, arguments).map(|result| {
+            result.map(|value| async_state::restore_scalar(value.tag as u8, value.bits))
+        })
+    }
+
+    fn invoke_raw_scalar_kernel(
+        &mut self,
+        function: usize,
+        kernel: &aot::ScalarKernel,
+        arguments: &[aot::RawScalar],
+    ) -> Option<std::result::Result<aot::RawScalar, ExecutionError>> {
         debug_assert_eq!(arguments.len(), kernel.parameters.len());
         if (self.call_depth() as usize).saturating_add(kernel.depth as usize) > MAX_CALL_DEPTH {
             // A nested original call owns the actual failure PC. Decline the
@@ -419,10 +430,10 @@ impl Machine<'_> {
         }
         let value = match result.tag {
             1..=10 => primitives::Primitive::new(result.tag as u8, result.bits)
-                .map(Value::primitive)
+                .map(|_| result)
                 .map_err(Into::into),
-            11 => Ok(Value::Number(f64::from_bits(result.bits))),
-            12 if result.bits <= 1 => Ok(Value::Bool(result.bits != 0)),
+            11 => Ok(result),
+            12 if result.bits <= 1 => Ok(result),
             _ => Err(crate::typed::panic::BAD_KERNEL_RESULT.into()),
         };
         if value.is_ok() {
@@ -836,52 +847,64 @@ impl Machine<'_> {
                             return result;
                         }
                     }
-                    self.completion = completion;
-                    self.invocation.register_strings = Self::fill_job_slots(target, captures, receiver, args, spare);
-                    let owner = (self.function_id, self.invocation.position);
-                    self.set_registers(std::mem::take(spare).into());
-                    self.base_depth = 1;
-                    self.turn_jobs = 0;
-                    self.function_id = *function;
-                    self.set_failure(*function, 0);
-                    self.native.asynchronous.depth += 1;
-                    let status = self.run_current();
-                    self.native.asynchronous.depth -= 1;
-                    self.base_depth = 0;
-                    let completion = self.completion.take();
-                    if status == OK || completion.is_some() && matches!(status, THROWN | SUSPENDED) {
-                        // The scheduler owns the task after a suspension.
-                        // Leave reaction chaining and adoption to run_reaction.
-                        (self.function_id, self.invocation.position) = owner;
-                        let result = self.returned.take().unwrap_or(Value::Null);
-                        let result = if let Some(promise) = completion {
-                            match status {
-                                OK => async_state::settle(&promise, result, false),
-                                THROWN => match self.error.take() {
-                                    Some(ExecutionError::Thrown(reason)) => async_state::settle(&promise, reason, true),
-                                    _ => return Err(crate::typed::panic::MISSING_ASYNC_THROW.into()),
-                                },
-                                _ => debug_assert!(self.registers.is_empty()),
-                            }
-                            Value::Promise(promise)
-                        } else { result };
-                        self.recycle_job_slots(spare);
-                        return Ok(result);
-                    }
-                    if status != TRAP {
-                        // The original outer invocation reports uncaught
-                        // throws at its own entry. Traps keep the callee PC.
-                        self.set_failure(0, 0);
-                    }
-                    self.set_registers(Registers::default());
-                    self.suspended.clear();
-                    self.invocation.register_strings = 0;
-                    return Err(self.error.take().unwrap_or_else(||
-                        "synchronous function attempted to suspend".into()));
+                    return self.run_job_frame(*function, captures, receiver, args, spare, completion);
                 }
             }
         }
         self.invoke_inputs(callable, Value::Undefined, CallbackArgs::Event(args))
+    }
+
+    // Also handles a declining scalar reaction adapter. It has already
+    // reserved an async function's completion and must not reserve a second.
+    fn run_job_frame(
+        &mut self, function: usize, captures: &[Value], receiver: bool,
+        args: &mut [Value], spare: &mut Vec<Option<Value>>,
+        completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
+    ) -> std::result::Result<Value, ExecutionError> {
+        self.completion = completion;
+        self.invocation.register_strings = Self::fill_job_slots(
+            &self.functions[function], captures, receiver, args, spare,
+        );
+        let owner = (self.function_id, self.invocation.position);
+        self.set_registers(std::mem::take(spare).into());
+        self.base_depth = 1;
+        self.turn_jobs = 0;
+        self.function_id = function;
+        self.set_failure(function, 0);
+        self.native.asynchronous.depth += 1;
+        let status = self.run_current();
+        self.native.asynchronous.depth -= 1;
+        self.base_depth = 0;
+        let completion = self.completion.take();
+        if status == OK || completion.is_some() && matches!(status, THROWN | SUSPENDED) {
+            // The scheduler owns the task after a suspension.
+            // Leave reaction chaining and adoption to run_reaction.
+            (self.function_id, self.invocation.position) = owner;
+            let result = self.returned.take().unwrap_or(Value::Null);
+            let result = if let Some(promise) = completion {
+                match status {
+                    OK => async_state::settle(&promise, result, false),
+                    THROWN => match self.error.take() {
+                        Some(ExecutionError::Thrown(reason)) => async_state::settle(&promise, reason, true),
+                        _ => return Err(crate::typed::panic::MISSING_ASYNC_THROW.into()),
+                    },
+                    _ => debug_assert!(self.registers.is_empty()),
+                }
+                Value::Promise(promise)
+            } else { result };
+            self.recycle_job_slots(spare);
+            return Ok(result);
+        }
+        if status != TRAP {
+            // The original outer invocation reports uncaught
+            // throws at its own entry. Traps keep the callee PC.
+            self.set_failure(0, 0);
+        }
+        self.set_registers(Registers::default());
+        self.suspended.clear();
+        self.invocation.register_strings = 0;
+        Err(self.error.take().unwrap_or_else(||
+            "synchronous function attempted to suspend".into()))
     }
 
     // Only the allocation may cross a job boundary. Nested calls may have
@@ -1482,32 +1505,46 @@ impl Machine<'_> {
                         let (registered, ready) = self.native.asynchronous.register_wait(&waiting);
                         (Some(waiting), registered, ready)
                     };
-                let mut registers = self.registers.detach_await()?;
-                self.registers.publish(&mut self.invocation);
-                let inline = self.functions[self.function_id].release_suspended::<true>(
-                    self.failure_pc(), &mut registers, in_slot.then_some(b),
-                );
-                debug_assert_eq!(inline.is_some(), in_slot);
-                let mut upper = self.invocation.register_strings;
-                if let Some(value) = inline {
-                    // The source may still be live. A zero pre-suspension charge
-                    // already proves that this copy carries no direct bytes.
-                    if upper != 0 {
-                        upper = upper.saturating_add(value.string_bytes());
+                let pc = self.failure_pc();
+                let rows = self.functions[self.function_id].suspensions_from(pc);
+                let child = if self.registers.is_child() {
+                    async_state::SavedRegisters::inline_child(
+                        &self.registers, rows, pc, in_slot.then_some((a, b)),
+                    )
+                } else {
+                    None
+                };
+                let registers = if let Some(saved) = child {
+                    self.registers.discard_child();
+                    saved
+                } else {
+                    let mut registers = self.registers.detach_await()?;
+                    self.registers.publish(&mut self.invocation);
+                    let inline = Function::release_suspended::<true>(
+                        rows, pc, &mut registers, in_slot.then_some(b),
+                    );
+                    debug_assert_eq!(inline.is_some(), in_slot);
+                    let mut upper = self.invocation.register_strings;
+                    if let Some(value) = inline {
+                        // The source may still be live. A zero pre-suspension charge
+                        // already proves that this copy carries no direct bytes.
+                        if upper != 0 {
+                            upper = upper.saturating_add(value.string_bytes());
+                        }
+                        registers[a] = Some(value);
                     }
-                    registers[a] = Some(value);
-                }
-                // A small parent about to resume behind its sole private-ready
-                // child can keep its allocation. Never extend this to chains,
-                // unrelated promises or large frames. Queue order is unchanged.
-                let tasks = &self.native.asynchronous.tasks;
-                let reuse_parent = ready_order == 0 && self.turn_jobs != 0
-                    && registers.len() <= 32 && tasks.len() == 1
-                    && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
-                    && waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion));
-                let registers = async_state::SavedRegisters::suspend(
-                    registers, ready_order == 0 && !reuse_parent, upper,
-                );
+                    // A small parent about to resume behind its sole private-ready
+                    // child can keep its allocation. Never extend this to chains,
+                    // unrelated promises or large frames. Queue order is unchanged.
+                    let tasks = &self.native.asynchronous.tasks;
+                    let reuse_parent = ready_order == 0 && self.turn_jobs != 0
+                        && registers.len() <= 32 && tasks.len() == 1
+                        && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
+                        && waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion));
+                    async_state::SavedRegisters::suspend(
+                        registers, ready_order == 0 && !reuse_parent, upper,
+                    )
+                };
                 // No application code runs between inspecting the input and
                 // enqueueing. Count every surviving copy, including aliases.
                 // Dropped roots can only make the bound conservative.
@@ -2900,7 +2937,7 @@ pub(super) fn poll_with_scratch(
                 }
                 _ => unreachable!(),
             };
-            recycle_slots = matches!(&task.registers, async_state::SavedRegisters::Sparse { .. });
+            recycle_slots = !matches!(&task.registers, async_state::SavedRegisters::Dense(..));
             let (registers, strings) = task.registers
                 .resume_into(write.as_mut_slice(), &mut job_slots)
                 .map_err(|error| fail(error.into(), task.function, task.await_pc))?;

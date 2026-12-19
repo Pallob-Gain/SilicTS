@@ -1486,6 +1486,14 @@ fn infer_values(
                         55 if b == 209 => evidence.checked_kinds.get(&block.pc).copied().unwrap_or(Kind::Dynamic),
                         68 if evidence.defaults.contains_key(&block.pc) => Kind::Bool,
                         70 if block.pc >= 4 && evidence.defaults.contains_key(&(block.pc - 4)) => rep_kind(c),
+                        // The cold edge of a private async producer checks its
+                        // captured scalar after resuming. Keep the check at its
+                        // original PC. A successful write can rejoin the same
+                        // native induction variable as the ready edge.
+                        70 if proof == Proof::Function && function.is_async
+                            && function.bindings.machine_numbers && a != b
+                            && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+                            && verified_kind(function, a) == Some(rep_kind(c)) => rep_kind(c),
                         // The omitted test of a recognized default-parameter
                         // prologue reads the guard's native omitted flag.
                         9 if defaults.iter().any(|default| default.pc + 2 == block.pc) => {
@@ -2917,7 +2925,7 @@ impl Analysis {
         }
         let reload_slots = function.blocks.iter().enumerate().filter(|(pc, block)| {
             property_reads[*pc] || buffer_reads[*pc] || !pure[*pc] && matches!(block.operation,
-                Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
+                Operation::Value { opcode: 60 | 70 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
                 | Operation::Call { destination: a, .. } if kinds[a].native())
         }).count();
         let bridge_slots = dirty_at.iter().map(Vec::len).sum::<usize>()
@@ -4159,7 +4167,7 @@ pub(super) fn emit(
             Operation::Value { opcode: 55, a, b: 218, .. } if native_id(a) => continue,
             Operation::Value { opcode: 55, a, b: 218, .. } if analysis.kinds[a] == Kind::UInt32
                 && needs_copy(pc, a) => (a, true),
-            Operation::Value { opcode: 60 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
+            Operation::Value { opcode: 60 | 70 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
                 if needs_copy(pc, a) => (a, produces(analysis.kinds[a])),
             Operation::Value { opcode, a, b, c } if function.bindings.machine_numbers
                 && needs_copy(pc, a) && machine_read_kind(opcode, b, c) == Some(analysis.kinds[a]) =>
@@ -4895,10 +4903,11 @@ class_ready_{pc}:
                     continue;
                 }
                 let delivered = produces_index(pc, opcode, a, b)
-                    || (opcode == 60 && needs_copy(pc, a) && produces(analysis.kinds[a]));
+                    || (matches!(opcode, 60 | 70) && needs_copy(pc, a) && produces(analysis.kinds[a]));
                 if delivered {
                     let name = match opcode {
                         60 => "primitive_scalar",
+                        70 => "unbox_scalar",
                         81 => "seq_get_scalar",
                         83 => "seq_at_scalar",
                         55 => "value_scalar",
@@ -4953,8 +4962,8 @@ class_ready_{pc}:
                     let status = format!("value_{pc}");
                     fast_status(out, &status, &status, &format!("await_copy_{pc}"));
                     forward_await(out, pc, a, b, analysis, false);
-                } else if opcode == 60 && analysis.kinds[a].native() {
-                    // A checked primitive conversion/operation can establish a
+                } else if matches!(opcode, 60 | 70) && analysis.kinds[a].native() {
+                    // A checked primitive operation or UNBOX can establish a
                     // native result even when its input was dynamically typed.
                     // The helper already wrote the managed frame: reload clean,
                     // never restart a strict function after a completed effect.
@@ -7972,6 +7981,32 @@ mod tests {
         program.functions[0].blocks[2].catch = Some(CatchTarget { block: 5, register: 2 });
         let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(!caught.contains("%ready_2 = call i32 @uvm_aot_await"));
+    }
+
+    #[test]
+    fn async_checked_writeback_rejoins_native_loop_after_original_unbox() {
+        let mut p = guard_program(vec![
+            op(38, 1, 0, 0), op(70, 2, 1, 11), op(0, 3, 6, 0),
+            Operation::Poll, op(60, 2, 2, 6 | 1 << 8 | 3 << 16),
+            op(42, 4, 3, 0), Operation::Jump { target: 3 },
+        ], 5, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.constants.push(Constant::Primitive { kind: 6, bits: 1 });
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.is_async = true;
+        f.verified_tags = vec![None, None, Some(11), Some(11), Some(11)];
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 5, first: 0, dead: 0b10011 });
+        let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert_eq!(ir.matches("call i32 @uvm_aot_unbox_scalar(ptr %ctx, i32 2, i32 1, i32 11, i32 6,").count(), 1);
+        assert!(!ir.contains("call i32 @uvm_aot_try_get_primitive("));
+        assert!(ir.contains("primitive_reload_1:"));
+        assert!(ir.contains("%ready_5 = call i32 @uvm_aot_await"));
+        assert!(!ir.contains("call i32 @uvm_aot_primitive_op("));
+        // An inconclusive verifier result must keep the dynamic slot.
+        p.functions[0].verified_tags[2] = None;
+        let generic = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        assert!(!generic.contains("primitive_reload_1:"));
     }
 
     #[test]

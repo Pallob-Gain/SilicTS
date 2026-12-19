@@ -216,6 +216,18 @@ impl Registers {
         self.slots
     }
 
+    #[inline]
+    pub(super) fn is_child(&self) -> bool {
+        self.base != 0
+    }
+
+    // The queued continuation now owns the entire live scalar payload.
+    // Keep the allocation and every caller root in the hidden prefix.
+    pub(super) fn discard_child(&mut self) {
+        debug_assert!(self.is_child());
+        self.slots.truncate(self.base);
+    }
+
     /// Most async callees complete on their initial call. They can share
     /// the owner arena with synchronous callers up to their first await.
     /// At a true suspension only the active suffix belongs to the job.

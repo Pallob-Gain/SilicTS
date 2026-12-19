@@ -12,6 +12,18 @@ Compilation checks numeric payloads, empty slots, slot stride and invocation
 offsets against the actual runtime. Direct string operations require a verified
 representation or a successful tag test. The buffer and view rows remain reserved.
 
+## Checked async scalar writeback
+
+For a verified numeric or boolean destination, the fixed emitter may use
+`uvm_aot_unbox_scalar(ctx, a, b, c, tag, out)` with the same calling
+convention as `uvm_aot_primitive_scalar`. Operand `c` is the package
+representation ID for opcode 70. The separate `tag` uses scalar ABI IDs.
+The check runs once at the original PC. A type violation traps before
+changing the destination or output. On success the caller consumes the
+returned bits directly. The source and destination must be distinct.
+In-place validation keeps the original opcode. Rebuild the native runtime
+and the application together. No frame header or wire layout changes.
+
 ## Proven scalar Math
 
 [UVM40](package-v40.md) selects numeric operations at the proven width.

@@ -1641,6 +1641,14 @@ impl Machine<'_> {
         status
     }
 
+    #[inline]
+    fn checked_unbox(value: &Value, rep: usize) -> Result<&Value> {
+        if rep == 0 || usize::from(typed::Rep::of(value).id()) != rep {
+            return Err(typed::panic::typed_violation());
+        }
+        Ok(value)
+    }
+
     /// Deliver scalar bits from the result itself. Commit the managed value
     /// once on both success and mismatch, even if it replaces an operand.
     #[inline]
@@ -1680,6 +1688,7 @@ impl Machine<'_> {
             let slots = &self.registers;
             match OPCODE {
                 60 => Self::primitive_result(crate::machine_numbers(self.functions), slots, b, c),
+                70 => Self::checked_unbox(register(slots, b)?, c).cloned(),
                 54 | 55 => self.fixed_read_value::<OPCODE>(b, c),
                 84 if c == 0 && crate::machine_numbers(self.functions) =>
                     self.sequence_count(values::sequence::len(register(slots, b)?)?),
@@ -3065,10 +3074,7 @@ impl Machine<'_> {
                 Some(Value::Bool(c & (1usize << tag) != 0))
             }
             70 => {
-                let value = register(registers, b)?;
-                if c == 0 || usize::from(typed::Rep::of(value).id()) != c {
-                    return Err(typed::panic::typed_violation());
-                }
+                let value = Self::checked_unbox(register(registers, b)?, c)?;
                 // In-place validation keeps the existing root and string charge.
                 (a != b).then(|| value.clone())
             }

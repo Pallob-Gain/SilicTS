@@ -46,7 +46,7 @@ const _: () = assert!(
     std::mem::size_of::<Callable>() <= std::mem::size_of::<(u8, usize, Captures)>()
 );
 
-fn restore_scalar(kind: u8, bits: u64) -> Value {
+pub(super) fn restore_scalar(kind: u8, bits: u64) -> Value {
     match kind {
         11 => Value::Number(f64::from_bits(bits)),
         12 => Value::Bool(bits != 0),
@@ -79,21 +79,30 @@ impl Callable {
         }
     }
 
+    // Decode either into register values or directly into adapter inputs.
+    // A singleton may need all 64 bits. Only pairs have a nonzero upper tag.
+    pub fn unpack_captures<T>(
+        kind: u8, bits: [u8; 8], slots: &mut [T], decode: impl Fn(u8, u64) -> T,
+    ) -> usize {
+        let raw = u64::from_ne_bytes(bits);
+        if kind < 16 {
+            slots[0] = decode(kind, raw);
+            1
+        } else {
+            slots[0] = decode(kind & 15, raw & u32::MAX as u64);
+            slots[1] = decode(kind >> 4, raw >> 32);
+            2
+        }
+    }
+
     // The caller owns the temporary slots for inline captures. Ordinary
     // environments stay borrowed from their live closure throughout entry.
     pub fn function<'a>(&'a self, slot: &'a mut [Value; 2]) -> Option<(&'a usize, &'a [Value])> {
         match self {
             Self::Function { function, captures } => Some((function, captures)),
             Self::Scalar { function, kind, bits } => {
-                let raw = u64::from_ne_bytes(*bits);
-                if *kind < 16 {
-                    slot[0] = restore_scalar(*kind, raw);
-                    Some((function, &slot[..1]))
-                } else {
-                    slot[0] = restore_scalar(*kind & 15, raw & u32::MAX as u64);
-                    slot[1] = restore_scalar(*kind >> 4, raw >> 32);
-                    Some((function, slot))
-                }
+                let count = Self::unpack_captures(*kind, *bits, slot, restore_scalar);
+                Some((function, &slot[..count]))
             }
             _ => None,
         }
@@ -403,6 +412,9 @@ pub(super) enum SavedRegisters {
     // The maximum register index fits in a byte, leaving room beside
     // the discriminant for the same direct charge as in the dense form.
     Sparse { last: u8, bytes: u16, slots: Box<[SavedSlot]> },
+    // Same three words as Dense on the MCU. Two register indices and
+    // (frame width - 1) take five bits each. Each scalar tag takes four.
+    Inline { layout: u16, kinds: u8, words: [u32; 2] },
 }
 
 // Generator quota accounting includes the size of the frame header. Neither
@@ -421,6 +433,56 @@ impl SavedRegisters {
     #[cfg(test)]
     pub fn save(registers: Vec<Option<Value>>, may_pack: bool) -> Self {
         Self::suspend(registers, may_pack, usize::MAX)
+    }
+
+    // Inspect the verified live-ins before detaching a borrowed child.
+    // A real Promise may reject, so its destination still has the old
+    // value if a catch can read it. Only private ready awaits forward.
+    pub fn inline_child(
+        slots: &[Option<Value>], rows: &[super::aot::SuspendMask], pc: usize,
+        forward: Option<(usize, usize)>,
+    ) -> Option<Self> {
+        if !(1..=32).contains(&slots.len()) { return None; }
+        let mut live = u32::MAX >> (32 - slots.len());
+        for row in rows {
+            if row.pc as usize != pc { break; }
+            live &= !(row.dead << row.first);
+        }
+        if let Some((dst, _)) = forward { live |= 1 << dst; }
+        // Larger continuations go directly to the usual ownership path.
+        if live != 0 {
+            let rest = live & (live - 1);
+            if rest != 0 && rest & (rest - 1) != 0 { return None; }
+        }
+
+        let mut layout = (slots.len() - 1) as u16;
+        let mut kinds = 0;
+        let mut words = [0; 2];
+        while live != 0 {
+            let index = live.trailing_zeros() as usize;
+            live &= live - 1;
+            let source = match forward {
+                Some((dst, src)) if index == dst => src,
+                _ => index,
+            };
+            let (kind, bits) = match &slots[source] {
+                None => continue,
+                Some(Value::Null) => (13, 0),
+                Some(Value::Undefined) => (14, 0),
+                Some(value) if matches!(SavedSlot::tag(&slots[source]), 1..=12) =>
+                    super::aot::scalar_parts(value),
+                _ => return None,
+            };
+            let lane = usize::from(kinds != 0);
+            if lane == 1 && (words[1] != 0 || bits > u32::MAX as u64) {
+                return None;
+            }
+            layout |= (index as u16) << (5 + lane * 5);
+            kinds |= kind << (lane * 4);
+            words[lane] = bits as u32;
+            if lane == 0 { words[1] = (bits >> 32) as u32; }
+        }
+        Some(Self::Inline { layout, kinds, words })
     }
 
     fn dense(registers: Vec<Option<Value>>, upper: usize) -> Self {
@@ -491,13 +553,14 @@ impl SavedRegisters {
         self.restore_into(&mut Vec::new())
     }
 
-    // Dense frames already own their register storage. Only a sparse
-    // resume may consume a vacant callback allocation. Never grow the
+    // Dense frames already own their register storage. Sparse and inline
+    // resumes can consume a vacant callback allocation. Never grow the
     // spare or move roots out of a suspended frame before reserving.
     fn restore_into(self, spare: &mut Vec<Option<Value>>) -> Result<Vec<Option<Value>>> {
-        let (len, slots) = match self {
+        let len = match self {
             Self::Dense(registers, _) => return Ok(registers.into_vec()),
-            Self::Sparse { last, slots, .. } => (last as usize + 1, slots),
+            Self::Sparse { last, .. } => last as usize + 1,
+            Self::Inline { layout, .. } => (layout & 31) as usize + 1,
         };
         let mut registers = if spare.is_empty() && spare.capacity() >= len {
             std::mem::take(spare)
@@ -507,14 +570,34 @@ impl SavedRegisters {
             fresh
         };
         registers.resize_with(len, || None);
-        for slot in slots.into_vec() {
-            slot.restore(&mut registers);
+        match self {
+            Self::Sparse { slots, .. } => {
+                for slot in slots.into_vec() { slot.restore(&mut registers); }
+            }
+            Self::Inline { layout, kinds, words } => {
+                let value = |kind, bits| match kind {
+                    13 => Value::Null,
+                    14 => Value::Undefined,
+                    _ => restore_scalar(kind, bits),
+                };
+                let mut low = words[0] as u64;
+                if kinds >> 4 != 0 {
+                    registers[(layout >> 10) as usize] = Some(value(kinds >> 4, words[1] as u64));
+                } else {
+                    low |= (words[1] as u64) << 32;
+                }
+                if kinds != 0 {
+                    registers[((layout >> 5) & 31) as usize] = Some(value(kinds & 15, low));
+                }
+            }
+            Self::Dense(..) => unreachable!(),
         }
         Ok(registers)
     }
 
     pub fn direct_bytes(&self) -> usize {
         match self {
+            Self::Inline { .. } => 0,
             Self::Dense(_, bytes) | Self::Sparse { bytes, .. } if *bytes != u16::MAX => *bytes as usize,
             _ => self.ordinary_values().map(Value::string_bytes).sum(),
         }
@@ -547,6 +630,7 @@ impl SavedRegisters {
         let (dense, sparse): (&[_], &[_]) = match self {
             Self::Dense(registers, _) => (registers, &[]),
             Self::Sparse { slots, .. } => (&[], slots),
+            Self::Inline { .. } => (&[], &[]),
         };
         dense
             .iter()
@@ -571,6 +655,7 @@ impl SavedRegisters {
             };
         }
         match self {
+            Self::Inline { .. } => {}
             Self::Dense(slots, _) => {
                 for value in slots.iter().flatten() { visit(value)?; }
             }
@@ -1425,7 +1510,12 @@ pub(super) fn settlement(p: &Rc<RefCell<Promise>>) -> Settlement {
         PromiseState::Rejected { value, .. } => Settlement::Rejected(value.clone()),
     }
 }
-pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
+// Every fulfillment, including a value produced by a typed adapter, must
+// advance the same queue clock and inherit this promise's observation bit.
+fn settle_with(
+    p: &Rc<RefCell<Promise>>,
+    state: impl FnOnce(&QueueClock, bool) -> PromiseState,
+) {
     let pending = p.borrow();
     let PromiseState::Pending {
         clock: Some(clock),
@@ -1434,8 +1524,30 @@ pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
     else {
         return;
     };
-    let handled = *handled;
-    let state = if reject {
+    let state = state(clock, *handled);
+    let order = clock.get().saturating_add(1);
+    clock.set(order);
+    drop(pending);
+    let mut promise = p.borrow_mut();
+    promise.order = order;
+    promise.state = state;
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+pub(super) fn settle_scalar(p: &Rc<RefCell<Promise>>, result: super::aot::RawScalar) {
+    // invoke_raw_scalar_kernel checked both the tag and the canonical bits.
+    settle_with(p, |_, handled| match result.tag {
+        11 => PromiseState::Number { value: f64::from_bits(result.bits), handled },
+        12 => PromiseState::Bool { value: result.bits != 0, handled },
+        _ => PromiseState::Primitive {
+            value: super::primitives::Primitive { kind: result.tag as u8, bits: result.bits },
+            handled,
+        },
+    });
+}
+
+pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
+    settle_with(p, |clock, handled| if reject {
         PromiseState::Rejected { value, handled }
     } else if let Value::Promise(next) = value {
         if Rc::ptr_eq(p, &next) {
@@ -1457,13 +1569,7 @@ pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
         }
     } else {
         PromiseState::fulfilled(value, handled)
-    };
-    let order = clock.get().saturating_add(1);
-    clock.set(order);
-    drop(pending);
-    let mut promise = p.borrow_mut();
-    promise.order = order;
-    promise.state = state;
+    });
 }
 impl Drop for Scheduler {
     fn drop(&mut self) {
@@ -1673,6 +1779,67 @@ mod tests {
 
 
     #[test]
+    fn async_child_inline_state_preserves_full_bits_and_uses_verified_live_slots() {
+        use crate::aot::{scalar_parts, SuspendMask};
+        let mut slots = vec![Some(Value::String("dead".into())); 32];
+        let rows = [
+            SuspendMask { pc: 3, first: 0, dead: u32::MAX },
+            SuspendMask { pc: 4, first: 0, dead: 1 }, // later suspension must be ignored
+        ];
+        let empty = SavedRegisters::inline_child(&slots, &rows, 3, None).unwrap();
+        assert_eq!(empty.restore().unwrap(), vec![None; 32]);
+        for value in [
+            Value::Number(-0.0), Value::Number(f64::from_bits(0x7ff8_0000_0000_1234)),
+            restore_scalar(8, u64::MAX), restore_scalar(9, 0x8000_0000), Value::Bool(true),
+        ] {
+            let bits = scalar_parts(&value);
+            slots[7] = Some(value);
+            let saved = SavedRegisters::inline_child(&slots, &rows, 3, Some((31, 7))).unwrap();
+            assert_eq!(saved.direct_bytes(), 0);
+            assert_eq!(saved.ordinary_values().count(), 0);
+            saved.visit_values::<()>(&mut |_| panic!("scalar traced as a root")).unwrap();
+            let mut spare = Vec::with_capacity(32);
+            let ptr = spare.as_ptr();
+            let (mut restored, bytes) = saved.resume_into(&mut [], &mut spare).unwrap();
+            assert_eq!((restored.as_ptr(), bytes, restored.len()), (ptr, 0, 32));
+            assert_eq!(scalar_parts(&restored[31].take().unwrap()), bits);
+            assert!(restored.iter().all(Option::is_none));
+        }
+        // Two disjoint words, including live register 31 and a shifted mask.
+        let rows = [SuspendMask { pc: 2, first: 1, dead: 0x3fff_ffff }];
+        slots[0] = Some(restore_scalar(6, 0xffff_fffe));
+        slots[31] = Some(restore_scalar(9, 0x7fc0_1234));
+        let saved = SavedRegisters::inline_child(&slots, &rows, 2, None).unwrap();
+        let restored = saved.restore().unwrap();
+        for index in [0, 31] {
+            assert_eq!(scalar_parts(restored[index].as_ref().unwrap()), scalar_parts(slots[index].as_ref().unwrap()));
+        }
+        slots[0] = Some(restore_scalar(8, u64::MAX));
+        assert!(SavedRegisters::inline_child(&slots, &rows, 2, None).is_none());
+        slots[0] = Some(Value::String("catch reads this".into()));
+        assert!(SavedRegisters::inline_child(&slots, &rows, 2, None).is_none());
+        assert!(SavedRegisters::inline_child(&slots, &[], 2, None).is_none());
+        assert!(SavedRegisters::inline_child(&[None, None, None], &[], 2, None).is_none());
+        assert!(SavedRegisters::inline_child(&vec![None; 33], &[], 2, None).is_none());
+    }
+
+    #[test]
+    fn async_child_inline_state_keeps_holes_and_both_await_outcomes() {
+        let slots = [Some(Value::Null), Some(Value::Undefined)];
+        for dst in [0, 1] {
+            let saved = SavedRegisters::inline_child(&slots, &[], 0, None).unwrap();
+            let (restored, bytes) = saved.resume(&mut [(dst, Value::String("ok".into()))]).unwrap();
+            assert_eq!(bytes, 2);
+            assert_eq!(restored[1 - dst], slots[1 - dst]);
+            assert_eq!(restored[dst], Some(Value::String("ok".into())));
+        }
+        let saved = SavedRegisters::inline_child(&[None, Some(Value::Undefined)], &[], 0, None).unwrap();
+        assert_eq!(saved.restore().unwrap(), vec![None, Some(Value::Undefined)]);
+        let saved = SavedRegisters::inline_child(&slots, &[], 0, Some((1, 0))).unwrap();
+        assert_eq!(saved.restore().unwrap(), vec![Some(Value::Null), Some(Value::Null)]);
+    }
+
+    #[test]
     fn scalar_closures_keep_exact_bits_distinct_identity_and_the_live_quota() {
         let mut owner = Scheduler::default();
         for value in [
@@ -1822,6 +1989,7 @@ mod tests {
                     assert!(2 * retained <= dense_bytes);
                 }
                 SavedRegisters::Dense(..) => assert!(2 * retained > dense_bytes),
+                SavedRegisters::Inline { .. } => panic!("only a nested await can inline"),
             }
             assert_eq!(saved.restore().unwrap(), registers);
             let ptr = registers.as_ptr();

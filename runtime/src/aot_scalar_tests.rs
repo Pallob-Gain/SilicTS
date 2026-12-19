@@ -20,7 +20,7 @@ fn with_compiled_machine(
     with_function_machine(&functions, registers, budget, compiled, test)
 }
 
-fn with_function_machine(
+pub(super) fn with_function_machine(
     functions: &[crate::Function],
     registers: Vec<Option<Value>>,
     budget: u64,
@@ -237,6 +237,30 @@ fn primitive_instruction_dispatch_runs_conversions_and_wrapping_arithmetic() {
             matches!(machine.registers[2],Some(Value::Primitive(1, bits)) if bits.0 == 0)
         );
     });
+}
+
+#[test]
+fn async_unbox_scalar_checks_the_original_tag_before_writing_either_result() {
+    let input = Some(Value::primitive(primitives::Primitive::new(6, u32::MAX.into()).unwrap()));
+    let old = Some(Value::String("old".into()));
+    for rep in [10, 11] {
+        with_machine(vec![input.clone(), old.clone()], 0, |machine| unsafe {
+            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+            let mut bits = 77;
+            let result = uvm_aot_unbox_scalar(ctx, 1, 0, rep, 6, &mut bits);
+            if rep == 11 {
+                assert_eq!(result, OK);
+                assert_eq!(bits, u64::from(u32::MAX));
+                assert_eq!(machine.registers[1], input);
+                assert_eq!(machine.invocation.register_strings, 0);
+            } else {
+                assert_eq!(result, TRAP);
+                assert_eq!(bits, 77);
+                assert_eq!(machine.registers[1], old);
+                assert_eq!(machine.invocation.register_strings, 3);
+            }
+        });
+    }
 }
 
 #[test]
@@ -1822,6 +1846,28 @@ fn async_await_saved_and_wrapped_roots_are_both_charged_before_resuming() {
             assert_eq!(m.retained_storage, Some(if headroom < 28 { 8 } else { 28 }));
         });
     }
+}
+
+#[test]
+fn async_child_suspends_in_its_task_and_leaves_the_owner_prefix_intact() {
+    let mut child = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 16);
+    child.arity = 1;
+    child.is_async = true;
+    child.modern_values = true;
+    child.suspension_masks = vec![aot::SuspendMask { pc: 0, first: 0, dead: 0xffff }].into_boxed_slice();
+    let owner = Value::String("parent".into());
+    with_function_machine(&[child], vec![Some(owner.clone()); 16], 0, None, |m| {
+        for pending in [false, true] {
+            let input = if pending { Value::Promise(m.native.asynchronous.promise().unwrap()) }
+                else { Value::Number(-0.0) };
+            let result = m.call_values(0, vec![input], true).unwrap();
+            assert!(matches!(result, Value::Promise(_)));
+            let task = m.native.asynchronous.tasks.back().unwrap();
+            assert_eq!(task.waiting.is_some(), pending);
+            assert!(matches!(task.registers, async_state::SavedRegisters::Inline { .. }));
+            assert!(m.registers.iter().all(|s| s.as_ref() == Some(&owner)));
+        }
+    });
 }
 
 #[test]

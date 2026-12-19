@@ -522,16 +522,12 @@ impl Function {
     // The yielded value or awaited promise has its own root before this
     // runs. Drop only registers absent from *all* possible continuations.
     fn release_at_suspension(&self, pc: usize, slots: &mut [Option<Value>]) {
-        let _ = self.release_suspended::<false>(pc, slots, None);
+        let _ = Self::release_suspended::<false>(self.suspensions_from(pc), pc, slots, None);
     }
 
-    // A queued scalar or non-Promise object is already in this frame.
-    // Move its owner directly into the continuation when the verified
-    // suspension mask kills it. Clone only if both slots must survive.
-    fn release_suspended<const FORWARD: bool>(
-        &self, pc: usize, slots: &mut [Option<Value>], source: Option<usize>,
-    ) -> Option<Value> {
-        let mut forwarded = None;
+    // Start at the first possible row for this suspension. Both the inline
+    // child frame and the general transfer use the verified continuation.
+    fn suspensions_from(&self, pc: usize) -> &[aot::SuspendMask] {
         let rows: &[aot::SuspendMask] = match self.fixed {
             Some(metadata) => metadata.suspensions,
             #[cfg(not(target_os = "espidf"))]
@@ -539,8 +535,17 @@ impl Function {
             #[cfg(target_os = "espidf")]
             None => &[],
         };
-        let start = rows.partition_point(|row| (row.pc as usize) < pc);
-        for row in &rows[start..] {
+        &rows[rows.partition_point(|row| (row.pc as usize) < pc)..]
+    }
+
+    // A queued scalar or non-Promise object is already in this frame.
+    // Move its owner directly into the continuation when the verified
+    // suspension mask kills it. Clone only if both slots must survive.
+    fn release_suspended<const FORWARD: bool>(
+        rows: &[aot::SuspendMask], pc: usize, slots: &mut [Option<Value>], source: Option<usize>,
+    ) -> Option<Value> {
+        let mut forwarded = None;
+        for row in rows {
             if row.pc as usize != pc {
                 break;
             }
