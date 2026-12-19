@@ -29,7 +29,7 @@ function capture(entry) {
 
 test('diagnostics use adjacent active cycles only and keep the timing verdict independent', () => {
 	const diagnostics = {};
-	for (const entry of ['async-handoff', 'async-controls', 'main']) {
+	for (const entry of ['async-handoff', 'async-controls', 'main', 'extended', 'async']) {
 		const bytes = capture(entry);
 		diagnostics[entry] = analyzeProfile(bytes, entry);
 		assert.ok(bytes.includes(diagnosticJob(entry).capture.final));
@@ -37,6 +37,10 @@ test('diagnostics use adjacent active cycles only and keep the timing verdict in
 	assert.equal(diagnostics['async-handoff'].pickShare, 0.12);
 	assert.equal(diagnostics['async-controls'].pickShare, undefined);
 	assert.equal(diagnostics.main.memory.stackFree, 120);
+	assert.equal(diagnosticJob('extended').capture.script[0].at, 'BENCH 26 round-ms ');
+	assert.equal(diagnosticJob('async').capture.script[0].at, 'BENCH 26 async-steady-us ');
+	assert.equal(diagnostics.extended.pickShare, undefined);
+	assert.equal(diagnostics.async.pickShare, undefined);
 	const md = renderReport({ diagnostics, board: 'COM46', passed: false, gates: [], suites: [] });
 	assert.match(md, /Timing gates need review/);
 	assert.match(md, /12% of active handoff cycles/);

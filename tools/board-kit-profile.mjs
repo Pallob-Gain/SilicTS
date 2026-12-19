@@ -4,6 +4,8 @@ import { parseCapture } from './board-kit-analysis.mjs';
 
 const lastCase = {
 	main: 'round-ms',
+	extended: 'round-ms',
+	async: 'async-steady-us',
 	'async-handoff': 'async-handoff-us',
 	'async-controls': 'async-native-rt-us',
 };

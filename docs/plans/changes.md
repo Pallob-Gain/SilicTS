@@ -13,6 +13,14 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 diagnostic coverage (2026-12-19)
+
+The board kit can capture the existing async counters for the nested
+iterator in extended and the first, short and sustained async streams.
+Each diagnostic has its own instrumented image. Keep diagnostic cycle
+totals separate from uninstrumented timing and use the isolated handoff
+probe exclusively for its selection percentage.
+
 ## NG8 private waiter selection (2026-12-19)
 
 Remove the separate owned-frame transfer after session 59 showed a
