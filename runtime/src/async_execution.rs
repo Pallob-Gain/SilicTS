@@ -1222,9 +1222,18 @@ impl Machine<'_> {
         // Decode a discard window only after admission. The discarded
         // operand may exist solely in native code. A decline instead
         // spills the original operand and uses the full suspension mask.
+        let mut scan_end = self.registers.len();
         let (destination, window, mask) =
             if mode == aot::AWAIT_READY_DISCARD && packed & aot::AWAIT_READY_WINDOW != 0 {
-                (destination & 255, destination, packed)
+                // A nonempty owner window always releases its first
+                // slot. The compact form makes that bit implicit and
+                // puts the surviving prefix plus one in the unused word.
+                if packed & (1 << 30) == 0 && destination >> 16 != 0 {
+                    scan_end = (destination >> 16) - 1;
+                    (destination & 255, destination & 0xffff, packed | (1 << 30))
+                } else {
+                    (destination & 255, destination, packed)
+                }
             } else {
                 (destination, packed, mode)
             };
@@ -1238,7 +1247,8 @@ impl Machine<'_> {
         self.registers[destination] = Some(value);
         if self.invocation.register_strings != 0 {
             // Includes moved-from slots whose charge was held until suspension.
-            self.invocation.register_strings = self.registers.iter().flatten().map(Value::string_bytes).sum();
+            debug_assert!(self.registers[scan_end..].iter().flatten().all(|v| v.string_bytes() == 0));
+            self.invocation.register_strings = self.registers[..scan_end].iter().flatten().map(Value::string_bytes).sum();
         }
         #[cfg(feature = "profiling")]
         self.native.asynchronous.await_profile.finish(AwaitPhase::Release, start);
@@ -2115,6 +2125,54 @@ fn discard_window_only_clears_owners_after_admission() {
     let mut inputs = vec![Value::Bool(true); 50];
     inputs[1] = Value::String("live".into());
     for i in [3, 33, 34, 49] { inputs[i] = Value::String("old".into()); }
+    execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
+        &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+    let completion = native.asynchronous.tasks[0].completion.clone();
+    poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+    assert!(matches!(async_state::settlement(&completion),
+        async_state::Settlement::Fulfilled(Value::String(value)) if value.as_str() == "live"));
+}
+
+#[cfg(test)]
+#[test]
+fn compact_discard_await_retains_the_last_charged_slot_and_drops_the_old_result() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 1, 0, 0), instruction(42, 55, 0, 0), instruction(16, 50, 0, 0),
+    ], 56);
+    f.arity = 56;
+    f.is_async = true;
+    f.modern_values = true;
+    f.suspension_masks = vec![
+        aot::SuspendMask { pc: 1, first: 0, dead: 1 << 3 },
+        aot::SuspendMask { pc: 1, first: 32, dead: 1 << 1 },
+    ].into_boxed_slice();
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        // Release slots 3 and 33, overwrite 55, scan through 50.
+        let packed = 55 | (3 << 8) | (52 << 16);
+        let mask = AWAIT_READY_WINDOW as u32 | 1;
+        if uvm_aot_tick(ctx, 0, 1) != OK
+            || uvm_aot_await(ctx, packed, mask, AWAIT_READY_DISCARD as u32) != OK
+        { return TRAP; }
+        let m = &*ctx.cast::<Machine<'_>>();
+        if m.invocation.register_strings != 4 || m.registers[3].is_some() || m.registers[33].is_some()
+            || !matches!(m.registers[55], Some(Value::Undefined))
+        { return TRAP; }
+        uvm_aot_return(ctx, 50)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    let mut inputs = vec![Value::Bool(true); 56];
+    inputs[50] = Value::String("live".into());
+    for i in [3, 33, 55] { inputs[i] = Value::String("old".into()); }
     execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
         &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
     let completion = native.asynchronous.tasks[0].completion.clone();

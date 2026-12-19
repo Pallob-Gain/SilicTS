@@ -495,6 +495,13 @@ For a mode 2 probe the result is dead and the scalar operand can still
 be in a native register. If bit 31 of `b` is set, the same cleanup
 window occupies `(a, b)` instead of `(b, c)`. Bits 7–0 of `a` identify
 the destination. Decode this form only on admission at a new site.
+If bit 30 of `b` is clear and bits 31-16 of `a` are nonzero, the first
+owner is implicit. Reconstruct bit 30 of `b` and clear the second mask
+word. That word encodes one plus the exclusive upper bound for rescanning
+direct storage after release and assignment of Undefined. Compute the
+bound from the union of possible incoming roots minus the dead set and
+the overwritten result. An empty mask has both fields clear. Releases
+that use the second word retain the ordinary format and full scan.
 A repeat uses the existing clean backedge proof. On decline the
 generated code spills the original operand and calls mode 0 with the
 original register indices. Rebuild the emitter and runtime together.

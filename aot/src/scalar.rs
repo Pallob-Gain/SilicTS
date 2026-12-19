@@ -1891,6 +1891,7 @@ fn scalar_await_sites(f: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<bool> 
 #[derive(Clone, Copy, Default)]
 struct AwaitRelease {
     keep_roots: bool,
+    scan_end: Option<usize>,
     window: Option<(usize, usize)>,
 }
 
@@ -1898,9 +1899,15 @@ impl AwaitRelease {
     // A discard probe never reads its scalar operand. Use that word for
     // the cleanup mask and keep the original operand on the spill edge.
     fn discard_operands(self, dst: usize, operand: usize) -> (usize, usize) {
-        match self.window {
-            Some((packed, mask)) => (dst | (packed & !255), mask),
-            None => (dst, operand),
+        match (self.window, self.scan_end) {
+            // A nonempty window starts at the first owner, so bit 30
+            // is implicit. When the second mask word is free, use it
+            // for the exclusive storage scan bound plus one. Empty
+            // windows leave both the leading bit and second word clear.
+            (Some((packed, mask)), Some(end)) if packed >> 16 == 0 && mask & (1 << 30) != 0 =>
+                (dst | (packed & !255) | ((end + 1) << 16), mask & !(1 << 30)),
+            (Some((packed, mask)), _) => (dst | (packed & !255), mask),
+            (None, _) => (dst, operand),
         }
     }
 }
@@ -1932,6 +1939,18 @@ fn await_releases(f: &Function) -> Vec<AwaitRelease> {
         let first = owners.peek().copied();
         plan[pc].keep_roots = first.is_none() && verified_kind(f, b).is_some_and(Kind::native)
             && entries[pc][a / 32] & (1 << (a % 32)) == 0;
+        // Only a successful discard overwrites a with Undefined. The
+        // incoming owner union includes old physical values from deferred
+        // scalar stores and every incoming branch. Clear only the slots
+        // that this particular immediate continuation actually drops.
+        let mut survivors = entries[pc];
+        for row in rows.iter().take_while(|row| row.pc as usize == pc) {
+            survivors[row.first as usize / 32] &= !row.dead;
+        }
+        survivors[a / 32] &= !(1 << (a % 32));
+        let end = survivors.iter().rposition(|&word| word != 0).map_or(0, |i|
+            32 * (i + 1) - survivors[i].leading_zeros() as usize);
+        plan[pc].scan_end = (end < f.registers).then_some(end);
         let first = first.unwrap_or(0);
         let mut packed = b | (first << 8);
         let mut mask = uvm_runtime::aot::AWAIT_READY_WINDOW;
@@ -4930,7 +4949,9 @@ class_ready_{pc}:
                         let slot = if matches!(opcode, 54 | 55) { gc_slot } else { a };
                         writeln!(out, "  %producer_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c}, i32 {tag}, ptr %produced_bits)").unwrap();
                     }
-                    producer_status(out, pc, "value", opcode != 60, optional);
+                    // An exact result has no mixed-value continuation. A
+                    // mismatched producer leaves the output slot unwritten.
+                    producer_status(out, pc, "value", !matches!(opcode, 60 | 70), optional);
                 } else {
                     let slot = match (opcode, b) {
                         (55, 160..=179 | 214..=218) => gc_slot,
@@ -7784,6 +7805,27 @@ mod tests {
     }
 
     #[test]
+    fn discard_await_scans_through_the_last_possible_live_owner_only() {
+        use uvm_runtime::aot::{AWAIT_READY_WINDOW, SuspendMask};
+        let mut f = function(vec![op(42, 48, 0, 0), Operation::Return { register: 1 }], 64);
+        f.arity = 64;
+        f.is_async = true;
+        f.verified_tags = vec![Some(2); f.registers];
+        for i in [1, 32, 48, 62] { f.verified_tags[i] = None; }
+        f.suspensions = vec![SuspendMask { pc: 0, first: 32, dead: 1 | (1 << 30) }];
+        let operands = |f: &Function| await_releases(f)[0].discard_operands(48, 0);
+        // Old r48 is overwritten. The single low owner r1 survives.
+        let window = 48 | (32 << 8);
+        assert_eq!(operands(&f), (window | (3 << 16), AWAIT_READY_WINDOW | 1));
+        f.verified_tags[1] = Some(2);
+        assert_eq!(operands(&f), (window | (1 << 16), AWAIT_READY_WINDOW | 1));
+        f.verified_tags[63] = None;
+        assert_eq!(operands(&f), (window, AWAIT_READY_WINDOW | (1 << 30) | 1));
+        f.suspensions[0].dead = 0;
+        assert_eq!(operands(&f), (48, AWAIT_READY_WINDOW));
+    }
+
+    #[test]
     fn mixed_await_skips_only_root_free_dead_sets_including_the_old_result() {
         use uvm_runtime::aot::SuspendMask;
         let mut f = function(vec![
@@ -8001,6 +8043,7 @@ mod tests {
         assert_eq!(ir.matches("call i32 @uvm_aot_unbox_scalar(ptr %ctx, i32 2, i32 1, i32 11, i32 6,").count(), 1);
         assert!(!ir.contains("call i32 @uvm_aot_try_get_primitive("));
         assert!(ir.contains("primitive_reload_1:"));
+        assert!(ir.contains("%value_1 = select i1 %mixed_tag_1, i32 2, i32 %producer_1"));
         assert!(ir.contains("%ready_5 = call i32 @uvm_aot_await"));
         assert!(!ir.contains("call i32 @uvm_aot_primitive_op("));
         // An inconclusive verifier result must keep the dynamic slot.

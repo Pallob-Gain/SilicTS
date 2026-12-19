@@ -170,6 +170,54 @@ await consume();
 	}
 });
 
+test('consecutive cold steps release their temporary cells before the next suspension', async t => {
+	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
+		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+	const dir = await mkdtemp(join(tmpdir(), 'silicts-step-cells-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = join(dir, 'steps.uvm');
+	// Retain 255 distinct mutable cells to leave exactly one slot for pos.
+	const stream = `
+function hold(i: int): () => int {
+	let x = i, y = i, z = i;
+	return () => { x++; y++; z++; return x + y + z; };
+}
+async function consume() {
+	const keep: (() => int)[] = [];
+	for (let i = 0; i < 85; i++) keep.push(hold(i));
+	let pos = 0;
+	const stream = {
+		[Symbol.asyncIterator]() {
+			return { async next(): Promise<IteratorResult<int, undefined>> {
+				if (pos === 4) return {done:true, value:undefined};
+				if (pos < 3) await 0;
+				return {done:false, value:pos++};
+			} };
+		}
+	};
+	console.log('cells', keep.length);
+	for await (const n of stream) console.log('yield', n);
+	console.log('after', keep[84]());
+}
+await consume();
+`;
+	const logs = ['cells 85', 'yield 0', 'yield 1', 'yield 2', 'yield 3', 'after 255'];
+	for (const full of [false, true]) {
+		const source = full ? stream.replace('i < 85', 'i < 86') : stream;
+		const { binary } = compileSourceArtifact(source, { fileName: 'cells.ts' });
+		await writeFile(file, binary);
+		const result = spawnSync(runtime, [file], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
+		assert.ifError(result.error);
+		assert.equal(result.status, full ? 1 : 0, result.stderr);
+		const frames = decodeOutput(result.stdout);
+		if (full) {
+			assert.equal(frames.find(frame => frame.faulted)?.failure.message, 'live captured variable limit exceeded (256)');
+		} else {
+			assert.deepEqual(frames.flatMap(frame => frame.logs), [...logs, ...logs]);
+		}
+	}
+});
+
 test('native private steps preserve peer turns, rejection, finally and reset across the guarded call',
 	{ timeout: 360000 }, t => compareTyped(t, interleaved + rejection.replaceAll('consume', 'fail'), [
 		'start', 'step 24 1 4', 'pending', 'step 14 1 4', 'peer', 'release', 'peer',
@@ -178,5 +226,7 @@ test('native private steps preserve peer turns, rejection, finally and reset acr
 		'yield 0', 'peer', 'producer turn', 'stopped 1', 'end 1',
 	], ir => {
 		assert.match(ir, /call i32 @uvm_aot_async_call\(/);
+		assert.match(ir, /call i32 @uvm_aot_unbox_scalar\(/);
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_try_get_primitive\(/);
 		assert.match(ir, /call i32 @uvm_aot_await\(/);
 	}));
