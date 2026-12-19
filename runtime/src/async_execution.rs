@@ -1074,7 +1074,7 @@ impl Machine<'_> {
     // Keep this first-site path independent of Promise payload extraction,
     // frame detachment and queue construction. The ordinary opcode preflight
     // has already checked collection pressure and lock ownership.
-    #[inline(never)]
+    #[inline(always)]
     fn resume_discard_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
         if !self.ready_owner() { return Ok(false); }
         let pc = self.failure_pc();
@@ -1265,6 +1265,14 @@ impl Machine<'_> {
             self.native.profiler.enter(self.function_id, true, depth);
         }
         Ok(true)
+    }
+
+    // The suspension path builds a task and owns its register payload.
+    // Keep that stack frame off the first admitted discard, including
+    // timer roots. Both paths still come through the opcode preflight.
+    #[inline(never)]
+    fn await_with_payload(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        self.async_operation::<42>(a, b, c)
     }
 
     fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {

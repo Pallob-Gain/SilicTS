@@ -1016,7 +1016,7 @@ impl Scheduler {
     /// sweep when this running frame owns the sole registered completion.
     /// Its strong reference survives dead-slot and timer callback cleanup,
     /// so the next proven scalar backedge can reuse this checkpoint too.
-    #[inline]
+    #[inline(always)]
     pub(super) fn consume_lone_await(&mut self, completion: &Rc<RefCell<Promise>>) -> bool {
         if !matches!(self.promises.as_slice(), [only] if Rc::ptr_eq(only, completion))
             || !self.tasks.is_empty() || self.has_reactions() || self.may_adopt()

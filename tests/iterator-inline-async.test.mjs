@@ -509,6 +509,33 @@ try { alternate.throw(new Error('stop')); } catch(e) { console.log(e.message); }
 	assert.match(generator, /%restore_\d+_/);
 }));
 
+test('sparse continuations restore distinct native inputs after fulfillment and rejection',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function later(fail: boolean): Promise<void> {
+	await 0;
+	if (fail) throw new Error('later');
+}
+async function split(seed: int, fail: boolean): Promise<int> {
+	seed = await Promise.resolve(seed);
+	const x = seed + 2, y = seed + 5, z = seed + 9;
+	const p = seed + 10, q = seed + 12, r = seed + 15;
+	try {
+		await later(fail);
+		return x * 3 + y + z * 2;
+	} catch (e) {
+		return p * 5 + q + r * 7;
+	}
+}
+console.log('normal', await split(3, false));
+console.log('rejected', await split(7, true));
+`, ['normal 47', 'rejected 258'], ir => {
+	const rows = [...ir.matchAll(/@uvm_resume_\d+_\d+ = private unnamed_addr constant \[3 x i8\] \[([^\]]+)\]/g)];
+	assert.equal(rows.length, 2);
+	// The normal and catch blocks use different registers in the same scratch slots.
+	assert.equal(new Set(rows.flatMap(row => row[1].split(', '))).size, 6);
+	assert.match(ir, /call ptr @uvm_aot_enter_slots\(ptr %ctx, i32 \d+, ptr %slots_\d+, i32 %size_\d+/);
+}));
+
 test('live scalar awaits forward native operands after a queued peer and preserve every job',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function consume() {

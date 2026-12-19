@@ -13,6 +13,15 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG4 first-site follow-up (2026-12-18)
+
+Session 54 showed faster short and sustained loops but a slower first
+timer await. The linked general entry still reserved 384 stack bytes for
+payload handling before it knew if a scalar result was discarded. Move
+payload processing behind a separate call after the common preflight.
+The additional executable regression checks distinct normal and catch
+reloads under fixed, budgeted and interpreted execution.
+
 ## NG4 ready awaits on dev_pending (2026-12-18)
 
 - Split verified discarded-scalar admission from general Promise extraction
