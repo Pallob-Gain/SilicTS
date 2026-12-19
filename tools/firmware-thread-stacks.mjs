@@ -190,7 +190,8 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	// In particular finish_call_scalar can itself call finish_call.
 	for (const [symbol, bytes] of runtimeFrames) {
 		const execution = symbol.includes('execution') && (symbol.includes('Machine') || symbol.includes('frame_arena'));
-		if (!execution && !(symbol.includes('values') && symbol.includes('sequence'))) continue;
+		const continuation = symbol.includes('async_state') || (symbol.includes('aot') && symbol.includes('await_general'));
+		if (!execution && !continuation && !(symbol.includes('values') && symbol.includes('sequence'))) continue;
 		for (const name of symbol.match(/[a-z_]+/g)) frames.set(name, Math.max(frames.get(name) ?? 0, bytes));
 	}
 	const size = name => frames.get(name) ?? 0;
@@ -199,7 +200,18 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	const publish = size('publish_argument') + Math.max(size('transfer_value') + size('assignment_slot'), size('copy_owner'), assign);
 	const finish = size('finish_call') + size('complete_frame') + Math.max(size('leave'), publish);
 	const read = operation => size('try_selected_read') + Math.max(checks, size('projection_fits'), assign, size(operation));
+	// A suspended callee unwinds before the owner resumes it. Include
+	// the largest live await chain once, never once per caller depth.
+	const ordinary = size('await_ordinary') + size('async_operation') + size('async_value')
+		+ Math.max(size('detach_await'), size('pack_child') + size('try_pack'),
+			size('suspend') + Math.max(size('dense'), size('try_pack')), size('enqueue_await'));
+	const parked = size('park_owned_pair') + Math.max(size('dense'), size('enqueue_await'));
+	const awaitCost = Math.max(size('await_repeat_fast') + size('refresh_repeat_window'),
+		size('await_general') + size('perform') + Math.max(
+			size('resume_discard_await') + size('finish_ready_await') + size('continue_await'),
+			size('await_with_payload') + Math.max(ordinary, parked)));
 	const helpers = {
+		await: awaitCost,
 		// A value operation may allocate or throw, but has unwound before
 		// another application frame starts. Include its full temporary path.
 		value_op: size('perform') + Math.max(size('value_operation'), size('json_schema')),

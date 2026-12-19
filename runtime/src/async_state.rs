@@ -488,7 +488,7 @@ impl SavedRegisters {
         Some(Self::Inline { layout, kinds, words })
     }
 
-    fn dense(registers: Vec<Option<Value>>, upper: usize) -> Self {
+    pub(super) fn dense(registers: Vec<Option<Value>>, upper: usize) -> Self {
         // Dead slots and moved arguments may have reduced the charge. Only
         // zero is exact without inspecting the slots surviving suspension.
         let bytes = if upper == 0 { 0 } else {
@@ -723,7 +723,9 @@ pub(super) struct Task {
     pub destination: usize,
     pub ready_order: u64,
     pub registered_order: u64,
-    // None is a private, ready value already held in its resume slot. It
+    // None holds a private result. A zero ready order parks the parent
+    // until child settlement. Otherwise the result lives in the resume
+    // slot or the matching private link when its child has completed. It
     // occupies one logical Promise slot until dequeue, without another Rc.
     pub waiting: Option<Rc<RefCell<Promise>>>,
     pub completion: Rc<RefCell<Promise>>,
@@ -1046,6 +1048,31 @@ impl Scheduler {
     #[inline]
     pub(super) fn joining_private(&self) -> bool {
         self.private_call.as_ref().is_some_and(|link| matches!(link.phase, PrivatePhase::Joining))
+    }
+
+    // A lone borrowed identity has no externally held child Promise.
+    // No peer can be pruned or charged when parking these two frames.
+    // No scheduling action is taken until the caller commits the wait.
+    #[inline]
+    pub(super) fn private_park(&self, completion: &Rc<RefCell<Promise>>) -> Option<bool> {
+        let link = self.private_call.as_ref()?;
+        if !Rc::ptr_eq(&link.owner, completion) || self.promises.len() != 1
+            || self.has_reactions() || self.may_adopt()
+        { return None; }
+        match link.phase {
+            PrivatePhase::Calling if self.tasks.is_empty() => Some(false),
+            PrivatePhase::Joining if self.tasks.len() == 1 && self.tasks[0].waiting.is_none()
+                && self.tasks[0].ready_order != 0 && Rc::ptr_eq(&self.tasks[0].completion, completion)
+                => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn park_private_child(&mut self) -> u64 {
+        debug_assert!(self.tasks.is_empty() && self.promises.len() == 1);
+        self.discard_stable = false;
+        self.commit_private_wait()
     }
 
     pub(super) fn register_private_parent(&mut self) -> u64 {

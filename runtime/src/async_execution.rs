@@ -1349,7 +1349,75 @@ impl Machine<'_> {
     // timer roots. Both paths still come through the opcode preflight.
     #[inline(never)]
     fn await_with_payload(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        // The lock/collector preflight has already run. An initial child
+        // and its parent both enter here with fully published slots.
+        if (c == 0 || c & aot::AWAIT_READY_WINDOW != 0) && !self.registers.is_child()
+            && self.suspended.is_empty()
+        {
+            if let Some(parent) = self.completion.as_ref()
+                .and_then(|p| self.native.asynchronous.private_park(p))
+            {
+                let src = if c == 0 { b } else { b & 255 };
+                if self.park_owned_pair(a, src, parent) { return SUSPENDED; }
+            }
+        }
+        self.await_ordinary(a, b, c)
+    }
+
+    #[inline(never)]
+    fn await_ordinary(&mut self, a: usize, b: usize, c: usize) -> i32 {
         self.async_operation::<42>(a, b, c)
+    }
+
+    // Take an owned register allocation directly into the next two
+    // scheduler entries. The parent's placeholder has no payload, and a
+    // scalar operand cannot add storage. No entry is dequeued here.
+    fn park_owned_pair(&mut self, dst: usize, src: usize, parent: bool) -> bool {
+        if parent {
+            if self.registers.len() > 32 || !matches!(self.registers[src], Some(Value::Undefined)) {
+                return false;
+            }
+        } else {
+            let scalar = |v: &Value| matches!(v, Value::Number(_) | Value::Bool(_)
+                | Value::Primitive(..) | Value::Undefined | Value::Null);
+            if self.turn_jobs != 0 || !self.registers[src].as_ref().is_some_and(scalar)
+                || !self.registers[dst].as_ref().is_none_or(scalar)
+            { return false; }
+        }
+        let Some(owner) = self.retained_storage else { return false };
+        let upper = self.invocation.register_strings;
+        if *self.live_strings + self.suspended_strings + upper + owner
+            + self.native.external_retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
+        { return false; }
+        let pc = self.failure_pc();
+        let scheduler = &mut self.native.asynchronous;
+        let bound = scheduler.await_bound(None);
+        let registered_order = if parent {
+            scheduler.register_private_parent()
+        } else {
+            scheduler.park_private_child()
+        };
+        let rows = self.functions[self.function_id].suspensions_from(pc);
+        let mut slots = self.take_registers().suspend();
+        if let Some(value) = Function::release_suspended::<true>(
+            rows, pc, &mut slots, (!parent).then_some(src),
+        ) {
+            slots[dst] = Some(value);
+        }
+        let registers = async_state::SavedRegisters::dense(slots, upper);
+        #[cfg(test)]
+        PRIVATE_PARKS.with(|count| {
+            let (a, b) = count.get();
+            count.set((a + usize::from(!parent), b + usize::from(parent)));
+        });
+        self.retained_storage = Some(owner + registers.direct_bytes());
+        self.native.asynchronous.enqueue_await(async_state::Task {
+            function: self.function_id, registers, pc: pc + 1, await_pc: pc, destination: dst,
+            ready_order: if parent { 0 } else { registered_order }, registered_order, waiting: None,
+            completion: self.completion.as_ref().unwrap().clone(),
+        }, bound);
+        self.invocation.register_strings = 0;
+        true
     }
 
     fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
@@ -2794,9 +2862,15 @@ fn timer_owner_transfers_slots_on_real_suspension_and_checks_the_live_promise_li
 }
 
 #[cfg(test)]
+thread_local! {
+    static PRIVATE_PARKS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
 #[test]
 fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
     use crate::tests::{function, instruction};
+    PRIVATE_PARKS.with(|count| count.set((0, 0)));
     let mut parent = function(vec![
         instruction(42, 1, 0, 0), instruction(41, 2, 1, 1 << 16),
         instruction(42, 3, 2, 0), instruction(16, 3, 0, 0),
@@ -2811,6 +2885,7 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
     child.is_async = true;
     child.arity = 1;
     child.modern_values = true;
+    child.suspension_masks = vec![aot::SuspendMask { pc: 0, first: 0, dead: 1 }].into_boxed_slice();
     let mut package = crate::tests::fixture();
     package.functions = vec![parent, child];
     unsafe extern "C" fn run_child(ctx: *mut Context) -> i32 {
@@ -2848,7 +2923,11 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         }
     }
     let abi = unsafe { CompiledProgram::new(0, vec![run_parent, run_child]) };
-    for input in [Value::Bool(true), Value::Bool(false), Value::String("payload".into())] {
+    for (width, input) in [
+        (2, Value::Bool(true)), (48, Value::Bool(true)), (48, Value::Bool(false)),
+        (2, Value::String("payload".into())), (48, Value::String("wide".into())),
+    ] {
+        package.functions[1].registers = width;
         let mut native = NativeState::default();
         let mut metrics = Metrics::default();
         execute_arguments(&package.functions, 0, std::slice::from_ref(&input), &[], &[],
@@ -2865,14 +2944,19 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 result.unwrap();
                 assert!(matches!(async_state::settlement(&completion), Fulfilled(Value::Bool(true))));
             }
-            Value::String(_) => {
+            Value::String(expected) => {
                 result.unwrap();
                 assert!(matches!(async_state::settlement(&completion),
-                    Fulfilled(Value::String(value)) if value.as_str() == "payload"));
+                    Fulfilled(Value::String(value)) if value.as_str() == expected.as_str()));
             }
             _ => unreachable!(),
         }
     }
+    PRIVATE_PARKS.with(|count| {
+        let (child, parent) = count.replace((0, 0));
+        assert_eq!(child, 2, "only the wide scalar children own dense ready frames");
+        assert_eq!(parent, 5);
+    });
 }
 
 #[cfg(test)]

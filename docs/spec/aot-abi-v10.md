@@ -487,9 +487,10 @@ a guarantee of immediate settlement.
 
 After a private ready task leaves the queue, the scheduler can establish
 an idle checkpoint if its only peer is the blocked parent waiting on
-this exact child. The two registered promises must be those completions,
-and the child must be pending on the same unsaturated scheduler clock.
-The parent task roots both promises, so a sweep would release nothing.
+this exact child. The registry holds either the two completions or
+one completion with an exclusive private link. The child must be
+pending on the same unsaturated scheduler clock. The parent task
+keeps both logical completions live, so a sweep would release nothing.
 Reactions, adoptions and further registrations prevent reuse. The next
 verified repeat still checks the turn, GC pressure, memory, cancellation
 and platform deadlines before consuming a job.

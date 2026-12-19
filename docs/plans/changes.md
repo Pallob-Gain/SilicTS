@@ -13,6 +13,18 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 direct transfer of owned suspension frames (2026-12-19)
+
+Session 58 found that the extended nested iterator spent an extra
+3.375 microseconds per item on the new build. A private child and
+its parent can now move owned register files directly into the
+scheduler when the live storage bound, scalar payload and sole pending
+owner are all known. Borrowed frames, managed child payloads, peer
+jobs, adoption and pressure retain ordinary suspension handling.
+A test counts actual transfers for narrow and wide frames and checks
+scalar and managed results and rejection. Worker stack planning
+charges the larger live await helper chain once.
+
 ## NG8 private async handoff and ordered resumptions (2026-12-19)
 
 The fixed emitter recognizes a direct call followed by the only use
